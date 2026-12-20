@@ -19,6 +19,7 @@ import {
 } from "./BotLogChannelService";
 import {
   loadCompoActualStateContext,
+  projectCompoActualStateReadiness,
   type CompoActualStateContext,
 } from "./CompoActualStateService";
 import { listFillerAccountTagsForGuild } from "./FillerAccountService";
@@ -114,6 +115,31 @@ function isFiniteDate(value: Date | null | undefined): value is Date {
   return value instanceof Date && Number.isFinite(value.getTime());
 }
 
+type ReadinessProjectionMap = ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>;
+
+type ReadinessProjectionObservation = {
+  projectionMap: ReadinessProjectionMap;
+};
+
+function observeReadinessProjection(input: {
+  context: CompoActualStateContext;
+  guildId: string;
+  syncTime: Date;
+}): ReadinessProjectionObservation {
+  const observation: ReadinessProjectionObservation = { projectionMap: new Map() };
+  void projectCompoActualStateReadiness(input.context).then(
+    (projectionMap) => {
+      observation.projectionMap = projectionMap;
+    },
+    (error) => {
+      dozzleLog.warn(
+        `[sync-clan-goals] event=display_readiness_projection outcome=unavailable reason=failure guild_id=${input.guildId} sync_identity=${input.syncTime.toISOString()} error=${formatError(error)}`,
+      );
+    },
+  );
+  return observation;
+}
+
 function isSupportedDestination(channel: any, guildId: string): boolean {
   if (!channel || typeof channel.isTextBased !== "function" || !channel.isTextBased()) {
     return false;
@@ -139,6 +165,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
   context: CompoActualStateContext;
   fillerTags?: readonly string[];
   fillerCaptureComplete?: boolean;
+  readinessProjections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>;
 }): Array<{
   guildId: string;
   syncTime: Date;
@@ -174,6 +201,12 @@ export function buildSyncClanReadinessSnapshotRows(input: {
     const deviationScore = Number.isFinite(Number(projection.deviationScore))
       ? Number(projection.deviationScore)
       : null;
+    const readinessProjection = input.readinessProjections.get(clan.clanTag);
+    const retrospectiveDeviationScore =
+      typeof readinessProjection?.deviationScore === "number" &&
+      Number.isFinite(readinessProjection.deviationScore)
+        ? readinessProjection.deviationScore
+        : null;
     const memberTags = new Set(
       clan.members
         .map((member) => normalizePlayerTag(member.playerTag))
@@ -199,7 +232,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
       fillerPlayerTags: fillerCaptureComplete
         ? normalizedFillerTags.filter((tag) => memberTags.has(tag))
         : [],
-      compositionCapture: serializeSyncCompositionCapture(clan),
+      compositionCapture: serializeSyncCompositionCapture(clan, retrospectiveDeviationScore),
     };
   });
 }
@@ -282,6 +315,7 @@ export class SyncClanGoalService {
     })) as SyncScheduleCandidate[];
 
     const contexts = new Map<string, Promise<CompoActualStateContext>>();
+    const readinessProjections = new Map<string, ReadinessProjectionObservation>();
     const fillerTagsByBoundary = new Map<string, Promise<string[]>>();
     const rowsByBoundary = new Map<string, {
       syncTime: Date;
@@ -305,6 +339,15 @@ export class SyncClanGoalService {
       }
       try {
         const context = await contextPromise;
+        let readinessObservation = readinessProjections.get(contextKey);
+        if (!readinessObservation) {
+          readinessObservation = observeReadinessProjection({
+            context,
+            guildId: schedule.guildId,
+            syncTime: schedule.syncTime,
+          });
+          readinessProjections.set(contextKey, readinessObservation);
+        }
         const freshnessNow = this.clock();
         if (freshnessNow.getTime() - schedule.syncTime.getTime() > SYNC_BOUNDARY_CAPTURE_GRACE_MS) {
           summary.stale += 1;
@@ -345,6 +388,7 @@ export class SyncClanGoalService {
           syncTime: schedule.syncTime,
           scheduledSyncPostId: schedule.id,
           context,
+          readinessProjections: readinessObservation.projectionMap,
           fillerTags,
           fillerCaptureComplete,
         });

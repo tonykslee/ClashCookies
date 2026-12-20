@@ -334,6 +334,7 @@ describe("SyncRetrospectiveService", () => {
         {
           guildId: "guild-1", syncTime, clanTag: "#AAA111", clanName: "Alpha", memberCount: 50,
           deviationScore: 0, projectionComplete: true, fillerCaptureComplete: true, fillerPlayerTags: [],
+          compositionCapture: JSON.stringify({ retrospectiveReadiness: { algorithmVersion: "compo-actual:readiness:v1", deviationScore: 8 } }),
         },
         {
           guildId: "guild-1", syncTime, clanTag: "#BBB222", clanName: "Bravo", memberCount: 49,
@@ -371,13 +372,14 @@ describe("SyncRetrospectiveService", () => {
     expect(result.warSummary).toEqual({ clanWarCount: 2, totalStarsKnown: 100, starsCoverage: { known: 1, total: 2 } });
     expect(result.missedAttacks).toEqual({ missedAttacksKnownTotal: 1, coverage: { completeClans: 2, warClans: 2 } });
     expect(result.fwaViolations).toEqual({ violationKnownTotal: 1, coverage: { completedFwaEvaluations: 1, fwaWars: 1 } });
-    expect(result.readiness).toEqual({ averageDeviation: 2, deviationCoverage: { valid: 2, totalSnapshots: 3 } });
+    expect(result.readiness).toEqual({ averageDeviation: 6, deviationCoverage: { valid: 2, totalSnapshots: 3 } });
     expect(result.fillers).toEqual({ fillerKnownTotal: 2, fillerCoverage: { complete: 2, totalSnapshots: 3 } });
 
     const alpha = result.clans.find((clan) => clan.identity.clanTag === "#AAA111")!;
     const bravo = result.clans.find((clan) => clan.identity.clanTag === "#BBB222")!;
     const charlie = result.clans.find((clan) => clan.identity.clanTag === "#CCC333")!;
     expect(alpha.missedAttacks.coverageComplete).toBe(true);
+    expect(alpha.readiness).toMatchObject({ deviationScore: 8, projectionComplete: true });
     expect(alpha.missedAttacks.players).toHaveLength(2);
     expect(alpha.violations).toMatchObject({ total: 1, evaluationComplete: true, applicable: true });
     expect(alpha.fillers).toEqual({ fillerCount: 0, fillerPlayerTags: [], fillerCaptureComplete: true });
