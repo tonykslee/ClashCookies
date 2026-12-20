@@ -1251,7 +1251,7 @@ class DeployProdTests(unittest.TestCase):
             binding, _digest = self._binding(candidate, operation_id)
             if migration_required:
                 binding["migration"] = {**binding["migration"], "required": True, "phase": "pending", "candidate_inventory_sha256": self.candidate_migrations["inventorySha256"], "candidate_schema_sha256": self.candidate_migrations["schemaSha256"]}
-            return {"binding": binding, "bindingDigest": activation.activation_binding_digest(binding)}
+            return {"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseObservationSha256": "c" * 64}
 
         def dispatch(*_args, **_kwargs):
             effects.append("dispatch")
@@ -1287,7 +1287,7 @@ class DeployProdTests(unittest.TestCase):
         return config, run, effects, prompts, manifests
 
     def test_automatic_release_never_prompts_and_frees_the_receiver_marker(self) -> None:
-        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"):
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"), patch.object(deploy_prod, "_run_migration_backup") as migration_backup:
             _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto")
             code, failure, _stderr = run()
             self.assertIsNone(failure)
@@ -1297,11 +1297,12 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(self.slot, [])
             self.assertEqual(manifests()[0]["releaseConfirmation"]["status"], "AUTOMATIC_GATES_PASSED")
             self.assertEqual(manifests()[0]["invocationAuthorization"]["source"], "approved-main-promotion")
+            migration_backup.assert_not_called()
 
     def test_automatic_gate_failures_change_nothing_on_the_receiver(self) -> None:
         refusal = deploy_prod.DeployProdError("synthetic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
         added = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
-        for case in ("migration", "headroom", "admission", "backup", "dev-validation", "superseded-failure", "occupied"):
+        for case in ("headroom", "admission", "backup", "dev-validation", "superseded-failure", "occupied"):
             with self.subTest(case=case), TemporaryDirectory() as directory:
                 self.slot[:] = ["activate-held"] if case == "occupied" else []
                 self.candidate_migrations = added if case == "migration" else {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
@@ -1317,6 +1318,42 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual((effects, prompts), ([], []))
                 self.assertEqual([item["mutationStarted"] for item in manifests()], [False])
                 self.assertEqual(self.slot, ["activate-held"] if case == "occupied" else [])
+
+    def test_automatic_migration_runs_bound_backup_before_activation_without_prompt(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"):
+            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
+            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration", migration_required=True)
+
+            def backup(_config, *, target_sha, operation_id, database_observation_sha256, runner):
+                self.assertEqual(len(target_sha), 40)
+                self.assertTrue(operation_id.startswith("activate-"))
+                self.assertEqual(database_observation_sha256, "c" * 64)
+                effects.append("verified-migration-backup")
+                return {"backupId": "20261220T120000000Z-fixture", "backupSha256": "d" * 64, "databaseObservationSha256": "c" * 64}
+
+            with patch.object(deploy_prod, "_run_migration_backup", side_effect=backup):
+                code, failure, _stderr = run()
+            self.assertIsNone(failure)
+            self.assertEqual(code, deploy_prod.EXIT_OK)
+            self.assertEqual(prompts, [])
+            self.assertLess(effects.index("verified-migration-backup"), effects.index("dispatch"))
+            self.assertEqual(manifests()[0]["releaseConfirmation"]["status"], "AUTOMATIC_MIGRATION_BACKUP_VERIFIED")
+            self.assertEqual(self.slot, [])
+
+    def test_automatic_migration_backup_failure_blocks_activation_and_is_not_retried(self) -> None:
+        refusal = deploy_prod.DeployProdError("fresh encrypted off-host migration backup could not be verified: stale_object", deploy_prod.EXIT_AUTHORIZATION)
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"):
+            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
+            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration-fail", migration_required=True)
+            with patch.object(deploy_prod, "_run_migration_backup", side_effect=refusal) as backup:
+                _code, failure, _stderr = run()
+            self.assertIsNotNone(failure)
+            self.assertIn("activation was not authorized", str(failure))
+            backup.assert_called_once()
+            self.assertNotIn("dispatch", effects)
+            self.assertEqual(prompts, [])
+            self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
+            self.assertEqual(len(self.slot), 1)
 
     def test_automatic_gates_fail_before_authorization_signing(self) -> None:
         refusal = deploy_prod.DeployProdError("synthetic under-marker automatic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
@@ -1522,6 +1559,75 @@ class DeployProdTests(unittest.TestCase):
             ):
                 with self.subTest(units=units, kwargs=kwargs), self.assertRaises(deploy_prod.DeployProdError):
                     check(units, **kwargs)
+
+    def test_migration_backup_fixed_trigger_binds_fresh_systemd_run_and_offhost_identity(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            started, finished = now - timedelta(seconds=35), now - timedelta(seconds=15)
+            fmt = lambda value: value.strftime("%a %Y-%m-%d %H:%M:%S UTC")
+            snapshot = f"ActiveState=inactive\nUnitFileState=disabled\n---\nActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainStartTimestamp={fmt(started)}\nExecMainExitTimestamp={fmt(finished)}\nInvocationID={'b' * 32}\n"
+            starts, monitor_args = [], []
+            def runner(command, **_kwargs):
+                joined = " ".join(map(str, command))
+                if "systemctl show clashcookies-backup.service -p InvocationID" in joined:
+                    return deploy_prod.CommandResult(0, f"InvocationID={'a' * 32}\n", "")
+                if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
+                    starts.append(command)
+                    return deploy_prod.CommandResult(0, "", "")
+                if "systemctl show clashcookies-backup.timer" in joined:
+                    return deploy_prod.CommandResult(0, snapshot, "")
+                if "backup-freshness-monitor.js" in joined:
+                    monitor_args.append(command[-3:])
+                    return deploy_prod.CommandResult(0, f"[backup-freshness] success date={now.date()} backupId=20261220T120000000Z-fixture sha256={'d' * 64} databaseIdentitySha256={'c' * 64} objects=1\n", "")
+                self.fail(joined)
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+                evidence = deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-fixture", database_observation_sha256="c" * 64, runner=runner)
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(monitor_args[0][-1], "c" * 64)
+            self.assertEqual(evidence["databaseObservationSha256"], "c" * 64)
+            self.assertEqual(evidence["targetSha"], "e" * 40)
+
+    def test_migration_backup_refuses_invalid_offhost_evidence_without_retrigger(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            started, finished = now - timedelta(seconds=30), now - timedelta(seconds=10)
+            fmt = lambda value: value.strftime("%a %Y-%m-%d %H:%M:%S UTC")
+            snapshot = f"ActiveState=inactive\nUnitFileState=disabled\n---\nActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainStartTimestamp={fmt(started)}\nExecMainExitTimestamp={fmt(finished)}\nInvocationID={'b' * 32}\n"
+            starts = 0
+            def runner(command, **_kwargs):
+                nonlocal starts
+                joined = " ".join(map(str, command))
+                if "systemctl show clashcookies-backup.service -p InvocationID" in joined:
+                    return deploy_prod.CommandResult(0, f"InvocationID={'a' * 32}\n", "")
+                if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
+                    starts += 1
+                    return deploy_prod.CommandResult(0, "", "")
+                if "systemctl show clashcookies-backup.timer" in joined:
+                    return deploy_prod.CommandResult(0, snapshot, "")
+                if "backup-freshness-monitor.js" in joined:
+                    return deploy_prod.CommandResult(0, f"[backup-freshness] success date={now.date()} backupId=20261220T120000000Z-fixture sha256={'d' * 64} databaseIdentitySha256={'0' * 64} objects=1\n", "")
+                self.fail(joined)
+            with patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]), self.assertRaisesRegex(deploy_prod.DeployProdError, "incomplete or mismatched"):
+                deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-fixture", database_observation_sha256="c" * 64, runner=runner)
+            self.assertEqual(starts, 1)
+
+    def test_migration_backup_start_timeout_is_not_replayed(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            calls = []
+            def runner(command, **_kwargs):
+                joined = " ".join(map(str, command))
+                calls.append(joined)
+                if "systemctl show clashcookies-backup.service -p InvocationID" in joined:
+                    return deploy_prod.CommandResult(0, "InvocationID=" + "a" * 32 + "\n", "")
+                if "sudo -n /usr/bin/systemctl start clashcookies-backup.service" in joined:
+                    return deploy_prod.CommandResult(255, "", "remote command timed out; completion unknown", 960)
+                self.fail(joined)
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "completion is unknown|timed out"):
+                deploy_prod._run_migration_backup(config, target_sha="e" * 40, operation_id="activate-fixture", database_observation_sha256="c" * 64, runner=runner)
+            self.assertEqual(sum("sudo -n /usr/bin/systemctl start" in item for item in calls), 1)
 
     def test_read_only_ssh_retry_recovers_refusal_and_never_retries_other_failures(self) -> None:
         timer = "ActiveState=active\nUnitFileState=enabled\n"

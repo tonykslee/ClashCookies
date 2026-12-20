@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,6 +18,7 @@ import {
   ObjectStore,
   assertBackupResourceAdmission,
   createCommandRunner,
+  createDatabaseIdentityProbe,
   createDeploymentLockGuard,
   createB2ObjectStore,
   createPgDumpRunner,
@@ -33,6 +34,7 @@ const temporaryDirectories: string[] = [];
 const baseConfig: Omit<BackupConfig, "stagingDirectory"> = {
   databaseService: "clashcookies_backup",
   pgDumpPath: "/usr/lib/postgresql/17/bin/pg_dump",
+  psqlPath: "/usr/lib/postgresql/17/bin/psql",
   pgServiceFile: "/etc/clashcookies/pg_service.conf",
   pgPassFile: "/etc/clashcookies/.pgpass",
   b2Bucket: "clashcookies-prod-backups",
@@ -82,6 +84,7 @@ function makeStore(options: {
 
 function makeDependencies(objectStore: ObjectStore): BackupDependencies {
   return {
+    inspectDatabase: async () => "c".repeat(64),
     runDump: async (outputPath) => writeFile(outputPath, "dump"),
     encryptDump: async (inputPath, outputPath, recipients) => {
       expect(await readFile(inputPath, "utf8")).toBe("dump");
@@ -104,6 +107,7 @@ describe("loadBackupConfig", () => {
   const configEnv = {
     BACKUP_DATABASE_SERVICE: "backup",
     BACKUP_PG_DUMP_PATH: "/usr/lib/postgresql/17/bin/pg_dump",
+    BACKUP_PSQL_PATH: "/usr/lib/postgresql/17/bin/psql",
     BACKUP_PG_SERVICEFILE: "/etc/pg_service.conf",
     BACKUP_PGPASSFILE: "/etc/.pgpass",
     BACKUP_STAGING_DIR: "/var/lib/backup",
@@ -182,6 +186,13 @@ describe("loadBackupConfig", () => {
     expect(readme).toContain("install -o clashcookies-backup -g clashcookies-backup -m 0600 .pgpass");
   });
 
+  it("limits automatic migration backup elevation to one exact fixed unit start", async () => {
+    const rules = await readFile("ops/backup/clashcookies-backup-deploy.sudoers", "utf8");
+    expect(rules.trim()).toBe("tilo ALL=(root) NOPASSWD: /usr/bin/systemctl start clashcookies-backup.service");
+    expect(rules).not.toContain("* ");
+    expect(rules).not.toContain("sh -c");
+  });
+
   it("defines bounded systemd lock, deadline, restart, and resource contracts", async () => {
     const systemdService = await readFile("ops/backup/systemd/clashcookies-backup.service", "utf8");
     expect(systemdService).toContain(
@@ -214,6 +225,97 @@ describe("loadBackupConfig", () => {
     expect(result.status, result.stderr || result.stdout).toBe(0);
     // This fixture is deliberately root/tmp/true: runtime OpenFile handoff is a separate installation gate.
   });
+});
+
+describe("database-bound backup identity", () => {
+  it("reads a bounded identity over the exact backup service and hashes only public target facts", async () => {
+    const config = { ...baseConfig, stagingDirectory: "/tmp/backup" };
+    const command = vi.fn(async (_name: string, _args: string[], _options?: { env?: NodeJS.ProcessEnv }) => ({ stdout: JSON.stringify({ database: "clashcookies", schema: "public", server_address: "172.18.0.2", server_port: 5432, server_version: "17.9" }), stderr: "" }));
+    const identity = await createDatabaseIdentityProbe(config, command)();
+    expect(identity).toBe("5beb5cd58d6490ad73b52d930beada6db1ebe2c4b2ab90face1fd46654c87bdc");
+    expect(command).toHaveBeenCalledOnce();
+    const [binary, args, options] = command.mock.calls[0];
+    expect(binary).toBe(config.psqlPath);
+    expect(args).toContain("service=" + config.databaseService);
+    expect(args).toContain("-w");
+    expect(options?.env?.PGSERVICEFILE).toBe(config.pgServiceFile);
+    expect(options?.env?.PGPASSFILE).toBe(config.pgPassFile);
+    expect(JSON.stringify(options?.env)).not.toContain("DATABASE_URL");
+  });
+
+  it("refuses malformed database identity evidence", async () => {
+    const command = async () => ({ stdout: "not-json", stderr: "" });
+    await expect(createDatabaseIdentityProbe({ ...baseConfig, stagingDirectory: "/tmp/backup" }, command)()).rejects.toMatchObject({ code: "database_identity_invalid" });
+  });
+
+  it("checks identity again after dump and refuses upload when the target changes", async () => {
+    const directory = await makeDirectory();
+    const store = makeStore();
+    const dependencies = makeDependencies(store);
+    let observations = 0;
+    dependencies.inspectDatabase = async () => (++observations === 1 ? "c".repeat(64) : "d".repeat(64));
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory }, dependencies)).rejects.toMatchObject({ code: "database_identity_changed" });
+    expect(observations).toBe(2);
+  });
+
+  it("backs up a disposable PostgreSQL 17 identity into the fake off-host object store", async () => {
+    const image = spawnSync("docker", ["image", "inspect", "postgres:17.12"], { encoding: "utf8" });
+    if (image.status !== 0) return;
+    const directory = await makeDirectory();
+    const name = `cc-backup-db-${process.pid}-${Date.now()}`;
+    const started = spawnSync("docker", ["run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=fixture-password", "postgres:17.12"], { encoding: "utf8" });
+    expect(started.status, started.stderr).toBe(0);
+    try {
+      let ready = false;
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        const probe = spawnSync("docker", ["exec", name, "pg_isready", "-U", "postgres"], { encoding: "utf8" });
+        if (probe.status === 0) { ready = true; break; }
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
+      }
+      expect(ready).toBe(true);
+      const serviceFile = join(directory, "pg_service.conf");
+      const passFile = join(directory, ".pgpass");
+      await writeFile(serviceFile, "[fixture]\nhost=127.0.0.1\nport=5432\ndbname=postgres\nuser=postgres\n", { mode: 0o600 });
+      await writeFile(passFile, "127.0.0.1:5432:postgres:postgres:fixture-password\n", { mode: 0o600 });
+      await chmod(passFile, 0o600);
+      expect(spawnSync("docker", ["cp", serviceFile, `${name}:/tmp/pg_service.conf`]).status).toBe(0);
+      expect(spawnSync("docker", ["cp", passFile, `${name}:/tmp/.pgpass`]).status).toBe(0);
+      const config = { ...baseConfig, databaseService: "fixture", pgDumpPath: "/usr/lib/postgresql/17/bin/pg_dump", pgServiceFile: "/tmp/pg_service.conf", pgPassFile: "/tmp/.pgpass", psqlPath: "/usr/bin/psql", stagingDirectory: directory };
+      const commandRunner = async (command: string, args: string[], options?: { env?: NodeJS.ProcessEnv }) => {
+        const remoteEnv = Object.entries(options?.env ?? {}).filter(([key]) => ["PGSERVICE", "PGSERVICEFILE", "PGPASSFILE", "PGOPTIONS"].includes(key)).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
+        const effectiveArgs = [...args];
+        let outputPath: string | undefined;
+        const outputIndex = effectiveArgs.indexOf("--file");
+        if (outputIndex >= 0 && effectiveArgs[outputIndex + 1]) {
+          outputPath = effectiveArgs[outputIndex + 1];
+          effectiveArgs[outputIndex + 1] = "/tmp/clashcookies-fixture.dump";
+        }
+        const result = spawnSync("docker", ["exec", ...remoteEnv, name, command, ...effectiveArgs], { encoding: "utf8", timeout: 30_000 });
+        if (result.status !== 0) throw new Error(`disposable PostgreSQL command failed: ${result.status}`);
+        if (outputPath) {
+          const copied = spawnSync("docker", ["cp", `${name}:/tmp/clashcookies-fixture.dump`, outputPath], { encoding: "utf8", timeout: 30_000 });
+          if (copied.status !== 0) throw new Error(`disposable PostgreSQL dump copy failed: ${copied.status}`);
+        }
+        return { stdout: result.stdout, stderr: result.stderr };
+      };
+      const store = makeStore();
+      const dependencies = makeDependencies(store);
+      dependencies.inspectDatabase = createDatabaseIdentityProbe(config, commandRunner);
+      dependencies.runDump = createPgDumpRunner(config, commandRunner);
+      dependencies.encryptDump = async (inputPath, outputPath, recipients) => {
+        expect((await stat(inputPath)).size).toBeGreaterThan(0);
+        expect(recipients).toEqual(baseConfig.ageRecipients);
+        await writeFile(outputPath, "synthetic-age-ciphertext");
+      };
+      const result = await runBackup(config, dependencies);
+      expect(result.databaseIdentitySha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(result.objects.length).toBeGreaterThanOrEqual(1);
+      const object = await store.headObject(result.objects[0]!.key);
+      expect(object?.metadata.databaseidentity).toBe(result.databaseIdentitySha256);
+    } finally {
+      spawnSync("docker", ["rm", "-f", name], { encoding: "utf8" });
+    }
+  }, 60_000);
 });
 
 describe("M7b resource and lock admission", () => {
@@ -450,6 +552,7 @@ describe("runBackup", () => {
       expect.stringContaining("/weekly/2026/11/15/"),
     ]);
     expect(uploads[0]?.metadata.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(uploads[0]?.metadata.databaseidentity).toBe("c".repeat(64));
     expect(uploads[0]?.retainUntil.toISOString()).toBe("2026-11-29T03:15:00.000Z");
     expect(BACKUP_RETENTION_DAYS.daily).toBe(14);
     expect(BACKUP_RETENTION_DAYS.weekly).toBe(56);

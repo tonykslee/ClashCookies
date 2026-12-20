@@ -24,6 +24,16 @@ After separate explicit approval, the operator invoked `clashcookies-backup.serv
 
 ## Architecture
 
+### Automatic migration releases
+
+An exact approved `main` promotion may proceed with the candidate's expected database migration only after `deploy_prod.py` has delivered and prepared that exact candidate, read the receiver-owned activation binding and database identity, then explicitly started `clashcookies-backup.service` through the fixed command `sudo -n /usr/bin/systemctl start clashcookies-backup.service`. The deploy process never holds the FB-027 deployment lock while starting the unit. The backup runner independently acquires the existing shared lock, reads the effective database/server tuple through the same pg_service connection used for `pg_dump`, repeats that identity query after the dump, and refuses to upload if the identity changed. The identity digest is included in every resulting B2 object's metadata. The caller checks that exact digest against a fresh receiver database inspection for the prepared candidate and requires the unique successful run's protected B2 object before activation can be signed or dispatched.
+
+This does not run Prisma or any migration during backup, does not enable the backup timer, and does not grant shell, database, service-management, or arbitrary systemctl permission. A timeout or lost start acknowledgment is never retried; the receiver release marker remains for reconciliation and activation does not proceed. The backup's shared deployment lock serializes with concurrent manual/recovery work. Code-only releases retain the existing fresh timer/object gate and do not request a new backup.
+
+The narrow sudoers source is [`clashcookies-backup-deploy.sudoers`](clashcookies-backup-deploy.sudoers). Future receiver setup must verify the configured SSH account is `tilo`, install the file root-owned mode `0440` as `/etc/sudoers.d/clashcookies-backup-deploy`, and validate it with `visudo -cf`. This installation is a rollout prerequisite; this PR does not install it or assume the current receiver has this permission. The installed backup runner/service hashes and `BACKUP_PSQL_PATH` must also be updated from the reviewed build. A missing permission or old runner fails before activation.
+
+The B2 verifier validates provider-reported digest and Object Lock metadata plus this database identity. It does not download or decrypt a fresh object; per-release restore verification still depends on the separately controlled off-host recovery process and existing restore evidence.
+
 The service runs the explicitly configured PostgreSQL 17 `pg_dump` binary with `--format=custom` through a PostgreSQL service file. Startup verifies that the selected binary reports major version 17 and fails closed for any other version. The service selects the libpq service as `service=clashcookies_backup`, so the `dbname=clashcookies` value in `pg_service.conf` remains authoritative. The database password is delivered through a service-account-owned `.pgpass`; no database URL is placed in process arguments. `PGOPTIONS=-c default_transaction_read_only=on` is applied to the dump session.
 
 The completed archive is encrypted locally with `age` to both public recipients. Only public recipient strings are present on the VM. Private identities remain off-host in the operator password manager and emergency escrow.

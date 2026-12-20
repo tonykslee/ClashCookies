@@ -49,6 +49,7 @@ export type RetentionClass = keyof typeof BACKUP_RETENTION_DAYS;
 export type BackupConfig = {
   databaseService: string;
   pgDumpPath: string;
+  psqlPath: string;
   pgServiceFile: string;
   pgPassFile: string;
   stagingDirectory: string;
@@ -138,6 +139,7 @@ export type BackupExecutionGuard = {
 
 export type BackupDependencies = {
   runDump: (outputPath: string) => Promise<void>;
+  inspectDatabase: () => Promise<string>;
   encryptDump: (inputPath: string, outputPath: string, recipients: string[]) => Promise<void>;
   objectStore: ObjectStore;
   now?: () => Date;
@@ -163,6 +165,7 @@ export type BackupResult = {
   createdAt: string;
   bytes: number;
   sha256: string;
+  databaseIdentitySha256: string;
   objects: BackupObject[];
 };
 
@@ -179,6 +182,8 @@ const ALLOWED_ERROR_CODES = [
   "backup_command_failed",
   "backup_deferred",
   "backup_interrupted",
+  "database_identity_changed",
+  "database_identity_invalid",
   "backup_object_retention_invalid",
   "backup_runner_integrity",
 ] as const;
@@ -268,6 +273,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
   return {
     databaseService: requiredValue(env, "BACKUP_DATABASE_SERVICE"),
     pgDumpPath: requiredValue(env, "BACKUP_PG_DUMP_PATH"),
+    psqlPath: requiredValue(env, "BACKUP_PSQL_PATH"),
     pgServiceFile: requiredValue(env, "BACKUP_PG_SERVICEFILE"),
     pgPassFile: requiredValue(env, "BACKUP_PGPASSFILE"),
     stagingDirectory: requiredValue(env, "BACKUP_STAGING_DIR"),
@@ -682,6 +688,21 @@ export function createPgDumpRunner(
   };
 }
 
+/** Hashes the effective server/database tuple observed by the exact backup service connection. */
+export function createDatabaseIdentityProbe(config: BackupConfig, commandRunner: CommandRunner = createCommandRunner()): () => Promise<string> {
+  return async () => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, PGSERVICE: config.databaseService, PGSERVICEFILE: config.pgServiceFile, PGPASSFILE: config.pgPassFile, PGOPTIONS: "-c default_transaction_read_only=on" };
+    const sql = "SELECT json_build_object('database', current_database(), 'schema', current_schema(), 'server_address', COALESCE(inet_server_addr()::text, ''), 'server_port', COALESCE(inet_server_port(), 0), 'server_version', current_setting('server_version'))::text";
+    const result = await commandRunner(config.psqlPath, ["-X", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1", "-c", sql, "service=" + config.databaseService], { env });
+    let value: unknown;
+    try { value = JSON.parse(result.stdout.trim()); } catch { throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 }); }
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
+    const row = value as Record<string, unknown>;
+    if (typeof row.database !== "string" || !row.database || typeof row.schema !== "string" || !row.schema || typeof row.server_address !== "string" || !row.server_address || !Number.isInteger(row.server_port) || Number(row.server_port) < 1 || typeof row.server_version !== "string" || !row.server_version) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
+    return createHash("sha256").update(JSON.stringify({ database: row.database, schema: row.schema, server_address: row.server_address, server_port: row.server_port, server_version: row.server_version })).digest("hex");
+  };
+}
+
 /** Encrypts a completed dump with both the primary and emergency public recipients. */
 export function createAgeEncryptor(
   commandRunner: CommandRunner = createCommandRunner()
@@ -828,13 +849,17 @@ async function verifyUploadedObject(
   key: string,
   bytes: number,
   sha256: string,
-  retainUntil: Date
+  retainUntil: Date,
+  expectedMetadata: Record<string, string>
 ): Promise<void> {
   const head = await store.headObject(key);
   if (!head) throw new Error(`Uploaded backup object was not found: ${key}`);
   if (head.contentLength !== bytes) throw new Error(`Uploaded backup size mismatch: ${key}`);
   if (head.metadata.sha256?.toLowerCase() !== sha256) {
     throw new Error(`Uploaded backup checksum mismatch: ${key}`);
+  }
+  for (const [name, value] of Object.entries(expectedMetadata)) {
+    if (head.metadata[name]?.toLowerCase() !== value.toLowerCase()) throw new Error(`Uploaded backup metadata mismatch: ${name}`);
   }
   const retention = await store.getObjectRetention(key);
   if (retention.mode !== "GOVERNANCE") throw new Error(`Backup object is not governance-locked: ${key}`);
@@ -863,12 +888,12 @@ async function uploadWithRetry(
       ) * 1_000
     );
     if (existing) {
-      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil);
+      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil, input.metadata);
       return requiredRetainUntil;
     }
     try {
       await store.putObject({ ...input, retainUntil: requiredRetainUntil });
-      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil);
+      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil, input.metadata);
       return requiredRetainUntil;
     } catch (error) {
       if (attempt === maxAttempts) throw error;
@@ -957,7 +982,10 @@ async function executeBackupOnce(
 
   try {
     assertBackupNotInterrupted(dependencies);
+    const databaseIdentitySha256 = await dependencies.inspectDatabase();
+    if (!/^[a-f0-9]{64}$/.test(databaseIdentitySha256)) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
     await dependencies.runDump(dumpPath);
+    if (await dependencies.inspectDatabase() !== databaseIdentitySha256) throw new BackupExecutionError("database_identity_changed", { exitStatus: 78 });
     const dumpStats = await stat(dumpPath);
     if (dumpStats.size <= 0) throw new Error("pg_dump produced an empty archive");
     stage = "age_encryption";
@@ -977,7 +1005,7 @@ async function executeBackupOnce(
         {
           bodyPath: encryptedPath,
           key,
-          metadata: { backupid: backupId, retention: retentionClass, sha256 },
+          metadata: { backupid: backupId, retention: retentionClass, sha256, databaseidentity: databaseIdentitySha256 },
         },
         BACKUP_RETENTION_DAYS[retentionClass],
         encryptedStats.size,
@@ -995,7 +1023,7 @@ async function executeBackupOnce(
       });
     }
     assertBackupNotInterrupted(dependencies);
-    result = { backupId, createdAt: createdAt.toISOString(), bytes: encryptedStats.size, sha256, objects };
+    result = { backupId, createdAt: createdAt.toISOString(), bytes: encryptedStats.size, sha256, databaseIdentitySha256, objects };
   } catch (error) {
     if (error instanceof Error) (error as BackupError).stage = stage;
     primaryError = error;

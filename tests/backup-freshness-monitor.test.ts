@@ -38,7 +38,7 @@ function file(retention: string, backupId = "20261101T021500000Z-abc123", overri
     fileName: `clashcookies-prod/${retention}/${datePath}/clashcookies-prod-${backupId}.dump.age`,
     contentLength: 29_919_562,
     contentSha1: "none",
-    fileInfo: { backupid: backupId, retention, sha256: "b".repeat(64) },
+    fileInfo: { backupid: backupId, retention, sha256: "b".repeat(64), databaseidentity: "c".repeat(64) },
     fileRetention: {
       isClientAuthorizedToRead: true,
       value: { mode: "governance", retainUntilTimestamp: captureTimestamp + monitor.RETENTION_DAYS[retention] * 86_400_000 + 3_600_000 },
@@ -91,7 +91,7 @@ describe("M7c backup freshness verifier", () => {
         contentSha1,
       });
       await expect(verify({ [prefix]: [listed] }, new Date("2026-12-09T19:23:54Z")))
-        .resolves.toEqual({ date: "2026-12-09", classes: 1, objectCount: 1 });
+        .resolves.toMatchObject({ date: "2026-12-09", classes: 1, objectCount: 1 });
     }
   );
 
@@ -121,6 +121,8 @@ describe("M7c backup freshness verifier", () => {
       });
     await expect(check("2026-11-01T02:14:00Z", "2026-11-01T02:16:00Z")).resolves.toMatchObject({ date: "2026-11-01", classes: 1 });
     await expect(check("2026-11-01T03:00:00Z", "2026-11-01T03:05:00Z")).rejects.toMatchObject({ code: "stale_object" });
+    const mismatch = monitor.verifyFreshness(config, { now: evaluationAt, authorizeAccount: api.authorize, listFiles: api.listFiles, captureWindow: { start: new Date("2026-11-01T02:14:00Z"), end: new Date("2026-11-01T02:16:00Z"), databaseIdentitySha256: "d".repeat(64) } });
+    await expect(mismatch).rejects.toMatchObject({ code: "database_identity_mismatch" });
     expect(monitor.parseCaptureWindow([])).toBeNull();
     expect(() => monitor.parseCaptureWindow(["--captured-between", "later", "2026-11-01T02:16:00Z"])).toThrow();
   });

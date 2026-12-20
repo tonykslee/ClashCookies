@@ -2,7 +2,8 @@ name: Automatic Production Deployment
 
 # Merging the approved dev-to-main promotion authorizes this ordinary release.
 # Disabled unless the repository variable AUTO_DEPLOY_ENABLED is exactly "true".
-# Migrations, recovery and rollback stay on the owner's manual path.
+# Exact main migrations proceed only after a fresh receiver backup passes the
+# fixed-unit, database-identity and protected off-host object checks.
 on:
   push:
     branches: [main]
