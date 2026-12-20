@@ -99,6 +99,28 @@ describe("CWL minimal spin indicator", () => {
 });
 
 describe("targeted CWL spin observation", () => {
+  it("ignores stale and future-season groups for only the requested searching clans", async () => {
+    const staleTag = buildValidCwlTag(0);
+    const futureTag = buildValidCwlTag(1);
+    const cocService = {
+      getClanWarLeagueGroup: vi.fn(async (tag: string) => ({
+        season: tag === staleTag ? "2026-06" : "2026-08",
+        state: "searching",
+        clans: [{ tag }],
+        rounds: [{ warTags: [buildValidCwlTag(2)] }],
+      })),
+    };
+
+    const observed = await observeCwlTrackedClanSpinStatusWithQueueContext({
+      season: "2026-07",
+      clanTags: [staleTag, futureTag],
+      cocService: cocService as any,
+    });
+
+    expect(cocService.getClanWarLeagueGroup.mock.calls.map(([tag]) => tag)).toEqual([staleTag, futureTag]);
+    expect(observed).toEqual({ statusesByTag: new Map(), failedClanTags: [] });
+  });
+
   it("observes only the supplied searching clans and leaves missing evidence unresolved", async () => {
     const cocService = {
       getClanWarLeagueGroup: vi.fn(async (tag: string) => {
