@@ -211,6 +211,55 @@ describe("SyncRetrospectiveAutoPostService", () => {
     },
   );
 
+  it("bounds cycle lookup to recent sync boundaries before completion evidence is considered", async () => {
+    const deps = makeDependencies();
+    await new SyncRetrospectiveAutoPostService(
+      deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
+    ).runCycle(completedAt);
+
+    expect(deps.db.syncCycle.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { syncTime: {
+        gte: new Date(completedAt.getTime() - 48 * 60 * 60 * 1000),
+        lte: completedAt,
+      } },
+    }));
+  });
+
+  it.each([
+    { label: "completion older than 24 hours", completedAt: new Date("2026-08-15T11:59:59.999Z") },
+    { label: "completion after reconciliation time", completedAt: new Date("2026-08-16T12:00:00.001Z") },
+    { label: "completion before its sync boundary", completedAt: new Date("2026-08-15T10:59:59.999Z") },
+  ])("durably suppresses $label without sending", async ({ completedAt: staleCompletedAt }) => {
+    const deps = makeDependencies({ completion: {
+      complete: true,
+      completedAt: staleCompletedAt,
+      reason: "complete",
+      participantClanCount: 1,
+      endedParticipantClanCount: 1,
+    } });
+    const summary = await new SyncRetrospectiveAutoPostService(
+      deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
+    ).runCycle(completedAt);
+
+    expect(summary).toMatchObject({ suppressed: 1, delivered: 0 });
+    expect(deps.send).not.toHaveBeenCalled();
+    expect(deps.db.syncEvent.events.get(`guild-1|${syncTime.toISOString()}||${SYNC_RETROSPECTIVE_AUTO_POST_EVENT_TYPE}`)
+      .payload).toMatchObject({ status: "suppressed", reason: "completion_outside_freshness_window" });
+  });
+
+  it("keeps a fresh completed sync eligible across service restart and the durable claim prevents a duplicate", async () => {
+    const deps = makeDependencies();
+    await new SyncRetrospectiveAutoPostService(
+      deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
+    ).runCycle(completedAt);
+    const restarted = await new SyncRetrospectiveAutoPostService(
+      deps.client, deps.routing as any, deps.retrospectiveService as any, deps.db as any,
+    ).runCycle(completedAt);
+
+    expect(restarted).toMatchObject({ delivered: 0, skippedByReason: { terminal_delivery: 1 } });
+    expect(deps.send).toHaveBeenCalledTimes(1);
+  });
+
   it("resolves a disabled guild once before skipping all pending candidates", async () => {
     const candidates = Array.from({ length: 100 }, (_, index) => ({
       guildId: "guild-1",
