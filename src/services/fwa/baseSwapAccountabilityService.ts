@@ -95,8 +95,13 @@ export class BaseSwapAccountabilityService {
   }
 
   private async loadImmediatePriorWar(clanTag: string, currentStart: Date): Promise<any | null> {
+    const normalizedClanTag = normalizeTag(clanTag);
+    const bareClanTag = normalizedClanTag.replace(/^#/, "");
     const latest = await this.db.clanWarHistory.findMany({
-      where: { clanTag, warStartTime: { lt: currentStart } },
+      where: {
+        OR: [{ clanTag: normalizedClanTag }, { clanTag: bareClanTag }],
+        warStartTime: { lt: currentStart },
+      },
       orderBy: [{ warStartTime: "desc" }, { warId: "desc" }],
       take: 2,
       select: { warId: true, clanTag: true, warStartTime: true, warEndTime: true, opponentTag: true, matchType: true },
@@ -128,12 +133,24 @@ export class BaseSwapAccountabilityService {
     if (!guildId || !clanTag || !Number.isInteger(currentWarId) || currentWarId < 1 || !(input.currentWarStartTime instanceof Date) || !input.currentOpponentTag) {
       return { userIds: [], evidence: "unavailable" };
     }
-    if (typeof this.db.clanWarHistory?.findUnique !== "function" || typeof this.db.clanWarHistory?.findMany !== "function" ||
+    const clanTagBare = clanTag.replace(/^#/, "");
+    if (typeof this.db.currentWar?.findFirst !== "function" || typeof this.db.clanWarHistory?.findMany !== "function" ||
       typeof this.db.trackedMessage?.findMany !== "function") {
       return { userIds: [], evidence: "unavailable" };
     }
-    const current = await this.loadWar(currentWarId);
-    if (!current || normalizeTag(current.clanTag) !== clanTag || current.warStartTime?.getTime() !== input.currentWarStartTime.getTime() ||
+    const current = await this.db.currentWar.findFirst({
+      where: {
+        guildId,
+        warId: currentWarId,
+        startTime: input.currentWarStartTime,
+        opponentTag: { equals: input.currentOpponentTag, mode: "insensitive" },
+        OR: [{ clanTag: clanTagBare }, { clanTag: `#${clanTagBare}` }],
+      },
+      select: { guildId: true, clanTag: true, warId: true, startTime: true, opponentTag: true },
+    });
+    if (!current || current.guildId !== guildId || normalizeTag(current.clanTag) !== clanTag ||
+      Number(current.warId) !== currentWarId || !(current.startTime instanceof Date) ||
+      current.startTime.getTime() !== input.currentWarStartTime.getTime() ||
       normalizeTag(current.opponentTag) !== normalizeTag(input.currentOpponentTag)) return { userIds: [], evidence: "unavailable" };
     const prior = await this.loadImmediatePriorWar(input.clanTag, input.currentWarStartTime);
     if (!prior || !(prior.warStartTime instanceof Date) || !normalizeTag(prior.opponentTag)) return { userIds: [], evidence: "unavailable" };

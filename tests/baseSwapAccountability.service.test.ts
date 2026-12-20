@@ -27,11 +27,29 @@ function tracked(input: { messageId: string; start: Date; userId?: string | null
   };
 }
 
-function fixture(rows: any[], matchType = "FWA", histories = [history(1, priorStart, "BL"), history(2, currentStart, matchType)], onTrackedQuery?: (args: any) => void) {
+function fixture(
+  rows: any[],
+  matchType = "FWA",
+  histories = [history(1, priorStart, "BL"), history(2, currentStart, matchType)],
+  onTrackedQuery?: (args: any) => void,
+  activeWar?: any,
+) {
+  const defaultActiveWar = [...histories].sort((a, b) => b.warStartTime.getTime() - a.warStartTime.getTime())[0];
+  const live = activeWar ?? (defaultActiveWar ? {
+    guildId, clanTag: defaultActiveWar.clanTag, warId: defaultActiveWar.warId,
+    startTime: defaultActiveWar.warStartTime, opponentTag: defaultActiveWar.opponentTag,
+  } : null);
   return {
+    currentWar: { findFirst: async ({ where }: any) => {
+      if (!live) return null;
+      const clanMatches = where.OR.some((row: any) => row.clanTag === live.clanTag);
+      return live.guildId === where.guildId && live.warId === where.warId &&
+        live.startTime.getTime() === where.startTime.getTime() &&
+        live.opponentTag.toUpperCase() === where.opponentTag.equals.toUpperCase() && clanMatches ? live : null;
+    } },
     clanWarHistory: {
       findUnique: async ({ where }: any) => histories.find((row) => row.warId === where.warId) ?? null,
-      findMany: async ({ where, take }: any) => histories.filter((row) => row.clanTag === where.clanTag && row.warStartTime < where.warStartTime.lt)
+      findMany: async ({ where, take }: any) => histories.filter((row) => where.OR.some((clan: any) => clan.clanTag === row.clanTag) && row.warStartTime < where.warStartTime.lt)
         .sort((a, b) => b.warStartTime.getTime() - a.warStartTime.getTime() || b.warId - a.warId).slice(0, take),
     },
     trackedMessage: { findMany: async (args: any) => {
@@ -80,6 +98,31 @@ describe("base-swap accountability evidence", () => {
     const result = await service.getRetrospectiveEvidence({ guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag } });
     expect(result.repeatPingUserIds).toEqual(["100"]);
     expect(result.response).toEqual({ status: "MISSING_RESPONSES", discordUserIds: ["100"] });
+  });
+
+  it("uses the guild-scoped active CurrentWar identity when the live war is not archived yet", async () => {
+    const previous = tracked({ messageId: "previous", start: priorStart, userId: "100", acknowledged: true });
+    (previous as any).guildId = guildId; (previous as any).clanTag = clanTag;
+    const live = { guildId, clanTag, warId: 902, startTime: currentStart, opponentTag };
+    const service = new BaseSwapAccountabilityService(fixture([previous], "FWA", [history(1, priorStart, "BL")], undefined, live));
+    await expect(service.findRepeatPingUserIds({
+      guildId, clanTag, currentWarId: 902, currentWarStartTime: currentStart, currentOpponentTag: opponentTag, currentRecipientIds: ["100"],
+    })).resolves.toEqual({ userIds: ["100"], evidence: "available" });
+  });
+
+  it("fails closed rather than matching a live war from another guild or opponent", async () => {
+    const previous = tracked({ messageId: "previous", start: priorStart, userId: "100" });
+    (previous as any).guildId = guildId; (previous as any).clanTag = clanTag;
+    const histories = [history(1, priorStart, "BL")];
+    const otherGuild = { guildId: "guild-b", clanTag, warId: 902, startTime: currentStart, opponentTag };
+    await expect(new BaseSwapAccountabilityService(fixture([previous], "FWA", histories, undefined, otherGuild)).findRepeatPingUserIds({
+      guildId, clanTag, currentWarId: 902, currentWarStartTime: currentStart, currentOpponentTag: opponentTag, currentRecipientIds: ["100"],
+    })).resolves.toEqual({ userIds: [], evidence: "unavailable" });
+
+    const otherOpponent = { guildId, clanTag, warId: 902, startTime: currentStart, opponentTag: "#OTHER" };
+    await expect(new BaseSwapAccountabilityService(fixture([previous], "FWA", histories, undefined, otherOpponent)).findRepeatPingUserIds({
+      guildId, clanTag, currentWarId: 902, currentWarStartTime: currentStart, currentOpponentTag: opponentTag, currentRecipientIds: ["100"],
+    })).resolves.toEqual({ userIds: [], evidence: "unavailable" });
   });
 
   it("does not look past an immediately previous war that had no post and isolates guilds", async () => {

@@ -1427,8 +1427,7 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
   const pingRoleId = String(value.pingRoleId ?? "").trim() || null;
   const repeatPingUserIds = Array.isArray(value.repeatPingUserIds)
     ? [...new Set(value.repeatPingUserIds.map((id: unknown) => String(id ?? "").trim()).filter((id: string) => /^\d+$/.test(id)))]
-    : [];
-  const repeatPingHistoryUnavailable = value.repeatPingHistoryUnavailable === true;
+    : undefined;
   const entries = value.entries
     .map((entry) => {
       if (!isObject(entry)) return null;
@@ -1499,8 +1498,10 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
     ...(Object.prototype.hasOwnProperty.call(value, "opponentTag") ? { opponentTag } : {}),
     clanRoleId,
     pingRoleId,
-    repeatPingUserIds,
-    repeatPingHistoryUnavailable,
+    ...(repeatPingUserIds ? { repeatPingUserIds } : {}),
+    ...(Object.prototype.hasOwnProperty.call(value, "repeatPingHistoryUnavailable")
+      ? { repeatPingHistoryUnavailable: value.repeatPingHistoryUnavailable === true }
+      : {}),
     renderVariant,
     phaseTimingLine: phaseTimingLineRaw || null,
     alertEmoji: alertEmojiRaw || null,
