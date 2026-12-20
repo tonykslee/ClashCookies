@@ -19966,7 +19966,7 @@ export const Fwa: Command = {
       }
       const lines = targets.map(
         (target) =>
-          `${target.clanName} (#${target.tag})\nhttps://fwastats.com/Clan/${target.tag}/Weight`,
+          `${target.clanName} (#${target.tag})\n<https://fwastats.com/Clan/${target.tag}/Weight>`,
       );
       await editReplySafe(
         buildLimitedMessage(
