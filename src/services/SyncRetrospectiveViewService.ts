@@ -527,7 +527,7 @@ export function buildSyncRetrospectiveClanDetailEmbeds(
     ? { core: [], detail: [] }
     : buildDetailSectionFieldGroups("Fillers", fillerRows, fillerDetailsStart);
   const timingFields = clanPost
-    ? buildDetailSectionFieldGroups("Time to target", clanPost.targetTimingRows, clanPost.targetTimingRows.length)
+    ? buildDetailSectionFieldGroups("Star milestones", clanPost.targetTimingRows, clanPost.targetTimingRows.length)
     : { core: [], detail: [] };
   const fields = [
     ...warFields.core,

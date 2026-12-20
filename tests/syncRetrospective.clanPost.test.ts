@@ -318,10 +318,48 @@ describe("war target timing", () => {
 
   it.each([
     ["an expected FWA win", { matchType: "FWA", expectedOutcome: "WIN" }],
-    ["a BL matchup", { matchType: "BL", expectedOutcome: null }],
-  ])("shows no perfect-war timing for %s that finished on maximum stars", (_name, war) => {
-    const rows = formatWarTargetTimingRows(input(triples(50, 10), { ...war, loseStyle: null, clanStars: 150 }));
-    expect(rows).toEqual(["No recorded star target for this war."]);
+    ["a BL war", { matchType: "BL", expectedOutcome: null }],
+    ["a mismatched war", { matchType: "MM", expectedOutcome: null }],
+  ])("reports the observed perfect time for %s without calling it a target", (_name, war) => {
+    // All 150 is only held once base 50 falls at minute 95; the repeat hit adds nothing.
+    const attacks = [...triples(49, 10), attack(1, 3, 20), attack(50, 2, 30), attack(50, 3, 95)];
+    const rows = formatWarTargetTimingRows(input(attacks, { ...war, loseStyle: null, clanStars: 150 }));
+    expect(rows).toEqual(["Perfect war · 150★ first seen 1h 35m into battle day."]);
+  });
+
+  it("keeps the perfect result when the timing evidence is insufficient", () => {
+    const perfect = { expectedOutcome: "WIN", loseStyle: null, clanStars: 150 };
+    const insufficient = [
+      input(triples(49, 10), perfect),
+      input(triples(50, 10).map((hit) => ({ ...hit, attackSeenAt: null })), perfect),
+      input(triples(50, 25 * 60), perfect),
+    ];
+    for (const candidate of insufficient) {
+      expect(formatWarTargetTimingRows(candidate)).toEqual(["Perfect war · time unavailable."]);
+    }
+  });
+
+  it("claims no perfect war without a verified size or a maximum final score", () => {
+    const win = { expectedOutcome: "WIN", loseStyle: null };
+    const unsized = {
+      warMeta: { clanTag: ALPHA, startTime: warStart.toISOString(), teamSize: null }, attacks: triples(50, 10),
+    };
+    for (const candidate of [
+      input(triples(50, 10), { ...win, clanStars: 150, lookupPayload: unsized }),
+      input(triples(50, 10), { ...win, clanStars: 150, lookupPayload: null }),
+      input(triples(49, 10), { ...win, clanStars: 147 }),
+    ]) {
+      expect(formatWarTargetTimingRows(candidate)).toEqual(["No recorded star target for this war."]);
+    }
+  });
+
+  it("shows the recorded loss target alongside a perfect finish", () => {
+    expect(formatWarTargetTimingRows(input([...triples(30, 10), ...triples(50, 40).slice(30)], { clanStars: 150 })))
+      .toEqual([
+        "Perfect war · 150★ first seen 0h 40m into battle day.",
+        "Target: 90★ (top-30 loss)",
+        "First seen at target 0h 10m into battle day.",
+      ]);
   });
 
   it("takes loss targets only from the recorded style", () => {
