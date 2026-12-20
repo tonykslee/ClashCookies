@@ -69,7 +69,10 @@ import {
   type FwaMatchChecklistBasesCompletionTransition,
 } from "../src/services/TrackedMessageService";
 import { buildFwaMatchBasesMessageContent } from "../src/services/FwaMatchChecklistService";
-import { buildFwaMatchChecklistRenderStateForGuild } from "../src/services/FwaMatchChecklistStateService";
+import {
+  buildFwaMatchChecklistRenderStateForGuild,
+  resolveFwaChecklistSyncNumberByMessageId,
+} from "../src/services/FwaMatchChecklistStateService";
 import { WarMailLifecycleService } from "../src/services/WarMailLifecycleService";
 import { shouldApplyFwaMatchChecklistBadgeReaction } from "../src/services/TrackedMessageService";
 
@@ -4538,5 +4541,36 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
       warStartTimeIso: startTime,
       matchType: "FWA",
     });
+  });
+});
+
+describe("FWA checklist sync number identity", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("resolves a sync number only through the exact published message and linked cycle", async () => {
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([{ id: "schedule-1" }]);
+    prismaMock.syncCycle.findMany.mockResolvedValue([{ syncNumber: 604 }]);
+
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "discord-message-1"))
+      .resolves.toBe(604);
+    expect(prismaMock.scheduledSyncPost.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { guildId: "guild-1", publishedMessageId: "discord-message-1" },
+      take: 2,
+    }));
+    expect(prismaMock.syncCycle.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { guildId: "guild-1", scheduledSyncPostId: "schedule-1" },
+      take: 2,
+    }));
+  });
+
+  it("omits missing or ambiguous sync links", async () => {
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([]);
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "missing"))
+      .resolves.toBeNull();
+
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([{ id: "schedule-1" }]);
+    prismaMock.syncCycle.findMany.mockResolvedValue([{ syncNumber: 604 }, { syncNumber: 605 }]);
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "ambiguous"))
+      .resolves.toBeNull();
   });
 });
