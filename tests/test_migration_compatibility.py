@@ -23,6 +23,12 @@ POSTGRES_TOOLS = {name: shutil.which(name) for name in ("initdb", "pg_ctl", "cre
 POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values())
 POSTGRES_CATALOG_INSPECTION_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values()) and shutil.which("postgres") is not None
 class MigrationCompatibilityContractTests(unittest.TestCase):
+    def test_database_observation_identity_matches_backup_runner_contract(self) -> None:
+        server = {"database": "clashcookies", "schema": "public", "server_address": "172.18.0.2", "server_port": 5432, "server_version": "17.9"}
+        self.assertEqual(compatibility.database_observation_identity(server), "5beb5cd58d6490ad73b52d930beada6db1ebe2c4b2ab90face1fd46654c87bdc")
+        with self.assertRaises(compatibility.MigrationCompatibilityError):
+            compatibility.database_observation_identity({**server, "server_address": ""})
+
     def test_ci_dusk_baseline_fixture_tracks_canonical_foundation_catalog(self) -> None:
         foundation = ROOT / "prisma/migrations/20261112120000_add_dusk_wallet_ledger_foundation/migration.sql"
         fixture = ROOT / "tests/fixtures/dusk-pre-tb7-catalog.sql"

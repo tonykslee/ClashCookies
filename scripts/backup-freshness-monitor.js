@@ -333,7 +333,8 @@ function validateCandidate(file, retentionClass, expectedPrefix, expectedDate, n
   const metadata = file.fileInfo;
   if (!metadata || typeof metadata !== "object") throw fail("malformed_metadata");
   const sha256 = typeof metadata.sha256 === "string" ? metadata.sha256.toLowerCase() : "";
-  if (!/^[a-f0-9]{64}$/.test(sha256) || metadata.backupid !== backupId || metadata.retention !== retentionClass) throw fail("malformed_metadata");
+  const databaseIdentitySha256 = typeof metadata.databaseidentity === "string" ? metadata.databaseidentity.toLowerCase() : "";
+  if (!/^[a-f0-9]{64}$/.test(sha256) || (databaseIdentitySha256 !== "" && !/^[a-f0-9]{64}$/.test(databaseIdentitySha256)) || metadata.backupid !== backupId || metadata.retention !== retentionClass) throw fail("malformed_metadata");
   if (typeof file.fileId !== "string" || !file.fileId || !Number.isSafeInteger(file.contentLength) || file.contentLength <= 0) throw fail("malformed_metadata");
   const contentSha1 = file.contentSha1;
   // B2 can label its SHA-1 unverified. Check the metadata format without treating it as an integrity proof.
@@ -356,7 +357,7 @@ function validateCandidate(file, retentionClass, expectedPrefix, expectedDate, n
   }
   const minimumRetention = uploadedAt + RETENTION_DAYS[retentionClass] * DAY_MS;
   if (retainUntil < minimumRetention) throw fail("retention_too_short");
-  return { backupId, bytes: file.contentLength, sha256, captureTimestamp };
+  return { backupId, bytes: file.contentLength, sha256, databaseIdentitySha256, captureTimestamp };
 }
 
 async function verifyClass(retentionClass, date, config, session, deadline, listFiles, now) {
@@ -395,6 +396,11 @@ async function verifyFreshness(config, options = {}) {
   if (window) {
     daily = daily.filter((item) => item.captureTimestamp >= window.start.getTime() && item.captureTimestamp < window.end.getTime() + 1000);
     if (daily.length === 0) throw fail("stale_object");
+    if (window.backupId) daily = daily.filter((item) => item.backupId === window.backupId);
+    if (window.backupId && daily.length === 0) throw fail("stale_object");
+    if (window.databaseIdentitySha256) daily = daily.filter((item) => item.databaseIdentitySha256 === window.databaseIdentitySha256);
+    if (daily.length === 0) throw fail("database_identity_mismatch");
+    if (window.databaseIdentitySha256 && daily.length !== 1) throw fail("ambiguous_object");
   }
   const latest = [...daily].sort((left, right) => right.captureTimestamp - left.captureTimestamp)[0];
   if (daily.filter((item) => item.captureTimestamp === latest.captureTimestamp && item.backupId !== latest.backupId).length > 0) {
@@ -409,8 +415,8 @@ async function verifyFreshness(config, options = {}) {
     }
     selected.push(matching[0]);
   }
-  if (selected.some((item) => item.bytes !== latest.bytes || item.sha256 !== latest.sha256)) throw fail("mismatched_copy");
-  return { date: date.toISOString().slice(0, 10), classes: classes.length, objectCount: selected.length };
+  if (selected.some((item) => item.bytes !== latest.bytes || item.sha256 !== latest.sha256 || item.databaseIdentitySha256 !== latest.databaseIdentitySha256)) throw fail("mismatched_copy");
+  return { date: date.toISOString().slice(0, 10), classes: classes.length, objectCount: selected.length, backupId: latest.backupId, bytes: latest.bytes, sha256: latest.sha256, databaseIdentitySha256: latest.databaseIdentitySha256 };
 }
 
 function healthcheckUrl(baseUrl, failure) {
@@ -453,9 +459,9 @@ async function runMonitor(options = {}) {
 
 function parseCaptureWindow(args) {
   if (args.length === 0) return null;
-  const [flag, start, end] = args;
-  const window = { start: new Date(start), end: new Date(end) };
-  if (flag !== "--captured-between" || args.length !== 3 || Number.isNaN(window.start.getTime()) || Number.isNaN(window.end.getTime()) || window.end < window.start) {
+  const [flag, start, end, databaseIdentitySha256, backupId] = args;
+  const window = { start: new Date(start), end: new Date(end), databaseIdentitySha256, backupId };
+  if (flag !== "--captured-between" || ![3, 4, 5].includes(args.length) || Number.isNaN(window.start.getTime()) || Number.isNaN(window.end.getTime()) || window.end < window.start || (databaseIdentitySha256 !== undefined && !/^[a-f0-9]{64}$/.test(databaseIdentitySha256)) || (backupId !== undefined && !/^[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+$/.test(backupId))) {
     throw fail("invalid_arguments");
   }
   return window;
@@ -468,7 +474,7 @@ async function main() {
     const result = captureWindow
       ? await verifyFreshness(loadConfig(process.env), { captureWindow })
       : await runMonitor();
-    console.log(`[backup-freshness] success date=${result.date} classes=${result.classes} objects=${result.objectCount}`);
+    console.log(`[backup-freshness] success date=${result.date} backupId=${result.backupId} bytes=${result.bytes} sha256=${result.sha256} databaseIdentitySha256=${result.databaseIdentitySha256} objects=${result.objectCount}`);
   } catch (error) {
     const code = error instanceof FreshnessError && /^[a-z0-9_]+$/.test(error.code) ? error.code : "monitor_failed";
     const notification = error?.notificationFailed === true ? " notification=failure" : "";
