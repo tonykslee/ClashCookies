@@ -50,7 +50,7 @@ export async function readMembership(
 }
 
 /** Purpose: expose only the account display fields and the evidence for their freshness. */
-function buildProfile(row: AccountRow | undefined, link: PlayerLinkWithTrust, ownershipVerified: boolean, now: Date) {
+function buildProfile(row: AccountRow | undefined, link: PlayerLinkWithTrust, weightReadable: boolean, now: Date) {
   const name = (row?.name === link.playerTag ? link.playerName : row?.name ?? link.playerName)?.slice(0, 100) ?? null;
   const clanTag = normalizeClashTagWithHash(row?.clanTag);
   const clanStatus = clanTag ? "known" : row?.clanState === "no_clan" ? "no_clan" : "unknown";
@@ -63,8 +63,8 @@ function buildProfile(row: AccountRow | undefined, link: PlayerLinkWithTrust, ow
       name: clanTag ? row?.clanName?.slice(0, 100) ?? null : null,
       freshness: freshness(clanStatus === "unknown" ? null : row?.observedAt?.clan, now),
     },
-    effectiveWeight: ownershipVerified ? row?.weight ?? null : null,
-    weightFreshness: ownershipVerified
+    effectiveWeight: weightReadable ? row?.weight ?? null : null,
+    weightFreshness: weightReadable
       ? freshness(row?.weight == null ? null : row.observedAt?.weight, now)
       : { status: "withheld" as const, observedAt: null },
     townHallFreshness: freshness(row?.townHall == null ? null : row.observedAt?.townHall, now),
@@ -90,7 +90,8 @@ export async function buildMemberContextResponse(
   const page = await listLinks({
     discordUserId: input.userId, limit: MAX_ACCOUNT_LINKS, after: input.after,
   }).catch(() => null);
-  const links = page?.links ?? [];
+  // Revoked links are not part of a member's readable account context.
+  const links = page?.links.filter((link) => link.verificationStatus !== "REVOKED") ?? [];
   const rows = links.length === 0 ? [] : await buildAccountsRows({
     guildId: input.guildId,
     tags: links.map((link) => link.playerTag),
@@ -119,7 +120,9 @@ export async function buildMemberContextResponse(
           verificationStatus: link.verificationStatus,
           ownershipVerified,
           verifiedAt: ownershipVerified ? link.verifiedAt?.toISOString() ?? null : null,
-          profile: rows ? buildProfile(rowByTag.get(link.playerTag), link, ownershipVerified, now) : null,
+          profile: rows ? buildProfile(
+            rowByTag.get(link.playerTag), link, trustTier !== "untrusted" && trustTier !== "revoked", now,
+          ) : null,
         };
       }),
     },
