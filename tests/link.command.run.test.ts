@@ -2092,6 +2092,43 @@ describe("/link run", () => {
     ).toBe(true);
   });
 
+  it("keeps full high-delta Compo cells in actual embeds and explicitly counts omitted roster rows", () => {
+    const linkedRows = Array.from({ length: 120 }, (_, index) => ({
+      townHallLabel: "18",
+      playerName: `High Delta ${String(index).padStart(3, "0")}`,
+      displayValue: null,
+      discordDisplayName: "High Delta Member",
+      discordUsername: "HighDeltaMember",
+      weightLabel: "166k",
+      inactivityLabel: "—",
+      clanRoleLabel: "Member",
+      playerTag: `#TAG${String(index).padStart(5, "0")}`,
+      violationsLabel: "0",
+      compoLabel: "+".repeat(50),
+      isLinked: true,
+    }));
+    const lines = buildLinkListDescriptionLinesForTest({
+      linkedRows,
+      unlinkedRows: [],
+      statusIcons: { linked: "✅", unlinked: "❌" },
+      sortMode: "weight",
+      columns: ["player-name", "compo"],
+    });
+    const result = buildDescriptionEmbeds("Large High Delta Roster", lines, "weight");
+    const description = result.embeds.map((embed: { toJSON: () => any }) => String(embed.toJSON().description ?? "")).join("\n");
+    const renderedRows = getInlineRows(description);
+
+    expect(result.embeds.length).toBeLessThanOrEqual(2);
+    expect(result.trimmed).toBe(true);
+    expect(result.hiddenRows).toBeGreaterThan(0);
+    expect(result.renderedRows + result.hiddenRows).toBe(120);
+    expect(description).toContain(`...and ${result.hiddenRows} more rows hidden`);
+    expect(renderedRows.length).toBe(result.renderedRows);
+    for (const row of renderedRows) {
+      expect(getInlineRowSegments(row).cells.map((cell) => cell.trim())).toContain("+".repeat(50));
+    }
+  });
+
   it("builds and parses compact columns select custom ids", () => {
     const customId = buildLinkListColumnsSelectCustomIdForTest(
       "111111111111111111",
