@@ -76,6 +76,7 @@ describe("/bot-logs command shape", () => {
       { name: "ban-join-alert", value: "ban-join-alert" },
       { name: "clan-goals", value: "clan-goals" },
       { name: "sync-retrospective", value: "sync-retrospective" },
+      { name: "sync-retrospective-clan", value: "sync-retrospective-clan" },
       { name: "bases-checked", value: "bases-checked" },
       { name: "mail-posted", value: "mail-posted" },
       { name: "mail-confirmed", value: "mail-confirmed" },
@@ -837,7 +838,7 @@ describe("/bot-logs behavior", () => {
     expect(interaction.reply).toHaveBeenCalledWith({
       ephemeral: true,
         content:
-          "`enable` is only supported with `type:base-swap`, `type:ban-log`, `type:ban-join-alert`, `type:clan-goals`, `type:sync-retrospective`, `type:bases-checked`, `type:mail-posted`, `type:mail-confirmed`, or `type:fwa-police-mirror`.",
+          "`enable` is only supported with `type:base-swap`, `type:ban-log`, `type:ban-join-alert`, `type:clan-goals`, `type:sync-retrospective`, `type:sync-retrospective-clan`, `type:bases-checked`, `type:mail-posted`, `type:mail-confirmed`, or `type:fwa-police-mirror`.",
     });
   });
 
@@ -965,6 +966,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel",
         "Clan goals: Disabled",
         "Sync retrospective: Disabled",
+        "Per-clan sync retrospective: Disabled",
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
@@ -1149,6 +1151,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel",
         "Clan goals: Disabled",
         "Sync retrospective: Disabled",
+        "Per-clan sync retrospective: Disabled",
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
@@ -1182,6 +1185,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel",
         "Clan goals: Disabled",
         "Sync retrospective: Disabled",
+        "Per-clan sync retrospective: Disabled",
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
@@ -1236,6 +1240,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel",
         "Clan goals: Disabled",
         "Sync retrospective: Disabled",
+        "Per-clan sync retrospective: Disabled",
         "Bases checked: Disabled",
         "Mail posted: Disabled",
         "Mail confirmed: Disabled",
@@ -1281,6 +1286,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel",
         "Clan goals: Disabled\n" +
         "Sync retrospective: Disabled\n" +
+        "Per-clan sync retrospective: Disabled\n" +
         "Bases checked: Disabled\n" +
         "Mail posted: Disabled\n" +
         "Mail confirmed: Disabled\n" +
@@ -1375,6 +1381,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel\n" +
         "Clan goals: Disabled\n" +
         "Sync retrospective: Disabled\n" +
+        "Per-clan sync retrospective: Disabled\n" +
         "Bases checked: Disabled\n" +
         "Mail posted: Disabled\n" +
         "Mail confirmed: Disabled\n" +
@@ -1515,6 +1522,7 @@ describe("/bot-logs behavior", () => {
         "Ban join alert: Default clan-lead channel\n" +
         "Clan goals: Disabled\n" +
         "Sync retrospective: Disabled\n" +
+        "Per-clan sync retrospective: Disabled\n" +
         "Bases checked: Disabled\n" +
         "Mail posted: Disabled\n" +
         "Mail confirmed: Disabled\n" +

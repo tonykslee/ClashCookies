@@ -17,6 +17,7 @@ import {
 } from "./SyncTimePostPublisherService";
 import { SyncClanGoalService } from "./SyncClanGoalService";
 import { SyncRetrospectiveAutoPostService } from "./SyncRetrospectiveAutoPostService";
+import { SyncRetrospectiveClanPostService } from "./SyncRetrospectiveClanPostService";
 import {
   clanHomeMembershipService as defaultClanHomeMembershipService,
   type ClanHomeMembershipService,
@@ -89,6 +90,8 @@ export class ScheduledSyncPostSchedulerService {
       defaultClanHomeMembershipService,
     private readonly homeAwaySyncAlertService: Pick<HomeAwaySyncAlertService, "runCycle"> =
       new HomeAwaySyncAlertService(client),
+    private readonly syncRetrospectiveClanPostService: Pick<SyncRetrospectiveClanPostService, "runCycle"> =
+      new SyncRetrospectiveClanPostService(client),
   ) {}
 
   start(): ScheduledSyncPostSchedulerStartResult {
@@ -201,6 +204,14 @@ export class ScheduledSyncPostSchedulerService {
       } catch (err) {
         dozzleLog.error(
           `[scheduled-readiness-post] sync_retrospective_auto_post_cycle_failed error=${formatError(err)}`,
+        );
+      }
+
+      try {
+        await this.syncRetrospectiveClanPostService.runCycle(now);
+      } catch (err) {
+        dozzleLog.error(
+          `[scheduled-readiness-post] sync_retrospective_clan_post_cycle_failed error=${formatError(err)}`,
         );
       }
 
