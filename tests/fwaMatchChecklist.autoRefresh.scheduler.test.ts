@@ -15,6 +15,7 @@ const stateMock = vi.hoisted(() => ({
 }));
 const autoPostMock = vi.hoisted(() => ({
   postForSyncTrackedMessage: vi.fn(),
+  postPreparationCountdownForSync: vi.fn(),
 }));
 const pollingModeMock = vi.hoisted(() => ({
   isMirrorPollingMode: vi.fn(() => false),
@@ -36,11 +37,17 @@ vi.mock("../src/services/TrackedMessageService", () => ({
   TRACKED_MESSAGE_STATUS: { ACTIVE: "ACTIVE" },
   parseSyncTimeMetadata: (value: any) => value,
   parseFwaMatchChecklistMetadata: (value: any) => value,
-  assessFwaMatchChecklistCompletion: (value: any) => ({
-    complete: Boolean(value.rows?.every((row: any) => row.outcome === "WIN")),
-    unresolvedCount: value.rows?.every((row: any) => row.outcome === "WIN") ? 0 : 1,
-    reason: "typed_rows_unresolved",
-  }),
+  assessFwaMatchChecklistCompletion: (value: any) => {
+    const resolved = Boolean(value.rows?.every((row: any) =>
+      row.outcome === "WIN" &&
+      (value.viewType !== "Bases" || row.matchType !== "FWA" || Boolean(row.rosterDigest)),
+    ));
+    return {
+      complete: resolved,
+      unresolvedCount: resolved ? 0 : 1,
+      reason: "typed_rows_unresolved",
+    };
+  },
   areFwaMatchChecklistRowsEqual: (current: any[], next: any[]) =>
     JSON.stringify(current) === JSON.stringify(next),
   trackedMessageService: trackedMessageServiceMock,
@@ -98,6 +105,7 @@ describe("FWA checklist automatic-refresh production path", () => {
     vi.clearAllMocks();
     prismaMock.trackedMessage.findMany.mockResolvedValue([makeRoot()]);
     autoPostMock.postForSyncTrackedMessage.mockResolvedValue({ posted: 0, skipped: 0, failed: 0 });
+    autoPostMock.postPreparationCountdownForSync.mockResolvedValue({ posted: 0, skipped: 0, failed: 0 });
     trackedMessageServiceMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([]);
     trackedMessageServiceMock.claimFwaMatchChecklistAutoRefresh.mockResolvedValue({
       claimed: false,
@@ -171,6 +179,54 @@ describe("FWA checklist automatic-refresh production path", () => {
 
     expect(stateMock.buildFwaMatchChecklistRenderStateForGuild).not.toHaveBeenCalled();
     expect(client.channels.fetch).not.toHaveBeenCalled();
+  });
+
+  it("publishes the roster digest when evidence becomes valid after early Bases completion", async () => {
+    const target = makeTarget("bases-1");
+    target.metadata.kind = "bases_checklist";
+    target.metadata.autoRefreshCompletedAtIso = "2026-05-13T00:15:00.000Z";
+    target.metadata.rows[0] = {
+      clanTag: "#PYPY",
+      compactCopyLine: "RR | 🟢 | #OPP | FWA-WIN · ❌ Bases not checked",
+      matchType: "FWA",
+      outcome: "WIN",
+      warId: 123,
+      opponentTag: "#OPP",
+      warStartTimeIso: "2026-05-13T00:00:00.000Z",
+      basesStatus: "not_checked",
+      rosterDigest: null,
+    };
+    trackedMessageServiceMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([target]);
+    trackedMessageServiceMock.claimFwaMatchChecklistAutoRefresh.mockResolvedValue({
+      claimed: true,
+      reason: "claimed",
+      claimToken: "claim-bases-1",
+      metadata: { ...target.metadata, autoRefreshCompletedAtIso: null },
+    });
+    const refreshedRows = [{
+      ...target.metadata.rows[0],
+      compactCopyLine: "RR | 🟢 | #OPP | FWA-WIN · ❌ Bases not checked",
+      rosterDigest: "synthetic-current-roster",
+    }];
+    stateMock.buildFwaMatchChecklistRenderStateForGuild.mockResolvedValue({
+      rows: refreshedRows,
+      scopeKey: "scope-with-roster",
+      expectedTrackedClanTags: ["#PYPY"],
+    });
+    const client = {
+      channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(makeMessage()) } }) },
+    } as any;
+
+    await new FwaMatchChecklistAutoPostSchedulerService(client).runCycle(refreshAt);
+
+    expect(trackedMessageServiceMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledWith(
+      expect.anything(),
+      null,
+      expect.objectContaining({ rows: refreshedRows, automatic: true }),
+    );
+    expect(trackedMessageServiceMock.finalizeFwaMatchChecklistAutoRefresh).toHaveBeenCalledWith(
+      expect.objectContaining({ messageId: "bases-1", claimToken: "claim-bases-1", completedAtIso: expect.any(String) }),
+    );
   });
 
   it("does not fetch or edit Discord when typed content is unchanged", async () => {

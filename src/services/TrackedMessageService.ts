@@ -49,6 +49,10 @@ export type FwaBaseSwapTrackedMetadata = {
   opponentTag?: string | null;
   clanRoleId?: string | null;
   pingRoleId?: string | null;
+  /** Discord users who were pinged in the immediately preceding clan war and again here. */
+  repeatPingUserIds?: string[];
+  /** Explicitly distinguishes missing prior-war evidence from a verified no-repeat result. */
+  repeatPingHistoryUnavailable?: boolean;
   swapReminder: boolean;
   renderVariant?: "single" | "split_part_1" | "split_part_2";
   phaseTimingLine?: string | null;
@@ -159,7 +163,7 @@ export type FwaMatchChecklistTrackedRow = {
 };
 
 export type FwaMatchChecklistTrackedMetadata = {
-  kind?: "mail_checklist" | "bases_checklist";
+  kind?: "mail_checklist" | "bases_checklist" | "prep_countdown";
   createdByUserId: string;
   createdAtIso: string;
   scopeKey?: string | null;
@@ -182,6 +186,8 @@ export type FwaMatchChecklistTrackedMetadata = {
   autoRefreshCompletedAtIso?: string | null;
   autoRefreshStoppedAtIso?: string | null;
   autoRefreshClaimToken?: string | null;
+  preparationCountdownAtIso?: string | null;
+  preparationCountdownSourceClanTag?: string | null;
 };
 
 export type FwaMatchChecklistReactionBaseline = {
@@ -1013,7 +1019,7 @@ export function resolveTrackedMessageSyncIdentity(input: {
   );
 }
 
-export type FwaMatchChecklistKind = "mail_checklist" | "bases_checklist";
+export type FwaMatchChecklistKind = "mail_checklist" | "bases_checklist" | "prep_countdown";
 export type FwaMatchChecklistViewType = "Mail" | "Bases";
 
 export function normalizeFwaMatchChecklistKind(
@@ -1025,6 +1031,9 @@ export function normalizeFwaMatchChecklistKind(
   }
   if (normalized === "bases" || normalized === "bases_checklist") {
     return "bases_checklist";
+  }
+  if (normalized === "prep_countdown" || normalized === "preparation_countdown") {
+    return "prep_countdown";
   }
   return null;
 }
@@ -1421,6 +1430,9 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
   const opponentTag = normalizeChecklistClanTag(String(value.opponentTag ?? "")) || null;
   const clanRoleId = String(value.clanRoleId ?? "").trim() || null;
   const pingRoleId = String(value.pingRoleId ?? "").trim() || null;
+  const repeatPingUserIds = Array.isArray(value.repeatPingUserIds)
+    ? [...new Set(value.repeatPingUserIds.map((id: unknown) => String(id ?? "").trim()).filter((id: string) => /^\d+$/.test(id)))]
+    : undefined;
   const entries = value.entries
     .map((entry) => {
       if (!isObject(entry)) return null;
@@ -1491,6 +1503,10 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
     ...(Object.prototype.hasOwnProperty.call(value, "opponentTag") ? { opponentTag } : {}),
     clanRoleId,
     pingRoleId,
+    ...(repeatPingUserIds ? { repeatPingUserIds } : {}),
+    ...(Object.prototype.hasOwnProperty.call(value, "repeatPingHistoryUnavailable")
+      ? { repeatPingHistoryUnavailable: value.repeatPingHistoryUnavailable === true }
+      : {}),
     renderVariant,
     phaseTimingLine: phaseTimingLineRaw || null,
     alertEmoji: alertEmojiRaw || null,
@@ -2106,9 +2122,10 @@ export function parseFwaMatchChecklistMetadata(
       (row): row is FwaMatchChecklistTrackedRow =>
         Boolean(row && row.clanTag),
     );
-  if (rows.length === 0) return null;
+  const kind = normalizeFwaMatchChecklistKind(value.kind);
+  if (rows.length === 0 && kind !== "prep_countdown") return null;
   return {
-    kind: normalizeFwaMatchChecklistKind(value.kind) ?? undefined,
+    kind: kind ?? undefined,
     createdByUserId,
     createdAtIso,
     scopeKey: scopeKey || null,
@@ -2132,6 +2149,8 @@ export function parseFwaMatchChecklistMetadata(
     autoRefreshCompletedAtIso: String(value.autoRefreshCompletedAtIso ?? "").trim() || null,
     autoRefreshStoppedAtIso: String(value.autoRefreshStoppedAtIso ?? "").trim() || null,
     autoRefreshClaimToken: String(value.autoRefreshClaimToken ?? "").trim() || null,
+    preparationCountdownAtIso: String(value.preparationCountdownAtIso ?? "").trim() || null,
+    preparationCountdownSourceClanTag: normalizeChecklistClanTag(String(value.preparationCountdownSourceClanTag ?? "")) || null,
     rows,
   };
 }
@@ -2140,6 +2159,7 @@ export function parseFwaMatchChecklistMetadata(
 export function assessFwaMatchChecklistCompletion(params: {
   rows: FwaMatchChecklistTrackedRow[];
   expectedTrackedClanTags?: string[] | null;
+  viewType?: "Mail" | "Bases";
 }): { complete: boolean; unresolvedCount: number; reason: string } {
   const expected = [
     ...new Set(
@@ -2180,7 +2200,12 @@ export function assessFwaMatchChecklistCompletion(params: {
       hasActualOpponent &&
       hasValidWarIdentity &&
       resolvedMatchType &&
-      (matchType === "BL" || matchType === "MM" || resolvedOutcome);
+      (matchType === "BL" || matchType === "MM" || resolvedOutcome) &&
+      (params.viewType !== "Bases" ||
+        matchType !== "FWA" ||
+        row.basesStatus === "skipped" ||
+        row.basesStatus === "all_good" ||
+        Boolean(row.rosterDigest));
     if (!resolved) unresolvedCount += 1;
   }
   const rowCoverageMatches =
@@ -3966,14 +3991,6 @@ export class TrackedMessageService {
         : [tracked];
     const rowsToUpdate = relatedRows.length > 0 ? relatedRows : [tracked];
 
-    const mentionUserIds = [
-      ...new Set(
-        metadata.entries.flatMap((entry) =>
-          entry.discordUserId ? [entry.discordUserId] : [],
-        ),
-      ),
-    ];
-
     for (const row of rowsToUpdate) {
       const rowMetadataRaw = parseFwaBaseSwapMetadata(row.metadata);
       if (!rowMetadataRaw) continue;
@@ -3993,9 +4010,8 @@ export class TrackedMessageService {
       if (!editTarget) continue;
       await editTarget.edit({
         content: params.render(rowMetadata),
-        allowedMentions: {
-          users: mentionUserIds,
-        },
+        // The post was already pinged when first published; edits must never notify everyone again.
+        allowedMentions: { users: [] },
       });
     }
 
@@ -4299,6 +4315,7 @@ export class TrackedMessageService {
     claimed: boolean;
     claimKey: string | null;
     sourceTrackedMessageId: string | null;
+    claimCreatedAt: Date | null;
   }> {
     const guildId = String(params.guildId ?? "").trim();
     const syncMessageId = normalizeTrackedMessageId(params.syncMessageId ?? null);
@@ -4312,6 +4329,7 @@ export class TrackedMessageService {
         claimed: false,
         claimKey: null,
         sourceTrackedMessageId: null,
+        claimCreatedAt: null,
       };
     }
 
@@ -4328,6 +4346,7 @@ export class TrackedMessageService {
         claimed: false,
         claimKey,
         sourceTrackedMessageId: sourceTracked?.id ?? null,
+        claimCreatedAt: null,
       };
     }
 
@@ -4346,6 +4365,10 @@ export class TrackedMessageService {
       claimed: claimed.count > 0,
       claimKey,
       sourceTrackedMessageId: sourceTracked.id,
+      claimCreatedAt: await prisma.trackedMessageClaim.findFirst({
+        where: { trackedMessageId: sourceTracked.id, userId: claimKey, clanTag: claimKey },
+        select: { createdAt: true },
+      }).then((row) => row?.createdAt ?? null),
     };
   }
 
@@ -4537,7 +4560,16 @@ export class TrackedMessageService {
     if (!metadata) {
       return { claimed: false, reason: "missing_metadata", claimToken: null, metadata: null };
     }
-    if (metadata.autoRefreshCompletedAtIso) {
+    const hasUnboundFwaBasesRows =
+      metadata.kind === "bases_checklist" &&
+      metadata.rows.some(
+        (row) =>
+          String(row.matchType ?? "").trim().toUpperCase() === "FWA" &&
+          row.basesStatus !== "skipped" &&
+          row.basesStatus !== "all_good" &&
+          !row.rosterDigest,
+      );
+    if (metadata.autoRefreshCompletedAtIso && !hasUnboundFwaBasesRows) {
       return { claimed: false, reason: "completed", claimToken: null, metadata };
     }
     if (metadata.autoRefreshStoppedAtIso) {
@@ -4581,6 +4613,7 @@ export class TrackedMessageService {
     const claimToken = `fwa-checklist-auto-refresh:${params.messageId}:${params.nowMs}:${Math.random().toString(36).slice(2)}`;
     const nextMetadata: FwaMatchChecklistTrackedMetadata = {
       ...metadata,
+      ...(hasUnboundFwaBasesRows ? { autoRefreshCompletedAtIso: null } : {}),
       autoRefreshLastAttemptAtIso: new Date(params.nowMs).toISOString(),
       autoRefreshClaimToken: claimToken,
     };

@@ -153,7 +153,7 @@ describe("command coverage", () => {
     expect(fwaHelpText).toContain("/fwa match-checklist");
     expect(fwaHelpText).not.toContain("checklist:true");
     expect(normalized).toContain("default is `type:mail`");
-    expect(normalized).toContain("public mail checklist posts are auto-pinned");
+    expect(normalized).toContain("public mail checklist posts include a refresh button");
     expect(normalized).toContain("persistent reaction-driven mail checklist");
     expect(normalized).toContain("type:bases");
     expect(normalized).toContain("reaction-driven bases checklist");
@@ -165,6 +165,10 @@ describe("command coverage", () => {
     expect(normalized).toContain("checked:true|false");
     expect(normalized).toContain("can be refreshed to rebuild the current match state");
     expect(normalized).toContain("active sync scheduler posts mail at sync+1m and bases at sync+2m");
+    expect(normalized).toContain("scheduled public checklists are not pinned");
+    expect(normalized).toContain("separate unpinned `approximate preparation time remaining` message after bases");
+    expect(normalized).toContain("earliest identity-checked current-sync fwa preparation end");
+    expect(normalized).toContain("timing is unavailable or expired");
     expect(normalized).toContain("snapshot-only");
   });
 
@@ -393,6 +397,9 @@ describe("command coverage", () => {
     expect(linkHelpText).toContain("only mode that shows the player tag");
     expect(linkHelpText).toContain("`Player Tag` stays in its own inline-code cell");
     expect(linkHelpText).toContain("while filler rows can show a trailing");
+    expect(linkHelpText).toContain("Compo uses persisted ACTUAL: `+`/`-` repeat per surplus/deficit");
+    expect(linkHelpText).toContain("over 50 shown as `+×N`/`-×N`");
+    expect(linkHelpText).toContain("partial evidence and ACTUAL source age are shown");
     expect(linkHelpText).toContain("marker outside inline code");
     expect(linkHelpText).toContain("Sort controls row order while columns control visible fields");
     expect(linkHelpText).toContain("Available columns are Town Hall, Player Name, Discord Display, Discord Username, Weight, Inactivity, Clan Role, Player Tag, Violations (30d), Tenure, and Compo");

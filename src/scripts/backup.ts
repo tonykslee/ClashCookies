@@ -38,6 +38,7 @@ async function main(): Promise<void> {
   const commandRunner = backup.createCommandRunner(abortController.signal);
   try {
     await backup.runBackup(config, {
+      inspectDatabase: backup.createDatabaseIdentityProbe(config, commandRunner),
       runDump: backup.createPgDumpRunner(config, commandRunner),
       encryptDump: backup.createAgeEncryptor(commandRunner),
       objectStore: backup.createB2ObjectStore(config, commandRunner),

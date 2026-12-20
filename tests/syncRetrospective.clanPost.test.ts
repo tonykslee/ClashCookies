@@ -39,13 +39,27 @@ function matches(row: any, where: any): boolean {
     if (key === "warHistory" || key === "guildId_warId") return true;
     if (expected instanceof Date) return row[key]?.getTime() === expected.getTime();
     if (expected?.in) return expected.in.includes(row[key]);
-    if (expected?.lte || expected?.gte) return row[key] <= expected.lte && row[key] >= expected.gte;
+    if (expected?.lt || expected?.lte || expected?.gte || expected?.gt) {
+      const actual = row[key] instanceof Date ? row[key].getTime() : row[key];
+      if (expected.lt && !(actual < (expected.lt instanceof Date ? expected.lt.getTime() : expected.lt))) return false;
+      if (expected.gt && !(actual > (expected.gt instanceof Date ? expected.gt.getTime() : expected.gt))) return false;
+      if (expected.lte && !(actual <= (expected.lte instanceof Date ? expected.lte.getTime() : expected.lte))) return false;
+      if (expected.gte && !(actual >= (expected.gte instanceof Date ? expected.gte.getTime() : expected.gte))) return false;
+      return true;
+    }
     return row[key] === expected;
   });
 }
 
 function model(rows: any[]) {
-  return { findMany: vi.fn(async (args: any) => rows.filter((row) => matches(row, args?.where))) };
+  return {
+    findMany: vi.fn(async (args: any) => {
+      const found = rows.filter((row) => matches(row, args?.where));
+      if (args?.orderBy?.[0]?.warStartTime === "desc") found.sort((a, b) => b.warStartTime.getTime() - a.warStartTime.getTime());
+      return found.slice(0, args?.take ?? found.length);
+    }),
+    findUnique: vi.fn(async ({ where }: any) => rows.find((row) => matches(row, where)) ?? null),
+  };
 }
 
 function makeWorld() {
@@ -67,6 +81,7 @@ function makeWorld() {
     scoped: [] as any[],
     snapshots: [] as any[],
     lookups: [] as any[],
+    baseSwapTracked: [] as any[],
   };
   const syncEvent = {
     ...model(data.events),
@@ -111,6 +126,7 @@ function makeWorld() {
     warLookup: {
       findUnique: vi.fn(async ({ where }: any) => data.lookups.find((row) => row.warId === where.warId) ?? null),
     },
+    trackedMessage: model(data.baseSwapTracked),
     trackedClan: {
       findUnique: vi.fn(async ({ where }: any) => data.tracked.find((row) => row.tag === where.tag) ?? null),
     },
@@ -292,6 +308,32 @@ describe("per-clan sync retrospective delivery", () => {
     await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 1, waiting: 1 });
     expect(world.alpha.send).not.toHaveBeenCalled();
   });
+
+  it("waits for the base-swap reaction window before posting, then retries once with persisted evidence", async () => {
+    const world = makeWorld();
+    const post = {
+      id: "swap-a", guildId: GUILD, clanTag: ALPHA, featureType: "FWA_BASE_SWAP", status: "ACTIVE",
+      messageId: "swap-a", referenceId: null, createdAt: new Date(warStart.getTime() - 60_000), expiresAt: new Date(now.getTime() + 60_000),
+      metadata: {
+        clanKind: "FWA", clanName: "Alpha", createdByUserId: "rep", createdAtIso: new Date(warStart.getTime() - 60_000).toISOString(),
+        warId: "game-a", warStartTimeIso: warStart.toISOString(), opponentTag: "#2PQ",
+        entries: [{ position: 1, playerTag: "#PY", playerName: "Alpha Member", discordUserId: "100", townhallLevel: 16, section: "war_bases", acknowledged: false }],
+      },
+    };
+    world.data.baseSwapTracked.push(post);
+    await expect(world.service().runCycle(now)).resolves.toMatchObject({ waiting: 1, delivered: 1 });
+    expect(world.alpha.send).not.toHaveBeenCalled();
+    expect(world.data.events.some((row) => row.clanTag === ALPHA)).toBe(false);
+
+    post.status = "EXPIRED";
+    post.expiresAt = new Date(now.getTime() - 1);
+    const afterExpiry = new Date(now.getTime() + 1);
+    await expect(world.service().runCycle(afterExpiry)).resolves.toMatchObject({ delivered: 1, failed: 0 });
+    expect(fieldText(world.alpha)).toContain("Base-swap follow-up");
+    expect(fieldText(world.alpha)).toContain("<@100>");
+    await world.service().runCycle(new Date(afterExpiry.getTime() + 60_000));
+    expect(world.alpha.send).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("war target timing", () => {
@@ -399,6 +441,29 @@ describe("at-sync composition", () => {
     expect(partial).toContain("Known weight subtotal: 150,000\nWeight coverage: 1/2 members");
     expect(partial).toContain("Deviation: unavailable");
     expect(partial).not.toContain("Total weight");
+  });
+
+  it("prefers a captured native-aware score, preserves zero, and labels legacy or malformed evidence", () => {
+    const capture = (readiness: unknown) => JSON.stringify({
+      buckets: { TH18: 1 }, weightTotal: 1, weightedMemberCount: 1, memberCount: 1, rosterComplete: true,
+      retrospectiveReadiness: readiness,
+    });
+    const format = (compositionCapture: string, legacyScore: number | null = 9) => formatSyncCompositionRows({
+      compositionCapture,
+      deviationScore: legacyScore,
+      projectionComplete: legacyScore !== null,
+    }).at(-1);
+
+    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: 0 })))
+      .toBe("Deviation: 0");
+    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: null })))
+      .toContain("sync-time readiness projection had no score");
+    expect(format(serializeSyncCompositionCapture(clan([150000]))))
+      .toBe("Deviation: 9 (legacy readiness capture)");
+    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: "9" })))
+      .toContain("evidence is malformed");
+    expect(formatSyncCompositionRows({ compositionCapture: null, deviationScore: null, projectionComplete: false }).at(-1))
+      .toContain("unavailable");
   });
 });
 

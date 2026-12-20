@@ -278,6 +278,34 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           skipped += result.skipped;
           failed += result.failed;
         }
+
+        if (nowMs >= resolveChecklistDueAt(metadata.syncEpochSeconds, "Bases").getTime()) {
+          const countdownResult = await fwaMatchChecklistAutoPostService
+            .postPreparationCountdownForSync({
+              client: this.client,
+              tracked: {
+                guildId: tracked.guildId,
+                channelId: tracked.channelId,
+                messageId: tracked.messageId,
+                expiresAt: tracked.expiresAt ?? null,
+                fallbackExpiresAt: resolveChecklistFallbackExpiresAt(metadata.syncEpochSeconds),
+              },
+              nowMs,
+              context: refreshContext,
+            })
+            .catch((err) => {
+              failed += 1;
+              dozzleLog.error(
+                `[fwa prep countdown] event=cycle_failed guild=${tracked.guildId} sync_message=${tracked.messageId} error=${formatError(err)}`,
+              );
+              return null;
+            });
+          if (countdownResult) {
+            posted += countdownResult.posted;
+            skipped += countdownResult.skipped;
+            failed += countdownResult.failed;
+          }
+        }
       }
 
       const refreshTargets = await trackedMessageService
@@ -324,6 +352,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
       const targetMetadata = parseFwaMatchChecklistMetadata(target.metadata);
       if (
         !targetMetadata?.kind ||
+        targetMetadata.kind === "prep_countdown" ||
         !isValidFutureExpiry(target.expiresAt, params.nowMs)
       ) continue;
       const viewType = targetMetadata.kind === "bases_checklist" ? "Bases" : "Mail";
@@ -375,6 +404,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         const completion = assessFwaMatchChecklistCompletion({
           rows: state.rows,
           expectedTrackedClanTags: state.expectedTrackedClanTags,
+          viewType,
         });
         const changed =
           !areFwaMatchChecklistRowsEqual(claim.metadata.rows, state.rows) ||
