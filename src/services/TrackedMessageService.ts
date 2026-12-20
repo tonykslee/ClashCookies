@@ -159,7 +159,7 @@ export type FwaMatchChecklistTrackedRow = {
 };
 
 export type FwaMatchChecklistTrackedMetadata = {
-  kind?: "mail_checklist" | "bases_checklist";
+  kind?: "mail_checklist" | "bases_checklist" | "prep_countdown";
   createdByUserId: string;
   createdAtIso: string;
   scopeKey?: string | null;
@@ -182,6 +182,8 @@ export type FwaMatchChecklistTrackedMetadata = {
   autoRefreshCompletedAtIso?: string | null;
   autoRefreshStoppedAtIso?: string | null;
   autoRefreshClaimToken?: string | null;
+  preparationCountdownAtIso?: string | null;
+  preparationCountdownSourceClanTag?: string | null;
 };
 
 export type FwaMatchChecklistReactionBaseline = {
@@ -1013,7 +1015,7 @@ export function resolveTrackedMessageSyncIdentity(input: {
   );
 }
 
-export type FwaMatchChecklistKind = "mail_checklist" | "bases_checklist";
+export type FwaMatchChecklistKind = "mail_checklist" | "bases_checklist" | "prep_countdown";
 export type FwaMatchChecklistViewType = "Mail" | "Bases";
 
 export function normalizeFwaMatchChecklistKind(
@@ -1025,6 +1027,9 @@ export function normalizeFwaMatchChecklistKind(
   }
   if (normalized === "bases" || normalized === "bases_checklist") {
     return "bases_checklist";
+  }
+  if (normalized === "prep_countdown" || normalized === "preparation_countdown") {
+    return "prep_countdown";
   }
   return null;
 }
@@ -2106,9 +2111,10 @@ export function parseFwaMatchChecklistMetadata(
       (row): row is FwaMatchChecklistTrackedRow =>
         Boolean(row && row.clanTag),
     );
-  if (rows.length === 0) return null;
+  const kind = normalizeFwaMatchChecklistKind(value.kind);
+  if (rows.length === 0 && kind !== "prep_countdown") return null;
   return {
-    kind: normalizeFwaMatchChecklistKind(value.kind) ?? undefined,
+    kind: kind ?? undefined,
     createdByUserId,
     createdAtIso,
     scopeKey: scopeKey || null,
@@ -2132,6 +2138,8 @@ export function parseFwaMatchChecklistMetadata(
     autoRefreshCompletedAtIso: String(value.autoRefreshCompletedAtIso ?? "").trim() || null,
     autoRefreshStoppedAtIso: String(value.autoRefreshStoppedAtIso ?? "").trim() || null,
     autoRefreshClaimToken: String(value.autoRefreshClaimToken ?? "").trim() || null,
+    preparationCountdownAtIso: String(value.preparationCountdownAtIso ?? "").trim() || null,
+    preparationCountdownSourceClanTag: normalizeChecklistClanTag(String(value.preparationCountdownSourceClanTag ?? "")) || null,
     rows,
   };
 }

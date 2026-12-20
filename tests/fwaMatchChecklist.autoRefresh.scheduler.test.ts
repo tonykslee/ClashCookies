@@ -15,6 +15,7 @@ const stateMock = vi.hoisted(() => ({
 }));
 const autoPostMock = vi.hoisted(() => ({
   postForSyncTrackedMessage: vi.fn(),
+  postPreparationCountdownForSync: vi.fn(),
 }));
 const pollingModeMock = vi.hoisted(() => ({
   isMirrorPollingMode: vi.fn(() => false),
@@ -104,6 +105,7 @@ describe("FWA checklist automatic-refresh production path", () => {
     vi.clearAllMocks();
     prismaMock.trackedMessage.findMany.mockResolvedValue([makeRoot()]);
     autoPostMock.postForSyncTrackedMessage.mockResolvedValue({ posted: 0, skipped: 0, failed: 0 });
+    autoPostMock.postPreparationCountdownForSync.mockResolvedValue({ posted: 0, skipped: 0, failed: 0 });
     trackedMessageServiceMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([]);
     trackedMessageServiceMock.claimFwaMatchChecklistAutoRefresh.mockResolvedValue({
       claimed: false,

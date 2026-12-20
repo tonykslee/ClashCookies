@@ -7,6 +7,7 @@ import {
   type FwaMatchChecklistRenderState,
 } from "../FwaMatchChecklistStateService";
 import { publishFwaMatchChecklistMessageToChannel } from "../FwaMatchChecklistService";
+import { resolveFwaPreparationCountdown, renderFwaPreparationCountdown } from "./preparationCountdown";
 import {
   resolveFwaMatchChecklistKindFromViewType,
   shouldApplyFwaMatchChecklistBadgeReaction,
@@ -29,7 +30,8 @@ type ChecklistDestinationChannel = {
   id: string;
   type?: number;
   isTextBased?: () => boolean;
-  send: Parameters<typeof publishFwaMatchChecklistMessageToChannel>[0]["channel"]["send"];
+  send: (payload: any) => Promise<any>;
+  messages: { fetch(messageIdOrOptions: any): Promise<any> };
 };
 
 type CoCServiceFactory = () => CoCService;
@@ -344,6 +346,162 @@ export class FwaMatchChecklistAutoPostService {
     }
 
     return { posted, skipped, failed };
+  }
+
+  /** Purpose: reconcile the one unpinned preparation countdown after its current-sync Bases checklist exists. */
+  async postPreparationCountdownForSync(params: {
+    client: Client;
+    tracked: SyncTrackedMessageLike;
+    nowMs: number;
+    context?: FwaMatchChecklistAutoPostContext;
+  }): Promise<{ posted: number; skipped: number; failed: number }> {
+    const guildId = String(params.tracked.guildId ?? "").trim();
+    const syncMessageId = String(params.tracked.messageId ?? "").trim();
+    if (!guildId || !syncMessageId) return { posted: 0, skipped: 1, failed: 0 };
+    const basesMessage = await trackedMessageService.findFwaMatchChecklistPublicationBySyncReference({
+      guildId,
+      syncMessageId,
+      viewType: "Bases",
+    }).catch(() => null);
+    if (!basesMessage) return { posted: 0, skipped: 1, failed: 0 };
+
+    const claim = await trackedMessageService.claimFwaMatchChecklistPublication({
+      guildId,
+      syncMessageId,
+      viewType: "prep_countdown",
+    });
+    const existing = await trackedMessageService.findFwaMatchChecklistPublicationBySyncReference({
+      guildId,
+      syncMessageId,
+      viewType: "prep_countdown",
+    }).catch(() => null);
+    const channelId = existing?.channelId ?? await this.botLogChannelService.getChannelIdForType(guildId, "checklist");
+    if (!channelId) {
+      if (claim.claimed && claim.sourceTrackedMessageId && claim.claimKey) {
+        await trackedMessageService.releaseFwaMatchChecklistPublicationClaim({
+          sourceTrackedMessageId: claim.sourceTrackedMessageId,
+          claimKey: claim.claimKey,
+        }).catch(() => undefined);
+      }
+      return { posted: 0, skipped: 0, failed: 1 };
+    }
+
+    const state = await buildFwaMatchChecklistRenderStateForGuild({
+      cocService: params.context?.cocService ?? this.cocServiceFactory(),
+      guildId,
+      client: params.client,
+      warLookupCache: params.context?.warLookupCache ?? new Map(),
+      viewType: "Bases",
+      syncMessageId,
+      nowMs: params.nowMs,
+    }).catch((error) => {
+      console.error(`[fwa prep countdown] state_failed guild=${guildId} sync=${syncMessageId} error=${formatError(error)}`);
+      return null;
+    });
+    const countdown = state
+      ? resolveFwaPreparationCountdown({
+          candidates: state.preparationEndCandidates ?? [],
+          rows: state.rows,
+          syncMessageId,
+          nowMs: params.nowMs,
+        })
+      : { status: "unavailable" as const };
+    const rendered = renderFwaPreparationCountdown(countdown);
+    const content = `**Approximate preparation time remaining**\n${rendered}\nSync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`;
+    const channel = await params.client.channels.fetch(channelId).catch(() => null);
+    if (!isSupportedChecklistDestination(channel)) {
+      if (claim.claimed && claim.sourceTrackedMessageId && claim.claimKey) {
+        await trackedMessageService.releaseFwaMatchChecklistPublicationClaim({
+          sourceTrackedMessageId: claim.sourceTrackedMessageId,
+          claimKey: claim.claimKey,
+        }).catch(() => undefined);
+      }
+      return { posted: 0, skipped: 0, failed: 1 };
+    }
+
+    if (existing) {
+      const message = await channel.messages.fetch(existing.messageId).catch(() => null);
+      if (!message) return { posted: 0, skipped: 1, failed: 1 };
+      if (message.content !== content) await message.edit(content);
+      await trackedMessageService.createFwaMatchChecklistTrackedMessage({
+        guildId,
+        channelId,
+        messageId: existing.messageId,
+        referenceId: syncMessageId,
+        expiresAt: params.tracked.expiresAt ?? params.tracked.fallbackExpiresAt ?? null,
+        metadata: {
+          kind: "prep_countdown",
+          createdByUserId: "system",
+          createdAtIso: new Date(params.nowMs).toISOString(),
+          scopeKey: `fwa_prep_countdown|guild=${guildId}|sync=${syncMessageId}`,
+          referenceId: syncMessageId,
+          rows: [],
+          preparationCountdownAtIso: countdown.status === "available" ? countdown.at.toISOString() : null,
+          preparationCountdownSourceClanTag: countdown.status === "available" ? countdown.clanTag : null,
+        },
+      });
+      return { posted: 0, skipped: 1, failed: 0 };
+    }
+
+    if (!claim.claimed) {
+      // Recover the crash window after Discord accepted the send but before tracking persisted.
+      const recent = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+      const recovered = recent && typeof recent.find === "function"
+        ? recent.find((message: any) =>
+            typeof message?.content === "string" &&
+            message.content.includes("**Approximate preparation time remaining**") &&
+            message.content.includes(`Sync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`),
+          )
+        : null;
+      if (!recovered?.id) {
+        // The claim remains as a no-duplicate fence if history cannot establish the outcome.
+        console.warn(`[fwa prep countdown] event=recovery_unconfirmed guild=${guildId} sync=${syncMessageId}`);
+        return { posted: 0, skipped: 1, failed: 1 };
+      }
+      await trackedMessageService.createFwaMatchChecklistTrackedMessage({
+        guildId,
+        channelId,
+        messageId: recovered.id,
+        referenceId: syncMessageId,
+        expiresAt: params.tracked.expiresAt ?? params.tracked.fallbackExpiresAt ?? null,
+        metadata: {
+          kind: "prep_countdown",
+          createdByUserId: "system",
+          createdAtIso: new Date(params.nowMs).toISOString(),
+          scopeKey: `fwa_prep_countdown|guild=${guildId}|sync=${syncMessageId}`,
+          referenceId: syncMessageId,
+          rows: [],
+          preparationCountdownAtIso: countdown.status === "available" ? countdown.at.toISOString() : null,
+          preparationCountdownSourceClanTag: countdown.status === "available" ? countdown.clanTag : null,
+        },
+      });
+      return { posted: 0, skipped: 0, failed: 0 };
+    }
+    try {
+      const message = await channel.send(content);
+      await trackedMessageService.createFwaMatchChecklistTrackedMessage({
+        guildId,
+        channelId,
+        messageId: message.id,
+        referenceId: syncMessageId,
+        expiresAt: params.tracked.expiresAt ?? params.tracked.fallbackExpiresAt ?? null,
+        metadata: {
+          kind: "prep_countdown",
+          createdByUserId: "system",
+          createdAtIso: new Date(params.nowMs).toISOString(),
+          scopeKey: `fwa_prep_countdown|guild=${guildId}|sync=${syncMessageId}`,
+          referenceId: syncMessageId,
+          rows: [],
+          preparationCountdownAtIso: countdown.status === "available" ? countdown.at.toISOString() : null,
+          preparationCountdownSourceClanTag: countdown.status === "available" ? countdown.clanTag : null,
+        },
+      });
+      return { posted: 1, skipped: 0, failed: 0 };
+    } catch (error) {
+      // Keep the claim on uncertain Discord outcomes to avoid duplicate public posts.
+      console.error(`[fwa prep countdown] send_or_track_failed guild=${guildId} sync=${syncMessageId} error=${formatError(error)}`);
+      return { posted: 0, skipped: 0, failed: 1 };
+    }
   }
 }
 
