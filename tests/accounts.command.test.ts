@@ -1483,6 +1483,27 @@ describe("/accounts command", () => {
     });
   });
 
+  it("offers To-do only for self views, including explicit self-targeting", async () => {
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Self", createdAt: new Date("2026-03-01T00:00:00.000Z") },
+      { playerTag: "#QGRJ2222", playerName: "Linked Alt", createdAt: new Date("2026-03-02T00:00:00.000Z") },
+    ]);
+    const self = makeInteraction();
+    await Accounts.run({} as any, self as any, makeCocService() as any);
+    const selfPayload = (self.editReply.mock.calls[0]?.[0] ?? {}) as any;
+    expect(selfPayload.components.flatMap((row: any) => row.components).map((button: any) => button.data.label)).toContain("To-do");
+
+    const explicitSelf = makeInteraction({ discordUserId: "111111111111111111" });
+    await Accounts.run({} as any, explicitSelf as any, makeCocService() as any);
+    const explicitSelfPayload = (explicitSelf.editReply.mock.calls[0]?.[0] ?? {}) as any;
+    expect(explicitSelfPayload.components.flatMap((row: any) => row.components).map((button: any) => button.data.label)).toContain("To-do");
+
+    const other = makeInteraction({ discordUserId: "222222222222222222" });
+    await Accounts.run({} as any, other as any, makeCocService() as any);
+    const otherPayload = (other.editReply.mock.calls[0]?.[0] ?? {}) as any;
+    expect(otherPayload.components.flatMap((row: any) => row.components).map((button: any) => button.data.label)).not.toContain("To-do");
+  });
+
   it("renders improved PlayerCurrent data when /accounts discord-id is used", async () => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       {

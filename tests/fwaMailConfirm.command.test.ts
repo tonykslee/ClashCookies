@@ -53,6 +53,7 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
     update: vi.fn(),
   },
+  trackedClanGuildConfig: { findUnique: vi.fn(), upsert: vi.fn() },
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -247,6 +248,9 @@ describe("fwa mail confirm button", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
+    prismaMock.trackedClanGuildConfig.findUnique.mockResolvedValue(null);
+    prismaMock.trackedClanGuildConfig.upsert.mockResolvedValue({} as never);
     clearFwaMailPreviewPayloadsForTest();
     clearFwaMatchCopyPayloadsForTest();
     lifecycleMock.acquireSendClaim.mockResolvedValue({ result: "acquired" });
@@ -301,6 +305,7 @@ describe("fwa mail confirm button", () => {
     pollSpy.mockRestore();
     refreshBattleDayPostsSpy.mockRestore();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it.each([0, -1])(
@@ -442,7 +447,7 @@ describe("fwa mail confirm button", () => {
     ).toBeLessThan(prisma.currentWar.updateMany.mock.invocationCallOrder[0]);
     expect(repWorkActivityMock.recordMailSent).toHaveBeenCalledTimes(1);
     expect(pointsSyncMock.markConfirmedByClanMail).toHaveBeenCalledTimes(1);
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledTimes(1);
     expect(pollSpy).not.toHaveBeenCalled();
     expect(refreshBattleDayPostsSpy).not.toHaveBeenCalled();
     expect(refreshNotifySpy).toHaveBeenCalledTimes(1);
@@ -707,7 +712,7 @@ describe("fwa mail confirm button", () => {
     expect(lifecycleMock.releaseSendClaim).not.toHaveBeenCalled();
     expect(repWorkActivityMock.recordMailSent).toHaveBeenCalledTimes(1);
     expect(pointsSyncMock.markConfirmedByClanMail).toHaveBeenCalledTimes(1);
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledTimes(1);
     expect(pollSpy).not.toHaveBeenCalled();
     expect(refreshBattleDayPostsSpy).not.toHaveBeenCalled();
     expect(refreshNotifySpy).toHaveBeenCalledTimes(1);
@@ -1516,7 +1521,7 @@ describe("fwa mail confirm button", () => {
     expect(lifecycleMock.releaseSendClaim).not.toHaveBeenCalled();
     expect(repWorkActivityMock.recordMailSent).toHaveBeenCalledTimes(1);
     expect(pointsSyncMock.markConfirmedByClanMail).toHaveBeenCalledTimes(1);
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledTimes(1);
     expect(oldMessageEdit).toHaveBeenCalledTimes(1);
     expect(sentMessage.edit).not.toHaveBeenCalled();
     expect(interactionOne.followUp).toHaveBeenCalledTimes(1);
@@ -1577,7 +1582,7 @@ describe("fwa mail confirm button", () => {
     ).toBeLessThan(prisma.currentWar.updateMany.mock.invocationCallOrder[0]);
     expect(repWorkActivityMock.recordMailSent).toHaveBeenCalledTimes(1);
     expect(pointsSyncMock.markConfirmedByClanMail).toHaveBeenCalledTimes(1);
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledTimes(1);
     expect(pollSpy).not.toHaveBeenCalled();
     expect(refreshBattleDayPostsSpy).not.toHaveBeenCalled();
     expect(refreshNotifySpy).toHaveBeenCalledTimes(1);
@@ -1709,7 +1714,7 @@ describe("fwa mail confirm button", () => {
     expect(lifecycleMock.releaseSendClaim).not.toHaveBeenCalled();
     expect(repWorkActivityMock.recordMailSent).toHaveBeenCalledTimes(1);
     expect(pointsSyncMock.markConfirmedByClanMail).toHaveBeenCalledTimes(1);
-    expect(prismaMock.trackedClan.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedClanGuildConfig.upsert).toHaveBeenCalledTimes(1);
     expect(
       lifecycleMock.finalizeSendClaim.mock.invocationCallOrder[0],
     ).toBeLessThan(repWorkActivityMock.recordMailSent.mock.invocationCallOrder[0]);
@@ -1718,7 +1723,7 @@ describe("fwa mail confirm button", () => {
     ).toBeLessThan(pointsSyncMock.markConfirmedByClanMail.mock.invocationCallOrder[0]);
     expect(
       lifecycleMock.finalizeSendClaim.mock.invocationCallOrder[0],
-    ).toBeLessThan(prismaMock.trackedClan.update.mock.invocationCallOrder[0]);
+    ).toBeLessThan(prismaMock.trackedClanGuildConfig.upsert.mock.invocationCallOrder[0]);
     expect(refreshNotifySpy).toHaveBeenCalledTimes(1);
     expect(globalThis.setInterval).toHaveBeenCalledTimes(1);
     expect(sentMessage.delete).not.toHaveBeenCalled();
@@ -1837,7 +1842,7 @@ describe("fwa mail confirm button", () => {
     expect(followUpContent).toContain("without ping");
     expect(
       lifecycleMock.finalizeSendClaim.mock.invocationCallOrder[0],
-    ).toBeLessThan(prismaMock.trackedClan.update.mock.invocationCallOrder[0]);
+    ).toBeLessThan(prismaMock.trackedClanGuildConfig.upsert.mock.invocationCallOrder[0]);
     const noPingAcquireCall = lifecycleMock.acquireSendClaim.mock.calls[0]?.[0] as
       | { sendKey?: string }
       | undefined;
@@ -2467,6 +2472,7 @@ describe("match-state buttons are bound to the displayed war", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.stubEnv("COC_API_TOKEN", "test-token");
     clearFwaMatchCopyPayloadsForTest();
     setView(displayedToken);
