@@ -40,6 +40,7 @@ import {
   PointsEstimateResolverService,
   resolveSafeFwaPointsProjection,
 } from "./PointsEstimateResolverService";
+import type { FwaPreparationEndCandidate } from "./fwa/preparationCountdown";
 
 const pointsEstimateResolver = new PointsEstimateResolverService();
 const activeWarSyncResolution = new ActiveWarSyncResolutionService();
@@ -112,6 +113,7 @@ export type FwaMatchChecklistRenderState = {
   expiresAt: Date | null;
   emptyMessage: string | null;
   expectedTrackedClanTags?: string[];
+  preparationEndCandidates?: FwaPreparationEndCandidate[];
 };
 
 /** Resolve only the cycle explicitly linked to this exact published Discord sync post. */
@@ -1203,6 +1205,7 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
   });
   const rows: FwaMatchChecklistTrackedRow[] = [];
   const checklistExpiresAtCandidates: ChecklistExpiryCandidate[] = [];
+  const preparationEndCandidates: FwaPreparationEndCandidate[] = [];
 
   for (const clan of trackedClans) {
     const clanTag = normalizeChecklistClanTag(clan.tag);
@@ -1323,6 +1326,33 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
       projectionWar: liveProjectionWar,
       storedSyncRow: persistedSyncRow,
     });
+    const currentIdentityReconciled = reconciliationByTag.get(clanTag)?.identity?.sameWar === true;
+    const warStartTimeIso = activeCurrentWar?.startTime instanceof Date &&
+        Number.isFinite(activeCurrentWar.startTime.getTime())
+      ? activeCurrentWar.startTime.toISOString()
+      : null;
+    if (
+      currentSyncIdentity &&
+      rowSyncIdentity === currentSyncIdentity &&
+      currentIdentityReconciled &&
+      (effectiveCurrentWarState === "preparation" || effectiveCurrentWarState === "inWar") &&
+      liveWarIdentity &&
+      (liveWarIdentity.state === "preparation" || liveWarIdentity.state === "inWar") &&
+      effectiveMatchState.matchType === "FWA" &&
+      activeCurrentWar?.startTime instanceof Date &&
+      activeCurrentWar.warId !== null && activeCurrentWar.warId !== undefined && String(activeCurrentWar.warId).trim() !== "" &&
+      typeof activeCurrentWar.opponentTag === "string" && activeCurrentWar.opponentTag.trim() !== "" &&
+      warStartTimeIso
+    ) {
+      preparationEndCandidates.push({
+        syncMessageId: currentSyncIdentity,
+        clanTag,
+        warId: activeCurrentWar.warId ?? null,
+        opponentTag: activeCurrentWar.opponentTag ?? null,
+        warStartTimeIso,
+        preparationEndAtIso: warStartTimeIso,
+      });
+    }
     const issueSummary = currentBaseSwap
       ? buildFwaBaseSwapIssueSummary(
           currentBaseSwap.metadata,
@@ -1510,6 +1540,7 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
     }),
     emptyMessage: null,
     expectedTrackedClanTags: trackedClans.map((clan) => normalizeChecklistClanTag(clan.tag)),
+    preparationEndCandidates,
   };
 }
 
