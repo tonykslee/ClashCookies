@@ -208,6 +208,7 @@ describe("protected member context over HTTP", () => {
     const context = await reply.json();
     expect(context.discord).toEqual(examples.guest.discord);
     expect(context.links).toEqual(examples.member.links);
+    expect(context.links.accounts.map((account: { tag: string }) => account.tag)).not.toContain("#CUPJ0289");
     db.playerLink.findMany.mockResolvedValue([]);
     expect(await (await api.get()).json()).toEqual(examples.guest);
     expect(db.playerCurrent.findMany).toHaveBeenCalledTimes(1);
@@ -261,20 +262,45 @@ describe("protected member context over HTTP", () => {
     expect(api.fetchMember).toHaveBeenCalledTimes(4);
   });
 
-  it("withholds effective weight after verification revocation or when the verifier is a different user", async () => {
+  it("excludes revoked links and preserves token ownership status when a different user verified", async () => {
     const api = await serve();
     db.playerLink.findMany.mockResolvedValueOnce([
       { ...canonicalLinks[0], verificationStatus: "REVOKED" },
     ]).mockResolvedValueOnce([
       { ...canonicalLinks[0], verifiedByDiscordUserId: otherUser },
     ]);
-    for (const trustTier of ["revoked", "verified"]) {
-      const context = await (await api.get()).json();
-      expect(context.links.accounts[0]).toMatchObject({
-        trustTier, ownershipVerified: false, verifiedAt: null,
-        profile: { effectiveWeight: null, weightFreshness: { status: "withheld", observedAt: null } },
-      });
-    }
+    const revoked = await (await api.get()).json();
+    expect(revoked.links.accounts).toEqual([]);
+    const differentVerifier = await (await api.get()).json();
+    expect(differentVerifier.links.accounts[0]).toMatchObject({
+      trustTier: "verified", ownershipVerified: false, verifiedAt: null,
+      profile: { effectiveWeight: 172000, weightFreshness: { status: "stale", observedAt: stale.toISOString() } },
+    });
+  });
+
+  it("returns the DB-resolved weight and freshness for a trusted unverified own link", async () => {
+    const api = await serve();
+    db.playerLink.findMany.mockResolvedValueOnce([
+      link("#QGRJ0289", { linkSource: "ADMIN_CREATE" }),
+    ]);
+    const context = await (await api.get()).json();
+    expect(context.links.accounts[0]).toMatchObject({
+      trustTier: "trusted", verificationStatus: "UNVERIFIED", ownershipVerified: false, verifiedAt: null,
+      profile: { effectiveWeight: 140000, weightFreshness: { status: "unknown", observedAt: null } },
+    });
+  });
+
+  it("keeps missing and unsupported zero weights unknown instead of inventing zero", async () => {
+    const api = await serve();
+    db.playerLink.findMany.mockResolvedValueOnce([link("#QGRJ0289", { linkSource: "ADMIN_CREATE" })]);
+    db.playerCurrent.findMany.mockResolvedValueOnce([{
+      playerTag: "#QGRJ0289", playerName: "Synthetic Builder", townHall: 14,
+      currentClanTag: null, currentClanName: null, lastSource: "live_refresh",
+      lastFetchedAt: fresh, currentWeight: 0, currentWeightMeasuredAt: fresh,
+    }]);
+    db.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    const profile = (await (await api.get()).json()).links.accounts[0].profile;
+    expect(profile).toMatchObject({ effectiveWeight: null, weightFreshness: { status: "unknown", observedAt: null } });
   });
 
   it("keeps selected values but leaves mixed PlayerCurrent and activity fallback dates unknown", async () => {
