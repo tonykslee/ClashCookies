@@ -39,13 +39,27 @@ function matches(row: any, where: any): boolean {
     if (key === "warHistory" || key === "guildId_warId") return true;
     if (expected instanceof Date) return row[key]?.getTime() === expected.getTime();
     if (expected?.in) return expected.in.includes(row[key]);
-    if (expected?.lte || expected?.gte) return row[key] <= expected.lte && row[key] >= expected.gte;
+    if (expected?.lt || expected?.lte || expected?.gte || expected?.gt) {
+      const actual = row[key] instanceof Date ? row[key].getTime() : row[key];
+      if (expected.lt && !(actual < (expected.lt instanceof Date ? expected.lt.getTime() : expected.lt))) return false;
+      if (expected.gt && !(actual > (expected.gt instanceof Date ? expected.gt.getTime() : expected.gt))) return false;
+      if (expected.lte && !(actual <= (expected.lte instanceof Date ? expected.lte.getTime() : expected.lte))) return false;
+      if (expected.gte && !(actual >= (expected.gte instanceof Date ? expected.gte.getTime() : expected.gte))) return false;
+      return true;
+    }
     return row[key] === expected;
   });
 }
 
 function model(rows: any[]) {
-  return { findMany: vi.fn(async (args: any) => rows.filter((row) => matches(row, args?.where))) };
+  return {
+    findMany: vi.fn(async (args: any) => {
+      const found = rows.filter((row) => matches(row, args?.where));
+      if (args?.orderBy?.[0]?.warStartTime === "desc") found.sort((a, b) => b.warStartTime.getTime() - a.warStartTime.getTime());
+      return found.slice(0, args?.take ?? found.length);
+    }),
+    findUnique: vi.fn(async ({ where }: any) => rows.find((row) => matches(row, where)) ?? null),
+  };
 }
 
 function makeWorld() {

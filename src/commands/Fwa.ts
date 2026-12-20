@@ -700,6 +700,7 @@ type FwaBaseSwapSplitPostPayload = {
   warStartTime?: Date | null;
   opponentTag?: string | null;
   repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   splitContents: [string, string];
 };
 
@@ -879,10 +880,12 @@ async function publishFwaBaseSwapAnnouncement(input: {
   const repeatEvidence = await new BaseSwapAccountabilityService(prisma).findRepeatPingUserIds({
     guildId,
     clanTag,
+    currentWarId: currentWarIdentity?.warId ?? null,
     currentWarStartTime: currentWarIdentity?.startTime ?? null,
     currentOpponentTag: currentWarIdentity?.opponentTag ?? null,
     currentRecipientIds: buildFwaBaseSwapMentionUserIds(entries),
   }).catch(() => ({ userIds: [], evidence: "unavailable" as const }));
+  const repeatPingHistoryUnavailable = repeatEvidence.evidence === "unavailable";
   const repeatPingUserIds = repeatEvidence.evidence === "available" ? repeatEvidence.userIds : [];
 
   const townhalls = collectBaseSwapTownhallLevels(entries);
@@ -909,6 +912,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
     clanKind,
     entries,
     repeatPingUserIds,
+    repeatPingHistoryUnavailable,
     layoutLinks,
     clanRoleId:
       clanKind === "CWL" ? null : (trackedConfig?.clanRoleId ?? null),
@@ -963,6 +967,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
       layoutBulletEmoji: inlineEmojis.layoutBulletEmoji,
       mentionUserIds,
       repeatPingUserIds,
+      repeatPingHistoryUnavailable,
       swapReminder: effectiveSwapReminder,
       createdAtIso,
       syncMessageId,
@@ -1070,6 +1075,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
             null,
           entries,
           repeatPingUserIds,
+          repeatPingHistoryUnavailable,
           layoutLinks,
           phaseTimingLine: baseSwapPhaseTimingLine,
           alertEmoji: inlineEmojis.alertEmoji,
@@ -1459,6 +1465,7 @@ async function publishFwaBaseSwapSplitPayload(input: {
             opponentTag: payload.opponentTag ?? null,
             entries: payload.entries,
             repeatPingUserIds: payload.repeatPingUserIds,
+            repeatPingHistoryUnavailable: payload.repeatPingHistoryUnavailable,
             layoutLinks: payload.layoutLinks,
             phaseTimingLine: payload.phaseTimingLine,
             alertEmoji: payload.alertEmoji,
@@ -1482,6 +1489,7 @@ async function publishFwaBaseSwapSplitPayload(input: {
             opponentTag: payload.opponentTag ?? null,
             entries: payload.entries,
             repeatPingUserIds: payload.repeatPingUserIds,
+            repeatPingHistoryUnavailable: payload.repeatPingHistoryUnavailable,
             layoutLinks: payload.layoutLinks,
             phaseTimingLine: payload.phaseTimingLine,
             alertEmoji: payload.alertEmoji,
@@ -3287,6 +3295,7 @@ function buildFwaBaseSwapAnnouncementLines(state: {
   clanKind?: FwaBaseSwapClanKind;
   entries: FwaBaseSwapAnnouncementEntry[];
   repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   layoutLinks?: FwaBaseSwapLayoutLink[];
   clanRoleId?: string | null;
   swapReminder?: boolean;
@@ -3377,6 +3386,9 @@ function buildFwaBaseSwapAnnouncementLines(state: {
     }
     lines.push("", FWA_BASE_SWAP_REACT_LINE);
   }
+  if (state.repeatPingHistoryUnavailable) {
+    lines.push("", "⚠️ Repeat-ping history unavailable; repeat-ping labels may be incomplete.");
+  }
 
   return lines;
 }
@@ -3434,6 +3446,7 @@ function buildFwaBaseSwapRenderPlan(state: {
   clanKind?: FwaBaseSwapClanKind;
   entries: FwaBaseSwapAnnouncementEntry[];
   repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   layoutLinks?: FwaBaseSwapLayoutLink[];
   clanRoleId?: string | null;
   swapReminder?: boolean;
@@ -3462,6 +3475,7 @@ function renderFwaBaseSwapAnnouncement(state: {
   clanKind?: FwaBaseSwapClanKind;
   entries: FwaBaseSwapAnnouncementEntry[];
   repeatPingUserIds?: string[];
+  repeatPingHistoryUnavailable?: boolean;
   layoutLinks?: FwaBaseSwapLayoutLink[];
   clanRoleId?: string | null;
   swapReminder?: boolean;

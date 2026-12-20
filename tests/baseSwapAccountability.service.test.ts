@@ -27,10 +27,19 @@ function tracked(input: { messageId: string; start: Date; userId?: string | null
   };
 }
 
-function fixture(rows: any[], matchType = "FWA", histories = [history(1, priorStart, "BL"), history(2, currentStart, matchType)]) {
+function fixture(rows: any[], matchType = "FWA", histories = [history(1, priorStart, "BL"), history(2, currentStart, matchType)], onTrackedQuery?: (args: any) => void) {
   return {
-    clanWarHistory: { findMany: async () => histories },
-    trackedMessage: { findMany: async ({ where }: any) => rows.filter((row) => row.guildId === where.guildId && row.clanTag === where.clanTag) },
+    clanWarHistory: {
+      findUnique: async ({ where }: any) => histories.find((row) => row.warId === where.warId) ?? null,
+      findMany: async ({ where, take }: any) => histories.filter((row) => row.clanTag === where.clanTag && row.warStartTime < where.warStartTime.lt)
+        .sort((a, b) => b.warStartTime.getTime() - a.warStartTime.getTime() || b.warId - a.warId).slice(0, take),
+    },
+    trackedMessage: { findMany: async (args: any) => {
+      onTrackedQuery?.(args);
+      const { where } = args;
+      return rows.filter((row) => row.guildId === where.guildId && row.clanTag === where.clanTag &&
+        where.OR.some((range: any) => row.createdAt >= range.createdAt.gte && row.createdAt <= range.createdAt.lte)).slice(0, args.take);
+    } },
   };
 }
 
@@ -100,6 +109,79 @@ describe("base-swap accountability evidence", () => {
     expect(result.status).toBe("UNAVAILABLE");
   });
 
+  it("does not confuse two valid neighboring war posts inside the 48-hour window", async () => {
+    const closePrior = new Date(currentStart.getTime() - 24 * 60 * 60_000);
+    const histories = [history(1, closePrior, "BL"), history(2, currentStart, "FWA")];
+    const previous = tracked({ messageId: "previous-war", start: closePrior, userId: "100" });
+    const current = tracked({ messageId: "current-war", start: currentStart, userId: "100" });
+    for (const row of [previous, current]) { (row as any).guildId = guildId; (row as any).clanTag = clanTag; }
+    const service = new BaseSwapAccountabilityService(fixture([previous, current], "FWA", histories));
+    expect(await service.getCurrentWarResponseEvidence({ guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag } }))
+      .toEqual({ status: "MISSING_RESPONSES", discordUserIds: ["100"] });
+    expect((await service.getRetrospectiveEvidence({ guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag } })).repeatPingUserIds)
+      .toEqual(["100"]);
+    await expect(service.findRepeatPingUserIds({
+      guildId, clanTag, currentWarId: 2, currentWarStartTime: currentStart, currentOpponentTag: opponentTag, currentRecipientIds: ["100"],
+    })).resolves.toEqual({ userIds: ["100"], evidence: "available" });
+  });
+
+  it("keeps a verified no-post result when neighboring known wars have posts", async () => {
+    const closePrior = new Date(currentStart.getTime() - 24 * 60 * 60_000);
+    const closeNext = new Date(currentStart.getTime() + 24 * 60 * 60_000);
+    const histories = [history(1, closePrior, "BL"), history(2, currentStart, "FWA"), history(3, closeNext, "MM")];
+    const previous = tracked({ messageId: "previous-war", start: closePrior, userId: "100" });
+    const next = tracked({ messageId: "next-war", start: closeNext, userId: "100" });
+    for (const row of [previous, next]) { (row as any).guildId = guildId; (row as any).clanTag = clanTag; }
+    expect(await new BaseSwapAccountabilityService(fixture([previous, next], "FWA", histories)).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).toEqual({ status: "NO_POST" });
+  });
+
+  it("fails closed for missing provenance but ignores valid provenance for another war", async () => {
+    const malformed = tracked({ messageId: "unbound", start: currentStart, userId: "100" });
+    (malformed as any).guildId = guildId; (malformed as any).clanTag = clanTag;
+    delete (malformed.metadata as any).warStartTimeIso;
+    expect((await new BaseSwapAccountabilityService(fixture([malformed])).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).status).toBe("UNAVAILABLE");
+
+    const matching = tracked({ messageId: "matching", start: currentStart, userId: "200" });
+    (matching as any).guildId = guildId; (matching as any).clanTag = clanTag;
+    expect((await new BaseSwapAccountabilityService(fixture([malformed, matching])).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).status).toBe("UNAVAILABLE");
+  });
+
+  it("aggregates actual ping recipients across distinct same-war posts and flags conflicting states", async () => {
+    const first = tracked({ messageId: "same-war-1", start: currentStart, userId: "100", acknowledged: false });
+    const second = tracked({ messageId: "same-war-2", start: currentStart, userId: "200", acknowledged: false });
+    for (const row of [first, second]) { (row as any).guildId = guildId; (row as any).clanTag = clanTag; }
+    expect(await new BaseSwapAccountabilityService(fixture([first, second])).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).toEqual({ status: "MISSING_RESPONSES", discordUserIds: ["100", "200"] });
+
+    const conflicting = tracked({ messageId: "same-war-3", start: currentStart, userId: "100", acknowledged: true });
+    (conflicting as any).guildId = guildId; (conflicting as any).clanTag = clanTag;
+    expect((await new BaseSwapAccountabilityService(fixture([first, conflicting])).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).status).toBe("UNAVAILABLE");
+  });
+
+  it("queries relevant war dates so unrelated lifetime history cannot hit the row cap", async () => {
+    const current = tracked({ messageId: "current", start: currentStart, userId: "100" });
+    (current as any).guildId = guildId; (current as any).clanTag = clanTag;
+    const oldRows = Array.from({ length: 500 }, (_, index) => ({
+      ...tracked({ messageId: `old-${index}`, start: new Date("2020-01-01T00:00:00Z"), userId: "900" }),
+      guildId, clanTag,
+    }));
+    let query: any;
+    expect((await new BaseSwapAccountabilityService(fixture([...oldRows, current], "FWA", undefined as any, (args) => { query = args; })).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).status).toBe("MISSING_RESPONSES");
+    expect(query.where.OR[0].createdAt.gte.getTime()).toBe(currentStart.getTime() - 48 * 60 * 60_000);
+    expect(query.take).toBe(501);
+  });
+
   it("fails closed when split parts contain conflicting acknowledgment states", async () => {
     const first = tracked({ messageId: "part-1", start: currentStart, userId: "100", acknowledged: false, referenceId: "same-post" });
     const second = tracked({ messageId: "part-2", start: currentStart, userId: "100", acknowledged: true, referenceId: "same-post" });
@@ -110,12 +192,21 @@ describe("base-swap accountability evidence", () => {
     expect(result.status).toBe("UNAVAILABLE");
   });
 
+  it("includes a split post's confirmed ping recipient when its linked parts agree", async () => {
+    const first = tracked({ messageId: "part-1", start: currentStart, userId: "100", acknowledged: false, referenceId: "same-post" });
+    const second = tracked({ messageId: "part-2", start: currentStart, userId: "200", acknowledged: false, referenceId: "same-post" });
+    for (const row of [first, second]) { (row as any).guildId = guildId; (row as any).clanTag = clanTag; }
+    expect(await new BaseSwapAccountabilityService(fixture([first, second])).getCurrentWarResponseEvidence({
+      guildId, war: { warId: 2, clanTag, warStartTime: currentStart, opponentTag },
+    })).toEqual({ status: "MISSING_RESPONSES", discordUserIds: ["100", "200"] });
+  });
+
   it("fails closed when the immediate previous war identity is ambiguous", async () => {
     const sameStart = new Date("2026-01-06T00:00:00Z");
     const histories = [history(4, sameStart, "MM"), { ...history(3, sameStart, "BL"), opponentTag: "#OTHER" }, history(2, currentStart, "FWA")];
     const service = new BaseSwapAccountabilityService(fixture([], "FWA", histories));
     await expect(service.findRepeatPingUserIds({
-      guildId, clanTag, currentWarStartTime: currentStart, currentOpponentTag: opponentTag, currentRecipientIds: ["100"],
+      guildId, clanTag, currentWarId: 2, currentWarStartTime: currentStart, currentOpponentTag: opponentTag, currentRecipientIds: ["100"],
     })).resolves.toEqual({ userIds: [], evidence: "unavailable" });
   });
 });

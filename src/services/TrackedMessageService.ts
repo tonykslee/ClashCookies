@@ -51,6 +51,8 @@ export type FwaBaseSwapTrackedMetadata = {
   pingRoleId?: string | null;
   /** Discord users who were pinged in the immediately preceding clan war and again here. */
   repeatPingUserIds?: string[];
+  /** Explicitly distinguishes missing prior-war evidence from a verified no-repeat result. */
+  repeatPingHistoryUnavailable?: boolean;
   swapReminder: boolean;
   renderVariant?: "single" | "split_part_1" | "split_part_2";
   phaseTimingLine?: string | null;
@@ -1426,6 +1428,7 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
   const repeatPingUserIds = Array.isArray(value.repeatPingUserIds)
     ? [...new Set(value.repeatPingUserIds.map((id: unknown) => String(id ?? "").trim()).filter((id: string) => /^\d+$/.test(id)))]
     : [];
+  const repeatPingHistoryUnavailable = value.repeatPingHistoryUnavailable === true;
   const entries = value.entries
     .map((entry) => {
       if (!isObject(entry)) return null;
@@ -1497,6 +1500,7 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
     clanRoleId,
     pingRoleId,
     repeatPingUserIds,
+    repeatPingHistoryUnavailable,
     renderVariant,
     phaseTimingLine: phaseTimingLineRaw || null,
     alertEmoji: alertEmojiRaw || null,

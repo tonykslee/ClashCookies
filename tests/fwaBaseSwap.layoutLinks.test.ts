@@ -1488,6 +1488,14 @@ describe("FWA base-swap layout links", () => {
     expect(content).not.toContain("Bravo - ⚠️ Repeat ping");
   });
 
+  it("marks missing repeat-ping history as unavailable in the posted announcement", () => {
+    const content = renderFwaBaseSwapAnnouncementForTest({
+      repeatPingHistoryUnavailable: true,
+      entries: [buildEntry({ position: 1, playerTag: "#AAA111", playerName: "Alpha", section: "war_bases", discordUserId: "100" })],
+    });
+    expect(content).toContain("Repeat-ping history unavailable; repeat-ping labels may be incomplete.");
+  });
+
   it("keeps the main announcement free of swap-back reminder content when swap-reminder is enabled", () => {
     const mainContent = renderFwaBaseSwapAnnouncementForTest({
       entries: [
