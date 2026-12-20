@@ -38,6 +38,7 @@ import {
   homeMembershipAnalyticsService,
   type HomeMembershipAnalyticsResult,
 } from "../services/HomeMembershipAnalyticsService";
+import { openSelfTodoFromAccounts } from "./Todo";
 
 type ClanGroup = {
   key: string;
@@ -394,6 +395,7 @@ function buildAccountsControlsRow(
   totalPages: number,
   refreshing: boolean,
   showAddWeight = false,
+  showTodo = false,
 ) {
   const row = new ActionRowBuilder<ButtonBuilder>();
   if (totalPages > 1) {
@@ -422,6 +424,7 @@ function buildAccountsControlsRow(
       new ButtonBuilder().setCustomId(`${prefix}:addweight`).setLabel("Add Weight").setStyle(ButtonStyle.Secondary),
     );
   }
+  if (showTodo) row.addComponents(new ButtonBuilder().setCustomId(`${prefix}:todo`).setLabel("To-do").setStyle(ButtonStyle.Secondary));
   return [row];
 }
 
@@ -680,12 +683,13 @@ export const Accounts: Command = {
     const prefix = `accounts:${interaction.id}`;
     // Only authorized members are offered Add Weight; every use re-checks.
     const showAddWeight = await canAddWeight(interaction);
+    const showTodo = !rawTag && targetDiscordUserId === interaction.user.id;
     let page = 0;
     let refreshing = false;
 
     const reply = await interaction.editReply({
       embeds: [embeds[page]],
-      components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight),
+      components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight, showTodo),
     });
 
     const collector = reply.createMessageComponentCollector({
@@ -697,11 +701,16 @@ export const Accounts: Command = {
           btn.customId === `${prefix}:prev` ||
           btn.customId === `${prefix}:next` ||
           btn.customId === `${prefix}:refresh` ||
-          btn.customId === `${prefix}:addweight`
+          btn.customId === `${prefix}:addweight` ||
+          btn.customId === `${prefix}:todo`
         ),
     });
 
     collector.on("collect", async (btn) => {
+      if (btn.customId === `${prefix}:todo`) {
+        await openSelfTodoFromAccounts({ interaction: btn, cocService: cocService as never, targetDiscordUserId });
+        return;
+      }
       if (btn.customId === `${prefix}:addweight`) {
         try {
           await runAddWeightFlow({
@@ -727,7 +736,7 @@ export const Accounts: Command = {
               if (page >= embeds.length) page = Math.max(0, embeds.length - 1);
               await interaction.editReply({
                 embeds: [embeds[page]],
-                components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight),
+                components: buildAccountsControlsRow(prefix, page, embeds.length, refreshing, showAddWeight, showTodo),
               });
             },
           });
@@ -742,7 +751,7 @@ export const Accounts: Command = {
         try {
           await btn.update({
             embeds: [embeds[page]],
-            components: buildAccountsControlsRow(prefix, page, embeds.length, true, showAddWeight),
+            components: buildAccountsControlsRow(prefix, page, embeds.length, true, showAddWeight, showTodo),
           });
           try {
             await runWithCoCQueueContext(
@@ -781,7 +790,7 @@ export const Accounts: Command = {
           } finally {
             await interaction.editReply({
               embeds: [embeds[page]],
-              components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight),
+              components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight, showTodo),
             }).catch(() => undefined);
           }
         } finally {
@@ -794,7 +803,7 @@ export const Accounts: Command = {
       if (btn.customId.endsWith(":next")) page = Math.min(embeds.length - 1, page + 1);
       await btn.update({
         embeds: [embeds[page]],
-        components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight),
+        components: buildAccountsControlsRow(prefix, page, embeds.length, false, showAddWeight, showTodo),
       });
     });
 
