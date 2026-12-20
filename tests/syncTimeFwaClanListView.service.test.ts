@@ -322,6 +322,27 @@ describe("SyncTimeFwaClanListViewService", () => {
     expect(description).not.toContain("Dev n/a");
   });
 
+  it("keeps a supported zero deviation distinct from unavailable data in the scheduled readiness renderer", async () => {
+    mockReadinessState(
+      makeCompleteReadinessRows(150000),
+      makeReadinessHeatMapRef(50, 0),
+    );
+
+    const payload = await buildSyncReadinessMessagePayload({
+      guildId: "guild-1",
+      baseMetadata: {
+        readinessEnabled: true,
+        createdAtIso: "2026-06-10T12:00:00.000Z",
+        lastRefreshedAtIso: "2026-06-10T12:00:00.000Z",
+        lastSuccessfulRefreshAtIso: "2026-06-10T12:00:00.000Z",
+      },
+      now: new Date("2026-06-10T12:00:00.000Z"),
+    });
+
+    expect(String(payload.embeds[0].toJSON().description ?? "")).toContain("Dev 0");
+    expect(String(payload.embeds[0].toJSON().description ?? "")).not.toContain("Dev n/a");
+  });
+
   it("renders a complete roster with Dev 18 as ready", async () => {
     mockReadinessState(
       makeCompleteReadinessRows(150000),

@@ -608,6 +608,7 @@ export function buildFwaMatchChecklistTrackedMessageInput(params: {
   referenceId?: string | null;
   expiresAt?: Date | null;
   expectedTrackedClanTags?: string[];
+  syncNumber?: number | null;
   createdAtIso?: string;
 }): Parameters<typeof trackedMessageService.createFwaMatchChecklistTrackedMessage>[0] {
   const createdAtIso = params.createdAtIso ?? new Date().toISOString();
@@ -620,6 +621,7 @@ export function buildFwaMatchChecklistTrackedMessageInput(params: {
     expiresAt: params.expiresAt ?? buildFwaMatchChecklistExpiresAt(),
     metadata: {
       kind: "mail_checklist",
+      syncNumber: params.syncNumber ?? null,
       createdByUserId: params.createdByUserId,
       createdAtIso,
       scopeKey: params.scopeKey ?? null,
@@ -634,10 +636,14 @@ export function buildFwaMatchChecklistTrackedMessageInput(params: {
 export function buildFwaMatchChecklistMessageContent(input: {
   rows: Iterable<FwaMatchChecklistTrackedRow>;
   checkedClanTags: Iterable<string>;
+  syncNumber?: number | null;
 }): string {
   const checklistContent = buildFwaMatchChecklistContent(input);
   return [
     "# Clan Mail Checklist",
+    ...(Number.isSafeInteger(input.syncNumber) && Number(input.syncNumber) > 0
+      ? [`Sync #${input.syncNumber}`]
+      : []),
     "",
     "React with your clan's badge to indicate that the in-game mails have been sent.",
     "",
@@ -759,24 +765,12 @@ async function addFwaMatchChecklistReactions(
   }
 }
 
-function summarizePinIssue(err: unknown): string {
-  const code = (err as { code?: number } | null | undefined)?.code;
-  if (code === 50013 || code === 50001) {
-    return "Checklist pin failed due to missing bot permissions in this channel.";
-  }
-  if (code) {
-    return `Checklist pin failed (Discord code: ${code}). Check bot permissions and logs.`;
-  }
-  return "Checklist pin failed. Check bot permissions and logs.";
-}
-
 type FwaMatchChecklistPublicationInput = {
   guildId: string;
   channelId: string;
   message: {
     id: string;
     react: (emoji: string) => Promise<unknown>;
-    pin: () => Promise<unknown>;
   };
   rows: FwaMatchChecklistTrackedRow[];
   clanTag: string | null;
@@ -786,8 +780,8 @@ type FwaMatchChecklistPublicationInput = {
   referenceId?: string | null;
   expiresAt?: Date | null;
   expectedTrackedClanTags?: string[];
+  syncNumber?: number | null;
   viewType?: "Mail" | "Bases";
-  onPinFailure?: (err: unknown) => void | Promise<void>;
 };
 
 export type FwaMatchChecklistPublishResult = {
@@ -810,6 +804,7 @@ export async function finalizeFwaMatchChecklistPublication(
       expiresAt: params.expiresAt ?? buildFwaMatchChecklistExpiresAt(),
       metadata: {
         kind: "bases_checklist",
+        syncNumber: params.syncNumber ?? null,
         createdByUserId: params.createdByUserId,
         createdAtIso: new Date().toISOString(),
         scopeKey: params.scopeKey ?? null,
@@ -836,19 +831,11 @@ export async function finalizeFwaMatchChecklistPublication(
         referenceId: params.referenceId ?? null,
         expiresAt: params.expiresAt ?? null,
         expectedTrackedClanTags: params.expectedTrackedClanTags,
+        syncNumber: params.syncNumber ?? null,
       }),
     );
   }
   await addFwaMatchChecklistReactions(params.message, params.rows, params.viewType ?? "Mail");
-  try {
-    await params.message.pin();
-  } catch (err) {
-    console.error(
-      `[fwa match checklist] pin failed message=${params.message.id} channel=${params.channelId} guild=${params.guildId} error=${formatError(err)}`,
-    );
-    await params.onPinFailure?.(err);
-    return;
-  }
 
   if ((params.viewType ?? "Mail") === "Bases") {
     const resolveMessageForCleanup = async ({
@@ -889,6 +876,7 @@ export async function postFwaMatchChecklistMessage(params: {
   referenceId?: string | null;
   expiresAt?: Date | null;
   expectedTrackedClanTags?: string[];
+  syncNumber?: number | null;
 }): Promise<void> {
   const viewType = params.viewType ?? "Mail";
   const content =
@@ -897,6 +885,7 @@ export async function postFwaMatchChecklistMessage(params: {
       : buildFwaMatchChecklistMessageContent({
           rows: params.rows,
           checkedClanTags: params.checkedClanTags,
+          syncNumber: params.syncNumber,
         });
   await params.interaction.editReply({
     content: truncateDiscordContent(content),
@@ -929,15 +918,8 @@ export async function postFwaMatchChecklistMessage(params: {
     referenceId: params.referenceId ?? null,
     expiresAt: params.expiresAt ?? null,
     expectedTrackedClanTags: params.expectedTrackedClanTags,
+    syncNumber: params.syncNumber,
     viewType,
-    onPinFailure: async (err) => {
-      await params.interaction
-        .followUp({
-          ephemeral: true,
-          content: summarizePinIssue(err),
-        })
-        .catch(() => undefined);
-    },
   }).catch((err) => {
     console.error(
       `[fwa match checklist] publish failed message=${postedMessage.id} channel=${params.interaction.channelId} guild=${params.interaction.guildId ?? ""} error=${formatError(err)}`,
@@ -965,6 +947,7 @@ export async function publishFwaMatchChecklistMessageToChannel(params: {
   referenceId?: string | null;
   expiresAt?: Date | null;
   expectedTrackedClanTags?: string[];
+  syncNumber?: number | null;
 }): Promise<FwaMatchChecklistPublishResult> {
   const viewType = params.viewType ?? "Mail";
   const content =
@@ -973,6 +956,7 @@ export async function publishFwaMatchChecklistMessageToChannel(params: {
       : buildFwaMatchChecklistMessageContent({
           rows: params.rows,
           checkedClanTags: params.checkedClanTags,
+          syncNumber: params.syncNumber,
         });
   const postedMessage = (await params.channel.send({
     content: truncateDiscordContent(content),
@@ -997,6 +981,7 @@ export async function publishFwaMatchChecklistMessageToChannel(params: {
     referenceId: params.referenceId ?? null,
     expiresAt: params.expiresAt ?? null,
     expectedTrackedClanTags: params.expectedTrackedClanTags,
+    syncNumber: params.syncNumber,
     viewType,
   })
     .then(() => true)
@@ -1187,6 +1172,7 @@ export async function handleFwaMatchChecklistRefreshButton(
         rows: checklistState.rows,
         scopeKey: checklistState.scopeKey,
         expiresAt: checklistState.expiresAt,
+        syncNumber: checklistState.syncNumber,
       },
     ),
   );

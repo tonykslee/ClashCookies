@@ -19210,6 +19210,7 @@ export const Fwa: Command = {
         scopeKey: checklistState.scopeKey,
         checkedClanTags: checklistState.checkedClanTags,
         referenceId: checklistState.referenceId,
+        syncNumber: checklistState.syncNumber,
         expiresAt: checklistState.expiresAt,
         expectedTrackedClanTags: checklistState.expectedTrackedClanTags,
       });
