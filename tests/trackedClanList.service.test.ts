@@ -82,6 +82,7 @@ import {
   listFwaTrackedClansForDisplay,
   loadFwaTrackedClanMinimalListState,
   refreshCwlTrackedClanDetailedDisplayWithQueueContext,
+  observeCwlTrackedClanSpinStatusWithQueueContext,
 } from "../src/services/TrackedClanListService";
 
 describe("CWL minimal spin indicator", () => {
@@ -94,6 +95,41 @@ describe("CWL minimal spin indicator", () => {
       unrankedEmoji: "-",
       searchingEmoji: "<resolved:a_search_1>",
     })).toBe("<resolved:a_search_1>");
+  });
+});
+
+describe("targeted CWL spin observation", () => {
+  it("observes only the supplied searching clans and leaves missing evidence unresolved", async () => {
+    const cocService = {
+      getClanWarLeagueGroup: vi.fn(async (tag: string) => {
+        if (tag === buildValidCwlTag(0)) {
+          return {
+            season: "2026-07",
+            state: "preparation",
+            clans: [{ tag }],
+            rounds: [{ warTags: [buildValidCwlTag(2)] }],
+          };
+        }
+        if (tag === buildValidCwlTag(2)) throw new Error("temporary CoC failure");
+        return null;
+      }),
+    };
+
+    const observed = await observeCwlTrackedClanSpinStatusWithQueueContext({
+      season: "2026-07",
+      clanTags: [buildValidCwlTag(0), buildValidCwlTag(1), buildValidCwlTag(2)],
+      cocService: cocService as any,
+    });
+
+    expect(cocService.getClanWarLeagueGroup.mock.calls.map(([tag]) => tag)).toEqual([
+      buildValidCwlTag(0),
+      buildValidCwlTag(1),
+      buildValidCwlTag(2),
+    ]);
+    expect(observed).toEqual({
+      statusesByTag: new Map([[buildValidCwlTag(0), "matched"]]),
+      failedClanTags: [buildValidCwlTag(2)],
+    });
   });
 });
 

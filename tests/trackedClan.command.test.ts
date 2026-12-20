@@ -2279,6 +2279,10 @@ describe("/clan command behavior", () => {
   });
 
   it("runs the detailed CWL auto-refresh interval and stops it once all rows are matched", async () => {
+    const observeSpinMock = vi
+      .spyOn(trackedClanListService, "observeCwlTrackedClanSpinStatusWithQueueContext")
+      .mockResolvedValueOnce({ statusesByTag: new Map(), failedClanTags: [] })
+      .mockResolvedValueOnce({ statusesByTag: new Map([["#PYLQ0289", "matched"]]), failedClanTags: [] });
     prismaMock.cwlTrackedClan.findMany.mockResolvedValueOnce([
       {
         season: "2026-03",
@@ -2354,9 +2358,24 @@ describe("/clan command behavior", () => {
     await TrackedClan.run({} as any, interaction as any, cocService as any);
     expect(vi.getTimerCount()).toBe(1);
 
-    await vi.advanceTimersByTimeAsync(120000);
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(observeSpinMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
 
-    expect(refreshHelperMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(observeSpinMock).toHaveBeenCalledTimes(2);
+    expect(observeSpinMock).toHaveBeenNthCalledWith(1, {
+      season: "2026-03",
+      clanTags: ["#PYLQ0289"],
+      cocService,
+    });
+    expect(observeSpinMock).toHaveBeenNthCalledWith(2, {
+      season: "2026-03",
+      clanTags: ["#PYLQ0289"],
+      cocService,
+    });
+    expect(refreshHelperMock).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
     const refreshedCall = interaction.editReply.mock.calls.find((call) =>
       String(call[0]?.embeds?.[0]?.toJSON?.().description ?? "").includes("Spin status: ⚔️"),
