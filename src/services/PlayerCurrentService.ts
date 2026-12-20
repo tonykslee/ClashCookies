@@ -237,9 +237,13 @@ function applyMissingFields(
   if (target.expLevel === null && expLevel !== null) target.expLevel = expLevel;
   if (target.role === null && role !== null) target.role = role;
   if (target.leagueName === null && leagueName !== null) target.leagueName = leagueName;
-  if (target.currentWeight === null && currentWeight !== null) target.currentWeight = currentWeight;
-  if (target.currentWeightSource === null && currentWeightSource !== null) target.currentWeightSource = currentWeightSource;
-  if (target.currentWeightMeasuredAt === null && currentWeightMeasuredAt !== null) target.currentWeightMeasuredAt = currentWeightMeasuredAt;
+  // Weight, source and time are one observation and move together, only when this fallback supplies
+  // the weight. A retained weight may be legacy defer residue, so it never inherits provenance.
+  if (target.currentWeight === null && currentWeight !== null) {
+    target.currentWeight = currentWeight;
+    target.currentWeightSource = currentWeightSource;
+    target.currentWeightMeasuredAt = currentWeightMeasuredAt;
+  }
   if (target.achievementsJson === null && achievementsJson !== null) target.achievementsJson = achievementsJson;
   if (target.lastSeenAt === null && lastSeenAt !== null) target.lastSeenAt = lastSeenAt;
   // lastFetchedAt is the timestamp for an authoritative live PlayerCurrent
@@ -392,8 +396,12 @@ function buildPersistData(record: PlayerCurrentLike): {
  */
 async function writePlayerCurrentUnlessSuperseded(
   data: ReturnType<typeof buildPersistData>,
+  preserveWeightFields = false,
 ): Promise<boolean> {
-  const { playerTag, ...updateData } = data;
+  const { playerTag, currentWeight, currentWeightSource, currentWeightMeasuredAt, ...profileUpdateData } = data;
+  const updateData = preserveWeightFields
+    ? profileUpdateData
+    : { ...profileUpdateData, currentWeight, currentWeightSource, currentWeightMeasuredAt };
   const replaceable: Prisma.PlayerCurrentWhereInput[] = [
     { lastSource: null },
     { lastSource: { notIn: AUTHORITATIVE_LIVE_PLAYER_CURRENT_SOURCES } },
@@ -690,7 +698,6 @@ export class PlayerCurrentService {
     existing?: PlayerCurrentLike | null;
     source?: PlayerCurrentResolutionSource;
     now?: Date;
-    currentWeight?: number | null;
   }): Promise<PlayerCurrentLike | null> {
     const playerTag = normalizePlayerTag(input.playerTag);
     if (!playerTag || !input.livePlayer) {
@@ -699,19 +706,9 @@ export class PlayerCurrentService {
 
     const state = input.existing ? { ...input.existing } : createMissingPlayerCurrent({ playerTag });
     applyLivePlayer(state, input.livePlayer, input.now ?? new Date());
-    if (input.currentWeight !== undefined) {
-      state.currentWeight = input.currentWeight;
-    }
     const source = input.source ?? "live_refresh";
     state.lastSource = source;
-    if (!(await writePlayerCurrentUnlessSuperseded(buildPersistData(state)))) {
-      // An explicit weight entry is not an observation, so a newer observation must not drop it.
-      if (input.currentWeight !== undefined) {
-        await prisma.playerCurrent.update({
-          where: { playerTag },
-          data: { currentWeight: input.currentWeight },
-        });
-      }
+    if (!(await writePlayerCurrentUnlessSuperseded(buildPersistData(state), true))) {
       return (await this.listPlayerCurrentByTags([playerTag])).get(playerTag) ?? null;
     }
     return {

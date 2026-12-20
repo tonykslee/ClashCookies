@@ -881,7 +881,7 @@ async function buildLinkListView(input: {
     ? new Map(
         (compoComposition?.members ?? []).map((member) => [
           member.playerTag,
-          member.resolvedWeight,
+          { weight: member.resolvedWeight, status: member.resolvedWeight === null ? "unknown" : member.resolvedWeightSource === "member" || member.resolvedWeightSource === "defer" ? "current" : member.resolvedWeightSource === "war" ? "war_context" : "last_known" },
         ]),
       )
     : await resolveLinkListDisplayWeightsByPlayerTags({
@@ -934,7 +934,8 @@ async function buildLinkListView(input: {
         MAX_PLAYER_NAME_CHARS,
       ),
     );
-    const weightValue = weightByTag.get(playerTag) ?? null;
+    const weightResolution = weightByTag.get(playerTag) ?? { weight: null, status: "unknown" };
+    const weightValue = weightResolution.weight;
     const inactivityRow = inactivityByTag.get(playerTag) ?? null;
     const inactivityDays = inactivityDaysByTag.get(playerTag) ?? null;
     const homeAnalyticsRow = homeAnalyticsByTag.get(playerTag) ?? null;
@@ -972,7 +973,7 @@ async function buildLinkListView(input: {
           ),
         )
       : sanitizeInlineCodeCell(WEIGHT_PLACEHOLDER);
-    const weightLabel = sanitizeInlineCodeCell(formatCompactWeightK(weightValue));
+    const weightLabel = sanitizeInlineCodeCell(weightValue === null ? "?" : `${weightResolution.status === "current" ? "" : "~"}${formatCompactWeightK(weightValue)}`);
     const compoMember = compoMemberByTag.get(playerTag);
     const compoLabel = sanitizeInlineCodeCell(
       formatLinkListCompoLabel({
@@ -1039,6 +1040,7 @@ async function buildLinkListView(input: {
           linkedStatusMarkerOverride: isLinked
             ? repBadgeTokensByTag.get(playerTag)?.[0] ?? null
             : null,
+          clanRole: member.role,
         rightMarker: fillerTagSet.has(playerTag) ? "\u{1F9CD}" : null,
         isLinked,
       },
@@ -2139,6 +2141,17 @@ function canAdminBypass(interaction: ChatInputCommandInteraction): boolean {
   );
 }
 
+const IMPORT_CONFLICT_TAG_LIMIT = 20;
+
+/** Purpose: name conflicting tags without exceeding the Discord message limit. */
+function formatImportConflictTags(tags: readonly string[]): string[] {
+  if (tags.length === 0) return [];
+  const hidden = tags.length - IMPORT_CONFLICT_TAG_LIMIT;
+  return [
+    `conflicting tags: ${tags.slice(0, IMPORT_CONFLICT_TAG_LIMIT).join(", ")}${hidden > 0 ? ` (+${hidden} more)` : ""}`,
+  ];
+}
+
 async function canUseAdminCreateOverride(
   interaction: ChatInputCommandInteraction,
 ): Promise<boolean> {
@@ -2583,6 +2596,8 @@ export const Link: Command = {
           `rows missing Tag, ID, or Username skipped: ${result.missingRequiredCount}`,
           `invalid tags skipped: ${result.invalidTagCount}`,
           `invalid discord ids skipped: ${result.invalidDiscordUserIdCount}`,
+          `conflicting links left unchanged: ${result.conflictCount}`,
+          ...formatImportConflictTags(result.conflictTags),
         ].join("\n"),
       );
       return;
