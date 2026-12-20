@@ -9,6 +9,6 @@ Adapted from P-Stack `create-verification-skill` in [cursor/plugins at 65f7ce60]
 | Feature map of 3-5 features | One scenario, no map | Pilot; grows with actual work |
 | Doctor step | The harness's server identity check | Already exists and fails closed |
 | May add missing scaffolding | No edits; report BLOCKED | Verification only |
-| Keep evidence after cleanup | `verify-dusk-evidence/*.log` (git-ignored) | Same rule; local only |
+| Keep evidence after cleanup | `verify-evidence/*.log` (git-ignored) | Same rule; local only |
 
 Explicit invocation only: `agents/openai.yaml` for Codex, `disable-model-invocation` for Claude Code.

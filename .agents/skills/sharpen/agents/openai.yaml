@@ -1,0 +1,5 @@
+interface:
+  display_name: "sharpen"
+  short_description: "Source-pinned sharpen guidance"
+policy:
+  allow_implicit_invocation: false
