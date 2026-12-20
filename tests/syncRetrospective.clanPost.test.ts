@@ -67,6 +67,7 @@ function makeWorld() {
     scoped: [] as any[],
     snapshots: [] as any[],
     lookups: [] as any[],
+    baseSwapTracked: [] as any[],
   };
   const syncEvent = {
     ...model(data.events),
@@ -111,6 +112,7 @@ function makeWorld() {
     warLookup: {
       findUnique: vi.fn(async ({ where }: any) => data.lookups.find((row) => row.warId === where.warId) ?? null),
     },
+    trackedMessage: model(data.baseSwapTracked),
     trackedClan: {
       findUnique: vi.fn(async ({ where }: any) => data.tracked.find((row) => row.tag === where.tag) ?? null),
     },
@@ -291,6 +293,32 @@ describe("per-clan sync retrospective delivery", () => {
     world.data.participation.splice(0, 1);
     await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 1, waiting: 1 });
     expect(world.alpha.send).not.toHaveBeenCalled();
+  });
+
+  it("waits for the base-swap reaction window before posting, then retries once with persisted evidence", async () => {
+    const world = makeWorld();
+    const post = {
+      id: "swap-a", guildId: GUILD, clanTag: ALPHA, featureType: "FWA_BASE_SWAP", status: "ACTIVE",
+      messageId: "swap-a", referenceId: null, createdAt: new Date(warStart.getTime() - 60_000), expiresAt: new Date(now.getTime() + 60_000),
+      metadata: {
+        clanKind: "FWA", clanName: "Alpha", createdByUserId: "rep", createdAtIso: new Date(warStart.getTime() - 60_000).toISOString(),
+        warId: "game-a", warStartTimeIso: warStart.toISOString(), opponentTag: "#2PQ",
+        entries: [{ position: 1, playerTag: "#PY", playerName: "Alpha Member", discordUserId: "100", townhallLevel: 16, section: "war_bases", acknowledged: false }],
+      },
+    };
+    world.data.baseSwapTracked.push(post);
+    await expect(world.service().runCycle(now)).resolves.toMatchObject({ waiting: 1, delivered: 1 });
+    expect(world.alpha.send).not.toHaveBeenCalled();
+    expect(world.data.events.some((row) => row.clanTag === ALPHA)).toBe(false);
+
+    post.status = "EXPIRED";
+    post.expiresAt = new Date(now.getTime() - 1);
+    const afterExpiry = new Date(now.getTime() + 1);
+    await expect(world.service().runCycle(afterExpiry)).resolves.toMatchObject({ delivered: 1, failed: 0 });
+    expect(fieldText(world.alpha)).toContain("Base-swap follow-up");
+    expect(fieldText(world.alpha)).toContain("<@100>");
+    await world.service().runCycle(new Date(afterExpiry.getTime() + 60_000));
+    expect(world.alpha.send).toHaveBeenCalledTimes(1);
   });
 });
 

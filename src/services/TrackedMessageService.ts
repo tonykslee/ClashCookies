@@ -49,6 +49,8 @@ export type FwaBaseSwapTrackedMetadata = {
   opponentTag?: string | null;
   clanRoleId?: string | null;
   pingRoleId?: string | null;
+  /** Discord users who were pinged in the immediately preceding clan war and again here. */
+  repeatPingUserIds?: string[];
   swapReminder: boolean;
   renderVariant?: "single" | "split_part_1" | "split_part_2";
   phaseTimingLine?: string | null;
@@ -1421,6 +1423,9 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
   const opponentTag = normalizeChecklistClanTag(String(value.opponentTag ?? "")) || null;
   const clanRoleId = String(value.clanRoleId ?? "").trim() || null;
   const pingRoleId = String(value.pingRoleId ?? "").trim() || null;
+  const repeatPingUserIds = Array.isArray(value.repeatPingUserIds)
+    ? [...new Set(value.repeatPingUserIds.map((id: unknown) => String(id ?? "").trim()).filter((id: string) => /^\d+$/.test(id)))]
+    : [];
   const entries = value.entries
     .map((entry) => {
       if (!isObject(entry)) return null;
@@ -1491,6 +1496,7 @@ export function parseFwaBaseSwapMetadata(value: unknown): FwaBaseSwapTrackedMeta
     ...(Object.prototype.hasOwnProperty.call(value, "opponentTag") ? { opponentTag } : {}),
     clanRoleId,
     pingRoleId,
+    repeatPingUserIds,
     renderVariant,
     phaseTimingLine: phaseTimingLineRaw || null,
     alertEmoji: alertEmojiRaw || null,
@@ -3966,14 +3972,6 @@ export class TrackedMessageService {
         : [tracked];
     const rowsToUpdate = relatedRows.length > 0 ? relatedRows : [tracked];
 
-    const mentionUserIds = [
-      ...new Set(
-        metadata.entries.flatMap((entry) =>
-          entry.discordUserId ? [entry.discordUserId] : [],
-        ),
-      ),
-    ];
-
     for (const row of rowsToUpdate) {
       const rowMetadataRaw = parseFwaBaseSwapMetadata(row.metadata);
       if (!rowMetadataRaw) continue;
@@ -3993,9 +3991,8 @@ export class TrackedMessageService {
       if (!editTarget) continue;
       await editTarget.edit({
         content: params.render(rowMetadata),
-        allowedMentions: {
-          users: mentionUserIds,
-        },
+        // The post was already pinged when first published; edits must never notify everyone again.
+        allowedMentions: { users: [] },
       });
     }
 

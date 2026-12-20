@@ -1468,11 +1468,24 @@ describe("FWA base-swap layout links", () => {
     expect(changed).toBe(true);
     const editPayload = message.edit.mock.calls[0]?.[0];
     expect(String(editPayload.content)).toContain("## 48 / 50 war bases");
+    expect(editPayload.allowedMentions).toEqual({ users: [] });
     expect(
       String(editPayload.content)
         .split("\n")
         .filter((line) => line.includes(` - ${FWA_BASE_SWAP_ACK_EMOJI}`)),
     ).toHaveLength(3);
+  });
+
+  it("shows a repeat-ping warning only beside the same persisted Discord recipient", () => {
+    const content = renderFwaBaseSwapAnnouncementForTest({
+      repeatPingUserIds: ["100"],
+      entries: [
+        buildEntry({ position: 1, playerTag: "#AAA111", playerName: "Alpha", section: "war_bases", discordUserId: "100" }),
+        buildEntry({ position: 2, playerTag: "#BBB222", playerName: "Bravo", section: "war_bases", discordUserId: "200" }),
+      ],
+    });
+    expect(content).toContain("Alpha - ⚠️ Repeat ping");
+    expect(content).not.toContain("Bravo - ⚠️ Repeat ping");
   });
 
   it("keeps the main announcement free of swap-back reminder content when swap-reminder is enabled", () => {
@@ -1759,7 +1772,7 @@ describe("FWA base-swap layout links", () => {
     expect(changed).toBe(true);
     expect(message.edit).toHaveBeenCalledTimes(1);
     const editPayload = message.edit.mock.calls[0]?.[0];
-    expect(editPayload.allowedMentions.users).toEqual(["reactor-1"]);
+    expect(editPayload.allowedMentions.users).toEqual([]);
   });
 
   it("keeps rerenders on the main announcement without re-allowing role pings", async () => {
@@ -1810,7 +1823,7 @@ describe("FWA base-swap layout links", () => {
     const editPayload = message.edit.mock.calls[0]?.[0];
     expect(String(editPayload.content)).not.toContain("# Swap to WAR Bases");
     expect(String(editPayload.content)).not.toContain("<@&123456789012345678>");
-    expect(editPayload.allowedMentions.users).toEqual(["reactor-1"]);
+    expect(editPayload.allowedMentions.users).toEqual([]);
     expect(editPayload.allowedMentions.roles).toBeUndefined();
   });
 
