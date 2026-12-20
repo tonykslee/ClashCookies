@@ -7,6 +7,7 @@ import { SettingsService } from "./SettingsService";
 import { playerCurrentService } from "./PlayerCurrentService";
 import { buildFwaWeightPageUrl } from "./FwaWeightCatalogService";
 import { normalizeTag, normalizeTagBare } from "./war-events/core";
+import { normalizeClashTagInput } from "../helper/clashTag";
 import { getConfiguredClanMembersCadenceMinutes, getHomeRosterCoverage } from "./HomeRosterService";
 import { FwaFeedSyncStateService } from "./fwa-feeds/FwaFeedSyncStateService";
 import type { CoCService } from "./CoCService";
@@ -120,9 +121,9 @@ export type DeferRoutingConfigUpdate = {
 
 /** Purpose: normalize player tags to an uppercase #TAG shape. */
 export function normalizePlayerTag(input: string): string {
-  const raw = String(input ?? "").trim().toUpperCase().replace(/^#/, "");
-  if (!raw) return "";
-  if (!/^[PYLQGRJCUV0289]+$/.test(raw)) return "";
+  const canonical = normalizeClashTagInput(input);
+  const raw = canonical.replace(/^#/, "");
+  if (!raw || !/^[PYLQGRJCUV0289]+$/.test(raw)) return "";
   return `#${raw}`;
 }
 
