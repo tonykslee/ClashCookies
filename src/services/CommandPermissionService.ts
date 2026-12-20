@@ -611,6 +611,7 @@ function getPermissionManagementTargets(commandName: string): string[] {
 export function getPermissionTargetPrefixesForCommand(
   commandName: string,
 ): string[] {
+  if (commandName === "find-clan") return ["compo:place"];
   return [commandName];
 }
 
@@ -660,6 +661,7 @@ export function getCommandTargetsFromInteraction(
   interaction: ChatInputCommandInteraction,
 ): string[] {
   const command = interaction.commandName;
+  if (command === "find-clan") return getPermissionTargetPrefixesForCommand(command);
   const group = interaction.options.getSubcommandGroup(false);
   const sub = interaction.options.getSubcommand(false);
 

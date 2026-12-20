@@ -359,6 +359,16 @@ describe("command coverage", () => {
     ).toBe(true);
   });
 
+  it("registers /find-clan as a documented staff alias for the placement command", () => {
+    const alias = Commands.find((command) => command.name === "find-clan");
+    expect(alias?.options).toEqual([
+      expect.objectContaining({ name: "weight", required: true }),
+    ]);
+    expect(docsCommandNames()).toContain("find-clan");
+    expect(helpEmbedText("find-clan")).toContain("same permission policy");
+    expect(hasPermissionTargetForCommand("compo:place")).toBe(true);
+  });
+
   it("registers optional visibility choices on /compo state", () => {
     const compo = Commands.find((command) => command.name === "compo");
     const state = (compo?.options ?? []).find((option) => option.name === "state") as any;
