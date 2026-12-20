@@ -8,6 +8,7 @@ const prismaMock = vi.hoisted(() => ({
 
 const autoPostMock = vi.hoisted(() => ({
   postForSyncTrackedMessage: vi.fn(),
+  postPreparationCountdownForSync: vi.fn(),
 }));
 
 const pollingModeMock = vi.hoisted(() => ({
@@ -103,6 +104,7 @@ describe("FwaMatchChecklistAutoPostSchedulerService", () => {
       seen.add(resultKey);
       return { posted: 1, skipped: 0, failed: 0 };
     });
+    autoPostMock.postPreparationCountdownForSync.mockResolvedValue({ posted: 0, skipped: 1, failed: 0 });
   });
 
   it("posts nothing before sync+1m", async () => {
@@ -130,9 +132,10 @@ describe("FwaMatchChecklistAutoPostSchedulerService", () => {
         }),
       }),
     );
+    expect(autoPostMock.postPreparationCountdownForSync).not.toHaveBeenCalled();
 
     const basesCounts = await scheduler.runCycle(new Date("2026-05-13T00:02:00.000Z").getTime());
-    expect(basesCounts).toEqual({ evaluated: 1, due: 2, posted: 1, skipped: 1, failed: 0 });
+    expect(basesCounts).toEqual({ evaluated: 1, due: 2, posted: 1, skipped: 2, failed: 0 });
     expect(autoPostMock.postForSyncTrackedMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         viewType: "Bases",
@@ -140,6 +143,12 @@ describe("FwaMatchChecklistAutoPostSchedulerService", () => {
           messageId: "sync-message-1",
           fallbackExpiresAt: SYNC_FALLBACK_EXPIRES_AT,
         }),
+      }),
+    );
+    expect(autoPostMock.postPreparationCountdownForSync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tracked: expect.objectContaining({ messageId: "sync-message-1" }),
+        context: expect.any(Object),
       }),
     );
   });
@@ -169,7 +178,7 @@ describe("FwaMatchChecklistAutoPostSchedulerService", () => {
     await scheduler.runCycle(new Date("2026-05-13T00:02:00.000Z").getTime());
     const duplicateCounts = await scheduler.runCycle(new Date("2026-05-13T00:02:00.000Z").getTime());
 
-    expect(duplicateCounts).toEqual({ evaluated: 1, due: 2, posted: 0, skipped: 2, failed: 0 });
+    expect(duplicateCounts).toEqual({ evaluated: 1, due: 2, posted: 0, skipped: 3, failed: 0 });
   });
 
   it("holds posts whose sync row was read before reconciliation, then posts on a later cycle", async () => {

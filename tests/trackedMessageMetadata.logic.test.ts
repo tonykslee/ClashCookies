@@ -175,6 +175,23 @@ describe("tracked message metadata parsing", () => {
     });
   });
 
+  it("parses an empty-row prep countdown without treating it as a checklist", () => {
+    const parsed = parseFwaMatchChecklistMetadata({
+      kind: "prep_countdown",
+      createdByUserId: "system",
+      createdAtIso: "2026-05-13T00:00:00.000Z",
+      rows: [],
+      preparationCountdownAtIso: "2026-05-14T06:00:00.000Z",
+      preparationCountdownSourceClanTag: "#TWO",
+    });
+    expect(parsed).toMatchObject({
+      kind: "prep_countdown",
+      rows: [],
+      preparationCountdownAtIso: "2026-05-14T06:00:00.000Z",
+      preparationCountdownSourceClanTag: "TWO",
+    });
+  });
+
   it("builds scoped checklist keys and loads only matching persisted state", async () => {
     const contextA = buildFwaMatchChecklistRowContextKey({
       clanTag: "RR",

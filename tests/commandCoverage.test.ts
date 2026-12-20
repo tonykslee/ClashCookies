@@ -153,7 +153,7 @@ describe("command coverage", () => {
     expect(fwaHelpText).toContain("/fwa match-checklist");
     expect(fwaHelpText).not.toContain("checklist:true");
     expect(normalized).toContain("default is `type:mail`");
-    expect(normalized).toContain("public mail checklist posts are auto-pinned");
+    expect(normalized).toContain("public mail checklist posts include a refresh button");
     expect(normalized).toContain("persistent reaction-driven mail checklist");
     expect(normalized).toContain("type:bases");
     expect(normalized).toContain("reaction-driven bases checklist");
@@ -165,6 +165,10 @@ describe("command coverage", () => {
     expect(normalized).toContain("checked:true|false");
     expect(normalized).toContain("can be refreshed to rebuild the current match state");
     expect(normalized).toContain("active sync scheduler posts mail at sync+1m and bases at sync+2m");
+    expect(normalized).toContain("scheduled public checklists are not pinned");
+    expect(normalized).toContain("separate unpinned `approximate preparation time remaining` message after bases");
+    expect(normalized).toContain("earliest identity-checked current-sync fwa preparation end");
+    expect(normalized).toContain("timing is unavailable or expired");
     expect(normalized).toContain("snapshot-only");
   });
 

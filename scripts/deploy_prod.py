@@ -83,6 +83,10 @@ RELEASE_SLOT_NAME = ".release-in-flight"
 RELEASE_HISTORY_NAME = ".release-history"
 RELEASE_SLOT_HOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64} [0-9a-f]{40}")
 BACKUP_MAX_AGE_SECONDS = 26 * 3600
+BACKUP_SUCCESS_RECEIPT_PATH = "/var/lib/clashcookies-backup-receipts/deploy-success.json"
+BACKUP_SUCCESS_RECEIPT_ABSENT = "CC_BACKUP_SUCCESS_RECEIPT_ABSENT"
+BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS = 20 * 60
+BACKUP_SUCCESS_RECEIPT_MAX_RUN_SECONDS = 15 * 60
 BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp"
 READ_ONLY_SSH_RETRIES = 2
 READ_ONLY_SSH_RETRY_DELAYS_SECONDS = (1.0, 2.0)
@@ -1946,6 +1950,7 @@ sys.path.insert(0, os.environ["CC_RECEIVER_MODULE_ROOT"])
 import durable_activation_transaction as activation
 import durable_artifact_retention as retention
 import immutable_runtime_lifecycle as lifecycle
+import migration_compatibility as migrations
 import production_wrapper_immutable_runtime as wrapper
 
 tx, config, stack, identity, _envelope, store = wrapper._transaction("activate", require_inherited_lock=False)
@@ -1955,11 +1960,19 @@ try:
     metadata_sha = os.environ["CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256"]
     tx.verify_prepared_candidate(identity_sha, metadata_sha)
     plan = wrapper._migration_plan(tx, identity_sha, metadata_sha, env_file=config.env_file, docker=lifecycle.DockerClient(), network=config.network)
+    prepared = tx.verify_prepared_candidate(identity_sha, metadata_sha)
+    runtime_root = prepared.preparation_path.parent / "runtime"
+    docker = lifecycle.DockerClient()
+    _, inspector = migrations.docker_command_runner(docker_run=docker.run, image=str(tx._candidate(identity_sha)[0]["image"]), network=config.network, runtime_root=runtime_root, env_file=config.env_file, operation_id=f"backup-identity-{identity_sha[:16]}")
+    observed_database = migrations.inspect_database(runtime_root, config.env_file, timeout_seconds=30.0, inspector=inspector)
+    if observed_database.identity_sha256 != plan.get("database_identity_sha256"):
+        raise SystemExit("database identity changed during receiver binding inspection")
+    database_observation_sha256 = migrations.database_observation_identity(observed_database.server)
     state = store.load()
     active = state.get("active_release")
     rollback = active or retention.LEGACY_BASELINE_ID
     binding = activation.activation_binding(operation_id=os.environ["CC_IMMUTABLE_RUNTIME_OPERATION_ID"], retry_key=os.environ["CC_IMMUTABLE_RUNTIME_RETRY_KEY"], candidate_release=identity_sha, preparation_metadata_sha256=metadata_sha, incumbent_release=active, previous_known_good_release=state.get("previous_known_good_release"), rollback_target=rollback, expected_pointer_generation=state["pointer_generation"], destination=str(tx.prepared_root), execution_mode="operational", migration=plan)
-    print(json.dumps({"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "state": {"pointerGeneration": state["pointer_generation"], "activeRelease": active, "previousKnownGoodRelease": state.get("previous_known_good_release"), "rollbackTarget": rollback}}, sort_keys=True))
+    print(json.dumps({"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseObservationSha256": database_observation_sha256, "state": {"pointerGeneration": state["pointer_generation"], "activeRelease": active, "previousKnownGoodRelease": state.get("previous_known_good_release"), "rollbackTarget": rollback}}, sort_keys=True))
 finally:
     stack.close()
 '''
@@ -1994,7 +2007,7 @@ def _probe_binding(config: DeployConfig, candidate: dict[str, Any], operation_id
         value = json.loads(result.stdout)
     except json.JSONDecodeError:
         _fail("receiver binding inspection returned malformed evidence", EXIT_RECONCILIATION)
-    _require(isinstance(value, dict) and isinstance(value.get("binding"), dict) and isinstance(value.get("bindingDigest"), str), "receiver binding inspection is incomplete", EXIT_RECONCILIATION)
+    _require(isinstance(value, dict) and isinstance(value.get("binding"), dict) and isinstance(value.get("bindingDigest"), str) and SHA256_RE.fullmatch(str(value.get("databaseObservationSha256", ""))) is not None, "receiver binding inspection is incomplete", EXIT_RECONCILIATION)
     _require(activation.activation_binding_digest(value["binding"]) == value["bindingDigest"], "receiver binding digest failed local canonical revalidation", EXIT_RECONCILIATION)
     return value
 
@@ -2648,7 +2661,7 @@ def _prepare_automatic_custody(config: DeployConfig, runner: Runner) -> None:
     path.chmod(0o600)
 
 
-def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
+def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datetime | None = None, require_timer: bool = True) -> dict[str, str]:
     """Read and validate one bounded, receiver-reported backup run snapshot."""
     args = _ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS)
     args.append(BACKUP_UNIT_STATUS_COMMAND)
@@ -2661,7 +2674,8 @@ def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datet
     sections = [dict(line.split("=", 1) for line in part.splitlines() if "=" in line) for part in result.stdout.split("---")]
     _require(len(sections) == 2, "production backup unit evidence is malformed", EXIT_AUTHORIZATION)
     timer, service = sections
-    _require(timer.get("ActiveState") == "active" and timer.get("UnitFileState") == "enabled", "production backup timer is not active and enabled", EXIT_AUTHORIZATION)
+    if require_timer:
+        _require(timer.get("ActiveState") == "active" and timer.get("UnitFileState") == "enabled", "production backup timer is not active and enabled", EXIT_AUTHORIZATION)
     _require(service.get("ActiveState") == "inactive" and service.get("Result") == "success" and service.get("ExecMainStatus") == "0", "the last production backup run did not finish successfully, or one is running", EXIT_AUTHORIZATION)
     times = []
     for name in ("ExecMainStartTimestamp", "ExecMainExitTimestamp"):
@@ -2672,6 +2686,119 @@ def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datet
     age = ((now or datetime.now(timezone.utc)) - finished).total_seconds()
     _require(started <= finished and -300 <= age <= BACKUP_MAX_AGE_SECONDS, "the last successful production backup is too old or contradictory", EXIT_AUTHORIZATION)
     return {"startedAt": started.isoformat().replace("+00:00", "Z"), "finishedAt": finished.isoformat().replace("+00:00", "Z")}
+
+
+def _read_backup_success_receipt(config: DeployConfig, runner: Runner, *, now: datetime | None = None, allow_missing: bool = False, max_age_seconds: int | None = BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS) -> dict[str, Any] | None:
+    """Read the fixed receipt with remote and local bounds; only ENOENT is bootstrap absence."""
+    read_script = f'''import os, stat, sys
+path = {BACKUP_SUCCESS_RECEIPT_PATH!r}
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    sys.stdout.write({(BACKUP_SUCCESS_RECEIPT_ABSENT + chr(10))!r})
+    sys.exit(0)
+try:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > 4096:
+        sys.exit(73)
+    chunks = []
+    remaining = 4097
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > 4096 or len(data) != info.st_size:
+        sys.exit(74)
+    sys.stdout.buffer.write(data)
+finally:
+    os.close(fd)
+'''
+    command = f"python3 -c {shlex.quote(read_script)}"
+    result = _run_read_only_ssh_with_retries(lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), command], cwd=config.repository_root, timeout=60, input_text=""), label="backup success receipt inspection")
+    _require(result.returncode == 0, _safe_ssh_failure("backup success receipt inspection", result), EXIT_AUTHORIZATION)
+    raw = result.stdout
+    _require(isinstance(raw, str) and 0 < len(raw.encode("utf-8")) <= 4096, "receiver backup success receipt is missing or exceeds its bound", EXIT_AUTHORIZATION)
+    if raw == BACKUP_SUCCESS_RECEIPT_ABSENT + "\n":
+        _require(allow_missing, "receiver backup success receipt is missing; receiver backup runner is old or unprovisioned", EXIT_AUTHORIZATION)
+        return None
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            _require(key not in value, "receiver backup success receipt contains duplicate fields", EXIT_AUTHORIZATION)
+            value[key] = item
+        return value
+    try:
+        receipt = json.loads(raw, object_pairs_hook=unique_object)
+    except (ValueError, TypeError):
+        _fail("receiver backup success receipt is malformed", EXIT_AUTHORIZATION)
+    required = {"contract", "version", "receiptId", "completedAt", "backupId", "createdAt", "bytes", "sha256", "databaseIdentitySha256", "objects"}
+    _require(isinstance(receipt, dict) and required <= set(receipt) and set(receipt) <= required | {"invocationId"}, "receiver backup success receipt schema is unsupported", EXIT_AUTHORIZATION)
+    _require(receipt.get("contract") == "clashcookies.backup-success-receipt" and receipt.get("version") == 1, "receiver backup success receipt contract is unsupported", EXIT_AUTHORIZATION)
+    _require(re.fullmatch(r"[a-f0-9]{32}", str(receipt.get("receiptId"))) is not None and ("invocationId" not in receipt or re.fullmatch(r"[a-f0-9]{32}", str(receipt["invocationId"])) is not None), "receiver backup success receipt identity is malformed", EXIT_AUTHORIZATION)
+    backup_id = receipt.get("backupId")
+    _require(isinstance(backup_id, str) and re.fullmatch(r"[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+", backup_id) is not None, "receiver backup success receipt backup identity is malformed", EXIT_AUTHORIZATION)
+    _require(type(receipt.get("bytes")) is int and receipt["bytes"] > 0 and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("sha256"))) is not None and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("databaseIdentitySha256"))) is not None, "receiver backup success receipt digest evidence is malformed", EXIT_AUTHORIZATION)
+    timestamps = []
+    for name in ("createdAt", "completedAt"):
+        value = receipt.get(name)
+        _require(isinstance(value, str) and value.endswith("Z"), "receiver backup success receipt timestamp is malformed", EXIT_AUTHORIZATION)
+        try:
+            timestamps.append(datetime.fromisoformat(value[:-1] + "+00:00"))
+        except ValueError:
+            _fail("receiver backup success receipt timestamp is malformed", EXIT_AUTHORIZATION)
+    created, completed = timestamps
+    capture = datetime.strptime(backup_id[:18], "%Y%m%dT%H%M%S%f").replace(tzinfo=timezone.utc)
+    age = ((now or datetime.now(timezone.utc)) - completed).total_seconds()
+    duration = (completed - created).total_seconds()
+    _require(created == capture and created <= completed and 0 <= duration <= BACKUP_SUCCESS_RECEIPT_MAX_RUN_SECONDS and age >= -300, "receiver backup success receipt is stale or contradictory", EXIT_AUTHORIZATION)
+    if max_age_seconds is not None:
+        _require(age <= max_age_seconds, "receiver backup success receipt is too old for this run", EXIT_AUTHORIZATION)
+    objects = receipt.get("objects")
+    _require(isinstance(objects, list) and 1 <= len(objects) <= 3, "receiver backup success receipt object evidence is malformed", EXIT_AUTHORIZATION)
+    classes = set()
+    for item in objects:
+        _require(isinstance(item, dict) and set(item) == {"key", "retentionClass", "bytes", "sha256"}, "receiver backup success receipt object schema is unsupported", EXIT_AUTHORIZATION)
+        retention_class = item.get("retentionClass")
+        key = item.get("key")
+        capture_date = f"{backup_id[:4]}/{backup_id[4:6]}/{backup_id[6:8]}"
+        _require(retention_class in {"daily", "weekly", "monthly"} and retention_class not in classes and isinstance(key, str) and re.fullmatch(rf"clashcookies-prod/{retention_class}/{capture_date}/clashcookies-prod-{re.escape(backup_id)}\.dump\.age", key) is not None, "receiver backup success receipt object identity is malformed", EXIT_AUTHORIZATION)
+        _require(type(item.get("bytes")) is int and item["bytes"] == receipt["bytes"] and item.get("sha256") == receipt["sha256"], "receiver backup success receipt object digest is contradictory", EXIT_AUTHORIZATION)
+        classes.add(retention_class)
+    _require("daily" in classes, "receiver backup success receipt has no daily object", EXIT_AUTHORIZATION)
+    receipt = dict(receipt)
+    receipt["_createdAtUtc"] = created
+    receipt["_completedAtUtc"] = completed
+    return receipt
+
+
+def _run_migration_backup(config: DeployConfig, *, target_sha: str, operation_id: str, database_observation_sha256: str, runner: Runner) -> dict[str, str]:
+    """Run the one fixed systemd backup unit, then require its exact DB identity in protected B2 evidence."""
+    _require(GIT_SHA_RE.fullmatch(target_sha) is not None and REQUEST_ID_RE.fullmatch(operation_id) is not None, "migration backup release identity is malformed", EXIT_AUTHORIZATION)
+    _require(SHA256_RE.fullmatch(database_observation_sha256) is not None, "receiver database observation identity is unavailable", EXIT_AUTHORIZATION)
+    # A structurally valid old receipt is only a freshness baseline. Definitive
+    # ENOENT is allowed for first-run bootstrap; transport, permission, and parse
+    # failures remain refusals. The post-start receipt must always be fresh.
+    previous_receipt = _read_backup_success_receipt(config, runner, allow_missing=True, max_age_seconds=None)
+    # This starts a real backup. Never retry it: a lost acknowledgment may
+    # mean the unit is still active and must be reconciled by read-only state.
+    result = runner([*_ssh_args(config), "sudo -n /usr/bin/systemctl start clashcookies-backup.service"], cwd=config.repository_root, timeout=16 * 60, input_text="")
+    _require(result.returncode == 0, _safe_ssh_failure("fixed migration backup unit start", result), EXIT_AUTHORIZATION)
+    receipt = _read_backup_success_receipt(config, runner, allow_missing=True, max_age_seconds=BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS)
+    _require(receipt is not None, "receiver backup success receipt is missing after the fixed backup start", EXIT_AUTHORIZATION)
+    if previous_receipt is not None:
+        _require(receipt["receiptId"] != previous_receipt["receiptId"] and receipt["backupId"] != previous_receipt["backupId"], "migration backup success receipt was not refreshed by a new run", EXIT_AUTHORIZATION)
+        _require(receipt["_createdAtUtc"] >= previous_receipt["_completedAtUtc"] and receipt["_completedAtUtc"] > previous_receipt["_completedAtUtc"], "migration backup receipt timestamps did not advance from the previous successful run", EXIT_AUTHORIZATION)
+    _require(receipt["databaseIdentitySha256"] == database_observation_sha256, "migration backup receipt database identity does not match the prepared candidate", EXIT_AUTHORIZATION)
+    window = [receipt["createdAt"], receipt["completedAt"], database_observation_sha256, receipt["backupId"]]
+    verified = runner([str(config.local.get("node_executable", "node")), str(config.repository_root / "scripts" / "backup-freshness-monitor.js"), "--captured-between", *window], cwd=config.repository_root, timeout=90)
+    code = re.search(r"failure code=([a-z0-9_]+)", verified.stderr)
+    _require(verified.returncode == 0, "fresh encrypted off-host migration backup could not be verified: " + (code[1] if code else "monitor_failed"), EXIT_AUTHORIZATION)
+    match = re.search(r"success date=[0-9-]+ backupId=([A-Za-z0-9._-]+) bytes=([0-9]+) sha256=([a-f0-9]{64}) databaseIdentitySha256=([a-f0-9]{64}) objects=([0-9]+)", verified.stdout)
+    _require(match is not None and match[1] == receipt["backupId"] and int(match[2]) == receipt["bytes"] and match[3] == receipt["sha256"] and match[4] == database_observation_sha256 and int(match[5]) == 1, "off-host migration backup evidence is incomplete or mismatched", EXIT_AUTHORIZATION)
+    return {"startedAt": receipt["createdAt"], "finishedAt": receipt["completedAt"], "receiptId": receipt["receiptId"], "backupId": receipt["backupId"], "backupSha256": receipt["sha256"], "databaseObservationSha256": receipt["databaseIdentitySha256"], "bytes": str(receipt["bytes"]), "targetSha": target_sha, "operationId": operation_id}
 
 
 def _assert_backup_current(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
@@ -2898,9 +3025,10 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         _write_manifest(workspace, manifest)
         if automatic:
             dev_validation = _await_dev_validation(config, candidate, incumbent["sourceSha"], dev_validation, runner)
-            # The B2 listing can be slow. Verify it before taking the receiver marker,
-            # then re-read the exact receiver run under ownership before mutation.
-            backup_evidence = _assert_backup_current(config, runner)
+            # Code-only releases reuse the established freshness gate. A
+            # migration gets a new database-bound backup after receiver binding.
+            if not expectation["expected"]:
+                backup_evidence = _assert_backup_current(config, runner)
         else:
             timings.stop()
             approve(_release_confirmation_prompt(candidate["targetSha"], expectation, dev_validation), "owner declined the release confirmation; nothing was changed on the receiver")
@@ -2916,8 +3044,13 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         owned_policy = _receiver_policy_preflight(config, candidate, runner)
         policy_evidence = {**owned_policy, "exactRevisionUpdatePlan": policy_evidence["exactRevisionUpdatePlan"]}
         if automatic:
-            _require(backup_evidence is not None, "pre-lock backup evidence is unavailable", EXIT_AUTHORIZATION)
-            manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, backup_evidence, runner), "confirmedAt": _now_stamp()}
+            if expectation["expected"]:
+                for name in ("database_headroom_bytes", "host_headroom_bytes"):
+                    _require(type(config.receiver.get(name)) is int and config.receiver[name] > 0, f"receiver.{name} is required for automatic migration release", EXIT_AUTHORIZATION)
+                _assert_host_admission(config, candidate, runner)
+                manifest["releaseConfirmation"] = {"status": "MIGRATION_BACKUP_PENDING", "targetSha": candidate["targetSha"], "migration": expectation}
+            else:
+                manifest["releaseConfirmation"] = {"status": "AUTOMATIC_GATES_PASSED", **_automatic_gates(config, candidate, expectation, backup_evidence, runner), "confirmedAt": _now_stamp()}
             _write_manifest(workspace, manifest)
         delivery_envelope = _prepare_authorization(
             provenance,
@@ -3030,8 +3163,23 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         _mark_reconciliation(workspace, manifest, "receiver binding does not match the preflight incumbent or omits the migration plan")
         _fail("receiver binding does not match the preflight incumbent or omits the migration plan; activation was not authorized", EXIT_RECONCILIATION)
     if automatic and migration["required"]:
-        _mark_reconciliation(workspace, manifest, "receiver binding requires a migration; automatic release cannot authorize it")
-        _fail("receiver binding requires a database migration; activation was not authorized", EXIT_RECONCILIATION)
+        if not _migration_is_covered(migration, expectation):
+            _mark_reconciliation(workspace, manifest, "receiver binding requires a migration outside the exact reviewed candidate expectation")
+            _fail("receiver binding requires a migration outside the exact candidate expectation; activation was not authorized", EXIT_RECONCILIATION)
+        try:
+            migration_backup = _run_migration_backup(config, target_sha=candidate["targetSha"], operation_id=operation_id, database_observation_sha256=binding_result["databaseObservationSha256"], runner=runner)
+        except (DeployProdError, OSError, ValueError, KeyError) as error:
+            _mark_reconciliation(workspace, manifest, "migration backup was not verified; activation remains unauthorized")
+            _fail(f"migration backup was not verified; activation was not authorized: {error}", EXIT_RECONCILIATION)
+        manifest["releaseConfirmation"] = {"status": "AUTOMATIC_MIGRATION_BACKUP_VERIFIED", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "activationBindingSha256": binding_digest, "databaseIdentitySha256": migration.get("database_identity_sha256"), "backup": migration_backup, "confirmedAt": _now_stamp()}
+        _write_manifest(workspace, manifest)
+    elif automatic and expectation["expected"]:
+        # The candidate inventory and the receiver's prepared binding are two
+        # independently sourced views of the schema transition. A receiver
+        # claiming no migration cannot waive the backup gate for a candidate
+        # that introduced one: this may be stale or contradictory evidence.
+        _mark_reconciliation(workspace, manifest, "receiver binding contradicts the candidate migration expectation")
+        _fail("receiver binding says no migration is required for a migration-bearing candidate; activation was not authorized", EXIT_RECONCILIATION)
     if not _migration_is_covered(migration, expectation):
         timings.stop()
         approve("\nUNEXPECTED DATABASE MIGRATION: the receiver binding requires a migration that your release confirmation did not cover. Review the binding above and your backup evidence. Approve this migration and continue to activation? [y/N] ", "owner declined an unexpected database migration after preparation")
