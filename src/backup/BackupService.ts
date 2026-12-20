@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, fstatSync, readlinkSync } from "node:fs";
-import { lstat, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, open, readFile, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { request } from "node:https";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
 
 export const BACKUP_RETENTION_DAYS = {
@@ -66,6 +66,7 @@ export type BackupConfig = {
   deploymentLockOwnerUid: number;
   runnerSha256: string;
   serviceSha256: string;
+  successReceiptPath?: string;
   heartbeatUrl?: string;
   failureAlertUrl?: string;
 };
@@ -150,6 +151,7 @@ export type BackupDependencies = {
   admitResources?: () => Promise<void>;
   isInterrupted?: () => boolean;
   logger?: Pick<Console, "error" | "log">;
+  writeSuccessReceipt?: (result: BackupResult) => Promise<void>;
 };
 
 export type BackupObject = {
@@ -168,6 +170,73 @@ export type BackupResult = {
   databaseIdentitySha256: string;
   objects: BackupObject[];
 };
+
+type BackupSuccessReceipt = {
+  contract: "clashcookies.backup-success-receipt";
+  version: 1;
+  receiptId: string;
+  completedAt: string;
+  invocationId?: string;
+  backupId: string;
+  createdAt: string;
+  bytes: number;
+  sha256: string;
+  databaseIdentitySha256: string;
+  objects: Array<{ key: string; retentionClass: RetentionClass; bytes: number; sha256: string }>;
+};
+
+/** Atomically publishes bounded non-secret evidence after every protected object was verified. */
+async function writeBackupSuccessReceipt(path: string, result: BackupResult, completedAt: Date): Promise<void> {
+  if (!path.startsWith("/")) throw new Error("backup_success_receipt_path_invalid");
+  if (!/^[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+$/.test(result.backupId) || !Number.isSafeInteger(result.bytes) || result.bytes <= 0 || !/^[a-f0-9]{64}$/.test(result.sha256) || !/^[a-f0-9]{64}$/.test(result.databaseIdentitySha256) || result.objects.length < 1 || result.objects.length > 3) {
+    throw new Error("backup_success_receipt_evidence_invalid");
+  }
+  const createdAt = new Date(result.createdAt);
+  if (!Number.isFinite(createdAt.getTime()) || createdAt > completedAt) throw new Error("backup_success_receipt_timestamp_invalid");
+  const classes = new Set<RetentionClass>();
+  for (const object of result.objects) {
+    const datePath = result.backupId.slice(0, 8).replace(/(\d{4})(\d{2})(\d{2})/, "$1/$2/$3");
+    if (!(["daily", "weekly", "monthly"] as string[]).includes(object.retentionClass) || classes.has(object.retentionClass) || object.bytes !== result.bytes || object.sha256 !== result.sha256 || object.key !== `clashcookies-prod/${object.retentionClass}/${datePath}/clashcookies-prod-${result.backupId}.dump.age`) {
+      throw new Error("backup_success_receipt_object_invalid");
+    }
+    classes.add(object.retentionClass);
+  }
+  if (!classes.has("daily")) throw new Error("backup_success_receipt_daily_object_missing");
+  const invocationId = process.env.INVOCATION_ID || undefined;
+  if (invocationId !== undefined && !/^[a-f0-9]{32}$/.test(invocationId)) throw new Error("backup_success_receipt_invocation_invalid");
+  const receipt: BackupSuccessReceipt = {
+    contract: "clashcookies.backup-success-receipt",
+    version: 1,
+    receiptId: randomBytes(16).toString("hex"),
+    completedAt: completedAt.toISOString(),
+    ...(invocationId ? { invocationId } : {}),
+    backupId: result.backupId,
+    createdAt: result.createdAt,
+    bytes: result.bytes,
+    sha256: result.sha256,
+    databaseIdentitySha256: result.databaseIdentitySha256,
+    objects: result.objects.map(({ key, retentionClass, bytes, sha256 }) => ({ key, retentionClass, bytes, sha256 })),
+  };
+  const serialized = `${JSON.stringify(receipt)}\n`;
+  if (Buffer.byteLength(serialized, "utf8") > 4096) throw new Error("backup_success_receipt_too_large");
+  const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  let file: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    file = await open(temporary, "wx", 0o640);
+    await file.writeFile(serialized, "utf8");
+    await file.chmod(0o640);
+    await file.sync();
+    await file.close();
+    file = undefined;
+    await rename(temporary, path);
+    const directory = await open(dirname(path), "r");
+    try { await directory.sync(); } finally { await directory.close(); }
+  } catch (error) {
+    if (file) await file.close().catch(() => undefined);
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
 
 type BackupStage = "database_dump" | "age_encryption" | "daily_object" | "weekly_object" | "monthly_object" | "success_notification";
 type BackupError = Error & {
@@ -293,6 +362,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
     deploymentLockOwnerUid,
     runnerSha256,
     serviceSha256,
+    successReceiptPath: "/var/lib/clashcookies-backup-receipts/deploy-success.json",
     heartbeatUrl: env.BACKUP_HEARTBEAT_URL?.trim() || undefined,
     failureAlertUrl: env.BACKUP_FAILURE_ALERT_URL?.trim() || undefined,
   };
@@ -1037,7 +1107,12 @@ async function executeBackupOnce(
   }
   if (cleanupError) throw cleanupError;
   if (primaryError) throw primaryError;
-  return result as BackupResult;
+  if (!result) throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  assertCanContinue();
+  if (config.successReceiptPath) {
+    await (dependencies.writeSuccessReceipt ?? ((value) => writeBackupSuccessReceipt(config.successReceiptPath!, value, now())))(result);
+  }
+  return result;
 }
 
 /** Runs one encrypted dump upload with bounded admission/lock retries. */

@@ -83,7 +83,8 @@ RELEASE_SLOT_NAME = ".release-in-flight"
 RELEASE_HISTORY_NAME = ".release-history"
 RELEASE_SLOT_HOLDER_RE = re.compile(r"[A-Za-z0-9._-]{1,64} [0-9a-f]{40}")
 BACKUP_MAX_AGE_SECONDS = 26 * 3600
-BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp -p InvocationID"
+BACKUP_SUCCESS_RECEIPT_PATH = "/var/lib/clashcookies-backup-receipts/deploy-success.json"
+BACKUP_UNIT_STATUS_COMMAND = "set -eu; systemctl show clashcookies-backup.timer -p ActiveState -p UnitFileState; echo ---; systemctl show clashcookies-backup.service --timestamp=utc -p ActiveState -p Result -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp"
 READ_ONLY_SSH_RETRIES = 2
 READ_ONLY_SSH_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS = 10
@@ -2681,42 +2682,79 @@ def _read_backup_unit_status(config: DeployConfig, runner: Runner, *, now: datet
     started, finished = times
     age = ((now or datetime.now(timezone.utc)) - finished).total_seconds()
     _require(started <= finished and -300 <= age <= BACKUP_MAX_AGE_SECONDS, "the last successful production backup is too old or contradictory", EXIT_AUTHORIZATION)
-    invocation_id = service.get("InvocationID", "")
-    _require(invocation_id == "" or re.fullmatch(r"[a-f0-9]{32}", invocation_id) is not None, "the production host reports a malformed backup invocation identity", EXIT_AUTHORIZATION)
-    result = {"startedAt": started.isoformat().replace("+00:00", "Z"), "finishedAt": finished.isoformat().replace("+00:00", "Z")}
-    if invocation_id:
-        result["invocationId"] = invocation_id
-    return result
+    return {"startedAt": started.isoformat().replace("+00:00", "Z"), "finishedAt": finished.isoformat().replace("+00:00", "Z")}
 
 
-def _read_backup_invocation_id(config: DeployConfig, runner: Runner) -> str:
-    result = _run_read_only_ssh_with_retries(lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), "systemctl show clashcookies-backup.service -p InvocationID"], cwd=config.repository_root, timeout=60, input_text=""), label="backup invocation identity inspection")
-    _require(result.returncode == 0, _safe_ssh_failure("backup invocation identity inspection", result), EXIT_RECONCILIATION)
-    value = result.stdout.strip()
-    _require(value == "InvocationID=" or re.fullmatch(r"InvocationID=[a-f0-9]{32}", value) is not None, "receiver backup invocation identity is malformed", EXIT_AUTHORIZATION)
-    return value.removeprefix("InvocationID=")
+def _read_backup_success_receipt(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, Any]:
+    """Read the fixed service-owned, deploy-readable, bounded success receipt."""
+    command = f"cat -- {BACKUP_SUCCESS_RECEIPT_PATH}"
+    result = _run_read_only_ssh_with_retries(lambda: runner([*_ssh_args(config, connect_timeout_seconds=READ_ONLY_SSH_CONNECT_TIMEOUT_SECONDS), command], cwd=config.repository_root, timeout=60, input_text=""), label="backup success receipt inspection")
+    _require(result.returncode == 0, _safe_ssh_failure("backup success receipt inspection", result), EXIT_AUTHORIZATION)
+    raw = result.stdout
+    _require(isinstance(raw, str) and 0 < len(raw.encode("utf-8")) <= 4096, "receiver backup success receipt is missing or exceeds its bound", EXIT_AUTHORIZATION)
+    def unique_object(pairs):
+        value = {}
+        for key, item in pairs:
+            _require(key not in value, "receiver backup success receipt contains duplicate fields", EXIT_AUTHORIZATION)
+            value[key] = item
+        return value
+    try:
+        receipt = json.loads(raw, object_pairs_hook=unique_object)
+    except (ValueError, TypeError):
+        _fail("receiver backup success receipt is malformed", EXIT_AUTHORIZATION)
+    required = {"contract", "version", "receiptId", "completedAt", "backupId", "createdAt", "bytes", "sha256", "databaseIdentitySha256", "objects"}
+    _require(isinstance(receipt, dict) and required <= set(receipt) and set(receipt) <= required | {"invocationId"}, "receiver backup success receipt schema is unsupported", EXIT_AUTHORIZATION)
+    _require(receipt.get("contract") == "clashcookies.backup-success-receipt" and receipt.get("version") == 1, "receiver backup success receipt contract is unsupported", EXIT_AUTHORIZATION)
+    _require(re.fullmatch(r"[a-f0-9]{32}", str(receipt.get("receiptId"))) is not None and ("invocationId" not in receipt or re.fullmatch(r"[a-f0-9]{32}", str(receipt["invocationId"])) is not None), "receiver backup success receipt identity is malformed", EXIT_AUTHORIZATION)
+    backup_id = receipt.get("backupId")
+    _require(isinstance(backup_id, str) and re.fullmatch(r"[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+", backup_id) is not None, "receiver backup success receipt backup identity is malformed", EXIT_AUTHORIZATION)
+    _require(type(receipt.get("bytes")) is int and receipt["bytes"] > 0 and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("sha256"))) is not None and re.fullmatch(r"[a-f0-9]{64}", str(receipt.get("databaseIdentitySha256"))) is not None, "receiver backup success receipt digest evidence is malformed", EXIT_AUTHORIZATION)
+    timestamps = []
+    for name in ("createdAt", "completedAt"):
+        value = receipt.get(name)
+        _require(isinstance(value, str) and value.endswith("Z"), "receiver backup success receipt timestamp is malformed", EXIT_AUTHORIZATION)
+        try:
+            timestamps.append(datetime.fromisoformat(value[:-1] + "+00:00"))
+        except ValueError:
+            _fail("receiver backup success receipt timestamp is malformed", EXIT_AUTHORIZATION)
+    created, completed = timestamps
+    capture = datetime.strptime(backup_id[:18], "%Y%m%dT%H%M%S%f").replace(tzinfo=timezone.utc)
+    age = ((now or datetime.now(timezone.utc)) - completed).total_seconds()
+    _require(created == capture and created <= completed and -300 <= age <= BACKUP_MAX_AGE_SECONDS, "receiver backup success receipt is stale or contradictory", EXIT_AUTHORIZATION)
+    objects = receipt.get("objects")
+    _require(isinstance(objects, list) and 1 <= len(objects) <= 3, "receiver backup success receipt object evidence is malformed", EXIT_AUTHORIZATION)
+    classes = set()
+    for item in objects:
+        _require(isinstance(item, dict) and set(item) == {"key", "retentionClass", "bytes", "sha256"}, "receiver backup success receipt object schema is unsupported", EXIT_AUTHORIZATION)
+        retention_class = item.get("retentionClass")
+        key = item.get("key")
+        capture_date = f"{backup_id[:4]}/{backup_id[4:6]}/{backup_id[6:8]}"
+        _require(retention_class in {"daily", "weekly", "monthly"} and retention_class not in classes and isinstance(key, str) and re.fullmatch(rf"clashcookies-prod/{retention_class}/{capture_date}/clashcookies-prod-{re.escape(backup_id)}\.dump\.age", key) is not None, "receiver backup success receipt object identity is malformed", EXIT_AUTHORIZATION)
+        _require(type(item.get("bytes")) is int and item["bytes"] == receipt["bytes"] and item.get("sha256") == receipt["sha256"], "receiver backup success receipt object digest is contradictory", EXIT_AUTHORIZATION)
+        classes.add(retention_class)
+    _require("daily" in classes, "receiver backup success receipt has no daily object", EXIT_AUTHORIZATION)
+    return receipt
 
 
 def _run_migration_backup(config: DeployConfig, *, target_sha: str, operation_id: str, database_observation_sha256: str, runner: Runner) -> dict[str, str]:
     """Run the one fixed systemd backup unit, then require its exact DB identity in protected B2 evidence."""
     _require(GIT_SHA_RE.fullmatch(target_sha) is not None and REQUEST_ID_RE.fullmatch(operation_id) is not None, "migration backup release identity is malformed", EXIT_AUTHORIZATION)
     _require(SHA256_RE.fullmatch(database_observation_sha256) is not None, "receiver database observation identity is unavailable", EXIT_AUTHORIZATION)
-    previous_invocation = _read_backup_invocation_id(config, runner)
+    previous_receipt = _read_backup_success_receipt(config, runner)
     # This starts a real backup. Never retry it: a lost acknowledgment may
     # mean the unit is still active and must be reconciled by read-only state.
     result = runner([*_ssh_args(config), "sudo -n /usr/bin/systemctl start clashcookies-backup.service"], cwd=config.repository_root, timeout=16 * 60, input_text="")
     _require(result.returncode == 0, _safe_ssh_failure("fixed migration backup unit start", result), EXIT_AUTHORIZATION)
-    evidence = _read_backup_unit_status(config, runner, require_timer=False)
-    _require(evidence["invocationId"] and evidence["invocationId"] != previous_invocation, "migration backup did not execute as a fresh receiver run", EXIT_AUTHORIZATION)
-    window = [evidence["startedAt"], evidence["finishedAt"], database_observation_sha256]
+    receipt = _read_backup_success_receipt(config, runner)
+    _require(receipt["receiptId"] != previous_receipt["receiptId"] and receipt["backupId"] != previous_receipt["backupId"], "migration backup success receipt was not refreshed by a new run", EXIT_AUTHORIZATION)
+    _require(receipt["databaseIdentitySha256"] == database_observation_sha256, "migration backup receipt database identity does not match the prepared candidate", EXIT_AUTHORIZATION)
+    window = [receipt["createdAt"], receipt["completedAt"], database_observation_sha256, receipt["backupId"]]
     verified = runner([str(config.local.get("node_executable", "node")), str(config.repository_root / "scripts" / "backup-freshness-monitor.js"), "--captured-between", *window], cwd=config.repository_root, timeout=90)
     code = re.search(r"failure code=([a-z0-9_]+)", verified.stderr)
     _require(verified.returncode == 0, "fresh encrypted off-host migration backup could not be verified: " + (code[1] if code else "monitor_failed"), EXIT_AUTHORIZATION)
-    match = re.search(r"success date=[0-9-]+ backupId=([A-Za-z0-9._-]+) sha256=([a-f0-9]{64}) databaseIdentitySha256=([a-f0-9]{64}) objects=([0-9]+)", verified.stdout)
-    _require(match is not None and match[3] == database_observation_sha256 and int(match[4]) >= 1, "off-host migration backup evidence is incomplete or mismatched", EXIT_AUTHORIZATION)
-    final_snapshot = _read_backup_unit_status(config, runner, require_timer=False)
-    _require(final_snapshot == evidence, "receiver backup run changed while its off-host object was verified", EXIT_AUTHORIZATION)
-    return {**evidence, "backupId": match[1], "backupSha256": match[2], "databaseObservationSha256": match[3], "targetSha": target_sha, "operationId": operation_id}
+    match = re.search(r"success date=[0-9-]+ backupId=([A-Za-z0-9._-]+) bytes=([0-9]+) sha256=([a-f0-9]{64}) databaseIdentitySha256=([a-f0-9]{64}) objects=([0-9]+)", verified.stdout)
+    _require(match is not None and match[1] == receipt["backupId"] and int(match[2]) == receipt["bytes"] and match[3] == receipt["sha256"] and match[4] == database_observation_sha256 and int(match[5]) == 1, "off-host migration backup evidence is incomplete or mismatched", EXIT_AUTHORIZATION)
+    return {"startedAt": receipt["createdAt"], "finishedAt": receipt["completedAt"], "receiptId": receipt["receiptId"], "backupId": receipt["backupId"], "backupSha256": receipt["sha256"], "databaseObservationSha256": receipt["databaseIdentitySha256"], "bytes": str(receipt["bytes"]), "targetSha": target_sha, "operationId": operation_id}
 
 
 def _assert_backup_current(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:

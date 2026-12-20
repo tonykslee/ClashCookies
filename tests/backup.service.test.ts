@@ -128,6 +128,7 @@ describe("loadBackupConfig", () => {
     expect(loadBackupConfig(configEnv).databaseService).toBe("backup");
     expect(loadBackupConfig(configEnv).pgDumpPath).toBe(configEnv.BACKUP_PG_DUMP_PATH);
     expect(loadBackupConfig(configEnv).b2Region).toBe("us-west-004");
+    expect(loadBackupConfig(configEnv).successReceiptPath).toBe("/var/lib/clashcookies-backup-receipts/deploy-success.json");
     const { AWS_DEFAULT_REGION: _omit, ...missingRegion } = configEnv;
     expect(() => loadBackupConfig(missingRegion)).toThrow("AWS_DEFAULT_REGION");
   });
@@ -204,6 +205,7 @@ describe("loadBackupConfig", () => {
     expect(systemdService).toContain("MemorySwapMax=64M");
     expect(systemdService).not.toContain("Restart=on-failure");
     expect(systemdService).toContain("ProtectHome=true");
+    expect(systemdService).toContain("ReadWritePaths=/var/lib/clashcookies-backup /var/lib/clashcookies-backup-receipts");
     expect(systemdService).toContain("OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock:fb027-deploy-lock:read-only");
   });
 
@@ -220,7 +222,7 @@ describe("loadBackupConfig", () => {
       .replace("WorkingDirectory=/opt/clashcookies", "WorkingDirectory=/tmp")
       .replace("ExecStart=/opt/clashcookies-node24/bin/node /opt/clashcookies/dist/scripts/backup.js", "ExecStart=/bin/true")
       .replace("OpenFile=/home/tilo/apps/clashcookies-prod-deploy.lock.flock", `OpenFile=${lockPath}`)
-      .replace("ReadWritePaths=/var/lib/clashcookies-backup", "ReadWritePaths=/tmp");
+      .replace("ReadWritePaths=/var/lib/clashcookies-backup /var/lib/clashcookies-backup-receipts", "ReadWritePaths=/tmp");
     await writeFile(unitPath, fixture);
     const result = spawnSync("/usr/bin/systemd-analyze", ["verify", unitPath], { encoding: "utf8" });
     expect(result.status, result.stderr || result.stdout).toBe(0);
@@ -229,6 +231,42 @@ describe("loadBackupConfig", () => {
 });
 
 describe("database-bound backup identity", () => {
+  it("atomically replaces the success receipt only after protected uploads and records the systemd invocation", async () => {
+    const directory = await makeDirectory();
+    const receiptPath = join(directory, "deploy-success.json");
+    await writeFile(receiptPath, "stale receipt\n", { mode: 0o640 });
+    const dependencies = makeDependencies(makeStore());
+    const originalInvocation = process.env.INVOCATION_ID;
+    process.env.INVOCATION_ID = "f".repeat(32);
+    try {
+      const result = await runBackup({ ...baseConfig, stagingDirectory: directory, successReceiptPath: receiptPath }, dependencies);
+      const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+      expect(receipt.contract).toBe("clashcookies.backup-success-receipt");
+      expect(receipt.version).toBe(1);
+      expect(receipt.receiptId).toMatch(/^[a-f0-9]{32}$/);
+      expect(receipt.invocationId).toBe("f".repeat(32));
+      expect(receipt.backupId).toBe(result.backupId);
+      expect(receipt.sha256).toBe(result.sha256);
+      expect(receipt.databaseIdentitySha256).toBe(result.databaseIdentitySha256);
+      expect(receipt.objects).toEqual(result.objects.map(({ key, retentionClass, bytes, sha256 }) => ({ key, retentionClass, bytes, sha256 })));
+      expect((await stat(receiptPath)).mode & 0o777).toBe(0o640);
+      expect((await readdir(directory)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      if (originalInvocation === undefined) delete process.env.INVOCATION_ID;
+      else process.env.INVOCATION_ID = originalInvocation;
+    }
+  });
+
+  it("does not write a success receipt when protected upload verification fails", async () => {
+    const directory = await makeDirectory();
+    const receiptPath = join(directory, "deploy-success.json");
+    await writeFile(receiptPath, "previous receipt\n", { mode: 0o640 });
+    const store = makeStore({ put: async () => { throw new Error("synthetic upload failure"); } });
+    await expect(runBackup({ ...baseConfig, stagingDirectory: directory, successReceiptPath: receiptPath }, makeDependencies(store))).rejects.toThrow("synthetic upload failure");
+    expect(await readFile(receiptPath, "utf8")).toBe("previous receipt\n");
+    expect((await readdir(directory)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
   it("reads a bounded identity over the exact backup service and hashes only public target facts", async () => {
     const config = { ...baseConfig, stagingDirectory: "/tmp/backup" };
     const command = vi.fn(async (_name: string, _args: string[], _options?: { env?: NodeJS.ProcessEnv }) => ({ stdout: JSON.stringify({ database: "clashcookies", schema: "public", server_address: "172.18.0.2", server_port: 5432, server_version: "17.9" }), stderr: "" }));

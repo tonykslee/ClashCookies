@@ -125,6 +125,11 @@ describe("M7c backup freshness verifier", () => {
     await expect(mismatch).rejects.toMatchObject({ code: "database_identity_mismatch" });
     expect(monitor.parseCaptureWindow([])).toBeNull();
     expect(() => monitor.parseCaptureWindow(["--captured-between", "later", "2026-11-01T02:16:00Z"])).toThrow();
+    const exact = monitor.parseCaptureWindow(["--captured-between", "2026-11-01T02:14:00Z", "2026-11-01T02:16:00Z", "c".repeat(64), "20261101T021500000Z-abc123"]);
+    expect(exact.backupId).toBe("20261101T021500000Z-abc123");
+    expect(() => monitor.parseCaptureWindow(["--captured-between", "2026-11-01T02:14:00Z", "2026-11-01T02:16:00Z", "c".repeat(64), "bad id"])).toThrow();
+    await expect(monitor.verifyFreshness(config, { now: evaluationAt, authorizeAccount: api.authorize, listFiles: api.listFiles, captureWindow: { start: new Date("2026-11-01T02:14:00Z"), end: new Date("2026-11-01T02:16:00Z"), databaseIdentitySha256: "c".repeat(64), backupId: "20261101T021500000Z-abc123" } })).resolves.toMatchObject({ backupId: "20261101T021500000Z-abc123", bytes: 29_919_562 });
+    await expect(monitor.verifyFreshness(config, { now: evaluationAt, authorizeAccount: api.authorize, listFiles: api.listFiles, captureWindow: { start: new Date("2026-11-01T02:14:00Z"), end: new Date("2026-11-01T02:16:00Z"), backupId: "20261101T021500000Z-other" } })).rejects.toMatchObject({ code: "stale_object" });
   });
 
   it("rejects mismatched retention copies, malformed metadata, and weak retention", async () => {
