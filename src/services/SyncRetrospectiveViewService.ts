@@ -496,6 +496,10 @@ export function buildSyncRetrospectiveClanDetailEmbeds(
   clan: SyncRetrospectiveClanRow,
   /** Captured facts for the automatic per-clan post; they replace the drilldown's readiness and filler sections. */
   clanPost?: { targetTimingRows: string[]; atSyncRows: string[] },
+  baseSwap?: {
+    response: { status: string; discordUserIds?: string[]; reason?: string };
+    repeatPingUserIds: string[] | null;
+  },
 ): EmbedBuilder[] {
   const displayName = detailText(clan.identity.clanName || clan.identity.clanTag, 180);
   const title = `Sync #${result.identity.syncNumber} \u2022 ${displayName}`;
@@ -529,6 +533,23 @@ export function buildSyncRetrospectiveClanDetailEmbeds(
   const timingFields = clanPost
     ? buildDetailSectionFieldGroups("Star milestones", clanPost.targetTimingRows, clanPost.targetTimingRows.length)
     : { core: [], detail: [] };
+  const baseSwapRows = !baseSwap
+    ? []
+    : baseSwap.response.status === "NO_POST"
+      ? ["No tracked base-swap post for this war."]
+      : baseSwap.response.status === "NO_MISSING_RESPONSES"
+        ? ["All pinged members acknowledged the base-swap post."]
+        : baseSwap.response.status === "WAITING"
+          ? ["Base-swap responses are still open; follow-up is pending."]
+          : baseSwap.response.status === "MISSING_RESPONSES"
+            ? ["Pinged members who did not acknowledge:", ...(baseSwap.response.discordUserIds ?? []).map((id) => `<@${id}>`)]
+            : [`Base-swap response evidence unavailable${baseSwap.response.reason ? `: ${detailText(baseSwap.response.reason, 120)}` : "."}`];
+  if (baseSwap?.repeatPingUserIds && baseSwap.repeatPingUserIds.length > 0) {
+    baseSwapRows.push("Repeat-ping follow-up (also pinged in the immediately previous clan war):", ...baseSwap.repeatPingUserIds.map((id) => `<@${id}>`));
+  } else if (baseSwap && baseSwap.repeatPingUserIds === null) {
+    baseSwapRows.push("Repeat-ping history unavailable.");
+  }
+  const baseSwapFields = baseSwap ? buildDetailSectionFieldGroups("Base-swap follow-up", baseSwapRows, baseSwapRows.length) : { core: [], detail: [] };
   const fields = [
     ...warFields.core,
     ...timingFields.core,
@@ -536,11 +557,13 @@ export function buildSyncRetrospectiveClanDetailEmbeds(
     ...violationFields.core,
     ...readinessFields.core,
     ...fillerFields.core,
+    ...baseSwapFields.core,
     ...warFields.detail,
     ...missedAttackFields.detail,
     ...violationFields.detail,
     ...readinessFields.detail,
     ...fillerFields.detail,
+    ...baseSwapFields.detail,
   ];
   return buildBoundedDetailEmbeds(
     fields,

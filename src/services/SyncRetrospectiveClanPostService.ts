@@ -24,6 +24,7 @@ import {
 import { buildSyncRetrospectiveClanDetailEmbeds } from "./SyncRetrospectiveViewService";
 import { resolveTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
 import { normalizeTag } from "./war-events/core";
+import { BaseSwapAccountabilityService } from "./fwa/baseSwapAccountabilityService";
 
 export const SYNC_RETROSPECTIVE_CLAN_POST_EVENT_TYPE = "sync_retrospective:clan_post";
 export const SYNC_RETROSPECTIVE_CLAN_POST_CANDIDATE_LIMIT = 100;
@@ -176,6 +177,23 @@ export class SyncRetrospectiveClanPostService {
       return "waiting";
     }
 
+    const matchType = String(clan.identity.matchType ?? "").toUpperCase();
+    const baseSwapEvidence = ["BL", "FWA", "MM"].includes(matchType)
+      ? await new BaseSwapAccountabilityService(this.db).getRetrospectiveEvidence({
+          guildId,
+          war: {
+            warId: war.warId,
+            clanTag: war.clanTag,
+            warStartTime: war.warStartTime,
+            opponentTag: war.opponentTag,
+          },
+        }).catch(() => ({
+          response: { status: "UNAVAILABLE" as const, reason: "base-swap evidence lookup failed" },
+          repeatPingUserIds: null,
+        }))
+      : null;
+    if (baseSwapEvidence?.response.status === "WAITING") return "waiting";
+
     const [lookup, snapshot] = await Promise.all([
       this.db.warLookup.findUnique({ where: { warId: String(war.warId) }, select: { payload: true } }),
       this.db.syncClanReadinessSnapshot.findUnique({
@@ -204,7 +222,7 @@ export class SyncRetrospectiveClanPostService {
         deviationScore: snapshot?.deviationScore ?? null,
         projectionComplete: snapshot?.projectionComplete === true,
       }),
-    });
+    }, baseSwapEvidence ?? undefined);
 
     const basePayload = { kind: "sync_retrospective_clan_delivery", syncNumber, warId: war.warId };
     const claim = await claimSyncEvent({
