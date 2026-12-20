@@ -99,12 +99,31 @@ export async function claimSyncEvent(input: {
   }
 }
 
+/**
+ * Purpose: fence an owned claim just before sending. A "sending" row is never reclaimed by the
+ * claim lease, so a crash or lost response can drop a post but cannot repeat it.
+ */
+export async function markSyncEventSending(input: {
+  eventModel: any;
+  identity: SyncEventDeliveryIdentity;
+  createdAt: Date;
+  sendingPayload: Record<string, unknown>;
+}): Promise<boolean> {
+  return markSyncEventDelivered({
+    eventModel: input.eventModel,
+    identity: input.identity,
+    createdAt: input.createdAt,
+    deliveredPayload: { ...input.sendingPayload, status: "sending" },
+  });
+}
+
 /** Purpose: transition an owned SyncEvent reservation to a terminal delivered payload. */
 export async function markSyncEventDelivered(input: {
   eventModel: any;
   identity: SyncEventDeliveryIdentity;
   createdAt: Date;
   deliveredPayload: Record<string, unknown>;
+  fromStatus?: "claimed" | "sending";
 }): Promise<boolean> {
   const result = await input.eventModel.updateMany({
     where: {
@@ -113,7 +132,7 @@ export async function markSyncEventDelivered(input: {
       clanTag: normalizeTag(input.identity.clanTag),
       eventType: input.identity.eventType,
       createdAt: input.createdAt,
-      payload: { path: ["status"], equals: "claimed" },
+      payload: { path: ["status"], equals: input.fromStatus ?? "claimed" },
     },
     data: { payload: input.deliveredPayload },
   }).catch(() => ({ count: 0 }));
@@ -125,6 +144,7 @@ export async function releaseSyncEvent(input: {
   eventModel: any;
   identity: SyncEventDeliveryIdentity;
   createdAt: Date;
+  fromStatus?: "claimed" | "sending";
 }): Promise<void> {
   await input.eventModel.deleteMany({
     where: {
@@ -133,7 +153,7 @@ export async function releaseSyncEvent(input: {
       clanTag: normalizeTag(input.identity.clanTag),
       eventType: input.identity.eventType,
       createdAt: input.createdAt,
-      payload: { path: ["status"], equals: "claimed" },
+      payload: { path: ["status"], equals: input.fromStatus ?? "claimed" },
     },
   }).catch(() => undefined);
 }
