@@ -299,6 +299,14 @@ def database_identity(database_url: str, *, server: dict[str, Any] | None = None
     return hashlib.sha256(_canonical(destination)).hexdigest()
 
 
+def database_observation_identity(server: dict[str, Any]) -> str:
+    """Hash the non-secret server/database tuple observed by a live PostgreSQL session."""
+    _require(isinstance(server, dict), "observed database server identity is malformed")
+    value = {key: server.get(key) for key in ("database", "schema", "server_address", "server_port", "server_version")}
+    _require(isinstance(value["database"], str) and value["database"] != "" and isinstance(value["schema"], str) and value["schema"] != "" and isinstance(value["server_address"], str) and value["server_address"] != "" and type(value["server_port"]) is int and value["server_port"] > 0 and isinstance(value["server_version"], str) and value["server_version"] != "", "observed database server identity is incomplete")
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
 def compatibility_sql() -> str:
     """Return the exact, fail-closed repair for the known historical state."""
     return f"""
@@ -853,7 +861,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
 __all__ = [
     "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "HISTORICAL_RAID", "RAID_CANDIDATE_CHECKSUM", "RAID_CATALOG_COMPATIBILITY", "RAID_INCUMBENT_CHECKSUM", "RAID_INDEX_LAYOUTS", "RAID_TABLE", "RAID_TABLE_COLUMNS", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
-    "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
+    "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "database_observation_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
     "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history", "validate_raid_inventory_transition", "validate_raid_inventory_transition_static",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",
 ]

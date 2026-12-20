@@ -20,7 +20,10 @@ runs on a push to `main`, only when the repository variable
 GitHub repository. When enabled, the owner-approved `dev` → `main` merge is the authorization for that
 ordinary release, including the standing waiver of the decommissioned staging
 gate. It runs `deploy_prod.py --automatic`, which is the Windows launcher with
-the confirmation replaced by gates that fail closed before any receiver change:
+the confirmation replaced by gates that fail closed. Code-only releases retain
+the existing timer/object freshness gate. For an exact candidate migration,
+the approved main merge authorizes the backup-first path without another
+confirmation:
 
 - the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
   run refuses instead of releasing newer code;
@@ -45,7 +48,15 @@ the confirmation replaced by gates that fail closed before any receiver change:
   remain unresolved; same-SHA complete retries remain eligible. Unresolved
   failures stay blocking in automatic releases with their missing evidence
   named;
-- no expected database migration;
+- an expected Prisma migration proceeds only after exact candidate delivery
+  and preparation, receiver migration binding, and one fresh receiver backup.
+  The fixed backup service queries its actual database/server identity before
+  and after `pg_dump`; the encrypted B2 object carries that digest. The caller
+  compares it with a fresh receiver inspection for the prepared candidate and
+  requires successful service and protected-object evidence. Old receiver
+  code, missing fixed permission, timeout, changed identity, failed service,
+  missing/mismatched object, or ambiguous evidence blocks activation. Code-only
+  releases never start a new backup;
 - `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
   preparation enforces disk headroom;
 - the installed wrapper's own host resource admission;
@@ -67,23 +78,27 @@ The owner-operated Windows launcher retains its existing SSH behavior. The
 main-only read-only hosted diagnostic uses the same Linux runner transport and
 remains guarded by `AUTO_DEPLOY_ENABLED == 'false'`.
 
-The receiver limits the routine key to forward delivery and forward activation:
-it cannot authorize recovery, rollback custody, host transition, or a
-migration. A failed activation can still leave the bot down until manual
+The receiver limits the routine key to forward delivery and forward activation
+for the exact approved main candidate, including its expected migration after
+the verified backup gate. It cannot authorize recovery, rollback custody, or
+host transition. A failed activation can still leave the bot down until manual
 recovery (#2270).
 
 ### Receiver release marker
 
-The automatic path performs the read-only backup timer/service inspection and
-its exact-run B2 freshness check before claiming the receiver marker. After
-claiming it, the path re-reads the receiver timer/service state and requires the
-same successful run timestamps, still within the freshness window, before any
-receiver mutation. The B2 monitor binds its result to those exact timestamps
-and requires a daily object under Governance Object Lock for at least the
-configured retention period; the under-marker comparison therefore reuses the
-same retained object evidence only when the receiver still reports that exact
-run. A changed, stale, or unreadable receiver snapshot blocks before mutation.
-Other release gates retain their existing ownership order.
+The automatic code-only path performs the read-only backup timer/service
+inspection and exact-run B2 freshness check before claiming the receiver
+marker. After claiming it, the path re-reads the same receiver snapshot before
+the first receiver mutation. A migration release binds and prepares the exact
+candidate first, then starts only the fixed backup unit through the narrow
+sudoers command described in [`ops/backup/README.md`](../ops/backup/README.md).
+The launcher does not hold the deployment lock during that call: the backup
+unit acquires its existing shared FB-027 lock, which serializes it against the
+deployment wrapper's exclusive lock. The caller does not retry the unit start;
+it requires a new systemd invocation ID, a successful completed service, one
+fresh protected B2 object with the expected database identity, and the same
+receiver run snapshot after object verification. Other release gates retain
+their existing ownership order.
 
 After taking the marker, both paths recheck `main`, the incumbent and the
 receiver policy. Before its first receiver change a release also writes
@@ -219,11 +234,13 @@ current `main` release: read-only receiver inspection, the exact
 producer/signer revision append, delivery and preparation, both separate signed
 authorities, request publication, the main-only dispatch, and final
 verification. The manifest records this as `invocationAuthorization`. It
-certifies no fact and authorizes no waiver, recovery, new trust material,
-receiver installation, or backup operation.
+certifies no fact and authorizes no waiver, recovery, new trust material, or
+receiver installation. The automatic main-promotion authorization includes
+the fixed migration backup operation only when the exact candidate requires a
+migration and all backup evidence gates pass.
 
-Until #2151 supplies machine-checkable backup readiness, every release asks one
-`y/N` confirmation before any receiver mutation: the owner has checked actual
+Until #2151 supplies machine-checkable backup readiness, owner-operated manual
+releases ask one `y/N` confirmation before any receiver mutation: the owner has checked actual
 evidence of a sufficiently recent, recoverable production database backup; the
 staging gate is satisfied or waived for this release; the production host has
 enough free memory and disk (the launcher does not measure memory; see #2259);
@@ -238,7 +255,7 @@ with `independentlyVerified: false`, never as a mechanical `PASS`. Declining or
 interrupting at this point changes nothing on the receiver or in the allowlists
 and the same command may be run again.
 
-If the receiver's authoritative binding requires a migration that the
+If the receiver's authoritative binding requires a migration that the manual
 confirmation did not cover, the launcher asks again after preparation.
 Declining then leaves a delivered and prepared operation that needs manual
 reconciliation, and the same SHA is not retried. The next action is

@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, fstatSync, readlinkSync } from "node:fs";
-import { lstat, mkdtemp, readFile, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, open, readFile, readdir, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { request } from "node:https";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
 
 export const BACKUP_RETENTION_DAYS = {
@@ -49,6 +49,7 @@ export type RetentionClass = keyof typeof BACKUP_RETENTION_DAYS;
 export type BackupConfig = {
   databaseService: string;
   pgDumpPath: string;
+  psqlPath: string;
   pgServiceFile: string;
   pgPassFile: string;
   stagingDirectory: string;
@@ -65,6 +66,7 @@ export type BackupConfig = {
   deploymentLockOwnerUid: number;
   runnerSha256: string;
   serviceSha256: string;
+  successReceiptPath?: string;
   heartbeatUrl?: string;
   failureAlertUrl?: string;
 };
@@ -138,6 +140,7 @@ export type BackupExecutionGuard = {
 
 export type BackupDependencies = {
   runDump: (outputPath: string) => Promise<void>;
+  inspectDatabase: () => Promise<string>;
   encryptDump: (inputPath: string, outputPath: string, recipients: string[]) => Promise<void>;
   objectStore: ObjectStore;
   now?: () => Date;
@@ -148,6 +151,7 @@ export type BackupDependencies = {
   admitResources?: () => Promise<void>;
   isInterrupted?: () => boolean;
   logger?: Pick<Console, "error" | "log">;
+  writeSuccessReceipt?: (result: BackupResult) => Promise<void>;
 };
 
 export type BackupObject = {
@@ -163,8 +167,76 @@ export type BackupResult = {
   createdAt: string;
   bytes: number;
   sha256: string;
+  databaseIdentitySha256: string;
   objects: BackupObject[];
 };
+
+type BackupSuccessReceipt = {
+  contract: "clashcookies.backup-success-receipt";
+  version: 1;
+  receiptId: string;
+  completedAt: string;
+  invocationId?: string;
+  backupId: string;
+  createdAt: string;
+  bytes: number;
+  sha256: string;
+  databaseIdentitySha256: string;
+  objects: Array<{ key: string; retentionClass: RetentionClass; bytes: number; sha256: string }>;
+};
+
+/** Atomically publishes bounded non-secret evidence after every protected object was verified. */
+async function writeBackupSuccessReceipt(path: string, result: BackupResult, completedAt: Date): Promise<void> {
+  if (!path.startsWith("/")) throw new Error("backup_success_receipt_path_invalid");
+  if (!/^[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+$/.test(result.backupId) || !Number.isSafeInteger(result.bytes) || result.bytes <= 0 || !/^[a-f0-9]{64}$/.test(result.sha256) || !/^[a-f0-9]{64}$/.test(result.databaseIdentitySha256) || result.objects.length < 1 || result.objects.length > 3) {
+    throw new Error("backup_success_receipt_evidence_invalid");
+  }
+  const createdAt = new Date(result.createdAt);
+  if (!Number.isFinite(createdAt.getTime()) || createdAt > completedAt) throw new Error("backup_success_receipt_timestamp_invalid");
+  const classes = new Set<RetentionClass>();
+  for (const object of result.objects) {
+    const datePath = result.backupId.slice(0, 8).replace(/(\d{4})(\d{2})(\d{2})/, "$1/$2/$3");
+    if (!(["daily", "weekly", "monthly"] as string[]).includes(object.retentionClass) || classes.has(object.retentionClass) || object.bytes !== result.bytes || object.sha256 !== result.sha256 || object.key !== `clashcookies-prod/${object.retentionClass}/${datePath}/clashcookies-prod-${result.backupId}.dump.age`) {
+      throw new Error("backup_success_receipt_object_invalid");
+    }
+    classes.add(object.retentionClass);
+  }
+  if (!classes.has("daily")) throw new Error("backup_success_receipt_daily_object_missing");
+  const invocationId = process.env.INVOCATION_ID || undefined;
+  if (invocationId !== undefined && !/^[a-f0-9]{32}$/.test(invocationId)) throw new Error("backup_success_receipt_invocation_invalid");
+  const receipt: BackupSuccessReceipt = {
+    contract: "clashcookies.backup-success-receipt",
+    version: 1,
+    receiptId: randomBytes(16).toString("hex"),
+    completedAt: completedAt.toISOString(),
+    ...(invocationId ? { invocationId } : {}),
+    backupId: result.backupId,
+    createdAt: result.createdAt,
+    bytes: result.bytes,
+    sha256: result.sha256,
+    databaseIdentitySha256: result.databaseIdentitySha256,
+    objects: result.objects.map(({ key, retentionClass, bytes, sha256 }) => ({ key, retentionClass, bytes, sha256 })),
+  };
+  const serialized = `${JSON.stringify(receipt)}\n`;
+  if (Buffer.byteLength(serialized, "utf8") > 4096) throw new Error("backup_success_receipt_too_large");
+  const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  let file: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    file = await open(temporary, "wx", 0o640);
+    await file.writeFile(serialized, "utf8");
+    await file.chmod(0o640);
+    await file.sync();
+    await file.close();
+    file = undefined;
+    await rename(temporary, path);
+    const directory = await open(dirname(path), "r");
+    try { await directory.sync(); } finally { await directory.close(); }
+  } catch (error) {
+    if (file) await file.close().catch(() => undefined);
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
 
 type BackupStage = "database_dump" | "age_encryption" | "daily_object" | "weekly_object" | "monthly_object" | "success_notification";
 type BackupError = Error & {
@@ -179,6 +251,8 @@ const ALLOWED_ERROR_CODES = [
   "backup_command_failed",
   "backup_deferred",
   "backup_interrupted",
+  "database_identity_changed",
+  "database_identity_invalid",
   "backup_object_retention_invalid",
   "backup_runner_integrity",
 ] as const;
@@ -268,6 +342,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
   return {
     databaseService: requiredValue(env, "BACKUP_DATABASE_SERVICE"),
     pgDumpPath: requiredValue(env, "BACKUP_PG_DUMP_PATH"),
+    psqlPath: requiredValue(env, "BACKUP_PSQL_PATH"),
     pgServiceFile: requiredValue(env, "BACKUP_PG_SERVICEFILE"),
     pgPassFile: requiredValue(env, "BACKUP_PGPASSFILE"),
     stagingDirectory: requiredValue(env, "BACKUP_STAGING_DIR"),
@@ -287,6 +362,7 @@ export function loadBackupConfig(env: NodeJS.ProcessEnv = process.env): BackupCo
     deploymentLockOwnerUid,
     runnerSha256,
     serviceSha256,
+    successReceiptPath: "/var/lib/clashcookies-backup-receipts/deploy-success.json",
     heartbeatUrl: env.BACKUP_HEARTBEAT_URL?.trim() || undefined,
     failureAlertUrl: env.BACKUP_FAILURE_ALERT_URL?.trim() || undefined,
   };
@@ -682,6 +758,21 @@ export function createPgDumpRunner(
   };
 }
 
+/** Hashes the effective server/database tuple observed by the exact backup service connection. */
+export function createDatabaseIdentityProbe(config: BackupConfig, commandRunner: CommandRunner = createCommandRunner()): () => Promise<string> {
+  return async () => {
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, PGSERVICE: config.databaseService, PGSERVICEFILE: config.pgServiceFile, PGPASSFILE: config.pgPassFile, PGOPTIONS: "-c default_transaction_read_only=on" };
+    const sql = "SELECT json_build_object('database', current_database(), 'schema', current_schema(), 'server_address', COALESCE(inet_server_addr()::text, ''), 'server_port', COALESCE(inet_server_port(), 0), 'server_version', current_setting('server_version'))::text";
+    const result = await commandRunner(config.psqlPath, ["-X", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1", "-c", sql, "service=" + config.databaseService], { env });
+    let value: unknown;
+    try { value = JSON.parse(result.stdout.trim()); } catch { throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 }); }
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
+    const row = value as Record<string, unknown>;
+    if (typeof row.database !== "string" || !row.database || typeof row.schema !== "string" || !row.schema || typeof row.server_address !== "string" || !row.server_address || !Number.isInteger(row.server_port) || Number(row.server_port) < 1 || typeof row.server_version !== "string" || !row.server_version) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
+    return createHash("sha256").update(JSON.stringify({ database: row.database, schema: row.schema, server_address: row.server_address, server_port: row.server_port, server_version: row.server_version })).digest("hex");
+  };
+}
+
 /** Encrypts a completed dump with both the primary and emergency public recipients. */
 export function createAgeEncryptor(
   commandRunner: CommandRunner = createCommandRunner()
@@ -828,13 +919,17 @@ async function verifyUploadedObject(
   key: string,
   bytes: number,
   sha256: string,
-  retainUntil: Date
+  retainUntil: Date,
+  expectedMetadata: Record<string, string>
 ): Promise<void> {
   const head = await store.headObject(key);
   if (!head) throw new Error(`Uploaded backup object was not found: ${key}`);
   if (head.contentLength !== bytes) throw new Error(`Uploaded backup size mismatch: ${key}`);
   if (head.metadata.sha256?.toLowerCase() !== sha256) {
     throw new Error(`Uploaded backup checksum mismatch: ${key}`);
+  }
+  for (const [name, value] of Object.entries(expectedMetadata)) {
+    if (head.metadata[name]?.toLowerCase() !== value.toLowerCase()) throw new Error(`Uploaded backup metadata mismatch: ${name}`);
   }
   const retention = await store.getObjectRetention(key);
   if (retention.mode !== "GOVERNANCE") throw new Error(`Backup object is not governance-locked: ${key}`);
@@ -863,12 +958,12 @@ async function uploadWithRetry(
       ) * 1_000
     );
     if (existing) {
-      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil);
+      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil, input.metadata);
       return requiredRetainUntil;
     }
     try {
       await store.putObject({ ...input, retainUntil: requiredRetainUntil });
-      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil);
+      await verifyUploadedObject(store, input.key, bytes, sha256, requiredRetainUntil, input.metadata);
       return requiredRetainUntil;
     } catch (error) {
       if (attempt === maxAttempts) throw error;
@@ -957,7 +1052,10 @@ async function executeBackupOnce(
 
   try {
     assertBackupNotInterrupted(dependencies);
+    const databaseIdentitySha256 = await dependencies.inspectDatabase();
+    if (!/^[a-f0-9]{64}$/.test(databaseIdentitySha256)) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
     await dependencies.runDump(dumpPath);
+    if (await dependencies.inspectDatabase() !== databaseIdentitySha256) throw new BackupExecutionError("database_identity_changed", { exitStatus: 78 });
     const dumpStats = await stat(dumpPath);
     if (dumpStats.size <= 0) throw new Error("pg_dump produced an empty archive");
     stage = "age_encryption";
@@ -977,7 +1075,7 @@ async function executeBackupOnce(
         {
           bodyPath: encryptedPath,
           key,
-          metadata: { backupid: backupId, retention: retentionClass, sha256 },
+          metadata: { backupid: backupId, retention: retentionClass, sha256, databaseidentity: databaseIdentitySha256 },
         },
         BACKUP_RETENTION_DAYS[retentionClass],
         encryptedStats.size,
@@ -995,7 +1093,7 @@ async function executeBackupOnce(
       });
     }
     assertBackupNotInterrupted(dependencies);
-    result = { backupId, createdAt: createdAt.toISOString(), bytes: encryptedStats.size, sha256, objects };
+    result = { backupId, createdAt: createdAt.toISOString(), bytes: encryptedStats.size, sha256, databaseIdentitySha256, objects };
   } catch (error) {
     if (error instanceof Error) (error as BackupError).stage = stage;
     primaryError = error;
@@ -1009,7 +1107,12 @@ async function executeBackupOnce(
   }
   if (cleanupError) throw cleanupError;
   if (primaryError) throw primaryError;
-  return result as BackupResult;
+  if (!result) throw new BackupExecutionError("backup_cleanup_failed", { exitStatus: 1 });
+  assertCanContinue();
+  if (config.successReceiptPath) {
+    await (dependencies.writeSuccessReceipt ?? ((value) => writeBackupSuccessReceipt(config.successReceiptPath!, value, now())))(result);
+  }
+  return result;
 }
 
 /** Runs one encrypted dump upload with bounded admission/lock retries. */
