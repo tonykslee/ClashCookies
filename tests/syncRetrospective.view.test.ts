@@ -97,6 +97,19 @@ function clan(overrides: Record<string, unknown> = {}) {
 }
 
 describe("SyncRetrospectiveViewService", () => {
+  it("renders a named base-swap follow-up with a distinct repeat-ping callout", () => {
+    const detailClan = clan();
+    const embeds = buildSyncRetrospectiveClanDetailEmbeds(result({ clans: [detailClan] }), detailClan, undefined, {
+      response: { status: "MISSING_RESPONSES", discordUserIds: ["100"] },
+      repeatPingUserIds: ["100"],
+    });
+    const fields = embeds.flatMap((embed) => embed.toJSON().fields ?? []);
+    const followUp = fields.find((field) => field.name === "Base-swap follow-up");
+    expect(followUp?.value).toContain("Pinged members who did not acknowledge");
+    expect(followUp?.value).toContain("<@100>");
+    expect(followUp?.value).toContain("Repeat-ping follow-up");
+  });
+
   it("counts titles, descriptions, fields, footer text, and author names", () => {
     const embed = new EmbedBuilder()
       .setTitle("title")
