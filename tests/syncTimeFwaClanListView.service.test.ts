@@ -30,6 +30,9 @@ const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
   },
+  externalPlayerWeightCurrent: {
+    findMany: vi.fn(),
+  },
   weightInputDeferment: {
     findMany: vi.fn(),
   },
@@ -233,6 +236,7 @@ describe("SyncTimeFwaClanListViewService", () => {
     installLegacyHeatMapRefBucketTargetMock(prismaMock);
     prismaMock.fwaPlayerCatalog.findMany.mockReset();
     prismaMock.playerCurrent.findMany.mockReset();
+    prismaMock.externalPlayerWeightCurrent.findMany.mockReset().mockResolvedValue([]);
     prismaMock.weightInputDeferment.findMany.mockReset();
     prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockReset();
     prismaMock.fwaFeedSyncState.findMany.mockReset();

@@ -6,6 +6,7 @@ import {
   type CompoAdviceReadResult,
   type CompoAdviceReadyResult,
 } from "../src/services/CompoAdviceService";
+import { loadCompoActualStateContext } from "../src/services/CompoActualStateService";
 import { computeHeatMapRefContentHash } from "../src/helper/heatMapRefRebuild";
 import { installLegacyHeatMapRefBucketTargetMock } from "./heatMapRefTestHelpers";
 import { computeClanMembersSnapshotHash, toPersistedClanMembersSnapshotRow } from "../src/services/fwa-feeds/clanMembersSnapshot";
@@ -22,6 +23,9 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
   playerCurrent: {
+    findMany: vi.fn(),
+  },
+  externalPlayerWeightCurrent: {
     findMany: vi.fn(),
   },
   fwaClanCatalog: {
@@ -196,6 +200,7 @@ describe("CompoAdviceService", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockReset();
     prismaMock.fwaPlayerCatalog.findMany.mockReset();
     prismaMock.playerCurrent.findMany.mockReset();
+    prismaMock.externalPlayerWeightCurrent.findMany.mockReset().mockResolvedValue([]);
     prismaMock.fwaClanCatalog.findMany.mockReset();
     prismaMock.fwaWarMemberCurrent.findMany.mockReset();
     prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockReset();
@@ -349,6 +354,37 @@ describe("CompoAdviceService", () => {
       fallbackWeightCount: 2,
       unknownWeightCount: 1,
     });
+  });
+
+  it("uses a labeled cached weight only for the member that has one", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan("#AAA111", "Alpha Clan-actual")]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(
+      ["#P000002", "#P000008", "#P000009"].map((playerTag) =>
+        makeCurrentMember({ clanTag: "#AAA111", playerTag, playerName: playerTag, townHall: 15, weight: 0 }),
+      ),
+    );
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([
+      { playerTag: "#P000002", weight: 158000, source: "manual-import", measuredAt: new Date("2026-04-01T00:00:00.000Z") },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrent({ playerTag: "#P000002", currentWeight: 177000 }),
+      makePlayerCurrent({ playerTag: "#P000008", currentWeight: 149000 }),
+    ]);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
+    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
+
+    const context = await loadCompoActualStateContext("guild-1");
+
+    expect(
+      context.clans[0]?.members.map((member) => [member.playerTag, member.resolvedWeight, member.resolvedWeightSource]),
+    ).toEqual([
+      // The labeled external value outranks the generic cache.
+      ["#P000002", 158000, "external"],
+      // No external weight: the generic cache is used.
+      ["#P000008", 149000, "current"],
+      // Neither: stays unknown rather than borrowing another member's weight.
+      ["#P000009", null, null],
+    ]);
   });
 
   it("loads ACTUAL advice from DB-backed state, defaults to Auto-Detect Band, and computes rushed members without sheet reads", async () => {

@@ -26,22 +26,23 @@ const playerCurrentServiceMock = vi.hoisted(() => ({
 
 const defermentServiceMock = vi.hoisted(() => ({
   listOpenDeferredWeightRowsByClanAndPlayerTags: vi.fn(),
+  listRetiredDeferredWeightsByGuildAndPlayerTags: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
-vi.mock("../src/services/WeightInputDefermentService", async () => {
-  const actual = await vi.importActual<typeof import("../src/services/WeightInputDefermentService")>(
-    "../src/services/WeightInputDefermentService",
-  );
-  return {
-    ...actual,
-    listOpenDeferredWeightRowsByClanAndPlayerTags:
-      defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
-  };
-});
+vi.mock("../src/services/WeightInputDefermentService", () => ({
+  listOpenDeferredWeightRowsByClanAndPlayerTags:
+    defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags,
+  listRetiredDeferredWeightsByGuildAndPlayerTags:
+    defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags,
+  formatPendingAge: (createdAt: Date, now = new Date()) => {
+    const hours = Math.floor(Math.max(0, now.getTime() - createdAt.getTime()) / 3600000);
+    return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  },
+}));
 
 vi.mock("../src/services/PlayerCurrentService", async () => {
   const actual = await vi.importActual<typeof import("../src/services/PlayerCurrentService")>(
@@ -72,6 +73,7 @@ describe("RosterWeightService", () => {
     prismaMock.externalPlayerWeightCurrent.deleteMany.mockResolvedValue({ count: 0 });
     playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(new Map());
     defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(new Map());
+    defermentServiceMock.listRetiredDeferredWeightsByGuildAndPlayerTags.mockResolvedValue(new Map());
   });
 
   it("parses accepted manual weight formats", () => {
@@ -171,7 +173,7 @@ describe("RosterWeightService", () => {
         playerTag: "#PQL0289",
         weight: 145000,
         weightSource: "FWA",
-        weightMeasuredAt: new Date("2026-04-22T10:00:00.000Z"),
+        weightMeasuredAt: null,
         trophies: null,
       });
       expect(resolved.get("#QGRJ2222")).toEqual({
@@ -212,6 +214,7 @@ describe("RosterWeightService", () => {
               {
                 deferredWeight: 178000,
                 createdAt: new Date("2026-06-10T10:04:42.664Z"),
+                scopeKey: "guild:1324040917602013261|clan:2JCJYGRCY",
               },
             ],
           ]),
@@ -259,10 +262,16 @@ describe("RosterWeightService", () => {
       },
       {
         playerTag: "#QGRJ2222",
+        clanTag: "#FWA1",
+        weight: 150000,
+        sourceSyncedAt: new Date("2026-04-22T11:00:00.000Z"),
         trophies: 5400,
       },
       {
         playerTag: "#LQ9P8R2",
+        clanTag: "#FWA1",
+        weight: 150000,
+        sourceSyncedAt: new Date("2026-04-22T11:30:00.000Z"),
         trophies: 5600,
       },
       {
@@ -294,23 +303,23 @@ describe("RosterWeightService", () => {
 
     expect(resolved.get("#PQL0289")).toEqual({
       playerTag: "#PQL0289",
-      weight: 150000,
-      weightSource: "Manual",
-      weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+      weight: 145000,
+      weightSource: "FWA",
+      weightMeasuredAt: null,
       trophies: 5100,
     });
     expect(resolved.get("#QGRJ2222")).toEqual({
       playerTag: "#QGRJ2222",
       weight: 150000,
       weightSource: "FWA",
-      weightMeasuredAt: new Date("2026-04-22T11:00:00.000Z"),
+      weightMeasuredAt: null,
       trophies: 5400,
     });
     expect(resolved.get("#LQ9P8R2")).toEqual({
       playerTag: "#LQ9P8R2",
       weight: 150000,
       weightSource: "FWA",
-      weightMeasuredAt: new Date("2026-04-22T11:30:00.000Z"),
+      weightMeasuredAt: null,
       trophies: 5600,
     });
     expect(resolved.get("#PQL0288")).toEqual({
@@ -322,7 +331,7 @@ describe("RosterWeightService", () => {
     });
   });
 
-  it("keeps FWA on a tie with deferment", async () => {
+  it("keeps an active defer ahead of a tied last-known catalog value", async () => {
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
       {
         playerTag: "#PQL0289",
@@ -340,6 +349,7 @@ describe("RosterWeightService", () => {
               {
                 deferredWeight: 150000,
                 createdAt: new Date("2026-04-21T08:00:00.000Z"),
+                scopeKey: "guild:guild-1|clan:2QG2C08UP",
               },
             ],
           ]),
@@ -356,8 +366,8 @@ describe("RosterWeightService", () => {
     expect(resolved.get("#PQL0289")).toEqual({
       playerTag: "#PQL0289",
       weight: 150000,
-      weightSource: "FWA",
-      weightMeasuredAt: new Date("2026-04-22T10:00:00.000Z"),
+      weightSource: "WeightInputDeferment",
+      weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
       trophies: null,
     });
   });

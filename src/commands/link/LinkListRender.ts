@@ -129,6 +129,7 @@ export type LinkListRowViewModel = {
   allianceStreakValue?: number | null;
   allianceStreakIsLowerBound?: boolean;
   linkedStatusMarkerOverride?: string | null;
+  clanRole?: string | null;
   rightMarker?: string | null;
   isLinked: boolean;
 };
@@ -375,10 +376,13 @@ function renderLinkListRow(input: {
   widths: Record<LinkListColumnId, number>;
   statusPrefix: string;
 }): string {
+  const clanRole = normalizeLinkListClanRole(input.row.clanRole);
   const statusMarker =
     input.row.isLinked && input.row.linkedStatusMarkerOverride
       ? input.row.linkedStatusMarkerOverride
-      : input.statusPrefix;
+      : input.row.isLinked && (clanRole === "leader" || clanRole === "co")
+        ? "👑"
+        : input.statusPrefix;
   const cells = input.columns.map((columnId) => {
     const value = sanitizeInlineCodeCell(getLinkListRowColumnValue(input.row, columnId));
     const width = input.widths[columnId] ?? value.length;

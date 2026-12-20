@@ -25,6 +25,12 @@ const prismaMock = vi.hoisted(() => ({
   playerCurrent: {
     findMany: vi.fn(),
   },
+  externalPlayerWeightCurrent: {
+    findMany: vi.fn(),
+  },
+  weightInputDeferment: {
+    findMany: vi.fn(),
+  },
   playerActivity: {
     aggregate: vi.fn(),
     count: vi.fn(),
@@ -161,6 +167,8 @@ describe("/inactive command", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
     emojiResolverServiceMock.fetchApplicationEmojiInventory.mockResolvedValue({
       ok: true,
       snapshot: {
@@ -441,6 +449,7 @@ describe("/inactive command", () => {
     ]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     playerLinkServiceMock.listPlayerLinksForClanMembers.mockResolvedValue([]);
 
     const interaction = makeInteraction({ days: 7, clan: "#AAA111" });
@@ -735,6 +744,7 @@ describe("/inactive command", () => {
     prismaMock.playerActivity.findMany.mockResolvedValue([]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     playerLinkServiceMock.listPlayerLinksForClanMembers.mockResolvedValue([]);
 
     const interaction = makeInteraction({ days: 7, clan: "#AAA111" });
