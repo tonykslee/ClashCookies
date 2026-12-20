@@ -1156,6 +1156,8 @@ describe("/clan command behavior", () => {
         "",
     );
     expect(refreshingDescription).toContain("<resolved:unranked> | [CWL Alpha]");
+    expect(refreshingDescription).toContain("<a:a_search_1:1511521538715685016>");
+    expect(resolveByNameMock).toHaveBeenCalledWith(client, "a_search_1");
     expect(refreshHelperMock).toHaveBeenCalledTimes(1);
     expect(refreshHelperMock).toHaveBeenCalledWith({
       season: "2026-03",
@@ -1168,6 +1170,7 @@ describe("/clan command behavior", () => {
       interaction.editReply.mock.calls[1]?.[0]?.embeds?.[0]?.toJSON?.().description ?? "",
     );
     expect(finalDescription).toContain("<:CWL_Master_1:1511515179236593674> M1");
+    expect(finalDescription).toContain("⚔️");
     expect(finalDescription).not.toContain("UNK");
   });
 
@@ -1539,8 +1542,8 @@ describe("/clan command behavior", () => {
       if (lookup === "CWL_Champion_1") {
         return { rendered: "<resolved:cwl_champion_1>" } as any;
       }
-      if (lookup === "a_search_2") {
-        return { rendered: "<resolved:a_search_2>" } as any;
+      if (lookup === "a_search_1") {
+        return { rendered: "<resolved:a_search_1>" } as any;
       }
       return null;
     });
@@ -1582,9 +1585,9 @@ describe("/clan command behavior", () => {
 
     const description = getFirstEmbedDescription(interaction);
     expect(description).toContain("<resolved:cwl_champion_1>");
-    expect(description).toContain("Spin status: <resolved:a_search_2>");
+    expect(description).toContain("Spin status: <resolved:a_search_1>");
     expect(resolveByNameMock).toHaveBeenCalledWith(client, "CWL_Champion_1");
-    expect(resolveByNameMock).toHaveBeenCalledWith(client, "a_search_2");
+    expect(resolveByNameMock).toHaveBeenCalledWith(client, "a_search_1");
   });
 
   it("falls back to the literal CWL emoji token when resolver lookup fails", async () => {
@@ -1628,7 +1631,7 @@ describe("/clan command behavior", () => {
 
     const description = getFirstEmbedDescription(interaction);
     expect(description).toContain("<:CWL_Champion_1:1511515166313939116>");
-    expect(description).toContain("Spin status: <a:a_search_2:1511522352356397179>");
+    expect(description).toContain("Spin status: <a:a_search_1:1511521538715685016>");
   });
 
   it("packs many short FWA clan blocks onto one page when they fit", async () => {
@@ -1758,7 +1761,7 @@ describe("/clan command behavior", () => {
     const refreshingPayload = refreshButton.update.mock.calls[0]?.[0] as any;
     const refreshingComponents = refreshingPayload?.components?.map((row: any) => row.toJSON?.());
     expect(String(refreshingPayload?.embeds?.[0]?.toJSON?.().description ?? "")).toContain(
-      "Spin status: <a:a_search_2:1511522352356397179>",
+      "Spin status: <a:a_search_1:1511521538715685016>",
     );
     expect(JSON.stringify(refreshingComponents)).toContain('"tracked-clan-list:cwl:tracked-clan-itx-1:refresh"');
     expect(JSON.stringify(refreshingComponents)).toContain('"disabled":true');

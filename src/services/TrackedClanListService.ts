@@ -137,8 +137,8 @@ const CWL_LEAGUE_EMOJI_NAME_BY_LABEL = new Map<string, string>([
   ["CHAMPION LEAGUE I", "CWL_Champion_1"],
 ]);
 
-const CWL_SEARCHING_EMOJI_NAME = "a_search_2";
-const CWL_SEARCHING_EMOJI_FALLBACK = "<a:a_search_2:1511522352356397179>";
+const CWL_SEARCHING_EMOJI_NAME = "a_search_1";
+const CWL_SEARCHING_EMOJI_FALLBACK = "<a:a_search_1:1511521538715685016>";
 const CWL_UNRANKED_EMOJI_NAME = "unranked";
 
 export type CwlTrackedClanEmojiTokens = {
@@ -508,12 +508,6 @@ async function loadCwlTrackedClanDetailedRows(input: {
   return rows.sort(compareCwlTrackedClanDetailedRows);
 }
 
-function normalizeSpinStatusReason(value: string): CwlTrackedClanSpinStatus {
-  const normalized = String(value ?? "").trim().toLowerCase();
-  if (normalized.includes("search")) return "searching";
-  return "idle";
-}
-
 async function loadCwlTrackedClanLiveSpinStatus(input: {
   clanTags: string[];
   cocService: CoCService;
@@ -587,16 +581,11 @@ async function loadCwlTrackedClanLiveSpinStatus(input: {
       );
     } catch (err) {
       const reason = formatError(err);
-      const spinStatus = normalizeSpinStatusReason(reason);
-      liveSpinStatusByTag.set(tag, spinStatus);
-      if (spinStatus === "searching") {
-        searchingCount += 1;
-      } else {
-        idleCount += 1;
-      }
+      liveSpinStatusByTag.set(tag, "idle");
+      idleCount += 1;
       failedClanTags.push(tag);
       console.info(
-        `[tracked-clan] stage=cwl_detailed_refresh_live_state season=${requestedSeason} clan=${tag} status=${spinStatus} raw_reason=${reason}`,
+        `[tracked-clan] stage=cwl_detailed_refresh_live_state season=${requestedSeason} clan=${tag} status=idle raw_reason=${reason}`,
       );
     }
   }
