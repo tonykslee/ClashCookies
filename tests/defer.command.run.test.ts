@@ -273,6 +273,68 @@ describe("/defer add", () => {
     );
   });
 
+  it("uses one canonical add key for O/o, case, hash, and surrounding-space variants", async () => {
+    const canonicalInteraction = makeInteraction({ playerTag: "#Y0UQQGYP2", weight: "145k" });
+    const variantInteraction = makeInteraction({ playerTag: " yoUqqgyp2 ", weight: "150k" });
+    const cocService = {
+      getPlayerRaw: vi.fn().mockResolvedValue({
+        tag: "#Y0UQQGYP2",
+        name: "Live Player",
+        townHallLevel: 16,
+        clan: { tag: "#PQL0289", name: "Alpha Clan" },
+      }),
+    };
+    prismaMock.weightInputDeferment.findUnique
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        id: "defer-1",
+        guildId: "guild-1",
+        clanTag: "#PQL0289",
+        scopeKey: "guild:guild-1|clan:PQL0289",
+        playerTag: "#Y0UQQGYP2",
+        deferredWeight: 145000,
+        createdAt: new Date("2026-04-01T00:00:00.000Z"),
+        status: "open",
+      });
+
+    await Defer.run({} as any, canonicalInteraction as any, cocService as any);
+    await Defer.run({} as any, variantInteraction as any, cocService as any);
+
+    expect(cocService.getPlayerRaw.mock.calls).toEqual([["#Y0UQQGYP2"], ["#Y0UQQGYP2"]]);
+    expect(prismaMock.weightInputDeferment.findUnique.mock.calls.map((call) => call[0].where.scopeKey_playerTag)).toEqual([
+      { scopeKey: "guild:guild-1|clan:PQL0289", playerTag: "#Y0UQQGYP2" },
+      { scopeKey: "guild:guild-1|clan:PQL0289", playerTag: "#Y0UQQGYP2" },
+    ]);
+    expect(prismaMock.weightInputDeferment.upsert.mock.calls.map((call) => call[0].where.scopeKey_playerTag.playerTag)).toEqual([
+      "#Y0UQQGYP2",
+      "#Y0UQQGYP2",
+    ]);
+    expect(variantInteraction.editReply).toHaveBeenCalledWith(
+      "updated: #Y0UQQGYP2 queued at 150000 in #PQL0289.",
+    );
+  });
+
+  it("normalizes O/o on remove and continues rejecting comma-separated tags", async () => {
+    const removeInteraction = makeInteraction({ subcommand: "remove", playerTag: " #yoUQQGYP2 " });
+    prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 1 });
+
+    await Defer.run({} as any, removeInteraction as any, {} as any);
+
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ playerTag: "#Y0UQQGYP2", status: "open" }),
+    }));
+
+    vi.clearAllMocks();
+    const invalidInteraction = makeInteraction({ subcommand: "add", playerTag: "#Y0UQQGYP2,#PYLQ0289", weight: "145k" });
+    const cocService = { getPlayerRaw: vi.fn() };
+    await Defer.run({} as any, invalidInteraction as any, cocService as any);
+    expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
+    expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
+    expect(invalidInteraction.editReply).toHaveBeenCalledWith(
+      "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`.",
+    );
+  });
+
   it("returns not_found when the player profile cannot be fetched", async () => {
     const interaction = makeInteraction({
       playerTag: "#220PUR9JG",
