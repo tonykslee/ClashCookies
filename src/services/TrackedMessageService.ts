@@ -2140,6 +2140,7 @@ export function parseFwaMatchChecklistMetadata(
 export function assessFwaMatchChecklistCompletion(params: {
   rows: FwaMatchChecklistTrackedRow[];
   expectedTrackedClanTags?: string[] | null;
+  viewType?: "Mail" | "Bases";
 }): { complete: boolean; unresolvedCount: number; reason: string } {
   const expected = [
     ...new Set(
@@ -2180,7 +2181,12 @@ export function assessFwaMatchChecklistCompletion(params: {
       hasActualOpponent &&
       hasValidWarIdentity &&
       resolvedMatchType &&
-      (matchType === "BL" || matchType === "MM" || resolvedOutcome);
+      (matchType === "BL" || matchType === "MM" || resolvedOutcome) &&
+      (params.viewType !== "Bases" ||
+        matchType !== "FWA" ||
+        row.basesStatus === "skipped" ||
+        row.basesStatus === "all_good" ||
+        Boolean(row.rosterDigest));
     if (!resolved) unresolvedCount += 1;
   }
   const rowCoverageMatches =
@@ -4537,7 +4543,16 @@ export class TrackedMessageService {
     if (!metadata) {
       return { claimed: false, reason: "missing_metadata", claimToken: null, metadata: null };
     }
-    if (metadata.autoRefreshCompletedAtIso) {
+    const hasUnboundFwaBasesRows =
+      metadata.kind === "bases_checklist" &&
+      metadata.rows.some(
+        (row) =>
+          String(row.matchType ?? "").trim().toUpperCase() === "FWA" &&
+          row.basesStatus !== "skipped" &&
+          row.basesStatus !== "all_good" &&
+          !row.rosterDigest,
+      );
+    if (metadata.autoRefreshCompletedAtIso && !hasUnboundFwaBasesRows) {
       return { claimed: false, reason: "completed", claimToken: null, metadata };
     }
     if (metadata.autoRefreshStoppedAtIso) {
@@ -4581,6 +4596,7 @@ export class TrackedMessageService {
     const claimToken = `fwa-checklist-auto-refresh:${params.messageId}:${params.nowMs}:${Math.random().toString(36).slice(2)}`;
     const nextMetadata: FwaMatchChecklistTrackedMetadata = {
       ...metadata,
+      ...(hasUnboundFwaBasesRows ? { autoRefreshCompletedAtIso: null } : {}),
       autoRefreshLastAttemptAtIso: new Date(params.nowMs).toISOString(),
       autoRefreshClaimToken: claimToken,
     };
