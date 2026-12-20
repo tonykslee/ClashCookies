@@ -1075,6 +1075,21 @@ export async function loadCompoActualStateContext(
   });
 }
 
+/** Purpose: return the same current-profile projections used by the ACTUAL state view for readiness consumers. */
+export async function projectCompoActualStateReadiness(
+  context: CompoActualStateContext,
+): Promise<ReadonlyMap<string, CompoActualStateProjection>> {
+  const nativeComparison = await readNativeInformationalComparison({ clans: context.clans, view: "auto" });
+  return new Map(context.clans.map((clan) => [
+    clan.clanTag,
+    nativeComparison?.byClanTag.get(clan.clanTag) ?? projectCompoActualStateView({
+      view: "auto",
+      base: clan.base,
+      heatMapRefs: context.heatMapRefs,
+    }),
+  ]));
+}
+
 /** Purpose: load the persisted ACTUAL composition snapshot for one tracked clan only. */
 export async function readTrackedClanCurrentComposition(input: {
   guildId?: string | null;

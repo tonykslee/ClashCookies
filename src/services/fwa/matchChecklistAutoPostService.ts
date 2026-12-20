@@ -319,6 +319,7 @@ export class FwaMatchChecklistAutoPostService {
         expectedTrackedClanTags: state.expectedTrackedClanTags,
         createdByUserId: String(params.createdByUserId ?? "system").trim() || "system",
         referenceId: syncMessageId,
+        syncNumber: state.syncNumber,
         expiresAt: state.expiresAt ?? params.tracked.expiresAt ?? null,
       });
       if (!publishResult.sent || !publishResult.messageId) {
