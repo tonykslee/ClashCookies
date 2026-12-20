@@ -370,6 +370,33 @@ describe("concurrent and interrupted closure", () => {
 
     expect(ticket).toMatchObject({ status: "FAILED", openKey: null, lastErrorCode: "channel_deleted_before_archive" });
   });
+
+  it("retries clearing screenshot references after a ticket channel was deleted and settlement failed", async () => {
+    const { db, lifecycle, openRequest, guild, channel, ticket, client, service } = await arrange();
+    db.tables.recruitment.push({ ticketId: ticket.id, guildId: guild.id, settledAt: null });
+    db.tables.recruitmentAccount.push({
+      id: "account-with-temporary-screenshot",
+      ticketId: ticket.id,
+      playerTag: "#2QG2C08UP",
+      baseEvidenceChannelId: channel.id,
+      baseEvidenceMessageId: "700000000000000001",
+    });
+    db.ticketRecruitmentAccount.updateMany.mockRejectedValueOnce(new Error("temporary database failure"));
+    delete guild.channelMap[channel.id];
+
+    await lifecycle.open(openRequest);
+
+    expect(ticket.status).toBe("FAILED");
+    expect(db.tables.recruitmentAccount[0].baseEvidenceMessageId).toBe("700000000000000001");
+
+    await service().recoverPending(client);
+
+    expect(db.tables.recruitmentAccount[0]).toMatchObject({
+      baseEvidenceChannelId: null,
+      baseEvidenceMessageId: null,
+    });
+    expect(db.tables.recruitment[0].settledAt).toBeInstanceOf(Date);
+  });
 });
 
 /** Purpose: close a ticket whose channel refuses its first deletion, leaving an archive recorded. */
