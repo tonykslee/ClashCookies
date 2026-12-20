@@ -424,6 +424,17 @@ export class FwaMatchChecklistAutoPostService {
             : null,
         })
       : { status: "unavailable" as const };
+    // A failed context read is transient. Keep an already verified Discord post
+    // and its pin intact so the next scheduler tick cannot select a later clan.
+    if (!state && existing) {
+      if (claim.claimed && claim.sourceTrackedMessageId && claim.claimKey) {
+        await trackedMessageService.releaseFwaMatchChecklistPublicationClaim({
+          sourceTrackedMessageId: claim.sourceTrackedMessageId,
+          claimKey: claim.claimKey,
+        }).catch(() => undefined);
+      }
+      return { posted: 0, skipped: 1, failed: 0 };
+    }
     const rendered = renderFwaPreparationCountdown(countdown);
     const content = `**Approximate preparation time remaining**\n${rendered}\nSync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`;
     const channel = await params.client.channels.fetch(channelId).catch(() => null);
@@ -445,8 +456,11 @@ export class FwaMatchChecklistAutoPostService {
       }
       if (message.content !== content) await message.edit(content);
       const metadata = existing.metadata && typeof existing.metadata === "object" ? existing.metadata as any : {};
-      const wantedAt = countdown.status === "available" ? countdown.at.toISOString() : null;
-      const wantedClan = countdown.status === "available" ? countdown.clanTag : null;
+      const pinnedAt = typeof metadata.preparationCountdownAtIso === "string" ? metadata.preparationCountdownAtIso : null;
+      const pinnedClan = typeof metadata.preparationCountdownSourceClanTag === "string" ? metadata.preparationCountdownSourceClanTag : null;
+      const preserveExpiredPin = countdown.status === "expired" && pinnedAt !== null && pinnedClan !== null;
+      const wantedAt = countdown.status === "available" ? countdown.at.toISOString() : preserveExpiredPin ? pinnedAt : null;
+      const wantedClan = countdown.status === "available" ? countdown.clanTag : preserveExpiredPin ? pinnedClan : null;
       if (message.content !== content || metadata.preparationCountdownAtIso !== wantedAt || metadata.preparationCountdownSourceClanTag !== wantedClan) {
         await trackedMessageService.createFwaMatchChecklistTrackedMessage({
           guildId,
