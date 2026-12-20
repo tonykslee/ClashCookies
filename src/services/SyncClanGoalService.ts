@@ -40,7 +40,6 @@ export const SYNC_ZERO_DEVIATION_EVENT_TYPE =
 export const SYNC_CLAN_READINESS_ALGORITHM_VERSION = "compo-actual:auto:v1";
 export const SYNC_BOUNDARY_CAPTURE_GRACE_MS = 5 * 15_000;
 export const SYNC_CAPTURE_CANDIDATE_WINDOW_MS = 2 * SYNC_BOUNDARY_CAPTURE_GRACE_MS;
-export const SYNC_READINESS_PROJECTION_TIMEOUT_MS = 250;
 export const SYNC_GOAL_RECONCILIATION_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const SYNC_GOAL_RECONCILIATION_LIMIT = 100;
 export const SYNC_GOAL_CAPTURE_LIMIT = 100;
@@ -116,37 +115,29 @@ function isFiniteDate(value: Date | null | undefined): value is Date {
   return value instanceof Date && Number.isFinite(value.getTime());
 }
 
-function projectReadinessWithFallback(input: {
+type ReadinessProjectionMap = ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>;
+
+type ReadinessProjectionObservation = {
+  projectionMap: ReadinessProjectionMap;
+};
+
+function observeReadinessProjection(input: {
   context: CompoActualStateContext;
   guildId: string;
   syncTime: Date;
-}): Promise<ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timeout: ReturnType<typeof setTimeout>;
-    const finish = (projection: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeout);
-      resolve(projection);
-    };
-    timeout = setTimeout(() => {
+}): ReadinessProjectionObservation {
+  const observation: ReadinessProjectionObservation = { projectionMap: new Map() };
+  void projectCompoActualStateReadiness(input.context).then(
+    (projectionMap) => {
+      observation.projectionMap = projectionMap;
+    },
+    (error) => {
       dozzleLog.warn(
-        `[sync-clan-goals] event=display_readiness_projection outcome=unavailable reason=timeout guild_id=${input.guildId} sync_identity=${input.syncTime.toISOString()} timeout_ms=${SYNC_READINESS_PROJECTION_TIMEOUT_MS}`,
+        `[sync-clan-goals] event=display_readiness_projection outcome=unavailable reason=failure guild_id=${input.guildId} sync_identity=${input.syncTime.toISOString()} error=${formatError(error)}`,
       );
-      finish(new Map());
-    }, SYNC_READINESS_PROJECTION_TIMEOUT_MS);
-    void projectCompoActualStateReadiness(input.context).then(
-      finish,
-      (error) => {
-        if (settled) return;
-        dozzleLog.warn(
-          `[sync-clan-goals] event=display_readiness_projection outcome=unavailable reason=failure guild_id=${input.guildId} sync_identity=${input.syncTime.toISOString()} error=${formatError(error)}`,
-        );
-        finish(new Map());
-      },
-    );
-  });
+    },
+  );
+  return observation;
 }
 
 function isSupportedDestination(channel: any, guildId: string): boolean {
@@ -324,7 +315,7 @@ export class SyncClanGoalService {
     })) as SyncScheduleCandidate[];
 
     const contexts = new Map<string, Promise<CompoActualStateContext>>();
-    const readinessProjections = new Map<string, Promise<ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>>>();
+    const readinessProjections = new Map<string, ReadinessProjectionObservation>();
     const fillerTagsByBoundary = new Map<string, Promise<string[]>>();
     const rowsByBoundary = new Map<string, {
       syncTime: Date;
@@ -348,16 +339,15 @@ export class SyncClanGoalService {
       }
       try {
         const context = await contextPromise;
-        let readinessPromise = readinessProjections.get(contextKey);
-        if (!readinessPromise) {
-          readinessPromise = projectReadinessWithFallback({
+        let readinessObservation = readinessProjections.get(contextKey);
+        if (!readinessObservation) {
+          readinessObservation = observeReadinessProjection({
             context,
             guildId: schedule.guildId,
             syncTime: schedule.syncTime,
           });
-          readinessProjections.set(contextKey, readinessPromise);
+          readinessProjections.set(contextKey, readinessObservation);
         }
-        const projectionMap = await readinessPromise;
         const freshnessNow = this.clock();
         if (freshnessNow.getTime() - schedule.syncTime.getTime() > SYNC_BOUNDARY_CAPTURE_GRACE_MS) {
           summary.stale += 1;
@@ -398,7 +388,7 @@ export class SyncClanGoalService {
           syncTime: schedule.syncTime,
           scheduledSyncPostId: schedule.id,
           context,
-          readinessProjections: projectionMap,
+          readinessProjections: readinessObservation.projectionMap,
           fillerTags,
           fillerCaptureComplete,
         });
