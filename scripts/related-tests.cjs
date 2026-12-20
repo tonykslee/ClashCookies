@@ -27,7 +27,7 @@ const DOCUMENTATION = /^(?:docs\/.+|[^/]+)\.md$/i;
 const SOURCE_REFERENCE = /(?:^|[\\/])(?:src|tests)(?:[\\/]|$)|\.[cm]?tsx?$/;
 
 function inspectFile(file, root, options) {
-  const info = { deps: [], problem: null, readsFiles: false, spawns: false, namesSource: false };
+  const info = { deps: [], problem: null, readsFiles: false, dynamicFileRead: false, spawns: false, namesSource: false };
   if (!CODE.test(file)) return info;
   try {
     const { source, modules, dynamic } = literalImports(file, (path) => readFileSync(path, "utf8"));
@@ -37,6 +37,16 @@ function inspectFile(file, root, options) {
     const visit = (node) => {
       if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) {
         info.namesSource ||= SOURCE_REFERENCE.test(node.text);
+      }
+      if (ts.isCallExpression(node)) {
+        const name = ts.isIdentifier(node.expression) ? node.expression.text
+          : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : "";
+        if (["readFile", "readFileSync", "open", "openSync", "createReadStream"].includes(name)) {
+          const path = node.arguments[0];
+          if (!path || !(ts.isStringLiteralLike(path) || ts.isNoSubstitutionTemplateLiteral(path))) {
+            info.dynamicFileRead = true;
+          }
+        }
       }
       // Vitest loads these like imports, but TypeScript does not report them as such.
       if (ts.isCallExpression(node) && /^vi\.(?:importActual|importMock)$/.test(node.expression.getText(source))) {
@@ -76,6 +86,9 @@ function blindSpot(closure, outsideSrc) {
   if (problem) return problem;
   const own = closure.filter(outsideSrc);
   if (own.some((info) => info.spawns)) return "spawns processes";
+  if (own.some((info) => info.readsFiles) && own.some((info) => info.dynamicFileRead)) {
+    return "reads files by a non-literal path";
+  }
   if (own.some((info) => info.readsFiles) && own.some((info) => info.namesSource)) return "reads source files by path";
   return null;
 }

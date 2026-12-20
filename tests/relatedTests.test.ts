@@ -61,6 +61,7 @@ describe("related test selection", () => {
     ["a computed import", "const load = (name: string) => import(name);", "dynamic module reference"],
     ["a computed importActual", "const load = (name: string) => vi.importActual(name);", "dynamic module reference"],
     ["a source file read by path", 'import { readFileSync } from "fs"; readFileSync("src/service.ts");', "reads source files"],
+    ["a source file read through an environment-variable path", 'import { readFileSync } from "fs"; readFileSync(process.env.CHANGED_SOURCE_PATH!);', "non-literal path"],
     ["a spawned process", 'import { execFileSync } from "node:child_process";', "spawns processes"],
   ])("reports a test with %s and runs it only conservatively", (_name, source, reason) => {
     const extra = { "tests/blind.test.ts": source };
@@ -70,6 +71,7 @@ describe("related test selection", () => {
     const conservative = select(["src/service.ts"], extra, true);
     expect(conservative.selected).toContain("tests/blind.test.ts");
     expect(conservative.selected).not.toContain("tests/unrelated.test.ts");
+    expect(conservative.selected).toHaveLength(3);
   });
 
   it.each([
