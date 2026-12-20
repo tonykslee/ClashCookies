@@ -9,10 +9,20 @@ export type SyncCompositionCapture = {
   weightedMemberCount: number;
   memberCount: number;
   rosterComplete: boolean;
+  /** Versioned retrospective score from the sync-time ACTUAL readiness projection. */
+  retrospectiveReadiness?: {
+    algorithmVersion: "compo-actual:readiness:v1";
+    deviationScore: number | null;
+  };
 };
 
+export const SYNC_RETROSPECTIVE_READINESS_ALGORITHM_VERSION = "compo-actual:readiness:v1" as const;
+
 /** Purpose: freeze the observed /compo composition of one clan at the sync boundary. */
-export function serializeSyncCompositionCapture(clan: CompoActualStateClanContext): string {
+export function serializeSyncCompositionCapture(
+  clan: CompoActualStateClanContext,
+  retrospectiveDeviationScore?: number | null,
+): string {
   const capture: SyncCompositionCapture = {
     buckets: collapseCompoWarBucketCountsForDisplay(clan.base.bucketCounts) as Record<string, number>,
     weightTotal: clan.base.resolvedTotalWeight,
@@ -21,8 +31,40 @@ export function serializeSyncCompositionCapture(clan: CompoActualStateClanContex
     ).length,
     memberCount: clan.members.length,
     rosterComplete: clan.base.rosterCoverage === "complete",
+    ...(retrospectiveDeviationScore === undefined ? {} : {
+      retrospectiveReadiness: {
+        algorithmVersion: SYNC_RETROSPECTIVE_READINESS_ALGORITHM_VERSION,
+        deviationScore: typeof retrospectiveDeviationScore === "number" && Number.isFinite(retrospectiveDeviationScore)
+          ? retrospectiveDeviationScore
+          : null,
+      },
+    }),
   };
   return JSON.stringify(capture);
+}
+
+/** Purpose: return versioned captured retrospective evidence without interpreting legacy reward fields. */
+export function readCapturedRetrospectiveReadiness(value: unknown):
+  | { status: "captured"; deviationScore: number | null }
+  | { status: "legacy" }
+  | { status: "malformed" } {
+  if (typeof value !== "string" || !value) return { status: "legacy" };
+  let parsed: any;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return { status: "malformed" };
+  }
+  if (!parsed || typeof parsed !== "object" || !Object.hasOwn(parsed, "retrospectiveReadiness")) {
+    return { status: "legacy" };
+  }
+  const evidence = parsed.retrospectiveReadiness;
+  if (
+    !evidence ||
+    evidence.algorithmVersion !== SYNC_RETROSPECTIVE_READINESS_ALGORITHM_VERSION ||
+    !(evidence.deviationScore === null || (typeof evidence.deviationScore === "number" && Number.isFinite(evidence.deviationScore)))
+  ) return { status: "malformed" };
+  return { status: "captured", deviationScore: evidence.deviationScore };
 }
 
 function isCount(value: unknown): value is number {
@@ -50,9 +92,17 @@ export function formatSyncCompositionRows(input: {
   deviationScore: number | null;
   projectionComplete: boolean;
 }): string[] {
-  const deviation = input.projectionComplete && input.deviationScore !== null
-    ? `Deviation: ${input.deviationScore}`
-    : "Deviation: unavailable (no complete reference comparison was captured)";
+  const readiness = readCapturedRetrospectiveReadiness(input.compositionCapture);
+  const deviationScore = readiness.status === "captured" ? readiness.deviationScore : input.deviationScore;
+  const deviation = readiness.status === "captured"
+    ? deviationScore !== null
+      ? `Deviation: ${deviationScore}`
+      : "Deviation: unavailable (sync-time readiness projection had no score)"
+    : readiness.status === "malformed"
+      ? "Deviation: unavailable (sync-time readiness evidence is malformed)"
+      : input.projectionComplete && deviationScore !== null
+        ? `Deviation: ${deviationScore} (legacy readiness capture)`
+        : "Deviation: unavailable (no complete reference comparison was captured)";
   const capture = parseSyncCompositionCapture(input.compositionCapture);
   if (!capture) return ["Composition and weight were not captured for this sync.", deviation];
 
