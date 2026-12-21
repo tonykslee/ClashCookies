@@ -259,6 +259,18 @@ function readEmbedDescription(embed: any): string {
 }
 
 describe("/accounts command", () => {
+  it("keeps self-view private by default and only makes it public when requested", async () => {
+    const selfView = makeInteraction();
+    await Accounts.run({} as any, selfView as any, makeCocService() as any);
+
+    expect(selfView.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+
+    const explicitlyPublicView = makeInteraction({ visibility: "public" });
+    await Accounts.run({} as any, explicitlyPublicView as any, makeCocService() as any);
+
+    expect(explicitlyPublicView.deferReply).toHaveBeenCalledWith({ ephemeral: false });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     cocQueueMock.state.active = false;
