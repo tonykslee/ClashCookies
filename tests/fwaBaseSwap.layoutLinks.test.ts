@@ -13,6 +13,7 @@ const prismaMock = vi.hoisted(() => ({
   },
   clanWarHistory: { findMany: vi.fn() },
   $queryRaw: vi.fn(),
+  $executeRaw: vi.fn(),
   trackedMessage: {
     findUnique: vi.fn(),
     findMany: vi.fn(),
@@ -29,6 +30,7 @@ const prismaMock = vi.hoisted(() => ({
       return (arg as (tx: unknown) => Promise<unknown>)({
         trackedMessage: prismaMock.trackedMessage,
         trackedMessageClaim: prismaMock.trackedMessageClaim,
+        $executeRaw: prismaMock.$executeRaw,
       });
     }
     if (Array.isArray(arg)) return Promise.all(arg as Promise<unknown>[]);
@@ -133,6 +135,7 @@ beforeEach(() => {
       return (arg as (tx: unknown) => Promise<unknown>)({
         trackedMessage: prismaMock.trackedMessage,
         trackedMessageClaim: prismaMock.trackedMessageClaim,
+        $executeRaw: prismaMock.$executeRaw,
       });
     }
     if (Array.isArray(arg)) return Promise.all(arg as Promise<unknown>[]);
@@ -2487,7 +2490,7 @@ describe("FWA base-swap split-post prompt actions", () => {
     expect(String(clanLeadSend.mock.calls[0]?.[0]?.content ?? "")).toContain(
       postedB.url,
     );
-    expect(prismaMock.trackedMessage.updateMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.trackedMessage.upsert).toHaveBeenCalledTimes(2);
     for (const call of prismaMock.trackedMessage.upsert.mock.calls) {
       expect(call[0].create.metadata.entries).toEqual([

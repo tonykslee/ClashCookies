@@ -727,6 +727,7 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
     const refreshed = await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
       client: input.client,
       expectedReferenceId: syncMessageId,
+      baseSwapScopeClanTag: clanTag,
       validateUpdate: async () => {
         const latestCurrentWar = await prisma.currentWar.findUnique({
           where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
