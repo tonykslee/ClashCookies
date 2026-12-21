@@ -1,0 +1,66 @@
+name: One-shot backup receipt rehearsal
+on:
+  push:
+    branches: [rehearsal/run-backup-receipt-8e468bc2]
+permissions:
+  contents: read
+concurrency:
+  group: backup-receipt-rehearsal-8e468bc2
+  cancel-in-progress: false
+jobs:
+  receipt:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Verify disposable real-systemd runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(ps -p 1 -o comm=)" = systemd
+          test -d /run/systemd/system
+          systemctl show --property=Version
+          sudo -n true
+          grep -qw memory /sys/fs/cgroup/cgroup.controllers
+      - name: Check out approved harness
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: harness
+      - name: Check out exact unchanged release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 8e468bc2a35ffe501365bdf9081e72db0cae5f84
+          persist-credentials: false
+          path: release
+      - name: Build reviewed backup code as runner
+        working-directory: release
+        run: |
+          test "$(git rev-parse HEAD)" = 8e468bc2a35ffe501365bdf9081e72db0cae5f84
+          test "$(node -p 'process.versions.node.split(".")[0]')" = 24
+          npm ci
+          node scripts/compile-typescript.js
+          sha256sum dist/scripts/backup.js dist/backup/BackupService.js ops/backup/systemd/clashcookies-backup.service
+      - name: Install synthetic fixture tools from signed repositories
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! test -x /usr/lib/postgresql/17/bin/initdb; then
+            key="$(mktemp)"
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$key"
+            gpg --batch --show-keys --with-colons "$key" | grep -F ':B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8:'
+            sudo -n install -m 0644 "$key" /usr/share/keyrings/rehearsal-postgresql.asc
+            rm -f "$key"
+            . /etc/os-release
+            printf 'deb [signed-by=/usr/share/keyrings/rehearsal-postgresql.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' "$VERSION_CODENAME" |
+              sudo -n tee /etc/apt/sources.list.d/rehearsal-postgresql.list >/dev/null
+          fi
+          sudo -n apt-get update
+          sudo -n /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17 age iptables
+          /usr/lib/postgresql/17/bin/pg_dump --version
+      - name: Rehearse exact reviewed service with synthetic inputs and fake AWS
+        run: |
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_REF,RUNNER_ENVIRONMENT,GITHUB_RUN_ATTEMPT \
+            /usr/bin/bash "$GITHUB_WORKSPACE/harness/ops/backup/rehearse-receipt.sh" \
+            "$GITHUB_WORKSPACE/release" "$(realpath "$(command -v node)")"
