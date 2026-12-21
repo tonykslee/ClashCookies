@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PermissionFlagsBits } from "discord.js";
 import { BaseContest, downloadContestImage, memberRoleIds, runBaseContestCommand, sniffImageType } from "../src/commands/BaseContest";
 import {
@@ -9,11 +9,12 @@ import {
 } from "../src/services/BaseContestService";
 import { CommandPermissionService, getCommandTargetsFromInteraction } from "../src/services/CommandPermissionService";
 
+const TEST_GUILD_ID = "123456789012345678";
 const PNG = Buffer.from("89504e470d0a1a0a0000", "hex");
 
 function interaction(sub: string, opts: Record<string, any> = {}, admin = false) {
   return {
-    guildId: "1",
+    guildId: TEST_GUILD_ID,
     user: { id: "u1" },
     client: {},
     member: { roles: opts.roles ?? [] },
@@ -69,6 +70,29 @@ describe("base-contest helpers", () => {
 });
 
 describe("/base-contest permissions and replies", () => {
+  beforeEach(() => vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", TEST_GUILD_ID));
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each([
+    ["setup", undefined, TEST_GUILD_ID, "not enabled"],
+    ["submit", TEST_GUILD_ID, "987654321098765432", "not enabled"],
+    ["edit", "*", TEST_GUILD_ID, "not enabled"],
+    ["mine", TEST_GUILD_ID, null, "only available in a server"],
+  ] as const)("blocks %s before resolving options, service calls, or attachment downloads", async (sub, flag, guildId, message) => {
+    vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", flag);
+    const service = { configureEvent: vi.fn(), resolveEvent: vi.fn(), listEntries: vi.fn(), submit: vi.fn(), edit: vi.fn() };
+    const fetchImage = vi.fn();
+    const i = interaction(sub, {}, true);
+    i.guildId = guildId;
+    const getSubcommand = vi.spyOn(i.options, "getSubcommand");
+    await runBaseContestCommand(i, { service, fetchImage });
+    expect(i.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining(message), ephemeral: true }));
+    expect(i.deferReply).not.toHaveBeenCalled();
+    expect(getSubcommand).not.toHaveBeenCalled();
+    expect(fetchImage).not.toHaveBeenCalled();
+    for (const fn of Object.values(service)) expect(fn).not.toHaveBeenCalled();
+  });
+
   it("non-administrators cannot run setup and nothing is configured", async () => {
     const service = { configureEvent: vi.fn() } as any;
     const i = interaction("setup", { name: "N", deadline: "2031-05-01T10:00:00Z" }, false);
@@ -80,7 +104,7 @@ describe("/base-contest permissions and replies", () => {
     const service = { configureEvent: vi.fn(async () => ({ created: true, event: { name: "N", forumChannelId: "forum1", submissionDeadline: new Date("2031-05-01T10:00:00Z") } })) } as any;
     const i = interaction("setup", { name: "N", deadline: "2031-05-01T10:00:00Z" }, true);
     await runBaseContestCommand(i, { service });
-    expect(service.configureEvent).toHaveBeenCalledWith(expect.objectContaining({ guildId: "1", forumChannelId: "forum1" }));
+    expect(service.configureEvent).toHaveBeenCalledWith(expect.objectContaining({ guildId: TEST_GUILD_ID, forumChannelId: "forum1" }));
     expect(i.deferReply).toHaveBeenCalledWith({ ephemeral: true });
   });
   it("setup passes the cap and the eligible role; omitted cap stays undefined for the service default", async () => {
@@ -125,7 +149,7 @@ describe("/base-contest permissions and replies", () => {
     expect(getCommandTargetsFromInteraction(i)).toEqual(expect.arrayContaining(["base-contest:setup", "base-contest"]));
     const svc = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
     const actor = (admin: boolean) => ({
-      inGuild: () => true, guildId: "1", user: { id: "u" }, member: { roles: [] },
+      inGuild: () => true, guildId: TEST_GUILD_ID, user: { id: "u" }, member: { roles: [] },
       memberPermissions: { has: () => admin },
     }) as any;
     expect(await svc.canUseAnyTarget(["base-contest:setup"], actor(false))).toBe(false);

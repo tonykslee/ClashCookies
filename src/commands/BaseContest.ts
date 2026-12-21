@@ -111,6 +111,12 @@ export async function runBaseContestCommand(
     await replyPrivate(interaction, "Base contests are only available in a server.");
     return;
   }
+  // Operator-controlled rollout: no wildcard, and no administrator bypass.
+  const testGuildId = process.env.BASE_CONTEST_TEST_GUILD_ID?.trim();
+  if (!testGuildId || !/^[1-9]\d{16,19}$/.test(testGuildId) || interaction.guildId !== testGuildId) {
+    await replyPrivate(interaction, "Base contests are not enabled in this server.");
+    return;
+  }
   const sub = interaction.options.getSubcommand(true);
   // Administrator is required for setup before anything else is read or written.
   if (sub === "setup" && !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
