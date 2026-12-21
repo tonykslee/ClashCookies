@@ -1198,6 +1198,116 @@ describe("/accounts command", () => {
     );
   });
 
+  it("moves a refreshed account between tracked clans through the /accounts refresh button", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Alpha", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany
+      .mockResolvedValueOnce([
+        makePlayerCurrentRow({ currentClanTag: "#OLD001", currentClanName: "Old Tracked Clan" }),
+      ])
+      .mockResolvedValueOnce([
+        makePlayerCurrentRow({ currentClanTag: "#OLD001", currentClanName: "Old Tracked Clan" }),
+      ])
+      .mockResolvedValueOnce([
+        makePlayerCurrentRow({
+          currentClanTag: "#NEW001",
+          currentClanName: "New Tracked Clan",
+          lastFetchedAt: new Date("2026-04-20T00:29:00.000Z"),
+        }),
+      ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#OLD001", name: "Old Tracked Clan" },
+      { tag: "#NEW001", name: "New Tracked Clan" },
+    ]);
+    const interaction = makeInteraction();
+    const cocService = makeCocService({
+      "#PYLQ0289": {
+        name: "Linked Alpha",
+        clan: { tag: "#NEW001", name: "New Tracked Clan" },
+        role: "member",
+      },
+    });
+
+    await Accounts.run({} as any, interaction as any, cocService as any);
+    expect(getEmbedDescription(interaction)).toContain("Old Tracked Clan");
+
+    const refreshButton = makeButtonInteraction("accounts:777777777777777777:refresh");
+    await interaction.__collectorHandlers.collect(refreshButton);
+
+    expect(getEmbedDescription(interaction)).toContain("New Tracked Clan");
+    expect(getEmbedDescription(interaction)).not.toContain("Old Tracked Clan");
+    expect(getEmbedDescription(interaction)).toContain("Clan 1m");
+    vi.useRealTimers();
+  });
+
+  it("keeps an unknown clan age explicit when the refresh fails without a timestamp", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Alpha", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({ lastFetchedAt: null }),
+    ]);
+    const cocService = {
+      getPlayerRaw: vi.fn().mockRejectedValue(new Error("upstream unavailable")),
+    };
+    const interaction = makeInteraction();
+
+    await Accounts.run({} as any, interaction as any, cocService as any);
+    expect(getEmbedDescription(interaction)).toContain("Clan UNKNOWN");
+
+    const refreshButton = makeButtonInteraction("accounts:777777777777777777:refresh");
+    await interaction.__collectorHandlers.collect(refreshButton);
+
+    expect(getEmbedDescription(interaction)).toContain("Clan UNKNOWN");
+    expect(getEmbedDescription(interaction)).not.toContain("Clan 0m");
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("command=/accounts source=accounts:list:refresh stage=fetch"),
+    );
+    consoleErrorSpy.mockRestore();
+  });
+
+  it("ages the tracked roster observation that actually supplies the displayed clan", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Alpha", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({
+        currentClanTag: "#NEW001",
+        currentClanName: "Fresher Clan",
+        lastSource: "roster-sync",
+        lastFetchedAt: new Date("2026-04-20T00:29:00.000Z"),
+      }),
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#OLD001",
+        townHall: 16,
+        weight: 200000,
+        sourceSyncedAt: new Date("2026-04-19T00:30:00.000Z"),
+      },
+    ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#OLD001", name: "Tracked Old Clan" },
+      { tag: "#NEW001", name: "Fresher Clan" },
+    ]);
+    const interaction = makeInteraction();
+
+    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+
+    const description = getEmbedDescription(interaction);
+    expect(description).toContain("Tracked Old Clan");
+    expect(description).not.toContain("Fresher Clan");
+    expect(description).toContain("Clan stale 1d");
+    vi.useRealTimers();
+  });
+
   it("uses the fresh live observation instead of aging an older tracked roster row", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
