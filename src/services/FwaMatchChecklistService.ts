@@ -685,17 +685,27 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
     console.info(`[fwa-checklist-base-swap-link] guild=${guildId || "unknown"} clan=#${clanTag || "unknown"} sync=${syncMessageId || "unknown"} result=skipped reason=identity_incomplete`);
     return false;
   }
-  const warStartTimeIso = input.warStartTime.toISOString();
+  const expectedWarStartTime = input.warStartTime;
+  const warStartTimeIso = expectedWarStartTime.toISOString();
+  const matchesExpectedCurrentWar = (candidate: {
+    warId: number | string | null;
+    startTime: Date | null;
+    opponentTag: string | null;
+    state: string | null;
+    matchType: string | null;
+  } | null): boolean => Boolean(
+    candidate && ["preparation", "inwar"].includes(String(candidate.state).toLowerCase()) &&
+    String(candidate.warId) === String(input.warId) &&
+    candidate.startTime instanceof Date && candidate.startTime.getTime() === expectedWarStartTime.getTime() &&
+    normalizeChecklistIdentityTag(candidate.opponentTag) === normalizeChecklistIdentityTag(input.opponentTag) &&
+    String(candidate.matchType ?? "").toUpperCase() === "FWA"
+  );
   try {
     const currentWar = await prisma.currentWar.findUnique({
       where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
       select: { warId: true, startTime: true, opponentTag: true, state: true, matchType: true },
     });
-    if (!currentWar || !["preparation", "inwar"].includes(String(currentWar.state).toLowerCase()) ||
-        String(currentWar.warId) !== String(input.warId) ||
-        !(currentWar.startTime instanceof Date) || currentWar.startTime.getTime() !== input.warStartTime.getTime() ||
-        normalizeChecklistIdentityTag(currentWar.opponentTag) !== normalizeChecklistIdentityTag(input.opponentTag) ||
-        String(currentWar.matchType ?? "").toUpperCase() !== "FWA") {
+    if (!matchesExpectedCurrentWar(currentWar)) {
       console.info(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=skipped reason=current_war_mismatch`);
       return false;
     }
@@ -718,6 +728,11 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
       client: input.client,
       expectedReferenceId: syncMessageId,
       validateUpdate: async () => {
+        const latestCurrentWar = await prisma.currentWar.findUnique({
+          where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
+          select: { warId: true, startTime: true, opponentTag: true, state: true, matchType: true },
+        });
+        if (!matchesExpectedCurrentWar(latestCurrentWar)) return false;
         const latestBaseSwap = await trackedMessageService.findLatestActiveFwaBaseSwapTrackedMessageForClan({
           guildId,
           clanTag,
@@ -727,7 +742,7 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
             warId: input.warId,
             opponentTag: input.opponentTag,
             prepStartTime: null,
-            startTime: input.warStartTime,
+            startTime: expectedWarStartTime,
             endTime: null,
           },
         });

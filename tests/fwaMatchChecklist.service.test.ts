@@ -236,6 +236,34 @@ describe("FWA match checklist service", () => {
     }));
   });
 
+  it("rejects a delayed callback after the current war identity changes", async () => {
+    const warStartTime = new Date("2026-12-16T23:00:00.000Z");
+    const currentWar = { warId: 1001398, startTime: warStartTime, opponentTag: "#2LYG2P28U", state: "inWar", matchType: "FWA" };
+    prismaMock.currentWar.findUnique.mockResolvedValueOnce(currentWar).mockResolvedValueOnce({
+      ...currentWar,
+      warId: 1001399,
+    });
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([{
+      guildId: "guild-1", channelId: "checklist-channel", messageId: "checklist-message", referenceId: "sync-1",
+      syncIdentity: "sync-1", expiresAt: new Date(Date.now() + 60_000), status: "ACTIVE", metadata: {
+        kind: "bases_checklist", createdByUserId: "u", createdAtIso: warStartTime.toISOString(), rows: [{
+          clanTag: "#PYPY", compactCopyLine: "☐ | clan", badgeEmojiId: "1", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:1>",
+          warId: 1001398, warStartTimeIso: warStartTime.toISOString(), opponentTag: "#2LYG2P28U", basesStatus: "not_checked",
+        }],
+      },
+    }]);
+    trackedMessageMock.refreshFwaMatchChecklistMessage.mockImplementationOnce(async (_message, _change, options) =>
+      Boolean(await options.validateUpdate()));
+    const message = { id: "checklist-message", reactions: { cache: { size: 1 } }, edit: vi.fn() };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
+
+    expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap({
+      client, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398,
+      warStartTime, opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "swap-message",
+    })).toBe(false);
+    expect(trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan).not.toHaveBeenCalled();
+  });
+
   it("skips missing or stale war/checklist scope without refreshing another guild", async () => {
     const warStartTime = new Date("2026-12-16T23:00:00.000Z");
     const input = {
