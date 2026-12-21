@@ -327,6 +327,7 @@ export async function buildAccountsRows(input: {
     trackedClanRows.map((row, index) => [normalizeTag(row.tag), index] as const),
   );
 
+  const now = new Date();
   const contexts: AccountWeightContext[] = input.tags.map((tag) => {
     const playerCurrent = playerCurrentByTag.get(tag) ?? null;
     const fallback = activityByTag.get(tag) ?? null;
@@ -339,18 +340,40 @@ export async function buildAccountsRows(input: {
     const preferredMemberRow = pickPreferredFwaMemberRow(memberRows);
     const trackedMemberRows = memberRows.filter((row) => trackedClanNameByTag.has(row.clanTag));
     const preferredTrackedMemberRow = pickPreferredFwaMemberRow(trackedMemberRows);
-    const clanTag = preferredTrackedMemberRow?.clanTag ?? currentClanTag ?? fallbackClanTag ?? null;
-    const clanName = preferredTrackedMemberRow
-      ? trackedClanNameByTag.get(preferredTrackedMemberRow.clanTag) ?? null
-      : currentClanName ?? fallbackClanName ?? (clanTag ? trackedClanNameByTag.get(clanTag) ?? null : null);
-    const clanState = preferredTrackedMemberRow
-      ? "known"
-      : resolveAccountClanState({
-          playerCurrent,
-          playerActivity: fallback
-            ? { clanTag: fallback.clanTag ?? null, clanName: fallback.clanName ?? null }
-            : null,
-        });
+    const authoritativeLivePlayerCurrent = isAuthoritativeLivePlayerCurrentSource(playerCurrent?.lastSource);
+    const freshAuthoritativeLivePlayerCurrent = Boolean(
+      playerCurrent && authoritativeLivePlayerCurrent && !isPlayerCurrentStaleForSignup(playerCurrent, now),
+    );
+    const liveObservedAt = authoritativeLivePlayerCurrent ? playerCurrent?.lastFetchedAt : null;
+    const freshMemberRow = preferredMemberRow && !isPlayerCurrentStaleForSignup(
+      { lastFetchedAt: preferredMemberRow.sourceSyncedAt },
+      now,
+    )
+      ? preferredMemberRow
+      : null;
+    const memberRowSupersedesLiveObservation = Boolean(
+      freshMemberRow && (!liveObservedAt || freshMemberRow.sourceSyncedAt.getTime() > liveObservedAt.getTime()),
+    );
+    const clanTag = freshAuthoritativeLivePlayerCurrent
+      ? currentClanTag
+      : preferredTrackedMemberRow?.clanTag ?? currentClanTag ?? fallbackClanTag ?? null;
+    const clanName = freshAuthoritativeLivePlayerCurrent
+      ? (currentClanTag ? currentClanName : null)
+      : preferredTrackedMemberRow
+        ? trackedClanNameByTag.get(preferredTrackedMemberRow.clanTag) ?? null
+        : currentClanName ?? fallbackClanName ?? (clanTag ? trackedClanNameByTag.get(clanTag) ?? null : null);
+    const clanState = freshAuthoritativeLivePlayerCurrent
+      ? (currentClanTag ? "known" : "no_clan")
+      : memberRowSupersedesLiveObservation
+        ? "known"
+        : preferredTrackedMemberRow
+          ? "known"
+          : resolveAccountClanState({
+              playerCurrent,
+              playerActivity: fallback
+                ? { clanTag: fallback.clanTag ?? null, clanName: fallback.clanName ?? null }
+                : null,
+            });
     const fwaCatalogRow = fwaCatalogByTag.get(tag) ?? null;
     const isTrackedFwaClan = Boolean(
       clanState === "known" && clanTag && trackedClanNameByTag.has(clanTag),
@@ -372,14 +395,20 @@ export async function buildAccountsRows(input: {
       clanTag: clanState === "known" ? clanTag : null,
       // Keep FWA display grouping independent from the clan used to decide
       // whether a roster weight is current evidence for this player.
-      weightResolutionClanTag: currentClanTag ?? fallbackClanTag ?? preferredMemberRow?.clanTag ?? null,
+      weightResolutionClanTag: freshAuthoritativeLivePlayerCurrent
+        ? currentClanTag
+        : memberRowSupersedesLiveObservation
+          ? freshMemberRow?.clanTag ?? null
+          : authoritativeLivePlayerCurrent
+            ? currentClanTag
+            : null,
       clanName: clanState === "known" ? clanName : null,
       clanState,
       // PlayerCurrent can combine fields from different observations. Activity's
       // lastSeenAt describes activity, so neither supplies clan observation time.
       clanObservedAt: input.includeObservations ? resolveDisplayedClanObservedAt({
         clanState,
-        preferredTrackedMemberRow,
+        preferredTrackedMemberRow: freshAuthoritativeLivePlayerCurrent ? null : preferredTrackedMemberRow,
         playerCurrent,
       }) : null,
       preferredMemberRow,
