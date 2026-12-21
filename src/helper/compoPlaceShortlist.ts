@@ -1,6 +1,6 @@
 import { escapeMarkdown } from "discord.js";
-import { compoPlacementConfidence, type CompoPlacementClan } from "./compoPlacement";
-import type { CompoPlaceField } from "./compoPlaceRender";
+import type { CompoPlacementClan } from "./compoPlacement";
+import { describePlacementUnknownReason, type CompoPlaceField } from "./compoPlaceRender";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, classifyCompoWeight } from "./compoWeightScheme";
 import type { CompoReplacementCandidate } from "../services/CompoReplacementService";
 
@@ -69,6 +69,18 @@ function scoreChange(before: number, after: number): string {
   return after >= before * 0.9 ? "slightly lower fit" : "lower fit";
 }
 
+/** Explain the first observed blocker without claiming that resolving it guarantees a fit. */
+function openingNeedsReview(clan: CompoPlacementClan, target: number | null | undefined, projected: number | null): string {
+  if (clan.membership !== "confirmed") return "Refresh Data to confirm the roster";
+  if (clan.verdict === "unknown") {
+    return describePlacementUnknownReason(clan) ?? "fit could not be checked; review details";
+  }
+  if (clan.basis === "conditional") return "verify the weights used for this estimate";
+  if (target == null) return "no reliable target for this band";
+  if (projected === null) return "verify the current weight-band count";
+  return "fit could not be checked; review details";
+}
+
 /** Present the strongest stage first and keep identities private; the full explorer owns overflow. */
 export function buildActionableCompoPlaceFields(input: {
   clans: readonly CompoPlacementClan[];
@@ -92,15 +104,14 @@ export function buildActionableCompoPlaceFields(input: {
       const target = bucket ? clan.targetEvidence?.target[bucket] : null;
       const actual = bucket ? clan.targetEvidence?.actual[bucket] : null;
       const projected = actual == null ? null : actual + 1;
-      // Bucket tolerance decides a genuine slot; the old score threshold remains for other consumers
-      // and for CWL-returner confidence. Describe a lower score rather than discarding the opening.
+      // Bucket tolerance uses the actual roster; other consumers can still model hypothetical changes.
       if (clan.membership === "confirmed" && clan.verdict !== "unknown" && clan.vacancy && bucket && target != null && projected != null &&
-          projected <= target + 1 && compoPlacementConfidence(clan) === "supported") {
+          projected <= target + 1 && clan.basis === "evidence") {
         options.push({ stage: 0, order, gain: clan.vacancy.retainedShare,
           lines: [`**${label}** · ${clan.vacancyCount} open · ${bucket} ${projected}/${target} · ${scoreChange(clan.vacancy.beforeScore, clan.vacancy.afterScore)}`] });
       } else {
         const reason = target != null && projected != null && projected > target + 1 ? `${bucket} would be ${projected}/${target}`
-          : "fit unconfirmed";
+          : openingNeedsReview(clan, target, projected);
         unconfirmed.push(`**${label}** · ${clan.vacancyCount} open · ${reason}`);
       }
       continue;
