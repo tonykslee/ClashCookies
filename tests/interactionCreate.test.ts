@@ -48,7 +48,11 @@ function makeCompoSlashInteraction() {
   return interaction;
 }
 
-function makeNamedSlashInteraction(commandName: string, subcommand: string | null = null) {
+function makeNamedSlashInteraction(
+  commandName: string,
+  subcommand: string | null = null,
+  visibility: string | null = null,
+) {
   const interaction: any = {
     id: `${commandName}-interaction-1`,
     commandName,
@@ -70,7 +74,7 @@ function makeNamedSlashInteraction(commandName: string, subcommand: string | nul
       data: [{ name: "private-free-text", value: "must-not-be-logged" }],
       getSubcommand: vi.fn(() => subcommand),
       getSubcommandGroup: vi.fn(() => null),
-      getString: vi.fn(() => null),
+      getString: vi.fn((name: string) => (name === "visibility" ? visibility : null)),
     },
     deferReply: vi.fn(async () => {
       interaction.deferred = true;
@@ -424,6 +428,26 @@ describe("general slash command lifecycle diagnostics", () => {
     expect(outcomes[0]).not.toContain("must-not-be-logged");
     expect(outcomes[0]).not.toContain("private-user");
     expect(outcomes[0]).not.toContain("Private Guild Name");
+  }, 30000);
+
+  it("keeps /accounts private by default and public only when dispatch receives explicit visibility", async () => {
+    const { CommandPermissionService } = await import("../src/services/CommandPermissionService");
+    vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
+    const runMock = vi.fn(async (_client, interaction: any) => {
+      await interaction.deferReply();
+    });
+    const { handler, restoreCommand } = await loadNamedInteractionHandler("accounts", runMock);
+    const selfView = makeNamedSlashInteraction("accounts");
+    const publicView = makeNamedSlashInteraction("accounts", null, "public");
+    const selfDeferReply = selfView.deferReply;
+    const publicDeferReply = publicView.deferReply;
+
+    await handler(selfView);
+    await handler(publicView);
+    restoreCommand();
+
+    expect(selfDeferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(publicDeferReply).toHaveBeenCalledWith({ ephemeral: false });
   }, 30000);
 
   it("emits one structured failed outcome for /todo while retaining safe failure classification", async () => {
