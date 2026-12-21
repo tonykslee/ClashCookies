@@ -216,7 +216,7 @@ printf '%s\n' 'application change from dev' > "$seed/src-app.ts"
 push_seed_commit 'feat(test): advance application on dev'
 git_in "$repo" fetch -q origin dev
 if ! git_in "$repo" merge --no-edit origin/dev >"$case_root/merge.log" 2>&1; then
-  cat "$case_root/merge-one.log"
+  cat "$case_root/merge.log"
   echo "Expected legitimate origin/dev merge to complete" >&2
   exit 1
 fi
