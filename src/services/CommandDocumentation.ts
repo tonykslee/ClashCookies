@@ -463,6 +463,13 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/compo fill",
     ],
   },
+  "find-clan": {
+    summary: "Find a suitable tracked clan for an incoming account using the staff placement view.",
+    details: [
+      "`weight` accepts the same integer formats as `/compo place` (`145000`, `145,000`, or `145k`). Results, UNKNOWN evidence gates, refresh, replacement drill-down, and pagination are the same as `/compo place`; this is a staff alias and uses the same permission policy.",
+    ],
+    examples: ["/find-clan weight:145k"],
+  },
   cc: {
     summary: "Build ClashChamps URLs for clans or players.",
     details: [
