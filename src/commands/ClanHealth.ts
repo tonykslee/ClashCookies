@@ -82,8 +82,12 @@ function formatCompositionDeviation(input: {
 /** Purpose: render the current persisted composition spread for tracked clans. */
 function buildTrackedCurrentCompositionLines(snapshot: ClanHealthTrackedSnapshot): string[] {
   const composition = snapshot.composition;
+  const th19Count = composition.displayCounts.TH19;
+  const th19Label = th19Count === undefined && composition.unresolvedWeightCount > 0
+    ? "?"
+    : String(th19Count ?? 0);
   return [
-    `TH19: **${composition.displayCounts.TH19 ?? 0}** | TH18: **${composition.displayCounts.TH18}** | TH17: **${composition.displayCounts.TH17}** | TH16: **${composition.displayCounts.TH16}** | TH15: **${composition.displayCounts.TH15}** | TH14: **${composition.displayCounts.TH14}** | <=TH13: **${composition.displayCounts["<=TH13"]}**`,
+    `TH19: **${th19Label}** | TH18: **${composition.displayCounts.TH18}** | TH17: **${composition.displayCounts.TH17}** | TH16: **${composition.displayCounts.TH16}** | TH15: **${composition.displayCounts.TH15}** | TH14: **${composition.displayCounts.TH14}** | <=TH13: **${composition.displayCounts["<=TH13"]}**`,
     `Members: **${composition.memberCount}/50** | Unresolved: **${composition.unresolvedWeightCount}**`,
     `Deviation: **${formatCompositionDeviation(composition)}**`,
     `Source age: **${formatCompositionSourceAge(composition.sourceAgeMs)}**`,

@@ -30,6 +30,7 @@ import {
 } from "../services/WeightInputDefermentService";
 import { normalizeTag } from "../services/war-events/core";
 import { formatError } from "../helper/formatError";
+import { normalizeClashTagWithHash } from "../helper/clashTag";
 
 function renderScopeLabel(scope: { clanTag: string | null; scopeKey: string }): string {
   if (scope.clanTag) return scope.clanTag;
@@ -37,7 +38,7 @@ function renderScopeLabel(scope: { clanTag: string | null; scopeKey: string }): 
 }
 
 function parseRequiredPlayerTag(raw: string): string | null {
-  const normalized = normalizePlayerTag(raw);
+  const normalized = normalizeClashTagWithHash(raw);
   if (!normalized) return null;
   return normalized;
 }
@@ -501,7 +502,7 @@ export const Defer: Command = {
 
     if (subcommand === "remove") {
       const playerInput = interaction.options.getString("player-tag", true);
-      const playerTag = parseRequiredPlayerTag(playerInput);
+      const playerTag = normalizePlayerTag(playerInput);
       if (!playerTag) {
         await interaction.editReply(
           "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`."
