@@ -41,9 +41,8 @@ Composition recommendations have not been enabled by an operator.
 
 ## Behaviour notes
 
-- A clan "fits" through an open slot when the best completion that includes the account keeps at least 90% of the best
-  completion without it (the shared `completion-v1-provisional` ratio). The score compares ranks 11-40, so an account that
-  lands below that core changes little and can still fit.
-- A full clan "fits" only when at least one single swap raises its score.
-- An open slot is shown under `Open slots — conditional` when CWL returners could not be checked, an absent home member has no
-  current live observation, returners would take the slot or make the account a weaker fit, or a weight is a fallback.
+- A verified current opening leads the staff shortlist when the entrant takes the incoming weight bucket to no more
+  than one above its reliable target. The view describes the simulated fit change in plain language, including when
+  fit is lower. Potential CWL returns do not change today's shortlist or its supporting pages.
+- An opening whose current roster, weight, or target evidence is insufficient stays under `Other openings` with the
+  known reason. A full clan's replacement shortlist still requires safe filler or positive score evidence.

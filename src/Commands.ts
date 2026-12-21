@@ -7,6 +7,7 @@ import { TrackedClan } from "./commands/TrackedClan";
 import { Sheet } from "./commands/Sheet";
 import { Compo, FindClan } from "./commands/Compo";
 import { Post } from "./commands/Post";
+import { Announce } from "./commands/Announce";
 import { Potion } from "./commands/Potion";
 import { CommandRole } from "./commands/CommandRole";
 import { CC } from "./commands/CC";
@@ -27,6 +28,7 @@ import { Defer } from "./commands/Defer";
 import { Link } from "./commands/Link";
 import { Dump } from "./commands/Dump";
 import { Layout } from "./commands/Layout";
+import { BaseContest } from "./commands/BaseContest";
 import { Say } from "./commands/Say";
 import { BotLogs } from "./commands/BotLogs";
 import { Bot } from "./commands/Bot";
@@ -63,6 +65,7 @@ export const Commands = [
   Reminders,
   Link,
   Layout,
+  BaseContest,
   Fwa,
   War,
   Notify,
@@ -78,6 +81,7 @@ export const Commands = [
   Force,
   Dump,
   Post,
+  Announce,
   Potion,
   Say,
   Bot,

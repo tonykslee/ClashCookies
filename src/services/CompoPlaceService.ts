@@ -186,7 +186,7 @@ export class CompoPlaceService {
     allowNames = false,
   ): Promise<CompoPlaceReadResult> {
     const context = await loadCompoActualStateContext(guildId ?? null);
-    const placement = await this.placementService.evaluate({ guildId: guildId ?? null, weight: inputWeight, context });
+    const placement = await this.placementService.evaluate({ guildId: guildId ?? null, weight: inputWeight, context, currentMembersOnly: true });
     const replacements = await this.replacementService.resolveReplacementCandidates({
       guildId: guildId ?? null,
       weight: inputWeight,

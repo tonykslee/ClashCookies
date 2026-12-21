@@ -221,6 +221,7 @@ Each domain concept must have exactly one authoritative owner.
 | Telemetry rollups and scheduled reports | TelemetryCommandAggregate, TelemetryUserCommandAggregate, TelemetryApiAggregate, TelemetryStageAggregate, TelemetryReportSchedule, TelemetryReportRun |
 | Police-handled dedupe | FwaPoliceHandledViolation |
 | Roster signup lifecycle and deadline | Roster.lifecycleState and Roster.endsAt |
+| Manually invoked local-time announcement template, server-isolated and independent of sync scheduling | `LocalTimeAnnouncementSettings` owns the `local_time_announcement_template_v1:<guildId>` BotSetting key |
 | Guild ticket settings, panels and ticket types (written only by TicketConfigService) | TicketGuildConfig, TicketPanel, TicketType |
 | A ticket type's intro embeds (written only by TicketEmbedService) | TicketEmbed |
 | Recruitment onboarding inside a ticket: selected accounts, claimed weights, base-screenshot references, rep decisions and the review panel (written only by TicketRecruitmentService) | TicketRecruitment, TicketRecruitmentAccount |
