@@ -166,7 +166,9 @@ describe("command coverage", () => {
     expect(normalized).toContain("checked:true|false");
     expect(normalized).toContain("can be refreshed to rebuild the current match state");
     expect(normalized).toContain("active sync scheduler posts mail at sync+1m and bases at sync+2m");
-    expect(normalized).toContain("scheduled public checklists are not pinned");
+    expect(normalized).toContain(
+      "new public mail and bases checklist posts are not automatically pinned; historical pins remain unchanged",
+    );
     expect(normalized).toContain("separate unpinned `approximate preparation time remaining` message after bases");
     expect(normalized).toContain("earliest identity-checked current-sync fwa preparation end");
     expect(normalized).toContain("timing is unavailable or expired");
