@@ -41,6 +41,20 @@ function buildInteraction(input?: { roleIds?: string[]; isAdmin?: boolean }) {
 }
 
 describe("additive command permission management", () => {
+  it("offers fwa:mail:send in permission target autocomplete", async () => {
+    const respond = vi.fn(async () => undefined);
+    await CommandRole.autocomplete!({
+      options: {
+        getFocused: vi.fn().mockReturnValue({ name: "command", value: "fwa:mail" }),
+      },
+      respond,
+    } as any);
+
+    expect(respond).toHaveBeenCalledWith([
+      { name: "fwa:mail:send", value: "fwa:mail:send" },
+    ]);
+  });
+
   it("adds a role while preserving FWA Leader and Administrator access", async () => {
     const settings = buildSettings({ [`fwa_leader_role:guild-1`]: LEADER_ROLE });
     const service = new CommandPermissionService(settings as any);
