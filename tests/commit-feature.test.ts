@@ -128,6 +128,46 @@ describe("scripts/commit-feature.sh", () => {
     };
   };
 
+  // Real Git traffic stays on the local bare fixture. Only the GitHub URL
+  // reported by git and the CLI's PR metadata are simulated.
+  const publishGitHub = (args: string, options: Record<string, string> = {}) => {
+    git("config", "clashcookies.provider", "github");
+    const ghLog = join(root, "gh-log");
+    const result = spawnSync(bash, ["-c", [
+      'git() { if [ "$*" = "remote get-url --all origin" ]; then printf "%s\\n" "$TEST_FETCH_URL"; elif [ "$*" = "remote get-url --push --all origin" ]; then printf "%s\\n" "$TEST_PUSH_URL"; else command git "$@"; fi; }',
+      'gh() { printf "%s\\n" "$*" >> "$TEST_GH_LOG"; case "$1" in',
+      '  api) [ "$2 $3 $4" = "--hostname github.com repos/example/repo/pulls/42" ] || return 99; [ "$TEST_API_STATUS" = 0 ] || return "$TEST_API_STATUS";',
+      '       sha="$(command git ls-remote --refs origin "refs/heads/$TEST_PR_BRANCH" | cut -f 1)";',
+      '       printf "%s|%s|%s|%s|%s|%s|%s\\n" "$TEST_PR_NUMBER" "$TEST_PR_STATE" "$TEST_BASE_REPO" "$TEST_PR_BASE" "$TEST_HEAD_REPO" "$TEST_PR_BRANCH" "${TEST_PR_SHA:-$sha}"; return 0;;',
+      '  pr) case "$2" in view) return 1;; edit|create) return 0;; esac;;',
+      'esac; return 99; }',
+      'export -f git gh',
+      `exec bash scripts/commit-feature.sh ${args}`,
+    ].join("\n")], {
+      cwd: repo,
+      env: {
+        ...env,
+        TEST_FETCH_URL: "https://github.com/Example/Repo.git",
+        TEST_PUSH_URL: "git@github.com:example/repo.git",
+        TEST_GH_LOG: ghLog,
+        TEST_PR_NUMBER: "42",
+        TEST_PR_STATE: "open",
+        TEST_PR_BASE: "dev",
+        TEST_PR_BRANCH: "feature/test",
+        TEST_BASE_REPO: "example/repo",
+        TEST_HEAD_REPO: "example/repo",
+        TEST_API_STATUS: "0",
+        ...options,
+      },
+      encoding: "utf8",
+    });
+    return {
+      status: result.status,
+      output: `${result.stdout}${result.stderr}`,
+      ghLog: existsSync(ghLog) ? readFileSync(ghLog, "utf8") : "",
+    };
+  };
+
   const expectRefused = (path: string) => {
     const head = git("rev-parse", "HEAD");
     const index = git("diff", "--cached", "--name-status");
@@ -399,6 +439,68 @@ describe("scripts/commit-feature.sh", () => {
 
     expect(result.trim()).toBe("github");
     expect(commitCount()).toBe(0);
+  });
+
+  it("publishes a fast-forward to the verified GitHub PR and never creates one", () => {
+    git("push", "-q", "origin", "feature/test");
+    stageChange();
+    writeFileSync(gitPath("AI_PR_BODY_CUSTOM.md"), "New validation evidence\n");
+
+    const result = publishGitHub("--existing-pr 42");
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.output).toContain("https://github.com/example/repo/pull/42");
+    expect(bare("rev-parse", "refs/heads/feature/test")).toBe(git("rev-parse", "HEAD"));
+    expect(result.ghLog).toContain("pr edit 42 --repo github.com/example/repo");
+    expect(result.ghLog).not.toMatch(/pr create|pr view/);
+  });
+
+  it.each([
+    ["different source branch", { TEST_PR_BRANCH: "feature/original", TEST_PR_SHA: "a".repeat(40) }],
+    ["missing PR or unavailable API", { TEST_API_STATUS: "1" }],
+    ["wrong PR number", { TEST_PR_NUMBER: "41" }],
+    ["closed PR", { TEST_PR_STATE: "closed" }],
+    ["wrong target", { TEST_PR_BASE: "main" }],
+    ["wrong base repository", { TEST_BASE_REPO: "other/repo" }],
+    ["fork source", { TEST_HEAD_REPO: "other/repo" }],
+    ["stale PR head", { TEST_PR_SHA: "a".repeat(40) }],
+    ["different push repository", { TEST_PUSH_URL: "https://github.com/other/repo.git" }],
+  ] satisfies [string, Record<string, string>][])("refuses %s before any local or remote publication write", (_label, options) => {
+    git("push", "-q", "origin", "feature/test");
+    const head = git("rev-parse", "HEAD");
+    const localDev = git("rev-parse", "origin/dev");
+    advanceDev("upstream.txt", "new on dev\n");
+    stageChange();
+
+    const result = publishGitHub("--existing-pr 42", options);
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.output).toContain("Refusing to publish existing PR #42");
+    expect(result.ghLog).not.toMatch(/pr (create|edit|view)/);
+    expect(git("rev-parse", "HEAD")).toBe(head);
+    expect(git("rev-parse", "origin/dev")).toBe(localDev);
+    expect(bare("rev-parse", "refs/heads/feature/test")).toBe(head);
+    expect(git("diff", "--cached", "--name-only")).toBe("tracked.txt");
+  });
+
+  it("does not recreate a deleted existing source branch", () => {
+    const head = git("rev-parse", "HEAD");
+    stageChange();
+
+    const result = publishGitHub("--existing-pr 42", { TEST_PR_SHA: head });
+
+    expect(result.status, result.output).toBe(1);
+    expect(result.ghLog).not.toMatch(/pr (create|edit)/);
+    expect(git("ls-remote", "origin", "refs/heads/feature/test")).toBe("");
+  });
+
+  it("still allows a genuine new GitHub PR", () => {
+    stageChange();
+
+    const result = publishGitHub("");
+
+    expect(result.status, result.output).toBe(0);
+    expect(result.ghLog).toContain("pr create --base dev --head feature/test");
   });
 
   it("refuses a description that GitLab would run as a quick action", () => {

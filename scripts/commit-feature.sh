@@ -13,6 +13,13 @@ die() {
   exit 1
 }
 
+existing_pr=""
+if [ "$#" -ne 0 ]; then
+  [ "$#" -eq 2 ] && [ "$1" = "--existing-pr" ] && [[ "$2" =~ ^[1-9][0-9]*$ ]] ||
+    die "Usage: bash scripts/commit-feature.sh [--existing-pr NUMBER]"
+  existing_pr="$2"
+fi
+
 branch="$(git branch --show-current)"
 base_branch="${PR_BASE_BRANCH:-dev}"
 case "$branch" in
@@ -24,8 +31,18 @@ commit_msg_file="$(git rev-parse --git-path AI_COMMIT_MSG)"
 custom_body_file="$(git rev-parse --git-path AI_PR_BODY_CUSTOM.md)"
 body_file="$(git rev-parse --git-path AI_PR_BODY.md)"
 
-bash "$script_dir/install-git-hooks.sh"
 provider="$(provider_name)"
+if [ -n "$existing_pr" ]; then
+  [ "$provider" = github ] && [ "$base_branch" = dev ] ||
+    die "Refusing to publish existing PR #$existing_pr: this mode requires GitHub and base dev."
+  pr_repo="$(provider_github_origin_repo)" ||
+    die "Refusing to publish existing PR #$existing_pr: origin must use the same single GitHub repository for fetch and push."
+  pr_head="$(provider_verify_existing_github "$pr_repo" "$existing_pr" "$branch" "$base_branch")" ||
+    die "Refusing to publish existing PR #$existing_pr: could not verify its open state, repository, dev base and source branch '$branch'."
+  git merge-base --is-ancestor "$pr_head" HEAD ||
+    die "Refusing to publish existing PR #$existing_pr: local branch must contain its current remote head. Fetch and integrate it first."
+fi
+bash "$script_dir/install-git-hooks.sh"
 
 [ ! -f "$(git rev-parse --git-path MERGE_HEAD)" ] || die "A merge is in progress. Resolve it and commit before publishing."
 
@@ -84,7 +101,7 @@ finish() {
 title=""
 description_file=""
 published_title="$(git config --get "branch.$branch.ccMrTitle" || true)"
-if [ -z "$published_title" ]; then
+if [ -z "$existing_pr" ] && [ -z "$published_title" ]; then
   if [ -f "$commit_msg_file" ]; then
     title="$(head -n 1 "$commit_msg_file" | tr -d '\r')"
   else
@@ -92,7 +109,7 @@ if [ -z "$published_title" ]; then
   fi
 fi
 
-if printf '%s\n' "$remote_refs" | grep -Eq "^$head_sha[[:space:]]+refs/heads/$branch\$"; then
+if [ -z "$existing_pr" ] && printf '%s\n' "$remote_refs" | grep -Eq "^$head_sha[[:space:]]+refs/heads/$branch\$"; then
   # Already pushed. Push options travel only with a ref update, so a missing
   # merge request cannot be recreated by pushing again.
   if printf '%s\n' "$remote_refs" | grep -Eq "^$head_sha[[:space:]]+refs/(merge-requests|pull)/"; then
@@ -115,7 +132,7 @@ source_body=""
 if [ -f "$custom_body_file" ] && grep -q '[^[:space:]]' "$custom_body_file"; then
   source_body="$custom_body_file"
 fi
-if [ -n "$source_body" ] || [ -z "$published_title" ]; then
+if [ -n "$source_body" ] || { [ -z "$existing_pr" ] && [ -z "$published_title" ]; }; then
   {
     if [ -n "$source_body" ]; then
       cat "$source_body"
@@ -139,6 +156,13 @@ if [ -n "$source_body" ] || [ -z "$published_title" ]; then
 fi
 
 status=0
+if [ -n "$existing_pr" ]; then
+  if ! provider_publish_existing_github "$pr_repo" "$existing_pr" "$branch" "$base_branch" "$pr_head" "$head_sha" "$description_file"; then
+    die "Existing PR #$existing_pr was not confirmed. Inspect that PR and rerun with --existing-pr $existing_pr. Never force-push or open a replacement."
+  fi
+  finish
+  exit 0
+fi
 provider_publish "$provider" "$branch" "$base_branch" "$title" "$description_file" || status=$?
 if [ "$status" -eq 2 ]; then
   die "The push succeeded but the merge request was not confirmed. Rerun this script to check, or open it here:" \
