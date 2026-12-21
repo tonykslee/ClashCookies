@@ -7,6 +7,7 @@ import { TrackedClan } from "./commands/TrackedClan";
 import { Sheet } from "./commands/Sheet";
 import { Compo, FindClan } from "./commands/Compo";
 import { Post } from "./commands/Post";
+import { Announce } from "./commands/Announce";
 import { Potion } from "./commands/Potion";
 import { CommandRole } from "./commands/CommandRole";
 import { CC } from "./commands/CC";
@@ -78,6 +79,7 @@ export const Commands = [
   Force,
   Dump,
   Post,
+  Announce,
   Potion,
   Say,
   Bot,
