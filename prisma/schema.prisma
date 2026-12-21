@@ -226,6 +226,8 @@ model RaidDistrictHitHistory {
   districtFinalDestructionPercent Int?
   districtFinalStars              Int?
   observedAt                      DateTime
+  /// True only when captured from an ended-season payload; never inferred from the clock.
+  evidenceFinal                   Boolean  @default(false)
   createdAt                       DateTime @default(now())
   updatedAt                       DateTime @updatedAt
 
@@ -250,6 +252,8 @@ model RaidMemberWeekendRecord {
   bonusAttackLimit       Int?
   capitalResourcesLooted Int?
   observedAt             DateTime
+  /// True only when captured from an ended-season payload; never inferred from the clock.
+  evidenceFinal          Boolean   @default(false)
   createdAt              DateTime  @default(now())
   updatedAt              DateTime  @updatedAt
 

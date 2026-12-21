@@ -8,6 +8,11 @@ export type PersistRaidDistrictHitHistoryInput = {
   raidSeasonStartTime: Date | null;
   attackSections: RaidDashboardAttackSection[];
   observedAt?: Date;
+  /**
+   * True only when the payload is an authoritative ended-season payload. Never derive this from the
+   * clock: a partial snapshot replayed after the weekend ended is not final.
+   */
+  final?: boolean;
 };
 
 function normalizeText(input: unknown): string | null {
@@ -31,6 +36,40 @@ export async function persistRaidDistrictHitHistoryFromAttackSections(
   }
 
   const observedAt = input.observedAt ?? new Date();
+  const final = input.final === true;
+  const sourceTagForms = [sourceClanTag, `#${sourceClanTag}`];
+  const existingRows = await prisma.raidDistrictHitHistory.findMany({
+    where: {
+      guildId,
+      sourceClanTag: { in: sourceTagForms },
+      raidSeasonStartTime: input.raidSeasonStartTime,
+    },
+    select: {
+      defenderTag: true,
+      districtName: true,
+      attackOrder: true,
+      attackerTag: true,
+      evidenceFinal: true,
+      observedAt: true,
+    },
+  });
+  // A finalized clan-season is never extended or overwritten by partial data.
+  if (!final && existingRows.some((row) => row.evidenceFinal)) {
+    return {
+      upsertedCount: 0,
+      skippedCount: input.attackSections.reduce(
+        (sum, section) =>
+          sum + section.districts.reduce((inner, district) => inner + (district.attacks?.length ?? 0), 0),
+        0,
+      ),
+    };
+  }
+  const existingByKey = new Map(
+    existingRows.map((row) => [
+      [row.defenderTag.replace(/^#/, ""), row.districtName, row.attackOrder, row.attackerTag.replace(/^#/, "")].join("|"),
+      row,
+    ]),
+  );
   let upsertedCount = 0;
   let skippedCount = 0;
   const operations: Array<Promise<unknown>> = [];
@@ -76,7 +115,14 @@ export async function persistRaidDistrictHitHistoryFromAttackSections(
           districtFinalDestructionPercent: normalizeNullableInt(district.destructionPercent),
           districtFinalStars: normalizeNullableInt(district.stars),
           observedAt,
+          evidenceFinal: final,
         };
+        const existing = existingByKey.get([defenderTag, districtName, attackOrder, attackerTag].join("|"));
+        // Older replays never overwrite newer evidence, and partial data never overwrites final rows.
+        if (existing && (existing.observedAt.getTime() > observedAt.getTime() || (existing.evidenceFinal && !final))) {
+          skippedCount += 1;
+          continue;
+        }
         operations.push(
           prisma.raidDistrictHitHistory.upsert({
             where: {
@@ -101,6 +147,18 @@ export async function persistRaidDistrictHitHistoryFromAttackSections(
 
   if (operations.length > 0) {
     await Promise.all(operations);
+  }
+  if (final && upsertedCount > 0) {
+    // The ended-season payload is the complete attack log, so earlier partial rows (including ones
+    // under a shifted attack order) are superseded.
+    await prisma.raidDistrictHitHistory.deleteMany({
+      where: {
+        guildId,
+        sourceClanTag: { in: sourceTagForms },
+        raidSeasonStartTime: input.raidSeasonStartTime,
+        evidenceFinal: false,
+      },
+    });
   }
 
   return { upsertedCount, skippedCount };

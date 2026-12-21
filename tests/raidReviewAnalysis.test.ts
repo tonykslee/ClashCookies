@@ -25,6 +25,7 @@ function hit(overrides: Partial<RaidHitEvidence> & { attackOrder: number; attack
     districtFinalDestructionPercent: null,
     districtFinalStars: null,
     observedAt: AFTER,
+    evidenceFinal: true,
     ...overrides,
   };
 }
@@ -58,12 +59,15 @@ function member(overrides: Partial<RaidMemberEvidence> & { playerTag: string }):
     bonusAttackLimit: 1,
     capitalResourcesLooted: 1000,
     observedAt: AFTER,
+    evidenceFinal: true,
     ...overrides,
   };
 }
 
-const analyze = (hits: RaidHitEvidence[], members: RaidMemberEvidence[] = [], weekendCompleted = true) =>
-  analyzeRaidWeekendDistricts({ hits, members, weekendCompleted });
+const analyze = (hits: RaidHitEvidence[], members: RaidMemberEvidence[] = []) =>
+  analyzeRaidWeekendDistricts({ hits, members });
+
+const partial = (rows: RaidHitEvidence[]) => rows.map((row) => ({ ...row, evidenceFinal: false }));
 
 describe("raid review: attack allowance boundaries", () => {
   it("passes a normal district cleared on attack 3", () => {
@@ -118,12 +122,56 @@ describe("raid review: unfinished districts", () => {
     expect(r.unfinished).toHaveLength(1);
     expect(r.unfinished[0]).toMatchObject({ status: "left_unfinished" });
     expect(r.unfinished[0]!.opener).toMatchObject({ tag: "A", attacks: 1, lastDestructionPercent: 45 });
-    expect(r.unfinished[0]!.openerAttackAllowance).toEqual({ known: true, used: 6, limit: 6, attacksLeft: 0 });
+    expect(r.unfinished[0]!.openerAttackAllowance).toEqual({
+      known: true,
+      used: 6,
+      limit: 6,
+      asOf: "weekend_end",
+      capturedAt: AFTER,
+    });
   });
 
-  it("says still open while the weekend is running", () => {
-    const r = analyze(district("Golem Quarry", [["A", 45]]), [], false);
-    expect(r.unfinished[0]!.status).toBe("still_open");
+  it("keeps the outcome unknown for a partial last snapshot even after the weekend clock ended", () => {
+    // observedAt is after END, but the payload was not an ended-season payload.
+    const r = analyze(partial(district("Golem Quarry", [["A", 45]])));
+    expect(r.unfinished[0]!.status).toBe("outcome_unknown");
+    expect(r.unfinished[0]!.state.final).toBe(false);
+    expect(r.unfinished[0]!.state.lastObservedAt).toEqual(AFTER);
+  });
+
+  it("does not call a partial takeover that is still uncleared final", () => {
+    const r = analyze(partial(district("Golem Quarry", [["A", 45], ["B", 70]])));
+    expect(r.unfinished[0]!.status).toBe("outcome_unknown");
+  });
+
+  it("still treats a clearing hit in a partial capture as a proven clear", () => {
+    const r = analyze(partial(district("Golem Quarry", [["A", 45], ["B", 100]])));
+    expect(r.unfinished[0]!.status).toBe("taken_over_cleared");
+  });
+
+  it("lets a later final clear supersede the partial snapshot, including a shifted attack order", () => {
+    const early = partial(district("Golem Quarry", [["A", 45]]));
+    const finalRows = district("Golem Quarry", [["B", 20], ["A", 45], ["C", 100]]).map((row) => ({
+      ...row,
+      observedAt: new Date(AFTER.getTime() + 60_000),
+    }));
+    const r = analyze([...early, ...finalRows]);
+    expect(r.unknown).toHaveLength(0);
+    expect(r.districtsAnalyzed).toBe(1);
+    expect(r.unfinished[0]).toMatchObject({ status: "taken_over_cleared" });
+    expect(r.unfinished[0]!.opener.tag).toBe("B");
+    expect(r.unfinished[0]!.state.final).toBe(true);
+  });
+
+  it("does not let a stale partial replay captured later beat final evidence", () => {
+    const finalRows = district("Golem Quarry", [["A", 45], ["B", 100]]);
+    const replay = partial(district("Golem Quarry", [["A", 45]])).map((row) => ({
+      ...row,
+      observedAt: new Date(AFTER.getTime() + 86_400_000),
+    }));
+    const r = analyze([...finalRows, ...replay]);
+    expect(r.unfinished[0]!.state.attacks).toHaveLength(2);
+    expect(r.unfinished[0]!.state.final).toBe(true);
   });
 
   it("treats a takeover that clears the district as a handoff", () => {
@@ -146,9 +194,18 @@ describe("raid review: unfinished districts", () => {
     expect(r.unfinished[0]!.openerAttackAllowance).toEqual({ known: false });
   });
 
-  it("reports an opener with attacks left as such", () => {
-    const r = analyze(district("Golem Quarry", [["A", 45]]), [member({ playerTag: "A", attacksUsed: 4, attackLimit: 5, bonusAttackLimit: 1 })]);
-    expect(r.unfinished[0]!.openerAttackAllowance).toEqual({ known: true, used: 4, limit: 6, attacksLeft: 2 });
+  it("labels opener attack totals as of capture when they are not final", () => {
+    const capturedAt = new Date("2026-12-13T10:00:00.000Z");
+    const r = analyze(district("Golem Quarry", [["A", 45]]), [
+      member({ playerTag: "A", attacksUsed: 4, attackLimit: 5, bonusAttackLimit: 1, evidenceFinal: false, observedAt: capturedAt }),
+    ]);
+    expect(r.unfinished[0]!.openerAttackAllowance).toEqual({
+      known: true,
+      used: 4,
+      limit: 6,
+      asOf: "capture",
+      capturedAt,
+    });
   });
 });
 
@@ -222,6 +279,7 @@ function lootRow(n: number, playerTag: string, loot: number | null, clan = "CLAN
     raidSeasonEndTime: weekEnd(n),
     capitalResourcesLooted: loot,
     observedAt: new Date(weekEnd(n).getTime() + 3600_000),
+    evidenceFinal: true,
   });
 }
 
@@ -275,8 +333,8 @@ describe("raid loot average", () => {
     expect(result.average).toBeNull();
   });
 
-  it("excludes loot observed before the weekend ended", () => {
-    const early = member({ playerTag: "MAIN", raidSeasonStartTime: week(0), raidSeasonEndTime: weekEnd(0), observedAt: new Date(week(0).getTime() + 3600_000) });
+  it("excludes loot that was not captured from an ended-season payload, even if captured after the clock end", () => {
+    const early = member({ playerTag: "MAIN", raidSeasonStartTime: week(0), raidSeasonEndTime: weekEnd(0), evidenceFinal: false, observedAt: new Date(weekEnd(0).getTime() + 3600_000) });
     const result = buildRaidLootAverage({ hits: [], members: [early], now: NOW });
     expect(result.weekends[0]!.status).toBe("partial");
     expect(result.average).toBeNull();
@@ -294,6 +352,14 @@ describe("raid loot average", () => {
     expect(result.windowSize).toBe(4);
     expect(result.denominator).toBe(4);
     expect(result.average).toBe(2500);
+  });
+
+  it("prefers final loot over a later partial replay", () => {
+    const final = lootRow(0, "MAIN", 5000);
+    const replay = { ...final, evidenceFinal: false, capitalResourcesLooted: 1200, observedAt: new Date(final.observedAt.getTime() + 86_400_000) };
+    const result = buildRaidLootAverage({ hits: [], members: [replay, final], now: NOW });
+    expect(result.average).toBe(5000);
+    expect(result.weekends[0]!.final).toBe(true);
   });
 
   it("does not double count repeat imports of one member", () => {

@@ -76,6 +76,7 @@ function hit(over: Row): Row {
     districtFinalDestructionPercent: 100,
     districtFinalStars: 3,
     observedAt: AFTER,
+    evidenceFinal: true,
     ...over,
   };
 }
@@ -93,6 +94,7 @@ function memberRow(over: Row): Row {
     bonusAttackLimit: 1,
     capitalResourcesLooted: 7000,
     observedAt: AFTER,
+    evidenceFinal: true,
     ...over,
   };
 }
@@ -269,7 +271,8 @@ describe("raid review views", () => {
     expect(text).toContain("Solo overrun** by A");
     expect(text).toContain("Shared district** — not attributed to one player");
     expect(text).toContain("Handoff, not a violation by itself");
-    expect(text).toContain("had no attacks left (6/6 used)");
+    expect(text).toContain("opener's weekend attacks 6/6 at weekend end; availability at handoff unknown");
+    expect(text).not.toContain("had no attacks left");
     expect(text).toContain("Unknown (evidence incomplete)** (1)");
   });
 });

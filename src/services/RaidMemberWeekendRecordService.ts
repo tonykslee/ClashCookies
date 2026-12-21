@@ -24,6 +24,8 @@ export async function persistRaidMemberWeekendRecords(input: {
   raidSeasonEndTime?: Date | null;
   season: Pick<ClanCapitalRaidSeason, "members">;
   observedAt?: Date;
+  /** True only for an authoritative ended-season payload; never inferred from the clock. */
+  final?: boolean;
 }): Promise<{ upsertedCount: number; skippedCount: number }> {
   const guildId = String(input.guildId ?? "").trim();
   const sourceClanTag = normalizeRaidTrackedClanTag(input.sourceClanTag);
@@ -33,6 +35,18 @@ export async function persistRaidMemberWeekendRecords(input: {
   }
   const observedAt = input.observedAt ?? new Date();
   const end = toValidDate(input.raidSeasonEndTime ?? null);
+  const final = input.final === true;
+  const existingRows = await prisma.raidMemberWeekendRecord.findMany({
+    where: {
+      guildId,
+      sourceClanTag: { in: [sourceClanTag, `#${sourceClanTag}`] },
+      raidSeasonStartTime: start,
+    },
+    select: { playerTag: true, evidenceFinal: true, observedAt: true },
+  });
+  const existingByPlayer = new Map(
+    existingRows.map((row) => [row.playerTag.replace(/^#/, ""), row]),
+  );
   const writes: Array<Promise<unknown>> = [];
   let skippedCount = 0;
 
@@ -54,7 +68,14 @@ export async function persistRaidMemberWeekendRecords(input: {
       bonusAttackLimit: toNonNegativeInt(member?.bonusAttackLimit),
       capitalResourcesLooted: toNonNegativeInt(member?.capitalResourcesLooted),
       observedAt,
+      evidenceFinal: final,
     };
+    const existing = existingByPlayer.get(playerTag);
+    // Older replays never overwrite newer evidence, and partial data never overwrites final rows.
+    if (existing && (existing.observedAt.getTime() > observedAt.getTime() || (existing.evidenceFinal && !final))) {
+      skippedCount += 1;
+      continue;
+    }
     writes.push(
       prisma.raidMemberWeekendRecord.upsert({
         where: {

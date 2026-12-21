@@ -42,26 +42,34 @@ function describeIssues(issues: RaidDistrictEvidenceIssue[]): string {
   return parts.join("; ");
 }
 
+function formatCapturedAt(date: Date): string {
+  return `<t:${Math.floor(date.getTime() / 1000)}:R>`;
+}
+
 function openerAllowanceText(row: RaidUnfinishedDistrict): string {
   const allowance = row.openerAttackAllowance;
-  if (!allowance.known) return "attacks remaining unknown";
-  return allowance.attacksLeft <= 0
-    ? `had no attacks left (${allowance.used}/${allowance.limit} used)`
-    : `had ${allowance.attacksLeft} attack${allowance.attacksLeft === 1 ? "" : "s"} left (${allowance.used}/${allowance.limit} used)`;
+  if (!allowance.known) return "opener's attack count unknown";
+  // Weekend totals do not say what was available when the district changed hands.
+  const when =
+    allowance.asOf === "weekend_end"
+      ? "at weekend end"
+      : `as of capture ${formatCapturedAt(allowance.capturedAt)}`;
+  return `opener's weekend attacks ${allowance.used}/${allowance.limit} ${when}; availability at handoff unknown`;
 }
 
 export function formatUnfinishedDistrictLine(row: RaidUnfinishedDistrict): string {
-  const opener = `${who(row.opener)} opened (${row.opener.attacks} hit${row.opener.attacks === 1 ? "" : "s"}, last ${percent(row.opener.lastDestructionPercent)}; ${openerAllowanceText(row)})`;
+  const hits = `${row.opener.attacks} hit${row.opener.attacks === 1 ? "" : "s"}`;
+  const opener = `${who(row.opener)} opened (${hits}, last ${percent(row.opener.lastDestructionPercent)}; ${openerAllowanceText(row)})`;
   const takers = row.takers.map((taker) => `${who(taker)} (${percent(taker.lastDestructionPercent)})`).join(", ");
   switch (row.status) {
     case "left_unfinished":
-      return `• ${districtLabel(row.state)} — ${opener}. **Left unfinished**, no one attacked after.`;
-    case "still_open":
-      return `• ${districtLabel(row.state)} — ${opener}. Still open; no one has attacked after yet.`;
+      return `• ${districtLabel(row.state)} — ${opener}. **Left unfinished** (final evidence), no one attacked after.`;
+    case "outcome_unknown":
+      return `• ${districtLabel(row.state)} — ${opener}. Last observed at ${percent(row.state.attacks[row.state.attacks.length - 1]?.destructionPercent ?? null)} ${formatCapturedAt(row.state.lastObservedAt)}; **final outcome unknown**${row.takers.length > 0 ? `; later hits by ${takers}` : ""}.`;
     case "taken_over_cleared":
       return `• ${districtLabel(row.state)} — ${opener}. Taken over by ${takers}; district cleared. Handoff, not a violation by itself.`;
     case "taken_over_not_cleared":
-      return `• ${districtLabel(row.state)} — ${opener}. Taken over by ${takers}; **still not cleared**.`;
+      return `• ${districtLabel(row.state)} — ${opener}. Taken over by ${takers}; **not cleared** (final evidence).`;
   }
 }
 
@@ -72,7 +80,7 @@ export function formatOverrunLine(row: RaidDistrictOverrun): string {
     .join(", ");
   const outcome = row.cleared
     ? `cleared on attack ${row.state.clearedOnAttack}`
-    : `not cleared after ${row.state.attacks.length} attacks`;
+    : `not cleared after ${row.state.attacks.length} attacks${row.state.final ? "" : " (as of capture)"}`;
   const base = `• ${districtLabel(row.state)} — ${outcome} (allowance ${allowance}). Attackers: ${attackers}.`;
   if (row.kind === "solo") {
     return `${base} **Solo overrun** by ${who(row.responsible)}.`;
@@ -112,9 +120,9 @@ export function buildRaidWeekendReviewEmbed(input: {
   }
   const data = review.review;
   const header = [
-    `Weekend **${formatRaidWeekendLabel(review.weekendStart)}** (${review.weekendCompleted ? "completed" : "in progress"}) · ${data.districtsAnalyzed} districts with evidence`,
+    `Weekend **${formatRaidWeekendLabel(review.weekendStart)}** (${review.weekendCompleted ? "ended by the clock" : "in progress"}) · ${data.districtsAnalyzed} districts with evidence · ${review.finalEvidence ? "final evidence captured" : "**final evidence not captured** — results are as of the last capture"}`,
     `Allowance: ${RAID_NORMAL_DISTRICT_ATTACK_ALLOWANCE} attacks, Capital Peak ${RAID_CAPITAL_PEAK_ATTACK_ALLOWANCE}. A clear on the last allowed attack passes.`,
-    review.lastObservedAt ? `Evidence last captured <t:${Math.floor(review.lastObservedAt.getTime() / 1000)}:R>.` : "",
+    review.lastObservedAt ? `Evidence last captured ${formatCapturedAt(review.lastObservedAt)}.` : "",
   ].filter(Boolean);
 
   const unknownLines = data.unknown.map(
@@ -164,7 +172,7 @@ export function formatLootAverageLines(loot: RaidLootAverage): string[] {
         ? `${(weekend.totalLooted ?? 0).toLocaleString("en-US")}`
         : weekend.status === "missing"
           ? "loot evidence missing (excluded)"
-          : `${weekend.totalLooted?.toLocaleString("en-US") ?? "?"}+ — ${weekend.accountsWithLoot}/${weekend.accountsParticipating} accounts have ${weekend.final ? "" : "final "}loot evidence (excluded)`;
+          : `${weekend.totalLooted?.toLocaleString("en-US") ?? "?"}+ — ${weekend.accountsWithLoot}/${weekend.accountsParticipating} accounts have loot evidence${weekend.final ? "" : ", not yet final"} (excluded)`;
     lines.push(`  ${formatRaidWeekendLabel(weekend.raidSeasonStartTime)}: ${value}`);
   }
   return lines;

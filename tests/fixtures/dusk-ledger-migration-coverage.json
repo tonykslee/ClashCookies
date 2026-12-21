@@ -90,6 +90,10 @@
     {
       "path": "prisma/migrations/20261219120000_sync_readiness_composition_capture/migration.sql",
       "sha256": "4f390fe5a1fedc397b1fa07e1795048b23f6520411eeb1f2486e77f0d5b23ce7"
+    },
+    {
+      "path": "prisma/migrations/20261221090000_add_raid_member_weekend_record/migration.sql",
+      "sha256": "c949d903f44d672fb3e3e2c9e412729c16aa699e4058234143381fa40bbddca7"
     }
   ]
 }

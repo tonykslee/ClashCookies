@@ -2026,10 +2026,12 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
     const activeSeasonStartMs = snapshot.activeSeason?.startTime
       ? parseRaidSeasonTimeMs(snapshot.activeSeason.startTime)
       : null;
+    // Final evidence comes only from an ended-season payload; the clock alone never makes it final.
+    const seasonFinal = isRaidSeasonFinalized(snapshot.activeSeason);
     if (
       input.guildId &&
       activeSeasonStartMs !== null &&
-      isRaidDashboardSeasonActiveAt(snapshot.activeSeason, nowMs) &&
+      (seasonFinal || isRaidDashboardSeasonActiveAt(snapshot.activeSeason, nowMs)) &&
       snapshot.attackSections.length > 0
     ) {
       hitHistoryPersistenceTasks.push(
@@ -2039,6 +2041,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
           raidSeasonStartTime: new Date(activeSeasonStartMs),
           attackSections: snapshot.attackSections,
           observedAt: new Date(nowMs),
+          final: seasonFinal,
         }).catch((error) => {
           console.warn(
             `[raids] event=raid_hit_history_persist_failed guildId=${input.guildId} sourceClanTag=${formatRaidTrackedClanTag(row.clanTag)} error=${error instanceof Error ? error.message : String(error)}`,
@@ -2047,8 +2050,8 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
       );
     }
     if (input.guildId && activeSeasonStartMs !== null && snapshot.activeSeason) {
-      // Per-member attacks and Capital Gold from the season payload already loaded above. Ended
-      // seasons are included so the final loot is captured the first time the finished weekend is shown.
+      // Per-member attacks and Capital Gold from the season payload already loaded above. An ended
+      // payload is stored as final evidence; anything else is stored as a partial capture.
       const activeSeasonEndMs = snapshot.activeSeason.endTime
         ? parseRaidSeasonTimeMs(snapshot.activeSeason.endTime)
         : null;
@@ -2060,6 +2063,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
           raidSeasonEndTime: activeSeasonEndMs === null ? null : new Date(activeSeasonEndMs),
           season: snapshot.activeSeason,
           observedAt: new Date(nowMs),
+          final: seasonFinal,
         }).catch((error) => {
           console.warn(
             `[raids] event=raid_member_record_persist_failed guildId=${input.guildId} sourceClanTag=${formatRaidTrackedClanTag(row.clanTag)} error=${error instanceof Error ? error.message : String(error)}`,

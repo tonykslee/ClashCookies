@@ -11,9 +11,12 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
   raidDistrictHitHistory: {
+    findMany: vi.fn(),
     upsert: vi.fn(),
+    deleteMany: vi.fn(),
   },
   raidMemberWeekendRecord: {
+    findMany: vi.fn(),
     upsert: vi.fn(),
   },
 }));
@@ -75,6 +78,9 @@ describe("RaidDashboardService", () => {
     prismaMock.raidIntelDefenderProfile.findMany.mockResolvedValue([]);
     prismaMock.raidDistrictHitHistory.upsert.mockResolvedValue({});
     prismaMock.raidMemberWeekendRecord.upsert.mockResolvedValue({});
+    prismaMock.raidDistrictHitHistory.findMany.mockResolvedValue([]);
+    prismaMock.raidDistrictHitHistory.deleteMany.mockResolvedValue({ count: 0 });
+    prismaMock.raidMemberWeekendRecord.findMany.mockResolvedValue([]);
   });
 
   afterEach(() => {
@@ -3366,12 +3372,69 @@ describe("RaidDashboardService", () => {
     expect(prismaMock.raidDistrictHitHistory.upsert).toHaveBeenCalled();
   });
 
-  it("does not write hit history while viewing a completed historical weekend", async () => {
+  it("captures final hit and loot evidence from an ended-season payload", async () => {
     const historicalSeason = {
       startTime: "2026-08-07T00:00:00.000Z",
       endTime: "2026-08-10T00:00:00.000Z",
       state: "completed",
-      members: [{ attacks: 1 }],
+      members: [{ tag: "#PYPYQ0R2", attacks: 1, capitalResourcesLooted: 1500 }],
+      attackLog: [
+        {
+          defender: { name: "Historical Defender", tag: "#2QG2C08UR" },
+          districts: [
+            {
+              name: "Capital Peak",
+              districtHallLevel: 5,
+              attackCount: 1,
+              destructionPercent: 42,
+              stars: 1,
+              attackLog: [
+                {
+                  attacker: { name: "Attacker", tag: "#PYPYQG2C" },
+                  destructionPercent: 42,
+                  stars: 1,
+                  attackOrder: 1,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      defenseLog: [],
+      defensiveReward: 0,
+    };
+
+    await loadRaidDashboardOverviewForSourceWithQueueContext({
+      cocService: {
+        getClanCapitalRaidSeasons: vi.fn(async () => [historicalSeason]),
+      } as any,
+      sourceMode: "custom",
+      customClanTag: "2QG2C08UP",
+      guildId: "guild-1",
+      nowMs: Date.parse("2026-08-15T12:00:00.000Z"),
+      selectedRaidSeasonStartTimeMs: Date.parse("2026-08-07T00:00:00.000Z"),
+    });
+
+    expect(prismaMock.raidDistrictHitHistory.upsert).toHaveBeenCalled();
+    for (const call of prismaMock.raidDistrictHitHistory.upsert.mock.calls) {
+      expect((call[0] as any).create.evidenceFinal).toBe(true);
+    }
+    expect(prismaMock.raidDistrictHitHistory.deleteMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ evidenceFinal: false }) }),
+    );
+    expect(prismaMock.raidMemberWeekendRecord.upsert).toHaveBeenCalled();
+    for (const call of prismaMock.raidMemberWeekendRecord.upsert.mock.calls) {
+      expect((call[0] as any).create.evidenceFinal).toBe(true);
+    }
+  });
+
+
+  it("does not stamp a clock-ended but non-ended payload as final or persist its hits", async () => {
+    const historicalSeason = {
+      startTime: "2026-08-07T00:00:00.000Z",
+      endTime: "2026-08-10T00:00:00.000Z",
+      state: "ongoing",
+      members: [{ tag: "#PYPYQ0R2", attacks: 1, capitalResourcesLooted: 1500 }],
       attackLog: [
         {
           defender: { name: "Historical Defender", tag: "#2QG2C08UR" },
@@ -3410,6 +3473,11 @@ describe("RaidDashboardService", () => {
     });
 
     expect(prismaMock.raidDistrictHitHistory.upsert).not.toHaveBeenCalled();
+    expect(prismaMock.raidDistrictHitHistory.deleteMany).not.toHaveBeenCalled();
+    expect(prismaMock.raidMemberWeekendRecord.upsert).toHaveBeenCalled();
+    for (const call of prismaMock.raidMemberWeekendRecord.upsert.mock.calls) {
+      expect((call[0] as any).create.evidenceFinal).toBe(false);
+    }
   });
 
   it("marks an active selected weekend with an unfinished final capital as ongoing", async () => {

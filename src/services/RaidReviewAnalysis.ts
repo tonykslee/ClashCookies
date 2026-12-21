@@ -28,6 +28,8 @@ export type RaidHitEvidence = {
   districtFinalDestructionPercent: number | null;
   districtFinalStars: number | null;
   observedAt: Date;
+  /** True only when captured from an ended-season payload. Never inferred from the clock. */
+  evidenceFinal: boolean;
 };
 
 export type RaidMemberEvidence = {
@@ -41,6 +43,8 @@ export type RaidMemberEvidence = {
   bonusAttackLimit: number | null;
   capitalResourcesLooted: number | null;
   observedAt: Date;
+  /** True only when captured from an ended-season payload. Never inferred from the clock. */
+  evidenceFinal: boolean;
 };
 
 export function normalizeEvidenceTag(input: string | null | undefined): string {
@@ -63,6 +67,15 @@ function isClearingHit(hit: { destructionPercent: number | null; stars: number |
   return (hit.destructionPercent ?? 0) >= 100 || (hit.stars ?? 0) >= 3;
 }
 
+/** Final evidence beats partial evidence; within the same finality the later capture wins. */
+function supersedes(
+  candidate: { evidenceFinal: boolean; observedAt: Date },
+  existing: { evidenceFinal: boolean; observedAt: Date },
+): boolean {
+  if (candidate.evidenceFinal !== existing.evidenceFinal) return candidate.evidenceFinal;
+  return candidate.observedAt.getTime() >= existing.observedAt.getTime();
+}
+
 function dedupeHits(hits: RaidHitEvidence[]): RaidHitEvidence[] {
   const latest = new Map<string, RaidHitEvidence>();
   for (const hit of hits) {
@@ -75,11 +88,21 @@ function dedupeHits(hits: RaidHitEvidence[]): RaidHitEvidence[] {
       normalizeEvidenceTag(hit.attackerTag),
     ].join("|");
     const existing = latest.get(key);
-    if (!existing || existing.observedAt.getTime() <= hit.observedAt.getTime()) {
+    if (!existing || supersedes(hit, existing)) {
       latest.set(key, hit);
     }
   }
-  return [...latest.values()];
+  // An ended-season payload is the complete attack log for that clan and weekend, so any partial row
+  // for the same clan and weekend (including one under a shifted attack order) is superseded.
+  const finalSeasons = new Set<string>();
+  for (const hit of latest.values()) {
+    if (hit.evidenceFinal) finalSeasons.add(`${normalizeEvidenceTag(hit.sourceClanTag)}|${hit.raidSeasonStartTime.getTime()}`);
+  }
+  return [...latest.values()].filter(
+    (hit) =>
+      hit.evidenceFinal ||
+      !finalSeasons.has(`${normalizeEvidenceTag(hit.sourceClanTag)}|${hit.raidSeasonStartTime.getTime()}`),
+  );
 }
 
 export type RaidDistrictAttackView = {
@@ -114,6 +137,10 @@ export type RaidDistrictState = {
   attackers: RaidDistrictAttacker[];
   /** True only when persisted order is contiguous, unambiguous and consistent with the district total. */
   orderProven: boolean;
+  /** True only when every stored hit came from an ended-season payload. */
+  final: boolean;
+  /** Latest capture time of the stored hits. */
+  lastObservedAt: Date;
   issues: RaidDistrictEvidenceIssue[];
   /** true/false when persisted evidence shows it; null when it cannot be determined. */
   cleared: boolean | null;
@@ -228,21 +255,30 @@ export function buildRaidDistrictState(rows: RaidHitEvidence[]): RaidDistrictSta
     attacks,
     attackers: [...attackerMap.values()],
     orderProven,
+    final: sorted.every((row) => row.evidenceFinal),
+    lastObservedAt: sorted.reduce(
+      (latest, row) => (row.observedAt > latest ? row.observedAt : latest),
+      first.observedAt,
+    ),
     issues,
     cleared,
     clearedOnAttack,
   };
 }
 
+/**
+ * Weekend totals only. They say how many attacks the member had used when the record was captured
+ * (or at weekend end for final evidence), never what was available when the district changed hands.
+ */
 export type RaidOpenerAttackAllowance =
-  | { known: true; attacksLeft: number; used: number; limit: number }
+  | { known: true; used: number; limit: number; asOf: "capture" | "weekend_end"; capturedAt: Date }
   | { known: false };
 
 export type RaidUnfinishedStatus =
-  /** Nobody attacked after the opener and the weekend is over. */
+  /** Final evidence: nobody attacked after the opener and the district was never cleared. */
   | "left_unfinished"
-  /** Nobody attacked after the opener yet and the weekend is still running. */
-  | "still_open"
+  /** Only a partial capture exists; the outcome is not proven even if the weekend clock has ended. */
+  | "outcome_unknown"
   | "taken_over_cleared"
   | "taken_over_not_cleared";
 
@@ -284,14 +320,16 @@ function resolveOpenerAllowance(
   tag: string,
   members: RaidMemberEvidence[],
 ): RaidOpenerAttackAllowance {
-  const record = members.find((member) => normalizeEvidenceTag(member.playerTag) === tag);
+  const record = members
+    .filter((member) => normalizeEvidenceTag(member.playerTag) === tag)
+    .sort((a, b) => Number(b.evidenceFinal) - Number(a.evidenceFinal) || b.observedAt.getTime() - a.observedAt.getTime())[0];
   if (!record || record.attacksUsed === null || record.attackLimit === null) return { known: false };
-  const limit = record.attackLimit + (record.bonusAttackLimit ?? 0);
   return {
     known: true,
     used: record.attacksUsed,
-    limit,
-    attacksLeft: Math.max(0, limit - record.attacksUsed),
+    limit: record.attackLimit + (record.bonusAttackLimit ?? 0),
+    asOf: record.evidenceFinal ? "weekend_end" : "capture",
+    capturedAt: record.observedAt,
   };
 }
 
@@ -299,7 +337,6 @@ function resolveOpenerAllowance(
 export function analyzeRaidWeekendDistricts(input: {
   hits: RaidHitEvidence[];
   members: RaidMemberEvidence[];
-  weekendCompleted: boolean;
 }): RaidReviewResult {
   const result: RaidReviewResult = {
     districtsAnalyzed: 0,
@@ -342,11 +379,15 @@ export function analyzeRaidWeekendDistricts(input: {
     if (openerCleared) continue;
     const takers = state.attackers.filter((attacker) => attacker.tag !== openerTag);
     // Unfinished means the opener never finished it; a later attacker finishing it is still a handoff.
+    // A clear is a proven fact even from a partial capture. "Not cleared" and "left unfinished" are
+    // only proven by final evidence, so partial captures stay unknown.
     let status: RaidUnfinishedStatus;
-    if (takers.length === 0) {
-      status = input.weekendCompleted ? "left_unfinished" : "still_open";
+    if (state.cleared === true && takers.length > 0) {
+      status = "taken_over_cleared";
+    } else if (!state.final) {
+      status = "outcome_unknown";
     } else {
-      status = state.cleared === true ? "taken_over_cleared" : "taken_over_not_cleared";
+      status = takers.length === 0 ? "left_unfinished" : "taken_over_not_cleared";
     }
     result.unfinished.push({
       state,
@@ -391,7 +432,7 @@ export type RaidWeekendLoot = {
   status: RaidWeekendLootStatus;
   accountsWithLoot: number;
   accountsParticipating: number;
-  /** True when every loot record was observed at or after the weekend ended. */
+  /** True when every loot record came from an ended-season payload. */
   final: boolean;
 };
 
@@ -461,7 +502,7 @@ export function buildRaidLootAverage(input: {
       normalizeEvidenceTag(member.playerTag),
     ].join("|");
     const existing = latestMembers.get(key);
-    if (!existing || existing.observedAt.getTime() <= member.observedAt.getTime()) {
+    if (!existing || supersedes(member, existing)) {
       latestMembers.set(key, member);
     }
   }
@@ -509,9 +550,7 @@ export function buildRaidLootAverage(input: {
     const withLoot = [...pairs.values()].filter(
       (pair) => pair.member && pair.member.capitalResourcesLooted !== null,
     );
-    const final = withLoot.every(
-      (pair) => pair.member!.observedAt.getTime() >= end.getTime(),
-    );
+    const final = withLoot.every((pair) => pair.member!.evidenceFinal);
     const status: RaidWeekendLootStatus =
       withLoot.length === 0
         ? "missing"

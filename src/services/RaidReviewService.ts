@@ -44,6 +44,7 @@ const HIT_SELECT = {
   districtFinalDestructionPercent: true,
   districtFinalStars: true,
   observedAt: true,
+  evidenceFinal: true,
 } as const;
 
 const MEMBER_SELECT = {
@@ -57,6 +58,7 @@ const MEMBER_SELECT = {
   bonusAttackLimit: true,
   capitalResourcesLooted: true,
   observedAt: true,
+  evidenceFinal: true,
 } as const;
 
 export type RaidWeekendReview = {
@@ -66,6 +68,8 @@ export type RaidWeekendReview = {
   weekendStart: Date | null;
   weekendCompleted: boolean;
   lastObservedAt: Date | null;
+  /** True only when every stored hit for this weekend came from an ended-season payload. */
+  finalEvidence: boolean;
   review: RaidReviewResult | null;
 };
 
@@ -85,6 +89,7 @@ export async function loadRaidWeekendReview(input: {
     weekendStart: null,
     weekendCompleted: false,
     lastObservedAt: null,
+    finalEvidence: false,
     review: null,
   };
   if (!guildId || !clanTag) return empty;
@@ -129,7 +134,8 @@ export async function loadRaidWeekendReview(input: {
     weekendStart,
     weekendCompleted,
     lastObservedAt,
-    review: analyzeRaidWeekendDistricts({ hits, members, weekendCompleted }),
+    finalEvidence: hits.length > 0 && hits.every((hit) => hit.evidenceFinal),
+    review: analyzeRaidWeekendDistricts({ hits, members }),
   };
 }
 

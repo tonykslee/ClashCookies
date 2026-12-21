@@ -1,3 +1,6 @@
+-- AlterTable
+ALTER TABLE "RaidDistrictHitHistory" ADD COLUMN "evidenceFinal" BOOLEAN NOT NULL DEFAULT false;
+
 -- CreateTable
 CREATE TABLE "RaidMemberWeekendRecord" (
     "id" SERIAL NOT NULL,
@@ -12,6 +15,7 @@ CREATE TABLE "RaidMemberWeekendRecord" (
     "bonusAttackLimit" INTEGER,
     "capitalResourcesLooted" INTEGER,
     "observedAt" TIMESTAMP(3) NOT NULL,
+    "evidenceFinal" BOOLEAN NOT NULL DEFAULT false,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
@@ -22,7 +26,7 @@ CREATE TABLE "RaidMemberWeekendRecord" (
 CREATE UNIQUE INDEX "RaidMemberWeekendRecord_guildId_sourceClanTag_raidSeasonSta_key" ON "RaidMemberWeekendRecord"("guildId", "sourceClanTag", "raidSeasonStartTime", "playerTag");
 
 -- CreateIndex
-CREATE INDEX "RaidMemberWeekendRecord_guildId_playerTag_raidSeasonStartT_idx" ON "RaidMemberWeekendRecord"("guildId", "playerTag", "raidSeasonStartTime");
+CREATE INDEX "RaidMemberWeekendRecord_guildId_playerTag_raidSeasonStartTi_idx" ON "RaidMemberWeekendRecord"("guildId", "playerTag", "raidSeasonStartTime");
 
 -- CreateIndex
-CREATE INDEX "RaidMemberWeekendRecord_guildId_sourceClanTag_raidSeasonSt_idx" ON "RaidMemberWeekendRecord"("guildId", "sourceClanTag", "raidSeasonStartTime");
+CREATE INDEX "RaidMemberWeekendRecord_guildId_sourceClanTag_raidSeasonSta_idx" ON "RaidMemberWeekendRecord"("guildId", "sourceClanTag", "raidSeasonStartTime");
