@@ -485,8 +485,7 @@ jobs:
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends openssh-server
+          bash ./scripts/install-ci-openssh-server.sh
 
       - name: Prepare exact receiver identity and offline expectation
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'

@@ -147,8 +147,7 @@ publication="$RUNNER_TEMP/receiver-publication-capture"
   echo "CC_RUNTIME_ARTIFACT_DOCKER_NETWORK=$network"
 } >> "$GITHUB_ENV"
 
-sudo apt-get update
-sudo apt-get install --yes --no-install-recommends openssh-server
+bash "$(dirname -- "${BASH_SOURCE[0]}")/install-ci-openssh-server.sh"
 
 docker network create "$network"
 docker run -d --name "$container" \
