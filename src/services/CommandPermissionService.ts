@@ -94,6 +94,8 @@ export const COMMAND_PERMISSION_TARGETS = [
   "reminders:edit",
   "link",
   "layout",
+  "base-contest",
+  "base-contest:setup",
   "dump",
   "link:create",
   "link:create:other-user",
@@ -267,6 +269,7 @@ type GuildInteraction =
   | StringSelectMenuInteraction;
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
+  "base-contest:setup",
   "announce:local-time",
   "ticket",
   "ticket:setup",

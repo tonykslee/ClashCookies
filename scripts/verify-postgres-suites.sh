@@ -65,6 +65,7 @@ DATABASE_URL="$server/$schema_template" npx prisma db push --skip-generate
 # suite file | opt-in variable | database
 suites=(
   "tests/autorole.memberState.postgres.test.ts|AUTOROLE_PG_TEST_URL|autorole_replay"
+  "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
   "tests/blacklistClan.postgres.test.ts|BLACKLIST_REGISTRY_PG_TEST_URL|blacklist_registry_test"
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts|HEATMAPREF_REGEN_PG_TEST_URL|heatmapref_regen_test_regeneration"
