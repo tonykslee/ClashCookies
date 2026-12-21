@@ -870,6 +870,7 @@ async function buildLinkListView(input: {
   });
   const compoComposition = needsCompo
     ? await readTrackedClanCurrentComposition({
+        comparison: "current-informational",
         guildId: input.interaction.guildId,
         trackedClan: {
           tag: input.clanTag,
