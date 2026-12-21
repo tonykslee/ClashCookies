@@ -187,6 +187,7 @@ export type CompoActualStateReadResult = {
   stateRows: string[][] | null;
   contentLines: string[];
   imageNotice?: string | null;
+  mobile?: { contentLines: string[]; coverage: string[] };
   trackedClanTags: string[];
   renderableClanTags: string[];
   view: CompoActualStateView;
@@ -1436,33 +1437,26 @@ export class CompoActualStateService {
       Boolean(displayNativeComparison),
     );
     // Factual overview follows the header line; it is independent of any reference or view.
-    contentLines.splice(
-      1,
-      0,
-      ...buildActualStateOverviewLines(
-        context.clans.map((clan) => {
-          const proven = hasCompoActualRosterCountEvidence(clan);
-          return {
-            name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
-            provenMemberCount: proven ? clan.base.memberCount : null,
-            coverageNote: proven ? null : clan.base.rosterCoverage ?? "unavailable",
-            persistedRowCount: clan.members.length,
-            knownWeight: clan.base.resolvedTotalWeight,
-            // Counted from the resolved members: the base counter also includes resolved war fallbacks.
-            unresolvedWeights: clan.members.filter((member) => member.resolvedWeight === null).length,
-            fallbackWeights: clan.members.filter(
-              (member) =>
-                member.resolvedWeight !== null &&
-                (member.resolvedWeightSource === "war" || member.resolvedWeightSource === "current"),
-            ).length,
-            unclassifiedWeights: clan.members.filter(
-              (member) => member.resolvedWeight !== null && member.resolvedBucket === null,
-            ).length,
-            rosterObservedAt: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
-          };
-        }),
-      ),
-    );
+    const overviewClans = context.clans.map((clan) => {
+      const proven = hasCompoActualRosterCountEvidence(clan);
+      return {
+        name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
+        provenMemberCount: proven ? clan.base.memberCount : null,
+        coverageNote: proven ? null : clan.base.rosterCoverage ?? "unavailable",
+        persistedRowCount: clan.members.length,
+        knownWeight: clan.base.resolvedTotalWeight,
+        unresolvedWeights: clan.members.filter((member) => member.resolvedWeight === null).length,
+        fallbackWeights: clan.members.filter(
+          (member) => member.resolvedWeight !== null
+            && (member.resolvedWeightSource === "war" || member.resolvedWeightSource === "current"),
+        ).length,
+        unclassifiedWeights: clan.members.filter(
+          (member) => member.resolvedWeight !== null && member.resolvedBucket === null,
+        ).length,
+        rosterObservedAt: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
+      };
+    });
+    contentLines.splice(1, 0, ...buildActualStateOverviewLines(overviewClans));
     if (context.referenceAvailability.warning && !displayNativeComparison) {
       contentLines.push(
         referenceMode === "historical"
@@ -1486,6 +1480,31 @@ export class CompoActualStateService {
           view,
           unsupportedTh19Comparisons.length,
         );
+
+    const boards = overviewClans.filter((clan) => clan.provenMemberCount !== null);
+    const members = boards.reduce((sum, clan) => sum + clan.provenMemberCount!, 0);
+    const openSlots = boards.reduce((sum, clan) => sum + Math.max(0, 50 - clan.provenMemberCount!), 0);
+    const proof = boards.length === overviewClans.length ? "" : ` (confirmed ${boards.length}/${overviewClans.length})`;
+    const unresolved = boards.reduce((sum, clan) => sum + clan.unresolvedWeights + clan.unclassifiedWeights, 0);
+    const fallback = boards.reduce((sum, clan) => sum + clan.fallbackWeights, 0);
+    const reference = displayNativeComparison
+      ? "Provisional native reference (informational)"
+      : referenceMode === "historical" ? "Historical legacy-v1 reference (informational)"
+        : referenceMode === "current" ? "Validated current reference" : "Reference unavailable";
+    const coverageLabels: Record<string, string> = {
+      stale: "Stale", partial: "Partial", contradictory: "Conflict", unavailable: "Unknown",
+    };
+    const mobile = view === "auto" ? {
+      coverage: overviewClans.map((clan) => clan.coverageNote === null ? "Current" : coverageLabels[clan.coverageNote] ?? "Unknown"),
+      contentLines: [
+        `**ACTUAL · Auto-Detect Band** · ${buildRefreshTimestamp(context.latestSourceSyncedAt)}`,
+        boards.length > 0
+          ? `${members} members · ${openSlots} open${proof}${unresolved ? ` · ${unresolved} weight gaps` : ""}${fallback ? ` · ${fallback} fallback weights` : ""}`
+          : "Members and open slots unknown · no confirmed rosters",
+        `${reference} · TH rows show deltas${includeTh19 && !displayNativeComparison ? " except TH19 (observed count)" : ""} · ? = unavailable${estimateLegend ? " · ~ = estimated reference" : ""}`,
+        "Plan Wt = projected 50-player weight · Missing = unresolved weights/open slots",
+      ],
+    } : undefined;
 
     return {
       stateRows: [
@@ -1511,6 +1530,7 @@ export class CompoActualStateService {
       ],
       contentLines,
       imageNotice,
+      mobile,
       trackedClanTags: context.trackedClanTags,
       renderableClanTags,
       view,
@@ -1537,6 +1557,7 @@ export class CompoActualStateService {
 
       const next = await this.readState(guildId, options);
       if (failures.size > 0) {
+        next.mobile?.contentLines.push(`Refresh incomplete: ${failures.size} clan${failures.size === 1 ? "" : "s"} may be stale.`);
         next.contentLines = [
           ...next.contentLines,
           `Refresh warnings: ACTUAL data may be stale for ${[...failures]

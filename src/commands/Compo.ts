@@ -1,4 +1,10 @@
 import {
+  buildCompoStateMobilePanels,
+  formatCompoStateMobileTableNotes,
+  wrapCompoStateMobileCell,
+} from "../helper/compoStateMobileTable";
+
+import {
   ActionRowBuilder,
   APIActionRowComponent,
   APIComponentInMessageActionRow,
@@ -1631,13 +1637,51 @@ function buildCompoStateOverflowContent(contentLines: readonly string[]): string
     : "Alliance state rendered in the table attachment; full state notes are attached.";
 }
 
+const COMPO_MOBILE_PANELS_PER_IMAGE = 3;
+const COMPO_MOBILE_MAX_IMAGES = 9;
+
+function buildMobileCompoStatePayload(input: {
+  stateRows: string[][];
+  contentLines: string[];
+  mobile?: { contentLines: string[]; coverage: string[] };
+}): CompoRenderPayload {
+  const panels = buildCompoStateMobilePanels(input.stateRows, input.mobile?.coverage);
+  const maxPanels = COMPO_MOBILE_MAX_IMAGES * COMPO_MOBILE_PANELS_PER_IMAGE;
+  const images = panels.slice(0, maxPanels);
+  const contentLines = input.mobile?.contentLines ?? input.contentLines.slice(0, 1);
+  const overflow = panels.length > images.length || input.contentLines.join("\n").length > DISCORD_CONTENT_LIMIT;
+  const files: NonNullable<CompoRenderPayload["files"]> = [];
+  for (let start = 0; start < images.length; start += COMPO_MOBILE_PANELS_PER_IMAGE) {
+    const page = Math.floor(start / COMPO_MOBILE_PANELS_PER_IMAGE) + 1;
+    files.push({
+      attachment: renderMobileCompoStatePng(images.slice(start, start + COMPO_MOBILE_PANELS_PER_IMAGE)),
+      name: page === 1 ? "compo-state-actual.png" : `compo-state-actual-${page}.png`,
+    });
+  }
+  if (overflow) {
+    files.push({
+      attachment: Buffer.from([
+        input.contentLines.join("\n"),
+        ...(panels.length > images.length ? [formatCompoStateMobileTableNotes(panels)] : []),
+      ].join("\n\n"), "utf8"),
+      name: "compo-state-actual-notes.txt",
+    });
+  }
+  const extra = panels.length > images.length
+    ? ["Full clan table attached."] : overflow ? ["Full state notes attached."] : [];
+  return { content: [...contentLines, ...extra].join("\n"), files };
+}
+
 function buildCompoStatePayloadFromRows(input: {
   mode: GoogleSheetMode;
   stateRows: string[][];
   contentLines: string[];
   imageNotice?: string | null;
   titleLabel?: string;
+  actualView?: CompoActualStateView;
+  mobile?: { contentLines: string[]; coverage: string[] };
 }): CompoRenderPayload {
+  if (input.mode === "actual" && input.actualView === "auto") return buildMobileCompoStatePayload(input);
   const title = input.titleLabel
     ? `ALLIANCE STATE (${input.mode} - ${input.titleLabel})`
     : `ALLIANCE STATE (${input.mode})`;
@@ -1867,6 +1911,7 @@ const GLYPHS: Record<string, string[]> = {
   X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
   Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
   Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+  "~": ["00000", "00000", "01001", "10110", "00000", "00000", "00000"],
   "?": ["01110", "10001", "00001", "00010", "00100", "00000", "00100"],
 };
 
@@ -1883,35 +1928,39 @@ function renderStatePng(
   titleText: string,
   rows: string[][],
   noticeText?: string | null,
+  mobile = false,
 ): Buffer {
   const { PNG } = require("pngjs");
   const tableRows = rows.length > 0 ? rows : [["(NO DATA)"]];
+  const lines = tableRows.map((row) => row.map((cell) => mobile ? wrapCompoStateMobileCell(cell) : [cell]));
   const colCount = Math.max(...tableRows.map((row) => row.length), 1);
   const widths = Array.from({ length: colCount }, (_, col) =>
     Math.min(
       24,
-      Math.max(4, ...tableRows.map((row) => (row[col] ?? "").length)),
+      Math.max(4, ...lines.flatMap((row) => (row[col] ?? []).map((line) => line.length))),
     ),
   );
 
-  const scale = 3;
+  const scale = mobile ? 2 : 3;
   const glyphW = 5 * scale;
   const glyphH = 7 * scale;
   const glyphGap = scale;
   const charPx = glyphW + glyphGap;
-  const cellPadX = 12;
-  const rowHeight = glyphH + 18;
-  const titleHeight = glyphH + 26;
+  const cellPadX = mobile ? 6 : 12;
+  const rowHeight = glyphH + (mobile ? 10 : 18);
+  const rowHeights = lines.map((row) => rowHeight + (Math.max(1, ...row.map((cell) => cell.length)) - 1) * (glyphH + 3));
+  const tableHeight = rowHeights.reduce((sum, height) => sum + height, 0);
+  const titleHeight = mobile ? (titleText ? glyphH + 12 : 0) : glyphH + 26;
   const notice = noticeText ? toGlyphSafeText(noticeText) : "";
   const noticeHeight = notice ? glyphH + 18 : 0;
-  const margin = 20;
+  const margin = mobile ? 9 : 20;
 
   const colPixelWidths = widths.map((w) => w * charPx + cellPadX * 2);
   const tableWidth = colPixelWidths.reduce((a, b) => a + b, 0);
   const noticeWidth = notice.length * charPx + margin * 2;
-  const width = Math.max(margin * 2 + tableWidth, noticeWidth);
-  const height =
-    margin * 2 + titleHeight + noticeHeight + tableRows.length * rowHeight;
+  const safeTitleWidth = mobile ? titleText.length * charPx + margin * 2 : 0;
+  const width = Math.max(margin * 2 + tableWidth, noticeWidth, safeTitleWidth);
+  const height = margin * 2 + titleHeight + noticeHeight + tableHeight + (mobile ? 1 : 0);
   const png = new PNG({ width, height });
 
   const setPixel = (x: number, y: number, rgb: [number, number, number]) => {
@@ -1982,30 +2031,49 @@ function renderStatePng(
     xStarts.push(x);
     x += w;
   }
+  let y = tableTop;
+  const yStarts = [y];
   for (let r = 0; r < tableRows.length; r += 1) {
-    const y = tableTop + r * rowHeight;
-    fillRect(margin, y, tableWidth, rowHeight, r % 2 === 0 ? rowA : rowB);
+    fillRect(margin, y, tableWidth, rowHeights[r], r % 2 === 0 ? rowA : rowB);
     for (let c = 0; c < colCount; c += 1) {
-      const cell = (tableRows[r][c] ?? "").slice(0, widths[c]);
-      drawText(xStarts[c] + cellPadX, y + 8, cell, r === 0 ? title : text);
+      const cellLines = lines[r]?.[c] ?? [];
+      cellLines.forEach((cell, index) => drawText(
+        xStarts[c] + cellPadX, y + (mobile ? 5 : 8) + index * (glyphH + 3),
+        cell.slice(0, widths[c]), r === 0 ? title : text,
+      ));
     }
+    y += rowHeights[r];
+    yStarts.push(y);
   }
   for (let i = 0; i <= colCount; i += 1) {
     const lineX = i === colCount ? margin + tableWidth : xStarts[i];
-    fillRect(
-      lineX,
-      tableTop,
-      1,
-      tableRows.length * rowHeight,
-      grid,
-    );
+    fillRect(lineX, tableTop, 1, tableHeight, grid);
   }
-  for (let i = 0; i <= tableRows.length; i += 1) {
-    const lineY = tableTop + i * rowHeight;
-    fillRect(margin, lineY, tableWidth, 1, grid);
-  }
+  for (const lineY of yStarts) fillRect(margin, lineY, tableWidth, 1, grid);
 
   return PNG.sync.write(png);
+}
+
+/** Stack the bounded-width panels rather than letting a long alliance stretch the image sideways. */
+function renderMobileCompoStatePng(panels: string[][][]): Buffer {
+  const { PNG } = require("pngjs");
+  const images = panels.map((panel, index) => PNG.sync.read(renderStatePng(index === 0 ? "ACTUAL - AUTO" : "", panel, null, true)));
+  const width = Math.max(...images.map((image) => image.width));
+  const height = images.reduce((sum, image) => sum + image.height, 0);
+  const stacked = new PNG({ width, height });
+  const [r, g, b] = hexToRgb("#101427");
+  for (let index = 0; index < stacked.data.length; index += 4) {
+    stacked.data[index] = r;
+    stacked.data[index + 1] = g;
+    stacked.data[index + 2] = b;
+    stacked.data[index + 3] = 255;
+  }
+  let y = 0;
+  for (const image of images) {
+    PNG.bitblt(image, stacked, 0, 0, image.width, image.height, 0, y);
+    y += image.height;
+  }
+  return PNG.sync.write(stacked);
 }
 
 function buildCompoRefreshComponents(input: {
@@ -2602,6 +2670,8 @@ export async function handleCompoRefreshButton(
               stateRows: actualState.stateRows,
               contentLines: actualState.contentLines,
               imageNotice: actualState.imageNotice,
+              actualView: actualState.view ?? "auto",
+              mobile: actualState.mobile,
               titleLabel: getCompoActualStateViewLabel(
                 actualState.view ?? "auto",
               ).toUpperCase() + (hasProvisionalNativeReference(actualState.contentLines) ? " · PROVISIONAL NATIVE" : ""),
@@ -2666,6 +2736,8 @@ export async function handleCompoRefreshButton(
               stateRows: actualState.stateRows,
               contentLines: actualState.contentLines,
               imageNotice: actualState.imageNotice,
+              actualView: actualState.view ?? "auto",
+              mobile: actualState.mobile,
               titleLabel: getCompoActualStateViewLabel(
                 actualState.view ?? "auto",
               ).toUpperCase() + (hasProvisionalNativeReference(actualState.contentLines) ? " · PROVISIONAL NATIVE" : ""),
@@ -3560,6 +3632,8 @@ export const Compo: Command = {
                       stateRows: actualState.stateRows,
                       contentLines: actualState.contentLines,
                       imageNotice: actualState.imageNotice,
+                      actualView: actualState.view ?? "auto",
+                      mobile: actualState.mobile,
                       titleLabel: getCompoActualStateViewLabel(
                         actualState.view ?? "auto",
                       ).toUpperCase() + (hasProvisionalNativeReference(actualState.contentLines) ? " · PROVISIONAL NATIVE" : ""),

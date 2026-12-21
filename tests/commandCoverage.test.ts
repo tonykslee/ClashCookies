@@ -394,7 +394,9 @@ describe("command coverage", () => {
     const compoHelpText = helpEmbedText("compo");
     expect(compoHelpText).toContain("visibility:private|public");
     expect(compoHelpText).toContain("shared five-minute cooldown");
-    expect(compoHelpText).toContain("compact one- or two-line summary");
+    expect(compoHelpText).toContain("short evidence summary");
+    expect(compoHelpText).toContain("stacks metrics vertically with two clans side by side");
+    expect(compoHelpText).toContain("Resolved Total appears only in Raw Data");
   });
 
   it("documents the /link list Columns dropdown in the link help detail text", () => {
