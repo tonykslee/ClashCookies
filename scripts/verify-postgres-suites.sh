@@ -68,6 +68,7 @@ suites=(
   "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
   "tests/blacklistClan.postgres.test.ts|BLACKLIST_REGISTRY_PG_TEST_URL|blacklist_registry_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
+  "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts|HEATMAPREF_REGEN_PG_TEST_URL|heatmapref_regen_test_regeneration"
   "tests/playerCurrent.postgres.test.ts|PLAYER_CURRENT_PG_TEST_URL|player_current_test"
@@ -86,6 +87,8 @@ for suite in "${suites[@]}"; do
 done
 # The blacklist fence compares UTC wall-clock columns, so it runs where the session is not UTC.
 sql "ALTER DATABASE blacklist_registry_test SET timezone TO '$blacklist_timezone'"
+# Archive history stores UTC wall-clock values; pagination must not skip ties in a non-UTC session.
+sql "ALTER DATABASE fwa_war_archive_test SET timezone TO 'America/Los_Angeles'"
 
 echo "::group::PostgreSQL suites"
 env "${opt_ins[@]}" CC_ENABLE_WAR_ARCHIVE_POSTGRES=1 BLACKLIST_REGISTRY_EXPECTED_TIMEZONE="$blacklist_timezone" \

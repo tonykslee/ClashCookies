@@ -10,6 +10,12 @@ import { isMirrorPollingMode } from "../PollingModeService";
 import { TelemetryIngestService } from "../telemetry/ingest";
 import { ApiError, ApiErrorCode } from "./apiError";
 import {
+  buildFwaWarArchiveList, buildFwaWarArchiveRoster, FWA_WAR_ARCHIVE_DETAIL_PATH,
+  FWA_WAR_ARCHIVE_PATH, parseFwaWarArchiveListQuery, validArchiveGuildScope,
+  type FwaWarArchiveReader,
+} from "./fwaWarArchiveResource";
+import { assertQueryParams } from "./pagination";
+import {
   BLACKLIST_REGISTRY_PATH,
   buildBlacklistRegistryResponse,
   type BlacklistRegistryReader,
@@ -45,7 +51,7 @@ const MAX_KEYS = 4;
 const MAX_HEADER_BYTES = 8 * 1024;
 const MAX_CONNECTIONS = 64;
 const RATE_WINDOW_MS = 60_000;
-const BLACKLIST_CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
+const DEDICATED_CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
 
 export type DuskApiConfig = {
   enabled: boolean;
@@ -77,7 +83,8 @@ export type DuskApiRequestLog = {
   route:
     | "commands" | "fwa_layouts" | "blacklist_clans" | "clans" | "members_me"
     | "clan_members" | "rosters" | "roster_detail"
-    | "cwl_rotation" | "cwl_round" | "cwl_participants" | "fwa_weight_health" | "unmatched";
+    | "cwl_rotation" | "cwl_round" | "cwl_participants" | "fwa_weight_health"
+    | "fwa_wars" | "fwa_war_roster" | "unmatched";
   status: number;
   code: ApiErrorCode | "ok";
   durationMs: number;
@@ -89,6 +96,8 @@ export type DuskApiDependencies = {
   /** A dedicated bearer accepted only by the complete blacklist registry snapshot route. */
   blacklistRegistryKey?: string;
   blacklistRegistryReader?: BlacklistRegistryReader;
+  /** One explicitly scoped server-to-server credential for the two private archive reads. */
+  fwaWarArchive?: { key: string; guildIds: readonly string[]; reader?: FwaWarArchiveReader };
   /** The registered commands, supplied by the entry point so services never import command code. */
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
@@ -145,10 +154,27 @@ export function resolveBlacklistRegistryCredentialFromEnv(
   const key = env.DUSK_API_BLACKLIST_READ_KEY;
   if (key === undefined) return null;
   if (
-    !BLACKLIST_CREDENTIAL.test(key) || generalKeys.includes(key) ||
+    !DEDICATED_CREDENTIAL.test(key) || generalKeys.includes(key) ||
     key === env.DUSK_MEMBER_API_KEY || key === env.DUSK_MEMBER_API_SIGNING_SECRET
   ) return "invalid_config";
   return key;
+}
+
+/** Purpose: require both an independent archive bearer and explicitly approved guild scope. */
+export function resolveFwaWarArchiveConfigFromEnv(
+  env: NodeJS.ProcessEnv,
+  generalKeys: readonly string[],
+): { key: string; guildIds: string[] } | null | "invalid_config" {
+  const key = env.DUSK_API_FWA_ARCHIVE_READ_KEY;
+  const rawScope = env.DUSK_API_FWA_ARCHIVE_GUILD_IDS;
+  if (key === undefined && rawScope === undefined) return null;
+  const guildIds = (rawScope ?? "").split(",").map((part) => part.trim());
+  if (
+    !key || !DEDICATED_CREDENTIAL.test(key) || !validArchiveGuildScope(guildIds) ||
+    generalKeys.includes(key) || key === env.DUSK_MEMBER_API_KEY ||
+    key === env.DUSK_MEMBER_API_SIGNING_SECRET || key === env.DUSK_API_BLACKLIST_READ_KEY
+  ) return "invalid_config";
+  return { key, guildIds };
 }
 
 /** Purpose: compare credentials as fixed-length digests so timing does not reveal key content. */
@@ -215,6 +241,15 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     rateLimit: createWindowCounter(limits.requestsPerMinute, now),
     verifyIdentity: createMemberIdentityVerifier(memberContext.config),
   } : undefined;
+  const archive = dependencies.fwaWarArchive;
+  const archiveAuthorization = archive && validArchiveGuildScope(archive.guildIds) &&
+    DEDICATED_CREDENTIAL.test(archive.key) && !dependencies.keys.includes(archive.key) &&
+    archive.key !== dependencies.blacklistRegistryKey && archive.key !== memberContext?.config.key &&
+    archive.key !== memberContext?.config.signingSecret
+    ? { keyDigest: digest(archive.key), guildIds: [...archive.guildIds] }
+    : null;
+  const archiveRateLimit = createWindowCounter(limits.requestsPerMinute, now);
+  const archiveFailedAuth = createWindowCounter(limits.failedAuthPerMinute, now);
   let inFlight = 0;
 
   // The registry is fixed for the life of the process, so the directory is built once.
@@ -423,7 +458,35 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         throw new ApiError(413, "payload_too_large", "Request bodies are not accepted.");
       }
       const pathname = target.split("?")[0];
-      if (pathname === BLACKLIST_REGISTRY_PATH) {
+      const archiveDetail = FWA_WAR_ARCHIVE_DETAIL_PATH.exec(pathname);
+      if (pathname === FWA_WAR_ARCHIVE_PATH || archiveDetail) {
+        route = archiveDetail ? "fwa_war_roster" : "fwa_wars";
+        const match = /^Bearer ([\x21-\x7e]+)$/i.exec(request.headers.authorization ?? "");
+        const presented = match ? digest(match[1]) : null;
+        if (!archiveAuthorization || !presented || request.headersDistinct.authorization?.length !== 1 ||
+            !timingSafeEqual(archiveAuthorization.keyDigest, presented)) {
+          enforceRateLimit(archiveFailedAuth());
+          throw new ApiError(401, "unauthorized", "A valid FWA archive credential is required.", {
+            "WWW-Authenticate": "Bearer",
+          });
+        }
+        enforceRateLimit(archiveRateLimit());
+        if (request.method !== "GET") {
+          throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+        }
+        const params = new URLSearchParams(target.slice(pathname.length));
+        const input = { guildIds: archiveAuthorization.guildIds, asOf: now() };
+        const read = (work: () => Promise<unknown>) => runBounded(() => readOrUnavailable(
+          "fwa_archive_read_failed", "FWA archive data is temporarily unavailable.", work,
+        ));
+        if (archiveDetail) {
+          assertQueryParams(params, []);
+          body = `${JSON.stringify(await read(() => buildFwaWarArchiveRoster(input, archiveDetail[1], archive?.reader)))}\n`;
+        } else {
+          const query = parseFwaWarArchiveListQuery(params);
+          body = `${JSON.stringify(await read(() => buildFwaWarArchiveList(input, query, archive?.reader)))}\n`;
+        }
+      } else if (pathname === BLACKLIST_REGISTRY_PATH) {
         route = "blacklist_clans";
         authorizeBlacklistRegistry(request);
         if (request.method !== "GET") {
@@ -610,8 +673,13 @@ export function startDuskApiServer(
   if (blacklistRegistryKey === "invalid_config") {
     dozzleLog.warn("[dusk-api] event=blacklist_registry_disabled reason=invalid_config");
   }
+  const archiveConfig = resolveFwaWarArchiveConfigFromEnv(env, config.keys);
+  if (archiveConfig === "invalid_config") {
+    dozzleLog.warn("[dusk-api] event=fwa_archive_disabled reason=invalid_config");
+  }
   const server = createDuskApiServer({
     keys: config.keys,
+    fwaWarArchive: archiveConfig === "invalid_config" ? undefined : archiveConfig ?? undefined,
     commands,
     memberContext,
     blacklistRegistryKey: blacklistRegistryKey === "invalid_config" ? undefined : blacklistRegistryKey ?? undefined,
