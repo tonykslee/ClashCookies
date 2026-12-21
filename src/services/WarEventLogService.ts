@@ -611,6 +611,10 @@ export function resolveNotifyEventEmbedColor(eventType: EventType): number {
 
 type TestSource = "current" | "last";
 
+type TestEventPayloadResult =
+  | (EventEmitPayload & { status: "ready" })
+  | { status: "unavailable"; reason: string };
+
 type SubscriptionRow = {
   guildId: string;
   clanTag: string;
@@ -2968,7 +2972,11 @@ export class WarEventLogService {
       };
     if (!sub.channelId)
       return { ok: false, reason: "Subscription has no configured channel." };
-    const payload = await this.buildTestEventPayload(sub, params);
+    const payloadResult = await this.buildTestEventPayload(sub, params);
+    if (payloadResult.status === "unavailable") {
+      return { ok: false, reason: payloadResult.reason };
+    }
+    const payload = payloadResult;
     const canonicalized =
       payload.eventType === "war_ended"
         ? await this.resolveCanonicalWarEndedPayloadContext(payload)
@@ -3086,7 +3094,11 @@ export class WarEventLogService {
       pointsWarStartTime: null,
     };
 
-    const payload = await this.buildTestEventPayload(previewSub, params);
+    const payloadResult = await this.buildTestEventPayload(previewSub, params);
+    if (payloadResult.status === "unavailable") {
+      return { ok: false, reason: payloadResult.reason };
+    }
+    const payload = payloadResult;
     const canonicalized =
       payload.eventType === "war_ended"
         ? await this.resolveCanonicalWarEndedPayloadContext(payload)
@@ -3120,16 +3132,20 @@ export class WarEventLogService {
   private async buildTestEventPayload(
     sub: SubscriptionRow,
     params: { eventType: EventType; source: TestSource },
-  ): Promise<EventEmitPayload> {
+  ): Promise<TestEventPayloadResult> {
     const previousSync = await this.syncResolution.getLatestPersistedSyncBaseline();
 
     const currentWar =
       params.source === "current"
         ? await this.coc.getCurrentWar(sub.clanTag).catch(() => null)
         : null;
-    const lastWarLogEntry =
+    const lastWarLogResult =
       params.source === "last"
-        ? ((await this.coc.getClanWarLog(sub.clanTag, 1))[0] ?? null)
+        ? await this.coc.getClanWarLogResult(sub.clanTag, 1)
+        : null;
+    const lastWarLogEntry =
+      lastWarLogResult?.status === "available"
+        ? (lastWarLogResult.entries[0] ?? null)
         : null;
     const lastWarRow =
       params.source === "last"
@@ -3171,6 +3187,18 @@ export class WarEventLogService {
             },
           })
         : null;
+    if (
+      params.source === "last" &&
+      lastWarLogResult?.status === "unavailable" &&
+      !lastWarHistoryRow &&
+      !lastWarRow
+    ) {
+      const statusCode = lastWarLogResult.statusCode;
+      return {
+        status: "unavailable",
+        reason: `CoC war log is unavailable${statusCode ? ` (HTTP ${statusCode})` : ""}; no stored last-war evidence is available.`,
+      };
+    }
     let syncNumber =
       params.source === "last" &&
       lastWarHistoryRow?.syncNumber !== null &&
@@ -3420,6 +3448,7 @@ export class WarEventLogService {
     }
 
     return {
+      status: "ready",
       eventType: params.eventType,
       clanTag,
       clanName,
