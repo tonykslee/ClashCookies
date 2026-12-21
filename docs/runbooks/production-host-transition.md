@@ -157,14 +157,30 @@ pg_restore -d <db> --exit-on-error --single-transaction <decrypted dump>
    as `tilo` at the same paths with `tar -xpf ... --no-same-owner`, so UID
    differences are resolved and modes preserved. Create the target runtime env
    file privately (`0600`); do not copy host-only settings blindly.
-2. On both databases, as a superuser, run:
+2. On the fenced source Linux host, run this as a database superuser against
+   the source database and save `source.txt`:
 
    ```bash
-   psql -X -q -At -v ON_ERROR_STOP=1 -d <db> -f ops/deploy/host-transition-reconciliation.sql > <side>.txt
-   cmp source.txt target.txt
+   psql -X -q -At -v ON_ERROR_STOP=1 -d <source-db> -f ops/deploy/host-transition-reconciliation.sql > source.txt
    ```
 
-   It compares exact row counts and content hashes for every table (claims,
+   On the restored target Linux host, run the same command as a database
+   superuser against the target database and save `target.txt`:
+
+   ```bash
+   psql -X -q -At -v ON_ERROR_STOP=1 -d <target-db> -f ops/deploy/host-transition-reconciliation.sql > target.txt
+   ```
+
+   Each query returns one text column whose values contain literal pipe
+   markers. Keep this canonical unaligned text output; `-F` does not turn
+   those markers into CSV. Record `sha256sum source.txt` on the source host and
+   `sha256sum target.txt` on the target host. Transfer both files in binary-safe
+   mode to the same trusted Linux shell, then verify each copied file's SHA-256
+   matches the value recorded on its originating host. Do not pass either file
+   through an editor or any text-mode conversion. In that same trusted Linux
+   shell, run `cmp source.txt target.txt`; it must succeed byte for byte. Both
+   outputs must be complete and retain the SQL's ordered section markers.
+   The output compares exact row counts and content hashes for every table (claims,
    delivery records and ledgers included), sequences, migrations, schema
    objects, roles, memberships, settings, owners and grants. The output has
    names and hashes only. Resolve every difference; never edit an output file.
@@ -185,23 +201,6 @@ object. The tool checks that they agree, that the snapshot follows the fence,
 and that Object Lock lasts at least 14 days from the snapshot. It does **not**
 contact B2, read the archive or observe the restore: the owner verifies those
 values before signing. No credentials, URLs or row data belong in any file here.
-
-The database identity includes the URL destination and the server's observed
-address, port and version. Settle the target PostgreSQL container's version and
-network address **before** `plan`; changing them later makes restart and
-rollback refuse, as it does today.
-
-## 6. Transfer custody and reconcile
-
-1. With the source still fenced, archive and copy: publication root, prepared
-   root (includes the legacy runtime), repository root, both replay journals,
-   policy, allowlist, public key, trusted root, receiver request and
-   expectation roots, and expected-identity/offline-expectation files. Extract
-   as `tilo` at the same paths with `tar -xpf ... --no-same-owner`, so UID
-   differences are resolved and modes preserved. Create the target runtime env
-   file privately (`0600`); do not copy host-only settings blindly.
-2. Run `ops/deploy/host-transition-reconciliation.sql` on both databases with
-   `psql -X -At -F, -v ON_ERROR_STOP=1 -f ... > <side>.csv`. `cmp` must succeed.
 
 The database identity includes the URL destination and the server's observed
 address, port and version. Settle the target PostgreSQL container's version and
