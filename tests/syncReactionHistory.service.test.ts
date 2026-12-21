@@ -210,6 +210,17 @@ afterEach(() => {
 });
 
 describe("sync reaction history", () => {
+  it("keeps actual spin confirmation on the status child after availability moves to the dashboard", async () => {
+    state.rows = makeRows(makeMetadata({ dashboardClaimsOnly: true }));
+    expect(await trackedMessageService.recordSyncClaim("root-message", "rep-1", reaction(), observedAt)).toBe(false);
+    expect(state.events).toHaveLength(0);
+
+    expect(await trackedMessageService.recordSyncClaim("status-message", "rep-1", reaction(), observedAt)).toBe(true);
+    expect(state.events).toEqual([expect.objectContaining({
+      syncTime, syncRootMessageId: "root-message", messageId: "status-message", action: "ADD", observationPhase: "POST_SYNC",
+    })]);
+  });
+
   it("records source and status transitions against one canonical root", async () => {
     await expect(trackedMessageService.recordSyncClaim("root-message", "user-a", reaction(), observedAt))
       .resolves.toBe(true);

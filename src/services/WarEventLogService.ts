@@ -1,3 +1,4 @@
+import { reconcileBattleDayDashboard, refreshBattleDayDashboard } from "./BattleDayDashboardService";
 import { warStartupReconciliationGate } from "./WarStartupReconciliationGate";
 import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
 import {
@@ -2399,6 +2400,32 @@ export class WarEventLogService {
               err,
             )}`,
           );
+        });
+      }
+      const dashboardTargets = new Map<string, string[]>();
+      for (const target of targets) {
+        const previous = dashboardTargets.get(target.guildId) ?? [];
+        previous.push(target.clanTag);
+        dashboardTargets.set(target.guildId, previous);
+      }
+      for (const [guildId, clanTags] of dashboardTargets) {
+        const observed = clanTags.flatMap((clanTag) => {
+          const key = normalizeTag(clanTag);
+          if (!currentWarSnapshotCycleContext.liveFetchedClanTags?.has(key)) return [];
+          const snapshot = currentWarSnapshotCycleContext.currentWarSnapshotByClanTag.get(key);
+          if (snapshot?.state !== "inWar" || normalizeTag(snapshot.clan?.tag ?? "") !== key) return [];
+          const startTime = parseCocTime(snapshot.startTime);
+          const endTime = parseCocTime(snapshot.endTime);
+          const opponentTag = normalizeTag(snapshot.opponent?.tag ?? "");
+          return startTime && endTime && opponentTag ? [{ clanTag, opponentTag, startTime, endTime }] : [];
+        });
+        if (observed.length) await reconcileBattleDayDashboard({
+          client: this.client, guildId, clanTags, observed,
+        }).catch((err) => {
+          console.error(`[battle-day-dashboard] reconciliation_failed guild=${guildId} error=${formatError(err)}`);
+        });
+        await refreshBattleDayDashboard({ client: this.client, guildId }).catch((err) => {
+          console.error(`[battle-day-dashboard] refresh_failed guild=${guildId} error=${formatError(err)}`);
         });
       }
       for (const guildId of maintenanceOverGuildIds) {

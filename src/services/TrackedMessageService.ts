@@ -1,3 +1,4 @@
+import { readDashboardReminderOptIns } from "./SyncClaimEpochService";
 import { Client, EmbedBuilder } from "discord.js";
 import { Prisma } from "@prisma/client";
 import { normalizeClanTag, normalizeDiscordUserId, normalizePlayerTag } from "./PlayerLinkService";
@@ -108,6 +109,7 @@ function buildFwaBaseSwapBattleDayReminderClaimKey(params: {
 
 export type SyncTimeTrackedMetadata = {
   syncTimeIso: string;
+  dashboardClaimsOnly?: boolean;
   syncEpochSeconds: number;
   roleId: string;
   clans: Array<{
@@ -671,7 +673,7 @@ async function resolveSyncReactionContext(
   }
 
   const metadata = parseSyncTimeMetadata(root.metadata);
-  if (!metadata) return null;
+  if (!metadata || (!tracked.referenceId && metadata.dashboardClaimsOnly)) return null;
   const trackedMetadata = parseSyncTimeMetadata(tracked.metadata);
   if (
     !trackedMetadata ||
@@ -1654,6 +1656,7 @@ export function parseSyncTimeMetadata(
     syncEpochSeconds,
     roleId,
     clans: validClans,
+    ...(value.dashboardClaimsOnly === true ? { dashboardClaimsOnly: true } : {}),
     ...(reminderSentAt ? { reminderSentAt } : {}),
     ...(statusPostedAt ? { statusPostedAt } : {}),
     ...(fwaClanListEnabled ? { fwaClanListEnabled } : {}),
@@ -6211,6 +6214,7 @@ export class TrackedMessageService {
     const dueWithMetadata: Array<{
       tracked: (typeof due)[number];
       metadata: SyncTimeTrackedMetadata;
+      reminderClaims: Array<{ clanTag: string; userId: string }>;
     }> = [];
     for (const tracked of due) {
       const metadata = parseSyncTimeMetadata(tracked.metadata);
@@ -6221,15 +6225,22 @@ export class TrackedMessageService {
         });
         continue;
       }
-      dueWithMetadata.push({ tracked, metadata });
+      const syncTime = resolveExactSyncTime(metadata, tracked.metadata);
+      const reminderClaims = metadata.dashboardClaimsOnly
+        ? (!metadata.reminderSentAt && syncTime
+            ? await readDashboardReminderOptIns({ guildId: tracked.guildId, scheduledSyncTime: syncTime, now })
+            : []).flatMap((claim) => {
+              const clan = metadata.clans.find((row) => normalizeClanTag(row.clanTag) === normalizeClanTag(claim.clanTag));
+              return clan ? [{ ...claim, clanTag: clan.clanTag }] : [];
+            })
+        : tracked.claims;
+      dueWithMetadata.push({ tracked, metadata, reminderClaims });
     }
 
     const reminderPairs = dueWithMetadata
       .filter(({ metadata }) => !metadata.reminderSentAt)
-      .flatMap(({ tracked, metadata }) => buildSyncReminderLeadershipPairs({
-        tracked: {
-          claims: tracked.claims as Array<{ clanTag: string; userId: string }>,
-        },
+      .flatMap(({ reminderClaims, metadata }) => buildSyncReminderLeadershipPairs({
+        tracked: { claims: reminderClaims },
         metadata,
       }));
     let leadershipLookup: ClanLeadershipLookupResult | null = null;
@@ -6254,7 +6265,7 @@ export class TrackedMessageService {
     }
 
     let sentCount = 0;
-    for (const { tracked, metadata } of dueWithMetadata) {
+    for (const { tracked, metadata, reminderClaims } of dueWithMetadata) {
       const existingStatus = await prisma.trackedMessage.findFirst({
         where: {
           featureType: TRACKED_MESSAGE_FEATURE_TYPE.SYNC_TIME_POST,
@@ -6270,7 +6281,7 @@ export class TrackedMessageService {
           client,
           tracked: {
             messageId: tracked.messageId,
-            claims: tracked.claims as Array<{ clanTag: string; userId: string }>,
+            claims: reminderClaims,
           },
           metadata,
           leadershipLookup,

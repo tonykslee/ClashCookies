@@ -977,12 +977,12 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   sync: {
     summary: "Post structured messages such as sync time announcements.",
     details: [
-      "`/sync time post` opens a modal to capture date/time/timezone and role ping, then posts the sync announcement immediately and schedules the readiness dashboard for 2 hours before sync. Configure its destination with `/bot-logs type:sync channel:<channel>`; when unset, both messages use the invocation channel, with legacy saved sync-post channels still honored as fallback.",
+      "`/sync time post` posts the localized announcement and role ping, and saves the time for internal jobs. It does not open claims or send a second readiness post.",
       "Optional `timezone` autocompletes IANA zones and prefills the modal timezone field while keeping the field editable.",
       "Timezone input accepts IANA names like `America/New_York` plus common US aliases such as `EST`, `EDT`, `PST`, and `PDT`.",
       "Local sync times use explicit 00–23 hour semantics, including midnight; existing deterministic DST handling is preserved for ambiguous and nonexistent local times.",
-      "Creates and pins the sync announcement in the active channel, then adds clan badge reactions.",
-      "The readiness dashboard is a separate message with the shared FWA refresh button and no role ping or badge reactions.",
+      "Battle Day readiness and clan claim reactions live on a new pinned dashboard in the configured sync channel. React to claim; remove the reaction to unclaim.",
+      "Only a verified current guild sync can open the dashboard. It publishes no upcoming sync time, and past dashboards cannot change current claims.",
       "`/sync readiness [refresh:true|false] [visibility:private|public]` renders the same FWA readiness dashboard from persisted data, with `refresh:true` forcing a fresh ACTUAL member reload before rendering.",
       "Public readiness responses include a shared refresh button that any guild member can use; private responses stay ephemeral.",
       "`/sync readiness` is FWA Leader role + Administrator by default.",
@@ -991,7 +991,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
       "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
       "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-      "`/sync post status` scans the live sync message reactions directly and shows claimed vs unclaimed clans, unavailable users, and leader eligibility details. Its owner-only `Leaders` toggle lazily reads the persisted current roster and linked accounts without making a live CoC request.",
+      "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
       "`sync time` is admin-only by default.",
     ],
     examples: [

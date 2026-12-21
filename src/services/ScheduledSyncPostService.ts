@@ -111,6 +111,9 @@ async function supersedeOtherActiveSchedules(
           status: {
             in: [SCHEDULED_SYNC_POST_STATUS.PENDING, SCHEDULED_SYNC_POST_STATUS.CLAIMED] as any,
           },
+          // Phase 1 retains old schedules without sending/terminalizing readiness.
+          // Do not invalidate chronology just because the old row still looks pending.
+          syncTime: { gt: input.now },
         },
         {
           status: SCHEDULED_SYNC_POST_STATUS.PUBLISHED as any,

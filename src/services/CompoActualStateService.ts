@@ -1067,8 +1067,14 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
 /** Purpose: load the persisted ACTUAL compo state snapshot used by both state rendering and advice simulation. */
 export async function loadCompoActualStateContext(
   guildId?: string | null,
+  clanTags?: readonly string[],
 ): Promise<CompoActualStateContext> {
+  const exactTags = clanTags?.flatMap((tag) => {
+    const normalized = normalizeTag(tag);
+    return normalized ? [normalized, normalized.replace(/^#/, "")] : [];
+  });
   const tracked = (await prisma.trackedClan.findMany({
+    ...(exactTags ? { where: { tag: { in: exactTags } } } : {}),
     orderBy: { createdAt: "asc" },
     select: { tag: true, name: true, shortName: true },
   })) ?? [];

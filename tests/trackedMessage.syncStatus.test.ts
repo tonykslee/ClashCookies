@@ -227,6 +227,41 @@ describe("TrackedMessageService sync spin status", () => {
     expect(leadershipLookupMock.mock.calls[0][0]).toHaveLength(3);
   });
 
+  it("uses active epoch opt-ins for the following timed reminder, not old announcement claims or spin state", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-19T15:25:00.000Z"));
+    try {
+      const rep = "111111111111111111";
+      const legacy = "222222222222222222";
+      const tracked = makeTrackedRow({
+        metadata: { ...makeMetadata(), dashboardClaimsOnly: true },
+        claims: [{ clanTag: "#PYLQ", userId: legacy }],
+      });
+      const dashboard = {
+        guildId: "guild-1", status: "ACTIVE", featureType: "FWA_BATTLE_DAY_DASHBOARD",
+        referenceId: "opening-cycle", metadata: {
+          openingCycleId: "opening-cycle", openingSyncNumber: 5, openedAtIso: "2026-03-18T14:00:00.000Z",
+          clans: [{ clanTag: "#PYLQ", emojiInline: "<:rr:111>", emojiId: "111", emojiName: "rr" }],
+        },
+        claims: [{ clanTag: "PYLQ", userId: rep }],
+      };
+      prismaMock.trackedMessage.findMany.mockImplementation(async ({ where }) =>
+        where.featureType === "FWA_BATTLE_DAY_DASHBOARD" ? [dashboard] : [tracked]);
+      bindLatestRootLookup({ id: "existing-status" });
+      const repSend = vi.fn().mockResolvedValue(undefined);
+      const legacySend = vi.fn().mockResolvedValue(undefined);
+      const client = makeClient({ userById: { [rep]: { send: repSend }, [legacy]: { send: legacySend } } });
+      await trackedMessageService.processDueSyncReminders(client);
+      expect(repSend).toHaveBeenCalledTimes(1);
+      expect(getDmContent(repSend)).toContain("1773934200");
+      expect(legacySend).not.toHaveBeenCalled();
+      expect(leadershipLookupMock).toHaveBeenCalledWith([{ clanTag: "#PYLQ", discordUserId: rep }]);
+      expect(prismaMock.trackedMessageClaim.createMany).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("distinguishes an empty matching roster from an unavailable roster", async () => {
     const userId = "333333333333333333";
     const trackedRow = makeTrackedRow({
