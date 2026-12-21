@@ -1,4 +1,8 @@
 import {
+  buildCompoStateMobileTable,
+} from "../helper/compoStateMobileTable";
+
+import {
   ActionRowBuilder,
   APIActionRowComponent,
   APIComponentInMessageActionRow,
@@ -1631,13 +1635,32 @@ function buildCompoStateOverflowContent(contentLines: readonly string[]): string
     : "Alliance state rendered in the table attachment; full state notes are attached.";
 }
 
+type CompoStateAutoRenderInfo = { refreshed: string; imageKey: string; unproven?: boolean[] };
+
+function buildMobileCompoStatePayload(input: {
+  stateRows: string[][];
+  mobile?: CompoStateAutoRenderInfo;
+}): CompoRenderPayload {
+  const table = buildCompoStateMobileTable(input.stateRows, input.mobile?.unproven);
+  return {
+    content: input.mobile?.refreshed ?? "refreshed (not available)",
+    files: [{
+      attachment: renderStatePng("", table, input.mobile?.imageKey, true),
+      name: "compo-state-actual.png",
+    }],
+  };
+}
+
 function buildCompoStatePayloadFromRows(input: {
   mode: GoogleSheetMode;
   stateRows: string[][];
   contentLines: string[];
   imageNotice?: string | null;
   titleLabel?: string;
+  actualView?: CompoActualStateView;
+  mobile?: CompoStateAutoRenderInfo;
 }): CompoRenderPayload {
+  if (input.mode === "actual" && input.actualView === "auto") return buildMobileCompoStatePayload(input);
   const title = input.titleLabel
     ? `ALLIANCE STATE (${input.mode} - ${input.titleLabel})`
     : `ALLIANCE STATE (${input.mode})`;
@@ -1867,6 +1890,7 @@ const GLYPHS: Record<string, string[]> = {
   X: ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
   Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
   Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+  "~": ["00000", "00000", "01001", "10110", "00000", "00000", "00000"],
   "?": ["01110", "10001", "00001", "00010", "00100", "00000", "00100"],
 };
 
@@ -1883,35 +1907,51 @@ function renderStatePng(
   titleText: string,
   rows: string[][],
   noticeText?: string | null,
+  mobile = false,
 ): Buffer {
   const { PNG } = require("pngjs");
   const tableRows = rows.length > 0 ? rows : [["(NO DATA)"]];
+  const lines = tableRows.map((row) => row.map((cell) => [cell]));
   const colCount = Math.max(...tableRows.map((row) => row.length), 1);
   const widths = Array.from({ length: colCount }, (_, col) =>
     Math.min(
       24,
-      Math.max(4, ...tableRows.map((row) => (row[col] ?? "").length)),
+      Math.max(4, ...lines.flatMap((row) => (row[col] ?? []).map((line) => line.length))),
     ),
   );
 
-  const scale = 3;
+  const scale = mobile ? 2 : 3;
   const glyphW = 5 * scale;
   const glyphH = 7 * scale;
   const glyphGap = scale;
   const charPx = glyphW + glyphGap;
-  const cellPadX = 12;
-  const rowHeight = glyphH + 18;
-  const titleHeight = glyphH + 26;
+  const cellPadX = mobile ? 6 : 12;
+  const rowHeight = glyphH + (mobile ? 10 : 18);
+  const rowHeights = lines.map((row) => rowHeight + (Math.max(1, ...row.map((cell) => cell.length)) - 1) * (glyphH + 3));
+  const tableHeight = rowHeights.reduce((sum, height) => sum + height, 0);
+  const titleHeight = mobile ? (titleText ? glyphH + 12 : 0) : glyphH + 26;
   const notice = noticeText ? toGlyphSafeText(noticeText) : "";
-  const noticeHeight = notice ? glyphH + 18 : 0;
-  const margin = 20;
+  const margin = mobile ? 9 : 20;
 
   const colPixelWidths = widths.map((w) => w * charPx + cellPadX * 2);
   const tableWidth = colPixelWidths.reduce((a, b) => a + b, 0);
-  const noticeWidth = notice.length * charPx + margin * 2;
-  const width = Math.max(margin * 2 + tableWidth, noticeWidth);
-  const height =
-    margin * 2 + titleHeight + noticeHeight + tableRows.length * rowHeight;
+  const noticeLines: string[] = [];
+  if (notice && mobile) {
+    const maxChars = Math.max(1, Math.floor(tableWidth / charPx));
+    let pending = notice;
+    while (pending.length > maxChars) {
+      const space = pending.lastIndexOf(" ", maxChars);
+      const cut = space > 0 ? space : maxChars;
+      noticeLines.push(pending.slice(0, cut));
+      pending = pending.slice(cut).trimStart();
+    }
+    if (pending) noticeLines.push(pending);
+  } else if (notice) noticeLines.push(notice);
+  const noticeHeight = noticeLines.length > 0 ? (mobile ? noticeLines.length * (glyphH + 4) + 7 : glyphH + 18) : 0;
+  const noticeWidth = Math.max(0, ...noticeLines.map((line) => line.length)) * charPx + margin * 2;
+  const safeTitleWidth = mobile ? titleText.length * charPx + margin * 2 : 0;
+  const width = Math.max(margin * 2 + tableWidth, noticeWidth, safeTitleWidth);
+  const height = margin * 2 + titleHeight + noticeHeight + tableHeight + (mobile ? 1 : 0);
   const png = new PNG({ width, height });
 
   const setPixel = (x: number, y: number, rgb: [number, number, number]) => {
@@ -1941,7 +1981,9 @@ function renderStatePng(
     ch: string,
     rgb: [number, number, number],
   ) => {
-    const glyph = GLYPHS[ch] ?? GLYPHS["?"];
+    const glyph = ch === "m" ? ["00000", "00000", "11010", "10101", "10101", "10101", "10101"]
+      : ch === "k" ? ["10000", "10000", "10010", "10100", "11000", "10100", "10010"]
+      : GLYPHS[ch] ?? GLYPHS["?"];
     for (let gy = 0; gy < glyph.length; gy += 1) {
       for (let gx = 0; gx < glyph[gy].length; gx += 1) {
         if (glyph[gy][gx] !== "1") continue;
@@ -1955,7 +1997,8 @@ function renderStatePng(
     text: string,
     rgb: [number, number, number],
   ) => {
-    const glyphSafe = toGlyphSafeText(text);
+    const safe = toGlyphSafeText(text);
+    const glyphSafe = mobile && /^\d[\d.]*[mk]$/.test(text) ? safe.slice(0, -1) + text.slice(-1) : safe;
     for (let i = 0; i < glyphSafe.length; i += 1) {
       drawChar(x + i * charPx, y, glyphSafe[i], rgb);
     }
@@ -1970,9 +2013,7 @@ function renderStatePng(
   const noticeColor = hexToRgb("#ffcf8a");
   fillRect(0, 0, width, height, bg);
   drawText(margin, margin + 2, titleText, title);
-  if (notice) {
-    drawText(margin, margin + titleHeight + 2, notice, noticeColor);
-  }
+  noticeLines.forEach((line, index) => drawText(margin, margin + titleHeight + 2 + index * (glyphH + 4), line, noticeColor));
 
   const tableTop = margin + titleHeight + noticeHeight;
 
@@ -1982,28 +2023,25 @@ function renderStatePng(
     xStarts.push(x);
     x += w;
   }
+  let y = tableTop;
+  const yStarts = [y];
   for (let r = 0; r < tableRows.length; r += 1) {
-    const y = tableTop + r * rowHeight;
-    fillRect(margin, y, tableWidth, rowHeight, r % 2 === 0 ? rowA : rowB);
+    fillRect(margin, y, tableWidth, rowHeights[r], r % 2 === 0 ? rowA : rowB);
     for (let c = 0; c < colCount; c += 1) {
-      const cell = (tableRows[r][c] ?? "").slice(0, widths[c]);
-      drawText(xStarts[c] + cellPadX, y + 8, cell, r === 0 ? title : text);
+      const cellLines = lines[r]?.[c] ?? [];
+      cellLines.forEach((cell, index) => drawText(
+        xStarts[c] + cellPadX, y + (mobile ? 5 : 8) + index * (glyphH + 3),
+        cell.slice(0, widths[c]), r === 0 ? title : text,
+      ));
     }
+    y += rowHeights[r];
+    yStarts.push(y);
   }
   for (let i = 0; i <= colCount; i += 1) {
     const lineX = i === colCount ? margin + tableWidth : xStarts[i];
-    fillRect(
-      lineX,
-      tableTop,
-      1,
-      tableRows.length * rowHeight,
-      grid,
-    );
+    fillRect(lineX, tableTop, 1, tableHeight, grid);
   }
-  for (let i = 0; i <= tableRows.length; i += 1) {
-    const lineY = tableTop + i * rowHeight;
-    fillRect(margin, lineY, tableWidth, 1, grid);
-  }
+  for (const lineY of yStarts) fillRect(margin, lineY, tableWidth, 1, grid);
 
   return PNG.sync.write(png);
 }
@@ -2602,6 +2640,8 @@ export async function handleCompoRefreshButton(
               stateRows: actualState.stateRows,
               contentLines: actualState.contentLines,
               imageNotice: actualState.imageNotice,
+              actualView: actualState.view ?? "auto",
+              mobile: actualState.mobile,
               titleLabel: getCompoActualStateViewLabel(
                 actualState.view ?? "auto",
               ).toUpperCase() + (hasProvisionalNativeReference(actualState.contentLines) ? " · PROVISIONAL NATIVE" : ""),
@@ -2666,6 +2706,8 @@ export async function handleCompoRefreshButton(
               stateRows: actualState.stateRows,
               contentLines: actualState.contentLines,
               imageNotice: actualState.imageNotice,
+              actualView: actualState.view ?? "auto",
+              mobile: actualState.mobile,
               titleLabel: getCompoActualStateViewLabel(
                 actualState.view ?? "auto",
               ).toUpperCase() + (hasProvisionalNativeReference(actualState.contentLines) ? " · PROVISIONAL NATIVE" : ""),
@@ -3560,6 +3602,8 @@ export const Compo: Command = {
                       stateRows: actualState.stateRows,
                       contentLines: actualState.contentLines,
                       imageNotice: actualState.imageNotice,
+                      actualView: actualState.view ?? "auto",
+                      mobile: actualState.mobile,
                       titleLabel: getCompoActualStateViewLabel(
                         actualState.view ?? "auto",
                       ).toUpperCase() + (hasProvisionalNativeReference(actualState.contentLines) ? " · PROVISIONAL NATIVE" : ""),
