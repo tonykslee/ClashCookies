@@ -67,6 +67,9 @@ install -d -m 0700 -o tilo -g tilo "$(dirname "$lock")"
 install -m 0600 -o tilo -g tilo /dev/null "$lock"
 install -d -m 0700 -o clashcookies-backup -g clashcookies-backup "$staging" "$fixture"
 install -d -m 2750 -o clashcookies-backup -g clashcookies-backup-read "$receipt_dir"
+# Pin the documented mode literally; do not rely on install's handling of
+# special bits or a distribution-specific umask. No broader access is allowed.
+chmod 2750 "$receipt_dir"
 install -d -m 0755 "$config" "$install_dir/dist/scripts" "$install_dir/dist/backup" "$node_dir/bin" "$shim"
 install -m 0755 "$node" "$node_dir/bin/node"
 for f in scripts/backup.js backup/BackupService.js; do
@@ -222,8 +225,32 @@ runuser -u tilo -- flock -xn -E 42 "$lock" /bin/true || blocked=$?
 test "$blocked" = 42
 begin first-receipt-acl
 finish
-runuser -u tilo -- test -r "$receipt"
-reject runuser -u tilo -- test -w "$receipt"
+namei -l "$receipt"
+runuser -u tilo -- id
+test "$(stat -c '%U %G %a' "$receipt_dir")" = 'clashcookies-backup clashcookies-backup-read 2750'
+receipt_reader_gid="$(getent group clashcookies-backup-read | cut -d: -f3)"
+test -n "$receipt_reader_gid"
+# Verify kernel access as a fresh deploy-account process, not a shell test or
+# a root proxy. Check explicit group membership and never print receipt bytes.
+reader_digest="$(runuser -u tilo -- python3 - "$receipt" "$receipt_reader_gid" <<'PYCODE'
+import errno, hashlib, os, sys
+path, group = sys.argv[1:]
+assert os.geteuid() != 0 and os.geteuid() == os.getuid(), "wrong receipt reader identity"
+assert int(group) in os.getgroups(), "receipt reader is missing the supplementary group"
+with open(path, "rb") as receipt:
+    data = receipt.read(4097)
+assert 0 < len(data) <= 4096, "incorrect receipt length"
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+except OSError as error:
+    assert error.errno in {errno.EPERM, errno.EACCES}, "unexpected receipt write failure"
+else:
+    os.close(fd)
+    raise AssertionError("receipt reader can open receipt for writing")
+print(hashlib.sha256(data).hexdigest())
+PYCODE
+)"
+test "$reader_digest" = "$(digest)"
 reject runuser -u tilo -- touch "$receipt_dir/tilo-write-must-fail"
 original="$(digest)"
 cp "$receipt" "$work/prior.json"
