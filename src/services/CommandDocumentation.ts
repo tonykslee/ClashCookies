@@ -7,6 +7,7 @@ import { ApplicationCommandOptionType } from "discord.js";
 import type { Command } from "../Command";
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
+  "announce:local-time",
   "dusk-admin:audit",
   "dusk-admin:adjust",
   "dusk-admin:reverse",
@@ -1003,6 +1004,19 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/sync spin status",
       "/sync post status",
       "/sync post status message-id:123456789012345678",
+    ],
+  },
+  announce: {
+    summary: "Post a manually entered time in a reusable server announcement.",
+    details: [
+      "`local-time` posts in the current server channel; Discord shows each reader the time locally. Enter YYYY-MM-DD HH:mm with an IANA timezone, or ISO with an explicit UTC offset. Ambiguous or nonexistent local times are rejected.",
+      "No one is pinged by default. An optional role notifies only that role when it is mentionable, or when both you and the bot are allowed to mention it.",
+      "Use `template` to view the server default, `template message:<text with {time}>` to edit it, or `template reset:true` to restore it. Managing the template requires Manage Server. The announcement itself is Administrator-only by default unless granted through /permission.",
+    ],
+    examples: [
+      "/announce local-time date-time:2027-01-05 10:30 timezone:America/Los_Angeles",
+      "/announce local-time date-time:2027-01-05T10:30-08:00",
+      "/announce template message:Planning call starts at {time}.",
     ],
   },
   say: {
