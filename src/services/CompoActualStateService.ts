@@ -1100,6 +1100,8 @@ export async function readTrackedClanCurrentComposition(input: {
     shortName?: string | null;
   };
   now?: Date;
+  /** Opt-in for display only; operational checks retain the existing reference policy. */
+  comparison?: "current-informational";
 }): Promise<CompoActualStateTrackedClanComposition | null> {
   const context = await loadCompoActualStateContextFromTrackedClans({
     guildId: input.guildId,
@@ -1110,7 +1112,10 @@ export async function readTrackedClanCurrentComposition(input: {
     return null;
   }
 
-  const projection = projectCompoActualStateView({
+  const currentComparisons = input.comparison === "current-informational"
+    ? await projectCompoActualStateReadiness(context)
+    : null;
+  const projection = currentComparisons?.get(clan.clanTag) ?? projectCompoActualStateView({
     view: "auto",
     base: clan.base,
     heatMapRefs: context.heatMapRefs,
