@@ -81,12 +81,19 @@ export type CompoPlacementSwap = Readonly<{
   beneficial: boolean;
 }>;
 
+export type CompoPlacementTargetEvidence = Readonly<{
+  actual: Readonly<Record<string, number>>;
+  target: Readonly<Record<string, number | null>>;
+}>;
+
 export type CompoPlacementClan = Readonly<{
   clanTag: string;
   clanName: string;
   shortName: string | null;
   membership: CompoCompletionMembership;
   memberCount: number;
+  /** Exact native band counts; estimated or unsupported references cannot qualify a shortlist. */
+  targetEvidence?: CompoPlacementTargetEvidence;
   /** Null when the member list is not proven current. */
   vacancyCount: number | null;
   /** `vacancy`: room without removing anyone. `replacement`: the roster is full. Null when neither is proven. */
@@ -155,13 +162,13 @@ export function unknownCompoPlacementClan(
 function bestScore(
   result: CompoCompletionResult,
   kind: "confirmed_only" | "with_returners",
-): { score: number; basis: CompoPlacementBasis } | null {
+): { score: number; totalWeight: number; basis: CompoPlacementBasis } | null {
   if (result.status !== "PLANNED") return null;
   const scenario = result.scenarios.find((entry) => entry.kind === kind);
-  if (scenario) return scenario.plans[0] ? { score: scenario.plans[0].score, basis: scenario.basis } : null;
+  if (scenario) return scenario.plans[0] ? { score: scenario.plans[0].score, totalWeight: scenario.plans[0].totalWeight, basis: scenario.basis } : null;
   // No scenarios: the roster with the incoming account is complete, so it has a score of its own.
   return result.replacementBaseline?.status === "SCORED"
-    ? { score: result.replacementBaseline.score, basis: result.basis }
+    ? { score: result.replacementBaseline.score, totalWeight: result.replacementBaseline.context.totalWeight, basis: result.basis }
     : null;
 }
 
@@ -175,7 +182,28 @@ function compareVacancy(before: number, after: number): CompoPlacementVacancy & 
   };
 }
 
+function trustedBandCounts(
+  population: CompoReferencePopulation,
+  scheme: CompoWeightScheme,
+  members: readonly { weight: number | null }[],
+  baselineTotal: number,
+): CompoPlacementTargetEvidence | undefined {
+  const band = population.bands?.find((entry) =>
+    baselineTotal >= entry.weightMinInclusive && baselineTotal <= entry.weightMaxInclusive,
+  );
+  if (!band || band.estimated) return undefined;
+  const actual = Object.fromEntries(scheme.bands.map((band) => [band.nativeBucketId, 0]));
+  for (const member of members) {
+    const bucket = scheme.bands.find((band) => band.bucket === classifyCompoWeight(scheme, member.weight))?.nativeBucketId;
+    if (!bucket) return undefined;
+    actual[bucket] = (actual[bucket] ?? 0) + 1;
+  }
+  return { actual, target: band.targets };
+}
+
 function evaluateVacancy(
+  population: CompoReferencePopulation,
+  scheme: CompoWeightScheme,
   planner: CompoRosterCompletionPlanner,
   clan: CompoPlacementClanInput,
   before: CompoCompletionResult,
@@ -216,6 +244,7 @@ function evaluateVacancy(
   return {
     ...facts,
     basis: beforeBest.basis,
+    targetEvidence: trustedBandCounts(population, scheme, clan.completion.members, beforeBest.totalWeight),
     verdict: fits ? "fits" : "does_not_fit",
     vacancy,
     returners,
@@ -268,6 +297,7 @@ function evaluateReplacement(
   return {
     ...factsOf(clan),
     basis,
+    targetEvidence: trustedBandCounts(population, scheme, members, baseline.context.totalWeight),
     verdict: fits ? "fits" : "does_not_fit",
     vacancy: null,
     returners: null,
@@ -294,7 +324,7 @@ export function createCompoPlacementEvaluator(
     const before = planner.plan(clan.completion, { omitReplacements: true });
     if (before.status === "UNKNOWN") return unknownCompoPlacementClan(clan, before.reason);
     return clan.completion.members.length < COMPO_ROSTER_SIZE
-      ? evaluateVacancy(planner, clan, before, incomingWeight)
+      ? evaluateVacancy(population, scheme, planner, clan, before, incomingWeight)
       : evaluateReplacement(
           population,
           scheme,

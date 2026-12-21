@@ -8,40 +8,25 @@
 ## Screenshot plan
 
 No captures exist yet and `/example` is not implemented. The text below is **SYNTHETIC** output of the real renderer for
-invented rosters and a small invented reference (`tests/compoPlacement.scenarios.test.ts` reproduces the scenarios).
+invented rosters and a small invented reference.
 It is not a Discord capture and says nothing about real matchmaking. Capture real images only after activation is
 separately approved, and crop or replace player names in the drill-down.
 
 ### 1. Ranked placement
 
-Caption: open slots first, then full clans where one swap helps.
+Caption: private shortlist, verified vacancies ahead of safe fillers. Score is relative similarity, not an in-game matching probability.
 
 ```text
-Weight: 155,000
-Weight band: TH16
+145,000 | TH15
 
-Factual observations
-WF — 50/50 · observed 9 TH16-weight · source <relative time>
-ST — 50/50 · observed 10 TH16-weight · source <relative time>
-OS — 49/50 · observed 9 TH16-weight · source <relative time>
-SL — member list stale · 50 rows on record · current total UNKNOWN · observed 10 TH16-weight (not complete) · source <relative time>
-
-Open slots — nobody has to leave
-1. OS — 1 open · best projected score 1.000 → 1.000 with this account
-
-Replacements — full clans
-WF — replace one 100k account · similar rosters 10 → 10 of 10 · score 0.992 → 1.000 · 25 account(s) worth replacing
-ST — full; no single swap improves it
-
-Not evaluated
-SL — member list not proven current (stale)
-
-Reference
-Age 2 day(s), limit 14 · 10 real rosters, never the evaluated clan's own
-Scores are provisional relative similarity, not a matchmaking probability or a restriction.
+Best options
+North Keep | 1 open | TH15 10/12 | fit unchanged
+Sunset Bridge | Player 135 #P008029 | same-band filler | fit unchanged
+Sunset Bridge | Player 136 #P008080 | same-band filler | fit unchanged
 ```
 
-A `Possible replacements` field and the `Show replacements` button follow; neither names a player in the public embed.
+This is the synthetic command fixture run through both `/compo place` and `/find-clan`
+(`tests/compoPlace.service.test.ts`). `Show replacements` keeps the private, filterable details and additional names.
 
 ### 2. Recommendations unavailable
 

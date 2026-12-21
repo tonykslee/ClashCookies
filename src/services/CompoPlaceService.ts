@@ -1,4 +1,5 @@
 import { EmbedBuilder } from "discord.js";
+import { buildActionableCompoPlaceFields } from "../helper/compoPlaceShortlist";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import {
   buildCompoPlaceFields,
@@ -21,8 +22,6 @@ import { FwaClanMembersSyncService } from "./fwa-feeds/FwaClanMembersSyncService
 import { CompoPlacementService, type CompoPlacementResult } from "./CompoPlacementService";
 import {
   CompoReplacementService,
-  type CompoReplacementClanSummary,
-  type CompoReplacementEvaluation,
 } from "./CompoReplacementService";
 
 export type CompoPlaceReadResult = {
@@ -143,13 +142,6 @@ function buildBoundedCompoPlaceEmbeds(
   return embeds;
 }
 
-function buildPersistedRefreshLine(latestSourceSyncedAt: Date | null): string {
-  if (!latestSourceSyncedAt) {
-    return "RAW Data last refreshed: (not available)";
-  }
-  return `RAW Data last refreshed: <t:${Math.floor(latestSourceSyncedAt.getTime() / 1000)}:F>`;
-}
-
 function clanLabel(clan: CompoActualStateClanContext): string {
   return clan.shortName?.trim() || abbreviateClan(normalizePlaceClanDisplayName(clan.clanName));
 }
@@ -179,79 +171,6 @@ function buildObservations(
   });
 }
 
-function buildReplacementSummaryLabel(clan: CompoActualStateClanContext): string {
-  const shortName = clan.shortName?.trim() || "";
-  if (shortName) {
-    return shortName;
-  }
-  return abbreviateClan(normalizePlaceClanDisplayName(clan.clanName));
-}
-
-function buildPossibleReplacementsValue(input: {
-  clansInDisplayOrder: CompoActualStateClanContext[];
-  summaryByClan: CompoReplacementClanSummary[];
-  evaluation: CompoReplacementEvaluation;
-}): string {
-  const summaryByClan = new Map(
-    input.summaryByClan.map((summary) => [summary.clanTag, summary] as const),
-  );
-
-  const rows = input.clansInDisplayOrder.map((clan) => {
-    const label = buildReplacementSummaryLabel(clan);
-    const summary = summaryByClan.get(clan.clanTag);
-    if (summary?.evaluationStatus === "unavailable") {
-      return `${label}: UNKNOWN — replacement evaluation unavailable`;
-    }
-    if (!summary || summary.uniqueCandidateCount <= 0) {
-      return `${label}: none`;
-    }
-
-    const reasonCounts: string[] = [];
-    if (summary.fillerCount > 0) {
-      reasonCounts.push(`🧍${summary.fillerCount}`);
-    }
-    if (summary.inactiveCount > 0) {
-      reasonCounts.push(`😴${summary.inactiveCount}`);
-    }
-    if (summary.unlinkedCount > 0) {
-      reasonCounts.push(`📵${summary.unlinkedCount}`);
-    }
-    if (summary.improvesCount > 0) {
-      reasonCounts.push(`📈${summary.improvesCount}`);
-    }
-
-    const candidateLabel =
-      summary.uniqueCandidateCount === 1 ? "candidate" : "candidates";
-    const reasonSuffix =
-      reasonCounts.length > 0 ? ` · ${reasonCounts.join(" ")}` : "";
-
-    return `${label}: ${summary.uniqueCandidateCount} ${candidateLabel}${reasonSuffix}`;
-  });
-
-  return [
-    "Legend: 🧍 fillers · 😴 inactive · 📵 unlinked · 📈 replacing improves fit",
-    `Evaluation: ${input.evaluation.status === "unavailable" ? "UNKNOWN" : input.evaluation.status === "partial" ? "PARTIAL" : "evaluated"}`,
-    "",
-    ...rows,
-  ].join("\n");
-}
-
-function buildPossibleReplacementsField(input: {
-  clansInDisplayOrder: CompoActualStateClanContext[];
-  summaryByClan: CompoReplacementClanSummary[];
-  evaluation: CompoReplacementEvaluation;
-}): { name: string; value: string; inline: boolean } | null {
-  if (input.clansInDisplayOrder.length === 0) {
-    return null;
-  }
-
-  return {
-    name: "Possible replacements",
-    value: buildPossibleReplacementsValue(input),
-    inline: false,
-  };
-}
-
 /** Purpose: render `/compo place` from the shared placement result over persisted ACTUAL current-member state. */
 export class CompoPlaceService {
   private readonly clanMembersSync = new FwaClanMembersSyncService();
@@ -264,6 +183,7 @@ export class CompoPlaceService {
     inputWeight: number,
     bucket: CompoWarDisplayBucket,
     guildId?: string | null,
+    allowNames = false,
   ): Promise<CompoPlaceReadResult> {
     const context = await loadCompoActualStateContext(guildId ?? null);
     const placement = await this.placementService.evaluate({ guildId: guildId ?? null, weight: inputWeight, context });
@@ -273,34 +193,31 @@ export class CompoPlaceService {
       bucket,
       context,
       placement,
+      includeViolationCounts: allowNames,
+      includeShortlistEvidence: true,
     });
 
-    const description = [
-      `Weight: **${inputWeight.toLocaleString("en-US")}**`,
-      `Weight band: **${placement.incomingBucket ?? "UNKNOWN"}**`,
-      buildPersistedRefreshLine(context.latestSourceSyncedAt),
-    ].join("\n");
-    const fields = buildCompoPlaceFields({
-      result: placement,
-      observations: buildObservations(context, placement),
-      labels: new Map(context.clans.map((clan) => [clan.clanTag, clanLabel(clan)])),
-    });
-    const replacementField =
-      placement.reference?.status === "ELIGIBLE"
-        ? buildPossibleReplacementsField({
-            clansInDisplayOrder: context.clans.filter((clan) =>
-              placement.clans.some((entry) => entry.clanTag === clan.clanTag && entry.availability !== "vacancy"),
-            ),
-            summaryByClan: replacements.summaryByClan,
-            evaluation: replacements.evaluation,
-          })
-        : null;
+    const description = `**${inputWeight.toLocaleString("en-US")}** · ${placement.incomingBucket ?? "Unknown weight band"}`;
+    const labels = new Map(context.clans.map((clan) => [clan.clanTag, clanLabel(clan)]));
+    const actionable = placement.reference?.status === "ELIGIBLE" ? buildActionableCompoPlaceFields({
+      clans: placement.clans,
+      candidates: replacements.candidates,
+      incomingBucket: placement.incomingBucket,
+      allowNames,
+      labels,
+    }) : [];
+    const fields = placement.reference?.status === "ELIGIBLE"
+      ? actionable.length ? actionable : [{ name: "No confirmed recommendation", value: "Use Show replacements to inspect available evidence." }]
+      : [];
+    const details = buildCompoPlaceFields({ result: placement, observations: buildObservations(context, placement), labels })
+      .filter((field) => placement.reference?.status !== "ELIGIBLE" ||
+        ["Factual observations", "Not evaluated"].includes(field.name));
 
     const evaluated = placement.clans.filter((clan) => clan.verdict !== "unknown");
     const fits = placement.clans.filter((clan) => clan.verdict === "fits");
     return {
-      content: buildCompoPlaceVerdict(placement),
-      embeds: buildBoundedCompoPlaceEmbeds(description, replacementField ? [...fields, replacementField] : fields),
+      content: actionable.length > 0 ? "" : buildCompoPlaceVerdict(placement),
+      embeds: [...buildBoundedCompoPlaceEmbeds(description, fields), ...buildBoundedCompoPlaceEmbeds(description, details)],
       trackedClanTags: context.trackedClanTags,
       eligibleClanTags: evaluated.map((clan) => clan.clanTag),
       candidateCount: evaluated.length,
@@ -315,6 +232,7 @@ export class CompoPlaceService {
     inputWeight: number,
     bucket: CompoWarDisplayBucket,
     guildId?: string | null,
+    allowNames = false,
   ): Promise<CompoPlaceReadResult> {
     const tracked = await prisma.trackedClan.findMany({
       orderBy: { createdAt: "asc" },
@@ -332,6 +250,6 @@ export class CompoPlaceService {
         trackedClanTags,
       );
     }
-    return this.readPlace(inputWeight, bucket, guildId);
+    return this.readPlace(inputWeight, bucket, guildId, allowNames);
   }
 }
