@@ -66,6 +66,7 @@ import {
 } from "../services/RaidIntelLayoutMarkService";
 import { refreshRaidTrackedClanListWithQueueContext } from "./TrackedClan";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
+import { handleRaidsHistorySubcommand, handleRaidsReviewSubcommand } from "./RaidsReview";
 
 const RAID_DASHBOARD_TIMEOUT_MS = 10 * 60 * 1000;
 const RAID_DASHBOARD_PUBLIC_TIMEOUT_MS = 60 * 60 * 1000;
@@ -1431,6 +1432,33 @@ export const Raids: Command = {
       ],
     },
     {
+      name: "review",
+      description: "Staff review of unfinished and over-allowance raid districts",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        {
+          name: "clan",
+          description: "Tracked RAID clan to review",
+          type: ApplicationCommandOptionType.String,
+          required: true,
+          autocomplete: true,
+        },
+      ],
+    },
+    {
+      name: "history",
+      description: "Raid hits and average weekly Capital Gold for a member and their linked accounts",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        {
+          name: "user",
+          description: "Member to view (defaults to you; viewing others needs staff access)",
+          type: ApplicationCommandOptionType.User,
+          required: false,
+        },
+      ],
+    },
+    {
       name: "roster",
       description: "Manage the main raids roster",
       type: ApplicationCommandOptionType.SubcommandGroup,
@@ -1517,6 +1545,14 @@ export const Raids: Command = {
     } catch {
       subcommandGroup = null;
       subcommand = null;
+    }
+    if (subcommand === "review") {
+      await handleRaidsReviewSubcommand(interaction);
+      return;
+    }
+    if (subcommand === "history") {
+      await handleRaidsHistorySubcommand(interaction);
+      return;
     }
     if (subcommand === "overview") {
       const visibility = normalizeRaidsDashboardVisibility(
@@ -1781,7 +1817,7 @@ export const Raids: Command = {
     if (subcommand !== "overview") {
       await safeReply(interaction, {
         ephemeral: true,
-        content: "Unsupported raids subcommand. Use `/raids overview`, `/raids intel`, `/raids roster add`, or `/raids roster status`.",
+        content: "Unsupported raids subcommand. Use `/raids overview`, `/raids intel`, `/raids review`, `/raids history`, `/raids roster add`, or `/raids roster status`.",
       });
       return;
     }

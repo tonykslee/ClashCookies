@@ -235,6 +235,29 @@ model RaidDistrictHitHistory {
   @@index([observedAt])
 }
 
+/// Per-member raid weekend evidence (attacks used/limit and Capital Gold looted), captured from the
+/// raid season payload the raid dashboard already loads. Guild-scoped like RaidDistrictHitHistory.
+model RaidMemberWeekendRecord {
+  id                     Int       @id @default(autoincrement())
+  guildId                String
+  sourceClanTag          String    @db.VarChar(16)
+  raidSeasonStartTime    DateTime
+  raidSeasonEndTime      DateTime?
+  playerTag              String    @db.VarChar(16)
+  playerName             String?
+  attacksUsed            Int?
+  attackLimit            Int?
+  bonusAttackLimit       Int?
+  capitalResourcesLooted Int?
+  observedAt             DateTime
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  @@unique([guildId, sourceClanTag, raidSeasonStartTime, playerTag])
+  @@index([guildId, playerTag, raidSeasonStartTime])
+  @@index([guildId, sourceClanTag, raidSeasonStartTime])
+}
+
 model BotSetting {
   key       String   @id
   value     String

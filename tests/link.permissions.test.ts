@@ -34,6 +34,12 @@ describe("link permission defaults", () => {
     expect(COMMAND_PERMISSION_TARGETS).toContain("raids:roster:status");
   });
 
+  it("keeps raids review and other-user history as explicit permission targets", () => {
+    expect(COMMAND_PERMISSION_TARGETS).toContain("raids:review");
+    expect(COMMAND_PERMISSION_TARGETS).toContain("raids:history");
+    expect(COMMAND_PERMISSION_TARGETS).toContain("raids:history:other-user");
+  });
+
   it("keeps fwa match checklist registered as an explicit permission target", () => {
     expect(COMMAND_PERMISSION_TARGETS).toContain("fwa:match-checklist");
   });

@@ -13,6 +13,9 @@ const prismaMock = vi.hoisted(() => ({
   raidDistrictHitHistory: {
     upsert: vi.fn(),
   },
+  raidMemberWeekendRecord: {
+    upsert: vi.fn(),
+  },
 }));
 
 const cocQueueMock = vi.hoisted(() => {
@@ -71,6 +74,7 @@ describe("RaidDashboardService", () => {
     prismaMock.raidIntelDistrictLayoutMark.findMany.mockResolvedValue([]);
     prismaMock.raidIntelDefenderProfile.findMany.mockResolvedValue([]);
     prismaMock.raidDistrictHitHistory.upsert.mockResolvedValue({});
+    prismaMock.raidMemberWeekendRecord.upsert.mockResolvedValue({});
   });
 
   afterEach(() => {

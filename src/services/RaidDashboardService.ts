@@ -19,6 +19,7 @@ import {
   loadRaidIntelDefenderProfileUpgradesForTags,
 } from "./RaidIntelDefenderProfileService";
 import { persistRaidDistrictHitHistoryFromAttackSections } from "./RaidDistrictHitHistoryService";
+import { persistRaidMemberWeekendRecords } from "./RaidMemberWeekendRecordService";
 import {
   estimateRaidMedals,
   getRaidCapitalHallOffensiveMedalValue,
@@ -2041,6 +2042,27 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
         }).catch((error) => {
           console.warn(
             `[raids] event=raid_hit_history_persist_failed guildId=${input.guildId} sourceClanTag=${formatRaidTrackedClanTag(row.clanTag)} error=${error instanceof Error ? error.message : String(error)}`,
+          );
+        }),
+      );
+    }
+    if (input.guildId && activeSeasonStartMs !== null && snapshot.activeSeason) {
+      // Per-member attacks and Capital Gold from the season payload already loaded above. Ended
+      // seasons are included so the final loot is captured the first time the finished weekend is shown.
+      const activeSeasonEndMs = snapshot.activeSeason.endTime
+        ? parseRaidSeasonTimeMs(snapshot.activeSeason.endTime)
+        : null;
+      hitHistoryPersistenceTasks.push(
+        persistRaidMemberWeekendRecords({
+          guildId: input.guildId,
+          sourceClanTag: row.clanTag,
+          raidSeasonStartTime: new Date(activeSeasonStartMs),
+          raidSeasonEndTime: activeSeasonEndMs === null ? null : new Date(activeSeasonEndMs),
+          season: snapshot.activeSeason,
+          observedAt: new Date(nowMs),
+        }).catch((error) => {
+          console.warn(
+            `[raids] event=raid_member_record_persist_failed guildId=${input.guildId} sourceClanTag=${formatRaidTrackedClanTag(row.clanTag)} error=${error instanceof Error ? error.message : String(error)}`,
           );
         }),
       );
