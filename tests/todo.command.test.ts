@@ -179,6 +179,7 @@ function makeTodoButtonInteraction(input: {
     guildId: input.guildId ?? "123456789012345678",
     message: { id: input.messageId ?? "999999999999999999" },
     update: vi.fn().mockResolvedValue(undefined),
+    deleteReply: vi.fn().mockResolvedValue(undefined),
     deferUpdate: vi.fn().mockResolvedValue(undefined),
     deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue(undefined),
@@ -5268,6 +5269,33 @@ describe("/todo pagination buttons", () => {
     await openSelfTodoFromAccounts({ interaction: accountButton as any, cocService: makeCocServiceSpy() as any, targetDiscordUserId: ownerId });
     expect(accountButton.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(accountButton.editReply).toHaveBeenCalledWith(expect.objectContaining({ embeds: expect.any(Array) }));
+
+    const buttons = accountButton.editReply.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components);
+    const backId = buttons.find((button: any) => button.label === "Back to Accounts").custom_id;
+    const firstPageId = buttons.find((button: any) => button.label === "WAR").custom_id;
+    const accountPage = makeTodoButtonInteraction({ customId: firstPageId });
+    await handleTodoPageButtonInteraction(accountPage as any, makeCocServiceSpy() as any);
+    const pageButtons = accountPage.update.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components);
+    expect(pageButtons).toContainEqual(expect.objectContaining({ custom_id: backId }));
+
+    const refreshId = pageButtons.find((button: any) => button.custom_id.startsWith("todo-refresh:")).custom_id;
+    const accountRefresh = makeTodoButtonInteraction({ customId: refreshId });
+    await handleTodoRefreshButtonInteraction(accountRefresh as any, makeCocServiceSpy() as any);
+    const refreshed = accountRefresh.editReply.mock.calls.at(-1)?.[0];
+    expect(refreshed.components.flatMap((row: any) => row.toJSON().components))
+      .toContainEqual(expect.objectContaining({ custom_id: backId }));
+
+    for (const args of [{ userId: otherId }, { guildId: "555555555555555555" }]) {
+      const denied = makeTodoButtonInteraction({ customId: backId, ...args });
+      await handleTodoPageButtonInteraction(denied as any, makeCocServiceSpy() as any);
+      expect(denied.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+      expect(denied.deleteReply).not.toHaveBeenCalled();
+    }
+    const back = makeTodoButtonInteraction({ customId: backId });
+    await handleTodoPageButtonInteraction(back as any, makeCocServiceSpy() as any);
+    expect(back.deferUpdate).toHaveBeenCalledOnce();
+    expect(back.deleteReply).toHaveBeenCalledOnce();
+    expect(back.editReply).not.toHaveBeenCalled();
 
     const unauthorizedAccountButton = makeTodoButtonInteraction({ customId: "accounts:test:todo", userId: otherId });
     await openSelfTodoFromAccounts({ interaction: unauthorizedAccountButton as any, cocService: makeCocServiceSpy() as any, targetDiscordUserId: ownerId });

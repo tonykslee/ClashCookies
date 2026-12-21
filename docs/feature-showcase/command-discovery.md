@@ -17,9 +17,9 @@ These copy-ready starts describe the current `dev` command behavior. Replace bra
 
 Use no target option for your own linked accounts. Use either `tag` or `discord-id` to inspect the account owner; do not combine them. Discord provides a user picker for `discord-id`. A tag lookup resolves through the saved PlayerLink and reports the linked Discord account. Keep the response private when inspecting another person.
 
-**What you get:** Linked accounts grouped by current clan, tracked FWA clans first, with clan-membership observation age, Town Hall badges, leader/co-leader markers, representative-clan badges and persisted clan/alliance tenure. Use **Competitive** to switch to persisted Home Village league and trophies. **Refresh** uses the account refresh path.
+**What you get:** Linked accounts grouped by current clan, tracked FWA clans first. Within each clan, heavier accounts show first, then higher current leagues break ties. Current ranked badges appear on the overview; ⚠️ marks accounts without a confirmed observation in the last 24 hours. Use **Competitive** for trophies and **Refresh** for updated account data.
 
-**Limits:** This command must run in a server. Missing timing or league evidence stays unavailable/`UNKNOWN`; stale observations are labeled stale. A large clan group can be shortened with an “and more accounts not shown” line; the view paginates by clan group. `Add Weight` appears only for members with the configured weight permission and has its own confirmation flow.
+**Limits:** This command must run in a server. Unavailable league evidence is not Unrated. Large groups can be shortened and the view paginates by clan group. **Add Weight** uses its existing permissions and confirmation flow. **To-do** is private and self-only; **Back to Accounts** closes it without changing your original view.
 
 ## `/remaining war` — check war phase timing
 
