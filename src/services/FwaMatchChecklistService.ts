@@ -5,6 +5,7 @@ import {
   ChatInputCommandInteraction,
   type ButtonInteraction,
 } from "discord.js";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
@@ -657,9 +658,110 @@ export function buildFwaMatchBasesMessageContent(input: {
 }): string {
   const lines: string[] = ["# Clan Bases Checklist", ""];
   for (const row of input.rows) {
-    lines.push(row.compactCopyLine);
+    lines.push(row.baseSwapJumpUrl
+      ? `${row.compactCopyLine} | [Base swap](${row.baseSwapJumpUrl})`
+      : row.compactCopyLine);
   }
   return lines.join("\n").trimEnd();
+}
+
+/** Purpose: link a successfully published tracked FWA base-swap post in its exact active-sync Bases row. */
+export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
+  client: import("discord.js").Client;
+  guildId: string;
+  clanTag: string;
+  syncMessageId: string | null;
+  warId: string | number | null;
+  warStartTime: Date | null;
+  opponentTag: string | null;
+  baseSwapChannelId: string;
+  baseSwapMessageId: string;
+}): Promise<boolean> {
+  const guildId = String(input.guildId ?? "").trim();
+  const clanTag = normalizeChecklistIdentityTag(input.clanTag);
+  const syncMessageId = String(input.syncMessageId ?? "").trim();
+  if (!guildId || !clanTag || !syncMessageId || input.warId == null ||
+      !(input.warStartTime instanceof Date) || !Number.isFinite(input.warStartTime.getTime()) ||
+      !normalizeChecklistIdentityTag(input.opponentTag)) {
+    console.info(`[fwa-checklist-base-swap-link] guild=${guildId || "unknown"} clan=#${clanTag || "unknown"} sync=${syncMessageId || "unknown"} result=skipped reason=identity_incomplete`);
+    return false;
+  }
+  const expectedWarStartTime = input.warStartTime;
+  const warStartTimeIso = expectedWarStartTime.toISOString();
+  const matchesExpectedCurrentWar = (candidate: {
+    warId: number | string | null;
+    startTime: Date | null;
+    opponentTag: string | null;
+    state: string | null;
+    matchType: string | null;
+  } | null): boolean => Boolean(
+    candidate && ["preparation", "inwar"].includes(String(candidate.state).toLowerCase()) &&
+    String(candidate.warId) === String(input.warId) &&
+    candidate.startTime instanceof Date && candidate.startTime.getTime() === expectedWarStartTime.getTime() &&
+    normalizeChecklistIdentityTag(candidate.opponentTag) === normalizeChecklistIdentityTag(input.opponentTag) &&
+    String(candidate.matchType ?? "").toUpperCase() === "FWA"
+  );
+  try {
+    const targets = await trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(Date.now(), { guildId });
+    const matches = targets.filter((target) => {
+      const metadata = parseFwaMatchChecklistMetadata(target.metadata);
+      return target.guildId === guildId && target.status === "ACTIVE" && target.expiresAt.getTime() > Date.now() &&
+        target.referenceId === syncMessageId && target.syncIdentity === syncMessageId && metadata?.kind === "bases_checklist";
+    });
+    if (matches.length !== 1) {
+      console.info(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=skipped reason=${matches.length ? "ambiguous_checklists" : "checklist_missing"}`);
+      return false;
+    }
+    const target = matches[0];
+    const channel: any = await input.client.channels.fetch(target.channelId);
+    const message: any = await channel?.messages?.fetch(target.messageId);
+    if (!message?.edit || !message?.reactions?.cache) return false;
+    const jumpUrl = `https://discord.com/channels/${guildId}/${input.baseSwapChannelId}/${input.baseSwapMessageId}`;
+    const refreshed = await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      client: input.client,
+      expectedReferenceId: syncMessageId,
+      baseSwapScopeClanTag: clanTag,
+      validateUpdate: async (tx: Prisma.TransactionClient) => {
+        const latestCurrentWar = await tx.currentWar.findUnique({
+          where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
+          select: { warId: true, startTime: true, opponentTag: true, state: true, matchType: true },
+        });
+        if (!matchesExpectedCurrentWar(latestCurrentWar)) return false;
+        const latestBaseSwap = await trackedMessageService.findLatestActiveFwaBaseSwapTrackedMessageForClan({
+          guildId,
+          clanTag,
+          database: tx,
+          syncMessageId,
+          clanKind: "FWA",
+          currentWar: {
+            warId: input.warId,
+            opponentTag: input.opponentTag,
+            prepStartTime: null,
+            startTime: expectedWarStartTime,
+            endTime: null,
+          },
+        });
+        return latestBaseSwap?.messageId === input.baseSwapMessageId;
+      },
+      updateRows: (latestRows) => {
+        const matchingRows = latestRows.filter((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag);
+        if (matchingRows.length !== 1) return null;
+        const row = matchingRows[0];
+        if (String(row.warId) !== String(input.warId) || row.warStartTimeIso !== warStartTimeIso ||
+            normalizeChecklistIdentityTag(row.opponentTag) !== normalizeChecklistIdentityTag(input.opponentTag)) return null;
+        return latestRows.map((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag
+          ? { ...candidate, baseSwapJumpUrl: jumpUrl }
+          : candidate);
+      },
+    });
+    if (!refreshed) {
+      console.info(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=skipped reason=war_row_mismatch_or_refresh_rejected`);
+    }
+    return refreshed;
+  } catch (err) {
+    console.warn(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=failed error=${formatError(err)}`);
+    return false;
+  }
 }
 
 /** Purpose: build checklist components for the public post. */
