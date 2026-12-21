@@ -3236,8 +3236,9 @@ export class TrackedMessageService {
       }
     }
     let initialPersisted: { count: number };
+    let initialSourceChanged = false;
     try {
-      initialPersisted = await prisma.trackedMessage.updateMany({
+      const updateArgs = {
         where: {
           id: params.tracked.id,
           status: TRACKED_MESSAGE_STATUS.ACTIVE,
@@ -3249,7 +3250,30 @@ export class TrackedMessageService {
           ...(params.extendedExpiresAt ? { expiresAt: params.extendedExpiresAt } : {}),
           metadata: params.desiredMetadata as Prisma.InputJsonValue,
         },
-      });
+      };
+      if (params.revalidateBeforeConflict) {
+        if (!params.revalidationScopeClanTag) {
+          initialSourceChanged = true;
+          initialPersisted = { count: 0 };
+        } else {
+          initialPersisted = await this.database.$transaction(async (tx) => {
+            const scopeKey = fwaBaseSwapPublicationLockKey(
+              params.tracked.guildId,
+              params.revalidationScopeClanTag!,
+            );
+            await tx.$executeRaw`
+              SELECT pg_advisory_xact_lock(hashtextextended(${scopeKey}, 0))
+            `;
+            if (!(await params.revalidateBeforeConflict!())) {
+              initialSourceChanged = true;
+              return { count: 0 };
+            }
+            return tx.trackedMessage.updateMany(updateArgs);
+          });
+        }
+      } else {
+        initialPersisted = await this.database.trackedMessage.updateMany(updateArgs);
+      }
     } catch (_err) {
       console.error(
         `[tracked-message] event=fwa_checklist_refresh_failed guild=${params.tracked.guildId} messageId=${params.tracked.messageId} phase=initial_cas reason=database_error`,
@@ -3267,6 +3291,16 @@ export class TrackedMessageService {
       return (await editAfterPersist(params.desiredMetadata, "initial_edit"))
         ? { metadata: params.desiredMetadata, appliedCheckedClanTags: desiredAddedCheckedTags }
         : null;
+    }
+    if (initialSourceChanged) {
+      console.info(
+        `[tracked-message] event=fwa_checklist_reconciliation_failed guild=${params.tracked.guildId} messageId=${params.tracked.messageId} reason=source_changed_before_initial_cas`,
+      );
+      await this.recoverFwaChecklistDiscordState({
+        ...params,
+        recoveryExpectedContents,
+      });
+      return null;
     }
     console.warn(
       `[tracked-message] event=fwa_checklist_metadata_conflict guild=${params.tracked.guildId} messageId=${params.tracked.messageId} phase=initial_cas`,

@@ -5815,15 +5815,21 @@ describe("fwa checklist tracked messages", () => {
       })),
     })).resolves.toBe(true);
 
-    expect(validateUpdate).toHaveBeenCalledTimes(2);
-    expect(prismaMock.$executeRaw).toHaveBeenCalledOnce();
+    expect(validateUpdate).toHaveBeenCalledTimes(3);
+    expect(prismaMock.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(prismaMock.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      validateUpdate.mock.invocationCallOrder[1],
+    );
+    expect(validateUpdate.mock.invocationCallOrder[1]).toBeLessThan(
+      prismaMock.trackedMessage.updateMany.mock.invocationCallOrder[0],
+    );
     expect(latest.metadata.rows[0]).toMatchObject({
       basesStatus: "all_good",
       baseSwapJumpUrl: "https://discord.com/channels/guild-1/channel-1/200000000000000202",
     });
   });
 
-  it("discards a checklist link retry when a newer primary wins during the same-war CAS conflict", async () => {
+  it("discards a checklist link when a newer primary wins before the first locked CAS", async () => {
     const tracked = makeBasesTrackedChecklistRow() as any;
     let latest: any = tracked;
     const updateMany = vi.fn().mockImplementation(async () => {
@@ -5840,7 +5846,16 @@ describe("fwa checklist tracked messages", () => {
     prismaMock.trackedMessage.updateMany.mockImplementation(updateMany);
     const validateUpdate = vi.fn()
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce(false);
+      .mockImplementationOnce(async () => {
+        latest = {
+          ...tracked,
+          metadata: {
+            ...tracked.metadata,
+            rows: tracked.metadata.rows.map((row: any) => ({ ...row, basesStatus: "all_good" })),
+          },
+        };
+        return false;
+      });
 
     await expect(trackedMessageService.refreshFwaMatchChecklistMessage({
       id: tracked.messageId,
@@ -5858,7 +5873,7 @@ describe("fwa checklist tracked messages", () => {
 
     expect(validateUpdate).toHaveBeenCalledTimes(2);
     expect(prismaMock.$executeRaw).toHaveBeenCalledOnce();
-    expect(updateMany).toHaveBeenCalledOnce();
+    expect(updateMany).not.toHaveBeenCalled();
     expect(latest.metadata.rows[0]).toMatchObject({ basesStatus: "all_good" });
     expect(latest.metadata.rows[0].baseSwapJumpUrl).toBeUndefined();
   });
