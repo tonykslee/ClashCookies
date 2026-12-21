@@ -702,21 +702,21 @@ describe("/defer remove", () => {
     );
   });
 
-  it("cleans an old canonical tag only from this guild's exact guild-wide legacy key", async () => {
-    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#PQL0289" }]);
+  it("removes a normalized short legacy tag in the channel-resolved clan scope", async () => {
+    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([{ clanTag: "#PQL0289" }]);
     prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 1 });
-    const interaction = makeInteraction({ playerTag: " #pyl ", subcommand: "remove" });
+    const interaction = makeInteraction({ playerTag: " #poo ", subcommand: "remove" });
 
     await Defer.run({} as any, interaction as any, {} as any);
 
     expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith({
-      where: { scopeKey: "guild:guild-1", guildId: "guild-1", playerTag: "#PYL", status: "open" },
+      where: { scopeKey: "guild:guild-1|clan:PQL0289", playerTag: "#P00", status: "open" },
       data: expect.objectContaining({ status: "resolved" }),
     });
     expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledTimes(1);
     expect(prismaMock.playerCurrent.findMany).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
-      "removed: #PYL resolved in #PQL0289.",
+      "removed: #P00 resolved in #PQL0289.",
     );
   });
 });
