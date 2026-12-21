@@ -9,6 +9,7 @@ const trackedMessageMock = vi.hoisted(() => ({
   findLatestActiveFwaBaseSwapTrackedMessageForClan: vi.fn().mockResolvedValue({ messageId: "swap-message" }),
 }));
 const prismaMock = vi.hoisted(() => ({ currentWar: { findUnique: vi.fn() } }));
+const transactionMock = { currentWar: { findUnique: vi.fn() } };
 const fwaChecklistRenderStateMock = vi.hoisted(() => ({
   buildFwaMatchChecklistRenderStateForGuild: vi.fn().mockResolvedValue({
     rows: [
@@ -153,7 +154,12 @@ describe("FWA match checklist service", () => {
   });
 
   beforeEach(() => {
+    // A skipped refresh must not leave a queued mock response for another test.
     vi.clearAllMocks();
+    for (const mock of Object.values(trackedMessageMock)) mock.mockReset();
+    fwaChecklistRenderStateMock.buildFwaMatchChecklistRenderStateForGuild.mockReset();
+    prismaMock.currentWar.findUnique.mockReset();
+    transactionMock.currentWar.findUnique.mockReset();
     trackedMessageMock.createFwaMatchChecklistTrackedMessage.mockResolvedValue(
       undefined,
     );
@@ -166,7 +172,7 @@ describe("FWA match checklist service", () => {
       rows: [{ clanTag: "#PYPY", compactCopyLine: "📬 | 🟢 | Clan", badgeEmojiId: "111", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:111>", contextKey: "ctx-rr" }],
       scopeKey: "scope", checkedClanTags: [], referenceId: "sync-message-1", expiresAt: null, emptyMessage: null,
     });
-    prismaMock.currentWar.findUnique.mockResolvedValue({
+    const currentWar = {
       warId: 1001398,
       startTime: new Date("2026-12-16T23:00:00.000Z"),
       opponentTag: "#2LYG2P28U",
@@ -174,7 +180,9 @@ describe("FWA match checklist service", () => {
       matchType: "FWA",
       outcome: "LOSE",
       inferredMatchType: false,
-    });
+    };
+    prismaMock.currentWar.findUnique.mockResolvedValue(currentWar);
+    transactionMock.currentWar.findUnique.mockResolvedValue(currentWar);
   });
 
   it("refreshes the existing exact-sync Bases row with the canonical base-swap link, idempotently", async () => {
@@ -199,7 +207,12 @@ describe("FWA match checklist service", () => {
     expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(true);
     expect(trackedMessageMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledTimes(2);
     const latestRows = [{ ...metadata.rows[0], basesStatus: "all_good", compactCopyLine: "✅ | clan" }];
-    const updatedRows = await trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2].updateRows(latestRows);
+    const options = trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2];
+    expect(await options.validateUpdate(transactionMock)).toBe(true);
+    transactionMock.currentWar.findUnique.mockResolvedValueOnce(null);
+    expect(await options.validateUpdate(transactionMock)).toBe(false);
+    expect(trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan).toHaveBeenCalledOnce();
+    const updatedRows = await options.updateRows(latestRows);
     expect(updatedRows[0]).toMatchObject({
       baseSwapJumpUrl: "https://discord.com/channels/guild-1/swap-channel/swap-message",
       basesStatus: "all_good",
@@ -223,7 +236,7 @@ describe("FWA match checklist service", () => {
     }]);
     trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan.mockResolvedValue({ messageId: "newer-swap-message" });
     trackedMessageMock.refreshFwaMatchChecklistMessage.mockImplementationOnce(async (_message, _change, options) =>
-      Boolean(await options.validateUpdate()));
+      Boolean(await options.validateUpdate(transactionMock)));
     const message = { id: "checklist-message", reactions: { cache: { size: 1, values: () => [][Symbol.iterator]() } }, edit: vi.fn() };
     const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
 
@@ -232,14 +245,15 @@ describe("FWA match checklist service", () => {
       warStartTime, opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "older-swap-message",
     })).toBe(false);
     expect(trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan).toHaveBeenCalledWith(expect.objectContaining({
-      guildId: "guild-1", clanTag: "PYPY", syncMessageId: "sync-1", clanKind: "FWA",
+      guildId: "guild-1", clanTag: "PYPY", database: transactionMock, syncMessageId: "sync-1", clanKind: "FWA",
     }));
   });
 
   it("rejects a delayed callback after the current war identity changes", async () => {
     const warStartTime = new Date("2026-12-16T23:00:00.000Z");
     const currentWar = { warId: 1001398, startTime: warStartTime, opponentTag: "#2LYG2P28U", state: "inWar", matchType: "FWA" };
-    prismaMock.currentWar.findUnique.mockResolvedValueOnce(currentWar).mockResolvedValueOnce({
+    prismaMock.currentWar.findUnique.mockResolvedValueOnce(currentWar);
+    transactionMock.currentWar.findUnique.mockResolvedValueOnce({
       ...currentWar,
       warId: 1001399,
     });
@@ -253,7 +267,7 @@ describe("FWA match checklist service", () => {
       },
     }]);
     trackedMessageMock.refreshFwaMatchChecklistMessage.mockImplementationOnce(async (_message, _change, options) =>
-      Boolean(await options.validateUpdate()));
+      Boolean(await options.validateUpdate(transactionMock)));
     const message = { id: "checklist-message", reactions: { cache: { size: 1 } }, edit: vi.fn() };
     const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
 
@@ -261,21 +275,28 @@ describe("FWA match checklist service", () => {
       client, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398,
       warStartTime, opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "swap-message",
     })).toBe(false);
+    expect(transactionMock.currentWar.findUnique).toHaveBeenCalledTimes(1);
+    expect(transactionMock.currentWar.findUnique).toHaveBeenCalledWith(expect.objectContaining({
+      where: { clanTag_guildId: { guildId: "guild-1", clanTag: "#PYPY" } },
+    }));
+    expect(prismaMock.currentWar.findUnique).not.toHaveBeenCalled();
     expect(trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan).not.toHaveBeenCalled();
   });
 
-  it("skips missing or stale war/checklist scope without refreshing another guild", async () => {
+  it("skips missing or other-guild checklist targets without fetching Discord messages", async () => {
     const warStartTime = new Date("2026-12-16T23:00:00.000Z");
+    const fetch = vi.fn();
     const input = {
-      client: {} as any, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398, warStartTime,
+      client: { channels: { fetch } } as any, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398, warStartTime,
       opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "swap-message",
     };
-    prismaMock.currentWar.findUnique.mockResolvedValueOnce(null);
     expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(false);
-    expect(trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets).not.toHaveBeenCalled();
-    prismaMock.currentWar.findUnique.mockResolvedValueOnce({ warId: 1001398, startTime: warStartTime, opponentTag: "#2LYG2P28U", state: "inWar", matchType: "FWA" });
+    expect(trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets).toHaveBeenCalledWith(
+      expect.any(Number), { guildId: "guild-1" },
+    );
     trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValueOnce([{ guildId: "other-guild" }]);
     expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
     expect(trackedMessageMock.refreshFwaMatchChecklistMessage).not.toHaveBeenCalled();
   });
 
