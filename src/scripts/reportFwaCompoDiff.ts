@@ -48,6 +48,8 @@ export function parseFwaCompoDiffFixture(value: unknown): FwaCompoDiffEvidence {
   const through = date(fixture.through);
   const from = date(fixture.from);
   const swap = record(fixture.swap);
+  const shared = fixture.sharedTarget == null ? null : record(fixture.sharedTarget);
+  if (shared !== null && shared.provenance !== "synthetic_fixture") throw new Error("only a fixed synthetic shared target is accepted");
   const ref = record(fixture.reference);
   const p = record(ref.provenance);
   const registryNow = new Map(array(fixture.registryNow).map((value) => {
@@ -59,6 +61,7 @@ export function parseFwaCompoDiffFixture(value: unknown): FwaCompoDiffEvidence {
     current: array(fixture.current).map(rosterMember),
     swap: { removePlayerTag: text(swap.removePlayerTag), add: rosterMember(swap.add) },
     from, through, registryNow,
+    sharedTarget: shared ? { provenance: "synthetic_fixture", weights: array(shared.weights).map(number) } : null,
     reference: {
       schemeFingerprint: text(ref.schemeFingerprint),
       provenance: {

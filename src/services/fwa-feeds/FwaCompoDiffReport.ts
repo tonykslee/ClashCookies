@@ -1,13 +1,14 @@
 import { buildCompoComparisonRows, findCompoReferenceBand, isCompoReferenceBandSupported, type CompoComparisonRow } from "../../helper/compoAdviceComparison";
 import { compoHealthLabel } from "../../helper/compoAdviceHealth";
 import {
+  COMPO_ROSTER_SIZE,
   COMPO_SCORING_MIN_REFERENCE_ROSTERS,
   compareCompleteCompoLineups,
   createCompoRosterScorer,
   type CompoReferencePopulation,
   type CompoScoringMember,
 } from "../../helper/compoRosterScoring";
-import { ACTIVE_COMPO_WEIGHT_SCHEME } from "../../helper/compoWeightScheme";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, classifyCompoWeight, deriveNativeBucketRegistry } from "../../helper/compoWeightScheme";
 import { isNativeReferenceExpired } from "../../helper/nativeHeatMapRefExpiry";
 import { validateRetainedObservationMembers } from "../NativeHeatMapRefObservationCandidateService";
 import {
@@ -28,6 +29,7 @@ export type FwaCompoDiffEvidence = {
   from: Date;
   through: Date;
   reference: CompoReferencePopulation;
+  sharedTarget: { provenance: "synthetic_fixture"; weights: readonly number[] } | null;
   sightings: readonly SightingRecord[];
   observations: readonly Observation[];
   wars: readonly ExactWarRecord[];
@@ -41,17 +43,38 @@ type EvidenceCounts = {
   byClass: Record<Class, { count: number; share: number | null }>;
 };
 
+type CompositionDiff = {
+  currentTotalWeight: number;
+  proposedTotalWeight: number;
+  target: "synthetic_shared" | "unavailable";
+  rows: CompoComparisonRow[];
+};
+
 export type FwaCompoDiffReport =
-  | { status: "unavailable"; reason: string }
+  | { status: "unavailable"; reason: string; composition?: CompositionDiff }
   | {
       status: "insufficient" | "descriptive_only";
       band: { min: number; max: number };
-      composition: { currentTotalWeight: number; proposedTotalWeight: number; rows: CompoComparisonRow[] };
+      composition: CompositionDiff;
       current: EvidenceCounts;
       proposed: EvidenceCounts;
       sharedEpisodes: number;
       exclusions: { ambiguousEpisode: number; missingOrInvalidRoster: number; outsideBand: number };
     };
+
+function targetCounts(target: FwaCompoDiffEvidence["sharedTarget"]): Record<string, number> | null {
+  if (target?.provenance !== "synthetic_fixture" || target.weights.length !== COMPO_ROSTER_SIZE) return null;
+  const scheme = ACTIVE_COMPO_WEIGHT_SCHEME;
+  const counts = Object.fromEntries(deriveNativeBucketRegistry(scheme).map(({ id }) => [id, 0]));
+  for (const weight of target.weights) {
+    if (!Number.isSafeInteger(weight) || weight <= 0) return null;
+    const range = classifyCompoWeight(scheme, weight);
+    const id = scheme.bands.find((band) => band.bucket === range)?.nativeBucketId;
+    if (!id) return null;
+    counts[id] = counts[id]! + 1;
+  }
+  return counts;
+}
 
 function evidenceClass(value: OpponentClass): Class {
   switch (value) {
@@ -121,14 +144,27 @@ export function buildFwaCompoDiffReport(input: FwaCompoDiffEvidence): FwaCompoDi
     return unavailable("the proposed lineup does not meet the existing provisional FWA compatibility guideline");
   }
 
+  const beforeWeights = input.current.map((member) => member.weight!);
+  const afterWeights = proposed.map((member) => member.weight!);
+  const targets = targetCounts(input.sharedTarget);
+  const composition: CompositionDiff = {
+    currentTotalWeight: before.context.totalWeight,
+    proposedTotalWeight: after.context.totalWeight,
+    target: targets ? "synthetic_shared" : "unavailable",
+    rows: buildCompoComparisonRows({
+      scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
+      current: beforeWeights,
+      projected: afterWeights,
+      currentVerified: true,
+      band: targets ? { targets } : null,
+    }),
+  };
   const bands = input.reference.bands ?? [];
   const band = findCompoReferenceBand(bands, before.context.totalWeight);
   if (!band || !isCompoReferenceBandSupported(band)
     || band !== findCompoReferenceBand(bands, after.context.totalWeight)) {
-    return unavailable("current and proposed lineups must share one supported reference total-weight band");
+    return { status: "unavailable", reason: "observed outcomes require one common supported reference total-weight band", composition };
   }
-  const beforeWeights = input.current.map((member) => member.weight!);
-  const afterWeights = proposed.map((member) => member.weight!);
   const current = new Map<string, Match[]>();
   const next = new Map<string, Match[]>();
   const exclusions = { ambiguousEpisode: 0, missingOrInvalidRoster: 0, outsideBand: 0 };
@@ -190,26 +226,32 @@ export function buildFwaCompoDiffReport(input: FwaCompoDiffEvidence): FwaCompoDi
   return {
     status: thin ? "insufficient" : "descriptive_only",
     band: { min: band.weightMinInclusive, max: band.weightMaxInclusive },
-    composition: {
-      currentTotalWeight: before.context.totalWeight,
-      proposedTotalWeight: after.context.totalWeight,
-      rows: buildCompoComparisonRows({
-        scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
-        current: beforeWeights,
-        projected: afterWeights,
-        currentVerified: true,
-        band,
-      }),
-    },
+    composition,
     current: currentCounts, proposed: nextCounts,
     sharedEpisodes: [...current.keys()].filter((key) => next.has(key)).length,
     exclusions,
   };
 }
 
+function compositionLines(composition: CompositionDiff): string[] {
+  return [
+    composition.target === "synthetic_shared"
+      ? "Ref: one fixed synthetic blacklist target (fixture only; not validated)"
+      : "Ref: shared blacklist target unavailable",
+    `Total weight: ${composition.currentTotalWeight} → ${composition.proposedTotalWeight}`,
+    "Composition: Weight bucket | Now | Proj | Ref | Diff (Proj − Ref)",
+    ...composition.rows.map((bucket) => [
+      bucket.label, bucket.current, bucket.projected ?? "n/a", bucket.reference ?? "n/a",
+      bucket.delta === null ? "n/a" : bucket.delta > 0 ? `+${bucket.delta}` : bucket.delta,
+    ].join(" | ")),
+  ];
+}
+
 export function formatFwaCompoDiffReport(report: FwaCompoDiffReport): string {
   const header = "Blacklist composition diff — offline observations, not matchmaking odds";
-  if (report.status === "unavailable") return `${header}\nUnavailable: ${report.reason}`;
+  if (report.status === "unavailable") return [
+    header, ...(report.composition ? compositionLines(report.composition) : []), `Unavailable: ${report.reason}`,
+  ].join("\n");
   const row = (label: string, counts: EvidenceCounts) => [
     `${label}: ${counts.denominator} comparable episodes; ${counts.distinctClans} clans; ${counts.distinctOpponents} opponents`,
     CLASSES.map((kind) => {
@@ -219,16 +261,11 @@ export function formatFwaCompoDiffReport(report: FwaCompoDiffReport): string {
   ];
   return [
     header,
-    report.status === "insufficient" ? "Insufficient evidence for comparison beyond these counts." : "Descriptive only; no swap recommendation.",
-    `Common total-weight band: ${report.band.min}–${report.band.max}`,
-    `Total weight: ${report.composition.currentTotalWeight} → ${report.composition.proposedTotalWeight}`,
-    "Composition: Weight bucket | Now | Proj | Ref | Diff (Proj − Ref)",
-    ...report.composition.rows.map((bucket) => [
-      bucket.label, bucket.current, bucket.projected ?? "n/a", bucket.reference ?? "n/a",
-      bucket.delta === null ? "n/a" : bucket.delta > 0 ? `+${bucket.delta}` : bucket.delta,
-    ].join(" | ")),
+    ...compositionLines(report.composition),
     "",
-    "Observed outcomes (separate from the FWA reference)",
+    "Observed outcomes (separate from the shared target)",
+    report.status === "insufficient" ? "Insufficient evidence for comparison beyond these counts." : "Descriptive only; no swap recommendation.",
+    `Common analysis total-weight band: ${report.band.min}–${report.band.max}`,
     ...row("Current lineup", report.current),
     ...row("Proposed lineup", report.proposed),
     `Shared episodes: ${report.sharedEpisodes}`,

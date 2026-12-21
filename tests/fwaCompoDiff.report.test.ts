@@ -56,6 +56,7 @@ function fixture() {
   return {
     fixtureType: "synthetic-fwa-compo-diff-v1",
     clanTag: "#FOCAL",
+    sharedTarget: { provenance: "synthetic_fixture", weights: roster },
     from: hours(0), through: hours(70),
     current: roster.map((weight, i) => ({ playerTag: `#P${i}`, weight })),
     swap: { removePlayerTag: "#P11", add: { playerTag: "#NEW", weight: 155000 } },
@@ -84,7 +85,7 @@ describe("offline FWA composition diff", () => {
       status: "insufficient",
       band: { min: 7_490_001, max: 7_550_000 },
       composition: {
-        currentTotalWeight: 7_500_000, proposedTotalWeight: 7_505_000,
+        currentTotalWeight: 7_500_000, proposedTotalWeight: 7_505_000, target: "synthetic_shared",
         rows: expect.arrayContaining([expect.objectContaining({ label: "TH16", reference: 0, delta: 1 })]),
       },
       current: { denominator: 4, byClass: { FWA: { count: 1, share: .25 }, BL: { count: 1 }, MM: { count: 1 }, unknown: { count: 1 } } },
@@ -97,17 +98,54 @@ describe("offline FWA composition diff", () => {
     expect(output.mock.calls[1][0]).toContain("not matchmaking odds");
     expect(output.mock.calls[1][0]).toContain("Total weight: 7500000 → 7505000");
     expect(output.mock.calls[1][0]).toContain("Weight bucket | Now | Proj | Ref | Diff (Proj − Ref)");
-    expect(output.mock.calls[1][0]).toContain("Observed outcomes (separate from the FWA reference)");
+    expect(output.mock.calls[1][0]).toContain("Observed outcomes (separate from the shared target)");
     expect(output.mock.calls[1][0]).toContain("Unknown stays in each denominator.");
   });
 
-  it("withholds comparisons with a cross-band swap but never defaults to a data source", async () => {
+  it("retains the shared target table for a cross-band swap but withholds confounded outcome shares", async () => {
     const f = fixture();
     f.reference.bands[0].weightMaxInclusive = 7_502_000;
     expect(buildFwaCompoDiffReport(parseFwaCompoDiffFixture(f))).toMatchObject({
-      status: "unavailable", reason: expect.stringContaining("one supported"),
+      status: "unavailable",
+      reason: expect.stringContaining("one common supported"),
+      composition: {
+        target: "synthetic_shared",
+        rows: expect.arrayContaining([expect.objectContaining({ label: "TH16", reference: 0, delta: 1 })]),
+      },
     });
     await expect(runFwaCompoDiffCli([])).rejects.toThrow("usage");
+  });
+
+  it("uses identical Ref counts for different clans and weight bands, without picking a band target", () => {
+    const first = fixture();
+    const second = fixture();
+    second.clanTag = "#OTHER";
+    second.current = second.current.map((member) => ({ ...member, weight: member.weight + 2000 }));
+    second.swap.add.weight = 149000;
+    second.reference.bands.push({
+      weightMinInclusive: 7_550_001, weightMaxInclusive: 7_650_000, estimated: false,
+      targets: { TH17: 20, TH16: 30, TH15: 0, TH14: 0, TH13: 0 },
+    });
+    const a = buildFwaCompoDiffReport(parseFwaCompoDiffFixture(first));
+    const b = buildFwaCompoDiffReport(parseFwaCompoDiffFixture(second));
+    expect(a.status).not.toBe("unavailable");
+    expect(b.status).not.toBe("unavailable");
+    const refs = (report: typeof a) => report.composition?.rows.map(({ label, reference }) => [label, reference]);
+    expect(refs(a)).toEqual(refs(b));
+    expect(b.composition?.currentTotalWeight).toBe(7_600_000);
+    expect(b.composition?.rows.find((bucket) => bucket.label === "TH16"))
+      .toMatchObject({ current: 30, projected: 29, reference: 0, delta: 29 });
+  });
+
+  it("leaves Ref and Diff unavailable without a valid shared target", () => {
+    const f = fixture();
+    for (const sharedTarget of [null, { provenance: "synthetic_fixture", weights: [150000] }]) {
+      const report = buildFwaCompoDiffReport(parseFwaCompoDiffFixture({ ...f, sharedTarget }));
+      expect(report.composition?.target).toBe("unavailable");
+      expect(report.composition?.rows.every((row) => row.reference === null && row.delta === null)).toBe(true);
+    }
+    expect(() => parseFwaCompoDiffFixture({ ...f, sharedTarget: { ...f.sharedTarget, provenance: "production" } }))
+      .toThrow("only a fixed synthetic");
   });
 
   it("withholds unsupported FWA suggestions and does not fill missing defensive weights", () => {

@@ -35,7 +35,7 @@ export function buildCompoComparisonRows(input: {
   projected: readonly number[] | null;
   /** Whether the current rows are one verified roster. A difference needs that, or a completed projection. */
   currentVerified: boolean;
-  band: CompoReferenceBand | null;
+  band: Pick<CompoReferenceBand, "targets"> | null;
 }): CompoComparisonRow[] {
   const bucketsOf = (weights: readonly (number | null)[]) =>
     weights.map((weight) => (weight === null ? null : classifyCompoWeight(input.scheme, weight)));
