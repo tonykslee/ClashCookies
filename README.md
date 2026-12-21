@@ -136,7 +136,7 @@ Production and staging currently run on a droplet-based container deployment.
 
 Production uses `POLLING_MODE=active` and owns upstream pollers/schedulers. Staging uses `POLLING_MODE=mirror` with guarded prod-to-staging runtime snapshot sync so it can stay operational without duplicating upstream polling. Near-zero-downtime deploy behavior, Prisma migration downtime handling, and health-gated promotion are documented in [Deployment and Install Links](docs/deployment.md). Health endpoints are built into the app, and the droplet observability stack is documented in [Observability](docs/observability.md).
 
-The repository also contains a non-production FB-028A/FB-028B off-host runtime artifact workflow. GitHub Actions builds a clean, SHA-bound `dist`/`node_modules`/Prisma archive in a pinned Node 20 Debian Bookworm image, creates a GitHub-native Sigstore attestation in a separate least-privilege signer job, and independently retrieves, cryptographically verifies, safely extracts, and exercises it against disposable PostgreSQL. Exact pushes to approved `main` additionally produce versioned, credential-free production-candidate evidence and a byte-verified handoff record; that record is non-authoritative and does not authorize delivery. Development attestations remain non-production evidence; production artifact consumption, promotion, wrapper installation, and deployment behavior remain pending and unchanged.
+FB-028 off-host runtime compilation and the immutable production release path are implemented. A SHA-bound runtime is built and attested in GitHub Actions, independently retrieved and validated, then selected and delivered through the existing SSH receiver under separate delivery and activation authorization. See [deployment evidence and boundaries](docs/deployment.md#fb-028-release-evidence-checkpoint-2026-12-20) for the latest exact-main Actions checkpoint and remaining limits. The workflow evidence proves the tested build, artifact, wrapper, and deployment paths; it does not by itself establish current live VM health, backup freshness, or release approval for another promotion.
 
 ## Documentation
 - [Setup and Environment](docs/setup.md)
@@ -183,7 +183,7 @@ The bot needs Discord **Manage Nicknames** and must be above the target member i
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development guidelines and architecture documentation.
 FWA command internals are split under `src/commands/fwa/` helper modules to keep `Fwa.ts` orchestration-focused and unit-testable.
 Run `npm run seed:fwa-layouts` after migrations when you want to upsert the canonical layout seed rows.
-Droplet deploys use cached Yarn dependency volumes and only rerun locked installs when `package.json` or `yarn.lock` changes. The current container path uses `ops/deploy/container-start.sh`, which runs the dependency guard and then starts the app, while `yarn start` rebuilds from `src` before launching the compiled app.
+Droplet deploys use cached Yarn dependency volumes and only rerun locked installs when `package.json` or `yarn.lock` changes. The immutable release path starts the exact prepared compiled runtime through the deployment wrapper; ordinary container restart does not compile TypeScript or regenerate Prisma. `yarn start` remains the local/manual build-and-start command.
 
 ## FWAStats Feed Ingestion (Phase 1)
 Endpoints wired:
