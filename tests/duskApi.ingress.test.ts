@@ -778,15 +778,17 @@ describe("real API with hostile stored data, checked through the external script
       front = isolatedCaddy;
       try {
         const now = Math.floor(NOW.getTime() / 1000);
+        const marker = "synthetic-roster-log-marker";
         const unsigned = [
           { alg: "HS256", typ: "JWT" },
           { iss: "risingdawn-vercel", aud: "dusk-api", scope: "rosters:read:member", guild: ID, sub: memberId, iat: now, exp: now + 30, jti: "syntheticrosteringress" },
         ].map((part) => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".");
         const token = `${unsigned}.${createHmac("sha256", signingSecret).update(unsigned).digest("base64url")}`;
+        const logStart = log.length;
         const { status, headers, text } = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
           http.get({
             host: "127.0.0.1", port: front, path: `/api/v1/rosters/${rosterId}`, agent: false,
-            headers: { Authorization: `Bearer ${"m".repeat(43)}`, "Dusk-Identity": token },
+            headers: { Authorization: `Bearer ${"m".repeat(43)}`, "Dusk-Identity": token, "X-Test-Marker": marker },
           }, (res) => {
             let body = "";
             res.on("data", (chunk) => (body += chunk));
@@ -796,10 +798,23 @@ describe("real API with hostile stored data, checked through the external script
         expect(status, text).toBe(200);
         expect(headers["cache-control"]).toBe("no-store");
         expect(JSON.parse(text)).toMatchObject({ roster: { id: rosterId, type: "fwa", title: null } });
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        const output = log.join("");
-        const routes = output.split("\n").filter((line) => line.includes("handled request")).map((line) => JSON.parse(line).route ?? null);
-        expect(routes).toContain("roster_detail");
+        let records: Array<{ msg?: string; status?: number; route?: string }> = [];
+        let output = "";
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          output = log.slice(logStart).join("");
+          records = output.split("\n").flatMap((line) => {
+            try {
+              return [JSON.parse(line) as { msg?: string; status?: number; route?: string }];
+            } catch {
+              return [];
+            }
+          });
+          if (records.some((record) => record.msg === "handled request" && record.status === 200 && record.route === "roster_detail")) break;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        const matchingRecords = records.filter((record) => record.msg === "handled request" && record.status === 200 && record.route === "roster_detail");
+        expect(matchingRecords).toHaveLength(1);
+        expect(output).not.toContain(marker);
         expect(output).not.toContain(rosterId);
       } finally {
         caddy?.kill("SIGTERM");
