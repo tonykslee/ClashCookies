@@ -157,16 +157,29 @@ pg_restore -d <db> --exit-on-error --single-transaction <decrypted dump>
    as `tilo` at the same paths with `tar -xpf ... --no-same-owner`, so UID
    differences are resolved and modes preserved. Create the target runtime env
    file privately (`0600`); do not copy host-only settings blindly.
-2. On both databases, as a superuser, run the same command, changing only
-   `<db>` and the output filename:
+2. On the fenced source Linux host, run this as a database superuser against
+   the source database and save `source.txt`:
 
    ```bash
-   psql -X -q -At -v ON_ERROR_STOP=1 -d <db> -f ops/deploy/host-transition-reconciliation.sql > <side>.txt
+   psql -X -q -At -v ON_ERROR_STOP=1 -d <source-db> -f ops/deploy/host-transition-reconciliation.sql > source.txt
    ```
 
-   The SQL emits pipe-delimited text; leave psql's default `|` field
-   separator unchanged. Do not force CSV output with `-F,`. After collecting
-   both files, run `cmp source.txt target.txt`; it must succeed byte for byte.
+   On the restored target Linux host, run the same command as a database
+   superuser against the target database and save `target.txt`:
+
+   ```bash
+   psql -X -q -At -v ON_ERROR_STOP=1 -d <target-db> -f ops/deploy/host-transition-reconciliation.sql > target.txt
+   ```
+
+   Each query returns one text column whose values contain literal pipe
+   markers. Keep this canonical unaligned text output; `-F` does not turn
+   those markers into CSV. Record `sha256sum source.txt` on the source host and
+   `sha256sum target.txt` on the target host. Transfer both files in binary-safe
+   mode to the same trusted Linux shell, then verify each copied file's SHA-256
+   matches the value recorded on its originating host. Do not pass either file
+   through an editor or any text-mode conversion. In that same trusted Linux
+   shell, run `cmp source.txt target.txt`; it must succeed byte for byte. Both
+   outputs must be complete and retain the SQL's ordered section markers.
    The output compares exact row counts and content hashes for every table (claims,
    delivery records and ledgers included), sequences, migrations, schema
    objects, roles, memberships, settings, owners and grants. The output has
