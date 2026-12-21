@@ -205,6 +205,26 @@ describe("/defer add", () => {
     );
   });
 
+  it.each([
+    ["short", "#PYL"],
+    ["long", "#" + "P".repeat(16)],
+  ])("rejects an alphabet-only %s player tag before lookup or writes", async (_length, playerTag) => {
+    const interaction = makeInteraction({ playerTag, weight: "145000" });
+    const cocService = { getPlayerRaw: vi.fn() };
+
+    await Defer.run({} as any, interaction as any, cocService as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`.",
+    );
+    expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
+    expect(prismaMock.clanNotifyConfig.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.currentWar.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
+  });
+
   it("updates the same deferment row on a second add instead of creating a duplicate", async () => {
     const firstInteraction = makeInteraction({
       playerTag: "#pylq0289",
@@ -640,5 +660,63 @@ describe("/defer add", () => {
       expect.stringContaining("defer_config_channel:guild-1"),
     );
     expect(interaction.update).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("/defer remove", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.currentWar.findMany.mockResolvedValue([]);
+  });
+
+  it("rejects malformed tags that are not eligible for legacy cleanup", async () => {
+    const playerTag = "#PYL!";
+    const interaction = makeInteraction({ playerTag, subcommand: "remove" });
+
+    await Defer.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`.",
+    );
+    expect(prismaMock.clanNotifyConfig.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.currentWar.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.weightInputDeferment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("removes a valid tag from the currently resolved scope", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#PQL0289" }]);
+    prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 1 });
+    const interaction = makeInteraction({ playerTag: "#PYLQ0289", subcommand: "remove" });
+
+    await Defer.run({} as any, interaction as any, {} as any);
+
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith({
+      where: { scopeKey: "guild:guild-1|clan:PQL0289", playerTag: "#PYLQ0289", status: "open" },
+      data: expect.objectContaining({ status: "resolved" }),
+    });
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "removed: #PYLQ0289 resolved in #PQL0289.",
+    );
+  });
+
+  it("removes a normalized short legacy tag in the channel-resolved clan scope", async () => {
+    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([{ clanTag: "#PQL0289" }]);
+    prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 1 });
+    const interaction = makeInteraction({ playerTag: " #poo ", subcommand: "remove" });
+
+    await Defer.run({} as any, interaction as any, {} as any);
+
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith({
+      where: { scopeKey: "guild:guild-1|clan:PQL0289", playerTag: "#P00", status: "open" },
+      data: expect.objectContaining({ status: "resolved" }),
+    });
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.findMany).not.toHaveBeenCalled();
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "removed: #P00 resolved in #PQL0289.",
+    );
   });
 });

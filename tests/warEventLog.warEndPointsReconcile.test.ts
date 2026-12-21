@@ -3975,6 +3975,36 @@ describe("War-ended sync and metadata canonicalization", () => {
       .toBeLessThan(producer.persistSpy.mock.invocationCallOrder[0]);
   });
 
+  it("keeps ambiguous staged identity out of the obligation store until one exact candidate remains", async () => {
+    const producer = buildArchiveProducer({
+      liveWarId: null,
+      warStartTime: new Date("2026-03-12T00:00:00.000Z"),
+      archiveWarId: 901,
+    });
+    producer.store.db.$queryRaw
+      .mockResolvedValueOnce([{ warId: 81 }, { warId: 82 }] as any)
+      .mockResolvedValueOnce([{ warId: 81 }] as any);
+    producer.persistSpy.mockResolvedValueOnce(null);
+
+    await producer.dispatch();
+
+    expect(producer.store.events).toHaveLength(0);
+    expect(producer.completeSpy).not.toHaveBeenCalled();
+
+    await producer.dispatch();
+
+    expect(producer.store.events).toHaveLength(1);
+    expect(producer.store.events[0]).toMatchObject({
+      warId: 81,
+      eventType: "war_archive_obligation",
+      payload: {
+        warId: 81,
+        status: "archived",
+        canonicalArchiveWarId: 901,
+      },
+    });
+  });
+
   it("runs the archive start-time guard before recording an obligation with uniquely recovered staging", async () => {
     const producer = buildArchiveProducer({
       liveWarId: 81,

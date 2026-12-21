@@ -165,10 +165,10 @@ describe("AutoRoleEvaluationService league rules", () => {
     expect(result.desiredManagedRoleIds).toContain(higherRole.discordRoleId);
     expect(result.desiredManagedRoleIds).not.toContain(lowerRole.discordRoleId);
 
-    // A future/new TH with no configured role must not prevent a lower configured role.
+    // A TH19 rule whose role is not configured in this guild must not suppress the TH18 role.
     const withoutNewRole = service.evaluateMember({
       config: makeConfig(),
-      rules: [lowerRole],
+      rules: [lowerRole, higherRole],
       managedRoleIds: new Set([lowerRole.discordRoleId]),
       member: makeMember(),
       linkedAccounts: links,

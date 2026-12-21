@@ -2828,6 +2828,50 @@ describe("/link run", () => {
     expect(String(payload.embeds[0].toJSON().description ?? "")).toContain("C3/S3/A3");
   });
 
+  it("shows uncertain streak history as lower-bounded in the Tenure command path", async () => {
+    const analyticsSpy = vi.mocked(homeMembershipAnalyticsService.getAnalyticsForPlayers);
+    analyticsSpy.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        homeMembershipPeriodId: "home-1",
+        homeClanTag: "#PQL0289",
+        clanTenureSyncs: 1,
+        clanTenureIsLowerBound: true,
+        clanStreakSyncs: 1,
+        clanStreakIsLowerBound: true,
+        allianceStreakSyncs: 1,
+        allianceStreakIsLowerBound: true,
+      },
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([{
+      ...makeLinkListClanMembers({ clanTag: "#PQL0289", count: 1 })[0],
+      playerTag: "#PYLQ0289",
+    }]);
+    prismaMock.playerLink.findMany.mockResolvedValue([]);
+    prismaMock.fillerAccount.findMany.mockResolvedValue([]);
+    prismaMock.trackedClanRep.findMany.mockResolvedValue([]);
+    prismaMock.weightInputDeferment.findMany.mockResolvedValue([]);
+    const interaction: any = {
+      ...makeInteraction({ subcommand: "list", clanTag: "#PQL0289" }),
+      customId: buildLinkListSortButtonCustomId(
+        "111111111111111111",
+        "#PQL0289",
+        "violations",
+        ["townhall", "player-name", "violations"],
+      ),
+      message: makePublicLinkListMessage(),
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await handleLinkListSortButton(interaction, {} as any);
+
+    expect(analyticsSpy).toHaveBeenCalledWith({ guildId: "guild-1", playerTags: ["#PYLQ0289"] });
+    const payload = interaction.editReply.mock.calls[0]?.[0] as any;
+    const description = String(payload.embeds[0].toJSON().description ?? "");
+    expect(description).toContain("C1+/S1+/A1+");
+    expect(description).not.toContain("S0/A0");
+  });
+
   it("renders Discord display and username as different columns when both are available", async () => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       {

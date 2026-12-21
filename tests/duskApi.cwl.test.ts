@@ -583,6 +583,16 @@ describe("current round and remaining attacks", () => {
     expect([body.round.attacksUsed, body.round.attacksRemaining]).toEqual([null, null]);
   });
 
+  it("keeps an observed current-season round unknown for attacks when no member evidence exists", async () => {
+    data.cwlRoundMemberCurrent = [];
+    const body = await readRound();
+    expect(body).toMatchObject({ season: "2026-12", eventInstanceId: "event-december", status: "battle_day" });
+    expect(body.round).toMatchObject({
+      roundDay: 3, lineupComplete: false, attacksUsed: null, attacksAvailable: null, attacksRemaining: null,
+      lineup: [],
+    });
+  });
+
   it("publishes no totals for a partial lineup and excludes members of another round", async () => {
     data.cwlRoundMemberCurrent = [member(3, A, 0), member(2, B, 1)];
     const body = await readRound();
