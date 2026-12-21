@@ -1,5 +1,5 @@
 import { escapeMarkdown } from "discord.js";
-import { compoPlacementConfidence, type CompoPlacementClan } from "./compoPlacement";
+import type { CompoPlacementClan } from "./compoPlacement";
 import { describePlacementUnknownReason, type CompoPlaceField } from "./compoPlaceRender";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, classifyCompoWeight } from "./compoWeightScheme";
 import type { CompoReplacementCandidate } from "../services/CompoReplacementService";
@@ -76,11 +76,6 @@ function openingNeedsReview(clan: CompoPlacementClan, target: number | null | un
     return describePlacementUnknownReason(clan) ?? "fit could not be checked; review details";
   }
   if (clan.basis === "conditional") return "verify the weights used for this estimate";
-  if (clan.returners?.openSlotsAfterReturn === 0) return "CWL returners may take the remaining spots";
-  if (clan.unverifiedAbsentees !== 0) return "confirm who is coming back from CWL";
-  if (clan.returners?.fit?.basis === "conditional") return "verify the CWL returners' weights";
-  if (clan.returners?.fit?.fits === false) return "fit drops if CWL returners come back";
-  if (clan.returners && !clan.returners.fit) return "fit could not be checked with CWL returners";
   if (target == null) return "no reliable target for this band";
   if (projected === null) return "verify the current weight-band count";
   return "fit could not be checked; review details";
@@ -109,10 +104,9 @@ export function buildActionableCompoPlaceFields(input: {
       const target = bucket ? clan.targetEvidence?.target[bucket] : null;
       const actual = bucket ? clan.targetEvidence?.actual[bucket] : null;
       const projected = actual == null ? null : actual + 1;
-      // Bucket tolerance decides a genuine slot; the old score threshold remains for other consumers
-      // and for CWL-returner confidence. Describe a lower score rather than discarding the opening.
+      // Bucket tolerance uses the actual roster; other consumers can still model hypothetical changes.
       if (clan.membership === "confirmed" && clan.verdict !== "unknown" && clan.vacancy && bucket && target != null && projected != null &&
-          projected <= target + 1 && compoPlacementConfidence(clan) === "supported") {
+          projected <= target + 1 && clan.basis === "evidence") {
         options.push({ stage: 0, order, gain: clan.vacancy.retainedShare,
           lines: [`**${label}** · ${clan.vacancyCount} open · ${bucket} ${projected}/${target} · ${scoreChange(clan.vacancy.beforeScore, clan.vacancy.afterScore)}`] });
       } else {

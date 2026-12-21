@@ -406,9 +406,9 @@ describe("CompoActualStateService", () => {
     expect(placement.eligibleClanTags).toEqual(["#AAA111"]);
     const [shortlist, ...details] = placement.embeds.map((embed) => embed.toJSON());
     expect(shortlist?.fields).toEqual([
-      expect.objectContaining({ name: "Other openings", value: expect.stringContaining("49 open") }),
+      expect.objectContaining({ name: "Best options", value: expect.stringContaining("49 open") }),
     ]);
-    expect(shortlist?.fields?.[0]?.value).toContain("confirm who is coming back from CWL");
+    expect(JSON.stringify([shortlist, ...details])).not.toMatch(/CWL|returners/i);
     expect(details.flatMap((page) => page.fields ?? [])).toContainEqual(
       expect.objectContaining({ name: "Factual observations", value: expect.stringContaining("observed 1 TH15") }),
     );

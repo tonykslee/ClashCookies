@@ -25,30 +25,34 @@ describe("the placement shortlist", () => {
     expect(fields[0]?.value).not.toContain("Over target");
   });
 
-  it("does not relax conditional weights, unverified returners or stale membership", () => {
+  it("does not relax conditional weights or stale membership", () => {
     const fields = buildActionableCompoPlaceFields({
       clans: [
         { ...vacancy("Fallback weight", 3), basis: "conditional" },
-        { ...vacancy("Returners fill it", 3), returners: { count: 1, openSlotsAfterReturn: 0, fit: null } },
         { ...vacancy("Stale roster", 3), membership: "stale" },
       ],
       candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
     });
     expect(fields.find(({ name }) => name === "Best options")).toBeUndefined();
     expect(fields[0]?.value).toContain("verify the weights used for this estimate");
-    expect(fields[0]?.value).toContain("CWL returners may take the remaining spots");
     expect(fields[0]?.value).toContain("Refresh Data to confirm the roster");
   });
 
+  it("keeps a confirmed opening when hypothetical CWL returners could fill it", () => {
+    const fields = buildActionableCompoPlaceFields({
+      clans: [{ ...vacancy("Confirmed opening", 3), unverifiedAbsentees: 2,
+        returners: { count: 1, openSlotsAfterReturn: 0, fit: null } }],
+      candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.name).toBe("Best options");
+    expect(fields[0]?.value).toContain("1 open");
+    expect(JSON.stringify(fields)).not.toMatch(/CWL|returners/i);
+  });
+
   it.each([
-    [{ unverifiedAbsentees: null }, "confirm who is coming back from CWL"],
-    [{ unverifiedAbsentees: 2 }, "confirm who is coming back from CWL"],
     [{ targetEvidence: undefined }, "no reliable target for this band"],
     [{ verdict: "unknown", reason: "unknown_weight" }, "a member has no confirmed weight"],
     [{ verdict: "unknown", reason: "insufficient_reference" }, "too few other clans in the reference"],
-    [{ returners: { count: 1, openSlotsAfterReturn: 1,
-      fit: { fits: false, basis: "evidence", beforeScore: 0.5, afterScore: 0.3, retainedShare: 0.6 },
-    } }, "fit drops if CWL returners come back"],
   ] as const)("labels its actual missing evidence: %s", (override, reason) => {
     const fields = buildActionableCompoPlaceFields({
       clans: [{ ...vacancy("Needs checking", 3), ...override }], candidates: [],

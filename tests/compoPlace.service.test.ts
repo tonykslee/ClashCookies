@@ -533,7 +533,7 @@ describe("CompoPlaceService", () => {
     });
   });
 
-  it.each([Compo, FindClan])("$name explains a confirmed opening whose returners cannot be checked", async (command) => {
+  it.each([Compo, FindClan])("$name ranks a confirmed opening without looking up hypothetical returners", async (command) => {
     prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan("#AAA111", "North Keep")]);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(ladderMembers("#AAA111", 1, LADDER.slice(1)));
     prismaMock.clanHomeMembershipPeriod.findMany.mockRejectedValue(new Error("returner lookup unavailable"));
@@ -550,8 +550,10 @@ describe("CompoPlaceService", () => {
     const [payload] = interaction.editReply.mock.calls.at(-1) ?? [];
     const fields = payload?.embeds?.[0]?.toJSON().fields;
     expect(fields).toEqual([expect.objectContaining({
-      name: "Other openings", value: expect.stringMatching(/North Keep.*1 open.*confirm who is coming back from CWL/),
+      name: "Best options", value: expect.stringMatching(/North Keep.*1 open/),
     })]);
+    expect(prismaMock.clanHomeMembershipPeriod.findMany).not.toHaveBeenCalled();
+    expect(JSON.stringify(payload?.embeds)).not.toMatch(/CWL|returners/i);
   });
 
   it("keeps public placement concise and reuses the loaded ACTUAL context and reference once", async () => {

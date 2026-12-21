@@ -56,6 +56,8 @@ export type CompoPlacementRequest = {
   clanTags?: readonly string[] | null;
   /** Replacements need only full rosters; other clans keep their facts and are reported as not evaluated. */
   fullRostersOnly?: boolean;
+  /** Staff shortlist considers only current members; do not load or model hypothetical CWL returns. */
+  currentMembersOnly?: boolean;
 };
 
 const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
@@ -92,7 +94,7 @@ export class CompoPlacementService {
       evaluated = clans.map((clan) => unknownCompoPlacementClan(clan, "reference_unavailable"));
     } else {
       const evaluate = createCompoPlacementEvaluator(loaded.population, request.weight, this.scheme);
-      const returners = request.fullRostersOnly ? null : await this.loadReturners(request.guildId, clans);
+      const returners = request.fullRostersOnly || request.currentMembersOnly ? null : await this.loadReturners(request.guildId, clans);
       evaluated = [];
       for (const clan of clans) {
         if (request.fullRostersOnly && clan.completion.members.length < COMPO_ROSTER_SIZE) {
