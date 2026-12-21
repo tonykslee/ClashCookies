@@ -2490,6 +2490,43 @@ describe("fwa checklist tracked messages", () => {
       create: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.ACTIVE }),
       update: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.ACTIVE }),
     }));
+
+    existing.status = TRACKED_MESSAGE_STATUS.COMPLETED;
+    prismaMock.trackedMessage.updateMany.mockClear();
+    await trackedMessageService.createFwaBaseSwapTrackedMessages({
+      guildId: "guild-1",
+      clanTag: "#PYPY",
+      expiresAt: new Date("2026-05-13T19:00:00.000Z"),
+      syncMessageId: "sync-message-1",
+      messages: [{
+        channelId: "channel-1",
+        messageId: "200000000000000151",
+        metadata: {
+          clanKind: "FWA",
+          clanName: "Alpha",
+          createdByUserId: "user-1",
+          createdAtIso: "2026-05-13T17:00:00.000Z",
+          entries: [{
+            position: 1,
+            playerTag: "#AAA111",
+            playerName: "Alpha",
+            discordUserId: null,
+            townhallLevel: 17,
+            section: "war_bases",
+            acknowledged: false,
+          }],
+          renderVariant: "single",
+          swapReminder: false,
+        } as any,
+      }],
+    });
+
+    expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedMessage.upsert).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { messageId: "200000000000000151" },
+      create: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.REPLACED }),
+      update: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.REPLACED }),
+    }));
   });
 
   it("resolves completed current-sync base-swap rows using explicit sync metadata", async () => {

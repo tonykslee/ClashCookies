@@ -3594,19 +3594,21 @@ export class TrackedMessageService {
     if (!Array.isArray(params.messages) || params.messages.length === 0) return;
     const syncMessageId = normalizeTrackedMessageId(params.syncMessageId ?? null);
     await prisma.$transaction(async (tx) => {
-      const activeRows = await tx.trackedMessage.findMany({
+      const existingRows = await tx.trackedMessage.findMany({
         where: {
           guildId: params.guildId,
           clanTag: params.clanTag,
-          ...activeWhere(TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP),
+          featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
+          status: { in: [TRACKED_MESSAGE_STATUS.ACTIVE, TRACKED_MESSAGE_STATUS.COMPLETED] },
+          expiresAt: { gt: new Date() },
         },
-        select: { messageId: true, metadata: true },
+        select: { messageId: true, metadata: true, status: true },
       });
       const incomingPrimaryIds = params.messages
         .filter((message) => isPrimaryFwaBaseSwapMessage(message.metadata))
         .map((message) => parseDiscordMessageSnowflake(message.messageId))
         .filter((messageId): messageId is bigint => messageId !== null);
-      const activePrimaryIds = activeRows
+      const activePrimaryIds = existingRows
         .filter((message) => isPrimaryFwaBaseSwapMessage(message.metadata))
         .map((message) => parseDiscordMessageSnowflake(message.messageId))
         .filter((messageId): messageId is bigint => messageId !== null);
@@ -3619,7 +3621,7 @@ export class TrackedMessageService {
       // A late persistence completion may follow a newer Discord send. Keep the
       // newer active publication and store this older one as replaced.
       const incomingIsNewest = newestIncomingId === null || newestActiveId === null || newestIncomingId >= newestActiveId;
-      if (incomingIsNewest && activeRows.length > 0) {
+      if (incomingIsNewest && existingRows.some((row) => row.status === TRACKED_MESSAGE_STATUS.ACTIVE)) {
         await tx.trackedMessage.updateMany({
           where: {
             guildId: params.guildId,
