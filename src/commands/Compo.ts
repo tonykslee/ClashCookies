@@ -103,6 +103,7 @@ function normalizeCompoActualStateView(
 }
 
 function getSubcommandSafe(interaction: ChatInputCommandInteraction): string {
+  if (interaction.commandName === "find-clan") return "place";
   try {
     return interaction.options.getSubcommand(false) ?? "unknown";
   } catch {
@@ -3433,7 +3434,9 @@ export const Compo: Command = {
       }
 
       logCompoStage(interaction, "subcommand_resolve_start", {});
-      resolvedSubcommand = interaction.options.getSubcommand(true);
+      resolvedSubcommand = interaction.commandName === "find-clan"
+        ? "place"
+        : interaction.options.getSubcommand(true);
       logCompoStage(interaction, "subcommand_resolve_complete", {
         subcommand: resolvedSubcommand,
       });
@@ -3974,6 +3977,21 @@ export const Compo: Command = {
 
     await interaction.respond(filtered);
   },
+};
+
+/** Purpose: expose the existing staff placement flow under its short alias. */
+export const FindClan: Command = {
+  name: "find-clan",
+  description: "Find a suitable clan for an incoming account",
+  options: [
+    {
+      name: "weight",
+      description: "Member war weight (for example 145000, 145,000, or 145k)",
+      type: ApplicationCommandOptionType.String,
+      required: true,
+    },
+  ],
+  run: Compo.run,
 };
 
 export const buildCompoHeatMapRefRowsForTest = buildCompoHeatMapRefRows;

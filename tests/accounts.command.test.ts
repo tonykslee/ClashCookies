@@ -1,5 +1,5 @@
 import { ApplicationCommandOptionType } from "discord.js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as PlayerLinkService from "../src/services/PlayerLinkService";
 import * as WeightInputDefermentService from "../src/services/WeightInputDefermentService";
 
@@ -259,6 +259,8 @@ function readEmbedDescription(embed: any): string {
 }
 
 describe("/accounts command", () => {
+  afterEach(() => vi.useRealTimers());
+
   beforeEach(() => {
     vi.clearAllMocks();
     cocQueueMock.state.active = false;
@@ -735,7 +737,9 @@ describe("/accounts command", () => {
     });
   });
 
-  it("renders a persisted tracked-clan move without invoking live Refresh", async () => {
+  it("uses fresh live membership over an overlapping tracked roster row", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
     prismaMock.playerLink.findMany.mockResolvedValue([
       {
         playerTag: "#PYLQ0289",
@@ -779,10 +783,65 @@ describe("/accounts command", () => {
 
     const description = getEmbedDescription(interaction);
     expect(description).toContain(
-      "**[Clan B](https://link.clashofclans.com/en?action=OpenClanProfile&tag=CLANB)**",
+      "**[Clan A](https://link.clashofclans.com/en?action=OpenClanProfile&tag=CLANA)**",
     );
-    expect(description).not.toContain("Clan A");
+    expect(description).not.toContain("Clan B");
     expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it("keeps a guild weight on a non-FWA account when its FWA row belongs to another clan", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Moved Alpha", createdAt: new Date("2026-03-01T00:00:00.000Z") },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({
+        playerTag: "#PYLQ0289",
+        playerName: "Moved Alpha",
+        townHall: 17,
+        currentClanTag: "#FREE0289",
+        currentClanName: "Free Clan",
+        currentWeight: 180000,
+        currentWeightSource: "WeightInputDeferment",
+        lastFetchedAt: new Date("2026-04-20T00:29:00.000Z"),
+      }),
+    ]);
+    prismaMock.playerActivity.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#TRK0289", name: "Former FWA Clan" },
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#TRK0289",
+        townHall: 17,
+        weight: 210000,
+        sourceSyncedAt: new Date("2026-04-20T00:30:00.000Z"),
+      },
+    ]);
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    vi.spyOn(WeightInputDefermentService, "listOpenDeferredWeightRowsByClanAndPlayerTags")
+      .mockResolvedValue(new Map([
+        ["#FREE0289", new Map([
+          ["#PYLQ0289", {
+            scopeKey: "guild:123456789012345678",
+            deferredWeight: 180000,
+            createdAt: new Date("2026-03-11T00:00:00.000Z"),
+          }],
+        ])],
+      ]));
+
+    const interaction = makeInteraction();
+    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+
+    expect(getEmbedDescription(interaction)).toContain(
+      "TH17 [Moved Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 180k",
+    );
+    expect(getEmbedDescription(interaction)).toContain("**[Free Clan](https://link.clashofclans.com/en?action=OpenClanProfile&tag=FREE0289)**");
+    vi.useRealTimers();
   });
 
   it("falls back to PlayerCurrent, external manual weights, and open deferments in order", async () => {
@@ -1139,7 +1198,7 @@ describe("/accounts command", () => {
     );
   });
 
-  it("ages the tracked roster observation that actually supplies the displayed clan", async () => {
+  it("uses the fresh live observation instead of aging an older tracked roster row", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
     prismaMock.playerLink.findMany.mockResolvedValue([
@@ -1170,9 +1229,9 @@ describe("/accounts command", () => {
     await Accounts.run({} as any, interaction as any, makeCocService() as any);
 
     const description = getEmbedDescription(interaction);
-    expect(description).toContain("Tracked Old Clan");
-    expect(description).not.toContain("Fresher Clan");
-    expect(description).toContain("Clan stale 1d");
+    expect(description).toContain("Fresher Clan");
+    expect(description).not.toContain("Tracked Old Clan");
+    expect(description).toContain("Clan 1m");
     vi.useRealTimers();
   });
 

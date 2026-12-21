@@ -2,6 +2,7 @@
 import { EmbedBuilder } from "discord.js";
 import {
   Compo,
+  FindClan,
   buildCompoReplacementCustomIdForTest,
   buildCompoReplacementSelectCustomIdForTest,
   handleCompoReplacementButton,
@@ -111,6 +112,38 @@ function getEmbedJSON(payload: unknown): {
 describe("/compo place command", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("registers /find-clan and runs the same placement response as /compo place", async () => {
+    const readPlaceSpy = vi
+      .spyOn(CompoPlaceService.prototype, "readPlace")
+      .mockResolvedValue({
+        content: "same placement",
+        embeds: [new EmbedBuilder().setTitle("Compo Placement Suggestions")],
+        trackedClanTags: ["#AAA111"],
+        eligibleClanTags: ["#AAA111"],
+        candidateCount: 1,
+        recommendedCount: 0,
+        vacancyCount: 0,
+        compositionCount: 1,
+      });
+    const aliasInteraction = makeInteraction("145k");
+    aliasInteraction.commandName = "find-clan";
+
+    expect(FindClan.name).toBe("find-clan");
+    expect(FindClan.options).toEqual([
+      expect.objectContaining({ name: "weight", required: true }),
+    ]);
+    await FindClan.run({} as any, aliasInteraction as any, {} as any);
+
+    expect(readPlaceSpy).toHaveBeenCalledWith(145000, "TH15", "guild-1");
+    expect(aliasInteraction.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: "same placement" }),
+    );
+    expect(getComponentCustomIds(aliasInteraction.editReply.mock.calls.at(-1)?.[0])).toEqual([
+      "compo-refresh:place:user-1:145000",
+      "compo-replacements:open:user-1:145000",
+    ]);
   });
 
   it("uses the place service, keeps sheet access out of the command layer, and restores the place refresh button", async () => {
