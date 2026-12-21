@@ -2279,12 +2279,23 @@ describe("/clan command behavior", () => {
   });
 
   it("runs the detailed CWL auto-refresh interval and stops it once all rows are matched", async () => {
+    const observeSpinMock = vi
+      .spyOn(trackedClanListService, "observeCwlTrackedClanSpinStatusWithQueueContext")
+      .mockResolvedValueOnce({ statusesByTag: new Map([["#PYLQ0289", "matched"]]), failedClanTags: [] })
+      .mockResolvedValueOnce({ statusesByTag: new Map([["#PYLQ0290", "matched"]]), failedClanTags: [] });
     prismaMock.cwlTrackedClan.findMany.mockResolvedValueOnce([
       {
         season: "2026-03",
         tag: "#PYLQ0289",
         name: "CWL Alpha",
         leagueLabel: "Master League I",
+        createdAt: new Date("2026-03-01T00:00:00.000Z"),
+      },
+      {
+        season: "2026-03",
+        tag: "#PYLQ0290",
+        name: "CWL Beta",
+        leagueLabel: "Master League II",
         createdAt: new Date("2026-03-01T00:00:00.000Z"),
       },
     ]);
@@ -2316,6 +2327,17 @@ describe("/clan command behavior", () => {
         observedCwlRosterCount: 31,
         currentClanMemberCount: 49,
         rosterTitle: "Old Roster",
+        rosterPostedMessageUrl: null,
+      },
+      {
+        season: "2026-03",
+        tag: "#PYLQ0290",
+        name: "CWL Beta",
+        leagueLabel: "Master League II",
+        spinStatus: "searching",
+        observedCwlRosterCount: 27,
+        currentClanMemberCount: 48,
+        rosterTitle: "Beta Roster",
         rosterPostedMessageUrl: null,
       },
     ]);
@@ -2354,9 +2376,24 @@ describe("/clan command behavior", () => {
     await TrackedClan.run({} as any, interaction as any, cocService as any);
     expect(vi.getTimerCount()).toBe(1);
 
-    await vi.advanceTimersByTimeAsync(120000);
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(observeSpinMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
 
-    expect(refreshHelperMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(observeSpinMock).toHaveBeenCalledTimes(2);
+    expect(observeSpinMock).toHaveBeenNthCalledWith(1, {
+      season: "2026-03",
+      clanTags: ["#PYLQ0289", "#PYLQ0290"],
+      cocService,
+    });
+    expect(observeSpinMock).toHaveBeenNthCalledWith(2, {
+      season: "2026-03",
+      clanTags: ["#PYLQ0290"],
+      cocService,
+    });
+    expect(refreshHelperMock).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
     const refreshedCall = interaction.editReply.mock.calls.find((call) =>
       String(call[0]?.embeds?.[0]?.toJSON?.().description ?? "").includes("Spin status: ⚔️"),

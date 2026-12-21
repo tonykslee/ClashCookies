@@ -35,7 +35,7 @@ const VERSION = { scopeKey: "guild:g", deferment: null, currentWeight: null };
 const conflict = describeWeightConflict({ claimedWeight: 135000, effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent" });
 
 /** Purpose: drive the select → modal → (confirm →) commit flow with fake interactions. */
-function arrange(over: { weight?: string; guild?: string; confirm?: "click" | "timeout" } = {}) {
+function arrange(over: { weight?: string; guild?: string; buttonGuild?: string; confirm?: "click" | "timeout" } = {}) {
   const clicked = { user: { id: "rep" }, guildId: "g", customId: "", deferUpdate: vi.fn() };
   const prompt = {
     awaitMessageComponent: vi.fn(async ({ filter }: any) => {
@@ -60,7 +60,7 @@ function arrange(over: { weight?: string; guild?: string; confirm?: "click" | "t
   };
   const reply = { awaitMessageComponent: vi.fn(async () => selected) };
   const button = {
-    id: "b1", customId: "accounts:1:addweight", user: { id: "rep" }, guildId: "g",
+    id: "b1", customId: "accounts:1:addweight", user: { id: "rep" }, guildId: over.buttonGuild ?? "g",
     deferReply: vi.fn(), editReply: vi.fn(async () => reply),
   };
   const onCommitted = vi.fn(async () => undefined);
@@ -134,6 +134,15 @@ describe("/accounts Add Weight", () => {
     mocks.canUseAnyTarget.mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValue(false);
     await revoked.run();
     expect(revoked.submitted.editReply).toHaveBeenCalledWith("You are not allowed to add weights.");
+    expect(mocks.commit).not.toHaveBeenCalled();
+  });
+
+  it("refuses a stale Add Weight button from another guild before listing accounts", async () => {
+    reset();
+    const stale = arrange({ buttonGuild: "other-guild" });
+    await stale.run();
+    expect(stale.button.editReply).toHaveBeenCalledWith("You are not allowed to add weights.");
+    expect(mocks.links).not.toHaveBeenCalled();
     expect(mocks.commit).not.toHaveBeenCalled();
   });
 

@@ -512,6 +512,7 @@ async function loadCwlTrackedClanLiveSpinStatus(input: {
   clanTags: string[];
   cocService: CoCService;
   season: string;
+  searchingOnly?: boolean;
 }): Promise<{
   liveSpinStatusByTag: Map<string, CwlTrackedClanSpinStatus>;
   failedClanCount: number;
@@ -541,6 +542,12 @@ async function loadCwlTrackedClanLiveSpinStatus(input: {
       if (group && returnedSeason === requestedSeason && groupHasTrackedClan && hasValidWarTags) {
         liveSpinStatusByTag.set(tag, "matched");
         matchedCount += 1;
+        continue;
+      }
+      if (input.searchingOnly) {
+        if (group && returnedSeason === requestedSeason && groupHasTrackedClan && isSearchingState) {
+          liveSpinStatusByTag.set(tag, "searching");
+        }
         continue;
       }
       if (group) {
@@ -574,18 +581,18 @@ async function loadCwlTrackedClanLiveSpinStatus(input: {
         );
         continue;
       }
-      liveSpinStatusByTag.set(tag, "idle");
+      if (!input.searchingOnly) liveSpinStatusByTag.set(tag, "idle");
       idleCount += 1;
       console.info(
-        `[tracked-clan] stage=cwl_detailed_refresh_live_state season=${requestedSeason} clan=${tag} status=idle raw_reason=api_null`,
+        `[tracked-clan] stage=cwl_detailed_refresh_live_state season=${requestedSeason} clan=${tag} status=${input.searchingOnly ? "unknown" : "idle"} raw_reason=api_null`,
       );
     } catch (err) {
       const reason = formatError(err);
-      liveSpinStatusByTag.set(tag, "idle");
+      if (!input.searchingOnly) liveSpinStatusByTag.set(tag, "idle");
       idleCount += 1;
       failedClanTags.push(tag);
       console.info(
-        `[tracked-clan] stage=cwl_detailed_refresh_live_state season=${requestedSeason} clan=${tag} status=idle raw_reason=${reason}`,
+        `[tracked-clan] stage=cwl_detailed_refresh_live_state season=${requestedSeason} clan=${tag} status=${input.searchingOnly ? "unknown" : "idle"} raw_reason=${reason}`,
       );
     }
   }
@@ -598,6 +605,34 @@ async function loadCwlTrackedClanLiveSpinStatus(input: {
     searchingCount,
     idleCount,
   };
+}
+
+/** Purpose: observe only explicitly searching clans without treating missing data as a state transition. */
+export async function observeCwlTrackedClanSpinStatusWithQueueContext(input: {
+  season: string;
+  clanTags: string[];
+  cocService: CoCService;
+}): Promise<{ statusesByTag: Map<string, CwlTrackedClanSpinStatus>; failedClanTags: string[] }> {
+  const clanTags = [...new Set(input.clanTags.map((tag) => normalizeClanTag(tag)).filter(Boolean))];
+  if (clanTags.length === 0) return { statusesByTag: new Map(), failedClanTags: [] };
+  return runWithCoCQueueContext(
+    {
+      priority: "interactive",
+      source: "tracked-clan:list:cwl:detailed:search-observation",
+    },
+    async () => {
+      const result = await loadCwlTrackedClanLiveSpinStatus({
+        season: input.season,
+        clanTags,
+        cocService: input.cocService,
+        searchingOnly: true,
+      });
+      return {
+        statusesByTag: result.liveSpinStatusByTag,
+        failedClanTags: result.failedClanTags,
+      };
+    },
+  );
 }
 
 function normalizeCwlLeagueGroupClanTags(group: unknown): Set<string> {

@@ -25,7 +25,7 @@ vi.mock("../src/prisma", () => ({
   hasInitializedPrismaClient: () => false,
 }));
 
-import { Fwa, handleFwaWeightViewButton } from "../src/commands/Fwa";
+import { Fwa, handleFwaWeightViewButton, handlePointsPostButton } from "../src/commands/Fwa";
 import {
   buildFwaWeightViewCustomId,
   buildPointsPostButtonCustomId,
@@ -173,6 +173,42 @@ describe("/fwa persisted weight command output", () => {
     expect(content.match(/<https:\/\/fwastats\.com\/Clan\/[A-Z0-9]+\/Weight>/g)).toHaveLength(2);
     expect(deferReply).toHaveBeenCalledWith({ ephemeral: false });
     expect(editReply.mock.calls[0]?.[0]?.components).toEqual([]);
+  });
+
+  it("preserves preview suppression when a private multi-link response is posted to its channel", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#AAA111", name: "Alpha", createdAt: new Date("2026-01-01T00:00:00.000Z") },
+      { tag: "#BBB222", name: "Bravo", createdAt: new Date("2026-01-02T00:00:00.000Z") },
+    ]);
+    const { interaction, editReply } = makeInteraction({
+      subcommand: "weight-link",
+      tag: null,
+      visibility: "private",
+    });
+
+    await Fwa.run({} as any, interaction as any, {} as any);
+
+    const response = editReply.mock.calls[0]?.[0];
+    const emittedButton = response?.components?.[0]?.components?.[0];
+    expect(emittedButton?.data.label).toBe("Post to Channel");
+    const emittedCustomId = emittedButton?.data.custom_id;
+    expect(emittedCustomId).toBe(buildPointsPostButtonCustomId("user-1"));
+    const send = vi.fn().mockResolvedValue(undefined);
+    const reply = vi.fn().mockResolvedValue(undefined);
+    await handlePointsPostButton({
+      customId: emittedCustomId,
+      user: { id: "user-1" },
+      channel: { isTextBased: () => true, send },
+      message: { content: response?.content, embeds: [] },
+      reply,
+    } as any);
+
+    const postedContent = String(send.mock.calls[0]?.[0]?.content ?? "");
+    expect(postedContent).toContain("Alpha (#AAA111)\n<https://fwastats.com/Clan/AAA111/Weight>");
+    expect(postedContent).toContain("Bravo (#BBB222)\n<https://fwastats.com/Clan/BBB222/Weight>");
+    expect(postedContent.match(/<https:\/\/fwastats\.com\/Clan\/[A-Z0-9]+\/Weight>/g)).toHaveLength(2);
+    expect(postedContent).not.toContain("\nhttps://fwastats.com/Clan/");
+    expect(reply).toHaveBeenCalledWith({ ephemeral: true, content: "Posted to channel." });
   });
 
   it("toggles to zones with the same single-clan scope, retaining private controls, and rejects another user", async () => {

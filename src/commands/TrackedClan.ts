@@ -59,6 +59,7 @@ import {
   listFwaTrackedClansForDisplay,
   loadFwaTrackedClanMinimalListState,
   listCwlTrackedClansForDetailedDisplay,
+  observeCwlTrackedClanSpinStatusWithQueueContext,
   formatCwlLeagueMinimalDisplayResolved,
   formatCwlLeagueEmojiResolved,
   resolveCwlTrackedClanEmojiTokens,
@@ -2888,7 +2889,7 @@ export const TrackedClan: Command = {
                 return;
               }
               void runDetailedRefresh("auto");
-            }, 2 * 60 * 1000);
+            }, 5 * 60 * 1000);
             logDetailedRefresh("started");
           };
 
@@ -2947,13 +2948,34 @@ export const TrackedClan: Command = {
                 }
               }
 
-              const refreshResult = await refreshCwlTrackedClanDetailedDisplayWithQueueContext({
-                season,
-                guildId: interaction.guildId ?? null,
-                cocService,
-              });
-              detailedRows = refreshResult.rows;
-              detailedRefreshSummary = summarizeDetailedRows(detailedRows, refreshResult.failedClanCount);
+              let failedCount = 0;
+              let failedTags: string[] = [];
+              if (source === "manual") {
+                const refreshResult = await refreshCwlTrackedClanDetailedDisplayWithQueueContext({
+                  season,
+                  guildId: interaction.guildId ?? null,
+                  cocService,
+                });
+                detailedRows = refreshResult.rows;
+                failedCount = refreshResult.failedClanCount;
+                failedTags = refreshResult.failedClanTags;
+              } else {
+                const searchingTags = detailedRows
+                  .filter((row) => row.spinStatus === "searching")
+                  .map((row) => row.tag);
+                const observedStatuses = await observeCwlTrackedClanSpinStatusWithQueueContext({
+                  season,
+                  clanTags: searchingTags,
+                  cocService,
+                });
+                detailedRows = detailedRows.map((row) => {
+                  const status = observedStatuses.statusesByTag.get(row.tag);
+                  return status ? { ...row, spinStatus: status } : row;
+                });
+                failedTags = observedStatuses.failedClanTags;
+                failedCount = failedTags.length;
+              }
+              detailedRefreshSummary = summarizeDetailedRows(detailedRows, failedCount);
               try {
                 await interaction.editReply(buildDetailedLayout(false));
               } catch (err) {
@@ -2972,11 +2994,11 @@ export const TrackedClan: Command = {
               if (!hasSearchingRows()) {
                 stopAutoRefreshTimer("no_searching_rows");
               }
-              if (source === "manual" && button && refreshResult.failedClanCount > 0) {
+              if (source === "manual" && button && failedCount > 0) {
                 const failedMessage =
-                  refreshResult.failedClanCount >= detailedRows.length
+                  failedCount >= detailedRows.length
                     ? "Failed to refresh detailed CWL clan data."
-                    : `Failed to refresh some CWL clan data: ${refreshResult.failedClanTags.join(", ")}`;
+                    : `Failed to refresh some CWL clan data: ${failedTags.join(", ")}`;
                 await button.followUp({
                   ephemeral: true,
                   content: failedMessage,

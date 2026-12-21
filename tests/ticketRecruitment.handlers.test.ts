@@ -10,6 +10,8 @@ import { ticketRecruitmentService as service } from "../src/services/tickets/Tic
 import { TicketConfigError } from "../src/services/tickets/ticketValidation";
 import { WeightConflictUnconfirmedError } from "../src/services/WeightClaimReview";
 import { createPlayerLink } from "../src/services/PlayerLinkService";
+import { ACCOUNT_A, arrangeRecruitment } from "./helpers/recruitmentHarness";
+import { OPENER, STAFF } from "./helpers/ticketHarness";
 
 vi.mock("../src/services/PlayerLinkService", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/services/PlayerLinkService")>();
@@ -179,6 +181,80 @@ describe("rep approval", () => {
     const interaction = button("ticket:rec:ap:garbage");
     await handleRecruitmentButton(interaction, {} as any);
     expect(JSON.stringify(interaction.reply.mock.calls)).toContain("no longer valid");
+  });
+});
+
+describe("routed claim-to-approval flow", () => {
+  it("keeps a claim pending through Done, denies an opener review, and commits an authorized approval once", async () => {
+    const h = await arrangeRecruitment();
+    const ticketId = h.ticket.id;
+    const applicant = await h.ctx(OPENER);
+    await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
+
+    // Exercise the same service behind the Discord handlers with the existing isolated DB and
+    // shared weight-writer seam. No screenshot or attachment bytes are created in this scenario.
+    vi.spyOn(service, "requireApplicant").mockImplementation((input: any) => h.recruitment.requireApplicant(input));
+    vi.spyOn(service, "submitWeight").mockImplementation((ctx: any, tag: string, weight: string) =>
+      h.recruitment.submitWeight(ctx, tag, weight));
+    vi.spyOn(service, "markReady").mockImplementation((ctx: any) => h.recruitment.markReady(ctx));
+    vi.spyOn(service, "requireStaff").mockImplementation((input: any) => h.recruitment.requireStaff(input));
+    vi.spyOn(service, "decide").mockImplementation((input: any) => h.recruitment.decide(input));
+    vi.spyOn(service, "syncReviewPanel").mockResolvedValue();
+    vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+
+    const claim = base({
+      customId: `ticket:rec:subm:${ticketId}:${ACCOUNT_A}`,
+      guild: h.guild,
+      channelId: h.channel.id,
+      user: { id: OPENER },
+      fields: {
+        getTextInputValue: () => "135k",
+        getUploadedFiles: () => new Collection(),
+      },
+    });
+    await handleRecruitmentModal(claim, h.cocService);
+    expect(service.submitWeight).toHaveBeenCalledWith(expect.anything(), ACCOUNT_A, "135k");
+    const row = h.db.tables.recruitmentAccount[0];
+    expect(row).toMatchObject({ claimedWeight: 135000, weightStatus: "PENDING", weightRevision: 1 });
+    expect(h.deps.commitWeight).not.toHaveBeenCalled();
+    expect(h.weights.committed).toEqual([]);
+
+    // Done validates both checklist items. A pending base decision is sufficient for this weight-only
+    // scenario; the screenshot lifecycle is intentionally outside this test.
+    row.baseStatus = "PENDING";
+    const done = base({
+      customId: `ticket:rec:done:${ticketId}`,
+      guild: h.guild,
+      channelId: h.channel.id,
+      user: { id: OPENER },
+      message: { id: h.ticket.openingMessageId },
+    });
+    await handleRecruitmentButton(done, h.cocService);
+    expect(h.db.tables.recruitment[0].readyAt).toBeInstanceOf(Date);
+    expect(h.deps.commitWeight).not.toHaveBeenCalled();
+
+    const reviewId = `ticket:rec:ap:${ticketId}:${row.id}:w:1`;
+    const unauthorized = base({ customId: reviewId, guild: h.guild, channelId: h.channel.id, user: { id: OPENER } });
+    await handleRecruitmentButton(unauthorized, h.cocService);
+    expect(unauthorized.editReply.mock.calls.at(-1)?.[0].content).toContain("Only this ticket's staff");
+    expect(h.deps.commitWeight).not.toHaveBeenCalled();
+    expect(row.weightStatus).toBe("PENDING");
+    expect(h.weights.committed).toEqual([]);
+
+    const approved = base({ customId: reviewId, guild: h.guild, channelId: h.channel.id, user: { id: STAFF } });
+    await handleRecruitmentButton(approved, h.cocService);
+    expect(approved.editReply.mock.calls.at(-1)?.[0].content).toContain("Approved weight");
+    expect(h.deps.commitWeight).toHaveBeenCalledTimes(1);
+    expect(h.weights.committed).toEqual([135000]);
+    expect(h.weights.effective).toEqual({ effectiveWeight: 135000, effectiveSource: "WeightInputDeferment" });
+    expect(row).toMatchObject({ weightStatus: "APPROVED", weightDecidedByUserId: STAFF, claimedWeight: 135000 });
+
+    const duplicate = base({ customId: reviewId, guild: h.guild, channelId: h.channel.id, user: { id: STAFF } });
+    await handleRecruitmentButton(duplicate, h.cocService);
+    expect(duplicate.editReply.mock.calls.at(-1)?.[0].content).toContain("not waiting for review");
+    expect(h.deps.commitWeight).toHaveBeenCalledTimes(1);
+    expect(h.weights.committed).toEqual([135000]);
+    expect(row).toMatchObject({ weightStatus: "APPROVED", claimedWeight: 135000 });
   });
 });
 
