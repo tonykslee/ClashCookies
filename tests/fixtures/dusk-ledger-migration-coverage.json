@@ -90,6 +90,10 @@
     {
       "path": "prisma/migrations/20261219120000_sync_readiness_composition_capture/migration.sql",
       "sha256": "4f390fe5a1fedc397b1fa07e1795048b23f6520411eeb1f2486e77f0d5b23ce7"
+    },
+    {
+      "path": "prisma/migrations/20261221000000_add_dusk_market_purchases/migration.sql",
+      "sha256": "e0bd9ab313f4529b7c2e7bb3a1461d6e50e85b79ecaa70d527f3d45687f86ba7"
     }
   ]
 }

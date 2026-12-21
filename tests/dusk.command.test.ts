@@ -3,6 +3,7 @@ import { Dusk } from "../src/commands/Dusk";
 import { Commands } from "../src/Commands";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
+import { duskMarketService } from "../src/services/DuskMarketService";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -171,6 +172,70 @@ describe("/dusk", () => {
     await collect(olderButton);
     expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "caller-only", nextCursor, 8);
     expect(olderButton.update).toHaveBeenCalled();
+  });
+
+  it("shows a private, read-only Dusk Market preview with unavailable eligibility and no purchase control", async () => {
+    const preview = vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
+      item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
+      purchasesOpen: false,
+      balance: 0,
+      eligibility: { status: "unavailable", reason: "evidence is not available" },
+      heldState: null,
+    } as any);
+    const { interaction, collector } = makeInteraction("caller-only");
+
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const labels = (payload: any) =>
+      payload.components.flatMap((row: any) => row.toJSON().components.map((button: any) => button.label));
+    expect(labels(interaction.editReply.mock.calls[0][0])).toEqual(["View History", "Dusk Market"]);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+
+    const otherUser = { customId: "dusk:interaction-1:market", user: { id: "different-user" }, reply: vi.fn(), update: vi.fn() };
+    await collect(otherUser);
+    expect(otherUser.update).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
+
+    const button = {
+      customId: "dusk:interaction-1:market",
+      user: { id: "caller-only" },
+      reply: vi.fn(),
+      update: vi.fn(),
+      replied: false,
+      deferred: false,
+    };
+    await collect(button);
+    expect(preview).toHaveBeenCalledWith({ guildId: "guild-1", discordUserId: "caller-only" });
+    const payload = button.update.mock.calls[0][0];
+    const embed = payload.embeds[0].toJSON();
+    const text = JSON.stringify(embed);
+    expect(embed.title).toBe("Dusk Market — preview");
+    expect(text).toContain("Duskits +1 giveaway entry");
+    expect(text).toContain("100 Duskits");
+    expect(text).toContain("Unavailable");
+    expect(text).toContain("Not open yet");
+    expect(labels(payload)).toEqual(["Wallet"]);
+    expect(payload.allowedMentions).toEqual({ parse: [] });
+  });
+
+  it("keeps the market preview read-only even if an unrelated purchase is held", async () => {
+    vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
+      item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
+      purchasesOpen: true,
+      balance: 250,
+      eligibility: { status: "eligible" },
+      heldState: "GRANT_UNKNOWN",
+    } as any);
+    const purchase = vi.spyOn(duskMarketService, "purchase");
+    const { interaction, collector } = makeInteraction("caller-only");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    const button = { customId: "dusk:interaction-1:market", user: { id: "caller-only" }, reply: vi.fn(), update: vi.fn() };
+    await collect(button);
+    const text = JSON.stringify(button.update.mock.calls[0][0].embeds[0].toJSON());
+    expect(text).toContain("250 Duskits");
+    expect(text).toContain("waiting for review");
+    expect(text).toContain("Not open yet");
+    expect(purchase).not.toHaveBeenCalled();
   });
 
   it("shows a private failure message when the DB read fails", async () => {

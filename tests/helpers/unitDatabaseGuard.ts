@@ -15,6 +15,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/blacklistClan.postgres.test.ts": "BLACKLIST_REGISTRY_PG_TEST_URL",
   "tests/nativeHeatMapRefPopulation.postgres.test.ts": "HEATMAPREF_POPULATION_PG_TEST_URL",
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts": "HEATMAPREF_REGEN_PG_TEST_URL",
+  "tests/duskMarket.postgres.test.ts": "DUSK_MARKET_PG_TEST_URL",
   "tests/playerCurrent.postgres.test.ts": "PLAYER_CURRENT_PG_TEST_URL",
   "tests/playerLinkOwnership.postgres.test.ts": "PLAYER_LINK_OWNERSHIP_PG_TEST_URL",
   "tests/playerLinkImport.postgres.test.ts": "PLAYER_LINK_IMPORT_PG_TEST_URL",

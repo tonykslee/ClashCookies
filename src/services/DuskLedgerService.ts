@@ -590,6 +590,29 @@ export class DuskLedgerService {
     return wallet?.walletId ?? null;
   }
 
+  /** Purpose: read-only wallet and opaque identity lookup for collaborators that persist beside the ledger. */
+  async getWalletRef(
+    guildId: string,
+    discordUserId: string,
+  ): Promise<{ walletId: string; identityId: string; balance: number } | null> {
+    const identityId = await this.resolveIdentityId(discordUserId, false);
+    if (!identityId) return null;
+    const wallet = await prisma.duskWallet.findUnique({
+      where: { guildId_identityId: { guildId: normalizeRequiredString(guildId, "guildId", 64), identityId } },
+      select: { walletId: true, balance: true },
+    });
+    return wallet ? { walletId: wallet.walletId, identityId, balance: wallet.balance } : null;
+  }
+
+  /** Purpose: report whether a compensating reversal entry exists for one original entry of a wallet. */
+  async hasReversal(guildId: string, walletId: string, originalEntryId: string): Promise<boolean> {
+    const reversal = await prisma.duskLedgerEntry.findFirst({
+      where: { guildId, walletId, reversalOfId: originalEntryId },
+      select: { id: true },
+    });
+    return reversal !== null;
+  }
+
   /** Purpose: append a positive earning entry; no reward source calls this in M1a. */
   async recordEarning(input: DuskEarningInput): Promise<DuskLedgerMutationResult> {
     const common = normalizeCommonInput(input);

@@ -16,6 +16,7 @@ import {
   DuskLedgerEntryPage,
   duskLedgerService,
 } from "../services/DuskLedgerService";
+import { DuskMarketPreview, duskMarketService } from "../services/DuskMarketService";
 
 const RECENT_ENTRY_LIMIT = 5;
 const HISTORY_PAGE_SIZE = 8;
@@ -67,6 +68,71 @@ function buildWalletEmbed(input: {
       { name: "Lifetime earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
     );
+}
+
+function marketEligibilityText(preview: DuskMarketPreview): string {
+  const { eligibility } = preview;
+  if (eligibility.status === "eligible") return "Eligible";
+  const reason = truncate(eligibility.reason.replaceAll("@", "@\u200b").replaceAll(/\s+/g, " ").trim(), 300);
+  return eligibility.status === "ineligible" ? `Not eligible — ${reason}` : `Unavailable — ${reason}`;
+}
+
+function marketEntitlementText(heldState: DuskMarketPreview["heldState"]): string | null {
+  switch (heldState) {
+    case null:
+      return null;
+    case "ACTIVE":
+      return "You already hold the Duskits +1. You can hold one at a time.";
+    case "GRANT_FAILED":
+    case "GRANT_UNKNOWN":
+    case "GRANTING":
+      return "A previous purchase is waiting for review. You will not be charged again.";
+    default:
+      return "A previous purchase is still being completed. You will not be charged again.";
+  }
+}
+
+function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
+  const { item } = preview;
+  const entitlement = marketEntitlementText(preview.heldState);
+  const embed = new EmbedBuilder()
+    .setTitle("Dusk Market — preview")
+    .setDescription("Duskits — alliance reward currency.")
+    .addFields(
+      {
+        name: item.name,
+        value:
+          `**${item.priceDuskits} Duskits** · a dedicated +1 giveaway role. ` +
+          "One at a time per member; it stacks with your other +1 roles.",
+      },
+      { name: "Your balance", value: `${preview.balance} Duskits`, inline: true },
+      { name: "Eligibility", value: truncate(marketEligibilityText(preview), 1024), inline: true },
+      { name: "Purchasing", value: "Not open yet. This preview cannot buy anything or change your balance." },
+    );
+  if (entitlement) embed.addFields({ name: "Your entitlement", value: entitlement });
+  return embed;
+}
+
+function buildWalletRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:history`)
+      .setLabel("View History")
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:market`)
+      .setLabel("Dusk Market")
+      .setStyle(ButtonStyle.Secondary),
+  );
+}
+
+function buildMarketRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:wallet`)
+      .setLabel("Wallet")
+      .setStyle(ButtonStyle.Primary),
+  );
 }
 
 function buildHistoryEmbed(page: DuskLedgerEntryPage, pageNumber: number): EmbedBuilder {
@@ -147,12 +213,7 @@ export const Dusk: Command = {
       await interaction.editReply({
         embeds: [walletEmbed],
         components: [
-          new ActionRowBuilder<ButtonBuilder>().addComponents(
-            new ButtonBuilder()
-              .setCustomId(`${customIdPrefix}:history`)
-              .setLabel("View History")
-              .setStyle(ButtonStyle.Primary),
-          ),
+          buildWalletRow(customIdPrefix),
         ],
         allowedMentions: { parse: [] },
       });
@@ -190,16 +251,21 @@ export const Dusk: Command = {
             return;
           }
 
+          if (button.customId === `${customIdPrefix}:market`) {
+            const preview = await duskMarketService.getPreview({ guildId, discordUserId });
+            await button.update({
+              embeds: [buildMarketEmbed(preview)],
+              components: [buildMarketRow(customIdPrefix)],
+              allowedMentions: { parse: [] },
+            });
+            return;
+          }
+
           if (button.customId === `${customIdPrefix}:wallet`) {
             await button.update({
               embeds: [walletEmbed],
               components: [
-                new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder()
-                    .setCustomId(`${customIdPrefix}:history`)
-                    .setLabel("View History")
-                    .setStyle(ButtonStyle.Primary),
-                ),
+                buildWalletRow(customIdPrefix),
               ],
               allowedMentions: { parse: [] },
             });

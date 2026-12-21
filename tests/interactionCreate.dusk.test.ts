@@ -151,6 +151,39 @@ describe("interactionCreate /dusk private response integration", () => {
     expectNoPublicPostButton(historyButton.update.mock.calls[0][0]);
   }, 30000);
 
+  it("keeps the Dusk Market preview private, caller-scoped and without a public-post control", async () => {
+    const { duskLedgerService } = await import("../src/services/DuskLedgerService");
+    const { duskMarketService } = await import("../src/services/DuskMarketService");
+    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(12);
+    vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(20);
+    vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
+    vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
+      item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
+      purchasesOpen: false,
+      balance: 12,
+      eligibility: { status: "unavailable", reason: "evidence is not available" },
+      heldState: null,
+    } as any);
+    const handler = await loadInteractionHandler();
+    const { interaction, collectorHandlers } = makeDuskInteraction();
+
+    await handler(interaction);
+    const collect = collectorHandlers.get("collect");
+    const marketButton = {
+      customId: "dusk:dusk-interaction-1:market",
+      user: { id: "discord-1" },
+      replied: false,
+      deferred: false,
+      reply: vi.fn(),
+      update: vi.fn().mockResolvedValue(undefined),
+    };
+    await collect?.(marketButton);
+
+    expect(duskMarketService.getPreview).toHaveBeenCalledWith({ guildId: "guild-1", discordUserId: "discord-1" });
+    expect(marketButton.update).toHaveBeenCalledTimes(1);
+    expectNoPublicPostButton(marketButton.update.mock.calls[0][0]);
+  }, 30000);
+
   it("keeps a failed wallet read private without a public-post control", async () => {
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
     vi.spyOn(duskLedgerService, "getBalance").mockRejectedValue(new Error("db unavailable"));
