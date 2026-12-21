@@ -6,6 +6,7 @@ const trackedMessageMock = vi.hoisted(() => ({
   getActiveByMessageId: vi.fn().mockResolvedValue({ status: "ACTIVE" }),
   replaceOlderFwaMatchChecklistMessages: vi.fn().mockResolvedValue(0),
   findCurrentFwaMatchChecklistAutoRefreshTargets: vi.fn().mockResolvedValue([]),
+  findLatestActiveFwaBaseSwapTrackedMessageForClan: vi.fn().mockResolvedValue({ messageId: "swap-message" }),
 }));
 const prismaMock = vi.hoisted(() => ({ currentWar: { findUnique: vi.fn() } }));
 const fwaChecklistRenderStateMock = vi.hoisted(() => ({
@@ -160,6 +161,7 @@ describe("FWA match checklist service", () => {
     trackedMessageMock.getActiveByMessageId.mockResolvedValue({ status: "ACTIVE" });
     trackedMessageMock.replaceOlderFwaMatchChecklistMessages.mockResolvedValue(0);
     trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([]);
+    trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan.mockResolvedValue({ messageId: "swap-message" });
     fwaChecklistRenderStateMock.buildFwaMatchChecklistRenderStateForGuild.mockResolvedValue({
       rows: [{ clanTag: "#PYPY", compactCopyLine: "📬 | 🟢 | Clan", badgeEmojiId: "111", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:111>", contextKey: "ctx-rr" }],
       scopeKey: "scope", checkedClanTags: [], referenceId: "sync-message-1", expiresAt: null, emptyMessage: null,
@@ -197,7 +199,7 @@ describe("FWA match checklist service", () => {
     expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap(input)).toBe(true);
     expect(trackedMessageMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledTimes(2);
     const latestRows = [{ ...metadata.rows[0], basesStatus: "all_good", compactCopyLine: "✅ | clan" }];
-    const updatedRows = trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2].updateRows(latestRows);
+    const updatedRows = await trackedMessageMock.refreshFwaMatchChecklistMessage.mock.calls[0][2].updateRows(latestRows);
     expect(updatedRows[0]).toMatchObject({
       baseSwapJumpUrl: "https://discord.com/channels/guild-1/swap-channel/swap-message",
       basesStatus: "all_good",
@@ -205,6 +207,33 @@ describe("FWA match checklist service", () => {
     });
     expect(buildFwaMatchBasesMessageContent({ rows: updatedRows }))
       .toContain("[Base swap](https://discord.com/channels/guild-1/swap-channel/swap-message)");
+  });
+
+  it("rejects a delayed base-swap callback after a newer post is persisted", async () => {
+    const warStartTime = new Date("2026-12-16T23:00:00.000Z");
+    const metadata = {
+      kind: "bases_checklist", createdByUserId: "u", createdAtIso: warStartTime.toISOString(), rows: [{
+        clanTag: "#PYPY", compactCopyLine: "☐ | clan", badgeEmojiId: "1", badgeEmojiName: "rr", badgeEmojiInline: "<:rr:1>",
+        warId: 1001398, warStartTimeIso: warStartTime.toISOString(), opponentTag: "#2LYG2P28U", basesStatus: "not_checked",
+      }],
+    };
+    trackedMessageMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([{
+      guildId: "guild-1", channelId: "checklist-channel", messageId: "checklist-message", referenceId: "sync-1",
+      syncIdentity: "sync-1", expiresAt: new Date(Date.now() + 60_000), status: "ACTIVE", metadata,
+    }]);
+    trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan.mockResolvedValue({ messageId: "newer-swap-message" });
+    trackedMessageMock.refreshFwaMatchChecklistMessage.mockImplementationOnce(async (_message, _change, options) =>
+      Boolean(await options.validateUpdate()));
+    const message = { id: "checklist-message", reactions: { cache: { size: 1, values: () => [][Symbol.iterator]() } }, edit: vi.fn() };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
+
+    expect(await refreshCurrentFwaBasesChecklistAfterBaseSwap({
+      client, guildId: "guild-1", clanTag: "#PYPY", syncMessageId: "sync-1", warId: 1001398,
+      warStartTime, opponentTag: "#2LYG2P28U", baseSwapChannelId: "swap-channel", baseSwapMessageId: "older-swap-message",
+    })).toBe(false);
+    expect(trackedMessageMock.findLatestActiveFwaBaseSwapTrackedMessageForClan).toHaveBeenCalledWith(expect.objectContaining({
+      guildId: "guild-1", clanTag: "PYPY", syncMessageId: "sync-1", clanKind: "FWA",
+    }));
   });
 
   it("skips missing or stale war/checklist scope without refreshing another guild", async () => {

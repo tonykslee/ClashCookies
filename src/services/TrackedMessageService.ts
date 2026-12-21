@@ -237,6 +237,8 @@ export type FwaMatchChecklistRefreshOptions = {
   rows?: FwaMatchChecklistTrackedRow[];
   /** Apply a narrow row update to the latest persisted rows while holding the per-message refresh lock. */
   updateRows?: (rows: FwaMatchChecklistTrackedRow[]) => FwaMatchChecklistTrackedRow[] | null;
+  /** Reject an obsolete narrow update before reaction observations or completion writes run. */
+  validateUpdate?: () => boolean | Promise<boolean>;
   expectedReferenceId?: string | null;
   scopeKey?: string | null;
   expiresAt?: Date | null;
@@ -1386,6 +1388,15 @@ export function parseFwaMatchChecklistBadgeInline(input: string | null | undefin
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseDiscordMessageSnowflake(value: unknown): bigint | null {
+  const messageId = String(value ?? "").trim();
+  return /^\d+$/.test(messageId) ? BigInt(messageId) : null;
+}
+
+function isPrimaryFwaBaseSwapMessage(metadata: unknown): boolean {
+  return !isObject(metadata) || String(metadata.renderVariant ?? "").trim() !== "split_part_2";
 }
 
 function resolveSyncClanCode(input: { code?: unknown; clanTag: string; clanName: string }): string {
@@ -3583,14 +3594,41 @@ export class TrackedMessageService {
     if (!Array.isArray(params.messages) || params.messages.length === 0) return;
     const syncMessageId = normalizeTrackedMessageId(params.syncMessageId ?? null);
     await prisma.$transaction(async (tx) => {
-      await tx.trackedMessage.updateMany({
+      const activeRows = await tx.trackedMessage.findMany({
         where: {
           guildId: params.guildId,
           clanTag: params.clanTag,
           ...activeWhere(TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP),
         },
-        data: { status: TRACKED_MESSAGE_STATUS.REPLACED },
+        select: { messageId: true, metadata: true },
       });
+      const incomingPrimaryIds = params.messages
+        .filter((message) => isPrimaryFwaBaseSwapMessage(message.metadata))
+        .map((message) => parseDiscordMessageSnowflake(message.messageId))
+        .filter((messageId): messageId is bigint => messageId !== null);
+      const activePrimaryIds = activeRows
+        .filter((message) => isPrimaryFwaBaseSwapMessage(message.metadata))
+        .map((message) => parseDiscordMessageSnowflake(message.messageId))
+        .filter((messageId): messageId is bigint => messageId !== null);
+      const newestIncomingId = incomingPrimaryIds.length
+        ? incomingPrimaryIds.reduce((latest, messageId) => messageId > latest ? messageId : latest)
+        : null;
+      const newestActiveId = activePrimaryIds.length
+        ? activePrimaryIds.reduce((latest, messageId) => messageId > latest ? messageId : latest)
+        : null;
+      // A late persistence completion may follow a newer Discord send. Keep the
+      // newer active publication and store this older one as replaced.
+      const incomingIsNewest = newestIncomingId === null || newestActiveId === null || newestIncomingId >= newestActiveId;
+      if (incomingIsNewest && activeRows.length > 0) {
+        await tx.trackedMessage.updateMany({
+          where: {
+            guildId: params.guildId,
+            clanTag: params.clanTag,
+            ...activeWhere(TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP),
+          },
+          data: { status: TRACKED_MESSAGE_STATUS.REPLACED },
+        });
+      }
 
       for (const message of params.messages) {
         await tx.trackedMessage.upsert({
@@ -3599,7 +3637,7 @@ export class TrackedMessageService {
             guildId: params.guildId,
             channelId: message.channelId,
             featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
-            status: TRACKED_MESSAGE_STATUS.ACTIVE,
+            status: incomingIsNewest ? TRACKED_MESSAGE_STATUS.ACTIVE : TRACKED_MESSAGE_STATUS.REPLACED,
             referenceId: params.referenceId ?? null,
             clanTag: params.clanTag,
             expiresAt: params.expiresAt,
@@ -3613,7 +3651,7 @@ export class TrackedMessageService {
             channelId: message.channelId,
             messageId: message.messageId,
             featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
-            status: TRACKED_MESSAGE_STATUS.ACTIVE,
+            status: incomingIsNewest ? TRACKED_MESSAGE_STATUS.ACTIVE : TRACKED_MESSAGE_STATUS.REPLACED,
             referenceId: params.referenceId ?? null,
             clanTag: params.clanTag,
             expiresAt: params.expiresAt,
@@ -3703,10 +3741,27 @@ export class TrackedMessageService {
       },
     });
 
+    // Discord message IDs are snowflakes, so their numeric order is the successful
+    // publication order even when two tracked rows share a DB createdAt (or a
+    // slower DB write finishes after a later Discord send).
+    const publicationRows = [...rows].sort((left, right) => {
+      const leftId = parseDiscordMessageSnowflake(left.messageId);
+      const rightId = parseDiscordMessageSnowflake(right.messageId);
+      if (leftId !== null && rightId !== null && leftId !== rightId) {
+        return leftId > rightId ? -1 : 1;
+      }
+      if (leftId !== null && rightId === null) return -1;
+      if (leftId === null && rightId !== null) return 1;
+      return right.createdAt.getTime() - left.createdAt.getTime();
+    });
+
     let rejectedStaleUnscopedCount = 0;
-    for (const row of rows) {
+    for (const row of publicationRows) {
       const metadata = parseFwaBaseSwapMetadata(row.metadata);
       if (!metadata) continue;
+      // Split part two is a continuation only; part one is the canonical
+      // jump target for the successful publication.
+      if (!isPrimaryFwaBaseSwapMessage(metadata)) continue;
       const metadataClanKind = String(metadata.clanKind ?? "FWA").trim().toUpperCase();
       if (expectedClanKind && metadataClanKind !== expectedClanKind) continue;
       const rowSyncIdentity = normalizeTrackedMessageId(metadata.syncMessageId ?? null);
@@ -6412,6 +6467,7 @@ export class TrackedMessageService {
       return false;
     }
     if (options?.updateRows && metadata.kind !== "bases_checklist") return false;
+    if (options?.validateUpdate && !(await options.validateUpdate())) return false;
 
     if (
       options?.automatic === true &&
@@ -6936,7 +6992,7 @@ export class TrackedMessageService {
       // Live-war acquisition belongs to initial publication and explicit
       // refreshes, never to this event hot path.
       const updatedRows = options?.updateRows
-        ? options.updateRows(metadata.rows.map((row) => ({ ...row })))
+        ? await options.updateRows(metadata.rows.map((row) => ({ ...row })))
         : options?.rows ?? metadata.rows;
       if (!updatedRows) return false;
       let effectiveRows = updatedRows.map((row) => ({ ...row }));

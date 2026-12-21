@@ -717,6 +717,22 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
     const refreshed = await trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
       client: input.client,
       expectedReferenceId: syncMessageId,
+      validateUpdate: async () => {
+        const latestBaseSwap = await trackedMessageService.findLatestActiveFwaBaseSwapTrackedMessageForClan({
+          guildId,
+          clanTag,
+          syncMessageId,
+          clanKind: "FWA",
+          currentWar: {
+            warId: input.warId,
+            opponentTag: input.opponentTag,
+            prepStartTime: null,
+            startTime: input.warStartTime,
+            endTime: null,
+          },
+        });
+        return latestBaseSwap?.messageId === input.baseSwapMessageId;
+      },
       updateRows: (latestRows) => {
         const matchingRows = latestRows.filter((candidate) => normalizeChecklistIdentityTag(candidate.clanTag) === clanTag);
         if (matchingRows.length !== 1) return null;
