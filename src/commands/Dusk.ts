@@ -77,24 +77,8 @@ function marketEligibilityText(preview: DuskMarketPreview): string {
   return eligibility.status === "ineligible" ? `Not eligible — ${reason}` : `Unavailable — ${reason}`;
 }
 
-function marketEntitlementText(heldState: DuskMarketPreview["heldState"]): string | null {
-  switch (heldState) {
-    case null:
-      return null;
-    case "ACTIVE":
-      return "You already hold the Duskits +1. You can hold one at a time.";
-    case "GRANT_FAILED":
-    case "GRANT_UNKNOWN":
-    case "GRANTING":
-      return "A previous purchase is waiting for review. You will not be charged again.";
-    default:
-      return "A previous purchase is still being completed. You will not be charged again.";
-  }
-}
-
 function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
   const { item } = preview;
-  const entitlement = marketEntitlementText(preview.heldState);
   const embed = new EmbedBuilder()
     .setTitle("Dusk Market — preview")
     .setDescription("Duskits — alliance reward currency.")
@@ -109,7 +93,6 @@ function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
       { name: "Eligibility", value: truncate(marketEligibilityText(preview), 1024), inline: true },
       { name: "Purchasing", value: "Not open yet. This preview cannot buy anything or change your balance." },
     );
-  if (entitlement) embed.addFields({ name: "Your entitlement", value: entitlement });
   return embed;
 }
 

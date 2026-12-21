@@ -137,10 +137,4 @@ PLAYER_LINK_OWNERSHIP_DATABASE_URL="$server/player_link_ownership_test" \
   bash scripts/verify-player-link-ownership.sh
 echo "PlayerLink ownership scenario: $((SECONDS - link_ownership_started))s"
 
-market_started=$SECONDS
-create_database dusk_market_test
-sql "COMMENT ON DATABASE dusk_market_test IS '$marker'"
-DUSK_MARKET_DATABASE_URL="$server/dusk_market_test" bash scripts/verify-dusk-market.sh
-echo "Dusk Market scenario: $((SECONDS - market_started))s"
-
 echo "PostgreSQL scenarios passed: suites_with_setup=${suites_seconds}s; row_lock_control=${control_seconds}s; ledger=$((SECONDS - ledger_started))s; tb7=$((SECONDS - tb7_started))s; total=$((SECONDS - started))s"

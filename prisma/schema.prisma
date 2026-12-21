@@ -2901,17 +2901,6 @@ enum DuskLedgerBeneficiaryMode {
   MULTI_BENEFICIARY
 }
 
-enum DuskMarketPurchaseState {
-  CHARGE_PENDING
-  CHARGED
-  GRANTING
-  ACTIVE
-  GRANT_FAILED
-  GRANT_UNKNOWN
-  NOT_CHARGED
-  REVERSED
-}
-
 enum DuskReversalResolutionType {
   APPLIED
   DECLINED
@@ -2931,7 +2920,6 @@ model DuskIdentity {
   actorResolutions    DuskLedgerReversalResolution[]  @relation("DuskReversalResolutionActor")
   createdPolicies     DuskRewardPolicyVersion[]        @relation("DuskPolicyCreator")
   playerLinkOwnership PlayerLinkOwnershipEvent[]
-  marketPurchases     DuskMarketPurchase[]
 }
 
 /// The only live mapping from a Discord principal to its opaque Dusk identity.
@@ -2962,7 +2950,6 @@ model DuskWallet {
   entries           DuskLedgerEntry[]
   sourceEventClaims DuskLedgerSourceEventClaim[]
   reversalRequests  DuskLedgerReversalRequest[]
-  marketPurchases   DuskMarketPurchase[]
 
   @@unique([guildId, identityId])
   @@unique([walletId, guildId])
@@ -2997,7 +2984,6 @@ model DuskLedgerEntry {
   sourceEventClaim   DuskLedgerSourceEventClaim?
   reversalRequests   DuskLedgerReversalRequest[]   @relation("DuskReversalRequestOriginal")
   reversalResolution DuskLedgerReversalResolution? @relation("DuskReversalResolutionEntry")
-  marketPurchases    DuskMarketPurchase[]
 
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])
@@ -3557,29 +3543,4 @@ model PlayerLinkOwnershipEpoch {
   databaseOid        BigInt
   validFrom          DateTime
   gapStartsAt        DateTime?
-}
-
-/// One Dusk Market purchase attempt for the dedicated Duskits +1 entitlement. The ledger entry named by
-/// chargeEntryId is the only money record. The one-held-slot partial unique index is migration SQL only.
-model DuskMarketPurchase {
-  id            String                  @id @default(cuid())
-  guildId       String
-  identityId    String                  @db.Uuid
-  walletId      String                  @db.Uuid
-  requestId     String                  @db.VarChar(128)
-  itemKey       String                  @db.VarChar(64)
-  priceDuskits  Int
-  roleId        String                  @db.VarChar(32)
-  state         DuskMarketPurchaseState
-  chargeEntryId String?                 @unique
-  detailCode    String?                 @db.VarChar(64)
-  createdAt     DateTime                @default(now())
-  updatedAt     DateTime                @default(now()) @updatedAt
-
-  wallet      DuskWallet       @relation(fields: [walletId, guildId, identityId], references: [walletId, guildId, identityId], onDelete: Restrict)
-  identity    DuskIdentity     @relation(fields: [identityId], references: [id], onDelete: Restrict)
-  chargeEntry DuskLedgerEntry? @relation(fields: [chargeEntryId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
-
-  @@unique([guildId, identityId, requestId], map: "DuskMarketPurchase_request_key")
-  @@index([guildId, identityId, createdAt], map: "DuskMarketPurchase_identity_createdAt_idx")
 }

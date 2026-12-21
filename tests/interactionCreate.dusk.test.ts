@@ -159,10 +159,8 @@ describe("interactionCreate /dusk private response integration", () => {
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
     vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
       item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
-      purchasesOpen: false,
       balance: 12,
       eligibility: { status: "unavailable", reason: "evidence is not available" },
-      heldState: null,
     } as any);
     const handler = await loadInteractionHandler();
     const { interaction, collectorHandlers } = makeDuskInteraction();

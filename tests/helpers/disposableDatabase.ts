@@ -13,7 +13,6 @@ export type DisposableDatabaseBase =
   | "war_archive_reconcile_test"
   | "player_link_ownership_test"
   | "player_link_import_test"
-  | "dusk_market_test"
   | "base_swap_tracking_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
