@@ -189,10 +189,14 @@ describe("/fwa persisted weight command output", () => {
     await Fwa.run({} as any, interaction as any, {} as any);
 
     const response = editReply.mock.calls[0]?.[0];
+    const emittedButton = response?.components?.[0]?.components?.[0];
+    expect(emittedButton?.data.label).toBe("Post to Channel");
+    const emittedCustomId = emittedButton?.data.custom_id;
+    expect(emittedCustomId).toBe(buildPointsPostButtonCustomId("user-1"));
     const send = vi.fn().mockResolvedValue(undefined);
     const reply = vi.fn().mockResolvedValue(undefined);
     await handlePointsPostButton({
-      customId: buildPointsPostButtonCustomId("user-1"),
+      customId: emittedCustomId,
       user: { id: "user-1" },
       channel: { isTextBased: () => true, send },
       message: { content: response?.content, embeds: [] },
