@@ -5113,23 +5113,6 @@ describe("WarEventLogService war-event poll targets", () => {
     ]);
     prismaMock.currentWar.findMany.mockResolvedValue([
       {
-        guildId: "guild-a",
-        clanTag: "C0CU2Q82",
-        warId: 101,
-        startTime: new Date("2026-12-20T10:00:00.000Z"),
-        opponentTag: "#OPPA111",
-        channelId: "war-channel-a",
-        notify: true,
-        pingRole: true,
-        inferredMatchType: false,
-        notifyRole: "war-role-a",
-        clanName: "Clan in guild A",
-        teamSize: 30,
-        matchType: "FWA",
-        prepStartTime: null,
-        state: "inWar",
-      },
-      {
         guildId: "guild-b",
         clanTag: "#C0CU2Q82",
         warId: 202,
@@ -5146,16 +5129,25 @@ describe("WarEventLogService war-event poll targets", () => {
         prepStartTime: null,
         state: "preparation",
       },
-    ]);
-    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([
       {
         guildId: "guild-a",
-        clanTag: "#C0CU2Q82",
-        channelId: "config-channel-a",
-        roleId: "config-role-a",
-        pingEnabled: false,
-        embedEnabled: false,
+        clanTag: "C0CU2Q82",
+        warId: 101,
+        startTime: new Date("2026-12-20T10:00:00.000Z"),
+        opponentTag: "#OPPA111",
+        channelId: "war-channel-a",
+        notify: true,
+        pingRole: true,
+        inferredMatchType: false,
+        notifyRole: "war-role-a",
+        clanName: "Clan in guild A",
+        teamSize: 30,
+        matchType: "FWA",
+        prepStartTime: null,
+        state: "inWar",
       },
+    ]);
+    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([
       {
         guildId: "guild-b",
         clanTag: "C0CU2Q82",
@@ -5164,13 +5156,37 @@ describe("WarEventLogService war-event poll targets", () => {
         pingEnabled: true,
         embedEnabled: true,
       },
+      {
+        guildId: "guild-a",
+        clanTag: "#C0CU2Q82",
+        channelId: "config-channel-a",
+        roleId: "config-role-a",
+        pingEnabled: false,
+        embedEnabled: false,
+      },
     ]);
     const service = new WarEventLogService({} as any, {} as any);
 
     const targets = await (service as any).listPollTargets();
 
-    expect(targets).toEqual([
-      {
+    const targetsByGuildId = new Map(
+      targets.map((target: any) => [target.guildId, target]),
+    );
+    expect(Object.fromEntries(
+      [...targetsByGuildId.entries()].sort(([left], [right]) =>
+        left.localeCompare(right),
+      ).map(([guildId, target]: [string, any]) => [guildId, {
+        guildId: target.guildId,
+        clanTag: target.clanTag,
+        channelId: target.channelId,
+        notify: target.notify,
+        pingRole: target.pingRole,
+        inferredMatchType: target.inferredMatchType,
+        notifyRole: target.notifyRole,
+        clanName: target.clanName,
+      }]),
+    )).toEqual({
+      "guild-a": {
         guildId: "guild-a",
         clanTag: "#C0CU2Q82",
         channelId: "config-channel-a",
@@ -5180,7 +5196,7 @@ describe("WarEventLogService war-event poll targets", () => {
         notifyRole: "config-role-a",
         clanName: "Clan in guild A",
       },
-      {
+      "guild-b": {
         guildId: "guild-b",
         clanTag: "#C0CU2Q82",
         channelId: "config-channel-b",
@@ -5190,8 +5206,10 @@ describe("WarEventLogService war-event poll targets", () => {
         notifyRole: "config-role-b",
         clanName: "Clan in guild B",
       },
-    ]);
-    expect(targets.map((target: any) => ({
+    });
+    expect([...targetsByGuildId.entries()].sort(([left], [right]) =>
+      left.localeCompare(right),
+    ).map(([, target]) => ({
       guildId: target.guildId,
       warId: target.currentWarId,
       opponentTag: target.currentWarOpponentTag,
