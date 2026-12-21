@@ -348,6 +348,17 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/layout update message-id:123456789012345678 link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18...",
     ],
   },
+  "base-contest": {
+    summary: "Submit and edit entries for the FWA base-building contest.",
+    details: [
+      "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp>` (administrators) creates a contest, or moves the deadline/forum of one that is still open. After the deadline, configuration is locked.",
+      "`/base-contest submit title:<text> link:<Clash layout link> image:<screenshot> [contest:<name>]` enters one original TH11+ base and creates exactly one forum thread. Each member may have 3 entries per contest; a layout can be entered once per contest.",
+      "`/base-contest edit entry:<number> [title] [link] [image] [contest]` lets the owner change an entry until the deadline. From the deadline on, submissions and edits are locked for everyone.",
+      "`/base-contest mine [contest]` lists your entries. All replies are private.",
+      "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Judging, voting and prizes are not part of this command yet.",
+    ],
+    examples: ["/base-contest setup name:Winter forum:#bases deadline:2031-01-31T23:59:00Z", "/base-contest submit title:\"Ring of Fire\" link:https://link.clashofclans.com/en?action=OpenLayout&id=TH16... image:base.png", "/base-contest edit entry:2 title:\"New title\""],
+  },
   dump: {
     summary: "Show or update stored dump links with a short clan summary.",
     details: [
