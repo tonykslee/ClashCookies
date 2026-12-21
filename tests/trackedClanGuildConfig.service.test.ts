@@ -80,8 +80,11 @@ describe("resolveTrackedClanGuildConfig", () => {
     });
 
     expect(resolveTrackedClanGuildConfig("guild-owner", "#CLAN", legacy, stored as any)).toMatchObject({
-      mailConfig: { lastWarId: "legacy-war" }, mailChannelId: "old-mail", logChannelId: "old-log",
-      clanBadge: "legacy badge", fwaPoliceDmEnabled: false, fwaPoliceLogEnabled: true,
+      clanBadge: "legacy badge", shortName: "RD", mailChannelId: "old-mail", logChannelId: "old-log",
+      leaderChannelId: "old-leader", chatChannelId: "old-chat", clanRoleId: "old-clan-role",
+      leadRoleId: "old-lead-role", repRoleId: "old-rep-role", notifyChannelId: "old-notify",
+      notifyRole: "old-notify-role", notifyEnabled: true, mailConfig: { lastWarId: "legacy-war" },
+      fwaPoliceDmEnabled: false, fwaPoliceLogEnabled: true,
     });
   });
 
