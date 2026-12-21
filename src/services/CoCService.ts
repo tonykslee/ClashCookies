@@ -652,7 +652,11 @@ export type ClanCapitalRaidSeasonDefenseLog = {
 
 export type ClanCapitalRaidSeasonMember = {
   tag?: string | null;
+  name?: string | null;
   attacks?: number | null;
+  attackLimit?: number | null;
+  bonusAttackLimit?: number | null;
+  capitalResourcesLooted?: number | null;
 };
 
 export type ClanCapitalRaidSeason = {
