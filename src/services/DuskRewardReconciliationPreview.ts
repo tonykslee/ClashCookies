@@ -21,6 +21,14 @@ import { repWorkActivityService, type RepWorkActivityAuditEvent } from "./RepWor
 /** Canonical source-event type for a future rep-work earning claim. */
 export const DUSK_REP_WORK_SOURCE_EVENT_TYPE = "rep-work-activity";
 
+/**
+ * Ledger idempotency key of a credit written by the M2a Part 3 crediting path. The persisted dedupe key embeds
+ * Discord ids, which the ledger refuses in keys, so the credit is keyed by the immutable event id instead.
+ */
+export function repWorkCreditIdempotencyKey(sourceEventId: string): string {
+  return `rep-work-credit:${sourceEventId}`;
+}
+
 /** Older aliases are read for reconciliation, but no new identity is derived from them. */
 export const DUSK_REP_WORK_SOURCE_EVENT_TYPES = [
   DUSK_REP_WORK_SOURCE_EVENT_TYPE,
@@ -253,21 +261,27 @@ function buildReconciliationEvent(
     (entry) => isRepWorkSourceEventType(entry.sourceEventType) && entry.sourceEventId === sourceEventId,
   );
   const dedupeEntries = snapshot.entries.filter(
-    (entry) => isRepWorkSourceEventType(entry.sourceEventType) && entry.idempotencyKey === canonicalDedupeKey,
+    (entry) =>
+      isRepWorkSourceEventType(entry.sourceEventType) &&
+      (entry.idempotencyKey === canonicalDedupeKey || entry.idempotencyKey === repWorkCreditIdempotencyKey(sourceEventId)),
   );
   const directReversalRequests = snapshot.reversalRequests.filter(
     (request) => isRepWorkSourceEventType(request.sourceEventType) && request.sourceEventId === sourceEventId,
   );
 
+  const creditKey = repWorkCreditIdempotencyKey(sourceEventId);
+  // A Part 3 credit is paid under an explicit policy, so its amount is policy-governed, not the draft rate.
+  const isRecordedCredit = (entry: (typeof snapshot.entries)[number]) =>
+    entry.idempotencyKey === creditKey && entry.amount > 0;
   const matchingEntry = directEntries.find(
     (entry) =>
       entry.guildId === guildId &&
       entry.walletId === walletId &&
       entry.transactionType === DuskLedgerTransactionType.EARNING &&
-      entry.amount === event.simulationOnlyDuskits &&
       entry.beneficiaryMode === DuskLedgerBeneficiaryMode.SINGLE_RECIPIENT &&
       entry.beneficiaryIdentityId === null &&
-      entry.idempotencyKey === canonicalDedupeKey,
+      ((entry.idempotencyKey === canonicalDedupeKey && entry.amount === event.simulationOnlyDuskits) ||
+        isRecordedCredit(entry)),
   );
   const matchingClaim = claims.find(
     (claim) => claim.guildId === guildId && claim.walletId === walletId && claim.beneficiaryIdentityId === null,
@@ -380,9 +394,9 @@ function buildReconciliationEvent(
       ? "CLAIM_WITHOUT_LEDGER_ENTRY"
       : directEntries.some((entry) => entry.guildId !== guildId || entry.walletId !== walletId)
         ? "LEDGER_WALLET_MISMATCH"
-        : directEntries.some((entry) => entry.idempotencyKey !== canonicalDedupeKey)
+        : directEntries.some((entry) => entry.idempotencyKey !== canonicalDedupeKey && entry.idempotencyKey !== creditKey)
           ? "LEDGER_IDENTITY_MISMATCH"
-          : directEntries.some((entry) => entry.amount !== event.simulationOnlyDuskits)
+          : directEntries.some((entry) => entry.amount !== event.simulationOnlyDuskits && !isRecordedCredit(entry))
             ? "LEDGER_AMOUNT_MISMATCH"
             : claims.length > 1
               ? "MULTIPLE_CLAIMS_FOR_SOURCE"

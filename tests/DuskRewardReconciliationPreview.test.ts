@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   previewDuskRepWorkRewardReconciliationFromStore,
   reconcileDuskRepWorkRewardPreview,
+  repWorkCreditIdempotencyKey,
   type DuskRewardReconciliationLedgerSnapshot,
 } from "../src/services/DuskRewardReconciliationPreview";
 import { evaluateDuskRepWorkRewards, type DuskRepWorkRewardEvaluationScope } from "../src/services/DuskRepWorkRewardEvaluator";
@@ -157,6 +158,25 @@ describe("Dusk reward reconciliation preview", () => {
       matchedClaimId: "claim-1",
     });
     expect(result.summary.candidateUncappedSimulationOnlyDuskits).toBe(0);
+  });
+
+  it("recognizes a policy-priced credit written by the Part 3 crediting path as already recorded", () => {
+    const evaluation = evaluateDuskRepWorkRewards({ scope, events: [event("event-1", "dedupe-1")] });
+    const result = reconcileDuskRepWorkRewardPreview(
+      evaluation,
+      snapshot({
+        entries: [ledgerEntry({ amount: 5, idempotencyKey: repWorkCreditIdempotencyKey("event-1") })],
+        sourceEvents: [sourceEvent()],
+      }),
+    );
+
+    expect(result.events[0]).toMatchObject({ outcome: "ALREADY_RECORDED", matchedLedgerEntryId: "ledger-1" });
+    // Any other idempotency key or amount is still a conflict.
+    const foreign = reconcileDuskRepWorkRewardPreview(
+      evaluation,
+      snapshot({ entries: [ledgerEntry({ amount: 5, idempotencyKey: "other-key" })], sourceEvents: [sourceEvent()] }),
+    );
+    expect(foreign.events[0].outcome).toBe("CONFLICTING_CLAIM");
   });
 
   it("detects a canonical dedupe key already used for a different source event", () => {
