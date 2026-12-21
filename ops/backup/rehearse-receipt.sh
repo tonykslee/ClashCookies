@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Only on a newly provisioned standard GitHub VM. No production inputs.
-set -euo pipefail
+set -Eeuo pipefail
+phase=runner-guard
+begin() { phase=$1; printf 'Rehearsal phase: %s\n' "$phase"; }
+on_error() {
+  printf 'Rehearsal failed: phase=%s line=%s status=%s\n' "$phase" "$1" "$2" >&2
+}
+trap 'on_error "$LINENO" "$?"' ERR
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -21,8 +27,12 @@ receipt_dir=/var/lib/clashcookies-backup-receipts; receipt="$receipt_dir/deploy-
 fixture="$staging/fixture-store"; lock=/home/tilo/apps/clashcookies-prod-deploy.lock.flock
 install_dir=/opt/clashcookies; node_dir=/opt/clashcookies-node24
 shim=/opt/backup-rehearsal/bin; pg=/usr/lib/postgresql/17/bin
+begin fixture-collision-check
 for path in "$unit_path" "$rule" "$config" "$staging" "$receipt_dir" /home/tilo "$install_dir" "$node_dir" /opt/backup-rehearsal; do
-  test ! -e "$path" && test ! -L "$path" || exit 1
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    printf 'Rehearsal fixture path already exists: %s\n' "$path" >&2
+    exit 1
+  fi
 done
 for account in tilo clashcookies-backup; do reject getent passwd "$account"; done
 reject getent group clashcookies-backup-read
@@ -41,6 +51,7 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap cleanup EXIT
+begin synthetic-host-setup
 if [ "$(awk '/^SwapFree:/ {print $2}' /proc/meminfo)" -lt 65536 ]; then
   dd if=/dev/zero of="$work/swap" bs=1M count=128 status=none; chmod 0600 "$work/swap"
   mkswap "$work/swap" >/dev/null; swapon "$work/swap"; swap_on=1
@@ -69,6 +80,7 @@ install -m 0440 "$release/ops/backup/clashcookies-backup-deploy.sudoers" "$rule"
 visudo -cf "$rule" >/dev/null
 sudo -l -U tilo | grep -F -- "/usr/bin/systemctl start $unit"
 reject runuser -u tilo -- sudo -n -l /usr/bin/systemctl stop "$unit"
+begin synthetic-postgres
 install -d -o postgres -g postgres -m 0700 "$db"
 runuser -u postgres -- "$pg/initdb" -D "$db" -U fixture_owner -A trust --locale=C --encoding=UTF8 >/dev/null
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
@@ -159,10 +171,20 @@ else:
     raise AssertionError("unexpected synthetic AWS operation")
 MOCK
 chmod 0755 "$shim/aws"
+begin exact-unit-static-verify
 systemd-analyze verify "$unit_path"
+begin manager-reload
 systemctl daemon-reload
-test "$(systemctl show -p FragmentPath --value "$unit")" = "$unit_path"
-test "$(systemctl show -p ProtectHome --value "$unit")" = yes
+begin manager-readback
+expect_property() {
+  local actual
+  actual="$(systemctl show -p "$1" --value "$unit")"
+  printf 'Manager property: %s=%s (expected %s)\n' "$1" "$actual" "$2"
+  test "$actual" = "$2"
+}
+expect_property FragmentPath "$unit_path"
+# systemd exports the enum as "yes" even when the unit spells it "true".
+expect_property ProtectHome yes
 start() { runuser -u tilo -- sudo -n /usr/bin/systemctl start "$unit"; }
 hold() {
   rm -f "$fixture/at-head"
@@ -170,7 +192,10 @@ hold() {
   start &
   starter=$!
   for ((i=0;i<150;i++)); do [ ! -e "$fixture/at-head" ] || return 0; sleep .1; done
-  journalctl --no-pager -u "$unit" -n 20 >&2; return 1
+  echo 'The service did not reach synthetic object verification within 15s.' >&2
+  systemctl show -p ActiveState -p SubState -p Result -p MainPID -p ExecMainStatus "$unit" >&2 || :
+  journalctl --no-pager -u "$unit" -n 20 >&2 || :
+  return 1
 }
 digest() { sha256sum "$receipt" | cut -d' ' -f1; }
 finish() {
@@ -181,7 +206,9 @@ finish() {
   runuser -u tilo -- flock -xn "$lock" /bin/true
   test "$(stat -c '%U %G %a' "$receipt")" = 'clashcookies-backup clashcookies-backup-read 640'
 }
+begin first-live-start
 hold
+begin first-start-fd-and-lock
 test ! -e "$receipt"
 pid="$(systemctl show -p MainPID --value "$unit")"
 first_invocation="$(systemctl show -p InvocationID --value "$unit")"
@@ -190,22 +217,23 @@ test "$(awk '/^Uid:/ {print $2}' "/proc/$pid/status")" = "$backup_uid"
 test "$(readlink "/proc/$pid/fd/3")" = "$lock"
 grep -zFxq 'LISTEN_FDNAMES=fb027-deploy-lock' "/proc/$pid/environ"
 python3 -c 'import re,sys; f=open(sys.argv[1]).read(); assert (int(re.search(r"^flags:\s*([0-7]+)",f,re.M)[1],8)&3)==0' "/proc/$pid/fdinfo/3"
-set +e
-runuser -u tilo -- flock -xn -E 42 "$lock" /bin/true
-blocked=$?
-set -e
+blocked=0
+runuser -u tilo -- flock -xn -E 42 "$lock" /bin/true || blocked=$?
 test "$blocked" = 42
+begin first-receipt-acl
 finish
 runuser -u tilo -- test -r "$receipt"
 reject runuser -u tilo -- test -w "$receipt"
 reject runuser -u tilo -- touch "$receipt_dir/tilo-write-must-fail"
 original="$(digest)"
 cp "$receipt" "$work/prior.json"
+begin second-live-start
 hold
 test "$(digest)" = "$original"
 second_invocation="$(systemctl show -p InvocationID --value "$unit")"
 [[ "$second_invocation" =~ ^[a-f0-9]{32}$ ]]
 finish
+begin receipt-identity-and-object-evidence
 observation="$("$pg/psql" "${conn[@]}" -c "SELECT json_build_object('database',current_database(),'schema',current_schema(),'server_address',inet_server_addr()::text,'server_port',inet_server_port(),'server_version',current_setting('server_version_num'))::text")"
 python3 - "$release" "$work/prior.json" "$receipt" "$fixture" "$first_invocation" "$second_invocation" "$observation" <<'PY'
 import hashlib, json, pathlib, sys
@@ -235,10 +263,12 @@ for item in receipt["objects"]:
 PY
 echo 'PASS: real systemd fd/lock, ACL and receipt replacement with synthetic objects'
 original="$(digest)"
+begin reject-bad-object-checksum
 touch "$fixture/bad-head"
 reject start
 test "$(digest)" = "$original"
 rm "$fixture/bad-head"
+begin reject-stopped-backup
 hold
 test "$(digest)" = "$original"
 systemctl stop "$unit"
@@ -247,6 +277,7 @@ rm "$fixture/hold"
 test "$(digest)" = "$original"
 test "$(systemctl show -p MainPID --value "$unit")" = 0
 runuser -u tilo -- flock -xn "$lock" /bin/true
+begin reject-held-deployment-lock
 objects_before="$(find "$fixture" -maxdepth 1 -type f | wc -l)"
 exec 8<>"$lock"
 flock -xn 8
