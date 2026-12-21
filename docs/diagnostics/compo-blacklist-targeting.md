@@ -2,7 +2,7 @@
 
 Companion to the [composition tools assessment](compo-tools-intent-assessment.md). Date: 2026-12-10. Code read on `dev` at 06cba12f.
 
-Status: **proposal**. Nothing here is implemented or authorized. Production data was not queried.
+Status: **proposal beyond the synthetic offline preview documented below**. Production data was not queried; no live Advice changes or blacklist ranking are implemented.
 
 ## 1. Direction
 
@@ -95,6 +95,18 @@ Invented numbers:
 | Z | 200 | 55% | 20% | 15% | 10% | A little more blacklist than Y, but 25% mismatch + unclassified |
 
 Y is worth showing to leadership. Z is not an improvement. How large a rise is "substantial" is a decision to take when there are real numbers.
+
+### Offline first slice (#2297)
+
+`npm run report:fwa-compo-diff -- --fixture <synthetic-file.json> [--json]` accepts only an explicitly supplied local JSON fixture of type `synthetic-fwa-compo-diff-v1`. The fixture includes a cutoff window, 50 current members and one replacement, a supplied native fixture cohort/bands, and retained-shaped `sightings`, `observations`, `wars`, and `registryNow` arrays. The fixture builder in `tests/fwaCompoDiff.report.test.ts` demonstrates the shape. This first slice has no database connection, production export, live command, or automatic action.
+
+- The swap must remain in the same supported total-weight band as the baseline and meet the existing provisional Comfortable/Strong composition guideline. The shared numeric scorer keeps existing advice order unchanged.
+- The ordinary Advice composition table is reused: weight buckets, Now, Proj (after the swap), Ref (the same supported FWA total-weight band), signed Diff (Proj − Ref), and total weight before and after. Unsupported reference/diff rows remain n/a. Observed outcome counts are separate; the table does not replace the FWA target with a blacklist target.
+- Each side uses the same time window, eligible band and shared roster-shape cutoff. Only catalog-side first sightings with all 50 raw defensive weights can be compared. It combines continued sightings using the existing episode model, collapses unique reciprocal pairs and sets aside ambiguities or incomplete evidence. Exclusion counts are side episodes, not new wars.
+- Every comparable event is one of FWA, BL, MM or unknown. Contradictory evidence and later-only registry entries stay unknown. Exact-bound recorded BL/MM categories are labeled as recorded, not leader-confirmed. Missing registry or FWA-catalog membership does not imply mismatch. Unknown outcomes remain in the denominator. The two samples can overlap; the report shows how many events they share and does not claim independence or causation.
+- Tiny or one-sided samples are explicitly insufficient. The implementation uses an exploratory display floor (at least five comparable episodes, two source clans and two opponents per side, with at least one classified outcome), not a power calculation or readiness gate. Even a larger result is descriptive only: no recommendation, modeled probability, private identifiers or exact timestamps appear in the output.
+
+**Follow-on before optional /compo advice integration:** Review a separately authorized sanitized input against the retained collector contract. Measure usable full rosters, genuine episode deduplication, classification coverage, per-clan/opponent diversity, and effective/cross-slice sample sizes over multiple syncs. Five syncs are a place to begin measuring, not proof that the results are stable. This preview does not exercise live data or validate timing, outcome prediction, safe increases, or any recommended roster changes. Only after review should an opt-in separate blacklisting view (proposed `/compo advice view:blacklist`, distinct from roster-source `mode`) reuse the report and bucket-table contract without adding a button or changing default rendering/recommendation ranking.
 
 ### 4.4 Pitfalls
 
