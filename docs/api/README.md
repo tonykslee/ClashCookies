@@ -5,6 +5,7 @@ Read-only, server-to-server API served by the Dusk bot process. Tracking issue: 
 - Contract: [openapi.json](openapi.json) (OpenAPI 3.1: schemas, parameters, errors)
 - Interactive documentation at `https://api.duskhq.xyz/docs` uses the same OpenAPI file
 - Synthetic examples for [commands](examples/commands.json), [FWA layouts](examples/fwa-layouts.json), [member context](examples/member-context.json), and [weight health](examples/fwa-weight-health.json)
+- [Historical FWA war archive](fwa-war-archive.md) documents the private audit endpoints and coverage semantics.
 - [FWA weight health and submission zones](fwa-weight-health.md) is a separately approved, member-restricted read.
 - [Rising Dawn member integration](member-context.md) includes the Vercel adapter, ownership checks, and activation requirements
 - [Clans and rosters](clans-and-rosters.md) covers the directory and roster reads, their evidence rules and Vercel examples
@@ -24,7 +25,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 
 ## Interactive documentation
 
-`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a general service key, then **Try it out** on commands or FWA layouts. The key stays in the open page's memory and goes only to this API. Member and blacklist registry operations are documentation-only in Swagger; their dedicated credentials are never collected by the docs page.
+`https://api.duskhq.xyz/docs` renders [openapi.json](openapi.json) with Swagger UI. Click **Authorize**, paste a general service key, then **Try it out** on commands or FWA layouts. The key stays in the open page's memory and goes only to this API. Member, blacklist registry and historical archive operations are documentation-only in Swagger; their dedicated credentials are never collected by the docs page.
 
 ## Endpoints
 
@@ -33,6 +34,8 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | `GET /api/v1/commands` | Slash command directory from the bot's registry and `/help` metadata |
 | `GET /api/v1/fwa/layouts?townhall=&type=&limit=` | Canonical FWA layouts with semantic freshness |
 | `GET /api/v1/fwa/blacklist-clans` | Complete, bounded, single-read active and inactive blacklist registry snapshot |
+| `GET /api/v1/fwa/wars?clanTag=&limit=&cursor=` | Private paged completed FWA history (not exposed by the current public ingress) |
+| `GET /api/v1/fwa/wars/{warId}/roster` | Private own-clan archived roster and evidence status |
 | `GET /api/v1/fwa/weight-health?tag=&limit=&cursor=` | Member-restricted tracked FWA weight health and submission zones |
 | `GET /api/v1/members/me` | Signed-in Discord subject, RD membership, approved roles, canonical linked accounts and persisted profiles |
 | `GET /api/v1/clans?type=fwa\|cwl` | Tracked clan directory ([details](clans-and-rosters.md)) |
@@ -108,6 +111,8 @@ Handle these cases:
 | `DUSK_API_ENABLED` | off | Set to `true` to start the listener |
 | `DUSK_API_KEYS` | none | 1–4 comma-separated service keys, each at least 32 characters |
 | `DUSK_API_BLACKLIST_READ_KEY` | unset | Optional dedicated 43-character URL-safe bearer accepted only for the complete blacklist snapshot route. Keep it out of page JS and userscript source; future consumers must enter/store it through private Tampermonkey runtime APIs. Unset or invalid configuration disables this route. |
+| `DUSK_API_FWA_ARCHIVE_READ_KEY` | unset | Optional independent 43-character URL-safe bearer for the private archive routes only |
+| `DUSK_API_FWA_ARCHIVE_GUILD_IDS` | unset | Comma-separated explicit source guild IDs for that bearer; both settings are required |
 | `DUSK_API_HOST` | `127.0.0.1` | Bind address. Behind the ingress, production uses `0.0.0.0` *inside the container*; the port is never published to the host |
 | `DUSK_API_PORT` | `8081` | Port; must differ from `HEALTHCHECK_PORT` |
 | `DUSK_MEMBER_API_KEY` | unset | Dedicated bearer key for the member endpoint |

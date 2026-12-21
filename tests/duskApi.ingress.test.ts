@@ -185,6 +185,8 @@ describe("interactive API documentation contract", () => {
       "/api/v1/cwl/clans/{tag}/rotation", "/api/v1/cwl/clans/{tag}/round", "/api/v1/cwl/clans/{tag}/participants",
       "/api/v1/fwa/weight-health",
       "/api/v1/fwa/blacklist-clans",
+      "/api/v1/fwa/wars",
+      "/api/v1/fwa/wars/{warId}/roster",
     ]) {
       expect(settings.spec.paths[path].get.security).toEqual([]);
       expect(allow(path, "get")).toBe(false);

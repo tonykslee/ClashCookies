@@ -14,6 +14,7 @@ export type DisposableDatabaseBase =
   | "player_link_ownership_test"
   | "player_link_import_test"
   | "base_swap_tracking_test"
+  | "fwa_war_archive_test"
   | "raid_evidence_test"
   | "base_contest_test"
   | "dusk_rep_work_crediting_test";
