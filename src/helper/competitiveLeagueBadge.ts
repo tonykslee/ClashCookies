@@ -45,7 +45,7 @@ export const COMPETITIVE_LEAGUE_BADGES: ReadonlyMap<number, Badge> = new Map([
   [105000035, { name: "legendsii", id: "1584448165946335304" }],
   [105000036, { name: "legendsi", id: "1584448164449226752" }],
 ]);
-const animatedLegendI = { name: "legendsisheen", id: "1584448175282987019" };
+const animatedLegendI = { name: "legendsheen", id: "1584522766294450176" };
 
 export async function resolveCompetitiveLeagueBadgeMap(client: Client): Promise<CompetitiveLeagueBadgeMap> {
   const result = await emojiResolverService.fetchApplicationEmojiInventory(client).catch(() => null);

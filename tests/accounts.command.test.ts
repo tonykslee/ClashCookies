@@ -319,7 +319,7 @@ describe("/accounts command", () => {
     const interaction = makeInteraction();
 
     const emojis = [
-      { name: "legendsisheen", id: "1584448175282987019", animated: true },
+      { name: "legendsheen", id: "1584522766294450176", animated: true },
       { name: "00unrated", id: "1584448591668445194", animated: false },
       { name: "titan25", id: "1584448188461613157", animated: false },
       { name: "archer7", id: "123456789012345678", animated: false },
@@ -341,7 +341,7 @@ describe("/accounts command", () => {
 
     const overviewPayload = interaction.editReply.mock.calls.at(-1)?.[0] as any;
     const overview = readEmbedDescription(overviewPayload.embeds[0]);
-    expect(overview).toContain("<a:legendsisheen:1584448175282987019>");
+    expect(overview).toContain("<a:legendsheen:1584522766294450176>");
     expect(overview).toContain("<:00unrated:1584448591668445194>");
     expect(overview).not.toContain("<:titan25:1584448188461613157>");
     expect(overview).not.toContain("trophies");
@@ -353,7 +353,7 @@ describe("/accounts command", () => {
     const selectCompetitive = makeButtonInteraction("accounts:777777777777777777:view:competitive");
     await interaction.__collectorHandlers.collect(selectCompetitive);
     const description = readEmbedDescription(selectCompetitive.update.mock.calls[0][0].embeds[0]);
-    expect(description).toContain("<a:legendsisheen:1584448175282987019> · 6,100 trophies");
+    expect(description).toContain("<a:legendsheen:1584522766294450176> · 6,100 trophies");
     expect(description).toContain("<:00unrated:1584448591668445194> · 0 trophies");
     expect(description).toContain("stale · Titan League 25 · 5,200 trophies");
     expect(description).toContain("unavailable · League unavailable · Trophies unavailable");
