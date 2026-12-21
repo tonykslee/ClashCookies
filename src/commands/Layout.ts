@@ -496,7 +496,7 @@ async function replyUpdate(
   await replyPrivate(interaction, content);
 }
 
-function validateImageAttachment(attachment: {
+export function validateImageAttachment(attachment: {
   url?: string | null;
   name?: string | null;
   contentType?: string | null;

@@ -207,12 +207,31 @@ function addAlternateEmojiMatch(
 async function getSyncBadgesWithTrackedClanFallback(
   botUserId: string | undefined,
   guild: Guild,
+  guildClanTags?: readonly string[],
 ): Promise<SyncBadge[]> {
-  const tracked = await prisma.trackedClan.findMany({
+  const cohort = guildClanTags === undefined ? null : new Set(guildClanTags.map(normalizeClanTag));
+  const rawTracked = await prisma.trackedClan.findMany({
+    ...(cohort ? { where: { tag: { in: [...cohort].flatMap((tag) => tag ? [tag, tag.replace(/^#/, "")] : []) } } } : {}),
     orderBy: { createdAt: "asc" },
     select: { tag: true, name: true, clanBadge: true, shortName: true },
   });
 
+  const configs = cohort
+    ? await prisma.trackedClanGuildConfig.findMany({
+        where: { guildId: guild.id, clanTag: { in: rawTracked.map((row) => row.tag) } },
+        select: { clanTag: true, clanBadge: true, shortName: true },
+      })
+    : [];
+  const scoped = new Map(configs.map((row) => [normalizeClanTag(row.clanTag), row]));
+  const ownerGuild = String(process.env.GUILD_ID ?? "").trim() === guild.id;
+  const tracked = rawTracked.flatMap((row) => {
+    if (!cohort) return [row];
+    const tag = normalizeClanTag(row.tag);
+    if (!tag || !cohort.has(tag)) return [];
+    const config = scoped.get(tag);
+    if (!config && !ownerGuild) return [];
+    return [config ? { ...row, clanBadge: config.clanBadge, shortName: config.shortName } : row];
+  });
   if (tracked.length === 0) {
     return [];
   }
@@ -425,6 +444,7 @@ export class SyncTimePostPublisherService {
     const syncEpochSeconds = Math.floor(input.syncTime.getTime() / 1000);
     const baseMetadata: SyncTimeTrackedMetadata = {
       syncTimeIso: input.syncTime.toISOString(),
+      dashboardClaimsOnly: true,
       syncEpochSeconds,
       roleId: role.id,
       clans: badges.map((badge) => ({
@@ -521,19 +541,9 @@ export class SyncTimePostPublisherService {
       );
     }
 
-    let badgeReactionCount = 0;
-    let badgeReactionsSucceeded = 0;
-    for (const badge of badges) {
-      badgeReactionCount += 1;
-      try {
-        await message.react(badge.reactionIdentifier);
-        badgeReactionsSucceeded += 1;
-      } catch (err) {
-        console.error(
-          `[sync-time-announcement] react_failed guild_id=${guild.id} channel_id=${message.channelId} message_id=${message.id} emoji=${badge.reactionIdentifier} created_by_user_id=${input.createdByUserId} sync_epoch=${syncEpochSeconds} error=${formatError(err)}`,
-        );
-      }
-    }
+    // The dashboard owns availability opt-ins. This post still owns the exact schedule and its status child.
+    const badgeReactionCount = 0;
+    const badgeReactionsSucceeded = 0;
 
     let unavailableSucceeded = false;
     try {

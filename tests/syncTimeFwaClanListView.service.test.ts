@@ -788,6 +788,42 @@ describe("SyncTimeFwaClanListViewService", () => {
     );
   });
 
+  it("limits Battle Day readiness to the authorized guild cohort, even if a source returns another clan", async () => {
+    mockReadinessState();
+    prismaMock.trackedClan.findMany.mockResolvedValueOnce([
+      { tag: "#2QG2C08UP", name: "Alpha Clan", shortName: "AC" },
+      { tag: "#PYPY", name: "Other Guild Clan", shortName: "OG" },
+    ]);
+    const payload = await buildSyncReadinessMessagePayload({
+      guildId: "guild-1",
+      clanTags: ["2QG2C08UP"],
+      baseMetadata: { readinessEnabled: true, createdAtIso: "2026-06-10T12:00:00.000Z" },
+      now: new Date("2026-06-10T12:01:00.000Z"),
+    });
+    expect(prismaMock.trackedClan.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { tag: { in: ["#2QG2C08UP", "2QG2C08UP"] } },
+    }));
+    const embed = payload.embeds[0].toJSON();
+    expect(embed.description).toContain("Alpha Clan");
+    expect(embed.description).not.toContain("Other Guild Clan");
+    expect(embed.description).toContain("Similar FWA lineups");
+    expect(embed.description).toContain("not match odds");
+    expect(embed.description).not.toContain("<t:");
+  });
+
+  it("does not refresh an archived Battle Day dashboard when an old button is clicked", async () => {
+    prismaMock.trackedMessage.findUnique.mockResolvedValueOnce({
+      id: "dashboard-1", guildId: "guild-1", channelId: "channel-1", messageId: "sync-message-1",
+      featureType: "FWA_BATTLE_DAY_DASHBOARD", status: "REPLACED", referenceId: "cycle-8",
+      metadata: { readinessEnabled: true, createdAtIso: "2026-06-10T12:00:00.000Z" },
+    });
+    const interaction = makeButtonInteraction();
+    await handleSyncTimeFwaClanListRefreshButton(interaction as any);
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(interaction.message.edit).not.toHaveBeenCalled();
+    expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
+  });
+
   it("keeps manual standalone readiness refreshable when no expiry is recorded", async () => {
     mockReadinessState();
 

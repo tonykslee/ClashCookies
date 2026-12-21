@@ -25,17 +25,43 @@ describe("the placement shortlist", () => {
     expect(fields[0]?.value).not.toContain("Over target");
   });
 
-  it("does not relax conditional weights, unverified returners or stale membership", () => {
+  it("does not relax conditional weights or stale membership", () => {
     const fields = buildActionableCompoPlaceFields({
       clans: [
         { ...vacancy("Fallback weight", 3), basis: "conditional" },
-        { ...vacancy("Returners fill it", 3), returners: { count: 1, openSlotsAfterReturn: 0, fit: null } },
         { ...vacancy("Stale roster", 3), membership: "stale" },
       ],
       candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
     });
     expect(fields.find(({ name }) => name === "Best options")).toBeUndefined();
-    expect(fields[0]?.value.match(/fit unconfirmed/g)).toHaveLength(3);
+    expect(fields[0]?.value).toContain("verify the weights used for this estimate");
+    expect(fields[0]?.value).toContain("Refresh Data to confirm the roster");
+  });
+
+  it("keeps a confirmed opening when hypothetical CWL returners could fill it", () => {
+    const fields = buildActionableCompoPlaceFields({
+      clans: [{ ...vacancy("Confirmed opening", 3), unverifiedAbsentees: 2,
+        returners: { count: 1, openSlotsAfterReturn: 0, fit: null } }],
+      candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.name).toBe("Best options");
+    expect(fields[0]?.value).toContain("1 open");
+    expect(JSON.stringify(fields)).not.toMatch(/CWL|returners/i);
+  });
+
+  it.each([
+    [{ targetEvidence: undefined }, "no reliable target for this band"],
+    [{ verdict: "unknown", reason: "unknown_weight" }, "a member has no confirmed weight"],
+    [{ verdict: "unknown", reason: "insufficient_reference" }, "too few other clans in the reference"],
+  ] as const)("labels its actual missing evidence: %s", (override, reason) => {
+    const fields = buildActionableCompoPlaceFields({
+      clans: [{ ...vacancy("Needs checking", 3), ...override }], candidates: [],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.name).toBe("Other openings");
+    expect(fields[0]?.value).toContain("1 open");
+    expect(fields[0]?.value).toContain(reason);
+    expect(fields[0]?.value).not.toContain("fit unconfirmed");
   });
 });
 import { filterAndSortCompoReplacementCandidates, type CompoReplacementCandidate } from "../src/services/CompoReplacementService";

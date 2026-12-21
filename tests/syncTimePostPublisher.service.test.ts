@@ -138,6 +138,11 @@ describe("SyncTimePostPublisherService", () => {
     expect(
       trackedMessageService.replacePriorRootSyncTimeTrackedMessagesForGuildAndCreate,
     ).toHaveBeenCalledTimes(1);
+    expect(trackedMessageService.replacePriorRootSyncTimeTrackedMessagesForGuildAndCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({ dashboardClaimsOnly: true, clans: [expect.objectContaining({ emojiId: "111" })] }),
+      }),
+    );
     expect(SettingsService.prototype.set).toHaveBeenCalledTimes(1);
     const trackedOrder = trackedMessageService.replacePriorRootSyncTimeTrackedMessagesForGuildAndCreate.mock
       .invocationCallOrder[0] as number;
@@ -145,7 +150,8 @@ describe("SyncTimePostPublisherService", () => {
     const firstReactOrder = message.react.mock.invocationCallOrder[0] as number;
     expect(trackedOrder).toBeLessThan(settingsOrder);
     expect(settingsOrder).toBeLessThan(firstReactOrder);
-    expect(message.react).toHaveBeenCalledWith("rr:111");
+    expect(message.react).not.toHaveBeenCalledWith("rr:111");
+    expect(message.react).toHaveBeenCalledTimes(1);
     expect(message.react).toHaveBeenCalledWith("\u{1F4A4}");
     expect(pinnedMessage.unpin).toHaveBeenCalledTimes(1);
     expect(message.pin).toHaveBeenCalledTimes(1);
@@ -156,10 +162,10 @@ describe("SyncTimePostPublisherService", () => {
       messageId: "message-1",
       trackedClanCount: 1,
       sentNewMessage: true,
-      totalBadgeReactions: 1,
-      successfulBadgeReactions: 1,
-      badgeReactionCount: 1,
-      badgeReactionsSucceeded: 1,
+      totalBadgeReactions: 0,
+      successfulBadgeReactions: 0,
+      badgeReactionCount: 0,
+      badgeReactionsSucceeded: 0,
       unavailableReactionSucceeded: true,
       activeSettingsPointerSucceeded: true,
       pinSucceeded: true,
@@ -316,14 +322,15 @@ describe("SyncTimePostPublisherService", () => {
       now: new Date("2026-06-15T23:00:00.000Z"),
     });
 
-    expect(message.react).toHaveBeenCalledTimes(2);
+    expect(message.react).toHaveBeenCalledTimes(1);
+    expect(message.react).toHaveBeenCalledWith("\u{1F4A4}");
     expect(message.pin).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({
       status: "success",
       activeSettingsPointerSucceeded: false,
       trackedMessageCreated: true,
-      totalBadgeReactions: 1,
-      successfulBadgeReactions: 1,
+      totalBadgeReactions: 0,
+      successfulBadgeReactions: 0,
       unavailableReactionSucceeded: true,
       pinSucceeded: true,
     });

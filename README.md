@@ -139,7 +139,7 @@ When provisioned, production uses `POLLING_MODE=active` and owns upstream poller
 FB-028 off-host runtime compilation and the immutable production release path are implemented. A SHA-bound runtime is built and attested in GitHub Actions, independently retrieved and validated, then selected and delivered through the existing SSH receiver under separate delivery and activation authorization. See [deployment evidence and boundaries](docs/deployment.md#fb-028-release-evidence-checkpoint-2026-12-20) for the latest exact-main Actions checkpoint and remaining limits. The workflow evidence proves the tested build, artifact, wrapper, and deployment paths; it does not by itself establish current live VM health, backup freshness, or release approval for another promotion.
 
 ## Documentation
-- [Setup and Environment](docs/setup.md)
+- [Setup and Environment](docs/setup.md) — install the hosted Dusk bot in a server or configure a self-hosted instance.
 - [Commands Reference](docs/commands.md)
 - [Command Access and Permissions](docs/permissions.md)
 - [Deployment and Install Links](docs/deployment.md)

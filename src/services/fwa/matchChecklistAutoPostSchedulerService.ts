@@ -408,7 +408,8 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         });
         const changed =
           !areFwaMatchChecklistRowsEqual(claim.metadata.rows, state.rows) ||
-          (claim.metadata.scopeKey ?? null) !== state.scopeKey;
+          (claim.metadata.scopeKey ?? null) !== state.scopeKey ||
+          (state.syncNumber != null && (claim.metadata.syncNumber ?? null) !== state.syncNumber);
         if (!changed) {
           const finalized = await trackedMessageService
             .finalizeFwaMatchChecklistAutoRefresh({
@@ -462,6 +463,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
             rows: state.rows,
             scopeKey: state.scopeKey,
             expectedTrackedClanTags: state.expectedTrackedClanTags,
+            syncNumber: state.syncNumber,
             automatic: true,
             autoRefreshClaimToken: claim.claimToken,
             autoRefreshCompletedAtIso: completion.complete

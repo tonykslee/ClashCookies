@@ -73,6 +73,10 @@ import {
   buildFwaMatchChecklistRenderStateForGuild,
   resolveFwaChecklistSyncNumberByMessageId,
 } from "../src/services/FwaMatchChecklistStateService";
+import {
+  handleFwaMatchChecklistRefreshButton,
+  publishFwaMatchChecklistMessageToChannel,
+} from "../src/services/FwaMatchChecklistService";
 import { WarMailLifecycleService } from "../src/services/WarMailLifecycleService";
 import { shouldApplyFwaMatchChecklistBadgeReaction } from "../src/services/TrackedMessageService";
 
@@ -4545,11 +4549,38 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
 });
 
 describe("FWA checklist sync number identity", () => {
-  beforeEach(() => vi.clearAllMocks());
+  const syncTime = new Date("2026-06-13T18:00:00.000Z");
+  const schedule = { id: "schedule-1", syncTime };
+  const cycle = { syncNumber: 604, syncTime };
+  const root = {
+    guildId: "guild-1",
+    featureType: "SYNC_TIME_POST",
+    referenceId: null,
+    metadata: {
+      syncTimeIso: syncTime.toISOString(),
+      syncEpochSeconds: syncTime.getTime() / 1000,
+      roleId: "role-1",
+      clans: [{
+        code: "rr",
+        clanTag: "#PYPY",
+        clanName: "Rocky Road",
+        emojiId: "111",
+        emojiName: "rr",
+        emojiInline: "<:rr:111>",
+      }],
+      dashboardClaimsOnly: true,
+    },
+  };
 
-  it("resolves a sync number only through the exact published message and linked cycle", async () => {
-    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([{ id: "schedule-1" }]);
-    prismaMock.syncCycle.findMany.mockResolvedValue([{ syncNumber: 604 }]);
+  beforeEach(() => {
+    prismaMock.scheduledSyncPost.findMany.mockReset();
+    prismaMock.syncCycle.findMany.mockReset();
+    prismaMock.trackedMessage.findUnique.mockReset().mockResolvedValue(null);
+  });
+
+  it("resolves the legacy exact published message and linked cycle", async () => {
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([schedule]);
+    prismaMock.syncCycle.findMany.mockResolvedValue([cycle]);
 
     await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "discord-message-1"))
       .resolves.toBe(604);
@@ -4563,14 +4594,94 @@ describe("FWA checklist sync number identity", () => {
     }));
   });
 
-  it("omits missing or ambiguous sync links", async () => {
-    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([]);
-    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "missing"))
-      .resolves.toBeNull();
+  it("renders Mail from a persisted announcement root without a timed readiness post", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(root);
+    prismaMock.scheduledSyncPost.findMany.mockImplementation(async ({ where }) =>
+      where.guildId === "guild-1" && where.syncTime?.getTime() === syncTime.getTime()
+        ? [schedule] : [],
+    );
+    prismaMock.syncCycle.findMany.mockImplementation(async ({ where }) =>
+      where.guildId === "guild-1" && where.scheduledSyncPostId === schedule.id
+        ? [cycle] : [],
+    );
 
-    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([{ id: "schedule-1" }]);
-    prismaMock.syncCycle.findMany.mockResolvedValue([{ syncNumber: 604 }, { syncNumber: 605 }]);
-    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "ambiguous"))
-      .resolves.toBeNull();
+    const state = await buildFwaMatchChecklistRenderStateForGuild({
+      cocService: {} as any,
+      guildId: "guild-1",
+      client: {} as any,
+      viewType: "Mail",
+      syncMessageId: "announcement-root",
+    });
+    expect(state).toMatchObject({ referenceId: "announcement-root", syncNumber: 604 });
+
+    const send = vi.fn().mockResolvedValue({ id: "mail-message", react: vi.fn() });
+    const persist = vi.spyOn(trackedMessageService, "createFwaMatchChecklistTrackedMessage")
+      .mockResolvedValue();
+    const applyRefresh = vi.spyOn(trackedMessageService, "refreshFwaMatchChecklistMessage")
+      .mockResolvedValue(true);
+    try {
+      await publishFwaMatchChecklistMessageToChannel({
+        guildId: "guild-1", channelId: "checklist-channel", channel: { send },
+        viewType: "Mail", rows: state.rows, scopeKey: state.scopeKey,
+        checkedClanTags: state.checkedClanTags, referenceId: state.referenceId,
+        syncNumber: state.syncNumber, createdByUserId: "system",
+      });
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        content: expect.stringContaining("# Clan Mail Checklist\nSync #604"),
+      }));
+      expect(persist).toHaveBeenCalledWith(expect.objectContaining({ referenceId: "announcement-root" }));
+
+      prismaMock.trackedMessage.findUnique.mockImplementation(async ({ where }) =>
+        where.messageId === "mail-message"
+          ? { status: "ACTIVE", referenceId: "announcement-root", metadata: { kind: "mail_checklist" } }
+          : where.messageId === "announcement-root" ? root : null,
+      );
+      const message = { id: "mail-message" };
+      await handleFwaMatchChecklistRefreshButton({
+        customId: "fwa-match-checklist-refresh", guildId: "guild-1", message,
+        client: {}, deferUpdate: vi.fn(), followUp: vi.fn(),
+      } as any);
+      expect(applyRefresh).toHaveBeenCalledWith(
+        message, null, expect.objectContaining({ syncNumber: 604 }),
+      );
+    } finally {
+      applyRefresh.mockRestore();
+      persist.mockRestore();
+    }
+  });
+
+  it("omits missing, conflicting, non-root, foreign-guild, and invalid sync links", async () => {
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([]);
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "missing")).resolves.toBeNull();
+
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([schedule]);
+    prismaMock.syncCycle.findMany.mockResolvedValue([cycle, { ...cycle, syncNumber: 605 }]);
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "ambiguous")).resolves.toBeNull();
+
+    prismaMock.syncCycle.findMany.mockResolvedValue([cycle]);
+    prismaMock.trackedMessage.findUnique.mockResolvedValue({ ...root, guildId: "guild-2" });
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "foreign")).resolves.toBeNull();
+
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValue([]);
+    prismaMock.trackedMessage.findUnique.mockResolvedValue({ ...root, referenceId: "announcement-root" });
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "spin-status")).resolves.toBeNull();
+
+    prismaMock.trackedMessage.findUnique.mockResolvedValue({
+      ...root, metadata: { ...root.metadata, syncEpochSeconds: root.metadata.syncEpochSeconds + 1 },
+    });
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "invalid-root")).resolves.toBeNull();
+
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(root);
+    prismaMock.scheduledSyncPost.findMany
+      .mockResolvedValueOnce([{ ...schedule, id: "conflicting-legacy-schedule" }])
+      .mockResolvedValueOnce([schedule]);
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "link-conflict")).resolves.toBeNull();
+
+    prismaMock.scheduledSyncPost.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([schedule]);
+    prismaMock.syncCycle.findMany.mockResolvedValueOnce([
+      { ...cycle, syncTime: new Date(syncTime.getTime() + 1000) },
+    ]);
+    await expect(resolveFwaChecklistSyncNumberByMessageId("guild-1", "boundary-conflict")).resolves.toBeNull();
   });
 });

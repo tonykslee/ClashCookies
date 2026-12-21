@@ -35,6 +35,8 @@ export function formatPermissionTargetLabel(target: string): string {
 export const FWA_LEADER_ROLE_SETTING_KEY = "fwa_leader_role";
 
 export const COMMAND_PERMISSION_TARGETS = [
+  "announce:local-time",
+  "announce:template",
   "help",
   "ticket",
   "ticket:setup",
@@ -92,6 +94,8 @@ export const COMMAND_PERMISSION_TARGETS = [
   "reminders:edit",
   "link",
   "layout",
+  "base-contest",
+  "base-contest:setup",
   "dump",
   "link:create",
   "link:create:other-user",
@@ -265,6 +269,8 @@ type GuildInteraction =
   | StringSelectMenuInteraction;
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
+  "base-contest:setup",
+  "announce:local-time",
   "ticket",
   "ticket:setup",
   "ticket:type:create",

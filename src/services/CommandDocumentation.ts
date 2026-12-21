@@ -7,6 +7,7 @@ import { ApplicationCommandOptionType } from "discord.js";
 import type { Command } from "../Command";
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
+  "announce:local-time",
   "dusk-admin:audit",
   "dusk-admin:adjust",
   "dusk-admin:reverse",
@@ -178,6 +179,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "The wallet hub shows available balance, lifetime qualifying earnings, and a bounded recent transaction list.",
       "Use `View History` to browse bounded pages of your own ledger. Wallet details and history are always private and never accept another user's ID.",
       "An uninitialized wallet is shown as zero without creating a wallet or ledger entry.",
+      "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is not open yet: the preview shows your balance and eligibility (unavailable until Dusk can verify the evidence) and never charges or grants anything.",
     ],
     examples: ["/dusk"],
   },
@@ -346,6 +348,17 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... title:\"TH18 War Base\"",
       "/layout update message-id:123456789012345678 link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18...",
     ],
+  },
+  "base-contest": {
+    summary: "Submit and edit entries for the FWA base-building contest.",
+    details: [
+      "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp> [max-entries:<1-10>] [eligible-role:<role>]` (administrators) creates a contest, or moves the deadline/forum of one that is still open. After the deadline, configuration is locked.",
+      "`/base-contest submit title:<text> link:<Clash layout link> image:<screenshot> [contest:<name>]` enters one original TH11+ base and creates exactly one forum thread. Each member may have up to the contest's cap (default 3) entries; only members with the optional eligible role may enter or edit; a layout can be entered once per contest.",
+      "`/base-contest edit entry:<number> [title] [link] [image] [contest]` lets the owner change an entry until the deadline. From the deadline on, submissions and edits are locked for everyone.",
+      "`/base-contest mine [contest]` lists your entries. All replies are private.",
+      "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Judging, voting and prizes are not part of this command yet.",
+    ],
+    examples: ["/base-contest setup name:Winter forum:#bases deadline:2031-01-31T23:59:00Z", "/base-contest submit title:\"Ring of Fire\" link:https://link.clashofclans.com/en?action=OpenLayout&id=TH16... image:base.png", "/base-contest edit entry:2 title:\"New title\""],
   },
   dump: {
     summary: "Show or update stored dump links with a short clan summary.",
@@ -977,12 +990,12 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   sync: {
     summary: "Post structured messages such as sync time announcements.",
     details: [
-      "`/sync time post` opens a modal to capture date/time/timezone and role ping, then posts the sync announcement immediately and schedules the readiness dashboard for 2 hours before sync. Configure its destination with `/bot-logs type:sync channel:<channel>`; when unset, both messages use the invocation channel, with legacy saved sync-post channels still honored as fallback.",
+      "`/sync time post` posts the localized announcement and role ping, and saves the time for internal jobs. It does not open claims or send a second readiness post.",
       "Optional `timezone` autocompletes IANA zones and prefills the modal timezone field while keeping the field editable.",
       "Timezone input accepts IANA names like `America/New_York` plus common US aliases such as `EST`, `EDT`, `PST`, and `PDT`.",
       "Local sync times use explicit 00–23 hour semantics, including midnight; existing deterministic DST handling is preserved for ambiguous and nonexistent local times.",
-      "Creates and pins the sync announcement in the active channel, then adds clan badge reactions.",
-      "The readiness dashboard is a separate message with the shared FWA refresh button and no role ping or badge reactions.",
+      "Battle Day readiness and clan claim reactions live on a new pinned dashboard in the configured sync channel. React to claim; remove the reaction to unclaim.",
+      "Only a verified current guild sync can open the dashboard. It publishes no upcoming sync time, and past dashboards cannot change current claims.",
       "`/sync readiness [refresh:true|false] [visibility:private|public]` renders the same FWA readiness dashboard from persisted data, with `refresh:true` forcing a fresh ACTUAL member reload before rendering.",
       "Public readiness responses include a shared refresh button that any guild member can use; private responses stay ephemeral.",
       "`/sync readiness` is FWA Leader role + Administrator by default.",
@@ -991,7 +1004,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
       "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
       "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-      "`/sync post status` scans the live sync message reactions directly and shows claimed vs unclaimed clans, unavailable users, and leader eligibility details. Its owner-only `Leaders` toggle lazily reads the persisted current roster and linked accounts without making a live CoC request.",
+      "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
       "`sync time` is admin-only by default.",
     ],
     examples: [
@@ -1003,6 +1016,19 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/sync spin status",
       "/sync post status",
       "/sync post status message-id:123456789012345678",
+    ],
+  },
+  announce: {
+    summary: "Post a manually entered time in a reusable server announcement.",
+    details: [
+      "`local-time` posts in the current server channel; Discord shows each reader the time locally. Enter YYYY-MM-DD HH:mm with an IANA timezone, or ISO with an explicit UTC offset. Ambiguous or nonexistent local times are rejected.",
+      "No one is pinged by default. An optional role notifies only that role when it is mentionable, or when both you and the bot are allowed to mention it.",
+      "Use `template` to view the server default, `template message:<text with {time}>` to edit it, or `template reset:true` to restore it. Managing the template requires Manage Server. The announcement itself is Administrator-only by default unless granted through /permission.",
+    ],
+    examples: [
+      "/announce local-time date-time:2027-01-05 10:30 timezone:America/Los_Angeles",
+      "/announce local-time date-time:2027-01-05T10:30-08:00",
+      "/announce template message:Planning call starts at {time}.",
     ],
   },
   say: {

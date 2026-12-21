@@ -1067,8 +1067,14 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
 /** Purpose: load the persisted ACTUAL compo state snapshot used by both state rendering and advice simulation. */
 export async function loadCompoActualStateContext(
   guildId?: string | null,
+  clanTags?: readonly string[],
 ): Promise<CompoActualStateContext> {
+  const exactTags = clanTags?.flatMap((tag) => {
+    const normalized = normalizeTag(tag);
+    return normalized ? [normalized, normalized.replace(/^#/, "")] : [];
+  });
   const tracked = (await prisma.trackedClan.findMany({
+    ...(exactTags ? { where: { tag: { in: exactTags } } } : {}),
     orderBy: { createdAt: "asc" },
     select: { tag: true, name: true, shortName: true },
   })) ?? [];
@@ -1100,6 +1106,8 @@ export async function readTrackedClanCurrentComposition(input: {
     shortName?: string | null;
   };
   now?: Date;
+  /** Opt-in for display only; operational checks retain the existing reference policy. */
+  comparison?: "current-informational";
 }): Promise<CompoActualStateTrackedClanComposition | null> {
   const context = await loadCompoActualStateContextFromTrackedClans({
     guildId: input.guildId,
@@ -1110,7 +1118,10 @@ export async function readTrackedClanCurrentComposition(input: {
     return null;
   }
 
-  const projection = projectCompoActualStateView({
+  const currentComparisons = input.comparison === "current-informational"
+    ? await projectCompoActualStateReadiness(context)
+    : null;
+  const projection = currentComparisons?.get(clan.clanTag) ?? projectCompoActualStateView({
     view: "auto",
     base: clan.base,
     heatMapRefs: context.heatMapRefs,

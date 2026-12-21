@@ -49,6 +49,8 @@ type TodoRenderRow = {
   clanName: string | null;
   warClanTag: string | null;
   warClanName: string | null;
+  /** Attacks proven by persisted WarAttacks rows for the exact current war; null when unproven. */
+  warAttacksUsedObserved: number | null;
   raidClanTracked: boolean;
   cwlClanTag: string | null;
   cwlClanName: string | null;
@@ -962,6 +964,9 @@ export async function buildTodoPagesForUser(input: {
         null,
       currentMembershipFresh,
       warAttackDetails: resolvedWarAttackDetails,
+      warAttacksUsedObserved: warAttackDetailsRenderable
+        ? clampInt(trackedWarMember?.attacksUsed ?? 0, 0, 2)
+        : null,
       warHeaderBadge: resolvedWarClanTag ? clanBadgeByTag.get(resolvedWarClanTag) ?? null : null,
       warMatchIndicator: resolveWarMatchStatusIndicator(matchContext),
       warClanStars: warWarningContext?.clanStars ?? null,
@@ -1685,8 +1690,13 @@ function getWarRowProgress(row: TodoRenderRow): {
   if (!row.snapshot) {
     return { used: 0, max: 2, complete: false };
   }
+  // Persisted exact-war attack rows can be newer than the snapshot counter; never lower either source.
   const used = isWarRowAttackPhaseActive(row)
-    ? clampInt(row.snapshot.warAttacksUsed, 0, row.snapshot.warAttacksMax || 2)
+    ? clampInt(
+        Math.max(row.snapshot.warAttacksUsed, row.warAttacksUsedObserved ?? 0),
+        0,
+        row.snapshot.warAttacksMax || 2,
+      )
     : 0;
   const max = Math.max(1, clampInt(row.snapshot.warAttacksMax, 1, 2));
   return { used, max, complete: used >= max };

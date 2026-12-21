@@ -5,6 +5,7 @@ import { InactiveWarService } from "../src/services/InactiveWarService";
 import { FwaClanMembersSyncService } from "../src/services/fwa-feeds/FwaClanMembersSyncService";
 import { emojiResolverService } from "../src/services/emoji/EmojiResolverService";
 import { WarPlanViolationHistoryService } from "../src/services/WarPlanViolationHistoryService";
+import { NativeHeatMapReferencePublicationService } from "../src/services/NativeHeatMapReferencePublicationService";
 import * as compoActualStateService from "../src/services/CompoActualStateService";
 
 const prismaMock = vi.hoisted(() => ({
@@ -28,6 +29,10 @@ const prismaMock = vi.hoisted(() => ({
   fwaClanMemberCurrent: {
     findMany: vi.fn(),
   },
+  nativeHeatMapReferenceHead: {},
+  heatMapRef: { findMany: vi.fn().mockResolvedValue([]) },
+  fwaFeedSyncState: { findMany: vi.fn().mockResolvedValue([]) },
+  fwaTrackedClanWarRosterMemberCurrent: { findMany: vi.fn().mockResolvedValue([]) },
   fillerAccount: {
     findMany: vi.fn(),
   },
@@ -2367,6 +2372,51 @@ describe("/link run", () => {
     expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -50 } as any })).toBe("-".repeat(50));
     expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 51 } as any })).toBe("+×51");
     expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -500000 } as any })).toBe("-×500000");
+  });
+
+  it("shows current native Compo deltas without a legacy reference and keeps unavailable distinct", async () => {
+    const clanTag = "#PQL0289";
+    prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
+    const alphabet = "0289PYLQGRJCUV";
+    const now = new Date();
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: clanTag, name: "Alpha Clan" }]);
+    prismaMock.playerLink.findMany.mockResolvedValue([]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(Array.from({ length: 50 }, (_, index) => ({
+      clanTag, playerTag: `#QGR${alphabet[Math.floor(index / alphabet.length)]}${alphabet[index % alphabet.length]}`,
+      playerName: `Player ${index}`, townHall: 15, rank: index + 1, weight: 150000, sourceSyncedAt: now,
+    })));
+    const targets = { TH19: 0, TH18: 0, TH17: 0, TH16: 0, TH15: 49, TH14: 1, TH13: 0, TH12: 0, TH11: 0, TH10_OR_LOWER: 0 };
+    const ref = vi.spyOn(NativeHeatMapReferencePublicationService.prototype, "readCurrent").mockResolvedValue({
+      status: "CURRENT", informationalOnly: true, reason: null,
+      generationId: "gen-link-list", fenceToken: 1n, profileVersion: "native-reference-v2",
+      weightScheme: { schemeId: "fwa-defensive-weight", version: "v1", bucketDefinitionVersion: "compo-war-buckets-v1", active: true },
+      policyVersion: "native-provisional-v1", sampleThreshold: 5, evaluationAt: now, createdAt: now,
+      bands: [{ weightMinInclusive: 0, weightMaxInclusive: 100_000_000 }],
+      targets: Object.entries(targets).map(([bucketId, targetCount]) => ({
+        bandOrdinal: 0, bucketId, status: "SUPPORTED", targetCount, qualifyingClanCount: 5, sampleCount: 5, reasonCode: null,
+      })),
+    });
+    const render = async () => {
+      const interaction = {
+        customId: buildLinkListColumnsSelectCustomIdForTest("111111111111111111", clanTag, "discord", ["player-name"]),
+        user: { id: "111111111111111111" }, guildId: "guild-1",
+        guild: { members: { cache: new Map() } }, client: { users: { cache: new Map() } },
+        values: ["player-name", "compo"], deferUpdate: vi.fn().mockResolvedValue(undefined),
+        editReply: vi.fn().mockResolvedValue(undefined), update: vi.fn().mockResolvedValue(undefined),
+        reply: vi.fn().mockResolvedValue(undefined), deferred: false, replied: false,
+      };
+      await handleLinkListColumnsSelectMenu(interaction as any, {} as any);
+      const payload = interaction.editReply.mock.calls[0]?.[0] as any;
+      return getInlineRows(String(payload.embeds[0].toJSON().description ?? ""))
+        .map((row) => getInlineRowSegments(row).cells.at(-1)?.trim());
+    };
+    try {
+      expect((await render())[0]).toBe("+");
+      ref.mockRejectedValue(new Error("native reference unavailable"));
+      expect((await render())[0]).toBe("\u2014");
+    } finally {
+      ref.mockRestore();
+    }
   });
 
   it("renders shared ACTUAL Compo indicators for linked and unlinked players and keeps Weight aligned", async () => {
