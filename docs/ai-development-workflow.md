@@ -22,6 +22,12 @@ Use one issue/PR for small work; independently scoped slices share a parent with
 - Code/schema/runtime/infrastructure merges require explicit owner approval after review and green exact-head required CI; recheck before merge. Never commit directly to dev/main. Docs-only PRs covering documentation, policy, roadmap, history and progress retain standing approval to merge to dev after exact diff, consistency, required CI, mergeability and review checks. No unrelated code tests for docs-only changes.
 - GitHub Issues is the backlog; ChatGPT may manage issue metadata under existing standing authorization. Preserve legacy FB identifiers, links and verified status; no duplicate backlog. See details for issue and checkpoint rules.
 
+### Parallel integration and merger handoff
+
+- **One related spec, one integration branch.** Use `/to-tickets` to identify dependencies. Give each ready ticket an isolated checkout/branch and use `/tdd` where applicable. One designated merger integrates passing slices serially onto the shared feature integration branch as they finish, so dependent tickets can start against the latest integrated work. Review the combined result with `/code-review` and publish one PR to protected `dev`. Do not push directly to `dev`.
+- **Independent fixes stay independent.** Publish and land each ready standalone PR promptly through its ordinary `dev` review and checks. If several compatible, already-open PRs are backed up, the merger can combine signed-off heads in one integration PR. Preserve their commit ancestry, review and verify the exact combined result against current `dev`, and let the required CI run once on that combined candidate rather than refreshing every unchanged source PR. A revised source or conflict resolution needs review of what changed. This is backlog recovery, not the default for unrelated work.
+- **One coordinator/merger per active queue.** Keep the same session while the work is in flight; hand off through the [merger checkpoint](ai-development-details.md#merger-handoff-checkpoint) if it cannot continue. Record specific blockers and move on with independent ready work. Use GitHub native auto-merge only within the approval for that exact candidate and with existing required checks and protections intact. A changed head or base needs revalidation; never bypass a failing gate or promote/deploy as part of this role.
+
 ## 3. Verification and completion
 
 ### Evidence-driven completion
