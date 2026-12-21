@@ -28,6 +28,7 @@ import { todoLastViewedTypeService } from "../services/TodoLastViewedTypeService
 import { todoUserUsageService } from "../services/TodoUserUsageService";
 
 const TODO_PAGE_BUTTON_PREFIX = "todo-page";
+const TODO_ACCOUNTS_CONTEXT = "accounts";
 const TODO_REFRESH_BUTTON_PREFIX = "todo-refresh";
 const TODO_EMBED_COLOR_DEFAULT = 0x5865f2;
 const TODO_EMBED_COLOR_INCOMPLETE = 0xed4245;
@@ -47,6 +48,7 @@ type TodoButtonScope = {
   guildScopeId: string;
   requesterUserId: string;
   targetUserId: string;
+  fromAccounts?: boolean;
 };
 
 type ParsedTodoButtonScope = {
@@ -54,6 +56,7 @@ type ParsedTodoButtonScope = {
   requesterUserId: string;
   targetUserId: string;
   type: TodoType;
+  fromAccounts?: boolean;
 };
 
 type TodoRenderResult =
@@ -246,7 +249,7 @@ export function buildTodoPageButtonCustomId(
     return `${TODO_PAGE_BUTTON_PREFIX}:${userId}:${type}`;
   }
   const guildScopeId = resolveTodoGuildScopeId(inputOrUserId.guildScopeId);
-  return `${TODO_PAGE_BUTTON_PREFIX}:${guildScopeId}:${inputOrUserId.requesterUserId}:${inputOrUserId.targetUserId}:${normalizeTodoType(inputOrUserId.type)}`;
+  return `${TODO_PAGE_BUTTON_PREFIX}:${guildScopeId}:${inputOrUserId.requesterUserId}:${inputOrUserId.targetUserId}:${normalizeTodoType(inputOrUserId.type)}${inputOrUserId.fromAccounts ? ":accounts" : ""}`;
 }
 
 /** Purpose: build one stable todo-refresh button custom-id for targeted snapshot rebuild. */
@@ -254,7 +257,7 @@ export function buildTodoRefreshButtonCustomId(
   input: TodoButtonScope & { type: TodoType },
 ): string {
   const guildScopeId = resolveTodoGuildScopeId(input.guildScopeId);
-  return `${TODO_REFRESH_BUTTON_PREFIX}:${guildScopeId}:${input.requesterUserId}:${input.targetUserId}:${normalizeTodoType(input.type)}`;
+  return `${TODO_REFRESH_BUTTON_PREFIX}:${guildScopeId}:${input.requesterUserId}:${input.targetUserId}:${normalizeTodoType(input.type)}${input.fromAccounts ? ":accounts" : ""}`;
 }
 
 /** Purpose: guard whether a button custom-id belongs to `/todo` paging. */
@@ -285,10 +288,14 @@ export async function openSelfTodoFromAccounts(input: {
     guildScopeId: resolveTodoGuildScopeId(interaction.guildId),
     requesterUserId: interaction.user.id,
     targetUserId: input.targetDiscordUserId,
+    fromAccounts: true,
   };
   const result = await buildTodoRenderResult({ cocService: input.cocService, selectedType, scope });
   if (!result.ok) {
-    await interaction.editReply(result.message);
+    await interaction.editReply({
+      content: result.message,
+      components: [buildTodoAccountsBackRow(scope)],
+    });
     return;
   }
   await interaction.editReply(result.payload);
@@ -312,7 +319,8 @@ function parseTodoPageButtonCustomId(
     };
   }
 
-  if (parts.length !== 5) return null;
+  const fromAccounts = parts.length === 6 && parts[5] === TODO_ACCOUNTS_CONTEXT;
+  if (parts.length !== 5 && !fromAccounts) return null;
   const guildScopeId = resolveTodoGuildScopeId(parts[1]);
   const requesterUserId = parts[2]?.trim() ?? "";
   const targetUserId = parts[3]?.trim() ?? "";
@@ -322,6 +330,7 @@ function parseTodoPageButtonCustomId(
     requesterUserId,
     targetUserId,
     type: normalizeTodoType(parts[4]),
+    fromAccounts,
   };
 }
 
@@ -330,7 +339,8 @@ function parseTodoRefreshButtonCustomId(
   customId: string,
 ): ParsedTodoButtonScope | null {
   const parts = String(customId ?? "").split(":");
-  if (parts.length !== 5 || parts[0] !== TODO_REFRESH_BUTTON_PREFIX) return null;
+  const fromAccounts = parts.length === 6 && parts[5] === TODO_ACCOUNTS_CONTEXT;
+  if ((parts.length !== 5 && !fromAccounts) || parts[0] !== TODO_REFRESH_BUTTON_PREFIX) return null;
   const guildScopeId = resolveTodoGuildScopeId(parts[1]);
   const requesterUserId = parts[2]?.trim() ?? "";
   const targetUserId = parts[3]?.trim() ?? "";
@@ -340,7 +350,19 @@ function parseTodoRefreshButtonCustomId(
     requesterUserId,
     targetUserId,
     type: normalizeTodoType(parts[4]),
+    fromAccounts,
   };
+}
+
+/** Close the private panel; the original Accounts message was never replaced. */
+function buildTodoAccountsBackRow(scope: TodoButtonScope, disabled = false): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${TODO_PAGE_BUTTON_PREFIX}:${scope.guildScopeId}:${scope.requesterUserId}:${scope.targetUserId}:back:${TODO_ACCOUNTS_CONTEXT}`)
+      .setLabel("Back to Accounts")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled),
+  );
 }
 
 /** Purpose: build todo page-switch buttons with active page highlight. */
@@ -356,6 +378,7 @@ function buildTodoComponentRows(
           guildScopeId: scope.guildScopeId,
           requesterUserId: scope.requesterUserId,
           targetUserId: scope.targetUserId,
+          fromAccounts: scope.fromAccounts,
           type,
         }),
       )
@@ -368,6 +391,7 @@ function buildTodoComponentRows(
         guildScopeId: scope.guildScopeId,
         requesterUserId: scope.requesterUserId,
         targetUserId: scope.targetUserId,
+        fromAccounts: scope.fromAccounts,
         type: activeType,
       }),
     )
@@ -384,6 +408,7 @@ function buildTodoComponentRows(
   return [
     new ActionRowBuilder<ButtonBuilder>().addComponents(pagingButtons),
     new ActionRowBuilder<ButtonBuilder>().addComponents(refreshButton),
+    ...(scope.fromAccounts ? [buildTodoAccountsBackRow(scope, options?.refreshing)] : []),
   ];
 }
 
@@ -464,7 +489,8 @@ export async function handleTodoPageButtonInteraction(
     return;
   }
 
-  if (interaction.user.id !== parsed.requesterUserId) {
+  if (interaction.user.id !== parsed.requesterUserId ||
+      (parsed.fromAccounts && parsed.requesterUserId !== parsed.targetUserId)) {
     await interaction.reply({
       ephemeral: true,
       content: "Only the command requester can use this button.",
@@ -472,20 +498,28 @@ export async function handleTodoPageButtonInteraction(
     return;
   }
 
-  const result = await buildTodoRenderResult({
-    cocService,
-    selectedType: parsed.type,
-    scope: {
-      guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
-      requesterUserId: parsed.requesterUserId,
-      targetUserId: parsed.targetUserId,
-    },
-  });
+  const scope = {
+    guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
+    requesterUserId: parsed.requesterUserId,
+    targetUserId: parsed.targetUserId,
+    fromAccounts: parsed.fromAccounts,
+  };
+  if (scope.fromAccounts && interaction.customId.split(":")[4] === "back") {
+    if (todoRefreshInFlightByMessageId.has(interaction.message.id)) {
+      await interaction.reply({ ephemeral: true, content: "Wait for the To-do refresh to finish, then try Back again." });
+      return;
+    }
+    await interaction.deferUpdate();
+    await interaction.deleteReply();
+    return;
+  }
+
+  const result = await buildTodoRenderResult({ cocService, selectedType: parsed.type, scope });
   if (!result.ok) {
     await interaction.update({
       content: result.message,
       embeds: [],
-      components: [],
+      components: scope.fromAccounts ? [buildTodoAccountsBackRow(scope)] : [],
     });
     return;
   }
@@ -517,7 +551,8 @@ export async function handleTodoRefreshButtonInteraction(
     return;
   }
 
-  if (interaction.user.id !== parsed.requesterUserId) {
+  if (interaction.user.id !== parsed.requesterUserId ||
+      (parsed.fromAccounts && parsed.requesterUserId !== parsed.targetUserId)) {
     await interaction.reply({
       ephemeral: true,
       content: "Only the command requester can use this button.",
@@ -525,6 +560,12 @@ export async function handleTodoRefreshButtonInteraction(
     return;
   }
 
+  const scope = {
+    guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
+    requesterUserId: parsed.requesterUserId,
+    targetUserId: parsed.targetUserId,
+    fromAccounts: parsed.fromAccounts,
+  };
   const messageId = String(interaction.message?.id ?? "");
   if (messageId && todoRefreshInFlightByMessageId.has(messageId)) {
     await interaction.reply({
@@ -540,11 +581,7 @@ export async function handleTodoRefreshButtonInteraction(
 
   await interaction.update({
     components: buildTodoComponentRows(
-      {
-        guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
-        requesterUserId: parsed.requesterUserId,
-        targetUserId: parsed.targetUserId,
-      },
+      scope,
       parsed.type,
       { refreshing: true },
     ),
@@ -561,17 +598,13 @@ export async function handleTodoRefreshButtonInteraction(
     const result = await buildTodoRenderResult({
       cocService,
       selectedType: parsed.type,
-      scope: {
-        guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
-        requesterUserId: parsed.requesterUserId,
-        targetUserId: parsed.targetUserId,
-      },
+      scope: scope,
     });
     if (!result.ok) {
       await interaction.editReply({
         content: result.message,
         embeds: [],
-        components: [],
+        components: scope.fromAccounts ? [buildTodoAccountsBackRow(scope)] : [],
       });
       return;
     }
@@ -592,11 +625,7 @@ export async function handleTodoRefreshButtonInteraction(
     const restoreResult = await buildTodoRenderResult({
       cocService,
       selectedType: parsed.type,
-      scope: {
-        guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
-        requesterUserId: parsed.requesterUserId,
-        targetUserId: parsed.targetUserId,
-      },
+      scope: scope,
     });
     if (restoreResult.ok) {
       await interaction.editReply({
@@ -606,11 +635,7 @@ export async function handleTodoRefreshButtonInteraction(
     } else {
       await interaction.editReply({
         components: buildTodoComponentRows(
-          {
-            guildScopeId: parsed.guildScopeId || resolveTodoGuildScopeId(interaction.guildId),
-            requesterUserId: parsed.requesterUserId,
-            targetUserId: parsed.targetUserId,
-          },
+          scope,
           parsed.type,
         ),
       });
