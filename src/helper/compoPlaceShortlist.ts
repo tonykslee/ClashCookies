@@ -1,6 +1,6 @@
 import { escapeMarkdown } from "discord.js";
 import { compoPlacementConfidence, type CompoPlacementClan } from "./compoPlacement";
-import type { CompoPlaceField } from "./compoPlaceRender";
+import { describePlacementUnknownReason, type CompoPlaceField } from "./compoPlaceRender";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, classifyCompoWeight } from "./compoWeightScheme";
 import type { CompoReplacementCandidate } from "../services/CompoReplacementService";
 
@@ -69,6 +69,23 @@ function scoreChange(before: number, after: number): string {
   return after >= before * 0.9 ? "slightly lower fit" : "lower fit";
 }
 
+/** Explain the first observed blocker without claiming that resolving it guarantees a fit. */
+function openingNeedsReview(clan: CompoPlacementClan, target: number | null | undefined, projected: number | null): string {
+  if (clan.membership !== "confirmed") return "Refresh Data to confirm the roster";
+  if (clan.verdict === "unknown") {
+    return describePlacementUnknownReason(clan) ?? "fit could not be checked; review details";
+  }
+  if (clan.basis === "conditional") return "verify the weights used for this estimate";
+  if (clan.returners?.openSlotsAfterReturn === 0) return "CWL returners may take the remaining spots";
+  if (clan.unverifiedAbsentees !== 0) return "confirm who is coming back from CWL";
+  if (clan.returners?.fit?.basis === "conditional") return "verify the CWL returners' weights";
+  if (clan.returners?.fit?.fits === false) return "fit drops if CWL returners come back";
+  if (clan.returners && !clan.returners.fit) return "fit could not be checked with CWL returners";
+  if (target == null) return "no reliable target for this band";
+  if (projected === null) return "verify the current weight-band count";
+  return "fit could not be checked; review details";
+}
+
 /** Present the strongest stage first and keep identities private; the full explorer owns overflow. */
 export function buildActionableCompoPlaceFields(input: {
   clans: readonly CompoPlacementClan[];
@@ -100,7 +117,7 @@ export function buildActionableCompoPlaceFields(input: {
           lines: [`**${label}** · ${clan.vacancyCount} open · ${bucket} ${projected}/${target} · ${scoreChange(clan.vacancy.beforeScore, clan.vacancy.afterScore)}`] });
       } else {
         const reason = target != null && projected != null && projected > target + 1 ? `${bucket} would be ${projected}/${target}`
-          : "fit unconfirmed";
+          : openingNeedsReview(clan, target, projected);
         unconfirmed.push(`**${label}** · ${clan.vacancyCount} open · ${reason}`);
       }
       continue;

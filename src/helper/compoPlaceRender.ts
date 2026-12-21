@@ -6,7 +6,6 @@
 import type {
   CompoPlacementClan,
   CompoPlacementReturners,
-  CompoPlacementUnknownReason,
 } from "./compoPlacement";
 import { compoPlacementConfidence } from "./compoPlacement";
 import { referenceProblem } from "./compoAdviceRender";
@@ -97,8 +96,9 @@ function replacementLine(clan: CompoPlacementClan, label: string): string {
   ].join(" · ");
 }
 
-function unknownReason(clan: CompoPlacementClan, reason: CompoPlacementUnknownReason): string {
-  switch (reason) {
+export function describePlacementUnknownReason(clan: CompoPlacementClan): string | null {
+  if (clan.verdict !== "unknown") return null;
+  switch (clan.reason) {
     case "membership_unconfirmed":
       return `member list not proven current (${clan.membership})`;
     case "unknown_weight":
@@ -115,9 +115,20 @@ function unknownReason(clan: CompoPlacementClan, reason: CompoPlacementUnknownRe
     case "no_scorable_completion":
       return "no comparable completion could be built";
     case "simulation_unavailable":
-      return "not every swap could be simulated";
+      return clan.availability === "vacancy" ? "could not simulate adding this player" : "not every swap could be simulated";
+    case "reference_expired":
+      return "the composition reference is expired";
+    case "invalid_scoring_policy":
+    case "invalid_reference_population":
+    case "reference_scheme_incompatible":
+    case "reference_unavailable":
+      return "the composition reference is unavailable";
+    case "conflicting_weight_keys":
+      return "conflicting weight records need checking";
+    case "unsupported_incoming_weight":
+      return "the incoming weight is outside supported ranges";
     default:
-      return `cannot be compared (\`${reason}\`)`;
+      return null;
   }
 }
 
@@ -189,7 +200,7 @@ export function buildCompoPlaceFields(input: {
     "Not evaluated",
     result.clans.flatMap((clan) =>
       clan.verdict === "unknown"
-        ? [`${label(clan)}${clan.vacancyCount ? ` — ${clan.vacancyCount} open` : ""} — ${unknownReason(clan, clan.reason)}`]
+        ? [`${label(clan)}${clan.vacancyCount ? ` — ${clan.vacancyCount} open` : ""} — ${describePlacementUnknownReason(clan) ?? `cannot be compared (\`${clan.reason}\`)`}`]
         : [],
     ),
   );

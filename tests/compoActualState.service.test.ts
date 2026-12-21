@@ -408,7 +408,7 @@ describe("CompoActualStateService", () => {
     expect(shortlist?.fields).toEqual([
       expect.objectContaining({ name: "Other openings", value: expect.stringContaining("49 open") }),
     ]);
-    expect(shortlist?.fields?.[0]?.value).toContain("fit unconfirmed");
+    expect(shortlist?.fields?.[0]?.value).toContain("confirm who is coming back from CWL");
     expect(details.flatMap((page) => page.fields ?? [])).toContainEqual(
       expect.objectContaining({ name: "Factual observations", value: expect.stringContaining("observed 1 TH15") }),
     );
