@@ -1225,6 +1225,7 @@ function buildRaidDefenseSectionLines(
 }
 
 type RaidDashboardSeasonSnapshot = {
+  capturedAt: Date | null;
   activeSeason: ClanCapitalRaidSeason | null;
   historyStatus: RaidDashboardHistoryStatus;
   attackSections: RaidDashboardAttackSection[];
@@ -1237,6 +1238,7 @@ function emptyRaidDashboardSeasonSnapshot(
 ): RaidDashboardSeasonSnapshot {
   return {
     activeSeason: null,
+    capturedAt: null,
     historyStatus,
     attackSections: [],
     defenseSections: [],
@@ -1251,6 +1253,7 @@ function emptyRaidDashboardSeasonSnapshot(
 
 type RaidDashboardSeasonHistoryResult = {
   seasons: ClanCapitalRaidSeason[];
+  capturedAt?: Date;
   status: RaidDashboardHistoryStatus;
   failureCategory?: string;
   failureCode?: string;
@@ -1295,6 +1298,7 @@ async function loadRaidDashboardSeasonHistory(input: {
     }
     return {
       seasons,
+      capturedAt: new Date(),
       status: seasons.length > 0 ? "available" : "empty",
     };
   } catch (error) {
@@ -1311,9 +1315,11 @@ async function loadRaidDashboardSeasonSnapshot(input: {
   clanTag: string;
   nowMs: number;
   season?: ClanCapitalRaidSeason | null;
+  capturedAt?: Date | null;
   historyStatus?: RaidDashboardHistoryStatus;
 }): Promise<RaidDashboardSeasonSnapshot> {
   let activeSeason = input.season;
+  let capturedAt = input.capturedAt ?? null;
   let historyStatus = input.historyStatus ?? (activeSeason ? "available" : "empty");
   if (activeSeason === undefined) {
     const history = await loadRaidDashboardSeasonHistory({
@@ -1325,6 +1331,7 @@ async function loadRaidDashboardSeasonSnapshot(input: {
       seasons: history.seasons,
       nowMs: input.nowMs,
     });
+    capturedAt = history.capturedAt ?? null;
     historyStatus = history.status === "failed" ? "failed" : activeSeason ? "available" : "empty";
   }
   if (!activeSeason) {
@@ -1355,6 +1362,7 @@ async function loadRaidDashboardSeasonSnapshot(input: {
 
   return {
     activeSeason,
+    capturedAt,
     historyStatus: "available",
     attackSections,
     defenseSections,
@@ -1916,6 +1924,7 @@ function getRaidDashboardRowsFromSourceRows(input: {
   nowMs?: number;
   selectedSeasonsByTag?: ReadonlyMap<string, ClanCapitalRaidSeason | null>;
   historyStatusesByTag?: ReadonlyMap<string, RaidDashboardHistoryStatus>;
+  captureTimesByTag?: ReadonlyMap<string, Date>;
 }): Promise<RaidDashboardClanRow[]> {
   return loadRaidDashboardRowsFromSourceRows(input);
 }
@@ -1928,6 +1937,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
   nowMs?: number;
   selectedSeasonsByTag?: ReadonlyMap<string, ClanCapitalRaidSeason | null>;
   historyStatusesByTag?: ReadonlyMap<string, RaidDashboardHistoryStatus>;
+  captureTimesByTag?: ReadonlyMap<string, Date>;
 }): Promise<RaidDashboardClanRow[]> {
   const tracked = input.sourceRows;
   if (tracked.length <= 0) {
@@ -1947,6 +1957,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
         clanTag: row.clanTag,
         nowMs,
         season: hasSelectedSeasons ? input.selectedSeasonsByTag?.get(normalizedTag) ?? null : undefined,
+        capturedAt: input.captureTimesByTag?.get(normalizedTag) ?? null,
         historyStatus: hasSelectedSeasons
           ? input.historyStatusesByTag?.get(normalizedTag) ?? "empty"
           : undefined,
@@ -2013,6 +2024,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
   const rows = tracked.map((row, index) => {
     const snapshot = snapshots[index]?.[1] ?? {
       activeSeason: null,
+      capturedAt: null,
       historyStatus: "empty",
       attackSections: [],
       defenseSections: [],
@@ -2028,9 +2040,11 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
       : null;
     // Final evidence comes only from an ended-season payload; the clock alone never makes it final.
     const seasonFinal = isRaidSeasonFinalized(snapshot.activeSeason);
+    const capturedAt = snapshot.capturedAt;
     if (
       input.guildId &&
       activeSeasonStartMs !== null &&
+      capturedAt !== null &&
       (seasonFinal || isRaidDashboardSeasonActiveAt(snapshot.activeSeason, nowMs)) &&
       snapshot.attackSections.length > 0
     ) {
@@ -2040,7 +2054,8 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
           sourceClanTag: row.clanTag,
           raidSeasonStartTime: new Date(activeSeasonStartMs),
           attackSections: snapshot.attackSections,
-          observedAt: new Date(nowMs),
+          observedAt: capturedAt,
+          recordFirstSeen: !seasonFinal && isRaidDashboardSeasonActiveAt(snapshot.activeSeason, capturedAt.getTime()),
           final: seasonFinal,
         }).catch((error) => {
           console.warn(
@@ -2049,7 +2064,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
         }),
       );
     }
-    if (input.guildId && activeSeasonStartMs !== null && snapshot.activeSeason) {
+    if (input.guildId && activeSeasonStartMs !== null && snapshot.activeSeason && capturedAt !== null) {
       // Per-member attacks and Capital Gold from the season payload already loaded above. An ended
       // payload is stored as final evidence; anything else is stored as a partial capture.
       const activeSeasonEndMs = snapshot.activeSeason.endTime
@@ -2062,7 +2077,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
           raidSeasonStartTime: new Date(activeSeasonStartMs),
           raidSeasonEndTime: activeSeasonEndMs === null ? null : new Date(activeSeasonEndMs),
           season: snapshot.activeSeason,
-          observedAt: new Date(nowMs),
+          observedAt: capturedAt,
           final: seasonFinal,
         }).catch((error) => {
           console.warn(
@@ -2361,8 +2376,10 @@ export async function loadRaidDashboardOverviewForSource(input: {
     : latestRaidSeasonStartTimeMs;
   const selectedSeasonsByTag = new Map<string, ClanCapitalRaidSeason | null>();
   const historyStatusesByTag = new Map<string, RaidDashboardHistoryStatus>();
+  const captureTimesByTag = new Map<string, Date>();
   for (const [tag, history] of seasonHistoriesByTag) {
     const seasons = history.seasons;
+    if (history.capturedAt) captureTimesByTag.set(tag, history.capturedAt);
     selectedSeasonsByTag.set(
       tag,
       selectedRaidSeasonStartTimeMs === null
@@ -2396,6 +2413,7 @@ export async function loadRaidDashboardOverviewForSource(input: {
     nowMs,
     selectedSeasonsByTag,
     historyStatusesByTag,
+    captureTimesByTag,
   });
   console.info(
     `[raids-overview] event=complete source=${sourceInput.source} clans=${sourceInput.sourceRows.length} api_requests=${sourceInput.sourceRows.length} histories_success=${availableHistoryCount} histories_empty=${emptyHistoryCount} histories_failed=${failedHistoryCount} failure_codes=${historyFailureCodes} failure_categories=${historyFailureCategories} timeout_failures=${historyTimeoutCount} selected_weekend=${selectedRaidSeasonStartTimeMs ?? "none"} rows=${rows.length}`,

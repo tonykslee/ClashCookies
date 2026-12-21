@@ -21,21 +21,7 @@ case "$current_branch" in
     ;;
 esac
 
-merge_head_file="$(git rev-parse --git-path MERGE_HEAD 2>/dev/null || true)"
-if [ -f "$merge_head_file" ]; then
-  merge_heads="$(sed '/^[[:space:]]*$/d' "$merge_head_file")"
-  merge_head_count="$(printf '%s\n' "$merge_heads" | sed '/^[[:space:]]*$/d' | wc -l | tr -d ' ')"
-  current_dev="$(git rev-parse --verify origin/dev^{commit} 2>/dev/null || true)"
-
-  # A merge commit from the exact current origin/dev is the one safe way to
-  # complete a stale branch's synchronization without recursively blocking it.
-  if [ "$merge_head_count" = '1' ] && [ "$merge_heads" = "$current_dev" ]; then
-    echo "✅ Legitimate merge from current origin/dev; freshness guard passed."
-    exit 0
-  fi
-
-  fail "An in-progress merge is only allowed when its single merge head is the current origin/dev."
-fi
-
+# Branch freshness is enforced by scripts/commit-feature.sh at publication.
+# Feature and integration branches may merge one another during parallel work.
 echo "✅ Local commit guards passed."
 exit 0

@@ -27,6 +27,7 @@ export type RaidHitEvidence = {
   districtFinalAttackCount: number | null;
   districtFinalDestructionPercent: number | null;
   districtFinalStars: number | null;
+  firstSeenAt?: Date | null;
   observedAt: Date;
   /** True only when captured from an ended-season payload. Never inferred from the clock. */
   evidenceFinal: boolean;
@@ -106,6 +107,7 @@ function dedupeHits(hits: RaidHitEvidence[]): RaidHitEvidence[] {
 }
 
 export type RaidDistrictAttackView = {
+  firstSeenAt?: Date | null;
   order: number;
   attackerTag: string;
   attackerName: string | null;
@@ -199,6 +201,7 @@ export function buildRaidDistrictState(rows: RaidHitEvidence[]): RaidDistrictSta
 
   const attacks: RaidDistrictAttackView[] = sorted.map((row) => ({
     order: row.attackOrder,
+    ...(row.firstSeenAt ? { firstSeenAt: row.firstSeenAt } : {}),
     attackerTag: normalizeEvidenceTag(row.attackerTag),
     attackerName: row.attackerName,
     destructionPercent: row.destructionPercent,
@@ -411,6 +414,7 @@ export function analyzeRaidWeekendDistricts(input: {
 // ---------------------------------------------------------------------------------------------
 
 export type RaidHistoryHitRow = {
+  firstSeenAt?: Date | null;
   raidSeasonStartTime: Date;
   clanTag: string;
   playerTag: string;
@@ -467,6 +471,7 @@ export function buildRaidHistoryHitRows(hits: RaidHitEvidence[]): RaidHistoryHit
       defenderName: hit.defenderName,
       districtName: hit.districtName,
       attackOrder: hit.attackOrder,
+      ...(hit.firstSeenAt ? { firstSeenAt: hit.firstSeenAt } : {}),
       stars: hit.stars,
       destructionPercent: hit.destructionPercent,
     }))

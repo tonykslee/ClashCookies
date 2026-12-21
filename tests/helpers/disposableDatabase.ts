@@ -14,7 +14,9 @@ export type DisposableDatabaseBase =
   | "player_link_ownership_test"
   | "player_link_import_test"
   | "base_swap_tracking_test"
-  | "base_contest_test";
+  | "raid_evidence_test"
+  | "base_contest_test"
+  | "dusk_rep_work_crediting_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export class UnsafeTestDatabaseError extends Error {

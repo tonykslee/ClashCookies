@@ -6,10 +6,16 @@ const store = vi.hoisted(() => ({ hits: [] as Row[], members: [] as Row[] }));
 const keyOf = (r: Row) => [r.defenderTag, r.districtName, r.attackOrder, r.attackerTag].join("|");
 
 const prismaMock = vi.hoisted(() => ({
+  $transaction: vi.fn(),
+  $executeRaw: vi.fn(),
   raidDistrictHitHistory: {
-    findMany: vi.fn(async () => store.hits),
+    findMany: vi.fn(async () => store.hits.slice()),
+    update: vi.fn(async (args) => {
+      const row = store.hits.find((hit) => hit.id === args.where.id);
+      if (row) Object.assign(row, args.data);
+    }),
     upsert: vi.fn(async (args: any) => {
-      const row = { ...args.create };
+      const row = { ...args.create, id: keyOf(args.create) };
       const i = store.hits.findIndex((h) => keyOf(h) === keyOf(row));
       if (i >= 0) store.hits[i] = row;
       else store.hits.push(row);
@@ -35,8 +41,8 @@ vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
 
 import { persistRaidDistrictHitHistoryFromAttackSections } from "../src/services/RaidDistrictHitHistoryService";
 import { persistRaidMemberWeekendRecords } from "../src/services/RaidMemberWeekendRecordService";
-import { analyzeRaidWeekendDistricts } from "../src/services/RaidReviewAnalysis";
-import { buildRaidWeekendReviewEmbed } from "../src/services/RaidReviewView";
+import { analyzeRaidWeekendDistricts, buildRaidHistoryHitRows } from "../src/services/RaidReviewAnalysis";
+import { buildRaidWeekendReviewEmbed, formatRaidHistoryHitLine } from "../src/services/RaidReviewView";
 
 const START = new Date("2026-12-11T07:00:00.000Z");
 const END = new Date("2026-12-14T07:00:00.000Z");
@@ -72,7 +78,7 @@ function sections(attacks: Array<[string, number]>) {
   ];
 }
 
-const persistHits = (attacks: Array<[string, number]>, observedAt: Date, final?: boolean) =>
+const persistHits = (attacks: Array<[string, number]>, observedAt: Date, final?: boolean, recordFirstSeen = false) =>
   persistRaidDistrictHitHistoryFromAttackSections({
     guildId: "guild-1",
     sourceClanTag: "2QG2C08UP",
@@ -80,6 +86,7 @@ const persistHits = (attacks: Array<[string, number]>, observedAt: Date, final?:
     attackSections: sections(attacks) as any,
     observedAt,
     final,
+    recordFirstSeen,
   });
 
 function review() {
@@ -92,6 +99,44 @@ describe("final raid evidence persistence", () => {
     store.hits = [];
     store.members = [];
     vi.clearAllMocks();
+    prismaMock.$transaction.mockImplementation(async (work) => work(prismaMock));
+    prismaMock.$executeRaw.mockResolvedValue(0);
+  });
+
+  it("keeps first-seen only for the same proven hit and never invents historical time", async () => {
+    const alpha = "PYPYQ0R2";
+    const bravo = "2YL8R0QP";
+    const charlie = "2QG2C08UP";
+    await persistHits([[alpha, 25], [bravo, 45]], T_PARTIAL, false, true);
+    await persistHits([[charlie, 10], [bravo, 45], [alpha, 100]], T_FINAL, true);
+    const history = buildRaidHistoryHitRows(store.hits as any);
+    const labels = { clanName: (tag: string) => tag, accountName: (tag: string) => tag };
+    const retained = history.find((hit) => hit.playerTag === bravo)!;
+    expect(retained.firstSeenAt).toEqual(T_PARTIAL);
+    expect(formatRaidHistoryHitLine(retained, labels)).toContain(`First seen: <t:${T_PARTIAL.getTime() / 1000}:f>`);
+    for (const hit of history.filter((row) => row.playerTag !== bravo)) {
+      expect(formatRaidHistoryHitLine(hit, labels)).toContain("First seen: Not recorded");
+    }
+  });
+
+  it("uses earlier trusted sighting time without replacing newer hit metadata", async () => {
+    await persistHits([["PYPYQ0R2", 45]], new Date(T_PARTIAL.getTime() + 60000), false, true);
+    await persistHits([["PYPYQ0R2", 45]], T_PARTIAL, false, true);
+    expect(store.hits[0]?.firstSeenAt).toEqual(T_PARTIAL);
+    expect(store.hits[0]?.observedAt).toEqual(new Date(T_PARTIAL.getTime() + 60000));
+    expect(prismaMock.raidDistrictHitHistory.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not assign first-seen to indistinguishable hits", async () => {
+    await persistHits([["PYPYQ0R2", 45], ["PYPYQ0R2", 45]], T_PARTIAL, false, true);
+    expect(store.hits.map((hit) => hit.firstSeenAt)).toEqual([null, null]);
+  });
+
+  it("the authoritative final view beats a partial even with an earlier capture time", async () => {
+    await persistHits([["PYPYQ0R2", 45]], T_REPLAY);
+    await persistHits([["PYPYQ0R2", 45], ["2YL8R0QP", 100]], T_FINAL, true);
+    expect(store.hits).toHaveLength(2);
+    expect(store.hits.every((hit) => hit.evidenceFinal)).toBe(true);
   });
 
   it("keeps a partial last snapshot partial and reports an unknown outcome", async () => {

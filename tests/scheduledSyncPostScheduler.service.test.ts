@@ -11,7 +11,6 @@ import {
 } from "../src/services/ScheduledSyncPostService";
 import {
   scheduledSyncReadinessPublisherService,
-  SyncTimePostPublishError,
 } from "../src/services/SyncTimePostPublisherService";
 
 const mirrorModeMock = vi.hoisted(() => vi.fn(() => false));
@@ -32,21 +31,6 @@ vi.mock("../src/helper/dozzleLogger", () => ({
     write: vi.fn(),
   },
 }));
-
-function makeChannel() {
-  return {
-    id: "channel-1",
-    isTextBased: () => true,
-    permissionsFor: vi.fn().mockReturnValue({
-      has: vi.fn().mockReturnValue(true),
-    }),
-    messages: {
-      fetch: vi.fn(),
-      fetchPinned: vi.fn().mockResolvedValue(new Map()),
-    },
-    send: vi.fn(),
-  };
-}
 
 describe("ScheduledSyncPostSchedulerService", () => {
   let statusService: {
@@ -106,7 +90,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
     expect(syncService.runCycle).not.toHaveBeenCalled();
   });
 
-  it("captures sync boundaries before readiness publication work", async () => {
+  it("captures sync boundaries even when scheduled readiness dispatch is disabled", async () => {
     const order: string[] = [];
     const syncService = {
       runCycle: vi.fn().mockImplementation(async () => {
@@ -132,7 +116,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
     await scheduler.runCycle(new Date("2026-06-15T23:00:00.000Z").getTime());
 
     expect(syncService.runCycle).toHaveBeenCalledWith();
-    expect(order).toEqual(["sync", "expired"]);
+    expect(order).toEqual(["sync"]);
   });
 
   it("runs Home reconciliation after capture and isolates retrospective failure", async () => {
@@ -164,7 +148,7 @@ describe("ScheduledSyncPostSchedulerService", () => {
     await scheduler.runCycle(new Date("2026-06-15T23:00:00.000Z").getTime());
 
     expect(autoPostService.runCycle).toHaveBeenCalledTimes(1);
-    expect(order).toEqual(["sync", "home", "retrospective", "expired"]);
+    expect(order).toEqual(["sync", "home", "retrospective"]);
     expect(dozzleLogMock.error).toHaveBeenCalledWith(expect.stringContaining("sync_retrospective_auto_post_cycle_failed"));
   });
 
@@ -191,235 +175,27 @@ describe("ScheduledSyncPostSchedulerService", () => {
     expect(dozzleLogMock.error).toHaveBeenCalledWith(expect.stringContaining("home_away_sync_alert_cycle_failed"));
   });
 
-  it("claims and publishes one due schedule", async () => {
+  it("leaves due and previously claimed readiness rows intact, without dispatching at T-2h", async () => {
+    const fetch = vi.fn();
+    const syncService = { runCycle: vi.fn().mockResolvedValue(undefined) };
     const scheduler = new ScheduledSyncPostSchedulerService(
-      {
-        user: { id: "bot-1" },
-        guilds: {
-          fetch: vi.fn().mockResolvedValue({
-            id: "guild-1",
-            channels: {
-              fetch: vi.fn().mockResolvedValue(makeChannel()),
-            },
-          }),
-        },
-      } as any,
-      15_000,
-      statusService as any,
-      undefined,
-      autoPostService as any,
-      homeService as any,
-      homeAwayService as any,
+      { guilds: { fetch } } as unknown as Client, 15_000, statusService as any,
+      syncService as any, autoPostService as any, homeService as any, homeAwayService as any,
       { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
     );
-
-    const dueRow = {
-      id: "schedule-1",
-      guildId: "guild-1",
-      channelId: "channel-1",
-      roleId: "role-1",
-      syncTime: new Date("2026-06-16T01:30:00.000Z"),
-      publishAt: new Date("2026-06-15T23:30:00.000Z"),
-      createdByUserId: "user-1",
-      timezone: "America/Chicago",
-      status: SCHEDULED_SYNC_POST_STATUS.PENDING,
-      claimToken: null,
-      claimedAt: null,
-      publishedMessageId: null,
-      publishedAt: null,
-      attemptCount: 0,
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      failureReason: null,
-      failureCode: null,
-      createdAt: new Date("2026-06-10T00:00:00.000Z"),
-      updatedAt: new Date("2026-06-10T00:00:00.000Z"),
-    };
-    const claimedRow = {
-      ...dueRow,
-      status: SCHEDULED_SYNC_POST_STATUS.CLAIMED,
-      claimToken: "claim-token-1",
-      claimedAt: new Date("2026-06-15T23:00:00.000Z"),
-      lastAttemptAt: new Date("2026-06-15T23:00:00.000Z"),
-      attemptCount: 1,
-    };
-    const publisherSpy = vi
-      .spyOn(scheduledSyncReadinessPublisherService, "publishScheduledSyncReadinessPost")
-      .mockResolvedValue({
-        messageId: "message-1",
-        channelId: "channel-1",
-        trackedClanCount: 2,
-        sentNewMessage: true,
-        usedFallbackRender: false,
-        publicationMode: "scheduled",
-      });
-    const serviceSpy = vi
-      .spyOn(scheduledSyncPostService, "findExpiredScheduledSyncPosts")
-      .mockResolvedValue([]);
-    const dueSpy = vi
-      .spyOn(scheduledSyncPostService, "findDueScheduledSyncPosts")
-      .mockResolvedValue([dueRow as any]);
-    const claimSpy = vi
-      .spyOn(scheduledSyncPostService, "tryClaimScheduledSyncPost")
-      .mockResolvedValue({
-        claimed: true,
-        claimToken: "claim-token-1",
-        reason: "claimed",
-        schedule: claimedRow as any,
-      });
-    const counts = await scheduler.runCycle(new Date("2026-06-15T23:00:00.000Z").getTime());
-
-    expect(serviceSpy).toHaveBeenCalledTimes(1);
-    expect(dueSpy).toHaveBeenCalledTimes(1);
-    expect(claimSpy).toHaveBeenCalledTimes(1);
-    expect(publisherSpy).toHaveBeenCalledTimes(1);
-    expect(counts.published).toBe(1);
-  });
-
-  it("retries a retryable publish failure", async () => {
-    const scheduler = new ScheduledSyncPostSchedulerService(
-      {
-        user: { id: "bot-1" },
-        guilds: {
-          fetch: vi.fn().mockResolvedValue({
-            id: "guild-1",
-            channels: {
-              fetch: vi.fn().mockResolvedValue(makeChannel()),
-            },
-          }),
-        },
-      } as any,
-      15_000,
-      statusService as any,
-      undefined,
-      autoPostService as any,
-      homeService as any,
-      homeAwayService as any,
-      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
-    );
-
-    const dueRow = {
-      id: "schedule-1",
-      guildId: "guild-1",
-      channelId: "channel-1",
-      roleId: "role-1",
-      syncTime: new Date("2026-06-16T01:30:00.000Z"),
-      publishAt: new Date("2026-06-15T23:30:00.000Z"),
-      createdByUserId: "user-1",
-      timezone: "America/Chicago",
-      status: SCHEDULED_SYNC_POST_STATUS.PENDING,
-      claimToken: null,
-      claimedAt: null,
-      publishedMessageId: null,
-      publishedAt: null,
-      attemptCount: 0,
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      failureReason: null,
-      failureCode: null,
-      createdAt: new Date("2026-06-10T00:00:00.000Z"),
-      updatedAt: new Date("2026-06-10T00:00:00.000Z"),
-    };
-
-    vi.spyOn(scheduledSyncPostService, "findExpiredScheduledSyncPosts").mockResolvedValue([]);
-    vi.spyOn(scheduledSyncPostService, "findDueScheduledSyncPosts").mockResolvedValue([dueRow as any]);
-    vi.spyOn(scheduledSyncPostService, "tryClaimScheduledSyncPost").mockResolvedValue({
-      claimed: true,
-      claimToken: "claim-token-1",
-      reason: "claimed",
-      schedule: {
-        ...dueRow,
-        status: SCHEDULED_SYNC_POST_STATUS.CLAIMED,
-        claimToken: "claim-token-1",
-        claimedAt: new Date("2026-06-15T23:00:00.000Z"),
-        lastAttemptAt: new Date("2026-06-15T23:00:00.000Z"),
-        attemptCount: 1,
-      } as any,
-    });
-    const retrySpy = vi.spyOn(scheduledSyncPostService, "markRetryScheduled").mockResolvedValue({
-      ...dueRow,
-      status: SCHEDULED_SYNC_POST_STATUS.PENDING,
-    } as any);
-    const failedSpy = vi.spyOn(scheduledSyncPostService, "markFailed").mockResolvedValue(null);
-    vi.spyOn(scheduledSyncReadinessPublisherService, "publishScheduledSyncReadinessPost").mockRejectedValue(
-      new SyncTimePostPublishError("temporary", "temporary", true),
-    );
-
-    const counts = await scheduler.runCycle(new Date("2026-06-15T23:00:00.000Z").getTime());
-
-    expect(retrySpy).toHaveBeenCalledTimes(1);
-    expect(failedSpy).not.toHaveBeenCalled();
-    expect(counts.retried).toBe(1);
-  });
-
-  it("marks terminal publish failures failed", async () => {
-    const scheduler = new ScheduledSyncPostSchedulerService(
-      {
-        user: { id: "bot-1" },
-        guilds: {
-          fetch: vi.fn().mockResolvedValue({
-            id: "guild-1",
-            channels: {
-              fetch: vi.fn().mockResolvedValue(makeChannel()),
-            },
-          }),
-        },
-      } as any,
-      15_000,
-      statusService as any,
-      undefined,
-      autoPostService as any,
-      homeService as any,
-      homeAwayService as any,
-      { runCycle: vi.fn().mockResolvedValue(undefined) } as any,
-    );
-
-    const dueRow = {
-      id: "schedule-1",
-      guildId: "guild-1",
-      channelId: "channel-1",
-      roleId: "role-1",
-      syncTime: new Date("2026-06-16T01:30:00.000Z"),
-      publishAt: new Date("2026-06-15T23:30:00.000Z"),
-      createdByUserId: "user-1",
-      timezone: "America/Chicago",
-      status: SCHEDULED_SYNC_POST_STATUS.PENDING,
-      claimToken: null,
-      claimedAt: null,
-      publishedMessageId: null,
-      publishedAt: null,
-      attemptCount: 0,
-      lastAttemptAt: null,
-      nextAttemptAt: null,
-      failureReason: null,
-      failureCode: null,
-      createdAt: new Date("2026-06-10T00:00:00.000Z"),
-      updatedAt: new Date("2026-06-10T00:00:00.000Z"),
-    };
-
-    vi.spyOn(scheduledSyncPostService, "findExpiredScheduledSyncPosts").mockResolvedValue([]);
-    vi.spyOn(scheduledSyncPostService, "findDueScheduledSyncPosts").mockResolvedValue([dueRow as any]);
-    vi.spyOn(scheduledSyncPostService, "tryClaimScheduledSyncPost").mockResolvedValue({
-      claimed: true,
-      claimToken: "claim-token-1",
-      reason: "claimed",
-      schedule: {
-        ...dueRow,
-        status: SCHEDULED_SYNC_POST_STATUS.CLAIMED,
-        claimToken: "claim-token-1",
-        claimedAt: new Date("2026-06-15T23:00:00.000Z"),
-        lastAttemptAt: new Date("2026-06-15T23:00:00.000Z"),
-        attemptCount: 1,
-      } as any,
-    });
-    const failedSpy = vi.spyOn(scheduledSyncPostService, "markFailed").mockResolvedValue(null);
-    vi.spyOn(scheduledSyncReadinessPublisherService, "publishScheduledSyncReadinessPost").mockRejectedValue(
-      new SyncTimePostPublishError("terminal", "terminal", false),
-    );
-
-    const counts = await scheduler.runCycle(new Date("2026-06-15T23:00:00.000Z").getTime());
-
-    expect(failedSpy).toHaveBeenCalledTimes(1);
-    expect(counts.failed).toBe(1);
+    const due = vi.spyOn(scheduledSyncPostService, "findDueScheduledSyncPosts").mockResolvedValue([
+      { id: "old-due", status: SCHEDULED_SYNC_POST_STATUS.PENDING } as any,
+      { id: "old-claimed", status: SCHEDULED_SYNC_POST_STATUS.CLAIMED } as any,
+    ]);
+    const claim = vi.spyOn(scheduledSyncPostService, "tryClaimScheduledSyncPost");
+    const publish = vi.spyOn(scheduledSyncReadinessPublisherService, "publishScheduledSyncReadinessPost");
+    const counts = await scheduler.runCycle(new Date("2026-06-15T23:30:00.000Z").getTime());
+    expect(counts.published).toBe(0);
+    expect(due).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    expect(syncService.runCycle).toHaveBeenCalledOnce();
+    expect(homeAwayService.runCycle).toHaveBeenCalledOnce();
   });
 });

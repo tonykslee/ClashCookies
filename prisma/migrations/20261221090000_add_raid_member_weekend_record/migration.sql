@@ -1,5 +1,6 @@
 -- AlterTable
 ALTER TABLE "RaidDistrictHitHistory" ADD COLUMN "evidenceFinal" BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE "RaidDistrictHitHistory" ADD COLUMN "firstSeenAt" TIMESTAMP(3);
 
 -- CreateTable
 CREATE TABLE "RaidMemberWeekendRecord" (

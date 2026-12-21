@@ -476,6 +476,35 @@ describe("/sync post status reaction scan", () => {
     vi.spyOn(trackedMessageService, "resolveLatestActiveSyncPost").mockResolvedValue(null);
   });
 
+  it("reports active Battle Day claims and leader eligibility even before an upcoming time is set", async () => {
+    prismaMock.trackedMessage.findMany.mockResolvedValueOnce([{
+      id: "epoch-1", guildId: "guild-1", messageId: "dashboard-1", channelId: "channel-1",
+      status: "ACTIVE", featureType: "FWA_BATTLE_DAY_DASHBOARD", referenceId: "cycle-8",
+      metadata: {
+        openingCycleId: "cycle-8", openingSyncNumber: 8, openedAtIso: "2026-06-15T02:00:00.000Z",
+        clans: [{ clanTag: "#PYPY", code: "RR", label: "Rocky Road", emojiInline: "<:rr:111>", emojiId: "111", emojiName: "rr" }],
+      },
+      claims: [{ userId: "admin-user", clanTag: "PYPY" }, { userId: "other", clanTag: "PYPY" }],
+    }]);
+    const interaction = makeStatusInteraction({
+      group: "post",
+      messageId: "",
+      message: null,
+      membersById: {
+        "admin-user": makeStatusMember({ admin: true }),
+        other: makeStatusMember({}),
+      },
+    });
+    await Post.run({} as any, interaction as any, {} as any);
+    const payload = interaction.editReply.mock.calls[0]?.[0];
+    const description = payload.embeds[0].toJSON().description;
+    expect(description).toContain("active Battle Day dashboard");
+    expect(description).toContain("Claimed: **1/1**");
+    expect(description).toContain("<@admin-user> | non-leader: <@other>");
+    expect(description).not.toContain("<t:");
+    expect(description).not.toContain("discord.com/channels");
+  });
+
   it("scans live reactions without tracked metadata and classifies claimed, unclaimed, and unavailable users", async () => {
     bindSyncStatusCohort();
     const message = {
@@ -1812,7 +1841,7 @@ describe("/sync time post modal submit", () => {
     } as any);
   });
 
-  it("posts the sync announcement immediately and schedules the readiness dashboard", async () => {
+  it("posts the sync announcement immediately and retains the schedule for internal consumers", async () => {
     const interaction = makeSubmitInteraction({
       timezone: "America/Chicago",
       role: "<@&123456789012345678>",
@@ -1871,9 +1900,6 @@ describe("/sync time post modal submit", () => {
     await handlePostModalSubmit(interaction as any);
 
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Some clan badge reactions failed"),
-    );
-    expect(interaction.editReply).toHaveBeenCalledWith(
       expect.stringContaining("The unavailable / 💤 reaction failed."),
     );
     expect(interaction.editReply).toHaveBeenCalledWith(
@@ -1924,7 +1950,7 @@ describe("/sync time post modal submit", () => {
     );
   });
 
-  it("posts the readiness dashboard immediately when the sync is under two hours away", async () => {
+  it("keeps a late-entered sync time without immediately publishing readiness", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-15T23:05:00.000Z"));
     vi.mocked(scheduledSyncPostService.scheduleSyncTimePost).mockResolvedValueOnce({
@@ -1989,19 +2015,15 @@ describe("/sync time post modal submit", () => {
 
     await handlePostModalSubmit(interaction as any);
 
-    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).toHaveBeenCalledTimes(1);
-    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).toHaveBeenCalledWith(
-      expect.objectContaining({
-        publicationMode: "immediate",
-      }),
-    );
+    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).not.toHaveBeenCalled();
+    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness dashboard posted now"),
+      expect.stringContaining("Sync time saved."),
     );
     vi.useRealTimers();
   });
 
-  it("reports reactivated schedules when a terminal same-sync row is revived", async () => {
+  it("retains a reactivated terminal same-sync schedule without publishing readiness", async () => {
     vi.mocked(scheduledSyncPostService.scheduleSyncTimePost).mockResolvedValueOnce({
       schedule: {
         id: "scheduled-sync-1",
@@ -2038,7 +2060,7 @@ describe("/sync time post modal submit", () => {
     expect(syncTimePostPublisherService.publishImmediateSyncTimePost).toHaveBeenCalledTimes(1);
     expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Reactivated the existing terminal readiness schedule for that sync time."),
+      expect.stringContaining("Sync time saved."),
     );
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.stringContaining("Sync announcement posted now"),
@@ -2085,7 +2107,7 @@ describe("/sync time post modal submit", () => {
       expect.stringContaining("Sync announcement posted now"),
     );
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness dashboard already published"),
+      expect.stringContaining("Sync time saved."),
     );
   });
 
@@ -2214,21 +2236,21 @@ describe("/sync time post modal submit", () => {
 
     expect(syncTimePostPublisherService.publishImmediateSyncTimePost).toHaveBeenCalledTimes(1);
     expect(scheduledSyncPostService.scheduleSyncTimePost).toHaveBeenCalledTimes(2);
-    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).toHaveBeenCalledTimes(1);
-    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).toHaveBeenCalledTimes(1);
+    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).not.toHaveBeenCalled();
+    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).not.toHaveBeenCalled();
     expect(first.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Could not schedule the readiness dashboard"),
+      expect.stringContaining("the schedule could not be saved"),
     );
     expect(second.editReply).toHaveBeenCalledWith(
       expect.stringContaining("Sync announcement already exists and was reused."),
     );
     expect(second.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness dashboard posted now."),
+      expect.stringContaining("Sync time saved."),
     );
     vi.useRealTimers();
   });
 
-  it("reuses the tracked same-epoch announcement from its actual channel and keeps readiness there", async () => {
+  it("reuses the tracked same-epoch announcement and keeps its retained channel", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-15T20:00:00.000Z"));
 
@@ -2338,26 +2360,18 @@ describe("/sync time post modal submit", () => {
         channelId: "channel-a",
       }),
     );
-    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).toHaveBeenCalledTimes(1);
-    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channel: reusedChannel,
-        publicationMode: "immediate",
-      }),
-    );
+    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).not.toHaveBeenCalled();
+    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.stringContaining("Sync announcement already exists and was reused."),
     );
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness dashboard destination: <#channel-a>."),
-    );
-    expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness dashboard posted now."),
+      expect.stringContaining("Sync time saved."),
     );
     vi.useRealTimers();
   });
 
-  it("reports reused claimed readiness as already in progress instead of publishing with the stored token", async () => {
+  it("retains a previously claimed schedule without reusing its publish token", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-15T20:00:00.000Z"));
 
@@ -2421,18 +2435,18 @@ describe("/sync time post modal submit", () => {
 
     await handlePostModalSubmit(interaction as any);
 
-    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).toHaveBeenCalledTimes(1);
+    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).not.toHaveBeenCalled();
     expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.stringContaining("Sync announcement already exists and was reused."),
     );
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness publication is already in progress"),
+      expect.stringContaining("Sync time saved."),
     );
     vi.useRealTimers();
   });
 
-  it("recovers a stale claimed readiness row exactly once after reusing the same-epoch announcement", async () => {
+  it("retains a stale claimed schedule without recovering the retired delivery", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-15T20:00:00.000Z"));
 
@@ -2525,14 +2539,10 @@ describe("/sync time post modal submit", () => {
 
     await handlePostModalSubmit(interaction as any);
 
-    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).toHaveBeenCalledTimes(1);
-    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).toHaveBeenCalledTimes(1);
-    expect(
-      scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost.mock.calls[0]?.[0]
-        ?.claimToken,
-    ).toBe("recovered-claim-token");
+    expect(scheduledSyncPostService.tryClaimScheduledSyncPost).not.toHaveBeenCalled();
+    expect(scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Readiness dashboard posted now."),
+      expect.stringContaining("Sync time saved."),
     );
     vi.useRealTimers();
   });

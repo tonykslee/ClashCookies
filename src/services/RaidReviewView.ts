@@ -46,6 +46,10 @@ function formatCapturedAt(date: Date): string {
   return `<t:${Math.floor(date.getTime() / 1000)}:R>`;
 }
 
+function firstSeenText(date: Date | null | undefined): string {
+  return date ? `First seen: <t:${Math.floor(date.getTime() / 1000)}:f>` : "First seen: Not recorded";
+}
+
 function openerAllowanceText(row: RaidUnfinishedDistrict): string {
   const allowance = row.openerAttackAllowance;
   if (!allowance.known) return "opener's attack count unknown";
@@ -59,7 +63,7 @@ function openerAllowanceText(row: RaidUnfinishedDistrict): string {
 
 export function formatUnfinishedDistrictLine(row: RaidUnfinishedDistrict): string {
   const hits = `${row.opener.attacks} hit${row.opener.attacks === 1 ? "" : "s"}`;
-  const opener = `${who(row.opener)} opened (${hits}, last ${percent(row.opener.lastDestructionPercent)}; ${openerAllowanceText(row)})`;
+  const opener = `${who(row.opener)} opened (${hits}, last ${percent(row.opener.lastDestructionPercent)}; ${openerAllowanceText(row)}; ${firstSeenText(row.state.attacks[0]?.firstSeenAt)})`;
   const takers = row.takers.map((taker) => `${who(taker)} (${percent(taker.lastDestructionPercent)})`).join(", ");
   switch (row.status) {
     case "left_unfinished":
@@ -81,7 +85,9 @@ export function formatOverrunLine(row: RaidDistrictOverrun): string {
   const outcome = row.cleared
     ? `cleared on attack ${row.state.clearedOnAttack}`
     : `not cleared after ${row.state.attacks.length} attacks${row.state.final ? "" : " (as of capture)"}`;
-  const base = `• ${districtLabel(row.state)} — ${outcome} (allowance ${allowance}). Attackers: ${attackers}.`;
+  const crossingHit = row.state.attacks.find((hit) => hit.order === allowance + 1);
+  const timing = crossingHit ? ` Hit ${allowance + 1} ${firstSeenText(crossingHit.firstSeenAt)}.` : "";
+  const base = `• ${districtLabel(row.state)} — ${outcome} (allowance ${allowance}). Attackers: ${attackers}.${timing}`;
   if (row.kind === "solo") {
     return `${base} **Solo overrun** by ${who(row.responsible)}.`;
   }
@@ -149,7 +155,7 @@ export function formatRaidHistoryHitLine(
   labels: { clanName: (tag: string) => string; accountName: (tag: string, fallback: string | null) => string },
 ): string {
   const defender = row.defenderName ? ` vs ${row.defenderName}` : "";
-  return `${labels.clanName(row.clanTag)} · ${labels.accountName(row.playerTag, row.playerName)} (#${row.playerTag}) · ${row.districtName}${defender} · hit ${row.attackOrder} · ${stars(row.stars)} ${percent(row.destructionPercent)}`;
+  return `${labels.clanName(row.clanTag)} · ${labels.accountName(row.playerTag, row.playerName)} (#${row.playerTag}) · ${row.districtName}${defender} · hit ${row.attackOrder} · ${stars(row.stars)} ${percent(row.destructionPercent)} · ${firstSeenText(row.firstSeenAt)}`;
 }
 
 export function formatLootAverageLines(loot: RaidLootAverage): string[] {

@@ -11,6 +11,8 @@ vi.mock("../src/services/CommandPermissionService", () => ({
 }));
 
 const prismaMock = vi.hoisted(() => ({
+  $transaction: vi.fn(),
+  $executeRaw: vi.fn(),
   raidTrackedClan: {
     findMany: vi.fn(async () => [{ clanTag: "2QG2C08UP", name: "Alpha" }]),
     findFirst: vi.fn(async () => ({ clanTag: "2QG2C08UP" })),
@@ -111,6 +113,8 @@ describe("persistRaidMemberWeekendRecords", () => {
   beforeEach(() => {
     state.upserts = [];
     vi.clearAllMocks();
+    prismaMock.$transaction.mockImplementation(async (work) => work(prismaMock));
+    prismaMock.$executeRaw.mockResolvedValue(0);
   });
 
   it("upserts per member idempotently and keeps missing loot null rather than zero", async () => {

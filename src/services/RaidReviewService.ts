@@ -43,6 +43,7 @@ const HIT_SELECT = {
   districtFinalAttackCount: true,
   districtFinalDestructionPercent: true,
   districtFinalStars: true,
+  firstSeenAt: true,
   observedAt: true,
   evidenceFinal: true,
 } as const;
