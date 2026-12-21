@@ -23,13 +23,13 @@ import {
   getDeferRoutingConfig,
   formatPendingAge,
   listOpenWeightInputDeferments,
-  normalizePlayerTag,
   parseDeferWeightInput,
   removeOpenWeightInputDeferment,
   updateDeferRoutingConfig,
 } from "../services/WeightInputDefermentService";
 import { normalizeTag } from "../services/war-events/core";
 import { formatError } from "../helper/formatError";
+import { normalizeClashTagWithHash } from "../helper/clashTag";
 
 function renderScopeLabel(scope: { clanTag: string | null; scopeKey: string }): string {
   if (scope.clanTag) return scope.clanTag;
@@ -37,7 +37,7 @@ function renderScopeLabel(scope: { clanTag: string | null; scopeKey: string }): 
 }
 
 function parseRequiredPlayerTag(raw: string): string | null {
-  const normalized = normalizePlayerTag(raw);
+  const normalized = normalizeClashTagWithHash(raw);
   if (!normalized) return null;
   return normalized;
 }

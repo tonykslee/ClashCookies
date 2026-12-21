@@ -205,6 +205,26 @@ describe("/defer add", () => {
     );
   });
 
+  it.each([
+    ["short", "#PYL"],
+    ["long", "#" + "P".repeat(16)],
+  ])("rejects an alphabet-only %s player tag before lookup or writes", async (_length, playerTag) => {
+    const interaction = makeInteraction({ playerTag, weight: "145000" });
+    const cocService = { getPlayerRaw: vi.fn() };
+
+    await Defer.run({} as any, interaction as any, cocService as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`.",
+    );
+    expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
+    expect(prismaMock.clanNotifyConfig.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.currentWar.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.playerCurrent.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.weightInputDeferment.upsert).not.toHaveBeenCalled();
+  });
+
   it("updates the same deferment row on a second add instead of creating a duplicate", async () => {
     const firstInteraction = makeInteraction({
       playerTag: "#pylq0289",
@@ -640,5 +660,31 @@ describe("/defer add", () => {
       expect.stringContaining("defer_config_channel:guild-1"),
     );
     expect(interaction.update).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("/defer remove", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.currentWar.findMany.mockResolvedValue([]);
+  });
+
+  it.each([
+    ["short", "#PYL"],
+    ["long", "#" + "P".repeat(16)],
+  ])("rejects an alphabet-only %s player tag before scope lookup or writes", async (_length, playerTag) => {
+    const interaction = makeInteraction({ playerTag, subcommand: "remove" });
+
+    await Defer.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`.",
+    );
+    expect(prismaMock.clanNotifyConfig.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.currentWar.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.weightInputDeferment.updateMany).not.toHaveBeenCalled();
   });
 });
