@@ -785,6 +785,55 @@ describe("/accounts command", () => {
     expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
   });
 
+  it("keeps a guild weight on a non-FWA account when its FWA row belongs to another clan", async () => {
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Moved Alpha", createdAt: new Date("2026-03-01T00:00:00.000Z") },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({
+        playerTag: "#PYLQ0289",
+        playerName: "Moved Alpha",
+        townHall: 17,
+        currentClanTag: "#FREE0289",
+        currentClanName: "Free Clan",
+        currentWeight: 180000,
+        currentWeightSource: "WeightInputDeferment",
+      }),
+    ]);
+    prismaMock.playerActivity.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#TRK0289", name: "Former FWA Clan" },
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#TRK0289",
+        townHall: 17,
+        weight: 210000,
+        sourceSyncedAt: new Date("2026-03-10T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    vi.spyOn(WeightInputDefermentService, "listOpenDeferredWeightRowsByClanAndPlayerTags")
+      .mockResolvedValue(new Map([
+        ["#FREE0289", new Map([
+          ["#PYLQ0289", {
+            scopeKey: "guild:123456789012345678",
+            deferredWeight: 180000,
+            createdAt: new Date("2026-03-11T00:00:00.000Z"),
+          }],
+        ])],
+      ]));
+
+    const interaction = makeInteraction();
+    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+
+    expect(getEmbedDescription(interaction)).toContain(
+      "TH17 [Moved Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 180k",
+    );
+  });
+
   it("falls back to PlayerCurrent, external manual weights, and open deferments in order", async () => {
     const freeClanTag = "#PQLQ0289";
     vi.spyOn(
