@@ -35,7 +35,9 @@ class FakeGateway implements BaseContestGateway {
   failFind = false;
   delayMs = 0;
   forumProblem: string | null = null;
+  roleProblem: string | null = null;
   async checkForum() { return this.forumProblem; }
+  async checkEligibleRole() { return this.roleProblem; }
   async findEntryThread(input: { sequence: number; entryId: string }): Promise<ContestThreadRef | null> {
     if (this.failFind) throw new Error("down");
     for (const [id, t] of this.threads) if (t.entryId === input.entryId) return { threadId: id, starterMessageId: id };
@@ -71,14 +73,14 @@ const expectCode = async (promise: Promise<unknown>, code: string) => {
   expect((error as BaseContestError).code).toBe(code);
 };
 const base = (owner: string, tag: string, th = 14) => ({
-  guildId: GUILD, ownerUserId: owner, title: `Base ${tag}`, layoutLink: link(th, tag), image: image(tag),
+  guildId: GUILD, ownerUserId: owner, memberRoleIds: [] as string[], title: `Base ${tag}`, layoutLink: link(th, tag), image: image(tag),
 });
 
 describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
   beforeEach(async () => {
     await resetDisposableDatabase(clientA, databaseUrl!, ["BaseContestEntry", "BaseContestEvent"], "base_contest_test");
     clock = new Date("2030-03-01T12:00:00Z");
-    Object.assign(gateway, { failCreate: "none", failUpdate: false, failFind: false, delayMs: 0, forumProblem: null });
+    Object.assign(gateway, { failCreate: "none", failUpdate: false, failFind: false, delayMs: 0, forumProblem: null, roleProblem: null });
     gateway.threads.clear();
     gateway.creates = 0;
     await make(clientA).configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org" });
@@ -179,7 +181,7 @@ describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
   it("owner edits before the deadline update the same thread", async () => {
     const svc = make(clientA);
     await svc.submit(base("u1", "E"));
-    const edited = await svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, title: "Renamed", image: image("new") });
+    const edited = await svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, title: "Renamed", image: image("new") });
     expect(edited.entry.title).toBe("Renamed");
     expect(gateway.threads.size).toBe(1);
     const t = [...gateway.threads.values()][0];
@@ -190,17 +192,17 @@ describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
 
   it("only the owner can edit", async () => {
     await make(clientA).submit(base("u1", "O"));
-    await expectCode(make(clientA).edit({ guildId: GUILD, ownerUserId: "u2", sequence: 1, title: "Mine now" }), "ENTRY_NOT_FOUND");
+    await expectCode(make(clientA).edit({ guildId: GUILD, ownerUserId: "u2", memberRoleIds: [], sequence: 1, title: "Mine now" }), "ENTRY_NOT_FOUND");
   });
 
   it("locks submissions and edits at the deadline, exactly", async () => {
     const svc = make(clientA);
     await svc.submit(base("u1", "L"));
     clock = new Date(DEADLINE.getTime() - 1);
-    await svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, title: "Last ms" });
+    await svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, title: "Last ms" });
     clock = new Date(DEADLINE.getTime());
-    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, title: "Too late" }), "DEADLINE_PASSED");
-    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, layoutLink: link(15, "NEW") }), "DEADLINE_PASSED");
+    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, title: "Too late" }), "DEADLINE_PASSED");
+    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, layoutLink: link(15, "NEW") }), "DEADLINE_PASSED");
     await expectCode(svc.submit(base("u2", "LATE")), "DEADLINE_PASSED");
     const row = await clientA.baseContestEntry.findFirstOrThrow();
     expect(row.title).toBe("Last ms");
@@ -209,10 +211,10 @@ describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
   it("an edit racing the deadline either commits before it or is refused, never both", async () => {
     await make(clientA).submit(base("u1", "RACE"));
     clock = new Date(DEADLINE.getTime() - 1);
-    const early = make(clientA).edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, title: "Raced" });
+    const early = make(clientA).edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, title: "Raced" });
     await early;
     clock = DEADLINE;
-    await expectCode(make(clientB).edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, title: "After" }), "DEADLINE_PASSED");
+    await expectCode(make(clientB).edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, title: "After" }), "DEADLINE_PASSED");
   });
 
   it("deadline reconfiguration is allowed while open and refused after the lock", async () => {
@@ -232,13 +234,13 @@ describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
     const svc = make(clientA);
     await svc.submit(base("u1", "S"));
     gateway.failUpdate = true;
-    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1, title: "Saved" }), "SYNC_FAILED");
+    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1, title: "Saved" }), "SYNC_FAILED");
     gateway.failUpdate = false;
     clock = DEADLINE;
-    const res = await svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1 });
+    const res = await svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1 });
     expect(res.resynced).toBe(true);
     expect([...gateway.threads.values()][0].name).toContain("Saved");
-    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", sequence: 1 }), "NO_CHANGES");
+    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: [], sequence: 1 }), "NO_CHANGES");
   });
 
   it("concurrent members each get unique sequence numbers and one thread", async () => {
@@ -254,5 +256,68 @@ describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
     for (const tag of ["P1", "P2", "P3"]) await svc.submit({ ...base("u1", tag), contestName: "Winter" });
     await svc.submit({ ...base("u1", "P4"), contestName: "Spring" });
     await expectCode(svc.submit(base("u1", "P5")), "EVENT_AMBIGUOUS");
+  });
+  it("defaults the cap to 3 and stores a custom cap per contest", async () => {
+    const svc = make(clientA);
+    expect((await clientA.baseContestEvent.findFirstOrThrow()).maxEntriesPerMember).toBe(3);
+    const { event } = await svc.configureEvent({ guildId: GUILD, name: "Cap5", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", maxEntriesPerMember: 5 });
+    expect(event.maxEntriesPerMember).toBe(5);
+    for (const bad of [0, 11, 1.5]) {
+      await expectCode(svc.configureEvent({ guildId: GUILD, name: "Bad", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", maxEntriesPerMember: bad }), "INVALID_LIMIT");
+    }
+  });
+
+  it("enforces a custom cap of 2 under concurrency from two clients", async () => {
+    await make(clientA).configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", maxEntriesPerMember: 2 });
+    const results = await Promise.allSettled(
+      Array.from({ length: 8 }, (_, i) => make(i % 2 ? clientA : clientB).submit(base("u1", `K${i}`))),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    expect(results.filter((r) => r.status === "rejected").every((r) => (r as PromiseRejectedResult).reason.code === "LIMIT_REACHED")).toBe(true);
+    expect(gateway.threads.size).toBe(2);
+  });
+
+  it("enforces a raised cap of 5 under concurrency, per member", async () => {
+    await make(clientA).configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", maxEntriesPerMember: 5 });
+    const results = await Promise.allSettled([
+      ...Array.from({ length: 9 }, (_, i) => make(i % 2 ? clientA : clientB).submit(base("u1", `H${i}`))),
+      ...Array.from({ length: 7 }, (_, i) => make(i % 2 ? clientA : clientB).submit(base("u2", `J${i}`))),
+    ]);
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(10);
+    expect(await clientA.baseContestEntry.count({ where: { ownerDiscordUserId: "u1" } })).toBe(5);
+    expect(await clientA.baseContestEntry.count({ where: { ownerDiscordUserId: "u2" } })).toBe(5);
+  });
+
+  it("a cap raised mid-contest applies at once; lowering below existing entries is refused", async () => {
+    const svc = make(clientA);
+    for (const tag of ["Q1", "Q2", "Q3"]) await svc.submit(base("u1", tag));
+    await expectCode(svc.submit(base("u1", "Q4")), "LIMIT_REACHED");
+    await svc.configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", maxEntriesPerMember: 4 });
+    await svc.submit(base("u1", "Q4"));
+    await expectCode(svc.configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", maxEntriesPerMember: 2 }), "EVENT_LOCKED");
+  });
+
+  it("enforces organizer eligibility on submit and edit, read under the row lock", async () => {
+    const svc = make(clientA);
+    await svc.configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", eligibleRoleId: "role-ok" });
+    await expectCode(svc.submit(base("u1", "N1")), "NOT_ELIGIBLE");
+    await expectCode(svc.submit({ ...base("u1", "N1"), memberRoleIds: ["other"] }), "NOT_ELIGIBLE");
+    expect(await clientA.baseContestEntry.count()).toBe(0);
+    await svc.submit({ ...base("u1", "N1"), memberRoleIds: ["role-ok"] });
+    await expectCode(svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: ["other"], sequence: 1, title: "x" }), "NOT_ELIGIBLE");
+    await svc.edit({ guildId: GUILD, ownerUserId: "u1", memberRoleIds: ["role-ok"], sequence: 1, title: "ok" });
+  });
+
+  it("rejects an eligible role that is not in the guild and treats @everyone as unrestricted", async () => {
+    const svc = make(clientA);
+    gateway.roleProblem = "That role does not belong to this server.";
+    await expectCode(svc.configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", eligibleRoleId: "foreign" }), "ROLE_UNAVAILABLE");
+    await svc.configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", eligibleRoleId: GUILD });
+    expect((await clientA.baseContestEvent.findFirstOrThrow()).eligibleRoleId).toBeNull();
+  });
+
+  it("resolves a contest only inside the caller's guild", async () => {
+    await expectCode(make(clientA).submit({ ...base("u1", "W1"), guildId: "9999999999999999" }), "EVENT_NOT_FOUND");
+    await expectCode(make(clientA).submit({ ...base("u1", "W1"), guildId: "9999999999999999", contestName: "Winter" }), "EVENT_NOT_FOUND");
   });
 });

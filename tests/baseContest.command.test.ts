@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { PermissionFlagsBits } from "discord.js";
-import { BaseContest, downloadContestImage, runBaseContestCommand, sniffImageType } from "../src/commands/BaseContest";
+import { BaseContest, downloadContestImage, memberRoleIds, runBaseContestCommand, sniffImageType } from "../src/commands/BaseContest";
 import {
   BaseContestError,
   normalizeContestTitle,
@@ -16,6 +16,7 @@ function interaction(sub: string, opts: Record<string, any> = {}, admin = false)
     guildId: "1",
     user: { id: "u1" },
     client: {},
+    member: { roles: opts.roles ?? [] },
     deferred: false,
     replied: false,
     memberPermissions: { has: (f: bigint) => admin && f === PermissionFlagsBits.Administrator },
@@ -25,6 +26,7 @@ function interaction(sub: string, opts: Record<string, any> = {}, admin = false)
       getChannel: () => ({ id: "forum1" }),
       getInteger: (n: string) => opts[n] ?? null,
       getAttachment: () => opts.attachment ?? null,
+      getRole: () => opts.role ?? null,
     },
     deferReply: vi.fn(async function (this: any) { this.deferred = true; }),
     reply: vi.fn(async () => undefined),
@@ -81,6 +83,26 @@ describe("/base-contest permissions and replies", () => {
     expect(service.configureEvent).toHaveBeenCalledWith(expect.objectContaining({ guildId: "1", forumChannelId: "forum1" }));
     expect(i.deferReply).toHaveBeenCalledWith({ ephemeral: true });
   });
+  it("setup passes the cap and the eligible role; omitted cap stays undefined for the service default", async () => {
+    const service = { configureEvent: vi.fn(async () => ({ created: true, event: { name: "N", forumChannelId: "forum1", maxEntriesPerMember: 5, eligibleRoleId: "r1", submissionDeadline: new Date() } })) } as any;
+    const i = interaction("setup", { name: "N", deadline: "2031-05-01T10:00:00Z", "max-entries": 5, role: { id: "r1" } }, true);
+    await runBaseContestCommand(i, { service });
+    expect(service.configureEvent).toHaveBeenCalledWith(expect.objectContaining({ eligibleRoleId: "r1", maxEntriesPerMember: 5 }));
+    expect(i.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("up to 5 per member") }));
+  });
+  it("submit and edit send the caller's own roles, from the interaction member", async () => {
+    const service = {
+      submit: vi.fn(async () => ({ entry: { sequence: 1, threadId: "9" }, event: { submissionDeadline: new Date() }, outcome: "created" })),
+      edit: vi.fn(async () => ({ entry: { sequence: 1, threadId: "9" }, resynced: false })),
+    } as any;
+    const fetchImage = async () => ({ data: PNG, filename: "a.png", contentType: "image/png" });
+    await runBaseContestCommand(interaction("submit", { title: "t", link: "l", roles: ["r1"], attachment: { url: "https://x", name: "a.png" } }), { service, fetchImage });
+    expect(service.submit).toHaveBeenCalledWith(expect.objectContaining({ memberRoleIds: ["r1"] }));
+    await runBaseContestCommand(interaction("edit", { entry: 1, roles: ["r2"] }), { service });
+    expect(service.edit).toHaveBeenCalledWith(expect.objectContaining({ memberRoleIds: ["r2"] }));
+    expect(memberRoleIds({ member: { roles: { cache: new Map([["r3", {}]]) } } } as any)).toEqual(["r3"]);
+    expect(memberRoleIds({ member: null } as any)).toEqual([]);
+  });
   it("any member can submit; service errors are shown privately", async () => {
     const service = { submit: vi.fn(async () => { throw new BaseContestError("DEADLINE_PASSED", "Submissions are closed."); }) } as any;
     const i = interaction("submit", { title: "t", link: "l", attachment: { url: "https://x", name: "a.png" } }, false);
@@ -112,5 +134,7 @@ describe("/base-contest permissions and replies", () => {
   });
   it("declares the four subcommands", () => {
     expect(BaseContest.options!.map((o: any) => o.name)).toEqual(["setup", "submit", "edit", "mine"]);
+    const setup = BaseContest.options![0].options.map((o: any) => o.name);
+    expect(setup).toEqual(expect.arrayContaining(["max-entries", "eligible-role"]));
   });
 });

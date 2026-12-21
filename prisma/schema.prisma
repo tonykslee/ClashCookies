@@ -3560,6 +3560,8 @@ model BaseContestEvent {
   submissionDeadline     DateTime
   createdByDiscordUserId String
   entryCounter           Int                @default(0)
+  maxEntriesPerMember    Int                @default(3)
+  eligibleRoleId         String?
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @updatedAt
   entries                BaseContestEntry[]

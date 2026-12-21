@@ -10,7 +10,8 @@ import { CoCService } from "../services/CoCService";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import {
-  BASE_CONTEST_MAX_ENTRIES_PER_MEMBER,
+  BASE_CONTEST_DEFAULT_ENTRIES_PER_MEMBER,
+  BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES,
   BASE_CONTEST_MIN_TOWN_HALL,
   BaseContestError,
   BaseContestService,
@@ -89,6 +90,14 @@ async function replyPrivate(interaction: ChatInputCommandInteraction, content: s
   else await interaction.reply(payload);
 }
 
+/** Purpose: read the caller's roles for this interaction's guild; never trusts option input. */
+export function memberRoleIds(interaction: ChatInputCommandInteraction): string[] {
+  const roles = (interaction.member as { roles?: unknown } | null)?.roles;
+  if (Array.isArray(roles)) return roles.map(String);
+  const cache = (roles as { cache?: { keys: () => Iterable<string> } } | undefined)?.cache;
+  return cache ? [...cache.keys()] : [];
+}
+
 function discordTime(date: Date): string {
   return `<t:${Math.floor(date.getTime() / 1000)}:F>`;
 }
@@ -118,7 +127,10 @@ export async function runBaseContestCommand(
     if (sub === "setup") {
       const forum = interaction.options.getChannel("forum", true);
       const deadline = parseContestDeadline(interaction.options.getString("deadline", true));
+      const role = interaction.options.getRole("eligible-role", false);
       const { event, created } = await service.configureEvent({
+        maxEntriesPerMember: interaction.options.getInteger("max-entries", false),
+        eligibleRoleId: role?.id ?? null,
         guildId: interaction.guildId,
         name: interaction.options.getString("name", true),
         forumChannelId: forum.id,
@@ -127,7 +139,7 @@ export async function runBaseContestCommand(
       });
       await replyPrivate(
         interaction,
-        `${created ? "Created" : "Updated"} **${event.name}**: forum <#${event.forumChannelId}>, submissions and edits lock ${discordTime(event.submissionDeadline)}.`,
+        `${created ? "Created" : "Updated"} **${event.name}**: forum <#${event.forumChannelId}>, up to ${event.maxEntriesPerMember} per member, ${event.eligibleRoleId ? `eligible role <@&${event.eligibleRoleId}>` : "all members eligible"}, submissions and edits lock ${discordTime(event.submissionDeadline)}.`,
       );
       return;
     }
@@ -141,7 +153,7 @@ export async function runBaseContestCommand(
         interaction,
         `**${event.name}** - ${open ? `open until ${discordTime(event.submissionDeadline)}` : `locked since ${discordTime(event.submissionDeadline)}`}\n` +
           (lines.length ? lines.join("\n") : "You have no entries.") +
-          `\n(${entries.length}/${BASE_CONTEST_MAX_ENTRIES_PER_MEMBER} entries)`,
+          `\n(${entries.length}/${event.maxEntriesPerMember} entries)`,
       );
       return;
     }
@@ -153,6 +165,7 @@ export async function runBaseContestCommand(
         guildId: interaction.guildId,
         contestName: contest,
         ownerUserId: interaction.user.id,
+        memberRoleIds: memberRoleIds(interaction),
         title: interaction.options.getString("title", true),
         layoutLink: interaction.options.getString("link", true),
         image: image!,
@@ -170,6 +183,7 @@ export async function runBaseContestCommand(
         guildId: interaction.guildId,
         contestName: contest,
         ownerUserId: interaction.user.id,
+        memberRoleIds: memberRoleIds(interaction),
         sequence: interaction.options.getInteger("entry", true),
         title: interaction.options.getString("title", false),
         layoutLink: interaction.options.getString("link", false),
@@ -204,11 +218,13 @@ export const BaseContest: Command = {
         { name: "name", description: "Contest name", type: ApplicationCommandOptionType.String, required: true },
         { name: "forum", description: "Forum channel for entries", type: ApplicationCommandOptionType.Channel, required: true, channel_types: [ChannelType.GuildForum] },
         { name: "deadline", description: "ISO time with offset (2027-01-31T23:59:00Z) or Discord timestamp <t:...>", type: ApplicationCommandOptionType.String, required: true },
+        { name: "max-entries", description: `Entries per member (default ${BASE_CONTEST_DEFAULT_ENTRIES_PER_MEMBER})`, type: ApplicationCommandOptionType.Integer, required: false, min_value: 1, max_value: BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES },
+        { name: "eligible-role", description: "Only members with this role may enter (default: everyone)", type: ApplicationCommandOptionType.Role, required: false },
       ],
     },
     {
       name: "submit",
-      description: `Enter an original TH${BASE_CONTEST_MIN_TOWN_HALL}+ base (max ${BASE_CONTEST_MAX_ENTRIES_PER_MEMBER} per member)`,
+      description: `Enter an original TH${BASE_CONTEST_MIN_TOWN_HALL}+ base (per-member cap set by the organizer)`,
       type: ApplicationCommandOptionType.Subcommand,
       options: [
         { name: "title", description: "Entry title", type: ApplicationCommandOptionType.String, required: true },

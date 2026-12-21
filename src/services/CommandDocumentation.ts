@@ -351,8 +351,8 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   "base-contest": {
     summary: "Submit and edit entries for the FWA base-building contest.",
     details: [
-      "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp>` (administrators) creates a contest, or moves the deadline/forum of one that is still open. After the deadline, configuration is locked.",
-      "`/base-contest submit title:<text> link:<Clash layout link> image:<screenshot> [contest:<name>]` enters one original TH11+ base and creates exactly one forum thread. Each member may have 3 entries per contest; a layout can be entered once per contest.",
+      "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp> [max-entries:<1-10>] [eligible-role:<role>]` (administrators) creates a contest, or moves the deadline/forum of one that is still open. After the deadline, configuration is locked.",
+      "`/base-contest submit title:<text> link:<Clash layout link> image:<screenshot> [contest:<name>]` enters one original TH11+ base and creates exactly one forum thread. Each member may have up to the contest's cap (default 3) entries; only members with the optional eligible role may enter or edit; a layout can be entered once per contest.",
       "`/base-contest edit entry:<number> [title] [link] [image] [contest]` lets the owner change an entry until the deadline. From the deadline on, submissions and edits are locked for everyone.",
       "`/base-contest mine [contest]` lists your entries. All replies are private.",
       "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Judging, voting and prizes are not part of this command yet.",

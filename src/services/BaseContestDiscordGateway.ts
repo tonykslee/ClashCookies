@@ -1,4 +1,4 @@
-import { ChannelType, Client, PermissionFlagsBits } from "discord.js";
+import { AnyThreadChannel, ChannelType, Client, PermissionFlagsBits } from "discord.js";
 import type {
   BaseContestGateway,
   ContestImage,
@@ -12,6 +12,9 @@ const REQUIRED_FORUM_PERMISSIONS: Array<[bigint, string]> = [
   [PermissionFlagsBits.AttachFiles, "Attach Files"],
   [PermissionFlagsBits.ReadMessageHistory, "Read Message History"],
 ];
+
+/** Archived listing pages (100 each) searched before recovery declines to guess. */
+export const MAX_ARCHIVED_PAGES = 10;
 
 const NO_MENTIONS = { parse: [] as never[] };
 
@@ -34,18 +37,41 @@ export function createDiscordBaseContestGateway(client: Client): BaseContestGate
       return missing.length ? `The bot needs these permissions in the contest forum: ${missing.join(", ")}.` : null;
     },
 
+    async checkEligibleRole(guildId, roleId) {
+      const guild = await client.guilds.fetch(guildId).catch(() => null);
+      const role = guild ? await guild.roles.fetch(roleId).catch(() => null) : null;
+      return role && role.guild.id === guildId ? null : "That role does not belong to this server.";
+    },
+
     async findEntryThread({ forumChannelId, sequence, entryId }) {
       const forum = await client.channels.fetch(forumChannelId);
       if (!forum || forum.type !== ChannelType.GuildForum) throw new Error("forum unavailable");
+      const botId = client.user?.id;
+      const matches = async (thread: AnyThreadChannel): Promise<ContestThreadRef | null> => {
+        if (!thread.name.startsWith(`#${sequence} `)) return null;
+        const starter = await thread.fetchStarterMessage().catch(() => null);
+        return starter && starter.author.id === botId && starter.content.includes(`Entry ID: ${entryId}`)
+          ? { threadId: thread.id, starterMessageId: starter.id }
+          : null;
+      };
       const active = await forum.threads.fetchActive();
       for (const thread of active.threads.values()) {
-        if (!thread.name.startsWith(`#${sequence} `)) continue;
-        const starter = await thread.fetchStarterMessage().catch(() => null);
-        if (starter && starter.author.id === client.user?.id && starter.content.includes(`Entry ID: ${entryId}`)) {
-          return { threadId: thread.id, starterMessageId: starter.id };
-        }
+        const found = await matches(thread);
+        if (found) return found;
       }
-      return null;
+      // A thread auto-archives after inactivity, so an earlier attempt's thread may already be archived. The
+      // search is bounded; an incomplete search throws so the caller never creates a possible duplicate.
+      let before: string | undefined;
+      for (let page = 0; page < MAX_ARCHIVED_PAGES; page += 1) {
+        const archived = await forum.threads.fetchArchived({ type: "public", limit: 100, ...(before ? { before } : {}) });
+        for (const thread of archived.threads.values()) {
+          const found = await matches(thread);
+          if (found) return found;
+        }
+        if (!archived.hasMore || archived.threads.size === 0) return null;
+        before = [...archived.threads.values()].at(-1)!.id;
+      }
+      throw new Error("archived thread search incomplete");
     },
 
     async createEntryThread({ forumChannelId, render, image }) {
@@ -67,6 +93,7 @@ export function createDiscordBaseContestGateway(client: Client): BaseContestGate
     async updateEntryThread({ ref, render, image }: { ref: ContestThreadRef; render: ContestThreadRender; image?: ContestImage }) {
       const thread = await client.channels.fetch(ref.threadId);
       if (!thread || !thread.isThread()) throw new Error("thread unavailable");
+      if (thread.archived) await thread.setArchived(false, "Base-building contest entry edited");
       if (thread.name !== render.name) await thread.setName(render.name, "Base-building contest entry edited");
       const starter = await thread.messages.fetch(ref.starterMessageId);
       await starter.edit({

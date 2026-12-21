@@ -10,6 +10,8 @@ CREATE TABLE "BaseContestEvent" (
     "submissionDeadline" TIMESTAMP(3) NOT NULL,
     "createdByDiscordUserId" TEXT NOT NULL,
     "entryCounter" INTEGER NOT NULL DEFAULT 0,
+    "maxEntriesPerMember" INTEGER NOT NULL DEFAULT 3,
+    "eligibleRoleId" TEXT,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 

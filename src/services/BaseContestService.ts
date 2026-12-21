@@ -4,7 +4,8 @@ import type { BaseContestEntry, BaseContestEvent } from "@prisma/client";
 import { InvalidClashLayoutLinkError, parseClashLayoutLink } from "./ClashLayoutLinkService";
 
 /** Contest rules owned by this slice. The deadline is organizer data, never a constant. */
-export const BASE_CONTEST_MAX_ENTRIES_PER_MEMBER = 3;
+export const BASE_CONTEST_DEFAULT_ENTRIES_PER_MEMBER = 3;
+export const BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES = 10;
 export const BASE_CONTEST_MIN_TOWN_HALL = 11;
 export const BASE_CONTEST_MAX_TITLE_LENGTH = 80;
 /** A publication claim older than this may be taken over; the thread marker lookup prevents a second thread. */
@@ -20,6 +21,9 @@ export type BaseContestErrorCode =
   | "INVALID_LINK"
   | "TOWN_HALL_TOO_LOW"
   | "LIMIT_REACHED"
+  | "INVALID_LIMIT"
+  | "NOT_ELIGIBLE"
+  | "ROLE_UNAVAILABLE"
   | "DUPLICATE_LAYOUT"
   | "ENTRY_NOT_FOUND"
   | "NOT_OWNER"
@@ -51,7 +55,12 @@ export type ContestThreadRef = { threadId: string; starterMessageId: string };
 export interface BaseContestGateway {
   /** Resolves a missing-capability reason, or null when the forum accepts posts from the bot. */
   checkForum(guildId: string, forumChannelId: string): Promise<string | null>;
-  /** Finds a thread this entry already created (crash/timeout recovery); null means definitely none. */
+  /** Resolves a problem if the role is not a role of this guild, or null when it is. */
+  checkEligibleRole(guildId: string, roleId: string): Promise<string | null>;
+  /**
+   * Finds a thread this entry already created (crash/timeout recovery), active or archived. It must throw, never
+   * return null, when it could not search completely, so recovery fails safely instead of creating a duplicate.
+   * Null means definitely none. */
   findEntryThread(input: { forumChannelId: string; sequence: number; entryId: string }): Promise<ContestThreadRef | null>;
   createEntryThread(input: { forumChannelId: string; render: ContestThreadRender; image: ContestImage }): Promise<ContestThreadRef>;
   updateEntryThread(input: { ref: ContestThreadRef; render: ContestThreadRender; image?: ContestImage }): Promise<void>;
@@ -160,13 +169,30 @@ export class BaseContestService {
     forumChannelId: string;
     deadline: Date;
     actorUserId: string;
+    /** Omitted: 3 for a new contest, unchanged for an existing one. */
+    maxEntriesPerMember?: number | null;
+    /** Omitted/null keeps the current restriction; a role id restricts entrants to that role. */
+    eligibleRoleId?: string | null;
   }): Promise<{ event: BaseContestEvent; created: boolean }> {
     const name = normalizeContestTitle(input.name);
     if (input.deadline.getTime() <= this.now().getTime()) {
       throw new BaseContestError("INVALID_DEADLINE", "The deadline must be in the future.");
     }
+    const cap = input.maxEntriesPerMember ?? null;
+    if (cap !== null && (!Number.isInteger(cap) || cap < 1 || cap > BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES)) {
+      throw new BaseContestError(
+        "INVALID_LIMIT",
+        `The per-member cap must be a whole number from 1 to ${BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES}.`,
+      );
+    }
+    // The @everyone role id equals the guild id and means "any member".
+    const roleId = input.eligibleRoleId && input.eligibleRoleId !== input.guildId ? input.eligibleRoleId : null;
     const forumProblem = await this.gateway.checkForum(input.guildId, input.forumChannelId);
     if (forumProblem) throw new BaseContestError("FORUM_UNAVAILABLE", forumProblem);
+    if (roleId) {
+      const roleProblem = await this.gateway.checkEligibleRole(input.guildId, roleId);
+      if (roleProblem) throw new BaseContestError("ROLE_UNAVAILABLE", roleProblem);
+    }
 
     return this.prisma.$transaction(async (tx) => {
       const inserted = await tx.baseContestEvent.createMany({
@@ -176,6 +202,8 @@ export class BaseContestService {
           forumChannelId: input.forumChannelId,
           submissionDeadline: input.deadline,
           createdByDiscordUserId: input.actorUserId,
+          maxEntriesPerMember: cap ?? BASE_CONTEST_DEFAULT_ENTRIES_PER_MEMBER,
+          eligibleRoleId: roleId,
         }],
         skipDuplicates: true,
       });
@@ -187,9 +215,17 @@ export class BaseContestService {
       if (locked.forumChannelId !== input.forumChannelId && locked.entryCounter > 0) {
         throw new BaseContestError("EVENT_LOCKED", "The forum cannot change after entries exist.");
       }
+      if (cap !== null && cap < locked.maxEntriesPerMember && locked.entryCounter > 0) {
+        throw new BaseContestError("EVENT_LOCKED", "The cap cannot be lowered after entries exist.");
+      }
       const event = await tx.baseContestEvent.update({
         where: { id: locked.id },
-        data: { forumChannelId: input.forumChannelId, submissionDeadline: input.deadline },
+        data: {
+          forumChannelId: input.forumChannelId,
+          submissionDeadline: input.deadline,
+          ...(cap !== null ? { maxEntriesPerMember: cap } : {}),
+          ...(roleId ? { eligibleRoleId: roleId } : {}),
+        },
       });
       return { event, created: false };
     });
@@ -226,6 +262,8 @@ export class BaseContestService {
     guildId: string;
     contestName?: string | null;
     ownerUserId: string;
+    /** The caller's role ids in this guild, as reported by the interaction. */
+    memberRoleIds: readonly string[];
     title: string;
     layoutLink: string;
     image: ContestImage;
@@ -237,6 +275,7 @@ export class BaseContestService {
 
     const reservation = await this.prisma.$transaction(async (tx) => {
       const locked = await this.lockEventById(tx, event.id);
+      this.assertEligible(locked, input.memberRoleIds);
       const nowMs = this.now().getTime();
       const open = nowMs < locked.submissionDeadline.getTime();
       const existing = await tx.baseContestEntry.findUnique({
@@ -271,10 +310,10 @@ export class BaseContestService {
       const owned = await tx.baseContestEntry.count({
         where: { eventId: locked.id, ownerDiscordUserId: input.ownerUserId },
       });
-      if (owned >= BASE_CONTEST_MAX_ENTRIES_PER_MEMBER) {
+      if (owned >= locked.maxEntriesPerMember) {
         throw new BaseContestError(
           "LIMIT_REACHED",
-          `You already have ${BASE_CONTEST_MAX_ENTRIES_PER_MEMBER} entries in this contest.`,
+          `You already have ${locked.maxEntriesPerMember} ${locked.maxEntriesPerMember === 1 ? "entry" : "entries"} in this contest.`,
         );
       }
       const bumped = await tx.baseContestEvent.update({
@@ -317,6 +356,7 @@ export class BaseContestService {
     guildId: string;
     contestName?: string | null;
     ownerUserId: string;
+    memberRoleIds: readonly string[];
     sequence: number;
     title?: string | null;
     layoutLink?: string | null;
@@ -329,6 +369,7 @@ export class BaseContestService {
 
     const outcome = await this.prisma.$transaction(async (tx) => {
       const locked = await this.lockEventById(tx, event.id);
+      this.assertEligible(locked, input.memberRoleIds);
       const open = this.now().getTime() < locked.submissionDeadline.getTime();
       const entry = await tx.baseContestEntry.findUnique({
         where: { eventId_sequence: { eventId: locked.id, sequence: input.sequence } },
@@ -498,6 +539,13 @@ export class BaseContestService {
       where: { id: entryId, claimToken: token },
       data: { claimToken: null, claimedAt: null },
     });
+  }
+
+  /** Purpose: enforce the organizer's eligibility rule against the event state read under the row lock. */
+  private assertEligible(event: BaseContestEvent, memberRoleIds: readonly string[]): void {
+    if (event.eligibleRoleId && !memberRoleIds.includes(event.eligibleRoleId)) {
+      throw new BaseContestError("NOT_ELIGIBLE", "You are not eligible to enter this contest.");
+    }
   }
 
   /** Purpose: serialize every write for one event; the row lock is the single owner of limits and deadline. */
