@@ -1,5 +1,5 @@
 import { ChildProcess, execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import http from "node:http";
 import { AddressInfo, createServer } from "node:net";
@@ -21,6 +21,12 @@ const BLACKLIST_KEY = "B".repeat(43);
 const NOW = new Date("2026-12-11T00:00:00.000Z");
 const ID = "123456789012345678";
 const caddyBin = process.env.CADDY_BIN || findOnPath("caddy");
+const rosterPrisma = vi.hoisted(() => ({
+  roster: { findFirst: vi.fn() },
+  rosterGroup: { findMany: vi.fn() },
+  rosterSignup: { count: vi.fn(), findMany: vi.fn(), groupBy: vi.fn() },
+}));
+vi.mock("../src/prisma", () => ({ prisma: rosterPrisma }));
 
 /** Purpose: locate an optional executable without failing when it is absent. */
 function findOnPath(name: string): string | null {
@@ -729,6 +735,77 @@ describe("real API with hostile stored data, checked through the external script
         vi.unstubAllEnvs();
       }
       expect(log.join("")).not.toMatch(new RegExp(`Dusk-Identity|${subject}|${memberConfig.key}`, "i"));
+    });
+
+    it("serves an authorized roster detail through Caddy with no-store and a fixed route label", async () => {
+      const rosterId = "synthetic-roster-2391";
+      const memberId = "100000000000000099";
+      const roleId = "100000000000000003";
+      const signingSecret = "s".repeat(43);
+      rosterPrisma.roster.findFirst.mockResolvedValue({
+        id: rosterId, guildId: ID, rosterType: "FWA", rosterCategory: null,
+        title: "Synthetic roster", clanTag: null, startsAt: null, endsAt: null,
+        visitorSignupOpensAt: null, timezone: "UTC", displayTimezone: "UTC",
+        maxMembers: null, maxAccountsPerUser: 1, minTownhall: null, maxTownhall: null,
+        minimumWeight: null, requiredSignupRoleId: null, noRoleSignupLimit: 0,
+        rosterRoleId: null, allowMultiSignup: false, sortBy: "name", displayColumns: [],
+        importMembers: false, postButtonMode: "signup", lifecycleState: "ACTIVE",
+        postedChannelId: null, postedMessageId: null, postedMessageUrl: null,
+        postedAt: NOW, createdByDiscordUserId: memberId, updatedByDiscordUserId: memberId,
+      });
+      rosterPrisma.rosterGroup.findMany.mockResolvedValue([]);
+      rosterPrisma.rosterSignup.count.mockResolvedValue(0);
+      rosterPrisma.rosterSignup.findMany.mockResolvedValue([]);
+      rosterPrisma.rosterSignup.groupBy.mockResolvedValue([]);
+      const member = { id: memberId, pending: false, roles: { cache: new Map([[roleId, { id: roleId, name: "Member" }]]) } };
+      const guild = { id: ID, available: true, members: { fetch: async () => member } };
+      Object.assign(member, { guild });
+      const apiPort = await serveApi({
+        persistent: true,
+        memberContext: {
+          config: { key: "m".repeat(43), signingSecret, guildId: ID, roleIds: [] },
+          readers: {
+            client: { isReady: () => true, guilds: { cache: { get: (id: string) => id === ID ? guild : undefined } } } as never,
+            listLinks: async () => ({ links: [], next: null }),
+          },
+          rosterRoleIds: [roleId],
+        },
+      });
+      const previousCaddy = caddy;
+      const previousFront = front;
+      log.length = 0;
+      const isolatedCaddy = await startCaddy(apiPort);
+      front = isolatedCaddy;
+      try {
+        const now = Math.floor(NOW.getTime() / 1000);
+        const unsigned = [
+          { alg: "HS256", typ: "JWT" },
+          { iss: "risingdawn-vercel", aud: "dusk-api", scope: "rosters:read:member", guild: ID, sub: memberId, iat: now, exp: now + 30, jti: "syntheticrosteringress" },
+        ].map((part) => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".");
+        const token = `${unsigned}.${createHmac("sha256", signingSecret).update(unsigned).digest("base64url")}`;
+        const { status, headers, text } = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
+          http.get({
+            host: "127.0.0.1", port: front, path: `/api/v1/rosters/${rosterId}`, agent: false,
+            headers: { Authorization: `Bearer ${"m".repeat(43)}`, "Dusk-Identity": token },
+          }, (res) => {
+            let body = "";
+            res.on("data", (chunk) => (body += chunk));
+            res.on("end", () => resolve({ status: res.statusCode as number, headers: res.headers, text: body }));
+          }).on("error", reject);
+        });
+        expect(status, text).toBe(200);
+        expect(headers["cache-control"]).toBe("no-store");
+        expect(JSON.parse(text)).toMatchObject({ roster: { id: rosterId, type: "fwa", title: null } });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const output = log.join("");
+        const routes = output.split("\n").filter((line) => line.includes("handled request")).map((line) => JSON.parse(line).route ?? null);
+        expect(routes).toContain("roster_detail");
+        expect(output).not.toContain(rosterId);
+      } finally {
+        caddy?.kill("SIGTERM");
+        caddy = previousCaddy;
+        front = previousFront;
+      }
     });
 
     it.each(["/healthz", "/metrics", "/api/v1", "/api/v1/", "/api/v1/commands/", "/API/V1/commands", "/api/v1/commands/../healthz", "/api/v1/commandsx", "/api/v2/commands", "/%2e%2e/healthz", "/api/v1/fwa"])(
