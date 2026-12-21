@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildActionableCompoPlaceFields } from "../src/helper/compoPlaceShortlist";
 import type { CompoPlacementClan } from "../src/helper/compoPlacement";
 
-const vacancy = (tag: string, current: number): CompoPlacementClan => ({
+const vacancy = (tag: string, current: number): Extract<CompoPlacementClan, { verdict: "fits" | "does_not_fit" }> => ({
   clanTag: tag, clanName: tag, shortName: null, membership: "confirmed", memberCount: 49,
   vacancyCount: 1, availability: "vacancy", basis: "evidence", unverifiedAbsentees: 0,
   verdict: "fits", returners: null, baseline: null, swaps: [],
@@ -12,15 +12,33 @@ const vacancy = (tag: string, current: number): CompoPlacementClan => ({
 describe("the placement shortlist", () => {
   it("keeps a verified vacancy at target and will not recommend one already one over target", () => {
     const fields = buildActionableCompoPlaceFields({
-      clans: [vacancy("At target", 3), vacancy("Over target", 4)], candidates: [],
+      clans: [{
+        ...vacancy("At target", 3), verdict: "does_not_fit",
+        vacancy: { beforeScore: 0.5, afterScore: 0.4, retainedShare: 0.8 },
+      }, vacancy("Over target", 4)], candidates: [],
       incomingBucket: "TH15", allowNames: true, labels: new Map(),
     });
     expect(fields[0]?.value).toContain("At target");
+    expect(fields[0]?.name).toBe("Best options");
     expect(fields[0]?.value).toContain("4/3");
+    expect(fields[0]?.value).toContain("lower fit");
     expect(fields[0]?.value).not.toContain("Over target");
   });
+
+  it("does not relax conditional weights, unverified returners or stale membership", () => {
+    const fields = buildActionableCompoPlaceFields({
+      clans: [
+        { ...vacancy("Fallback weight", 3), basis: "conditional" },
+        { ...vacancy("Returners fill it", 3), returners: { count: 1, openSlotsAfterReturn: 0, fit: null } },
+        { ...vacancy("Stale roster", 3), membership: "stale" },
+      ],
+      candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields.find(({ name }) => name === "Best options")).toBeUndefined();
+    expect(fields[0]?.value.match(/fit unconfirmed/g)).toHaveLength(3);
+  });
 });
-import type { CompoReplacementCandidate } from "../src/services/CompoReplacementService";
+import { filterAndSortCompoReplacementCandidates, type CompoReplacementCandidate } from "../src/services/CompoReplacementService";
 import { provenInactiveDays } from "../src/helper/inactivityDaysEvidence";
 
 function member(tag: string, values: {
@@ -98,4 +116,18 @@ it("treats only a strict six-day-old last seen with fresh observations as inacti
   expect(lastSeen(6 * day + 1)).toBe(6);
   expect(lastSeen(7 * day, new Date(now - day))).toBeNull();
   expect(lastSeen(7 * day, null)).toBeNull();
+});
+
+
+it("uses plain fit language and tells staff where all hidden tied names are listed", () => {
+  const candidates = ["#P002", "#P008", "#P009", "#P022"].map((tag) => member(tag, { gain: 0.067 }));
+  const fields = buildActionableCompoPlaceFields({ clans: [full("Full", candidates)], candidates,
+    incomingBucket: "TH15", labels: new Map(), allowNames: true });
+  expect(fields[0]?.value).toContain("improves fit");
+  expect(fields[0]?.value).not.toMatch(/score|0.067/);
+  expect(fields[0]?.value).toContain("Show replacements");
+  expect(fields[0]?.value).toContain("All");
+  expect(fields[0]?.value).not.toContain("#P022");
+  expect(filterAndSortCompoReplacementCandidates({ candidates, filter: { view: "all" } }).candidates)
+    .toHaveLength(4);
 });

@@ -25,6 +25,7 @@ type Option = {
   order: number;
   gain: number;
   lines: string[];
+  ties?: number;
 };
 
 const clean = (input: string) => escapeMarkdown(
@@ -58,15 +59,14 @@ function swapReason(clan: CompoPlacementClan, player: CompoReplacementCandidate,
   }
   if (!evidence.linkKnown) return null;
   return evidence.knownUnlinked
-    ? { stage: 5, label: "unlinked; improves fit" }
+    ? { stage: 5, label: "unlinked" }
     : { stage: 4, label: "improves fit" };
 }
 
 function scoreChange(before: number, after: number): string {
-  const delta = after - before;
-  if (delta === 0) return "fit unchanged";
-  if (Math.abs(delta) < 0.0005) return delta > 0 ? "improves fit" : "slightly lower fit";
-  return `score ${delta > 0 ? "+" : ""}${delta.toFixed(3)}`;
+  if (after === before) return "fit unchanged";
+  if (after > before) return "improves fit";
+  return after >= before * 0.9 ? "slightly lower fit" : "lower fit";
 }
 
 /** Present the strongest stage first and keep identities private; the full explorer owns overflow. */
@@ -92,13 +92,15 @@ export function buildActionableCompoPlaceFields(input: {
       const target = bucket ? clan.targetEvidence?.target[bucket] : null;
       const actual = bucket ? clan.targetEvidence?.actual[bucket] : null;
       const projected = actual == null ? null : actual + 1;
-      if (clan.verdict === "fits" && clan.vacancy && bucket && target != null && projected != null &&
+      // Bucket tolerance decides a genuine slot; the old score threshold remains for other consumers
+      // and for CWL-returner confidence. Describe a lower score rather than discarding the opening.
+      if (clan.membership === "confirmed" && clan.verdict !== "unknown" && clan.vacancy && bucket && target != null && projected != null &&
           projected <= target + 1 && compoPlacementConfidence(clan) === "supported") {
         options.push({ stage: 0, order, gain: clan.vacancy.retainedShare,
           lines: [`**${label}** · ${clan.vacancyCount} open · ${bucket} ${projected}/${target} · ${scoreChange(clan.vacancy.beforeScore, clan.vacancy.afterScore)}`] });
       } else {
         const reason = target != null && projected != null && projected > target + 1 ? `${bucket} would be ${projected}/${target}`
-          : clan.verdict === "does_not_fit" ? "weaker projected fit" : "fit unconfirmed";
+          : "fit unconfirmed";
         unconfirmed.push(`**${label}** · ${clan.vacancyCount} open · ${reason}`);
       }
       continue;
@@ -120,20 +122,20 @@ export function buildActionableCompoPlaceFields(input: {
     const effect = scoreChange(clan.baseline.score, best.swap.score);
     const lines = input.allowNames
       ? ties.slice(0, MAX_TIED_INLINE).map(({ player, reason }) =>
-        `**${label}** · ${clean(player.playerName)} \`${player.playerTag}\` · ${reason.label} · ${effect}`)
+        `**${label}** · ${clean(player.playerName)} \`${player.playerTag}\` · ${reason.label === effect ? effect : `${reason.label} · ${effect}`}`)
       : [`**${label}** · replacement available · ${effect}`];
-    if (input.allowNames && ties.length > MAX_TIED_INLINE) lines.push(`+${ties.length - MAX_TIED_INLINE} tied · Show replacements`);
-    options.push({ stage: best.reason.stage, order, gain: best.swap.proportionalGain, lines });
+    options.push({ stage: best.reason.stage, order, gain: best.swap.proportionalGain, lines, ties: input.allowNames ? ties.length : undefined });
   }
   options.sort((left, right) => left.stage - right.stage || right.gain - left.gain || left.order - right.order);
   const lines: string[] = [];
-  for (const option of options.slice(0, SHORTLIST_ROWS)) {
-    if (lines.length + option.lines.length > SHORTLIST_ROWS) {
-      if (lines.length < SHORTLIST_ROWS) lines.push(option.lines[0]!);
-      break;
-    }
-    lines.push(...option.lines);
+  let hiddenTiedPlayers = false;
+  for (const option of options) {
+    const shown = option.lines.slice(0, SHORTLIST_ROWS - lines.length);
+    lines.push(...shown);
+    const tieCount = option.ties ?? 0;
+    if (tieCount > 1 && shown.length < tieCount) hiddenTiedPlayers = true;
   }
+  if (hiddenTiedPlayers) lines.push("More tied players: Show replacements → All");
   const fields: CompoPlaceField[] = [];
   if (lines.length) fields.push({ name: "Best options", value: lines.join("\n") });
   if (unconfirmed.length) fields.push({ name: "Other openings", value: unconfirmed.slice(0, 3).join("\n") });
