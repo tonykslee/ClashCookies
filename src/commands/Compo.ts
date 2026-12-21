@@ -2745,11 +2745,13 @@ export async function handleCompoRefreshButton(
             parsed.weight,
             bucket,
             interaction.guildId ?? null,
+            isEphemeralCompoMessage(interaction),
           )
         : await new CompoPlaceService().refreshPlace(
             parsed.weight,
             bucket,
             interaction.guildId ?? null,
+            isEphemeralCompoMessage(interaction),
           );
       const totalPages = Math.max(1, placeResult.embeds.length);
       const requestedPage = parsed.pageDirection
@@ -3767,6 +3769,7 @@ export const Compo: Command = {
           inputWeight,
           bucket,
           interaction.guildId ?? null,
+          !isPublic,
         );
         logCompoStage(interaction, "db_fetch", {
           entity: "actual_compo_place_source",
