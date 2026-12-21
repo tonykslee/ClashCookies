@@ -158,15 +158,38 @@ git_in "$repo" switch -q --detach
 stage_local_change
 expect_commit_blocked
 
-case_name='unrelated-merge-blocked'
+case_name='feature-branch-merge-allowed'
 new_case "$case_name"
+git_in "$repo" switch -q -c integration/test dev
 git_in "$repo" switch -q -c other
 printf '%s\n' other > "$repo/other.txt"
 git_in "$repo" add other.txt
 git_in "$repo" commit -q -m 'feat(test): other work'
+git_in "$repo" switch -q integration/test
+git_in "$repo" merge --no-ff --no-commit other >"$case_root/merge-one.log" 2>&1 && \
+  git_in "$repo" commit -q -m 'feat(test): integrate first ticket slice' || {
+  cat "$case_root/merge-one.log"
+  echo 'Expected first ticket slice to merge into integration with tracked hooks enabled' >&2
+  exit 1
+}
+git_in "$repo" switch -q -c ticket/second dev
+printf '%s\n' second > "$repo/second.txt"
+git_in "$repo" add second.txt
+git_in "$repo" commit -q -m 'feat(test): second slice'
+git_in "$repo" switch -q integration/test
+git_in "$repo" merge --no-ff --no-commit ticket/second >"$case_root/merge-two.log" 2>&1 && \
+  git_in "$repo" commit -q -m 'feat(test): integrate second ticket slice' || {
+  cat "$case_root/merge-two.log"
+  echo 'Expected second ticket slice to merge into integration with tracked hooks enabled' >&2
+  exit 1
+}
 git_in "$repo" switch -q feature/test
-git_in "$repo" merge -q --no-ff --no-commit other >/dev/null 2>&1
-expect_commit_blocked
+git_in "$repo" merge --no-ff --no-commit integration/test >"$case_root/worker-catchup.log" 2>&1 && \
+  git_in "$repo" commit -q -m 'feat(test): catch up worker branch' || {
+  cat "$case_root/worker-catchup.log"
+  echo 'Expected worker branch to catch up to integration with tracked hooks enabled' >&2
+  exit 1
+}
 
 case_name='custom-hooks-path-preserved'
 new_case "$case_name"
@@ -193,7 +216,7 @@ printf '%s\n' 'application change from dev' > "$seed/src-app.ts"
 push_seed_commit 'feat(test): advance application on dev'
 git_in "$repo" fetch -q origin dev
 if ! git_in "$repo" merge --no-edit origin/dev >"$case_root/merge.log" 2>&1; then
-  cat "$case_root/merge.log"
+  cat "$case_root/merge-one.log"
   echo "Expected legitimate origin/dev merge to complete" >&2
   exit 1
 fi
