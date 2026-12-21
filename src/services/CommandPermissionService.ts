@@ -73,6 +73,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "dusk-admin:resolve",
   "emoji",
   "emoji:add",
+  "example",
   "lastseen",
   "inactive",
   "role-users",
@@ -133,6 +134,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "notify:war",
   "fwa:points",
   "fwa:match",
+  "fwa:mail:send",
   "fwa:match-checklist",
   "fwa:violations",
   "fwa:layout",
@@ -305,6 +307,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "sheet:unlink",
   "sheet:show",
   "emoji:add",
+  "example",
   "telemetry",
   "kick-list:clear",
   "notify:war",
@@ -611,6 +614,7 @@ function getPermissionManagementTargets(commandName: string): string[] {
 export function getPermissionTargetPrefixesForCommand(
   commandName: string,
 ): string[] {
+  if (commandName === "find-clan") return ["compo:place"];
   return [commandName];
 }
 
@@ -660,6 +664,7 @@ export function getCommandTargetsFromInteraction(
   interaction: ChatInputCommandInteraction,
 ): string[] {
   const command = interaction.commandName;
+  if (command === "find-clan") return getPermissionTargetPrefixesForCommand(command);
   const group = interaction.options.getSubcommandGroup(false);
   const sub = interaction.options.getSubcommand(false);
 

@@ -246,6 +246,25 @@ describe("war archive reconciliation consumer", () => {
     expect(store.events).toHaveLength(0);
   });
 
+  it("keeps an unresolved obligation when exact staged evidence has conflicting war IDs", async () => {
+    const { db, store } = makePersistedStore();
+    db.$queryRaw.mockResolvedValueOnce([{ warId: 81 }, { warId: 82 }] as any);
+    const service = makeService(db, vi.fn(async () => true));
+
+    await expect(service.recordObservedWar({
+      guildId: "guild-1",
+      warId: null,
+      clanTag: "#CLAN1",
+      opponentTag: "#OPP1",
+      warStartTime: WAR_START,
+      warEndTime: WAR_END,
+      expectedTeamSize: 1,
+    })).rejects.toThrow("war ID unresolved; archive evidence remains pending");
+
+    expect(db.$queryRaw).toHaveBeenCalledOnce();
+    expect(store.events).toHaveLength(0);
+  });
+
   it.each([0, -1])("rejects nonpositive staged war IDs (%i)", async (stagedWarId) => {
     const { db, store } = makePersistedStore();
     db.$queryRaw.mockResolvedValueOnce([{ warId: stagedWarId }] as any);

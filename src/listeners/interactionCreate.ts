@@ -281,6 +281,7 @@ const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
   "emoji",
   "say",
   "ticket",
+  "example",
 ]);
 
 const registeredClients = new WeakSet<Client>();

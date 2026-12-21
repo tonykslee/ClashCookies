@@ -48,6 +48,27 @@ vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
 
+const queueContextMock = vi.hoisted(() => ({
+  runWithCoCQueueContext: vi.fn(async (_context: unknown, run: () => Promise<unknown>) => run()),
+}));
+
+const memberRefreshMock = vi.hoisted(() => vi.fn().mockResolvedValue({
+  clanCount: 0,
+  rowCount: 0,
+  changedRowCount: 0,
+  failedClans: [],
+}));
+
+vi.mock("../src/services/CoCQueueContext", () => ({
+  runWithCoCQueueContext: queueContextMock.runWithCoCQueueContext,
+}));
+
+vi.mock("../src/services/fwa-feeds/FwaClanMembersSyncService", () => ({
+  FwaClanMembersSyncService: class {
+    refreshCurrentClanMembersForClanTags = memberRefreshMock;
+  },
+}));
+
 import {
   addCwlClanTagsForSeason,
   ensureAndHydrateCwlTrackedClanMetadataForSeason,
@@ -56,10 +77,17 @@ import {
   refreshCwlTrackedClanMetadataForSeason,
   rolloverCwlTrackedClanRegistryForSeason,
 } from "../src/services/CwlRegistryService";
+import { refreshCwlTrackedClanDetailedDisplayWithQueueContext } from "../src/services/TrackedClanListService";
 
 describe("CwlRegistryService helpers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    memberRefreshMock.mockResolvedValue({
+      clanCount: 0,
+      rowCount: 0,
+      changedRowCount: 0,
+      failedClans: [],
+    });
     prismaMock.cwlTrackedClan.findFirst.mockReset();
     prismaMock.cwlTrackedClan.findMany.mockReset();
     prismaMock.cwlTrackedClan.createMany.mockReset();
@@ -466,6 +494,88 @@ describe("CwlRegistryService helpers", () => {
     });
     expect(prismaMock.cwlRotationPlan.updateMany).not.toHaveBeenCalled();
     expect(prismaMock.cwlTrackedClan.createMany).not.toHaveBeenCalled();
+  });
+
+  it("copies prior-season leagues, refreshes and renders the new target-season league, and preserves it when a later lookup fails", async () => {
+    const tag = "#PYLQ0289";
+    const records = [
+      {
+        season: "2026-06",
+        tag,
+        name: "CWL Alpha",
+        leagueLabel: "Champion League I",
+        createdAt: new Date("2026-06-01T00:00:00.000Z"),
+      },
+    ];
+    const findFirstRegistryRow = async (args: any) => {
+      const season = args?.where?.season;
+      if (typeof season === "string") {
+        const row = records.find((record) => record.season === season);
+        return row ? { id: `${row.season}:${row.tag}`, season: row.season } : null;
+      }
+      if (season?.lt) {
+        const row = records
+          .filter((record) => record.season < season.lt)
+          .sort((left, right) => right.season.localeCompare(left.season))[0];
+        return row ? { season: row.season } : null;
+      }
+      return null;
+    };
+    const findRegistryRows = async (args: any) => records.filter(
+      (record) => record.season === args?.where?.season,
+    );
+    const createRegistryRows = async (args: any) => {
+      for (const row of args.data) {
+        if (!records.some((record) => record.season === row.season && record.tag === row.tag)) {
+          records.push({ ...row, createdAt: new Date("2026-07-01T00:00:00.000Z") });
+        }
+      }
+      return { count: args.data.length };
+    };
+    prismaMock.cwlTrackedClan.findFirst.mockImplementation(findFirstRegistryRow);
+    prismaMock.cwlTrackedClan.findMany.mockImplementation(findRegistryRows);
+    prismaMock.cwlTrackedClan.createMany.mockImplementation(createRegistryRows);
+    prismaMock.cwlTrackedClan.updateMany.mockImplementation(async (args: any) => {
+      const row = records.find(
+        (record) => record.season === args.where.season && record.tag === args.where.tag,
+      );
+      if (!row) return { count: 0 };
+      Object.assign(row, args.data);
+      return { count: 1 };
+    });
+    txMock.cwlTrackedClan.findFirst.mockImplementation(findFirstRegistryRow);
+    txMock.cwlTrackedClan.findMany.mockImplementation(findRegistryRows);
+    txMock.cwlTrackedClan.createMany.mockImplementation(createRegistryRows);
+    prismaMock.cwlEventClan.findMany.mockResolvedValue([]);
+
+    const rollover = await rolloverCwlTrackedClanRegistryForSeason({ season: "2026-07" });
+    expect(rollover).toMatchObject({ sourceSeason: "2026-06", copiedCount: 1 });
+    expect(records.find((record) => record.season === "2026-07")?.leagueLabel).toBe("Champion League I");
+
+    const cocService = {
+      getClan: vi.fn().mockResolvedValue({
+        name: "CWL Alpha",
+        warLeague: { name: "Master League II" },
+      }),
+      getClanWarLeagueGroup: vi.fn().mockResolvedValue(null),
+    };
+    const refreshed = await refreshCwlTrackedClanDetailedDisplayWithQueueContext({
+      season: "2026-07",
+      cocService: cocService as any,
+    });
+    expect(refreshed.rows).toMatchObject([
+      { season: "2026-07", tag, name: "CWL Alpha", leagueLabel: "Master League II" },
+    ]);
+    expect(records.find((record) => record.season === "2026-07")?.leagueLabel).toBe("Master League II");
+
+    cocService.getClan.mockRejectedValueOnce(new Error("metadata unavailable"));
+    const afterUnavailableRefresh = await refreshCwlTrackedClanDetailedDisplayWithQueueContext({
+      season: "2026-07",
+      cocService: cocService as any,
+    });
+    expect(afterUnavailableRefresh.rows).toMatchObject([
+      { season: "2026-07", tag, name: "CWL Alpha", leagueLabel: "Master League II" },
+    ]);
   });
 
   it("deactivates stale active CWL plans during refresh when missing tracked rows are recreated", async () => {

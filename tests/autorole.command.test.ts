@@ -66,10 +66,17 @@ vi.mock("../src/services/AutoRoleRefreshService", () => ({
   autoRoleRefreshService: autoRoleRefreshServiceMock,
 }));
 
-vi.mock("../src/services/CommandPermissionService", () => ({
-  CommandPermissionService: vi.fn().mockImplementation(() => commandPermissionServiceMock),
-}));
+vi.mock("../src/services/CommandPermissionService", async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import("../src/services/CommandPermissionService")
+  >();
+  return {
+    ...actual,
+    CommandPermissionService: vi.fn().mockImplementation(() => commandPermissionServiceMock),
+  };
+});
 
+import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
 import { Autorole } from "../src/commands/Autorole";
 
 type InteractionInput = {
@@ -141,6 +148,10 @@ function getDescription(interaction: any): string {
 }
 
 describe("/autorole command", () => {
+  it("retains the real permission target registry alongside the mocked command adapter", () => {
+    expect(hasPermissionTargetForCommand("autorole")).toBe(true);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     commandPermissionServiceMock.canUseCommand.mockResolvedValue(true);

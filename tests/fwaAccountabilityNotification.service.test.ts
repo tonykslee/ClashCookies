@@ -126,7 +126,7 @@ describe("FWA accountability notifications", () => {
 
     expect(harness.client.channels.fetch).toHaveBeenCalledWith("1001");
     expect(harness.sent).toHaveLength(1);
-    expect(harness.sent[0].content).toContain("✅ Bases checked and all good by <@123456789012345678>");
+    expect(harness.sent[0].content).toContain("✅ Bases checklist marked all good by <@123456789012345678>");
     expect(harness.sent[0].content).toContain("Alpha (#PYPY)");
     expect(harness.sent[0].allowedMentions).toEqual({
       parse: [],
