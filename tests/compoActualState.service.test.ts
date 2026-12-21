@@ -404,9 +404,14 @@ describe("CompoActualStateService", () => {
     const placement = await new CompoPlaceService().readPlace(145000, "TH15", "guild-1");
     expect(placement.vacancyCount).toBe(1);
     expect(placement.eligibleClanTags).toEqual(["#AAA111"]);
-    expect(placement.embeds[0]?.toJSON().fields?.some((field) =>
-      field.name === "Factual observations" && String(field.value).includes("observed 1 TH15"),
-    )).toBe(true);
+    const [shortlist, ...details] = placement.embeds.map((embed) => embed.toJSON());
+    expect(shortlist?.fields).toEqual([
+      expect.objectContaining({ name: "Other openings", value: expect.stringContaining("49 open") }),
+    ]);
+    expect(shortlist?.fields?.[0]?.value).toContain("fit unconfirmed");
+    expect(details.flatMap((page) => page.fields ?? [])).toContainEqual(
+      expect.objectContaining({ name: "Factual observations", value: expect.stringContaining("observed 1 TH15") }),
+    );
 
     const replacement = await new CompoReplacementService().resolveReplacementCandidates({
       guildId: "guild-1",
