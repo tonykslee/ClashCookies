@@ -762,14 +762,17 @@ export function createPgDumpRunner(
 export function createDatabaseIdentityProbe(config: BackupConfig, commandRunner: CommandRunner = createCommandRunner()): () => Promise<string> {
   return async () => {
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, PGSERVICE: config.databaseService, PGSERVICEFILE: config.pgServiceFile, PGPASSFILE: config.pgPassFile, PGOPTIONS: "-c default_transaction_read_only=on" };
-    const sql = "SELECT json_build_object('database', current_database(), 'schema', current_schema(), 'server_address', COALESCE(inet_server_addr()::text, ''), 'server_port', COALESCE(inet_server_port(), 0), 'server_version', current_setting('server_version'))::text";
+    const sql = "SELECT json_build_object('database', current_database(), 'schema', current_schema(), 'server_address', COALESCE(inet_server_addr()::text, ''), 'server_port', COALESCE(inet_server_port(), 0), 'server_version', current_setting('server_version_num'))::text";
     const result = await commandRunner(config.psqlPath, ["-X", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1", "-c", sql, "service=" + config.databaseService], { env });
     let value: unknown;
     try { value = JSON.parse(result.stdout.trim()); } catch { throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 }); }
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
     const row = value as Record<string, unknown>;
     if (typeof row.database !== "string" || !row.database || typeof row.schema !== "string" || !row.schema || typeof row.server_address !== "string" || !row.server_address || !Number.isInteger(row.server_port) || Number(row.server_port) < 1 || typeof row.server_version !== "string" || !row.server_version) throw new BackupExecutionError("database_identity_invalid", { exitStatus: 78 });
-    return createHash("sha256").update(JSON.stringify({ database: row.database, schema: row.schema, server_address: row.server_address, server_port: row.server_port, server_version: row.server_version })).digest("hex");
+    // Match Python's compact, sorted, ensure_ascii JSON in database_observation_identity.
+    const identity = JSON.stringify({ database: row.database, schema: row.schema, server_address: row.server_address, server_port: row.server_port, server_version: row.server_version })
+      .replace(/[\u007f-\uffff]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`);
+    return createHash("sha256").update(identity).digest("hex");
   };
 }
 
