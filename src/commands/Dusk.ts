@@ -16,6 +16,7 @@ import {
   DuskLedgerEntryPage,
   duskLedgerService,
 } from "../services/DuskLedgerService";
+import { DuskMarketPreview, duskMarketService } from "../services/DuskMarketService";
 
 const RECENT_ENTRY_LIMIT = 5;
 const HISTORY_PAGE_SIZE = 8;
@@ -67,6 +68,65 @@ function buildWalletEmbed(input: {
       { name: "Lifetime earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
     );
+}
+
+function marketEligibilityText(preview: DuskMarketPreview): string {
+  const { eligibility } = preview;
+  if (eligibility.status === "eligible") return "Eligible";
+  const reason = truncate(eligibility.reason.replaceAll("@", "@\u200b").replaceAll(/\s+/g, " ").trim(), 300);
+  return eligibility.status === "ineligible" ? `Not eligible — ${reason}` : `Unavailable — ${reason}`;
+}
+
+function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
+  const { item } = preview;
+  const embed = new EmbedBuilder()
+    .setTitle("Dusk Market — preview")
+    .setDescription("Duskits — alliance reward currency.")
+    .addFields(
+      {
+        name: item.name,
+        value:
+          `**${item.priceDuskits} Duskits** · a dedicated +1 giveaway role. ` +
+          "One at a time per member; it stacks with your other +1 roles.",
+      },
+      { name: "Your balance", value: `${preview.balance} Duskits`, inline: true },
+      { name: "Eligibility", value: truncate(marketEligibilityText(preview), 1024), inline: true },
+      { name: "Purchasing", value: "Not open yet. This preview cannot buy anything or change your balance." },
+    );
+  return embed;
+}
+
+function isDuskMarketEnabled(guildId: string): boolean {
+  return (process.env.DUSK_MARKET_TEST_GUILD_IDS ?? "")
+    .split(",")
+    .some((allowedGuildId) => allowedGuildId.trim() === guildId);
+}
+
+function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuilder<ButtonBuilder> {
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:history`)
+      .setLabel("View History")
+      .setStyle(ButtonStyle.Primary),
+  );
+  if (isDuskMarketEnabled(guildId)) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${customIdPrefix}:market`)
+        .setLabel("Dusk Market")
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+  return row;
+}
+
+function buildMarketRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:wallet`)
+      .setLabel("Wallet")
+      .setStyle(ButtonStyle.Primary),
+  );
 }
 
 function buildHistoryEmbed(page: DuskLedgerEntryPage, pageNumber: number): EmbedBuilder {
@@ -147,12 +207,7 @@ export const Dusk: Command = {
       await interaction.editReply({
         embeds: [walletEmbed],
         components: [
-          new ActionRowBuilder<ButtonBuilder>().addComponents(
-            new ButtonBuilder()
-              .setCustomId(`${customIdPrefix}:history`)
-              .setLabel("View History")
-              .setStyle(ButtonStyle.Primary),
-          ),
+          buildWalletRow(customIdPrefix, guildId),
         ],
         allowedMentions: { parse: [] },
       });
@@ -190,16 +245,25 @@ export const Dusk: Command = {
             return;
           }
 
+          if (button.customId === `${customIdPrefix}:market`) {
+            if (button.guildId !== guildId || !isDuskMarketEnabled(guildId)) {
+              await button.reply({ content: "Dusk Market preview is not enabled here.", ephemeral: true });
+              return;
+            }
+            const preview = await duskMarketService.getPreview({ guildId, discordUserId });
+            await button.update({
+              embeds: [buildMarketEmbed(preview)],
+              components: [buildMarketRow(customIdPrefix)],
+              allowedMentions: { parse: [] },
+            });
+            return;
+          }
+
           if (button.customId === `${customIdPrefix}:wallet`) {
             await button.update({
               embeds: [walletEmbed],
               components: [
-                new ActionRowBuilder<ButtonBuilder>().addComponents(
-                  new ButtonBuilder()
-                    .setCustomId(`${customIdPrefix}:history`)
-                    .setLabel("View History")
-                    .setStyle(ButtonStyle.Primary),
-                ),
+                buildWalletRow(customIdPrefix, guildId),
               ],
               allowedMentions: { parse: [] },
             });
