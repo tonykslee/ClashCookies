@@ -1,16 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { EmbedBuilder, type Client } from "discord.js";
+import { DiscordAPIError, EmbedBuilder, type Client } from "discord.js";
 import { reconcileBattleDayDashboard, refreshBattleDayDashboard } from "../src/services/BattleDayDashboardService";
 import { changeDashboardClaim, readDashboardReminderOptIns } from "../src/services/SyncClaimEpochService";
 
 const db = vi.hoisted(() => ({
   $transaction: vi.fn(), $executeRaw: vi.fn(),
   syncCycle: { findFirst: vi.fn() },
+  scheduledSyncPost: { findFirst: vi.fn() },
   syncEvent: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   currentWar: { findMany: vi.fn() },
   clanPointsSync: { findMany: vi.fn() },
   clanWarHistory: { findMany: vi.fn() },
-  trackedMessage: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
+  trackedMessage: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn() },
   trackedMessageClaim: { createMany: vi.fn(), deleteMany: vi.fn() },
   syncReactionHistory: { create: vi.fn() },
 }));
@@ -30,9 +31,10 @@ vi.mock("../src/services/BotLogChannelService", () => ({
 
 const NOW = new Date("2026-01-18T12:00:00Z");
 const PRIOR = new Date("2026-01-17T10:00:00Z");
+const PREP_START = new Date("2026-01-17T10:30:00Z");
 const WAR_START = new Date("2026-01-18T10:00:00Z");
 const WAR_END = new Date("2026-01-19T10:00:00Z");
-const WAR = { clanTag: "#PYPY", warId: 42, opponentTag: "#Q2Y", startTime: WAR_START,
+const WAR = { clanTag: "#PYPY", warId: 42, opponentTag: "#Q2Y", prepStartTime: PREP_START, startTime: WAR_START,
   state: "inWar", inferredMatchType: false, matchType: "FWA" };
 const POINTS = { clanTag: "#PYPY", opponentTag: "#Q2Y", warId: "42", warStartTime: WAR_START, syncNum: 8,
   isFwa: true, needsValidation: false };
@@ -53,17 +55,17 @@ function discord() {
   };
   const posted = { id: "new-message", channelId: "sync-channel", edit: vi.fn().mockResolvedValue(undefined),
     pin: vi.fn().mockResolvedValue(undefined), react: vi.fn().mockResolvedValue(undefined) };
-  const channel = { id: "sync-channel", guildId: "guild-1", isTextBased: () => true,
+  const channel = { id: "sync-channel", guildId: "guild-1", isTextBased: () => true, permissionsFor: () => ({ has: () => true }),
     messages: { fetch: vi.fn().mockResolvedValue(old) }, send: vi.fn().mockResolvedValue(posted) };
   const client = { guilds: { fetch: vi.fn().mockResolvedValue({
-    id: "guild-1", client: { user: { id: "bot" } }, channels: { fetch: vi.fn().mockResolvedValue(channel) },
+    id: "guild-1", members: { me: { id: "bot" } }, client: { user: { id: "bot" } }, channels: { fetch: vi.fn().mockResolvedValue(channel) },
   }) } } as unknown as Client;
   return { client, channel, old, posted };
 }
 
 function observation(client: Client) {
   return { client, guildId: "guild-1", clanTags: ["#PYPY"],
-    observed: [{ clanTag: "PYPY", opponentTag: "Q2Y", startTime: WAR_START, endTime: WAR_END }], now: NOW };
+    observed: [{ clanTag: "PYPY", opponentTag: "Q2Y", prepStartTime: PREP_START, startTime: WAR_START, endTime: WAR_END }], now: NOW };
 }
 
 describe("Battle Day readiness and claims", () => {
@@ -110,6 +112,24 @@ describe("Battle Day readiness and claims", () => {
     expect(db.syncReactionHistory.create).not.toHaveBeenCalled();
   });
 
+  it("retries an explicitly refused Discord send after a bounded delay but delivers only once", async () => {
+    const { client, channel } = discord();
+    db.syncEvent.update.mockImplementation(async ({ data }) => {
+      const saved = { id: "sent-once", payload: data.payload };
+      db.syncEvent.findUnique.mockResolvedValue(saved);
+      return saved;
+    });
+    channel.send.mockRejectedValueOnce(new DiscordAPIError(
+      { message: "Missing Permissions", code: 50013 }, 50013, 403, "POST", "https://discord.com/api", { files: [], json: {} },
+    ));
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(false);
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(false);
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(await reconcileBattleDayDashboard({ ...observation(client), now: new Date(NOW.getTime() + 5 * 60_000) })).toBe(true);
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    expect(db.trackedMessage.create).toHaveBeenCalledOnce();
+  });
+
   it("does not replay a send when Discord gives an ambiguous outcome", async () => {
     const { client, channel } = discord();
     channel.send.mockRejectedValueOnce(new Error("connection closed after send"));
@@ -122,7 +142,11 @@ describe("Battle Day readiness and claims", () => {
     ["missing cycle", () => db.syncCycle.findFirst.mockResolvedValue(null)],
     ["different cycle", () => db.clanPointsSync.findMany.mockResolvedValue([{ ...POINTS, syncNum: 7 }])],
     ["duplicate/conflicting evidence", () => db.clanPointsSync.findMany.mockResolvedValue([POINTS, { ...POINTS, syncNum: 7 }])],
-    ["unrelated or unconfirmed war", () => db.currentWar.findMany.mockResolvedValue([{ ...WAR, inferredMatchType: true }])],
+    ["unknown category", () => db.currentWar.findMany.mockResolvedValue([{ ...WAR, matchType: null }])],
+    ["CWL war", () => db.currentWar.findMany.mockResolvedValue([{ ...WAR, matchType: "CWL" }])],
+    ["stale opening cycle", () => db.syncCycle.findFirst.mockResolvedValue({ id: "old", syncTime: new Date("2026-01-15T10:00:00Z"), syncNumber: 8 })],
+    ["unvalidated cycle evidence", () => db.clanPointsSync.findMany.mockResolvedValue([{ ...POINTS, needsValidation: true }])],
+    ["non-matching preparation identity", () => db.currentWar.findMany.mockResolvedValue([{ ...WAR, prepStartTime: PRIOR }])],
     ["verified skip marker conflicts with the observed war", () => db.clanWarHistory.findMany.mockResolvedValue([{ clanTag: "#PYPY" }])],
     ["not in Battle Day", () => db.currentWar.findMany.mockResolvedValue([{ ...WAR, state: "preparation" }])],
   ])("does not archive or post for %s", async (_reason, setup) => {
@@ -150,15 +174,60 @@ describe("Battle Day readiness and claims", () => {
     }));
   });
 
-  it("reads reminder opt-ins for the next exact time without reassigning claims after a time edit", async () => {
-    expect(await readDashboardReminderOptIns({ guildId: "guild-1", now: NOW, scheduledSyncTime: PRIOR })).toEqual([]);
-    for (const offset of [10, 20]) {
-      const scheduledSyncTime = new Date(NOW.getTime() + offset * 60_000);
-      expect(await readDashboardReminderOptIns({ guildId: "guild-1", now: NOW, scheduledSyncTime }))
-        .toEqual([{ userId: "rep-2", clanTag: "PYPY" }]);
-    }
+  it("reads only the immediate surviving schedule for the exact active root and never rebinds a missed cycle", async () => {
+    const input = { guildId: "guild-1", rootMessageId: "next-root", now: NOW };
+    const originalTime = new Date(NOW.getTime() + 10 * 60_000);
+    const replacementTime = new Date(NOW.getTime() + 20 * 60_000);
+    db.syncCycle.findFirst.mockResolvedValue({ id: "cycle-7", syncNumber: 7, syncTime: PRIOR });
+    db.trackedMessage.findFirst.mockResolvedValue({ messageId: "next-root" });
+    db.scheduledSyncPost.findFirst.mockResolvedValue({ syncTime: originalTime });
+    expect(await readDashboardReminderOptIns({ ...input, scheduledSyncTime: originalTime }))
+      .toEqual([{ userId: "rep-2", clanTag: "PYPY" }]);
+    expect(await readDashboardReminderOptIns({ ...input, scheduledSyncTime: replacementTime })).toBeNull();
+    // A legitimate edit has explicitly retired the old schedule and publishes a new active root.
+    db.scheduledSyncPost.findFirst.mockResolvedValue({ syncTime: replacementTime });
+    db.trackedMessage.findFirst.mockResolvedValue({ messageId: "edited-root" });
+    expect(await readDashboardReminderOptIns({ ...input, scheduledSyncTime: replacementTime })).toBeNull();
+    expect(await readDashboardReminderOptIns({ ...input, rootMessageId: "edited-root", scheduledSyncTime: replacementTime }))
+      .toEqual([{ userId: "rep-2", clanTag: "PYPY" }]);
+    expect(db.scheduledSyncPost.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { guildId: "guild-1", syncTime: { gt: PRIOR }, status: { notIn: ["REPLACED", "CANCELLED"] } },
+      orderBy: { syncTime: "asc" },
+    }));
+    // Another canonical cycle appeared before this dashboard was rolled over; it cannot supply that later cycle.
+    db.syncCycle.findFirst.mockResolvedValue({ id: "cycle-8", syncNumber: 8, syncTime: NOW });
+    expect(await readDashboardReminderOptIns({ ...input, rootMessageId: "edited-root", scheduledSyncTime: replacementTime })).toBeNull();
     expect(db.syncReactionHistory.create).not.toHaveBeenCalled();
     expect(db.trackedMessage.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(["FWA", "BL", "MM"])("opens on the first validated %s war even before classification is confirmed", async (matchType) => {
+    const { client, channel } = discord();
+    db.currentWar.findMany.mockResolvedValue([{ ...WAR, matchType, inferredMatchType: true }]);
+    db.clanPointsSync.findMany.mockResolvedValue([{ ...POINTS, isFwa: matchType === "FWA" }]);
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(true);
+    expect(channel.send).toHaveBeenCalledOnce();
+  });
+
+  it("keeps native claim badges when the readiness renderer is temporarily unavailable", async () => {
+    const { client, channel, posted } = discord();
+    readiness.mockRejectedValueOnce(new Error("projection unavailable"));
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(true);
+    expect(channel.send.mock.calls[0][0].embeds[0].toJSON().description).toContain("Similar FWA lineups: n/a");
+    expect(posted.react).toHaveBeenCalledWith("rr:111");
+  });
+
+  it("closes the stale epoch without sending to a denied route and opens when the route is repaired", async () => {
+    const { client, channel } = discord();
+    channel.permissionsFor = () => ({ has: () => false });
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(false);
+    expect(db.trackedMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { status: "REPLACED" } }));
+    expect(db.syncEvent.create).not.toHaveBeenCalled();
+    expect(channel.send).not.toHaveBeenCalled();
+    channel.permissionsFor = () => ({ has: () => true });
+    db.trackedMessage.findMany.mockResolvedValue([]);
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(true);
+    expect(channel.send).toHaveBeenCalledOnce();
   });
 
   it("refreshes latest eligible readiness in place including withdrawal to n/a, but not after archival", async () => {
@@ -166,7 +235,7 @@ describe("Battle Day readiness and claims", () => {
     db.trackedMessage.findUnique.mockResolvedValue({ ...active(), updatedAt: NOW });
     expect(await refreshBattleDayDashboard({ client, guildId: "guild-1", now: NOW })).toBe(true);
     expect(old.edit).toHaveBeenCalledWith({
-      embeds: [expect.any(EmbedBuilder)], allowedMentions: { parse: [] },
+      embeds: [expect.any(EmbedBuilder)], components: [], allowedMentions: { parse: [] },
     });
     expect(JSON.stringify(old.edit.mock.calls)).toContain("n/a (not match odds)");
     expect(channel.send).not.toHaveBeenCalled();

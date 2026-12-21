@@ -17,6 +17,9 @@ const prismaMock = vi.hoisted(() => ({
     update: vi.fn(),
     updateMany: vi.fn(),
   },
+  $transaction: vi.fn(),
+  syncCycle: { findFirst: vi.fn() },
+  scheduledSyncPost: { findFirst: vi.fn() },
   trackedMessageClaim: {
     findFirst: vi.fn(),
     createMany: vi.fn(),
@@ -248,9 +251,22 @@ describe("TrackedMessageService sync spin status", () => {
       prismaMock.trackedMessage.findMany.mockImplementation(async ({ where }) =>
         where.featureType === "FWA_BATTLE_DAY_DASHBOARD" ? [dashboard] : [tracked]);
       bindLatestRootLookup({ id: "existing-status" });
+      prismaMock.$transaction.mockImplementation((fn) => fn(prismaMock));
+      prismaMock.syncCycle.findFirst.mockResolvedValue({
+        id: "opening-cycle", syncNumber: 5, syncTime: new Date("2026-03-17T14:00:00.000Z"),
+      });
+      prismaMock.scheduledSyncPost.findFirst
+        .mockResolvedValueOnce(null)
+        .mockResolvedValue({ syncTime: new Date("2026-03-19T15:30:00.000Z") });
       const repSend = vi.fn().mockResolvedValue(undefined);
       const legacySend = vi.fn().mockResolvedValue(undefined);
       const client = makeClient({ userById: { [rep]: { send: repSend }, [legacy]: { send: legacySend } } });
+      await trackedMessageService.processDueSyncReminders(client);
+      expect(repSend).not.toHaveBeenCalled();
+      expect(prismaMock.trackedMessage.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: { metadata: expect.objectContaining({ statusPostedAt: expect.any(String) }) },
+      }));
+      expect(prismaMock.trackedMessage.update.mock.calls[0][0].data.metadata.reminderSentAt).toBeUndefined();
       await trackedMessageService.processDueSyncReminders(client);
       expect(repSend).toHaveBeenCalledTimes(1);
       expect(getDmContent(repSend)).toContain("1773934200");

@@ -1,5 +1,6 @@
+import { SYNC_CYCLE_SCHEDULE_LOOKBACK_MS } from "./SyncCycleService";
 import { Prisma } from "@prisma/client";
-import type { Client } from "discord.js";
+import { DiscordAPIError, EmbedBuilder, PermissionFlagsBits, type Client } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { BotLogChannelService } from "./BotLogChannelService";
@@ -20,6 +21,7 @@ import { getSyncBadgesWithTrackedClanFallback } from "./SyncTimePostPublisherSer
 type BattleObservation = {
   clanTag: string;
   opponentTag: string;
+  prepStartTime: Date;
   startTime: Date;
   endTime: Date;
 };
@@ -28,10 +30,10 @@ export type BattleDayWarEvidence = {
   clanTag: string;
   warId: number | string | null;
   opponentTag: string | null;
+  prepStartTime: Date | null;
   startTime: Date | null;
   state: string | null;
   matchType: string | null;
-  inferredMatchType: boolean;
 };
 
 export type BattleDayCycleWarEvidence = {
@@ -40,11 +42,10 @@ export type BattleDayCycleWarEvidence = {
   opponentTag: string;
   warStartTime: Date;
   syncNum: number;
-  isFwa: boolean;
   needsValidation: boolean;
 };
 
-/** Only a presently observed, exact, positively corroborated FWA war can open its guild cycle. */
+/** Confirm the actual war and its independent cycle membership; FWA/BL/MM classification need not be final. */
 export function provesBattleDay(input: {
   now: Date;
   cycle: { syncNumber: number; syncTime: Date };
@@ -56,22 +57,42 @@ export function provesBattleDay(input: {
   return observed.some((live) => {
     const tag = normalizeBattleClanTag(live.clanTag);
     const opponent = normalizeBattleClanTag(live.opponentTag);
-    if (!tag || !opponent || !(cycle.syncTime < live.startTime &&
-        live.startTime <= now && now < live.endTime)) return false;
+    if (!tag || !opponent || !(cycle.syncTime <= live.prepStartTime &&
+        live.prepStartTime.getTime() - cycle.syncTime.getTime() <= SYNC_CYCLE_SCHEDULE_LOOKBACK_MS &&
+        live.prepStartTime < live.startTime && live.startTime <= now && now < live.endTime)) return false;
     const exactWars = wars.filter((war) => normalizeBattleClanTag(war.clanTag) === tag);
     if (exactWars.length !== 1) return false;
     const war = exactWars[0];
     if (!war.warId || war.state?.toLowerCase() !== "inwar" ||
-        war.inferredMatchType || war.matchType !== "FWA" ||
+        !["FWA", "BL", "MM"].includes(war.matchType ?? "") ||
+        war.prepStartTime?.getTime() !== live.prepStartTime.getTime() ||
         war.startTime?.getTime() !== live.startTime.getTime() ||
         normalizeBattleClanTag(war.opponentTag ?? "") !== opponent) return false;
     const exactPoints = points.filter((row) => normalizeBattleClanTag(row.clanTag) === tag &&
       row.warStartTime.getTime() === live.startTime.getTime());
     if (exactPoints.length !== 1) return false;
     const row = exactPoints[0];
-    return row.isFwa && !row.needsValidation && row.syncNum === cycle.syncNumber &&
+    return !row.needsValidation && row.syncNum === cycle.syncNumber &&
       String(row.warId) === String(war.warId) && normalizeBattleClanTag(row.opponentTag) === opponent;
   });
+}
+
+const lastDashboardWarningByGuild = new Map<string, number>();
+
+function warnDashboardUnavailable(guildId: string, reason: string, now: Date): void {
+  if (now.getTime() - (lastDashboardWarningByGuild.get(guildId) ?? 0) < 5 * 60_000) return;
+  if (lastDashboardWarningByGuild.size >= 256) lastDashboardWarningByGuild.clear();
+  lastDashboardWarningByGuild.set(guildId, now.getTime());
+  console.warn(`[battle-day-dashboard] publication_deferred guild=${guildId} reason=${reason}`);
+}
+
+function asDashboardDelivery(value: Prisma.JsonValue | undefined): { status?: string; retryAfter?: string } | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as { status?: string; retryAfter?: string } : null;
+}
+
+function canRetryDashboardSend(value: Prisma.JsonValue | undefined, now: Date): boolean {
+  const previous = asDashboardDelivery(value);
+  return previous?.status === "REJECTED" && Boolean(previous.retryAfter && Date.parse(previous.retryAfter) <= now.getTime());
 }
 
 function dashboardKey(guildId: string, syncTime: Date) {
@@ -93,9 +114,17 @@ export async function reconcileBattleDayDashboard(input: {
     where: { guildId, syncTime: { lt: now } },
     orderBy: { syncTime: "desc" },
   });
-  if (!cycle) return false;
+  if (!cycle) {
+    warnDashboardUnavailable(guildId, "canonical_cycle_unproven", now);
+    return false;
+  }
   const key = dashboardKey(guildId, cycle.syncTime);
-  if (await prisma.syncEvent.findUnique({ where: { guildId_syncTime_clanTag_eventType: key }, select: { id: true } })) return false;
+  const existing = await prisma.syncEvent.findUnique({ where: { guildId_syncTime_clanTag_eventType: key }, select: { id: true, payload: true } });
+  if (existing && !canRetryDashboardSend(existing.payload, now)) {
+    const status = asDashboardDelivery(existing.payload)?.status;
+    if (status === "SENDING") warnDashboardUnavailable(guildId, "previous_send_outcome_pending_or_unknown", now);
+    return false;
+  }
   const tags = [...new Set(input.clanTags.map(normalizeBattleClanTag).filter(Boolean))];
   const observedTags = [...new Set(observed.map((war) => normalizeBattleClanTag(war.clanTag)).filter((tag) => tags.includes(tag)))];
   if (!observedTags.length) return false;
@@ -103,11 +132,11 @@ export async function reconcileBattleDayDashboard(input: {
   const [wars, points, skips] = await Promise.all([
     prisma.currentWar.findMany({
       where: { guildId, clanTag: { in: databaseTags } },
-      select: { clanTag: true, warId: true, opponentTag: true, startTime: true, state: true, matchType: true, inferredMatchType: true },
+      select: { clanTag: true, warId: true, opponentTag: true, prepStartTime: true, startTime: true, state: true, matchType: true },
     }),
     prisma.clanPointsSync.findMany({
       where: { guildId, clanTag: { in: databaseTags }, warStartTime: { in: observed.map((war) => war.startTime) } },
-      select: { clanTag: true, warId: true, opponentTag: true, warStartTime: true, syncNum: true, isFwa: true, needsValidation: true },
+      select: { clanTag: true, warId: true, opponentTag: true, warStartTime: true, syncNum: true, needsValidation: true },
     }),
     prisma.clanWarHistory.findMany({
       where: { clanTag: { in: databaseTags }, syncNumber: cycle.syncNumber, matchType: "SKIP" },
@@ -118,13 +147,20 @@ export async function reconcileBattleDayDashboard(input: {
   if (!provesBattleDay({
     now, cycle, wars, points,
     observed: observed.filter((war) => !skippedTags.has(normalizeBattleClanTag(war.clanTag))),
-  })) return false;
+  })) {
+    warnDashboardUnavailable(guildId, "exact_battle_day_membership_unproven", now);
+    return false;
+  }
 
   // No legacy destination fallback: the new dashboard requires an explicit guild #sync route.
   const channelId = await new BotLogChannelService().getChannelIdForType(guildId, "sync");
-  const guild = channelId ? await client.guilds.fetch(guildId).catch(() => null) : null;
+  const guild = await client.guilds.fetch(guildId).catch(() => null);
   const channel = guild && channelId ? await guild.channels.fetch(channelId).catch(() => null) : null;
-  const destination = channel?.isTextBased() && "send" in channel && channel.guildId === guildId ? channel : null;
+  const me = guild?.members?.me ?? (guild ? await guild.members.fetchMe().catch(() => null) : null);
+  const destination = channel?.isTextBased() && "send" in channel && channel.guildId === guildId &&
+    me && channel.permissionsFor(me)?.has([PermissionFlagsBits.SendMessages, PermissionFlagsBits.EmbedLinks])
+    ? channel : null;
+  if (!destination) warnDashboardUnavailable(guildId, channelId ? "sync_destination_unavailable" : "sync_destination_not_configured", now);
   const badges = guild && destination
     ? await getSyncBadgesWithTrackedClanFallback(guild.client.user?.id, guild, tags).catch((err) => {
         console.warn(`[battle-day-dashboard] badge_cohort_unavailable guild=${guildId} error=${formatError(err)}`);
@@ -138,10 +174,18 @@ export async function reconcileBattleDayDashboard(input: {
         includeRefreshButton: true,
       }).catch((err) => {
         console.warn(`[battle-day-dashboard] render_unavailable guild=${guildId} error=${formatError(err)}`);
-        return null;
+        return {
+          content: "",
+          embeds: [new EmbedBuilder().setTitle("FWA Readiness")
+            .setDescription("Readiness unavailable. Similar FWA lineups: n/a (not match odds).")],
+          components: [],
+          metadata: { readinessEnabled: true as const, createdAtIso: now.toISOString() },
+          trackedClanCount: badges.length,
+        };
       })
     : null;
   const prepared = destination && payload && badges.length > 0;
+  if (destination && badges.length === 0) warnDashboardUnavailable(guildId, "no_usable_clan_badges", now);
 
   const reservation = await prisma.$transaction(async (tx) => {
     await lockDashboardGuild(tx, guildId);
@@ -149,7 +193,8 @@ export async function reconcileBattleDayDashboard(input: {
       where: { guildId, syncTime: { lt: now } }, orderBy: { syncTime: "desc" }, select: { id: true },
     });
     if (latest?.id !== cycle.id) return null;
-    if (await tx.syncEvent.findUnique({ where: { guildId_syncTime_clanTag_eventType: key }, select: { id: true } })) return null;
+    const prior = await tx.syncEvent.findUnique({ where: { guildId_syncTime_clanTag_eventType: key }, select: { id: true, payload: true } });
+    if (prior && !canRetryDashboardSend(prior.payload, now)) return null;
     const old = await tx.trackedMessage.findMany({
       where: { guildId, featureType: BATTLE_DAY_DASHBOARD_FEATURE, status: "ACTIVE" },
       select: { id: true, channelId: true, messageId: true, referenceId: true },
@@ -166,7 +211,9 @@ export async function reconcileBattleDayDashboard(input: {
         AND "referenceId" IS NULL AND jsonb_typeof("metadata") = 'object'
         AND "metadata"->>'syncTimeIso' IS NOT NULL AND "metadata"->>'dashboardClaimsOnly' IS DISTINCT FROM 'true'`;
     const marker = prepared
-      ? await tx.syncEvent.create({ data: { ...key, payload: { status: "SENDING", channelId } } })
+      ? prior
+        ? await tx.syncEvent.update({ where: { id: prior.id }, data: { payload: { status: "SENDING", channelId } } })
+        : await tx.syncEvent.create({ data: { ...key, payload: { status: "SENDING", channelId } } })
       : null;
     return { old, marker };
   });
@@ -191,7 +238,18 @@ export async function reconcileBattleDayDashboard(input: {
     embeds: payload.embeds,
     components: payload.components,
     allowedMentions: { parse: [] },
+  }).catch(async (error: unknown) => {
+    // Only explicit request refusals guarantee Discord did not create a message.
+    if (error instanceof DiscordAPIError && [400, 403, 404].includes(error.status)) {
+      await prisma.syncEvent.update({ where: { id: reservation.marker!.id }, data: {
+        payload: { status: "REJECTED", retryAfter: new Date(now.getTime() + 5 * 60_000).toISOString() },
+      } });
+      warnDashboardUnavailable(guildId, "discord_rejected_send", now);
+      return null;
+    }
+    throw error;
   });
+  if (!message) return false;
   const epoch: DashboardClaimEpoch = {
     openingCycleId: cycle.id,
     openingSyncNumber: cycle.syncNumber,
@@ -280,7 +338,7 @@ export async function refreshBattleDayDashboard(input: {
   const fresh = await reread();
   if (fresh?.status !== "ACTIVE" || fresh.updatedAt.getTime() !== now.getTime()) return false;
   const originalEmbeds = [...message.embeds];
-  await message.edit({ embeds: payload.embeds, allowedMentions: { parse: [] } });
+  await message.edit({ embeds: payload.embeds, components: payload.components, allowedMentions: { parse: [] } });
   if ((await reread())?.status !== "ACTIVE") {
     // Recover the last displayed snapshot if this edit raced the archive edit.
     await message.edit({

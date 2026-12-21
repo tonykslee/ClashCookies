@@ -111,21 +111,47 @@ export async function readActiveDashboardClaimStatus(guildId: string, messageId?
 /** Dashboard claims replace legacy announcement reminder opt-ins only; never count as spins. */
 export async function readDashboardReminderOptIns(input: {
   guildId: string;
+  rootMessageId: string;
   scheduledSyncTime: Date;
   now: Date;
   maxLateMs?: number;
-}): Promise<Array<{ clanTag: string; userId: string }>> {
+}): Promise<Array<{ clanTag: string; userId: string }> | null> {
   const { guildId, scheduledSyncTime, now } = input;
   const lateMs = input.maxLateMs ?? 60 * 60_000;
-  if (scheduledSyncTime.getTime() + lateMs <= now.getTime()) return [];
-  const rows = await prisma.trackedMessage.findMany({
-    where: { guildId, featureType: BATTLE_DAY_DASHBOARD_FEATURE, status: "ACTIVE" },
-    include: { claims: { where: { createdAt: { lte: scheduledSyncTime } }, select: { clanTag: true, userId: true } } },
-    take: 2,
-  });
-  if (rows.length !== 1) return [];
-  const epoch = readDashboardEpoch(rows[0]);
-  if (!epoch || Date.parse(epoch.openedAtIso) >= scheduledSyncTime.getTime()) return [];
-  const participants = new Set(epoch.clans.map((clan) => normalizeBattleClanTag(clan.clanTag)));
-  return rows[0].claims.filter((claim) => participants.has(normalizeBattleClanTag(claim.clanTag)));
+  if (scheduledSyncTime.getTime() + lateMs <= now.getTime()) return null;
+  return prisma.$transaction(async (tx) => {
+    const rows = await tx.trackedMessage.findMany({
+      where: { guildId, featureType: BATTLE_DAY_DASHBOARD_FEATURE, status: "ACTIVE" },
+      include: { claims: { where: { createdAt: { lte: scheduledSyncTime } }, select: { clanTag: true, userId: true } } },
+      take: 2,
+    });
+    if (rows.length !== 1) return null;
+    const epoch = readDashboardEpoch(rows[0]);
+    if (!epoch || Date.parse(epoch.openedAtIso) >= scheduledSyncTime.getTime()) return null;
+    const openingCycle = await tx.syncCycle.findFirst({
+      where: { guildId, syncTime: { lte: now } },
+      orderBy: { syncTime: "desc" },
+      select: { id: true, syncNumber: true, syncTime: true },
+    });
+    if (openingCycle?.id !== epoch.openingCycleId || openingCycle.syncNumber !== epoch.openingSyncNumber) return null;
+    // Do not look for an arbitrary future schedule: an elapsed surviving boundary
+    // means this epoch has already had its next sync, even if its next dashboard failed.
+    const following = await tx.scheduledSyncPost.findFirst({
+      where: {
+        guildId, syncTime: { gt: openingCycle.syncTime },
+        status: { notIn: ["REPLACED", "CANCELLED"] },
+      },
+      orderBy: { syncTime: "asc" },
+      select: { syncTime: true },
+    });
+    if (following?.syncTime.getTime() !== scheduledSyncTime.getTime()) return null;
+    const activeRoot = await tx.trackedMessage.findFirst({
+      where: { guildId, featureType: "SYNC_TIME_POST", status: "ACTIVE", referenceId: null },
+      orderBy: [{ createdAt: "desc" }, { messageId: "desc" }],
+      select: { messageId: true },
+    });
+    if (activeRoot?.messageId !== input.rootMessageId) return null;
+    const participants = new Set(epoch.clans.map((clan) => normalizeBattleClanTag(clan.clanTag)));
+    return rows[0].claims.filter((claim) => participants.has(normalizeBattleClanTag(claim.clanTag)));
+  }, { isolationLevel: "RepeatableRead" });
 }

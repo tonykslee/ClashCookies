@@ -6214,7 +6214,7 @@ export class TrackedMessageService {
     const dueWithMetadata: Array<{
       tracked: (typeof due)[number];
       metadata: SyncTimeTrackedMetadata;
-      reminderClaims: Array<{ clanTag: string; userId: string }>;
+      reminderClaims: Array<{ clanTag: string; userId: string }> | null;
     }> = [];
     for (const tracked of due) {
       const metadata = parseSyncTimeMetadata(tracked.metadata);
@@ -6226,13 +6226,19 @@ export class TrackedMessageService {
         continue;
       }
       const syncTime = resolveExactSyncTime(metadata, tracked.metadata);
+      const epochClaims = metadata.dashboardClaimsOnly && !metadata.reminderSentAt && syncTime
+        ? await readDashboardReminderOptIns({
+            guildId: tracked.guildId, rootMessageId: tracked.messageId, scheduledSyncTime: syncTime, now,
+          }).catch((err) => {
+            dozzleLog.warn(`[battle-day-dashboard] reminder_lookup_failed guild=${tracked.guildId} root=${tracked.messageId} error=${formatError(err)}`);
+            return null;
+          })
+        : null;
       const reminderClaims = metadata.dashboardClaimsOnly
-        ? (!metadata.reminderSentAt && syncTime
-            ? await readDashboardReminderOptIns({ guildId: tracked.guildId, scheduledSyncTime: syncTime, now })
-            : []).flatMap((claim) => {
-              const clan = metadata.clans.find((row) => normalizeClanTag(row.clanTag) === normalizeClanTag(claim.clanTag));
-              return clan ? [{ ...claim, clanTag: clan.clanTag }] : [];
-            })
+        ? epochClaims?.flatMap((claim) => {
+            const clan = metadata.clans.find((row) => normalizeClanTag(row.clanTag) === normalizeClanTag(claim.clanTag));
+            return clan ? [{ ...claim, clanTag: clan.clanTag }] : [];
+          }) ?? null
         : tracked.claims;
       dueWithMetadata.push({ tracked, metadata, reminderClaims });
     }
@@ -6240,7 +6246,7 @@ export class TrackedMessageService {
     const reminderPairs = dueWithMetadata
       .filter(({ metadata }) => !metadata.reminderSentAt)
       .flatMap(({ reminderClaims, metadata }) => buildSyncReminderLeadershipPairs({
-        tracked: { claims: reminderClaims },
+        tracked: { claims: reminderClaims ?? [] },
         metadata,
       }));
     let leadershipLookup: ClanLeadershipLookupResult | null = null;
@@ -6276,7 +6282,9 @@ export class TrackedMessageService {
       });
 
       let didWork = false;
-      if (!metadata.reminderSentAt) {
+      // Missing/ineligible epoch evidence is not a completed DM run. Status
+      // remains independent and a transient schedule-write race can retry.
+      if (!metadata.reminderSentAt && reminderClaims !== null) {
         await sendSyncTimeReminderDms({
           client,
           tracked: {

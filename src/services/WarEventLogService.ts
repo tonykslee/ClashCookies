@@ -2414,10 +2414,12 @@ export class WarEventLogService {
           if (!currentWarSnapshotCycleContext.liveFetchedClanTags?.has(key)) return [];
           const snapshot = currentWarSnapshotCycleContext.currentWarSnapshotByClanTag.get(key);
           if (snapshot?.state !== "inWar" || normalizeTag(snapshot.clan?.tag ?? "") !== key) return [];
+          const prepStartTime = parseCocTime(snapshot.preparationStartTime);
           const startTime = parseCocTime(snapshot.startTime);
           const endTime = parseCocTime(snapshot.endTime);
           const opponentTag = normalizeTag(snapshot.opponent?.tag ?? "");
-          return startTime && endTime && opponentTag ? [{ clanTag, opponentTag, startTime, endTime }] : [];
+          return prepStartTime && startTime && endTime && opponentTag
+            ? [{ clanTag, opponentTag, prepStartTime, startTime, endTime }] : [];
         });
         if (observed.length) await reconcileBattleDayDashboard({
           client: this.client, guildId, clanTags, observed,
