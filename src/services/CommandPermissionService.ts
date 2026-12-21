@@ -134,6 +134,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "notify:war",
   "fwa:points",
   "fwa:match",
+  "fwa:mail:send",
   "fwa:match-checklist",
   "fwa:violations",
   "fwa:layout",

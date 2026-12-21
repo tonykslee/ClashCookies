@@ -50,8 +50,8 @@ describe("link permission defaults", () => {
     expect(COMMAND_PERMISSION_TARGETS).toContain("repwork");
   });
 
-  it("does not expose fwa mail send as a public permission target", () => {
-    expect(COMMAND_PERMISSION_TARGETS).not.toContain("fwa:mail:send");
+  it("exposes fwa mail send as an independent permission target", () => {
+    expect(COMMAND_PERMISSION_TARGETS).toContain("fwa:mail:send");
   });
 
   it("exposes autorole refresh as an explicit permission target", () => {
@@ -174,7 +174,7 @@ describe("link permission defaults", () => {
     ).resolves.toBe(true);
   });
 
-  it("keeps the hidden fwa mail send policy on the FWA leader default path", async () => {
+  it("keeps the FWA leader default for fwa mail send", async () => {
     const settings = {
       get: vi
         .fn()
@@ -190,6 +190,20 @@ describe("link permission defaults", () => {
     await expect(
       service.canUseCommand("fwa:mail:send", interaction),
     ).resolves.toBe(true);
+  });
+
+  it("does not let a match-only grant authorize mail send", async () => {
+    const settings = {
+      get: vi.fn(async (key: string) => {
+        if (key === "command_roles_additions:fwa:match") return "666666666666666666";
+        return null;
+      }),
+    };
+    const service = new CommandPermissionService(settings as any);
+    const matchOnly = buildInteraction({ roleIds: ["666666666666666666"] });
+
+    await expect(service.canUseCommand("fwa:match", matchOnly)).resolves.toBe(true);
+    await expect(service.canUseCommand("fwa:mail:send", matchOnly)).resolves.toBe(false);
   });
 
   it("allows the default fwa leader role for fwa:match-checklist when no explicit whitelist exists", async () => {
