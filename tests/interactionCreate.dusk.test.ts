@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type ListenerHandler = (interaction: unknown) => Promise<void>;
 
@@ -91,6 +91,8 @@ function expectNoPublicPostButton(payload: any): void {
   expect(responseLabels(payload)).not.toContain("Post to Channel");
 }
 
+afterEach(() => vi.unstubAllEnvs());
+
 describe("interactionCreate /dusk private response integration", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -152,6 +154,7 @@ describe("interactionCreate /dusk private response integration", () => {
   }, 30000);
 
   it("keeps the Dusk Market preview private, caller-scoped and without a public-post control", async () => {
+    vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
     const { duskMarketService } = await import("../src/services/DuskMarketService");
     vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(12);
@@ -169,6 +172,7 @@ describe("interactionCreate /dusk private response integration", () => {
     const collect = collectorHandlers.get("collect");
     const marketButton = {
       customId: "dusk:dusk-interaction-1:market",
+      guildId: "guild-1",
       user: { id: "discord-1" },
       replied: false,
       deferred: false,

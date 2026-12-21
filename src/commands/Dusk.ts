@@ -96,17 +96,28 @@ function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
   return embed;
 }
 
-function buildWalletRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+function isDuskMarketEnabled(guildId: string): boolean {
+  return (process.env.DUSK_MARKET_TEST_GUILD_IDS ?? "")
+    .split(",")
+    .some((allowedGuildId) => allowedGuildId.trim() === guildId);
+}
+
+function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuilder<ButtonBuilder> {
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${customIdPrefix}:history`)
       .setLabel("View History")
       .setStyle(ButtonStyle.Primary),
-    new ButtonBuilder()
-      .setCustomId(`${customIdPrefix}:market`)
-      .setLabel("Dusk Market")
-      .setStyle(ButtonStyle.Secondary),
   );
+  if (isDuskMarketEnabled(guildId)) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${customIdPrefix}:market`)
+        .setLabel("Dusk Market")
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
+  return row;
 }
 
 function buildMarketRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
@@ -196,7 +207,7 @@ export const Dusk: Command = {
       await interaction.editReply({
         embeds: [walletEmbed],
         components: [
-          buildWalletRow(customIdPrefix),
+          buildWalletRow(customIdPrefix, guildId),
         ],
         allowedMentions: { parse: [] },
       });
@@ -235,6 +246,10 @@ export const Dusk: Command = {
           }
 
           if (button.customId === `${customIdPrefix}:market`) {
+            if (button.guildId !== guildId || !isDuskMarketEnabled(guildId)) {
+              await button.reply({ content: "Dusk Market preview is not enabled here.", ephemeral: true });
+              return;
+            }
             const preview = await duskMarketService.getPreview({ guildId, discordUserId });
             await button.update({
               embeds: [buildMarketEmbed(preview)],
@@ -248,7 +263,7 @@ export const Dusk: Command = {
             await button.update({
               embeds: [walletEmbed],
               components: [
-                buildWalletRow(customIdPrefix),
+                buildWalletRow(customIdPrefix, guildId),
               ],
               allowedMentions: { parse: [] },
             });

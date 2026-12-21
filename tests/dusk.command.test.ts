@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dusk } from "../src/commands/Dusk";
 import { Commands } from "../src/Commands";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
@@ -51,6 +51,8 @@ function makeInteraction(userId = "discord-1", guildId: string | null = "guild-1
     collector,
   };
 }
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe("/dusk", () => {
   beforeEach(() => {
@@ -175,6 +177,7 @@ describe("/dusk", () => {
   });
 
   it("shows a private, read-only Dusk Market preview with unavailable eligibility and no purchase control", async () => {
+    vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");
     const preview = vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
       item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
       balance: 0,
@@ -195,6 +198,7 @@ describe("/dusk", () => {
 
     const button = {
       customId: "dusk:interaction-1:market",
+      guildId: "guild-1",
       user: { id: "caller-only" },
       reply: vi.fn(),
       update: vi.fn(),
@@ -213,6 +217,26 @@ describe("/dusk", () => {
     expect(text).toContain("Not open yet");
     expect(labels(payload)).toEqual(["Wallet"]);
     expect(payload.allowedMentions).toEqual({ parse: [] });
+    preview.mockClear();
+    vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "");
+    await collect(button);
+    expect(preview).not.toHaveBeenCalled();
+    expect(button.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+  });
+
+  it.each([undefined, "", "other-guild"])("hides and rejects Market when not opted in (%s)", async (flag) => {
+    vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", flag);
+    const preview = vi.spyOn(duskMarketService, "getPreview");
+    const { interaction, collector } = makeInteraction();
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const labels = interaction.editReply.mock.calls[0][0].components[0].toJSON().components;
+    expect(labels.map((button: any) => button.label)).toEqual(["View History"]);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    const button = { customId: "dusk:interaction-1:market", guildId: "guild-1", user: { id: "discord-1" }, reply: vi.fn(), update: vi.fn() };
+    await collect(button);
+    expect(button.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(button.update).not.toHaveBeenCalled();
+    expect(preview).not.toHaveBeenCalled();
   });
 
   it("shows a private failure message when the DB read fails", async () => {
