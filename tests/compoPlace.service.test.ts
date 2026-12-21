@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EmbedBuilder } from "discord.js";
+import { EmbedBuilder, MessageFlags } from "discord.js";
+import { Compo, FindClan } from "../src/commands/Compo";
 import { GoogleSheetsService } from "../src/services/GoogleSheetsService";
 import { InactiveWarService } from "../src/services/InactiveWarService";
 import { FwaClanMembersSyncService } from "../src/services/fwa-feeds/FwaClanMembersSyncService";
@@ -192,6 +193,7 @@ function ladderMembers(clanTag: string, startIndex: number, weights: readonly nu
     clanTag,
     playerTag: validPlayerTag(startIndex + offset),
     playerName: `Player ${startIndex + offset}`,
+    role: "member",
     weight,
     townHall: 18,
     sourceSyncedAt: new Date("2026-05-20T12:00:00.000Z"),
@@ -438,14 +440,14 @@ describe("CompoPlaceService", () => {
     const result = await new CompoPlaceService(placement).readPlace(175000, "TH18", "guild-1");
     const pages = result.embeds.map((embed) => embed.toJSON());
 
-    expect(pages.length).toBeGreaterThan(10);
+    expect(pages.length).toBeGreaterThan(5);
     expect(pages.every((page) => serializedDiscordEmbedCharacterCount(page) <= 6000)).toBe(true);
     expect(pages.every((page) => (page.fields?.length ?? 0) <= 25)).toBe(true);
     const lines = pages.flatMap((page) => page.fields ?? []).flatMap((entry) => entry.value.split("\n"));
     for (const clan of tracked) {
-      // Once as a factual observation and once as a recommendation.
+      // Full facts remain on secondary pages, not in the shortlist.
       expect(lines.filter((line) => line.startsWith(`${clan.name} — `))).toHaveLength(1);
-      expect(lines.filter((line) => line.includes(`**${clan.name}**`))).toHaveLength(1);
+    expect(pages[0]?.fields?.[0]?.name).toBe("Other openings");
     }
   });
 
@@ -471,15 +473,67 @@ describe("CompoPlaceService", () => {
     expect(result.eligibleClanTags.sort()).toEqual(["#AAA111", "#BBB222"]);
     expect(result).toMatchObject({ candidateCount: 2, recommendedCount: 1, vacancyCount: 1, compositionCount: 0 });
     const description = result.embeds[0]?.toJSON().description ?? "";
-    expect(description).toContain("Weight: **155,000**");
-    expect(description).toContain("Weight band: **TH16**");
-    expect(description).toContain("RAW Data last refreshed:");
-    expect(field(result, "Open slots — nobody has to leave")).toContain("1 open");
-    expect(field(result, "Replacements — full clans")).toContain("no single swap improves it");
+    expect(description).toContain("**155,000**");
+    expect(description).toContain("TH16");
+    expect(description).not.toContain("RAW Data last refreshed:");
+    expect(field(result, "Best options")).toContain("1 open");
+    expect(field(result, "Replacements - full clans")).toBe("");
     expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).not.toContain("Player ");
   });
 
-  it("adds a compact Possible replacements summary and reuses the loaded ACTUAL context and reference once", async () => {
+  it("lists a proven vacancy before tied eligible fillers with copyable tags", async () => {
+    const reference = ladderReference();
+    if (reference.status !== "ELIGIBLE") throw new Error("Fixture reference unavailable");
+    vi.mocked(CompoOperationalReferenceService.prototype.load).mockResolvedValue({
+      ...reference,
+      population: {
+        ...reference.population,
+        bands: [{ weightMinInclusive: 1, weightMaxInclusive: 20_000_000, estimated: false, targets: { TH15: 12 } }],
+      },
+    });
+    const open = ladderMembers("#AAA111", 1, LADDER.filter((weight) => weight !== 145000));
+    const full = ladderMembers("#BBB222", 100, LADDER.map((weight) => weight === 144000 || weight === 143000 ? 145000 : weight));
+    const equalFillers = full.filter((member) => member.weight === 145000);
+    equalFillers[2]!.role = "coLeader";
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      makeTrackedClan("#AAA111", "North Keep"),
+      makeTrackedClan("#BBB222", "Sunset Bridge"),
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([...open, ...full]);
+    prismaMock.fillerAccount.findMany.mockResolvedValue(equalFillers.map((member) => ({ playerTag: member.playerTag })));
+    vi.spyOn(WarPlanViolationHistoryService.prototype, "getClanPlayerViolationCounts").mockResolvedValue({
+      period: "30d", cutoff: new Date(), clanTag: "#BBB222", hasCompletedEvaluations: true,
+      evaluatedWarCount: 1, violationCountByPlayerTag: new Map(),
+    });
+
+    for (const command of [Compo, FindClan]) {
+      const interaction = {
+        commandName: command.name, guildId: "guild-1", user: { id: "staff-1" },
+        deferReply: vi.fn().mockResolvedValue(undefined), editReply: vi.fn().mockResolvedValue(undefined),
+        options: {
+          getSubcommand: vi.fn().mockReturnValue("place"),
+          getString: vi.fn().mockImplementation((name) => name === "weight" ? "145k" : null),
+        },
+      };
+      await command.run({} as any, interaction as any, {} as any);
+      expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+      const [payload] = interaction.editReply.mock.calls.at(-1) ?? [];
+      const lines: string[] = payload?.embeds[0]?.toJSON().fields?.find(({ name }: { name: string }) =>
+        name === "Best options")?.value.split("\n") ?? [];
+      expect(lines[0]).toContain("North Keep");
+      expect(lines[0]).toContain("1 open");
+      expect(lines.slice(1).every((line) => line.includes("Sunset Bridge") && line.includes("same-band filler"))).toBe(true);
+      expect(lines).toHaveLength(3);
+      expect(lines.join("\n")).toContain("`" + equalFillers[0]!.playerTag + "`");
+      expect(lines.join("\n")).toContain("`" + equalFillers[1]!.playerTag + "`");
+      expect(lines.join("\n")).not.toContain(equalFillers[2]!.playerTag);
+    }
+    expect(InactiveWarService.prototype.listInactiveWarPlayers).toHaveBeenCalledWith({
+      guildId: "guild-1", wars: 3, consecutive: true,
+    });
+  });
+
+  it("keeps public placement concise and reuses the loaded ACTUAL context and reference once", async () => {
     const replacementResolveSpy = vi.spyOn(
       CompoReplacementService.prototype,
       "resolveReplacementCandidates",
@@ -566,18 +620,10 @@ describe("CompoPlaceService", () => {
 
     expect(prismaMock.trackedClan.findMany).toHaveBeenCalledTimes(1);
     expect(CompoOperationalReferenceService.prototype.load).toHaveBeenCalledTimes(1);
-    const fieldNames = (result.embeds[0]?.toJSON().fields ?? []).map((entry) => entry.name);
-    expect(fieldNames).toEqual([
-      "Factual observations",
-      "Replacements — full clans",
-      "Reference",
-      "Possible replacements",
-    ]);
-    const possibleReplacements = field(result, "Possible replacements");
-    expect(possibleReplacements).toContain("Legend: 🧍 fillers · 😴 inactive · 📵 unlinked · 📈 replacing improves fit");
-    expect(possibleReplacements).toMatch(/RR: \d+ candidates · /);
-    expect(possibleReplacements).toContain("RD: ");
-    expect(possibleReplacements).not.toContain("Player ");
+    const first = result.embeds[0]?.toJSON().fields ?? [];
+    expect(first.length).toBeLessThanOrEqual(2);
+    expect(JSON.stringify(first)).not.toContain("Player ");
+    expect(field(result, "Factual observations")).toContain("RR");
   });
 
   it("uses member weight, then deferred weight, then WAR effective weight", () => {
@@ -601,7 +647,7 @@ describe("CompoPlaceService", () => {
     expect(result.eligibleClanTags).toEqual([]);
     expect(field(result, "Factual observations")).toContain("unresolved 1");
     expect(field(result, "Not evaluated")).toContain("a member has no confirmed weight");
-    expect(result.content).toContain("**Not enough evidence**");
+    expect(field(result, "Other openings")).toContain("fit unconfirmed");
   });
 
   afterEach(() => {

@@ -122,6 +122,7 @@ export type CompoActualStateMemberContext = {
   clanTag: string;
   playerTag: string;
   playerName: string;
+  role?: string | null;
   townHall: number | null;
   resolvedWeight: number | null;
   resolvedBucket: CompoWarWeightBucket | null;
@@ -990,6 +991,7 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
         clanTag,
         playerTag,
         playerName: member.playerName,
+        role: member.role,
         townHall: normalizedTownHall,
         resolvedWeight,
         resolvedBucket: bucket,
