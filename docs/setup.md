@@ -6,7 +6,7 @@ Use this section to add the operator-run Dusk bot to a Discord server. It is sep
 
 Get the current least-privilege Dusk server-install link from the Dusk owner or operator. This guide does not provide an invite URL. In Discord, choose **Add to Server** and select the intended server. The link must use **Guild Install** and request both the `bot` and `applications.commands` scopes. The person installing the bot must own the server or have **Manage Server**. If the authorization prompt requests **Administrator** for the bot, stop and ask the Dusk operator for a least-privilege link. Discord's [bot quick start](https://docs.discord.com/developers/quick-start/getting-started) explains server installs and scopes.
 
-A user install or commands-only link adds the app to an individual's account; it does not add Dusk's bot user as a server member. Use the Guild Install / **Add to Server** path for server-wide commands and bot features. See Discord's guide to [using apps on Discord](https://support.discord.com/hc/en-us/articles/21334461140375-Using-Apps-on-Discord).
+A user install adds the app to an individual's account. A server install using only `applications.commands` can create a server integration without adding a bot member. Neither is the same as a Guild Install that requests the `bot` scope and adds Dusk's bot user to the server. Use the Guild Install / **Add to Server** path for server-wide bot features. See Discord's guide to [using apps on Discord](https://support.discord.com/hc/en-us/articles/21334461140375-Using-Apps-on-Discord).
 
 For a basic smoke test, grant Dusk only the bot permissions it needs in one test channel:
 
@@ -16,11 +16,11 @@ For a basic smoke test, grant Dusk only the bot permissions it needs in one test
 - **Embed Links**
 - **Attach Files** only if the command you are testing sends files
 
-Do not grant the bot **Administrator** for this test. Prefer channel or role-specific access. Members who run commands also need **Use Application Commands** in that channel and permission to use the command. Discord separates app command access from the bot user's permissions; see [OAuth2 scopes and permissions](https://docs.discord.com/developers/topics/oauth2).
+Do not grant the bot **Administrator** for this test. Prefer channel or role-specific access. **Add Reactions** can help with reaction-driven workflows, but it is not needed for the `/help` smoke test. Members who run commands also need **Use Application Commands** in that channel and permission to use the command. Discord separates app command access from the bot user's permissions; see [OAuth2 scopes and permissions](https://docs.discord.com/developers/topics/oauth2).
 
 After installation, confirm Dusk's bot user appears in the server member list and check **Server Settings → Integrations → Bots and Apps** for the app and its commands. In a channel where the bot can view and send messages, run `/help`; use `/accounts` only if your account is linked and you want to check that command too.
 
-Some features need extra permissions beyond this baseline. Grant those only when the feature is available in the Dusk version you use and its feature documentation requires them. Role management is optional; when a feature needs **Manage Roles**, an administrator must grant it and place Dusk's bot role above the roles it manages. Forum features may also need additional forum permissions. Do not grant broad permissions solely to make the basic smoke test work.
+Some features need extra permissions beyond this baseline. Grant those only when the feature is available in the Dusk version you use and its feature documentation requires them. Role management is optional. A feature that renames other members needs **Manage Nicknames**, and Dusk's highest role must be above the members it renames. **Change Nickname** lets Dusk change only its own nickname; it does not authorize renaming other members. Features that manage other roles need **Manage Roles** and Dusk's highest role above the roles it manages. Forum features may also need additional forum permissions. Do not grant broad permissions solely to make the basic smoke test work.
 
 If commands or replies are missing, check this path:
 
