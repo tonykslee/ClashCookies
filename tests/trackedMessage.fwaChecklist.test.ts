@@ -5815,12 +5815,12 @@ describe("fwa checklist tracked messages", () => {
       })),
     })).resolves.toBe(true);
 
-    expect(validateUpdate).toHaveBeenCalledTimes(3);
+    expect(validateUpdate).toHaveBeenCalledTimes(2);
     expect(prismaMock.$executeRaw).toHaveBeenCalledTimes(2);
     expect(prismaMock.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
-      validateUpdate.mock.invocationCallOrder[1],
+      validateUpdate.mock.invocationCallOrder[0],
     );
-    expect(validateUpdate.mock.invocationCallOrder[1]).toBeLessThan(
+    expect(validateUpdate.mock.invocationCallOrder[0]).toBeLessThan(
       prismaMock.trackedMessage.updateMany.mock.invocationCallOrder[0],
     );
     expect(latest.metadata.rows[0]).toMatchObject({
@@ -5844,18 +5844,7 @@ describe("fwa checklist tracked messages", () => {
     });
     prismaMock.trackedMessage.findUnique.mockImplementation(async () => latest);
     prismaMock.trackedMessage.updateMany.mockImplementation(updateMany);
-    const validateUpdate = vi.fn()
-      .mockResolvedValueOnce(true)
-      .mockImplementationOnce(async () => {
-        latest = {
-          ...tracked,
-          metadata: {
-            ...tracked.metadata,
-            rows: tracked.metadata.rows.map((row: any) => ({ ...row, basesStatus: "all_good" })),
-          },
-        };
-        return false;
-      });
+    const validateUpdate = vi.fn().mockResolvedValue(false);
 
     await expect(trackedMessageService.refreshFwaMatchChecklistMessage({
       id: tracked.messageId,
@@ -5871,10 +5860,9 @@ describe("fwa checklist tracked messages", () => {
       })),
     })).resolves.toBe(false);
 
-    expect(validateUpdate).toHaveBeenCalledTimes(2);
+    expect(validateUpdate).toHaveBeenCalledOnce();
     expect(prismaMock.$executeRaw).toHaveBeenCalledOnce();
     expect(updateMany).not.toHaveBeenCalled();
-    expect(latest.metadata.rows[0]).toMatchObject({ basesStatus: "all_good" });
     expect(latest.metadata.rows[0].baseSwapJumpUrl).toBeUndefined();
   });
 
@@ -5895,7 +5883,7 @@ describe("fwa checklist tracked messages", () => {
       updateRows: (rows) => rows,
     })).resolves.toBe(false);
 
-    expect(validateUpdate).toHaveBeenCalledOnce();
+    expect(validateUpdate).not.toHaveBeenCalled();
     expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
     expect(edit).not.toHaveBeenCalled();
   });

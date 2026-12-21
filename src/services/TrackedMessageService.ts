@@ -238,7 +238,7 @@ export type FwaMatchChecklistRefreshOptions = {
   /** Apply a narrow row update to the latest persisted rows while holding the per-message refresh lock. */
   updateRows?: (rows: FwaMatchChecklistTrackedRow[]) => FwaMatchChecklistTrackedRow[] | null;
   /** Reject an obsolete narrow update before reaction observations or completion writes run. */
-  validateUpdate?: () => boolean | Promise<boolean>;
+  validateUpdate?: (tx: Prisma.TransactionClient) => boolean | Promise<boolean>;
   /** Clan scope sharing the base-swap publication lock during a checklist CAS retry. */
   baseSwapScopeClanTag?: string;
   expectedReferenceId?: string | null;
@@ -731,6 +731,34 @@ function normalizeChecklistClanTag(tag: string): string {
 
 function fwaBaseSwapPublicationLockKey(guildId: string, clanTag: string): string {
   return `fwa-base-swap:${String(guildId ?? "").trim()}:${normalizeChecklistClanTag(clanTag)}`;
+}
+
+type FwaChecklistMetadataCasArgs = {
+  where: Prisma.TrackedMessageWhereInput;
+  data: Prisma.TrackedMessageUpdateManyMutationInput;
+};
+
+/** Validate and persist one checklist CAS while holding the base-swap publication lock. */
+export async function persistFwaChecklistMetadataUnderBaseSwapLock(input: {
+  database: typeof prisma;
+  guildId: string;
+  clanTag: string;
+  updateArgs: FwaChecklistMetadataCasArgs;
+  validateCurrentSource: (tx: Prisma.TransactionClient) => boolean | Promise<boolean>;
+}): Promise<{ persisted: { count: number }; sourceChanged: boolean }> {
+  return input.database.$transaction(async (tx) => {
+    const scopeKey = fwaBaseSwapPublicationLockKey(input.guildId, input.clanTag);
+    await tx.$executeRaw`
+      SELECT pg_advisory_xact_lock(hashtextextended(${scopeKey}, 0))
+    `;
+    if (!(await input.validateCurrentSource(tx))) {
+      return { persisted: { count: 0 }, sourceChanged: true };
+    }
+    return {
+      persisted: await tx.trackedMessage.updateMany(input.updateArgs),
+      sourceChanged: false,
+    };
+  });
 }
 
 function normalizeWarIdText(input: string | number | null | undefined): string | null {
@@ -3171,7 +3199,7 @@ export class TrackedMessageService {
     extendedExpiresAt: Date | null;
     message: FwaMatchChecklistDiscordMessage;
     automaticClaimToken?: string | null;
-    revalidateBeforeConflict?: (() => Promise<boolean> | boolean) | null;
+    revalidateBeforeConflict?: ((tx: Prisma.TransactionClient) => Promise<boolean> | boolean) | null;
     revalidationScopeClanTag?: string | null;
     recoveryExpectedContents: readonly string[];
     renderContent: (metadata: FwaMatchChecklistTrackedMetadata) => string;
@@ -3222,7 +3250,8 @@ export class TrackedMessageService {
       params.baseMetadata.checkedClanTags ?? [],
       params.desiredMetadata.checkedClanTags ?? [],
     );
-    if (!completionChanged) {
+    const transactionScopedSourceValidation = Boolean(params.revalidateBeforeConflict);
+    if (!completionChanged && !transactionScopedSourceValidation) {
       try {
         await params.message.edit({
           content: params.renderContent(params.desiredMetadata),
@@ -3256,20 +3285,15 @@ export class TrackedMessageService {
           initialSourceChanged = true;
           initialPersisted = { count: 0 };
         } else {
-          initialPersisted = await this.database.$transaction(async (tx) => {
-            const scopeKey = fwaBaseSwapPublicationLockKey(
-              params.tracked.guildId,
-              params.revalidationScopeClanTag!,
-            );
-            await tx.$executeRaw`
-              SELECT pg_advisory_xact_lock(hashtextextended(${scopeKey}, 0))
-            `;
-            if (!(await params.revalidateBeforeConflict!())) {
-              initialSourceChanged = true;
-              return { count: 0 };
-            }
-            return tx.trackedMessage.updateMany(updateArgs);
+          const result = await persistFwaChecklistMetadataUnderBaseSwapLock({
+            database: this.database,
+            guildId: params.tracked.guildId,
+            clanTag: params.revalidationScopeClanTag,
+            updateArgs,
+            validateCurrentSource: params.revalidateBeforeConflict,
           });
+          initialPersisted = result.persisted;
+          initialSourceChanged = result.sourceChanged;
         }
       } else {
         initialPersisted = await this.database.trackedMessage.updateMany(updateArgs);
@@ -3285,7 +3309,7 @@ export class TrackedMessageService {
       return null;
     }
     if (initialPersisted.count === 1) {
-      if (!completionChanged) {
+      if (!completionChanged && !transactionScopedSourceValidation) {
         return { metadata: params.desiredMetadata, appliedCheckedClanTags: [] };
       }
       return (await editAfterPersist(params.desiredMetadata, "initial_edit"))
@@ -3375,7 +3399,7 @@ export class TrackedMessageService {
         params.extendedExpiresAt && latestExpiry
           ? new Date(Math.max(params.extendedExpiresAt.getTime(), latestExpiry.getTime()))
           : params.extendedExpiresAt ?? latestExpiry;
-      if (!completionChanged) {
+      if (!completionChanged && !transactionScopedSourceValidation) {
         recoveryExpectedContents.add(params.renderContent(mergedMetadata));
         try {
           await params.message.edit({
@@ -3414,20 +3438,15 @@ export class TrackedMessageService {
             sourceChanged = true;
             persisted = { count: 0 };
           } else {
-            persisted = await this.database.$transaction(async (tx) => {
-              const scopeKey = fwaBaseSwapPublicationLockKey(
-                params.tracked.guildId,
-                params.revalidationScopeClanTag!,
-              );
-              await tx.$executeRaw`
-                SELECT pg_advisory_xact_lock(hashtextextended(${scopeKey}, 0))
-              `;
-              if (!(await params.revalidateBeforeConflict!())) {
-                sourceChanged = true;
-                return { count: 0 };
-              }
-              return tx.trackedMessage.updateMany(updateArgs);
+            const result = await persistFwaChecklistMetadataUnderBaseSwapLock({
+              database: this.database,
+              guildId: params.tracked.guildId,
+              clanTag: params.revalidationScopeClanTag,
+              updateArgs,
+              validateCurrentSource: params.revalidateBeforeConflict,
             });
+            persisted = result.persisted;
+            sourceChanged = result.sourceChanged;
           }
         } else {
           persisted = await this.database.trackedMessage.updateMany(updateArgs);
@@ -3454,7 +3473,7 @@ export class TrackedMessageService {
       }
       if (persisted.count === 1) {
         if (
-          completionChanged &&
+          (completionChanged || transactionScopedSourceValidation) &&
           !(await editAfterPersist(mergedMetadata, "reconciliation_edit", attempt))
         ) {
           return null;
@@ -3779,6 +3798,7 @@ export class TrackedMessageService {
   async findLatestActiveFwaBaseSwapTrackedMessageForClan(params: {
     guildId: string;
     clanTag: string;
+    database?: Pick<Prisma.TransactionClient, "trackedMessage">;
     syncMessageId?: string | null;
     clanKind?: "FWA" | "CWL";
     currentWar?: FwaBaseSwapCurrentWarIdentity | null;
@@ -3790,7 +3810,8 @@ export class TrackedMessageService {
     if (!guildId || !normalizedClanTag) return null;
     const now = new Date();
 
-    const rows = await prisma.trackedMessage.findMany({
+    const database = params.database ?? prisma;
+    const rows = await database.trackedMessage.findMany({
       where: {
         guildId,
         featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
@@ -6553,8 +6574,6 @@ export class TrackedMessageService {
       return false;
     }
     if (options?.updateRows && metadata.kind !== "bases_checklist") return false;
-    if (options?.validateUpdate && !(await options.validateUpdate())) return false;
-
     if (
       options?.automatic === true &&
       (!options.autoRefreshClaimToken ||
@@ -7082,48 +7101,50 @@ export class TrackedMessageService {
         : options?.rows ?? metadata.rows;
       if (!updatedRows) return false;
       let effectiveRows = updatedRows.map((row) => ({ ...row }));
-      const priorBaseSwapLinks = new Map(
-        metadata.rows.filter((row) => row.baseSwapJumpUrl).map((row) => [
-          `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`,
-          row.baseSwapJumpUrl!,
-        ]),
-      );
-      const rowsWithCurrentBaseSwapLinks: FwaMatchChecklistTrackedRow[] = [];
-      for (const row of effectiveRows) {
-        const key = `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`;
-        const priorLink = priorBaseSwapLinks.get(key);
-        if (row.baseSwapJumpUrl || !priorLink) {
-          rowsWithCurrentBaseSwapLinks.push(row);
-          continue;
-        }
-        const priorMessageId = (() => {
-          try {
-            return new URL(priorLink).pathname.split("/").filter(Boolean).at(-1) ?? null;
-          } catch {
-            return null;
-          }
-        })();
-        const warStartTime = row.warStartTimeIso ? new Date(row.warStartTimeIso) : null;
-        const currentPrimary = await this.findLatestActiveFwaBaseSwapTrackedMessageForClan({
-          guildId: tracked.guildId,
-          clanTag: row.clanTag,
-          syncMessageId: normalizeTrackedMessageId(tracked.referenceId ?? null),
-          clanKind: "FWA",
-          currentWar: {
-            warId: row.warId ?? null,
-            startTime: warStartTime,
-            opponentTag: row.opponentTag ?? null,
-            prepStartTime: null,
-            endTime: null,
-          },
-        });
-        rowsWithCurrentBaseSwapLinks.push(
-          priorMessageId && currentPrimary?.messageId === priorMessageId
-            ? { ...row, baseSwapJumpUrl: priorLink }
-            : row,
+      if (!options?.updateRows) {
+        const priorBaseSwapLinks = new Map(
+          metadata.rows.filter((row) => row.baseSwapJumpUrl).map((row) => [
+            `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`,
+            row.baseSwapJumpUrl!,
+          ]),
         );
+        const rowsWithCurrentBaseSwapLinks: FwaMatchChecklistTrackedRow[] = [];
+        for (const row of effectiveRows) {
+          const key = `${normalizeChecklistClanTag(row.clanTag)}:${String(row.warId ?? "")}:${String(row.warStartTimeIso ?? "")}:${normalizeChecklistClanTag(row.opponentTag ?? "")}`;
+          const priorLink = priorBaseSwapLinks.get(key);
+          if (row.baseSwapJumpUrl || !priorLink) {
+            rowsWithCurrentBaseSwapLinks.push(row);
+            continue;
+          }
+          const priorMessageId = (() => {
+            try {
+              return new URL(priorLink).pathname.split("/").filter(Boolean).at(-1) ?? null;
+            } catch {
+              return null;
+            }
+          })();
+          const warStartTime = row.warStartTimeIso ? new Date(row.warStartTimeIso) : null;
+          const currentPrimary = await this.findLatestActiveFwaBaseSwapTrackedMessageForClan({
+            guildId: tracked.guildId,
+            clanTag: row.clanTag,
+            syncMessageId: normalizeTrackedMessageId(tracked.referenceId ?? null),
+            clanKind: "FWA",
+            currentWar: {
+              warId: row.warId ?? null,
+              startTime: warStartTime,
+              opponentTag: row.opponentTag ?? null,
+              prepStartTime: null,
+              endTime: null,
+            },
+          });
+          rowsWithCurrentBaseSwapLinks.push(
+            priorMessageId && currentPrimary?.messageId === priorMessageId
+              ? { ...row, baseSwapJumpUrl: priorLink }
+              : row,
+          );
+        }
+        effectiveRows = rowsWithCurrentBaseSwapLinks;
       }
-      effectiveRows = rowsWithCurrentBaseSwapLinks;
       reactionObservation = await observeFwaMatchChecklistReactionCacheForRows({
         guildId: tracked.guildId,
         messageId: message.id,

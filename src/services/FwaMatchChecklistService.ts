@@ -5,6 +5,7 @@ import {
   ChatInputCommandInteraction,
   type ButtonInteraction,
 } from "discord.js";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
@@ -701,14 +702,6 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
     String(candidate.matchType ?? "").toUpperCase() === "FWA"
   );
   try {
-    const currentWar = await prisma.currentWar.findUnique({
-      where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
-      select: { warId: true, startTime: true, opponentTag: true, state: true, matchType: true },
-    });
-    if (!matchesExpectedCurrentWar(currentWar)) {
-      console.info(`[fwa-checklist-base-swap-link] guild=${guildId} clan=#${clanTag} sync=${syncMessageId} result=skipped reason=current_war_mismatch`);
-      return false;
-    }
     const targets = await trackedMessageService.findCurrentFwaMatchChecklistAutoRefreshTargets(Date.now(), { guildId });
     const matches = targets.filter((target) => {
       const metadata = parseFwaMatchChecklistMetadata(target.metadata);
@@ -728,8 +721,8 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
       client: input.client,
       expectedReferenceId: syncMessageId,
       baseSwapScopeClanTag: clanTag,
-      validateUpdate: async () => {
-        const latestCurrentWar = await prisma.currentWar.findUnique({
+      validateUpdate: async (tx: Prisma.TransactionClient) => {
+        const latestCurrentWar = await tx.currentWar.findUnique({
           where: { clanTag_guildId: { guildId, clanTag: `#${clanTag}` } },
           select: { warId: true, startTime: true, opponentTag: true, state: true, matchType: true },
         });
@@ -737,6 +730,7 @@ export async function refreshCurrentFwaBasesChecklistAfterBaseSwap(input: {
         const latestBaseSwap = await trackedMessageService.findLatestActiveFwaBaseSwapTrackedMessageForClan({
           guildId,
           clanTag,
+          database: tx,
           syncMessageId,
           clanKind: "FWA",
           currentWar: {
