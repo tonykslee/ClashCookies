@@ -71,7 +71,8 @@ function useInMemoryScheduleStore() {
       if (row.guildId !== args.where.guildId) continue;
       if (args.where.id?.not === row.id) continue;
       const matchesStatus = args.where.OR?.some((candidate: any) => {
-        if (candidate.status?.in) return candidate.status.in.includes(row.status);
+        if (candidate.status?.in) return candidate.status.in.includes(row.status) &&
+          (!candidate.syncTime?.gt || row.syncTime.getTime() > candidate.syncTime.gt.getTime());
         return row.status === candidate.status &&
           (!candidate.syncTime?.gt || row.syncTime.getTime() > candidate.syncTime.gt.getTime());
       }) ?? args.where.status?.in?.includes(row.status);
@@ -181,7 +182,7 @@ describe("ScheduledSyncPostService", () => {
         where: {
           guildId: "guild-1",
           OR: [
-            { status: { in: [SCHEDULED_SYNC_POST_STATUS.PENDING, SCHEDULED_SYNC_POST_STATUS.CLAIMED] } },
+            { status: { in: [SCHEDULED_SYNC_POST_STATUS.PENDING, SCHEDULED_SYNC_POST_STATUS.CLAIMED] }, syncTime: { gt: expect.any(Date) } },
             { status: SCHEDULED_SYNC_POST_STATUS.PUBLISHED, syncTime: { gt: expect.any(Date) } },
             { status: SCHEDULED_SYNC_POST_STATUS.FAILED, syncTime: { gt: expect.any(Date) } },
           ],
@@ -223,6 +224,17 @@ describe("ScheduledSyncPostService", () => {
 
     expect(historical.status).toBe(SCHEDULED_SYNC_POST_STATUS.FAILED);
   });
+
+  it.each([SCHEDULED_SYNC_POST_STATUS.PENDING, SCHEDULED_SYNC_POST_STATUS.CLAIMED])(
+    "keeps a past %s readiness record usable as canonical schedule evidence", async (status) => {
+      const rows = useInMemoryScheduleStore();
+      await scheduleRequest("2026-06-15T22:30:00.000Z");
+      const historical = [...rows.values()][0];
+      historical.status = status;
+      await scheduleRequest("2026-06-16T02:30:00.000Z");
+      expect(historical.status).toBe(status);
+    },
+  );
 
   it("reuses an existing schedule for the same guild and sync time", async () => {
     const existing = {
@@ -266,7 +278,7 @@ describe("ScheduledSyncPostService", () => {
           guildId: "guild-1",
           id: { not: existing.id },
           OR: [
-            { status: { in: [SCHEDULED_SYNC_POST_STATUS.PENDING, SCHEDULED_SYNC_POST_STATUS.CLAIMED] } },
+            { status: { in: [SCHEDULED_SYNC_POST_STATUS.PENDING, SCHEDULED_SYNC_POST_STATUS.CLAIMED] }, syncTime: { gt: expect.any(Date) } },
             { status: SCHEDULED_SYNC_POST_STATUS.PUBLISHED, syncTime: { gt: expect.any(Date) } },
             { status: SCHEDULED_SYNC_POST_STATUS.FAILED, syncTime: { gt: expect.any(Date) } },
           ],

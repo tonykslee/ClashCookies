@@ -1,3 +1,4 @@
+import { BATTLE_DAY_DASHBOARD_FEATURE, changeDashboardClaim } from "../services/SyncClaimEpochService";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { Client, MessageReaction, PartialMessageReaction, PartialUser, User } from "discord.js";
 import { formatError } from "../helper/formatError";
@@ -68,6 +69,20 @@ export default (client: Client): void => {
         return;
       }
       if (!tracked || tracked.status !== "ACTIVE") return;
+
+      if (tracked.featureType === BATTLE_DAY_DASHBOARD_FEATURE) {
+        const message = fullReaction.message;
+        if (!message.guildId) return;
+        await changeDashboardClaim({
+          guildId: message.guildId,
+          channelId: message.channelId,
+          messageId: message.id,
+          userId: fullUser.id,
+          emoji: fullReaction.emoji,
+          action: "ADD",
+        });
+        return;
+      }
 
       if (tracked.featureType === TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP) {
         if (fullReaction.emoji.id || fullReaction.emoji.name !== FWA_BASE_SWAP_ACK_EMOJI) return;

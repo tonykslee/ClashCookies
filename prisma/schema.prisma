@@ -1284,6 +1284,7 @@ enum TrackedMessageFeatureType {
   FWA_BASE_SWAP
   SYNC_TIME_POST
   FWA_MATCH_CHECKLIST
+  FWA_BATTLE_DAY_DASHBOARD
 }
 
 enum TrackedMessageStatus {
@@ -1339,6 +1340,7 @@ enum SyncReactionHistoryAction {
 enum SyncReactionObservationPhase {
   PRE_SYNC
   POST_SYNC
+  CLAIM_EPOCH
 }
 
 model TrackedMessage {
@@ -1547,7 +1549,8 @@ model SyncReactionHistory {
   /// PostgreSQL sequence allocation order only; not commit or observation order.
   eventOrder        Int                          @unique @default(autoincrement())
   guildId           String
-  syncTime          DateTime
+  /// Set for actual timed spin/legacy observations; never inferred for a dashboard claim.
+  syncTime          DateTime?
   syncRootTrackedId String
   syncRootMessageId String
   trackedMessageId  String

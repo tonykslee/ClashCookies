@@ -94,6 +94,10 @@
     {
       "path": "prisma/migrations/20261221000000_add_base_contest_submissions/migration.sql",
       "sha256": "178c85a7ed672f0859deb753367a8104ec89ccb19a42f3b11b17d5a42014da86"
+    },
+    {
+      "path": "prisma/migrations/20261221000000_battle_day_dashboard_claim_epoch/migration.sql",
+      "sha256": "007ba22d9988add6815f2ee59146bba05975e2ee1049aeb911796f71d6e628f7"
     }
   ]
 }

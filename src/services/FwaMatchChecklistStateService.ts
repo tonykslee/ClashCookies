@@ -14,7 +14,9 @@ import {
   buildFwaMatchChecklistScopeKey,
   findLatestFwaMatchChecklistCheckedClanTags,
   buildFwaBaseSwapIssueSummary,
+  TRACKED_MESSAGE_FEATURE_TYPE,
   TRACKED_MESSAGE_STATUS,
+  parseSyncTimeMetadata,
   type FwaMatchChecklistTrackedRow,
   trackedMessageService,
   buildFwaMatchCompactCopyLine,
@@ -116,7 +118,7 @@ export type FwaMatchChecklistRenderState = {
   preparationEndCandidates?: FwaPreparationEndCandidate[];
 };
 
-/** Resolve only the cycle explicitly linked to this exact published Discord sync post. */
+/** Resolve a canonical cycle from an exact saved announcement root or legacy readiness message. */
 export async function resolveFwaChecklistSyncNumberByMessageId(
   guildIdInput: string,
   messageIdInput: string | null,
@@ -125,17 +127,51 @@ export async function resolveFwaChecklistSyncNumberByMessageId(
   const messageId = String(messageIdInput ?? "").trim();
   if (!guildId || !messageId) return null;
   try {
-    const schedules = await prisma.scheduledSyncPost.findMany({
-      where: { guildId, publishedMessageId: messageId },
-      select: { id: true },
-      take: 2,
-    });
-    if (schedules.length !== 1 || !String(schedules[0]?.id ?? "").trim()) return null;
+    const [legacySchedules, tracked] = await Promise.all([
+      prisma.scheduledSyncPost.findMany({
+        where: { guildId, publishedMessageId: messageId },
+        select: { id: true, syncTime: true },
+        take: 2,
+      }),
+      prisma.trackedMessage.findUnique({
+        where: { messageId },
+        select: { guildId: true, featureType: true, referenceId: true, metadata: true },
+      }),
+    ]);
+    if (legacySchedules.length > 1 || (tracked && tracked.guildId !== guildId)) return null;
+
+    const legacySchedule = legacySchedules[0];
+    const isAnnouncementRoot =
+      tracked?.featureType === TRACKED_MESSAGE_FEATURE_TYPE.SYNC_TIME_POST &&
+      tracked.referenceId === null;
+    let schedule = legacySchedule;
+    if (isAnnouncementRoot) {
+      const metadata = parseSyncTimeMetadata(tracked.metadata);
+      if (!metadata) return null;
+      const syncTime = new Date(metadata.syncTimeIso);
+      if (!Number.isFinite(syncTime.getTime()) ||
+          syncTime.getTime() !== metadata.syncEpochSeconds * 1000) return null;
+
+      // Both the announcement and internal schedule persist this exact boundary.
+      // Never attach to the latest/closest cycle or the currently active dashboard.
+      const exactSchedules = await prisma.scheduledSyncPost.findMany({
+        where: { guildId, syncTime },
+        select: { id: true, syncTime: true },
+        take: 2,
+      });
+      if (exactSchedules.length !== 1) return null;
+      const exactSchedule = exactSchedules[0];
+      if (exactSchedule.syncTime.getTime() !== syncTime.getTime() ||
+          (legacySchedule && legacySchedule.id !== exactSchedule.id)) return null;
+      schedule = exactSchedule;
+    }
+    if (!String(schedule?.id ?? "").trim()) return null;
     const cycles = await prisma.syncCycle.findMany({
-      where: { guildId, scheduledSyncPostId: schedules[0].id },
-      select: { syncNumber: true },
+      where: { guildId, scheduledSyncPostId: schedule.id },
+      select: { syncNumber: true, syncTime: true },
       take: 2,
     });
+    if (cycles[0]?.syncTime.getTime() !== schedule.syncTime.getTime()) return null;
     if (cycles.length !== 1) return null;
     const syncNumber = cycles[0]?.syncNumber;
     return Number.isSafeInteger(syncNumber) && Number(syncNumber) > 0 ? Number(syncNumber) : null;

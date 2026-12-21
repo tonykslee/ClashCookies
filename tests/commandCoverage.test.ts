@@ -321,7 +321,9 @@ describe("command coverage", () => {
     expect(syncHelpText).toContain("/sync retrospective");
     expect(normalized).toContain("latest available persisted alliance retrospective");
     expect(normalized).toContain("historical data is unavailable or incomplete rather than zero");
-    expect(normalized).toContain("posts the sync announcement immediately");
+    expect(normalized).toContain("posts the localized announcement and role ping");
+    expect(normalized).toContain("battle day readiness and clan claim reactions");
+    expect(normalized).not.toContain("2 hours before sync");
     expect(normalized).toContain("refresh:true|false");
     expect(normalized).toContain("visibility:private|public");
     expect(normalized).toContain("shared refresh button");

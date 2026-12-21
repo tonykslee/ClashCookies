@@ -1,4 +1,8 @@
 import {
+  BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT, BATTLE_DAY_DASHBOARD_FEATURE,
+  BATTLE_DAY_DASHBOARD_OPEN_CONTENT, readDashboardEpoch,
+} from "./SyncClaimEpochService";
+import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonInteraction,
@@ -377,12 +381,22 @@ export async function refreshTrackedClanReadinessState(input: {
 async function renderReadinessPayload(input: {
   guildId?: string | null;
   mode: SyncReadinessMode;
+  clanTags?: readonly string[];
   now?: Date;
   baseMetadata: SyncTimeTrackedMetadata | SyncReadinessTrackedMetadata;
   includeRefreshButton?: boolean;
 }): Promise<SyncReadinessMessagePayload> {
   const now = input.now ?? new Date();
-  const context = await loadCompoActualStateContext(input.guildId ?? null);
+  const loaded = input.clanTags
+    ? await loadCompoActualStateContext(input.guildId ?? null, input.clanTags)
+    : await loadCompoActualStateContext(input.guildId ?? null);
+  const allowed = input.clanTags
+    ? new Set(input.clanTags.map((tag) => normalizeClanTag(tag)))
+    : null;
+  const context = allowed ? {
+    ...loaded,
+    clans: loaded.clans.filter((clan) => allowed.has(normalizeClanTag(clan.clanTag))),
+  } : loaded;
   const hasCompleteLineup = context.clans.some((clan) =>
     clan.base.rosterCoverage === "complete" && clan.members.length === COMPO_ROSTER_SIZE,
   );
@@ -553,12 +567,14 @@ export async function buildSyncTimeFwaClanListMessagePayload(input: {
 export async function buildSyncReadinessMessagePayload(input: {
   baseMetadata: SyncReadinessTrackedMetadata;
   guildId?: string | null;
+  clanTags?: readonly string[];
   now?: Date;
   includeRefreshButton?: boolean;
 }): Promise<SyncReadinessMessagePayload> {
   return renderReadinessPayload({
     guildId: input.guildId ?? null,
     mode: "standalone",
+    clanTags: input.clanTags,
     now: input.now,
     baseMetadata: input.baseMetadata,
     includeRefreshButton: input.includeRefreshButton,
@@ -605,7 +621,13 @@ export async function handleSyncReadinessRefreshButton(
       tracked.status === TRACKED_MESSAGE_STATUS.COMPLETED &&
       tracked.featureType === TRACKED_MESSAGE_FEATURE_TYPE.SYNC_TIME_POST &&
       Boolean(standaloneMetadata?.readinessEnabled);
-    const metadata = (isSyncTime
+    const dashEpoch = tracked?.status === TRACKED_MESSAGE_STATUS.ACTIVE &&
+      tracked.featureType === BATTLE_DAY_DASHBOARD_FEATURE
+      ? readDashboardEpoch(tracked)
+      : null;
+    const metadata = (dashEpoch && standaloneMetadata
+      ? { ...standaloneMetadata, ...dashEpoch }
+      : isSyncTime
       ? syncTimeMetadata
       : isStandalone
         ? standaloneMetadata
@@ -616,7 +638,7 @@ export async function handleSyncReadinessRefreshButton(
       tracked.guildId !== interaction.guildId ||
       tracked.status === TRACKED_MESSAGE_STATUS.DELETED ||
       tracked.status === TRACKED_MESSAGE_STATUS.REPLACED ||
-      (!isSyncTime && !isStandalone) ||
+      (!isSyncTime && !isStandalone && !dashEpoch) ||
       !metadata
     ) {
       console.error(
@@ -721,9 +743,9 @@ export async function handleSyncReadinessRefreshButton(
         components: [buildRefreshRow({ state: "refreshing" })],
       });
 
-      const summary = await refreshTrackedClanReadinessState({
-        guildId: interaction.guildId,
-      });
+      const summary = dashEpoch
+        ? { trackedClanCount: dashEpoch.clans.length, syncAllFailedClanTags: [], currentMemberFailedClanTags: [] }
+        : await refreshTrackedClanReadinessState({ guildId: interaction.guildId });
       if (
         summary.syncAllFailedClanTags.length > 0 ||
         summary.currentMemberFailedClanTags.length > 0
@@ -742,8 +764,13 @@ export async function handleSyncReadinessRefreshButton(
         : await buildSyncReadinessMessagePayload({
             baseMetadata: metadata as SyncReadinessTrackedMetadata,
             guildId: tracked.guildId,
+            clanTags: dashEpoch?.clans.map((clan) => clan.clanTag),
             now,
           });
+      if (dashEpoch) {
+        if ((await trackedMessageService.getActiveByMessageId(tracked.messageId))?.status !== TRACKED_MESSAGE_STATUS.ACTIVE) return;
+        payload = { ...payload, content: BATTLE_DAY_DASHBOARD_OPEN_CONTENT };
+      }
       const failedClanCount =
         summary.syncAllFailedClanTags.length + summary.currentMemberFailedClanTags.length;
       if (failedClanCount > 0) {
@@ -760,6 +787,10 @@ export async function handleSyncReadinessRefreshButton(
         payload,
       });
 
+      if (dashEpoch && (await trackedMessageService.getActiveByMessageId(tracked.messageId))?.status !== TRACKED_MESSAGE_STATUS.ACTIVE) {
+        await interaction.message.edit({ content: BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT, components: [] });
+        return;
+      }
       const completedAt = new Date();
       releaseMetadata = isSyncTime
         ? buildSyncTimeTrackedMetadata({

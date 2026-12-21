@@ -1,3 +1,5 @@
+import { prisma } from "../prisma";
+import { BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT, normalizeBattleClanTag, readActiveDashboardClaimStatus } from "../services/SyncClaimEpochService";
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -47,7 +49,6 @@ import {
 import {
   activeSyncPostKey,
   getSyncBadgesWithTrackedClanFallback,
-  scheduledSyncReadinessPublisherService,
   syncTimePostPublisherService,
 } from "../services/SyncTimePostPublisherService";
 import { scheduledSyncPostService } from "../services/ScheduledSyncPostService";
@@ -104,6 +105,7 @@ type SyncClaimStatusSnapshot = {
   messageId: string;
   messageChannelId: string;
   syncEpochSeconds: number | null;
+  readinessDashboard?: boolean;
   badges: SyncBadge[];
   claimedClans: SyncClaimClanSnapshot[];
   unclaimedClans: SyncClaimClanSnapshot[];
@@ -118,24 +120,6 @@ const SYNC_CLAIM_LEADERS_DESCRIPTION_LIMIT = 3900;
 function syncClaimLeadershipPairKey(clanTag: string, discordUserId: string): string {
   return `${normalizeClanTag(clanTag) || clanTag.trim().toUpperCase()}:${discordUserId}`;
 }
-
-type SyncTimeReadinessFlowStatus =
-  | "scheduled"
-  | "in_progress"
-  | "posted_now"
-  | "already_published"
-  | "schedule_failed"
-  | "immediate_publish_failed";
-
-type SyncTimeReadinessFlowResult = {
-  publishAt: Date;
-  scheduleResult:
-    | Awaited<ReturnType<typeof scheduledSyncPostService.scheduleSyncTimePost>>
-    | null;
-  status: SyncTimeReadinessFlowStatus;
-  readinessLink: string | null;
-  warning: string | null;
-};
 
 type ReusableSyncTimeAnnouncement = {
   messageId: string;
@@ -487,123 +471,29 @@ async function resolveReusableSameEpochSyncAnnouncement(input: {
   };
 }
 
-async function handleSyncTimeReadinessFlow(input: {
+/** Retain the exact schedule for internal consumers, without dispatching a timed readiness post. */
+async function retainSyncSchedule(input: {
   guild: Guild;
   channel: SyncTimePostChannelLike;
   createdByUserId: string;
   roleId: string;
   syncTime: Date;
   timezone: string;
-  now: Date;
-}): Promise<SyncTimeReadinessFlowResult> {
-  const publishAt = new Date(input.syncTime.getTime() - 2 * 60 * 60 * 1000);
-  let scheduleResult:
-    | Awaited<ReturnType<typeof scheduledSyncPostService.scheduleSyncTimePost>>
-    | null = null;
-
+}): Promise<Awaited<ReturnType<typeof scheduledSyncPostService.scheduleSyncTimePost>> | null> {
   try {
-    scheduleResult = await scheduledSyncPostService.scheduleSyncTimePost({
+    return await scheduledSyncPostService.scheduleSyncTimePost({
       guildId: input.guild.id,
       channelId: input.channel.id,
       createdByUserId: input.createdByUserId,
       roleId: input.roleId,
       syncTime: input.syncTime,
-      publishAt,
+      // Keep the historical publishAt convention in storage without making it a dispatch trigger.
+      publishAt: new Date(input.syncTime.getTime() - 2 * 60 * 60 * 1000),
       timezone: input.timezone,
     });
   } catch (err) {
-    console.error(
-      `[sync-readiness-schedule] schedule_failed guild_id=${input.guild.id} channel_id=${input.channel.id} role_id=${input.roleId} user_id=${input.createdByUserId} sync_epoch=${Math.floor(input.syncTime.getTime() / 1000)} publish_epoch=${Math.floor(publishAt.getTime() / 1000)} error=${formatError(err)}`,
-    );
-    return {
-      publishAt,
-      scheduleResult: null,
-      status: "schedule_failed",
-      readinessLink: null,
-      warning: "Readiness dashboard scheduling is still retryable.",
-    };
-  }
-
-  if (!scheduleResult) {
-    return {
-      publishAt,
-      scheduleResult: null,
-      status: "schedule_failed",
-      readinessLink: null,
-      warning: "Readiness dashboard scheduling is still retryable.",
-    };
-  }
-
-  if (scheduleResult.action === "already_published") {
-    return {
-      publishAt,
-      scheduleResult,
-      status: "already_published",
-      readinessLink: scheduleResult.schedule.publishedMessageId
-        ? `https://discord.com/channels/${scheduleResult.schedule.guildId}/${scheduleResult.schedule.channelId}/${scheduleResult.schedule.publishedMessageId}`
-        : null,
-      warning: null,
-    };
-  }
-
-  if (publishAt.getTime() > input.now.getTime()) {
-    return {
-      publishAt,
-      scheduleResult,
-      status: "scheduled",
-      readinessLink: null,
-      warning: null,
-    };
-  }
-
-  const claim = await scheduledSyncPostService.tryClaimScheduledSyncPost({
-    schedule: scheduleResult.schedule,
-    now: input.now,
-  });
-  if (!claim.claimed || !claim.schedule || !claim.claimToken) {
-    console.warn(
-      `[sync-readiness-publish] immediate_claim_unavailable schedule_id=${scheduleResult.schedule.id} guild_id=${scheduleResult.schedule.guildId} channel_id=${scheduleResult.schedule.channelId} sync_epoch=${Math.floor(input.syncTime.getTime() / 1000)} publish_epoch=${Math.floor(publishAt.getTime() / 1000)} claim_reason=${claim.reason}`,
-    );
-    return {
-      publishAt,
-      scheduleResult,
-      status: claim.reason === "busy" ? "in_progress" : "scheduled",
-      readinessLink: null,
-      warning:
-        claim.reason === "busy"
-          ? "Readiness publication is already in progress and remains retryable."
-          : "Readiness dashboard could not be claimed immediately and remains retryable.",
-    };
-  }
-
-  try {
-    const result = await scheduledSyncReadinessPublisherService.publishScheduledSyncReadinessPost({
-      guild: input.guild,
-      channel: input.channel,
-      schedule: claim.schedule,
-      claimToken: claim.claimToken,
-      publicationMode: "immediate",
-      now: input.now,
-      scheduleService: scheduledSyncPostService,
-    });
-    return {
-      publishAt,
-      scheduleResult,
-      status: "posted_now",
-      readinessLink: `https://discord.com/channels/${input.guild.id}/${result.channelId}/${result.messageId}`,
-      warning: null,
-    };
-  } catch (err) {
-    console.error(
-      `[sync-readiness-publish] immediate_failed schedule_id=${claim.schedule.id} guild_id=${claim.schedule.guildId} channel_id=${claim.schedule.channelId} sync_epoch=${Math.floor(input.syncTime.getTime() / 1000)} publish_epoch=${Math.floor(publishAt.getTime() / 1000)} error=${formatError(err)}`,
-    );
-    return {
-      publishAt,
-      scheduleResult,
-      status: "immediate_publish_failed",
-      readinessLink: null,
-      warning: "Readiness dashboard posting failed after being claimed. It is still retryable.",
-    };
+    console.error(`[sync-time-announcement] schedule_retention_failed guild=${input.guild.id} error=${formatError(err)}`);
+    return null;
   }
 }
 
@@ -806,8 +696,10 @@ function buildSyncClaimStatusEmbed(snapshot: SyncClaimStatusSnapshot): EmbedBuil
     .setTitle("Sync Claim Status")
     .setDescription(
       [
-        `Message: https://discord.com/channels/${snapshot.guildId}/${snapshot.messageChannelId}/${snapshot.messageId}`,
-        snapshot.syncEpochSeconds
+        snapshot.readinessDashboard
+          ? "Source: active Battle Day dashboard"
+          : `Message: https://discord.com/channels/${snapshot.guildId}/${snapshot.messageChannelId}/${snapshot.messageId}`,
+        snapshot.readinessDashboard ? null : snapshot.syncEpochSeconds
           ? `Sync time: <t:${snapshot.syncEpochSeconds}:F> (<t:${snapshot.syncEpochSeconds}:R>)`
           : "Sync time: not detected from message content",
         "",
@@ -820,7 +712,7 @@ function buildSyncClaimStatusEmbed(snapshot: SyncClaimStatusSnapshot): EmbedBuil
         "",
         "**Unclaimed Clans**",
         ...(unclaimedLines.length > 0 ? unclaimedLines : ["- None"]),
-      ].join("\n"),
+      ].filter((line) => line !== null).join("\n"),
     )
     .setFooter({
       text:
@@ -1028,8 +920,15 @@ async function handleSyncClaimStatusSubcommand(
     return;
   }
 
-  const resolution = await resolveSyncStatusMessage(interaction, settings, explicitMessageId);
-  if (!resolution.message) {
+  const guild = interaction.guild;
+  if (!guild) {
+    await interaction.editReply("This command can only be used in a server.");
+    return;
+  }
+  const dashboard = await readActiveDashboardClaimStatus(guild.id, explicitMessageId);
+  const resolution = await resolveSyncStatusMessage(interaction, settings, dashboard ? null : explicitMessageId);
+  const message = resolution.message;
+  if (!message && !dashboard) {
     await interaction.editReply(
       explicitMessageId
         ? "Could not find that message ID in this channel."
@@ -1039,18 +938,25 @@ async function handleSyncClaimStatusSubcommand(
     );
     return;
   }
-  const message = resolution.message;
-
-  const guild = interaction.guild;
-  if (!guild) {
-    await interaction.editReply("This command can only be used in a server.");
+  if (!dashboard && message?.content === BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT) {
+    await interaction.editReply("That Battle Day dashboard is archived. Run this command without a message ID for current claims.");
     return;
   }
+  const timedTracked = !dashboard && message && isBotSyncTimeMessage(message.content)
+    ? await prisma.trackedMessage.findUnique({
+        where: { messageId: message.id }, select: { guildId: true, metadata: true },
+      })
+    : null;
+  const timedDashboardOnly = timedTracked?.guildId === guild.id &&
+    parseSyncTimeMetadata(timedTracked.metadata)?.dashboardClaimsOnly;
 
-  const badges = await getSyncBadgesWithTrackedClanFallback(
-    interaction.client.user?.id,
-    interaction.guild
-  );
+  const badges: SyncBadge[] = dashboard
+    ? dashboard.epoch.clans.map((badge) => ({
+        clanTag: badge.clanTag, code: badge.code ?? badge.clanTag, label: badge.label ?? badge.clanTag,
+        reactionIdentifier: badge.emojiInline, emojiInline: badge.emojiInline,
+        id: badge.emojiId, name: badge.emojiName, matchEmojiIds: [], matchEmojiNames: [],
+      }))
+    : await getSyncBadgesWithTrackedClanFallback(interaction.client.user?.id, guild);
   if (badges.length === 0) {
     await interaction.editReply("No badge emoji configuration found for this bot ID.");
     return;
@@ -1070,29 +976,26 @@ async function handleSyncClaimStatusSubcommand(
   const unavailableUserIds: string[] = [];
 
   for (const badge of badges) {
-    const reaction = [...message.reactions.cache.values()].find((r) => reactionMatchesBadge(r, badge));
+    const reaction = dashboard || timedDashboardOnly || !message
+      ? undefined
+      : [...message.reactions.cache.values()].find((row) => reactionMatchesBadge(row, badge));
     const claimedBy: string[] = [];
     const nonLeader: string[] = [];
 
-    if (reaction) {
-      const users = await reaction.users.fetch().catch(() => null);
-      if (users) {
-        for (const user of users.values()) {
-          if (user.bot) continue;
-          const member = await getMember(user.id);
-          if (!member) continue;
-
-          const isAdmin = member.permissions.has(PermissionFlagsBits.Administrator);
-          const hasLeaderRole =
-            leaderRoleIds.length > 0 &&
-            leaderRoleIds.some((roleId) => member.roles.cache.has(roleId));
-          if (isAdmin || hasLeaderRole) {
-            claimedBy.push(user.id);
-          } else {
-            nonLeader.push(user.id);
-          }
-        }
-      }
+    const candidateUserIds = dashboard
+      ? dashboard.claims.filter((claim) => normalizeBattleClanTag(claim.clanTag) === normalizeBattleClanTag(badge.clanTag))
+          .map((claim) => claim.userId)
+      : reaction
+        ? await reaction.users.fetch().then((users: Iterable<{ id: string; bot: boolean }> & { values(): IterableIterator<{ id: string; bot: boolean }> }) =>
+            [...users.values()].filter((user) => !user.bot).map((user) => user.id)
+          ).catch(() => [])
+        : [];
+    for (const userId of candidateUserIds) {
+      const member = await getMember(userId);
+      if (!member || member.user?.bot) continue;
+      const isAdmin = member.permissions.has(PermissionFlagsBits.Administrator);
+      const hasLeaderRole = leaderRoleIds.some((roleId) => member.roles.cache.has(roleId));
+      (isAdmin || hasLeaderRole ? claimedBy : nonLeader).push(userId);
     }
 
     if (claimedBy.length > 0) {
@@ -1110,9 +1013,9 @@ async function handleSyncClaimStatusSubcommand(
     }
   }
 
-  const unavailableReaction = [...message.reactions.cache.values()].find(
+  const unavailableReaction = message ? [...message.reactions.cache.values()].find(
     (reaction) => !reaction.emoji.id && reaction.emoji.name === SYNC_UNAVAILABLE_EMOJI
-  );
+  ) : undefined;
   if (unavailableReaction) {
     const users = await unavailableReaction.users.fetch().catch(() => null);
     if (users) {
@@ -1125,9 +1028,10 @@ async function handleSyncClaimStatusSubcommand(
 
   const snapshot: SyncClaimStatusSnapshot = {
     guildId: guild.id,
-    messageId: message.id,
-    messageChannelId: message.channelId,
-    syncEpochSeconds: extractSyncEpochSeconds(message.content),
+    messageId: dashboard?.messageId ?? message!.id,
+    messageChannelId: dashboard?.channelId ?? message!.channelId,
+    syncEpochSeconds: !dashboard && message ? extractSyncEpochSeconds(message.content) : null,
+    readinessDashboard: Boolean(dashboard),
     badges,
     claimedClans,
     unclaimedClans,
@@ -1416,7 +1320,7 @@ async function resolveSyncTimePostDestination(input: {
     await botLogChannelService.clearChannelIdForType(input.guildId, "sync");
     return {
       channel: input.invocationChannel,
-      fallbackNotice: `Configured sync bot-log channel <#${typedChannelId}> is unavailable; the sync announcement and readiness dashboard will use this channel instead.`,
+      fallbackNotice: `Configured sync bot-log channel <#${typedChannelId}> is unavailable; the sync announcement will use this channel instead.`,
     };
   }
 
@@ -1434,7 +1338,7 @@ async function resolveSyncTimePostDestination(input: {
     await input.settings.delete(guildSyncPostChannelKey(input.guildId));
     return {
       channel: input.invocationChannel,
-      fallbackNotice: `Configured sync-time post channel <#${legacyChannelId}> is unavailable; the sync announcement and readiness dashboard will use this channel instead.`,
+      fallbackNotice: `Configured sync-time post channel <#${legacyChannelId}> is unavailable; the sync announcement will use this channel instead.`,
     };
   }
 
@@ -1636,7 +1540,7 @@ export async function handlePostModalSubmit(
     guild,
     epochSeconds,
   });
-  const readinessChannel = reusableAnnouncement?.channel ?? channel;
+  const scheduleChannel = reusableAnnouncement?.channel ?? channel;
   if (!reusableAnnouncement) {
     try {
       const pinned = await channel.messages.fetchPinned();
@@ -1672,7 +1576,7 @@ export async function handlePostModalSubmit(
     return;
   }
 
-  const permissions = readinessChannel.permissionsFor(me);
+  const permissions = scheduleChannel.permissionsFor(me);
   if (!permissions?.has(PermissionFlagsBits.SendMessages)) {
     await interaction.editReply(
       reusableAnnouncement
@@ -1682,7 +1586,7 @@ export async function handlePostModalSubmit(
     return;
   }
 
-  const canMentionEveryone = permissions.has(PermissionFlagsBits.MentionEveryone);
+  const canMentionEveryone = permissions?.has(PermissionFlagsBits.MentionEveryone) ?? false;
   const mentionWillNotify = role.mentionable || canMentionEveryone;
   const scheduledSyncTime = new Date(epochSeconds * 1000);
   if (scheduledSyncTime.getTime() <= Date.now()) {
@@ -1730,14 +1634,13 @@ export async function handlePostModalSubmit(
     announcementLink = announcementResult.messageLink;
   }
 
-  const readinessFlow = await handleSyncTimeReadinessFlow({
+  const retainedSchedule = await retainSyncSchedule({
     guild,
-    channel: readinessChannel,
+    channel: scheduleChannel,
     createdByUserId: interaction.user.id,
     roleId: role.id,
     syncTime: scheduledSyncTime,
     timezone: timezoneInput,
-    now: new Date(),
   });
 
   const announcementLabel = announcementReused
@@ -1746,26 +1649,9 @@ export async function handlePostModalSubmit(
   const announcementLinkLine = announcementReused
     ? `Announcement message: ${announcementLink}`
     : null;
-  const readinessDestinationLine = announcementReused
-    ? `Readiness dashboard destination: <#${readinessChannel.id}>.`
-    : null;
-
-  const readinessScheduleLine =
-    readinessFlow.status === "already_published"
-      ? "Readiness dashboard already published."
-      : readinessFlow.status === "in_progress"
-        ? "Readiness publication is already in progress and remains retryable."
-      : readinessFlow.status === "posted_now"
-        ? "Readiness dashboard posted now."
-        : readinessFlow.status === "immediate_publish_failed"
-          ? "Readiness dashboard posting failed after being claimed. It is still retryable."
-          : readinessFlow.status === "schedule_failed"
-            ? announcementReused
-              ? "Readiness scheduling failed again. Check the logs and try again."
-              : "Could not schedule the readiness dashboard. Check the logs and try again."
-            : `Readiness dashboard scheduled for T-2h at <t:${Math.floor(
-                readinessFlow.publishAt.getTime() / 1000,
-              )}:F>.`;
+  const scheduleLine = retainedSchedule
+    ? "Sync time saved. Readiness and claims stay on the Battle Day dashboard."
+    : "The announcement is live, but the schedule could not be saved. Try again to retain it without reposting.";
 
   const notices: string[] = [];
   if (!mentionWillNotify) {
@@ -1775,21 +1661,6 @@ export async function handlePostModalSubmit(
   }
   if (configuredChannelFallbackNotice) {
     notices.push(configuredChannelFallbackNotice);
-  }
-  if (readinessFlow.scheduleResult?.action === "replaced") {
-    notices.push("Replaced older pending/claimed readiness schedules for this guild.");
-  } else if (readinessFlow.scheduleResult?.action === "reused") {
-    notices.push("Reused the existing readiness schedule for that sync time.");
-  } else if (readinessFlow.scheduleResult?.action === "reactivated") {
-    notices.push("Reactivated the existing terminal readiness schedule for that sync time.");
-  }
-  if (
-    announcementResult &&
-    announcementResult.totalBadgeReactions > announcementResult.successfulBadgeReactions
-  ) {
-    notices.push(
-      `Some clan badge reactions failed (${announcementResult.successfulBadgeReactions}/${announcementResult.totalBadgeReactions}).`,
-    );
   }
   if (announcementResult && !announcementResult.unavailableReactionSucceeded) {
     notices.push("The unavailable / \u{1F4A4} reaction failed.");
@@ -1802,9 +1673,6 @@ export async function handlePostModalSubmit(
       "The compatibility active sync pointer could not be saved, but the tracked announcement itself succeeded.",
     );
   }
-  if (readinessFlow.warning) {
-    notices.push(readinessFlow.warning);
-  }
   const noticeBlock =
     notices.length > 0 ? `\n${notices.map((n) => `- ${n}`).join("\n")}` : "";
   const destinationLine =
@@ -1813,7 +1681,7 @@ export async function handlePostModalSubmit(
       : "";
 
   await interaction.editReply(
-    `${announcementLabel}${announcementLinkLine ? `\n${announcementLinkLine}` : ""}${readinessDestinationLine ? `\n${readinessDestinationLine}` : ""}\n${readinessScheduleLine}${readinessFlow.readinessLink ? `\nReadiness dashboard message: ${readinessFlow.readinessLink}` : ""}${destinationLine}${noticeBlock}`,
+    `${announcementLabel}${announcementLinkLine ? `\n${announcementLinkLine}` : ""}\n${scheduleLine}${destinationLine}${noticeBlock}`,
   );
 }
 
@@ -1924,7 +1792,7 @@ export const Post: Command = {
       options: [
         {
           name: "post",
-          description: "Post the sync announcement now and schedule the readiness dashboard",
+          description: "Post the sync announcement now and save the sync time",
           type: ApplicationCommandOptionType.Subcommand,
           options: [
             {

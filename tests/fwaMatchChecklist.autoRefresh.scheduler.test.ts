@@ -146,6 +146,32 @@ describe("FWA checklist automatic-refresh production path", () => {
     expect(trackedMessageServiceMock.refreshFwaMatchChecklistMessage).toHaveBeenCalled();
   });
 
+  it("updates the Mail header when the exact cycle binds after publication and rows are unchanged", async () => {
+    const target = makeTarget();
+    const message = makeMessage();
+    trackedMessageServiceMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([target]);
+    trackedMessageServiceMock.claimFwaMatchChecklistAutoRefresh.mockResolvedValue({
+      claimed: true,
+      claimToken: "claim-1",
+      metadata: { ...target.metadata, scopeKey: "scope-old" },
+    });
+    stateMock.buildFwaMatchChecklistRenderStateForGuild.mockResolvedValue({
+      rows: target.metadata.rows,
+      scopeKey: "scope-old",
+      syncNumber: 604,
+    });
+    const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
+
+    await new FwaMatchChecklistAutoPostSchedulerService(client).runCycle(refreshAt);
+
+    expect(stateMock.buildFwaMatchChecklistRenderStateForGuild).toHaveBeenCalledWith(
+      expect.objectContaining({ guildId: "guild-1", syncMessageId: "sync-1", viewType: "Mail" }),
+    );
+    expect(trackedMessageServiceMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledWith(
+      message, null, expect.objectContaining({ syncNumber: 604, automatic: true }),
+    );
+  });
+
   it("does not replay a cadence slot after restart", async () => {
     const target = makeTarget();
     trackedMessageServiceMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([target]);
