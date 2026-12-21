@@ -533,6 +533,29 @@ describe("CompoPlaceService", () => {
     });
   });
 
+  it.each([Compo, FindClan])("$name ranks a confirmed opening without looking up hypothetical returners", async (command) => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([makeTrackedClan("#AAA111", "North Keep")]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(ladderMembers("#AAA111", 1, LADDER.slice(1)));
+    prismaMock.clanHomeMembershipPeriod.findMany.mockRejectedValue(new Error("returner lookup unavailable"));
+    const interaction = {
+      commandName: command.name, guildId: "guild-1", user: { id: "staff-1" },
+      deferReply: vi.fn().mockResolvedValue(undefined), editReply: vi.fn().mockResolvedValue(undefined),
+      options: {
+        getSubcommand: vi.fn().mockReturnValue("place"),
+        getString: vi.fn().mockImplementation((name) => name === "weight" ? "175k" : null),
+      },
+    };
+    await command.run({} as any, interaction as any, {} as any);
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    const [payload] = interaction.editReply.mock.calls.at(-1) ?? [];
+    const fields = payload?.embeds?.[0]?.toJSON().fields;
+    expect(fields).toEqual([expect.objectContaining({
+      name: "Best options", value: expect.stringMatching(/North Keep.*1 open/),
+    })]);
+    expect(prismaMock.clanHomeMembershipPeriod.findMany).not.toHaveBeenCalled();
+    expect(JSON.stringify(payload?.embeds)).not.toMatch(/CWL|returners/i);
+  });
+
   it("keeps public placement concise and reuses the loaded ACTUAL context and reference once", async () => {
     const replacementResolveSpy = vi.spyOn(
       CompoReplacementService.prototype,
@@ -647,7 +670,7 @@ describe("CompoPlaceService", () => {
     expect(result.eligibleClanTags).toEqual([]);
     expect(field(result, "Factual observations")).toContain("unresolved 1");
     expect(field(result, "Not evaluated")).toContain("a member has no confirmed weight");
-    expect(field(result, "Other openings")).toContain("fit unconfirmed");
+    expect(field(result, "Other openings")).toContain("a member has no confirmed weight");
   });
 
   afterEach(() => {
