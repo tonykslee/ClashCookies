@@ -227,19 +227,32 @@ describe.skipIf(!databaseUrl)("PlayerLink ownership history (PostgreSQL)", () =>
     expect(recorded.map((event) => event.ownerIdentityId)).toEqual(tags.map(() => identityId));
   });
 
-  it("keeps an existing wallet and its balance on the identity the history uses", async () => {
-    const [playerTag, alice] = [tag(), user()];
+  it("keeps a guild-local past earn on its original identity after the game account is relinked", async () => {
+    const [playerTag, alice, bob] = [tag(), user(), user()];
     const ledger = new DuskLedgerService();
-    const wallet = await ledger.ensureWallet("guild-a", alice);
-    await prisma.duskWallet.update({ where: { walletId: wallet.walletId }, data: { balance: 7 } });
-    const identityId = await identityOf(alice);
-
     await verify(playerTag, alice);
-    expect((await events(playerTag))[0]!.ownerIdentityId).toBe(identityId);
+    const earnedAt = await instant();
+    const earning = await ledger.recordEarning({
+      guildId: "guild-a",
+      discordUserId: alice,
+      sourceEventType: "ownership-test",
+      sourceEventId: `relink-${playerTag}`,
+      idempotencyKey: `relink-${playerTag}`,
+      amount: 7,
+      reason: "Synthetic ownership-history test earn.",
+    });
+    expect(earning.outcome).toBe("applied");
+    expect(earning.balance).toBe(7);
+
     await unlink(playerTag, alice);
+    await createPlayerLink({ playerTag, targetDiscordUserId: bob, selfService: true });
+    await verify(playerTag, bob);
 
     expect(await ledger.getBalance("guild-a", alice)).toBe(7);
-    expect(await identityOf(alice)).toBe(identityId);
+    expect(await ledger.getBalance("guild-a", bob)).toBe(0);
+    expect(await ledger.getBalance("guild-b", alice)).toBe(0);
+    expect(await ownerAt(playerTag, earnedAt)).toEqual({ status: "KNOWN", identityId: await identityOf(alice) });
+    expect(await ownerAt(playerTag, await instant())).toEqual({ status: "KNOWN", identityId: await identityOf(bob) });
   });
 
   it("never blocks unlink or recreates a binding around erasure", async () => {

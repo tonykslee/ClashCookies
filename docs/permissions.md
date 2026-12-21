@@ -5,6 +5,7 @@
 - Administrator users can always use commands regardless of role whitelist.
 - `/fwa compliance` defaults to FWA leader-role + Administrator when no explicit whitelist is set.
 - `/fwa police` defaults to FWA leader-role + Administrator when no explicit whitelist is set.
+- `fwa:mail:send` defaults to FWA leader-role + Administrator when no explicit whitelist is set; this independent target gates the `/fwa match` Send Mail flow and its mail-status debug details. Granting `fwa:match` alone does not grant mail-send or debug access.
 - `/fwa weight-link`, `/fwa weight-health`, and `/fwa weight-alert` default to FWA leader-role + Administrator when no explicit whitelist is set.
 - `/sync retrospective` defaults to FWA leader-role + Administrator when no explicit whitelist is set.
 - `/repwork` defaults to FWA leader-role + Administrator when no explicit whitelist is set.

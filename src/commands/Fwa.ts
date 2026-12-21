@@ -2176,7 +2176,9 @@ function renderBaseSwapLine(entry: FwaBaseSwapAnnouncementEntry, repeatPingUserI
     entry.section === "base_errors"
       ? String(entry.baseErrorNote ?? "").trim()
       : "";
-  const repeatLabel = entry.discordUserId && repeatPingUserIds.has(entry.discordUserId) ? " - ⚠️ Repeat ping" : "";
+  const repeatLabel = entry.discordUserId && repeatPingUserIds.has(entry.discordUserId)
+    ? " - ⚠️ Also pinged in immediately previous clan war"
+    : "";
   return note
     ? `#${entry.position} - ${mention} - ${entry.playerName}${repeatLabel} - ${mark} — ${note}`
     : `#${entry.position} - ${mention} - ${entry.playerName}${repeatLabel} - ${mark}`;

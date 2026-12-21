@@ -23,13 +23,13 @@ vi.mock("../src/helper/safeReply", () => ({ safeReply: vi.fn() }));
 
 import { Telemetry } from "../src/commands/Telemetry";
 
-function makeInteraction(subcommand: "report" | "run-now") {
+function makeInteraction(subcommand: "report" | "run-now", period = "7d") {
   return {
     guildId: "guild-1",
     options: {
       getSubcommandGroup: () => (subcommand === "run-now" ? "schedule" : null),
       getSubcommand: () => subcommand,
-      getString: () => subcommand === "report" ? "7d" : null,
+      getString: () => subcommand === "report" ? period : null,
     },
     deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue(undefined),
@@ -54,6 +54,18 @@ describe("telemetry report delivery", () => {
       allowedMentions: { parse: [], repliedUser: false },
     });
     expect(mocks.buildReport).toHaveBeenCalledWith(expect.objectContaining({ period: "7d" }));
+  });
+
+  it("suppresses pings in the manual 30d report output", async () => {
+    const interaction = makeInteraction("report", "30d");
+
+    await Telemetry.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith({
+      content: "## Most Active Users\n1. <@123456789012345678> 4 commands | failures 0",
+      allowedMentions: { parse: [], repliedUser: false },
+    });
+    expect(mocks.buildReport).toHaveBeenCalledWith(expect.objectContaining({ period: "30d" }));
   });
 
   it("routes run-now through the shared scheduled delivery helper", async () => {

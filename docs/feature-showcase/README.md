@@ -4,6 +4,8 @@
 **Adopted:** 2026-11-17  
 **Audience:** Development reviewers, Rising Dawn leaders, members, and monthly Dusk Update editors.
 
+For copy-ready member and leader command starts, see the current [`command discovery` quick starts](command-discovery.md). They are based on verified `dev` code and do not claim production activation.
+
 ## Purpose
 
 Make it routine to teach people what Dusk does, not just ship commands. Keep approved, reusable, accurate Discord screenshots and practical spotlights beside the GitHub feature history so monthly announcements do not require reconstructing complicated live war/member states. Preserve the supplied [command spotlight template](templates/command-spotlight.md) as the canonical post outline.

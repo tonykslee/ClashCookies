@@ -1495,8 +1495,8 @@ describe("FWA base-swap layout links", () => {
         buildEntry({ position: 2, playerTag: "#BBB222", playerName: "Bravo", section: "war_bases", discordUserId: "200" }),
       ],
     });
-    expect(content).toContain("Alpha - ⚠️ Repeat ping");
-    expect(content).not.toContain("Bravo - ⚠️ Repeat ping");
+    expect(content).toContain("Alpha - ⚠️ Also pinged in immediately previous clan war");
+    expect(content).not.toContain("Bravo - ⚠️ Also pinged in immediately previous clan war");
   });
 
   it("marks missing repeat-ping history as unavailable in the posted announcement", () => {
@@ -2728,7 +2728,7 @@ describe("FWA base-swap mail-channel routing", () => {
     await Fwa.run({} as any, run.interaction as any, {} as any);
 
     const sent = String(run.mailChannelSend.mock.calls[0]?.[0]?.content ?? "");
-    expect(sent).toContain("Alpha - ⚠️ Repeat ping");
+    expect(sent).toContain("Alpha - ⚠️ Also pinged in immediately previous clan war");
     expect(sent).not.toContain("Repeat-ping history unavailable");
     expect(run.mailChannelSend.mock.calls[0]?.[0]?.allowedMentions).toEqual({ users: ["111"] });
     expect(prismaMock.trackedMessage.upsert.mock.calls[0]?.[0]?.create.metadata.entries[0].discordUserId).toBe("111");
@@ -3603,7 +3603,7 @@ describe("FWA base-swap mail-channel routing", () => {
       createdAtIso: "2026-03-20T00:00:00.000Z",
       syncMessageId: "sync-message-1",
       repeatPingUserIds: ["111"],
-      splitContents: ["Alpha - ⚠️ Repeat ping", "Part 2 content"],
+      splitContents: ["Alpha - ⚠️ Also pinged in immediately previous clan war", "Part 2 content"],
     });
 
     const postedA = {
@@ -3668,7 +3668,7 @@ describe("FWA base-swap mail-channel routing", () => {
     expect(mailChannelSend).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({
-        content: "Alpha - ⚠️ Repeat ping",
+        content: "Alpha - ⚠️ Also pinged in immediately previous clan war",
         allowedMentions: { users: ["111"] },
       }),
     );
