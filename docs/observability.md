@@ -247,11 +247,18 @@ CWL camping logs should stay to one bounded invocation summary: `[cwl-camping] e
 
 ## VictoriaLogs evaluation and external observability
 
-The active external observability design is a bounded VictoriaLogs evaluation.
-Dozzle, Uptime Kuma, and Netdata are not provisioned. The default Compose
-profile contains only the pinned VictoriaLogs single-node service; the optional
-Grafana profile is disabled and does not mount the Docker socket or continuously
-collect Dusk logs.
+The repository's external observability baseline is a bounded VictoriaLogs
+deployment. Dozzle, Uptime Kuma, and Netdata are not provisioned. The default
+Compose profile contains only the pinned VictoriaLogs single-node service; the
+optional Grafana profile is disabled and does not mount the Docker socket or
+continuously collect Dusk logs.
+
+The latest dated operator checkpoint for [issue #2290](https://github.com/tonykslee/ClashCookies/issues/2290#issuecomment-7658810937)
+reported VictoriaLogs ingesting logs and secure Grafana ingress activated on
+2026-12-12. This records the verified state at that checkpoint; current live
+service and ingress status have not been rechecked. The Compose defaults below
+remain opt-in, and the checkpoint does not change the loopback and SSH access
+instructions or Grafana's configured access allowlist.
 
 The current Docker `json-file` logging configuration remains authoritative for
 Dusk recovery and rotation. This reviewed slice adds an independently optional
