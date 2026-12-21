@@ -3594,33 +3594,34 @@ export class TrackedMessageService {
     if (!Array.isArray(params.messages) || params.messages.length === 0) return;
     const syncMessageId = normalizeTrackedMessageId(params.syncMessageId ?? null);
     await prisma.$transaction(async (tx) => {
+      const now = new Date();
       const existingRows = await tx.trackedMessage.findMany({
         where: {
           guildId: params.guildId,
           clanTag: params.clanTag,
           featureType: TRACKED_MESSAGE_FEATURE_TYPE.FWA_BASE_SWAP as any,
           status: { in: [TRACKED_MESSAGE_STATUS.ACTIVE, TRACKED_MESSAGE_STATUS.COMPLETED] },
-          expiresAt: { gt: new Date() },
         },
-        select: { messageId: true, metadata: true, status: true },
+        select: { messageId: true, metadata: true, status: true, expiresAt: true },
       });
       const incomingPrimaryIds = params.messages
         .filter((message) => isPrimaryFwaBaseSwapMessage(message.metadata))
         .map((message) => parseDiscordMessageSnowflake(message.messageId))
         .filter((messageId): messageId is bigint => messageId !== null);
-      const activePrimaryIds = existingRows
+      const currentPrimaryIds = existingRows
+        .filter((message) => message.expiresAt instanceof Date && message.expiresAt.getTime() > now.getTime())
         .filter((message) => isPrimaryFwaBaseSwapMessage(message.metadata))
         .map((message) => parseDiscordMessageSnowflake(message.messageId))
         .filter((messageId): messageId is bigint => messageId !== null);
       const newestIncomingId = incomingPrimaryIds.length
         ? incomingPrimaryIds.reduce((latest, messageId) => messageId > latest ? messageId : latest)
         : null;
-      const newestActiveId = activePrimaryIds.length
-        ? activePrimaryIds.reduce((latest, messageId) => messageId > latest ? messageId : latest)
+      const newestExistingId = currentPrimaryIds.length
+        ? currentPrimaryIds.reduce((latest, messageId) => messageId > latest ? messageId : latest)
         : null;
       // A late persistence completion may follow a newer Discord send. Keep the
       // newer active publication and store this older one as replaced.
-      const incomingIsNewest = newestIncomingId === null || newestActiveId === null || newestIncomingId >= newestActiveId;
+      const incomingIsNewest = newestIncomingId === null || newestExistingId === null || newestIncomingId >= newestExistingId;
       if (incomingIsNewest && existingRows.some((row) => row.status === TRACKED_MESSAGE_STATUS.ACTIVE)) {
         await tx.trackedMessage.updateMany({
           where: {

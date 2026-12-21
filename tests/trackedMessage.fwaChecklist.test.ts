@@ -2415,6 +2415,7 @@ describe("fwa checklist tracked messages", () => {
       clanTag: "#PYPY",
       createdAtIso: "2026-05-13T17:00:00.000Z",
     });
+    existing.expiresAt = new Date("2030-05-13T19:00:00.000Z");
     existing.metadata.renderVariant = "single";
     prismaMock.trackedMessage.findMany.mockResolvedValue([existing]);
 
