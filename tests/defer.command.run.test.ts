@@ -671,10 +671,8 @@ describe("/defer remove", () => {
     prismaMock.currentWar.findMany.mockResolvedValue([]);
   });
 
-  it.each([
-    ["short", "#PYL"],
-    ["long", "#" + "P".repeat(16)],
-  ])("rejects an alphabet-only %s player tag before scope lookup or writes", async (_length, playerTag) => {
+  it("rejects malformed tags that are not eligible for legacy cleanup", async () => {
+    const playerTag = "#PYL!";
     const interaction = makeInteraction({ playerTag, subcommand: "remove" });
 
     await Defer.run({} as any, interaction as any, {} as any);
@@ -686,5 +684,39 @@ describe("/defer remove", () => {
     expect(prismaMock.trackedClan.findMany).not.toHaveBeenCalled();
     expect(prismaMock.currentWar.findMany).not.toHaveBeenCalled();
     expect(prismaMock.weightInputDeferment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("removes a valid tag from the currently resolved scope", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#PQL0289" }]);
+    prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 1 });
+    const interaction = makeInteraction({ playerTag: "#PYLQ0289", subcommand: "remove" });
+
+    await Defer.run({} as any, interaction as any, {} as any);
+
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith({
+      where: { scopeKey: "guild:guild-1|clan:PQL0289", playerTag: "#PYLQ0289", status: "open" },
+      data: expect.objectContaining({ status: "resolved" }),
+    });
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "removed: #PYLQ0289 resolved in #PQL0289.",
+    );
+  });
+
+  it("cleans an old canonical tag only from this guild's exact guild-wide legacy key", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#PQL0289" }]);
+    prismaMock.weightInputDeferment.updateMany.mockResolvedValue({ count: 1 });
+    const interaction = makeInteraction({ playerTag: " #pyl ", subcommand: "remove" });
+
+    await Defer.run({} as any, interaction as any, {} as any);
+
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith({
+      where: { scopeKey: "guild:guild-1", guildId: "guild-1", playerTag: "#PYL", status: "open" },
+      data: expect.objectContaining({ status: "resolved" }),
+    });
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.playerCurrent.findMany).not.toHaveBeenCalled();
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "removed: #PYL resolved in #PQL0289.",
+    );
   });
 });

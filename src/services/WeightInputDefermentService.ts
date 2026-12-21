@@ -1254,17 +1254,25 @@ export async function removeOpenWeightInputDeferment(input: {
   guildId: string;
   channelId: string | null;
   playerTag: string;
+  legacyGuildScoped?: boolean;
 }): Promise<{ removed: boolean; scope: DefermentScopeContext }> {
   const scope = await resolveDefermentScopeContext({
     guildId: input.guildId,
     channelId: input.channelId,
   });
   const updated = await prisma.weightInputDeferment.updateMany({
-    where: {
-      scopeKey: scope.scopeKey,
-      playerTag: input.playerTag,
-      status: "open",
-    },
+    where: input.legacyGuildScoped
+      ? {
+          scopeKey: buildDeferScopeKey(input.guildId, null),
+          guildId: input.guildId,
+          playerTag: input.playerTag,
+          status: "open",
+        }
+      : {
+          scopeKey: scope.scopeKey,
+          playerTag: input.playerTag,
+          status: "open",
+        },
     data: {
       status: "resolved",
       resolvedAt: new Date(),

@@ -63,6 +63,7 @@ import {
   listOpenDeferredWeightRowsByClanAndPlayerTags,
   normalizePlayerTag,
   parseDeferWeightInput,
+  removeOpenWeightInputDeferment,
   processWeightInputDefermentStages,
   updateDeferRoutingConfig,
 } from "../src/services/WeightInputDefermentService";
@@ -176,6 +177,49 @@ describe("WeightInputDefermentService helpers", () => {
       now
     );
     expect(stages).toEqual(["48h", "5d", "7d"]);
+  });
+});
+
+describe("WeightInputDefermentService legacy removal", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    prismaMock.clanNotifyConfig.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.currentWar.findMany.mockResolvedValue([]);
+  });
+
+  it("resolves only the exact guild-wide canonical legacy row", async () => {
+    const rows = [
+      { guildId: "guild-1", scopeKey: "guild:guild-1", playerTag: "#PYL", status: "open" },
+      { guildId: "guild-2", scopeKey: "guild:guild-2", playerTag: "#PYL", status: "open" },
+      { guildId: "guild-1", scopeKey: "guild:guild-1", playerTag: "#PQL", status: "open" },
+      { guildId: "guild-1", scopeKey: "guild:guild-1|clan:AAA111", playerTag: "#PYL", status: "open" },
+    ];
+    prismaMock.weightInputDeferment.updateMany.mockImplementation(async ({ where, data }: any) => {
+      const matched = rows.filter((row) => Object.entries(where).every(([key, value]) =>
+        row[key as keyof typeof row] === value,
+      ));
+      for (const row of matched) Object.assign(row, data);
+      return { count: matched.length };
+    });
+
+    const result = await removeOpenWeightInputDeferment({
+      guildId: "guild-1",
+      channelId: null,
+      playerTag: "#PYL",
+      legacyGuildScoped: true,
+    });
+
+    expect(result.removed).toBe(true);
+    expect(rows.map(({ status }) => status)).toEqual(["resolved", "open", "open", "open"]);
+    expect(prismaMock.weightInputDeferment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: {
+        scopeKey: "guild:guild-1",
+        guildId: "guild-1",
+        playerTag: "#PYL",
+        status: "open",
+      },
+    }));
   });
 });
 

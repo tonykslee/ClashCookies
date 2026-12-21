@@ -23,6 +23,7 @@ import {
   getDeferRoutingConfig,
   formatPendingAge,
   listOpenWeightInputDeferments,
+  normalizePlayerTag,
   parseDeferWeightInput,
   removeOpenWeightInputDeferment,
   updateDeferRoutingConfig,
@@ -502,7 +503,8 @@ export const Defer: Command = {
     if (subcommand === "remove") {
       const playerInput = interaction.options.getString("player-tag", true);
       const playerTag = parseRequiredPlayerTag(playerInput);
-      if (!playerTag) {
+      const legacyGuildScopedPlayerTag = playerTag ? null : normalizePlayerTag(playerInput);
+      if (!playerTag && !legacyGuildScopedPlayerTag) {
         await interaction.editReply(
           "not_found: invalid player tag. Use Clash tags with characters `PYLQGRJCUV0289`."
         );
@@ -511,16 +513,18 @@ export const Defer: Command = {
       const result = await removeOpenWeightInputDeferment({
         guildId,
         channelId,
-        playerTag,
+        playerTag: playerTag ?? legacyGuildScopedPlayerTag!,
+        legacyGuildScoped: Boolean(legacyGuildScopedPlayerTag),
       });
+      const removedPlayerTag = playerTag ?? legacyGuildScopedPlayerTag!;
       if (!result.removed) {
         await interaction.editReply(
-          `not_found: no open deferment for ${playerTag} in ${renderScopeLabel(result.scope)}.`
+          `not_found: no open deferment for ${removedPlayerTag} in ${renderScopeLabel(result.scope)}.`
         );
         return;
       }
       await interaction.editReply(
-        `removed: ${playerTag} resolved in ${renderScopeLabel(result.scope)}.`
+        `removed: ${removedPlayerTag} resolved in ${renderScopeLabel(result.scope)}.`
       );
       return;
     }
