@@ -274,7 +274,7 @@ export class FwaAccountabilityNotificationService {
     clanName?: string | null;
     actorUserId: string;
   } & WarSyncIdentity): string {
-    return `✅ Bases checked and all good by <@${input.actorUserId}> — ${displayClanLabel(input.clanTag, input.clanName)} (${contextLabel(input)})`;
+    return `✅ Bases checklist marked all good by <@${input.actorUserId}> — ${displayClanLabel(input.clanTag, input.clanName)} (${contextLabel(input)})`;
   }
 
   private async deliver(input: AccountabilityNotificationInput): Promise<boolean> {
