@@ -73,6 +73,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "autorole:exclusions",
   "autorole:refresh:user",
   "autorole:refresh:role",
+  "example",
 ]);
 
 const FWA_LEADER_DEFAULT_TARGETS = new Set<string>([
@@ -101,6 +102,18 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  example: {
+    summary: "Preview synthetic /link list views for screenshots (Discord administrators only).",
+    details: [
+      "Use `/example ref:linklist-01`, `linklist-02` or `linklist-03` to render a labeled synthetic `/link list` view through the shared renderer.",
+      "The fixtures show typical Compo indicators, mixed surplus and deficit, and missing or partial ACTUAL data. They use no live players, database state or external APIs; replies and autocomplete are administrator-only and private.",
+    ],
+    examples: [
+      "/example ref:linklist-01",
+      "/example ref:linklist-02",
+      "/example ref:linklist-03",
+    ],
+  },
   ticket: {
     summary: "Configure tickets and ticket commands, and search ticket history. Live tickets are in pilot testing.",
     details: [
