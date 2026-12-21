@@ -167,6 +167,8 @@ export type PairedEpisode = {
   reason: string;
   /** Set only when certainty is EXACT. Ambiguous or competing bindings never carry a war, so they cannot feed classification. */
   exactWar: ExactWarRecord | null;
+  /** Unique reciprocal counterpart, when known; does not promote certainty. */
+  reciprocalFirstSightingId?: string;
 };
 
 function warWindow(war: ExactWarRecord, options: AnalysisOptions): [number, number] {
@@ -201,6 +203,13 @@ export function pairEpisodes(
       const [from, to] = warWindow(war, options);
       return episode.firstSeenAt.getTime() >= from && episode.lastSeenAt.getTime() <= to;
     });
+  const reciprocalCandidates = (episode: Episode) => (episodesByClan.get(episode.opponentTag) ?? []).filter(
+    (other) =>
+      other.opponentTag === episode.clanTag &&
+      !other.interrupted &&
+      !other.longRun &&
+      Math.abs(other.firstSeenAt.getTime() - episode.firstSeenAt.getTime()) <= pairWithinMs,
+  );
   return episodes.map((episode): PairedEpisode => {
     if (episode.interrupted || episode.longRun) {
       return ambiguous(
@@ -210,6 +219,10 @@ export function pairEpisodes(
     }
     // Exact: exactly one war of ours against this opponent contains the episode, and no other episode competes for it.
     // A history candidate that competing episodes also claim stays ambiguous; it must not fall through to another rule.
+    const reciprocal = reciprocalCandidates(episode);
+    const counterpart = reciprocal.length === 1 ? reciprocal[0] : null;
+    const unique = counterpart !== null && reciprocalCandidates(counterpart).length === 1;
+    const reciprocalFirstSightingId = unique ? counterpart.firstSightingId : undefined;
     const candidateWars = matchingWars(episode);
     if (candidateWars.length > 1) return ambiguous(episode, "several_war_history_candidates");
     if (candidateWars.length === 1) {
@@ -223,30 +236,14 @@ export function pairEpisodes(
       );
       return competing
         ? ambiguous(episode, "competing_episodes_for_war")
-        : { episode, certainty: "EXACT", reason: "single_war_history_match", exactWar: candidateWars[0] };
+        : { episode, certainty: "EXACT", reason: "single_war_history_match", exactWar: candidateWars[0], reciprocalFirstSightingId };
     }
-    const reciprocal = (episodesByClan.get(episode.opponentTag) ?? []).filter(
-      (other) =>
-        other.opponentTag === episode.clanTag &&
-        !other.interrupted &&
-        !other.longRun &&
-        Math.abs(other.firstSeenAt.getTime() - episode.firstSeenAt.getTime()) <= pairWithinMs,
-    );
     if (reciprocal.length === 0) {
       return { episode, certainty: "ONE_SIDED", reason: "opponent_roster_not_captured", exactWar: null };
     }
-    if (reciprocal.length > 1) return ambiguous(episode, "several_reciprocal_candidates");
     // One candidate each way, or the pairing is not provisional.
-    const back = reciprocal[0];
-    const backCandidates = (episodesByClan.get(episode.clanTag) ?? []).filter(
-      (other) =>
-        other.opponentTag === episode.opponentTag &&
-        !other.interrupted &&
-        !other.longRun &&
-        Math.abs(other.firstSeenAt.getTime() - back.firstSeenAt.getTime()) <= pairWithinMs,
-    );
-    return backCandidates.length === 1
-      ? { episode, certainty: "PAIRED_PROVISIONAL", reason: "reciprocal_within_window", exactWar: null }
+    return unique
+      ? { episode, certainty: "PAIRED_PROVISIONAL", reason: "reciprocal_within_window", exactWar: null, reciprocalFirstSightingId }
       : ambiguous(episode, "several_reciprocal_candidates");
   });
 }
