@@ -907,4 +907,29 @@ describe("/clan-health command", () => {
       { name: "Tag Match (#PY0L) - External", value: "PY0L" },
     ]);
   });
+
+  it("does not render an absent TH19 bucket as zero when tracked weights are unresolved", async () => {
+    serviceMock.getSnapshot.mockResolvedValueOnce(makeSnapshot({
+      composition: {
+        displayCounts: {
+          TH18: 10,
+          TH17: 10,
+          TH16: 10,
+          TH15: 10,
+          TH14: 9,
+          "<=TH13": 0,
+        } as ClanHealthTrackedSnapshot["composition"]["displayCounts"],
+        memberCount: 50,
+        unresolvedWeightCount: 1,
+      },
+    }));
+
+    const interaction = makeInteraction("AAA111");
+    await ClanHealth.run({} as any, interaction as any, {} as any);
+    const value = interaction.editReply.mock.calls[0]?.[0].embeds[0]
+      .toJSON().fields.find((field: any) => field.name === "Current Composition").value;
+
+    expect(value).toContain("TH19: **?** | TH18: **10**");
+    expect(value).toContain("Unresolved: **1**");
+  });
 });

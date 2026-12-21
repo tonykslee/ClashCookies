@@ -727,6 +727,16 @@ describe("member-restricted FWA weight health", () => {
     expect(reply.body.clans[9]).toMatchObject({ weightSubmitDate: null, ageDays: null });
   });
 
+  it("bounds tracked clan names in the HTTP response", async () => {
+    data.trackedClan = [{ tag: CLAN_A, name: "A".repeat(101), createdAt: new Date(NOW) }];
+    data.fwaClanCatalog = [];
+
+    const reply = await (await serve()).signed(PATH, identity("fwa-weight-health:read:member"));
+
+    expect(reply.status).toBe(200);
+    expect(reply.body.clans[0].name).toBe("A".repeat(100));
+  });
+
   it("uses the Vercel example's dedicated scope against the real HTTP listener", async () => {
     const api = await serve();
     vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());

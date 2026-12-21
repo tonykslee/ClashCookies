@@ -364,6 +364,28 @@ describe("native regeneration publication lifecycle", () => {
     expect(world.head()).toBe(published);
   });
 
+  it("retains the incumbent and does not republish when retained evidence becomes insufficient", async () => {
+    const world = createWorld();
+    await publishBaseline(world);
+    const incumbent = world.head();
+    world.generate.mockClear();
+    world.tables.observations = [];
+    world.nextCycle();
+
+    const first = await world.tick();
+    expect(first.status).toBe("rejected");
+    const candidate = world.generate.mock.results.at(-1)!.value;
+    expect(candidate.diagnostics.flatMap((diagnostic: { normalizedTargets: { status: string }[] }) => diagnostic.normalizedTargets)
+      .some((target: { status: string }) => target.status === "UNKNOWN")).toBe(true);
+    expect(world.head()).toBe(incumbent);
+    expect(world.tables.generations).toHaveLength(1);
+
+    await expect(world.tick()).resolves.toMatchObject({ reason: "already_rejected" });
+    expect(world.generate).toHaveBeenCalledTimes(1);
+    expect(world.head()).toBe(incumbent);
+    expect(world.tables.generations).toHaveLength(1);
+  });
+
   it("recovers an abandoned claim after its lease with the original cutoff", async () => {
     const world = createWorld();
     await publishBaseline(world);

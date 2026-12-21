@@ -82,6 +82,7 @@ type AccountWeightContext = {
   fallback: { clanTag: string | null; clanName: string | null; name: string | null } | null;
   linkedName: string | null;
   clanTag: string | null;
+  weightResolutionClanTag: string | null;
   clanName: string | null;
   clanState: "known" | "no_clan" | "unknown";
   clanObservedAt: Date | null;
@@ -326,6 +327,7 @@ export async function buildAccountsRows(input: {
     trackedClanRows.map((row, index) => [normalizeTag(row.tag), index] as const),
   );
 
+  const now = new Date();
   const contexts: AccountWeightContext[] = input.tags.map((tag) => {
     const playerCurrent = playerCurrentByTag.get(tag) ?? null;
     const fallback = activityByTag.get(tag) ?? null;
@@ -338,18 +340,40 @@ export async function buildAccountsRows(input: {
     const preferredMemberRow = pickPreferredFwaMemberRow(memberRows);
     const trackedMemberRows = memberRows.filter((row) => trackedClanNameByTag.has(row.clanTag));
     const preferredTrackedMemberRow = pickPreferredFwaMemberRow(trackedMemberRows);
-    const clanTag = preferredTrackedMemberRow?.clanTag ?? currentClanTag ?? fallbackClanTag ?? null;
-    const clanName = preferredTrackedMemberRow
-      ? trackedClanNameByTag.get(preferredTrackedMemberRow.clanTag) ?? null
-      : currentClanName ?? fallbackClanName ?? (clanTag ? trackedClanNameByTag.get(clanTag) ?? null : null);
-    const clanState = preferredTrackedMemberRow
-      ? "known"
-      : resolveAccountClanState({
-          playerCurrent,
-          playerActivity: fallback
-            ? { clanTag: fallback.clanTag ?? null, clanName: fallback.clanName ?? null }
-            : null,
-        });
+    const authoritativeLivePlayerCurrent = isAuthoritativeLivePlayerCurrentSource(playerCurrent?.lastSource);
+    const freshAuthoritativeLivePlayerCurrent = Boolean(
+      playerCurrent && authoritativeLivePlayerCurrent && !isPlayerCurrentStaleForSignup(playerCurrent, now),
+    );
+    const liveObservedAt = authoritativeLivePlayerCurrent ? playerCurrent?.lastFetchedAt : null;
+    const freshMemberRow = preferredMemberRow && !isPlayerCurrentStaleForSignup(
+      { lastFetchedAt: preferredMemberRow.sourceSyncedAt },
+      now,
+    )
+      ? preferredMemberRow
+      : null;
+    const memberRowSupersedesLiveObservation = Boolean(
+      freshMemberRow && (!liveObservedAt || freshMemberRow.sourceSyncedAt.getTime() > liveObservedAt.getTime()),
+    );
+    const clanTag = freshAuthoritativeLivePlayerCurrent
+      ? currentClanTag
+      : preferredTrackedMemberRow?.clanTag ?? currentClanTag ?? fallbackClanTag ?? null;
+    const clanName = freshAuthoritativeLivePlayerCurrent
+      ? (currentClanTag ? currentClanName : null)
+      : preferredTrackedMemberRow
+        ? trackedClanNameByTag.get(preferredTrackedMemberRow.clanTag) ?? null
+        : currentClanName ?? fallbackClanName ?? (clanTag ? trackedClanNameByTag.get(clanTag) ?? null : null);
+    const clanState = freshAuthoritativeLivePlayerCurrent
+      ? (currentClanTag ? "known" : "no_clan")
+      : memberRowSupersedesLiveObservation
+        ? "known"
+        : preferredTrackedMemberRow
+          ? "known"
+          : resolveAccountClanState({
+              playerCurrent,
+              playerActivity: fallback
+                ? { clanTag: fallback.clanTag ?? null, clanName: fallback.clanName ?? null }
+                : null,
+            });
     const fwaCatalogRow = fwaCatalogByTag.get(tag) ?? null;
     const isTrackedFwaClan = Boolean(
       clanState === "known" && clanTag && trackedClanNameByTag.has(clanTag),
@@ -369,13 +393,22 @@ export async function buildAccountsRows(input: {
         : null,
       linkedName,
       clanTag: clanState === "known" ? clanTag : null,
+      // Keep FWA display grouping independent from the clan used to decide
+      // whether a roster weight is current evidence for this player.
+      weightResolutionClanTag: freshAuthoritativeLivePlayerCurrent
+        ? currentClanTag
+        : memberRowSupersedesLiveObservation
+          ? freshMemberRow?.clanTag ?? null
+          : authoritativeLivePlayerCurrent
+            ? currentClanTag
+            : null,
       clanName: clanState === "known" ? clanName : null,
       clanState,
       // PlayerCurrent can combine fields from different observations. Activity's
       // lastSeenAt describes activity, so neither supplies clan observation time.
       clanObservedAt: input.includeObservations ? resolveDisplayedClanObservedAt({
         clanState,
-        preferredTrackedMemberRow,
+        preferredTrackedMemberRow: freshAuthoritativeLivePlayerCurrent ? null : preferredTrackedMemberRow,
         playerCurrent,
       }) : null,
       preferredMemberRow,
@@ -390,14 +423,14 @@ export async function buildAccountsRows(input: {
   const [deferredWeightByClanAndPlayerTag, retiredDeferredByPlayerTag] = await Promise.all([listOpenDeferredWeightRowsByClanAndPlayerTags({
     guildId: input.guildId,
     clanPlayerTags: contexts.map((context) => ({
-      clanTag: context.clanTag,
+      clanTag: context.weightResolutionClanTag,
       playerTags: [context.tag],
     })),
   }), listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: input.guildId, playerTags: contexts.map((context) => context.tag) })]);
 
   const shadowTraces: WeightResolutionShadowTrace[] = [];
   const rows = contexts.map((context) => {
-    const clanKey = context.clanTag ?? "";
+    const clanKey = context.weightResolutionClanTag ?? "";
     const deferRow = deferredWeightByClanAndPlayerTag.get(clanKey)?.get(context.tag) ?? null;
     const deferredWeight = normalizePositiveInteger(deferRow?.deferredWeight ?? null);
     const currentTownHall = normalizePositiveInteger(context.playerCurrent?.townHall);
@@ -407,7 +440,7 @@ export async function buildAccountsRows(input: {
       null;
     const weight = resolveDbcPlayerWeight({
       guildId: input.guildId,
-      clanTag: context.clanTag,
+      clanTag: context.weightResolutionClanTag,
       fwaCandidates: [
         { source: "FwaClanMemberCurrent", weight: context.preferredMemberRow?.weight, observedAt: context.preferredMemberRow ? clanWeightSubmitDateByTag.get(context.preferredMemberRow.clanTag) ?? null : null, recordedAt: context.preferredMemberRow?.sourceSyncedAt, sourceContext: context.preferredMemberRow?.clanTag, provenance: "observed" },
         { source: "FwaPlayerCatalog", weight: context.fwaCatalogRow?.latestKnownWeight, recordedAt: context.fwaCatalogRow?.lastSyncedAt, provenance: "unknown" },
@@ -420,7 +453,7 @@ export async function buildAccountsRows(input: {
     if (shadowEnabled) {
       shadowTraces.push(traceWeightResolutionShadow({
         guildId: input.guildId,
-        clanTag: context.clanTag,
+        clanTag: context.weightResolutionClanTag,
         deferScopeKey: deferRow?.scopeKey ?? null,
         deferRecordedAt: deferRow?.createdAt ?? null,
         visibleWeight: weight.weight,
