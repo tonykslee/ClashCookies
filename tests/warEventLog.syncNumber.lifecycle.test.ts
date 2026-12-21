@@ -854,7 +854,10 @@ describe("WarEventLogService sync-number lifecycle", () => {
 
   it("keeps source:last on its historical previous-sync fallback", async () => {
     const service = makeService(null);
-    (service as any).coc.getClanWarLog = vi.fn().mockResolvedValue([]);
+    (service as any).coc.getClanWarLogResult = vi.fn().mockResolvedValue({
+      status: "available",
+      entries: [],
+    });
     configurePreviewDependencies(service, {
       syncNumber: 553,
       status: "exact",
@@ -873,6 +876,41 @@ describe("WarEventLogService sync-number lifecycle", () => {
     );
 
     expect(payload.syncNumber).toBe(552);
+  });
+
+  it("keeps a stored last-war fallback when the CoC war log is unavailable", async () => {
+    const service = makeService(null);
+    (service as any).coc.getClanWarLogResult = vi.fn().mockResolvedValue({
+      status: "unavailable",
+      statusCode: 503,
+    });
+    prismaMock.warAttacks.findFirst.mockResolvedValue({
+      warId: 1000608,
+      clanName: "Rocky Road",
+      opponentClanTag: "#0PPX",
+      opponentClanName: "Old Opponent",
+      warStartTime: sameWarStartTime,
+    });
+    configurePreviewDependencies(service, {
+      syncNumber: 553,
+      status: "exact",
+      scheduledSyncPostId: "post-current",
+      syncTime: prepStartTime,
+      reason: "exact_sync_cycle",
+      provenance: "canonical_exact",
+    });
+
+    const result = await (service as any).buildTestEventPayload(
+      makeSubscriptionRow({
+        pointsNeedsValidation: false,
+        pointsSyncNum: 553,
+      }),
+      { eventType: "war_started", source: "last" },
+    );
+
+    expect(result.status).toBe("ready");
+    expect(result.syncNumber).toBe(552);
+    expect(result.resolvedWarIdHint).toBe(1000608);
   });
 
   it("fails closed on the first-poll FWA war_started path and clears the pending marker", async () => {

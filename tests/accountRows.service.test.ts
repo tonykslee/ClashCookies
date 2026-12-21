@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
   playerActivity: {
@@ -49,6 +49,8 @@ vi.mock("../src/services/WeightInputDefermentService", () => ({
 import { buildAccountsRows } from "../src/services/AccountRowsService";
 
 describe("AccountRowsService", () => {
+  afterEach(() => vi.useRealTimers());
+
   beforeEach(() => {
     vi.clearAllMocks();
 
@@ -104,6 +106,8 @@ describe("AccountRowsService", () => {
   });
 
   it("hydrates representative account state and preserves the existing weight precedence", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
     playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
       new Map([
         [
@@ -210,14 +214,14 @@ describe("AccountRowsService", () => {
         clanTag: "#CURR1",
         townHall: 17,
         weight: 210000,
-        sourceSyncedAt: new Date("2026-03-10T00:00:00.000Z"),
+        sourceSyncedAt: new Date("2026-04-20T00:00:00.000Z"),
       },
       {
         playerTag: "#QGRJ2222",
         clanTag: "#CURR1",
         townHall: 15,
         weight: null,
-        sourceSyncedAt: new Date("2026-03-10T00:00:00.000Z"),
+        sourceSyncedAt: new Date("2026-04-20T00:00:00.000Z"),
       },
     ]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
@@ -309,6 +313,7 @@ describe("AccountRowsService", () => {
         trackedClanSortOrder: null,
       }),
     ]);
+    vi.useRealTimers();
   });
 
   it("uses the persisted current FWA membership clan when PlayerCurrent is stale", async () => {
@@ -459,6 +464,8 @@ describe("AccountRowsService", () => {
   });
 
   it("uses the freshest current FWA membership row during a transient cross-clan overlap", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T01:30:00.000Z"));
     playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
       new Map([
         [
@@ -511,5 +518,104 @@ describe("AccountRowsService", () => {
         weightSource: "FwaClanMemberCurrent",
       }),
     );
+    vi.useRealTimers();
+  });
+
+  it("uses fresher FWA membership over stale authoritative clanless and activity fallback evidence", async () => {
+    const now = new Date("2026-04-20T00:30:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(new Map([
+      ["#PYLQ0289", {
+        playerTag: "#PYLQ0289",
+        playerName: "Moved Alpha",
+        currentClanTag: null,
+        currentClanName: null,
+        currentWeight: null,
+        lastFetchedAt: new Date("2026-04-19T00:00:00.000Z"),
+        lastSource: "accounts-refresh",
+      }],
+    ]));
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#CLANB",
+        townHall: 17,
+        weight: 210000,
+        sourceSyncedAt: new Date("2026-04-20T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#CLANA", name: "Old Activity Clan" },
+      { tag: "#CLANB", name: "New FWA Clan" },
+    ]);
+    prismaMock.playerActivity.findMany.mockResolvedValue([
+      { tag: "#PYLQ0289", name: "Moved Alpha", clanTag: "#CLANA", clanName: "Old Activity Clan" },
+    ]);
+
+    const [row] = await buildAccountsRows({
+      guildId: "guild-1",
+      linkedNameByTag: new Map([["#PYLQ0289", "Moved Alpha"]]),
+      tags: ["#PYLQ0289"],
+      includeObservations: true,
+    });
+
+    expect(row).toMatchObject({
+      clanTag: "#CLANB",
+      clanState: "known",
+      weight: 210000,
+      weightSource: "FwaClanMemberCurrent",
+      observedAt: { clan: new Date("2026-04-20T00:00:00.000Z") },
+    });
+    vi.useRealTimers();
+  });
+
+  it("keeps a fresh authoritative clanless observation complete over older activity and FWA evidence", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(new Map([
+      ["#PYLQ0289", {
+        playerTag: "#PYLQ0289",
+        playerName: "Clanless Alpha",
+        currentClanTag: null,
+        currentClanName: null,
+        currentWeight: null,
+        lastFetchedAt: new Date("2026-04-20T00:25:00.000Z"),
+        lastSource: "activity_observe",
+      }],
+    ]));
+    prismaMock.playerActivity.findMany.mockResolvedValue([
+      { tag: "#PYLQ0289", name: "Clanless Alpha", clanTag: "#CLANA", clanName: "Old Activity Clan" },
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#CLANB",
+        townHall: 17,
+        weight: 210000,
+        sourceSyncedAt: new Date("2026-04-20T00:15:00.000Z"),
+      },
+    ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#CLANA", name: "Old Activity Clan" },
+      { tag: "#CLANB", name: "Old FWA Clan" },
+    ]);
+
+    const [row] = await buildAccountsRows({
+      guildId: "guild-1",
+      linkedNameByTag: new Map([["#PYLQ0289", "Clanless Alpha"]]),
+      tags: ["#PYLQ0289"],
+      includeObservations: true,
+    });
+
+    expect(row).toMatchObject({
+      clanTag: null,
+      clanName: null,
+      clanState: "no_clan",
+      weight: 210000,
+      weightSource: "FwaClanMemberOffClan",
+      observedAt: { clan: new Date("2026-04-20T00:25:00.000Z") },
+    });
+    vi.useRealTimers();
   });
 });

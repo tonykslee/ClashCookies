@@ -3975,6 +3975,36 @@ describe("War-ended sync and metadata canonicalization", () => {
       .toBeLessThan(producer.persistSpy.mock.invocationCallOrder[0]);
   });
 
+  it("keeps ambiguous staged identity out of the obligation store until one exact candidate remains", async () => {
+    const producer = buildArchiveProducer({
+      liveWarId: null,
+      warStartTime: new Date("2026-03-12T00:00:00.000Z"),
+      archiveWarId: 901,
+    });
+    producer.store.db.$queryRaw
+      .mockResolvedValueOnce([{ warId: 81 }, { warId: 82 }] as any)
+      .mockResolvedValueOnce([{ warId: 81 }] as any);
+    producer.persistSpy.mockResolvedValueOnce(null);
+
+    await producer.dispatch();
+
+    expect(producer.store.events).toHaveLength(0);
+    expect(producer.completeSpy).not.toHaveBeenCalled();
+
+    await producer.dispatch();
+
+    expect(producer.store.events).toHaveLength(1);
+    expect(producer.store.events[0]).toMatchObject({
+      warId: 81,
+      eventType: "war_archive_obligation",
+      payload: {
+        warId: 81,
+        status: "archived",
+        canonicalArchiveWarId: 901,
+      },
+    });
+  });
+
   it("runs the archive start-time guard before recording an obligation with uniquely recovered staging", async () => {
     const producer = buildArchiveProducer({
       liveWarId: 81,
@@ -4412,7 +4442,7 @@ describe("War-ended sync and metadata canonicalization", () => {
       })
     );
     (service as any).buildTestEventPayload = vi.fn().mockResolvedValue(
-      buildBasePayload({
+      { status: "ready", ...buildBasePayload({
         eventType: "war_ended",
         clanTag: "#R80L8VYG",
         clanName: "Rocky Road",
@@ -4421,7 +4451,7 @@ describe("War-ended sync and metadata canonicalization", () => {
         syncNumber: 476,
         warStartTime: new Date("2026-03-12T00:00:00.000Z"),
         resolvedWarIdHint: 1001350,
-      })
+      }) }
     );
 
     const result = await service.buildTestEventPreviewForClan({
@@ -4436,6 +4466,53 @@ describe("War-ended sync and metadata canonicalization", () => {
     const metadataField = fields.find((field) => field.name === "War Metadata");
     expect(metadataField?.value).toContain("War ID: 1001303");
     expect(metadataField?.value).toContain("Sync: 477");
+  });
+});
+
+describe("WarEventLogService last-war preview evidence", () => {
+  it("does not report a successful preview when CoC is unavailable and no stored war exists", async () => {
+    const service = buildWarEndPointsReconcileFixture({} as Client, {
+      getClanWarLog: vi.fn().mockResolvedValue([]),
+      getClanWarLogResult: vi.fn().mockResolvedValue({ status: "unavailable", statusCode: 503 }),
+    });
+    failClosedPrisma.allow("prisma.trackedClan.findUnique", {
+      name: "Alpha",
+      notifyChannelId: "notify-channel",
+      notifyRole: null,
+      notifyEnabled: true,
+      mailChannelId: null,
+      logChannelId: null,
+      leaderChannelId: null,
+      chatChannelId: null,
+      loseStyle: null,
+    });
+    failClosedPrisma.allow("prisma.clanNotifyConfig.findUnique", {
+      guildId: "guild-1",
+      clanTag: "AAA111",
+      channelId: "notify-channel",
+      roleId: null,
+      pingEnabled: false,
+      embedEnabled: true,
+    });
+    failClosedPrisma.allow("prisma.warAttacks.findFirst", null);
+    failClosedPrisma.allow("prisma.clanWarHistory.findFirst", null);
+    vi.spyOn(service as any, "findSubscriptionByGuildAndTag").mockResolvedValue(null);
+    vi.spyOn(service as any, "buildEventMessage").mockResolvedValue({ embeds: [{ data: { title: "preview" } }] });
+    (service as any).syncResolution = {
+      getLatestPersistedSyncBaseline: vi.fn().mockResolvedValue(10),
+    };
+
+    const result = await service.buildTestEventPreviewForClan({
+      guildId: "guild-1",
+      clanTag: "#AAA111",
+      eventType: "war_ended",
+      source: "last",
+    });
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: "CoC war log is unavailable (HTTP 503); no stored last-war evidence is available.",
+    });
   });
 });
 

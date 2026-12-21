@@ -62,6 +62,7 @@ import {
   buildFwaMatchChecklistRowsFromCopyView,
   postFwaMatchChecklistMessage,
   refreshCurrentFwaMatchChecklistsAfterSavedMatch,
+  refreshCurrentFwaBasesChecklistAfterBaseSwap,
 } from "../services/FwaMatchChecklistService";
 import { buildFwaMatchChecklistRenderStateForGuild } from "../services/FwaMatchChecklistStateService";
 import { getSourceOfTruthSync as getSourceOfTruthSyncService } from "../services/FwaSourceOfTruthService";
@@ -1091,6 +1092,20 @@ async function publishFwaBaseSwapAnnouncement(input: {
     ],
   });
 
+  if (clanKind === "FWA") {
+    void refreshCurrentFwaBasesChecklistAfterBaseSwap({
+      client: interaction.client,
+      guildId,
+      clanTag,
+      syncMessageId,
+      warId: currentWarIdentity?.warId ?? null,
+      warStartTime: currentWarIdentity?.startTime ?? null,
+      opponentTag: currentWarIdentity?.opponentTag ?? null,
+      baseSwapChannelId: publishChannelId,
+      baseSwapMessageId: posted.id,
+    });
+  }
+
   await recordFwaBaseSwapRepWorkActivity({
     guildId: guildId,
     clanTag,
@@ -1501,6 +1516,20 @@ async function publishFwaBaseSwapSplitPayload(input: {
         },
       ],
     });
+
+    if (clanKind === "FWA") {
+      void refreshCurrentFwaBasesChecklistAfterBaseSwap({
+        client: interaction.client,
+        guildId: payload.guildId,
+        clanTag: payload.clanTag,
+        syncMessageId,
+        warId: payload.warId ?? null,
+        warStartTime: payload.warStartTime ?? null,
+        opponentTag: payload.opponentTag ?? null,
+        baseSwapChannelId: publishChannelId,
+        baseSwapMessageId: postedA.id,
+      });
+    }
 
     await recordFwaBaseSwapRepWorkActivity({
       guildId: payload.guildId,
@@ -2147,7 +2176,9 @@ function renderBaseSwapLine(entry: FwaBaseSwapAnnouncementEntry, repeatPingUserI
     entry.section === "base_errors"
       ? String(entry.baseErrorNote ?? "").trim()
       : "";
-  const repeatLabel = entry.discordUserId && repeatPingUserIds.has(entry.discordUserId) ? " - ⚠️ Repeat ping" : "";
+  const repeatLabel = entry.discordUserId && repeatPingUserIds.has(entry.discordUserId)
+    ? " - ⚠️ Also pinged in immediately previous clan war"
+    : "";
   return note
     ? `#${entry.position} - ${mention} - ${entry.playerName}${repeatLabel} - ${mark} — ${note}`
     : `#${entry.position} - ${mention} - ${entry.playerName}${repeatLabel} - ${mark}`;

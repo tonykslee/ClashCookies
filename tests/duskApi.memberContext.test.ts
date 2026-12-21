@@ -290,6 +290,18 @@ describe("protected member context over HTTP", () => {
     });
   });
 
+  it("returns supported weight for a legacy link without treating it as verified ownership", async () => {
+    const api = await serve();
+    db.playerLink.findMany.mockResolvedValueOnce([
+      link("#QGRJ0289", { linkSource: "LEGACY" }),
+    ]);
+    const context = await (await api.get()).json();
+    expect(context.links.accounts[0]).toMatchObject({
+      trustTier: "legacy", verificationStatus: "UNVERIFIED", ownershipVerified: false, verifiedAt: null,
+      profile: { effectiveWeight: 140000, weightFreshness: { status: "unknown", observedAt: null } },
+    });
+  });
+
   it("keeps missing and unsupported zero weights unknown instead of inventing zero", async () => {
     const api = await serve();
     db.playerLink.findMany.mockResolvedValueOnce([link("#QGRJ0289", { linkSource: "ADMIN_CREATE" })]);

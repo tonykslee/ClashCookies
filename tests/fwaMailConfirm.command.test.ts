@@ -298,6 +298,32 @@ describe("fwa mail confirm button", () => {
     });
   });
 
+  it("denies final confirmation when mail-send permission was revoked after opening the preview", async () => {
+    const previewKey = await seedConfirmPayloadAndRenderer();
+    const send = vi.fn();
+    const interaction = createInteraction({
+      customId: buildFwaMailConfirmCustomId("owner-1", previewKey),
+      send,
+    });
+    const permissionSpy = vi
+      .spyOn(CommandPermissionService.prototype, "canUseAnyTarget")
+      .mockResolvedValue(false);
+
+    await handleFwaMailConfirmButton(interaction as any);
+
+    expect(permissionSpy).toHaveBeenCalledWith(["fwa:mail:send"], interaction);
+    expect(interaction.reply).toHaveBeenCalledWith({
+      ephemeral: true,
+      content:
+        "You do not have permission to send war mail. Default access is `/fwa leader-role` + Administrator.",
+    });
+    expect(interaction.deferUpdate).not.toHaveBeenCalled();
+    expect(confirmRuntimeRenderSpy).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(lifecycleMock.acquireSendClaim).not.toHaveBeenCalled();
+    expect(prisma.currentWar.updateMany).not.toHaveBeenCalled();
+  });
+
   afterEach(() => {
     setFwaMailConfirmRuntimeFactoryForTest(null);
     clearFwaMailPreviewPayloadsForTest();

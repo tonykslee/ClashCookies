@@ -5,7 +5,7 @@ import { Inactive } from "./commands/Inactive";
 import { RoleUsers } from "./commands/RoleUsers";
 import { TrackedClan } from "./commands/TrackedClan";
 import { Sheet } from "./commands/Sheet";
-import { Compo } from "./commands/Compo";
+import { Compo, FindClan } from "./commands/Compo";
 import { Post } from "./commands/Post";
 import { Potion } from "./commands/Potion";
 import { CommandRole } from "./commands/CommandRole";
@@ -43,6 +43,7 @@ import { Raids } from "./commands/Raids";
 import { Dusk } from "./commands/Dusk";
 import { DuskAdmin } from "./commands/DuskAdmin";
 import { Ticket } from "./commands/Ticket";
+import { Example } from "./commands/Example";
 
 // ...existing code...
 export const Commands = [
@@ -54,6 +55,7 @@ export const Commands = [
   TrackedClan,
   Sheet,
   Compo,
+  FindClan,
   CC,
   Accounts,
   Todo,
@@ -91,4 +93,5 @@ export const Commands = [
   DuskAdmin,
   Ticket,
   CommandRole,
+  Example,
 ];

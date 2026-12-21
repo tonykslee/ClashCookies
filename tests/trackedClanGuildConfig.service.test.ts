@@ -80,8 +80,11 @@ describe("resolveTrackedClanGuildConfig", () => {
     });
 
     expect(resolveTrackedClanGuildConfig("guild-owner", "#CLAN", legacy, stored as any)).toMatchObject({
-      mailConfig: { lastWarId: "legacy-war" }, mailChannelId: "old-mail", logChannelId: "old-log",
-      clanBadge: "legacy badge", fwaPoliceDmEnabled: false, fwaPoliceLogEnabled: true,
+      clanBadge: "legacy badge", shortName: "RD", mailChannelId: "old-mail", logChannelId: "old-log",
+      leaderChannelId: "old-leader", chatChannelId: "old-chat", clanRoleId: "old-clan-role",
+      leadRoleId: "old-lead-role", repRoleId: "old-rep-role", notifyChannelId: "old-notify",
+      notifyRole: "old-notify-role", notifyEnabled: true, mailConfig: { lastWarId: "legacy-war" },
+      fwaPoliceDmEnabled: false, fwaPoliceLogEnabled: true,
     });
   });
 
@@ -96,5 +99,43 @@ describe("resolveTrackedClanGuildConfig", () => {
     expect(stored).toMatchObject({ guildId: "guild-other", clanTag: "#CLAN", mailChannelId: "other-mail" });
     expect(stored).toMatchObject({ clanBadge: null, logChannelId: null, repRoleId: null });
     expect(stored.mailConfig).not.toEqual(legacy.mailConfig);
+  });
+
+  it("updates only the requesting guild when another guild stores the same clan config", async () => {
+    const rows = new Map<string, Record<string, unknown>>([
+      ["guild-a/#CLAN", {
+        guildId: "guild-a", clanTag: "#CLAN", mailChannelId: "mail-a",
+        mailConfig: { lastWarId: "war-a" }, fwaPoliceDmEnabled: true,
+      }],
+      ["guild-b/#CLAN", {
+        guildId: "guild-b", clanTag: "#CLAN", mailChannelId: "mail-b",
+        mailConfig: { lastWarId: "war-b" }, fwaPoliceDmEnabled: false,
+      }],
+    ]);
+    const db = {
+      trackedClan: { findUnique: vi.fn(async () => legacy) },
+      trackedClanGuildConfig: {
+        upsert: vi.fn(async ({ where, create, update }: any) => {
+          const { guildId, clanTag } = where.guildId_clanTag;
+          const key = `${guildId}/${clanTag}`;
+          const row = { ...(rows.get(key) ?? create), ...update };
+          rows.set(key, row);
+          return row;
+        }),
+      },
+    } as any;
+
+    await upsertTrackedClanGuildConfig({
+      db, guildId: "guild-a", clanTag: "#CLAN",
+      update: { mailConfig: { lastWarId: "war-a-updated" }, fwaPoliceDmEnabled: false },
+    });
+
+    expect(rows.get("guild-a/#CLAN")).toMatchObject({
+      mailChannelId: "mail-a", mailConfig: { lastWarId: "war-a-updated" }, fwaPoliceDmEnabled: false,
+    });
+    expect(rows.get("guild-b/#CLAN")).toEqual({
+      guildId: "guild-b", clanTag: "#CLAN", mailChannelId: "mail-b",
+      mailConfig: { lastWarId: "war-b" }, fwaPoliceDmEnabled: false,
+    });
   });
 });

@@ -1,5 +1,5 @@
 import { ApplicationCommandOptionType } from "discord.js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as PlayerLinkService from "../src/services/PlayerLinkService";
 import * as WeightInputDefermentService from "../src/services/WeightInputDefermentService";
 
@@ -70,6 +70,7 @@ vi.mock("../src/services/HomeMembershipAnalyticsService", () => ({
   homeMembershipAnalyticsService: homeAnalyticsMock,
 }));
 
+import { emojiResolverService } from "../src/services/emoji/EmojiResolverService";
 import { Accounts } from "../src/commands/Accounts";
 
 function makeInteraction(input?: {
@@ -259,6 +260,20 @@ function readEmbedDescription(embed: any): string {
 }
 
 describe("/accounts command", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps self-view private by default and only makes it public when requested", async () => {
+    const selfView = makeInteraction();
+    await Accounts.run({} as any, selfView as any, makeCocService() as any);
+
+    expect(selfView.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+
+    const explicitlyPublicView = makeInteraction({ visibility: "public" });
+    await Accounts.run({} as any, explicitlyPublicView as any, makeCocService() as any);
+
+    expect(explicitlyPublicView.deferReply).toHaveBeenCalledWith({ ephemeral: false });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     cocQueueMock.state.active = false;
@@ -298,12 +313,31 @@ describe("/accounts command", () => {
     prismaMock.playerCurrent.findMany.mockResolvedValue([
       makePlayerCurrentRow({ playerTag: "#PYLQ0289", leagueName: "Legend I", trophies: 6100, lastFetchedAt: new Date("2026-04-20T00:29:00.000Z") }),
       makePlayerCurrentRow({ playerTag: "#QGRJ2222", leagueName: "Unranked", trophies: 0, lastFetchedAt: new Date("2026-04-20T00:28:00.000Z") }),
-      makePlayerCurrentRow({ playerTag: "#LQ9P8R2", leagueName: "Champion League III", trophies: 5200, lastFetchedAt: new Date("2026-04-19T17:00:00.000Z") }),
+      makePlayerCurrentRow({ playerTag: "#LQ9P8R2", leagueName: "Titan League 25", trophies: 5200, lastFetchedAt: new Date("2026-04-19T17:00:00.000Z") }),
       makePlayerCurrentRow({ playerTag: "#JQ00020", leagueName: "Legend I", trophies: 6000, lastSource: "todo_snapshot", lastFetchedAt: new Date("2026-04-20T00:29:00.000Z") }),
     ]);
     const interaction = makeInteraction();
 
-    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+    const emojis = [
+      { name: "legendsisheen", id: "1584448175282987019", animated: true },
+      { name: "00unrated", id: "1584448591668445194", animated: false },
+      { name: "titan25", id: "1584448188461613157", animated: false },
+      { name: "archer7", id: "123456789012345678", animated: false },
+    ].map((emoji) => ({
+      ...emoji,
+      rendered: `<${emoji.animated ? "a" : ""}:${emoji.name}:${emoji.id}>`,
+    }));
+    const byName = new Map(emojis.map((emoji) => [emoji.name, emoji]));
+    const inventory = vi.spyOn(emojiResolverService, "fetchApplicationEmojiInventory").mockResolvedValue({
+      ok: true,
+      snapshot: { fetchedAtMs: Date.now(), entries: emojis.map((emoji) => ({ ...emoji, shortcode: `:${emoji.name}:` })), exactByName: new Map([...byName].map(([name, emoji]) => [name, { ...emoji, shortcode: `:${name}:` }])), lowercaseByName: new Map() },
+      diagnostics: { applicationExistedBeforeFetch: true, applicationFetchAttempted: true, applicationEmojiFetchAvailable: true, emojiFetchSucceeded: true, fetchedEmojiCount: emojis.length },
+    });
+    try {
+      await Accounts.run({} as any, interaction as any, makeCocService() as any);
+    } finally {
+      inventory.mockRestore();
+    }
 
     const overviewPayload = interaction.editReply.mock.calls.at(-1)?.[0] as any;
     expect(readEmbedDescription(overviewPayload.embeds[0])).not.toContain("6100 trophies");
@@ -315,9 +349,9 @@ describe("/accounts command", () => {
     const selectCompetitive = makeButtonInteraction("accounts:777777777777777777:view:competitive");
     await interaction.__collectorHandlers.collect(selectCompetitive);
     const description = readEmbedDescription(selectCompetitive.update.mock.calls[0][0].embeds[0]);
-    expect(description).toContain("Legend I · 6,100 trophies");
-    expect(description).toContain("Unranked · 0 trophies");
-    expect(description).toMatch(/stale \(<t:\d+:R>\) · Champion League III · 5,200 trophies/);
+    expect(description).toContain("<a:legendsisheen:1584448175282987019> · 6,100 trophies");
+    expect(description).toContain("<:00unrated:1584448591668445194> · 0 trophies");
+    expect(description).toMatch(/stale \(<t:\d+:R>\) · Titan League 25 · 5,200 trophies/);
     expect(description).toContain("unavailable · League unavailable · Trophies unavailable");
     vi.useRealTimers();
   });
@@ -735,7 +769,9 @@ describe("/accounts command", () => {
     });
   });
 
-  it("renders a persisted tracked-clan move without invoking live Refresh", async () => {
+  it("uses fresh live membership over an overlapping tracked roster row", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
     prismaMock.playerLink.findMany.mockResolvedValue([
       {
         playerTag: "#PYLQ0289",
@@ -779,10 +815,65 @@ describe("/accounts command", () => {
 
     const description = getEmbedDescription(interaction);
     expect(description).toContain(
-      "**[Clan B](https://link.clashofclans.com/en?action=OpenClanProfile&tag=CLANB)**",
+      "**[Clan A](https://link.clashofclans.com/en?action=OpenClanProfile&tag=CLANA)**",
     );
-    expect(description).not.toContain("Clan A");
+    expect(description).not.toContain("Clan B");
     expect(cocService.getPlayerRaw).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it("keeps a guild weight on a non-FWA account when its FWA row belongs to another clan", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Moved Alpha", createdAt: new Date("2026-03-01T00:00:00.000Z") },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({
+        playerTag: "#PYLQ0289",
+        playerName: "Moved Alpha",
+        townHall: 17,
+        currentClanTag: "#FREE0289",
+        currentClanName: "Free Clan",
+        currentWeight: 180000,
+        currentWeightSource: "WeightInputDeferment",
+        lastFetchedAt: new Date("2026-04-20T00:29:00.000Z"),
+      }),
+    ]);
+    prismaMock.playerActivity.findMany.mockResolvedValue([]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#TRK0289", name: "Former FWA Clan" },
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#TRK0289",
+        townHall: 17,
+        weight: 210000,
+        sourceSyncedAt: new Date("2026-04-20T00:30:00.000Z"),
+      },
+    ]);
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+    vi.spyOn(WeightInputDefermentService, "listOpenDeferredWeightRowsByClanAndPlayerTags")
+      .mockResolvedValue(new Map([
+        ["#FREE0289", new Map([
+          ["#PYLQ0289", {
+            scopeKey: "guild:123456789012345678",
+            deferredWeight: 180000,
+            createdAt: new Date("2026-03-11T00:00:00.000Z"),
+          }],
+        ])],
+      ]));
+
+    const interaction = makeInteraction();
+    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+
+    expect(getEmbedDescription(interaction)).toContain(
+      "TH17 [Moved Alpha](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=PYLQ0289>) :crown: `#PYLQ0289` - 180k",
+    );
+    expect(getEmbedDescription(interaction)).toContain("**[Free Clan](https://link.clashofclans.com/en?action=OpenClanProfile&tag=FREE0289)**");
+    vi.useRealTimers();
   });
 
   it("falls back to PlayerCurrent, external manual weights, and open deferments in order", async () => {
@@ -1139,7 +1230,117 @@ describe("/accounts command", () => {
     );
   });
 
+  it("moves a refreshed account between tracked clans through the /accounts refresh button", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Alpha", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany
+      .mockResolvedValueOnce([
+        makePlayerCurrentRow({ currentClanTag: "#OLD001", currentClanName: "Old Tracked Clan" }),
+      ])
+      .mockResolvedValueOnce([
+        makePlayerCurrentRow({ currentClanTag: "#OLD001", currentClanName: "Old Tracked Clan" }),
+      ])
+      .mockResolvedValueOnce([
+        makePlayerCurrentRow({
+          currentClanTag: "#NEW001",
+          currentClanName: "New Tracked Clan",
+          lastFetchedAt: new Date("2026-04-20T00:29:00.000Z"),
+        }),
+      ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#OLD001", name: "Old Tracked Clan" },
+      { tag: "#NEW001", name: "New Tracked Clan" },
+    ]);
+    const interaction = makeInteraction();
+    const cocService = makeCocService({
+      "#PYLQ0289": {
+        name: "Linked Alpha",
+        clan: { tag: "#NEW001", name: "New Tracked Clan" },
+        role: "member",
+      },
+    });
+
+    await Accounts.run({} as any, interaction as any, cocService as any);
+    expect(getEmbedDescription(interaction)).toContain("Old Tracked Clan");
+
+    const refreshButton = makeButtonInteraction("accounts:777777777777777777:refresh");
+    await interaction.__collectorHandlers.collect(refreshButton);
+
+    expect(getEmbedDescription(interaction)).toContain("New Tracked Clan");
+    expect(getEmbedDescription(interaction)).not.toContain("Old Tracked Clan");
+    expect(getEmbedDescription(interaction)).toContain("Clan 1m");
+    vi.useRealTimers();
+  });
+
+  it("keeps an unknown clan age explicit when the refresh fails without a timestamp", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Alpha", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({ lastFetchedAt: null }),
+    ]);
+    const cocService = {
+      getPlayerRaw: vi.fn().mockRejectedValue(new Error("upstream unavailable")),
+    };
+    const interaction = makeInteraction();
+
+    await Accounts.run({} as any, interaction as any, cocService as any);
+    expect(getEmbedDescription(interaction)).toContain("Clan UNKNOWN");
+
+    const refreshButton = makeButtonInteraction("accounts:777777777777777777:refresh");
+    await interaction.__collectorHandlers.collect(refreshButton);
+
+    expect(getEmbedDescription(interaction)).toContain("Clan UNKNOWN");
+    expect(getEmbedDescription(interaction)).not.toContain("Clan 0m");
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      expect.stringContaining("command=/accounts source=accounts:list:refresh stage=fetch"),
+    );
+    consoleErrorSpy.mockRestore();
+  });
+
   it("ages the tracked roster observation that actually supplies the displayed clan", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Alpha", discordUserId: "111111111111111111" },
+    ]);
+    prismaMock.playerCurrent.findMany.mockResolvedValue([
+      makePlayerCurrentRow({
+        currentClanTag: "#NEW001",
+        currentClanName: "Fresher Clan",
+        lastSource: "roster-sync",
+        lastFetchedAt: new Date("2026-04-20T00:29:00.000Z"),
+      }),
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#OLD001",
+        townHall: 16,
+        weight: 200000,
+        sourceSyncedAt: new Date("2026-04-19T00:30:00.000Z"),
+      },
+    ]);
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      { tag: "#OLD001", name: "Tracked Old Clan" },
+      { tag: "#NEW001", name: "Fresher Clan" },
+    ]);
+    const interaction = makeInteraction();
+
+    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+
+    const description = getEmbedDescription(interaction);
+    expect(description).toContain("Tracked Old Clan");
+    expect(description).not.toContain("Fresher Clan");
+    expect(description).toContain("Clan stale 1d");
+    vi.useRealTimers();
+  });
+
+  it("uses the fresh live observation instead of aging an older tracked roster row", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-20T00:30:00.000Z"));
     prismaMock.playerLink.findMany.mockResolvedValue([
@@ -1170,9 +1371,9 @@ describe("/accounts command", () => {
     await Accounts.run({} as any, interaction as any, makeCocService() as any);
 
     const description = getEmbedDescription(interaction);
-    expect(description).toContain("Tracked Old Clan");
-    expect(description).not.toContain("Fresher Clan");
-    expect(description).toContain("Clan stale 1d");
+    expect(description).toContain("Fresher Clan");
+    expect(description).not.toContain("Tracked Old Clan");
+    expect(description).toContain("Clan 1m");
     vi.useRealTimers();
   });
 

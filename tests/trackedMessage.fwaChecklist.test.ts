@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
+  $transaction: vi.fn(),
+    $executeRaw: vi.fn(),
   trackedMessage: {
     findUnique: vi.fn(),
     findMany: vi.fn(),
@@ -312,6 +314,14 @@ describe("fwa checklist tracked messages", () => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
     prismaMock.trackedMessage.findUnique.mockResolvedValue(null);
+    prismaMock.$transaction.mockImplementation(async (callback: any) => callback({
+      trackedMessage: {
+        findMany: prismaMock.trackedMessage.findMany,
+        updateMany: prismaMock.trackedMessage.updateMany,
+        upsert: prismaMock.trackedMessage.upsert,
+      },
+      $executeRaw: prismaMock.$executeRaw,
+    }));
     prismaMock.trackedMessage.findMany.mockResolvedValue([]);
     prismaMock.trackedMessage.findFirst.mockResolvedValue(null);
     prismaMock.trackedMessage.upsert.mockResolvedValue(undefined);
@@ -2368,6 +2378,196 @@ describe("fwa checklist tracked messages", () => {
         syncMessageId: "sync-message-1",
       }),
     });
+  });
+
+  it("resolves the newest successful primary base-swap message when split parts share createdAt", async () => {
+    const createdAt = "2026-05-13T17:00:00.000Z";
+    const makeCandidate = (messageId: string, renderVariant: string | null, persistedAt = createdAt) => {
+      const row = makeUnscopedBaseSwapRow({
+        id: `tracked-${messageId}`,
+        messageId,
+        clanTag: "#PYPY",
+        createdAtIso: persistedAt,
+      });
+      row.metadata.syncMessageId = "sync-message-1";
+      if (renderVariant) row.metadata.renderVariant = renderVariant;
+      row.referenceId = "fwa-base-swap:publication";
+      return row;
+    };
+    prismaMock.trackedMessage.findMany.mockResolvedValue([
+      // A late database completion cannot make an older successful post current.
+      makeCandidate("200000000000000101", null, "2026-05-13T17:05:00.000Z"),
+      makeCandidate("200000000000000202", "split_part_2"),
+      makeCandidate("200000000000000201", "split_part_1"),
+    ]);
+
+    const found = await trackedMessageService.findLatestActiveFwaBaseSwapTrackedMessageForClan({
+      guildId: "guild-1",
+      clanTag: "#PYPY",
+      syncMessageId: "sync-message-1",
+    });
+
+    expect(found?.messageId).toBe("200000000000000201");
+  });
+
+  it("does not let a late older base-swap persistence replace a newer Discord post", async () => {
+    const existing = makeUnscopedBaseSwapRow({
+      id: "tracked-newer",
+      messageId: "200000000000000201",
+      clanTag: "#PYPY",
+      createdAtIso: "2026-05-13T17:00:00.000Z",
+    });
+    existing.expiresAt = new Date("2030-05-13T19:00:00.000Z");
+    existing.metadata.renderVariant = "single";
+    prismaMock.trackedMessage.findMany.mockResolvedValue([existing]);
+
+    await trackedMessageService.createFwaBaseSwapTrackedMessages({
+      guildId: "guild-1",
+      clanTag: "#PYPY",
+      expiresAt: new Date("2026-05-13T19:00:00.000Z"),
+      syncMessageId: "sync-message-1",
+      messages: [{
+        channelId: "channel-1",
+        messageId: "200000000000000101",
+        metadata: {
+          clanKind: "FWA",
+          clanName: "Alpha",
+          createdByUserId: "user-1",
+          createdAtIso: "2026-05-13T17:00:00.000Z",
+          entries: [{
+            position: 1,
+            playerTag: "#AAA111",
+            playerName: "Alpha",
+            discordUserId: null,
+            townhallLevel: 17,
+            section: "war_bases",
+            acknowledged: false,
+          }],
+          renderVariant: "single",
+          swapReminder: false,
+        } as any,
+      }],
+    });
+
+    expect(prismaMock.$executeRaw).toHaveBeenCalledOnce();
+
+    expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedMessage.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { messageId: "200000000000000101" },
+      create: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.REPLACED }),
+      update: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.REPLACED }),
+    }));
+
+    prismaMock.trackedMessage.updateMany.mockClear();
+    await trackedMessageService.createFwaBaseSwapTrackedMessages({
+      guildId: "guild-1",
+      clanTag: "#PYPY",
+      expiresAt: new Date("2026-05-13T19:00:00.000Z"),
+      syncMessageId: "sync-message-1",
+      messages: [{
+        channelId: "channel-1",
+        messageId: "200000000000000202",
+        metadata: {
+          clanKind: "FWA",
+          clanName: "Alpha",
+          createdByUserId: "user-1",
+          createdAtIso: "2026-05-13T17:00:00.000Z",
+          entries: [{
+            position: 1,
+            playerTag: "#AAA111",
+            playerName: "Alpha",
+            discordUserId: null,
+            townhallLevel: 17,
+            section: "war_bases",
+            acknowledged: false,
+          }],
+          renderVariant: "single",
+          swapReminder: false,
+        } as any,
+      }],
+    });
+
+    expect(prismaMock.trackedMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: { status: TRACKED_MESSAGE_STATUS.REPLACED },
+    }));
+    expect(prismaMock.trackedMessage.upsert).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { messageId: "200000000000000202" },
+      create: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.ACTIVE }),
+      update: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.ACTIVE }),
+    }));
+
+    existing.status = TRACKED_MESSAGE_STATUS.COMPLETED;
+    prismaMock.trackedMessage.updateMany.mockClear();
+    await trackedMessageService.createFwaBaseSwapTrackedMessages({
+      guildId: "guild-1",
+      clanTag: "#PYPY",
+      expiresAt: new Date("2026-05-13T19:00:00.000Z"),
+      syncMessageId: "sync-message-1",
+      messages: [{
+        channelId: "channel-1",
+        messageId: "200000000000000151",
+        metadata: {
+          clanKind: "FWA",
+          clanName: "Alpha",
+          createdByUserId: "user-1",
+          createdAtIso: "2026-05-13T17:00:00.000Z",
+          entries: [{
+            position: 1,
+            playerTag: "#AAA111",
+            playerName: "Alpha",
+            discordUserId: null,
+            townhallLevel: 17,
+            section: "war_bases",
+            acknowledged: false,
+          }],
+          renderVariant: "single",
+          swapReminder: false,
+        } as any,
+      }],
+    });
+
+    expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
+    expect(prismaMock.trackedMessage.upsert).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { messageId: "200000000000000151" },
+      create: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.REPLACED }),
+      update: expect.objectContaining({ status: TRACKED_MESSAGE_STATUS.REPLACED }),
+    }));
+  });
+
+  it("carries a same-war base-swap link only while its exact primary remains current", async () => {
+    const tracked = makeBasesTrackedChecklistRow() as any;
+    tracked.metadata.rows[0].baseSwapJumpUrl =
+      "https://discord.com/channels/guild-1/channel-1/200000000000000101";
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(tracked);
+    const currentPrimary = makeUnscopedBaseSwapRow({
+      id: "tracked-current-base-swap",
+      messageId: "200000000000000202",
+      clanTag: "#PYPY",
+      createdAtIso: "2026-06-13T18:00:00.000Z",
+    });
+    currentPrimary.expiresAt = new Date("2030-06-13T22:00:00.000Z");
+    currentPrimary.metadata.syncMessageId = "sync-message-1";
+    currentPrimary.metadata.renderVariant = "single";
+    prismaMock.trackedMessage.findMany.mockResolvedValue([currentPrimary]);
+    prismaMock.trackedMessage.updateMany.mockResolvedValue({ count: 1 });
+
+    const edit = vi.fn().mockResolvedValue(undefined);
+    await expect(trackedMessageService.refreshFwaMatchChecklistMessage({
+      id: tracked.messageId,
+      reactions: { cache: new Map() },
+      edit,
+    } as any, null, {
+      expectedReferenceId: "sync-message-1",
+      updateRows: (rows) => rows,
+    })).resolves.toBe(true);
+
+    expect(prismaMock.trackedMessage.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({
+        metadata: expect.objectContaining({
+          rows: [expect.not.objectContaining({ baseSwapJumpUrl: expect.any(String) })],
+        }),
+      }),
+    }));
   });
 
   it("resolves completed current-sync base-swap rows using explicit sync metadata", async () => {
@@ -5519,6 +5719,173 @@ describe("fwa checklist tracked messages", () => {
     expect(prismaMock.trackedMessage.findUnique).toHaveBeenCalledTimes(1);
     expect(lockOwnerMetadataWriteCount).toBe(1);
     expect(prismaMock.trackedMessage.update).not.toHaveBeenCalled();
+  });
+
+  it("applies a queued base-swap link to fresh rows under the lock and preserves a completed reaction", async () => {
+    const tracked = makeBasesTrackedChecklistRow();
+    const originalRows = tracked.metadata.rows as any[];
+    originalRows.push({ ...originalRows[0], clanTag: "#TWC", compactCopyLine: "Bravo", basesStatus: "not_checked" });
+    tracked.expiresAt = new Date("2030-01-01T00:00:00.000Z");
+    let currentTracked: any = tracked;
+    prismaMock.trackedMessage.findUnique.mockImplementation(async () => currentTracked);
+    prismaMock.trackedMessage.updateMany.mockImplementation(async (args: any) => {
+      matchesTrackedMessageCasMetadata(args, currentTracked.metadata);
+      currentTracked = { ...currentTracked, metadata: args.data.metadata };
+      return { count: 1 };
+    });
+
+    let releaseFirstEdit!: () => void;
+    const firstEditGate = new Promise<void>((resolve) => { releaseFirstEdit = resolve; });
+    let firstEditStarted!: () => void;
+    const firstEditStartedGate = new Promise<void>((resolve) => { firstEditStarted = resolve; });
+    const edit = vi.fn()
+      .mockImplementationOnce(async () => {
+        firstEditStarted();
+        await firstEditGate;
+      })
+      .mockResolvedValue(undefined);
+    const message = {
+      id: tracked.messageId,
+      reactions: { cache: { values: function* () { yield* []; } } },
+      edit,
+    } as any;
+
+    const reactionRows = originalRows.map((row) => row.clanTag === "#PYPY"
+      ? { ...row, basesStatus: "all_good" }
+      : row);
+    const reactionRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      rows: reactionRows,
+    });
+    await firstEditStartedGate;
+
+    const baseSwapRefresh = trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      expectedReferenceId: "sync-message-1",
+      baseSwapScopeClanTag: "#PYPY",
+      validateUpdate: async () => true,
+      updateRows: (latestRows) => latestRows.map((row) => row.clanTag === "#PYPY"
+        ? { ...row, baseSwapJumpUrl: "https://discord.test/swap" }
+        : row),
+    });
+    releaseFirstEdit();
+
+    await expect(reactionRefresh).resolves.toBe(true);
+    await expect(baseSwapRefresh).resolves.toBe(true);
+    expect(currentTracked.metadata.rows[0]).toMatchObject({
+      clanTag: "#PYPY",
+      basesStatus: "all_good",
+      baseSwapJumpUrl: "https://discord.test/swap",
+    });
+    expect(currentTracked.metadata.rows[1]).toMatchObject({ clanTag: "#TWC", basesStatus: "not_checked" });
+  });
+
+  it("holds the publication scope lock through primary revalidation and a conflict retry while keeping fresh reactions", async () => {
+    const tracked = makeBasesTrackedChecklistRow() as any;
+    let latest: any = tracked;
+    let casAttempts = 0;
+    prismaMock.trackedMessage.findUnique.mockImplementation(async () => latest);
+    prismaMock.trackedMessage.updateMany.mockImplementation(async (args: any) => {
+      casAttempts += 1;
+      if (casAttempts === 1) {
+        latest = {
+          ...tracked,
+          metadata: {
+            ...tracked.metadata,
+            rows: tracked.metadata.rows.map((row: any) => ({ ...row, basesStatus: "all_good" })),
+          },
+        };
+        return { count: 0 };
+      }
+      latest = { ...latest, metadata: args.data.metadata };
+      return { count: 1 };
+    });
+    const validateUpdate = vi.fn().mockResolvedValue(true);
+    const message = {
+      id: tracked.messageId,
+      reactions: { cache: new Map() },
+      edit: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    await expect(trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      expectedReferenceId: "sync-message-1",
+      baseSwapScopeClanTag: "#PYPY",
+      validateUpdate,
+      updateRows: (rows) => rows.map((row) => ({
+        ...row,
+        baseSwapJumpUrl: "https://discord.com/channels/guild-1/channel-1/200000000000000202",
+      })),
+    })).resolves.toBe(true);
+
+    expect(validateUpdate).toHaveBeenCalledTimes(2);
+    expect(prismaMock.$executeRaw).toHaveBeenCalledTimes(2);
+    expect(prismaMock.$executeRaw.mock.invocationCallOrder[0]).toBeLessThan(
+      validateUpdate.mock.invocationCallOrder[0],
+    );
+    expect(validateUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      prismaMock.trackedMessage.updateMany.mock.invocationCallOrder[0],
+    );
+    expect(latest.metadata.rows[0]).toMatchObject({
+      basesStatus: "all_good",
+      baseSwapJumpUrl: "https://discord.com/channels/guild-1/channel-1/200000000000000202",
+    });
+  });
+
+  it("discards a checklist link when a newer primary wins before the first locked CAS", async () => {
+    const tracked = makeBasesTrackedChecklistRow() as any;
+    let latest: any = tracked;
+    const updateMany = vi.fn().mockImplementation(async () => {
+      latest = {
+        ...tracked,
+        metadata: {
+          ...tracked.metadata,
+          rows: tracked.metadata.rows.map((row: any) => ({ ...row, basesStatus: "all_good" })),
+        },
+      };
+      return { count: 0 };
+    });
+    prismaMock.trackedMessage.findUnique.mockImplementation(async () => latest);
+    prismaMock.trackedMessage.updateMany.mockImplementation(updateMany);
+    const validateUpdate = vi.fn().mockResolvedValue(false);
+
+    await expect(trackedMessageService.refreshFwaMatchChecklistMessage({
+      id: tracked.messageId,
+      reactions: { cache: new Map() },
+      edit: vi.fn().mockResolvedValue(undefined),
+    } as any, null, {
+      expectedReferenceId: "sync-message-1",
+      baseSwapScopeClanTag: "#PYPY",
+      validateUpdate,
+      updateRows: (rows) => rows.map((row) => ({
+        ...row,
+        baseSwapJumpUrl: "https://discord.com/channels/guild-1/channel-1/200000000000000202",
+      })),
+    })).resolves.toBe(false);
+
+    expect(validateUpdate).toHaveBeenCalledOnce();
+    expect(prismaMock.$executeRaw).toHaveBeenCalledOnce();
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(latest.metadata.rows[0].baseSwapJumpUrl).toBeUndefined();
+  });
+
+  it("rejects a superseded base-swap update before it can alter checklist completion state", async () => {
+    const tracked = makeBasesTrackedChecklistRow();
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(tracked as any);
+    const validateUpdate = vi.fn().mockResolvedValue(false);
+    const edit = vi.fn().mockResolvedValue(undefined);
+    const message = {
+      id: tracked.messageId,
+      reactions: { cache: new Map() },
+      edit,
+    } as any;
+
+    await expect(trackedMessageService.refreshFwaMatchChecklistMessage(message, null, {
+      expectedReferenceId: "sync-message-1",
+      validateUpdate,
+      updateRows: (rows) => rows,
+    })).resolves.toBe(false);
+
+    expect(validateUpdate).not.toHaveBeenCalled();
+    expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
+    expect(edit).not.toHaveBeenCalled();
   });
 
   it("reconciles metadata after a post-edit CAS conflict and keeps resolved rows for later reactions", async () => {

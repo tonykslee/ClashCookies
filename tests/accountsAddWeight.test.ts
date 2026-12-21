@@ -27,6 +27,7 @@ vi.mock("../src/services/WeightClaimReview", async (importOriginal) => ({
 }));
 
 import { ADD_WEIGHT_PERMISSION_TARGETS, runAddWeightFlow } from "../src/commands/AccountsAddWeight";
+import { getCoCQueueContext } from "../src/services/CoCQueueContext";
 import { WeightConflictUnconfirmedError, describeWeightConflict } from "../src/services/WeightClaimReview";
 
 const TAG = "#PYLQGRJC";
@@ -34,7 +35,7 @@ const VERSION = { scopeKey: "guild:g", deferment: null, currentWeight: null };
 const conflict = describeWeightConflict({ claimedWeight: 135000, effectiveWeight: 150000, effectiveSource: "FwaClanMemberCurrent" });
 
 /** Purpose: drive the select → modal → (confirm →) commit flow with fake interactions. */
-function arrange(over: { weight?: string; guild?: string; confirm?: "click" | "timeout" } = {}) {
+function arrange(over: { weight?: string; guild?: string; buttonGuild?: string; confirm?: "click" | "timeout" } = {}) {
   const clicked = { user: { id: "rep" }, guildId: "g", customId: "", deferUpdate: vi.fn() };
   const prompt = {
     awaitMessageComponent: vi.fn(async ({ filter }: any) => {
@@ -59,7 +60,7 @@ function arrange(over: { weight?: string; guild?: string; confirm?: "click" | "t
   };
   const reply = { awaitMessageComponent: vi.fn(async () => selected) };
   const button = {
-    id: "b1", customId: "accounts:1:addweight", user: { id: "rep" }, guildId: "g",
+    id: "b1", customId: "accounts:1:addweight", user: { id: "rep" }, guildId: over.buttonGuild ?? "g",
     deferReply: vi.fn(), editReply: vi.fn(async () => reply),
   };
   const onCommitted = vi.fn(async () => undefined);
@@ -78,7 +79,12 @@ describe("/accounts Add Weight", () => {
     mocks.canUseAnyTarget.mockResolvedValue(true);
     mocks.links.mockResolvedValue([{ playerTag: TAG, linkedName: "Alpha" }]);
     mocks.playerLink.mockResolvedValue({ discordUserId: "member" });
-    mocks.commit.mockResolvedValue({ ok: true, outcome: "created" });
+    mocks.commit.mockImplementation(async () => {
+      const context = getCoCQueueContext();
+      return context?.priority === "interactive" && context.source === "accounts-add-weight:guild=g:channel=c:user=rep"
+        ? { ok: true, outcome: "created" }
+        : { ok: false, error: "profile_lookup_failed" };
+    });
     mocks.effective.mockResolvedValue({ effectiveWeight: null, effectiveSource: null });
     mocks.snapshot.mockResolvedValue({ version: VERSION, conflict: null });
   };
@@ -98,6 +104,23 @@ describe("/accounts Add Weight", () => {
     expect(t.onCommitted).toHaveBeenCalled();
   });
 
+  it("runs the guarded CoC profile lookup in the interactive context for direct and confirmed saves", async () => {
+    reset();
+    const direct = arrange();
+    await direct.run();
+    expect(direct.lastReply().content).toContain("Recorded");
+    expect(mocks.commit).toHaveBeenCalledTimes(1);
+
+    reset();
+    mocks.snapshot
+      .mockRejectedValueOnce(new WeightConflictUnconfirmedError(conflict, 135000, "abcdef012345"))
+      .mockResolvedValueOnce({ version: VERSION, conflict });
+    const confirmed = arrange({ confirm: "click" });
+    await confirmed.run();
+    expect(confirmed.lastReply().content).toContain("Recorded");
+    expect(mocks.commit).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses an unauthorized member at the button, and again at the form", async () => {
     reset();
     mocks.canUseAnyTarget.mockResolvedValue(false);
@@ -111,6 +134,15 @@ describe("/accounts Add Weight", () => {
     mocks.canUseAnyTarget.mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValue(false);
     await revoked.run();
     expect(revoked.submitted.editReply).toHaveBeenCalledWith("You are not allowed to add weights.");
+    expect(mocks.commit).not.toHaveBeenCalled();
+  });
+
+  it("refuses a stale Add Weight button from another guild before listing accounts", async () => {
+    reset();
+    const stale = arrange({ buttonGuild: "other-guild" });
+    await stale.run();
+    expect(stale.button.editReply).toHaveBeenCalledWith("You are not allowed to add weights.");
+    expect(mocks.links).not.toHaveBeenCalled();
     expect(mocks.commit).not.toHaveBeenCalled();
   });
 

@@ -73,6 +73,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "autorole:exclusions",
   "autorole:refresh:user",
   "autorole:refresh:role",
+  "example",
 ]);
 
 const FWA_LEADER_DEFAULT_TARGETS = new Set<string>([
@@ -101,6 +102,18 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  example: {
+    summary: "Preview synthetic /link list views for screenshots (Discord administrators only).",
+    details: [
+      "Use `/example ref:linklist-01`, `linklist-02` or `linklist-03` to render a labeled synthetic `/link list` view through the shared renderer.",
+      "The fixtures show typical Compo indicators, mixed surplus and deficit, and missing or partial ACTUAL data. They use no live players, database state or external APIs; replies and autocomplete are administrator-only and private.",
+    ],
+    examples: [
+      "/example ref:linklist-01",
+      "/example ref:linklist-02",
+      "/example ref:linklist-03",
+    ],
+  },
   ticket: {
     summary: "Configure tickets and ticket commands, and search ticket history. Live tickets are in pilot testing.",
     details: [
@@ -261,7 +274,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Only completed evaluations recorded since violation tracking was enabled are counted; there is no historical backfill.",
       "Shows ended-war match metrics within the tracked metrics window with an FWA win/loss/BL/MM breakdown, the actual ended-war sample count, and a BL-inclusive match rate.",
       "Tracked clans keep the full report; manually entered active FWA clan tags fall back to an external clan view that shows only War Performance and Current Composition from persisted FWAStats data.",
-      "Shows a Current Composition section with collapsed TH19, TH18, TH17, TH16, TH15, TH14, and <=TH13 counts, N/50 member count, deviation, and persisted source freshness. Tracked ACTUAL rosters show factual TH19 counts; external FWAStats catalog data shows TH19 as unknown when that source does not provide an authoritative count.",
+      "Shows a Current Composition section with collapsed TH19, TH18, TH17, TH16, TH15, TH14, and <=TH13 counts, N/50 member count, deviation, and persisted source freshness. Tracked ACTUAL rosters show factual TH19 counts; if tracked weights are unresolved and no TH19 has been observed, TH19 is unknown rather than zero. External FWAStats catalog data shows TH19 as unknown when that source does not provide an authoritative count.",
       "Shows inactivity counts from two signals: distinct players who missed both attacks in at least one eligible FWA war within the tracked metrics window, and last-seen inactivity >= 6 days.",
       "Shows missing Discord links among observed clan members updated within the configured stale window.",
       "Tracked Clan Health results provide a first ephemeral action row with View Inactive, View Unlinked, View Compo, View Violations, and War History, plus a second row with View Home Roster, View Away, View Transfers, and View Trends; each opens a clan-scoped workflow with its permission target. Home Roster and Away remain read-only. View Transfers is an ephemeral one-candidate-at-a-time panel for authorized leaders: Keep Home leaves Home unchanged and requires three fresh qualifying syncs before another candidate, while Confirm Transfer preserves old Home history and creates the successor Home period. Both decisions revalidate candidate, guild, and Home-clan scope transactionally; mirror mode can render the panel but cannot decide transfers. Only fresh CURRENT roster coverage derives Present/Away, STALE or UNAVAILABLE coverage remains Unknown, and current unassigned occupants stay diagnostic. Omitted window drilldowns use the latest 30 sync numbers; an explicit 7-to-180 window uses days. War History shows persisted ended wars, newest first, with the latest 10 displayed; Trends shows captured sync-boundary readiness history. External clan views do not include these buttons.",
@@ -368,7 +381,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "The bot also rolls the latest populated CWL registry season forward into an empty new UTC month on startup so the current-season CWL list keeps showing the configured clan registry without mutating prior seasons.",
       "`display:detailed` opens the drilldown. detailed FWA shows the persisted channel destinations including `chatChannel`, still shows `leadRole`, and renders configured reps in a single inline code block for direct `/clan configure reps:` copy/paste.",
       "`display:leaders` is DB-first and shows current persisted roster `leader`/`coLeader` accounts for every selected FWA, current-season CWL, or RAIDS registry clan. It groups linked accounts by Discord user, keeps unlinked accounts visible, labels current/stale/unavailable/failed freshness explicitly, uses configured clan badges with registry-icon fallbacks, paginates deterministically, and provides an owner-only `Refresh Leaders` button that manually refreshes unique displayed tags through the interactive CoC queue without mention notifications.",
-      "Detailed CWL shows the clan link/tag, CWL league emoji, spin status emoji, observed CWL roster count, current clan member count, and active roster link/title with a manual refresh button. CWL minimal and detailed rows sort by assigned roster league/division and bracket, falling back to the actual league label when roster titles are missing or unparseable.",
+      "Detailed CWL shows the clan link/tag, CWL league emoji, spin status emoji, observed CWL roster count, current clan member count, and active roster link/title with a manual refresh button. While a detailed list has searching clans, it checks only those clans every five minutes and stops checking each clan after a confirmed match; missing observations leave the search unresolved. Manual Refresh still refreshes all displayed CWL details. CWL minimal and detailed rows sort by assigned roster league/division and bracket, falling back to the actual league label when roster titles are missing or unparseable.",
       "Detailed RAIDS keeps its refresh button. If `type` is omitted, `display` is ignored except for `display:leaders`, which combines all three registries.",
       "`remove` supports deterministic FWA/CWL/RAIDS deletion; when a tag exists in more than one registry, pass `type` explicitly.",
       "`configure`, `cwl-tags`, `raid-tags`, and `remove` are admin-only by default.",
@@ -462,6 +475,13 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/compo place weight:145k",
       "/compo fill",
     ],
+  },
+  "find-clan": {
+    summary: "Find a suitable tracked clan for an incoming account using the staff placement view.",
+    details: [
+      "`weight` accepts the same integer formats as `/compo place` (`145000`, `145,000`, or `145k`). Results, UNKNOWN evidence gates, refresh, replacement drill-down, and pagination are the same as `/compo place`; this is a staff alias and uses the same permission policy.",
+    ],
+    examples: ["/find-clan weight:145k"],
   },
   cc: {
     summary: "Build ClashChamps URLs for clans or players.",
@@ -805,7 +825,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     details: [
       "`/fwa points` returns point balances (single clan tag or all tracked if tag omitted).",
       "`/fwa match` auto-resolves current war opponent from CoC API and evaluates win/lose/tiebreak using cached points + the shared local active-cycle read model; stale points-site rows do not replace a safely resolved local sync, while equal-point tie-breaks remain unresolved until parity is known and unequal points still determine WIN/LOSE; `copy_paste:true` opens the compact copy/paste view directly.",
-      "`/fwa base-swap` posts tracked war/FWA/CWL base-swap acknowledgements with TH layout links, automatic affected-player DMs, and DM ping lines. FWA `fwa-bases` posts include a live `## {n} / 50 war bases` progress line that increases as listed members acknowledge; it is derived from the unique listed FWA-base positions and is absent from CWL and non-FWA-base posts. FWA active-war tracked clans resolve positions from the active war roster source, while current-season CWL tracked clans resolve positions from the persisted CWL lineup source and publish in the invocation channel with best-effort auto-pinning.",
+      "`/fwa base-swap` posts tracked war/FWA/CWL base-swap acknowledgements with TH layout links, automatic affected-player DMs, and DM ping lines. A successful tracked FWA post also refreshes the exact current-sync public Bases checklist row with a jump link to the canonical post when its current-war identity still matches. FWA `fwa-bases` posts include a live `## {n} / 50 war bases` progress line that increases as listed members acknowledge; it is derived from the unique listed FWA-base positions and is absent from CWL and non-FWA-base posts. FWA active-war tracked clans resolve positions from the active war roster source, while current-season CWL tracked clans resolve positions from the persisted CWL lineup source and publish in the invocation channel with best-effort auto-pinning.",
       "`swap-reminder` controls the separate public Battle Day swap-back reminder posted in the tracked base-swap channel for `fwa-bases` posts and defaults to true when `fwa-bases` is supplied on a tracked FWA clan. Position lists accept comma-separated, space-separated, or mixed-separated values, and `base-errors` can group positions with an optional note after the leading positions. Commas separate groups and cannot appear inside explanations; use semicolons or dashes instead if you need punctuation inside a note. The same note can apply to multiple positions in one group.",
       "For CWL clans the command first shows a private preview of each selected position, its player and linked Discord recipient. You can replace a wrong player with another lineup member or remove an entry, then use Confirm & Send; nothing is posted or pinged before that, and a changed lineup or recipient asks you to review again.",
       "Non-blocking audit-log routing is configured persistently with `/bot-logs type:base-swap enable:<clan-log channel|clan-lead channel|bot-log channel|custom|false> [channel:<channel-or-thread>]`; when unset, legacy typed base-swap routing falls back to the generic `/bot-logs` channel. If the full post exceeds one Discord message, it prompts the requester to publish exactly 2 linked posts instead of truncating required lines.",
@@ -831,7 +851,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Tracked clan mail channel is configured via `/clan configure ... mail-channel`.",
       "`/fwa match` opens an ephemeral war mail preview; inferred matches can preview, but send stays blocked until the current active war is confirmed.",
       "`/fwa match` copy/paste view now collapses to one compact line per clan in alliance overview and one compact line in single-clan view, with opponent name/tag sanitized for mobile copy; `copy_paste:true` renders that view directly without buttons.",
-      "Default is `type:Mail`. `type:Mail` public posts are persistent reaction-driven mail checklists with `Refresh`; `type:Mail` private is snapshot-only. `type:Bases` public posts are reaction-driven bases checklists with `Refresh`, and `type:Bases` private is snapshot-only. Scheduled public checklists are not pinned.",
+      "Default is `type:Mail`. `type:Mail` public posts are persistent reaction-driven mail checklists with `Refresh`; `type:Mail` private is snapshot-only. `type:Bases` public posts are reaction-driven bases checklists with `Refresh`, and `type:Bases` private is snapshot-only. New public Mail and Bases checklist posts are not automatically pinned; historical pins remain unchanged.",
       "For `type:Bases`, `clan:<tag-or-short-name> checked:true|false` saves or clears durable current-war all-good state. When the clan's authoritative current war is `notInWar`, the public row becomes `Skipped this sync 😴` and does not create reminder eligibility. Bases reminders go to the clan's configured leader/notify/log channel at 12h, 6h, 3h, and 1h left.",
       "The active sync scheduler posts Mail at sync+1m and Bases at sync+2m to `/bot-logs type:checklist channel:<channel>` when configured, then posts a separate unpinned `Approximate preparation time remaining` message after Bases. It uses the earliest identity-checked current-sync FWA preparation end with Discord relative/absolute timestamps, and states explicitly when timing is unavailable or expired; manual public/private snapshots still work.",
       "Public mail checklist posts include a Refresh button and can be refreshed to rebuild the current match state while preserving badge reactions.",
@@ -850,7 +870,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Confirm-and-send pings the tracked clan role (`TrackedClan.clanRoleId`) when pinging is enabled.",
       "The `/fwa match` single-clan `Send Mail` button uses the same permissions and role-ping behavior as the underlying mail-send flow.",
       "Mail freshness is scoped to the current war identity (war start time/opponent/config): sent/up-to-date disables resend, sent/out-of-date re-enables resend on matchType/outcome change, and new wars reset to unsent across the `/fwa match` preview/send flow.",
-      "Default access for the `/fwa match` single-clan `Send Mail` button is FWA leader role + Administrator.",
+      "Mail sending and `/fwa match` mail-status debug details use the independent `fwa:mail:send` permission target, defaulting to FWA Leader role + Administrator. A grant to `fwa:match` alone does not allow sending mail or viewing those debug details; manage the send/debug target with `/permission add|remove|list command:fwa:mail:send`.",
       "Bases checklist: when a clan's roster is unchanged since an earlier human `Bases checked and all good` confirmation, the row shows `Base check not required (carried forward)` and no reminders are sent; only newly added players are listed as `Check new: #<position> <name>` (use the `New players` button for the full list). Confirmations cover the roster that was reviewed, and base errors, unchecks or missing roster evidence always require the normal full check.",
       "Default access for `/fwa match-checklist` is FWA leader role + Administrator (or override via `/permission add command:fwa:match-checklist`).",
       "Default access for `/fwa compliance` is FWA leader role + Administrator (or override via `/permission add command:fwa:compliance`).",
