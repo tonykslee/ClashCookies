@@ -5947,6 +5947,7 @@ describe("WarEventLogService notify config ownership", () => {
     const service = new WarEventLogService({} as any, {} as any);
     vi.spyOn(service as any, "findSubscriptionByGuildAndTag").mockResolvedValue(null);
     vi.spyOn(service as any, "buildTestEventPayload").mockResolvedValue({
+      status: "ready",
       eventType: "war_started",
       clanTag: "#C0CU2Q82",
       clanName: "Configured Clan",

@@ -215,6 +215,80 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                 with self.assertRaisesRegex(lifecycle_module.LifecycleError, "application-ready"):
                     lifecycle._health(contract, expected)
 
+    def test_failed_candidate_health_requires_recovery_without_replacing_rollback_target(self) -> None:
+        """Keep the known-good pointer and authority unchanged after health failure."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            contract = self._contract(root)
+            rollback_target = lifecycle_module.retention.LEGACY_BASELINE_ID
+            operation = {
+                "operation_id": contract.operation_id,
+                "phase": "candidate-start-observed",
+                "execution_mode": "operational",
+                "candidate_release": contract.release_id,
+                "rollback_target": rollback_target,
+                "incumbent_release": rollback_target,
+                "observations": {},
+                "intent": {},
+                "rollback_authorization_record_sha256": None,
+                "migration": {"required": False},
+            }
+            store_state = {
+                "pointer_generation": 11,
+                "active_release": rollback_target,
+                "activation_operations": {contract.operation_id: operation},
+            }
+
+            class Store:
+                def load(self):
+                    return store_state
+
+                def legacy_baseline_status(self):
+                    return {"identity": {"container_observation": {"container_id": "incumbent-container"}}}
+
+            Store.root = root / "retention"
+            Store.repository_root = root / "checkout"
+
+            class Tx:
+                store = Store()
+
+                @contextmanager
+                def lifecycle_lock(self):
+                    yield
+
+                def advance(self, operation_id, phase, *, assume_locked=False):
+                    failed = self.store.load()["activation_operations"][operation_id]
+                    failed["intent"]["recovery_phase"] = failed["phase"]
+                    failed["phase"] = phase
+
+            lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(
+                Tx(), lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080)
+            )
+            container = {"Id": "candidate-container", "Image": contract.image_id, "State": {"StartedAt": "2026-12-20T00:00:00Z"}}
+
+            class Docker:
+                def container_ids(self, *, name=None, timeout):
+                    return [container["Id"]]
+
+                def inspect_container(self, _container_id, *, timeout):
+                    return container
+
+            lifecycle.docker = Docker()
+            with patch.object(lifecycle, "_candidate_contract", return_value=contract), \
+                    patch.object(lifecycle, "_legacy_contract", return_value=contract), \
+                    patch.object(lifecycle, "_inspect_exact", return_value=(container, {"container_id": container["Id"]})), \
+                    patch.object(lifecycle, "_health", side_effect=lifecycle_module.LifecycleError("candidate health rejected")):
+                with self.assertRaisesRegex(lifecycle_module.LifecycleError, "candidate health rejected"):
+                    lifecycle.activate(contract.operation_id, activation_envelope=None)
+
+            failed = store_state["activation_operations"][contract.operation_id]
+            self.assertEqual(failed["phase"], "recovery-required")
+            self.assertEqual(failed["intent"]["recovery_phase"], "candidate-start-observed")
+            self.assertEqual(failed["rollback_target"], rollback_target)
+            self.assertIsNone(failed["rollback_authorization_record_sha256"])
+            self.assertEqual(store_state["active_release"], rollback_target)
+            self.assertEqual(store_state["pointer_generation"], 11)
+
     def test_evidence_uses_normalized_inspection_schema(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

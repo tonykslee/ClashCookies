@@ -70,6 +70,7 @@ vi.mock("../src/services/HomeMembershipAnalyticsService", () => ({
   homeMembershipAnalyticsService: homeAnalyticsMock,
 }));
 
+import { emojiResolverService } from "../src/services/emoji/EmojiResolverService";
 import { Accounts } from "../src/commands/Accounts";
 
 function makeInteraction(input?: {
@@ -312,12 +313,31 @@ describe("/accounts command", () => {
     prismaMock.playerCurrent.findMany.mockResolvedValue([
       makePlayerCurrentRow({ playerTag: "#PYLQ0289", leagueName: "Legend I", trophies: 6100, lastFetchedAt: new Date("2026-04-20T00:29:00.000Z") }),
       makePlayerCurrentRow({ playerTag: "#QGRJ2222", leagueName: "Unranked", trophies: 0, lastFetchedAt: new Date("2026-04-20T00:28:00.000Z") }),
-      makePlayerCurrentRow({ playerTag: "#LQ9P8R2", leagueName: "Champion League III", trophies: 5200, lastFetchedAt: new Date("2026-04-19T17:00:00.000Z") }),
+      makePlayerCurrentRow({ playerTag: "#LQ9P8R2", leagueName: "Titan League 25", trophies: 5200, lastFetchedAt: new Date("2026-04-19T17:00:00.000Z") }),
       makePlayerCurrentRow({ playerTag: "#JQ00020", leagueName: "Legend I", trophies: 6000, lastSource: "todo_snapshot", lastFetchedAt: new Date("2026-04-20T00:29:00.000Z") }),
     ]);
     const interaction = makeInteraction();
 
-    await Accounts.run({} as any, interaction as any, makeCocService() as any);
+    const emojis = [
+      { name: "legendsisheen", id: "1584448175282987019", animated: true },
+      { name: "00unrated", id: "1584448591668445194", animated: false },
+      { name: "titan25", id: "1584448188461613157", animated: false },
+      { name: "archer7", id: "123456789012345678", animated: false },
+    ].map((emoji) => ({
+      ...emoji,
+      rendered: `<${emoji.animated ? "a" : ""}:${emoji.name}:${emoji.id}>`,
+    }));
+    const byName = new Map(emojis.map((emoji) => [emoji.name, emoji]));
+    const inventory = vi.spyOn(emojiResolverService, "fetchApplicationEmojiInventory").mockResolvedValue({
+      ok: true,
+      snapshot: { fetchedAtMs: Date.now(), entries: emojis.map((emoji) => ({ ...emoji, shortcode: `:${emoji.name}:` })), exactByName: new Map([...byName].map(([name, emoji]) => [name, { ...emoji, shortcode: `:${name}:` }])), lowercaseByName: new Map() },
+      diagnostics: { applicationExistedBeforeFetch: true, applicationFetchAttempted: true, applicationEmojiFetchAvailable: true, emojiFetchSucceeded: true, fetchedEmojiCount: emojis.length },
+    });
+    try {
+      await Accounts.run({} as any, interaction as any, makeCocService() as any);
+    } finally {
+      inventory.mockRestore();
+    }
 
     const overviewPayload = interaction.editReply.mock.calls.at(-1)?.[0] as any;
     expect(readEmbedDescription(overviewPayload.embeds[0])).not.toContain("6100 trophies");
@@ -329,9 +349,9 @@ describe("/accounts command", () => {
     const selectCompetitive = makeButtonInteraction("accounts:777777777777777777:view:competitive");
     await interaction.__collectorHandlers.collect(selectCompetitive);
     const description = readEmbedDescription(selectCompetitive.update.mock.calls[0][0].embeds[0]);
-    expect(description).toContain("Legend I · 6,100 trophies");
-    expect(description).toContain("Unranked · 0 trophies");
-    expect(description).toMatch(/stale \(<t:\d+:R>\) · Champion League III · 5,200 trophies/);
+    expect(description).toContain("<a:legendsisheen:1584448175282987019> · 6,100 trophies");
+    expect(description).toContain("<:00unrated:1584448591668445194> · 0 trophies");
+    expect(description).toMatch(/stale \(<t:\d+:R>\) · Titan League 25 · 5,200 trophies/);
     expect(description).toContain("unavailable · League unavailable · Trophies unavailable");
     vi.useRealTimers();
   });
