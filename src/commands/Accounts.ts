@@ -9,6 +9,7 @@ import {
   ComponentType,
   EmbedBuilder,
 } from "discord.js";
+import { formatCompetitiveLeagueBadge, resolveCompetitiveLeagueBadgeMap, type CompetitiveLeagueBadgeMap } from "../helper/competitiveLeagueBadge";
 import { Command } from "../Command";
 import { canAddWeight, runAddWeightFlow } from "./AccountsAddWeight";
 import { formatError } from "../helper/formatError";
@@ -122,6 +123,7 @@ function buildAccountGroupBlockLines(
   group: ClanGroup,
   townHallEmojiByLevel: AccountDisplayEmojiMap,
   view: AccountsView,
+  competitiveBadges: CompetitiveLeagueBadgeMap,
 ): string[] {
   const lines: string[] = [
     `**${
@@ -141,7 +143,7 @@ function buildAccountGroupBlockLines(
     const playerName = sanitizeDisplayText(entry.name) || entry.tag;
     const encodedTag = normalizeTag(entry.tag).replace(/^#/, "");
     const competitive = entry.competitive;
-    const league = competitive.leagueName ?? "League unavailable";
+    const league = formatCompetitiveLeagueBadge(competitive.leagueName, competitive.status === "current", competitiveBadges);
     const trophies = competitive.trophies === null
       ? "Trophies unavailable"
       : `${competitive.trophies.toLocaleString("en-US")} trophies`;
@@ -376,13 +378,14 @@ function buildPages(input: {
   linkedDiscordLine: string | null;
   headerLines: string[];
   view: AccountsView;
+  competitiveBadges: CompetitiveLeagueBadgeMap;
 }): string[] {
-  const { groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view } = input;
+  const { groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view, competitiveBadges } = input;
   const pages: string[] = [];
   let lines: string[] = [];
 
   for (const group of groups) {
-    const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel, view);
+    const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel, view, competitiveBadges);
     const appended = appendBlockIfFits(lines, groupLines, linkedDiscordLine, headerLines);
     if (appended !== null) {
       lines = appended;
@@ -473,6 +476,7 @@ function buildEmbeds(
   linkedDiscordUserId?: string | null,
   serverMemberSince = "unavailable",
   view: AccountsView = "overview",
+  competitiveBadges: CompetitiveLeagueBadgeMap = new Map(),
 ): EmbedBuilder[] {
   const groups = buildGroups(rows);
   const linkedDiscordLine = linkedDiscordUserId
@@ -482,7 +486,7 @@ function buildEmbeds(
     `Alliance tenure: unavailable · Server member since: ${serverMemberSince}`,
     ACCOUNTS_TENURE_LEGEND,
   ];
-  const pages = buildPages({ groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view });
+  const pages = buildPages({ groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view, competitiveBadges });
   return pages.map((description, index) =>
     new EmbedBuilder()
       .setTitle(`${view === "competitive" ? "Competitive Accounts" : "Accounts by Clan"} (${rows.length})`)
@@ -711,9 +715,10 @@ export const Accounts: Command = {
       }),
       resolveTargetGuildMember(interaction, targetDiscordUserId),
     ]);
+    const competitiveBadges = await resolveCompetitiveLeagueBadgeMap(client);
     let embedsByView = {
       overview: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember)),
-      competitive: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember), "competitive"),
+      competitive: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember), "competitive", competitiveBadges),
     };
     const prefix = `accounts:${interaction.id}`;
     // Only authorized members are offered Add Weight; every use re-checks.
@@ -773,7 +778,7 @@ export const Accounts: Command = {
               ]);
               const freshEmbedsByView = {
                 overview: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember)),
-                competitive: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember), "competitive"),
+                competitive: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember), "competitive", competitiveBadges),
               };
               rows.splice(0, rows.length, ...freshRows);
               embedsByView = freshEmbedsByView;
@@ -821,7 +826,7 @@ export const Accounts: Command = {
             ]);
             const refreshedEmbedsByView = {
               overview: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember)),
-              competitive: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember), "competitive"),
+              competitive: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember), "competitive", competitiveBadges),
             };
             rows.splice(0, rows.length, ...refreshedRows);
             embedsByView = refreshedEmbedsByView;
