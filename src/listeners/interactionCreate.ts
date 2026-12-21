@@ -233,6 +233,12 @@ import {
   isRaidsSelectMenuCustomId,
   isRaidsIntelSelectMenuCustomId,
 } from "../commands/Raids";
+import {
+  handleRaidsHistoryButton,
+  handleRaidsReviewButton,
+  isRaidsHistoryButtonCustomId,
+  isRaidsReviewButtonCustomId,
+} from "../commands/RaidsReview";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
   handleTicketClaimButton,
@@ -1204,6 +1210,30 @@ const handleButtonInteraction = async (
           ephemeral: true,
           content: "Failed to update the raids dashboard.",
         });
+      }
+    }
+    return;
+  }
+
+  if (isRaidsReviewButtonCustomId(interaction.customId)) {
+    try {
+      await handleRaidsReviewButton(interaction);
+    } catch (err) {
+      console.error(`Raids review button failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ ephemeral: true, content: "Failed to update the raid review." });
+      }
+    }
+    return;
+  }
+
+  if (isRaidsHistoryButtonCustomId(interaction.customId)) {
+    try {
+      await handleRaidsHistoryButton(interaction);
+    } catch (err) {
+      console.error(`Raids history button failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ ephemeral: true, content: "Failed to update the raid history." });
       }
     }
     return;

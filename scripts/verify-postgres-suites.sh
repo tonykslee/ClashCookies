@@ -72,6 +72,7 @@ suites=(
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts|HEATMAPREF_REGEN_PG_TEST_URL|heatmapref_regen_test_regeneration"
   "tests/playerCurrent.postgres.test.ts|PLAYER_CURRENT_PG_TEST_URL|player_current_test"
   "tests/playerLinkImport.postgres.test.ts|PLAYER_LINK_IMPORT_PG_TEST_URL|player_link_import_test"
+  "tests/raidEvidence.postgres.test.ts|RAID_EVIDENCE_PG_TEST_URL|raid_evidence_test"
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts|BASE_SWAP_TRACKED_PG_TEST_URL|base_swap_tracking_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
 )

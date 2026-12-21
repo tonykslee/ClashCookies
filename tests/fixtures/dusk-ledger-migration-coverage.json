@@ -98,6 +98,10 @@
     {
       "path": "prisma/migrations/20261221000000_battle_day_dashboard_claim_epoch/migration.sql",
       "sha256": "007ba22d9988add6815f2ee59146bba05975e2ee1049aeb911796f71d6e628f7"
+    },
+    {
+      "path": "prisma/migrations/20261221090000_add_raid_member_weekend_record/migration.sql",
+      "sha256": "58851f347247e74f62d43a6507cbccdc522b47ae9fb2876d8a1c98ea613e4750"
     }
   ]
 }

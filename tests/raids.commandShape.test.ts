@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import { Raids } from "../src/commands/Raids";
 
 describe("/raids command shape", () => {
-  it("registers overview, roster, and intel subcommands with expected options", () => {
+  it("registers overview, review, history, roster, and intel subcommands with expected options", () => {
     expect(Raids.name).toBe("raids");
-    expect(Raids.options).toHaveLength(3);
+    expect(Raids.options).toHaveLength(5);
 
     const overview = Raids.options?.find((option) => option.name === "overview");
     expect(overview?.type).toBe(ApplicationCommandOptionType.Subcommand);
@@ -21,6 +21,18 @@ describe("/raids command shape", () => {
     expect(clan?.type).toBe(ApplicationCommandOptionType.String);
     expect(clan?.required).toBe(false);
     expect(clan?.autocomplete).toBe(true);
+
+    const review = Raids.options?.find((option) => option.name === "review");
+    expect(review?.type).toBe(ApplicationCommandOptionType.Subcommand);
+    const reviewClan = review?.options?.find((option) => option.name === "clan");
+    expect(reviewClan?.required).toBe(true);
+    expect(reviewClan?.autocomplete).toBe(true);
+
+    const history = Raids.options?.find((option) => option.name === "history");
+    expect(history?.type).toBe(ApplicationCommandOptionType.Subcommand);
+    const historyUser = history?.options?.find((option) => option.name === "user");
+    expect(historyUser?.type).toBe(ApplicationCommandOptionType.User);
+    expect(historyUser?.required).toBe(false);
 
     const roster = Raids.options?.find((option) => option.name === "roster");
     expect(roster?.type).toBe(ApplicationCommandOptionType.SubcommandGroup);
