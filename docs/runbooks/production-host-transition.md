@@ -157,14 +157,17 @@ pg_restore -d <db> --exit-on-error --single-transaction <decrypted dump>
    as `tilo` at the same paths with `tar -xpf ... --no-same-owner`, so UID
    differences are resolved and modes preserved. Create the target runtime env
    file privately (`0600`); do not copy host-only settings blindly.
-2. On both databases, as a superuser, run:
+2. On both databases, as a superuser, run the same command, changing only
+   `<db>` and the output filename:
 
    ```bash
    psql -X -q -At -v ON_ERROR_STOP=1 -d <db> -f ops/deploy/host-transition-reconciliation.sql > <side>.txt
-   cmp source.txt target.txt
    ```
 
-   It compares exact row counts and content hashes for every table (claims,
+   The SQL emits pipe-delimited text; leave psql's default `|` field
+   separator unchanged. Do not force CSV output with `-F,`. After collecting
+   both files, run `cmp source.txt target.txt`; it must succeed byte for byte.
+   The output compares exact row counts and content hashes for every table (claims,
    delivery records and ledgers included), sequences, migrations, schema
    objects, roles, memberships, settings, owners and grants. The output has
    names and hashes only. Resolve every difference; never edit an output file.
@@ -185,23 +188,6 @@ object. The tool checks that they agree, that the snapshot follows the fence,
 and that Object Lock lasts at least 14 days from the snapshot. It does **not**
 contact B2, read the archive or observe the restore: the owner verifies those
 values before signing. No credentials, URLs or row data belong in any file here.
-
-The database identity includes the URL destination and the server's observed
-address, port and version. Settle the target PostgreSQL container's version and
-network address **before** `plan`; changing them later makes restart and
-rollback refuse, as it does today.
-
-## 6. Transfer custody and reconcile
-
-1. With the source still fenced, archive and copy: publication root, prepared
-   root (includes the legacy runtime), repository root, both replay journals,
-   policy, allowlist, public key, trusted root, receiver request and
-   expectation roots, and expected-identity/offline-expectation files. Extract
-   as `tilo` at the same paths with `tar -xpf ... --no-same-owner`, so UID
-   differences are resolved and modes preserved. Create the target runtime env
-   file privately (`0600`); do not copy host-only settings blindly.
-2. Run `ops/deploy/host-transition-reconciliation.sql` on both databases with
-   `psql -X -At -F, -v ON_ERROR_STOP=1 -f ... > <side>.csv`. `cmp` must succeed.
 
 The database identity includes the URL destination and the server's observed
 address, port and version. Settle the target PostgreSQL container's version and
