@@ -122,6 +122,7 @@ export type CompoActualStateMemberContext = {
   clanTag: string;
   playerTag: string;
   playerName: string;
+  role?: string | null;
   townHall: number | null;
   resolvedWeight: number | null;
   resolvedBucket: CompoWarWeightBucket | null;
@@ -187,6 +188,7 @@ export type CompoActualStateReadResult = {
   stateRows: string[][] | null;
   contentLines: string[];
   imageNotice?: string | null;
+  mobile?: { refreshed: string; imageKey: string; unproven: boolean[] };
   trackedClanTags: string[];
   renderableClanTags: string[];
   view: CompoActualStateView;
@@ -989,6 +991,7 @@ async function loadCompoActualStateContextFromTrackedClans(input: {
         clanTag,
         playerTag,
         playerName: member.playerName,
+        role: member.role,
         townHall: normalizedTownHall,
         resolvedWeight,
         resolvedBucket: bucket,
@@ -1436,33 +1439,26 @@ export class CompoActualStateService {
       Boolean(displayNativeComparison),
     );
     // Factual overview follows the header line; it is independent of any reference or view.
-    contentLines.splice(
-      1,
-      0,
-      ...buildActualStateOverviewLines(
-        context.clans.map((clan) => {
-          const proven = hasCompoActualRosterCountEvidence(clan);
-          return {
-            name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
-            provenMemberCount: proven ? clan.base.memberCount : null,
-            coverageNote: proven ? null : clan.base.rosterCoverage ?? "unavailable",
-            persistedRowCount: clan.members.length,
-            knownWeight: clan.base.resolvedTotalWeight,
-            // Counted from the resolved members: the base counter also includes resolved war fallbacks.
-            unresolvedWeights: clan.members.filter((member) => member.resolvedWeight === null).length,
-            fallbackWeights: clan.members.filter(
-              (member) =>
-                member.resolvedWeight !== null &&
-                (member.resolvedWeightSource === "war" || member.resolvedWeightSource === "current"),
-            ).length,
-            unclassifiedWeights: clan.members.filter(
-              (member) => member.resolvedWeight !== null && member.resolvedBucket === null,
-            ).length,
-            rosterObservedAt: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
-          };
-        }),
-      ),
-    );
+    const overviewClans = context.clans.map((clan) => {
+      const proven = hasCompoActualRosterCountEvidence(clan);
+      return {
+        name: buildTrackedClanDisplayName({ tag: clan.clanTag, name: clan.clanName }),
+        provenMemberCount: proven ? clan.base.memberCount : null,
+        coverageNote: proven ? null : clan.base.rosterCoverage ?? "unavailable",
+        persistedRowCount: clan.members.length,
+        knownWeight: clan.base.resolvedTotalWeight,
+        unresolvedWeights: clan.members.filter((member) => member.resolvedWeight === null).length,
+        fallbackWeights: clan.members.filter(
+          (member) => member.resolvedWeight !== null
+            && (member.resolvedWeightSource === "war" || member.resolvedWeightSource === "current"),
+        ).length,
+        unclassifiedWeights: clan.members.filter(
+          (member) => member.resolvedWeight !== null && member.resolvedBucket === null,
+        ).length,
+        rosterObservedAt: clan.base.rosterObservedAt ?? clan.sourceSyncedAt ?? null,
+      };
+    });
+    contentLines.splice(1, 0, ...buildActualStateOverviewLines(overviewClans));
     if (context.referenceAvailability.warning && !displayNativeComparison) {
       contentLines.push(
         referenceMode === "historical"
@@ -1486,6 +1482,17 @@ export class CompoActualStateService {
           view,
           unsupportedTh19Comparisons.length,
         );
+
+    const mobile = view === "auto" ? {
+      refreshed: buildRefreshTimestamp(context.latestSourceSyncedAt),
+      unproven: overviewClans.map((clan) => clan.provenMemberCount === null),
+      imageKey: [
+        "? = unavailable",
+        ...(estimateLegend ? ["~ = estimated reference"] : []),
+        ...(displayNativeComparison ? ["provisional reference"] : referenceMode === "historical" ? ["historical reference"] : []),
+        ...(includeTh19 && !displayNativeComparison ? ["TH19 = count"] : []),
+      ].join(" / "),
+    } : undefined;
 
     return {
       stateRows: [
@@ -1511,6 +1518,7 @@ export class CompoActualStateService {
       ],
       contentLines,
       imageNotice,
+      mobile,
       trackedClanTags: context.trackedClanTags,
       renderableClanTags,
       view,
@@ -1537,6 +1545,7 @@ export class CompoActualStateService {
 
       const next = await this.readState(guildId, options);
       if (failures.size > 0) {
+        if (next.mobile) next.mobile.imageKey += " / partial refresh";
         next.contentLines = [
           ...next.contentLines,
           `Refresh warnings: ACTUAL data may be stale for ${[...failures]

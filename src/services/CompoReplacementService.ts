@@ -12,7 +12,10 @@ import {
 import { countRushedCompoMembers } from "./CompoAdviceService";
 import { CompoPlacementService, type CompoPlacementResult } from "./CompoPlacementService";
 import { InactiveWarService } from "./InactiveWarService";
-import { normalizePlayerTag } from "./PlayerLinkService";
+import { getPlayerLinkTrustTier, normalizePlayerTag } from "./PlayerLinkService";
+import { normalizeClanLeadershipRole } from "./ClanLeadershipRole";
+import { inactivityFreshObservationCutoff, inactivityObservationSettings, provenInactiveDays } from "../helper/inactivityDaysEvidence";
+import { eligibleFillerBucket, isStaffPlacementCandidateRole, nativePlacementBucket, type PlacementCandidateEvidence } from "../helper/compoPlaceShortlist";
 import { WarPlanViolationHistoryService } from "./WarPlanViolationHistoryService";
 
 export type CompoReplacementTypeFilter =
@@ -59,6 +62,7 @@ export type CompoReplacementCandidate = {
   compositionEffect: CompoReplacementCompositionEffect | null;
   violationCount30d: number;
   reasons: CompoReplacementReasonFlags;
+  shortlist?: PlacementCandidateEvidence;
 };
 
 /** Simulated effect of replacing one account with the incoming one. */
@@ -120,6 +124,7 @@ type ReplacementCandidateSeed = {
   rushed: boolean;
   compositionEffect: CompoReplacementCompositionEffect | null;
   reasons: CompoReplacementReasonFlags;
+  shortlist?: PlacementCandidateEvidence;
 };
 
 function normalizeTagLike(input: string): string {
@@ -288,6 +293,7 @@ export class CompoReplacementService {
     /** The request's existing placement result, so the reference is not loaded twice. */
     placement?: CompoPlacementResult | null;
     includeViolationCounts?: boolean;
+    includeShortlistEvidence?: boolean;
   }): Promise<CompoReplacementResolution> {
     const bucket = input.bucket ?? getCompoWarDisplayBucket(input.weight);
     const context =
@@ -342,6 +348,8 @@ export class CompoReplacementService {
     )];
     const guildId = allPlayerTags.length > 0 ? input.guildId : null;
 
+    const safeShortlistRead = async <T>(read: Promise<T>, fallback: T): Promise<T> =>
+      input.includeShortlistEvidence ? read.catch(() => fallback) : read;
     const [fillerRows, playerLinks, playerActivityRows, inactiveWarRows] = await Promise.all([
       guildId
         ? prisma.fillerAccount.findMany({
@@ -351,16 +359,19 @@ export class CompoReplacementService {
           })
         : Promise.resolve([] as Array<{ playerTag: string }>),
       allPlayerTags.length > 0
-        ? prisma.playerLink.findMany({
+        ? safeShortlistRead(prisma.playerLink.findMany({
             where: { playerTag: { in: allPlayerTags } },
             select: {
               playerTag: true,
               discordUserId: true,
+              linkSource: true,
+              verificationStatus: true,
+              verificationMethod: true,
             },
-          })
-        : Promise.resolve([] as Array<{ playerTag: string; discordUserId: string | null }>),
+          }), null)
+        : Promise.resolve([]),
       guildId
-        ? prisma.playerActivity.findMany({
+        ? safeShortlistRead(prisma.playerActivity.findMany({
             where: {
               guildId,
               tag: { in: allPlayerTags },
@@ -368,17 +379,17 @@ export class CompoReplacementService {
             select: {
               tag: true,
               lastSeenAt: true,
+              updatedAt: true,
+              clanTag: true,
             },
-          })
-        : Promise.resolve([] as Array<{ tag: string; lastSeenAt: Date | null }>),
+          }), [])
+        : Promise.resolve([]),
       guildId
-        ? this.inactiveWarService.listInactiveWarPlayers({
-            guildId,
-            wars: 3,
-          })
-        : Promise.resolve({ results: [] as Array<{ playerTag: string; missedWars: number }> } as Awaited<
-            ReturnType<InactiveWarService["listInactiveWarPlayers"]>
-          >),
+        ? safeShortlistRead(this.inactiveWarService.listInactiveWarPlayers({
+            guildId, wars: 3,
+            ...(input.includeShortlistEvidence ? { consecutive: true } : {}),
+          }), null)
+        : Promise.resolve(null),
     ]);
 
     const fillerTagSet = new Set(
@@ -387,7 +398,27 @@ export class CompoReplacementService {
         .filter((tag): tag is string => Boolean(tag)),
     );
     const linkedUserIdByPlayerTag = new Map<string, string>();
-    for (const row of playerLinks) {
+    const linkByTag = new Map((playerLinks ?? []).map((row) => [normalizeTagLike(row.playerTag), row]));
+    const now = Date.now();
+    const evidenceKey = (clan: string | null, player: string | null) => `${normalizeTagLike(clan ?? "")}|${normalizeTagLike(player ?? "")}`;
+    const provenDaysByClanPlayer = new Map<string, number>();
+    const activityFence = inactivityFreshObservationCutoff(now);
+    const minActivityCoverage = inactivityObservationSettings().minCoverage;
+    const currentActivities = new Map(playerActivityRows.map((row) => [evidenceKey(row.clanTag, row.tag), row]));
+    const clansWithFreshActivity = new Set(rosters.filter((clan) =>
+      clan.members.length > 0 && clan.members.filter((member) =>
+        (currentActivities.get(evidenceKey(clan.clanTag, member.playerTag))?.updatedAt?.getTime() ?? -1) >= activityFence.getTime(),
+      ).length / clan.members.length >= minActivityCoverage,
+    ).map((clan) => normalizeTagLike(clan.clanTag)));
+    for (const row of playerActivityRows) {
+      if (!clansWithFreshActivity.has(normalizeTagLike(row.clanTag ?? ""))) continue;
+      const days = provenInactiveDays({ now, days: 6, lastSeenAt: row.lastSeenAt, observedAt: row.updatedAt });
+      if (days !== null) provenDaysByClanPlayer.set(evidenceKey(row.clanTag, row.tag), days);
+    }
+    const threeMissedWarKeys = new Set(inactiveWarRows?.results
+      .filter((row) => row.warsAvailable >= 3 && row.participationWars === 3 && row.missedWars === 3)
+      .map((row) => evidenceKey(row.clanTag, row.playerTag)) ?? []);
+    for (const row of playerLinks ?? []) {
       const playerTag = normalizeTagLike(row.playerTag);
       const discordUserId = String(row.discordUserId ?? "").trim();
       if (!playerTag || !discordUserId) continue;
@@ -409,7 +440,7 @@ export class CompoReplacementService {
         );
       }
     }
-    for (const row of inactiveWarRows.results ?? []) {
+    for (const row of inactiveWarRows?.results ?? []) {
       const playerTag = normalizeTagLike(row.playerTag);
       if (!playerTag || (row.missedWars ?? 0) <= 0) continue;
       missedWarsByPlayerTag.set(playerTag, Math.max(1, Math.trunc(row.missedWars ?? 0)));
@@ -423,7 +454,7 @@ export class CompoReplacementService {
       );
       for (const member of clan.members) {
         const playerTag = normalizeTagLike(member.playerTag);
-        if (!playerTag || !isPositiveWeight(member.resolvedWeight)) continue;
+        if (!playerTag || normalizeClanLeadershipRole(member.role) || !isPositiveWeight(member.resolvedWeight)) continue;
 
         const resolvedBucket = getCompoWarDisplayBucket(member.resolvedWeight);
         if (!resolvedBucket) continue;
@@ -439,7 +470,12 @@ export class CompoReplacementService {
         };
         const qualifiesBySignal =
           resolvedBucket === bucket && (reasons.filler || reasons.inactive || reasons.unlinked);
-        if (!qualifiesBySignal && !reasons.improves) continue;
+        // Ensure that overflow from the main view is also discoverable in the detailed explorer.
+        const incomingNative = nativePlacementBucket(placement.incomingBucket);
+        const actionableSeed = reasons.filler && swap && isStaffPlacementCandidateRole(member.role)
+          && incomingNative && eligibleFillerBucket(result, member.resolvedWeight, incomingNative)
+          && swap.proportionalGain >= 0;
+        if (!qualifiesBySignal && !reasons.improves && !actionableSeed) continue;
 
         const key = `${clan.clanTag}|${playerTag}`;
         if (uniqueByKey.has(key)) continue;
@@ -463,6 +499,18 @@ export class CompoReplacementService {
               }
             : null,
           reasons,
+          ...(input.includeShortlistEvidence ? {
+            shortlist: {
+              nonLeader: isStaffPlacementCandidateRole(member.role),
+              inactiveDays: provenDaysByClanPlayer.get(evidenceKey(clan.clanTag, playerTag)) ?? null,
+              noAttackWars: threeMissedWarKeys.has(evidenceKey(clan.clanTag, playerTag)),
+              // A clean absence is known unlinked; revoked or untrusted rows are not evidence.
+              knownUnlinked: playerLinks !== null && !linkByTag.has(playerTag),
+              linkKnown: playerLinks !== null && (!linkByTag.has(playerTag) || (
+                discordUserId !== null && ["verified", "trusted", "legacy"].includes(getPlayerLinkTrustTier(linkByTag.get(playerTag)!))
+              )),
+            },
+          } : {}),
         });
       }
     }
@@ -478,12 +526,13 @@ export class CompoReplacementService {
 
       await Promise.all(
         [...seedsByClan.entries()].map(async ([clanTag, seeds]) => {
-          const result = await this.violationHistoryService.getClanPlayerViolationCounts({
+          const result = await safeShortlistRead(this.violationHistoryService.getClanPlayerViolationCounts({
             guildId: input.guildId as string,
             clanTag,
             playerTags: seeds.map((seed) => seed.playerTag),
             period: "30d",
-          });
+          }), null);
+          if (!result) return;
           for (const seed of seeds) {
             const count = result.violationCountByPlayerTag.get(seed.playerTag) ?? 0;
             violationCountByCandidateKey.set(

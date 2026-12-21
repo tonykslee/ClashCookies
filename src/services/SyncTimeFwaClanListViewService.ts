@@ -12,7 +12,10 @@ import {
   isCompoActualStateProjectionComplete,
   projectCompoActualStateView,
 } from "../helper/compoActualStateView";
+import { formatFwaLineupSimilarity, scoreFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
+import { COMPO_ROSTER_SIZE, type CompoReferencePopulation } from "../helper/compoRosterScoring";
 import { prisma } from "../prisma";
+import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
 import { normalizeClanTag } from "./PlayerLinkService";
 import { FwaClanMembersSyncService } from "./fwa-feeds/FwaClanMembersSyncService";
 import {
@@ -59,11 +62,6 @@ function parseOptionalIsoDate(input: string | null | undefined): Date | null {
   if (!normalized) return null;
   const parsed = Date.parse(normalized);
   return Number.isFinite(parsed) ? new Date(parsed) : null;
-}
-
-function formatDeviationScore(value: number | null): string {
-  if (value === null) return "n/a";
-  return Number.isInteger(value) ? `${value}` : value.toFixed(1);
 }
 
 function normalizeLabelText(input: unknown): string | null {
@@ -162,49 +160,44 @@ function buildRefreshRow(input: {
 
 function buildReadinessRow(
   clan: CompoActualStateClanContext,
-  projection: ReturnType<typeof projectCompoActualStateView>,
+  projection: ReturnType<typeof projectCompoActualStateView> | undefined,
+  population: CompoReferencePopulation | null,
+  now: Date,
 ): string {
-  const deviationScore = projection.deviationScore ?? null;
-  const indicator = classifyFwaReadinessIndicator({
-    memberCount: clan.base.memberCount,
-    projection,
-  });
+  const indicator = projection
+    ? classifyFwaReadinessIndicator({ memberCount: clan.base.memberCount, projection })
+    : "⚠️";
   const label = buildReadinessLabel(clan);
   const link = buildClanProfileMarkdownLink(clan.clanName, clan.clanTag);
-  return `${indicator} | ${label} | ${link} | ${clan.base.memberCount}/50 | Dev ${formatDeviationScore(
-    deviationScore,
-  )}`;
+  const value = formatFwaLineupSimilarity(population ? scoreFwaLineupSimilarity(clan, population, now) : null);
+  return `${indicator} | ${label} | ${link} | ${clan.base.memberCount}/50 | ${value}`;
 }
 
 function buildReadinessDescription(
   context: CompoActualStateContext,
   projections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>,
+  population: CompoReferencePopulation | null,
+  now: Date,
 ): string {
-  if (context.clans.length === 0) {
-    return [
-      "No tracked clans are configured for DB-backed ACTUAL readiness.",
-    ].join("\n");
-  }
+  if (context.clans.length === 0) return "No tracked clans are configured for DB-backed ACTUAL readiness.";
 
   return [
-    ...context.clans.map((clan) => {
-      const projection = projections.get(clan.clanTag);
-      return projection ? buildReadinessRow(clan, projection) : `${buildReadinessLabel(clan)} | Dev n/a`;
-    }),
+    "**Similar FWA lineups** (last column; not match odds)",
+    ...context.clans.map((clan) => buildReadinessRow(clan, projections.get(clan.clanTag), population, now)),
     "",
-    "✅ = 50/50, complete data, Dev ≤ 20",
-    "⚠️ = Dev > 20 and ≤ 30, or roster/data is not ready",
-    "🆘 = Dev > 30",
+    "✅ = Ready · ⚠️ = Review readiness, roster or data · 🆘 = Needs adjustment",
   ].join("\n");
 }
 
 function buildReadinessEmbed(
   context: CompoActualStateContext,
   projections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>,
+  population: CompoReferencePopulation | null,
+  now: Date,
 ): EmbedBuilder {
   return new EmbedBuilder()
     .setTitle(`FWA Readiness (${context.clans.length})`)
-    .setDescription(buildReadinessDescription(context, projections))
+    .setDescription(buildReadinessDescription(context, projections, population, now))
     .setColor(0x57f287);
 }
 
@@ -390,8 +383,14 @@ async function renderReadinessPayload(input: {
 }): Promise<SyncReadinessMessagePayload> {
   const now = input.now ?? new Date();
   const context = await loadCompoActualStateContext(input.guildId ?? null);
-  const projections = await projectCompoActualStateReadiness(context);
-  const embed = buildReadinessEmbed(context, projections);
+  const hasCompleteLineup = context.clans.some((clan) =>
+    clan.base.rosterCoverage === "complete" && clan.members.length === COMPO_ROSTER_SIZE,
+  );
+  const [projections, reference] = await Promise.all([
+    projectCompoActualStateReadiness(context),
+    hasCompleteLineup ? new CompoOperationalReferenceService({ now: () => now }).load() : null,
+  ]);
+  const embed = buildReadinessEmbed(context, projections, reference?.status === "ELIGIBLE" ? reference.population : null, now);
   const trackedClanCount = context.clans.length;
 
   console.info(

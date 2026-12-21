@@ -30,15 +30,7 @@ import {
   type AccountDisplayRow,
 } from "../services/AccountDisplayService";
 import { toFailureTelemetry } from "../services/telemetry/ingest";
-import {
-  formatMembershipTenureLabel,
-  MEMBERSHIP_TENURE_LEGEND,
-  type MembershipTenureDisplayInput,
-} from "../helper/membershipTenure";
-import {
-  homeMembershipAnalyticsService,
-  type HomeMembershipAnalyticsResult,
-} from "../services/HomeMembershipAnalyticsService";
+import { HOME_VILLAGE_LEAGUE_TIER_RECORDS, normalizeHomeVillageLeagueMatchText } from "../services/HomeVillageLeagueTaxonomy";
 import { openSelfTodoFromAccounts } from "./Todo";
 
 type ClanGroup = {
@@ -69,7 +61,22 @@ const ACCOUNTS_DESCRIPTION_RESERVE = 100;
 const ACCOUNTS_USABLE_DESCRIPTION_LIMIT = ACCOUNTS_DESCRIPTION_LIMIT - ACCOUNTS_DESCRIPTION_RESERVE;
 const ACCOUNTS_TRUNCATION_LINE = "\u2026and more accounts not shown.";
 const ACCOUNTS_REFRESH_QUEUE_SOURCE = "accounts:list:refresh";
-const ACCOUNTS_TENURE_LEGEND = MEMBERSHIP_TENURE_LEGEND;
+const ACCOUNT_OBSERVATION_WINDOW_MS = 24 * 60 * 60 * 1000;
+const ACCOUNT_OBSERVATION_WARNING = "⚠️";
+const COMPETITIVE_RANK_BY_NAME = new Map(
+  HOME_VILLAGE_LEAGUE_TIER_RECORDS.map((record) => [normalizeHomeVillageLeagueMatchText(record.name), record.id]),
+);
+
+function competitiveSortRank(row: AccountDisplayRow): number {
+  if (row.competitive.status !== "current") return -1;
+  return COMPETITIVE_RANK_BY_NAME.get(normalizeHomeVillageLeagueMatchText(row.competitive.leagueName)) ?? -1;
+}
+
+function lacksRecentAccountObservation(row: AccountDisplayRow, nowMs: number): boolean {
+  const observedAt = row.observedAt?.clan?.getTime();
+  return observedAt == null || !Number.isFinite(observedAt) || observedAt > nowMs
+    || nowMs - observedAt >= ACCOUNT_OBSERVATION_WINDOW_MS;
+}
 
 type AccountsGuildMember = {
   joinedAt?: Date | null;
@@ -124,6 +131,7 @@ function buildAccountGroupBlockLines(
   townHallEmojiByLevel: AccountDisplayEmojiMap,
   view: AccountsView,
   competitiveBadges: CompetitiveLeagueBadgeMap,
+  nowMs: number,
 ): string[] {
   const lines: string[] = [
     `**${
@@ -137,7 +145,16 @@ function buildAccountGroupBlockLines(
 
   for (const entry of group.entries) {
     if (view === "overview") {
-      lines.push(buildAccountDisplayRowText(entry, townHallEmojiByLevel, { includeClanObservationAge: true }));
+      const competitive = entry.competitive;
+      const league = competitive.leagueName
+        ? competitive.status === "stale"
+          ? competitive.leagueName + " (stale)"
+          : formatCompetitiveLeagueBadge(competitive.leagueName, competitive.status === "current", competitiveBadges)
+        : null;
+      const warning = lacksRecentAccountObservation(entry, nowMs) ? ACCOUNT_OBSERVATION_WARNING : null;
+      const leading = [league, warning].filter(Boolean).join(" ");
+      const row = buildAccountDisplayRowText(entry, townHallEmojiByLevel);
+      lines.push(leading ? leading + " " + row : row);
       continue;
     }
     const playerName = sanitizeDisplayText(entry.name) || entry.tag;
@@ -149,9 +166,7 @@ function buildAccountGroupBlockLines(
       : `${competitive.trophies.toLocaleString("en-US")} trophies`;
     const freshness = competitive.status === "unavailable"
       ? "unavailable · "
-      : competitive.status === "stale"
-        ? `stale${competitive.observedAt ? ` (<t:${Math.floor(competitive.observedAt.getTime() / 1000)}:R>)` : ""} · `
-        : "";
+      : competitive.status === "stale" ? "stale · " : "";
     lines.push(`${formatAccountTownHall(entry, townHallEmojiByLevel)} [${playerName}](<https://link.clashofclans.com/en/?action=OpenPlayerProfile&tag=${encodedTag}>) \`${entry.tag}\` — ${freshness}${league} · ${trophies}`);
   }
 
@@ -366,7 +381,12 @@ function buildGroups(rows: AccountDisplayRow[]): ClanGroup[] {
     .map(([, value]) => value);
 
   for (const group of groups) {
-    group.entries.sort((a, b) => a.name.localeCompare(b.name));
+    group.entries.sort((a, b) =>
+      (b.weight ?? -1) - (a.weight ?? -1)
+      || competitiveSortRank(b) - competitiveSortRank(a)
+      || a.name.localeCompare(b.name)
+      || a.tag.localeCompare(b.tag),
+    );
   }
 
   return groups;
@@ -379,13 +399,14 @@ function buildPages(input: {
   headerLines: string[];
   view: AccountsView;
   competitiveBadges: CompetitiveLeagueBadgeMap;
+  nowMs: number;
 }): string[] {
-  const { groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view, competitiveBadges } = input;
+  const { groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view, competitiveBadges, nowMs } = input;
   const pages: string[] = [];
   let lines: string[] = [];
 
   for (const group of groups) {
-    const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel, view, competitiveBadges);
+    const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel, view, competitiveBadges, nowMs);
     const appended = appendBlockIfFits(lines, groupLines, linkedDiscordLine, headerLines);
     if (appended !== null) {
       lines = appended;
@@ -482,11 +503,14 @@ function buildEmbeds(
   const linkedDiscordLine = linkedDiscordUserId
     ? `Linked Discord: <@${linkedDiscordUserId}>`
     : null;
+  const nowMs = Date.now();
   const headerLines = [
-    `Alliance tenure: unavailable · Server member since: ${serverMemberSince}`,
-    ACCOUNTS_TENURE_LEGEND,
+    `Server member since: ${serverMemberSince}`,
+    ...(view === "overview" && rows.some((row) => lacksRecentAccountObservation(row, nowMs))
+      ? [`${ACCOUNT_OBSERVATION_WARNING} No confirmed account observation in the last 24h`]
+      : []),
   ];
-  const pages = buildPages({ groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view, competitiveBadges });
+  const pages = buildPages({ groups, townHallEmojiByLevel, linkedDiscordLine, headerLines, view, competitiveBadges, nowMs });
   return pages.map((description, index) =>
     new EmbedBuilder()
       .setTitle(`${view === "competitive" ? "Competitive Accounts" : "Accounts by Clan"} (${rows.length})`)
@@ -517,51 +541,6 @@ function formatServerMemberSince(member: AccountsGuildMember | null): string {
   const joinedAtMs = member?.joinedTimestamp ?? member?.joinedAt?.getTime() ?? null;
   if (joinedAtMs === null || !Number.isFinite(joinedAtMs) || joinedAtMs < 0) return "unavailable";
   return `<t:${Math.floor(joinedAtMs / 1000)}:R>`;
-}
-
-/** Purpose: keep account rows usable when persisted C/S/A analytics are unavailable or fail closed. */
-const UNAVAILABLE_TENURE: MembershipTenureDisplayInput = {
-  clanTenureSyncs: null,
-  clanTenureIsLowerBound: false,
-  clanStreakSyncs: null,
-  clanStreakIsLowerBound: false,
-  allianceStreakSyncs: null,
-  allianceStreakIsLowerBound: false,
-};
-
-/** Purpose: bulk-load persisted C/S/A analytics once and preserve the account list on lookup failure. */
-async function loadAccountTenureAnalytics(input: {
-  guildId: string;
-  playerTags: string[];
-}): Promise<HomeMembershipAnalyticsResult[]> {
-  try {
-    return await homeMembershipAnalyticsService.getAnalyticsForPlayers(input);
-  } catch (err) {
-    console.warn(
-      `[accounts] command=/accounts stage=tenure_lookup_failed guild=${input.guildId} tags=${input.playerTags.length} error=${formatError(err)}`,
-    );
-    return [];
-  }
-}
-
-/** Purpose: attach shared C/S/A formatting to existing account rows without changing row grouping or ordering. */
-async function buildAccountDisplayRowsWithTenure(input: {
-  guildId: string;
-  linkedNameByTag: Map<string, string>;
-  tags: string[];
-}): Promise<AccountDisplayRow[]> {
-  const [rows, analytics] = await Promise.all([
-    buildAccountDisplayRows({ ...input, includeObservations: true }),
-    loadAccountTenureAnalytics({ guildId: input.guildId, playerTags: input.tags }),
-  ]);
-  const analyticsByTag = new Map(analytics.map((result) => [normalizeTag(result.playerTag), result]));
-  return rows.map((row) => ({
-    ...row,
-    tenureLabel: formatMembershipTenureLabel(
-      analyticsByTag.get(row.tag) ?? UNAVAILABLE_TENURE,
-      { allUnavailablePresentation: "components" },
-    ),
-  }));
 }
 
 async function refreshAccountsPlayerCurrentData(input: {
@@ -708,7 +687,8 @@ export const Accounts: Command = {
     );
     const townHallEmojiByLevel = await resolveTownHallEmojiMap(client);
     const [rows, targetGuildMember] = await Promise.all([
-      buildAccountDisplayRowsWithTenure({
+      buildAccountDisplayRows({
+        includeObservations: true,
         guildId,
         linkedNameByTag,
         tags: uniqueTags,
@@ -717,7 +697,7 @@ export const Accounts: Command = {
     ]);
     const competitiveBadges = await resolveCompetitiveLeagueBadgeMap(client);
     let embedsByView = {
-      overview: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember)),
+      overview: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember), "overview", competitiveBadges),
       competitive: buildEmbeds(rows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(targetGuildMember), "competitive", competitiveBadges),
     };
     const prefix = `accounts:${interaction.id}`;
@@ -773,11 +753,11 @@ export const Accounts: Command = {
             cocService: cocService as never,
             onCommitted: async () => {
               const [freshRows, freshMember] = await Promise.all([
-                buildAccountDisplayRowsWithTenure({ guildId, linkedNameByTag, tags: uniqueTags }),
+                buildAccountDisplayRows({ includeObservations: true, guildId, linkedNameByTag, tags: uniqueTags }),
                 resolveTargetGuildMember(interaction, targetDiscordUserId),
               ]);
               const freshEmbedsByView = {
-                overview: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember)),
+                overview: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember), "overview", competitiveBadges),
                 competitive: buildEmbeds(freshRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(freshMember), "competitive", competitiveBadges),
               };
               rows.splice(0, rows.length, ...freshRows);
@@ -817,7 +797,8 @@ export const Accounts: Command = {
                 }),
             );
             const [refreshedRows, refreshedTargetGuildMember] = await Promise.all([
-              buildAccountDisplayRowsWithTenure({
+              buildAccountDisplayRows({
+                includeObservations: true,
                 guildId,
                 linkedNameByTag,
                 tags: uniqueTags,
@@ -825,7 +806,7 @@ export const Accounts: Command = {
               resolveTargetGuildMember(interaction, targetDiscordUserId),
             ]);
             const refreshedEmbedsByView = {
-              overview: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember)),
+              overview: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember), "overview", competitiveBadges),
               competitive: buildEmbeds(refreshedRows, townHallEmojiByLevel, linkedDiscordHeaderId, formatServerMemberSince(refreshedTargetGuildMember), "competitive", competitiveBadges),
             };
             rows.splice(0, rows.length, ...refreshedRows);

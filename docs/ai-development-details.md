@@ -38,6 +38,14 @@ Routine issue changes do not advance `dev`.
 - `scripts/lib/provider.sh` holds host-specific publication behavior. GitHub is selected automatically when `origin` points to GitHub and uses the authenticated `gh` CLI. GitLab remains selected automatically for GitLab URLs while recovery access is retained.
 - Existing clones must be migrated individually after their local and unpublished work is inventoried: keep GitLab as a fetch-only `gitlab` remote, set GitHub as `origin`, fetch GitHub `dev`, and update branch upstreams only after confirming their commits are preserved. Do not reset or force-push branches during provider cutover. GitHub is auto-detected from `origin`; no provider override is needed.
 
+### Merger handoff checkpoint
+
+At an integration checkpoint, record the spec/issue, target branch and verified base SHA, exact source PR numbers/head SHAs, integration PR/head SHA (if any), review and authorization state, combined checks or named blocking check/conflict, and next action. Use the integration PR for the batch manifest and GitHub for live state; do not maintain a second queue or backlog.
+
+A replacement merger reads GitHub before taking over: confirm the previous merger is no longer acting, reconcile actual open/merged states and current heads against the checkpoint, and find any outstanding integration PR or native auto-merge. Resume that candidate rather than creating a duplicate. Wait for provider notifications or use the existing one-time status check rule; do not poll CI. After landing an integration PR, verify each intended source is actually merged before reporting it.
+
+Use the existing publication helper for ordinary work and the [canonical integration workflow](ai-development-workflow.md#parallel-integration-and-merger-handoff) for related-ticket integration and exceptional batches. Neither changes branch protections, merge approval, or production authorization.
+
 ## 2A. Codex execution autonomy **within the owner's handoff boundaries**
 
 - **For ordinary features the owner's code-merge approval remains mandatory** as specified in the [canonical workflow](ai-development-workflow.md). "Codex-first" means Codex handles the scoped coding, tests, diagnostics and ordinary tooling on a branch it may create in an available slot, rather than ChatGPT implementing directly. Codex publishes through the step 4 command as part of the assigned task, including review corrections; this does **not** authorize ChatGPT to create feature PRs or Codex to merge or promote code. An explicit owner instruction may authorize an alternative execution mode.

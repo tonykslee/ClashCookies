@@ -245,6 +245,35 @@ function isValidPopulation(rosters: CompoReferencePopulation["rosters"], scheme:
   });
 }
 
+/** Same rank-aligned distance for advice and descriptive historical comparisons. */
+function meanRankWeightDifference(
+  sorted: ArrayLike<number>, from: number,
+  reference: ArrayLike<number>, offset: number, width: number,
+): number {
+  let total = 0;
+  for (let column = 0; column < width; column += 1) {
+    total += Math.abs(sorted[from + column]! - reference[offset + column]!);
+  }
+  return total / width;
+}
+
+/** Compare two complete supported lineups without treating a repeated catalog clan as a new reference clan. */
+export function compareCompleteCompoLineups(
+  left: readonly number[],
+  right: readonly number[],
+): { similar: boolean } | null {
+  const valid = (weights: readonly number[]) => weights.length === COMPO_ROSTER_SIZE
+    && weights.every((weight) => Number.isSafeInteger(weight) && weight > 0
+      && classifyCompoWeight(ACTIVE_COMPO_WEIGHT_SCHEME, weight) !== null);
+  if (!valid(left) || !valid(right)) return null;
+  const policy = COMPO_SIMILAR_CORE_POLICY;
+  const from = policy.fromRank - 1;
+  const distance = meanRankWeightDifference(
+    sortHeaviestFirst(left), from, sortHeaviestFirst(right), from, policy.toRank - from,
+  );
+  return { similar: distance <= policy.similarDistance };
+}
+
 /** Purpose: apply one change; null when it names an absent player or removes the same one twice. */
 function applyChange(
   members: readonly CompoScoringMember[],
@@ -359,12 +388,8 @@ export function createCompoRosterScorer(
     if (result) return result;
     let closeness = 0;
     let similarCount = 0;
-    for (let row = 0, offset = 0; row < references.length; row += 1) {
-      let total = 0;
-      for (let column = 0; column < width; column += 1, offset += 1) {
-        total += Math.abs(weights[from + column]! - core[offset]!);
-      }
-      const distance = total / width;
+    for (let row = 0, offset = 0; row < references.length; row += 1, offset += width) {
+      const distance = meanRankWeightDifference(weights, from, core, offset, width);
       if (distance <= policy.similarDistance) similarCount += 1;
       closeness += Math.exp(-0.5 * (distance / policy.closenessScale) ** 2);
     }

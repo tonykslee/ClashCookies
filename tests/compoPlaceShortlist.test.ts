@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import { buildActionableCompoPlaceFields } from "../src/helper/compoPlaceShortlist";
+import type { CompoPlacementClan } from "../src/helper/compoPlacement";
+
+const vacancy = (tag: string, current: number): Extract<CompoPlacementClan, { verdict: "fits" | "does_not_fit" }> => ({
+  clanTag: tag, clanName: tag, shortName: null, membership: "confirmed", memberCount: 49,
+  vacancyCount: 1, availability: "vacancy", basis: "evidence", unverifiedAbsentees: 0,
+  verdict: "fits", returners: null, baseline: null, swaps: [],
+  vacancy: { beforeScore: 0.5, afterScore: 0.5, retainedShare: 1 },
+  targetEvidence: { actual: { TH15: current }, target: { TH15: 3 } },
+});
+describe("the placement shortlist", () => {
+  it("keeps a verified vacancy at target and will not recommend one already one over target", () => {
+    const fields = buildActionableCompoPlaceFields({
+      clans: [{
+        ...vacancy("At target", 3), verdict: "does_not_fit",
+        vacancy: { beforeScore: 0.5, afterScore: 0.4, retainedShare: 0.8 },
+      }, vacancy("Over target", 4)], candidates: [],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.value).toContain("At target");
+    expect(fields[0]?.name).toBe("Best options");
+    expect(fields[0]?.value).toContain("4/3");
+    expect(fields[0]?.value).toContain("lower fit");
+    expect(fields[0]?.value).not.toContain("Over target");
+  });
+
+  it("does not relax conditional weights, unverified returners or stale membership", () => {
+    const fields = buildActionableCompoPlaceFields({
+      clans: [
+        { ...vacancy("Fallback weight", 3), basis: "conditional" },
+        { ...vacancy("Returners fill it", 3), returners: { count: 1, openSlotsAfterReturn: 0, fit: null } },
+        { ...vacancy("Stale roster", 3), membership: "stale" },
+      ],
+      candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields.find(({ name }) => name === "Best options")).toBeUndefined();
+    expect(fields[0]?.value.match(/fit unconfirmed/g)).toHaveLength(3);
+  });
+});
+import { filterAndSortCompoReplacementCandidates, type CompoReplacementCandidate } from "../src/services/CompoReplacementService";
+import { provenInactiveDays } from "../src/helper/inactivityDaysEvidence";
+
+function member(tag: string, values: {
+  clan?: string; role?: boolean; filler?: boolean; withWars?: boolean; days?: number;
+  violation?: number; unlinked?: boolean; linkKnown?: boolean; gain?: number; weight?: number;
+} = {}): CompoReplacementCandidate {
+  const gain = values.gain ?? 0.12;
+  return {
+    clanTag: values.clan ?? "Full", clanName: values.clan ?? "Full", playerTag: tag, playerName: `Account ${tag}`,
+    resolvedWeight: values.weight ?? 145000, resolvedBucket: "TH15", discordUserId: null, discordMention: null,
+    inactiveLabel: null, lastSeenDays: null, missedWars: null, rushed: false, violationCount30d: values.violation ?? 0,
+    compositionEffect: { gain, similarCountDelta: 1, conditional: false },
+    reasons: { filler: values.filler ?? false, inactive: false, unlinked: values.unlinked ?? false, improves: gain > 0 },
+    shortlist: {
+      nonLeader: values.role ?? true, inactiveDays: values.days ?? null, noAttackWars: values.withWars ?? false,
+      knownUnlinked: values.unlinked ?? false, linkKnown: values.linkKnown ?? true,
+    },
+  };
+}
+
+function full(tag: string, players: CompoReplacementCandidate[]): CompoPlacementClan {
+  return {
+    clanTag: tag, clanName: tag, shortName: null, membership: "confirmed", memberCount: 50, vacancyCount: 0,
+    availability: "replacement", basis: "evidence", unverifiedAbsentees: 0, verdict: "fits",
+    baseline: { score: 0.5, similarCount: 20, referenceCount: 100 }, returners: null, vacancy: null,
+    targetEvidence: { actual: { TH15: 3, TH16: 10 }, target: { TH15: 3, TH16: 9 } },
+    swaps: players.map((p) => ({
+      removePlayerTag: p.playerTag, removeWeight: p.resolvedWeight, removeWeightSource: "evidence",
+      score: 0.5 + p.compositionEffect!.gain, similarCountDelta: 1,
+      proportionalGain: p.compositionEffect!.gain, beneficial: p.compositionEffect!.gain > 0,
+    })),
+  };
+}
+
+it("shows tied real filler identities privately, skips leaders and worsening swaps, and orders signal tiers before gain", () => {
+  const fillers = [
+    member("#P002", { clan: "Fillers", filler: true, gain: 0 }),
+    member("#P008", { clan: "Fillers", filler: true, gain: 0, weight: 155000 }),
+    member("#P009", { clan: "Fillers", filler: true, gain: -0.01 }),
+    member("#P022", { clan: "Fillers", filler: true, role: false, gain: 1 }),
+  ];
+  const inactive = member("#Q002", { clan: "Inactive", withWars: true, gain: 0.02 });
+  const violation = member("#Q008", { clan: "Violation", violation: 2, gain: 0.40 });
+  const compo = member("#Q009", { clan: "Composition", gain: 0.50 });
+  const unlinked = member("#Q022", { clan: "Unlinked", unlinked: true, gain: 0.60 });
+  const unknown = member("#Q088", { clan: "Unknown", unlinked: true, linkKnown: false, gain: 1 });
+  const inputs = {
+    clans: [vacancy("Open", 3), full("Unknown", [unknown]), full("Unlinked", [unlinked]), full("Composition", [compo]),
+      full("Violation", [violation]), full("Inactive", [inactive]), full("Fillers", fillers)],
+    candidates: [inactive, violation, compo, unlinked, unknown, ...fillers],
+    incomingBucket: "TH15", labels: new Map(),
+  };
+  const main = buildActionableCompoPlaceFields({ ...inputs, allowNames: true })[0]?.value ?? "";
+  expect(main.split("\n").map((line) => line.match(/\*\*([^*]+)\*\*/)?.[1])).toEqual([
+    "Open", "Fillers", "Fillers", "Inactive", "Violation", "Composition",
+  ]);
+  expect(main).toContain("`#P002`");
+  expect(main).toContain("`#P008`");
+  expect(main).toContain("same-band filler");
+  expect(main).toContain("overfull-band filler");
+  expect(main).toContain("no attacks in 3 wars");
+  expect(main).toContain("2 confirmed violations/30d");
+  expect(main).not.toMatch(/#P009|#P022|#Q088/);
+  const publicView = buildActionableCompoPlaceFields({ ...inputs, allowNames: false })[0]?.value ?? "";
+  expect(publicView).not.toMatch(/Account|#P008|no attacks|violation.*30d/);
+});
+
+it("treats only a strict six-day-old last seen with fresh observations as inactivity", () => {
+  const now = Date.UTC(2026, 11, 22);
+  const day = 86_400_000;
+  const lastSeen = (elapsed: number, age: Date | null = new Date(now)) => provenInactiveDays({
+    now, days: 6, lastSeenAt: new Date(now - elapsed), observedAt: age,
+  });
+  expect(lastSeen(6 * day)).toBeNull();
+  expect(lastSeen(6 * day + 1)).toBe(6);
+  expect(lastSeen(7 * day, new Date(now - day))).toBeNull();
+  expect(lastSeen(7 * day, null)).toBeNull();
+});
+
+
+it("uses plain fit language and tells staff where all hidden tied names are listed", () => {
+  const candidates = ["#P002", "#P008", "#P009", "#P022"].map((tag) => member(tag, { gain: 0.067 }));
+  const fields = buildActionableCompoPlaceFields({ clans: [full("Full", candidates)], candidates,
+    incomingBucket: "TH15", labels: new Map(), allowNames: true });
+  expect(fields[0]?.value).toContain("improves fit");
+  expect(fields[0]?.value).not.toMatch(/score|0.067/);
+  expect(fields[0]?.value).toContain("Show replacements");
+  expect(fields[0]?.value).toContain("All");
+  expect(fields[0]?.value).not.toContain("#P022");
+  expect(filterAndSortCompoReplacementCandidates({ candidates, filter: { view: "all" } }).candidates)
+    .toHaveLength(4);
+});

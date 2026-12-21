@@ -14,6 +14,7 @@ import { Command } from "../Command";
 import { prisma } from "../prisma";
 import { CoCService } from "../services/CoCService";
 import { InactiveWarService, type InactiveWarSummary } from "../services/InactiveWarService";
+import { inactivityDaysCutoff, inactivityFreshObservationCutoff, inactivityObservationSettings } from "../helper/inactivityDaysEvidence";
 import { formatError } from "../helper/formatError";
 import { formatClanBadgeEmoji } from "../helper/clanBadgeEmoji";
 import {
@@ -31,7 +32,6 @@ import { normalizePlayerTag } from "../services/PlayerLinkService";
 import { resolveLinkListDisplayWeightsByPlayerTags } from "../services/LinkListWeightService";
 
 const DEFAULT_STALE_HOURS = 6;
-const DEFAULT_MIN_COVERAGE = 0.8;
 const MAX_LINES_PER_PAGE = 24;
 const MAX_DESCRIPTION_LENGTH = 3900;
 type InactiveDisplayMode = "tag" | "weight";
@@ -592,7 +592,7 @@ async function fetchInactiveDaysEntries(
   if (!interaction.guildId) {
     throw new Error("This command can only be used in a server.");
   }
-  const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  const cutoff = inactivityDaysCutoff(Date.now(), days);
   const roster = await loadInactiveCurrentMembershipSnapshot(clanTag);
 
   if (roster.trackedTags.length === 0) {
@@ -656,11 +656,9 @@ async function fetchInactiveDaysEntries(
     _count: { tag: true },
   });
 
-  const staleHoursRaw = Number(process.env.INACTIVE_STALE_HOURS ?? DEFAULT_STALE_HOURS);
-  const staleHours =
-    Number.isFinite(staleHoursRaw) && staleHoursRaw > 0 ? staleHoursRaw : DEFAULT_STALE_HOURS;
+  const { staleHours, minCoverage } = inactivityObservationSettings();
   const latestObservedAt = activitySnapshot._max.updatedAt ?? null;
-  const staleCutoff = new Date(Date.now() - staleHours * 60 * 60 * 1000);
+  const staleCutoff = inactivityFreshObservationCutoff(Date.now(), staleHours);
   if (!latestObservedAt || latestObservedAt < staleCutoff) {
     return {
       entries: [],
@@ -684,13 +682,6 @@ async function fetchInactiveDaysEntries(
     },
   });
 
-  const minCoverageRaw = Number(
-    process.env.INACTIVE_MIN_OBSERVATION_COVERAGE ?? DEFAULT_MIN_COVERAGE
-  );
-  const minCoverage =
-    Number.isFinite(minCoverageRaw) && minCoverageRaw > 0 && minCoverageRaw <= 1
-      ? minCoverageRaw
-      : DEFAULT_MIN_COVERAGE;
   const currentMemberCount = [...roster.currentMemberPlayerTagsByClanTag.values()].reduce(
     (total, set) => total + set.size,
     0,
