@@ -3544,3 +3544,58 @@ model PlayerLinkOwnershipEpoch {
   validFrom          DateTime
   gapStartsAt        DateTime?
 }
+
+enum BaseContestEntryStatus {
+  PENDING
+  PUBLISHED
+}
+
+/// An organizer-configured FWA base-building contest in one guild. The row is the serialization point for
+/// entry limits, sequence numbers and the submission deadline (locked FOR UPDATE by every write).
+model BaseContestEvent {
+  id                     String             @id @default(cuid())
+  guildId                String
+  name                   String
+  forumChannelId         String
+  submissionDeadline     DateTime
+  createdByDiscordUserId String
+  entryCounter           Int                @default(0)
+  maxEntriesPerMember    Int                @default(3)
+  eligibleRoleId         String?
+  createdAt              DateTime           @default(now())
+  updatedAt              DateTime           @updatedAt
+  entries                BaseContestEntry[]
+
+  @@unique([guildId, name])
+}
+
+/// One original TH11+ contest entry. The screenshot is re-uploaded into the bot-authored forum starter message;
+/// Discord CDN URLs are never persisted (they expire), only message identity plus a content hash.
+model BaseContestEntry {
+  id                 String                 @id @default(cuid())
+  eventId            String
+  sequence           Int
+  ownerDiscordUserId String
+  title              String
+  layoutLink         String
+  layoutId           String
+  townHall           Int
+  imageFilename      String
+  imageContentType   String?
+  imageBytes         Int
+  imageSha256        String
+  status             BaseContestEntryStatus @default(PENDING)
+  threadId           String?                @unique
+  starterMessageId   String?
+  claimToken         String?
+  claimedAt          DateTime?
+  version            Int                    @default(1)
+  syncedVersion      Int                    @default(0)
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([eventId, sequence])
+  @@unique([eventId, layoutId])
+  @@index([eventId, ownerDiscordUserId])
+}
