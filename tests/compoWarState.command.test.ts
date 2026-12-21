@@ -119,7 +119,8 @@ describe("/compo state mode:war DB cutover", () => {
           ["Clan", "Total", "Missing", "Players", "TH18", "TH17", "TH16", "TH15", "TH14", "<=TH13"],
           ["Alpha Clan", "1,500,000", "0", "50", "0", "0", "0", "0", "0", "0"],
         ],
-        contentLines: ["RAW Data last refreshed: <t:1775817600:F>"],
+        contentLines: ["Legacy notes not displayed"],
+        mobile: { refreshed: "refreshed <t:1775817600:F>", imageKey: "? = unavailable", unproven: [false] },
         trackedClanTags: ["#AAA111"],
         renderableClanTags: ["#AAA111"],
         view: "auto",
@@ -137,7 +138,7 @@ describe("/compo state mode:war DB cutover", () => {
     expect(getSheetSpy).not.toHaveBeenCalled();
     expect(readSheetSpy).not.toHaveBeenCalled();
     const payload = interaction.editReply.mock.calls.at(-1)?.[0];
-    expect(String(payload?.content ?? "")).toContain("RAW Data last refreshed:");
+    expect(String(payload?.content ?? "")).toBe("refreshed <t:1775817600:F>");
     expect(Array.isArray(payload?.files)).toBe(true);
     expect(getComponentCustomIds(payload)).toEqual(
       expect.arrayContaining([

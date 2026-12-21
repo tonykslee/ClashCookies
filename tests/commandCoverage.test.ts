@@ -394,8 +394,8 @@ describe("command coverage", () => {
     const compoHelpText = helpEmbedText("compo");
     expect(compoHelpText).toContain("visibility:private|public");
     expect(compoHelpText).toContain("shared five-minute cooldown");
-    expect(compoHelpText).toContain("short evidence summary");
-    expect(compoHelpText).toContain("stacks metrics vertically with two clans side by side");
+    expect(compoHelpText).toContain("only the refresh timestamp outside it");
+    expect(compoHelpText).toContain("metrics down and all clans in one abbreviated header row");
     expect(compoHelpText).toContain("Resolved Total appears only in Raw Data");
   });
 

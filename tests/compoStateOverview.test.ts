@@ -1,4 +1,4 @@
-import { buildCompoStateMobilePanels, wrapCompoStateMobileCell } from "../src/helper/compoStateMobileTable";
+import { buildCompoStateMobileTable } from "../src/helper/compoStateMobileTable";
 import { describe, expect, it } from "vitest";
 import {
   buildActualStateOverviewLines,
@@ -155,57 +155,63 @@ describe("ACTUAL Auto-Detect Band mobile table", () => {
     ["Alpha ExtremelyLongUnbrokenTitle ~", "7,111,122", "7,150,000", "0", "0", "50", "1", "-2", "5"],
     ["Bravo", "7,111,123", "7,190,000", "3", "2", "47", "?", "2", "-1"],
   ];
-  const lines = ["ACTUAL · Auto-Detect Band", "48 members · 2 open", "Provisional native reference (informational)"];
-  const oldLines = [...lines, "Long old clan-by-clan explanation"];
+  const oldLines = ["Old view summary", "Long old clan-by-clan explanation"];
+  const mobile = { refreshed: "refreshed <t:1:F>", imageKey: "? = unavailable / ~ = estimated reference" };
   const pngInfo = (data: Buffer) => ({ width: data.readUInt32BE(16), height: data.readUInt32BE(20) });
 
-  it("pairs two clans per panel without clipping values, and does not repeat the resolved total", () => {
-    const panels = buildCompoStateMobilePanels(rows, ["Current", "Stale", "Unknown"]);
-    expect(panels).toEqual([
-      [
-        ["Metric", "Rocky Road", "Alpha ExtremelyLongUnbrokenTitle ~"],
-        ["Coverage", "Current", "Stale"], ["Plan Wt", "7,100,000", "7,150,000"], ["Missing", "2", "0"],
-        ["Deferred", "1", "0"], ["Players", "48", "50"], ["TH19", "?", "1"], ["TH18", "3", "-2"], ["<=TH13", "-2", "5"],
-      ], [
-        ["Metric", "Bravo"], ["Coverage", "Unknown"], ["Plan Wt", "7,190,000"], ["Missing", "3"],
-        ["Deferred", "2"], ["Players", "47"], ["TH19", "?"], ["TH18", "2"], ["<=TH13", "-1"],
-      ],
+  it("transposes all clan headers in one row, compacts weights, and hides duplicate totals and coverage", () => {
+    expect(buildCompoStateMobileTable(rows)).toEqual([
+      ["Metric", "RR", "AE~", "BRAV"],
+      ["Plan Wt", "7.1m", "7.15m", "7.19m"],
+      ["Missing", "2", "0", "3"],
+      ["Deferred", "1", "0", "2"],
+      ["Players", "48", "50", "47"],
+      ["TH19", "?", "1", "?"],
+      ["TH18", "3", "-2", "2"],
+      ["<=TH13", "-2", "5", "-1"],
     ]);
-    const wrapped = wrapCompoStateMobileCell("Alpha ExtremelyLongUnbrokenTitle ~");
-    expect(wrapped.every((line) => line.length <= 9)).toBe(true);
-    expect(wrapped.join("").replace(/\s/g, "")).toEqual("AlphaExtremelyLongUnbrokenTitle~");
   });
 
-  it("draws compact portrait panels and retains Raw and WAR's original fields and text", () => {
-    const mobile = { contentLines: lines, coverage: ["Current", "Stale", "Unknown"] };
+  it("uses collision-safe abbreviations without image assets and preserves WARN markers", () => {
+    const names = ["Red Oaks", "Red Owls", "Red Oaks ~", "??", "Clan", "Déjà Vu"];
+    const data = [rows[0]!, ...names.map((name) => [name, "-", "?", "?", "?", "?", "?", "?", "?"])];
+    const result = buildCompoStateMobileTable(data);
+    expect(result[0]).toEqual(["Metric", "RO", "RO2", "RO3~", "CLAN", "CLA2", "DV"]);
+    expect(result[1]).toEqual(["Plan Wt", "?", "?", "?", "?", "?", "?"]);
+    const uncertain = buildCompoStateMobileTable(rows, [false, true, false]);
+    expect(uncertain.slice(1).every((row) => row[2] === "?")).toBe(true);
+  });
+
+  it("renders one image with only the timestamp outside; Raw and WAR keep their existing text", () => {
     const auto = buildCompoStatePayloadFromRowsForTest({ mode: "actual", actualView: "auto", stateRows: rows, contentLines: oldLines, mobile });
     const raw = buildCompoStatePayloadFromRowsForTest({ mode: "actual", actualView: "raw", stateRows: rows, contentLines: oldLines });
     const war = buildCompoStatePayloadFromRowsForTest({ mode: "war", stateRows: rows, contentLines: oldLines });
-    expect(auto.content).toBe(lines.join("\n"));
+    expect(auto.content).toBe(mobile.refreshed);
     expect(auto.files?.map((file) => file.name)).toEqual(["compo-state-actual.png"]);
-    const size = pngInfo(auto.files![0]!.attachment);
-    expect(size.width).toBeLessThanOrEqual(380);
-    expect(size.height).toBeGreaterThan(size.width);
     expect(raw.content).toBe(oldLines.join("\n"));
     expect(war.content).toBe(oldLines.join("\n"));
+    const size = pngInfo(auto.files![0]!.attachment);
     expect(pngInfo(raw.files![0]!.attachment).width).toBeGreaterThan(size.width);
     expect(pngInfo(war.files![0]!.attachment).width).toBeGreaterThan(size.width);
   });
 
-  it("supports one clan and fits unusually large alliances within the Discord attachment limit", () => {
-    const solo = buildCompoStatePayloadFromRowsForTest({
-      mode: "actual", actualView: "auto", stateRows: rows.slice(0, 2), contentLines: lines,
+  it("handles one or many clans without panel splits, duplicate headers or overflow files", () => {
+    const makeRows = (n: number) => [rows[0]!, ...Array.from({ length: n }, (_, i) => [`Clan Name ${i + 1}`, ...rows[1]!.slice(1)])];
+    const render = (data: string[][]) => buildCompoStatePayloadFromRowsForTest({
+      mode: "actual", actualView: "auto", stateRows: data, contentLines: ["x".repeat(2100)], mobile,
     });
-    expect(solo.files).toHaveLength(1);
-    expect(pngInfo(solo.files![0]!.attachment).width).toBeLessThan(300);
-
-    const manyRows = [rows[0]!, ...Array.from({ length: 59 }, (_, i) => [`Clan Number ${i + 1}`, ...rows[1]!.slice(1)])];
-    const large = buildCompoStatePayloadFromRowsForTest({ mode: "actual", actualView: "auto", stateRows: manyRows, contentLines: lines });
-    expect(large.files).toHaveLength(10);
-    expect(large.content).toContain("Full clan table attached.");
-    const notes = large.files!.at(-1)!;
-    expect(notes.name).toBe("compo-state-actual-notes.txt");
-    expect(notes.attachment.toString()).toContain("Clan Number 59");
-    expect(notes.attachment.toString()).not.toContain("Resolved Total");
+    const solo = render(makeRows(1));
+    const larger = render(makeRows(59));
+    expect(larger.content).toBe(mobile.refreshed);
+    expect(larger.files).toHaveLength(1);
+    expect(larger.files![0]!.attachment.length).toBeLessThan(8 * 1024 * 1024);
+    const table = buildCompoStateMobileTable(makeRows(59));
+    expect(table).toHaveLength(8);
+    expect(table.every((row) => row.length === 60)).toBe(true);
+    expect(new Set(table[0]).size).toBe(60);
+    const size = pngInfo(larger.files![0]!.attachment);
+    const small = pngInfo(solo.files![0]!.attachment);
+    expect(size.width).toBeGreaterThan(small.width);
+    expect(size.height).toBeLessThanOrEqual(small.height);
   });
 });

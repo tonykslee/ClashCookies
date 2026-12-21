@@ -187,7 +187,7 @@ export type CompoActualStateReadResult = {
   stateRows: string[][] | null;
   contentLines: string[];
   imageNotice?: string | null;
-  mobile?: { contentLines: string[]; coverage: string[] };
+  mobile?: { refreshed: string; imageKey: string; unproven: boolean[] };
   trackedClanTags: string[];
   renderableClanTags: string[];
   view: CompoActualStateView;
@@ -1481,29 +1481,15 @@ export class CompoActualStateService {
           unsupportedTh19Comparisons.length,
         );
 
-    const boards = overviewClans.filter((clan) => clan.provenMemberCount !== null);
-    const members = boards.reduce((sum, clan) => sum + clan.provenMemberCount!, 0);
-    const openSlots = boards.reduce((sum, clan) => sum + Math.max(0, 50 - clan.provenMemberCount!), 0);
-    const proof = boards.length === overviewClans.length ? "" : ` (confirmed ${boards.length}/${overviewClans.length})`;
-    const unresolved = boards.reduce((sum, clan) => sum + clan.unresolvedWeights + clan.unclassifiedWeights, 0);
-    const fallback = boards.reduce((sum, clan) => sum + clan.fallbackWeights, 0);
-    const reference = displayNativeComparison
-      ? "Provisional native reference (informational)"
-      : referenceMode === "historical" ? "Historical legacy-v1 reference (informational)"
-        : referenceMode === "current" ? "Validated current reference" : "Reference unavailable";
-    const coverageLabels: Record<string, string> = {
-      stale: "Stale", partial: "Partial", contradictory: "Conflict", unavailable: "Unknown",
-    };
     const mobile = view === "auto" ? {
-      coverage: overviewClans.map((clan) => clan.coverageNote === null ? "Current" : coverageLabels[clan.coverageNote] ?? "Unknown"),
-      contentLines: [
-        `**ACTUAL · Auto-Detect Band** · ${buildRefreshTimestamp(context.latestSourceSyncedAt)}`,
-        boards.length > 0
-          ? `${members} members · ${openSlots} open${proof}${unresolved ? ` · ${unresolved} weight gaps` : ""}${fallback ? ` · ${fallback} fallback weights` : ""}`
-          : "Members and open slots unknown · no confirmed rosters",
-        `${reference} · TH rows show deltas${includeTh19 && !displayNativeComparison ? " except TH19 (observed count)" : ""} · ? = unavailable${estimateLegend ? " · ~ = estimated reference" : ""}`,
-        "Plan Wt = projected 50-player weight · Missing = unresolved weights/open slots",
-      ],
+      refreshed: buildRefreshTimestamp(context.latestSourceSyncedAt),
+      unproven: overviewClans.map((clan) => clan.provenMemberCount === null),
+      imageKey: [
+        "? = unavailable",
+        ...(estimateLegend ? ["~ = estimated reference"] : []),
+        ...(displayNativeComparison ? ["provisional reference"] : referenceMode === "historical" ? ["historical reference"] : []),
+        ...(includeTh19 && !displayNativeComparison ? ["TH19 = count"] : []),
+      ].join(" / "),
     } : undefined;
 
     return {
@@ -1557,7 +1543,7 @@ export class CompoActualStateService {
 
       const next = await this.readState(guildId, options);
       if (failures.size > 0) {
-        next.mobile?.contentLines.push(`Refresh incomplete: ${failures.size} clan${failures.size === 1 ? "" : "s"} may be stale.`);
+        if (next.mobile) next.mobile.imageKey += " / partial refresh";
         next.contentLines = [
           ...next.contentLines,
           `Refresh warnings: ACTUAL data may be stale for ${[...failures]

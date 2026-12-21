@@ -35,7 +35,7 @@ describe("/compo state visibility", () => {
         ["Alpha", "1,500,000", "1,600,000", "0", "0", "50", "0", "0", "0", "0", "0", "0"],
       ],
       contentLines: ["ACTUAL · View: **Auto-Detect Band** · refreshed <t:1:F>"],
-      mobile: { contentLines: ["ACTUAL · Auto-Detect Band", "50 members · 0 open", "Reference unavailable · ? = unavailable"], coverage: ["Current"] },
+      mobile: { refreshed: "refreshed <t:1:F>", imageKey: "? = unavailable", unproven: [false] },
       trackedClanTags: ["#AAA111"],
       renderableClanTags: ["#AAA111"],
       view: "auto",
@@ -54,12 +54,12 @@ describe("/compo state visibility", () => {
     expect(interaction.editReply).toHaveBeenCalled();
   });
 
-  it("returns the transposed Auto image with compact notes through the Discord command", async () => {
+  it("returns the transposed Auto image with only the timestamp outside it through the Discord command", async () => {
     const interaction = makeInteraction(null);
     await Compo.run({} as any, interaction, {} as any);
     const payload = interaction.editReply.mock.calls[0][0];
     const table = payload.files[0].attachment as Buffer;
-    expect(payload.content).toBe("ACTUAL · Auto-Detect Band\n50 members · 0 open\nReference unavailable · ? = unavailable");
+    expect(payload.content).toBe("refreshed <t:1:F>");
     expect(payload.files).toHaveLength(1);
     expect(table.readUInt32BE(16)).toBeLessThan(300);
     expect(table.readUInt32BE(20)).toBeGreaterThan(table.readUInt32BE(16));

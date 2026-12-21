@@ -1,7 +1,5 @@
 import {
-  buildCompoStateMobilePanels,
-  formatCompoStateMobileTableNotes,
-  wrapCompoStateMobileCell,
+  buildCompoStateMobileTable,
 } from "../helper/compoStateMobileTable";
 
 import {
@@ -1637,39 +1635,20 @@ function buildCompoStateOverflowContent(contentLines: readonly string[]): string
     : "Alliance state rendered in the table attachment; full state notes are attached.";
 }
 
-const COMPO_MOBILE_PANELS_PER_IMAGE = 3;
-const COMPO_MOBILE_MAX_IMAGES = 9;
+type CompoStateAutoRenderInfo = { refreshed: string; imageKey: string; unproven?: boolean[] };
 
 function buildMobileCompoStatePayload(input: {
   stateRows: string[][];
-  contentLines: string[];
-  mobile?: { contentLines: string[]; coverage: string[] };
+  mobile?: CompoStateAutoRenderInfo;
 }): CompoRenderPayload {
-  const panels = buildCompoStateMobilePanels(input.stateRows, input.mobile?.coverage);
-  const maxPanels = COMPO_MOBILE_MAX_IMAGES * COMPO_MOBILE_PANELS_PER_IMAGE;
-  const images = panels.slice(0, maxPanels);
-  const contentLines = input.mobile?.contentLines ?? input.contentLines.slice(0, 1);
-  const overflow = panels.length > images.length || input.contentLines.join("\n").length > DISCORD_CONTENT_LIMIT;
-  const files: NonNullable<CompoRenderPayload["files"]> = [];
-  for (let start = 0; start < images.length; start += COMPO_MOBILE_PANELS_PER_IMAGE) {
-    const page = Math.floor(start / COMPO_MOBILE_PANELS_PER_IMAGE) + 1;
-    files.push({
-      attachment: renderMobileCompoStatePng(images.slice(start, start + COMPO_MOBILE_PANELS_PER_IMAGE)),
-      name: page === 1 ? "compo-state-actual.png" : `compo-state-actual-${page}.png`,
-    });
-  }
-  if (overflow) {
-    files.push({
-      attachment: Buffer.from([
-        input.contentLines.join("\n"),
-        ...(panels.length > images.length ? [formatCompoStateMobileTableNotes(panels)] : []),
-      ].join("\n\n"), "utf8"),
-      name: "compo-state-actual-notes.txt",
-    });
-  }
-  const extra = panels.length > images.length
-    ? ["Full clan table attached."] : overflow ? ["Full state notes attached."] : [];
-  return { content: [...contentLines, ...extra].join("\n"), files };
+  const table = buildCompoStateMobileTable(input.stateRows, input.mobile?.unproven);
+  return {
+    content: input.mobile?.refreshed ?? "refreshed (not available)",
+    files: [{
+      attachment: renderStatePng("", table, input.mobile?.imageKey, true),
+      name: "compo-state-actual.png",
+    }],
+  };
 }
 
 function buildCompoStatePayloadFromRows(input: {
@@ -1679,7 +1658,7 @@ function buildCompoStatePayloadFromRows(input: {
   imageNotice?: string | null;
   titleLabel?: string;
   actualView?: CompoActualStateView;
-  mobile?: { contentLines: string[]; coverage: string[] };
+  mobile?: CompoStateAutoRenderInfo;
 }): CompoRenderPayload {
   if (input.mode === "actual" && input.actualView === "auto") return buildMobileCompoStatePayload(input);
   const title = input.titleLabel
@@ -1932,7 +1911,7 @@ function renderStatePng(
 ): Buffer {
   const { PNG } = require("pngjs");
   const tableRows = rows.length > 0 ? rows : [["(NO DATA)"]];
-  const lines = tableRows.map((row) => row.map((cell) => mobile ? wrapCompoStateMobileCell(cell) : [cell]));
+  const lines = tableRows.map((row) => row.map((cell) => [cell]));
   const colCount = Math.max(...tableRows.map((row) => row.length), 1);
   const widths = Array.from({ length: colCount }, (_, col) =>
     Math.min(
@@ -1952,12 +1931,24 @@ function renderStatePng(
   const tableHeight = rowHeights.reduce((sum, height) => sum + height, 0);
   const titleHeight = mobile ? (titleText ? glyphH + 12 : 0) : glyphH + 26;
   const notice = noticeText ? toGlyphSafeText(noticeText) : "";
-  const noticeHeight = notice ? glyphH + 18 : 0;
   const margin = mobile ? 9 : 20;
 
   const colPixelWidths = widths.map((w) => w * charPx + cellPadX * 2);
   const tableWidth = colPixelWidths.reduce((a, b) => a + b, 0);
-  const noticeWidth = notice.length * charPx + margin * 2;
+  const noticeLines: string[] = [];
+  if (notice && mobile) {
+    const maxChars = Math.max(1, Math.floor(tableWidth / charPx));
+    let pending = notice;
+    while (pending.length > maxChars) {
+      const space = pending.lastIndexOf(" ", maxChars);
+      const cut = space > 0 ? space : maxChars;
+      noticeLines.push(pending.slice(0, cut));
+      pending = pending.slice(cut).trimStart();
+    }
+    if (pending) noticeLines.push(pending);
+  } else if (notice) noticeLines.push(notice);
+  const noticeHeight = noticeLines.length > 0 ? (mobile ? noticeLines.length * (glyphH + 4) + 7 : glyphH + 18) : 0;
+  const noticeWidth = Math.max(0, ...noticeLines.map((line) => line.length)) * charPx + margin * 2;
   const safeTitleWidth = mobile ? titleText.length * charPx + margin * 2 : 0;
   const width = Math.max(margin * 2 + tableWidth, noticeWidth, safeTitleWidth);
   const height = margin * 2 + titleHeight + noticeHeight + tableHeight + (mobile ? 1 : 0);
@@ -1990,7 +1981,9 @@ function renderStatePng(
     ch: string,
     rgb: [number, number, number],
   ) => {
-    const glyph = GLYPHS[ch] ?? GLYPHS["?"];
+    const glyph = ch === "m" ? ["00000", "00000", "11010", "10101", "10101", "10101", "10101"]
+      : ch === "k" ? ["10000", "10000", "10010", "10100", "11000", "10100", "10010"]
+      : GLYPHS[ch] ?? GLYPHS["?"];
     for (let gy = 0; gy < glyph.length; gy += 1) {
       for (let gx = 0; gx < glyph[gy].length; gx += 1) {
         if (glyph[gy][gx] !== "1") continue;
@@ -2004,7 +1997,8 @@ function renderStatePng(
     text: string,
     rgb: [number, number, number],
   ) => {
-    const glyphSafe = toGlyphSafeText(text);
+    const safe = toGlyphSafeText(text);
+    const glyphSafe = mobile && /^\d[\d.]*[mk]$/.test(text) ? safe.slice(0, -1) + text.slice(-1) : safe;
     for (let i = 0; i < glyphSafe.length; i += 1) {
       drawChar(x + i * charPx, y, glyphSafe[i], rgb);
     }
@@ -2019,9 +2013,7 @@ function renderStatePng(
   const noticeColor = hexToRgb("#ffcf8a");
   fillRect(0, 0, width, height, bg);
   drawText(margin, margin + 2, titleText, title);
-  if (notice) {
-    drawText(margin, margin + titleHeight + 2, notice, noticeColor);
-  }
+  noticeLines.forEach((line, index) => drawText(margin, margin + titleHeight + 2 + index * (glyphH + 4), line, noticeColor));
 
   const tableTop = margin + titleHeight + noticeHeight;
 
@@ -2052,28 +2044,6 @@ function renderStatePng(
   for (const lineY of yStarts) fillRect(margin, lineY, tableWidth, 1, grid);
 
   return PNG.sync.write(png);
-}
-
-/** Stack the bounded-width panels rather than letting a long alliance stretch the image sideways. */
-function renderMobileCompoStatePng(panels: string[][][]): Buffer {
-  const { PNG } = require("pngjs");
-  const images = panels.map((panel, index) => PNG.sync.read(renderStatePng(index === 0 ? "ACTUAL - AUTO" : "", panel, null, true)));
-  const width = Math.max(...images.map((image) => image.width));
-  const height = images.reduce((sum, image) => sum + image.height, 0);
-  const stacked = new PNG({ width, height });
-  const [r, g, b] = hexToRgb("#101427");
-  for (let index = 0; index < stacked.data.length; index += 4) {
-    stacked.data[index] = r;
-    stacked.data[index + 1] = g;
-    stacked.data[index + 2] = b;
-    stacked.data[index + 3] = 255;
-  }
-  let y = 0;
-  for (const image of images) {
-    PNG.bitblt(image, stacked, 0, 0, image.width, image.height, 0, y);
-    y += image.height;
-  }
-  return PNG.sync.write(stacked);
 }
 
 function buildCompoRefreshComponents(input: {

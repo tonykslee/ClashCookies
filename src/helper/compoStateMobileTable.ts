@@ -1,37 +1,43 @@
-/** At most two clan columns per mobile panel, in the same order as the state rows. */
-export function buildCompoStateMobilePanels(rows: readonly (readonly string[])[], coverage: readonly string[] = []): string[][][] {
+function abbreviate(raw: string): string {
+  const words = raw.normalize("NFKD").replace(/[̀-ͯ]/g, "").toUpperCase().match(/[A-Z0-9]+/g) ?? [];
+  if (words.length === 0) return "CLAN";
+  if (words.length === 1) return words[0]!.slice(0, 4);
+  return words.map((word) => word[0]).join("").slice(0, 4);
+}
+
+function compactWeight(text: string): string {
+  if (!/^\d[\d,]*$/.test(text)) return text;
+  const value = Number(text.replace(/,/g, ""));
+  const scale = value >= 1_000_000 ? 1_000_000 : value >= 1_000 ? 1_000 : 1;
+  return scale === 1 ? text : `${Number((value / scale).toFixed(2))}${scale === 1_000_000 ? "m" : "k"}`;
+}
+
+/** One header, one column per clan in the existing clan order. */
+export function buildCompoStateMobileTable(rows: readonly (readonly string[])[], unproven: readonly boolean[] = []): string[][] {
   const [head = [], ...clans] = rows;
-  const columns = head.flatMap((name, index) =>
-    index === 0 || name === "Resolved Total" ? [] : [{ index, name: name === "Planning Total" ? "Plan Wt" : name === "DF" ? "Deferred" : name }],
-  );
-  const panels: string[][][] = [];
-  const showCoverage = coverage.length === clans.length && coverage.some((label) => label !== "Current");
-  for (let start = 0; start < clans.length; start += 2) {
-    const visible = clans.slice(start, start + 2);
-    panels.push([
-      ["Metric", ...visible.map((clan) => clan[0] ?? "?")],
-      ...(showCoverage ? [["Coverage", ...coverage.slice(start, start + visible.length)]] : []),
-      ...columns.map(({ index, name }) => [name, ...visible.map((clan) => clan[index] ?? "?")]),
-    ]);
-  }
-  return panels.length ? panels : [[["Metric", "No data"]]];
-}
-
-/** Keep even long unbroken names visible without widening a phone panel. */
-export function wrapCompoStateMobileCell(text: string, maxChars = 9): string[] {
-  const lines: string[] = [];
-  let remaining = text.replace(/\s+/g, " ").trim();
-  while (remaining.length > maxChars) {
-    const space = remaining.lastIndexOf(" ", maxChars);
-    const end = space > 0 ? space : maxChars;
-    lines.push(remaining.slice(0, end));
-    remaining = remaining.slice(end).trimStart();
-  }
-  lines.push(remaining);
-  return lines;
-}
-
-/** Lossless full mobile-table alternative when too many panels fit in Discord attachments. */
-export function formatCompoStateMobileTableNotes(panels: readonly (readonly (readonly string[])[])[]): string {
-  return panels.map((panel) => panel.map((row) => row.join(" | ")).join("\n")).join("\n\n");
+  const used = new Set<string>();
+  const headers = clans.map(([raw = "?"]) => {
+    const base = abbreviate(raw);
+    let label = base;
+    for (let suffix = 2; used.has(label); suffix++) {
+      const tail = String(suffix);
+      label = base.slice(0, Math.max(1, 4 - tail.length)) + tail;
+    }
+    used.add(label);
+    return /~\s*$/.test(raw) ? label + "~" : label;
+  });
+  if (!clans.length) return [["Metric", "No data"]];
+  return [
+    ["Metric", ...headers],
+    ...head.flatMap((name, index) =>
+      index === 0 || name === "Resolved Total" ? [] : [[
+        name === "Planning Total" ? "Plan Wt" : name === "DF" ? "Deferred" : name,
+        ...clans.map((row, clanIndex) => {
+          if (unproven[clanIndex]) return "?";
+          const cell = row[index] ?? "?";
+          return name === "Planning Total" ? compactWeight(cell) : cell;
+        }),
+      ]],
+    ),
+  ];
 }
