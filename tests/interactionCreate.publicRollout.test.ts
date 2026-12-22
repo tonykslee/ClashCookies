@@ -48,7 +48,7 @@ describe("additional guild stale component revocation", () => {
     expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringContaining("no longer available") }));
     expect(interaction.update).not.toHaveBeenCalled();
     expect(interaction.deferUpdate).not.toHaveBeenCalled();
-  }, 15000);
+  });
 
   it("privately rejects a base-contest control when the owner denylist disallows its guild", async () => {
     vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
