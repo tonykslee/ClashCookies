@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { generateCommandLibrary } from "../scripts/generate-command-library";
@@ -6,9 +6,8 @@ import { generateCommandLibrary } from "../scripts/generate-command-library";
 const root = resolve(__dirname, "..");
 const catalogPath = resolve(root, "ops/commands/catalog.json");
 const catalog = JSON.parse(readFileSync(catalogPath, "utf8")) as {
-  excludedRoots: string[];
   categories: Array<{ name: string; commands: Array<{
-    name: string; command: string; usage: string; examples: string[]; status: string;
+    name: string; command: string; usage: string; examples: string[]; audienceLabel: string; capabilityNote?: string;
     details: string[]; audiences: string[]; options: Array<{ name: string; required: boolean; type: string }>;
   }> }>;
 };
@@ -20,15 +19,17 @@ describe("static command library", () => {
     expect(await generateCommandLibrary()).toBe(`${JSON.stringify(JSON.parse(readFileSync(catalogPath, "utf8")), null, 2)}\n`);
   });
 
-  it("keeps only documented public command roots and the current example fixtures", () => {
+  it("keeps sensitive operational and owner-only commands out of the public catalog", () => {
     const all = catalog.categories.flatMap((category) => category.commands);
-    expect(catalog.excludedRoots).toEqual(["copy-channel", "dump", "dusk-admin"]);
-    expect(all.some((command) => command.command === "dusk-admin" || command.command === "dump" || command.command === "copy-channel")).toBe(false);
-    expect(all.filter((command) => command.command === "example").flatMap((command) => command.examples)).toEqual([
-      "/example ref:linklist-01", "/example ref:linklist-02", "/example ref:linklist-03",
-    ]);
-    expect(all.filter((command) => command.command === "example").every((command) => command.audiences.join() === "admin")).toBe(true);
-    expect(all.filter((command) => command.command === "ticket").every((command) => command.status.includes("operator enablement"))).toBe(true);
+    const hiddenRoots = ["ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list", "permission", "reminders", "role-users", "sheet", "telemetry"];
+    expect(all.some((command) => hiddenRoots.includes(command.command))).toBe(false);
+    const serialized = JSON.stringify(catalog);
+    for (const name of hiddenRoots) expect(serialized).not.toMatch(new RegExp(`/${name}(?:\\s|\\b)`, "i"));
+    expect(serialized).not.toContain("linklist-01");
+    expect(all.find((command) => command.command === "base-contest")?.capabilityNote).toContain("Pilot only");
+    expect(all.find((command) => command.command === "dusk")?.capabilityNote).toContain("earning, market purchases, and clan transfers");
+    expect(all.find((command) => command.command === "ticket")?.capabilityNote).toContain("Pilot only");
+    expect(all.find((command) => command.command === "fwa")?.audienceLabel).toBe("FWA Leader");
   });
 
   it("has unique stable anchors and complete command/option metadata", () => {
@@ -52,6 +53,7 @@ describe("static command library", () => {
   it("does not bundle API output, screenshots, or likely private identifiers/secrets", () => {
     const serialized = readFileSync(catalogPath, "utf8");
     expect(serialized).not.toMatch(/(?:discord\.com\/channels\/\d{17,20}|<@!?\d{17,20}>)/i);
+    expect(serialized).not.toMatch(/\b\d{17,20}\b|#[A-Z0-9]{5,}/);
     expect(serialized).not.toMatch(/(?:discord(?:app)?\.com\/api\/webhooks\/\d+\/|mfa\.[A-Za-z0-9_-]{20,})/i);
     expect(serialized).not.toMatch(/data:image\//i);
     expect(readFileSync(resolve(root, "ops/commands/index.html"), "utf8")).toContain("https://duskhq.xyz/docs");
@@ -62,8 +64,9 @@ describe("static command library", () => {
     for (const asset of ["index.html", "app.js", "styles.css", "catalog.json", "reviewed-screenshots.json", "favicon.svg"]) {
       expect(existsSync(resolve(directory, asset))).toBe(true);
     }
+    expect(readdirSync(directory)).not.toContain("README.md");
     const registry = JSON.parse(readFileSync(resolve(directory, "reviewed-screenshots.json"), "utf8")) as {
-      screenshots: Array<{ ref: string; image: string; alt: string; caption: string; capturedAtCommit: string }>;
+      screenshots: Array<{ ref: string; image: string; alt: string; caption: string; capturedAtCommit: string; reviewed: boolean; privacyReviewed: boolean }>;
     };
     expect(registry.screenshots).toEqual([]);
     for (const screenshot of registry.screenshots) {
@@ -73,6 +76,13 @@ describe("static command library", () => {
       expect(screenshot.alt.trim()).not.toBe("");
       expect(screenshot.caption.trim()).not.toBe("");
       expect(screenshot.capturedAtCommit).toMatch(/^[0-9a-f]{7,40}$/);
+      expect(screenshot.reviewed).toBe(true);
+      expect(screenshot.privacyReviewed).toBe(true);
     }
+    const html = readFileSync(resolve(directory, "index.html"), "utf8");
+    const app = readFileSync(resolve(directory, "app.js"), "utf8");
+    expect(html).toContain('class="captures" aria-labelledby="captures-title" hidden');
+    expect(html).not.toContain("/example ref:");
+    expect(app).not.toContain("/example ref:");
   });
 });

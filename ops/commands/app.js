@@ -12,10 +12,12 @@
 
   function renderReviewedScreenshots(entries) {
     const grid = document.querySelector("#capture-grid");
-    const emptyMessage = document.querySelector("#captures-empty");
+    const section = document.querySelector(".captures");
     const knownReferences = new Set(["linklist-01", "linklist-02", "linklist-03"]);
-    const reviewed = entries.filter((entry) => knownReferences.has(entry.ref) && /^images\/[a-z0-9-]+\.(?:png|webp|jpg)$/.test(entry.image));
-    emptyMessage.hidden = reviewed.length > 0;
+    const reviewed = entries.filter((entry) => knownReferences.has(entry.ref) &&
+      /^images\/[a-z0-9-]+\.(?:png|webp|jpg)$/.test(entry.image) &&
+      entry.reviewed === true && entry.privacyReviewed === true && /^[0-9a-f]{7,40}$/.test(entry.capturedAtCommit));
+    section.hidden = reviewed.length === 0;
     reviewed.forEach((entry) => {
       const figure = document.createElement("figure");
       const image = document.createElement("img");
@@ -53,12 +55,12 @@
     card.id = anchor;
     card.querySelector(".command-heading h2").textContent = `/${command.name}`;
     card.querySelector(".description").textContent = command.description || "Command details are available in Discord with /help.";
-    card.querySelector(".audience-badge").textContent = command.permission || "Member";
+    card.querySelector(".audience-badge").textContent = command.audienceLabel;
     card.querySelector(".usage").textContent = command.usage;
     const status = card.querySelector(".status");
-    if (command.command === "ticket") {
+    if (command.capabilityNote) {
       status.hidden = false;
-      status.textContent = "Requires operator configuration · ticket features are disabled by default";
+      status.textContent = command.capabilityNote;
     }
     const optionsWrap = card.querySelector(".options-wrap");
     if (command.options.length) {
