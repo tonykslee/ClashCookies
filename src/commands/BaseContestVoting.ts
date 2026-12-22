@@ -18,7 +18,13 @@ import {
   ContestProgress,
 } from "../services/BaseContestVotingService";
 import { createDiscordBaseContestGateway } from "../services/BaseContestDiscordGateway";
+import { formatScore } from "../services/BaseContestRanking";
 import { CommandPermissionService } from "../services/CommandPermissionService";
+import {
+  BASE_CONTEST_PUBLISH_PREFIX,
+  handleResultsPublishButton,
+  ResultsComponentService,
+} from "./BaseContestResults";
 
 export const BASE_CONTEST_CUSTOM_ID_PREFIX = "base-contest:";
 export const BASE_CONTEST_PAGE_SIZE = 10;
@@ -29,6 +35,7 @@ type ContestComponent = ButtonInteraction | StringSelectMenuInteraction;
 export type BaseContestComponentDeps = {
   service?: Pick<BaseContestVotingService, "getBallot" | "setVotes" | "getProgress">;
   canUse?: (interaction: ContestComponent) => Promise<boolean>;
+  results?: ResultsComponentService;
 };
 
 /**
@@ -55,9 +62,9 @@ export function createVotingService(interaction: ContestComponent | ChatInputCom
 
 const time = (date: Date): string => `<t:${Math.floor(date.getTime() / 1000)}:F>`;
 /** List lines clip long titles so a full page of escaped titles stays inside Discord's message limit. */
-const entryTitle = (entry: { sequence: number; townHall: number; title: string }): string => {
+const entryTitle = (entry: { sequence: number; townHall: number; title: string }, max = 48): string => {
   const chars = [...entry.title];
-  const title = chars.length > 48 ? `${chars.slice(0, 47).join("")}…` : entry.title;
+  const title = chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : entry.title;
   return `#${entry.sequence} TH${entry.townHall} ${escapeMarkdown(title)}`;
 };
 
@@ -153,14 +160,16 @@ export function renderProgress(progress: ContestProgress, requestedPage: number)
   const { page, pages, items } = pageOf(progress.results, requestedPage);
 
   if (progress.unresolved.length) lines.push(`⚠️ Unresolved entries: ${progress.unresolved.length}.`);
+  const unaudited = progress.results.filter((entry) => entry.errors === null).length;
+  if (unaudited) lines.push(`⚠️ ${unaudited} not audited: the order is provisional.`);
   lines.push(
     "",
     ...(items.length
       ? items.map((entry) =>
-        `${entry.rank}. ${entryTitle(entry)} · <@${entry.ownerDiscordUserId}> · **${entry.votes}** ${entry.votes === 1 ? "vote" : "votes"}${entry.tied ? " (tie)" : ""}`)
+        `${entry.disqualified ? "DQ" : `${entry.rank}.`} ${entryTitle(entry, 28)} · <@${entry.ownerDiscordUserId}> · votes ${entry.votes} · errors ${entry.errors ?? "?"} · **${entry.disqualified ? "disqualified" : formatScore(entry.quarters)}**${entry.tied ? " (tie)" : entry.tieBroken ? " (tie broken)" : ""}`)
       : ["No published entries."]),
     "",
-    `${pages > 1 ? `Page ${page + 1}/${pages}. ` : ""}Raw vote counts. Rule violations and ties are for staff to decide; nothing is published or awarded automatically.`,
+    `${pages > 1 ? `Page ${page + 1}/${pages}. ` : ""}${event.resultsPublishedAt ? "Final results are published." : "Bold is the adjusted score. Audit every entry, order ties with `/base-contest tiebreak`, then `publish`."}`,
   );
   return { content: lines.join("\n"), components: [navigationRow("r", event.id, page, pages)], allowedMentions: { parse: [] as never[] } };
 }
@@ -178,6 +187,11 @@ export async function handleBaseContestComponent(
   interaction: ContestComponent,
   deps: BaseContestComponentDeps = {},
 ): Promise<void> {
+  // The publish button has its own id shape but the same rollout gate.
+  if (interaction.customId.startsWith(BASE_CONTEST_PUBLISH_PREFIX) && interaction.guildId && isBaseContestEnabled(interaction.guildId)) {
+    await handleResultsPublishButton(interaction as ButtonInteraction, deps.results);
+    return;
+  }
   const match = /^base-contest:(v[spnf]|r[pnf]):([A-Za-z0-9_-]{1,40}):(-?\d{1,4})$/.exec(interaction.customId);
   const guildId = interaction.guildId;
   if (!match || !guildId || !isBaseContestEnabled(guildId)) {

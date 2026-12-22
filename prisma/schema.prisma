@@ -3705,9 +3705,21 @@ model BaseContestEvent {
   votingClosesAt         DateTime?
   maxVotesPerMember      Int                @default(3)
   voterRoleId            String?
+  resultsChannelId       String?
+  resultsPlaces          Int                @default(3)
+  /// Exact public message, committed before it is sent; non-null means ranking and channel are frozen.
+  resultsContent                  String?
+  resultsClaimToken               String?
+  resultsClaimedAt                DateTime?
+  resultsAttemptedAt              DateTime?
+  resultsMessageId                String?
+  resultsPublishedAt              DateTime?
+  resultsPublishedByDiscordUserId String?
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @updatedAt
   entries                BaseContestEntry[]
+
+  resultsAttempts        BaseContestResultsAttempt[]
 
   @@unique([guildId, name])
 }
@@ -3735,6 +3747,14 @@ model BaseContestEntry {
   version            Int                    @default(1)
   syncedVersion      Int                    @default(0)
   syncedImageSha256  String?
+  /// Organizer's order inside a tie on votes; 1 is best.
+  tiebreakOrder      Int?
+  /// The revision a judge finished reviewing; the audit counts only while it equals `version`.
+  auditedVersion         Int?
+  auditedErrorCount      Int?
+  auditedByDiscordUserId String?
+  auditedAt              DateTime?
+  violations             BaseContestViolation[]
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
   event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -3744,6 +3764,45 @@ model BaseContestEntry {
   @@unique([eventId, layoutId])
   @@unique([eventId, id])
   @@index([eventId, ownerDiscordUserId])
+}
+
+/// One attempt to post final results. Kept after a discard so a late or missing post can be recovered.
+model BaseContestResultsAttempt {
+  /// The sender's claim token; only this attempt's response may publish what this attempt committed.
+  id                     String           @id
+  eventId                String
+  channelId              String
+  content                String
+  startedAt              DateTime
+  startedByDiscordUserId String
+  /// SENDING, PUBLISHED, REFUSED (nothing was sent) or DISCARDED (by an organizer).
+  status                 String           @default("SENDING")
+  /// A message of this attempt that exists in Discord, published or not.
+  messageId              String?
+  discardedAt            DateTime?
+  discardedByDiscordUserId String?
+  /// What the search showed when discarded: `none` or `incomplete`.
+  discardSearch          String?
+  event                  BaseContestEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId])
+}
+
+/// One rule a judge found broken in one submitted revision. Removed findings stay as audit evidence.
+model BaseContestViolation {
+  id                     String           @id @default(cuid())
+  entryId                String
+  number                 Int
+  entryVersion           Int
+  rule                   String
+  explanation            String
+  judgeDiscordUserId     String
+  createdAt              DateTime         @default(now())
+  removedAt              DateTime?
+  removedByDiscordUserId String?
+  entry                  BaseContestEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@unique([entryId, number])
 }
 
 /// One member's private vote for one entry. Written only under the contest row lock.
