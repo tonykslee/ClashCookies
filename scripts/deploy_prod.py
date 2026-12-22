@@ -60,6 +60,11 @@ CI_WAIT_TIMEOUT_SECONDS = 3600
 CI_POLL_INTERVAL_SECONDS = 30
 MAX_CONSECUTIVE_POLL_ERRORS = 3
 MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".github/workflows/runtime-artifact.yml", "production candidate"))
+# This exact reviewed transition is the sole workflow shape that may omit the
+# Standard CI application steps after a same-tree dev PR merge.
+_TESTED_TREE_REUSE_WORKFLOW_BLOB = "65f64298839ea0cf54ccd8a0f8109a99847a8acc"
+_TESTED_TREE_REUSE_CLASSIFIER_BLOB = "a7c8fa032b0423c8dedd4e248ce1d7dbfc0e7223"
+_TESTED_TREE_REUSE_ADMISSION_BLOB = "6608934035a860b2072c0ef4c727e8462c4aad83"
 # Import closure of each canonical receiver entry point. A regression test keeps
 # these equal to the repository imports.
 _PREPARATION_MODULES = ("durable_artifact_retention.py", "immutable_runtime_preparation.py", "runtime_artifact_provenance.py", "validate-runtime-artifact.py")
@@ -872,6 +877,28 @@ def _verify_ci_test_selection(config: DeployConfig, source_sha: str, target_sha:
     return True, "source and target retain the same general suite; only the reviewed Docker file moved to its dedicated job"
 
 
+def _verify_tested_tree_dev_attempt(config: DeployConfig, workflow: str, run: dict[str, Any], attempt: int, runner: Runner, cache: dict[tuple[str, int, int], list[dict[str, Any]]]) -> None:
+    """Require either a complete full fallback or the exact all-skipped reuse shape."""
+    jobs = _run_attempt_jobs(config, workflow, run, attempt, runner, cache)
+    checks = [job for job in jobs if job.get("name") == "checks"]
+    docker = [job for job in jobs if job.get("name") == "Real Docker lifecycle"]
+    _require(len(checks) == 1 and checks[0].get("conclusion") == "success", "tested-tree dev attempt lacks one successful checks job")
+    _require(len(docker) == 1 and docker[0].get("conclusion") == "success", "tested-tree dev attempt lacks one successful Docker lifecycle job")
+    def conclusion(job: dict[str, Any], name: str) -> str | None:
+        found = [step.get("conclusion") for step in job["steps"] if step.get("name") == name]
+        _require(len(found) == 1, f"tested-tree dev attempt lacks unique {name} step evidence")
+        return found[0]
+    core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+    states = [conclusion(checks[0], name) for name in core]
+    if all(state == "success" for state in states):
+        return
+    _require(all(state == "skipped" for state in states), "tested-tree dev attempt has partial or failed core validation")
+    reuse = [step for step in checks[0]["steps"] if step.get("name") == "Check exact merged PR validation evidence"]
+    _require(len(reuse) == 1 and reuse[0].get("conclusion") == "success", "skipped core validation lacks successful exact evidence admission")
+    docker_step = conclusion(docker[0], "Run production wrapper lifecycle tests")
+    _require(docker_step == "success", "tested-tree reuse attempt skipped production wrapper lifecycle tests")
+
+
 def _supported_failure_steps(workflow: str, name: Any) -> set[str] | None:
     """Return the reviewed job-to-check map; exact names preserve matrix legs."""
     if Path(workflow).name == "ci.yml":
@@ -991,6 +1018,15 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
             _require(row.get("conclusion") in {"success", "failure", "timed_out", "cancelled", "action_required"}, f"dev push {workflow} run {row.get('id')} for {sha} has an unknown conclusion {row.get('conclusion')!r}")
             run_attempt = row.get("run_attempt")
             _require(type(run_attempt) is int and run_attempt > 0 and isinstance(row.get("id"), int), f"dev push {workflow} run identity or attempt is malformed for {sha}")
+            if row.get("conclusion") == "success" and workflow == ".github/workflows/ci.yml" and sha == dev_sha:
+                target_workflow = _github_file_at(config, sha, workflow, runner, selection_cache)
+                blob = hashlib.sha1(b"blob " + str(len(target_workflow)).encode("ascii") + b"\0" + target_workflow).hexdigest()
+                if blob == _TESTED_TREE_REUSE_WORKFLOW_BLOB:
+                    for path, expected in (("scripts/ci_validation.py", _TESTED_TREE_REUSE_CLASSIFIER_BLOB), ("scripts/ci_tested_tree_admission.py", _TESTED_TREE_REUSE_ADMISSION_BLOB)):
+                        content = _github_file_at(config, sha, path, runner, selection_cache)
+                        code_blob = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+                        _require(code_blob == expected, f"tested-tree reuse {path} differs from its exact reviewed blob")
+                    _verify_tested_tree_dev_attempt(config, workflow, row, run_attempt, runner, job_cache)
             if row.get("conclusion") == "success" and run_attempt == 1:
                 continue
             failed_attempts: list[tuple[int, list[dict[str, Any]]]] = []
