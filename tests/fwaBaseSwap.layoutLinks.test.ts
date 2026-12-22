@@ -5773,7 +5773,7 @@ describe("CWL base-swap preview workflow", () => {
 describe("FWA base-swap Dusk evidence capture", () => {
   const startTime = new Date("2026-06-20T12:00:00.000Z");
 
-  async function publish(send: () => Promise<unknown>) {
+  async function publish(send: () => Promise<unknown>, capture?: () => void) {
     const run = makeBaseSwapCommandInteraction({ clanTag: "#2qg2c08up", warBases: "1", guildId: "guild-1", mailChannelId: "mail-1" });
     baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue({
       ok: true,
@@ -5790,6 +5790,7 @@ describe("FWA base-swap Dusk evidence capture", () => {
     prismaMock.$queryRaw.mockResolvedValue([{ tag: "#2QG2C08UP", name: "Test Clan", mailChannelId: "mail-1", clanRoleId: null }]);
     prismaMock.fwaBaseSwapPublication.create.mockReset().mockResolvedValue({ id: "publication-1" });
     prismaMock.fwaBaseSwapPublication.update.mockReset().mockResolvedValue({});
+    capture?.();
     vi.spyOn(repWorkActivityService, "recordBasesChecked").mockResolvedValue(true);
     run.mailChannelSend.mockImplementation(send);
     vi.stubEnv("DUSK_EARNING_GUILDS", "guild-1=2026-06-01T00:00:00Z");
@@ -5824,6 +5825,25 @@ describe("FWA base-swap Dusk evidence capture", () => {
       data: { messageId: "msg-1", postedAt: expect.any(Date) },
     });
   });
+
+  const sent = async () => ({
+    id: "msg-1",
+    url: "https://discord.com/channels/guild-1/mail-1/msg-1",
+    react: vi.fn().mockResolvedValue(undefined),
+  });
+
+  it.each([
+    ["rejects", () => prismaMock.fwaBaseSwapPublication.create.mockRejectedValue(new Error("db down"))],
+    ["never answers", () => prismaMock.fwaBaseSwapPublication.create.mockReturnValue(new Promise(() => {}))],
+    ["cannot be confirmed", () => prismaMock.fwaBaseSwapPublication.update.mockReturnValue(new Promise(() => {}))],
+  ])("still posts the announcement when evidence capture %s", async (_label, breakCapture) => {
+    const run = await publish(sent, breakCapture);
+
+    expect(run.mailChannelSend).toHaveBeenCalledTimes(1);
+    expect(run.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({ content: expect.stringContaining("Posted base swap announcement") }),
+    );
+  }, 15_000);
 
   it("leaves a failed announcement unconfirmed", async () => {
     await publish(async () => {

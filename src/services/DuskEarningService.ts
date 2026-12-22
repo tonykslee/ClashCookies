@@ -139,7 +139,7 @@ export async function collectDuskRewards(program: DuskEarningProgram, now: Date)
   const warsTo = new Date(now.getTime() - DUSK_EARNING_SETTLE_MS);
   const [wars, swaps, repActions] = await Promise.all([
     warsTo > from ? loadCompliantWarEvidence({ guildId, from, to: warsTo }) : [],
-    warsTo > from ? loadProactiveSwapEvidence({ guildId, from, to: warsTo }) : [],
+    warsTo > from ? loadProactiveSwapEvidence({ guildId, from, to: warsTo, startsAt: program.startsAt }) : [],
     now > from ? loadRepActionEvidence({ guildId, from, to: now }) : [],
   ]);
   const userByIdentity = await bindingsFor([...wars, ...swaps].map((war) => war.identityId));

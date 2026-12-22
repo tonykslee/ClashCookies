@@ -20,7 +20,8 @@ Nothing is paid when:
 
 - the roster does not cover every war position, or the war identity could not be verified at posting time;
 - the announcement was not confirmed as fully posted (a failed or partly sent attempt still excludes everyone it named);
-- an earlier post for that war was not recorded (for example, sent before earning was enabled for the server);
+- an earlier post for that war was not recorded, or the trail cannot show there was none: the evidence post itself must have its rep-work event, and no unrecorded rep-work event or tracked post for that war (or with an unidentified war) may come before it. Rep-work events do not expire with the tracked row;
+- the war's prep day began before the server's earning start, so capture was not necessarily on;
 - the list for the war type is empty or ambiguous: an FWA war needs `war-bases` and no `fwa-bases`, a BL war the reverse, and mismatch wars never qualify;
 - any of the member's accounts is listed (including under base errors) in that or an earlier announcement in the same sync;
 - the account lacks token-proven ownership or recorded war participation.

@@ -5,6 +5,7 @@ import { prisma } from "../src/prisma";
 import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
 import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
+import { repWorkActivityService } from "../src/services/RepWorkActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
@@ -45,6 +46,7 @@ const GUILD = "earning-guild-a";
 const OTHER_GUILD = "earning-guild-b";
 const MEMBER = "100000000000000001";
 const SECOND = "100000000000000002";
+const POSTER = "100000000000000007";
 const CLAN_A = "#2QGRJ";
 const CLAN_B = "#8CUVP";
 
@@ -179,6 +181,49 @@ async function repEvent(input: {
   });
 }
 
+let messageNumber = 0;
+const nextMessageId = () => String(800000000000000000n + BigInt((messageNumber += 1)));
+
+/** The durable rep-work event the command writes for every posted announcement. */
+async function recordAnnouncement(
+  history: { clanTag: string; warStartTime: Date },
+  sourceMessageId: string,
+  warStartTime: Date | null = history.warStartTime,
+) {
+  await repWorkActivityService.recordBasesChecked({
+    guildId: GUILD,
+    // A third member: their rep reward stays out of the balances the swap scenarios assert.
+    discordUserId: POSTER,
+    clanTag: history.clanTag,
+    sourceMessageId,
+    warStartTime,
+    eventAt: new Date(history.warStartTime.getTime() + HOUR),
+    metadata: { clanKind: "FWA" },
+  });
+}
+
+/** A posted announcement the evidence table never saw, as after a failed capture write. */
+async function unrecordedPost(warId: number, options: { repWork?: boolean; warIdentity?: boolean } = {}) {
+  const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
+  const messageId = nextMessageId();
+  await admin.trackedMessage.create({
+    data: {
+      guildId: GUILD,
+      channelId: "channel",
+      messageId,
+      featureType: "FWA_BASE_SWAP",
+      clanTag: history.clanTag,
+      createdAt: new Date(history.warStartTime.getTime() + HOUR),
+      expiresAt: new Date(history.warStartTime.getTime() + 49 * HOUR),
+      metadata: {},
+    },
+  });
+  if (options.repWork !== false) {
+    await recordAnnouncement(history, messageId, options.warIdentity === false ? null : history.warStartTime);
+  }
+  return messageId;
+}
+
 type Listed = { tag: string; userId?: string; section?: "war_bases" | "fwa_bases" | "base_errors" };
 const ROSTER = ["#PYLQ2", "#PYLQ8", "#PYLQ9"];
 
@@ -186,7 +231,7 @@ const ROSTER = ["#PYLQ2", "#PYLQ8", "#PYLQ9"];
 async function announce(
   warId: number,
   listed: Listed[],
-  options: { complete?: boolean; posted?: boolean; roster?: string[] } = {},
+  options: { complete?: boolean; posted?: boolean; roster?: string[]; repWork?: boolean } = {},
 ) {
   const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
   const id = await beginBaseSwapPublication({
@@ -204,8 +249,9 @@ async function announce(
   });
   expect(id).not.toBeNull();
   if (options.posted === false) return;
-  eventNumber += 1;
-  await confirmBaseSwapPublication(id, `post-${eventNumber}`);
+  const messageId = nextMessageId();
+  await confirmBaseSwapPublication(id, messageId);
+  if (options.repWork !== false) await recordAnnouncement(history, messageId);
   // The command cannot post after the war; place the synthetic send inside it.
   await admin.fwaBaseSwapPublication.update({
     where: { id: id! },
@@ -381,7 +427,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     await run();
 
-    expect(await admin.duskLedgerEntry.count()).toBe(0);
+    expect(await swapEntries()).toHaveLength(0);
   });
 
   it("keeps everyone named by an earlier failed or incomplete attempt unrewarded", async () => {
@@ -398,26 +444,62 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(await balance(SECOND)).toBe(8);
   });
 
-  it("withholds a war whose earlier post was never recorded", async () => {
+  it.each([
+    ["is still tracked", async (_messageId: string) => undefined],
+    ["expired before settlement", async (messageId: string) => {
+      await admin.trackedMessage.update({ where: { messageId }, data: { status: "EXPIRED" } });
+    }],
+    ["has no tracking row left", async (messageId: string) => {
+      await admin.trackedMessage.delete({ where: { messageId } });
+    }],
+  ])("withholds a war whose earlier unrecorded post %s", async (_label, age) => {
     await link("#PYLQ2", MEMBER);
     const warId = await swapWar({ sync: 1, endHours: 30 });
-    const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
-    await admin.trackedMessage.create({
-      data: {
-        guildId: GUILD,
-        channelId: "channel",
-        messageId: "unrecorded",
-        featureType: "FWA_BASE_SWAP",
-        clanTag: history.clanTag,
-        createdAt: new Date(history.warStartTime.getTime() + HOUR),
-        metadata: {},
-      },
-    });
+    const messageId = await unrecordedPost(warId);
     await announce(warId, [{ tag: "#PYLQ8" }]);
+    await age(messageId);
 
     await run();
 
-    expect(await admin.duskLedgerEntry.count()).toBe(0);
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("withholds when the durable trail is incomplete", async () => {
+    await link("#PYLQ2", MEMBER);
+    const other: Listed[] = [{ tag: "#PYLQ8" }];
+    // The evidence post has no rep-work event.
+    await announce(await swapWar({ sync: 1, endHours: 30 }), other, { repWork: false });
+    // An earlier post whose war could not be identified, with its tracking row gone.
+    const unidentified = await swapWar({ sync: 2, endHours: 60 });
+    const messageId = await unrecordedPost(unidentified, { warIdentity: false });
+    await admin.trackedMessage.delete({ where: { messageId } });
+    await announce(unidentified, other);
+
+    await run();
+
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("withholds wars that began before capture could have been on", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await announce(warId, [{ tag: "#PYLQ8" }]);
+
+    // The war ends after the start, but its prep day does not.
+    await run(env(`${GUILD}=${at(0).toISOString()}`));
+
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("is not affected by a later unrecorded repost", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await announce(warId, [{ tag: "#PYLQ8" }]);
+    await unrecordedPost(warId);
+
+    await run();
+
+    expect(await balance()).toBe(8);
   });
 
   it("lets no second account of a listed member earn, and stays inside the guild", async () => {
@@ -429,7 +511,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     await run();
 
-    expect(await admin.duskLedgerEntry.count()).toBe(0);
+    expect(await swapEntries()).toHaveLength(0);
     expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
   });
 

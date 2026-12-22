@@ -9,19 +9,31 @@ import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 
 const MAX_PUBLICATIONS = 2_000;
-const MAX_TRACKED_POSTS = 200;
+const MAX_WAR_POSTS = 200;
 /** A war's prep day starts about a day before `warStartTime`; posts are looked up from before that. */
 const PROMPT_LOOKBACK_MS = 30 * 60 * 60 * 1000;
 /** A war ends within this long of starting, so earlier starts cannot fall in the window. */
 const WAR_LENGTH_LOOKBACK_MS = 3 * 24 * 60 * 60 * 1000;
 
+/** The longest either capture write may hold up `/fwa base-swap`. */
+const CAPTURE_TIMEOUT_MS = 2_000;
+
+/** Resolves to null when `work` is too slow; the write may still land, which only withholds value. */
+async function withinCaptureTimeout<T>(work: Promise<T>): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), CAPTURE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export type BaseSwapRosterEvidence = { complete: boolean; playerTags: string[] };
 
-/**
- * Purpose: store what an announcement is about to claim, before it is sent, so that a failed or
- * partial send still records who was named. Never blocks the announcement.
- */
-export async function beginBaseSwapPublication(input: {
+type BaseSwapPublicationInput = {
   guildId: string;
   clanKind: "FWA" | "CWL";
   clanTag: string;
@@ -29,7 +41,17 @@ export async function beginBaseSwapPublication(input: {
   opponentTag: string | null;
   rosterEvidence?: BaseSwapRosterEvidence | null;
   entries: ReadonlyArray<{ playerTag: string; discordUserId: string | null; section: string }>;
-}): Promise<string | null> {
+};
+
+/**
+ * Purpose: store what an announcement is about to claim, before it is sent, so that a failed or
+ * partial send still records who was named. Never fails or stalls the announcement.
+ */
+export async function beginBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
+  return withinCaptureTimeout(createBaseSwapPublication(input));
+}
+
+async function createBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
   try {
     if (input.clanKind !== "FWA" || !findDuskEarningProgram(input.guildId)) return null;
     const opponentTag = normalizeClashTagWithHash(input.opponentTag ?? "");
@@ -66,9 +88,12 @@ export async function beginBaseSwapPublication(input: {
   }
 }
 
-/** Purpose: mark an attempt as fully posted. Never blocks the announcement. */
+/** Purpose: mark an attempt as fully posted. Never fails or stalls the announcement. */
 export async function confirmBaseSwapPublication(id: string | null, messageId: string): Promise<void> {
-  if (!id) return;
+  if (id) await withinCaptureTimeout(markBaseSwapPosted(id, messageId));
+}
+
+async function markBaseSwapPosted(id: string, messageId: string): Promise<void> {
   try {
     await prisma.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt: new Date() } });
   } catch (error) {
@@ -76,23 +101,71 @@ export async function confirmBaseSwapPublication(id: string | null, messageId: s
   }
 }
 
-/** True when a post for this war went out before the evidence without being recorded itself. */
-async function hasUnrecordedEarlierPost(
+/** Discord message ids are ordered by send time; anything else is treated as earlier. */
+function mayPrecede(messageId: string, evidenceMessageId: string): boolean {
+  if (!/^\d+$/.test(messageId) || !/^\d+$/.test(evidenceMessageId)) return true;
+  return BigInt(messageId) < BigInt(evidenceMessageId);
+}
+
+function metadataText(metadata: unknown, key: string): string {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return "";
+  return String((metadata as Record<string, unknown>)[key] ?? "").trim();
+}
+
+/**
+ * True only when the stored trail shows no announcement for this war ahead of the evidence that the
+ * publication rows do not know about. Rep-work events are written for every posted announcement and,
+ * unlike tracked rows, do not expire. A missing event for the evidence itself means the trail is
+ * broken for this war, so it cannot show that anything else is missing either.
+ */
+async function isFirstAnnouncementProven(
   evidence: FwaBaseSwapPublication,
+  warEndTime: Date,
   recordedMessageIds: ReadonlySet<string>,
 ): Promise<boolean> {
+  const evidenceMessageId = evidence.messageId ?? "";
+  const unknownEarlier = (messageId: string) =>
+    !recordedMessageIds.has(messageId) && mayPrecede(messageId, evidenceMessageId);
+  const clanTags = [evidence.clanTag, evidence.clanTag.slice(1)];
+  const window = {
+    gte: new Date(evidence.warStartTime.getTime() - PROMPT_LOOKBACK_MS),
+    lte: warEndTime,
+  };
+
+  const events = await prisma.repWorkActivityEvent.findMany({
+    where: {
+      guildId: evidence.guildId,
+      activityType: "BASES_CHECKED",
+      clanTag: { in: clanTags },
+      // An event without a war start cannot be ruled out, so it is matched by time.
+      OR: [{ warStartTime: evidence.warStartTime }, { warStartTime: null, eventAt: window }],
+    },
+    select: { sourceMessageId: true, warStartTime: true, metadata: true },
+    take: MAX_WAR_POSTS + 1,
+  });
+  const announcements = events.filter(
+    (event) =>
+      metadataText(event.metadata, "source") === "base_swap" && metadataText(event.metadata, "clanKind") !== "CWL",
+  );
+  if (events.length > MAX_WAR_POSTS) return false;
+  if (!announcements.some((event) => event.warStartTime !== null && event.sourceMessageId === evidenceMessageId)) {
+    return false;
+  }
+  if (announcements.some((event) => unknownEarlier(event.sourceMessageId ?? ""))) return false;
+
   const posts = await prisma.trackedMessage.findMany({
     where: {
       guildId: evidence.guildId,
       featureType: "FWA_BASE_SWAP",
-      clanTag: { in: [evidence.clanTag, evidence.clanTag.slice(1)] },
-      createdAt: { gte: new Date(evidence.warStartTime.getTime() - PROMPT_LOOKBACK_MS), lt: evidence.createdAt },
+      clanTag: { in: clanTags },
+      createdAt: window,
     },
     select: { messageId: true, metadata: true },
-    take: MAX_TRACKED_POSTS,
+    take: MAX_WAR_POSTS + 1,
   });
-  return posts.some((post) => {
-    if (recordedMessageIds.has(post.messageId)) return false;
+  if (posts.length > MAX_WAR_POSTS) return false;
+  return !posts.some((post) => {
+    if (!unknownEarlier(post.messageId)) return false;
     const metadata = parseFwaBaseSwapMetadata(post.metadata);
     if (!metadata?.warStartTimeIso) return true;
     return metadata.clanKind !== "CWL" && Date.parse(metadata.warStartTimeIso) === evidence.warStartTime.getTime();
@@ -108,6 +181,8 @@ export async function loadProactiveSwapEvidence(input: {
   guildId: string;
   from: Date;
   to: Date;
+  /** Capture only runs once earning is configured, so earlier wars cannot be proven complete. */
+  startsAt: Date;
 }): Promise<CompliantWarEvidence[]> {
   const publications = await prisma.fwaBaseSwapPublication.findMany({
     where: {
@@ -138,6 +213,7 @@ export async function loadProactiveSwapEvidence(input: {
         normalizeClashTagWithHash(candidate.opponentTag ?? "") === opponentTag,
     );
     if (!war?.warEndTime || war.syncNumber === null) continue;
+    if (war.warStartTime.getTime() - PROMPT_LOOKBACK_MS < input.startsAt.getTime()) continue;
     const endedAt = war.warEndTime;
     const evidence = rows.find((row) => row.postedAt !== null && row.rosterComplete && row.postedAt < endedAt);
     if (!evidence) continue;
@@ -147,7 +223,7 @@ export async function loadProactiveSwapEvidence(input: {
     const opposite = war.matchType === "FWA" ? evidence.fwaBaseTags : evidence.warBaseTags;
     if (unswapped.length === 0 || opposite.length > 0) continue;
     const recorded = new Set(rows.flatMap((row) => (row.messageId ? [row.messageId] : [])));
-    if (await hasUnrecordedEarlierPost(evidence, recorded)) continue;
+    if (!(await isFirstAnnouncementProven(evidence, endedAt, recorded))) continue;
 
     const named = rows.slice(0, rows.indexOf(evidence) + 1);
     const namedTags = new Set(named.flatMap((row) => [...row.warBaseTags, ...row.fwaBaseTags, ...row.baseErrorTags]));
