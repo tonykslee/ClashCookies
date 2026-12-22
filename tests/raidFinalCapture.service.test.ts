@@ -114,12 +114,15 @@ const settings = {
 const coc = { getClanCapitalRaidSeasons: vi.fn() };
 
 function service(guilds: string[] = ["guild-a"], env: NodeJS.ProcessEnv = ENV): RaidFinalCaptureService {
-  return new RaidFinalCaptureService(coc as any, () => guilds, settings, env);
+  const { GUILD_ID, RAID_CLAN_GUILDS } = process.env;
+  return new RaidFinalCaptureService(coc as any, () => guilds, settings, { ...env, GUILD_ID, RAID_CLAN_GUILDS });
 }
 
 const clanState = (clan = CLAN) => JSON.parse(settingsRows.get(RAID_FINAL_CAPTURE_STATE_KEY)!).clans[clan];
 
 beforeEach(() => {
+  vi.stubEnv("GUILD_ID", "guild-a");
+  vi.stubEnv("RAID_CLAN_GUILDS", "");
   store.hits = [];
   store.members = [];
   store.clans = [CLAN];
@@ -154,14 +157,56 @@ describe("RaidFinalCaptureService", () => {
     expect(coc.getClanCapitalRaidSeasons).toHaveBeenCalledWith(CLAN, 2);
   });
 
-  it("fetches each tracked clan once, writes every allowed guild and nothing else", async () => {
-    store.clans = [CLAN, OTHER_CLAN];
-    await service(["guild-a", "guild-b", "banned"]).runCycle(AFTER);
+  const stored = () => [...new Set(store.members.map((row) => `${row.guildId}|${row.sourceClanTag}`))].sort();
+  const fetched = () => coc.getClanCapitalRaidSeasons.mock.calls.map((call) => call[0]);
 
-    expect(coc.getClanCapitalRaidSeasons.mock.calls.map((call) => call[0])).toEqual([CLAN, OTHER_CLAN]);
-    expect(store.members.map((row) => `${row.guildId}|${row.sourceClanTag}`).sort()).toEqual([
-      `guild-a|${CLAN}`, `guild-a|${OTHER_CLAN}`, `guild-b|${CLAN}`, `guild-b|${OTHER_CLAN}`,
-    ]);
+  it("gives an unlisted clan's evidence to the configured server only", async () => {
+    await service(["guild-a", "guild-b"]).runCycle(AFTER);
+    expect(stored()).toEqual([`guild-a|${CLAN}`]);
+    expect(store.hits.every((row) => row.guildId === "guild-a")).toBe(true);
+  });
+
+  it("keeps two servers' clans apart", async () => {
+    store.clans = [CLAN, OTHER_CLAN];
+    vi.stubEnv("RAID_CLAN_GUILDS", `guild-b=#${OTHER_CLAN}`);
+    await service(["guild-a", "guild-b"]).runCycle(AFTER);
+
+    expect(fetched()).toEqual([CLAN, OTHER_CLAN]);
+    expect(stored()).toEqual([`guild-a|${CLAN}`, `guild-b|${OTHER_CLAN}`]);
+    expect(store.hits.map((row) => `${row.guildId}|${row.sourceClanTag}`)).not.toContain(`guild-a|${OTHER_CLAN}`);
+  });
+
+  it("fetches a shared clan once and writes only the listed, allowed servers", async () => {
+    vi.stubEnv("RAID_CLAN_GUILDS", `guild-a=#${CLAN};guild-b=${CLAN};banned=${CLAN}`);
+    await service(["guild-a", "guild-b", "guild-c", "banned"]).runCycle(AFTER);
+
+    expect(fetched()).toEqual([CLAN]);
+    expect(stored()).toEqual([`guild-a|${CLAN}`, `guild-b|${CLAN}`]);
+  });
+
+  it("spends no fetch or attempt on a clan no reachable server may see", async () => {
+    vi.stubEnv("RAID_CLAN_GUILDS", `guild-z=${CLAN}`);
+    await service(["guild-a", "guild-b"]).runCycle(AFTER);
+    expect(fetched()).toEqual([]);
+    expect(settingsRows.size).toBe(0);
+  });
+
+  it("after a restart, retries only the server whose write failed", async () => {
+    vi.stubEnv("RAID_CLAN_GUILDS", `guild-a=${CLAN};guild-b=${CLAN}`);
+    const write = prismaMock.$transaction.getMockImplementation()!;
+    prismaMock.$transaction
+      .mockImplementationOnce(write)
+      .mockImplementationOnce(write)
+      .mockRejectedValueOnce(new Error("db down"));
+    await service(["guild-a", "guild-b"]).runCycle(AFTER);
+    expect(clanState().guildIds).toEqual(["guild-a"]);
+    const firstWrite = store.members[0].observedAt;
+
+    await service(["guild-a", "guild-b"]).runCycle(AFTER + HOUR);
+    expect(fetched()).toEqual([CLAN, CLAN]);
+    expect(stored()).toEqual([`guild-a|${CLAN}`, `guild-b|${CLAN}`]);
+    expect(store.members.find((row) => row.guildId === "guild-a")!.observedAt).toBe(firstWrite);
+    expect(clanState().guildIds).toEqual(["guild-a", "guild-b"]);
   });
 
   it("does not refetch or duplicate after a restart or an overlapping run", async () => {

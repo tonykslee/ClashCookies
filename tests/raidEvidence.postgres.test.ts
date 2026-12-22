@@ -87,6 +87,8 @@ async function finalizeWhilePartialWaits<T>(
 
 describe.skipIf(!databaseUrl)("concurrent raid evidence writers on PostgreSQL", () => {
   beforeEach(async () => {
+    process.env.GUILD_ID = season.guildId;
+    delete process.env.RAID_CLAN_GUILDS;
     await resetDisposableDatabase(client, databaseUrl!, ["RaidDistrictHitHistory", "RaidMemberWeekendRecord", "RaidTrackedClan", "BotSetting"], "raid_evidence_test");
   });
   afterAll(async () => {
@@ -150,7 +152,7 @@ describe.skipIf(!databaseUrl)("concurrent raid evidence writers on PostgreSQL", 
       { getClanCapitalRaidSeasons: async () => seasons },
       () => [season.guildId],
       undefined,
-      { POLLING_MODE: "active", DEPLOY_ENV: "prod" },
+      { POLLING_MODE: "active", DEPLOY_ENV: "prod", GUILD_ID: season.guildId },
     ).runCycle(finalAt.getTime() + (seasons[0].attackLog[0].districts[0].attacks.length - 1) * 3_600_000);
 
     expect(await capture()).toMatchObject({ incomplete: 1 });

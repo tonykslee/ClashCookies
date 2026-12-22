@@ -1,5 +1,6 @@
 import { prisma } from "../prisma";
 import type { ClanCapitalRaidSeason } from "./CoCService";
+import { isRaidClanAuthorized } from "./RaidClanAuthorization";
 import { normalizeRaidTrackedClanTag } from "./RaidTrackedClanService";
 
 function toNonNegativeInt(input: unknown): number | null {
@@ -30,7 +31,13 @@ export async function persistRaidMemberWeekendRecords(input: {
   const guildId = String(input.guildId ?? "").trim();
   const sourceClanTag = normalizeRaidTrackedClanTag(input.sourceClanTag);
   const start = toValidDate(input.raidSeasonStartTime);
-  if (!guildId || !sourceClanTag || !start || !Array.isArray(input.season.members)) {
+  if (
+    !guildId ||
+    !sourceClanTag ||
+    !isRaidClanAuthorized(guildId, sourceClanTag) ||
+    !start ||
+    !Array.isArray(input.season.members)
+  ) {
     return { upsertedCount: 0, skippedCount: 0 };
   }
   const members = input.season.members;

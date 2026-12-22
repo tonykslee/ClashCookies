@@ -3,6 +3,7 @@ import { formatError } from "../helper/formatError";
 import type { ClanCapitalRaidSeason, CoCService } from "./CoCService";
 import { runWithCoCQueueContext } from "./CoCQueueContext";
 import { platformGuildAccess } from "./PlatformGuildAccess";
+import { isRaidClanAuthorized } from "./RaidClanAuthorization";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
 import { normalizeAttackSections, parseRaidSeasonTimeMs } from "./RaidDashboardService";
 import { persistRaidDistrictHitHistoryFromAttackSections } from "./RaidDistrictHitHistoryService";
@@ -58,9 +59,9 @@ function parseState(raw: string | null, weekendStart: string): CaptureState {
 }
 
 /**
- * Purpose: store final evidence for each completed raid weekend without anyone opening /raids. Clans
- * are fetched once and written to every guild; anything missing or incomplete is retried on a bounded
- * schedule that survives restarts.
+ * Purpose: store final evidence for each completed raid weekend without anyone opening /raids. Each
+ * clan is fetched once and written only to servers authorized for it (`RaidClanAuthorization`); anything
+ * missing or incomplete is retried on a bounded schedule that survives restarts.
  */
 export class RaidFinalCaptureService {
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -103,7 +104,9 @@ export class RaidFinalCaptureService {
       const state = parseState(await this.settings.get(RAID_FINAL_CAPTURE_STATE_KEY), weekendStart);
       for (const { clanTag } of await listRaidTrackedClansForDisplay()) {
         const clan = state.clans[clanTag] ?? { attempts: 0, nextAttemptAt: new Date(0).toISOString(), guildIds: [] };
-        const pending = guildIds.filter((guildId) => !clan.guildIds.includes(guildId));
+        const pending = guildIds.filter(
+          (guildId) => !clan.guildIds.includes(guildId) && isRaidClanAuthorized(guildId, clanTag, this.env),
+        );
         if (pending.length === 0 || clan.attempts >= RAID_FINAL_CAPTURE_MAX_ATTEMPTS) continue;
         if (nowMs < Date.parse(clan.nextAttemptAt)) continue;
 
