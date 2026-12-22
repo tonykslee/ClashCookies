@@ -1,3 +1,7 @@
+import {
+  handleBaseContestComponent,
+  isBaseContestCustomId,
+} from "../commands/BaseContestVoting";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { isCwlPreviewCustomId } from "../commands/fwa/baseSwapCwlPreview";
 import {
@@ -740,6 +744,11 @@ const handleSelectMenuInteraction = async (
   interaction: StringSelectMenuInteraction,
   cocService: CoCService
 ): Promise<void> => {
+  if (isBaseContestCustomId(interaction.customId)) {
+    await handleBaseContestComponent(interaction);
+    return;
+  }
+
   if (isTicketRecruitmentCustomId(interaction.customId)) {
     await handleRecruitmentSelect(interaction);
     return;
@@ -1107,6 +1116,11 @@ const handleButtonInteraction = async (
 
   if (isTicketClosedControlCustomId(interaction.customId)) {
     await handleTicketClosedControlInteraction(interaction);
+    return;
+  }
+
+  if (isBaseContestCustomId(interaction.customId)) {
+    await handleBaseContestComponent(interaction);
     return;
   }
 

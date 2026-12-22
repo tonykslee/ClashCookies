@@ -96,6 +96,9 @@ export const COMMAND_PERMISSION_TARGETS = [
   "layout",
   "base-contest",
   "base-contest:setup",
+  "base-contest:voting",
+  "base-contest:results",
+  "base-contest:resolve",
   "dump",
   "link:create",
   "link:create:other-user",
@@ -273,6 +276,9 @@ type GuildInteraction =
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "base-contest:setup",
+  "base-contest:voting",
+  "base-contest:results",
+  "base-contest:resolve",
   "announce:local-time",
   "ticket",
   "ticket:setup",

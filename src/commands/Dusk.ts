@@ -9,15 +9,27 @@ import {
   EmbedBuilder,
 } from "discord.js";
 import { DuskLedgerEntry, DuskLedgerTransactionType } from "@prisma/client";
+import { randomUUID } from "node:crypto";
 import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import { getDuskQuestProgress } from "../services/DuskEarningService";
 import {
   DuskLedgerEntryCursor,
+  DuskBalanceSummary,
   DuskLedgerEntryPage,
   duskLedgerService,
 } from "../services/DuskLedgerService";
-import { DuskMarketPreview, duskMarketService } from "../services/DuskMarketService";
+import {
+  createDiscordRoleGateway,
+  duskEntitlementService,
+  DuskPurchaseResult,
+} from "../services/DuskEntitlementService";
+import {
+  DUSK_MARKET_ITEM,
+  DuskMarketPreview,
+  duskMarketService,
+  isDuskMarketPurchasingEnabled,
+} from "../services/DuskMarketService";
 
 const RECENT_ENTRY_LIMIT = 5;
 const HISTORY_PAGE_SIZE = 8;
@@ -60,7 +72,7 @@ function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestP
 }
 
 function buildWalletEmbed(input: {
-  balance: number;
+  balance: DuskBalanceSummary;
   lifetimeEarned: number;
   recentEntries: DuskLedgerEntry[];
   quest: Awaited<ReturnType<typeof getDuskQuestProgress>>;
@@ -72,7 +84,10 @@ function buildWalletEmbed(input: {
     .setTitle("Duskits Wallet")
     .setDescription("Duskits — alliance reward currency.")
     .addFields(
-      { name: "Available balance", value: `${input.balance} Duskits`, inline: true },
+      { name: "Available balance", value: `${input.balance.available} Duskits`, inline: true },
+      ...(input.balance.reserved > 0
+        ? [{ name: "Held for a purchase", value: `${input.balance.reserved} Duskits`, inline: true }]
+        : []),
       { name: "Lifetime earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
     );
@@ -87,7 +102,26 @@ function marketEligibilityText(preview: DuskMarketPreview): string {
   return eligibility.status === "ineligible" ? `Not eligible — ${reason}` : `Unavailable — ${reason}`;
 }
 
-function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
+type MarketPurchaseState = "closed" | "none" | "buy" | "confirm" | "pending" | "active";
+
+function purchaseText(state: MarketPurchaseState): string {
+  switch (state) {
+    case "closed":
+      return "Not open yet. This preview cannot buy anything or change your balance.";
+    case "active":
+      return "You already hold this entry. You can buy it again after it has been used.";
+    case "pending":
+      return "Delivery is not confirmed yet. Your Duskits are held, not spent.";
+    case "confirm":
+      return `Confirm to buy for ${DUSK_MARKET_ITEM.priceDuskits} Duskits. Duskits are spent only after the role is verified. No voluntary refunds.`;
+    case "buy":
+      return "Open.";
+    case "none":
+      return "Open, but you cannot buy this right now.";
+  }
+}
+
+function buildMarketEmbed(preview: DuskMarketPreview, state: MarketPurchaseState): EmbedBuilder {
   const { item } = preview;
   const embed = new EmbedBuilder()
     .setTitle("Dusk Market — preview")
@@ -99,9 +133,9 @@ function buildMarketEmbed(preview: DuskMarketPreview): EmbedBuilder {
           `**${item.priceDuskits} Duskits** · a dedicated +1 giveaway role. ` +
           "One at a time per member; it stacks with your other +1 roles.",
       },
-      { name: "Your balance", value: `${preview.balance} Duskits`, inline: true },
+      { name: "Your available balance", value: `${preview.balance.available} Duskits`, inline: true },
       { name: "Eligibility", value: truncate(marketEligibilityText(preview), 1024), inline: true },
-      { name: "Purchasing", value: "Not open yet. This preview cannot buy anything or change your balance." },
+      { name: "Purchasing", value: purchaseText(state) },
     );
   return embed;
 }
@@ -130,13 +164,63 @@ function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuild
   return row;
 }
 
-function buildMarketRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+const PURCHASE_BUTTONS: Partial<Record<MarketPurchaseState, { action: string; label: string }>> = {
+  buy: { action: "buy", label: `Buy for ${DUSK_MARKET_ITEM.priceDuskits} Duskits` },
+  confirm: { action: "confirm", label: "Confirm purchase" },
+  pending: { action: "confirm", label: "Check delivery" },
+};
+
+function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState): ActionRowBuilder<ButtonBuilder> {
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${customIdPrefix}:wallet`)
       .setLabel("Wallet")
       .setStyle(ButtonStyle.Primary),
   );
+  const purchase = PURCHASE_BUTTONS[state];
+  if (purchase) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${customIdPrefix}:${purchase.action}`)
+        .setLabel(purchase.label)
+        .setStyle(ButtonStyle.Success),
+    );
+  }
+  return row;
+}
+
+async function resolvePurchaseState(
+  preview: DuskMarketPreview,
+  scope: { guildId: string; discordUserId: string },
+): Promise<MarketPurchaseState> {
+  if (!isDuskMarketPurchasingEnabled(scope.guildId)) return "closed";
+  const open = await duskEntitlementService.findOpen(scope);
+  if (open) return open.state === "ACTIVE" ? "active" : "pending";
+  return preview.eligibility.status === "eligible" && preview.balance.available >= preview.item.priceDuskits
+    ? "buy"
+    : "none";
+}
+
+function purchaseResultText(result: DuskPurchaseResult): string {
+  switch (result.status) {
+    case "delivered":
+      return "Your +1 giveaway role is on your account and the Duskits have been spent.";
+    case "already_active":
+      return "You already hold this entry. Nothing was charged.";
+    case "role_already_held":
+      return "You already have this role. Nothing was charged; ask an administrator to check it.";
+    case "pending":
+      return "Delivery is not confirmed yet. Your Duskits are held, not spent. Open Dusk Market to check again, or ask an administrator.";
+    case "not_delivered":
+      return "The role was not delivered and nothing was spent.";
+    case "insufficient":
+      return "You do not have enough available Duskits. Nothing was charged.";
+    case "disabled":
+      return "Purchasing is not open here. Nothing was charged.";
+    case "ineligible":
+    case "unavailable":
+      return "You cannot buy this right now. Nothing was charged.";
+  }
 }
 
 function buildHistoryEmbed(page: DuskLedgerEntryPage, pageNumber: number): EmbedBuilder {
@@ -207,7 +291,7 @@ export const Dusk: Command = {
 
     try {
       const [balance, lifetimeEarned, recentEntries, quest] = await Promise.all([
-        duskLedgerService.getBalance(guildId, discordUserId),
+        duskLedgerService.getBalanceSummary(guildId, discordUserId),
         duskLedgerService.getLifetimeEarned(guildId, discordUserId),
         duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
         // The quest line is extra; its failure must not hide the wallet.
@@ -233,6 +317,8 @@ export const Dusk: Command = {
         filter: (button) => button.customId.startsWith(customIdPrefix),
       });
       const historyPages: Array<ReturnType<typeof buildHistoryState>> = [];
+      // One ID per rendered offer, so repeated clicks on it are the same purchase.
+      let purchaseRequestId = randomUUID();
 
       collector.on("collect", async (button: ButtonInteraction) => {
         try {
@@ -263,17 +349,60 @@ export const Dusk: Command = {
               return;
             }
             const preview = await duskMarketService.getPreview({ guildId, discordUserId });
+            const state = await resolvePurchaseState(preview, { guildId, discordUserId });
+            purchaseRequestId = randomUUID();
             await button.update({
-              embeds: [buildMarketEmbed(preview)],
-              components: [buildMarketRow(customIdPrefix)],
+              embeds: [buildMarketEmbed(preview, state)],
+              components: [buildMarketRow(customIdPrefix, state)],
+              allowedMentions: { parse: [] },
+            });
+            return;
+          }
+
+          if (button.customId === `${customIdPrefix}:buy` || button.customId === `${customIdPrefix}:confirm`) {
+            if (button.guildId !== guildId || !button.guild || !isDuskMarketPurchasingEnabled(guildId)) {
+              await button.reply({ content: "Purchasing is not open here.", ephemeral: true });
+              return;
+            }
+            if (button.customId === `${customIdPrefix}:buy`) {
+              const preview = await duskMarketService.getPreview({ guildId, discordUserId });
+              await button.update({
+                embeds: [buildMarketEmbed(preview, "confirm")],
+                components: [buildMarketRow(customIdPrefix, "confirm")],
+                allowedMentions: { parse: [] },
+              });
+              return;
+            }
+            await button.deferUpdate();
+            const content = await duskEntitlementService
+              .purchase({
+                guildId,
+                discordUserId,
+                requestId: purchaseRequestId,
+                roles: createDiscordRoleGateway(button.guild),
+              })
+              .then(purchaseResultText)
+              .catch(
+                () =>
+                  "Dusk could not confirm the purchase. Duskits are only spent after the role is verified; open Dusk Market to check.",
+              );
+            await button.editReply({
+              content,
+              embeds: [],
+              components: [buildMarketRow(customIdPrefix, "none")],
               allowedMentions: { parse: [] },
             });
             return;
           }
 
           if (button.customId === `${customIdPrefix}:wallet`) {
+            const [summary, latestEntries] = await Promise.all([
+              duskLedgerService.getBalanceSummary(guildId, discordUserId),
+              duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
+            ]);
             await button.update({
-              embeds: [walletEmbed],
+              content: "",
+              embeds: [buildWalletEmbed({ balance: summary, lifetimeEarned, recentEntries: latestEntries, quest })],
               components: [
                 buildWalletRow(customIdPrefix, guildId),
               ],
