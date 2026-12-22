@@ -2951,6 +2951,7 @@ model DuskIdentity {
   actorReversalRequests DuskLedgerReversalRequest[]    @relation("DuskReversalRequestActor")
   actorResolutions    DuskLedgerReversalResolution[]  @relation("DuskReversalResolutionActor")
   createdPolicies     DuskRewardPolicyVersion[]        @relation("DuskPolicyCreator")
+  endedEntitlements   DuskEntitlement[]
   playerLinkOwnership PlayerLinkOwnershipEvent[]
 }
 
@@ -2976,12 +2977,15 @@ model DuskWallet {
   guildId           String
   identityId        String                         @db.Uuid
   balance           Int                            @default(0)
+  // Held Duskits, maintained by the DuskWalletReservation trigger. Never write it directly.
+  reservedBalance   Int                            @default(0)
   createdAt         DateTime                       @default(now())
   updatedAt         DateTime                       @updatedAt
   identity          DuskIdentity                   @relation(fields: [identityId], references: [id], onDelete: Restrict)
   entries           DuskLedgerEntry[]
   sourceEventClaims DuskLedgerSourceEventClaim[]
   reversalRequests  DuskLedgerReversalRequest[]
+  reservations      DuskWalletReservation[]
 
   @@unique([guildId, identityId])
   @@unique([walletId, guildId])
@@ -3016,6 +3020,7 @@ model DuskLedgerEntry {
   sourceEventClaim   DuskLedgerSourceEventClaim?
   reversalRequests   DuskLedgerReversalRequest[]   @relation("DuskReversalRequestOriginal")
   reversalResolution DuskLedgerReversalResolution? @relation("DuskReversalResolutionEntry")
+  settledReservation DuskWalletReservation?
 
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])
@@ -3126,6 +3131,71 @@ model DuskRewardPolicyVersion {
 
   @@unique([policyKey, version])
   @@index([policyKey, createdAt])
+}
+
+enum DuskReservationState {
+  HELD
+  SETTLED
+  RELEASED
+}
+
+enum DuskEntitlementState {
+  PENDING
+  ACTIVE
+  FAILED
+  CONSUMED
+  REVOKED
+}
+
+// State changes, immutability and the wallet's held total are enforced by triggers in the SQL migration.
+model DuskWalletReservation {
+  id                String               @id @default(cuid())
+  guildId           String
+  walletId          String               @db.Uuid
+  amount            Int
+  state             DuskReservationState @default(HELD)
+  sourceEventType   String               @db.VarChar(64)
+  sourceEventId     String               @db.VarChar(128)
+  idempotencyKey    String               @db.VarChar(128)
+  reason            String               @db.VarChar(500)
+  settlementEntryId String?
+  resolutionReason  String?              @db.VarChar(500)
+  createdAt         DateTime             @default(now())
+  resolvedAt        DateTime?
+
+  wallet          DuskWallet       @relation(fields: [walletId, guildId], references: [walletId, guildId], onDelete: Restrict)
+  settlementEntry DuskLedgerEntry? @relation(fields: [settlementEntryId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
+  entitlement     DuskEntitlement?
+
+  @@unique([walletId, idempotencyKey])
+  @@unique([walletId, sourceEventType, sourceEventId], map: "DuskWalletReservation_walletId_source_key")
+  @@unique([settlementEntryId, guildId, walletId], map: "DuskWalletReservation_settlementEntry_key")
+  @@unique([id, guildId, walletId])
+}
+
+model DuskEntitlement {
+  id                String               @id @default(cuid())
+  guildId           String
+  walletId          String               @db.Uuid
+  itemKey           String               @db.VarChar(64)
+  roleId            String               @db.VarChar(32)
+  state             DuskEntitlementState @default(PENDING)
+  reservationId     String
+  requestId         String               @db.VarChar(128)
+  grantAttemptedAt  DateTime?
+  activatedAt       DateTime?
+  expiresAt         DateTime?
+  endedAt           DateTime?
+  endReason         String?              @db.VarChar(500)
+  endedByIdentityId String?              @db.Uuid
+  createdAt         DateTime             @default(now())
+
+  reservation DuskWalletReservation @relation(fields: [reservationId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
+  endedBy     DuskIdentity?         @relation(fields: [endedByIdentityId], references: [id], onDelete: Restrict)
+
+  // Partial uniqueness of one PENDING/ACTIVE row per wallet and item is enforced in the SQL migration.
+  @@unique([reservationId, guildId, walletId], map: "DuskEntitlement_reservation_key")
+  @@unique([walletId, requestId])
 }
 
 enum NativeHeatMapReferenceGenerationStatus {

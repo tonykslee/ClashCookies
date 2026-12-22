@@ -208,6 +208,8 @@ Each domain concept must have exactly one authoritative owner.
 | Tracked reusable posts and claims | TrackedMessage, TrackedMessageClaim |
 | Rep-work attribution snapshots | RepWorkActivityEvent |
 | Read-only Dusk rep-work reward evaluation | DuskRepWorkRewardEvaluator (consumer only; no ledger or wallet writes) |
+| Dusk held funds (`DuskWallet.reservedBalance`, `DuskWalletReservation`) | DuskLedgerService `reserve`/`settle`/`release`; the held total is maintained by a database trigger and a CHECK keeps it within the balance. Every debit uses `balance - reservedBalance` |
+| Dusk Market entitlements (`DuskEntitlement`) | DuskEntitlementService; one PENDING/ACTIVE row per wallet and item. Spend only after a fresh role read shows the role; uncertain delivery stays held and is never re-granted; a missing role alone never ends an entitlement. Purchasing is default-off (`DUSK_MARKET_PURCHASE_GUILD_IDS`) and active-production only |
 | FWA feed current state | FwaClanCatalog, FwaPlayerCatalog, FwaClanMemberCurrent, FwaWarMemberCurrent, FwaTrackedClanWarRosterCurrent, FwaTrackedClanWarRosterMemberCurrent, FwaClanWarLogCurrent, FwaClanMatchStatsCurrent |
 | FWA compo reference bands | HeatMapRef |
 | FWA compo normalized target projection (P2 transitional) | HeatMapRefBucketTarget, derived from and foreign-keyed to HeatMapRef |
