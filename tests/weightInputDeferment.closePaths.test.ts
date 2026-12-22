@@ -33,7 +33,7 @@ let catalog: Row[] = [];
 let feedStates: Row[] = [];
 const send = vi.fn();
 const client = {
-  channels: { fetch: vi.fn(async () => ({ isTextBased: () => true, send })) },
+  channels: { fetch: vi.fn(async () => ({ guildId: "guild-1", isTextBased: () => true, send })) },
 } as any;
 
 const ago = (ms: number) => new Date(Date.now() - ms);
@@ -95,6 +95,7 @@ const paths = [
 ] as const;
 
 beforeEach(() => {
+  vi.stubEnv("GUILD_ID", "guild-1");
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
   vi.clearAllMocks();
