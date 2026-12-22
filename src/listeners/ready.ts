@@ -102,6 +102,7 @@ import {
   type TodoLiveFetchStats,
 } from "../services/TodoSnapshotService";
 import { cwlStateService } from "../services/CwlStateService";
+import { RaidFinalCaptureService } from "../services/RaidFinalCaptureService";
 import { ReminderSchedulerService } from "../services/reminders/ReminderSchedulerService";
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
 import { startDuskEarningScheduler } from "../services/DuskEarningSchedulerService";
@@ -1208,6 +1209,8 @@ export default (client: Client, cocService: CoCService): void => {
       const autoRoleScheduler = new AutoRoleSchedulerService(client, cocService);
       autoRoleScheduler.start();
       console.log("Autorole scheduler loop initialized.");
+      // Final raid-weekend evidence is captured here so it never depends on someone opening /raids.
+      new RaidFinalCaptureService(cocService, () => [...client.guilds.cache.keys()]).start();
       // DB-only clan rep role reconcile (startup + hourly); no Clash API calls.
       getTrackedClanRepRoleSyncRuntime(client).start();
     } else {

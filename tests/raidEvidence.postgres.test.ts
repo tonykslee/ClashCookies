@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { getPrismaClient } from "../src/prisma";
 import type { RaidDashboardAttackSection } from "../src/services/RaidDashboardService";
 import { persistRaidDistrictHitHistoryFromAttackSections } from "../src/services/RaidDistrictHitHistoryService";
+import { RaidFinalCaptureService } from "../src/services/RaidFinalCaptureService";
 import { persistRaidMemberWeekendRecords } from "../src/services/RaidMemberWeekendRecordService";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
@@ -86,7 +87,9 @@ async function finalizeWhilePartialWaits<T>(
 
 describe.skipIf(!databaseUrl)("concurrent raid evidence writers on PostgreSQL", () => {
   beforeEach(async () => {
-    await resetDisposableDatabase(client, databaseUrl!, ["RaidDistrictHitHistory", "RaidMemberWeekendRecord"], "raid_evidence_test");
+    process.env.GUILD_ID = season.guildId;
+    delete process.env.RAID_CLAN_GUILDS;
+    await resetDisposableDatabase(client, databaseUrl!, ["RaidDistrictHitHistory", "RaidMemberWeekendRecord", "RaidTrackedClan", "BotSetting"], "raid_evidence_test");
   });
   afterAll(async () => {
     await client.$disconnect();
@@ -128,5 +131,41 @@ describe.skipIf(!databaseUrl)("concurrent raid evidence writers on PostgreSQL", 
     const rows = await client.raidMemberWeekendRecord.findMany();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ playerTag: first, evidenceFinal: true, capitalResourcesLooted: 9000, observedAt: finalAt });
+  });
+
+  it("upgrades partial rows once and stays duplicate-free across restarts", async () => {
+    await client.raidTrackedClan.create({ data: { clanTag: season.sourceClanTag } });
+    const hit = { attacker: { tag: `#${first}` }, destructionPercent: 100, stars: 3 };
+    const payload = (attacks: unknown[]) => [{
+      state: "ended",
+      startTime: "20261211T070000.000Z",
+      endTime: "20261214T070000.000Z",
+      totalAttacks: 2,
+      members: [{ tag: `#${first}`, attacks: 2, capitalResourcesLooted: 21000 }],
+      attackLog: [{
+        defender: { tag: `#${defenderTag}` },
+        districts: [{ name: districtName, attackCount: 2, destructionPercent: 100, stars: 3, attacks }],
+      }],
+    }];
+    let seasons = payload([hit]);
+    const capture = () => new RaidFinalCaptureService(
+      { getClanCapitalRaidSeasons: async () => seasons },
+      () => [season.guildId],
+      undefined,
+      { POLLING_MODE: "active", DEPLOY_ENV: "prod", GUILD_ID: season.guildId },
+    ).runCycle(finalAt.getTime() + (seasons[0].attackLog[0].districts[0].attacks.length - 1) * 3_600_000);
+
+    expect(await capture()).toMatchObject({ incomplete: 1 });
+    expect((await client.raidDistrictHitHistory.findMany()).map((row) => row.evidenceFinal)).toEqual([false]);
+
+    seasons = payload([hit, hit]);
+    expect(await capture()).toMatchObject({ captured: 1 });
+    expect(await capture()).toMatchObject({ fetched: 0 });
+
+    const hits = await client.raidDistrictHitHistory.findMany();
+    expect(hits.map((row) => row.evidenceFinal)).toEqual([true, true]);
+    const members = await client.raidMemberWeekendRecord.findMany();
+    expect(members).toHaveLength(1);
+    expect(members[0]).toMatchObject({ evidenceFinal: true, capitalResourcesLooted: 21000 });
   });
 });

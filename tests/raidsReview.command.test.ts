@@ -52,6 +52,7 @@ function chat(options: { user?: { id: string; username: string } | null; clan?: 
 
 describe("/raids review and /raids history permissions", () => {
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     state.allowed = new Set();
     state.upserts = [];
     vi.clearAllMocks();
@@ -111,6 +112,7 @@ describe("/raids review and /raids history permissions", () => {
 
 describe("persistRaidMemberWeekendRecords", () => {
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     state.upserts = [];
     vi.clearAllMocks();
     prismaMock.$transaction.mockImplementation(async (work) => work(prismaMock));
