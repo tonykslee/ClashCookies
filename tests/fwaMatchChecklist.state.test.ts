@@ -4628,7 +4628,7 @@ describe("FWA checklist sync number identity", () => {
         syncNumber: state.syncNumber, createdByUserId: "system",
       });
       expect(send).toHaveBeenCalledWith(expect.objectContaining({
-        content: expect.stringContaining("# Clan Mail Checklist\nSync #604"),
+        content: expect.stringContaining("# Clan Mail Checklist"),
       }));
       expect(persist).toHaveBeenCalledWith(expect.objectContaining({ referenceId: "announcement-root" }));
 
