@@ -1,3 +1,6 @@
+import { scoreFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
+import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
+import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
 import { ChannelType, type Client } from "discord.js";
 import { formatError } from "../helper/formatError";
 import {
@@ -232,7 +235,10 @@ export function buildSyncClanReadinessSnapshotRows(input: {
       fillerPlayerTags: fillerCaptureComplete
         ? normalizedFillerTags.filter((tag) => memberTags.has(tag))
         : [],
-      compositionCapture: serializeSyncCompositionCapture(clan, retrospectiveDeviationScore),
+      compositionCapture: serializeSyncCompositionCapture(
+        clan, retrospectiveDeviationScore,
+        null,
+      ),
     };
   });
 }
@@ -277,12 +283,57 @@ export function buildSyncClanMemberSnapshotRows(input: {
   );
 }
 
+const SIMILARITY_BUDGET_MS = 1_000;
+const CORE_WRITE_RESERVE_MS = 15_000;
+type ReadinessRow = ReturnType<typeof buildSyncClanReadinessSnapshotRows>[number];
+
 export class SyncClanGoalService {
+  private referenceLoading = false;
+
   constructor(
     private readonly client: Client,
     private readonly botLogChannels: BotLogChannelService = botLogChannelService,
     private readonly clock: SyncClanGoalClock = () => new Date(),
   ) {}
+
+  /** Enrich only already accepted rows. A timeout must never invalidate core capture. */
+  private async enrichSimilarity(
+    candidates: Map<ReadinessRow, CompoActualStateContext["clans"][number]>,
+    earliestDeadline: number,
+  ): Promise<void> {
+    if (!candidates.size || this.referenceLoading) return;
+    const now = this.clock();
+    const cutoff = earliestDeadline - CORE_WRITE_RESERVE_MS;
+    if (now.getTime() + SIMILARITY_BUDGET_MS > cutoff) return;
+
+    const controller = new AbortController();
+    const end = performance.now() + SIMILARITY_BUDGET_MS;
+    const expired = () => performance.now() >= end || this.clock().getTime() >= cutoff;
+    const timeout = setTimeout(() => controller.abort(), SIMILARITY_BUDGET_MS);
+    try {
+      const service = new CompoOperationalReferenceService({ now: () => now, signal: controller.signal });
+      this.referenceLoading = true;
+      // A pending database read cannot be cancelled. Do not overlap it with a later cycle.
+      const loading = Promise.resolve().then(() => service.load()).finally(() => { this.referenceLoading = false; });
+      const reference = await Promise.race([
+        loading,
+        new Promise<null>((resolve) => controller.signal.addEventListener("abort", () => resolve(null), { once: true })),
+      ]);
+      if (reference?.status !== "ELIGIBLE") return;
+      for (const [row, clan] of candidates) {
+        if (expired()) break;
+        const score = scoreFwaLineupSimilarity(clan, reference.population, row.syncTime);
+        if (score && !expired()) {
+          row.compositionCapture = JSON.stringify({ ...JSON.parse(row.compositionCapture), fwaLineupSimilarity: score });
+        }
+      }
+    } catch (error) {
+      dozzleLog.error(`[sync-clan-goals] event=similarity_capture outcome=failure error=${formatError(error)}`);
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+    }
+  }
 
   /** Purpose: capture due sync boundaries and reconcile recent immutable snapshots in one bounded poll phase. */
   async runCycle(now?: Date): Promise<SyncClanGoalCycleSummary> {
@@ -319,6 +370,7 @@ export class SyncClanGoalService {
     const fillerTagsByBoundary = new Map<string, Promise<string[]>>();
     const rowsByBoundary = new Map<string, {
       syncTime: Date;
+      context: CompoActualStateContext;
       readinessRows: ReturnType<typeof buildSyncClanReadinessSnapshotRows> | null;
       membershipRows: ReturnType<typeof buildSyncClanMemberSnapshotRows>;
     }>();
@@ -355,6 +407,7 @@ export class SyncClanGoalService {
         }
         const boundary = rowsByBoundary.get(contextKey) ?? {
           syncTime: schedule.syncTime,
+          context,
           readinessRows: null,
           membershipRows: buildSyncClanMemberSnapshotRows({
             guildId: schedule.guildId,
@@ -409,15 +462,26 @@ export class SyncClanGoalService {
 
     const rowsToCreate: ReturnType<typeof buildSyncClanReadinessSnapshotRows> = [];
     const membershipRowsToCreate: ReturnType<typeof buildSyncClanMemberSnapshotRows> = [];
+    const candidates = new Map<ReadinessRow, CompoActualStateContext["clans"][number]>();
+    let earliestDeadline = Infinity;
     for (const boundary of rowsByBoundary.values()) {
       const freshnessNow = this.clock();
       if (freshnessNow.getTime() - boundary.syncTime.getTime() > SYNC_BOUNDARY_CAPTURE_GRACE_MS) {
         summary.stale += 1;
         continue;
       }
-      if (boundary.readinessRows) rowsToCreate.push(...boundary.readinessRows);
+      earliestDeadline = Math.min(earliestDeadline, boundary.syncTime.getTime() + SYNC_BOUNDARY_CAPTURE_GRACE_MS);
+      boundary.readinessRows?.forEach((row, index) => {
+        rowsToCreate.push(row);
+        const clan = boundary.context.clans[index];
+        if (clan.base.rosterCoverage === "complete" && clan.members.length === COMPO_ROSTER_SIZE) {
+          candidates.set(row, clan);
+        }
+      });
       membershipRowsToCreate.push(...boundary.membershipRows);
     }
+
+    await this.enrichSimilarity(candidates, earliestDeadline);
 
     if (membershipRowsToCreate.length > 0) {
       summary.membershipRowsAttempted = membershipRowsToCreate.length;
