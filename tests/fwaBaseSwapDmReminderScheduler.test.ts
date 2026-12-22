@@ -319,6 +319,26 @@ describe("FwaBaseSwapDmReminderSchedulerService", () => {
     } finally { access.mockRestore(); }
   });
 
+  it("rechecks the originating guild when a ban lands during user lookup", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ discordUserId: "111" })]);
+    setPendingUserIds(["111"]);
+    const { client, resolveLeaderChannel } = makeClient();
+    const scheduler = await createScheduler(client, resolveLeaderChannel);
+    const { platformGuildAccess } = await import("../src/services/PlatformGuildAccess");
+    const access = vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    const send = vi.fn();
+    client.users.fetch.mockImplementationOnce(async () => {
+      access.mockReturnValue(false);
+      return { send };
+    });
+    try {
+      await scheduler.runCycle(Date.parse("2026-06-27T17:00:58.000Z"));
+      expect(plannerMocks.release).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(resolveLeaderChannel).not.toHaveBeenCalled();
+    } finally { access.mockRestore(); }
+  });
+
   it("holds reminders without claiming them until the clan's war is reconciled", async () => {
     plannerMocks.findPending.mockResolvedValue([makeCandidate({ discordUserId: "111" })]);
     setPendingUserIds(["111"]);

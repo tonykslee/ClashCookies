@@ -1162,6 +1162,7 @@ export class HomeAwaySyncAlertService {
           await this.expireDelivery(delivery.id, claimed.claimToken, "schedule_no_longer_evaluated");
           continue;
         }
+        if (!platformGuildAccess.allows(schedule.guildId)) throw new Error("Guild delivery unavailable");
         await user.send({ content: delivery.messageContent });
         const marked = await this.db.homeAwaySyncAlertDelivery.updateMany({
           where: { id: delivery.id, claimToken: claimed.claimToken, status: HOME_AWAY_SYNC_ALERT_DELIVERY_STATUS.CLAIMED },

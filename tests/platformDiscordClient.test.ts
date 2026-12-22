@@ -68,3 +68,78 @@ it("keeps the owner DM path independent of blocked Discord events and queued wri
   expect(platformGuildAccess.allows(a)).toBe(true);
   await client.destroy();
 });
+
+it("preserves personal events and avoids lookup on the no-decision path", async () => {
+  vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
+  await platformGuildAccess.refresh();
+  const client = new PlatformDiscordClient({ intents: [] });
+  const dm = { guildId: null, channel: { isDMBased: () => true }, content: "!help" };
+  const events = [
+    ["messageCreate", dm], ["messageDelete", dm],
+    ["messageReactionAdd", { message: dm }], ["messageReactionRemove", { message: dm }],
+    ["interactionCreate", { guildId: null, context: 1 }],
+    ["interactionCreate", { guildId: b }], ["messageCreate", { guildId: a, content: "!help" }],
+  ] as const;
+  for (const [event, item] of events) {
+    const listener = vi.fn();
+    client.once(event, listener);
+    client.emit(event as string, item);
+    expect(listener).toHaveBeenCalledWith(item);
+  }
+  const send = vi.spyOn(DefaultRestOptions, "makeRequest").mockResolvedValue(new Response("{}"));
+  await guildRestRequest(() => client)(`https://discord.com/api/v10/channels/${a}/messages`, { method: "POST" });
+  expect(send).toHaveBeenCalledTimes(1);
+  await client.destroy();
+});
+
+it("coalesces uncached channel reads, verifies scope, and rechecks access after awaiting Discord", async () => {
+  const client = new PlatformDiscordClient({ intents: [] });
+  client.token = "synthetic";
+  const policy = vi.spyOn(SettingsService.prototype, "get");
+  const ban = (guild: string) => JSON.stringify([{ guild, actor: owner, action: "ban", reason: "case", at: new Date().toISOString() }]);
+  policy.mockResolvedValue(ban(a));
+  await platformGuildAccess.refresh();
+  const listener = vi.fn();
+  client.on("interactionCreate", listener);
+  client.emit("interactionCreate", { guildId: null, context: 1, authorizingIntegrationOwners: { "0": a } } as never);
+  expect(listener).not.toHaveBeenCalled();
+  client.emit("interactionCreate", { guildId: null, context: 1, authorizingIntegrationOwners: { "0": "0" } } as never);
+  expect(listener).toHaveBeenCalledTimes(1);
+  const writes: string[] = [];
+  const reads: string[] = [];
+  let answer: unknown = { id: owner, type: 0, guild_id: b };
+  let duringLookup = async () => {};
+  vi.spyOn(DefaultRestOptions, "makeRequest").mockImplementation(async (url, init) => {
+    if (init.method !== "GET") {
+      writes.push(url);
+      return new Response("{}");
+    }
+    reads.push(url);
+    await duringLookup();
+    return Response.json(answer);
+  });
+  const request = guildRestRequest(() => client);
+  const channel = `https://discord.com/api/v10/channels/${owner}`;
+  const post = () => request(channel + "/messages", { method: "POST" });
+  await Promise.all([post(), post()]);
+  expect(reads).toEqual([channel]);
+  expect(writes).toHaveLength(2);
+  for (answer of [{ id: owner, type: 0, guild_id: a }, { id: a, type: 0, guild_id: b }, { id: owner, type: 0 }]) {
+    await expect(post()).rejects.toThrow("Guild delivery unavailable");
+  }
+  answer = { id: owner, type: 0, guild_id: b };
+  duringLookup = async () => { policy.mockResolvedValue(ban(b)); await platformGuildAccess.refresh(); };
+  await expect(post()).rejects.toThrow("Guild delivery unavailable");
+  duringLookup = async () => { throw new Error("unknown channel"); };
+  await expect(post()).rejects.toThrow("Guild delivery unavailable");
+  policy.mockRejectedValue(new Error("offline"));
+  await expect(platformGuildAccess.refresh()).rejects.toThrow();
+  duringLookup = async () => {};
+  answer = { id: owner, type: 0, guild_id: a };
+  await expect(post()).rejects.toThrow("Guild delivery unavailable");
+  expect(writes).toHaveLength(2);
+  answer = { id: owner, type: 1 };
+  await post();
+  expect(writes).toHaveLength(3);
+  await client.destroy();
+});

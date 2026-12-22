@@ -745,6 +745,12 @@ export class FwaBaseSwapDmReminderSchedulerService {
           entries: candidate.entries,
         });
 
+        if (!platformGuildAccess.allows(candidate.guildId)) {
+          await this.deps.releaseCandidate({ candidate }).catch(() => {
+            dozzleLog.warn("[fwa base-swap dm-reminder] blocked delivery claim release failed");
+          });
+          continue;
+        }
         try {
           await discordUser.send({ content: dmContent });
           sent += 1;
@@ -768,6 +774,7 @@ export class FwaBaseSwapDmReminderSchedulerService {
       }
 
       for (const group of groups.values()) {
+        if (!platformGuildAccess.allows(group.guildId)) continue;
         if (group.sentByUserId.size === 0 && group.failedByUserId.size === 0) {
           continue;
         }

@@ -314,6 +314,7 @@ export async function processRecruitmentCooldownReminders(
 
     try {
       const user = await client.users.fetch(row.userId);
+      if (!platformGuildAccess.allows(guildId)) return;
       await user.send(message);
     } catch (err) {
       console.warn(

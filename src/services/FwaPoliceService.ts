@@ -1342,7 +1342,7 @@ export class FwaPoliceService {
     if (input.destination === "DM") {
       const user = await input.client.users.fetch(input.requestingUserId).catch(() => null);
       const dm = await user?.createDM().catch(() => null);
-      if (!dm) {
+      if (!dm || !platformGuildAccess.allows(input.guildId)) {
         return { ok: false, error: "DM_UNAVAILABLE" };
       }
       await dm.send({
@@ -1577,7 +1577,7 @@ export class FwaPoliceService {
             .fetch(linkedDiscordUserId)
             .catch(() => null);
           const dm = await user?.createDM().catch(() => null);
-          if (dm) {
+          if (dm && platformGuildAccess.allows(input.guildId)) {
             await dm.send({
               content: presentation.renderedTemplate,
               embeds: [presentation.embed],

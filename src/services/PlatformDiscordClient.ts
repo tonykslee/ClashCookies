@@ -1,4 +1,4 @@
-import { Client, ClientEvents, DefaultRestOptions, Message } from "discord.js";
+import { ChannelType, Client, ClientEvents, DefaultRestOptions, InteractionContextType, Message, REST, Routes } from "discord.js";
 import { platformGuildAccess } from "./PlatformGuildAccess";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { isActivePollingMode } from "./PollingModeService";
@@ -16,15 +16,32 @@ export class PlatformDiscordClient extends Client {
   override emit(event: string | symbol, ...args: unknown[]): boolean {
     if (typeof event === "string" && guildEvents.has(event)) {
       const source = args[0] as {
-        guildId?: string; guild?: { id: string }; message?: { guildId?: string };
+        guildId?: string | null;
+        guild?: { id: string };
+        content?: string;
+        context?: InteractionContextType;
+        channel?: { isDMBased(): boolean };
+        message?: Message;
+        authorizingIntegrationOwners?: Record<string, string>;
       };
-      if (event === "messageCreate" && !source?.guildId) {
-        void this.ownerMessage(args[0] as Message);
-        return false;
+      const origin = event.startsWith("messageReaction") ? source?.message : source;
+      const id = origin?.guildId ?? origin?.guild?.id;
+      if (id != null) {
+        if (!platformGuildAccess.allows(id)) return false;
+      } else {
+        // Discord can supply a DM interaction context even when its channel is not cached.
+        const privateInteraction = event === "interactionCreate" &&
+          (source?.context === InteractionContextType.BotDM || source?.context === InteractionContextType.PrivateChannel);
+        if (event === "guildMemberAdd" || source?.context === InteractionContextType.Guild ||
+            (!privateInteraction && !origin?.channel?.isDMBased?.())) return false;
+        if (event === "messageCreate" && source.content?.startsWith(ownerPrefix)) {
+          void this.ownerMessage(args[0] as Message);
+          return false;
+        }
+        const installation = source?.authorizingIntegrationOwners?.["0"];
+        if (installation && installation !== "0" && !platformGuildAccess.allows(installation)) return false;
+        if (source?.message?.guildId && !platformGuildAccess.allows(source.message.guildId)) return false;
       }
-      const id = event === "guildMemberAdd" ? source?.guild?.id
-        : event.startsWith("messageReaction") ? source?.message?.guildId : source?.guildId;
-      if (!platformGuildAccess.allows(id)) return false;
     }
     return super.emit(event, ...args);
   }
@@ -44,16 +61,50 @@ export class PlatformDiscordClient extends Client {
   });
 }
 
+type Destination = { dm: true } | { dm: false; guildId: string };
+
+/** A separate read queue avoids waiting on the very channel bucket whose write we are checking. */
+function channelResolver(client: () => Client) {
+  const pending = new Map<string, Promise<Destination | null>>();
+  let reader: REST | undefined;
+  async function read(id: string, token: string): Promise<Destination | null> {
+    reader ??= new REST({ timeout: 2500, retries: 0, rejectOnRateLimit: () => true });
+    const channel = await reader.setToken(token).get(Routes.channel(id), {
+      signal: AbortSignal.timeout(3000),
+    }) as { id: string; guild_id?: string; type: ChannelType };
+    if (channel?.id !== id) return null;
+    if (channel.type === ChannelType.DM || channel.type === ChannelType.GroupDM) {
+      return channel.guild_id == null ? { dm: true } : null;
+    }
+    const guildId = channel.guild_id;
+    return typeof guildId === "string" && /^[1-9]\d{16,19}$/.test(guildId) ? { dm: false, guildId } : null;
+  }
+
+  return (id: string): Promise<Destination | null> => {
+    const active = pending.get(id);
+    if (active) return active;
+    const token = client().token;
+    if (!token || pending.size >= 8) return Promise.resolve(null);
+    const request = read(id, token).catch(() => null).finally(() => pending.delete(id));
+    pending.set(id, request);
+    return request;
+  };
+}
+
 /** Last check at actual REST dispatch, including queued writes and edits from older jobs. */
 export function guildRestRequest(client: () => Client): typeof DefaultRestOptions.makeRequest {
+  const resolveChannel = channelResolver(client);
   return async (url, init) => {
     if (init.method !== "GET" && platformGuildAccess.needsChannelResolution()) {
       const route = new URL(url).pathname.match(/^\/api(?:\/v\d+)?\/(guilds|channels)\/(\d+)(?:\/|$)/);
       if (route) {
         const [, resource, id] = route;
         const channel = resource === "channels" ? client().channels.cache.get(id) : null;
-        const guildId = resource === "guilds" ? id : channel && "guildId" in channel ? channel.guildId : undefined;
-        if (!channel?.isDMBased() && !platformGuildAccess.allows(guildId)) {
+        const destination: Destination | null = resource === "guilds" ? { dm: false, guildId: id }
+          : channel?.isDMBased() ? { dm: true }
+          : channel && "guildId" in channel && channel.guildId ? { dm: false, guildId: channel.guildId }
+          : await resolveChannel(id);
+        if (!destination || (!destination.dm && !platformGuildAccess.allows(destination.guildId))) {
           throw new Error("Guild delivery unavailable");
         }
       }

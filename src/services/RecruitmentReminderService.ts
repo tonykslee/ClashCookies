@@ -621,6 +621,7 @@ export async function processDueRecruitmentReminders(input: {
 
     try {
       const user = await input.client.users.fetch(rule.discordUserId);
+      if (!platformGuildAccess.allows(rule.guildId)) continue;
       await user.send({ content });
       const nextReminderAt =
         getNextRecruitmentReminderSlot({

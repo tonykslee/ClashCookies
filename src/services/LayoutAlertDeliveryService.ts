@@ -491,6 +491,7 @@ export class LayoutAlertDeliveryService {
         jumpUrl,
         mentionPoster: input.target === "CHANNEL",
       });
+      if (!platformGuildAccess.allows(source.layout.discordGuildId)) throw new Error("Guild delivery unavailable");
       const message = await route.send(content, source.layout.postedByDiscordUserId);
       const finalized = await this.db.layoutAlertDelivery.updateMany({
         where: { id: input.claim.id, status: LayoutAlertDeliveryStatus.CLAIMED, claimToken: input.claim.claimToken },
