@@ -3758,3 +3758,66 @@ model BaseContestVote {
   @@unique([entryId, voterDiscordUserId])
   @@index([eventId, voterDiscordUserId])
 }
+
+enum ReleaseNoteStatus {
+  DRAFT
+  DEFERRED
+  PUBLISHED
+}
+
+enum ReleaseNoteDeliveryStatus {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+/// A single owner-edited candidate, fenced by revision and anchored to a manually verified activation.
+model ReleaseNoteDraft {
+  id                 String             @id @default(cuid())
+  activationId       String             @unique
+  productionSha      String             @db.VarChar(40)
+  verifiedAt         DateTime
+  title              String
+  body               String             @db.Text
+  status             ReleaseNoteStatus  @default(DRAFT)
+  revision           Int                @default(1)
+  ownerDiscordUserId String
+  deferredUntil      DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  publishedRecord    PublicReleaseNote?
+}
+
+/// The immutable public website changelog record created by explicit owner publication.
+model PublicReleaseNote {
+  id            String                      @id @default(cuid())
+  draftId       String                      @unique
+  activationId  String                      @unique
+  productionSha String                      @db.VarChar(40)
+  title         String
+  body          String                      @db.Text
+  publishedAt   DateTime                    @default(now())
+  draft         ReleaseNoteDraft            @relation(fields: [draftId], references: [id], onDelete: Restrict)
+  delivery      ReleaseNoteDiscordDelivery?
+
+  @@index([publishedAt])
+}
+
+/// One official native Announcement-channel post per public record. UNKNOWN is never auto-retried.
+model ReleaseNoteDiscordDelivery {
+  id                  String                    @id @default(cuid())
+  publicReleaseNoteId String                    @unique
+  channelId           String
+  status              ReleaseNoteDeliveryStatus @default(PENDING)
+  claimToken          String?
+  messageId           String?                   @unique
+  crosspostedAt       DateTime?
+  lastFailureCode     String?
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+  releaseNote         PublicReleaseNote         @relation(fields: [publicReleaseNoteId], references: [id], onDelete: Restrict)
+
+  @@unique([publicReleaseNoteId, channelId])
+  @@index([status, updatedAt])
+}
