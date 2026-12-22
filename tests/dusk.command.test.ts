@@ -5,6 +5,7 @@ import { hasPermissionTargetForCommand } from "../src/services/CommandPermission
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
+import { transferHubService } from "../src/services/TransferHubService";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {

@@ -177,6 +177,7 @@ Each domain concept must have exactly one authoritative owner.
 | Proposed Home transfer and leader-decision history | ClanHomeTransferCandidate |
 | Player-to-Discord links | PlayerLink |
 | Account ownership history and activity-time verified owner | PlayerLinkOwnershipEvent / PlayerLinkOwnershipEpoch (written by `PlayerLink` triggers); PlayerLinkOwnershipService (read) |
+| Guild-local transfer opt-in and destination preferences | TransferPreference (TransferHubService; a row counts only while PlayerLink still names the same member). Offers are computed, not stored, and read sync, Home and filler evidence of the asking guild only; not mirrored |
 | Guild-scoped roster default columns | RosterGuildConfig |
 | Live war state | CurrentWar |
 | Ended-war canonical record | ClanWarHistory |
