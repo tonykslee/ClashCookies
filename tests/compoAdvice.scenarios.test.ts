@@ -6,7 +6,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCompoAdviceResponsePayload } from "../src/commands/Compo";
 import { summarizeCompoWeights } from "../src/helper/compoAdviceRender";
 import { isCompoReferenceBandSupported } from "../src/helper/compoAdviceComparison";
-import { CompoAdviceService, countRushedCompoMembers } from "../src/services/CompoAdviceService";
+import { CompoAdviceService, countRushedCompoMembers, stabilizeFullRosterActions } from "../src/services/CompoAdviceService";
+import type { CompoCompletionResult } from "../src/helper/compoRosterCompletion";
 import type { CompoOperationalReference } from "../src/services/CompoOperationalReferenceService";
 import { classifyCompoWeight, createCompoWeightScheme, ACTIVE_COMPO_WEIGHT_SCHEME } from "../src/helper/compoWeightScheme";
 import { referencePopulation, seededRandom, syntheticRoster, syntheticRosters } from "./helpers/compoCompletionFixture";
@@ -453,6 +454,42 @@ describe("unavailable and conditional evidence", () => {
     expect(highAdvice.text).toContain("Plausible whole-roster total");
     expect(lowAdvice.text).not.toMatch(/Demo 49|Demo 50|TH\d+ assumed/);
     expect(highAdvice.text).not.toMatch(/Demo 49|Demo 50|TH\d+ assumed/);
+  });
+
+  it("shows a conditional best-fit reference when the plausible total crosses a band", async () => {
+    const rosters = Array.from({ length: 40 }, (_, index) => ({
+      clanTag: `#REF${String(index).padStart(2, "0")}`,
+      weights: [...Array(49).fill(150_000), index % 2 === 0 ? 149_000 : 151_000],
+    }));
+    const reference: CompoOperationalReference = {
+      status: "ELIGIBLE",
+      ageDays: 1,
+      population: referencePopulation(rosters),
+    };
+    mocks.loadActual.mockResolvedValue(actualContext([
+      ...Array.from({ length: 49 }, (_, index) => member(index, 150_000)),
+      member(49, null),
+    ]));
+    const { text } = await render(reference);
+    expect(text).toMatch(/Composition vs .* reference · conditional/);
+    expect(text).toMatch(/Plausible total .* · conditional/);
+    expect(text).not.toContain("No reference row: the known weight is a subtotal");
+  });
+
+  it("withholds replacement advice when all sensitivity plans replace only unknown-weight players", () => {
+    const unknownOnly = {
+      status: "PLANNED",
+      memberWeights: Array.from({ length: 50 }, (_, index) => ({ playerTag: `#P${index}`, weight: 150_000, source: index === 49 ? "assumed" : "evidence" })),
+      replacements: [{ removePlayerTag: "#P49", removeWeight: 150_000, removeWeightSource: "assumed", addBucket: "TH15", addWeight: 150_000, score: 0, similarCountDelta: 1, proportionalGain: 0.1 }],
+      replacementSteps: [{ removePlayerTag: "#P49", removeWeight: 150_000, removeWeightSource: "assumed", addBucket: "TH15", addWeight: 150_000, score: 0, similarCountDelta: 1, proportionalGain: 0.1, removeBucket: "TH15", similarCount: 50, similarShare: 1, referenceCount: 50, totalWeight: 7_500_000 }],
+    } as unknown as CompoCompletionResult;
+    const result = stabilizeFullRosterActions(unknownOnly, unknownOnly, unknownOnly, new Set(["#P49"]));
+    expect(result.stable).toBe(false);
+    expect(result.completion.status).toBe("PLANNED");
+    if (result.completion.status === "PLANNED") {
+      expect(result.completion.replacements).toEqual([]);
+      expect(result.completion.replacementSteps).toEqual([]);
+    }
   });
 
   it("keeps sparse rosters unscored when more than three weights are unknown", async () => {

@@ -252,7 +252,7 @@ function completionRecommendationKey(completion: CompoCompletionResult, unknownT
   return `replace:${replacements}|steps:${steps}`;
 }
 
-function stabilizeFullRosterActions(
+export function stabilizeFullRosterActions(
   middle: CompoCompletionResult,
   low: CompoCompletionResult,
   high: CompoCompletionResult,
@@ -275,14 +275,16 @@ function stabilizeFullRosterActions(
     if (replacementKey(low.replacementSteps[index]!) !== key || replacementKey(high.replacementSteps[index]!) !== key) break;
     stableSteps.push(step);
   }
-  const noCandidateRecommendsKnownAction = replacementSets.every((keys) => keys.size === 0);
+  const noCandidateRecommendsAnyReplacement = [middle, low, high].every((plan) =>
+    plan.replacements.length === 0 && plan.replacementSteps.length === 0,
+  );
   return {
     completion: {
       ...middle,
       replacements: knownReplacements(middle).filter((entry) => commonReplacements.has(replacementKey(entry))),
       replacementSteps: stableSteps,
     },
-    stable: stableSteps.length > 0 || noCandidateRecommendsKnownAction,
+    stable: stableSteps.length > 0 || noCandidateRecommendsAnyReplacement,
   };
 }
 

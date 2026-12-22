@@ -4,7 +4,7 @@
  * alternatives are in More Details. Factual, projected, conditional and hypothetical results are labeled apart, and
  * similarity is only ever relative to reference rosters, never a matchmaking chance.
  */
-import { buildCompoComparisonRows, findCompoReferenceBand } from "./compoAdviceComparison";
+import { buildCompoComparisonRows, findCompoReferenceBand, isCompoReferenceBandSupported } from "./compoAdviceComparison";
 import { COMPO_HEALTH_GUIDELINES, compoHealthLabel } from "./compoAdviceHealth";
 import type {
   CompoCompletionMembership,
@@ -298,14 +298,21 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       ? view.roster.estimatedWeightCount > 0
       : view.completion?.status === "PLANNED" && view.completion.basis === "conditional";
   const projectedTotal = projected?.reduce((total, weight) => total + weight, 0) ?? null;
-  // A total is only placed in a band when it is the total of a verified or completed roster.
-  const partialBand = view.partialTotalRange && findCompoReferenceBand(bands, view.partialTotalRange.min) &&
-      findCompoReferenceBand(bands, view.partialTotalRange.min) === findCompoReferenceBand(bands, view.partialTotalRange.max)
-    ? findCompoReferenceBand(bands, view.partialTotalRange.min)
+  // For partial advice, use a supported band near the range midpoint and label it conditional below.
+  const partialBand = view.partialTotalRange
+    ? findCompoReferenceBand(bands, (view.partialTotalRange.min + view.partialTotalRange.max) / 2) ??
+      [...bands]
+        .filter(isCompoReferenceBandSupported)
+        .sort((left, right) =>
+          Math.abs((left.weightMinInclusive + left.weightMaxInclusive) / 2 - (view.partialTotalRange!.min + view.partialTotalRange!.max) / 2) -
+          Math.abs((right.weightMinInclusive + right.weightMaxInclusive) / 2 - (view.partialTotalRange!.min + view.partialTotalRange!.max) / 2),
+        )[0] ?? null
     : null;
   const band = view.target
     ? view.target.band
-    : partialBand ?? findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
+    : view.partialTotalRange
+      ? partialBand
+      : findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
   const rows = buildCompoComparisonRows({
     scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
     current: view.memberWeights,
@@ -326,9 +333,9 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
     ...(unweighted > 0 ? [line("?", cell(unweighted, 4), "", "", "")] : []),
   ];
   return {
-    name: `${band ? `Composition vs ${compoBandLabel(band)} reference` : "Composition"}${conditional ? " · conditional" : ""}`,
+    name: `${band ? `Composition vs ${compoBandLabel(band)} reference` : "Composition"}${conditional || view.partialTotalRange ? " · conditional" : ""}`,
     value: limited([
-      ...(projectedTotal === null
+      ...(projectedTotal === null || view.partialTotalRange
         ? []
         : [`Now ${millions(view.roster.resolvedWeight)} → projected ${millions(projectedTotal)}`]),
       ...(view.partialTotalRange
@@ -338,7 +345,7 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       ...table,
       "```",
       ...(band?.estimated ? ["* Reference row estimated from adjacent weight bands."] : []),
-      ...(band && !verified && !projected ? ["No Diff: this roster is not complete and verified."] : []),
+      ...(band && (!verified || view.partialTotalRange) && !projected ? ["No Diff: this roster is not complete and verified."] : []),
       ...(!band && !view.target && view.reference.status === "ELIGIBLE"
         ? [view.mode === "actual" && view.roster.unknownWeightCount > 0
             ? "No reference row: the known weight is a subtotal. Automatic best fit needs a complete total."
