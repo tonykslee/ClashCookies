@@ -71,7 +71,9 @@ function formatEntry(entry: DuskLedgerEntry): string {
 function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>): string {
   if (!progress.quest) return "Verify an account with `/link verify` to take part.";
   const { quest, completed, reward } = progress;
-  return `${quest.title} — **${completed}/${quest.target}** · +${reward} Duskits`;
+  // Raid results are only known once the weekend closes, so there is no running count to show.
+  const status = quest.source === "raid" ? "checked after the raid weekend" : `**${completed}/${quest.target}**`;
+  return `${quest.title} — ${status} · +${reward} Duskits`;
 }
 
 function buildWalletEmbed(input: {

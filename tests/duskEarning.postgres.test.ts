@@ -7,6 +7,7 @@ import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
 import { repWorkActivityService } from "../src/services/RepWorkActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
+import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "../src/services/DuskQuestAssignmentService";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
 const databaseUrl = process.env.DUSK_EARNING_PG_TEST_URL;
@@ -28,6 +29,9 @@ const TABLES = [
   "RepWorkActivityEvent",
   "TrackedMessage",
   "FwaBaseSwapPublication",
+  "DuskQuestAssignment",
+  "RaidMemberWeekendRecord",
+  "RaidDistrictHitHistory",
   "DuskLedgerReversalResolution",
   "DuskLedgerReversalRequest",
   "DuskLedgerSourceEventClaim",
@@ -626,5 +630,233 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     expect(await publication).toBeNull();
     delete process.env.DUSK_EARNING_GUILDS;
+  });
+
+  describe("stored weekly quests", () => {
+    const RAID_START = 4 * 24 + 7;
+    const RAID_END = RAID_START + 72;
+    /** A settled weekend before the quest week, which is what makes a member eligible for raid quests. */
+    const HISTORY = RAID_START - 14 * 24;
+
+    beforeEach(async () => {
+      await admin.$executeRawUnsafe(
+        `UPDATE "PlayerLinkOwnershipEpoch" SET "validFrom" = '${new Date(at(-40 * 24).getTime()).toISOString()}'`,
+      );
+    });
+
+    async function raider(playerTag: string, discordUserId: string) {
+      await link(playerTag, discordUserId);
+      await admin.playerLinkOwnershipEvent.updateMany({ where: { playerTag }, data: { recordedAt: at(-30 * 24) } });
+      const binding = await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId } });
+      return binding.identityId;
+    }
+
+    type Weekend = { tag?: string; guildId?: string; startHours?: number; looted?: number; final?: boolean; clan?: string };
+    const weekend = ({ tag = "#PYLQ2", guildId = GUILD, startHours = RAID_START, ...input }: Weekend = {}) =>
+      admin.raidMemberWeekendRecord.create({
+        data: {
+          guildId,
+          sourceClanTag: input.clan ?? "2QGRJ",
+          raidSeasonStartTime: at(startHours),
+          raidSeasonEndTime: at(startHours + 72),
+          playerTag: tag.slice(1),
+          attacksUsed: 6,
+          capitalResourcesLooted: input.looted ?? 100,
+          observedAt: at(startHours + 73),
+          evidenceFinal: input.final ?? true,
+        },
+      });
+
+    type Clear = {
+      attackers?: string[];
+      district?: string;
+      guildId?: string;
+      final?: boolean;
+      reported?: number;
+      destroyed?: number;
+    };
+    async function clear(input: Clear = {}) {
+      const attackers = input.attackers ?? ["#PYLQ2", "#PYLQ2"];
+      await admin.raidDistrictHitHistory.createMany({
+        data: attackers.map((attacker, index) => ({
+          guildId: input.guildId ?? GUILD,
+          sourceClanTag: "2QGRJ",
+          raidSeasonStartTime: at(RAID_START),
+          defenderTag: "9LLYY",
+          districtName: input.district ?? "Wizard Valley",
+          attackOrder: index + 1,
+          attackerTag: attacker.slice(1),
+          districtFinalAttackCount: input.reported ?? attackers.length,
+          districtFinalDestructionPercent: input.destroyed ?? 100,
+          observedAt: at(RAID_END + 1),
+          evidenceFinal: input.final ?? true,
+        })),
+      });
+    }
+
+    const assign = (identityId: string, questId: string, threshold: number, guildId = GUILD) =>
+      admin.duskQuestAssignment.create({ data: { guildId, identityId, weekStart: WEEK, questId, threshold } });
+    const questEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventType: "dusk-weekly-quest" } });
+
+    it("keeps one random pick per member across retries, restarts and config changes", async () => {
+      const members: string[] = [];
+      for (let index = 0; index < 40; index += 1) {
+        const tag = `#PYL${"0289PYLQGRJCUV"[index % 14]}${"0289PYLQGRJCUV"[Math.floor(index / 14)]}`;
+        members.push(await raider(tag, String(200000000000000000n + BigInt(index))));
+        await weekend({ tag, startHours: HISTORY });
+      }
+      const pick = (overrides: Partial<Parameters<typeof loadDuskQuestAssignments>[0]> = {}) =>
+        loadDuskQuestAssignments({ guildId: GUILD, weekStart: WEEK, identityIds: members, persist: true, ...overrides });
+      const view = async (map: ReturnType<typeof pick>) =>
+        [...(await map)].map(([id, value]) => `${id}|${value.quest.id}|${value.threshold}`).sort();
+
+      // A mirror computes the same pick without storing it.
+      const computed = await view(pick({ persist: false }));
+      expect(await admin.duskQuestAssignment.count()).toBe(0);
+
+      const [first, second] = await Promise.all([view(pick()), view(pick())]);
+      expect(first).toEqual(computed);
+      expect(second).toEqual(computed);
+      expect(await admin.duskQuestAssignment.count()).toBe(40);
+      expect(new Set(first.map((row) => row.split("|")[1])).size).toBe(4);
+
+      const changed = { DUSK_QUEST_THRESHOLDS: "compliantWars=1,capitalGold=1,districtHits=9,peakHits=9" };
+      expect(await view(pick({ env: changed as NodeJS.ProcessEnv }))).toEqual(first);
+      expect(first.map((row) => row.split("|")[2]).sort()).not.toContain("9");
+
+      // Another guild has no raid history here, so only the war quest is open to the same members.
+      const other = await pick({ guildId: OTHER_GUILD });
+      expect(new Set([...other.values()].map((value) => value.quest.id))).toEqual(new Set(["three-compliant-wars"]));
+    });
+
+    it("offers raid quests only from settled, final, attended weekends", async () => {
+      const identity = await raider("#PYLQ2", MEMBER);
+      await weekend({ startHours: RAID_START - 7 * 24 });
+      await weekend({ startHours: HISTORY, final: false });
+      await assignDuskWeeklyQuests({ guildId: GUILD, weekStart: WEEK });
+
+      const stored = await admin.duskQuestAssignment.findMany({ where: { identityId: identity } });
+      expect(stored).toMatchObject([{ questId: "three-compliant-wars", threshold: 3 }]);
+    });
+
+    it.each([
+      ["capital-gold-looted", 20000, async () => weekend({ looted: 20000 })],
+      ["solo-district", 2, async () => { await weekend(); await clear(); }],
+      ["solo-capital-peak", 3, async () => {
+        await weekend();
+        await clear({ district: "Capital Peak", attackers: ["#PYLQ2", "#PYLQ2", "#PYLQ2"] });
+      }],
+    ])("pays the %s quest once from final records", async (questId, threshold, complete) => {
+      await assign(await raider("#PYLQ2", MEMBER), questId, threshold);
+      await complete();
+
+      await Promise.all([run(), run()]);
+      await run();
+
+      expect(await balance()).toBe(8);
+      expect(await questEntries()).toHaveLength(1);
+      expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
+    });
+
+    it.each([
+      ["the member record is partial", "solo-district", async () => { await weekend({ final: false }); await clear(); }],
+      ["the hits are partial", "solo-district", async () => { await weekend(); await clear({ final: false }); }],
+      ["a second player helped", "solo-district", async () => {
+        await weekend();
+        await clear({ attackers: ["#PYLQ2", "#PYLQ8"] });
+      }],
+      ["it took too many hits", "solo-district", async () => {
+        await weekend();
+        await clear({ attackers: ["#PYLQ2", "#PYLQ2", "#PYLQ2"] });
+      }],
+      ["a hit is missing", "solo-district", async () => {
+        await weekend();
+        await clear({ attackers: ["#PYLQ2"], reported: 2 });
+      }],
+      ["the district survived", "solo-district", async () => { await weekend(); await clear({ destroyed: 90 }); }],
+      ["only the Peak was cleared", "solo-district", async () => {
+        await weekend();
+        await clear({ district: "Capital Peak" });
+      }],
+      ["the hits are another guild's", "solo-district", async () => {
+        await weekend();
+        await clear({ guildId: OTHER_GUILD });
+      }],
+      ["the gold is another guild's", "capital-gold-looted", async () => weekend({ guildId: OTHER_GUILD, looted: 30000 })],
+      ["the gold is just short", "capital-gold-looted", async () => weekend({ looted: 19999 })],
+      ["the account changed hands mid-weekend", "capital-gold-looted", async () => {
+        await weekend({ looted: 30000 });
+        const other = await admin.duskIdentity.create({ data: {} });
+        await admin.playerLinkOwnershipEvent.create({
+          data: {
+            playerTag: "#PYLQ2",
+            kind: "BASELINE" as never,
+            ownerIdentityId: other.id,
+            ownerProven: true,
+            recordedAt: at(RAID_START + 24),
+          },
+        });
+      }],
+    ])("withholds a raid quest when %s", async (_label, questId, evidence) => {
+      await assign(await raider("#PYLQ2", MEMBER), questId, questId === "solo-district" ? 2 : 20000);
+      await evidence();
+
+      expect((await run()).status).toBe("COMPLETED");
+
+      expect(await questEntries()).toHaveLength(0);
+    });
+
+    it("gives extra accounts neither a second reward nor a summed total", async () => {
+      const identity = await raider("#PYLQ2", MEMBER);
+      await raider("#PYLQ9", MEMBER);
+      await assign(identity, "capital-gold-looted", 20000);
+      await weekend({ looted: 12000 });
+      await weekend({ tag: "#PYLQ9", clan: "8CUVP", looted: 12000 });
+      await run();
+      expect(await balance()).toBe(0);
+
+      await admin.raidMemberWeekendRecord.updateMany({ data: { capitalResourcesLooted: 25000 } });
+      await run();
+      await run();
+      expect(await balance()).toBe(8);
+    });
+
+    it("keeps the quest inside the routine cap", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "capital-gold-looted", 20000);
+      // Seven wars end before the weekend's cap position is reached: 28 of the 30.
+      for (let sync = 1; sync <= 7; sync += 1) await war({ sync, endHours: 10 + sync * 10 });
+      await weekend({ looted: 30000 });
+
+      const result = await run();
+
+      expect(result.counts.CAP_REACHED).toBe(1);
+      expect(await balance()).toBe(28);
+    });
+
+    it("keeps war earning when quests cannot be evaluated, and pays the quest on the next run", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "capital-gold-looted", 20000);
+      await war({ sync: 1, endHours: 30 });
+      await weekend({ looted: 30000 });
+      vi.spyOn(prisma.raidMemberWeekendRecord, "findMany").mockRejectedValue(new Error("synthetic"));
+
+      expect((await run()).status).toBe("COMPLETED");
+      expect(await balance()).toBe(4);
+
+      vi.restoreAllMocks();
+      await run();
+      expect(await balance()).toBe(4 + 8);
+    });
+
+    it("pays only the assigned quest and does not show a running count for raid quests", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "three-compliant-wars", 3);
+      await weekend({ looted: 90000 });
+      await clear();
+
+      await run();
+
+      expect(await questEntries()).toHaveLength(0);
+      const progress = await getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(150) });
+      expect(progress).toMatchObject({ quest: { source: "war", target: 3 }, completed: 0 });
+    });
   });
 });

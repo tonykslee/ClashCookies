@@ -8,9 +8,15 @@ The quest framework (`DuskQuestService`) picks one quest per member per week, ps
 | --- | --- | --- | --- |
 | Three compliant FWA wars | `ClanWarParticipation`, `ClanWarHistory.syncNumber`, completed `WarPlanComplianceEvaluation`, token-proven ownership | **Eligible** (in the pool) | — |
 | Donations / received | `FwaClanMemberCurrent.donated` / `received` hold only the current season counter and are overwritten; `PlayerActivity.lastDonationAt` is a change timestamp with no amount | **Not eligible** | Retained weekly baseline and end observations per account, season-reset and clan-move handling, and a rule against reciprocal farming between a member's own accounts |
-| Raid efficiency | `RaidMemberWeekendRecord.attacksUsed` / `attackLimit` with `evidenceFinal`; `RaidDistrictHitHistory` | **Not yet eligible** | Records are written when the raid dashboard loads a clan, so an ended weekend may never be captured as final. Needs guaranteed final capture and an agreed definition of "efficient" |
-| Capital Gold | `RaidMemberWeekendRecord.capitalResourcesLooted` with `evidenceFinal` | **Not yet eligible** (closest candidate) | Guaranteed final capture, an agreed threshold and token-proven attribution over the whole weekend. Gold *looted* is stored; gold *contributed* is only a current profile total |
+| Solo district / Capital Peak clear | Final `RaidDistrictHitHistory` (one attacker, stored hits equal the district attack count, destroyed) and that account's final `RaidMemberWeekendRecord` | **Eligible** (in the pool, 2 and 3 hits) | — |
+| Capital Gold looted | `RaidMemberWeekendRecord.capitalResourcesLooted` with `evidenceFinal`, per account | **Eligible** (in the pool, 20,000) | Gold *contributed* is only a current profile total, so it stays out |
 | Useful Dusk activity | `TelemetryUserCommandAggregate` counts command invocations | **Not eligible** | Invocation counts are trivially spammable and do not show that anything useful happened. Needs a specific durable outcome to reward |
+
+Raid records are made final by the post-weekend capture (`RaidFinalCaptureService`), which works without anyone opening `/raids`. An incomplete payload stays partial and pays nothing. Its completeness rules have not been checked against a live payload, so confirm `[raid-final-capture]` reports captures before relying on raid quests.
+
+## Weekly assignment
+
+`DuskQuestAssignment` stores one quest and threshold per server, identity and week. Active production picks at the start of the week for verified members seen in a war or raid in the last 31 days, and otherwise on first need. Raid quests need verified ownership and a final, attended record in one of the four weekends before the latest one, so the pick does not depend on when in the week it is made. War is the only quest without raid history.
 
 ## Base swaps
 

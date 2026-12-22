@@ -29,7 +29,9 @@ import {
   DuskLedgerValidationError,
 } from "./DuskLedgerService";
 import { DUSK_REP_WORK_SOURCE_EVENT_TYPE } from "./DuskRewardReconciliationPreview";
-import { selectDuskQuest, type DuskQuest } from "./DuskQuestService";
+import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAssignmentService";
+import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
+import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
 
 export const DUSK_WAR_SOURCE_EVENT_TYPE = "dusk-fwa-war";
@@ -57,7 +59,7 @@ export type DuskEarningRun = {
 };
 
 export type DuskQuestProgress = {
-  quest: DuskQuest;
+  quest: { id: string; source: "war" | "raid"; title: string; target: number };
   completed: number;
   reward: number;
 };
@@ -125,6 +127,68 @@ function groupWarsByMemberWeek(wars: readonly CompliantWarEvidence[]) {
     groups.set(key, group);
   }
   return [...groups.values()];
+}
+
+/**
+ * Purpose: one quest reward per member and week, for this week's and last week's stored assignments.
+ * Raid quests are paid only from final records, whichever weekend day the evidence arrives.
+ */
+async function collectQuestRewards(input: {
+  program: DuskEarningProgram;
+  env: NodeJS.ProcessEnv;
+  from: Date;
+  now: Date;
+  wars: readonly CompliantWarEvidence[];
+}): Promise<DuskEarningReward[]> {
+  const { guildId } = input.program;
+  const raids = input.now > input.from ? await loadRaidQuestEvidence({ guildId, from: input.from, to: input.now }) : [];
+  const members = new Map<string, { identityId: string; weekStart: Date; evidence: DuskQuestEvidence }>();
+  const add = (identityId: string, weekStart: Date, evidence: Partial<DuskQuestEvidence>) => {
+    const key = `${identityId}|${weekStart.toISOString()}`;
+    const current = members.get(key)?.evidence ?? EMPTY_DUSK_QUEST_EVIDENCE;
+    members.set(key, { identityId, weekStart, evidence: { ...current, ...evidence } });
+  };
+  for (const group of groupWarsByMemberWeek(input.wars)) {
+    add(group.identityId, group.weekStart, { compliantWarTimes: group.times });
+  }
+  for (const raid of raids) {
+    add(raid.identityId, raid.weekStart, { capitalGold: raid.capitalGold, soloDistricts: raid.soloDistricts });
+  }
+
+  const userByIdentity = await bindingsFor([...members.values()].map((member) => member.identityId));
+  const rewards: DuskEarningReward[] = [];
+  const weeks = new Map([...members.values()].map((member) => [member.weekStart.getTime(), member.weekStart]));
+  for (const weekStart of weeks.values()) {
+    const inWeek = [...members.values()].filter((member) => member.weekStart.getTime() === weekStart.getTime());
+    const assignments = await loadDuskQuestAssignments({
+      guildId,
+      weekStart,
+      identityIds: inWeek.map((member) => member.identityId),
+      persist: true,
+      env: input.env,
+    });
+    const week = weekStart.toISOString().slice(0, 10);
+    for (const member of inWeek) {
+      const discordUserId = userByIdentity.get(member.identityId);
+      const assignment = assignments.get(member.identityId);
+      if (!discordUserId || !assignment) continue;
+      const { completedAt } = assignment.quest.evaluate(member.evidence, assignment.threshold);
+      if (!completedAt) continue;
+      rewards.push({
+        guildId,
+        discordUserId,
+        bucket: "routine",
+        amount: DUSK_EARNING_POLICY.definition.rates.weeklyQuest,
+        at: completedAt,
+        sourceEventType: DUSK_QUEST_SOURCE_EVENT_TYPE,
+        // No quest id: one paid quest per member per week, whichever quest it was.
+        sourceEventId: `week-${week}:${duskEarningDigest(guildId, member.identityId)}`,
+        keySuffix: "quest",
+        reason: `Weekly quest completed: ${assignment.quest.title(assignment.threshold)}`,
+      });
+    }
+  }
+  return rewards;
 }
 
 /** Purpose: this week and the previous one, never earlier than the program's start. */
@@ -215,25 +279,11 @@ export async function collectDuskRewards(
     });
   }
 
-  for (const group of groupWarsByMemberWeek(wars)) {
-    const discordUserId = userByIdentity.get(group.identityId);
-    const quest = selectDuskQuest({ guildId, identityId: group.identityId, weekStart: group.weekStart });
-    if (!discordUserId || !quest) continue;
-    const progress = quest.progress({ compliantWarTimes: group.times });
-    if (progress.length < quest.target) continue;
-    const week = group.weekStart.toISOString().slice(0, 10);
-    rewards.push({
-      guildId,
-      discordUserId,
-      bucket: "routine",
-      amount: rates.weeklyQuest,
-      at: progress[quest.target - 1],
-      sourceEventType: DUSK_QUEST_SOURCE_EVENT_TYPE,
-      // No quest id: one paid quest per member per week, whichever quest it was.
-      sourceEventId: `week-${week}:${duskEarningDigest(guildId, group.identityId)}`,
-      keySuffix: "quest",
-      reason: `Weekly quest completed: ${quest.title}`,
-    });
+  // A quest that cannot be evaluated withholds the quest alone; other earnings carry on and it is retried.
+  try {
+    rewards.push(...(await collectQuestRewards({ program, env, from, now, wars })));
+  } catch (error) {
+    console.error(`[dusk] weekly quest evaluation failed guild=${guildId}: ${formatError(error)}`);
   }
 
   for (const action of repActions) {
@@ -264,14 +314,20 @@ export async function runDuskEarnings(input: {
   const program = findDuskEarningProgram(input.guildId, env);
   if (!program) return { status: "DISABLED", counts };
   if (!isDuskEarningRuntime(env)) return { status: "NOT_ACTIVE_PRODUCTION_RUNTIME", counts };
-  const rewards = await collectDuskRewards(program, input.now ?? new Date(), env);
+  const now = input.now ?? new Date();
+  if (now >= program.startsAt) {
+    await assignDuskWeeklyQuests({ guildId: program.guildId, weekStart: duskEarningWeekStart(now), env }).catch(
+      (error) => console.error(`[dusk] weekly quest assignment failed guild=${program.guildId}: ${formatError(error)}`),
+    );
+  }
+  const rewards = await collectDuskRewards(program, now, env);
   if (rewards.length === 0) return { status: "COMPLETED", counts };
   if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
   for (const reward of rewards) counts[await creditDuskReward(reward)] += 1;
   return { status: "COMPLETED", counts };
 }
 
-/** Purpose: read one member's quest for the current week. Writes nothing. */
+/** Purpose: one member's quest for the current week; only active production stores a first pick. */
 export async function getDuskQuestProgress(input: {
   guildId: string;
   discordUserId: string;
@@ -288,18 +344,35 @@ export async function getDuskQuestProgress(input: {
   const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: input.discordUserId } });
   if (links.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   const weekStart = duskEarningWeekStart(now);
-  const quest = selectDuskQuest({ guildId: input.guildId, identityId: binding.identityId, weekStart });
-  if (!quest) return null;
-  const wars = await loadCompliantWarEvidence({
-    guildId: input.guildId,
-    from: new Date(Math.max(weekStart.getTime(), program.startsAt.getTime())),
-    to: now,
-    playerTags: links.map((link) => link.playerTag),
-  });
-  const times = wars.filter((war) => war.identityId === binding.identityId).map((war) => war.at);
+  const env = input.env ?? process.env;
+  const assignment = (
+    await loadDuskQuestAssignments({
+      guildId: input.guildId,
+      weekStart,
+      identityIds: [binding.identityId],
+      persist: isDuskEarningRuntime(env),
+      env,
+    })
+  ).get(binding.identityId);
+  if (!assignment) return null;
+  const { quest, threshold } = assignment;
+  const from = new Date(Math.max(weekStart.getTime(), program.startsAt.getTime()));
+  const playerTags = links.map((link) => link.playerTag);
+  const wars = await loadCompliantWarEvidence({ guildId: input.guildId, from, to: now, playerTags });
+  const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags })).find(
+    (candidate) => candidate.identityId === binding.identityId,
+  );
+  const { completed, target } = quest.evaluate(
+    {
+      compliantWarTimes: wars.filter((war) => war.identityId === binding.identityId).map((war) => war.at),
+      capitalGold: raid?.capitalGold ?? [],
+      soloDistricts: raid?.soloDistricts ?? [],
+    },
+    threshold,
+  );
   return {
-    quest,
-    completed: Math.min(quest.progress({ compliantWarTimes: times }).length, quest.target),
+    quest: { id: quest.id, source: quest.source, title: quest.title(threshold), target },
+    completed,
     reward: DUSK_EARNING_POLICY.definition.rates.weeklyQuest,
   };
 }

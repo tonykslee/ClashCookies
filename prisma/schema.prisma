@@ -3134,6 +3134,18 @@ model DuskLedgerReversalResolution {
 }
 
 /// One /fwa base-swap publication attempt and the roster it was chosen from. Append-only Dusk evidence.
+/// The weekly quest picked for one member, with the threshold in force at that moment.
+model DuskQuestAssignment {
+  guildId    String
+  identityId String   @db.Uuid
+  weekStart  DateTime
+  questId    String
+  threshold  Int
+  createdAt  DateTime @default(now())
+
+  @@id([guildId, identityId, weekStart])
+}
+
 model FwaBaseSwapPublication {
   id             String    @id @default(cuid())
   guildId        String
