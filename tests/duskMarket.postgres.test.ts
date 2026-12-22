@@ -126,6 +126,53 @@ const spendEntries = () => admin.duskLedgerEntry.count({ where: { transactionTyp
 const buy = (roles: DuskRoleGateway, requestId = next()) =>
   market.purchase({ guildId: GUILD, discordUserId: MEMBER, requestId, roles });
 
+/** A one-shot barrier: the code under test reports arrival, then waits until the test opens it. */
+function gate() {
+  let arrive!: () => void;
+  let open!: () => void;
+  const arrived = new Promise<void>((resolve) => (arrive = resolve));
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return {
+    arrived,
+    open,
+    async wait() {
+      arrive();
+      await opened;
+    },
+  };
+}
+
+const pendingId = async () => (await market.findOpen({ guildId: GUILD, discordUserId: MEMBER }))!.id;
+const reconcile = async (roles: DuskRoleGateway, entitlementId?: string) =>
+  market.reconcile({
+    guildId: GUILD,
+    discordUserId: MEMBER,
+    entitlementId: entitlementId ?? (await pendingId()),
+    reason: "synthetic reconciliation",
+    roles,
+  });
+
+/** A purchase that stopped after holding funds and before any grant was sent. */
+async function interrupted() {
+  await fund(100);
+  const { reservation } = await hold(100);
+  const entitlement = await admin.duskEntitlement.create({
+    data: {
+      guildId: GUILD,
+      walletId: reservation.walletId,
+      itemKey: "DUSKITS_PLUS_ONE",
+      roleId: "synthetic-role",
+      reservationId: reservation.id,
+      requestId: next(),
+    },
+  });
+  return { reservation, entitlement };
+}
+
+const HELD = { balance: 100, reserved: 100, available: 0 };
+const RETURNED = { balance: 100, reserved: 0, available: 100 };
+const CHARGED = { balance: 0, reserved: 0, available: 0 };
+
 describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
   beforeEach(async () => {
     await resetDisposableDatabase(admin, databaseUrl!, TABLES, BASE);
@@ -248,6 +295,89 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       expect(await spendEntries()).toBe(0);
     });
 
+    it("rejects an unrelated spend of the same amount as a hold's settlement", async () => {
+      await fund(300);
+      const { reservation } = await hold(100);
+      const other = await hold(100);
+      const settleWith = (entryId: string) =>
+        admin.$transaction(async (tx) => {
+          await tx.duskWalletReservation.update({
+            where: { id: reservation.id },
+            data: { state: "SETTLED", resolvedAt: new Date() },
+          });
+          await tx.duskWalletReservation.update({
+            where: { id: reservation.id },
+            data: { settlementEntryId: entryId },
+          });
+          await tx.$executeRawUnsafe("SET CONSTRAINTS ALL IMMEDIATE");
+        });
+
+      const unrelated = (await spend(100)) as { entry: { id: string } };
+      await expect(settleWith(unrelated.entry.id)).rejects.toThrow("requires its matching spend");
+      // Another hold's identity, or only half of this one's, is not this hold's spend either.
+      for (const [sourceEventId, idempotencyKey] of [
+        [other.reservation.id, `dusk-reservation:${other.reservation.id}`],
+        [reservation.id, next()],
+      ]) {
+        const forged = await admin.duskLedgerEntry.create({
+          data: {
+            guildId: GUILD,
+            walletId: reservation.walletId,
+            amount: -100,
+            transactionType: "SPEND",
+            sourceEventType: "dusk-reservation",
+            sourceEventId,
+            idempotencyKey,
+            reason: "synthetic forged spend",
+          },
+        });
+        await expect(settleWith(forged.id)).rejects.toThrow("requires its matching spend");
+      }
+      // A writer that commits without forcing the check is still rolled back, whatever its client reports.
+      await admin
+        .$transaction(async (tx) => {
+          await tx.duskWalletReservation.update({
+            where: { id: reservation.id },
+            data: { state: "SETTLED", resolvedAt: new Date() },
+          });
+          await tx.duskWalletReservation.update({
+            where: { id: reservation.id },
+            data: { settlementEntryId: unrelated.entry.id },
+          });
+        })
+        .catch(() => undefined);
+      expect((await admin.duskWalletReservation.findUniqueOrThrow({ where: { id: reservation.id } })).state).toBe(
+        "HELD",
+      );
+      expect((await summary()).reserved).toBe(200);
+    });
+
+    it("keeps the held total equal to the HELD reservations", async () => {
+      await fund(300);
+      const first = await hold(100);
+      const second = await hold(50);
+      for (const reserved of [0, 100, 151]) {
+        await expect(
+          admin.$executeRawUnsafe(`UPDATE "DuskWallet" SET "reservedBalance" = ${reserved}`),
+        ).rejects.toThrow("must equal its HELD reservations");
+      }
+      const drift = async () => {
+        const [row] = await admin.$queryRawUnsafe<{ drift: bigint }[]>(
+          `SELECT COUNT(*) AS drift FROM "DuskWallet" w WHERE w."reservedBalance" <>
+             (SELECT COALESCE(SUM(r."amount"), 0) FROM "DuskWalletReservation" r
+              WHERE r."walletId" = w."walletId" AND r."state" = 'HELD')`,
+        );
+        return Number(row.drift);
+      };
+      await Promise.allSettled([
+        duskLedgerService.settle(resolution(first.reservation.id)),
+        duskLedgerService.release(resolution(second.reservation.id)),
+        hold(40),
+        hold(40),
+      ]);
+      expect(await drift()).toBe(0);
+    });
+
     it("refuses deletion, edited terms and a settlement without its spend", async () => {
       await fund(100);
       const { reservation } = await hold(100);
@@ -264,6 +394,147 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
         }),
       ).rejects.toThrow("requires its matching spend");
       expect(await summary()).toEqual({ balance: 100, reserved: 100, available: 0 });
+    });
+  });
+
+  describe("release versus delivery", () => {
+    it("keeps the hold while the grant is still in flight, then charges once when it lands", async () => {
+      await fund(100);
+      const inFlight = gate();
+      const { state, roles } = discord();
+      const slow: DuskRoleGateway = {
+        read: roles.read,
+        grant: async (userId, roleId) => {
+          await inFlight.wait();
+          return roles.grant(userId, roleId);
+        },
+      };
+      const purchase = buy(slow);
+      await inFlight.arrived;
+
+      expect(await reconcile(roles)).toBe("held");
+      expect(await summary()).toEqual(HELD);
+
+      inFlight.open();
+      expect(await purchase).toEqual({ status: "delivered" });
+      expect(state.grants).toBe(1);
+      expect(await summary()).toEqual(CHARGED);
+    });
+
+    it("never releases an uncertain grant on an absent member or role, and settles a late landing", async () => {
+      await fund(100);
+      const { state, roles } = discord({ grant: "unknown", lands: false });
+      expect(await buy(roles)).toEqual({ status: "pending" });
+      expect(await reconcile(roles)).toBe("held");
+      expect(await reconcile(discord({ read: "member_absent" }).roles)).toBe("held");
+      expect(await reconcile(discord({ read: "unknown" }).roles)).toBe("held");
+      expect(await summary()).toEqual(HELD);
+
+      state.hasRole = true;
+      expect(await reconcile(roles)).toBe("delivered");
+      expect(state.grants).toBe(1);
+      expect(await summary()).toEqual(CHARGED);
+    });
+
+    it("never sends a grant once reconciliation has released an unsent purchase", async () => {
+      const { entitlement } = await interrupted();
+      const rechecking = gate();
+      const slow = new DuskEntitlementService({
+        env: ENABLED,
+        eligibilityProvider: {
+          evaluate: async () => {
+            await rechecking.wait();
+            return { status: "eligible" };
+          },
+        },
+      });
+      const { state, roles } = discord();
+      const purchase = slow.purchase({ guildId: GUILD, discordUserId: MEMBER, requestId: next(), roles });
+      await rechecking.arrived;
+
+      expect(await reconcile(roles, entitlement.id)).toBe("released");
+      rechecking.open();
+      expect(await purchase).toEqual({ status: "not_delivered" });
+      expect(state.grants).toBe(0);
+      expect(await summary()).toEqual(RETURNED);
+    });
+
+    it("refuses a release whose unsent evidence went stale while the role was being read", async () => {
+      const { entitlement } = await interrupted();
+      const reading = gate();
+      const granting = gate();
+      const { state, roles } = discord();
+      const reconciling = reconcile(
+        {
+          grant: roles.grant,
+          read: async () => {
+            await reading.wait();
+            return "absent";
+          },
+        },
+        entitlement.id,
+      );
+      await reading.arrived;
+      const purchase = buy({
+        read: roles.read,
+        grant: async (userId, roleId) => {
+          await granting.wait();
+          return roles.grant(userId, roleId);
+        },
+      });
+      await granting.arrived;
+
+      reading.open();
+      expect(await reconciling).toBe("held");
+      expect(await summary()).toEqual(HELD);
+      granting.open();
+      expect(await purchase).toEqual({ status: "delivered" });
+      expect(state.grants).toBe(1);
+      expect(await summary()).toEqual(CHARGED);
+    });
+
+    it("lets exactly one of a concurrent release and first grant win", async () => {
+      for (let round = 0; round < 10; round += 1) {
+        await resetDisposableDatabase(admin, databaseUrl!, TABLES, BASE);
+        const { entitlement } = await interrupted();
+        const { state, roles } = discord();
+        // The same request ID resumes this purchase rather than starting a new one after a release.
+        await Promise.all([reconcile(roles, entitlement.id), buy(roles, entitlement.requestId)]);
+        const after = await admin.duskEntitlement.findFirstOrThrow({ where: { id: entitlement.id } });
+        if (after.state === "FAILED") {
+          expect(state.grants).toBe(0);
+        } else {
+          expect([after.state, state.grants]).toEqual(["ACTIVE", 1]);
+          expect(await summary()).toEqual(CHARGED);
+        }
+      }
+    });
+
+    it("releases a recorded refusal left behind by an interrupted release", async () => {
+      const { entitlement } = await interrupted();
+      await admin.duskEntitlement.update({
+        where: { id: entitlement.id },
+        data: { grantAttemptedAt: new Date(), grantRejectedAt: new Date() },
+      });
+      const { state, roles } = discord();
+      expect(await reconcile(roles, entitlement.id)).toBe("released");
+      expect(state.grants).toBe(0);
+      expect(await summary()).toEqual(RETURNED);
+    });
+
+    it("lets the database refuse an unproven release from any writer", async () => {
+      const { reservation, entitlement } = await interrupted();
+      await admin.duskEntitlement.update({ where: { id: entitlement.id }, data: { grantAttemptedAt: new Date() } });
+      await expect(duskLedgerService.release(resolution(reservation.id))).rejects.toThrow("keeps its reservation held");
+      await expect(
+        duskLedgerService.release(resolution(reservation.id), async (tx) => {
+          await tx.duskEntitlement.update({ where: { id: entitlement.id }, data: { state: "FAILED" } });
+        }),
+      ).rejects.toThrow("requires proof");
+      await expect(
+        admin.duskEntitlement.update({ where: { id: entitlement.id }, data: { grantAttemptedAt: null } }),
+      ).rejects.toThrow("evidence is immutable");
+      expect(await summary()).toEqual(HELD);
     });
   });
 
@@ -312,26 +583,6 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       expect(await summary()).toEqual({ balance: 100, reserved: 0, available: 100 });
     });
 
-    it("releases a held purchase for an administrator only when the role is verified absent", async () => {
-      await fund(100);
-      const { state, roles } = discord({ grant: "unknown", lands: false });
-      await buy(roles);
-      const entitlement = (await market.findOpen({ guildId: GUILD, discordUserId: MEMBER }))!;
-      const request = {
-        guildId: GUILD,
-        discordUserId: MEMBER,
-        entitlementId: entitlement.id,
-        reason: "synthetic failed delivery",
-        roles,
-      };
-      state.hasRole = true;
-      expect(await market.releaseUndelivered(request)).toBe("refused");
-      expect(await market.releaseUndelivered({ ...request, roles: discord({ read: "unknown" }).roles })).toBe("refused");
-      state.hasRole = false;
-      expect(await market.releaseUndelivered(request)).toBe("released");
-      expect(await summary()).toEqual({ balance: 100, reserved: 0, available: 100 });
-    });
-
     it("does not treat a missing role as a win, and allows a rebuy after a recorded consumption", async () => {
       await fund(200);
       const { state, roles } = discord();
@@ -356,20 +607,6 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
     });
 
     it("finishes a purchase interrupted before the grant, or releases it if no longer eligible", async () => {
-      const interrupted = async () => {
-        await fund(100);
-        const { reservation } = await hold(100);
-        await admin.duskEntitlement.create({
-          data: {
-            guildId: GUILD,
-            walletId: reservation.walletId,
-            itemKey: "DUSKITS_PLUS_ONE",
-            roleId: "synthetic-role",
-            reservationId: reservation.id,
-            requestId: next(),
-          },
-        });
-      };
       await interrupted();
       const granted = discord();
       expect(await buy(granted.roles)).toEqual({ status: "delivered" });
@@ -386,7 +623,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
         await lapsed.purchase({ guildId: GUILD, discordUserId: MEMBER, requestId: next(), roles: refused.roles }),
       ).toMatchObject({ status: "ineligible" });
       expect(refused.state.grants).toBe(0);
-      expect(await summary()).toEqual({ balance: 100, reserved: 0, available: 100 });
+      expect(await summary()).toEqual(RETURNED);
     });
 
     it("lets a different item key stack with the personal entry", async () => {

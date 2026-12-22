@@ -775,6 +775,8 @@ export class DuskLedgerService {
         });
       }
       await hook?.(tx, resolved);
+      // Prisma can report success when a deferred check rejects the COMMIT, so run them as a statement here.
+      await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
       return this.buildReservationResult(tx, resolved, false);
     });
   }

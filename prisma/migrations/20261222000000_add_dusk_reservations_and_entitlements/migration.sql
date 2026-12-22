@@ -56,6 +56,7 @@ CREATE TABLE "DuskEntitlement" (
   "reservationId" TEXT NOT NULL,
   "requestId" VARCHAR(128) NOT NULL,
   "grantAttemptedAt" TIMESTAMP(3),
+  "grantRejectedAt" TIMESTAMP(3),
   "activatedAt" TIMESTAMP(3),
   "expiresAt" TIMESTAMP(3),
   "endedAt" TIMESTAMP(3),
@@ -63,6 +64,8 @@ CREATE TABLE "DuskEntitlement" (
   "endedByIdentityId" UUID,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "DuskEntitlement_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "DuskEntitlement_rejection_follows_attempt"
+    CHECK ("grantRejectedAt" IS NULL OR "grantAttemptedAt" IS NOT NULL),
   CONSTRAINT "DuskEntitlement_reservation_fkey"
     FOREIGN KEY ("reservationId", "guildId", "walletId") REFERENCES "DuskWalletReservation"("id", "guildId", "walletId") ON DELETE RESTRICT ON UPDATE CASCADE,
   CONSTRAINT "DuskEntitlement_endedByIdentityId_fkey"
@@ -114,7 +117,47 @@ CREATE TRIGGER "DuskWalletReservation_guard"
 BEFORE INSERT OR UPDATE OR DELETE ON "DuskWalletReservation"
 FOR EACH ROW EXECUTE FUNCTION "dusk_reservation_guard"();
 
--- A settled hold must end the transaction with exactly its own spend.
+-- The held total equals the HELD reservations at commit, including after a direct wallet write.
+CREATE FUNCTION "dusk_wallet_held_total_check"()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM "DuskWallet" w
+    WHERE w."walletId" = NEW."walletId" AND w."reservedBalance" <> (
+      SELECT COALESCE(SUM(r."amount"), 0) FROM "DuskWalletReservation" r
+      WHERE r."walletId" = w."walletId" AND r."state" = 'HELD'
+    )
+  ) THEN
+    RAISE EXCEPTION 'A Dusk wallet held total must equal its HELD reservations';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER "DuskWallet_held_total_check"
+AFTER INSERT OR UPDATE OF "reservedBalance" ON "DuskWallet"
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION "dusk_wallet_held_total_check"();
+
+-- A hold behind a purchase can only be released by failing that purchase, which needs proof of non-delivery.
+CREATE FUNCTION "dusk_reservation_release_check"()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM "DuskEntitlement" WHERE "reservationId" = NEW."id" AND "state" = 'PENDING') THEN
+    RAISE EXCEPTION 'A pending Dusk entitlement keeps its reservation held';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+CREATE CONSTRAINT TRIGGER "DuskWalletReservation_release_check"
+AFTER UPDATE ON "DuskWalletReservation"
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW WHEN (NEW."state" = 'RELEASED') EXECUTE FUNCTION "dusk_reservation_release_check"();
+
+-- A settled hold must end the transaction with its own spend, identified by this reservation's ID.
 CREATE FUNCTION "dusk_reservation_settlement_check"()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -124,6 +167,8 @@ BEGIN
     SELECT 1 FROM "DuskWalletReservation" r
     JOIN "DuskLedgerEntry" e ON e."id" = r."settlementEntryId"
     WHERE r."id" = NEW."id" AND e."transactionType" = 'SPEND' AND e."amount" = -r."amount"
+      AND e."sourceEventType" = 'dusk-reservation' AND e."sourceEventId" = r."id"
+      AND e."idempotencyKey" = 'dusk-reservation:' || r."id"
   ) THEN
     RAISE EXCEPTION 'A settled Dusk reservation requires its matching spend';
   END IF;
@@ -145,12 +190,25 @@ BEGIN
   END IF;
   IF TG_OP = 'INSERT' THEN
     IF NEW."state" <> 'PENDING' THEN RAISE EXCEPTION 'A Dusk entitlement must start PENDING'; END IF;
+    IF NEW."grantAttemptedAt" IS NOT NULL THEN
+      RAISE EXCEPTION 'A Dusk entitlement must start before any grant attempt';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM "DuskWalletReservation" WHERE "id" = NEW."reservationId" AND "state" = 'HELD'
+    ) THEN
+      RAISE EXCEPTION 'A new Dusk entitlement requires a held reservation';
+    END IF;
     RETURN NEW;
   END IF;
   IF (NEW."id", NEW."guildId", NEW."walletId", NEW."itemKey", NEW."roleId", NEW."reservationId", NEW."requestId", NEW."createdAt")
     IS DISTINCT FROM
      (OLD."id", OLD."guildId", OLD."walletId", OLD."itemKey", OLD."roleId", OLD."reservationId", OLD."requestId", OLD."createdAt") THEN
     RAISE EXCEPTION 'Dusk entitlement terms are immutable';
+  END IF;
+  -- Delivery evidence is write-once, so a sent grant can never be relabelled as unsent.
+  IF (OLD."grantAttemptedAt" IS NOT NULL AND NEW."grantAttemptedAt" IS DISTINCT FROM OLD."grantAttemptedAt")
+    OR (OLD."grantRejectedAt" IS NOT NULL AND NEW."grantRejectedAt" IS DISTINCT FROM OLD."grantRejectedAt") THEN
+    RAISE EXCEPTION 'Dusk grant evidence is immutable';
   END IF;
   IF (OLD."state" = 'PENDING' AND NEW."state" IN ('PENDING', 'ACTIVE', 'FAILED'))
     OR (OLD."state" = 'ACTIVE' AND NEW."state" IN ('CONSUMED', 'REVOKED')) THEN
@@ -163,6 +221,9 @@ BEGIN
       SELECT 1 FROM "DuskWalletReservation" WHERE "id" = NEW."reservationId" AND "state" = 'RELEASED'
     ) THEN
       RAISE EXCEPTION 'A failed Dusk entitlement requires a released reservation';
+    END IF;
+    IF NEW."state" = 'FAILED' AND NEW."grantAttemptedAt" IS NOT NULL AND NEW."grantRejectedAt" IS NULL THEN
+      RAISE EXCEPTION 'A failed Dusk entitlement requires proof the role was not delivered';
     END IF;
     RETURN NEW;
   END IF;

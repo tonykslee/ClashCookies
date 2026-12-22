@@ -3183,6 +3183,7 @@ model DuskEntitlement {
   reservationId     String
   requestId         String               @db.VarChar(128)
   grantAttemptedAt  DateTime?
+  grantRejectedAt   DateTime?
   activatedAt       DateTime?
   expiresAt         DateTime?
   endedAt           DateTime?

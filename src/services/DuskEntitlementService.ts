@@ -1,5 +1,5 @@
 import { DuskEntitlement, DuskEntitlementState, Prisma } from "@prisma/client";
-import { DiscordAPIError, Guild } from "discord.js";
+import { DiscordAPIError, Guild, REST, type RESTOptions, Routes } from "discord.js";
 
 import { dozzleLog } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
@@ -22,7 +22,10 @@ import {
  */
 
 export type DuskRoleRead = "present" | "absent" | "member_absent" | "unknown";
-/** "rejected" means Discord definitely refused the change; anything less certain is "unknown". */
+/**
+ * "rejected" means Discord definitely refused the only request sent, so the role cannot still arrive;
+ * anything less certain is "unknown".
+ */
 export type DuskRoleGrant = "accepted" | "rejected" | "unknown";
 
 export interface DuskRoleGateway {
@@ -33,7 +36,26 @@ export interface DuskRoleGateway {
 
 const UNKNOWN_MEMBER = 10007;
 
-export function createDiscordRoleGateway(guild: Guild): DuskRoleGateway {
+/**
+ * Purpose: a REST client that sends a role grant once. The shared client resends after a timeout or server
+ * error, so a later refusal would not prove that an earlier attempt cannot still succeed.
+ */
+export function createSingleAttemptRest(token: string, options: Partial<RESTOptions> = {}): REST {
+  return new REST({ ...options, retries: 0, hashSweepInterval: 0, handlerSweepInterval: 0 }).setToken(token);
+}
+
+const grantClients = new WeakMap<Guild["client"], REST>();
+
+function grantClientFor(client: Guild["client"]): REST {
+  let rest = grantClients.get(client);
+  if (!rest) {
+    rest = createSingleAttemptRest(client.token!);
+    grantClients.set(client, rest);
+  }
+  return rest;
+}
+
+export function createDiscordRoleGateway(guild: Guild, grantRest?: Pick<REST, "put">): DuskRoleGateway {
   return {
     async read(userId, roleId) {
       try {
@@ -45,7 +67,8 @@ export function createDiscordRoleGateway(guild: Guild): DuskRoleGateway {
     },
     async grant(userId, roleId) {
       try {
-        await guild.members.addRole({ user: userId, role: roleId, reason: "Dusk Market purchase" });
+        const rest = grantRest ?? grantClientFor(guild.client);
+        await rest.put(Routes.guildMemberRole(guild.id, userId, roleId), { reason: "Dusk Market purchase" });
         return "accepted";
       } catch (error) {
         return error instanceof DiscordAPIError && (error.status === 403 || error.status === 404)
@@ -64,7 +87,7 @@ export type DuskPurchaseResult =
   | { status: "role_already_held" }
   | { status: "already_active" }
   | { status: "delivered" }
-  /** Funds stay held until delivery is confirmed or an administrator resolves it. */
+  /** Funds stay held until the role is verified or non-delivery is proven. */
   | { status: "pending" }
   /** Delivery definitely failed or the entitlement ended; the reported request holds no funds. */
   | { status: "not_delivered" };
@@ -77,6 +100,11 @@ export type DuskEntitlementServiceOptions = {
 };
 
 const item = DUSK_MARKET_ITEM;
+
+/** Why a hold may be returned: no grant was ever sent, or Discord refused the one that was. */
+type NonDeliveryProof = "never_attempted" | "rejected";
+
+class UnprovenNonDeliveryError extends Error {}
 
 function ownedBy(scope: MemberScope): Prisma.DuskEntitlementWhereInput {
   return {
@@ -176,19 +204,31 @@ export class DuskEntitlementService {
   }
 
   /**
-   * Purpose: release a held purchase after an administrator has established that delivery failed.
-   * Refused while the role is present or cannot be read. The caller owns authorization.
+   * Purpose: resolve a held purchase from evidence, without ever sending a grant. A present role is charged.
+   * The hold returns only when the role is absent and no grant was sent or Discord refused it. An absent role
+   * after an uncertain grant proves nothing, so it stays held; granting the role by hand and reconciling
+   * again settles it. Works while purchasing is disabled. The caller owns authorization.
    */
-  async releaseUndelivered(
+  async reconcile(
     input: MemberScope & { entitlementId: string; reason: string; roles: DuskRoleGateway },
-  ): Promise<"released" | "refused"> {
+  ): Promise<"delivered" | "released" | "held" | "refused"> {
     const entitlement = await prisma.duskEntitlement.findFirst({
       where: { ...ownedBy(input), id: input.entitlementId, state: DuskEntitlementState.PENDING },
     });
     if (!entitlement) return "refused";
     const role = await input.roles.read(input.discordUserId, entitlement.roleId);
-    if (role !== "absent" && role !== "member_absent") return "refused";
-    await this.release(entitlement, input.reason);
+    if (role === "present") {
+      return (await this.settleDelivered(entitlement)) === "delivered" ? "delivered" : "refused";
+    }
+    if (role === "unknown") return "held";
+    const proof = entitlement.grantRejectedAt ? "rejected" : "never_attempted";
+    try {
+      await this.release(entitlement, input.reason, proof);
+    } catch (error) {
+      if (error instanceof UnprovenNonDeliveryError) return "held";
+      if (error instanceof DuskReservationStateError) return "refused";
+      throw error;
+    }
     return "released";
   }
 
@@ -234,59 +274,86 @@ export class DuskEntitlementService {
     input: MemberScope & { roles: DuskRoleGateway },
     justPurchased: boolean,
   ): Promise<DuskPurchaseResult> {
-    // A purchase resumed before any grant was attempted is re-checked, before the claim so a failed check
-    // leaves it resumable.
-    const recheck =
-      !justPurchased && entitlement.grantAttemptedAt === null ? await this.eligibility.evaluate(input) : null;
-    // Only the caller that wins this claim may ever call Discord to add the role, or act on its refusal.
+    // A purchase resumed before any grant was attempted is re-checked first.
+    if (!justPurchased && entitlement.grantAttemptedAt === null) {
+      const recheck = await this.eligibility.evaluate(input);
+      if (recheck.status !== "eligible") {
+        try {
+          await this.release(entitlement, "Not eligible when delivery resumed", "never_attempted");
+          return { status: recheck.status, reason: recheck.reason };
+        } catch (error) {
+          // Another caller sent the grant or settled meanwhile; only verify from here on.
+          if (!(error instanceof UnprovenNonDeliveryError || error instanceof DuskReservationStateError)) throw error;
+        }
+      }
+    }
+
+    // Only the caller that wins this claim may ever call Discord to add the role.
     const claim = await prisma.duskEntitlement.updateMany({
       where: { id: entitlement.id, state: DuskEntitlementState.PENDING, grantAttemptedAt: null },
       data: { grantAttemptedAt: new Date() },
     });
-    let grant: DuskRoleGrant | null = null;
-    if (claim.count === 1) {
-      if (recheck && recheck.status !== "eligible") {
-        await this.release(entitlement, "Not eligible when delivery resumed");
-        return { status: recheck.status, reason: recheck.reason };
-      }
-      grant = await input.roles.grant(input.discordUserId, entitlement.roleId);
+    if (claim.count === 1 && (await input.roles.grant(input.discordUserId, entitlement.roleId)) === "rejected") {
+      // Recorded before anything else can fail, so the proof survives an interrupted release.
+      await prisma.duskEntitlement.updateMany({
+        where: { id: entitlement.id, state: DuskEntitlementState.PENDING },
+        data: { grantRejectedAt: new Date() },
+      });
     }
 
-    const role = await input.roles.read(input.discordUserId, entitlement.roleId);
-    try {
-      if (role === "present") {
-        await duskLedgerService.settle(
-          { guildId: entitlement.guildId, reservationId: entitlement.reservationId, reason: "Role delivery verified" },
-          async (tx) => {
-            await this.transition(tx, entitlement.id, {
-              state: DuskEntitlementState.ACTIVE,
-              activatedAt: new Date(),
-            });
-          },
-        );
-        return { status: "delivered" };
+    const current = await prisma.duskEntitlement.findUniqueOrThrow({ where: { id: entitlement.id } });
+    if (current.state !== DuskEntitlementState.PENDING) {
+      return current.state === DuskEntitlementState.ACTIVE ? { status: "delivered" } : { status: "not_delivered" };
+    }
+
+    const role = await input.roles.read(input.discordUserId, current.roleId);
+    if (role === "present") return { status: await this.settleDelivered(current) };
+    if (current.grantRejectedAt && role !== "unknown") {
+      try {
+        await this.release(current, "Discord refused the role grant", "rejected");
+      } catch (error) {
+        if (!(error instanceof DuskReservationStateError)) throw error;
+        return { status: await this.settleDelivered(current) };
       }
-      if (grant === "rejected" && (role === "absent" || role === "member_absent")) {
-        await this.release(entitlement, "Discord refused the role grant");
-        return { status: "not_delivered" };
-      }
-    } catch (error) {
-      if (!(error instanceof DuskReservationStateError)) throw error;
-      const current = await prisma.duskEntitlement.findUnique({ where: { id: entitlement.id } });
-      return current?.state === DuskEntitlementState.ACTIVE ? { status: "delivered" } : { status: "not_delivered" };
+      return { status: "not_delivered" };
     }
     return { status: "pending" };
   }
 
-  private async release(entitlement: DuskEntitlement, reason: string): Promise<void> {
+  /** Spends the hold for a verified role; a hold already resolved elsewhere reports that outcome. */
+  private async settleDelivered(entitlement: DuskEntitlement): Promise<"delivered" | "not_delivered"> {
+    try {
+      await duskLedgerService.settle(
+        { guildId: entitlement.guildId, reservationId: entitlement.reservationId, reason: "Role delivery verified" },
+        async (tx) => {
+          await this.transition(tx, entitlement.id, {
+            state: DuskEntitlementState.ACTIVE,
+            activatedAt: new Date(),
+          });
+        },
+      );
+      return "delivered";
+    } catch (error) {
+      if (!(error instanceof DuskReservationStateError)) throw error;
+      const current = await prisma.duskEntitlement.findUnique({ where: { id: entitlement.id } });
+      return current?.state === DuskEntitlementState.ACTIVE ? "delivered" : "not_delivered";
+    }
+  }
+
+  private async release(entitlement: DuskEntitlement, reason: string, proof: NonDeliveryProof): Promise<void> {
     await duskLedgerService.release(
       { guildId: entitlement.guildId, reservationId: entitlement.reservationId, reason },
       async (tx) => {
-        await this.transition(tx, entitlement.id, {
-          state: DuskEntitlementState.FAILED,
-          endedAt: new Date(),
-          endReason: reason.slice(0, 500),
+        // The proof is re-checked inside the release transaction, where a competing grant claim cannot slip in.
+        const failed = await tx.duskEntitlement.updateMany({
+          where: {
+            id: entitlement.id,
+            state: DuskEntitlementState.PENDING,
+            ...(proof === "rejected" ? { grantRejectedAt: { not: null } } : { grantAttemptedAt: null }),
+          },
+          data: { state: DuskEntitlementState.FAILED, endedAt: new Date(), endReason: reason.slice(0, 500) },
         });
+        if (failed.count !== 1) throw new UnprovenNonDeliveryError("Non-delivery of the role is not proven.");
       },
     );
   }
