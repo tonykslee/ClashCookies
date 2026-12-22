@@ -1,0 +1,477 @@
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
+import {
+  BaseContestError,
+  BaseContestGateway,
+  BaseContestService,
+  ContestImage,
+  ContestThreadRef,
+  ContestThreadRender,
+} from "../src/services/BaseContestService";
+import { BaseContestVotingService } from "../src/services/BaseContestVotingService";
+
+/** Real-PostgreSQL voting scenarios with synthetic data; skipped unless BASE_CONTEST_VOTING_PG_TEST_URL is set. */
+const databaseUrl = process.env.BASE_CONTEST_VOTING_PG_TEST_URL;
+if (databaseUrl) {
+  assertDisposableDatabaseUrl(databaseUrl, "base_contest_test");
+  process.env.DATABASE_URL = databaseUrl;
+}
+const clientA = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
+const clientB = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
+
+const GUILD = "9000000000000001";
+const OTHER_GUILD = "9000000000000009";
+const SUBMIT_END = new Date("2030-03-10T00:00:00Z");
+const CLOSE = new Date("2030-03-17T00:00:00Z");
+let clock = new Date("2030-03-01T00:00:00Z");
+let roleProblem: string | null = null;
+
+const make = (client: PrismaClient = clientA) =>
+  new BaseContestVotingService({
+    prisma: client,
+    gateway: { checkEligibleRole: async () => roleProblem },
+    now: () => clock,
+  });
+const expectCode = async (promise: Promise<unknown>, code: string) => {
+  const error = await promise.then(() => null, (e) => e);
+  expect(error).toBeInstanceOf(BaseContestError);
+  expect((error as BaseContestError).code).toBe(code);
+};
+
+let eventId = "";
+/** Entry ids by number; entry n is owned by "owner<n>". */
+let ids: string[] = [];
+
+async function seedContest(guildId: string, name: string, entries: number) {
+  const event = await clientA.baseContestEvent.create({
+    data: { guildId, name, forumChannelId: "f", submissionDeadline: SUBMIT_END, createdByDiscordUserId: "org", entryCounter: entries },
+  });
+  const made: string[] = [];
+  for (let n = 1; n <= entries; n += 1) {
+    const entry = await clientA.baseContestEntry.create({
+      data: {
+        eventId: event.id, sequence: n, ownerDiscordUserId: `owner${n}`, title: `Base ${n}`, layoutLink: "https://l",
+        layoutId: `L${n}`, townHall: 14, imageFilename: "a.png", imageBytes: 1, imageSha256: "x",
+        status: "PUBLISHED", threadId: `${name}-${guildId}-${n}`, starterMessageId: "m", syncedVersion: 1, syncedImageSha256: "x",
+      },
+    });
+    made.push(entry.id);
+  }
+  return { id: event.id, entries: made };
+}
+
+const voter = (voterUserId: string, memberRoleIds: string[] = []) => ({ guildId: GUILD, eventId, voterUserId, memberRoleIds });
+const ballot = (user: string, selected: number[], offered = [1, 2, 3, 4, 5], client = clientA) =>
+  make(client).setVotes({
+    ...voter(user),
+    offeredEntryIds: offered.map((n) => ids[n - 1]),
+    selectedEntryIds: selected.map((n) => ids[n - 1]),
+  });
+const votesBy = (user: string) => clientA.baseContestVote.count({ where: { eventId, voterDiscordUserId: user } });
+const open = async (extra: Partial<Parameters<BaseContestVotingService["configureVoting"]>[0]> = {}) => {
+  await make().configureVoting({ guildId: GUILD, closesAt: CLOSE, ...extra });
+  clock = SUBMIT_END;
+};
+
+describe.skipIf(!databaseUrl)("base-contest voting on PostgreSQL", () => {
+  beforeEach(async () => {
+    await resetDisposableDatabase(clientA, databaseUrl!, ["BaseContestVote", "BaseContestEntry", "BaseContestEvent"], "base_contest_test");
+    clock = new Date("2030-03-01T00:00:00Z");
+    roleProblem = null;
+    ({ id: eventId, entries: ids } = await seedContest(GUILD, "Winter", 5));
+  });
+  afterAll(async () => {
+    await clientA.$disconnect();
+    await clientB.$disconnect();
+  });
+
+  it("is closed until an organizer configures a window, and defaults to 3 votes from the submission deadline", async () => {
+    clock = SUBMIT_END;
+    await expectCode(ballot("v1", [1]), "VOTING_NOT_CONFIGURED");
+    await expectCode(make().getBallot(voter("v1")), "VOTING_NOT_CONFIGURED");
+    clock = new Date("2030-03-01T00:00:00Z");
+    const event = await make().configureVoting({ guildId: GUILD, closesAt: CLOSE });
+    expect(event).toMatchObject({ maxVotesPerMember: 3, voterRoleId: null });
+    expect(event.votingOpensAt).toEqual(SUBMIT_END);
+    await expectCode(ballot("v1", [1]), "VOTING_NOT_OPEN");
+  });
+
+  it("opens inclusively and closes exclusively, to the millisecond", async () => {
+    await make().configureVoting({ guildId: GUILD, closesAt: CLOSE });
+    clock = new Date(SUBMIT_END.getTime() - 1);
+    await expectCode(ballot("v1", [1]), "VOTING_NOT_OPEN");
+    clock = SUBMIT_END;
+    await ballot("v1", [1]);
+    clock = new Date(CLOSE.getTime() - 1);
+    await ballot("v1", [1, 2]);
+    clock = CLOSE;
+    await expectCode(ballot("v1", []), "VOTING_CLOSED");
+    await expectCode(ballot("v2", [1]), "VOTING_CLOSED");
+    await expectCode(make().getBallot(voter("v1")), "VOTING_CLOSED");
+    expect(await votesBy("v1")).toBe(2);
+  });
+
+  it("rejects windows that overlap submissions, are inverted or are already past", async () => {
+    for (const input of [
+      { opensAt: new Date(SUBMIT_END.getTime() - 1), closesAt: CLOSE },
+      { closesAt: SUBMIT_END },
+      { opensAt: CLOSE, closesAt: CLOSE },
+    ]) {
+      await expectCode(make().configureVoting({ guildId: GUILD, ...input }), "INVALID_VOTING_WINDOW");
+    }
+    clock = new Date("2030-04-01T00:00:00Z");
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: CLOSE }), "INVALID_VOTING_WINDOW");
+    for (const bad of [0, 26, 1.5]) {
+      await expectCode(make().configureVoting({ guildId: GUILD, closesAt: CLOSE, maxVotesPerMember: bad }), "INVALID_LIMIT");
+    }
+  });
+
+  it("locks rules as voting proceeds and everything once it closes", async () => {
+    await open({ maxVotesPerMember: 2 });
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: CLOSE, opensAt: new Date("2030-03-11T00:00:00Z") }), "INVALID_VOTING_WINDOW");
+    await ballot("v1", [1, 2]);
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: CLOSE, maxVotesPerMember: 1 }), "EVENT_LOCKED");
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: CLOSE, voterRoleId: "new-role" }), "EVENT_LOCKED");
+    const raised = await make().configureVoting({ guildId: GUILD, closesAt: CLOSE, maxVotesPerMember: 4 });
+    expect(raised.maxVotesPerMember).toBe(4);
+    await ballot("v1", [1, 2, 3]);
+    clock = CLOSE;
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: new Date("2030-05-01T00:00:00Z") }), "VOTING_CLOSED");
+  });
+
+  it("keeps one vote per entry per voter across repeats and concurrent deliveries", async () => {
+    await open();
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) => ballot("v1", [1], [1, 2], i % 2 ? clientA : clientB)));
+    expect(results.reduce((sum, r) => sum + r.added, 0)).toBe(1);
+    expect(await votesBy("v1")).toBe(1);
+    await ballot("v1", [1, 1]);
+    expect(await votesBy("v1")).toBe(1);
+    await expect(clientA.baseContestVote.create({ data: { eventId, entryId: ids[0], voterDiscordUserId: "v1" } })).rejects.toThrow();
+  });
+
+  it("holds the vote limit when one voter votes on separate pages concurrently", async () => {
+    await open({ maxVotesPerMember: 2 });
+    const results = await Promise.allSettled(
+      [1, 2, 3, 4, 5].map((n) => ballot("v1", [n], [n], n % 2 ? clientA : clientB)),
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
+    for (const r of results) if (r.status === "rejected") expect((r.reason as BaseContestError).code).toBe("VOTE_LIMIT_REACHED");
+    expect(await votesBy("v1")).toBe(2);
+  });
+
+  it("gives every concurrent voter their own limit", async () => {
+    await open();
+    await Promise.all(Array.from({ length: 10 }, (_, i) => ballot(`v${i}`, [1, 2, 3], [1, 2, 3, 4, 5], i % 2 ? clientA : clientB)));
+    expect(await clientA.baseContestVote.count({ where: { eventId } })).toBe(30);
+  });
+
+  it("lets a voter move and remove votes, leaving votes it was not shown alone", async () => {
+    await open();
+    await ballot("v1", [1, 2, 3]);
+    await expectCode(ballot("v1", [4], [4, 5]), "VOTE_LIMIT_REACHED");
+    expect(await ballot("v1", [4], [3, 4])).toMatchObject({ added: 1, removed: 1, used: 3 });
+    expect(await ballot("v1", [], [1, 2])).toMatchObject({ removed: 2, used: 1 });
+    expect((await make().getBallot(voter("v1"))).votedEntryIds).toEqual([ids[3]]);
+  });
+
+  it("refuses self-votes atomically and never offers the voter their own entry", async () => {
+    await open();
+    const view = await make().getBallot(voter("owner1"));
+    expect(view.entries.map((e) => e.sequence)).toEqual([2, 3, 4, 5]);
+    expect(view.ownEntryCount).toBe(1);
+    await expectCode(ballot("owner1", [2, 1]), "SELF_VOTE");
+    expect(await votesBy("owner1")).toBe(0);
+  });
+
+  it("refuses entries that were not offered, are withdrawn or belong to another contest", async () => {
+    await open();
+    const other = await seedContest(GUILD, "Spring", 1);
+    await clientA.baseContestEntry.update({ where: { id: ids[4] }, data: { status: "WITHDRAWN" } });
+    await expectCode(ballot("v1", [1], [2]), "ENTRY_NOT_FOUND");
+    await expectCode(ballot("v1", [5]), "ENTRY_NOT_FOUND");
+    await expectCode(make().setVotes({ ...voter("v1"), offeredEntryIds: other.entries, selectedEntryIds: other.entries }), "ENTRY_NOT_FOUND");
+    await expect(clientA.baseContestVote.create({ data: { eventId, entryId: other.entries[0], voterDiscordUserId: "v1" } })).rejects.toThrow();
+  });
+
+  it("enforces the voter role on reading and writing, and @everyone removes it", async () => {
+    await make().configureVoting({ guildId: GUILD, closesAt: CLOSE, voterRoleId: "role-v" });
+    clock = SUBMIT_END;
+    await expectCode(ballot("v1", [1]), "NOT_ELIGIBLE");
+    await expectCode(make().getBallot(voter("v1", ["other"])), "NOT_ELIGIBLE");
+    await make().setVotes({ ...voter("v1", ["role-v"]), offeredEntryIds: [ids[0]], selectedEntryIds: [ids[0]] });
+    const event = await make().configureVoting({ guildId: GUILD, closesAt: CLOSE, voterRoleId: GUILD });
+    expect(event.voterRoleId).toBeNull();
+    await ballot("v2", [1]);
+    roleProblem = "That role does not belong to this server.";
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: CLOSE, voterRoleId: "foreign" }), "ROLE_UNAVAILABLE");
+  });
+
+  it("isolates guilds: a contest id from another guild reads and writes nothing", async () => {
+    await open();
+    const foreign = { ...voter("v1"), guildId: OTHER_GUILD };
+    await expectCode(make().getBallot(foreign), "EVENT_NOT_FOUND");
+    await expectCode(make().setVotes({ ...foreign, offeredEntryIds: ids, selectedEntryIds: [ids[0]] }), "EVENT_NOT_FOUND");
+    await expectCode(make().getProgress({ guildId: OTHER_GUILD, eventId }), "EVENT_NOT_FOUND");
+    await expectCode(make().configureVoting({ guildId: OTHER_GUILD, contestName: "Winter", closesAt: CLOSE }), "EVENT_NOT_FOUND");
+    expect(await clientA.baseContestVote.count()).toBe(0);
+  });
+
+  it("hides per-entry totals until the close, then ranks them with ties", async () => {
+    await open();
+    await ballot("v1", [1, 2, 3]);
+    await ballot("v2", [2, 3]);
+    await ballot("v3", [4]);
+    const during = await make().getProgress({ guildId: GUILD, eventId });
+    expect(during).toMatchObject({ phase: "open", voters: 3, votesCast: 6, publishedEntries: 5, results: null });
+    clock = CLOSE;
+    const after = await make().getProgress({ guildId: GUILD, eventId });
+    expect(after.phase).toBe("closed");
+    expect(after.results!.map((r) => [r.sequence, r.votes, r.rank, r.tied])).toEqual([
+      [2, 2, 1, true], [3, 2, 1, true], [1, 1, 3, true], [4, 1, 3, true], [5, 0, 5, false],
+    ]);
+  });
+
+  it("moves the submission deadline only while it stays at or before the voting window", async () => {
+    await make().configureVoting({ guildId: GUILD, closesAt: CLOSE });
+    const contests = new BaseContestService({
+      prisma: clientA,
+      gateway: { checkForum: async () => null } as never,
+      now: () => clock,
+    });
+    const configure = (deadline: Date) =>
+      contests.configureEvent({ guildId: GUILD, name: "Winter", forumChannelId: "f", deadline, actorUserId: "org" });
+    await expectCode(configure(new Date("2030-03-11T00:00:00Z")), "INVALID_DEADLINE");
+    await configure(new Date("2030-03-09T00:00:00Z"));
+  });
+});
+
+/** A forum whose calls can be held open, so delayed publications and edits are reproducible. */
+class GatedForum implements BaseContestGateway {
+  threads = new Map<string, { entryId: string; name: string; content: string; image: string }>();
+  failUpdate = false;
+  private gates: Partial<Record<"create" | "update", { wait: Promise<void>; entered: () => void }>> = {};
+  private made = 0;
+
+  /** The next call of this kind blocks until `release`; `entered` resolves once it is blocked. */
+  hold(kind: "create" | "update") {
+    let release!: () => void;
+    let entered!: () => void;
+    const wait = new Promise<void>((r) => { release = r; });
+    const reached = new Promise<void>((r) => { entered = r; });
+    this.gates[kind] = { wait, entered };
+    return { entered: reached, release };
+  }
+  private async pass(kind: "create" | "update") {
+    const gate = this.gates[kind];
+    if (!gate) return;
+    delete this.gates[kind];
+    gate.entered();
+    await gate.wait;
+  }
+  async checkForum() { return null; }
+  async checkEligibleRole() { return null; }
+  async findEntryThread({ entryId }: { entryId: string }): Promise<ContestThreadRef | null> {
+    for (const [id, thread] of this.threads) if (thread.entryId === entryId) return { threadId: id, starterMessageId: id };
+    return null;
+  }
+  async createEntryThread({ render, image }: { render: ContestThreadRender; image: ContestImage }) {
+    await this.pass("create");
+    const id = `t${(this.made += 1)}`;
+    this.threads.set(id, { ...render, entryId: /Entry ID: (\S+)/.exec(render.content)![1], image: image.data.toString() });
+    return { threadId: id, starterMessageId: id };
+  }
+  async updateEntryThread({ ref, render, image }: { ref: ContestThreadRef; render: ContestThreadRender; image?: ContestImage }) {
+    await this.pass("update");
+    if (this.failUpdate) throw new Error("boom");
+    this.threads.set(ref.threadId, { ...this.threads.get(ref.threadId)!, ...render, ...(image ? { image: image.data.toString() } : {}) });
+  }
+  async deleteThread(threadId: string) { this.threads.delete(threadId); }
+}
+
+describe.skipIf(!databaseUrl)("base-contest ballot freeze on PostgreSQL", () => {
+  const LATE = new Date(SUBMIT_END.getTime() + 60_000);
+  const picture = (seed: string): ContestImage => ({ data: Buffer.from(`png-${seed}`), filename: `${seed}.png`, contentType: "image/png" });
+  const entrant = (owner: string, tag: string) => ({
+    guildId: GUILD, ownerUserId: owner, memberRoleIds: [] as string[], title: `Base ${tag}`,
+    layoutLink: `https://link.clashofclans.com/en?action=OpenLayout&id=TH14%3AHV%3A${tag}`, image: picture(tag),
+  });
+  let forum = new GatedForum();
+  const contests = (client: PrismaClient = clientA) => new BaseContestService({ prisma: client, gateway: forum, now: () => clock });
+  const editOne = (change: { title?: string; image?: ContestImage }, client: PrismaClient = clientA) =>
+    contests(client).edit({ guildId: GUILD, ownerUserId: "a", memberRoleIds: [], sequence: 1, ...change });
+  const allEntries = () => clientA.baseContestEntry.findMany({ where: { eventId }, orderBy: { sequence: "asc" } });
+  const voteFor = async (user: string, client: PrismaClient = clientA) => {
+    const view = await make(client).getBallot(voter(user));
+    const offeredEntryIds = view.entries.map((entry) => entry.id);
+    await make(client).setVotes({ ...voter(user), offeredEntryIds, selectedEntryIds: offeredEntryIds.slice(0, 1) });
+    return view.entries.map((entry) => entry.sequence);
+  };
+  /** A submission whose Discord post never completed: the reservation stays PENDING. */
+  const interrupted = async (owner: string, tag: string) => {
+    const gate = forum.hold("create");
+    const running = contests().submit(entrant(owner, tag));
+    running.catch(() => undefined);
+    await gate.entered;
+    return { running, release: gate.release };
+  };
+  const progress = () => make().getProgress({ guildId: GUILD, eventId });
+
+  beforeEach(async () => {
+    await resetDisposableDatabase(clientA, databaseUrl!, ["BaseContestVote", "BaseContestEntry", "BaseContestEvent"], "base_contest_test");
+    clock = new Date("2030-03-01T00:00:00Z");
+    forum = new GatedForum();
+    ({ event: { id: eventId } } = await contests().configureEvent({
+      guildId: GUILD, name: "Winter", forumChannelId: "f", deadline: SUBMIT_END, actorUserId: "org",
+    }));
+    await contests().submit(entrant("a", "A"));
+    await make().configureVoting({ guildId: GUILD, closesAt: CLOSE });
+  });
+
+  it("holds the ballot for an unfinished publication and only finishes it with the accepted content", async () => {
+    const first = await interrupted("b", "B");
+    clock = LATE;
+    await expectCode(make().getBallot(voter("v1")), "VOTING_ON_HOLD");
+    await expectCode(make().setVotes({ ...voter("v1"), offeredEntryIds: [], selectedEntryIds: [] }), "VOTING_ON_HOLD");
+    expect((await progress()).unresolved).toEqual([{ sequence: 2, ownerDiscordUserId: "b", status: "PENDING" }]);
+    await expectCode(contests().submit({ ...entrant("b", "B"), title: "Changed" }), "DEADLINE_PASSED");
+    await expectCode(contests().submit({ ...entrant("b", "B"), image: picture("other") }), "DEADLINE_PASSED");
+    // The first attempt's claim goes stale; the identical resubmission takes over.
+    const resumed = await contests(clientB).submit(entrant("b", "B"));
+    expect(resumed).toMatchObject({ outcome: "resumed", entry: { status: "PUBLISHED", title: "Base B" } });
+    expect(await voteFor("v1")).toEqual([1, 2]);
+    first.release();
+    await first.running;
+    expect([...forum.threads.values()].map((t) => t.name)).toEqual(["#1 TH14 - Base A", "#2 TH14 - Base B"]);
+    await expectCode(editOne({ title: "Too late" }), "DEADLINE_PASSED");
+    await expectCode(contests().submit(entrant("c", "C")), "DEADLINE_PASSED");
+    expect((await allEntries()).map((e) => e.title)).toEqual(["Base A", "Base B"]);
+  });
+
+  it("refuses votes while a publication is in flight, then shows every voter the same roster", async () => {
+    const pending = await interrupted("b", "B");
+    clock = SUBMIT_END;
+    const early = await Promise.allSettled([voteFor("v1"), voteFor("v2", clientB)]);
+    for (const result of early) expect(result).toMatchObject({ status: "rejected", reason: { code: "VOTING_ON_HOLD" } });
+    const racing = Promise.allSettled(Array.from({ length: 6 }, (_, i) => voteFor(`r${i}`, i % 2 ? clientA : clientB)));
+    pending.release();
+    await pending.running;
+    for (const result of await racing) {
+      if (result.status === "fulfilled") expect(result.value).toEqual([1, 2]);
+      else expect(result.reason).toMatchObject({ code: "VOTING_ON_HOLD" });
+    }
+    expect(await voteFor("v3")).toEqual([1, 2]);
+  });
+
+  it("rewrites an adopted thread that still shows replaced content", async () => {
+    const stale = entrant("b", "B");
+    const reserved = await interrupted("b", "B");
+    const row = (await allEntries())[1];
+    forum.threads.set("orphan", { entryId: row.id, name: "#2 old", content: "old", image: "png-old" });
+    clock = new Date(clock.getTime() + 120_000);
+    await contests(clientB).submit({ ...stale, title: "Newer" });
+    expect(forum.threads.get("orphan")).toMatchObject({ name: "#2 TH14 - Newer", image: "png-B" });
+    reserved.release();
+    await reserved.running;
+    expect([...forum.threads.keys()].sort()).toEqual(["orphan", "t1"]);
+  });
+
+  it("keeps an unsynced edit off the ballot until the thread shows the accepted screenshot", async () => {
+    forum.failUpdate = true;
+    await expectCode(editOne({ title: "Final", image: picture("new") }), "SYNC_FAILED");
+    forum.failUpdate = false;
+    clock = SUBMIT_END;
+    await expectCode(voteFor("v1"), "VOTING_ON_HOLD");
+    await expectCode(editOne({}), "SYNC_FAILED");
+    await expectCode(editOne({ image: picture("sneaky") }), "DEADLINE_PASSED");
+    await expectCode(contests().resolveEntry({ guildId: GUILD, sequence: 1, action: "retry" }), "SYNC_FAILED");
+    await expectCode(voteFor("v1"), "VOTING_ON_HOLD");
+    await editOne({ image: picture("new") });
+    expect(forum.threads.get("t1")).toMatchObject({ name: "#1 TH14 - Final", image: "png-new" });
+    expect(await voteFor("v1")).toEqual([1]);
+  });
+
+  it("lets an organizer retry a text sync, and refuses to touch a healthy entry", async () => {
+    forum.failUpdate = true;
+    await expectCode(editOne({ title: "Final" }), "SYNC_FAILED");
+    forum.failUpdate = false;
+    await expectCode(contests().resolveEntry({ guildId: GUILD, sequence: 1, action: "retry" }), "EVENT_LOCKED");
+    clock = SUBMIT_END;
+    await contests().resolveEntry({ guildId: GUILD, sequence: 1, action: "retry" });
+    expect(forum.threads.get("t1")!.name).toBe("#1 TH14 - Final");
+    expect(await voteFor("v1")).toEqual([1]);
+    for (const action of ["retry", "withdraw"] as const) {
+      await expectCode(contests().resolveEntry({ guildId: GUILD, sequence: 1, action }), "ENTRY_RESOLVED");
+    }
+  });
+
+  it("serializes thread writes, so a delayed edit cannot overwrite a newer one", async () => {
+    const gate = forum.hold("update");
+    const slow = editOne({ title: "Older" });
+    await gate.entered;
+    await expectCode(editOne({ title: "Newer" }, clientB), "SYNC_FAILED");
+    gate.release();
+    await slow;
+    clock = SUBMIT_END;
+    await expectCode(voteFor("v1"), "VOTING_ON_HOLD");
+    await editOne({});
+    expect(forum.threads.get("t1")!.name).toBe("#1 TH14 - Newer");
+    expect(await voteFor("v1")).toEqual([1]);
+  });
+
+  it("flags a write that outlived its claim and may have replaced newer content", async () => {
+    const gate = forum.hold("update");
+    const slow = editOne({ title: "Older" });
+    slow.catch(() => undefined);
+    await gate.entered;
+    clock = new Date(clock.getTime() + 120_000);
+    await editOne({ title: "Newer" }, clientB);
+    gate.release();
+    await expectCode(slow, "SYNC_FAILED");
+    expect(forum.threads.get("t1")!.name).toBe("#1 TH14 - Older");
+    clock = SUBMIT_END;
+    await expectCode(voteFor("v1"), "VOTING_ON_HOLD");
+    await editOne({});
+    expect(forum.threads.get("t1")!.name).toBe("#1 TH14 - Newer");
+    expect(await voteFor("v1")).toEqual([1]);
+  });
+
+  it("withdraws an unfinished entry, and a publication that arrives later stays off the ballot", async () => {
+    const pending = await interrupted("b", "B");
+    clock = LATE;
+    await expectCode(contests().resolveEntry({ guildId: OTHER_GUILD, contestName: "Winter", sequence: 2, action: "withdraw" }), "EVENT_NOT_FOUND");
+    await expectCode(contests().resolveEntry({ guildId: GUILD, sequence: 2, action: "retry" }), "ENTRY_PENDING");
+    await contests(clientB).resolveEntry({ guildId: GUILD, sequence: 2, action: "withdraw" });
+    expect(await voteFor("v1")).toEqual([1]);
+    pending.release();
+    await expectCode(pending.running, "ENTRY_WITHDRAWN");
+    expect([...forum.threads.keys()]).toEqual(["t1"]);
+    await expectCode(contests().submit(entrant("b", "B")), "ENTRY_WITHDRAWN");
+    expect(await voteFor("v2")).toEqual([1]);
+  });
+
+  it("never withdraws an entry once votes exist, even if its thread needs another sync", async () => {
+    clock = SUBMIT_END;
+    await voteFor("v1");
+    await clientA.baseContestEntry.updateMany({ where: { eventId, sequence: 1 }, data: { syncedVersion: 0 } });
+    await expectCode(contests().resolveEntry({ guildId: GUILD, sequence: 1, action: "withdraw" }), "EVENT_LOCKED");
+    await contests().resolveEntry({ guildId: GUILD, sequence: 1, action: "retry" });
+    expect(await voteFor("v2")).toEqual([1]);
+  });
+
+  it("lets organizers move a window that passed on hold, but not one that has votes", async () => {
+    forum.failUpdate = true;
+    await expectCode(editOne({ title: "Final" }), "SYNC_FAILED");
+    forum.failUpdate = false;
+    clock = new Date(CLOSE.getTime() + 1000);
+    const opensAt = new Date("2030-03-20T00:00:00Z");
+    const closesAt = new Date("2030-03-27T00:00:00Z");
+    const moved = await make().configureVoting({ guildId: GUILD, opensAt, closesAt });
+    expect(moved).toMatchObject({ votingOpensAt: opensAt, votingClosesAt: closesAt });
+    await editOne({});
+    clock = opensAt;
+    await voteFor("v1");
+    clock = closesAt;
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: new Date("2030-05-01T00:00:00Z") }), "VOTING_CLOSED");
+  });
+});

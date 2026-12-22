@@ -3580,6 +3580,7 @@ model PlayerLinkOwnershipEpoch {
 enum BaseContestEntryStatus {
   PENDING
   PUBLISHED
+  WITHDRAWN
 }
 
 /// An organizer-configured FWA base-building contest in one guild. The row is the serialization point for
@@ -3594,6 +3595,10 @@ model BaseContestEvent {
   entryCounter           Int                @default(0)
   maxEntriesPerMember    Int                @default(3)
   eligibleRoleId         String?
+  votingOpensAt          DateTime?
+  votingClosesAt         DateTime?
+  maxVotesPerMember      Int                @default(3)
+  voterRoleId            String?
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @updatedAt
   entries                BaseContestEntry[]
@@ -3623,11 +3628,27 @@ model BaseContestEntry {
   claimedAt          DateTime?
   version            Int                    @default(1)
   syncedVersion      Int                    @default(0)
+  syncedImageSha256  String?
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
   event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  votes              BaseContestVote[]
 
   @@unique([eventId, sequence])
   @@unique([eventId, layoutId])
+  @@unique([eventId, id])
   @@index([eventId, ownerDiscordUserId])
+}
+
+/// One member's private vote for one entry. Written only under the contest row lock.
+model BaseContestVote {
+  id                 String           @id @default(cuid())
+  eventId            String
+  entryId            String
+  voterDiscordUserId String
+  createdAt          DateTime         @default(now())
+  entry              BaseContestEntry @relation(fields: [eventId, entryId], references: [eventId, id], onDelete: Cascade)
+
+  @@unique([entryId, voterDiscordUserId])
+  @@index([eventId, voterDiscordUserId])
 }
