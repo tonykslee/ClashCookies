@@ -42,7 +42,7 @@ export const MAX_LINK_LIST_DISPLAY_NAME_CHARS = 15;
 export const MAX_PLAYER_NAME_CHARS = MAX_LINK_LIST_DISPLAY_NAME_CHARS;
 export const MAX_IDENTITY_CHARS = MAX_LINK_LIST_DISPLAY_NAME_CHARS;
 export const WEIGHT_PLACEHOLDER = "\u2014";
-const LINK_LIST_COMPO_MAX_ROSTER_DELTA = 50;
+const COMPO_PLACEHOLDER = "?";
 
 export const LINK_LIST_SELECTABLE_COLUMNS: readonly LinkListColumnId[] = [
   "townhall",
@@ -344,7 +344,7 @@ function getLinkListRowColumnValue(
   if (columnId === "clan-role") return row.clanRoleLabel;
   if (columnId === "violations") return row.violationsLabel;
   if (columnId === "tenure") return row.tenureLabel ?? WEIGHT_PLACEHOLDER;
-  if (columnId === "compo") return row.compoLabel ?? WEIGHT_PLACEHOLDER;
+  if (columnId === "compo") return row.compoLabel ?? COMPO_PLACEHOLDER;
   return row.playerTag;
 }
 
@@ -659,20 +659,14 @@ export function formatLinkListCompoLabel(input: {
     | null
     | undefined;
 }): string {
-  if (!input.displayBucket || !input.deltaByBucket) return WEIGHT_PLACEHOLDER;
+  if (!input.displayBucket || !input.deltaByBucket) return COMPO_PLACEHOLDER;
   const delta = input.deltaByBucket[input.displayBucket];
   if (delta === null || delta === undefined || !Number.isFinite(delta)) {
-    return WEIGHT_PLACEHOLDER;
+    return COMPO_PLACEHOLDER;
   }
   const normalized = Math.trunc(delta);
   if (normalized === 0) return "=";
-  const magnitude = Math.abs(normalized);
-  const sign = normalized > 0 ? "+" : "-";
-  // A valid roster delta is at most 50. Keep malformed/outlier values exact
-  // without emitting an unbounded cell that could crowd Discord embeds.
-  return magnitude <= LINK_LIST_COMPO_MAX_ROSTER_DELTA
-    ? sign.repeat(magnitude)
-    : `${sign}×${magnitude}`;
+  return normalized > 0 ? `+${normalized}` : String(normalized);
 }
 
 /** Purpose: expose the persisted ACTUAL source age without implying a fresh verification. */
@@ -727,7 +721,7 @@ export function buildLinkListDescriptionLines(input: {
   }
   if (columns.includes("compo")) {
     lines.push(
-      "Compo: + repeated per surplus • - repeated per deficit • = on target • — unavailable; over-50 deltas use ±×N; partial ACTUAL snapshots reflect resolved persisted roster data.",
+      "Compo: +N surplus • -N deficit • = on target • ? unavailable; partial ACTUAL snapshots reflect resolved persisted roster data.",
     );
     lines.push(input.compoFreshnessLabel ?? "ACTUAL source unavailable");
   }
