@@ -121,7 +121,7 @@
     },
     {
       "path": "prisma/migrations/20261222230000_repair_missing_schema_objects_2216/migration.sql",
-      "sha256": "f6f90b2ff69e1adf19fc38cd202d88287194bad628a5eaa90a6a5d35eaf527d8"
+      "sha256": "a49e347606f6638b6fd3b8a92c833b7bbaf8227e44ea9c1f6a2b1f404621fa96"
     }
   ]
 }

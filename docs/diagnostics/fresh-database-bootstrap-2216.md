@@ -3,8 +3,9 @@
 Status: bootstrap and forward repair implemented; **not deployed**. A fresh database initializes from the
 committed chain, which now ends with `20261222230000_repair_missing_schema_objects_2216`, and its drift from
 `prisma/schema.prisma` is exactly the reviewed classification
-(`tests/fixtures/fresh-bootstrap-drift-classification.json`). Eight statements are deferred to a production
-decision and are **not** accepted. No earlier migration file or checksum changed. Applying the repair to any
+(`tests/fixtures/fresh-bootstrap-drift-classification.json`). That is **classified-drift validation**, reported as
+"PASSED; NOT FULLY RESOLVED": eight statements stay deferred to a production decision and are **not** accepted, so
+schema acceptance is not fully resolved. The deferred objects are never dropped or narrowed by this work. No earlier migration file or checksum changed. Applying the repair to any
 existing database needs the owner's separate approval; production was never accessed.
 
 ## What the bootstrap does
@@ -61,8 +62,9 @@ prove those either.
 `20261222230000_repair_missing_schema_objects_2216` is one transaction of guarded steps and never changes data:
 
 - Each object is created only when absent. If an object of that name exists, its exact definition is compared
-  (table columns, types, nullability and defaults; `pg_get_indexdef`; `pg_get_constraintdef`) and any
-  difference raises, rolling back the whole migration. `IF NOT EXISTS` is deliberately not used.
+  (table columns, types, nullability and defaults; `pg_get_indexdef`; `pg_get_constraintdef`). An existing index must
+  also be an index, on the expected table, and valid, ready and live in `pg_index` (an interrupted
+  `CREATE INDEX CONCURRENTLY` leaves a correctly described but unusable one). Any difference raises, rolling back the whole migration. `IF NOT EXISTS` is deliberately not used.
 - The HomeAway foreign key is added `NOT VALID`, then validated only when no orphaned delivery exists. Otherwise
   the orphans are kept, the key stays `NOT VALID` (enforced for new and changed rows) and a notice is logged.
   Deleting orphans or validating later is a separate owner decision.
@@ -70,12 +72,13 @@ prove those either.
   unique on its own.
 - Index builds and the foreign key briefly block writes to their tables. Table sizes in production are unknown.
 
-Evidence (`verify_fresh_bootstrap.py`, 97 mechanics checks on PostgreSQL 17.12 and 18.1, plus `tests.test_fresh_bootstrap`):
+Evidence (`verify_fresh_bootstrap.py`, 112 mechanics checks on PostgreSQL 17.12 and 18.1, plus `tests.test_fresh_bootstrap`):
 retained synthetic rows in the four affected tables survive `prisma migrate deploy` of the repair unchanged; a repeat run
 and a direct re-run of the SQL change nothing; a database that already has identical objects is left byte-for-byte
-the same (same oids); orphans are kept with the key `NOT VALID` and a new orphan is still refused; and four negative
-controls (different columns, same-named index with another definition, foreign key with another rule, and the
-missing-objects control without the repair) fail for the stated reason and roll back completely.
+the same (same oids); orphans are kept with the key `NOT VALID` and a new orphan is still refused; and nine negative
+controls (different columns; same-named index with another definition, on another table, or taken by a table; an
+invalid index left by a real failed concurrent build; an index not ready or not live, both synthetic catalog edits because PostgreSQL does not leave such
+states reachable from SQL here; a foreign key with another rule; the same key under another name) plus the missing-objects control without the repair fail for the stated reason and roll back completely.
 
 ## Remaining production-compatibility work
 
@@ -93,6 +96,26 @@ flowchart TD
 `HomeAwaySyncAlertDelivery` rows, the applied migration names and checksums, and the sizes of the five indexed
 tables. If production already has the objects, the repair must be a no-op there; if it has them in another shape the
 repair will refuse, which is the intended outcome. Rehearse on a restored copy before any approval to deploy.
+
+The first revision of this migration was only ever applied to disposable test databases; once merged, the file is frozen and any
+change goes into a new migration. A green check from this job means classified-drift validation only; the verdict line and a
+workflow warning say "not fully resolved" while deferred statements remain.
+
+## Preflight and rehearsal plan (needs separate approval; nothing here has been run on production)
+
+1. **Read-only preflight** (G0): [`fresh-database-production-preflight-2216.sql`](fresh-database-production-preflight-2216.sql),
+   run by the owner or an approved session with a read-only role. It sets `default_transaction_read_only`, a
+   15 s statement timeout and a 1 s lock timeout, and runs in `BEGIN READ ONLY`. It reads migration history, the
+   exact definition and validity of each repaired object, sizes from statistics only, orphan and duplicate counts
+   capped by `LIMIT`, the deferred objects, and triggers or check constraints the diff cannot see. It was syntax-checked
+   against a synthetic database only.
+2. **Restored-schema rehearsal**: restore a verified backup into a disposable, loopback PostgreSQL 17 server started as
+   `fresh_bootstrap.py` requires, run the same `prisma migrate deploy` of this repair, and compare the catalog before
+   and after (only the five repaired objects may change). Repeat with each preflight finding reproduced (orphans,
+   present-but-different objects). Time the index builds against the preflight sizes.
+3. **Decide** the foreign key (validate or resolve orphans) and the eight deferred statements from that evidence.
+4. **Deploy** only through the existing release procedure with its own approval. This repair is not a prerequisite for any
+   release batch.
 
 ## Limits
 

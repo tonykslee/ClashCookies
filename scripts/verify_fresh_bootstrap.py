@@ -465,9 +465,37 @@ def verify_repair(server: Server, prisma_dir: Path) -> None:
             "foreign key with another rule": (f'ALTER TABLE "HomeAwaySyncAlertDelivery" ADD CONSTRAINT "{REPAIR_FK}" FOREIGN KEY ("alertScheduleId") '
                                               'REFERENCES "HomeAwaySyncAlertSchedule"("id") ON DELETE RESTRICT;', "different definition"),
         }
+        # Existing indexes must be usable, not merely well-described: valid, ready and live in pg_index, on the expected table.
+        notify = REPAIR_EXISTING.split("CREATE INDEX")[0]
+        ledger_idx = 'CREATE INDEX "DuskLedgerSourceEvent_createdAt_idx" ON "DuskLedgerSourceEvent"("createdAt");'
+        flag = lambda column: (ledger_idx + f' SET allow_system_table_mods = on; UPDATE pg_index SET {column} = false '
+                               "WHERE indexrelid = 'public.\"DuskLedgerSourceEvent_createdAt_idx\"'::regclass;")
+
+        def interrupted_build(url: str) -> None:
+            """A real failed CREATE UNIQUE INDEX CONCURRENTLY: duplicate rows leave an INVALID index with the right definition."""
+            fresh.psql(url, notify + "INSERT INTO \"ClanNotifyConfig\" VALUES ('#A','g','c',NULL,true,true,now(),now()),('#A','g','c',NULL,true,true,now(),now());")
+            error = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(
+                url, 'CREATE UNIQUE INDEX CONCURRENTLY "ClanNotifyConfig_guildId_clanTag_key" ON "ClanNotifyConfig"("guildId", "clanTag");'))
+            if not error or fresh.psql(url, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'public.\"ClanNotifyConfig_guildId_clanTag_key\"'::regclass;") != "f":
+                raise AssertionError("fixture did not leave an invalid index")
+
+        negatives.update({
+            "invalid index (interrupted concurrent build)": (interrupted_build, "not valid"),
+            "index not ready (synthetic catalog edit)": (flag("indisready"), "not ready"),
+            "index not live (synthetic catalog edit)": (flag("indislive"), "not live"),
+            "same foreign key under another name": (
+                'ALTER TABLE "HomeAwaySyncAlertDelivery" ADD CONSTRAINT "other_name_fk" FOREIGN KEY ("alertScheduleId") '
+                'REFERENCES "HomeAwaySyncAlertSchedule"("id") ON DELETE CASCADE ON UPDATE CASCADE;', "another name"),
+            "name taken by a table": ('CREATE TABLE "DuskLedgerSourceEvent_createdAt_idx" (x int);', "not an index"),
+            "same name on another table": ('CREATE INDEX "DuskLedgerSourceEvent_createdAt_idx" ON "DuskLedgerSourceEvent"("createdAt");'
+                                           ' ALTER INDEX "DuskLedgerSourceEvent_createdAt_idx" RENAME TO "tmp_x";'
+                                           ' CREATE INDEX "DuskLedgerSourceEvent_createdAt_idx" ON "DuskLedgerEntry"("createdAt");', "wrong relation"),
+        })
         for label, (prepare, expected) in negatives.items():
             name = "repair_neg_" + re.sub(r"\W+", "_", label)
-            url = before_repair(server, prisma_dir, name, prepare)
+            url = before_repair(server, prisma_dir, name, "" if callable(prepare) else prepare)
+            if callable(prepare):
+                prepare(url)
             catalog, applied = fingerprint(url), history(url)
             error = expect_error(fresh.BootstrapFailed, lambda: fresh.deploy(url, prisma_dir, work))
             check(f"negative control ({label}): the repair fails with its reason", bool(error) and expected in error, (error or "")[-200:])
@@ -526,6 +554,15 @@ def deferred_statements(drift: str, classification: dict[str, str] | None = None
     return [statement for statement in drift_statements(drift) if classification.get(statement) == DEFERRED_CLASS]
 
 
+def acceptance_verdict(findings: list[str], deferred: list[str]) -> str:
+    """Green classified-drift validation is not fully resolved acceptance while production decisions stay deferred."""
+    if findings:
+        return "FAILED"
+    if deferred:
+        return f"CLASSIFIED-DRIFT VALIDATION PASSED; NOT FULLY RESOLVED ({len(deferred)} deferred production decisions)"
+    return "PASSED (fully resolved)"
+
+
 def report_acceptance(url: str, prisma_dir: Path, report_dir: Path) -> list[str]:
     print("\n== Schema acceptance (chain result against prisma/schema.prisma)")
     with tempfile.TemporaryDirectory() as temporary:
@@ -540,7 +577,7 @@ def report_acceptance(url: str, prisma_dir: Path, report_dir: Path) -> list[str]
     counts = {name: sum(1 for statement in drift_statements(drift) if classification.get(statement) == name)
               for name in (*ACCEPTED_CLASSES, DEFERRED_CLASS)}
     deferred = deferred_statements(drift)
-    verdict = "FAILED" if findings else "PASSED"
+    verdict = acceptance_verdict(findings, deferred)
     lines = [f"ACCEPTANCE: {verdict}"] + [f"  - {item}" for item in findings]
     lines += [f"  classified drift: {json.dumps(counts)}"]
     lines += [f"  DEFERRED (not accepted; needs a production decision): {statement[:160]}" for statement in deferred]
@@ -567,16 +604,19 @@ def main(argv: list[str] | None = None) -> int:
         findings = report_acceptance(url, prisma_dir, arguments.report_dir)
 
     failed = [label for ok, label in RESULTS if not ok]
+    verdict_line = (arguments.report_dir / "acceptance.txt").read_text("utf-8").splitlines()[0].removeprefix("ACCEPTANCE: ")
     mechanics = f"MECHANICS: {'FAILED' if failed else 'PASSED'} ({len(RESULTS) - len(failed)} passed, {len(failed)} failed)"
-    print(f"\n{mechanics}\nACCEPTANCE: {'FAILED' if findings else 'PASSED'}")
+    print(f"\n{mechanics}\nACCEPTANCE: {verdict_line}")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write(f"### Fresh database bootstrap (#2216)\n\n{mechanics}\n\n"
-                         f"**ACCEPTANCE: {'FAILED' if findings else 'PASSED'}**\n\n```\n"
+                         f"**ACCEPTANCE: {verdict_line}**\n\n```\n"
                          + (arguments.report_dir / "acceptance.txt").read_text("utf-8") + "```\n")
         if findings:
             print(f"::warning title=Fresh database acceptance FAILED::{'; '.join(findings)}")
+        elif "NOT FULLY RESOLVED" in verdict_line:
+            print(f"::warning title=Schema acceptance not fully resolved::{verdict_line}. Green means classified-drift validation only.")
     if failed:
         return 1
     return 2 if findings and arguments.require_acceptance else 0

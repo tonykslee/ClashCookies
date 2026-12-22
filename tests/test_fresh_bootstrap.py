@@ -64,6 +64,11 @@ class FreshBootstrapTests(unittest.TestCase):
         self.assertEqual(verify.acceptance_findings(drift, everything),
                          ["missing table: T", "missing foreign key: new_fkey", "missing index: A_key"])
 
+    def test_verdict_never_calls_deferred_decisions_resolved(self):
+        self.assertEqual(verify.acceptance_verdict(["missing index: x"], ["d"]), "FAILED")
+        self.assertIn("NOT FULLY RESOLVED", verify.acceptance_verdict([], ["d"]))
+        self.assertEqual(verify.acceptance_verdict([], []), "PASSED (fully resolved)")
+
     def test_new_or_stale_drift_is_a_finding(self):
         rename = 'ALTER INDEX "old" RENAME TO "new";'
         self.assertEqual(verify.acceptance_findings(rename, {}), [f"unclassified drift: {rename.rstrip(';')}"])
