@@ -12,6 +12,7 @@ import { referencePopulation, seededRandom, syntheticRoster, syntheticRosters } 
 
 const mocks = vi.hoisted(() => ({
   loadActual: vi.fn(),
+  refreshActual: vi.fn(),
   prisma: {
     $transaction: vi.fn(),
     trackedClan: { findMany: vi.fn() },
@@ -28,6 +29,7 @@ vi.mock("../src/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("../src/services/CompoActualStateService", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/services/CompoActualStateService")>()),
   loadCompoActualStateContext: mocks.loadActual,
+  CompoActualStateService: class { refreshState = mocks.refreshActual; },
 }));
 
 const eligible: CompoOperationalReference = {
@@ -77,10 +79,10 @@ async function render(
   reference: CompoOperationalReference,
   mode: "actual" | "war" = "actual",
   includePlayerNames = true,
-  options: { details?: boolean; targetBandMax?: number } = {},
+  options: { refresh?: boolean; details?: boolean; targetBandMax?: number } = {},
 ): Promise<{ names: string[]; text: string }> {
   const service = new CompoAdviceService({ load: async () => reference });
-  const advice = await service.readAdvice({
+  const advice = await service[options.refresh ? "refreshAdvice" : "readAdvice"]({
     guildId: "guild-1",
     targetTag: "#PYLQ",
     mode,
@@ -361,6 +363,43 @@ describe("unavailable and conditional evidence", () => {
     const details = (await render(eligible, "actual", true, { details: true })).text;
     expect(details).toContain("Fallback weight assumed for: **Demo 4**".replace(/\*\*/g, ""));
     expect(details).toContain("With assumed weights");
+  });
+
+  it("separates the blocking weight from two usable fallbacks after ACTUAL refresh", async () => {
+    const rosters = syntheticRosters(391, 7);
+    const reference: CompoOperationalReference = {
+      status: "ELIGIBLE",
+      ageDays: 12,
+      population: referencePopulation([
+        ...rosters,
+        { clanTag: "#LOW", weights: [...Array(49).fill(118_000), 100_000] },
+        { clanTag: "#HIGH", weights: [...Array(49).fill(177_000), 169_000] },
+      ]),
+    };
+    const weights = [7, 7, 4, 9, 7, 9, 6].flatMap((count, index) =>
+      Array<number>(count).fill(Math.max(130_000, 186_000 - index * 10_000)),
+    );
+    weights[0] = 188_000;
+    const members = weights.map((weight, i) => member(i, weight, i === 0 ? "war" : i === 1 ? "current" : "member"));
+    mocks.loadActual.mockResolvedValue(actualContext([...members, member(49, null)]));
+    const { text } = await render(reference, "actual", false, { refresh: true });
+    expect(mocks.refreshActual).toHaveBeenCalledWith("guild-1", { view: "auto" });
+    expect(text).toContain("Members 50/50 · known weight 7.63M");
+    expect(text).toContain("393 clans · 5.882–8.842M");
+    expect(text).toContain("**UNKNOWN** — 1 missing weight");
+    expect(text).toContain("Open More Details");
+    expect(text).toContain("the known weight is a subtotal");
+    expect(text).toContain("2 lower-confidence fallback weight(s)");
+    expect(text).not.toMatch(/Demo \d|outside the reference bands|Swap|Recruit/);
+    expect(text.match(/\d +\? +\?$/gm)).toHaveLength(7);
+    const details = await render(reference, "actual", true, { details: true });
+    expect(details.text).toContain("No usable weight: Demo 50");
+    expect(details.text).toContain("Fallback weight assumed for: Demo 1, Demo 2");
+
+    mocks.loadActual.mockResolvedValue(actualContext([...members, member(49, 150_000)]));
+    const resolved = await render(reference, "actual", false, { refresh: true });
+    expect(resolved.text).toMatch(/Composition vs .* reference · conditional/);
+    expect(resolved.text).toMatch(/TH19 +7 +\d+ +[+-]?\d+/);
   });
 
   it("withholds advice when a weight is unknown everywhere", async () => {

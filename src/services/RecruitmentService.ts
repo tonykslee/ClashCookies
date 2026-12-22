@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { Client } from "discord.js";
 import { Prisma } from "@prisma/client";
 import { formatError } from "../helper/formatError";
@@ -260,6 +261,7 @@ export async function processRecruitmentCooldownReminders(
   client: Client,
   guildId: string
 ): Promise<void> {
+  if (!platformGuildAccess.allows(guildId)) return;
   const now = new Date();
   const dueRows = await prisma.$queryRaw<RecruitmentCooldownRecord[]>(
     Prisma.sql`
@@ -312,6 +314,7 @@ export async function processRecruitmentCooldownReminders(
 
     try {
       const user = await client.users.fetch(row.userId);
+      if (!platformGuildAccess.allows(guildId)) return;
       await user.send(message);
     } catch (err) {
       console.warn(

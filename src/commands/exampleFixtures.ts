@@ -29,13 +29,13 @@ export const LINK_LIST_EXAMPLE_FIXTURES: readonly LinkListExampleFixture[] = [
       townHallLabel: "TH16", playerName: "BirchOwl", displayValue: null,
       discordDisplayName: "Birch Owl", discordUsername: "birchowl", weightLabel: "150k",
       inactivityLabel: "—", clanRoleLabel: "Member", playerTag: "#SYNTH002",
-      violationsLabel: "0", tenureLabel: "8w", compoLabel: "+", isLinked: true,
+      violationsLabel: "0", tenureLabel: "8w", compoLabel: "+1", isLinked: true,
     },
     {
       townHallLabel: "TH15", playerName: "CloudPine", displayValue: null,
       discordDisplayName: "Cloud Pine", discordUsername: "cloudpine", weightLabel: "135k",
       inactivityLabel: "—", clanRoleLabel: "Member", playerTag: "#SYNTH003",
-      violationsLabel: "0", tenureLabel: "4w", compoLabel: "−", isLinked: true,
+      violationsLabel: "0", tenureLabel: "4w", compoLabel: "-1", isLinked: true,
     },
   ]),
   fixture("linklist-02", "Mixed surplus and deficit", "ACTUAL: complete synthetic snapshot", [
@@ -43,13 +43,13 @@ export const LINK_LIST_EXAMPLE_FIXTURES: readonly LinkListExampleFixture[] = [
       townHallLabel: "TH17", playerName: "DawnMaple", displayValue: null,
       discordDisplayName: "Dawn Maple", discordUsername: "dawnmaple", weightLabel: "165k",
       inactivityLabel: "—", clanRoleLabel: "Member", playerTag: "#SYNTH011",
-      violationsLabel: "0", tenureLabel: "6w", compoLabel: "++", isLinked: true,
+      violationsLabel: "0", tenureLabel: "6w", compoLabel: "+2", isLinked: true,
     },
     {
       townHallLabel: "TH16", playerName: "EchoRiver", displayValue: null,
       discordDisplayName: "Echo River", discordUsername: "echoriver", weightLabel: "150k",
       inactivityLabel: "—", clanRoleLabel: "Member", playerTag: "#SYNTH012",
-      violationsLabel: "0", tenureLabel: "5w", compoLabel: "−−", isLinked: true,
+      violationsLabel: "0", tenureLabel: "5w", compoLabel: "-2", isLinked: true,
     },
   ]),
   fixture("linklist-03", "Missing or partial ACTUAL data", "ACTUAL source unavailable (synthetic partial view)", [
@@ -57,7 +57,7 @@ export const LINK_LIST_EXAMPLE_FIXTURES: readonly LinkListExampleFixture[] = [
       townHallLabel: "TH17", playerName: "FableStone", displayValue: null,
       discordDisplayName: "Fable Stone", discordUsername: "fablestone", weightLabel: "165k",
       inactivityLabel: "—", clanRoleLabel: "Member", playerTag: "#SYNTH021",
-      violationsLabel: "0", tenureLabel: "—", compoLabel: "—", isLinked: true,
+      violationsLabel: "0", tenureLabel: "—", compoLabel: "?", isLinked: true,
     },
     {
       townHallLabel: "TH16", playerName: "GroveLight", displayValue: null,

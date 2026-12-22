@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 import { Client, ChannelType } from "discord.js";
 import { formatError } from "../../helper/formatError";
 import { BotLogChannelService } from "../BotLogChannelService";
@@ -108,7 +109,7 @@ export class FwaMatchChecklistAutoPostService {
     const guildId = String(params.tracked.guildId ?? "").trim();
     const syncMessageId = String(params.tracked.messageId ?? "").trim();
     const nowMs = params.nowMs ?? Date.now();
-    if (!guildId || !syncMessageId) {
+    if (!platformGuildAccess.allows(guildId) || !syncMessageId) {
       const emptyCount = params.viewType ? 1 : CHECKLIST_VIEW_TYPES.length;
       return { posted: 0, skipped: emptyCount, failed: 0 };
     }

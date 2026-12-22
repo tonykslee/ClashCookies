@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { type Client } from "discord.js";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -130,6 +131,10 @@ export class RosterLifecycleSchedulerService {
       };
 
       for (const roster of closureResult.closedRosters) {
+        if (!platformGuildAccess.allows(roster.guildId)) {
+          counts.refreshSkipped += 1;
+          continue;
+        }
         let refreshResult: RosterPostedMessageRefreshResult;
         try {
           refreshResult = await this.rosterServicePort.refreshPostedRoster({

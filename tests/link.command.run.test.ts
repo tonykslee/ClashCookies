@@ -2098,7 +2098,7 @@ describe("/link run", () => {
   });
 
   it("keeps full high-delta Compo cells in actual embeds and explicitly counts omitted roster rows", () => {
-    const linkedRows = Array.from({ length: 120 }, (_, index) => ({
+    const linkedRows = Array.from({ length: 300 }, (_, index) => ({
       townHallLabel: "18",
       playerName: `High Delta ${String(index).padStart(3, "0")}`,
       displayValue: null,
@@ -2109,7 +2109,7 @@ describe("/link run", () => {
       clanRoleLabel: "Member",
       playerTag: `#TAG${String(index).padStart(5, "0")}`,
       violationsLabel: "0",
-      compoLabel: "+".repeat(50),
+      compoLabel: "+50",
       isLinked: true,
     }));
     const lines = buildLinkListDescriptionLinesForTest({
@@ -2126,11 +2126,11 @@ describe("/link run", () => {
     expect(result.embeds.length).toBeLessThanOrEqual(2);
     expect(result.trimmed).toBe(true);
     expect(result.hiddenRows).toBeGreaterThan(0);
-    expect(result.renderedRows + result.hiddenRows).toBe(120);
+    expect(result.renderedRows + result.hiddenRows).toBe(300);
     expect(description).toContain(`...and ${result.hiddenRows} more rows hidden`);
     expect(renderedRows.length).toBe(result.renderedRows);
     for (const row of renderedRows) {
-      expect(getInlineRowSegments(row).cells.map((cell) => cell.trim())).toContain("+".repeat(50));
+      expect(getInlineRowSegments(row).cells.map((cell) => cell.trim())).toContain("+50");
     }
   });
 
@@ -2362,16 +2362,16 @@ describe("/link run", () => {
       "<=TH13": -4,
     } as const;
 
-    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket })).toBe("++");
-    expect(formatLinkListCompoLabel({ displayBucket: "TH17", deltaByBucket })).toBe("---");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket })).toBe("+2");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH17", deltaByBucket })).toBe("-3");
     expect(formatLinkListCompoLabel({ displayBucket: "TH16", deltaByBucket })).toBe("=");
-    expect(formatLinkListCompoLabel({ displayBucket: "TH15", deltaByBucket })).toBe("—");
-    expect(formatLinkListCompoLabel({ displayBucket: "<=TH13", deltaByBucket })).toBe("----");
-    expect(formatLinkListCompoLabel({ displayBucket: null, deltaByBucket })).toBe("—");
-    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 50 } as any })).toBe("+".repeat(50));
-    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -50 } as any })).toBe("-".repeat(50));
-    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 51 } as any })).toBe("+×51");
-    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -500000 } as any })).toBe("-×500000");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH15", deltaByBucket })).toBe("?");
+    expect(formatLinkListCompoLabel({ displayBucket: "<=TH13", deltaByBucket })).toBe("-4");
+    expect(formatLinkListCompoLabel({ displayBucket: null, deltaByBucket })).toBe("?");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 50 } as any })).toBe("+50");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -50 } as any })).toBe("-50");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: 51 } as any })).toBe("+51");
+    expect(formatLinkListCompoLabel({ displayBucket: "TH18", deltaByBucket: { TH18: -500000 } as any })).toBe("-500000");
   });
 
   it("shows current native Compo deltas without a legacy reference and keeps unavailable distinct", async () => {
@@ -2411,9 +2411,9 @@ describe("/link run", () => {
         .map((row) => getInlineRowSegments(row).cells.at(-1)?.trim());
     };
     try {
-      expect((await render())[0]).toBe("+");
+      expect((await render())[0]).toBe("+1");
       ref.mockRejectedValue(new Error("native reference unavailable"));
-      expect((await render())[0]).toBe("\u2014");
+      expect((await render())[0]).toBe("?");
     } finally {
       ref.mockRestore();
     }
@@ -2494,13 +2494,13 @@ describe("/link run", () => {
 
     const payload = interaction.editReply.mock.calls[0]?.[0] as any;
     const description = String(payload.embeds[0].toJSON().description ?? "");
-    expect(description).toContain("Compo: + repeated per surplus");
+    expect(description).toContain("Compo: +N surplus");
     const rows = getInlineRows(description);
     expect(rows).toHaveLength(3);
     expect(rows.map((row) => getInlineRowSegments(row).cells.slice(2).map((cell) => cell.trim()))).toEqual([
-      ["~145k", "—"],
-      ["?", "—"],
-      ["~125k", "----"],
+      ["~145k", "?"],
+      ["?", "?"],
+      ["~125k", "-4"],
     ]);
     expect(compoSpy).toHaveBeenCalledTimes(1);
 
@@ -2515,9 +2515,9 @@ describe("/link run", () => {
     const fallbackDescription = String(fallbackPayload.embeds[0].toJSON().description ?? "");
     const fallbackRows = getInlineRows(fallbackDescription);
     expect(fallbackRows.map((row) => getInlineRowSegments(row).cells.slice(2).map((cell) => cell.trim()))).toEqual([
-      ["~145k", "—"],
-      ["?", "—"],
-      ["~125k", "—"],
+      ["~145k", "?"],
+      ["?", "?"],
+      ["~125k", "?"],
     ]);
     expect(fallbackDescription).toContain("ACTUAL partial source unavailable");
     expect(compoSpy).toHaveBeenCalledTimes(2);
@@ -2622,12 +2622,12 @@ describe("/link run", () => {
         return [parsed.playerName.trim(), parsed.cells.map((cell) => cell.trim())] as const;
       }),
     );
-    expect(rowsByName.get("Band 161")?.slice(2)).toEqual(["~161k", "++"]);
-    expect(rowsByName.get("Band 166")?.slice(2)).toEqual(["~166k", "++"]);
-    expect(rowsByName.get("Band 170")?.slice(2)).toEqual(["~170k", "++"]);
+    expect(rowsByName.get("Band 161")?.slice(2)).toEqual(["~161k", "+2"]);
+    expect(rowsByName.get("Band 166")?.slice(2)).toEqual(["~166k", "+2"]);
+    expect(rowsByName.get("Band 170")?.slice(2)).toEqual(["~170k", "+2"]);
     expect(rowsByName.get("Band 159")?.slice(2)).toEqual(["~159k", "="]);
-    expect(rowsByName.get("Band Missing")?.slice(2)).toEqual(["?", "—"]);
-    expect(rowsByName.get("Band Deficit")?.slice(2)).toEqual(["~145k", "-"]);
+    expect(rowsByName.get("Band Missing")?.slice(2)).toEqual(["?", "?"]);
+    expect(rowsByName.get("Band Deficit")?.slice(2)).toEqual(["~145k", "-1"]);
     expect(description).toContain(
       `ACTUAL partial source <t:${Math.floor(sourceSyncedAt.getTime() / 1000)}:R>`,
     );
