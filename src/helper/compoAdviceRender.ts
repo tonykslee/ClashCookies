@@ -69,6 +69,10 @@ export type CompoAdviceView = {
     band: CompoReferenceBand | null;
     plan: CompoTargetBandPlan | null;
   } | null;
+  /** Anonymous plausible range for a few missing weights; no value is assigned to a player. */
+  partialWeightRange: { min: number; max: number } | null;
+  partialTotalRange: { min: number; max: number } | null;
+  partialAdviceStable: boolean;
   /** False for any response others can read: players are then counted, never named. */
   includePlayerNames: boolean;
   fwaStatsUrl: string | null;
@@ -295,9 +299,13 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       : view.completion?.status === "PLANNED" && view.completion.basis === "conditional";
   const projectedTotal = projected?.reduce((total, weight) => total + weight, 0) ?? null;
   // A total is only placed in a band when it is the total of a verified or completed roster.
+  const partialBand = view.partialTotalRange && findCompoReferenceBand(bands, view.partialTotalRange.min) &&
+      findCompoReferenceBand(bands, view.partialTotalRange.min) === findCompoReferenceBand(bands, view.partialTotalRange.max)
+    ? findCompoReferenceBand(bands, view.partialTotalRange.min)
+    : null;
   const band = view.target
     ? view.target.band
-    : findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
+    : partialBand ?? findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
   const rows = buildCompoComparisonRows({
     scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
     current: view.memberWeights,
@@ -323,6 +331,9 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       ...(projectedTotal === null
         ? []
         : [`Now ${millions(view.roster.resolvedWeight)} → projected ${millions(projectedTotal)}`]),
+      ...(view.partialTotalRange
+        ? [`Plausible total ${millions(view.partialTotalRange.min)}–${millions(view.partialTotalRange.max)} · conditional`]
+        : []),
       "```",
       ...table,
       "```",
@@ -430,6 +441,9 @@ function recommendationFields(view: CompoAdviceView): CompoAdviceField[] {
   if (view.mode === "war") {
     return [{ name: "Planning", value: "Recruitment and replacement advice is in ACTUAL mode." }];
   }
+  if (view.partialWeightRange && !view.partialAdviceStable) {
+    return [{ name: "Action withheld", value: "The recommended action changes across plausible missing-weight values. The known roster and conditional reference comparison are still shown above; refresh after the weights are confirmed." }];
+  }
   const completion = view.completion;
   if (view.target) return [targetField(view, completion)];
   if (!completion) return [];
@@ -458,8 +472,12 @@ function warningLines(view: CompoAdviceView): string[] {
   }
   const fallbacks = completion?.facts.fallbackWeightPlayerTags.length ?? roster.fallbackWeightCount;
   if (fallbacks > 0) lines.push(`${fallbacks} lower-confidence fallback weight(s); advice using them is conditional.`);
-  if (completion?.status === "PLANNED" && completion.facts.assumedWeightPlayerTags.length > 0) {
-    lines.push(`${completion.facts.assumedWeightPlayerTags.length} missing weight(s) use a typical weight from other reference rosters; this best fit is provisional and conditional.`);
+  if (view.partialWeightRange) {
+    const assumedCount = completion?.facts.assumedWeightPlayerTags.length ?? roster.unknownWeightCount;
+    const totalRange = view.partialTotalRange
+      ? ` Plausible whole-roster total: ${millions(view.partialTotalRange.min)}–${millions(view.partialTotalRange.max)}.`
+      : "";
+    lines.push(`${assumedCount} missing weight(s) use an anonymous ${compact(view.partialWeightRange.min)}–${compact(view.partialWeightRange.max)} range matched to nearby reference rosters; advice is conditional and must not be read as a player-level weight.${totalRange}`);
   }
   if (roster.estimatedWeightCount > 0) lines.push(`${roster.estimatedWeightCount} war weight(s) are estimated.`);
   if (view.mode === "war" && roster.memberCount < COMPO_ROSTER_SIZE) {
@@ -640,7 +658,7 @@ export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdvice
         }`,
         ...(unusable.length > 0 ? [`No usable weight: ${names(unusable, view)}`] : []),
         ...(fallbackTags.length > 0 ? [`Fallback weight assumed for: ${names(fallbackTags, view)}`] : []),
-        ...(assumedTags.length > 0 ? [`Typical reference weight assumed for: ${names(assumedTags, view)}`] : []),
+        ...(assumedTags.length > 0 ? [`Anonymous reference-composition estimate used for ${assumedTags.length} unknown weight(s); no estimate is assigned to a named player.`] : []),
         ...(roster.rushedCount === null ? [] : [`Rushed: ${roster.rushedCount}`]),
         ...(view.fwaStatsUrl ? [`[FWA Stats](${view.fwaStatsUrl})`] : []),
       ]),
