@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { Prisma } from "@prisma/client";
 
+import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
-import { loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
+import { findBaseSwapCaptureDeployedAt, loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
 import {
   loadCompliantWarEvidence,
   loadRepActionEvidence,
@@ -16,6 +17,7 @@ import {
   duskEarningDigest,
   duskEarningWeekStart,
   findDuskEarningProgram,
+  findDuskProactiveSwapGate,
   type DuskEarningBucket,
   type DuskEarningProgram,
 } from "./DuskEarningPolicy";
@@ -131,15 +133,50 @@ function earningWindowStart(program: DuskEarningProgram, now: Date): Date {
   return new Date(Math.max(previousWeek, program.startsAt.getTime()));
 }
 
+/**
+ * Purpose: proactive swaps, only behind their own gate. A gate that starts before capture was deployed,
+ * or evidence that cannot be read, withholds this reward alone; other earnings carry on.
+ */
+async function loadGatedProactiveSwaps(input: {
+  program: DuskEarningProgram;
+  env: NodeJS.ProcessEnv;
+  from: Date;
+  to: Date;
+}): Promise<CompliantWarEvidence[]> {
+  const { guildId } = input.program;
+  const gate = findDuskProactiveSwapGate(guildId, input.env);
+  if (!gate) return [];
+  const startsAt = new Date(Math.max(gate.startsAt.getTime(), input.program.startsAt.getTime()));
+  const from = new Date(Math.max(input.from.getTime(), startsAt.getTime()));
+  if (input.to <= from) return [];
+  try {
+    const deployedAt = await findBaseSwapCaptureDeployedAt();
+    if (!deployedAt || gate.startsAt < deployedAt) {
+      console.warn(
+        `[dusk] proactive swap credit off guild=${guildId}: start ${gate.startsAt.toISOString()} is not at or after deployment ${deployedAt?.toISOString() ?? "(unknown)"}`,
+      );
+      return [];
+    }
+    return await loadProactiveSwapEvidence({ guildId, from, to: input.to, startsAt });
+  } catch (error) {
+    console.error(`[dusk] proactive swap evidence failed guild=${guildId}: ${formatError(error)}`);
+    return [];
+  }
+}
+
 /** Purpose: everything currently provable for one guild. Safe to repeat, overlap or resume. */
-export async function collectDuskRewards(program: DuskEarningProgram, now: Date): Promise<DuskEarningReward[]> {
+export async function collectDuskRewards(
+  program: DuskEarningProgram,
+  now: Date,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DuskEarningReward[]> {
   const { guildId } = program;
   const { rates } = DUSK_EARNING_POLICY.definition;
   const from = earningWindowStart(program, now);
   const warsTo = new Date(now.getTime() - DUSK_EARNING_SETTLE_MS);
   const [wars, swaps, repActions] = await Promise.all([
     warsTo > from ? loadCompliantWarEvidence({ guildId, from, to: warsTo }) : [],
-    warsTo > from ? loadProactiveSwapEvidence({ guildId, from, to: warsTo, startsAt: program.startsAt }) : [],
+    loadGatedProactiveSwaps({ program, env, from, to: warsTo }),
     now > from ? loadRepActionEvidence({ guildId, from, to: now }) : [],
   ]);
   const userByIdentity = await bindingsFor([...wars, ...swaps].map((war) => war.identityId));
@@ -227,7 +264,7 @@ export async function runDuskEarnings(input: {
   const program = findDuskEarningProgram(input.guildId, env);
   if (!program) return { status: "DISABLED", counts };
   if (!isDuskEarningRuntime(env)) return { status: "NOT_ACTIVE_PRODUCTION_RUNTIME", counts };
-  const rewards = await collectDuskRewards(program, input.now ?? new Date());
+  const rewards = await collectDuskRewards(program, input.now ?? new Date(), env);
   if (rewards.length === 0) return { status: "COMPLETED", counts };
   if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
   for (const reward of rewards) counts[await creditDuskReward(reward)] += 1;

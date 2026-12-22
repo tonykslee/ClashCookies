@@ -1036,7 +1036,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
     return true;
   }
 
-  const publicationId = await beginBaseSwapPublication({
+  const publication = beginBaseSwapPublication({
     guildId,
     clanKind,
     clanTag,
@@ -1049,7 +1049,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
     content: renderPlan.singleContent,
     allowedMentions,
   });
-  await confirmBaseSwapPublication(publicationId, posted.id);
+  void confirmBaseSwapPublication(publication, posted.id);
   await bestEffortPinFwaBaseSwapMessage({
     guildId: guildId,
     channelId: publishChannelId,
@@ -1452,7 +1452,7 @@ async function publishFwaBaseSwapSplitPayload(input: {
 
   {
     const clanKind = payload.clanKind ?? "FWA";
-    const publicationId = await beginBaseSwapPublication({
+    const publication = beginBaseSwapPublication({
       guildId: payload.guildId,
       clanKind,
       clanTag: payload.clanTag,
@@ -1488,7 +1488,7 @@ async function publishFwaBaseSwapSplitPayload(input: {
       context: "split",
     });
     // Both parts are out; a failure before this leaves the attempt unconfirmed.
-    await confirmBaseSwapPublication(publicationId, postedA.id);
+    void confirmBaseSwapPublication(publication, postedA.id);
 
     const expiresAt = new Date(Date.now() + FWA_BASE_SWAP_TTL_MS);
     await trackedMessageService.createFwaBaseSwapTrackedMessages({

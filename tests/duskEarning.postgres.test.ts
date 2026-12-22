@@ -1,5 +1,5 @@
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
 import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
@@ -54,8 +54,15 @@ const CLAN_B = "#8CUVP";
 const WEEK = new Date(duskEarningWeekStart(new Date()).getTime() - 7 * DAY);
 const at = (hours: number) => new Date(WEEK.getTime() + hours * HOUR);
 const PROGRAM_START = new Date(WEEK.getTime() - 7 * DAY);
-const env = (guilds = `${GUILD}=${PROGRAM_START.toISOString()}`) =>
-  ({ POLLING_MODE: "active", NODE_ENV: "production", DUSK_EARNING_GUILDS: guilds }) as NodeJS.ProcessEnv;
+const STARTED = `${GUILD}=${PROGRAM_START.toISOString()}`;
+const DEPLOYED_AT = new Date(PROGRAM_START.getTime() - DAY);
+const env = (guilds = STARTED, proactive = STARTED) =>
+  ({
+    POLLING_MODE: "active",
+    NODE_ENV: "production",
+    DUSK_EARNING_GUILDS: guilds,
+    DUSK_PROACTIVE_SWAP_GUILDS: proactive,
+  }) as NodeJS.ProcessEnv;
 const run = (overrides?: NodeJS.ProcessEnv) => runDuskEarnings({ guildId: GUILD, env: overrides ?? env() });
 const balance = (userId = MEMBER, guildId = GUILD) => duskLedgerService.getBalance(guildId, userId);
 
@@ -234,7 +241,7 @@ async function announce(
   options: { complete?: boolean; posted?: boolean; roster?: string[]; repWork?: boolean } = {},
 ) {
   const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
-  const id = await beginBaseSwapPublication({
+  const publication = beginBaseSwapPublication({
     guildId: GUILD,
     clanKind: "FWA",
     clanTag: history.clanTag,
@@ -247,10 +254,11 @@ async function announce(
       section: entry.section ?? "war_bases",
     })),
   });
+  const id = await publication;
   expect(id).not.toBeNull();
   if (options.posted === false) return;
   const messageId = nextMessageId();
-  await confirmBaseSwapPublication(id, messageId);
+  await confirmBaseSwapPublication(publication, messageId);
   if (options.repWork !== false) await recordAnnouncement(history, messageId);
   // The command cannot post after the war; place the synthetic send inside it.
   await admin.fwaBaseSwapPublication.update({
@@ -266,7 +274,15 @@ const swapEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventT
 
 describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
   beforeEach(async () => {
-    process.env.DUSK_EARNING_GUILDS = env().DUSK_EARNING_GUILDS;
+    process.env.DUSK_PROACTIVE_SWAP_GUILDS = STARTED;
+    // `db push` suites have no Prisma history; production gets this row from `migrate deploy`.
+    await admin.$executeRawUnsafe(
+      `CREATE TABLE IF NOT EXISTS "_prisma_migrations" ("migration_name" text, "finished_at" timestamptz, "rolled_back_at" timestamptz)`,
+    );
+    await admin.$executeRawUnsafe(`DELETE FROM "_prisma_migrations"`);
+    await admin.$executeRawUnsafe(
+      `INSERT INTO "_prisma_migrations" VALUES ('20261222000000_add_fwa_base_swap_publication', '${DEPLOYED_AT.toISOString()}', NULL)`,
+    );
     await resetDisposableDatabase(admin, databaseUrl!, TABLES, BASE);
     await admin.$executeRawUnsafe(
       `INSERT INTO "PlayerLinkOwnershipEpoch" ("historyRelationOid", "databaseOid", "validFrom")
@@ -543,5 +559,72 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     };
     expect(await beginBaseSwapPublication(input)).toBeNull();
     expect(await admin.fwaBaseSwapPublication.count()).toBe(0);
+  });
+
+  /** Three compliant wars (so the quest), one rep action, and a swap announcement not listing the member. */
+  async function everyKindOfEarning() {
+    await link("#PYLQ2", MEMBER);
+    const first = await war({ sync: 1, endHours: 30 });
+    await war({ sync: 2, endHours: 60 });
+    await war({ sync: 3, endHours: 90 });
+    await repEvent({ kind: "mail", warHours: 100 });
+    await announce(first, [{ tag: "#PYLQ8" }]);
+  }
+  const OTHER_EARNINGS = 3 * 4 + 8 + 2;
+
+  it.each([
+    ["is unset", env(STARTED, "")],
+    ["names only another guild", env(STARTED, `${OTHER_GUILD}=${PROGRAM_START.toISOString()}`)],
+    ["has no start time", env(STARTED, GUILD)],
+    ["starts before deployment", env(STARTED, `${GUILD}=${new Date(DEPLOYED_AT.getTime() - 1).toISOString()}`)],
+    ["starts after the war", env(STARTED, `${GUILD}=${at(100).toISOString()}`)],
+  ])("keeps war, rep and quest earning when the proactive gate %s", async (_label, gated) => {
+    await everyKindOfEarning();
+
+    expect((await run(gated)).status).toBe("COMPLETED");
+
+    expect(await swapEntries()).toHaveLength(0);
+    expect(await balance()).toBe(OTHER_EARNINGS);
+  });
+
+  it("adds +8 only once the gate is valid", async () => {
+    await everyKindOfEarning();
+    await run(env(STARTED, ""));
+    await run(env(STARTED, `${GUILD}=${DEPLOYED_AT.toISOString()}`));
+
+    expect(await balance()).toBe(OTHER_EARNINGS + 8);
+  });
+
+  it.each([
+    ["the deployment time is unrecorded", async () => {
+      await admin.$executeRawUnsafe(`DELETE FROM "_prisma_migrations"`);
+    }],
+    ["the evidence cannot be read", async () => {
+      vi.spyOn(prisma.fwaBaseSwapPublication, "findMany").mockRejectedValueOnce(new Error("synthetic"));
+    }],
+  ])("keeps other earning when %s", async (_label, breakProactive) => {
+    await everyKindOfEarning();
+    await breakProactive();
+
+    expect((await run()).status).toBe("COMPLETED");
+
+    expect(await swapEntries()).toHaveLength(0);
+    expect(await balance()).toBe(OTHER_EARNINGS);
+  });
+
+  it("captures no evidence while the gate is off", async () => {
+    process.env.DUSK_EARNING_GUILDS = STARTED;
+    delete process.env.DUSK_PROACTIVE_SWAP_GUILDS;
+    const publication = beginBaseSwapPublication({
+      guildId: GUILD,
+      clanKind: "FWA",
+      clanTag: CLAN_A,
+      warStartTime: at(1),
+      opponentTag: "#9LLYY",
+      entries: [],
+    });
+
+    expect(await publication).toBeNull();
+    delete process.env.DUSK_EARNING_GUILDS;
   });
 });

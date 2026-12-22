@@ -3,33 +3,18 @@ import type { FwaBaseSwapPublication } from "@prisma/client";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
-import { findDuskEarningProgram } from "./DuskEarningPolicy";
+import { findDuskProactiveSwapGate } from "./DuskEarningPolicy";
 import type { CompliantWarEvidence } from "./DuskEarningEvidence";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 
+const CAPTURE_MIGRATION = "20261222000000_add_fwa_base_swap_publication";
 const MAX_PUBLICATIONS = 2_000;
 const MAX_WAR_POSTS = 200;
 /** A war's prep day starts about a day before `warStartTime`; posts are looked up from before that. */
 const PROMPT_LOOKBACK_MS = 30 * 60 * 60 * 1000;
 /** A war ends within this long of starting, so earlier starts cannot fall in the window. */
 const WAR_LENGTH_LOOKBACK_MS = 3 * 24 * 60 * 60 * 1000;
-
-/** The longest either capture write may hold up `/fwa base-swap`. */
-const CAPTURE_TIMEOUT_MS = 2_000;
-
-/** Resolves to null when `work` is too slow; the write may still land, which only withholds value. */
-async function withinCaptureTimeout<T>(work: Promise<T>): Promise<T | null> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), CAPTURE_TIMEOUT_MS);
-  });
-  try {
-    return await Promise.race([work, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 export type BaseSwapRosterEvidence = { complete: boolean; playerTags: string[] };
 
@@ -44,16 +29,17 @@ type BaseSwapPublicationInput = {
 };
 
 /**
- * Purpose: store what an announcement is about to claim, before it is sent, so that a failed or
- * partial send still records who was named. Never fails or stalls the announcement.
+ * Purpose: store what an announcement is about to claim, issued before the send so that a failed or
+ * partial send still records who was named. The command does not await it: capture adds no latency and
+ * cannot fail the announcement.
  */
-export async function beginBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
-  return withinCaptureTimeout(createBaseSwapPublication(input));
+export function beginBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
+  return createBaseSwapPublication(input, new Date());
 }
 
-async function createBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
+async function createBaseSwapPublication(input: BaseSwapPublicationInput, createdAt: Date): Promise<string | null> {
   try {
-    if (input.clanKind !== "FWA" || !findDuskEarningProgram(input.guildId)) return null;
+    if (input.clanKind !== "FWA" || !findDuskProactiveSwapGate(input.guildId)) return null;
     const opponentTag = normalizeClashTagWithHash(input.opponentTag ?? "");
     // Without a verified war identity the post stays unrecorded, which withholds that war.
     if (!input.warStartTime || !opponentTag) return null;
@@ -65,6 +51,7 @@ async function createBaseSwapPublication(input: BaseSwapPublicationInput): Promi
     ];
     const row = await prisma.fwaBaseSwapPublication.create({
       data: {
+        createdAt,
         guildId: input.guildId,
         clanTag: normalizeClashTagWithHash(input.clanTag),
         warStartTime: input.warStartTime,
@@ -88,16 +75,34 @@ async function createBaseSwapPublication(input: BaseSwapPublicationInput): Promi
   }
 }
 
-/** Purpose: mark an attempt as fully posted. Never fails or stalls the announcement. */
-export async function confirmBaseSwapPublication(id: string | null, messageId: string): Promise<void> {
-  if (id) await withinCaptureTimeout(markBaseSwapPosted(id, messageId));
-}
-
-async function markBaseSwapPosted(id: string, messageId: string): Promise<void> {
+/** Purpose: mark an attempt as fully posted, once its row exists. Never rejects. */
+export async function confirmBaseSwapPublication(
+  publication: Promise<string | null>,
+  messageId: string,
+): Promise<void> {
+  const postedAt = new Date();
+  const id = await publication;
+  if (!id) return;
   try {
-    await prisma.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt: new Date() } });
+    await prisma.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt } });
   } catch (error) {
     console.error(`[dusk] base-swap evidence confirm failed publication=${id}: ${formatError(error)}`);
+  }
+}
+
+/**
+ * Purpose: when this database first had the capture table, which `start:runtime` creates with
+ * `prisma migrate deploy` before the bot runs. Null means unknown, which keeps proactive credit off.
+ */
+export async function findBaseSwapCaptureDeployedAt(): Promise<Date | null> {
+  try {
+    const rows = await prisma.$queryRaw<Array<{ deployedAt: Date | null }>>`
+      SELECT min("finished_at") AS "deployedAt" FROM "_prisma_migrations"
+      WHERE "migration_name" = ${CAPTURE_MIGRATION} AND "rolled_back_at" IS NULL`;
+    return rows[0]?.deployedAt ?? null;
+  } catch (error) {
+    console.error(`[dusk] base-swap deployment time unavailable: ${formatError(error)}`);
+    return null;
   }
 }
 
@@ -181,7 +186,7 @@ export async function loadProactiveSwapEvidence(input: {
   guildId: string;
   from: Date;
   to: Date;
-  /** Capture only runs once earning is configured, so earlier wars cannot be proven complete. */
+  /** The proactive gate's start: capture only runs while it is configured. */
   startsAt: Date;
 }): Promise<CompliantWarEvidence[]> {
   const publications = await prisma.fwaBaseSwapPublication.findMany({

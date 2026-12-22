@@ -15,6 +15,8 @@ export const DUSK_EARNING_POLICY = {
 } as const;
 
 export const DUSK_EARNING_GUILDS_ENV = "DUSK_EARNING_GUILDS";
+/** Separate, additional gate for the proactive base-swap reward and its evidence capture. */
+export const DUSK_PROACTIVE_SWAP_GUILDS_ENV = "DUSK_PROACTIVE_SWAP_GUILDS";
 
 /** A war is credited only once this old, so its evaluation and the rest of its sync can land. */
 export const DUSK_EARNING_SETTLE_MS = 24 * 60 * 60 * 1000;
@@ -31,9 +33,12 @@ export type DuskEarningProgram = {
 };
 
 /** Purpose: parse `guildId=ISO-start[,…]`; an entry without a valid explicit start stays disabled. */
-export function resolveDuskEarningPrograms(env: NodeJS.ProcessEnv = process.env): DuskEarningProgram[] {
+export function resolveDuskEarningPrograms(
+  env: NodeJS.ProcessEnv = process.env,
+  variable: string = DUSK_EARNING_GUILDS_ENV,
+): DuskEarningProgram[] {
   const programs = new Map<string, DuskEarningProgram>();
-  for (const item of String(env[DUSK_EARNING_GUILDS_ENV] ?? "").split(",")) {
+  for (const item of String(env[variable] ?? "").split(",")) {
     const [guildId, startText, ...rest] = item.split("=").map((part) => part.trim());
     if (!guildId || !startText || rest.length > 0) continue;
     // A zone is required: a bare date-time would move the back-pay boundary with the host's timezone.
@@ -50,6 +55,16 @@ export function findDuskEarningProgram(
   env: NodeJS.ProcessEnv = process.env,
 ): DuskEarningProgram | null {
   return resolveDuskEarningPrograms(env).find((program) => program.guildId === guildId) ?? null;
+}
+
+/** Purpose: the guild's proactive-swap gate, which does nothing unless earning is also enabled. */
+export function findDuskProactiveSwapGate(
+  guildId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): DuskEarningProgram | null {
+  return (
+    resolveDuskEarningPrograms(env, DUSK_PROACTIVE_SWAP_GUILDS_ENV).find((gate) => gate.guildId === guildId) ?? null
+  );
 }
 
 /** Purpose: Monday 00:00 UTC of the week that owns an activity, its cap and its quest. */

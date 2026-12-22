@@ -16,12 +16,26 @@ The quest framework (`DuskQuestService`) picks one quest per member per week, ps
 
 No stored or API data shows which base is active in game. The owner agreed (2026-12-22) that a leader's `/fwa base-swap` announcement is the evidence for **proactive** swaps: the first fully posted announcement for a war whose roster is complete. An account on that roster, but not on its list, had already swapped. It is credited automatically after the war (`DuskBaseSwapEvidence`).
 
+### Enabling it
+
+`DUSK_EARNING_GUILDS` alone never pays this reward or stores its evidence. It also needs `DUSK_PROACTIVE_SWAP_GUILDS=<guildId>=<ISO start with timezone>` (default off). The start must be **at or after deployment**, taken as the time `prisma migrate deploy` applied `20261222000000_add_fwa_base_swap_publication`. An earlier start, or an unknown deployment time, keeps this reward off with a warning; war, rep-work and quest earnings are unaffected. Set the start no earlier than the moment the variable is set, because capture runs only while it is configured.
+
+### Known evidence-loss gap
+
+Capture never delays or fails `/fwa base-swap`: it is not awaited, so a lost write is possible.
+
+- A lost write for a fully posted announcement is detected through its rep-work event or tracked post, and the war is withheld.
+- A lost write **and** a send that only partly delivered (one of two split posts) leaves no record at all. A later complete announcement would then pay accounts that had already been named.
+- The same applies to partial posts sent while the gate was not configured (a start set in the past, or a rollback to an earlier image and redeploy): the recorded deployment time does not move. After a rollback, set a new start at or after the redeploy.
+
+Nothing is clawed back automatically; use `/dusk-admin reverse`.
+
 Nothing is paid when:
 
 - the roster does not cover every war position, or the war identity could not be verified at posting time;
 - the announcement was not confirmed as fully posted (a failed or partly sent attempt still excludes everyone it named);
 - an earlier post for that war was not recorded, or the trail cannot show there was none: the evidence post itself must have its rep-work event, and no unrecorded rep-work event or tracked post for that war (or with an unidentified war) may come before it. Rep-work events do not expire with the tracked row;
-- the war's prep day began before the server's earning start, so capture was not necessarily on;
+- the war's prep day began before the later of the earning and proactive start times, so capture was not necessarily on;
 - the list for the war type is empty or ambiguous: an FWA war needs `war-bases` and no `fwa-bases`, a BL war the reverse, and mismatch wars never qualify;
 - any of the member's accounts is listed (including under base errors) in that or an earlier announcement in the same sync;
 - the account lacks token-proven ownership or recorded war participation.
