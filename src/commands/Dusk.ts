@@ -35,6 +35,7 @@ import {
 import { readTransferScope, transferHubService } from "../services/TransferHubService";
 import { transferSwapService, type TransferSwapRefusal } from "../services/TransferSwapService";
 import { isTransferAcceptEnabled } from "../services/TransferSwapState";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 
 const RECENT_ENTRY_LIMIT = 5;
@@ -438,6 +439,9 @@ export const Dusk: Command = {
 
       collector.on("collect", async (button: MessageComponentInteraction) => {
         try {
+          // Collectors are independent EventEmitter listeners; the central listener's
+          // return does not stop this callback. Silently drop revoked/stale controls.
+          if (!isCurrentAdditionalGuildCommandAllowed(guildId, "dusk")) return;
           if (button.user.id !== discordUserId) {
             await replyToUnauthorizedButton(button);
             return;

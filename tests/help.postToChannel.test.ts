@@ -25,6 +25,7 @@ describe("/help Post to Channel behavior", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
   });
 
   it("posts the help response without notifying mentions", async () => {
@@ -98,5 +99,13 @@ describe("/help Post to Channel behavior", () => {
       ephemeral: true,
       content: "Posted to channel.",
     });
+
+    vi.stubEnv("GUILD_ID", "primary-guild");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
+    const stalePostButton = { ...postButton, reply: vi.fn(), update: vi.fn() };
+    await collectorState.collect?.(stalePostButton as any);
+    expect(sentPayloads).toHaveLength(1);
+    expect(stalePostButton.reply).not.toHaveBeenCalled();
+    expect(stalePostButton.update).not.toHaveBeenCalled();
   }, 30000);
 });

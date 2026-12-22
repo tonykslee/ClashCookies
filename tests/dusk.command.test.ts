@@ -7,6 +7,7 @@ import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
 import { transferHubService } from "../src/services/TransferHubService";
 import { transferSwapService } from "../src/services/TransferSwapService";
+import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -493,5 +494,24 @@ describe("/dusk clan transfers", () => {
     vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
     const { interaction } = await open();
     expect(ids(interaction.editReply.mock.calls[0][0])).toEqual(["history", "market", "transfers"]);
+  });
+
+  it("drops stale transfer selections after public rollout is revoked", async () => {
+    vi.stubEnv("GUILD_ID", "primary-guild");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "public-guild=#2PPP,#2QQQ");
+    vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    const saveAccounts = vi.spyOn(transferHubService, "setOptedInAccounts").mockResolvedValue();
+    const { interaction, collector } = makeInteraction("discord-1", "public-guild");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
+
+    const select = { customId: "dusk:interaction-1:xfer-accounts", values: ["#PG00"], user: { id: "discord-1" }, deferUpdate: vi.fn(), reply: vi.fn(), editReply: vi.fn(), followUp: vi.fn(), replied: false, deferred: false };
+    await collect(select);
+    expect(saveAccounts).not.toHaveBeenCalled();
+    expect(select.deferUpdate).not.toHaveBeenCalled();
+    expect(select.reply).not.toHaveBeenCalled();
+    expect(select.followUp).not.toHaveBeenCalled();
   });
 });

@@ -21,7 +21,7 @@ describe("static command library", () => {
 
   it("keeps sensitive operational and owner-only commands out of the public catalog", () => {
     const all = catalog.categories.flatMap((category) => category.commands);
-    const hiddenRoots = ["ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list", "permission", "reminders", "role-users", "sheet", "telemetry"];
+    const hiddenRoots = ["ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list", "permission", "release-notes", "reminders", "role-users", "sheet", "telemetry"];
     expect(all.some((command) => hiddenRoots.includes(command.command))).toBe(false);
     const serialized = JSON.stringify(catalog);
     for (const name of hiddenRoots) expect(serialized).not.toMatch(new RegExp(`/${name}(?:\\s|\\b)`, "i"));

@@ -64,6 +64,7 @@ function makeDuskInteraction(commandName = "dusk") {
 }
 
 async function loadInteractionHandler(): Promise<ListenerHandler> {
+  vi.stubEnv("GUILD_ID", "guild-1");
   const { CommandPermissionService } = await import("../src/services/CommandPermissionService");
   vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
 
