@@ -124,6 +124,7 @@ async function loadInteractionHandler(runMock: ReturnType<typeof vi.fn>): Promis
   handler: ListenerHandler;
   restoreCommand: () => void;
 }> {
+  vi.stubEnv("GUILD_ID", "guild-1");
   const { Commands } = await import("../src/Commands");
   const compoCommand = Commands.find((cmd): cmd is Command => cmd.name === "compo");
   if (!compoCommand) {
@@ -240,6 +241,7 @@ async function loadNamedInteractionHandler(
   commandName: string,
   runMock: ReturnType<typeof vi.fn>,
 ): Promise<{ handler: ListenerHandler; restoreCommand: () => void }> {
+  vi.stubEnv("GUILD_ID", "987654321098765432");
   const { Commands } = await import("../src/Commands");
   const command = Commands.find((candidate) => candidate.name === commandName);
   if (!command) throw new Error(`Could not find /${commandName} command`);

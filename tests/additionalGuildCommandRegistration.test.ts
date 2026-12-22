@@ -82,14 +82,17 @@ describe("additional guild slash commands", () => {
   it("registers joined public guilds after policy refresh and on later joins; denied joins remain unregistered", async () => {
     const allowedGuild = guild(otherId), banned = guild(bannedId), client = clientFor();
     let policyReady = false;
+    const refreshPolicy = vi.fn(async () => { policyReady = true; });
     const input = {
       client: client.client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
       guildPolicyAllows: (id: string) => policyReady && id !== bannedId,
-      refreshGuildPolicy: async () => { policyReady = true; }, commands, config, logger: {},
+      refreshGuildPolicy: refreshPolicy, commands, config, logger: {},
     };
     await registerAdditionalGuildCommands(input);
+    expect(refreshPolicy).toHaveBeenCalledTimes(1);
     client.join(allowedGuild);
     await vi.waitFor(() => expect(allowedGuild.commands.create).toHaveBeenCalledTimes(safeNames.length));
+    expect(refreshPolicy).toHaveBeenCalledTimes(2);
     client.join(banned);
     await Promise.resolve();
     expect(banned.commands.create).not.toHaveBeenCalled();
@@ -134,5 +137,25 @@ describe("additional guild slash commands", () => {
     expect(publicGuild.registered.find(({ name }) => name === "unrelated")?.delete).not.toHaveBeenCalled();
     expect(pilot.registered.find(({ name }) => name === "dusk")?.delete).not.toHaveBeenCalled();
     expect(primary.registered.find(({ name }) => name === "help")?.delete).not.toHaveBeenCalled();
+  });
+
+  it("does not edit already matching registrations and retains configured transient retry", async () => {
+    const existing = guild(otherId, ["help"]);
+    await registerAdditionalGuildCommands({
+      client: clientFor(existing).client as never, rawGuildIds: undefined, primaryId,
+      publicRolloutEnabled: true, guildPolicyAllows: () => true,
+      commands: [{ name: "help" }], config, logger: {},
+    });
+    expect(existing.registered[0]?.edit).not.toHaveBeenCalled();
+
+    const flaky = guild(bannedId);
+    const timeout = Object.assign(new Error("temporary timeout"), { code: "ETIMEDOUT" });
+    flaky.commands.create.mockRejectedValueOnce(timeout);
+    await registerAdditionalGuildCommands({
+      client: clientFor(flaky).client as never, rawGuildIds: undefined, primaryId,
+      publicRolloutEnabled: true, guildPolicyAllows: () => true,
+      commands: [{ name: "help" }], config: { ...config, maxAttempts: 2 }, logger: {},
+    });
+    expect(flaky.commands.create).toHaveBeenCalledTimes(2);
   });
 });
