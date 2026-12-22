@@ -1,4 +1,6 @@
-import { AnyThreadChannel, ChannelType, Client, PermissionFlagsBits } from "discord.js";
+import { AnyThreadChannel, ChannelType, Client, DiscordAPIError, PermissionFlagsBits } from "discord.js";
+import { BaseContestResultsGateway, ResultsNotSentError } from "./BaseContestResultsService";
+import { MAX_LAYOUT_ATTACHMENT_BYTES } from "./LayoutPostPublicationService";
 import type {
   BaseContestGateway,
   ContestImage,
@@ -106,6 +108,129 @@ export function createDiscordBaseContestGateway(client: Client): BaseContestGate
     async deleteThread(threadId) {
       const thread = await client.channels.fetch(threadId);
       if (thread?.isThread()) await thread.delete("Duplicate base-building contest thread");
+    },
+  };
+}
+
+/** Pages (100 messages each) searched for an unconfirmed results post before declining to guess. */
+export const MAX_RESULT_SEARCH_PAGES = 10;
+const DISCORD_EPOCH_MS = 1_420_070_400_000;
+/** Allow for clock difference between this host and Discord when searching. */
+const SEARCH_SKEW_MS = 5 * 60_000;
+const SCREENSHOT_TIMEOUT_MS = 15_000;
+const RESULT_PERMISSIONS: Array<[bigint, string]> = [
+  [PermissionFlagsBits.ViewChannel, "View Channel"],
+  [PermissionFlagsBits.SendMessages, "Send Messages"],
+  [PermissionFlagsBits.ReadMessageHistory, "Read Message History"],
+];
+const UNKNOWN_CHANNEL = 10003;
+const UNKNOWN_MESSAGE = 10008;
+
+const isUnknown = (error: unknown, ...codes: number[]): boolean =>
+  error instanceof DiscordAPIError && codes.includes(Number(error.code));
+
+type FetchBytes = (url: string, init: { signal: AbortSignal }) => Promise<{ ok: boolean; arrayBuffer: () => Promise<ArrayBuffer> }>;
+
+/** Purpose: implement the results message and screenshot reads with discord.js. */
+export function createDiscordBaseContestResultsGateway(
+  client: Client,
+  fetchBytes: FetchBytes = (globalThis as unknown as { fetch: FetchBytes }).fetch,
+): BaseContestResultsGateway {
+  async function fetchTextChannel(channelId: string) {
+    const channel = await client.channels.fetch(channelId);
+    if (!channel || (channel.type !== ChannelType.GuildText && channel.type !== ChannelType.GuildAnnouncement)) return null;
+    return channel;
+  }
+
+  return {
+    async checkResultsChannel(guildId, channelId) {
+      const channel = await fetchTextChannel(channelId).catch(() => null);
+      if (!channel || channel.guildId !== guildId) {
+        return "The results channel is missing or is not a text or announcement channel in this server.";
+      }
+      const me = channel.guild.members.me ?? (await channel.guild.members.fetchMe().catch(() => null));
+      const permissions = me ? channel.permissionsFor(me) : null;
+      if (!permissions) return "The bot's permissions in the results channel could not be read.";
+      const missing = RESULT_PERMISSIONS.filter(([flag]) => !permissions.has(flag)).map(([, label]) => label);
+      return missing.length ? `The bot needs these permissions in the results channel: ${missing.join(", ")}.` : null;
+    },
+
+    async sendResults({ channelId, content, nonce }) {
+      const channel = await fetchTextChannel(channelId).catch(() => null);
+      if (!channel) throw new ResultsNotSentError("results channel unavailable");
+      try {
+        const message = await channel.send({ content, allowedMentions: NO_MENTIONS, nonce, enforceNonce: true });
+        return { messageId: message.id };
+      } catch (error) {
+        // A client error is Discord refusing the request; anything else may still have been delivered.
+        if (error instanceof DiscordAPIError && error.status >= 400 && error.status < 500 && error.status !== 429) {
+          throw new ResultsNotSentError(error.message);
+        }
+        throw error;
+      }
+    },
+
+    async findResults({ channelId, content, since }) {
+      let channel;
+      try {
+        channel = await fetchTextChannel(channelId);
+      } catch (error) {
+        if (isUnknown(error, UNKNOWN_CHANNEL)) return null;
+        throw error;
+      }
+      if (!channel) throw new Error("results channel unavailable");
+      // Without history access Discord answers with an empty list, which must never read as "not posted".
+      const me = channel.guild.members.me ?? (await channel.guild.members.fetchMe());
+      const access = channel.permissionsFor(me);
+      if (!access?.has(PermissionFlagsBits.ViewChannel) || !access.has(PermissionFlagsBits.ReadMessageHistory)) {
+        throw new Error("results channel history is not readable");
+      }
+      let after = String(BigInt(Math.max(0, since.getTime() - SEARCH_SKEW_MS - DISCORD_EPOCH_MS)) << BigInt(22));
+      for (let page = 0; page < MAX_RESULT_SEARCH_PAGES; page += 1) {
+        const messages = await channel.messages.fetch({ after, limit: 100, cache: false });
+        for (const message of messages.values()) {
+          if (message.author.id === client.user?.id && message.content === content) return { messageId: message.id };
+          if (BigInt(message.id) > BigInt(after)) after = message.id;
+        }
+        if (messages.size < 100) return null;
+      }
+      throw new Error("results search incomplete");
+    },
+
+    async verifyResults({ channelId, messageId, content }) {
+      const channel = await fetchTextChannel(channelId);
+      if (!channel) throw new Error("results channel unavailable");
+      try {
+        const message = await channel.messages.fetch({ message: messageId, force: true });
+        return message.author.id === client.user?.id && message.content === content;
+      } catch (error) {
+        if (isUnknown(error, UNKNOWN_MESSAGE)) return false;
+        throw error;
+      }
+    },
+
+    async deleteResults({ channelId, messageId }) {
+      const channel = await fetchTextChannel(channelId);
+      await channel?.messages.delete(messageId);
+    },
+
+    async readScreenshot({ threadId, starterMessageId }) {
+      let url: string;
+      try {
+        const thread = await client.channels.fetch(threadId);
+        if (!thread || !thread.isThread()) return null;
+        // Reading an archived thread does not require unarchiving it.
+        const starter = await thread.messages.fetch({ message: starterMessageId, force: true });
+        const attachment = starter.attachments.first();
+        if (!attachment || attachment.size > MAX_LAYOUT_ATTACHMENT_BYTES) return null;
+        url = attachment.url;
+      } catch (error) {
+        if (isUnknown(error, UNKNOWN_CHANNEL, UNKNOWN_MESSAGE)) return null;
+        throw error;
+      }
+      const response = await fetchBytes(url, { signal: AbortSignal.timeout(SCREENSHOT_TIMEOUT_MS) });
+      if (!response.ok) throw new Error("screenshot fetch failed");
+      return Buffer.from(await response.arrayBuffer());
     },
   };
 }

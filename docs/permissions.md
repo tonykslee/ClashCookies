@@ -44,7 +44,7 @@
 - Denied attempts are silent in chat and appear in `/bot-logs type:prefix-commands` when configured.
 
 ## Role Whitelisting
-- Policies are per server: each server reads and writes only its own. In a server other than `GUILD_ID` where `/permission` is available (an opted-in test server), only targets for the commands registered there (`/help`, `/announce`, `/dusk`, `/base-contest`, `/permission`) can be listed, added or removed; other targets, including `!` families, answer "Unknown command target".
+- Policies are per server: each server reads and writes only its own. In a server other than `GUILD_ID` where `/permission` is available (an opted-in test server only; the public rollout never enables it), only targets for the commands registered there (`/help`, `/announce`, `/dusk`, `/base-contest`, `/permission`) can be listed, added or removed; other targets, including `!` families, answer "Unknown command target".
 - Use `/permission add` to add roles to a command target without replacing its built-in default or existing added roles. Repeating the same add is a no-op.
 - Use `/permission remove` as the inverse: it removes only the selected role, records an explicit role/default exclusion when needed, and never revokes Discord Administrator bypass.
 - Use `/permission list` to inspect effective defaults, added roles, exclusions, legacy restrictive policies, and the Administrator bypass.

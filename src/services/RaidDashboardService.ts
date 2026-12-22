@@ -20,6 +20,7 @@ import {
 } from "./RaidIntelDefenderProfileService";
 import { persistRaidDistrictHitHistoryFromAttackSections } from "./RaidDistrictHitHistoryService";
 import { persistRaidMemberWeekendRecords } from "./RaidMemberWeekendRecordService";
+import { isRaidSeasonFinalized, resolveRaidEvidenceFinality } from "./RaidSeasonFinality";
 import {
   estimateRaidMedals,
   getRaidCapitalHallOffensiveMedalValue,
@@ -794,16 +795,6 @@ function getRaidMedalDisplayValues(estimate: RaidDashboardMedalEstimate): {
         ? offense + defense
         : Math.min(offense + defense, RAID_MEDAL_TOTAL_DISPLAY_CAP);
   return { offense, defense, total };
-}
-
-function isRaidSeasonFinalized(season: ClanCapitalRaidSeason | null | undefined): boolean {
-  const state = String(season?.state ?? "").trim().toLowerCase();
-  return (
-    state === "ended" ||
-    state === "finished" ||
-    state === "complete" ||
-    state === "completed"
-  );
 }
 
 export function resolveRaidDashboardDefensiveMedals(
@@ -2040,6 +2031,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
       : null;
     // Final evidence comes only from an ended-season payload; the clock alone never makes it final.
     const seasonFinal = isRaidSeasonFinalized(snapshot.activeSeason);
+    const evidenceFinality = resolveRaidEvidenceFinality(snapshot.activeSeason, snapshot.attackSections);
     const capturedAt = snapshot.capturedAt;
     if (
       input.guildId &&
@@ -2056,7 +2048,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
           attackSections: snapshot.attackSections,
           observedAt: capturedAt,
           recordFirstSeen: !seasonFinal && isRaidDashboardSeasonActiveAt(snapshot.activeSeason, capturedAt.getTime()),
-          final: seasonFinal,
+          final: evidenceFinality.hits,
         }).catch((error) => {
           console.warn(
             `[raids] event=raid_hit_history_persist_failed guildId=${input.guildId} sourceClanTag=${formatRaidTrackedClanTag(row.clanTag)} error=${error instanceof Error ? error.message : String(error)}`,
@@ -2065,7 +2057,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
       );
     }
     if (input.guildId && activeSeasonStartMs !== null && snapshot.activeSeason && capturedAt !== null) {
-      // Per-member attacks and Capital Gold from the season payload already loaded above. An ended
+      // Per-member attacks and Capital Gold from the season payload already loaded above. A complete ended
       // payload is stored as final evidence; anything else is stored as a partial capture.
       const activeSeasonEndMs = snapshot.activeSeason.endTime
         ? parseRaidSeasonTimeMs(snapshot.activeSeason.endTime)
@@ -2078,7 +2070,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
           raidSeasonEndTime: activeSeasonEndMs === null ? null : new Date(activeSeasonEndMs),
           season: snapshot.activeSeason,
           observedAt: capturedAt,
-          final: seasonFinal,
+          final: evidenceFinality.members,
         }).catch((error) => {
           console.warn(
             `[raids] event=raid_member_record_persist_failed guildId=${input.guildId} sourceClanTag=${formatRaidTrackedClanTag(row.clanTag)} error=${error instanceof Error ? error.message : String(error)}`,

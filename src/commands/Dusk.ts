@@ -33,6 +33,9 @@ import {
   resolveDuskMarketRoleId,
 } from "../services/DuskMarketService";
 import { readTransferScope, transferHubService } from "../services/TransferHubService";
+import { transferSwapService, type TransferSwapRefusal } from "../services/TransferSwapService";
+import { isTransferAcceptEnabled } from "../services/TransferSwapState";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 
 const RECENT_ENTRY_LIMIT = 5;
@@ -72,7 +75,9 @@ function formatEntry(entry: DuskLedgerEntry): string {
 function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>): string {
   if (!progress.quest) return "Verify an account with `/link verify` to take part.";
   const { quest, completed, reward } = progress;
-  return `${quest.title} — **${completed}/${quest.target}** · +${reward} Duskits`;
+  // Raid results are only known once the weekend closes, so there is no running count to show.
+  const status = quest.source === "raid" ? "checked after the raid weekend" : `**${completed}/${quest.target}**`;
+  return `${quest.title} — ${status} · +${reward} Duskits`;
 }
 
 function buildWalletEmbed(input: {
@@ -205,6 +210,63 @@ function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState): Act
   return row;
 }
 
+const SWAP_REFUSAL_TEXT: Record<TransferSwapRefusal, string> = {
+  disabled: "Swaps are not open here.",
+  not_available: "That proposal is no longer open.",
+  not_eligible: "That swap no longer qualifies. Check both accounts and find offers again.",
+  not_server_member: "The other member is no longer in this server.",
+  recently_rewarded: "One of you had a rewarded swap in the last 30 days.",
+  already_in_swap: "Another swap already involves one of these accounts or clans.",
+  proposal_pending: "You already have a proposal waiting. Withdraw it first.",
+  ownership_unverified: "Ownership could not be verified for both accounts.",
+};
+
+/** Purpose: propose, accept or withdraw a swap, telling the other member by direct message when they can receive one. */
+async function applySwapChoice(
+  component: MessageComponentInteraction,
+  guildId: string,
+  discordUserId: string,
+  action: string,
+  value: string,
+): Promise<string> {
+  const guild = component.guild;
+  // Anything but a confirmed member of this server counts as gone.
+  const isServerMember = async (userId: string) =>
+    Boolean(await guild?.members.fetch({ user: userId, force: true }).catch(() => null));
+  const [first = "", second = ""] = value.split(action === "xfer-propose" ? "|" : ":");
+  if (action === "xfer-swap" && first === "decline") {
+    const declined = await transferSwapService.decline({ guildId, discordUserId, swapId: second });
+    return declined ? "The proposal was withdrawn." : SWAP_REFUSAL_TEXT.not_available;
+  }
+  const result =
+    action === "xfer-propose"
+      ? await transferSwapService.propose({
+          guildId,
+          discordUserId,
+          playerTag: first,
+          counterpartPlayerTag: second,
+          isServerMember,
+        })
+      : await transferSwapService.accept({ guildId, discordUserId, swapId: second, isServerMember });
+  if (!result.ok) return SWAP_REFUSAL_TEXT[result.reason];
+  const proposed = action === "xfer-propose";
+  const otherId = proposed ? result.counterpartDiscordUserId : result.proposerDiscordUserId;
+  const place = guild?.name ?? "your server";
+  const delivered = await component.client.users
+    .send(otherId, {
+      content: proposed
+        ? `A clan swap is waiting for your answer in ${place}. Run \`/dusk\` there and open Transfers.`
+        : `Your clan swap in ${place} was accepted. Both of you need to move before the second sync.`,
+      allowedMentions: { parse: [] },
+    })
+    .then(() => true)
+    .catch(() => false);
+  const outcome = proposed
+    ? "Proposed. It stays open for 48 hours."
+    : "Accepted. Both of you need to move before the second sync.";
+  return delivered ? outcome : `${outcome} The other member could not be messaged, so tell them directly.`;
+}
+
 /** Purpose: apply one transfer control for the invoking member and redraw; scoring may outlast the click window. */
 async function handleTransferComponent(
   component: MessageComponentInteraction,
@@ -218,17 +280,28 @@ async function handleTransferComponent(
   }
   await component.deferUpdate();
   const action = component.customId.slice(prefix.length + 1);
+  let notice: string | undefined;
   if (component.isStringSelectMenu()) {
     if (action === "xfer-accounts") {
       await transferHubService.setOptedInAccounts(guildId, discordUserId, component.values);
     } else if (action === "xfer-dest") {
       await transferHubService.setDestinations(guildId, discordUserId, component.values);
+    } else if (action === "xfer-propose" || action === "xfer-swap") {
+      notice = await applySwapChoice(component, guildId, discordUserId, action, component.values[0] ?? "");
     }
   }
+  const swapsOpen = isTransferAcceptEnabled(guildId);
   const view =
     action === "xfer-offers"
-      ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId))
-      : buildTransferPanelView(prefix, await transferHubService.getPanel(guildId, discordUserId));
+      ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId), swapsOpen)
+      : buildTransferPanelView(
+          prefix,
+          await transferHubService.getPanel(guildId, discordUserId),
+          swapsOpen
+            ? { discordUserId, swaps: await transferSwapService.listForMember(guildId, discordUserId) }
+            : undefined,
+          notice,
+        );
   await component.editReply({ ...view, allowedMentions: { parse: [] } });
 }
 
@@ -366,6 +439,9 @@ export const Dusk: Command = {
 
       collector.on("collect", async (button: MessageComponentInteraction) => {
         try {
+          // Collectors are independent EventEmitter listeners; the central listener's
+          // return does not stop this callback. Silently drop revoked/stale controls.
+          if (!isCurrentAdditionalGuildCommandAllowed(guildId, "dusk")) return;
           if (button.user.id !== discordUserId) {
             await replyToUnauthorizedButton(button);
             return;

@@ -1,3 +1,4 @@
+import { isRaidClanAuthorized, raidEvidenceClanFilter } from "./RaidClanAuthorization";
 import { prisma } from "../prisma";
 import {
   getPlayerLinkTrustTier,
@@ -93,7 +94,7 @@ export async function loadRaidWeekendReview(input: {
     finalEvidence: false,
     review: null,
   };
-  if (!guildId || !clanTag) return empty;
+  if (!guildId || !clanTag || !isRaidClanAuthorized(guildId, clanTag)) return empty;
 
   const clanForms = tagQueryForms([clanTag]);
   const seasonRows = await prisma.raidDistrictHitHistory.findMany({
@@ -177,11 +178,11 @@ export async function loadMemberRaidHistory(input: {
   const forms = tagQueryForms(accounts.map((account) => account.playerTag));
   const [hits, members] = await Promise.all([
     prisma.raidDistrictHitHistory.findMany({
-      where: { guildId, attackerTag: { in: forms } },
+      where: { guildId, sourceClanTag: raidEvidenceClanFilter(guildId), attackerTag: { in: forms } },
       select: HIT_SELECT,
     }) as Promise<RaidHitEvidence[]>,
     prisma.raidMemberWeekendRecord.findMany({
-      where: { guildId, playerTag: { in: forms } },
+      where: { guildId, sourceClanTag: raidEvidenceClanFilter(guildId), playerTag: { in: forms } },
       select: MEMBER_SELECT,
     }) as Promise<RaidMemberEvidence[]>,
   ]);

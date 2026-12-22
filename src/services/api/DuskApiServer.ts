@@ -33,6 +33,7 @@ import {
   type MemberContextDependencies,
 } from "./memberContextResource";
 import { buildClanDirectoryResponse, parseClanDirectoryQuery } from "./clanResource";
+import { buildPublicChangelogResponse, PUBLIC_CHANGELOG_PATH, readPublicChangelog, type PublicChangelogReader } from "./publicChangelogResource";
 import { matchCwlRoute } from "./cwlRoutes";
 import { matchFwaWeightHealthRoute, matchRosterRoute, type MemberRestrictedRoute } from "./rosterRoutes";
 import {
@@ -85,7 +86,7 @@ export type DuskApiRequestLog = {
     | "commands" | "fwa_layouts" | "blacklist_clans" | "clans" | "members_me"
     | "clan_members" | "rosters" | "roster_detail"
     | "cwl_rotation" | "cwl_round" | "cwl_participants" | "fwa_weight_health"
-    | "fwa_wars" | "fwa_war_roster" | "unmatched";
+    | "fwa_wars" | "fwa_war_roster" | "changelog" | "unmatched";
   status: number;
   code: ApiErrorCode | "ok";
   durationMs: number;
@@ -103,6 +104,7 @@ export type DuskApiDependencies = {
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
   layoutsReader?: FwaLayoutsReader;
+  publicChangelogReader?: PublicChangelogReader;
   /** Member-restricted roster and CWL routes exist only when their own allowlist is configured. */
   memberContext?: {
     config: MemberApiConfig;
@@ -503,6 +505,18 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
           now,
           dependencies.blacklistRegistryReader,
         )))}\n`;
+      } else if (pathname === PUBLIC_CHANGELOG_PATH) {
+        route = "changelog";
+        if (request.method !== "GET") throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
+        const url = new URL(`http://localhost${target}`);
+        if ([...url.searchParams.keys()].length > 0) throw new ApiError(400, "invalid_request", "This endpoint takes no query parameters.");
+        const origin = request.headers.origin;
+        if (origin === "https://duskhq.xyz") {
+          response.setHeader("Access-Control-Allow-Origin", origin);
+          response.setHeader("Vary", "Origin");
+        }
+        response.setHeader("Cache-Control", "public, max-age=300");
+        body = `${JSON.stringify(await runBounded(() => buildPublicChangelogResponse(dependencies.publicChangelogReader ?? readPublicChangelog)))}\n`;
       } else {
         const isMemberRoute = pathname === MEMBER_CONTEXT_PATH;
         const restrictedRoute =
@@ -686,6 +700,7 @@ export function startDuskApiServer(
   const server = createDuskApiServer({
     keys: config.keys,
     fwaWarArchive: archiveConfig === "invalid_config" ? undefined : archiveConfig ?? undefined,
+    publicChangelogReader: readPublicChangelog,
     commands,
     memberContext,
     blacklistRegistryKey: blacklistRegistryKey === "invalid_config" ? undefined : blacklistRegistryKey ?? undefined,

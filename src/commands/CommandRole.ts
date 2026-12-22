@@ -13,6 +13,7 @@ import {
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
 import { safeReply } from "../helper/safeReply";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { CoCService } from "../services/CoCService";
 import {
   CommandPermissionService,
@@ -260,8 +261,14 @@ export const CommandRole: Command = {
         time: 10 * 60 * 1000,
       });
 
+      // Pilot status or platform policy can change while the list is open; re-check before every response.
+      const stillAllowed = () => isCurrentAdditionalGuildCommandAllowed(interaction.guildId, MANAGE_COMMAND_ROLES_COMMAND);
       collector.on("collect", async (button: ButtonInteraction) => {
         try {
+          if (!stillAllowed()) {
+            collector.stop("guild_not_allowed");
+            return;
+          }
           if (button.user.id !== interaction.user.id) {
             await button.reply({
               content: "Only the command user can control this paginator.",
@@ -296,6 +303,7 @@ export const CommandRole: Command = {
       });
 
       collector.on("end", async () => {
+        if (!stillAllowed()) return;
         try {
           await interaction.editReply({ components: [] });
         } catch {

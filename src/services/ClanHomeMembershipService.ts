@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -146,7 +147,45 @@ type TransferCandidateRecord = Omit<PendingHomeTransferCandidate, "status"> & {
   decidedByDiscordUserId: string | null;
 };
 
-class StaleHomeTransferError extends Error {
+/**
+ * Purpose: lock and return the Home a verified swap may replace, or null when the account has none. The candidate
+ * rows are locked before the period, the order a leader decision writes them in.
+ */
+async function lockExpectedSourceHome(
+  tx: Prisma.TransactionClient,
+  input: { guildId: string; syncTime: Date; acceptedAt: Date },
+  move: { playerTag: string; fromClanTag: string; sourceHomePeriodId: string | null },
+) {
+  const where = { guildId: input.guildId, playerTag: move.playerTag };
+  await tx.$queryRaw`
+    SELECT c."id" FROM "ClanHomeTransferCandidate" c
+    WHERE c."guildId" = ${input.guildId} AND c."playerTag" = ${move.playerTag}
+    ORDER BY c."id" FOR UPDATE`;
+  await tx.$queryRaw`
+    SELECT "id" FROM "ClanHomeMembershipPeriod"
+    WHERE "guildId" = ${input.guildId} AND "playerTag" = ${move.playerTag} AND "endedAtSyncTime" IS NULL
+    FOR UPDATE`;
+  // Read again: a decision that held those locks has committed by now.
+  const [active, later] = await Promise.all([
+    tx.clanHomeMembershipPeriod.findMany({ where: { ...where, endedAtSyncTime: null } }),
+    tx.clanHomeMembershipPeriod.count({ where: { ...where, startedAtSyncTime: { gt: input.syncTime } } }),
+  ]);
+  if (later > 0 || active.length > 1) throw new StaleHomeTransferError("HOME_STARTED_AFTER_VERIFICATION");
+  const home = active[0] ?? null;
+  const expected = move.sourceHomePeriodId
+    ? home?.id === move.sourceHomePeriodId
+    : // None at acceptance: only the automatic Home of the clan being left can have appeared since.
+      !home || (home.establishmentSource === "AUTO_3_SYNC" && normalizeTag(home.clanTag) === move.fromClanTag);
+  if (!expected) throw new StaleHomeTransferError("HOME_PERIOD_NO_LONGER_MATCHES");
+  if (!home) return null;
+  const kept = await tx.clanHomeTransferCandidate.count({
+    where: { homeMembershipPeriodId: home.id, status: "KEPT_HOME", decidedAt: { gt: input.acceptedAt } },
+  });
+  if (kept > 0) throw new StaleHomeTransferError("HOME_KEPT_AFTER_ACCEPTANCE");
+  return home;
+}
+
+export class StaleHomeTransferError extends Error {
   constructor(readonly reason: string) {
     super(reason);
   }
@@ -265,7 +304,7 @@ function normalizeTransferCandidate(row: any): TransferCandidateRecord | null {
 }
 
 /** Purpose: classify one persisted sync boundary against the shared CWL timing authority. */
-function classifyCwlBoundary(boundaryTime: Date, window: PersistedCwlWindow): "ORDINARY" | "CWL" | "UNKNOWN" {
+export function classifyCwlBoundary(boundaryTime: Date, window: PersistedCwlWindow): "ORDINARY" | "CWL" | "UNKNOWN" {
   if (!window.hasTrackedCwlClans) return "ORDINARY";
   if (
     window.resolvedEventCount <= 0 ||
@@ -562,6 +601,57 @@ export class ClanHomeMembershipService {
       );
     }
     return result;
+  }
+
+  /**
+   * Purpose: make a verified swap the permanent Home of both accounts, inside the caller's transaction so Home and
+   * the swap record change together or not at all. Only the Home recorded at acceptance may be replaced; anything
+   * decided since, or anything ambiguous, throws StaleHomeTransferError and the caller's transaction rolls back. An
+   * account with no Home is left to normal establishment.
+   */
+  async applyVerifiedSwap(
+    tx: Prisma.TransactionClient,
+    input: {
+      guildId: string;
+      syncTime: Date;
+      acceptedAt: Date;
+      moves: ReadonlyArray<{
+        playerTag: string;
+        fromClanTag: string;
+        toClanTag: string;
+        sourceHomePeriodId: string | null;
+      }>;
+    },
+  ): Promise<void> {
+    for (const move of input.moves) {
+      const home = await lockExpectedSourceHome(tx, input, move);
+      if (!home) continue;
+      const pending = { homeMembershipPeriodId: home.id, status: "PENDING" as const };
+      await tx.clanHomeTransferCandidate.updateMany({
+        where: { ...pending, toClanTag: move.toClanTag },
+        data: { status: "CONFIRMED", decidedAt: input.syncTime },
+      });
+      await tx.clanHomeTransferCandidate.updateMany({
+        where: pending,
+        data: { status: "KEPT_HOME", decidedAt: input.syncTime },
+      });
+      if (normalizeTag(home.clanTag) === move.toClanTag) continue;
+      const ended = await tx.clanHomeMembershipPeriod.updateMany({
+        where: { id: home.id, endedAtSyncTime: null },
+        data: { endedAtSyncTime: input.syncTime, endReason: "TRANSFERRED" },
+      });
+      if (ended.count !== 1) throw new StaleHomeTransferError("HOME_PERIOD_NO_LONGER_MATCHES");
+      await tx.clanHomeMembershipPeriod.create({
+        data: {
+          guildId: input.guildId,
+          playerTag: move.playerTag,
+          clanTag: move.toClanTag,
+          startedAtSyncTime: input.syncTime,
+          qualifiedAtSyncTime: input.syncTime,
+          establishmentSource: "TRANSFER",
+        },
+      });
+    }
   }
 
   /** Purpose: reconcile the newest exact member boundary for every guild in one bounded active cycle. */

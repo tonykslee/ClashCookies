@@ -9,6 +9,7 @@ beforeEach(() => {
 
 /** Purpose: register interactionCreate listener and return the bound interaction handler for tests. */
 async function loadInteractionHandler() {
+  vi.stubEnv("GUILD_ID", "guild-1");
   const { default: registerInteractionCreate } = await import(
     "../src/listeners/interactionCreate"
   );
@@ -40,6 +41,7 @@ describe("interactionCreate autocomplete dispatch", () => {
     const handler = await loadInteractionHandler();
     const interaction = {
       commandName: "emoji",
+      guildId: "guild-1",
       isAutocomplete: () => true,
       respond: vi.fn().mockResolvedValue(undefined),
     };
