@@ -1,7 +1,19 @@
 import { PrismaClient } from "@prisma/client";
 import { ChannelType } from "discord.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { deliverReleaseNoteOnce, createReleaseDraft, publishReleaseDraft } from "../src/services/ReleaseAnnouncementService";
+import {
+  createReleaseDraft,
+  claimReleaseDraftNotification,
+  deliverReleaseNoteOnce,
+  deferReleaseDraft,
+  fenceInterruptedReleaseDelivery,
+  finishReleaseDraftNotification,
+  prepareWeeklyReleaseDraft,
+  publishReleaseDraft,
+  reconcileReleaseNoteCrosspost,
+  reconcileReleaseNoteDelivery,
+  recordReleaseActivationSummary,
+} from "../src/services/ReleaseAnnouncementService";
 import { assertDisposableDatabaseUrl } from "./helpers/disposableDatabase";
 
 const url = process.env.RELEASE_NOTE_PG_TEST_URL;
@@ -71,5 +83,113 @@ suite("release announcements on disposable PostgreSQL", () => {
     expect(persisted.status).toBe("SENT");
     expect(persisted.messageId).toBe(message.id);
     expect(persisted.crosspostStatus).toBe("SENT");
+  });
+
+  it("deduplicates weekly drafts and preserves deferred owner edits across repeated checks", async () => {
+    const suffix = Date.now().toString();
+    const scheduleKey = `America/New_York:weekly-${suffix}`;
+    const empty = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey: `empty-${suffix}`, now: new Date("2026-12-22T15:01:00Z") });
+    expect(empty.status).toBe("empty");
+    await recordReleaseActivationSummary({
+      userId: "release-note-test-owner", activationId: `weekly-source-${suffix}`, productionSha: "b".repeat(40),
+      verifiedAt: new Date("2026-12-22T14:00:00Z"), verificationEvidence: "synthetic owner-attested test receipt", summary: "Added a synthetic roster preview.",
+    });
+    const outcomes = await Promise.all([
+      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-22T15:01:00Z") }),
+      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-22T15:01:00Z") }),
+    ]);
+    const drafts = outcomes.flatMap((result) => "draft" in result ? [result.draft] : []);
+    expect(drafts).toHaveLength(2);
+    expect(new Set(drafts.map((draft) => draft.id)).size).toBe(1);
+    const weeklyDraft = drafts[0]!;
+    expect(await db.releaseNoteDraft.count({ where: { weeklyScheduleKey: scheduleKey } })).toBe(1);
+    expect(await db.releaseNoteActivationSummary.count({ where: { weeklyDraftId: weeklyDraft.id } })).toBe(1);
+    const notificationClaims = await Promise.all([
+      claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date("2026-12-22T15:02:00Z") }),
+      claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date("2026-12-22T15:02:00Z") }),
+    ]);
+    expect(notificationClaims.filter(Boolean)).toHaveLength(1);
+    await finishReleaseDraftNotification({ draftId: weeklyDraft.id, token: notificationClaims.find(Boolean)!, outcome: "unknown" });
+    expect(await claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date("2026-12-22T15:03:00Z") })).toBeNull();
+    const edited = await deferReleaseDraft({ userId: "release-note-test-owner", draftId: weeklyDraft.id, expectedRevision: 1, until: new Date("2026-12-29T00:00:00Z") });
+    await recordReleaseActivationSummary({
+      userId: "release-note-test-owner", activationId: `weekly-source-later-${suffix}`, productionSha: "c".repeat(40),
+      verifiedAt: new Date(Date.now() - 5_000), verificationEvidence: "synthetic owner-attested test receipt", summary: "A later synthetic change.",
+    });
+    const beforeDefer = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-28T23:59:00Z") });
+    expect(beforeDefer.status).toBe("deferred");
+    const afterDefer = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-29T00:01:00Z") });
+    expect(afterDefer.status).toBe("existing");
+    expect(afterDefer.draft?.body).toBe(edited.body);
+    const dueNotification = await claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: edited.revision, now: new Date("2026-12-29T00:01:00Z") });
+    expect(dueNotification).toBeTruthy();
+    await finishReleaseDraftNotification({ draftId: weeklyDraft.id, token: dueNotification!, outcome: "sent" });
+    const published = await publishReleaseDraft({ userId: "release-note-test-owner", draftId: weeklyDraft.id, expectedRevision: edited.revision, channelId: "12345678901234567" });
+    await expect(prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-29T00:02:00Z") })).resolves.toEqual({ status: "already-covered" });
+    expect(published.draftId).toBe(weeklyDraft.id);
+  });
+
+  it("fences late source-send and crosspost completions, then adopts only the current exact attempt", async () => {
+    const suffix = Date.now().toString();
+    const makePublished = async (name: string) => {
+      const draft = await createReleaseDraft({ userId: "release-note-test-owner", activationId: `${name}-${suffix}`, productionSha: "d".repeat(40), verifiedAt: new Date(Date.now() - 1000), verificationEvidence: "synthetic receipt", title: "Synthetic race", body: "Synthetic race copy" });
+      return publishReleaseDraft({ userId: "release-note-test-owner", draftId: draft.id, expectedRevision: 1, channelId: "12345678901234567" });
+    };
+
+    const sourceRelease = await makePublished("late-source");
+    const sourceMessageId = `${Date.now()}1111`;
+    const sourceMessage = {
+      id: sourceMessageId, author: { id: "release-test-bot" },
+      embeds: [{ title: "Synthetic race", description: "Synthetic race copy", footer: { text: `Production release ${"d".repeat(40)}` } }],
+      flags: { has: () => false }, crosspost: async () => sourceMessage,
+    };
+    let finishSend: (message: typeof sourceMessage) => void = () => undefined;
+    let enteredSend: () => void = () => undefined;
+    const sourceStarted = new Promise<void>((resolve) => { enteredSend = resolve; });
+    const sourcePending = new Promise<typeof sourceMessage>((resolve) => { finishSend = resolve; });
+    const sourceChannel = {
+      type: ChannelType.GuildAnnouncement, guildId: "12345678901234568", isTextBased: () => true,
+      send: async () => { enteredSend(); return sourcePending; }, messages: { fetch: async () => sourceMessage },
+    };
+    const client = { user: { id: "release-test-bot" }, channels: { fetch: async () => sourceChannel } } as never;
+    const sourceAttempt = deliverReleaseNoteOnce({ client, publicReleaseNoteId: sourceRelease.id, channelId: "12345678901234567" });
+    await sourceStarted;
+    const claimedSource = await db.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: sourceRelease.id } });
+    const sourceFence = await fenceInterruptedReleaseDelivery({ userId: "release-note-test-owner", publicReleaseNoteId: sourceRelease.id, expectedAttemptToken: claimedSource.claimToken! });
+    finishSend(sourceMessage);
+    await expect(sourceAttempt).resolves.toMatchObject({ status: "send-attempt-fenced", messageId: sourceMessageId });
+    let sourceState = await db.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: sourceRelease.id } });
+    expect(sourceState.status).toBe("UNKNOWN");
+    expect(sourceState.messageId).toBeNull();
+    await reconcileReleaseNoteDelivery({ client, userId: "release-note-test-owner", publicReleaseNoteId: sourceRelease.id, outcome: "message-found", messageId: sourceMessageId, expectedAttemptToken: sourceFence.attemptToken });
+    sourceState = await db.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: sourceRelease.id } });
+    expect(sourceState.status).toBe("SENT");
+    expect(sourceState.messageId).toBe(sourceMessageId);
+
+    const crosspostRelease = await makePublished("late-crosspost");
+    const crosspostMessageId = `${Date.now()}2222`;
+    let wasCrossposted = false;
+    const crosspostMessage = {
+      id: crosspostMessageId, flags: { has: () => wasCrossposted },
+      crosspost: async () => { enteredCrosspost(); return await crosspostPending; },
+    };
+    let finishCrosspost: () => void = () => undefined;
+    let enteredCrosspost: () => void = () => undefined;
+    const crosspostStarted = new Promise<void>((resolve) => { enteredCrosspost = resolve; });
+    const crosspostPending = new Promise<typeof crosspostMessage>((resolve) => { finishCrosspost = () => { wasCrossposted = true; resolve(crosspostMessage); }; });
+    const crosspostChannel = {
+      type: ChannelType.GuildAnnouncement, guildId: "12345678901234568", isTextBased: () => true,
+      send: async () => crosspostMessage, messages: { fetch: async () => crosspostMessage },
+    };
+    const crosspostAttempt = deliverReleaseNoteOnce({ client: { user: { id: "release-test-bot" }, channels: { fetch: async () => crosspostChannel } } as never, publicReleaseNoteId: crosspostRelease.id, channelId: "12345678901234567" });
+    await crosspostStarted;
+    const claimedCrosspost = await db.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: crosspostRelease.id } });
+    const crosspostFence = await fenceInterruptedReleaseDelivery({ userId: "release-note-test-owner", publicReleaseNoteId: crosspostRelease.id, expectedAttemptToken: claimedCrosspost.claimToken! });
+    finishCrosspost();
+    await expect(crosspostAttempt).resolves.toMatchObject({ status: "crosspost-attempt-fenced", messageId: crosspostMessageId });
+    const reconciled = await reconcileReleaseNoteCrosspost({ client: { channels: { fetch: async () => crosspostChannel } } as never, userId: "release-note-test-owner", publicReleaseNoteId: crosspostRelease.id, expectedAttemptToken: crosspostFence.attemptToken });
+    expect(reconciled.status).toBe("already-crossposted");
+    const crosspostState = await db.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: crosspostRelease.id } });
+    expect(crosspostState.crosspostStatus).toBe("SENT");
   });
 });

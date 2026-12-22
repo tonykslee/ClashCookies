@@ -3780,6 +3780,13 @@ enum ReleaseNoteCrosspostStatus {
   UNKNOWN
 }
 
+enum ReleaseNoteOwnerNotificationStatus {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
 /// A single owner-edited candidate, fenced by revision and anchored to a manually verified activation.
 model ReleaseNoteDraft {
   id                 String             @id @default(cuid())
@@ -3793,9 +3800,30 @@ model ReleaseNoteDraft {
   revision           Int                @default(1)
   ownerDiscordUserId String
   deferredUntil      DateTime?
+  weeklyScheduleKey  String?            @unique
+  ownerNotificationStatus ReleaseNoteOwnerNotificationStatus @default(PENDING)
+  ownerNotificationToken  String?
+  ownerNotifiedAt          DateTime?
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   publishedRecord    PublicReleaseNote?
+  activationSummaries ReleaseNoteActivationSummary[]
+}
+
+/// Operator supplied, owner-attested summary of a verified production activation. Never populated from GitHub.
+model ReleaseNoteActivationSummary {
+  id                 String   @id @default(cuid())
+  activationId       String   @unique
+  productionSha      String   @db.VarChar(40)
+  verifiedAt         DateTime
+  verificationEvidence String @db.Text
+  summary            String   @db.Text
+  ownerDiscordUserId String
+  weeklyDraftId      String?
+  createdAt          DateTime @default(now())
+  weeklyDraft        ReleaseNoteDraft? @relation(fields: [weeklyDraftId], references: [id], onDelete: Restrict)
+
+  @@index([weeklyDraftId, verifiedAt])
 }
 
 /// The immutable public website changelog record created by explicit owner publication.

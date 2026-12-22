@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Commands } from "../src/Commands";
 import {
+  Help,
   buildHelpDetailEmbeds,
   getHelpEmbedCharacterCount,
   getHelpDocumentedCommandNames,
@@ -43,6 +44,11 @@ function helpEmbedText(commandName: string): string {
 }
 
 describe("command coverage", () => {
+  it("keeps owner-only release notes out of public /help autocomplete", async () => {
+    const respond = vi.fn();
+    await Help.autocomplete!({ options: { getFocused: () => ({ name: "command", value: "release" }) }, respond } as any);
+    expect(respond).toHaveBeenCalledWith([]);
+  });
   it("explains missing war stats in notification and FWA mail help", () => {
     expect(helpEmbedText("notify")).toContain("War stats show `?`");
     expect(helpEmbedText("fwa")).toContain("War mail stats show `?`");

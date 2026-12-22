@@ -677,7 +677,7 @@ describe("GET /api/v1/fwa/layouts", () => {
 });
 
 describe("GET /api/v1/commands", () => {
-  it("returns every registered command path in the documented shape", async () => {
+  it("returns public registered command paths in the documented shape while hiding owner-only controls", async () => {
     const { port } = await serve();
     const reply = await call(port, "/api/v1/commands");
     expect(reply.status).toBe(200);
@@ -685,8 +685,9 @@ describe("GET /api/v1/commands", () => {
 
     const commands = reply.body.categories.flatMap((category: any) => category.commands);
     expect(new Set(commands.map((c: any) => c.command))).toEqual(
-      new Set(Commands.map((c) => c.name)),
+      new Set(Commands.map((c) => c.name).filter((name) => name !== "release-notes")),
     );
+    expect(commands.some((command: any) => command.command === "release-notes")).toBe(false);
     expect(new Set(commands.map((c: any) => c.name)).size).toBe(commands.length);
     expect(reply.body.meta.commandCount).toBe(commands.length);
   });

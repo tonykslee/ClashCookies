@@ -105,6 +105,7 @@ import { cwlStateService } from "../services/CwlStateService";
 import { ReminderSchedulerService } from "../services/reminders/ReminderSchedulerService";
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
 import { startDuskEarningScheduler } from "../services/DuskEarningSchedulerService";
+import { startReleaseNoteWeeklyScheduler } from "../services/ReleaseNoteWeeklySchedulerService";
 import {
   botPollJobStatusService,
   type BotPollJobStatusService,
@@ -2252,6 +2253,7 @@ export default (client: Client, cocService: CoCService): void => {
       userActivityReminderScheduler.start();
       console.log("User activity reminder scheduler loop initialized.");
       if (startDuskEarningScheduler()) console.log("Dusk earning loop enabled (every 60 minute(s)).");
+      if (startReleaseNoteWeeklyScheduler(client)) console.log("Owner-reviewed release note weekly check enabled by explicit day/time/timezone configuration.");
 
       if (runtimeEnvironment !== "staging") {
         const fwaBasesChecklistReminderScheduler = new FwaBasesChecklistReminderSchedulerService(client);

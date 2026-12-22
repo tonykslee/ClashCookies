@@ -45,3 +45,7 @@ Keep the fragment outside the active include path until separately authorized. I
 - Inventory hosting, logs, backup and other processors; document access, sharing, retention, deletion request handling, and backup expiry.
 - Review Discord Developer Terms and App Verification requirements and confirm publication obligations for the app's actual status.
 - Replace draft notices only after approval; verify pages stay inactive until then.
+
+## Private command catalog handoff
+
+When #2625 is rebased/updated after this PR's `/release-notes` command lands in `dev`, classify `release-notes` as **hidden** in the command library's root command classification and regenerate its checked-in catalog. Do not include its owner DM controls or recovery subcommands in `/commands`. The API command directory and `/help` overview also omit this owner-only root command; repository docs retain the owner-only policy and operational reference for maintainers.

@@ -3,12 +3,14 @@ import { ChannelType } from "discord.js";
 
 const mocks = vi.hoisted(() => ({
   draftCreate: vi.fn(), draftUpdateMany: vi.fn(), draftFindUniqueOrThrow: vi.fn(),
-  draftFindFirst: vi.fn(), publicCreate: vi.fn(), publicFindUniqueOrThrow: vi.fn(),
+  draftFindFirst: vi.fn(), draftFindUnique: vi.fn(), publicCreate: vi.fn(), publicFindUniqueOrThrow: vi.fn(),
+  summaryCreate: vi.fn(), summaryFindMany: vi.fn(), summaryUpdateMany: vi.fn(),
   deliveryCreate: vi.fn(), deliveryUpdateMany: vi.fn(), deliveryUpdate: vi.fn(), deliveryFindUniqueOrThrow: vi.fn(), transaction: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({ prisma: {
-  releaseNoteDraft: { create: mocks.draftCreate, updateMany: mocks.draftUpdateMany, findUniqueOrThrow: mocks.draftFindUniqueOrThrow, findFirst: mocks.draftFindFirst },
+  releaseNoteDraft: { create: mocks.draftCreate, updateMany: mocks.draftUpdateMany, findUniqueOrThrow: mocks.draftFindUniqueOrThrow, findFirst: mocks.draftFindFirst, findUnique: mocks.draftFindUnique },
+  releaseNoteActivationSummary: { create: mocks.summaryCreate, findMany: mocks.summaryFindMany, updateMany: mocks.summaryUpdateMany },
   publicReleaseNote: { create: mocks.publicCreate, findUniqueOrThrow: mocks.publicFindUniqueOrThrow },
   releaseNoteDiscordDelivery: { create: mocks.deliveryCreate, updateMany: mocks.deliveryUpdateMany, update: mocks.deliveryUpdate, findUniqueOrThrow: mocks.deliveryFindUniqueOrThrow },
   $transaction: mocks.transaction,
@@ -32,8 +34,12 @@ describe("release announcement workflow", () => {
     mocks.draftUpdateMany.mockResolvedValue({ count: 1 });
     mocks.draftFindUniqueOrThrow.mockResolvedValue(draft);
     mocks.draftFindFirst.mockResolvedValue(draft);
+    mocks.draftFindUnique.mockResolvedValue(null);
+    mocks.summaryFindMany.mockResolvedValue([]);
+    mocks.summaryUpdateMany.mockResolvedValue({ count: 0 });
     mocks.transaction.mockImplementation(async (fn) => fn({
-      releaseNoteDraft: { findFirst: mocks.draftFindFirst, updateMany: mocks.draftUpdateMany },
+      releaseNoteDraft: { findFirst: mocks.draftFindFirst, findUnique: mocks.draftFindUnique, create: mocks.draftCreate, updateMany: mocks.draftUpdateMany },
+      releaseNoteActivationSummary: { updateMany: mocks.summaryUpdateMany },
       publicReleaseNote: { create: mocks.publicCreate },
       releaseNoteDiscordDelivery: { create: mocks.deliveryCreate },
     }));
@@ -86,10 +92,14 @@ describe("release announcement workflow", () => {
 
   it("persists the exact source message ID before attempting one native crosspost", async () => {
     const order: string[] = [];
-    mocks.deliveryUpdateMany.mockResolvedValue({ count: 1 });
+    let updateCount = 0;
+    mocks.deliveryUpdateMany.mockImplementation(async () => {
+      updateCount += 1;
+      if (updateCount === 2) order.push("persist-source-id");
+      return { count: 1 };
+    });
     mocks.publicFindUniqueOrThrow.mockResolvedValue({ ...draft, id: "public-1" });
     mocks.deliveryFindUniqueOrThrow.mockResolvedValue({ status: "SENT", messageId: "98765432101234567", crosspostStatus: "PENDING" });
-    mocks.deliveryUpdate.mockImplementation(async () => { order.push("persist-source-id"); return {}; });
     const message = { id: "98765432101234567", flags: { has: () => false }, crosspost: vi.fn(async () => { order.push("crosspost"); }) };
     const send = vi.fn(async () => message);
     const channel = { type: ChannelType.GuildAnnouncement, guildId: "12345678901234568", isTextBased: () => true, send, messages: { fetch: vi.fn(async () => message) } };
@@ -98,5 +108,72 @@ describe("release announcement workflow", () => {
     expect(send.mock.calls[0][0].embeds[0].data.description.length).toBeLessThanOrEqual(4096);
     expect(order).toEqual(["persist-source-id", "crosspost"]);
     expect(message.crosspost).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires the exact uncertain attempt token before allowing adoption or retry", async () => {
+    mocks.deliveryFindUniqueOrThrow.mockResolvedValue({ status: "UNKNOWN", messageId: null, claimToken: "attempt-current", channelId: "12345678901234567" });
+    const { reconcileReleaseNoteDelivery } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(reconcileReleaseNoteDelivery({ client: {} as never, userId: "owner-1", publicReleaseNoteId: "public-1", outcome: "confirmed-no-message", expectedAttemptToken: "attempt-stale" })).rejects.toThrow(/exact unresolved attempt/);
+    expect(mocks.deliveryUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses stale crosspost controls before reading the channel", async () => {
+    mocks.deliveryFindUniqueOrThrow.mockResolvedValue({ status: "SENT", messageId: "98765432101234567", claimToken: "attempt-current", crosspostStatus: "UNKNOWN", channelId: "12345678901234567" });
+    const fetch = vi.fn();
+    const { reconcileReleaseNoteCrosspost } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(reconcileReleaseNoteCrosspost({ client: { channels: { fetch } } as never, userId: "owner-1", publicReleaseNoteId: "public-1", expectedAttemptToken: "attempt-old" })).rejects.toThrow(/unresolved crosspost/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("requires an explicit second owner decision before retrying an unconfirmed crosspost", async () => {
+    mocks.deliveryFindUniqueOrThrow.mockResolvedValue({ status: "SENT", messageId: "98765432101234567", claimToken: "attempt-current", crosspostStatus: "UNKNOWN", channelId: "12345678901234567" });
+    const message = { flags: { has: () => false }, crosspost: vi.fn() };
+    const channel = { type: ChannelType.GuildAnnouncement, guildId: "12345678901234568", isTextBased: () => true, messages: { fetch: vi.fn().mockResolvedValue(message) } };
+    const { reconcileReleaseNoteCrosspost } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(reconcileReleaseNoteCrosspost({ client: { channels: { fetch: vi.fn().mockResolvedValue(channel) } } as never, userId: "owner-1", publicReleaseNoteId: "public-1", expectedAttemptToken: "attempt-current" })).resolves.toEqual({ status: "retry-confirmation-required", messageId: "98765432101234567" });
+    expect(mocks.deliveryUpdateMany).not.toHaveBeenCalled();
+    expect(message.crosspost).not.toHaveBeenCalled();
+  });
+
+  it("fences interrupted source attempts with a compare-and-swap token rotation", async () => {
+    mocks.deliveryFindUniqueOrThrow.mockResolvedValue({ status: "CLAIMED", crosspostStatus: "NOT_STARTED", claimToken: "attempt-old" });
+    mocks.deliveryUpdateMany.mockResolvedValue({ count: 0 });
+    const { fenceInterruptedReleaseDelivery } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(fenceInterruptedReleaseDelivery({ userId: "owner-1", publicReleaseNoteId: "public-1", expectedAttemptToken: "attempt-old" })).rejects.toThrow(/changed while fencing/);
+    expect(mocks.deliveryUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ claimToken: "attempt-old", status: "CLAIMED" }) }));
+  });
+
+  it("does not create a weekly draft without operator-supplied production summaries", async () => {
+    mocks.draftFindFirst.mockResolvedValue(null);
+    const { prepareWeeklyReleaseDraft } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(prepareWeeklyReleaseDraft({ userId: "owner-1", scheduleKey: "America/New_York:2026-12-22T15:00:00.000Z", now: new Date("2026-12-22T15:01:00Z") })).resolves.toEqual({ status: "empty" });
+    expect(mocks.draftCreate).not.toHaveBeenCalled();
+  });
+
+  it("creates one idempotent weekly draft and links selected source summaries", async () => {
+    mocks.draftFindFirst.mockResolvedValue(null);
+    const sourceRows = [{ id: "source-1", summary: "New clan roster", productionSha: "a".repeat(40), verifiedAt: new Date("2026-12-20T00:00:00Z") }];
+    mocks.summaryFindMany.mockResolvedValue(sourceRows);
+    mocks.draftCreate.mockResolvedValue({ ...draft, id: "weekly-1", weeklyScheduleKey: "America/New_York:2026-12-22T15:00:00.000Z", revision: 1 });
+    mocks.summaryUpdateMany.mockResolvedValue({ count: 1 });
+    const { prepareWeeklyReleaseDraft } = await import("../src/services/ReleaseAnnouncementService");
+    const result = await prepareWeeklyReleaseDraft({ userId: "owner-1", scheduleKey: "America/New_York:2026-12-22T15:00:00.000Z", now: new Date("2026-12-22T15:01:00Z") });
+    expect(result.status).toBe("created");
+    expect(mocks.draftCreate).toHaveBeenCalledTimes(1);
+    expect(mocks.summaryUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { weeklyDraftId: "weekly-1" } }));
+  });
+
+  it("keeps a deferred weekly draft untouched until its defer time", async () => {
+    mocks.draftFindFirst.mockResolvedValue({ ...draft, status: "DEFERRED", deferredUntil: new Date("2026-12-29T00:00:00Z") });
+    const { prepareWeeklyReleaseDraft } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(prepareWeeklyReleaseDraft({ userId: "owner-1", scheduleKey: "week-key", now: new Date("2026-12-28T23:59:00Z") })).resolves.toMatchObject({ status: "deferred" });
+    expect(mocks.summaryFindMany).not.toHaveBeenCalled();
+  });
+
+  it("keeps the manual workflow default-off", async () => {
+    vi.stubEnv("DUSK_RELEASE_ANNOUNCEMENTS_ENABLED", "false");
+    const { recordReleaseActivationSummary } = await import("../src/services/ReleaseAnnouncementService");
+    await expect(recordReleaseActivationSummary({ userId: "owner-1", activationId: "activation-new", productionSha: "a".repeat(40), verifiedAt: new Date(Date.now() - 1000), verificationEvidence: "receipt", summary: "Meaningful feature change" })).rejects.toThrow(/disabled/);
+    expect(mocks.summaryCreate).not.toHaveBeenCalled();
   });
 });

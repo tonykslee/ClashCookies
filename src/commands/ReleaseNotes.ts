@@ -16,14 +16,20 @@ import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import {
   createReleaseDraft,
-  crosspostConfirmedReleaseNote,
+  claimReleaseDraftNotification,
   deferReleaseDraft,
   deliverReleaseNoteOnce,
   editReleaseDraft,
+  fenceInterruptedReleaseDelivery,
+  finishReleaseDraftNotification,
   getReleaseDraftForOwner,
   isReleaseAnnouncementEnabled,
   publishReleaseDraft,
+  recordReleaseActivationSummary,
   reconcileReleaseNoteDelivery,
+  reconcileReleaseNoteCrosspost,
+  resumePendingReleaseNoteCrosspost,
+  retryReleaseNoteCrosspost,
   ReleaseAnnouncementError,
 } from "../services/ReleaseAnnouncementService";
 import { prisma } from "../prisma";
@@ -86,8 +92,18 @@ const command: Command = {
       { name: "title", description: "Preview title", type: ApplicationCommandOptionType.String, required: true, max_length: 256 },
       { name: "body", description: "Preview copy", type: ApplicationCommandOptionType.String, required: true, max_length: 4096 },
     ] },
+    { name: "summary", description: "Record an owner-attested verified production activation for the next weekly draft", type: ApplicationCommandOptionType.Subcommand, options: [
+      { name: "activation_id", description: "Exact production activation identity", type: ApplicationCommandOptionType.String, required: true, max_length: 128 },
+      { name: "production_sha", description: "Full deployed 40-character SHA", type: ApplicationCommandOptionType.String, required: true, min_length: 40, max_length: 40 },
+      { name: "verified_at", description: "ISO date/time when healthy activation was verified", type: ApplicationCommandOptionType.String, required: true, max_length: 40 },
+      { name: "evidence", description: "Owner-reviewed activation evidence reference; no secrets", type: ApplicationCommandOptionType.String, required: true, max_length: 1000 },
+      { name: "summary", description: "Meaningful user-facing change summary", type: ApplicationCommandOptionType.String, required: true, max_length: 600 },
+    ] },
     { name: "open", description: "Open a persisted owner draft by ID", type: ApplicationCommandOptionType.Subcommand, options: [
       { name: "draft_id", description: "Draft ID", type: ApplicationCommandOptionType.String, required: true, max_length: 64 },
+    ] },
+    { name: "recover", description: "Inspect and recover a persisted Discord delivery by public release record ID", type: ApplicationCommandOptionType.Subcommand, options: [
+      { name: "release_id", description: "Public release record ID", type: ApplicationCommandOptionType.String, required: true, max_length: 64 },
     ] },
   ],
   async run(_client: Client, interaction: ChatInputCommandInteraction, _coc: CoCService) {
@@ -113,6 +129,38 @@ const command: Command = {
       await openOwnerDm(interaction, { embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision) });
       return;
     }
+    if (action === "summary") {
+      const source = await recordReleaseActivationSummary({
+        userId: interaction.user.id, activationId: interaction.options.getString("activation_id", true),
+        productionSha: interaction.options.getString("production_sha", true), verifiedAt: parseDate(interaction.options.getString("verified_at", true)),
+        verificationEvidence: interaction.options.getString("evidence", true), summary: interaction.options.getString("summary", true),
+      });
+      await interaction.reply({ content: `Recorded owner-attested production activation summary ${source.id} for the next configured weekly draft.`, ephemeral: true, allowedMentions: { parse: [] } });
+      return;
+    }
+    if (action === "recover") {
+      const releaseId = interaction.options.getString("release_id", true);
+      if (!ID_RE.test(releaseId)) throw new ReleaseAnnouncementError("Invalid public release identity.");
+      const delivery = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: releaseId } });
+      const dm = await interaction.user.createDM();
+      const buttons = [];
+      if (delivery.status === "UNKNOWN" && delivery.claimToken) {
+        buttons.push(new ButtonBuilder().setCustomId(`rnotes:reconcile:${releaseId}:${delivery.claimToken}:adopt`).setLabel("Adopt exact existing message").setStyle(ButtonStyle.Secondary));
+        buttons.push(new ButtonBuilder().setCustomId(`rnotes:reconcile:${releaseId}:${delivery.claimToken}:retry`).setLabel("Confirm no post and retry").setStyle(ButtonStyle.Danger));
+      } else if (delivery.status === "CLAIMED" && delivery.claimToken) {
+        buttons.push(new ButtonBuilder().setCustomId(`rnotes:fence:${releaseId}:${delivery.claimToken}`).setLabel("Fence interrupted send").setStyle(ButtonStyle.Danger));
+      }
+      if (delivery.status === "SENT" && ["UNKNOWN", "CLAIMED"].includes(delivery.crosspostStatus) && delivery.claimToken) {
+        buttons.push(new ButtonBuilder().setCustomId(`rnotes:crosspost:${releaseId}:${delivery.claimToken}`).setLabel("Check/reconcile native crosspost").setStyle(ButtonStyle.Secondary));
+        if (delivery.crosspostStatus === "CLAIMED") buttons.push(new ButtonBuilder().setCustomId(`rnotes:fence:${releaseId}:${delivery.claimToken}`).setLabel("Fence interrupted crosspost").setStyle(ButtonStyle.Danger));
+      }
+      if (delivery.status === "SENT" && delivery.crosspostStatus === "PENDING" && delivery.messageId) {
+        buttons.push(new ButtonBuilder().setCustomId(`rnotes:xpost-pending:${releaseId}:${delivery.messageId}`).setLabel("Resume pending native crosspost").setStyle(ButtonStyle.Secondary));
+      }
+      await dm.send({ content: `Delivery recovery for ${releaseId}: source=${delivery.status}; crosspost=${delivery.crosspostStatus}. A retry always requires inspecting the exact attempt first.`, components: buttons.length ? [new ActionRowBuilder<ButtonBuilder>().addComponents(buttons)] : [], allowedMentions: { parse: [] } });
+      await interaction.reply({ content: "Sent the current recovery controls to your private Dusk DM.", ephemeral: true });
+      return;
+    }
     const draftId = interaction.options.getString("draft_id", true);
     if (!ID_RE.test(draftId)) throw new ReleaseAnnouncementError("Invalid draft ID.");
     const draft = await getReleaseDraftForOwner({ userId: interaction.user.id, draftId });
@@ -124,26 +172,69 @@ export const ReleaseNotes = command;
 export const isReleaseNoteButton = (id: string): boolean => id.startsWith("rnotes:");
 export const isReleaseNoteModal = (id: string): boolean => id.startsWith("rnotem:");
 
+export async function notifyWeeklyReleaseDraft(client: Client, draft: { id: string; revision: number; ownerDiscordUserId: string; title: string; body: string; productionSha: string; activationId: string; verifiedAt: Date; verificationEvidence: string; deferredUntil?: Date | null }) {
+  const token = await claimReleaseDraftNotification({ userId: draft.ownerDiscordUserId, draftId: draft.id, revision: draft.revision, now: new Date() });
+  if (!token) return false;
+  try {
+    const owner = await client.users.fetch(draft.ownerDiscordUserId);
+    const dm = await owner.createDM();
+    await dm.send({ content: "Your configured weekly Dusk release note is ready for private review. It is not public until you publish it.", embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision), allowedMentions: { parse: [] } });
+    await finishReleaseDraftNotification({ draftId: draft.id, token, outcome: "sent" });
+    return true;
+  } catch {
+    await finishReleaseDraftNotification({ draftId: draft.id, token, outcome: "unknown" });
+    return false;
+  }
+}
+
 export async function handleReleaseNoteButton(interaction: ButtonInteraction): Promise<void> {
   ownerOnly(interaction.user.id);
   if (!interaction.channel?.isDMBased()) throw new ReleaseAnnouncementError("Release note controls only work in the owner's private DM.");
-  const [, action, rawId, rawRevision] = interaction.customId.split(":");
+  const [, action, rawId, rawRevision, extra] = interaction.customId.split(":");
   if (!ID_RE.test(rawId ?? "")) throw new ReleaseAnnouncementError("Invalid draft identity.");
   if (action === "crosspost") {
-    const result = await crosspostConfirmedReleaseNote({ client: interaction.client, publicReleaseNoteId: rawId, channelId: process.env.DUSK_RELEASE_ANNOUNCEMENT_CHANNEL_ID ?? "" });
+    const result = await reconcileReleaseNoteCrosspost({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: rawId, expectedAttemptToken: rawRevision });
+    if (result.status === "retry-confirmation-required") {
+      await interaction.reply({ content: `The exact source message ${result.messageId} is not marked crossposted. If you verified the official Announcement channel and confirmed the previous operation has settled, you may authorize one retry.`, components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder().setCustomId(`rnotes:xpost-retry:${rawId}:${rawRevision}`).setLabel("Authorize native crosspost retry").setStyle(ButtonStyle.Danger),
+      )], allowedMentions: { parse: [] } });
+      return;
+    }
     await interaction.reply({ content: `Crosspost reconciliation result: ${result.status}; source message ${result.messageId}.`, allowedMentions: { parse: [] } });
     return;
   }
+  if (action === "xpost-retry") {
+    const result = await retryReleaseNoteCrosspost({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: rawId, expectedAttemptToken: rawRevision });
+    await interaction.reply({ content: `Owner-authorized native crosspost retry result: ${result.status}; source message ${result.messageId}.`, allowedMentions: { parse: [] } });
+    return;
+  }
+  if (action === "xpost-pending") {
+    const result = await resumePendingReleaseNoteCrosspost({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: rawId, expectedMessageId: rawRevision });
+    await interaction.reply({ content: `Pending native crosspost result: ${result.status}; source message ${result.messageId}.`, allowedMentions: { parse: [] } });
+    return;
+  }
+  if (action === "fence") {
+    const fenced = await fenceInterruptedReleaseDelivery({ userId: interaction.user.id, publicReleaseNoteId: rawId, expectedAttemptToken: rawRevision });
+    const buttons: ButtonBuilder[] = [];
+    if (fenced.deliveryStatus === "CLAIMED") {
+      buttons.push(new ButtonBuilder().setCustomId(`rnotes:reconcile:${rawId}:${fenced.attemptToken}:adopt`).setLabel("Adopt exact existing message").setStyle(ButtonStyle.Secondary));
+      buttons.push(new ButtonBuilder().setCustomId(`rnotes:reconcile:${rawId}:${fenced.attemptToken}:retry`).setLabel("Confirm no post and retry").setStyle(ButtonStyle.Danger));
+    } else {
+      buttons.push(new ButtonBuilder().setCustomId(`rnotes:crosspost:${rawId}:${fenced.attemptToken}`).setLabel("Check/reconcile native crosspost").setStyle(ButtonStyle.Secondary));
+    }
+    await interaction.reply({ content: "Attempt token fenced. Any late completion from the old attempt cannot change this record. Inspect the exact channel result before authorizing a retry.", components: [new ActionRowBuilder<ButtonBuilder>().addComponents(buttons)], allowedMentions: { parse: [] } });
+    return;
+  }
   if (action === "reconcile") {
-    const row = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: rawId } });
-    if (rawRevision === "retry") {
-      await reconcileReleaseNoteDelivery({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: rawId, outcome: "confirmed-no-message" });
+    if (extra === "retry") {
+      await reconcileReleaseNoteDelivery({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: rawId, outcome: "confirmed-no-message", expectedAttemptToken: rawRevision });
+      const row = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: rawId } });
       const result = await deliverReleaseNoteOnce({ client: interaction.client, publicReleaseNoteId: rawId, channelId: row.channelId });
       await interaction.reply({ content: `Owner-authorized retry result: ${result.status}.`, allowedMentions: { parse: [] } });
       return;
     }
-    if (rawRevision === "adopt") {
-      const modal = new ModalBuilder().setCustomId(`rnotem:adopt:${rawId}:1`).setTitle("Adopt confirmed source message")
+    if (extra === "adopt") {
+      const modal = new ModalBuilder().setCustomId(`rnotem:adopt:${rawId}:${rawRevision}`).setTitle("Adopt confirmed source message")
         .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(new TextInputBuilder().setCustomId("message_id").setLabel("Exact bot-authored message ID").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(20)));
       await interaction.showModal(modal);
       return;
@@ -174,15 +265,23 @@ export async function handleReleaseNoteButton(interaction: ButtonInteraction): P
     try {
       delivery = await deliverReleaseNoteOnce({ client: interaction.client, publicReleaseNoteId: draft.id, channelId: process.env.DUSK_RELEASE_ANNOUNCEMENT_CHANNEL_ID ?? "" });
     } catch {
-      await interaction.reply({ content: "The public changelog record was published, but Discord delivery is unresolved. Adopt the exact existing bot message, or explicitly confirm no post exists before retrying.", components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder().setCustomId(`rnotes:reconcile:${draft.id}:adopt`).setLabel("Adopt existing message").setStyle(ButtonStyle.Secondary),
-        new ButtonBuilder().setCustomId(`rnotes:reconcile:${draft.id}:retry`).setLabel("Confirm no post and retry").setStyle(ButtonStyle.Danger),
-      )], allowedMentions: { parse: [] } });
+      const unresolved = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: draft.id } });
+      const controls = unresolved.claimToken ? [new ButtonBuilder()
+        .setCustomId(unresolved.status === "CLAIMED" ? `rnotes:fence:${draft.id}:${unresolved.claimToken}` : `rnotes:reconcile:${draft.id}:${unresolved.claimToken}:adopt`)
+        .setLabel(unresolved.status === "CLAIMED" ? "Fence interrupted attempt" : "Adopt exact existing message")
+        .setStyle(ButtonStyle.Secondary)] : [];
+      if (unresolved.status === "UNKNOWN" && unresolved.claimToken) controls.push(new ButtonBuilder()
+        .setCustomId(`rnotes:reconcile:${draft.id}:${unresolved.claimToken}:retry`)
+        .setLabel("Confirm no post and retry").setStyle(ButtonStyle.Danger));
+      if (unresolved.status === "SENT" && unresolved.crosspostStatus === "PENDING" && unresolved.messageId) controls.push(new ButtonBuilder()
+        .setCustomId(`rnotes:xpost-pending:${draft.id}:${unresolved.messageId}`)
+        .setLabel("Resume pending native crosspost").setStyle(ButtonStyle.Secondary));
+      await interaction.reply({ content: "The public changelog record was published, but Discord delivery needs owner reconciliation. No retry is automatic; reopen it later with /release-notes recover if this DM closes.", components: controls.length ? [new ActionRowBuilder<ButtonBuilder>().addComponents(controls)] : [], allowedMentions: { parse: [] } });
       return;
     }
     if (delivery.status === "crosspost-unknown") {
       await interaction.reply({ content: `The public changelog and source message are confirmed (${delivery.messageId}), but crosspost status is unresolved.`, components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder().setCustomId(`rnotes:crosspost:${draft.id}:1`).setLabel("Reconcile native crosspost").setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(`rnotes:crosspost:${draft.id}:${(await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: draft.id } })).claimToken ?? "stale"}`).setLabel("Reconcile native crosspost").setStyle(ButtonStyle.Secondary),
       )], allowedMentions: { parse: [] } });
       return;
     }
@@ -208,7 +307,7 @@ export async function handleReleaseNoteModal(interaction: ModalSubmitInteraction
     return;
   }
   if (action === "adopt") {
-    const result = await reconcileReleaseNoteDelivery({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: id, outcome: "message-found", messageId: interaction.fields.getTextInputValue("message_id") });
+    const result = await reconcileReleaseNoteDelivery({ client: interaction.client, userId: interaction.user.id, publicReleaseNoteId: id, outcome: "message-found", messageId: interaction.fields.getTextInputValue("message_id"), expectedAttemptToken: rawRevision });
     await interaction.reply({ content: `Adopted confirmed Discord source message ${result.messageId}; no new message was sent.`, allowedMentions: { parse: [] } });
   }
 }

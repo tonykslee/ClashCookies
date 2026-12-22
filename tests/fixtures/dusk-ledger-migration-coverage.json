@@ -121,7 +121,7 @@
     },
     {
       "path": "prisma/migrations/20261222200000_release_announcement_pipeline/migration.sql",
-      "sha256": "e509d1d11bee6dca541ae7ddb416eea7d9002c21ca88d32f32f636b96e40e21d"
+      "sha256": "6a202dfa01007436b5b7e6fb7a3bcf32775f3d24666466b6eb5a869b8595eb4a"
     }
   ]
 }

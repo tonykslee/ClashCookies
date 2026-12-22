@@ -64,3 +64,28 @@ CREATE UNIQUE INDEX "ReleaseNoteDiscordDelivery_messageId_key" ON "ReleaseNoteDi
 CREATE UNIQUE INDEX "ReleaseNoteDiscordDelivery_publicReleaseNoteId_channelId_key" ON "ReleaseNoteDiscordDelivery"("publicReleaseNoteId", "channelId");
 CREATE INDEX "ReleaseNoteDiscordDelivery_status_updatedAt_idx" ON "ReleaseNoteDiscordDelivery"("status", "updatedAt");
 ALTER TABLE "ReleaseNoteDiscordDelivery" ADD CONSTRAINT "ReleaseNoteDiscordDelivery_publicReleaseNoteId_fkey" FOREIGN KEY ("publicReleaseNoteId") REFERENCES "PublicReleaseNote"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+
+CREATE TYPE "ReleaseNoteOwnerNotificationStatus" AS ENUM ('PENDING', 'CLAIMED', 'SENT', 'UNKNOWN');
+ALTER TABLE "ReleaseNoteDraft"
+    ADD COLUMN "weeklyScheduleKey" TEXT,
+    ADD COLUMN "ownerNotificationStatus" "ReleaseNoteOwnerNotificationStatus" NOT NULL DEFAULT 'PENDING',
+    ADD COLUMN "ownerNotificationToken" TEXT,
+    ADD COLUMN "ownerNotifiedAt" TIMESTAMP(3);
+CREATE UNIQUE INDEX "ReleaseNoteDraft_weeklyScheduleKey_key" ON "ReleaseNoteDraft"("weeklyScheduleKey");
+
+CREATE TABLE "ReleaseNoteActivationSummary" (
+    "id" TEXT NOT NULL,
+    "activationId" TEXT NOT NULL,
+    "productionSha" VARCHAR(40) NOT NULL,
+    "verifiedAt" TIMESTAMP(3) NOT NULL,
+    "verificationEvidence" TEXT NOT NULL,
+    "summary" TEXT NOT NULL,
+    "ownerDiscordUserId" TEXT NOT NULL,
+    "weeklyDraftId" TEXT,
+    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT "ReleaseNoteActivationSummary_pkey" PRIMARY KEY ("id")
+);
+CREATE UNIQUE INDEX "ReleaseNoteActivationSummary_activationId_key" ON "ReleaseNoteActivationSummary"("activationId");
+CREATE INDEX "ReleaseNoteActivationSummary_weeklyDraftId_verifiedAt_idx" ON "ReleaseNoteActivationSummary"("weeklyDraftId", "verifiedAt");
+ALTER TABLE "ReleaseNoteActivationSummary" ADD CONSTRAINT "ReleaseNoteActivationSummary_weeklyDraftId_fkey"
+    FOREIGN KEY ("weeklyDraftId") REFERENCES "ReleaseNoteDraft"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
