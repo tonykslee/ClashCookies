@@ -159,16 +159,23 @@ describe("ACTUAL Auto-Detect Band mobile table", () => {
   const mobile = { refreshed: "refreshed <t:1:F>", imageKey: "? = unavailable / ~ = estimated reference" };
   const pngInfo = (data: Buffer) => ({ width: data.readUInt32BE(16), height: data.readUInt32BE(20) });
 
-  it("transposes all clan headers in one row, compacts weights, and hides duplicate totals and coverage", () => {
+  it("transposes all clan headers, puts players above missing weights, and separates metadata from buckets", () => {
     expect(buildCompoStateMobileTable(rows)).toEqual([
       ["Metric", "RR", "AE~", "BRAV"],
       ["Plan Wt", "7.1m", "7.15m", "7.19m"],
+      ["Players", "48", "50", "47"],
       ["Missing", "2", "0", "3"],
       ["Deferred", "1", "0", "2"],
-      ["Players", "48", "50", "47"],
+      ["", "", "", ""],
       ["TH19", "?", "1", "?"],
       ["TH18", "3", "-2", "2"],
       ["<=TH13", "-2", "5", "-1"],
+    ]);
+  });
+
+  it("uses configured clan abbreviations even when derived names conflict", () => {
+    expect(buildCompoStateMobileTable(rows, [], ["ZG", "RD", null])[0]).toEqual([
+      "Metric", "ZG", "RD~", "BRAV",
     ]);
   });
 
@@ -179,7 +186,7 @@ describe("ACTUAL Auto-Detect Band mobile table", () => {
     expect(result[0]).toEqual(["Metric", "RO", "RO2", "RO3~", "CLAN", "CLA2", "DV"]);
     expect(result[1]).toEqual(["Plan Wt", "?", "?", "?", "?", "?", "?"]);
     const uncertain = buildCompoStateMobileTable(rows, [false, true, false]);
-    expect(uncertain.slice(1).every((row) => row[2] === "?")).toBe(true);
+    expect(uncertain.slice(1).filter((row) => row[0] !== "").every((row) => row[2] === "?")).toBe(true);
   });
 
   it("renders one image with only the timestamp outside; Raw and WAR keep their existing text", () => {
@@ -206,7 +213,7 @@ describe("ACTUAL Auto-Detect Band mobile table", () => {
     expect(larger.files).toHaveLength(1);
     expect(larger.files![0]!.attachment.length).toBeLessThan(8 * 1024 * 1024);
     const table = buildCompoStateMobileTable(makeRows(59));
-    expect(table).toHaveLength(8);
+    expect(table).toHaveLength(9);
     expect(table.every((row) => row.length === 60)).toBe(true);
     expect(new Set(table[0]).size).toBe(60);
     const size = pngInfo(larger.files![0]!.attachment);
