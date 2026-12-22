@@ -4,15 +4,16 @@ import {
   ButtonStyle,
   ChatInputCommandInteraction,
   Client,
-  MessageComponentInteraction,
   EmbedBuilder,
+  MessageComponentInteraction,
 } from "discord.js";
 import { DuskLedgerEntry, DuskLedgerTransactionType } from "@prisma/client";
+import { randomUUID } from "node:crypto";
 import { logDozzle } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
-import { randomUUID } from "node:crypto";
 import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
+import { getDuskQuestProgress } from "../services/DuskEarningService";
 import {
   DuskLedgerEntryCursor,
   DuskBalanceSummary,
@@ -67,15 +68,22 @@ function formatEntry(entry: DuskLedgerEntry): string {
   return `<t:${timestamp}:d> · **${transactionLabel(entry.transactionType)} ${formatAmount(entry.amount)}** · ${reason}`;
 }
 
+function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>): string {
+  if (!progress.quest) return "Verify an account with `/link verify` to take part.";
+  const { quest, completed, reward } = progress;
+  return `${quest.title} — **${completed}/${quest.target}** · +${reward} Duskits`;
+}
+
 function buildWalletEmbed(input: {
   balance: DuskBalanceSummary;
   lifetimeEarned: number;
   recentEntries: DuskLedgerEntry[];
+  quest: Awaited<ReturnType<typeof getDuskQuestProgress>>;
 }): EmbedBuilder {
   const recentTransactions = input.recentEntries.length
     ? input.recentEntries.map(formatEntry).join("\n")
     : "No transactions yet.";
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setTitle("Duskits Wallet")
     .setDescription("Duskits — alliance reward currency.")
     .addFields(
@@ -86,6 +94,8 @@ function buildWalletEmbed(input: {
       { name: "Lifetime earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
     );
+  if (input.quest) embed.addFields({ name: "Weekly quest", value: questText(input.quest) });
+  return embed;
 }
 
 function marketEligibilityText(preview: DuskMarketPreview): string {
@@ -318,12 +328,14 @@ export const Dusk: Command = {
     await interaction.deferReply({ ephemeral: true });
 
     try {
-      const [balance, lifetimeEarned, recentEntries] = await Promise.all([
+      const [balance, lifetimeEarned, recentEntries, quest] = await Promise.all([
         duskLedgerService.getBalanceSummary(guildId, discordUserId),
         duskLedgerService.getLifetimeEarned(guildId, discordUserId),
         duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
+        // The quest line is extra; its failure must not hide the wallet.
+        getDuskQuestProgress({ guildId, discordUserId }).catch(() => null),
       ]);
-      const walletEmbed = buildWalletEmbed({ balance, lifetimeEarned, recentEntries });
+      const walletEmbed = buildWalletEmbed({ balance, lifetimeEarned, recentEntries, quest });
       const customIdPrefix = `dusk:${interaction.id}`;
 
       await interaction.editReply({
@@ -433,7 +445,7 @@ export const Dusk: Command = {
             ]);
             await button.update({
               content: "",
-              embeds: [buildWalletEmbed({ balance: summary, lifetimeEarned, recentEntries: latestEntries })],
+              embeds: [buildWalletEmbed({ balance: summary, lifetimeEarned, recentEntries: latestEntries, quest })],
               components: [
                 buildWalletRow(customIdPrefix, guildId),
               ],

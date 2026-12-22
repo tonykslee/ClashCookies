@@ -3133,6 +3133,27 @@ model DuskLedgerReversalResolution {
   @@unique([resolutionEntryId, guildId, walletId])
 }
 
+/// One /fwa base-swap publication attempt and the roster it was chosen from. Append-only Dusk evidence.
+model FwaBaseSwapPublication {
+  id             String    @id @default(cuid())
+  guildId        String
+  clanTag        String
+  warStartTime   DateTime
+  opponentTag    String
+  rosterComplete Boolean
+  rosterTags     String[]
+  warBaseTags    String[]
+  fwaBaseTags    String[]
+  baseErrorTags  String[]
+  listedUserIds  String[]
+  createdAt      DateTime  @default(now())
+  /// Null means the send was never confirmed (failed or only partly posted).
+  messageId      String?
+  postedAt       DateTime?
+
+  @@index([guildId, warStartTime])
+}
+
 /// Opaque, immutable policy provenance. It stores versioned definitions but does not activate reward rates.
 model DuskRewardPolicyVersion {
   version                String            @id @db.VarChar(64)
