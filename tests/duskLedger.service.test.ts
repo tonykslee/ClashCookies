@@ -603,13 +603,13 @@ describe("DuskLedgerService", () => {
     expect(txMock.duskLedgerEntry.create).not.toHaveBeenCalled();
   });
 
-  it("conditions every debit on the wallet having enough balance", async () => {
+  it("conditions every debit on the wallet having enough available balance", async () => {
     const service = new DuskLedgerService();
 
     await service.spend({ ...baseInput, amount: 7 });
 
     expect(txMock.duskWallet.updateMany).toHaveBeenCalledWith({
-      where: { walletId: "wallet-1", guildId: "guild-1", balance: { gte: 7 } },
+      where: { walletId: "wallet-1", guildId: "guild-1", balance: { gte: 7 }, reservedBalance: 0 },
       data: { balance: { decrement: 7 } },
     });
   });

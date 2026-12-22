@@ -102,7 +102,7 @@ describe("interactionCreate /dusk private response integration", () => {
 
   it("keeps the initial wallet and collector cleanup private", async () => {
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(12);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 12, reserved: 0, available: 12 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(20);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
     const handler = await loadInteractionHandler();
@@ -123,7 +123,7 @@ describe("interactionCreate /dusk private response integration", () => {
 
   it("keeps history updates private and scoped to the caller", async () => {
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(12);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 12, reserved: 0, available: 12 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(20);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
     vi.spyOn(duskLedgerService, "listEntryPage").mockResolvedValue({
@@ -157,12 +157,12 @@ describe("interactionCreate /dusk private response integration", () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
     const { duskMarketService } = await import("../src/services/DuskMarketService");
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(12);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 12, reserved: 0, available: 12 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(20);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
     vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
       item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
-      balance: 12,
+      balance: { balance: 12, reserved: 0, available: 12 },
       eligibility: { status: "unavailable", reason: "evidence is not available" },
     } as any);
     const handler = await loadInteractionHandler();
@@ -188,7 +188,7 @@ describe("interactionCreate /dusk private response integration", () => {
 
   it("keeps a failed wallet read private without a public-post control", async () => {
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
-    vi.spyOn(duskLedgerService, "getBalance").mockRejectedValue(new Error("db unavailable"));
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockRejectedValue(new Error("db unavailable"));
     const handler = await loadInteractionHandler();
     const { interaction } = makeDuskInteraction();
 
@@ -206,7 +206,7 @@ describe("interactionCreate /dusk private response integration", () => {
 
   it("keeps /dusk-admin audit private and outside the global post wrapper", async () => {
     const { duskLedgerService } = await import("../src/services/DuskLedgerService");
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(12);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 12, reserved: 0, available: 12 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(20);
     vi.spyOn(duskLedgerService, "listAuditEntryPage").mockResolvedValue({
       entries: [],

@@ -30,6 +30,7 @@ import {
   DuskPendingReversalResolutionResult,
   DuskSourceEventAudit,
   duskLedgerService,
+  DuskBalanceSummary,
 } from "../services/DuskLedgerService";
 import { dozzleLog } from "../helper/dozzleLogger";
 
@@ -199,7 +200,7 @@ function addEntryFields(embed: EmbedBuilder, entries: DuskAuditLedgerEntry[]): v
 
 function buildWalletEmbed(input: {
   member: AuditMember;
-  balance: number;
+  balance: DuskBalanceSummary;
   lifetimeEarned: number;
   entries: DuskAuditLedgerEntry[];
   reversalCount: number;
@@ -208,7 +209,10 @@ function buildWalletEmbed(input: {
     .setTitle("Duskits administrator audit")
     .setDescription(`Target member: ${buildMemberLabel(input.member)}`);
   addBudgetedFields(embed, [
-      { name: "Available balance", value: `${input.balance} Duskits`, inline: true },
+      { name: "Available balance", value: `${input.balance.available} Duskits`, inline: true },
+      ...(input.balance.reserved > 0
+        ? [{ name: "Held for a purchase", value: `${input.balance.reserved} Duskits`, inline: true }]
+        : []),
       { name: "Lifetime qualifying earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       {
         name: "Reversal requests",
@@ -795,7 +799,7 @@ function formatMutationError(
     ].join("\n");
   }
   if (error instanceof DuskInsufficientBalanceError) {
-    return "No wallet change was recorded: this would make the balance negative.";
+    return "No wallet change was recorded: this is more than the available balance. Duskits held for a purchase cannot be debited.";
   }
   if (error instanceof DuskLedgerAlreadyReversedError) {
     return "No wallet change was recorded: that transaction is already reversed.";
@@ -1261,7 +1265,7 @@ export const DuskAdmin: Command = {
 
     try {
       const [balance, lifetimeEarned, recentPage, reversalRequests] = await Promise.all([
-        duskLedgerService.getBalance(guildId, target.id),
+        duskLedgerService.getBalanceSummary(guildId, target.id),
         duskLedgerService.getLifetimeEarned(guildId, target.id),
         duskLedgerService.listAuditEntryPage(guildId, target.id, null, RECENT_ENTRY_LIMIT),
         duskLedgerService.listReversalRequests(guildId, target.id, 50),
