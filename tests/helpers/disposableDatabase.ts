@@ -18,7 +18,8 @@ export type DisposableDatabaseBase =
   | "fwa_war_archive_test"
   | "raid_evidence_test"
   | "base_contest_test"
-  | "dusk_rep_work_crediting_test";
+  | "dusk_rep_work_crediting_test"
+  | "dusk_market_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export class UnsafeTestDatabaseError extends Error {

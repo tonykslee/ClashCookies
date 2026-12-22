@@ -5,6 +5,8 @@ import {
   DuskLedgerReversalRequest,
   DuskReversalResolutionType,
   DuskLedgerTransactionType,
+  DuskReservationState,
+  DuskWalletReservation,
   Prisma,
 } from "@prisma/client";
 
@@ -12,7 +14,8 @@ import { prisma } from "../prisma";
 import { repWorkActivityService } from "./RepWorkActivityService";
 
 const MAX_DUSKIT_AMOUNT = 2_147_483_647;
-const SERIALIZABLE_RETRY_LIMIT = 3;
+const SERIALIZABLE_RETRY_LIMIT = 6;
+const RESERVATION_SOURCE_TYPE = "dusk-reservation";
 
 type CommonLedgerInput = {
   guildId: string;
@@ -51,6 +54,34 @@ export type DuskPendingReversalResolutionInput = {
   reason: string;
   actorDiscordUserId: string;
 };
+
+export type DuskReserveInput = Omit<CommonLedgerInput, "actorDiscordUserId" | "policyVersion"> & {
+  amount: number;
+};
+
+export type DuskReservationResolutionInput = {
+  guildId: string;
+  reservationId: string;
+  reason: string;
+};
+
+export type DuskBalanceSummary = {
+  balance: number;
+  /** Held for a purchase in progress; part of the balance but not spendable. */
+  reserved: number;
+  available: number;
+};
+
+export type DuskReservationResult = DuskBalanceSummary & {
+  reservation: DuskWalletReservation;
+  duplicate: boolean;
+};
+
+/** Runs in the same transaction as the reservation change, so a dependent record cannot diverge from it. */
+export type DuskReservationHook = (
+  tx: Prisma.TransactionClient,
+  reservation: DuskWalletReservation,
+) => Promise<void>;
 
 export type DuskLedgerAppliedResult = {
   outcome: "applied";
@@ -376,6 +407,10 @@ export class DuskLedgerReversalPendingError extends Error {
   readonly code = "DUSK_LEDGER_REVERSAL_PENDING";
 }
 
+export class DuskReservationStateError extends Error {
+  readonly code = "DUSK_RESERVATION_STATE";
+}
+
 export class DuskLedgerAmbiguousOutcomeError extends Error {
   readonly code = "DUSK_LEDGER_AMBIGUOUS_OUTCOME";
   readonly reference: DuskLedgerMutationReference;
@@ -497,6 +532,7 @@ function isDefinitelyUnappliedLedgerError(error: unknown): boolean {
     error instanceof DuskLedgerAlreadyReversedError ||
     error instanceof DuskLedgerEventAlreadyClaimedError ||
     error instanceof DuskLedgerReversalPendingError ||
+    error instanceof DuskReservationStateError ||
     error instanceof DuskLedgerAmbiguousOutcomeError
   );
 }
@@ -555,6 +591,13 @@ export class DuskLedgerService {
     return { walletId: wallet.walletId, balance: wallet.balance };
   }
 
+  /** Purpose: the opaque identity used to attribute a non-ledger action, created on first use. */
+  async ensureIdentity(discordUserId: string): Promise<string> {
+    const identityId = await this.resolveIdentityId(discordUserId, true);
+    if (!identityId) throw new DuskLedgerValidationError("The acting principal could not be resolved.");
+    return identityId;
+  }
+
   private async resolveIdentityId(discordUserId: string, create: boolean): Promise<string | null> {
     const principalId = normalizeDiscordUserId(discordUserId);
     let binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: principalId } });
@@ -610,6 +653,150 @@ export class DuskLedgerService {
       amount: -normalizeAmount(input.amount, false),
       transactionType: DuskLedgerTransactionType.SPEND,
     });
+  }
+
+  /**
+   * Purpose: hold available Duskits without spending them. No debit of any kind, including an
+   * administrator correction, can take the held amount until the hold is settled or released.
+   * Replaying the same request returns the existing hold, whatever its current state.
+   */
+  async reserve(input: DuskReserveInput, onCreate?: DuskReservationHook): Promise<DuskReservationResult> {
+    const common = normalizeCommonInput({ ...input, actorDiscordUserId: null, policyVersion: null });
+    const amount = normalizeAmount(input.amount, false);
+    const wallet = await this.ensureWallet(common.guildId, common.discordUserId);
+    return this.runSerializable(async (tx) => {
+      const existing = await tx.duskWalletReservation.findUnique({
+        where: { walletId_idempotencyKey: { walletId: wallet.walletId, idempotencyKey: common.idempotencyKey } },
+      });
+      if (existing) {
+        if (
+          existing.amount !== amount ||
+          existing.sourceEventType !== common.sourceEventType ||
+          existing.sourceEventId !== common.sourceEventId ||
+          existing.reason !== common.reason
+        ) {
+          throw new DuskLedgerIdempotencyConflictError(
+            `Idempotency key ${common.idempotencyKey} was already used for a different reservation.`,
+          );
+        }
+        return this.buildReservationResult(tx, existing, true);
+      }
+      const sourceExisting = await tx.duskWalletReservation.findUnique({
+        where: {
+          walletId_sourceEventType_sourceEventId: {
+            walletId: wallet.walletId,
+            sourceEventType: common.sourceEventType,
+            sourceEventId: common.sourceEventId,
+          },
+        },
+      });
+      if (sourceExisting) {
+        throw new DuskLedgerIdempotencyConflictError(
+          `Source event ${common.sourceEventType}:${common.sourceEventId} already has a reservation.`,
+        );
+      }
+      const current = await this.readBalanceSummary(tx, wallet.walletId);
+      if (current.available < amount) {
+        throw new DuskInsufficientBalanceError("The wallet does not have enough available Duskits to reserve.");
+      }
+      const reservation = await tx.duskWalletReservation.create({
+        data: {
+          guildId: common.guildId,
+          walletId: wallet.walletId,
+          amount,
+          sourceEventType: common.sourceEventType,
+          sourceEventId: common.sourceEventId,
+          idempotencyKey: common.idempotencyKey,
+          reason: common.reason,
+        },
+      });
+      await onCreate?.(tx, reservation);
+      return this.buildReservationResult(tx, reservation, false);
+    });
+  }
+
+  /** Purpose: turn a hold into exactly one SPEND entry, atomically. Replays return the settled hold. */
+  async settle(input: DuskReservationResolutionInput, onSettle?: DuskReservationHook): Promise<DuskReservationResult> {
+    return this.resolveReservation(input, DuskReservationState.SETTLED, onSettle);
+  }
+
+  /** Purpose: return held Duskits to the available balance without any ledger entry. Replays are no-ops. */
+  async release(input: DuskReservationResolutionInput, onRelease?: DuskReservationHook): Promise<DuskReservationResult> {
+    return this.resolveReservation(input, DuskReservationState.RELEASED, onRelease);
+  }
+
+  /** Purpose: read total, held and spendable Duskits; reading never creates a wallet. */
+  async getBalanceSummary(guildId: string, discordUserId: string): Promise<DuskBalanceSummary> {
+    const walletId = await this.findWalletId(guildId, discordUserId);
+    if (!walletId) return { balance: 0, reserved: 0, available: 0 };
+    return this.readBalanceSummary(prisma, walletId);
+  }
+
+  private async resolveReservation(
+    input: DuskReservationResolutionInput,
+    target: Exclude<DuskReservationState, "HELD">,
+    hook?: DuskReservationHook,
+  ): Promise<DuskReservationResult> {
+    const guildId = normalizeRequiredString(input.guildId, "guildId", 64);
+    const reservationId = normalizeRequiredString(input.reservationId, "reservationId", 64);
+    const reason = assertNoDirectPersonalIdentifiers(normalizeRequiredString(input.reason, "reason", 500), "reason");
+    return this.runSerializable(async (tx) => {
+      const reservation = await tx.duskWalletReservation.findUnique({ where: { id: reservationId } });
+      if (!reservation || reservation.guildId !== guildId) {
+        throw new DuskLedgerValidationError("The reservation does not belong to this guild.");
+      }
+      if (reservation.state === target) return this.buildReservationResult(tx, reservation, true);
+      if (reservation.state !== DuskReservationState.HELD) {
+        throw new DuskReservationStateError(`The reservation is already ${reservation.state.toLowerCase()}.`);
+      }
+      // Leaving HELD frees the amount first, so the spend below passes the same guard as any other debit.
+      let resolved = await tx.duskWalletReservation.update({
+        where: { id: reservation.id, state: DuskReservationState.HELD },
+        data: { state: target, resolutionReason: reason, resolvedAt: new Date() },
+      });
+      if (target === DuskReservationState.SETTLED) {
+        const spent = await this.appendInTransaction(tx, {
+          guildId,
+          discordUserId: "",
+          walletId: reservation.walletId,
+          actorIdentityId: null,
+          amount: -reservation.amount,
+          transactionType: DuskLedgerTransactionType.SPEND,
+          sourceEventType: RESERVATION_SOURCE_TYPE,
+          sourceEventId: reservation.id,
+          idempotencyKey: `${RESERVATION_SOURCE_TYPE}:${reservation.id}`,
+          policyVersion: null,
+          reason: reservation.reason,
+        });
+        if (spent.outcome !== "applied") throw new Error("A reservation settlement was not applied.");
+        resolved = await tx.duskWalletReservation.update({
+          where: { id: reservation.id },
+          data: { settlementEntryId: spent.entry.id },
+        });
+      }
+      await hook?.(tx, resolved);
+      // Prisma can report success when a deferred check rejects the COMMIT, so run them as a statement here.
+      await tx.$executeRaw`SET CONSTRAINTS ALL IMMEDIATE`;
+      return this.buildReservationResult(tx, resolved, false);
+    });
+  }
+
+  private async readBalanceSummary(tx: DuskLedgerTransaction, walletId: string): Promise<DuskBalanceSummary> {
+    const wallet = await tx.duskWallet.findUnique({
+      where: { walletId },
+      select: { balance: true, reservedBalance: true },
+    });
+    const balance = wallet?.balance ?? 0;
+    const reserved = wallet?.reservedBalance ?? 0;
+    return { balance, reserved, available: balance - reserved };
+  }
+
+  private async buildReservationResult(
+    tx: DuskLedgerTransaction,
+    reservation: DuskWalletReservation,
+    duplicate: boolean,
+  ): Promise<DuskReservationResult> {
+    return { ...(await this.readBalanceSummary(tx, reservation.walletId)), reservation, duplicate };
   }
 
   /** Purpose: append an explicitly attributed signed correction for a future authorized admin path. */
@@ -1464,12 +1651,20 @@ export class DuskLedgerService {
     }
 
     if (input.amount < 0) {
+      // Held Duskits are never spendable. The reservedBalance match makes a concurrent new hold
+      // miss rather than overdraw; the database CHECK is the final guard.
+      const { reserved } = await this.readBalanceSummary(tx, input.walletId);
       const debit = await tx.duskWallet.updateMany({
-        where: { walletId: input.walletId, guildId: input.guildId, balance: { gte: -input.amount } },
+        where: {
+          walletId: input.walletId,
+          guildId: input.guildId,
+          balance: { gte: reserved - input.amount },
+          reservedBalance: reserved,
+        },
         data: { balance: { decrement: -input.amount } },
       });
       if (debit.count !== 1) {
-        throw new DuskInsufficientBalanceError("The wallet does not have enough Duskits for this operation.");
+        throw new DuskInsufficientBalanceError("The wallet does not have enough available Duskits for this operation.");
       }
     } else {
       await tx.duskWallet.update({
@@ -1705,6 +1900,7 @@ export class DuskLedgerService {
         if (!(isPrismaErrorCode(error, "P2034") || isPrismaErrorCode(error, "P2002")) || attempt === SERIALIZABLE_RETRY_LIMIT) {
           throw error;
         }
+        await new Promise((resolve) => setTimeout(resolve, Math.floor(Math.random() * 10 * attempt)));
       }
     }
     throw new Error("Unreachable serializable transaction retry state.");

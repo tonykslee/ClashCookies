@@ -3,7 +3,8 @@ import { Dusk } from "../src/commands/Dusk";
 import { Commands } from "../src/Commands";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
-import { duskMarketService } from "../src/services/DuskMarketService";
+import { duskEntitlementService } from "../src/services/DuskEntitlementService";
+import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -57,7 +58,7 @@ afterEach(() => vi.unstubAllEnvs());
 describe("/dusk", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(0);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
     vi.spyOn(duskLedgerService, "listEntryPage").mockResolvedValue({
@@ -80,7 +81,7 @@ describe("/dusk", () => {
     await Dusk.run({} as any, interaction as any, {} as any);
 
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
-    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("guild-1", "discord-1");
+    expect(duskLedgerService.getBalanceSummary).toHaveBeenCalledWith("guild-1", "discord-1");
     expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "discord-1");
     expect(duskLedgerService.listEntries).toHaveBeenCalledWith("guild-1", "discord-1", 5);
     const response = interaction.editReply.mock.calls[0][0];
@@ -100,11 +101,11 @@ describe("/dusk", () => {
     await Dusk.run({} as any, interaction as any, {} as any);
 
     expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
-    expect(duskLedgerService.getBalance).not.toHaveBeenCalled();
+    expect(duskLedgerService.getBalanceSummary).not.toHaveBeenCalled();
   });
 
   it("uses only the caller's Discord identity and displays qualifying lifetime earnings", async () => {
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(35);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 35, reserved: 0, available: 35 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(80);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([
       makeEntry({ amount: 25 }),
@@ -114,7 +115,7 @@ describe("/dusk", () => {
 
     await Dusk.run({} as any, interaction as any, {} as any);
 
-    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("guild-1", "caller-only");
+    expect(duskLedgerService.getBalanceSummary).toHaveBeenCalledWith("guild-1", "caller-only");
     expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "caller-only");
     expect(duskLedgerService.listEntries).toHaveBeenCalledWith("guild-1", "caller-only", 5);
     expect(interaction.options.getString).not.toHaveBeenCalled();
@@ -180,7 +181,7 @@ describe("/dusk", () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");
     const preview = vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
       item: { key: "DUSKITS_PLUS_ONE", name: "Duskits +1 giveaway entry", priceDuskits: 100, roleId: "role" },
-      balance: 0,
+      balance: { balance: 0, reserved: 0, available: 0 },
       eligibility: { status: "unavailable", reason: "evidence is not available" },
     } as any);
     const { interaction, collector } = makeInteraction("caller-only");
@@ -239,8 +240,56 @@ describe("/dusk", () => {
     expect(preview).not.toHaveBeenCalled();
   });
 
+  it("confirms before buying and replays repeated confirmations as one request", async () => {
+    vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "guild-1");
+    vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "guild-1");
+    vi.stubEnv("POLLING_MODE", "active");
+    vi.stubEnv("POLLING_ENV", "prod");
+    vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
+      item: DUSK_MARKET_ITEM,
+      balance: { balance: 150, reserved: 0, available: 150 },
+      eligibility: { status: "eligible" },
+    });
+    vi.spyOn(duskEntitlementService, "findOpen").mockResolvedValue(null);
+    const purchase = vi.spyOn(duskEntitlementService, "purchase").mockResolvedValue({ status: "pending" });
+    const { interaction, collector } = makeInteraction("caller-only");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    const press = async (action: string) => {
+      const button = {
+        customId: `dusk:interaction-1:${action}`,
+        guildId: "guild-1",
+        guild: {},
+        user: { id: "caller-only" },
+        reply: vi.fn(),
+        update: vi.fn(),
+        deferUpdate: vi.fn(),
+        editReply: vi.fn(),
+      };
+      await collect(button);
+      return button;
+    };
+    const labels = (payload: any) =>
+      payload.components.flatMap((row: any) => row.toJSON().components.map((component: any) => component.label));
+
+    expect(labels((await press("market")).update.mock.calls[0][0])).toEqual(["Wallet", "Buy for 100 Duskits"]);
+    expect(labels((await press("buy")).update.mock.calls[0][0])).toEqual(["Wallet", "Confirm purchase"]);
+    expect(purchase).not.toHaveBeenCalled();
+    const confirmed = await press("confirm");
+    await press("confirm");
+    expect(confirmed.editReply.mock.calls[0][0].content).toContain("held, not spent");
+    expect(purchase).toHaveBeenCalledTimes(2);
+    expect(purchase.mock.calls[0][0].requestId).toBe(purchase.mock.calls[1][0].requestId);
+    expect(purchase.mock.calls[0][0]).toMatchObject({ guildId: "guild-1", discordUserId: "caller-only" });
+
+    purchase.mockClear();
+    vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "");
+    expect((await press("confirm")).reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(purchase).not.toHaveBeenCalled();
+  });
+
   it("shows a private failure message when the DB read fails", async () => {
-    vi.spyOn(duskLedgerService, "getBalance").mockRejectedValue(new Error("db unavailable"));
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockRejectedValue(new Error("db unavailable"));
     const { interaction } = makeInteraction();
 
     await Dusk.run({} as any, interaction as any, {} as any);

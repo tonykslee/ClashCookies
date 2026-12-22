@@ -14,6 +14,7 @@ prerequisites=(
   20260430160000_add_playerlink_trust_state
   20261112120000_add_dusk_wallet_ledger_foundation
   20261218210000_tb7_guild_local_wallets
+  20261222000000_add_dusk_reservations_and_entitlements
 )
 migration="prisma/migrations/20261219000000_add_player_link_ownership_history/migration.sql"
 scratch="$(mktemp -d)"

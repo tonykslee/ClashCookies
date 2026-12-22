@@ -106,6 +106,10 @@
     {
       "path": "prisma/migrations/20261222000000_add_base_contest_voting/migration.sql",
       "sha256": "f7d13fbd28a6e9a601ee075be78eca2e792b86cb71383e6cee45a8dc644fc2b8"
+    },
+    {
+      "path": "prisma/migrations/20261222000000_add_dusk_reservations_and_entitlements/migration.sql",
+      "sha256": "d3bc8f5ac123035985540657c25f971cee501c8b7d0aeebfed5c750655e9c4ec"
     }
   ]
 }
