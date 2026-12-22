@@ -16,10 +16,11 @@ const db = vi.hoisted(() => {
   const transferPreference = { findMany: vi.fn(), deleteMany: vi.fn(), upsert: vi.fn(), updateMany: vi.fn() };
   return {
     transferPreference,
+    queryRaw: vi.fn(),
     playerLink: { findMany: vi.fn() },
     trackedClanRep: { findMany: vi.fn() },
     syncClanMemberSnapshot: { groupBy: vi.fn(), findMany: vi.fn() },
-    $transaction: vi.fn(async (work: (tx: unknown) => unknown) => work({ transferPreference })),
+    $transaction: vi.fn(),
   };
 });
 const evidence = vi.hoisted(() => ({
@@ -105,6 +106,10 @@ beforeEach(() => {
   db.transferPreference.findMany.mockReset().mockResolvedValue([preference(MINE, ME), preference(THEIRS, THEM)]);
   db.transferPreference.deleteMany.mockReset();
   db.transferPreference.upsert.mockReset();
+  db.queryRaw.mockReset().mockResolvedValue([{ playerTag: MINE }]);
+  db.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) =>
+    work({ transferPreference: db.transferPreference, $queryRaw: db.queryRaw }),
+  );
   db.transferPreference.updateMany.mockReset();
   db.playerLink.findMany.mockReset().mockResolvedValue([link(MINE, ME), link(THEIRS, THEM)]);
   db.trackedClanRep.findMany.mockReset().mockResolvedValue([]);
@@ -156,20 +161,56 @@ describe("transfer preview", () => {
     expect(preview.offers).toEqual([]);
   });
 
+  const LATEST = new Date("2026-12-22T00:00:00Z");
+  const EARLIER = new Date("2026-12-20T00:00:00Z");
+  const seen = (playerTag: string, clanTag: string, ...times: Date[]) =>
+    times.map((syncTime) => ({ playerTag, clanTag, syncTime }));
+  const theirStays = seen(THEIRS, CLAN_B, LATEST, EARLIER);
+
   it("requires two recent sync boundaries in the current clan once the server has them", async () => {
-    const boundaries = [{ syncTime: new Date("2026-12-22T00:00:00Z") }, { syncTime: new Date("2026-12-20T00:00:00Z") }];
-    db.syncClanMemberSnapshot.groupBy.mockResolvedValue(boundaries);
-    const stays = (playerTag: string, clanTag: string, times: number) => Array(times).fill({ playerTag, clanTag });
-    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...stays(MINE, CLAN_A, 1), ...stays(THEIRS, CLAN_B, 2)]);
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: LATEST }, { syncTime: EARLIER }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...seen(MINE, CLAN_A, LATEST), ...theirStays]);
 
     const moved = await service().getPreview(GUILD, ME);
     expect(moved.accounts[0]!.blockers).toEqual(["recently_moved"]);
     expect(moved.offers).toEqual([]);
 
-    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...stays(MINE, CLAN_A, 2), ...stays(THEIRS, CLAN_B, 2)]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...seen(MINE, CLAN_A, LATEST, EARLIER), ...theirStays]);
     const stayed = await service().getPreview(GUILD, ME);
     expect(stayed.accounts[0]).toMatchObject({ blockers: [], residenceProven: true });
     expect(stayed.offers).toHaveLength(1);
+  });
+
+  it("counts one boundary once, however many rows it has", async () => {
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: LATEST }, { syncTime: EARLIER }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...seen(MINE, CLAN_A, LATEST, LATEST), ...theirStays]);
+
+    expect((await service().getPreview(GUILD, ME)).accounts[0]!.blockers).toEqual(["recently_moved"]);
+  });
+
+  it("leaves residence unproven when a sync lists the account in two clans", async () => {
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: LATEST }, { syncTime: EARLIER }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([
+      ...seen(MINE, CLAN_A, LATEST, EARLIER),
+      ...seen(MINE, CLAN_B, EARLIER),
+      ...theirStays,
+    ]);
+
+    expect((await service().getPreview(GUILD, ME)).accounts[0]).toMatchObject({ blockers: [], residenceProven: false });
+  });
+
+  it("still blocks a move shown by the unambiguous boundary beside a conflicting one", async () => {
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: LATEST }, { syncTime: EARLIER }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([
+      ...seen(MINE, CLAN_A, LATEST),
+      ...seen(MINE, CLAN_B, LATEST, EARLIER),
+      ...theirStays,
+    ]);
+
+    expect((await service().getPreview(GUILD, ME)).accounts[0]).toMatchObject({
+      blockers: ["recently_moved"],
+      residenceProven: false,
+    });
   });
 
   it("ignores a preference left by an account's previous owner", async () => {

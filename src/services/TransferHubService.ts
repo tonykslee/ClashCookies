@@ -3,6 +3,7 @@
  * member's own preferences. Nothing is assigned, moved or credited, and membership evidence (sync boundaries, Home,
  * fillers) is read for the asking server only.
  */
+import { Prisma } from "@prisma/client";
 import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
@@ -60,7 +61,10 @@ export type TransferAccountView = {
   clanTag: string | null;
   homeClanTag: string | null;
   blockers: TransferBlocker[];
-  /** False while the server lacks two recent sync boundaries, so staying in the clan cannot be shown. */
+  /**
+   * False unless each of the server's two latest recent sync boundaries places the account in at most one clan
+   * and both exist, so staying in the clan can be judged.
+   */
   residenceProven: boolean;
 };
 
@@ -131,16 +135,23 @@ export class TransferHubService {
     return { ...panel, status: "ok", offers, names };
   }
 
-  /** Purpose: replace which of the member's own linked accounts are opted in on this server. */
+  /**
+   * Purpose: replace which of the member's own linked accounts are opted in on this server. Ownership is read
+   * under a row lock in the writing transaction, so a relink or unlink either finishes first and excludes the
+   * account, or waits until this write has committed.
+   */
   async setOptedInAccounts(guildId: string, discordUserId: string, playerTags: readonly string[]): Promise<void> {
     this.requireScope(guildId);
-    const owned = new Set(
-      (await getPlayerLinksForDiscordUserWithTrust({ discordUserId })).map((link) => normalizePlayerTag(link.playerTag)),
-    );
-    const selected = [...new Set(playerTags.map((tag) => normalizePlayerTag(tag)))]
-      .filter((tag) => owned.has(tag))
-      .slice(0, MAX_TRANSFER_ACCOUNTS);
+    const requested = [...new Set(playerTags.map((tag) => normalizePlayerTag(tag)).filter(Boolean))];
     await prisma.$transaction(async (tx) => {
+      const owned = requested.length
+        ? await tx.$queryRaw<Array<{ playerTag: string }>>`
+            SELECT "playerTag" FROM "PlayerLink"
+            WHERE "discordUserId" = ${discordUserId} AND "playerTag" IN (${Prisma.join(requested)})
+            ORDER BY "playerTag"
+            FOR SHARE`
+        : [];
+      const selected = owned.map((link) => link.playerTag).slice(0, MAX_TRANSFER_ACCOUNTS);
       const current = await tx.transferPreference.findMany({ where: { guildId, discordUserId } });
       const destinationClanTags = current[0]?.destinationClanTags ?? [];
       await tx.transferPreference.deleteMany({ where: { guildId, discordUserId, playerTag: { notIn: selected } } });
@@ -250,17 +261,17 @@ export class TransferHubService {
         take: RESIDENCE_BOUNDARIES,
       }),
     ]);
-    const residenceProven = boundaries.length === RESIDENCE_BOUNDARIES;
-    const stays = residenceProven
+    const enoughBoundaries = boundaries.length === RESIDENCE_BOUNDARIES;
+    const stays = enoughBoundaries
       ? await prisma.syncClanMemberSnapshot.findMany({
           where: { guildId, playerTag: { in: tags }, syncTime: { in: boundaries.map((row) => row.syncTime) } },
-          select: { playerTag: true, clanTag: true },
+          select: { playerTag: true, clanTag: true, syncTime: true },
         })
       : [];
-    const stayCount = new Map<string, number>();
+    const clansAtBoundary = new Map<string, Set<string>>();
     for (const row of stays) {
-      const key = `${normalizePlayerTag(row.playerTag)}|${normalizeClanTag(row.clanTag)}`;
-      stayCount.set(key, (stayCount.get(key) ?? 0) + 1);
+      const key = `${normalizePlayerTag(row.playerTag)}|${row.syncTime.getTime()}`;
+      clansAtBoundary.set(key, (clansAtBoundary.get(key) ?? new Set()).add(normalizeClanTag(row.clanTag)));
     }
 
     const linkByTag = new Map(links.map((link) => [normalizePlayerTag(link.playerTag), link]));
@@ -280,11 +291,18 @@ export class TransferHubService {
       const current = placed.get(playerTag);
       const clan = current ? clanByTag.get(current.clanTag) : undefined;
       const blockers: TransferBlocker[] = [];
+      // A boundary listing the account in more than one clan says nothing about where it was.
+      const sightings = enoughBoundaries
+        ? boundaries.map((row) => clansAtBoundary.get(`${playerTag}|${row.syncTime.getTime()}`) ?? new Set<string>())
+        : [];
+      const residenceProven = enoughBoundaries && sightings.every((clanTags) => clanTags.size <= 1);
       if (!isTokenOwnershipProof(link)) blockers.push("ownership_unverified");
       if (!current || !clan) blockers.push("not_in_scope_clan");
       else {
         if (repTags.has(playerTag) || !isStaffPlacementCandidateRole(current.member.role)) blockers.push("leadership_account");
-        if (residenceProven && (stayCount.get(`${playerTag}|${current.clanTag}`) ?? 0) < RESIDENCE_BOUNDARIES) {
+        const seenElsewhere = sightings.some((clanTags) => clanTags.size === 1 && !clanTags.has(current.clanTag));
+        const seenHere = sightings.filter((clanTags) => clanTags.size === 1 && clanTags.has(current.clanTag)).length;
+        if (seenElsewhere || (residenceProven && seenHere < RESIDENCE_BOUNDARIES)) {
           blockers.push("recently_moved");
         }
         if (clan.members.find((member) => member.playerTag === playerTag)?.weight == null) blockers.push("unknown_weight");
