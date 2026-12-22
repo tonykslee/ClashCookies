@@ -1917,6 +1917,151 @@
           }
         ]
       }
+    },
+    "/api/v1/fwa/wars": {
+      "get": {
+        "operationId": "listHistoricalFwaWars",
+        "summary": "List completed historical FWA wars",
+        "description": "Private server-to-server audit route. Returns exact authorized canonical ended FWA history newest-first, with stable war ID tie-breaker. Follow cursors for the full retained archive, not only ten records. No live upstream reads. Inactive without its dedicated credential and explicit guild allowlist; not currently routed by public ingress.",
+        "parameters": [
+          {
+            "name": "clanTag",
+            "in": "query",
+            "description": "Optional own-clan filter; # is optional and must be percent encoded when supplied.",
+            "schema": {
+              "type": "string",
+              "maxLength": 16
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 25
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Continuation from the same clan filter.",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Persisted historical archive evidence",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FwaArchiveWarPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          }
+        },
+        "security": [
+          {
+            "fwaArchiveReadKey": []
+          }
+        ]
+      }
+    },
+    "/api/v1/fwa/wars/{warId}/roster": {
+      "get": {
+        "operationId": "readHistoricalFwaWarRoster",
+        "summary": "Read a completed FWA war roster",
+        "description": "One authorized own-clan archived roster, not the current roster. Roster fields are present only if the authorized archived roster is proven complete for the exact war; otherwise players and size are null. Unknown and out-of-scope war IDs both return 404. No live upstream reads. Not currently routed by public ingress.",
+        "parameters": [
+          {
+            "name": "warId",
+            "in": "path",
+            "required": true,
+            "description": "Canonical archive ID from the list, not a game or Discord ID.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,9}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Persisted historical archive evidence",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FwaArchiveWarRoster"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "504": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "security": [
+          {
+            "fwaArchiveReadKey": []
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1953,6 +2098,11 @@
         "type": "http",
         "scheme": "bearer",
         "description": "Dedicated revocable read credential accepted only for the blacklist registry snapshot route. Keep it in private Tampermonkey runtime storage; never expose it to the page DOM, page JavaScript, page storage, or userscript source. It is not a general Dusk API or member credential."
+      },
+      "fwaArchiveReadKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated server-only credential for the two private historical FWA archive routes. Access is restricted to the explicitly configured authorized guild sources."
       }
     },
     "headers": {
@@ -4264,6 +4414,263 @@
               "confirmed_war",
               "manual_or_bulk",
               "other"
+            ]
+          }
+        }
+      },
+      "FwaArchiveWar": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "warId",
+          "clan",
+          "opponent",
+          "battleStartedAt",
+          "endedAt",
+          "result",
+          "score"
+        ],
+        "properties": {
+          "warId": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,9}$"
+          },
+          "clan": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tag",
+              "name"
+            ],
+            "properties": {
+              "tag": {
+                "type": "string",
+                "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 80
+              }
+            }
+          },
+          "opponent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "tag",
+              "name"
+            ],
+            "properties": {
+              "tag": {
+                "type": "string",
+                "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 80
+              }
+            }
+          },
+          "battleStartedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "result": {
+            "enum": [
+              "win",
+              "loss",
+              "draw",
+              null
+            ]
+          },
+          "score": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "clanStars",
+              "opponentStars",
+              "clanDestruction",
+              "opponentDestruction"
+            ],
+            "properties": {
+              "clanStars": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 150
+              },
+              "opponentStars": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 150
+              },
+              "clanDestruction": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              },
+              "opponentDestruction": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "minimum": 0,
+                "maximum": 100
+              }
+            }
+          }
+        }
+      },
+      "FwaArchiveWarPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "wars",
+          "nextCursor"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "wars": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "$ref": "#/components/schemas/FwaArchiveWar"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 512
+          }
+        }
+      },
+      "FwaArchiveWarRoster": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "apiVersion",
+          "war",
+          "roster"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "war": {
+            "$ref": "#/components/schemas/FwaArchiveWar"
+          },
+          "roster": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "status",
+                  "size",
+                  "players"
+                ],
+                "properties": {
+                  "status": {
+                    "const": "complete"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  },
+                  "players": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "tag",
+                        "name",
+                        "mapPosition",
+                        "townHall"
+                      ],
+                      "properties": {
+                        "tag": {
+                          "type": "string",
+                          "pattern": "^#[PYLQGRJCUV0289]{4,15}$"
+                        },
+                        "name": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "maxLength": 80
+                        },
+                        "mapPosition": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 1,
+                          "maximum": 50
+                        },
+                        "townHall": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ],
+                          "minimum": 1,
+                          "maximum": 99
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "status",
+                  "size",
+                  "players"
+                ],
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "unavailable",
+                      "incomplete",
+                      "ambiguous"
+                    ]
+                  },
+                  "size": {
+                    "type": "null"
+                  },
+                  "players": {
+                    "type": "null"
+                  }
+                }
+              }
             ]
           }
         }

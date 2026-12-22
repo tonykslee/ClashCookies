@@ -184,7 +184,8 @@ function sameTagSet(left: string[], right: string[]): boolean {
   );
 }
 
-function completeArchiveParticipantsForIdentity(input: {
+/** Purpose: verify the canonical archived own-clan roster against an exact war identity. */
+export function completeArchiveParticipantsForIdentity(input: {
   payload: unknown;
   warId: number;
   clanTag: string;

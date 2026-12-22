@@ -144,7 +144,7 @@ FB-028 off-host runtime compilation and the immutable production release path ar
 - [Command Access and Permissions](docs/permissions.md)
 - [Deployment and Install Links](docs/deployment.md)
 - [Observability](docs/observability.md)
-- [Dusk REST API](docs/api/README.md) for the command directory, FWA layouts and protected Rising Dawn member context
+- [Dusk REST API](docs/api/README.md) for the command directory, FWA layouts and protected Rising Dawn member context. See [historical FWA archive coverage](docs/api/fwa-war-archive.md) for the private audit reads.
 - [FB-028B-3d-2 immutable runtime lifecycle](docs/diagnostics/fb-028b-3d-2-immutable-runtime-lifecycle.md)
 
 ## Native Tickets (in progress)
