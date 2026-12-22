@@ -20,12 +20,13 @@ import {
   ContestExport,
   ResultsPreview,
 } from "../services/BaseContestResultsService";
+import { formatScore } from "../services/BaseContestRanking";
 import { createDiscordBaseContestResultsGateway } from "../services/BaseContestDiscordGateway";
 
 export const BASE_CONTEST_PUBLISH_PREFIX = "base-contest:pub:";
 const NO_MENTIONS = { parse: [] as never[] };
 
-export type ResultsCommandService = Pick<BaseContestResultsService, "setTiebreak" | "preview" | "exportEntries">;
+export type ResultsCommandService = Pick<BaseContestResultsService, "setTiebreak" | "preview" | "exportEntries" | "reconcile">;
 export type ResultsComponentService = Pick<BaseContestResultsService, "publish">;
 
 export function createResultsService(client: Client): BaseContestResultsService {
@@ -51,6 +52,19 @@ export function RESULTS_SUBCOMMAND_OPTIONS<T extends object>(option: T) {
       options: [
         { name: "channel", description: "Results channel (remembered)", type: ApplicationCommandOptionType.Channel, required: false, channel_types: [ChannelType.GuildText, ChannelType.GuildAnnouncement] },
         { name: "places", description: `Places to announce (default ${BASE_CONTEST_DEFAULT_RESULT_PLACES})`, type: ApplicationCommandOptionType.Integer, required: false, min_value: 1, max_value: BASE_CONTEST_MAX_RESULT_PLACES },
+        option,
+      ],
+    },
+    {
+      name: "reconcile",
+      description: "Settle an unconfirmed results post (administrators)",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        {
+          name: "action", description: "Adopt the existing message, or discard the attempt", type: ApplicationCommandOptionType.String, required: true,
+          choices: [{ name: "adopt", value: "adopt" }, { name: "discard", value: "discard" }],
+        },
+        { name: "message", description: "For adopt: link or id of the posted results", type: ApplicationCommandOptionType.String, required: false },
         option,
       ],
     },
@@ -83,29 +97,38 @@ function messageLink(event: { guildId: string; resultsChannelId: string | null; 
 export function renderResultsPreview(preview: ResultsPreview) {
   const plain = (content: string) => ({ content, components: [], allowedMentions: NO_MENTIONS });
   if (preview.state === "published") return plain(`These results are already published: ${messageLink(preview.event)}`);
+  if (preview.state === "blocked") {
+    const list = (numbers: number[]) =>
+      `${numbers.slice(0, 40).map((n) => `#${n}`).join(", ")}${numbers.length > 40 ? ` and ${numbers.length - 40} more` : ""}`;
+    return plain([
+      "Results cannot be published yet.",
+      ...(preview.unaudited.length ? [`Not audited (\`/base-contest audit\`): ${list(preview.unaudited)}`] : []),
+      ...(preview.unsynced.length ? [`Forum post missing or out of date (\`/base-contest resolve\`): ${list(preview.unsynced)}`] : []),
+    ].join("\n"));
+  }
   if (preview.state === "ties") {
     const lines = preview.ties.slice(0, 10).map((tie) => {
       const shown = tie.sequences.slice(0, 20);
       const more = tie.sequences.length > shown.length ? ` and ${tie.sequences.length - shown.length} more` : "";
-      return `• ${tie.votes} ${tie.votes === 1 ? "vote" : "votes"}: ${shown.map((n) => `#${n}`).join(", ")}${more}`;
+      return `• adjusted ${formatScore(tie.quarters)}, errors ${tie.errors}: ${shown.map((n) => `#${n}`).join(", ")}${more}`;
     });
     return plain(["Order these ties first with `/base-contest tiebreak order:<best first>`:", ...lines].join("\n"));
   }
-  const notes = [
-    `Preview only. Publishing posts this once in <#${preview.event.resultsChannelId}> and cannot be edited here.`,
-    ...(preview.state === "pending" ? ["⚠️ An earlier publish was not confirmed. Publishing again first looks for that message."] : []),
-    ...(preview.unsynced.length
-      ? [`⚠️ ${preview.unsynced.length} forum ${preview.unsynced.length === 1 ? "post is" : "posts are"} out of date; check with \`/base-contest results\`.`]
-      : []),
-  ];
+  const pending = preview.state === "pending";
+  const notes = pending
+    ? [
+      `⚠️ An earlier publish to <#${preview.event.resultsChannelId}> was not confirmed. The button only looks for that message; it never sends again.`,
+      "If it is not there, use `/base-contest reconcile action:discard`, then publish again.",
+    ]
+    : [`Preview only. Publishing posts the first box once in <#${preview.event.resultsChannelId}> and cannot be edited here. The second box stays private.`];
   return {
     content: notes.join("\n"),
     // The message itself is shown as an embed so it keeps its full length beside the notes.
-    embeds: [{ description: preview.content }],
+    embeds: [{ description: preview.content }, { title: "Standings (private)", description: preview.standings }],
     components: [new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
         .setCustomId(`${BASE_CONTEST_PUBLISH_PREFIX}${preview.event.id}:${preview.digest}`)
-        .setLabel("Publish results")
+        .setLabel(pending ? "Look for the post" : "Publish results")
         .setStyle(ButtonStyle.Danger),
     )],
     allowedMentions: NO_MENTIONS,
@@ -139,7 +162,7 @@ export function renderExport(result: ContestExport) {
 
 /** Purpose: serve tiebreak, publish preview and export; the caller has already gated and deferred privately. */
 export async function runResultsSubcommand(
-  sub: "tiebreak" | "publish" | "export",
+  sub: "tiebreak" | "publish" | "reconcile" | "export",
   interaction: ChatInputCommandInteraction,
   service: ResultsCommandService,
 ): Promise<void> {
@@ -165,6 +188,21 @@ export async function runResultsSubcommand(
       places: interaction.options.getInteger("places", false),
     });
     await interaction.editReply(renderResultsPreview(preview));
+    return;
+  }
+  if (sub === "reconcile") {
+    const { event, outcome } = await service.reconcile({
+      guildId,
+      contestName,
+      action: interaction.options.getString("action", true) === "adopt" ? "adopt" : "discard",
+      message: interaction.options.getString("message", false),
+    });
+    await interaction.editReply({
+      content: outcome === "discarded"
+        ? "Discarded the unconfirmed attempt. Run `/base-contest publish` to preview and publish again."
+        : `${outcome === "published" ? "Recorded as published" : "Already published"}: ${messageLink(event)}`,
+      allowedMentions: NO_MENTIONS,
+    });
     return;
   }
   await interaction.editReply(renderExport(

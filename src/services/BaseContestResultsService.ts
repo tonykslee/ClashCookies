@@ -11,7 +11,7 @@ import {
   lockContestEvent,
 } from "./BaseContestService";
 import { votingPhase } from "./BaseContestVotingService";
-import { rankContestEntries, RankedEntry } from "./BaseContestRanking";
+import { auditedErrors, formatScore, rankContestEntries, RankedEntry } from "./BaseContestRanking";
 
 export const BASE_CONTEST_DEFAULT_RESULT_PLACES = 3;
 export const BASE_CONTEST_MAX_RESULT_PLACES = 10;
@@ -32,6 +32,8 @@ export interface BaseContestResultsGateway {
    * when it could not search completely. Null means definitely none (including a deleted channel).
    */
   findResults(input: { channelId: string; content: string; since: Date }): Promise<{ messageId: string } | null>;
+  /** True only for a bot message in this channel with exactly this content; throws when it cannot be read. */
+  verifyResults(input: { channelId: string; messageId: string; content: string }): Promise<boolean>;
   deleteResults(input: { channelId: string; messageId: string }): Promise<void>;
   /** The current bytes of an entry's forum screenshot, or null when the post or attachment no longer exists. */
   readScreenshot(input: { threadId: string; starterMessageId: string }): Promise<Buffer | null>;
@@ -39,14 +41,15 @@ export interface BaseContestResultsGateway {
 
 export type ResultsPreview =
   | { state: "published"; event: BaseContestEvent }
-  | { state: "ties"; event: BaseContestEvent; ties: Array<{ votes: number; sequences: number[] }> }
+  | { state: "blocked"; event: BaseContestEvent; unsynced: number[]; unaudited: number[] }
+  | { state: "ties"; event: BaseContestEvent; ties: Array<{ quarters: number; errors: number; sequences: number[] }> }
   | {
     state: "ready" | "pending";
     event: BaseContestEvent;
     content: string;
     digest: string;
-    /** Entries whose forum post lags the accepted content; titles in the results come from the accepted content. */
-    unsynced: number[];
+    /** Private to organizers: raw votes, errors and adjusted score of every entry. */
+    standings: string;
   };
 
 export type ExportedEntry = {
@@ -80,11 +83,26 @@ export type BaseContestResultsServiceOptions = {
 
 type ResultEntry = Pick<
   BaseContestEntry,
-  "id" | "sequence" | "title" | "townHall" | "threadId" | "ownerDiscordUserId" | "tiebreakOrder" | "version" | "syncedVersion"
-> & { votes: number };
+  "id" | "sequence" | "title" | "townHall" | "threadId" | "ownerDiscordUserId" | "tiebreakOrder"
+> & { votes: number; errors: number | null };
+
+/** One embed description; a longer table is cut and says how many lines are missing. */
+const STANDINGS_LIMIT = 3500;
 
 const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 20);
-const resultsDigest = (channelId: string, content: string): string => shortHash(`${channelId}\n${content}`);
+const resultsDigest = (channelId: string, content: string, standings: string): string =>
+  shortHash(`${channelId}\n${content}\n${standings}`);
+
+export function renderStandings(ranked: ReadonlyArray<RankedEntry<ResultEntry>>): string {
+  const lines = ranked.map((entry) =>
+    `${entry.disqualified ? "DQ" : `${entry.rank}.`} #${entry.sequence} · votes ${entry.votes} · errors ${entry.errors ?? "?"} · adjusted ${entry.disqualified ? "disqualified" : formatScore(entry.quarters)}`);
+  let text = "";
+  for (const [index, line] of lines.entries()) {
+    if (text.length + line.length > STANDINGS_LIMIT) return `${text}\n…and ${lines.length - index} more.`;
+    text += `${index ? "\n" : ""}${line}`;
+  }
+  return text;
+}
 
 /** Purpose: the exact public message; it must fit one Discord message with the longest titles and most places. */
 export function renderPublicResults(
@@ -98,7 +116,8 @@ export function renderPublicResults(
       const chars = [...entry.title];
       const title = chars.length > 40 ? `${chars.slice(0, 39).join("")}…` : entry.title;
       const link = entry.threadId ? ` · <#${entry.threadId}>` : "";
-      return `**${entry.rank}.** ${escapeMarkdown(title)} (#${entry.sequence}, TH${entry.townHall}) by <@${entry.ownerDiscordUserId}> · ${entry.votes} ${entry.votes === 1 ? "vote" : "votes"}${link}`;
+      const score = formatScore(entry.quarters);
+      return `**${entry.rank}.** ${escapeMarkdown(title)} (#${entry.sequence}, TH${entry.townHall}) by <@${entry.ownerDiscordUserId}> · ${score} ${score === "1" ? "point" : "points"}${link}`;
     }),
   ].join("\n");
 }
@@ -161,14 +180,20 @@ export class BaseContestResultsService {
         throw new BaseContestError("RESULTS_LOCKED", "Results are published or being published; the order is final.");
       }
       const entries = await this.readEntries(tx, locked.id);
-      const chosen = input.sequences.map((sequence) => entries.find((entry) => entry.sequence === sequence));
-      const votes = chosen[0]?.votes;
-      const group = entries.filter((entry) => entry.votes === votes);
+      if (entries.some((entry) => entry.errors === null)) {
+        throw new BaseContestError("AUDIT_INCOMPLETE", "Finish every audit first; audits decide which entries are tied.");
+      }
+      const ranked = rankContestEntries(entries);
+      const chosen = input.sequences.map((sequence) => ranked.find((entry) => entry.sequence === sequence));
+      const first = chosen[0];
+      const same = (entry: RankedEntry<ResultEntry>) =>
+        !entry.disqualified && entry.quarters === first?.quarters && entry.errors === first?.errors;
+      const group = ranked.filter(same);
       if (
         group.length < 2
         || chosen.length !== group.length
         || new Set(input.sequences).size !== group.length
-        || chosen.some((entry) => !entry || entry.votes !== votes)
+        || chosen.some((entry) => !entry || !same(entry))
       ) {
         throw new BaseContestError(
           "INVALID_TIEBREAK",
@@ -178,7 +203,9 @@ export class BaseContestResultsService {
       for (const [index, entry] of chosen.entries()) {
         await tx.baseContestEntry.update({ where: { id: entry!.id }, data: { tiebreakOrder: index + 1 } });
       }
-      const rank = 1 + entries.filter((entry) => entry.votes > votes!).length;
+      // Where the group starts, whatever order it had before.
+      const rank = rankContestEntries(entries.map((entry) => ({ ...entry, tiebreakOrder: null })))
+        .find((entry) => entry.sequence === first!.sequence)!.rank;
       return { event: locked, places: input.sequences.map((sequence, index) => ({ sequence, rank: rank + index })) };
     });
   }
@@ -223,8 +250,8 @@ export class BaseContestResultsService {
   }
 
   /**
-   * Purpose: post the previewed message once. The content is committed before sending, an unconfirmed send is looked
-   * for in the channel before anything is sent again, and a published contest is never posted a second time.
+   * Purpose: post the previewed message once. The content is committed before the only send. An attempt that was not
+   * confirmed is never sent again from here: an existing message is adopted, otherwise the organizer reconciles.
    */
   async publish(input: { guildId: string; eventId: string; digest: string; actorUserId: string }): Promise<{
     event: BaseContestEvent;
@@ -233,14 +260,14 @@ export class BaseContestResultsService {
     const token = randomUUID();
     const claim = await this.prisma.$transaction(async (tx) => {
       const event = await this.lockClosed(tx, input.guildId, input.eventId);
-      if (event.resultsPublishedAt) return { event, done: true as const };
+      if (event.resultsPublishedAt) return { event, step: "done" as const };
       const preview = await this.describe(tx, event);
       if ((preview.state !== "ready" && preview.state !== "pending") || preview.digest !== input.digest) {
         throw new BaseContestError("RESULTS_CHANGED", "The results changed since that preview. Run the preview again.");
       }
-      const resumed = preview.state === "pending";
-      if (resumed && event.resultsClaimToken && event.resultsClaimedAt!.getTime() >= this.now().getTime() - this.claimTtlMs) {
-        throw new BaseContestError("RESULTS_PENDING", "The results are being posted. Try again in two minutes.");
+      if (preview.state === "pending") {
+        this.assertNotInFlight(event);
+        return { event, step: "find" as const };
       }
       const claimed = await tx.baseContestEvent.update({
         where: { id: event.id },
@@ -248,34 +275,29 @@ export class BaseContestResultsService {
           resultsContent: preview.content,
           resultsClaimToken: token,
           resultsClaimedAt: this.now(),
-          resultsAttemptedAt: event.resultsAttemptedAt ?? this.now(),
+          resultsAttemptedAt: this.now(),
           resultsPublishedByDiscordUserId: input.actorUserId,
         },
       });
-      return { event: claimed, done: false as const, resumed };
+      return { event: claimed, step: "send" as const };
     });
-    if (claim.done) return { event: claim.event, outcome: "already-published" };
+    if (claim.step === "done") return { event: claim.event, outcome: "already-published" };
 
-    const { event, resumed } = claim;
+    const { event } = claim;
     const channelId = event.resultsChannelId!;
     const content = event.resultsContent!;
     const search = () => this.gateway.findResults({ channelId, content, since: event.resultsAttemptedAt! });
-    const unknown = () => new BaseContestError(
-      "RESULTS_PENDING",
-      `Discord did not confirm the post. Check <#${channelId}>, then preview and publish again in two minutes; it will not be posted twice.`,
+    const unconfirmed = () => new BaseContestError(
+      "RESULTS_UNCONFIRMED",
+      `The post is unconfirmed and will not be sent again automatically. Check <#${channelId}>. If the message is there, run \`/base-contest reconcile action:adopt message:<link>\`; if it is not, run \`/base-contest reconcile action:discard\` and publish again.`,
     );
-    if (resumed) {
-      let found: { messageId: string } | null;
-      try {
-        found = await search();
-      } catch {
-        throw unknown();
-      }
-      if (found) return this.recordPublished(event, content, found.messageId);
+    if (claim.step === "find") {
+      const found = await search().catch(() => null);
+      if (!found) throw unconfirmed();
+      return this.recordPublished(event, content, found.messageId);
     }
     const problem = await this.gateway.checkResultsChannel(input.guildId, channelId);
     if (problem) {
-      // Either nothing was ever sent or the search above proved it absent, so the attempt can be discarded.
       await this.discardAttempt(event.id, token);
       throw new BaseContestError("RESULTS_CHANNEL", problem);
     }
@@ -288,11 +310,69 @@ export class BaseContestResultsService {
         throw new BaseContestError("RESULTS_CHANNEL", "Discord refused the results post. Check the channel permissions and preview again.");
       }
       const found = await search().catch(() => null);
-      // The claim is kept: a request still in flight must have time to land before anyone sends again.
-      if (!found) throw unknown();
+      if (!found) throw unconfirmed();
       sent = found;
     }
     return this.recordPublished(event, content, sent.messageId);
+  }
+
+  /**
+   * Purpose: the organizer's decision on an unconfirmed attempt. `adopt` records a verified existing message;
+   * `discard` states that none exists and returns to the preview. Neither sends anything.
+   */
+  async reconcile(input: {
+    guildId: string;
+    contestName?: string | null;
+    action: "adopt" | "discard";
+    /** For `adopt`: the message id or link. */
+    message?: string | null;
+  }): Promise<{ event: BaseContestEvent; outcome: "published" | "already-published" | "discarded" }> {
+    const { id } = await this.resolveResultsEvent(input.guildId, input.contestName);
+    const event = await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockClosed(tx, input.guildId, id);
+      if (!locked.resultsPublishedAt) {
+        if (!locked.resultsContent) {
+          throw new BaseContestError("RESULTS_CHANGED", "There is no unconfirmed publish to reconcile.");
+        }
+        this.assertNotInFlight(locked);
+      }
+      return locked;
+    });
+    if (event.resultsPublishedAt) return { event, outcome: "already-published" };
+    const channelId = event.resultsChannelId!;
+    const content = event.resultsContent!;
+    if (input.action === "adopt") {
+      const messageId = this.parseMessage(input.message, event);
+      let verified: boolean;
+      try {
+        verified = await this.gateway.verifyResults({ channelId, messageId, content });
+      } catch {
+        throw new BaseContestError("RESULTS_UNCONFIRMED", "That message could not be read. Check the bot's access and try again.");
+      }
+      if (!verified) {
+        throw new BaseContestError("RESULTS_UNCONFIRMED", "That is not this contest's results message from this bot.");
+      }
+      return this.recordPublished(event, content, messageId);
+    }
+    const found = await this.gateway.findResults({ channelId, content, since: event.resultsAttemptedAt! }).catch(() => null);
+    if (found) return this.recordPublished(event, content, found.messageId);
+    await this.discardAttempt(event.id, event.resultsClaimToken!);
+    return { event, outcome: "discarded" };
+  }
+
+  /** Purpose: while the sending claim is fresh, the send may still be running. */
+  private assertNotInFlight(event: BaseContestEvent): void {
+    if (event.resultsClaimedAt && event.resultsClaimedAt.getTime() >= this.now().getTime() - this.claimTtlMs) {
+      throw new BaseContestError("RESULTS_PENDING", "The results are being posted. Try again in two minutes.");
+    }
+  }
+
+  private parseMessage(input: string | null | undefined, event: BaseContestEvent): string {
+    const text = input?.trim() ?? "";
+    const link = /^https:\/\/(?:\w+\.)?discord\.com\/channels\/(\d+)\/(\d+)\/(\d+)$/.exec(text);
+    if (link && link[1] === event.guildId && link[2] === event.resultsChannelId) return link[3];
+    if (/^\d{17,20}$/.test(text)) return text;
+    throw new BaseContestError("RESULTS_UNCONFIRMED", "Pass `message` as the id or link of the post in the results channel.");
   }
 
   /** Purpose: hand the organizer a private copy of entries and screenshots; it keeps and changes nothing. */
@@ -338,7 +418,8 @@ export class BaseContestResultsService {
     outcome: "published" | "already-published";
   }> {
     const recorded = await this.prisma.baseContestEvent.updateMany({
-      where: { id: event.id, resultsMessageId: null },
+      // A sender from a discarded attempt must not be recorded over a newer attempt's content.
+      where: { id: event.id, resultsMessageId: null, OR: [{ resultsContent: content }, { resultsContent: null }] },
       data: {
         resultsContent: content,
         resultsMessageId: messageId,
@@ -366,23 +447,33 @@ export class BaseContestResultsService {
     if (!event.resultsChannelId) {
       throw new BaseContestError("RESULTS_CHANNEL", "Choose where results go: `/base-contest publish channel:<channel>`.");
     }
-    const unsynced = (await findUnresolvedEntries(tx, event.id)).map((entry) => entry.sequence);
+    const entries = await this.readEntries(tx, event.id);
+    const ranked = rankContestEntries(entries);
+    const standings = renderStandings(ranked);
     const ready = (state: "ready" | "pending", content: string): ResultsPreview =>
-      ({ state, event, content, digest: resultsDigest(event.resultsChannelId!, content), unsynced });
+      ({ state, event, content, standings, digest: resultsDigest(event.resultsChannelId!, content, standings) });
+    // A committed message is already frozen; a later thread problem cannot change what it says.
     if (event.resultsContent) return ready("pending", event.resultsContent);
 
-    const ranked = rankContestEntries(await this.readEntries(tx, event.id));
+    const unsynced = (await findUnresolvedEntries(tx, event.id)).map((entry) => entry.sequence);
+    const unaudited = entries.filter((entry) => entry.errors === null).map((entry) => entry.sequence);
+    if (unsynced.length || unaudited.length) return { state: "blocked", event, unsynced, unaudited };
+
     // Entries nobody voted for are never announced, so their ties need no decision.
-    const winners = ranked.filter((entry) => entry.votes > 0 && entry.rank <= event.resultsPlaces);
-    if (winners.length === 0) throw new BaseContestError("NO_VOTES", "No votes were cast, so there is nothing to publish.");
-    const open = [...new Set(winners.filter((entry) => entry.tied).map((entry) => entry.votes))];
+    const winners = ranked.filter((entry) => !entry.disqualified && entry.votes > 0 && entry.rank <= event.resultsPlaces);
+    if (winners.length === 0) throw new BaseContestError("NO_VOTES", "No eligible entry received a vote, so there is nothing to publish.");
+    const open = winners.filter((entry) => entry.tied);
     if (open.length) {
+      const groups = new Map(open.map((entry) => [`${entry.quarters}:${entry.errors}`, entry]));
       return {
         state: "ties",
         event,
-        ties: open.map((votes) => ({
-          votes,
-          sequences: ranked.filter((entry) => entry.votes === votes).map((entry) => entry.sequence),
+        ties: [...groups.values()].map(({ quarters, errors }) => ({
+          quarters,
+          errors: errors!,
+          sequences: ranked
+            .filter((entry) => !entry.disqualified && entry.quarters === quarters && entry.errors === errors)
+            .map((entry) => entry.sequence),
         })),
       };
     }
@@ -404,6 +495,6 @@ export class BaseContestResultsService {
       include: { _count: { select: { votes: true } } },
       orderBy: { sequence: "asc" },
     });
-    return entries.map(({ _count, ...entry }) => ({ ...entry, votes: _count.votes }));
+    return entries.map(({ _count, ...entry }) => ({ ...entry, votes: _count.votes, errors: auditedErrors(entry) }));
   }
 }

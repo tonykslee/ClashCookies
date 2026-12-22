@@ -113,7 +113,7 @@
     },
     {
       "path": "prisma/migrations/20261223000000_add_base_contest_results/migration.sql",
-      "sha256": "753bf3fef145bbe0183e06995204ef128773cdc5178295bb96b708504da0ae42"
+      "sha256": "03516ba7a31fc4211faf45cb20b3b5e9ead9020014083a01b284208a86b13dc7"
     }
   ]
 }

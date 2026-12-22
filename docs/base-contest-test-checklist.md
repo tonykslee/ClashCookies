@@ -24,7 +24,8 @@ Prepare a forum, a results text channel, an eligible role, and a contest with a 
 ### Gate and permissions
 
 - [ ] With the server unlisted, every subcommand and an old button or menu refuse, including for the administrator.
-- [ ] A non-administrator is refused `setup`, `voting`, `results`, `resolve`, `tiebreak`, `publish` and `export`.
+- [ ] A non-administrator is refused `setup`, `voting`, `results`, `resolve`, `tiebreak`, `publish`, `reconcile`, `export` and `audit`.
+- [ ] A role granted `base-contest:audit` can audit and cannot publish.
 - [ ] A member without the eligible role cannot `submit` or `edit`; one without the voter role cannot `vote`.
 - [ ] Without Attach Files in the forum, `setup` or `submit` names the missing permission.
 - [ ] Without Send Messages or Read Message History in the results channel, `publish` names it and posts nothing.
@@ -43,14 +44,31 @@ Prepare a forum, a results text channel, an eligible role, and a contest with a 
 - [ ] While voting is open, `results` shows participation only and `publish` and `tiebreak` are refused.
 - [ ] At the close time the ballot refuses changes, including from a ballot opened earlier.
 
+### Judging
+
+- [ ] Before the deadline `audit` is refused; after it, a finding records the rule, explanation and judge.
+- [ ] A clean entry needs `complete errors:0`; a wrong count is refused.
+- [ ] With one entry unaudited, or one post out of date, `publish` names it and shows no button.
+- [ ] Give entries 0, 1, 2, 3 and 4 errors: the preview shows raw votes, errors and adjusted score; four errors is disqualified.
+- [ ] Equal adjusted scores rank the fewer-error entry first.
+- [ ] Changing an audit clears the manual tie order.
+
 ### Ties and results
 
 - [ ] Arrange two tied leaders: `publish` lists the tie instead of a preview.
 - [ ] `tiebreak` with one entry, or with entries from different ties, is refused; the complete tie is accepted.
 - [ ] The preview matches the chosen order, shows only the chosen places and nobody is pinged.
 - [ ] Click **Publish results** twice quickly and once from a second administrator: exactly one message appears.
-- [ ] After publishing, the channel, places and tie order are refused; deleting the message does not cause a repost.
+- [ ] After publishing, the channel, places, tie order and audits are refused; deleting the message does not cause a repost.
 - [ ] No Duskits, roles or other awards are granted.
+
+### Unconfirmed posts
+
+These need a forced failure (stop the test bot while it posts). Run only if the operator can do that safely.
+
+- [ ] Restarted after a post landed: previewing and pressing **Look for the post** records it without a second message.
+- [ ] Restarted before it landed: nothing is sent; after two minutes `reconcile action:discard` allows a new publish.
+- [ ] `reconcile action:adopt` rejects another message and accepts the bot's results link.
 
 ### Backup
 
@@ -59,6 +77,7 @@ Prepare a forum, a results text channel, an eligible role, and a contest with a 
 
 ## Screenshot plan
 
-1. Publish preview with synthetic entries (administrator). Crop member names.
+1. Publish preview with synthetic entries, including the private standings (administrator). Crop member names.
 2. The published results message.
 3. A tie listing from `publish`.
+4. One entry's audit view.

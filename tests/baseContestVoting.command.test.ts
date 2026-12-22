@@ -105,7 +105,7 @@ describe("ballot controls", () => {
     long.entries = long.entries.map((e) => ({ ...e, title: "*".repeat(80), threadId: "1".repeat(19) }));
     long.event = { ...event, name: "*".repeat(80) };
     expect(renderBallot(long, 0, "x".repeat(150)).content.length).toBeLessThanOrEqual(2000);
-    const results = long.entries.map((e, n) => ({ ...e, ownerDiscordUserId: "1".repeat(19), votes: 9999, rank: n + 1, tied: true }));
+    const results = long.entries.map((e, n) => ({ ...e, ownerDiscordUserId: "1".repeat(19), votes: 9999, errors: 3, quarters: 9999, disqualified: false, rank: n + 1, tied: true, tieBroken: false, tiebreakOrder: null }));
     const closed = renderProgress(
       { event: long.event, phase: "closed", publishedEntries: 9999, voters: 9999, votesCast: 99999, results,
         unresolved: Array.from({ length: 99 }, () => ({ sequence: 9999, ownerDiscordUserId: "1".repeat(19), status: "PUBLISHED" as const })) }, 0);
@@ -168,7 +168,7 @@ describe("organizer view", () => {
   it("fits the longest public results into one message", () => {
     const winners = Array.from({ length: BASE_CONTEST_MAX_RESULT_PLACES }, (_, i) => ({
       id: `e${i}`, sequence: 9999, townHall: 18, title: "*".repeat(80), threadId: "1".repeat(20), ownerDiscordUserId: "1".repeat(20),
-      votes: 999999, rank: 10, tied: false, tieBroken: true, tiebreakOrder: 1, version: 1, syncedVersion: 1,
+      votes: 999999, errors: 0, quarters: 3999999, disqualified: false, rank: 10, tied: false, tieBroken: true, tiebreakOrder: 1,
     }));
     expect(renderPublicResults({ name: "*".repeat(80) }, winners).length).toBeLessThanOrEqual(2000);
   });
@@ -180,9 +180,9 @@ describe("organizer view", () => {
     expect(open.content).toContain("hidden until voting closes");
     const closed = renderProgress({
       ...base, phase: "closed",
-      results: [{ ...entry(1), ownerDiscordUserId: "7", votes: 2, rank: 1, tied: false }],
+      results: [{ ...entry(1), ownerDiscordUserId: "7", votes: 2, errors: 1, quarters: 6, disqualified: false, rank: 1, tied: false, tieBroken: false, tiebreakOrder: null }],
     }, 0);
-    expect(closed.content).toContain("1. #1 TH15 Base 1 · <@7> · **2** votes");
+    expect(closed.content).toContain("1. #1 TH15 Base 1 · <@7> · votes 2 · errors 1 · **1.5**");
     expect(closed.allowedMentions).toEqual({ parse: [] });
   });
 });
@@ -210,12 +210,23 @@ describe("/base-contest voting subcommands", () => {
     getProgress: vi.fn(async () => ({ event, phase: "open", publishedEntries: 0, voters: 0, votesCast: 0, results: null, unresolved: [] })),
   }) as any;
 
-  it.each(["voting", "results", "resolve", "tiebreak", "publish", "export"])("refuses %s to non-administrators", async (sub) => {
+  it.each(["voting", "results", "resolve", "tiebreak", "publish", "reconcile", "export"])("refuses %s to non-administrators", async (sub) => {
     const v = voting();
     const i = command(sub, { closes: "2031-01-01T00:00:00Z" });
     await runBaseContestCommand(i, { voting: v });
     expect(i.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringContaining("administrators") }));
     for (const fn of Object.values(v)) expect(fn).not.toHaveBeenCalled();
+  });
+
+  it("lets only judges audit, and requires an explicit error count to complete", async () => {
+    const completeAudit = vi.fn();
+    const denied = command("audit", { action: "complete", entry: 1, errors: 0 });
+    await runBaseContestCommand(denied, { audits: { completeAudit } as any, canAudit: async () => false });
+    expect(denied.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Only contest judges") }));
+    const missing = command("audit", { action: "complete", entry: 1 });
+    await runBaseContestCommand(missing, { audits: { completeAudit } as any, canAudit: async () => true });
+    expect(missing.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("0 for a clean entry") }));
+    expect(completeAudit).not.toHaveBeenCalled();
   });
 
   it("passes the organizer's window, limit and role", async () => {
@@ -261,10 +272,10 @@ describe("/base-contest voting subcommands", () => {
   });
 
   it("declares the voting subcommands with administrator-default organizer targets", async () => {
-    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve", "tiebreak", "publish", "export"]));
+    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve", "audit", "tiebreak", "publish", "reconcile", "export"]));
     const permissions = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
     const actor = { inGuild: () => true, guildId: GUILD, user: { id: "u" }, member: { roles: [] }, memberPermissions: { has: () => false } } as any;
-    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve", "base-contest:tiebreak", "base-contest:publish", "base-contest:export"]) {
+    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve", "base-contest:tiebreak", "base-contest:publish", "base-contest:export", "base-contest:audit", "base-contest:reconcile"]) {
       expect(await permissions.canUseAnyTarget([target], actor)).toBe(false);
     }
   });

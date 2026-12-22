@@ -7,7 +7,7 @@ import {
   findUnresolvedEntries,
   lockContestEvent,
 } from "./BaseContestService";
-import { rankContestEntries, RankedEntry } from "./BaseContestRanking";
+import { auditedErrors, rankContestEntries, RankedEntry } from "./BaseContestRanking";
 
 export const BASE_CONTEST_DEFAULT_VOTES_PER_MEMBER = 3;
 export const BASE_CONTEST_MAX_CONFIGURABLE_VOTES = 25;
@@ -43,7 +43,7 @@ export type ContestProgress = {
   /** Entries that hold voting back until the entrant or an organizer resolves them. */
   unresolved: Array<Pick<BaseContestEntry, "sequence" | "ownerDiscordUserId" | "status">>;
   /** Null until voting has closed; per-entry totals are never read before then. */
-  results: Array<RankedEntry<BallotEntry & { ownerDiscordUserId: string; votes: number; tiebreakOrder: number | null }>> | null;
+  results: Array<RankedEntry<BallotEntry & { ownerDiscordUserId: string; votes: number; errors: number | null; tiebreakOrder: number | null }>> | null;
 };
 
 type Voter = { guildId: string; eventId: string; voterUserId: string; memberRoleIds: readonly string[] };
@@ -250,11 +250,18 @@ export class BaseContestVotingService {
 
       const entries = await tx.baseContestEntry.findMany({
         where: { eventId: event.id, status: "PUBLISHED" },
-        select: { ...BALLOT_ENTRY_SELECT, ownerDiscordUserId: true, tiebreakOrder: true, _count: { select: { votes: true } } },
+        select: {
+          ...BALLOT_ENTRY_SELECT, ownerDiscordUserId: true, tiebreakOrder: true,
+          version: true, auditedVersion: true, auditedErrorCount: true, _count: { select: { votes: true } },
+        },
         orderBy: { sequence: "asc" },
       });
       // Ties are shown as ties until an organizer orders them.
-      const results = rankContestEntries(entries.map(({ _count, ...entry }) => ({ ...entry, votes: _count.votes })));
+      const results = rankContestEntries(entries.map(({ _count, version, auditedVersion, auditedErrorCount, ...entry }) => ({
+        ...entry,
+        votes: _count.votes,
+        errors: auditedErrors({ version, auditedVersion, auditedErrorCount }),
+      })));
       return { ...base, results };
     });
   }

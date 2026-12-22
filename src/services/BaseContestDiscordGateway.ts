@@ -197,6 +197,18 @@ export function createDiscordBaseContestResultsGateway(
       throw new Error("results search incomplete");
     },
 
+    async verifyResults({ channelId, messageId, content }) {
+      const channel = await fetchTextChannel(channelId);
+      if (!channel) throw new Error("results channel unavailable");
+      try {
+        const message = await channel.messages.fetch({ message: messageId, force: true });
+        return message.author.id === client.user?.id && message.content === content;
+      } catch (error) {
+        if (isUnknown(error, UNKNOWN_MESSAGE)) return false;
+        throw error;
+      }
+    },
+
     async deleteResults({ channelId, messageId }) {
       const channel = await fetchTextChannel(channelId);
       await channel?.messages.delete(messageId);

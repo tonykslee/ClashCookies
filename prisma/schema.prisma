@@ -3712,6 +3712,12 @@ model BaseContestEntry {
   syncedImageSha256  String?
   /// Organizer's order inside a tie on votes; 1 is best.
   tiebreakOrder      Int?
+  /// The revision a judge finished reviewing; the audit counts only while it equals `version`.
+  auditedVersion         Int?
+  auditedErrorCount      Int?
+  auditedByDiscordUserId String?
+  auditedAt              DateTime?
+  violations             BaseContestViolation[]
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
   event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -3721,6 +3727,23 @@ model BaseContestEntry {
   @@unique([eventId, layoutId])
   @@unique([eventId, id])
   @@index([eventId, ownerDiscordUserId])
+}
+
+/// One rule a judge found broken in one submitted revision. Removed findings stay as audit evidence.
+model BaseContestViolation {
+  id                     String           @id @default(cuid())
+  entryId                String
+  number                 Int
+  entryVersion           Int
+  rule                   String
+  explanation            String
+  judgeDiscordUserId     String
+  createdAt              DateTime         @default(now())
+  removedAt              DateTime?
+  removedByDiscordUserId String?
+  entry                  BaseContestEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@unique([entryId, number])
 }
 
 /// One member's private vote for one entry. Written only under the contest row lock.

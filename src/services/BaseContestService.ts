@@ -47,7 +47,11 @@ export type BaseContestErrorCode =
   | "RESULTS_LOCKED"
   | "RESULTS_CHANNEL"
   | "RESULTS_CHANGED"
-  | "RESULTS_PENDING";
+  | "RESULTS_PENDING"
+  | "RESULTS_UNCONFIRMED"
+  | "AUDIT_NOT_OPEN"
+  | "AUDIT_INCOMPLETE"
+  | "INVALID_AUDIT";
 
 /** Purpose: carry a user-presentable failure reason without leaking storage or Discord internals. */
 export class BaseContestError extends Error {

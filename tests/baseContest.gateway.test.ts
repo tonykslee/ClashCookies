@@ -151,6 +151,20 @@ describe("contest results message", () => {
   });
 });
 
+describe("contest results verification", () => {
+  const verify = (fetch: () => Promise<unknown>) =>
+    createDiscordBaseContestResultsGateway(client(textChannel({ messages: { fetch } })))
+      .verifyResults({ channelId: "c", messageId: "1", content: "final" });
+
+  it("accepts only the bot's identical message", async () => {
+    expect(await verify(async () => message("1", "final"))).toBe(true);
+    expect(await verify(async () => message("1", "final", "someone"))).toBe(false);
+    expect(await verify(async () => message("1", "edited"))).toBe(false);
+    expect(await verify(async () => { throw apiError(10008, 404); })).toBe(false);
+    await expect(verify(async () => { throw new Error("timeout"); })).rejects.toThrow("timeout");
+  });
+});
+
 describe("contest screenshot export reads", () => {
   const archived = (fetch: () => Promise<unknown>) => ({ isThread: () => true, archived: true, setArchived: vi.fn(), messages: { fetch } });
   const ref = { threadId: "t", starterMessageId: "m" };

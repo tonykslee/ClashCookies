@@ -37,6 +37,9 @@ import {
   RESULTS_SUBCOMMAND_OPTIONS,
   runResultsSubcommand,
 } from "./BaseContestResults";
+import { AUDIT_SUBCOMMAND_OPTION, AuditCommandService, runAuditSubcommand } from "./BaseContestAudit";
+import { BaseContestAuditService } from "../services/BaseContestAuditService";
+import { CommandPermissionService } from "../services/CommandPermissionService";
 import {
   MAX_LAYOUT_ATTACHMENT_BYTES,
   isLayoutAttachmentSizeSupported,
@@ -54,6 +57,7 @@ const ADMIN_SUBCOMMANDS: Record<string, string> = {
   tiebreak: "Only administrators can order tied entries.",
   publish: "Only administrators can publish contest results.",
   export: "Only administrators can export contest entries.",
+  reconcile: "Only administrators can reconcile contest results.",
 };
 
 type ContestFetch = (
@@ -65,6 +69,8 @@ export type BaseContestCommandDeps = {
   service?: Pick<BaseContestService, "configureEvent" | "resolveEvent" | "listEntries" | "submit" | "edit" | "resolveEntry">;
   voting?: Pick<BaseContestVotingService, "configureVoting" | "resolveVotingEvent" | "getBallot" | "getProgress">;
   results?: ResultsCommandService;
+  audits?: AuditCommandService;
+  canAudit?: (interaction: ChatInputCommandInteraction) => Promise<boolean>;
   fetchImage?: (attachment: AttachmentLike) => Promise<ContestImage>;
 };
 
@@ -209,7 +215,18 @@ export async function runBaseContestCommand(
       );
       return;
     }
-    if (sub === "tiebreak" || sub === "publish" || sub === "export") {
+    if (sub === "audit") {
+      // Judges are whoever holds `base-contest:audit` (administrators by default), not everyone with the command.
+      const canAudit = deps.canAudit
+        ?? ((i: ChatInputCommandInteraction) => new CommandPermissionService().canUseAnyTarget(["base-contest:audit"], i));
+      if (!(await canAudit(interaction))) {
+        await replyPrivate(interaction, "Only contest judges can audit entries.");
+        return;
+      }
+      await runAuditSubcommand(interaction, deps.audits ?? new BaseContestAuditService({ prisma }));
+      return;
+    }
+    if (sub === "tiebreak" || sub === "publish" || sub === "reconcile" || sub === "export") {
       await runResultsSubcommand(sub, interaction, deps.results ?? createResultsService(interaction.client));
       return;
     }
@@ -374,6 +391,7 @@ export const BaseContest: Command = {
       type: ApplicationCommandOptionType.Subcommand,
       options: [CONTEST_OPTION],
     },
+    AUDIT_SUBCOMMAND_OPTION(CONTEST_OPTION),
     ...RESULTS_SUBCOMMAND_OPTIONS(CONTEST_OPTION),
   ],
   suppressVisibilityOption: true,
