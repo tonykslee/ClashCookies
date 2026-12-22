@@ -1635,13 +1635,13 @@ function buildCompoStateOverflowContent(contentLines: readonly string[]): string
     : "Alliance state rendered in the table attachment; full state notes are attached.";
 }
 
-type CompoStateAutoRenderInfo = { refreshed: string; imageKey: string; unproven?: boolean[] };
+type CompoStateAutoRenderInfo = { refreshed: string; imageKey: string; unproven?: boolean[]; clanLabels?: (string | null)[] };
 
 function buildMobileCompoStatePayload(input: {
   stateRows: string[][];
   mobile?: CompoStateAutoRenderInfo;
 }): CompoRenderPayload {
-  const table = buildCompoStateMobileTable(input.stateRows, input.mobile?.unproven);
+  const table = buildCompoStateMobileTable(input.stateRows, input.mobile?.unproven, input.mobile?.clanLabels);
   return {
     content: input.mobile?.refreshed ?? "refreshed (not available)",
     files: [{
@@ -2049,7 +2049,7 @@ function renderStatePng(
 function buildCompoRefreshComponents(input: {
   refreshPayload: Extract<CompoRefreshPayload, { kind: "state" | "advice" | "place" | "fill" }>;
   loading: boolean;
-  placePage?: { page: number; totalPages: number };
+  placePage?: { page: number; totalPages: number; pageLabels?: readonly string[] };
   adviceClanChoices?: readonly CompoAdviceClanChoice[];
   selectedAdviceClanTag?: string | null;
   adviceBandChoices?: readonly CompoAdviceBandChoice[];
@@ -2143,6 +2143,7 @@ function buildCompoRefreshComponents(input: {
   }
   if (input.refreshPayload.kind === "place" && input.placePage && input.placePage.totalPages > 1) {
     const page = Math.max(0, Math.min(input.placePage.totalPages - 1, Math.trunc(input.placePage.page)));
+    const pageNames = input.placePage.pageLabels ?? ["Recommended", "Composition", "Blacklist", "Inactivity + compo"];
     components.push(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
@@ -2164,7 +2165,7 @@ function buildCompoRefreshComponents(input: {
             page,
             pageDirection: "next",
           }))
-          .setLabel("Next")
+          .setLabel(page + 1 < input.placePage.totalPages ? `Next · ${pageNames[page + 1] ?? `Page ${page + 2}`}` : "Next")
           .setStyle(ButtonStyle.Secondary)
           .setDisabled(input.loading || page >= input.placePage.totalPages - 1),
       ),
@@ -2768,7 +2769,7 @@ export async function handleCompoRefreshButton(
             weight: parsed.weight,
           },
           loading: false,
-          placePage: { page, totalPages },
+          placePage: { page, totalPages, pageLabels: placeResult.pageLabels },
           adviceClanChoices,
           selectedAdviceClanTag: null,
           supplementalRows,
@@ -3805,6 +3806,7 @@ export const Compo: Command = {
             placePage: {
               page: 0,
               totalPages: Math.max(1, placeResult.embeds.length),
+              pageLabels: placeResult.pageLabels,
             },
           }),
         });

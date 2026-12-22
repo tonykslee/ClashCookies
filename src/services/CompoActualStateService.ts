@@ -1507,6 +1507,7 @@ export class CompoActualStateService {
     const mobile = view === "auto" ? {
       refreshed: buildRefreshTimestamp(context.latestSourceSyncedAt),
       unproven: overviewClans.map((clan) => clan.provenMemberCount === null),
+      clanLabels: context.clans.map((clan) => clan.shortName),
       imageKey: [
         "? = unavailable",
         ...(estimateLegend ? ["~ = estimated reference"] : []),
