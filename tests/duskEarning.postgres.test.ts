@@ -64,6 +64,7 @@ const env = (guilds = STARTED, proactive = STARTED) =>
   ({
     POLLING_MODE: "active",
     NODE_ENV: "production",
+    GUILD_ID: GUILD,
     DUSK_EARNING_GUILDS: guilds,
     DUSK_PROACTIVE_SWAP_GUILDS: proactive,
   }) as NodeJS.ProcessEnv;
@@ -639,6 +640,8 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     const HISTORY = RAID_START - 14 * 24;
 
     beforeEach(async () => {
+      vi.stubEnv("GUILD_ID", GUILD);
+      vi.stubEnv("RAID_CLAN_GUILDS", "");
       await admin.$executeRawUnsafe(
         `UPDATE "PlayerLinkOwnershipEpoch" SET "validFrom" = '${new Date(at(-40 * 24).getTime()).toISOString()}'`,
       );
@@ -831,6 +834,56 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
       expect(result.counts.CAP_REACHED).toBe(1);
       expect(await balance()).toBe(28);
+    });
+
+    const shared = `${GUILD},${OTHER_GUILD}`.split(",").map((id) => `${id}=2QGRJ`).join(";");
+    const otherEnv = (clanGuilds = "") =>
+      ({
+        ...env(`${STARTED},${OTHER_GUILD}=${PROGRAM_START.toISOString()}`),
+        RAID_CLAN_GUILDS: clanGuilds,
+      }) as NodeJS.ProcessEnv;
+    const runBoth = async (overrides: NodeJS.ProcessEnv) => {
+      await Promise.all([
+        runDuskEarnings({ guildId: GUILD, env: overrides }),
+        runDuskEarnings({ guildId: OTHER_GUILD, env: overrides }),
+      ]);
+    };
+    async function sameRaidInBothGuilds() {
+      const identityId = await raider("#PYLQ2", MEMBER);
+      for (const guildId of [GUILD, OTHER_GUILD]) {
+        await assign(identityId, "capital-gold-looted", 20000, guildId);
+        await weekend({ guildId, looted: 30000 });
+      }
+    }
+
+    it.each([
+      ["a clan both guilds are authorized for", shared],
+      ["copies left by an earlier reassignment", ""],
+      ["a clan since reassigned to the other guild", `${OTHER_GUILD}=2QGRJ`],
+    ])("pays neither guild for the same raid activity: %s", async (_label, clanGuilds) => {
+      await sameRaidInBothGuilds();
+      await runBoth(otherEnv(clanGuilds));
+      expect(await questEntries()).toHaveLength(0);
+    });
+
+    it("withholds a shared clan even while only one guild holds the record", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "capital-gold-looted", 20000);
+      await weekend({ looted: 30000 });
+      await run(otherEnv(shared));
+      expect(await questEntries()).toHaveLength(0);
+    });
+
+    it("pays a clan's activity only in the one guild authorized for it", async () => {
+      const identityId = await raider("#PYLQ2", MEMBER);
+      await assign(identityId, "capital-gold-looted", 20000, OTHER_GUILD);
+      await weekend({ guildId: OTHER_GUILD, looted: 30000 });
+
+      await runBoth(otherEnv());
+      expect(await questEntries()).toHaveLength(0);
+
+      await runBoth(otherEnv(`${OTHER_GUILD}=2QGRJ`));
+      await runBoth(otherEnv(`${OTHER_GUILD}=2QGRJ`));
+      expect((await questEntries()).map((entry) => entry.guildId)).toEqual([OTHER_GUILD]);
     });
 
     it("keeps war earning when quests cannot be evaluated, and pays the quest on the next run", async () => {

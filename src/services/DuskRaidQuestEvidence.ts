@@ -3,6 +3,7 @@ import { prisma } from "../prisma";
 import { duskEarningWeekStart } from "./DuskEarningPolicy";
 import type { DuskQuestEvidence } from "./DuskQuestService";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { authorizedRaidGuilds } from "./RaidClanAuthorization";
 
 const MAX_RAID_ROWS = 20_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -27,11 +28,16 @@ type MemberWeekend = {
   capitalResourcesLooted: number | null;
 };
 
+/**
+ * Purpose: final records that can only be this server's activity. A raid clan shared by several servers,
+ * or a weekend of an account that another server also holds, counts for none of them.
+ */
 async function loadFinalMemberWeekends(input: {
   guildId: string;
   from: Date;
   to: Date;
   playerTags?: readonly string[];
+  env?: NodeJS.ProcessEnv;
 }): Promise<MemberWeekend[]> {
   const rows = await prisma.raidMemberWeekendRecord.findMany({
     where: {
@@ -44,7 +50,27 @@ async function loadFinalMemberWeekends(input: {
     take: MAX_RAID_ROWS + 1,
   });
   if (rows.length > MAX_RAID_ROWS) throw new Error("Dusk raid evidence exceeds its bounded row limit.");
-  return rows;
+
+  const own = rows.filter((row) => {
+    const guilds = authorizedRaidGuilds(row.sourceClanTag, input.env);
+    return guilds.length === 1 && guilds[0] === input.guildId;
+  });
+  if (own.length === 0) return own;
+  // Also covers a clan reassigned between servers, whose earlier rows are kept.
+  const elsewhere = await prisma.raidMemberWeekendRecord.findMany({
+    where: {
+      guildId: { not: input.guildId },
+      playerTag: { in: [...new Set(own.map((row) => row.playerTag))] },
+      raidSeasonStartTime: { gte: input.from, lt: input.to },
+    },
+    select: { sourceClanTag: true, playerTag: true, raidSeasonStartTime: true },
+    take: MAX_RAID_ROWS + 1,
+  });
+  if (elsewhere.length > MAX_RAID_ROWS) throw new Error("Dusk raid evidence exceeds its bounded row limit.");
+  const activity = (row: { sourceClanTag: string; playerTag: string; raidSeasonStartTime: Date }) =>
+    `${row.sourceClanTag}|${row.playerTag}|${row.raidSeasonStartTime.getTime()}`;
+  const duplicated = new Set(elsewhere.map(activity));
+  return own.filter((row) => !duplicated.has(activity(row)));
 }
 
 function bareTag(tag: string): string {
@@ -86,6 +112,7 @@ export async function loadRaidEligibleIdentities(input: {
   weekStart: Date;
   identityIds: readonly string[];
   playerTags: readonly string[];
+  env?: NodeJS.ProcessEnv;
 }): Promise<Set<string>> {
   const wanted = new Set(input.identityIds);
   const eligible = new Set<string>();
@@ -95,6 +122,7 @@ export async function loadRaidEligibleIdentities(input: {
       from: new Date(input.weekStart.getTime() - HISTORY_FROM_MS),
       to: new Date(input.weekStart.getTime() - HISTORY_TO_MS),
       playerTags: input.playerTags,
+      env: input.env,
     }),
   );
   for (const row of rows) {
@@ -115,6 +143,7 @@ export async function loadRaidQuestEvidence(input: {
   from: Date;
   to: Date;
   playerTags?: readonly string[];
+  env?: NodeJS.ProcessEnv;
 }): Promise<RaidQuestEvidence[]> {
   const rows = await provenOnly(await loadFinalMemberWeekends(input));
   if (rows.length === 0) return [];

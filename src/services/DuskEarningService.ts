@@ -141,7 +141,7 @@ async function collectQuestRewards(input: {
   wars: readonly CompliantWarEvidence[];
 }): Promise<DuskEarningReward[]> {
   const { guildId } = input.program;
-  const raids = input.now > input.from ? await loadRaidQuestEvidence({ guildId, from: input.from, to: input.now }) : [];
+  const raids = input.now > input.from ? await loadRaidQuestEvidence({ guildId, from: input.from, to: input.now, env: input.env }) : [];
   const members = new Map<string, { identityId: string; weekStart: Date; evidence: DuskQuestEvidence }>();
   const add = (identityId: string, weekStart: Date, evidence: Partial<DuskQuestEvidence>) => {
     const key = `${identityId}|${weekStart.toISOString()}`;
@@ -359,7 +359,7 @@ export async function getDuskQuestProgress(input: {
   const from = new Date(Math.max(weekStart.getTime(), program.startsAt.getTime()));
   const playerTags = links.map((link) => link.playerTag);
   const wars = await loadCompliantWarEvidence({ guildId: input.guildId, from, to: now, playerTags });
-  const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags })).find(
+  const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags, env })).find(
     (candidate) => candidate.identityId === binding.identityId,
   );
   const { completed, target } = quest.evaluate(

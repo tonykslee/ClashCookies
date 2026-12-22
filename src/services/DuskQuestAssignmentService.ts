@@ -55,6 +55,7 @@ export async function loadDuskQuestAssignments(input: {
       weekStart,
       identityIds: missing,
       playerTags: [...tags.values()].flat(),
+      env: input.env,
     });
     const thresholds = resolveDuskQuestThresholds(input.env);
     const picks = missing.flatMap((identityId) => {

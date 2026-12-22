@@ -14,6 +14,8 @@ The quest framework (`DuskQuestService`) picks one quest per member per week, ps
 
 Raid records are made final by the post-weekend capture (`RaidFinalCaptureService`), which works without anyone opening `/raids`. An incomplete payload stays partial and pays nothing. Its completeness rules have not been checked against a live payload, so confirm `[raid-final-capture]` reports captures before relying on raid quests.
 
+A raid clan authorized to several servers (`RAID_CLAN_GUILDS`), or an account's clan weekend also stored under another server (for example after a reassignment), cannot be attributed to one server. It earns and grants quest eligibility in none of them.
+
 ## Weekly assignment
 
 `DuskQuestAssignment` stores one quest and threshold per server, identity and week. Active production picks at the start of the week for verified members seen in a war or raid in the last 31 days, and otherwise on first need. Raid quests need verified ownership and a final, attended record in one of the four weekends before the latest one, so the pick does not depend on when in the week it is made. War is the only quest without raid history.
