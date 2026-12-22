@@ -75,6 +75,15 @@ function cohort() {
 }
 
 describe("reference population behind the current generation", () => {
+  it("stops after an in-flight head read when capture times out", async () => {
+    const { service, findHead } = await publish(cohort());
+    const controller = new AbortController();
+    const pending = service.loadCurrent({ now: evaluationAt, signal: controller.signal });
+    expect(findHead).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("rebuilds exactly the qualifying rosters, with the shared weight resolution", async () => {
     const { service } = await publish(cohort());
     const result = await service.loadCurrent({ now: evaluationAt });

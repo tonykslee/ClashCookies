@@ -1,0 +1,76 @@
+# Diagnostic for #2216. Not a required check. It fails only when the staged bootstrap itself misbehaves;
+# schema acceptance is reported in the job summary and as a warning, and is currently FAILED.
+name: Fresh database bootstrap diagnostic
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - "prisma/**"
+      - "scripts/fresh_bootstrap.py"
+      - "scripts/verify_fresh_bootstrap.py"
+      - "scripts/migration_compatibility.py"
+      - "tests/test_fresh_bootstrap.py"
+      - "tests/fixtures/fresh-bootstrap-*"
+      - ".github/workflows/fresh-bootstrap-diagnostic.yml"
+  push:
+    branches: [dev]
+    paths:
+      - "prisma/**"
+      - "scripts/fresh_bootstrap.py"
+      - "scripts/verify_fresh_bootstrap.py"
+      - "scripts/migration_compatibility.py"
+      - "tests/test_fresh_bootstrap.py"
+      - "tests/fixtures/fresh-bootstrap-*"
+      - ".github/workflows/fresh-bootstrap-diagnostic.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    name: Bootstrap mechanics (acceptance reported, not gating)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Database-free checks
+        run: python3 -m unittest tests.test_fresh_bootstrap
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - name: Start disposable PostgreSQL
+        run: |
+          set -euo pipefail
+          server_id="cc-disposable-$(openssl rand -hex 16)"
+          echo "CC_BOOTSTRAP_SERVER_ID=$server_id" >> "$GITHUB_ENV"
+          # Production major version. Statement logging is the evidence that each migration file executed.
+          docker run --detach --name fresh-postgres --publish 127.0.0.1:5432:5432 --env POSTGRES_PASSWORD=ci-test-password postgres:17 \
+            -c cluster_name="$server_id" -c logging_collector=on -c log_destination=csvlog -c log_rotation_age=0 -c log_rotation_size=0
+          for attempt in $(seq 1 60); do
+            if docker exec fresh-postgres pg_isready -h 127.0.0.1 -U postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs fresh-postgres
+          exit 1
+      - name: Verify staged bootstrap
+        run: |
+          python3 scripts/verify_fresh_bootstrap.py --server-url postgresql://postgres:ci-test-password@127.0.0.1:5432 \
+            --report-dir "$RUNNER_TEMP/fresh-bootstrap"
+      - name: Upload acceptance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fresh-bootstrap-acceptance
+          path: ${{ runner.temp }}/fresh-bootstrap
+          if-no-files-found: ignore
+      - name: Remove disposable PostgreSQL
+        if: always()
+        run: docker rm --force fresh-postgres || true

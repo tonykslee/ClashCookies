@@ -321,7 +321,11 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 store = SimpleNamespace(load=lambda: {"activation_operations": {"op": {"candidate_release": "a" * 64, "preparation_metadata_sha256": "b" * 64, "rollback_authorization_record_sha256": "c" * 64}}})
                 transaction.store = store
                 coordinator = MagicMock()
-                coordinator.rollback.return_value = {"operation_id": "op", "phase": "successful-rollback"}
+                def admitted_rollback(_operation_id, _envelope, reserve=None):
+                    if reserve is not None:
+                        reserve()
+                    return {"operation_id": "op", "phase": "successful-rollback"}
+                coordinator.rollback.side_effect = admitted_rollback
                 with patch.object(wrapper, "_transaction", return_value=(transaction, SimpleNamespace(), stack, {"identity_sha256": "a" * 64}, owner_activation, store)), \
                         patch.object(wrapper, "_assert_code_only", side_effect=AssertionError("rollback must not require candidate material")), \
                         patch.object(wrapper, "_ensure_replay_reservation") as ensure_reservation, \

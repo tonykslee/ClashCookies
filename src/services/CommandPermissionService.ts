@@ -35,6 +35,7 @@ export function formatPermissionTargetLabel(target: string): string {
 export const FWA_LEADER_ROLE_SETTING_KEY = "fwa_leader_role";
 
 export const COMMAND_PERMISSION_TARGETS = [
+  "release-notes",
   "announce:local-time",
   "announce:template",
   "help",
@@ -73,6 +74,8 @@ export const COMMAND_PERMISSION_TARGETS = [
   "dusk-admin:adjust",
   "dusk-admin:reverse",
   "dusk-admin:resolve",
+  "dusk-admin:reconcile",
+  "dusk-admin:consume-win",
   "emoji",
   "emoji:add",
   "example",
@@ -96,6 +99,14 @@ export const COMMAND_PERMISSION_TARGETS = [
   "layout",
   "base-contest",
   "base-contest:setup",
+  "base-contest:voting",
+  "base-contest:results",
+  "base-contest:resolve",
+  "base-contest:tiebreak",
+  "base-contest:publish",
+  "base-contest:export",
+  "base-contest:audit",
+  "base-contest:reconcile",
   "dump",
   "link:create",
   "link:create:other-user",
@@ -262,6 +273,12 @@ export const COMMAND_PERMISSION_TARGETS = [
   ...PREFIX_COMMAND_PERMISSION_TARGETS,
 ] as const;
 
+const OWNER_ONLY_TARGETS = new Set<string>(["release-notes"]);
+
+function isOwnerOnlyTarget(target: string): boolean {
+  return OWNER_ONLY_TARGETS.has(target);
+}
+
 export type CommandPermissionTarget =
   (typeof COMMAND_PERMISSION_TARGETS)[number];
 
@@ -273,6 +290,14 @@ type GuildInteraction =
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "base-contest:setup",
+  "base-contest:voting",
+  "base-contest:results",
+  "base-contest:resolve",
+  "base-contest:tiebreak",
+  "base-contest:publish",
+  "base-contest:export",
+  "base-contest:audit",
+  "base-contest:reconcile",
   "announce:local-time",
   "ticket",
   "ticket:setup",
@@ -445,24 +470,29 @@ function normalizePermissionTargetNamespace(commandName: string): string {
   return normalized;
 }
 
-/** Purpose: command roles key. */
-function commandRolesKey(commandName: string): string {
-  return `command_roles:${normalizePermissionTargetNamespace(commandName)}`;
+/**
+ * Purpose: locate the `/permission` policy store belonging to one server. The configured `GUILD_ID`
+ * server keeps the original unprefixed keys, so its stored policy needs no migration and an older
+ * binary still reads it. Every other server has its own prefix and never reads or writes those keys.
+ * With no `GUILD_ID` there is no owner to separate from and the original keys are used; startup
+ * requires `GUILD_ID`, so that is not a supported runtime.
+ */
+export function commandPolicyKeyPrefix(guildId: string): string {
+  const owner = String(process.env.GUILD_ID ?? "").trim();
+  return !owner || guildId === owner ? "" : `guild:${guildId}:`;
 }
 
-/** Purpose: build the additive role-grant setting key. */
-function commandRoleAdditionsKey(commandName: string): string {
-  return `command_roles_additions:${normalizePermissionTargetNamespace(commandName)}`;
-}
-
-/** Purpose: build the role-exclusion setting key. */
-function commandRoleExclusionsKey(commandName: string): string {
-  return `command_roles_exclusions:${normalizePermissionTargetNamespace(commandName)}`;
-}
-
-/** Purpose: build the legacy-restrictive marker setting key. */
-function commandRolesRestrictiveMarkerKey(commandName: string): string {
-  return `command_roles_restrictive:${normalizePermissionTargetNamespace(commandName)}`;
+/** Purpose: build one server's four setting keys for a permission target. */
+function commandPolicyKeys(commandName: string, guildId: string) {
+  const prefix = commandPolicyKeyPrefix(guildId);
+  const target = normalizePermissionTargetNamespace(commandName);
+  return {
+    /** Legacy restrictive whitelist. */
+    roles: `${prefix}command_roles:${target}`,
+    additions: `${prefix}command_roles_additions:${target}`,
+    exclusions: `${prefix}command_roles_exclusions:${target}`,
+    restrictiveMarker: `${prefix}command_roles_restrictive:${target}`,
+  };
 }
 
 /** Purpose: fwa leader role key. */
@@ -524,7 +554,7 @@ function isKnownTarget(target: string): target is CommandPermissionTarget {
   return (COMMAND_PERMISSION_TARGETS as readonly string[]).includes(target);
 }
 
-type PermissionDefaultKind = "everyone" | "fwa_leader" | "administrator";
+type PermissionDefaultKind = "everyone" | "fwa_leader" | "administrator" | "owner";
 
 type StoredPermissionPolicy = {
   legacyRoleIds: string[];
@@ -568,6 +598,7 @@ export type EffectiveAllowedRoleSummary = {
 
 /** Purpose: identify a target's built-in default policy. */
 function getPermissionDefaultKind(target: string): PermissionDefaultKind {
+  if (isOwnerOnlyTarget(target)) return "owner";
   if (isFwaLeaderDefaultTarget(target)) return "fwa_leader";
   if (isAdminDefaultTarget(target)) return "administrator";
   return "everyone";
@@ -750,20 +781,27 @@ export class CommandPermissionService {
     await this.settings.set(fwaLeaderRoleKey(guildId), roleId);
   }
 
-  /** Purpose: get allowed role ids. */
-  async getAllowedRoleIds(commandName: string): Promise<string[]> {
-    const raw = await this.settings.get(commandRolesKey(commandName));
+  /** Purpose: get one server's legacy whitelist for a target. */
+  async getAllowedRoleIds(commandName: string, guildId: string): Promise<string[]> {
+    const raw = await this.settings.get(commandPolicyKeys(commandName, guildId).roles);
     return parseRoleIds(raw);
   }
 
-  /** Purpose: load legacy, additive, and excluded role policy state. */
-  private async getStoredPermissionPolicy(commandName: string): Promise<StoredPermissionPolicy> {
-    const [legacyRaw, additionsRaw, exclusionsRaw, restrictiveMarkerRaw] = await Promise.all([
-      this.settings.get(commandRolesKey(commandName)),
-      this.settings.get(commandRoleAdditionsKey(commandName)),
-      this.settings.get(commandRoleExclusionsKey(commandName)),
-      this.settings.get(commandRolesRestrictiveMarkerKey(commandName)),
-    ]);
+  /** Purpose: load one server's legacy, additive, and excluded role policy state. */
+  private async getStoredPermissionPolicy(
+    commandName: string,
+    guildId: string | null | undefined,
+  ): Promise<StoredPermissionPolicy> {
+    // No server means no stored policy to consult: only built-in defaults apply.
+    const keys = guildId ? commandPolicyKeys(commandName, guildId) : null;
+    const [legacyRaw, additionsRaw, exclusionsRaw, restrictiveMarkerRaw] = keys
+      ? await Promise.all([
+          this.settings.get(keys.roles),
+          this.settings.get(keys.additions),
+          this.settings.get(keys.exclusions),
+          this.settings.get(keys.restrictiveMarker),
+        ])
+      : [null, null, null, null];
     const legacyRoleIds = parseRoleIds(legacyRaw);
     const addedRoleIds = parseRoleIds(additionsRaw);
     const excludedRoleIds = parseRoleIds(exclusionsRaw);
@@ -791,20 +829,25 @@ export class CommandPermissionService {
   }
 
   /** Purpose: persist a legacy restrictive whitelist without widening its defaults. */
-  private async persistLegacyRoleIds(commandName: string, roleIds: string[]): Promise<void> {
+  private async persistLegacyRoleIds(
+    commandName: string,
+    guildId: string,
+    roleIds: string[],
+  ): Promise<void> {
+    const keys = commandPolicyKeys(commandName, guildId);
     const uniqueRoleIds = [...new Set(roleIds)].filter((roleId) => /^\d+$/.test(roleId));
     if (uniqueRoleIds.length === 0) {
-      await this.settings.delete(commandRolesKey(commandName));
-      await this.settings.set(commandRolesRestrictiveMarkerKey(commandName), "1");
+      await this.settings.delete(keys.roles);
+      await this.settings.set(keys.restrictiveMarker, "1");
       return;
     }
-    await this.settings.set(commandRolesKey(commandName), stringifyRoleIds(uniqueRoleIds));
+    await this.settings.set(keys.roles, stringifyRoleIds(uniqueRoleIds));
   }
 
   /** Purpose: resolve the first specific policy while retaining additive parent inheritance. */
   async getPermissionPolicy(
     targets: string[] | string,
-    _guildId?: string | null,
+    guildId?: string | null,
     options?: { includeKnownParents?: boolean },
   ): Promise<CommandPermissionPolicy> {
     const requestedTarget = typeof targets === "string" ? targets : targets[0] ?? "";
@@ -816,7 +859,7 @@ export class CommandPermissionService {
           : targets;
     const effectiveTargets = getEffectivePermissionTargets(requestedTargets);
     const storedPolicies = await Promise.all(
-      effectiveTargets.map((target) => this.getStoredPermissionPolicy(target)),
+      effectiveTargets.map((target) => this.getStoredPermissionPolicy(target, guildId)),
     );
     const restrictiveIndex = storedPolicies.findIndex(
       (policy) => policy.hasLegacyRestrictivePolicy,
@@ -947,10 +990,13 @@ export class CommandPermissionService {
   async addRoleAccess(
     commandName: string,
     roleId: string,
-    guildId?: string | null,
+    guildId: string,
   ): Promise<PermissionRoleMutation> {
+    if (isOwnerOnlyTarget(commandName)) throw new Error("COMMAND_PERMISSION_OWNER_ONLY");
     const normalizedRoleId = String(roleId ?? "").trim();
-    const stored = await this.getStoredPermissionPolicy(commandName);
+    if (!guildId) throw new Error("COMMAND_PERMISSION_GUILD_REQUIRED");
+    const keys = commandPolicyKeys(commandName, guildId);
+    const stored = await this.getStoredPermissionPolicy(commandName, guildId);
     if (!/^\d+$/.test(normalizedRoleId)) {
       return {
         roleId: normalizedRoleId,
@@ -963,11 +1009,11 @@ export class CommandPermissionService {
 
     if (stored.excludedRoleIds.includes(normalizedRoleId)) {
       await this.persistRoleIdList(
-        commandRoleExclusionsKey(commandName),
+        keys.exclusions,
         stored.excludedRoleIds.filter((id) => id !== normalizedRoleId),
       );
       if (stored.hasLegacyRestrictivePolicy && !stored.legacyRoleIds.includes(normalizedRoleId)) {
-        await this.persistLegacyRoleIds(commandName, [
+        await this.persistLegacyRoleIds(commandName, guildId, [
           ...stored.legacyRoleIds,
           normalizedRoleId,
         ]);
@@ -976,7 +1022,7 @@ export class CommandPermissionService {
           includeKnownParents: true,
         });
         if (!(await this.roleHasPermission(restoredPolicy, normalizedRoleId, guildId))) {
-          await this.persistRoleIdList(commandRoleAdditionsKey(commandName), [
+          await this.persistRoleIdList(keys.additions, [
             ...stored.addedRoleIds,
             normalizedRoleId,
           ]);
@@ -1001,7 +1047,7 @@ export class CommandPermissionService {
           }),
         };
       }
-      await this.persistLegacyRoleIds(commandName, [
+      await this.persistLegacyRoleIds(commandName, guildId, [
         ...stored.legacyRoleIds,
         normalizedRoleId,
       ]);
@@ -1032,7 +1078,7 @@ export class CommandPermissionService {
         policy,
       };
     }
-    await this.persistRoleIdList(commandRoleAdditionsKey(commandName), [
+    await this.persistRoleIdList(keys.additions, [
       ...stored.addedRoleIds,
       normalizedRoleId,
     ]);
@@ -1049,10 +1095,13 @@ export class CommandPermissionService {
   async removeRoleAccess(
     commandName: string,
     roleId: string,
-    guildId?: string | null,
+    guildId: string,
   ): Promise<PermissionRoleMutation> {
+    if (isOwnerOnlyTarget(commandName)) throw new Error("COMMAND_PERMISSION_OWNER_ONLY");
     const normalizedRoleId = String(roleId ?? "").trim();
-    const stored = await this.getStoredPermissionPolicy(commandName);
+    if (!guildId) throw new Error("COMMAND_PERMISSION_GUILD_REQUIRED");
+    const keys = commandPolicyKeys(commandName, guildId);
+    const stored = await this.getStoredPermissionPolicy(commandName, guildId);
     if (!/^\d+$/.test(normalizedRoleId)) {
       return {
         roleId: normalizedRoleId,
@@ -1077,12 +1126,13 @@ export class CommandPermissionService {
     if (hadLegacyGrant) {
       await this.persistLegacyRoleIds(
         commandName,
+        guildId,
         stored.legacyRoleIds.filter((id) => id !== normalizedRoleId),
       );
     }
     if (hadAddedGrant) {
       await this.persistRoleIdList(
-        commandRoleAdditionsKey(commandName),
+        keys.additions,
         stored.addedRoleIds.filter((id) => id !== normalizedRoleId),
       );
     }
@@ -1092,7 +1142,7 @@ export class CommandPermissionService {
         includeKnownParents: true,
       });
       if (!hadLegacyGrant && (await this.roleHasPermission(remainingPolicy, normalizedRoleId, guildId))) {
-        await this.persistRoleIdList(commandRoleExclusionsKey(commandName), [
+        await this.persistRoleIdList(keys.exclusions, [
           ...stored.excludedRoleIds,
           normalizedRoleId,
         ]);
@@ -1122,7 +1172,7 @@ export class CommandPermissionService {
       };
     }
 
-    await this.persistRoleIdList(commandRoleExclusionsKey(commandName), [
+    await this.persistRoleIdList(keys.exclusions, [
       ...stored.excludedRoleIds,
       normalizedRoleId,
     ]);
@@ -1133,46 +1183,6 @@ export class CommandPermissionService {
         includeKnownParents: true,
       }),
     };
-  }
-
-  /** Purpose: set allowed role ids. */
-  async setAllowedRoleIds(
-    commandName: string,
-    roleIds: string[],
-  ): Promise<void> {
-    const serialized = stringifyRoleIds(roleIds);
-    if (!serialized) {
-      await this.settings.delete(commandRolesKey(commandName));
-      return;
-    }
-    await this.settings.set(commandRolesKey(commandName), serialized);
-  }
-
-  /** Purpose: add allowed role id. */
-  async addAllowedRoleId(
-    commandName: string,
-    roleId: string,
-  ): Promise<string[]> {
-    const existing = await this.getAllowedRoleIds(commandName);
-    const next = [...new Set([...existing, roleId])];
-    await this.setAllowedRoleIds(commandName, next);
-    return next;
-  }
-
-  /** Purpose: remove allowed role id. */
-  async removeAllowedRoleId(
-    commandName: string,
-    roleId: string,
-  ): Promise<string[]> {
-    const existing = await this.getAllowedRoleIds(commandName);
-    const next = existing.filter((id) => id !== roleId);
-    await this.setAllowedRoleIds(commandName, next);
-    return next;
-  }
-
-  /** Purpose: clear allowed roles. */
-  async clearAllowedRoles(commandName: string): Promise<void> {
-    await this.settings.delete(commandRolesKey(commandName));
   }
 
   async canUseCommand(
@@ -1186,6 +1196,9 @@ export class CommandPermissionService {
     targets: string[],
     interaction: GuildInteraction,
   ): Promise<boolean> {
+    if (targets.some(isOwnerOnlyTarget)) {
+      return Boolean(process.env.DUSK_PLATFORM_OWNER_ID && interaction.user.id === process.env.DUSK_PLATFORM_OWNER_ID);
+    }
     if (hasOwnerBypass(interaction)) return true;
 
     if (targets.length === 0) return true;
@@ -1212,6 +1225,7 @@ export class CommandPermissionService {
     actor: PermissionActor,
     options: { exclusionsWin?: boolean } = {},
   ): Promise<boolean> {
+    if (targets.some(isOwnerOnlyTarget)) return Boolean(process.env.DUSK_PLATFORM_OWNER_ID && actor.userId === process.env.DUSK_PLATFORM_OWNER_ID);
     if (hasOwnerBypassForUser(actor.userId)) return true;
     if (targets.length === 0) return true;
     if (actor.isAdministrator) return true;
@@ -1225,6 +1239,7 @@ export class CommandPermissionService {
     userRoles: string[],
     exclusionsWin = false,
   ): Promise<boolean> {
+    if (targets.some(isOwnerOnlyTarget)) return false;
     const policy = await this.getPermissionPolicy(targets, guildId);
     if (targets.length === 1 && isPrefixPermissionTarget(targets[0]!)) {
       // Prefix families: every member holds @everyone (the guild id). Excluding it only switches the
@@ -1257,7 +1272,9 @@ export class CommandPermissionService {
       lines.push(`Inherited from \`/${policy.inheritedFrom}\`.`);
     }
 
-    if (policy.defaultKind === "legacy_restrictive") {
+    if (policy.defaultKind === "owner") {
+      lines.push("Effective default: configured platform owner only. Role grants cannot authorize this command.");
+    } else if (policy.defaultKind === "legacy_restrictive") {
       lines.push("Effective default: Legacy restrictive whitelist (built-in defaults excluded).");
       lines.push(
         `Explicitly allowed roles: ${formatPermissionRoleIds(policy.legacyRoleIds)}`,
@@ -1287,7 +1304,7 @@ export class CommandPermissionService {
     if (policy.excludedRoleIds.length > 0) {
       lines.push(`Excluded roles/defaults: ${formatPermissionRoleIds(policy.excludedRoleIds)}`);
     }
-    lines.push("Administrator bypass: always allowed.");
+    if (policy.defaultKind !== "owner") lines.push("Administrator bypass: always allowed.");
     return lines.join(" ");
   }
 }

@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { type Client } from "discord.js";
 import { LayoutAlertDeliveryStatus, LayoutAlertMode } from "@prisma/client";
 import { randomUUID } from "node:crypto";
@@ -306,6 +307,7 @@ export class LayoutAlertDeliveryService {
       input.counts.missingRouting += 1;
       return;
     }
+    if (!platformGuildAccess.allows(layout.discordGuildId)) return;
     const freshnessAnchor = deriveLayoutFreshnessTimestamp(layout);
     if (!freshnessAnchor || !isValidDate(freshnessAnchor)) {
       input.counts.unknownFreshness += 1;
@@ -489,6 +491,7 @@ export class LayoutAlertDeliveryService {
         jumpUrl,
         mentionPoster: input.target === "CHANNEL",
       });
+      if (!platformGuildAccess.allows(source.layout.discordGuildId)) throw new Error("Guild delivery unavailable");
       const message = await route.send(content, source.layout.postedByDiscordUserId);
       const finalized = await this.db.layoutAlertDelivery.updateMany({
         where: { id: input.claim.id, status: LayoutAlertDeliveryStatus.CLAIMED, claimToken: input.claim.claimToken },

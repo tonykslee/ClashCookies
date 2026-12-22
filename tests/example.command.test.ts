@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Example, buildExampleEmbeds } from "../src/commands/Example";
 import { LINK_LIST_EXAMPLE_FIXTURES } from "../src/commands/exampleFixtures";
 import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
 
 describe("/example link-list previews", () => {
+  afterEach(() => vi.unstubAllEnvs());
   it("renders all three stable references through the shared link-list renderer", () => {
     expect(LINK_LIST_EXAMPLE_FIXTURES.map((fixture) => fixture.ref)).toEqual([
       "linklist-01",
@@ -14,9 +15,9 @@ describe("/example link-list previews", () => {
 
     expect(embeds.every((entry) => entry?.[0]?.data.title?.includes("DEMO / SYNTHETIC"))).toBe(true);
     expect(embeds[0]?.[0]?.data.description).toContain("ACTUAL: complete synthetic snapshot");
-    expect(embeds[0]?.[0]?.data.description).toContain("`=`");
-    expect(embeds[1]?.[0]?.data.description).toContain("`++`");
-    expect(embeds[1]?.[0]?.data.description).toContain("`−−`");
+    expect(embeds[0]?.[0]?.data.description).toMatch(/`\s*=`/);
+    expect(embeds[1]?.[0]?.data.description).toContain("`+2`");
+    expect(embeds[1]?.[0]?.data.description).toContain("`-2`");
     expect(embeds[2]?.[0]?.data.description).toContain("ACTUAL source unavailable");
     expect(embeds[2]?.[0]?.data.description).toContain("`?`");
     expect(buildExampleEmbeds("linklist-unknown")).toBeNull();
@@ -90,6 +91,7 @@ describe("/example link-list previews", () => {
   });
 
   it("dispatches through the real slash listener without adding Post to Channel", async () => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     const { default: registerInteractionCreate } = await import("../src/listeners/interactionCreate");
     let interactionHandler: ((interaction: any) => Promise<void>) | undefined;
     const client: any = {

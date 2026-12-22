@@ -1,4 +1,5 @@
 import { prisma } from "../prisma";
+import { isRaidClanAuthorized } from "./RaidClanAuthorization";
 import { normalizeRaidTrackedClanTag } from "./RaidTrackedClanService";
 import type { RaidDashboardAttackSection } from "./RaidDashboardService";
 
@@ -33,7 +34,12 @@ export async function persistRaidDistrictHitHistoryFromAttackSections(
 ): Promise<{ upsertedCount: number; skippedCount: number }> {
   const guildId = String(input.guildId ?? "").trim();
   const sourceClanTag = normalizeRaidTrackedClanTag(input.sourceClanTag);
-  if (!guildId || !sourceClanTag || !(input.raidSeasonStartTime instanceof Date)) {
+  if (
+    !guildId ||
+    !sourceClanTag ||
+    !isRaidClanAuthorized(guildId, sourceClanTag) ||
+    !(input.raidSeasonStartTime instanceof Date)
+  ) {
     return { upsertedCount: 0, skippedCount: 0 };
   }
 

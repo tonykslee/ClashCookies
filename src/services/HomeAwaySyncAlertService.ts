@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { type Client } from "discord.js";
 import { randomUUID } from "node:crypto";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -12,6 +13,7 @@ import {
   type HomeRosterMember,
   type HomeRosterService,
 } from "./HomeRosterService";
+import { listSwapPausedPlayerTags } from "./TransferSwapState";
 import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 
@@ -152,6 +154,8 @@ type HomeAwaySyncAlertDependencies = {
   homeRosterService?: Pick<HomeRosterService, "getClanHomeRoster">;
   random?: () => number;
   clock?: () => Date;
+  /** Accounts an accepted transfer swap is moving; they get no return-home reminder meanwhile. */
+  pausedPlayerTags?: (guildId: string, now: Date) => Promise<ReadonlySet<string>>;
 };
 
 type RecipientAccount = {
@@ -364,6 +368,7 @@ export class HomeAwaySyncAlertService {
   private readonly homeRosterReader: Pick<HomeRosterService, "getClanHomeRoster">;
   private readonly random: () => number;
   private readonly clock: () => Date;
+  private readonly pausedPlayerTags: NonNullable<HomeAwaySyncAlertDependencies["pausedPlayerTags"]>;
 
   /** Purpose: inject active Discord delivery, persistence, Home roster, and deterministic randomness dependencies. */
   constructor(
@@ -374,6 +379,7 @@ export class HomeAwaySyncAlertService {
     this.homeRosterReader = dependencies.homeRosterService ?? homeRosterService;
     this.random = dependencies.random ?? Math.random;
     this.clock = dependencies.clock ?? (() => new Date());
+    this.pausedPlayerTags = dependencies.pausedPlayerTags ?? ((guildId, now) => listSwapPausedPlayerTags(guildId, now));
   }
 
   /** Purpose: advance a deterministic cycle timestamp to the latest injected or wall-clock time. */
@@ -494,6 +500,7 @@ export class HomeAwaySyncAlertService {
       counts.due = dueSchedules.length;
 
       for (const schedule of dueSchedules) {
+        if (!platformGuildAccess.allows(schedule.guildId)) continue;
         const claimed = await this.claimSchedule(schedule, now);
         if (!claimed) continue;
         const evaluation = await this.evaluateSchedule(claimed, now);
@@ -515,6 +522,7 @@ export class HomeAwaySyncAlertService {
         orderBy: [{ evaluatedAt: "asc" }, { createdAt: "asc" }],
       });
       for (const schedule of evaluatedSchedules) {
+        if (!platformGuildAccess.allows(schedule.guildId)) continue;
         const deliveryResult = await this.processDeliveries(schedule, now);
         counts.sent += deliveryResult.sent;
         counts.failed += deliveryResult.failed;
@@ -958,10 +966,12 @@ export class HomeAwaySyncAlertService {
     const rearmedAccounts = new Set(
       [...previouslyRemindedAccounts].filter((accountKey) => !suppressedAccounts.has(accountKey)),
     );
+    const paused = awayTags.length === 0 ? new Set<string>() : await this.pausedPlayerTags(schedule.guildId, now);
     const recipientAccounts = new Map<string, RecipientAccount[]>();
     let unlinked = 0;
     for (const entry of awayMembers) {
       const playerTag = normalizeId(entry.member.playerTag);
+      if (paused.has(playerTag)) continue;
       const discordUserId = linkedByTag.get(playerTag);
       if (!discordUserId) {
         unlinked += 1;
@@ -1159,6 +1169,7 @@ export class HomeAwaySyncAlertService {
           await this.expireDelivery(delivery.id, claimed.claimToken, "schedule_no_longer_evaluated");
           continue;
         }
+        if (!platformGuildAccess.allows(schedule.guildId)) throw new Error("Guild delivery unavailable");
         await user.send({ content: delivery.messageContent });
         const marked = await this.db.homeAwaySyncAlertDelivery.updateMany({
           where: { id: delivery.id, claimToken: claimed.claimToken, status: HOME_AWAY_SYNC_ALERT_DELIVERY_STATUS.CLAIMED },

@@ -1,0 +1,8 @@
+# Future exact public route handoff for the static command library from PR #2625.
+# Keep outside the active Caddy include path until ops/commands exists in the reviewed site root.
+@dusk_commands path /commands /commands/*
+handle @dusk_commands {
+	root * /srv/dusk-commands
+	uri strip_prefix /commands
+	file_server
+}

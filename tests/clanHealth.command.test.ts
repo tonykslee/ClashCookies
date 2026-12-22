@@ -328,7 +328,7 @@ describe("/clan-health command", () => {
     ]);
     expect(String(embedJson.fields[1].value)).toContain("TH19: **0** | TH18: **0**");
     expect(String(embedJson.fields[1].value)).toContain("Members: **50/50**");
-    expect(String(embedJson.fields[1].value)).toContain("Deviation: **✅ 0**");
+    expect(String(embedJson.fields[1].value)).toContain("Similar FWA lineups: **n/a**");
     expect(String(embedJson.fields[1].value)).toContain("Source age: **1h**");
     expect(String(embedJson.fields[3].value)).toContain(
       "Violations: **7** across **5** player accounts",
@@ -470,7 +470,7 @@ describe("/clan-health command", () => {
     expect(String(embedJson.fields[1].value)).toContain("TH19: **?** | TH18: **5**");
     expect(String(embedJson.fields[1].value)).toContain("Members: **50/50**");
     expect(String(embedJson.fields[1].value)).toContain("Unresolved: **0**");
-    expect(String(embedJson.fields[1].value)).toContain("Deviation: **\u2705 0**");
+    expect(String(embedJson.fields[1].value)).toContain("Similar FWA lineups: **n/a**");
     expect(String(embedJson.fields[1].value)).not.toContain("War Plan Compliance");
     expect(String(embedJson.fields[1].value)).not.toContain("Inactivity");
     expect(String(embedJson.fields[1].value)).not.toContain("Discord Links");

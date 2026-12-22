@@ -28,10 +28,31 @@ export type BaseContestErrorCode =
   | "ENTRY_NOT_FOUND"
   | "NOT_OWNER"
   | "ENTRY_PENDING"
+  | "ENTRY_WITHDRAWN"
+  | "ENTRY_RESOLVED"
   | "NO_CHANGES"
   | "FORUM_UNAVAILABLE"
   | "DISCORD_FAILED"
-  | "SYNC_FAILED";
+  | "SYNC_FAILED"
+  | "VOTING_NOT_CONFIGURED"
+  | "VOTING_NOT_OPEN"
+  | "VOTING_CLOSED"
+  | "INVALID_VOTING_WINDOW"
+  | "SELF_VOTE"
+  | "VOTE_LIMIT_REACHED"
+  | "VOTING_ON_HOLD"
+  | "VOTING_NOT_CLOSED"
+  | "NO_VOTES"
+  | "INVALID_TIEBREAK"
+  | "RESULTS_LOCKED"
+  | "RESULTS_CHANNEL"
+  | "RESULTS_CHANGED"
+  | "RESULTS_PENDING"
+  | "RESULTS_UNCONFIRMED"
+  | "AUDIT_NOT_OPEN"
+  | "AUDIT_INCOMPLETE"
+  | "INVALID_AUDIT"
+  | "SELF_AUDIT";
 
 /** Purpose: carry a user-presentable failure reason without leaking storage or Discord internals. */
 export class BaseContestError extends Error {
@@ -148,6 +169,29 @@ function parseEntryLink(layoutLink: string): { layoutLink: string; layoutId: str
   return { layoutLink: parsed.layoutLink, layoutId: parsed.layoutId, townHall: parsed.townHall };
 }
 
+/** Purpose: serialize every write for one event; the row lock is the single owner of limits and deadlines. */
+export async function lockContestEvent(tx: Prisma.TransactionClient, eventId: string): Promise<BaseContestEvent> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "BaseContestEvent" WHERE "id" = ${eventId} FOR UPDATE`;
+  if (rows.length === 0) throw new BaseContestError("EVENT_NOT_FOUND", "That contest no longer exists.");
+  return tx.baseContestEvent.findUniqueOrThrow({ where: { id: eventId } });
+}
+
+/**
+ * Purpose: list entries that hold voting back: a publication that never finished, or a forum thread that does not
+ * show the accepted content. Both only shrink after the deadline, so a ballot that has opened stays frozen.
+ */
+export async function findUnresolvedEntries(
+  db: Prisma.TransactionClient | PrismaClient,
+  eventId: string,
+): Promise<BaseContestEntry[]> {
+  const entries = await db.baseContestEntry.findMany({
+    where: { eventId, status: { not: "WITHDRAWN" } },
+    orderBy: { sequence: "asc" },
+  });
+  return entries.filter((entry) => entry.status === "PENDING" || entry.syncedVersion < entry.version);
+}
+
 /** Purpose: own contest configuration and the submission/edit lifecycle for one FWA base-building contest. */
 export class BaseContestService {
   private readonly prisma: PrismaClient;
@@ -212,6 +256,10 @@ export class BaseContestService {
       if (this.now().getTime() >= locked.submissionDeadline.getTime()) {
         throw new BaseContestError("EVENT_LOCKED", "This contest's deadline has passed; its configuration is locked.");
       }
+      // Entries must be frozen before anyone votes on them.
+      if (locked.votingOpensAt && input.deadline.getTime() > locked.votingOpensAt.getTime()) {
+        throw new BaseContestError("INVALID_DEADLINE", "Voting opens before that deadline. Move the voting window first.");
+      }
       if (locked.forumChannelId !== input.forumChannelId && locked.entryCounter > 0) {
         throw new BaseContestError("EVENT_LOCKED", "The forum cannot change after entries exist.");
       }
@@ -232,7 +280,12 @@ export class BaseContestService {
   }
 
   /** Purpose: pick the event a member means: by name, else the guild's only event, else its only open one. */
-  async resolveEvent(guildId: string, name?: string | null): Promise<BaseContestEvent> {
+  async resolveEvent(
+    guildId: string,
+    name?: string | null,
+    /** Which contests count as "open" when no name is given and the guild has several. */
+    isOpen: (event: BaseContestEvent, nowMs: number) => boolean = (event, nowMs) => event.submissionDeadline.getTime() > nowMs,
+  ): Promise<BaseContestEvent> {
     if (name?.trim()) {
       const event = await this.prisma.baseContestEvent.findUnique({
         where: { guildId_name: { guildId, name: normalizeContestTitle(name) } },
@@ -244,7 +297,7 @@ export class BaseContestService {
     if (events.length === 0) throw new BaseContestError("EVENT_NOT_FOUND", "This server has no base-building contest.");
     if (events.length === 1) return events[0];
     const nowMs = this.now().getTime();
-    const open = events.filter((event) => event.submissionDeadline.getTime() > nowMs);
+    const open = events.filter((event) => isOpen(event, nowMs));
     if (open.length === 1) return open[0];
     throw new BaseContestError("EVENT_AMBIGUOUS", "Several contests exist; pass the `contest` name.");
   }
@@ -274,7 +327,7 @@ export class BaseContestService {
     const imageHash = sha256(input.image.data);
 
     const reservation = await this.prisma.$transaction(async (tx) => {
-      const locked = await this.lockEventById(tx, event.id);
+      const locked = await lockContestEvent(tx, event.id);
       this.assertEligible(locked, input.memberRoleIds);
       const nowMs = this.now().getTime();
       const open = nowMs < locked.submissionDeadline.getTime();
@@ -286,12 +339,19 @@ export class BaseContestService {
           throw new BaseContestError("DUPLICATE_LAYOUT", "That layout is already entered in this contest.");
         }
         if (existing.status === "PUBLISHED") return { entry: existing, event: locked, kind: "existing" as const };
+        if (existing.status === "WITHDRAWN") {
+          throw new BaseContestError("ENTRY_WITHDRAWN", "An organizer withdrew that entry from this contest.");
+        }
         // Completing an interrupted publication is not a new submission; after the deadline it is allowed only
         // for the identical accepted content.
-        if (!open && existing.imageSha256 !== imageHash) {
-          throw new BaseContestError("DEADLINE_PASSED", "Submissions are closed.");
+        const identical = existing.imageSha256 === imageHash && existing.title === title;
+        if (!open && !identical) {
+          throw new BaseContestError(
+            "DEADLINE_PASSED",
+            "Submissions are closed. To finish posting, submit exactly the same title and screenshot.",
+          );
         }
-        const entry = existing.imageSha256 === imageHash && existing.title === title
+        const entry = identical
           ? existing
           : await tx.baseContestEntry.update({
             where: { id: existing.id },
@@ -368,7 +428,7 @@ export class BaseContestService {
     const imageHash = input.image ? sha256(input.image.data) : null;
 
     const outcome = await this.prisma.$transaction(async (tx) => {
-      const locked = await this.lockEventById(tx, event.id);
+      const locked = await lockContestEvent(tx, event.id);
       this.assertEligible(locked, input.memberRoleIds);
       const open = this.now().getTime() < locked.submissionDeadline.getTime();
       const entry = await tx.baseContestEntry.findUnique({
@@ -377,6 +437,9 @@ export class BaseContestService {
       // A missing entry and someone else's entry are indistinguishable to the caller.
       if (!entry || entry.ownerDiscordUserId !== input.ownerUserId) {
         throw new BaseContestError("ENTRY_NOT_FOUND", "You have no entry with that number in this contest.");
+      }
+      if (entry.status === "WITHDRAWN") {
+        throw new BaseContestError("ENTRY_WITHDRAWN", "An organizer withdrew that entry from this contest.");
       }
       if (entry.status !== "PUBLISHED") {
         throw new BaseContestError("ENTRY_PENDING", "That entry's thread is still being created; submit it again to finish.");
@@ -398,7 +461,7 @@ export class BaseContestService {
       }
       if (Object.keys(changes).length === 0) {
         // Re-running an unchanged edit may only finish copying already-committed state to the thread.
-        if (entry.syncedVersion < entry.version) return { entry, event: locked, resync: true, imageChanged: false };
+        if (entry.syncedVersion < entry.version) return { entry, event: locked, resync: true };
         throw new BaseContestError("NO_CHANGES", "Nothing to change.");
       }
       if (!open) {
@@ -414,36 +477,120 @@ export class BaseContestService {
         where: { id: entry.id },
         data: { ...changes, version: { increment: 1 } },
       });
-      return { entry: updated, event: locked, resync: false, imageChanged: "imageSha256" in changes };
+      return { entry: updated, event: locked, resync: false };
     });
 
-    const imageForThread = outcome.imageChanged && input.image ? input.image : undefined;
-    const entry = await this.syncThread(outcome.entry, outcome.event, imageForThread);
+    const entry = await this.syncThread(outcome.entry, outcome.event, input.image ?? undefined);
     return { entry, event: outcome.event, resynced: outcome.resync };
   }
 
-  /** Purpose: copy committed entry state into its forum thread; a failure keeps the committed edit and says so. */
+  /**
+   * Purpose: let an organizer clear an entry that is holding voting back, after submissions lock. A retry only copies
+   * accepted content to the thread; a withdrawal keeps the row but removes it from the ballot.
+   */
+  async resolveEntry(input: {
+    guildId: string;
+    contestName?: string | null;
+    sequence: number;
+    action: "retry" | "withdraw";
+  }): Promise<{ entry: BaseContestEntry; event: BaseContestEvent }> {
+    const event = await this.resolveEvent(input.guildId, input.contestName);
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const locked = await lockContestEvent(tx, event.id);
+      if (this.now().getTime() < locked.submissionDeadline.getTime()) {
+        throw new BaseContestError("EVENT_LOCKED", "Submissions are still open; the entrant can finish this entry.");
+      }
+      const entry = await tx.baseContestEntry.findUnique({
+        where: { eventId_sequence: { eventId: locked.id, sequence: input.sequence } },
+      });
+      if (!entry) throw new BaseContestError("ENTRY_NOT_FOUND", "This contest has no entry with that number.");
+      if (!(await findUnresolvedEntries(tx, locked.id)).some((other) => other.id === entry.id)) {
+        throw new BaseContestError("ENTRY_RESOLVED", "That entry needs no action; the ballot cannot be changed by hand.");
+      }
+      if (input.action === "retry") {
+        if (entry.status === "PENDING") {
+          throw new BaseContestError(
+            "ENTRY_PENDING",
+            "It was never posted and the screenshot is not stored: ask the entrant to submit it again, or withdraw it.",
+          );
+        }
+        return { entry, event: locked };
+      }
+      if (await tx.baseContestVote.findFirst({ where: { eventId: locked.id }, select: { id: true } })) {
+        throw new BaseContestError("EVENT_LOCKED", "Votes exist, so no entry can be withdrawn. Retry the thread update.");
+      }
+      if (entry.claimedAt && entry.claimedAt.getTime() >= this.now().getTime() - this.claimTtlMs) {
+        throw new BaseContestError("ENTRY_PENDING", "That entry is being posted right now. Try again in a moment.");
+      }
+      const withdrawn = await tx.baseContestEntry.update({
+        where: { id: entry.id },
+        data: { status: "WITHDRAWN", claimToken: null, claimedAt: null },
+      });
+      return { entry: withdrawn, event: locked };
+    });
+    if (input.action === "withdraw") return outcome;
+    return { entry: await this.syncThread(outcome.entry, outcome.event), event: outcome.event };
+  }
+
+  /**
+   * Purpose: copy committed entry state into its forum thread, one writer per entry. A failure keeps the committed
+   * edit and says so. A write that outlived its claim may have overwritten newer content, so it marks the entry
+   * unsynced instead of trusting it.
+   */
   private async syncThread(entry: BaseContestEntry, event: BaseContestEvent, image?: ContestImage): Promise<BaseContestEntry> {
-    if (!entry.threadId || !entry.starterMessageId) {
-      throw new BaseContestError("SYNC_FAILED", "The entry has no thread to update.");
+    const failed = (message: string) => new BaseContestError("SYNC_FAILED", `Your change is saved but ${message}`);
+    const token = randomUUID();
+    const claimed = await this.prisma.baseContestEntry.updateMany({
+      where: {
+        id: entry.id,
+        status: "PUBLISHED",
+        OR: [{ claimToken: null }, { claimedAt: { lt: new Date(this.now().getTime() - this.claimTtlMs) } }],
+      },
+      data: { claimToken: token, claimedAt: this.now() },
+    });
+    if (claimed.count === 0) throw failed("the forum thread is being updated right now. Run the same edit again shortly.");
+    // Render the newest committed state, not the state this caller saw before claiming.
+    const current = await this.prisma.baseContestEntry.findUniqueOrThrow({ where: { id: entry.id } });
+    if (!current.threadId || !current.starterMessageId) {
+      await this.releaseClaim(current.id, token);
+      throw failed("the entry has no thread to update.");
     }
+    const imagePending = current.syncedImageSha256 !== current.imageSha256;
+    const upload = imagePending && image && sha256(image.data) === current.imageSha256 ? image : undefined;
+    let written = true;
     try {
       await this.gateway.updateEntryThread({
-        ref: { threadId: entry.threadId, starterMessageId: entry.starterMessageId },
-        render: renderContestThread(entry, event),
-        ...(image ? { image } : {}),
+        ref: { threadId: current.threadId, starterMessageId: current.starterMessageId },
+        render: renderContestThread(current, event),
+        ...(upload ? { image: upload } : {}),
       });
     } catch {
-      throw new BaseContestError(
-        "SYNC_FAILED",
-        "Your change is saved but the forum thread could not be updated yet. Run the same edit again to retry.",
-      );
+      written = false;
     }
-    await this.prisma.baseContestEntry.updateMany({
-      where: { id: entry.id, syncedVersion: { lt: entry.version } },
-      data: { syncedVersion: entry.version },
+    const complete = written && (!imagePending || upload !== undefined);
+    const released = await this.prisma.baseContestEntry.updateMany({
+      where: { id: current.id, claimToken: token },
+      data: {
+        claimToken: null,
+        claimedAt: null,
+        ...(complete ? { syncedVersion: current.version, syncedImageSha256: current.imageSha256 } : {}),
+      },
     });
-    return { ...entry, syncedVersion: Math.max(entry.syncedVersion, entry.version) };
+    if (released.count === 0) {
+      await this.markUnsynced(current.id, upload !== undefined);
+      throw failed("the forum thread update took too long to confirm. Run the same edit again.");
+    }
+    if (!written) throw failed("the forum thread could not be updated yet. Run the same edit again to retry.");
+    if (!complete) throw failed("the forum thread still shows the old screenshot. Run the edit again with the new screenshot attached.");
+    return { ...current, claimToken: null, claimedAt: null, syncedVersion: current.version, syncedImageSha256: current.imageSha256 };
+  }
+
+  /** Purpose: record that a thread may no longer show the accepted content, so it gets copied again. */
+  private async markUnsynced(entryId: string, imageToo: boolean): Promise<void> {
+    await this.prisma.baseContestEntry.updateMany({
+      where: { id: entryId, status: "PUBLISHED" },
+      data: { syncedVersion: 0, ...(imageToo ? { syncedImageSha256: null } : {}) },
+    });
   }
 
   /** Purpose: create the entry's single thread under a claim, adopting a thread an earlier attempt already made. */
@@ -471,6 +618,7 @@ export class BaseContestService {
     }
 
     let ref: ContestThreadRef | null;
+    let adopted = false;
     try {
       ref = await this.gateway.findEntryThread({
         forumChannelId: event.forumChannelId,
@@ -481,7 +629,16 @@ export class BaseContestService {
       // Unknown whether a thread exists: keep the claim (it expires) rather than risk a duplicate.
       throw new BaseContestError("DISCORD_FAILED", "Discord could not be reached. Submit the same entry again shortly.");
     }
-    if (!ref) {
+    if (ref) {
+      // An earlier attempt's thread may show content that was changed since; make it match before publishing.
+      adopted = true;
+      try {
+        await this.gateway.updateEntryThread({ ref, render: renderContestThread(entry, event), image });
+      } catch {
+        await this.releaseClaim(entry.id, token);
+        throw new BaseContestError("DISCORD_FAILED", "The existing forum post could not be updated. Submit the same entry again shortly.");
+      }
+    } else {
       const render = renderContestThread(entry, event);
       try {
         ref = await this.gateway.createEntryThread({ forumChannelId: event.forumChannelId, render, image });
@@ -518,15 +675,24 @@ export class BaseContestService {
         claimToken: null,
         claimedAt: null,
         syncedVersion: entry.version,
+        syncedImageSha256: entry.imageSha256,
       },
     });
     const current = await this.prisma.baseContestEntry.findUniqueOrThrow({ where: { id: entry.id } });
     if (persisted.count === 1) return current;
+    if (current.status === "WITHDRAWN") {
+      if (!adopted) await this.gateway.deleteThread(ref.threadId).catch(() => undefined);
+      throw new BaseContestError("ENTRY_WITHDRAWN", "An organizer withdrew that entry from this contest.");
+    }
     // The claim was taken over while this attempt was creating; keep the winner's thread and drop ours.
     if (current.threadId && current.threadId !== ref.threadId) {
       await this.gateway.deleteThread(ref.threadId).catch(() => undefined);
     }
-    if (current.status === "PUBLISHED") return current;
+    if (current.status === "PUBLISHED") {
+      // Our late rewrite of the winner's thread may have replaced newer content.
+      if (adopted && current.threadId === ref.threadId) await this.markUnsynced(current.id, true);
+      return current;
+    }
     throw new BaseContestError("ENTRY_PENDING", "This entry is being published right now. Try again in a moment.");
   }
 
@@ -546,14 +712,6 @@ export class BaseContestService {
     if (event.eligibleRoleId && !memberRoleIds.includes(event.eligibleRoleId)) {
       throw new BaseContestError("NOT_ELIGIBLE", "You are not eligible to enter this contest.");
     }
-  }
-
-  /** Purpose: serialize every write for one event; the row lock is the single owner of limits and deadline. */
-  private async lockEventById(tx: Prisma.TransactionClient, eventId: string): Promise<BaseContestEvent> {
-    const rows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT "id" FROM "BaseContestEvent" WHERE "id" = ${eventId} FOR UPDATE`;
-    if (rows.length === 0) throw new BaseContestError("EVENT_NOT_FOUND", "That contest no longer exists.");
-    return tx.baseContestEvent.findUniqueOrThrow({ where: { id: eventId } });
   }
 
   private async lockEventByName(tx: Prisma.TransactionClient, guildId: string, name: string): Promise<BaseContestEvent> {

@@ -183,7 +183,7 @@ describe("/dusk-admin audit", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    vi.spyOn(duskLedgerService, "getBalance").mockResolvedValue(35);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 35, reserved: 0, available: 35 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(80);
     vi.spyOn(duskLedgerService, "listAuditEntryPage").mockResolvedValue({
       entries: [makeEntry()],
@@ -225,12 +225,16 @@ describe("/dusk-admin audit", () => {
     expect(hasPermissionTargetForCommand("dusk-admin:adjust")).toBe(true);
     expect(hasPermissionTargetForCommand("dusk-admin:reverse")).toBe(true);
     expect(hasPermissionTargetForCommand("dusk-admin:resolve")).toBe(true);
+    expect(hasPermissionTargetForCommand("dusk-admin:reconcile")).toBe(true);
+    expect(hasPermissionTargetForCommand("dusk-admin:consume-win")).toBe(true);
     expect(DuskAdmin.suppressVisibilityOption).toBe(true);
     expect(DuskAdmin.options?.map((option) => option.name)).toEqual([
       "audit",
       "adjust",
       "reverse",
       "resolve",
+      "reconcile",
+      "consume-win",
     ]);
   });
 
@@ -240,7 +244,7 @@ describe("/dusk-admin audit", () => {
     expect(roleWhitelisted.interaction.reply).toHaveBeenCalledWith(
       expect.objectContaining({ ephemeral: true }),
     );
-    expect(duskLedgerService.getBalance).not.toHaveBeenCalled();
+    expect(duskLedgerService.getBalanceSummary).not.toHaveBeenCalled();
 
     const missingMember = makeInteraction({ memberPresent: false });
     expect(hasDuskAdministratorPermission(missingMember.interaction)).toBe(false);
@@ -255,7 +259,7 @@ describe("/dusk-admin audit", () => {
     await DuskAdmin.run({} as any, interaction, {} as any);
 
     expect(interaction.guild.members.fetch).toHaveBeenCalledWith({ user: "member-1", force: true });
-    expect(duskLedgerService.getBalance).toHaveBeenCalledWith("guild-1", "member-1");
+    expect(duskLedgerService.getBalanceSummary).toHaveBeenCalledWith("guild-1", "member-1");
     expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "member-1");
     expect(duskLedgerService.listAuditEntryPage).toHaveBeenCalledWith("guild-1", "member-1", null, 5);
     expect(duskLedgerService.listReversalRequests).toHaveBeenCalledWith("guild-1", "member-1", 50);
@@ -337,7 +341,7 @@ describe("/dusk-admin audit", () => {
     await DuskAdmin.run({} as any, interaction, {} as any);
 
     expect(interaction.guild.members.fetch).toHaveBeenCalledWith({ user: "member-1", force: true });
-    expect(duskLedgerService.getBalance).not.toHaveBeenCalled();
+    expect(duskLedgerService.getBalanceSummary).not.toHaveBeenCalled();
     expect(interaction.reply).toHaveBeenCalledWith(
       expect.objectContaining({
         content: expect.stringContaining("could not verify"),

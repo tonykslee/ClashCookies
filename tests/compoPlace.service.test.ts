@@ -180,9 +180,11 @@ function hashCurrentRows(rows: Array<Record<string, unknown>>): string {
 }
 
 function field(result: { embeds: EmbedBuilder[] }, name: string): string {
-  return result.embeds
-    .flatMap((embed) => embed.toJSON().fields ?? [])
+  const all = result.embeds.flatMap((embed) => embed.toJSON().fields ?? []);
+  const alias = name === "Best options" ? "Recommended" : name;
+  return all
     .filter((entry) => entry.name === name || entry.name.startsWith(`${name} `))
+    .concat(alias !== name ? all.filter((entry) => entry.name.startsWith(alias)) : [])
     .map((entry) => entry.value)
     .join("\n");
 }
@@ -298,9 +300,8 @@ describe("CompoPlaceService", () => {
     const result = await new CompoPlaceService().readPlace(175000, "TH18", "guild-1");
 
     expect(result.vacancyCount).toBe(0);
-    expect(field(result, "Factual observations")).toContain("current total UNKNOWN");
-    expect(field(result, "Open slots — nobody has to leave")).toBe("");
-    expect(field(result, "Not evaluated")).toContain("member list not proven current");
+    expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).toContain("member list not proven current");
+    expect(result.vacancyCount).toBe(0);
   });
 
   it("keeps stale roster rows factual but withholds exact vacancies and target eligibility", async () => {
@@ -321,14 +322,9 @@ describe("CompoPlaceService", () => {
     }]);
 
     const result = await new CompoPlaceService().readPlace(175000, "TH18", "guild-1");
-    const factual = field(result, "Factual observations");
-
-    expect(factual).toContain("member list stale");
-    expect(factual).toContain("(not complete)");
-    expect(factual).toContain("source <t:");
+    expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).toContain("member list not proven current (stale)");
     expect(result.eligibleClanTags).toEqual([]);
     expect(result.vacancyCount).toBe(0);
-    expect(field(result, "Not evaluated")).toContain("member list not proven current (stale)");
   });
 
   it("keeps contradictory sync row counts factual but ineligible", async () => {
@@ -349,10 +345,7 @@ describe("CompoPlaceService", () => {
     }]);
 
     const result = await new CompoPlaceService().readPlace(175000, "TH18", "guild-1");
-    const factual = field(result, "Factual observations");
-
-    expect(factual).toContain("member list contradictory");
-    expect(factual).toContain("current total UNKNOWN");
+    expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).toContain("member list not proven current");
     expect(result.eligibleClanTags).toEqual([]);
   });
 
@@ -383,9 +376,8 @@ describe("CompoPlaceService", () => {
       (embed.fields ?? []).every((field) => (field.value?.length ?? 0) <= 1024),
     )).toBe(true);
     expect(payloads.every((embed) => serializedDiscordEmbedCharacterCount(embed) <= 6000)).toBe(true);
-    const serialized = JSON.stringify(payloads);
-    for (const clan of tracked) {
-      expect(serialized).toContain(clan.name);
+    for (const mode of ["Recommended", "Composition", "Blacklist", "Inactivity + compo"]) {
+      expect(result.pageLabels?.some((label) => label.startsWith(mode))).toBe(true);
     }
   });
 
@@ -397,7 +389,10 @@ describe("CompoPlaceService", () => {
 
     const result = await new CompoPlaceService().readPlace(125000, "<=TH13", "guild-1");
 
-    expect(field(result, "Factual observations")).toContain("observed 1 TH13-weight");
+    expect(result.pageLabels?.filter((label) => label === "Recommended")).toHaveLength(1);
+    for (const mode of ["Composition", "Blacklist", "Inactivity + compo"]) {
+      expect(result.pageLabels?.some((label) => label.startsWith(mode))).toBe(true);
+    }
   });
 
   it("pages a large alliance with recommendations without exceeding a message limit or dropping a clan", async () => {
@@ -426,6 +421,7 @@ describe("CompoPlaceService", () => {
       returners: null,
       baseline: null,
       swaps: [],
+      targetEvidence: { actual: { TH18: 0 }, target: { TH18: 1 } },
     }));
     const placement = {
       evaluate: async () => ({
@@ -440,14 +436,22 @@ describe("CompoPlaceService", () => {
     const result = await new CompoPlaceService(placement).readPlace(175000, "TH18", "guild-1");
     const pages = result.embeds.map((embed) => embed.toJSON());
 
-    expect(pages.length).toBeGreaterThan(5);
+    expect(pages.length).toBeGreaterThanOrEqual(4);
     expect(pages.every((page) => serializedDiscordEmbedCharacterCount(page) <= 6000)).toBe(true);
     expect(pages.every((page) => (page.fields?.length ?? 0) <= 25)).toBe(true);
-    const lines = pages.flatMap((page) => page.fields ?? []).flatMap((entry) => entry.value.split("\n"));
-    for (const clan of tracked) {
-      // Full facts remain on secondary pages, not in the shortlist.
-      expect(lines.filter((line) => line.startsWith(`${clan.name} — `))).toHaveLength(1);
-    expect(pages[0]?.fields?.[0]?.name).toBe("Other openings");
+    const recommendationText = pages.filter((page) => page.description?.includes("Recommended"))
+      .flatMap((page) => page.fields ?? []).map((field) => field.value).join("\n");
+    expect(recommendationText.match(/49 open/g) ?? []).toHaveLength(tracked.length);
+    expect(result.pageLabels?.filter((label) => label.startsWith("Recommended")).length).toBeGreaterThan(1);
+    expect(result.pageLabels?.some((label) => label.startsWith("Composition"))).toBe(true);
+    expect(result.pageLabels?.some((label) => label.startsWith("Blacklist"))).toBe(true);
+    expect(result.pageLabels?.some((label) => label.startsWith("Inactivity + compo"))).toBe(true);
+    expect(result.pageLabels?.filter((label) => label.startsWith("Composition")).length).toBeGreaterThan(1);
+    expect(result.pageLabels?.filter((label) => label.startsWith("Inactivity + compo")).length).toBeGreaterThan(1);
+    for (const mode of ["Composition", "Inactivity + compo"]) {
+      const modeText = pages.filter((page) => page.description?.includes(mode))
+        .flatMap((page) => page.fields ?? []).map((field) => field.value).join("\n");
+      expect(modeText.match(mode === "Composition" ? /compo -1/g : /target -1/g) ?? []).toHaveLength(tracked.length);
     }
   });
 
@@ -479,6 +483,13 @@ describe("CompoPlaceService", () => {
     expect(field(result, "Best options")).toContain("1 open");
     expect(field(result, "Replacements - full clans")).toBe("");
     expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).not.toContain("Player ");
+    expect(result.pageLabels?.slice(0, 4)).toEqual([
+      "Recommended", "Composition", "Blacklist", "Inactivity + compo",
+    ]);
+    expect(result.embeds.map((embed) => embed.toJSON().description?.split(" · ").slice(-2, -1)[0])).toEqual([
+      "Recommended", "Composition", "Blacklist", "Inactivity + compo",
+    ]);
+    expect(field(result, "Blacklist preference unavailable")).toContain("descriptive");
   });
 
   it("lists a proven vacancy before tied eligible fillers with copyable tags", async () => {
@@ -519,11 +530,12 @@ describe("CompoPlaceService", () => {
       expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
       const [payload] = interaction.editReply.mock.calls.at(-1) ?? [];
       const lines: string[] = payload?.embeds[0]?.toJSON().fields?.find(({ name }: { name: string }) =>
-        name === "Best options")?.value.split("\n") ?? [];
-      expect(lines[0]).toContain("North Keep");
-      expect(lines[0]).toContain("1 open");
-      expect(lines.slice(1).every((line) => line.includes("Sunset Bridge") && line.includes("same-band filler"))).toBe(true);
-      expect(lines).toHaveLength(3);
+        name.startsWith("Recommended"))?.value.split("\n").filter((line: string) => Boolean(line) && !line.startsWith("**Recommended**")) ?? [];
+      const vacancy = lines.find((line) => line.includes("North Keep"));
+      expect(vacancy).toContain("1 open");
+      const swaps = lines.filter((line) => line.includes("same-band filler"));
+      expect(swaps.every((line) => line.includes("Sunset Bridge"))).toBe(true);
+      expect(swaps).toHaveLength(2);
       expect(lines.join("\n")).toContain("`" + equalFillers[0]!.playerTag + "`");
       expect(lines.join("\n")).toContain("`" + equalFillers[1]!.playerTag + "`");
       expect(lines.join("\n")).not.toContain(equalFillers[2]!.playerTag);
@@ -550,7 +562,7 @@ describe("CompoPlaceService", () => {
     const [payload] = interaction.editReply.mock.calls.at(-1) ?? [];
     const fields = payload?.embeds?.[0]?.toJSON().fields;
     expect(fields).toEqual([expect.objectContaining({
-      name: "Best options", value: expect.stringMatching(/North Keep.*1 open/),
+      name: expect.stringMatching(/Recommended/), value: expect.stringMatching(/North Keep.*1 open/),
     })]);
     expect(prismaMock.clanHomeMembershipPeriod.findMany).not.toHaveBeenCalled();
     expect(JSON.stringify(payload?.embeds)).not.toMatch(/CWL|returners/i);
@@ -644,9 +656,9 @@ describe("CompoPlaceService", () => {
     expect(prismaMock.trackedClan.findMany).toHaveBeenCalledTimes(1);
     expect(CompoOperationalReferenceService.prototype.load).toHaveBeenCalledTimes(1);
     const first = result.embeds[0]?.toJSON().fields ?? [];
-    expect(first.length).toBeLessThanOrEqual(2);
+    expect(first.length).toBe(1);
+    expect(result.pageLabels).toEqual(["Recommended", "Composition", "Blacklist", "Inactivity + compo"]);
     expect(JSON.stringify(first)).not.toContain("Player ");
-    expect(field(result, "Factual observations")).toContain("RR");
   });
 
   it("uses member weight, then deferred weight, then WAR effective weight", () => {
@@ -668,9 +680,7 @@ describe("CompoPlaceService", () => {
     const result = await new CompoPlaceService().readPlace(145000, "TH15", "guild-1");
 
     expect(result.eligibleClanTags).toEqual([]);
-    expect(field(result, "Factual observations")).toContain("unresolved 1");
-    expect(field(result, "Not evaluated")).toContain("a member has no confirmed weight");
-    expect(field(result, "Other openings")).toContain("a member has no confirmed weight");
+    expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).toContain("a member has no confirmed weight");
   });
 
   afterEach(() => {

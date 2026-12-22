@@ -194,6 +194,14 @@ Advice unavailable
 Composition advice has not been enabled by an operator.
 ```
 
+For a confirmed, full ACTUAL roster with 1–3 truly unknown weights, automatic advice matches the known weights to the
+five nearest reference rosters and derives low, middle and high anonymous estimates from their unmatched positions.
+It reports the plausible weight and total ranges without assigning a weight or Town Hall to any player. A conditional
+comparison is shown only against a supported band covering the whole plausible total range. Recruitment or replacement
+advice is shown only when it stays the same across the low, middle and high estimates; a player with an unknown weight
+is never recommended for replacement. Four or more unknown weights, an unconfirmed roster, unavailable reference
+evidence, and manual-band planning remain unscored.
+
 ### 5. WAR mode
 
 Caption: the persisted war roster against its band; no recruitment or swaps.

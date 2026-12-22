@@ -27,6 +27,8 @@
         "/api/v1/cwl/clans/{tag}/participants",
         "/api/v1/fwa/weight-health",
         "/api/v1/fwa/blacklist-clans",
+        "/api/v1/fwa/wars",
+        "/api/v1/fwa/wars/{warId}/roster",
       ];
       // Keep the private operations visible without collecting their server-side credentials.
       privatePaths.forEach(function (path) {
@@ -34,6 +36,7 @@
       });
       delete spec.components.securitySchemes.memberServiceKey;
       delete spec.components.securitySchemes.blacklistRegistryKey;
+      delete spec.components.securitySchemes.fwaArchiveReadKey;
       delete spec.components.securitySchemes.memberIdentity;
       delete spec.components.securitySchemes.rosterIdentity;
       delete spec.components.securitySchemes.weightHealthIdentity;

@@ -4,7 +4,7 @@
  * alternatives are in More Details. Factual, projected, conditional and hypothetical results are labeled apart, and
  * similarity is only ever relative to reference rosters, never a matchmaking chance.
  */
-import { buildCompoComparisonRows, findCompoReferenceBand } from "./compoAdviceComparison";
+import { buildCompoComparisonRows, findCompoReferenceBand, isCompoReferenceBandSupported } from "./compoAdviceComparison";
 import { COMPO_HEALTH_GUIDELINES, compoHealthLabel } from "./compoAdviceHealth";
 import type {
   CompoCompletionMembership,
@@ -69,6 +69,10 @@ export type CompoAdviceView = {
     band: CompoReferenceBand | null;
     plan: CompoTargetBandPlan | null;
   } | null;
+  /** Anonymous plausible range for a few missing weights; no value is assigned to a player. */
+  partialWeightRange: { min: number; max: number } | null;
+  partialTotalRange: { min: number; max: number } | null;
+  partialAdviceStable: boolean;
   /** False for any response others can read: players are then counted, never named. */
   includePlayerNames: boolean;
   fwaStatsUrl: string | null;
@@ -157,7 +161,12 @@ function unscoredReason(view: CompoAdviceView, reason: string): string {
         ? `Only ${roster.memberCount} of ${COMPO_ROSTER_SIZE} war positions have data. Missing positions are not treated as clan vacancies.`
         : `The roster has ${COMPO_ROSTER_SIZE - roster.memberCount} vacancies, so it has no score of its own yet.`;
     case "unknown_weight":
-      return `${roster.unknownWeightCount + roster.fallbackWeightCount} weight(s) are not confirmed.`;
+      if (roster.mode === "actual") {
+        return roster.unknownWeightCount === 1
+          ? "1 missing weight prevents scoring."
+          : `${roster.unknownWeightCount} missing weights prevent scoring.`;
+      }
+      return `${roster.unknownWeightCount} weight(s) are not confirmed.`;
     case "unsupported_weight":
       return `${roster.unclassifiedWeightCount} weight(s) are outside every supported weight range.`;
     case "duplicate_player":
@@ -289,10 +298,21 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       ? view.roster.estimatedWeightCount > 0
       : view.completion?.status === "PLANNED" && view.completion.basis === "conditional";
   const projectedTotal = projected?.reduce((total, weight) => total + weight, 0) ?? null;
-  // A total is only placed in a band when it is the total of a verified or completed roster.
+  // For partial advice, use a supported band near the range midpoint and label it conditional below.
+  const partialBand = view.partialTotalRange
+    ? findCompoReferenceBand(bands, (view.partialTotalRange.min + view.partialTotalRange.max) / 2) ??
+      [...bands]
+        .filter(isCompoReferenceBandSupported)
+        .sort((left, right) =>
+          Math.abs((left.weightMinInclusive + left.weightMaxInclusive) / 2 - (view.partialTotalRange!.min + view.partialTotalRange!.max) / 2) -
+          Math.abs((right.weightMinInclusive + right.weightMaxInclusive) / 2 - (view.partialTotalRange!.min + view.partialTotalRange!.max) / 2),
+        )[0] ?? null
+    : null;
   const band = view.target
     ? view.target.band
-    : findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
+    : view.partialTotalRange
+      ? partialBand
+      : findCompoReferenceBand(bands, projectedTotal ?? (verified ? view.roster.resolvedWeight : null));
   const rows = buildCompoComparisonRows({
     scheme: ACTIVE_COMPO_WEIGHT_SCHEME,
     current: view.memberWeights,
@@ -313,18 +333,23 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
     ...(unweighted > 0 ? [line("?", cell(unweighted, 4), "", "", "")] : []),
   ];
   return {
-    name: `${band ? `Composition vs ${compoBandLabel(band)} reference` : "Composition"}${conditional ? " · conditional" : ""}`,
+    name: `${band ? `Composition vs ${compoBandLabel(band)} reference` : "Composition"}${conditional || view.partialTotalRange ? " · conditional" : ""}`,
     value: limited([
-      ...(projectedTotal === null
+      ...(projectedTotal === null || view.partialTotalRange
         ? []
         : [`Now ${millions(view.roster.resolvedWeight)} → projected ${millions(projectedTotal)}`]),
+      ...(view.partialTotalRange
+        ? [`Plausible total ${millions(view.partialTotalRange.min)}–${millions(view.partialTotalRange.max)} · conditional`]
+        : []),
       "```",
       ...table,
       "```",
       ...(band?.estimated ? ["* Reference row estimated from adjacent weight bands."] : []),
-      ...(band && !verified && !projected ? ["No Diff: this roster is not complete and verified."] : []),
+      ...(band && (!verified || view.partialTotalRange) && !projected ? ["No Diff: this roster is not complete and verified."] : []),
       ...(!band && !view.target && view.reference.status === "ELIGIBLE"
-        ? ["No reference row: the total is unknown or outside the reference bands."]
+        ? [view.mode === "actual" && view.roster.unknownWeightCount > 0
+            ? "No reference row: the known weight is a subtotal. Automatic best fit needs a complete total."
+            : "No reference row: the total is unknown or outside the reference bands."]
         : []),
     ]),
   };
@@ -423,11 +448,17 @@ function recommendationFields(view: CompoAdviceView): CompoAdviceField[] {
   if (view.mode === "war") {
     return [{ name: "Planning", value: "Recruitment and replacement advice is in ACTUAL mode." }];
   }
+  if (view.partialWeightRange && !view.partialAdviceStable) {
+    return [{ name: "Action withheld", value: "The recommended action changes across plausible missing-weight values. The known roster and conditional reference comparison are still shown above; refresh after the weights are confirmed." }];
+  }
   const completion = view.completion;
   if (view.target) return [targetField(view, completion)];
   if (!completion) return [];
   if (completion.status === "UNKNOWN") {
-    return [{ name: "Advice withheld", value: unscoredReason(view, completion.reason) }];
+    const value = completion.reason === "unknown_weight"
+      ? "Open More Details to see whose weight is missing. Update the missing data, then use Refresh Data."
+      : unscoredReason(view, completion.reason);
+    return [{ name: "Advice withheld", value }];
   }
   const scenario = confirmedScenario(completion);
   if (scenario) return [recruitmentField(scenario, completion.basis === "conditional" ? " · conditional" : "")];
@@ -448,6 +479,13 @@ function warningLines(view: CompoAdviceView): string[] {
   }
   const fallbacks = completion?.facts.fallbackWeightPlayerTags.length ?? roster.fallbackWeightCount;
   if (fallbacks > 0) lines.push(`${fallbacks} lower-confidence fallback weight(s); advice using them is conditional.`);
+  if (view.partialWeightRange) {
+    const assumedCount = completion?.facts.assumedWeightPlayerTags.length ?? roster.unknownWeightCount;
+    const totalRange = view.partialTotalRange
+      ? ` Plausible whole-roster total: ${millions(view.partialTotalRange.min)}–${millions(view.partialTotalRange.max)}.`
+      : "";
+    lines.push(`${assumedCount} missing weight(s) use an anonymous ${compact(view.partialWeightRange.min)}–${compact(view.partialWeightRange.max)} range matched to nearby reference rosters; advice is conditional and must not be read as a player-level weight.${totalRange}`);
+  }
   if (roster.estimatedWeightCount > 0) lines.push(`${roster.estimatedWeightCount} war weight(s) are estimated.`);
   if (view.mode === "war" && roster.memberCount < COMPO_ROSTER_SIZE) {
     lines.push("Missing war positions are not treated as clan vacancies.");
@@ -604,8 +642,10 @@ function planDetails(view: CompoAdviceView): CompoAdviceField[] {
 /** Purpose: the More Details embed: what the default view leaves out, for the requester only. */
 export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdviceField[] {
   const { roster, completion, reference } = view;
-  const unusable = completion?.facts.unknownWeightPlayerTags ?? [];
+  // Planner facts list weights missing from primary sources, including usable fallbacks.
   const fallbackTags = completion?.facts.fallbackWeightPlayerTags ?? [];
+  const assumedTags = completion?.facts.assumedWeightPlayerTags ?? [];
+  const unusable = completion?.facts.unknownWeightPlayerTags.filter((tag) => !fallbackTags.includes(tag) && !assumedTags.includes(tag)) ?? [];
   const scores = scoreDetails(view);
   const warnings = warningLines(view);
   // The evidence the answer rests on is repeated here and is never what gets cut for length.
@@ -625,6 +665,7 @@ export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdvice
         }`,
         ...(unusable.length > 0 ? [`No usable weight: ${names(unusable, view)}`] : []),
         ...(fallbackTags.length > 0 ? [`Fallback weight assumed for: ${names(fallbackTags, view)}`] : []),
+        ...(assumedTags.length > 0 ? [`Anonymous reference-composition estimate used for ${assumedTags.length} unknown weight(s); no estimate is assigned to a named player.`] : []),
         ...(roster.rushedCount === null ? [] : [`Rushed: ${roster.rushedCount}`]),
         ...(view.fwaStatsUrl ? [`[FWA Stats](${view.fwaStatsUrl})`] : []),
       ]),

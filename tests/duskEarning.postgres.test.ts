@@ -1,0 +1,915 @@
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
+import { prisma } from "../src/prisma";
+import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
+import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
+import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
+import { repWorkActivityService } from "../src/services/RepWorkActivityService";
+import { duskLedgerService } from "../src/services/DuskLedgerService";
+import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "../src/services/DuskQuestAssignmentService";
+
+/** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
+const databaseUrl = process.env.DUSK_EARNING_PG_TEST_URL;
+const BASE = "dusk_earning_test" as const;
+if (databaseUrl) {
+  assertDisposableDatabaseUrl(databaseUrl, BASE);
+  process.env.DATABASE_URL = databaseUrl;
+}
+
+const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
+const TABLES = [
+  "PlayerLinkOwnershipEvent",
+  "PlayerLinkOwnershipEpoch",
+  "PlayerLink",
+  "ClanWarParticipation",
+  "ClanWarHistory",
+  "WarPlanViolation",
+  "WarPlanComplianceEvaluation",
+  "RepWorkActivityEvent",
+  "TrackedMessage",
+  "FwaBaseSwapPublication",
+  "DuskQuestAssignment",
+  "RaidMemberWeekendRecord",
+  "RaidDistrictHitHistory",
+  "DuskLedgerReversalResolution",
+  "DuskLedgerReversalRequest",
+  "DuskLedgerSourceEventClaim",
+  "DuskLedgerSourceEvent",
+  "DuskLedgerEntry",
+  "DuskWallet",
+  "DuskIdentityBinding",
+  "DuskIdentityErasure",
+  "DuskIdentity",
+  "DuskRewardPolicyVersion",
+];
+
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+const GUILD = "earning-guild-a";
+const OTHER_GUILD = "earning-guild-b";
+const MEMBER = "100000000000000001";
+const SECOND = "100000000000000002";
+const POSTER = "100000000000000007";
+const CLAN_A = "#2QGRJ";
+const CLAN_B = "#8CUVP";
+
+// Every activity sits in the last completed week, so results do not depend on the day the suite runs.
+const WEEK = new Date(duskEarningWeekStart(new Date()).getTime() - 7 * DAY);
+const at = (hours: number) => new Date(WEEK.getTime() + hours * HOUR);
+const PROGRAM_START = new Date(WEEK.getTime() - 7 * DAY);
+const STARTED = `${GUILD}=${PROGRAM_START.toISOString()}`;
+const DEPLOYED_AT = new Date(PROGRAM_START.getTime() - DAY);
+const env = (guilds = STARTED, proactive = STARTED) =>
+  ({
+    POLLING_MODE: "active",
+    NODE_ENV: "production",
+    GUILD_ID: GUILD,
+    DUSK_EARNING_GUILDS: guilds,
+    DUSK_PROACTIVE_SWAP_GUILDS: proactive,
+  }) as NodeJS.ProcessEnv;
+const run = (overrides?: NodeJS.ProcessEnv) => runDuskEarnings({ guildId: GUILD, env: overrides ?? env() });
+const balance = (userId = MEMBER, guildId = GUILD) => duskLedgerService.getBalance(guildId, userId);
+
+async function link(playerTag: string, discordUserId: string, proven = true) {
+  await admin.playerLink.create({
+    data: {
+      playerTag,
+      discordUserId,
+      verificationStatus: proven ? "VERIFIED" : "UNVERIFIED",
+      verificationMethod: proven ? "PLAYER_API_TOKEN" : null,
+      verifiedAt: proven ? PROGRAM_START : null,
+      verifiedByDiscordUserId: proven ? discordUserId : null,
+    },
+  });
+  let binding = await admin.duskIdentityBinding.findUnique({ where: { discordUserId } });
+  if (!binding) {
+    const identity = await admin.duskIdentity.create({ data: {} });
+    binding = await admin.duskIdentityBinding.create({ data: { discordUserId, identityId: identity.id } });
+  }
+  await admin.playerLinkOwnershipEvent.create({
+    data: {
+      playerTag,
+      kind: "BASELINE" as never,
+      ownerIdentityId: binding.identityId,
+      ownerProven: proven,
+      recordedAt: new Date(PROGRAM_START.getTime() - DAY),
+    },
+  });
+}
+
+type WarInput = {
+  sync: number | null;
+  endHours: number;
+  tag?: string;
+  clanTag?: string;
+  matchType?: "FWA" | "BL";
+  evaluation?: "COMPLETED" | "PENDING" | null;
+  violation?: boolean;
+  missed?: number;
+};
+
+async function war(input: WarInput): Promise<number> {
+  const { tag = "#PYLQ2", clanTag = CLAN_A, matchType = "FWA", missed = 0 } = input;
+  const warEndTime = at(input.endHours);
+  const warStartTime = new Date(warEndTime.getTime() - DAY);
+  const existing = await admin.clanWarHistory.findFirst({ where: { warStartTime, clanTag } });
+  const history =
+    existing ??
+    (await admin.clanWarHistory.create({
+      data: { clanTag, opponentTag: "#9LLYY", warStartTime, warEndTime, matchType, syncNumber: input.sync },
+    }));
+  await admin.clanWarParticipation.create({
+    data: {
+      guildId: GUILD,
+      warId: String(history.warId),
+      clanTag,
+      playerTag: tag,
+      attacksUsed: 2 - missed,
+      attacksMissed: missed,
+      starsEarned: 4,
+      trueStars: 4,
+      missedBoth: missed === 2,
+      matchType,
+      warStartTime,
+      warEndTime,
+    },
+  });
+  const status = input.evaluation === undefined ? "COMPLETED" : input.evaluation;
+  if (status) {
+    const evaluation = await admin.warPlanComplianceEvaluation.upsert({
+      where: { guildId_warId: { guildId: GUILD, warId: history.warId } },
+      create: { guildId: GUILD, warId: history.warId, status, matchType },
+      update: {},
+    });
+    if (input.violation) {
+      await admin.warPlanViolation.create({
+        data: {
+          evaluationId: evaluation.id,
+          playerTag: tag,
+          playerNameSnapshot: "synthetic",
+          violationType: (await violationType()) as never,
+          expectedBehavior: "x",
+          actualBehavior: "y",
+          attackDetails: [],
+        },
+      });
+    }
+  }
+  return history.warId;
+}
+
+async function violationType(): Promise<string> {
+  const rows = await admin.$queryRawUnsafe<Array<{ value: string }>>(
+    `SELECT unnest(enum_range(NULL::"WarPlanViolationType"))::text AS value LIMIT 1`,
+  );
+  return rows[0].value;
+}
+
+let eventNumber = 0;
+async function repEvent(input: {
+  userId?: string;
+  kind?: "mail" | "swap" | "checklist";
+  warHours?: number;
+  clanTag?: string;
+  eventHours?: number;
+}) {
+  const { userId = MEMBER, kind = "mail", warHours = 10, clanTag = CLAN_A } = input;
+  eventNumber += 1;
+  const sourceMessageId = `90000000000000${String(1000 + eventNumber)}`;
+  const source = kind === "mail" ? "fwa_match_mail_send" : kind === "swap" ? "base_swap" : "mail_checklist";
+  await admin.repWorkActivityEvent.create({
+    data: {
+      guildId: GUILD,
+      activityType: kind === "mail" ? "MAIL_SENT" : kind === "swap" ? "BASES_CHECKED" : "MAIL_CHECKED",
+      discordUserId: userId,
+      clanTag,
+      sourceMessageId,
+      warStartTime: at(warHours),
+      eventAt: at(input.eventHours ?? warHours + 1),
+      metadata: { source, clanKind: "FWA", viewType: "Mail", mailMessageId: sourceMessageId },
+      dedupeKey: `synthetic-${eventNumber}`,
+    },
+  });
+}
+
+let messageNumber = 0;
+const nextMessageId = () => String(800000000000000000n + BigInt((messageNumber += 1)));
+
+/** The durable rep-work event the command writes for every posted announcement. */
+async function recordAnnouncement(
+  history: { clanTag: string; warStartTime: Date },
+  sourceMessageId: string,
+  warStartTime: Date | null = history.warStartTime,
+) {
+  await repWorkActivityService.recordBasesChecked({
+    guildId: GUILD,
+    // A third member: their rep reward stays out of the balances the swap scenarios assert.
+    discordUserId: POSTER,
+    clanTag: history.clanTag,
+    sourceMessageId,
+    warStartTime,
+    eventAt: new Date(history.warStartTime.getTime() + HOUR),
+    metadata: { clanKind: "FWA" },
+  });
+}
+
+/** A posted announcement the evidence table never saw, as after a failed capture write. */
+async function unrecordedPost(warId: number, options: { repWork?: boolean; warIdentity?: boolean } = {}) {
+  const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
+  const messageId = nextMessageId();
+  await admin.trackedMessage.create({
+    data: {
+      guildId: GUILD,
+      channelId: "channel",
+      messageId,
+      featureType: "FWA_BASE_SWAP",
+      clanTag: history.clanTag,
+      createdAt: new Date(history.warStartTime.getTime() + HOUR),
+      expiresAt: new Date(history.warStartTime.getTime() + 49 * HOUR),
+      metadata: {},
+    },
+  });
+  if (options.repWork !== false) {
+    await recordAnnouncement(history, messageId, options.warIdentity === false ? null : history.warStartTime);
+  }
+  return messageId;
+}
+
+type Listed = { tag: string; userId?: string; section?: "war_bases" | "fwa_bases" | "base_errors" };
+const ROSTER = ["#PYLQ2", "#PYLQ8", "#PYLQ9"];
+
+/** Publishes through the same two calls the command makes, around a send that may never finish. */
+async function announce(
+  warId: number,
+  listed: Listed[],
+  options: { complete?: boolean; posted?: boolean; roster?: string[]; repWork?: boolean } = {},
+) {
+  const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
+  const publication = beginBaseSwapPublication({
+    guildId: GUILD,
+    clanKind: "FWA",
+    clanTag: history.clanTag,
+    warStartTime: history.warStartTime,
+    opponentTag: history.opponentTag,
+    rosterEvidence: { complete: options.complete ?? true, playerTags: options.roster ?? ROSTER },
+    entries: listed.map((entry) => ({
+      playerTag: entry.tag,
+      discordUserId: entry.userId ?? null,
+      section: entry.section ?? "war_bases",
+    })),
+  });
+  const id = await publication;
+  expect(id).not.toBeNull();
+  if (options.posted === false) return;
+  const messageId = nextMessageId();
+  await confirmBaseSwapPublication(publication, messageId);
+  if (options.repWork !== false) await recordAnnouncement(history, messageId);
+  // The command cannot post after the war; place the synthetic send inside it.
+  await admin.fwaBaseSwapPublication.update({
+    where: { id: id! },
+    data: { postedAt: new Date(history.warStartTime.getTime() + HOUR) },
+  });
+}
+
+/** A war whose evaluation is unfinished, so only the swap path can pay. */
+const swapWar = (input: Partial<WarInput> & { sync: number; endHours: number }) =>
+  war({ evaluation: null, ...input });
+const swapEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventType: "dusk-base-swap" } });
+
+describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
+  beforeEach(async () => {
+    process.env.DUSK_PROACTIVE_SWAP_GUILDS = STARTED;
+    // `db push` suites have no Prisma history; production gets this row from `migrate deploy`.
+    await admin.$executeRawUnsafe(
+      `CREATE TABLE IF NOT EXISTS "_prisma_migrations" ("migration_name" text, "finished_at" timestamptz, "rolled_back_at" timestamptz)`,
+    );
+    await admin.$executeRawUnsafe(`DELETE FROM "_prisma_migrations"`);
+    await admin.$executeRawUnsafe(
+      `INSERT INTO "_prisma_migrations" VALUES ('20261222000000_add_fwa_base_swap_publication', '${DEPLOYED_AT.toISOString()}', NULL)`,
+    );
+    await resetDisposableDatabase(admin, databaseUrl!, TABLES, BASE);
+    await admin.$executeRawUnsafe(
+      `INSERT INTO "PlayerLinkOwnershipEpoch" ("historyRelationOid", "databaseOid", "validFrom")
+       SELECT to_regclass('public."PlayerLinkOwnershipEvent"')::oid::bigint,
+         (SELECT oid::bigint FROM pg_database WHERE datname = current_database()),
+         $1::timestamp`.replace("$1", `'${new Date(PROGRAM_START.getTime() - 2 * DAY).toISOString()}'`),
+    );
+  });
+
+  afterAll(async () => {
+    await admin.$disconnect();
+    await prisma.$disconnect();
+  });
+
+  it("is off unless the guild is configured with a start, on active production", async () => {
+    await link("#PYLQ2", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+    await repEvent({});
+
+    for (const disabled of ["", GUILD, `${GUILD}=2026-01-01`, `${OTHER_GUILD}=${PROGRAM_START.toISOString()}`]) {
+      expect((await run(env(disabled))).status).toBe("DISABLED");
+    }
+    expect((await run({ ...env(), POLLING_MODE: "mirror" })).status).toBe("NOT_ACTIVE_PRODUCTION_RUNTIME");
+    // Enabled from after the activity: no back-pay.
+    await run(env(`${GUILD}=${at(100).toISOString()}`));
+
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("credits a compliant war once across replays and concurrent runs", async () => {
+    await link("#PYLQ2", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+
+    await Promise.all([run(), run()]);
+    const replay = await run();
+
+    expect(replay.counts.ALREADY_CREDITED).toBe(1);
+    expect(await balance()).toBe(4);
+    expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
+  });
+
+  it("withholds war value for every missing or bad piece of evidence", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND, false);
+    await war({ sync: null, endHours: 30 });
+    await war({ sync: 2, endHours: 40, evaluation: null });
+    await war({ sync: 3, endHours: 50, evaluation: "PENDING" });
+    await war({ sync: 4, endHours: 60, violation: true });
+    await war({ sync: 5, endHours: 70, missed: 1 });
+    await war({ sync: 6, endHours: 80, matchType: "BL" });
+    await war({ sync: 7, endHours: 90, tag: "#PYLQ8" });
+
+    await run();
+
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("pays one war reward per member per sync and lets no extra account hide a violation", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ9", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+    await war({ sync: 1, endHours: 31, tag: "#PYLQ9", clanTag: CLAN_B });
+    await war({ sync: 2, endHours: 60 });
+    await war({ sync: 2, endHours: 61, tag: "#PYLQ9", clanTag: CLAN_B, violation: true });
+
+    await run();
+
+    expect(await balance()).toBe(4);
+  });
+
+  it("pays the three-war quest once and shows its progress", async () => {
+    await link("#PYLQ2", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+    await war({ sync: 2, endHours: 60 });
+    const progress = () => getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(150) });
+    expect(await progress()).toMatchObject({ completed: 2, reward: 8 });
+    await run();
+    expect(await balance()).toBe(8);
+
+    await war({ sync: 3, endHours: 90 });
+    await war({ sync: 4, endHours: 120 });
+    await run();
+    await run();
+
+    expect(await progress()).toMatchObject({ completed: 3 });
+    expect(await balance()).toBe(4 * 4 + 8);
+  });
+
+  it("pays bot-posted rep actions once per clan war, never checklist reactions", async () => {
+    await repEvent({ kind: "mail" });
+    await repEvent({ kind: "mail", eventHours: 12 });
+    await repEvent({ kind: "mail", userId: SECOND, eventHours: 13 });
+    await repEvent({ kind: "swap" });
+    await repEvent({ kind: "checklist" });
+
+    await run();
+
+    expect(await balance()).toBe(4);
+    expect(await balance(SECOND)).toBe(0);
+  });
+
+  it("holds the rep and routine caps separately, including under concurrency", async () => {
+    await link("#PYLQ2", MEMBER);
+    for (let i = 0; i < 15; i += 1) await repEvent({ warHours: 2 + i });
+    for (let i = 1; i <= 8; i += 1) await war({ sync: i, endHours: 25 + i * 10 });
+
+    await Promise.allSettled([run(), run()]);
+    const settled = await run();
+
+    expect(settled.counts.CAP_REACHED).toBeGreaterThan(0);
+    const entries = await admin.duskLedgerEntry.findMany();
+    const sum = (bucket: string) =>
+      entries.filter((entry) => entry.idempotencyKey.includes(`:${bucket}:`)).reduce((total, e) => total + e.amount, 0);
+    expect(sum("repWork")).toBe(20);
+    // 4+4+4 + quest 8 + 4+4 = 28; another +4 would pass 30.
+    expect(sum("routine")).toBe(28);
+    expect(await balance()).toBe(48);
+  });
+
+  it("pays +8 once to roster accounts the first complete announcement does not list", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await swapWar({ sync: 1, endHours: 30, tag: "#PYLQ8" });
+    await announce(warId, [{ tag: "#PYLQ8", userId: SECOND }]);
+    // A repeat drops the named member: it neither earns for them nor pays anyone twice.
+    await announce(warId, [{ tag: "#PYLQ9" }]);
+
+    await Promise.all([run(), run()]);
+    await run();
+
+    expect(await balance()).toBe(8);
+    expect(await balance(SECOND)).toBe(0);
+    expect(await swapEntries()).toHaveLength(1);
+  });
+
+  it("uses the FWA-base list in a blacklist war", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30, matchType: "BL" });
+    await announce(warId, [{ tag: "#PYLQ8", section: "fwa_bases" }]);
+
+    await run();
+
+    expect(await balance()).toBe(8);
+  });
+
+  it("pays nothing from incomplete, ambiguous or failed evidence", async () => {
+    await link("#PYLQ2", MEMBER);
+    const other: Listed[] = [{ tag: "#PYLQ8" }];
+    await announce(await swapWar({ sync: 1, endHours: 30 }), other, { complete: false });
+    await announce(await swapWar({ sync: 2, endHours: 40 }), other, { posted: false });
+    await announce(await swapWar({ sync: 3, endHours: 50 }), [{ tag: "#PYLQ8", section: "base_errors" }]);
+    await announce(await swapWar({ sync: 4, endHours: 60 }), [{ tag: "#PYLQ8", section: "fwa_bases" }]);
+    await announce(await swapWar({ sync: 5, endHours: 70 }), [...other, { tag: "#PYLQ9", section: "fwa_bases" }]);
+    await announce(await swapWar({ sync: 6, endHours: 80 }), other, { roster: ["#PYLQ8"] });
+    await announce(await swapWar({ sync: null as never, endHours: 90 }), other);
+    await swapWar({ sync: 8, endHours: 100 });
+
+    await run();
+
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("keeps everyone named by an earlier failed or incomplete attempt unrewarded", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await swapWar({ sync: 1, endHours: 30, tag: "#PYLQ8" });
+    await announce(warId, [{ tag: "#PYLQ2", userId: MEMBER }], { posted: false });
+    await announce(warId, [{ tag: "#PYLQ9" }]);
+
+    await run();
+
+    expect(await balance()).toBe(0);
+    expect(await balance(SECOND)).toBe(8);
+  });
+
+  it.each([
+    ["is still tracked", async (_messageId: string) => undefined],
+    ["expired before settlement", async (messageId: string) => {
+      await admin.trackedMessage.update({ where: { messageId }, data: { status: "EXPIRED" } });
+    }],
+    ["has no tracking row left", async (messageId: string) => {
+      await admin.trackedMessage.delete({ where: { messageId } });
+    }],
+  ])("withholds a war whose earlier unrecorded post %s", async (_label, age) => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    const messageId = await unrecordedPost(warId);
+    await announce(warId, [{ tag: "#PYLQ8" }]);
+    await age(messageId);
+
+    await run();
+
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("withholds when the durable trail is incomplete", async () => {
+    await link("#PYLQ2", MEMBER);
+    const other: Listed[] = [{ tag: "#PYLQ8" }];
+    // The evidence post has no rep-work event.
+    await announce(await swapWar({ sync: 1, endHours: 30 }), other, { repWork: false });
+    // An earlier post whose war could not be identified, with its tracking row gone.
+    const unidentified = await swapWar({ sync: 2, endHours: 60 });
+    const messageId = await unrecordedPost(unidentified, { warIdentity: false });
+    await admin.trackedMessage.delete({ where: { messageId } });
+    await announce(unidentified, other);
+
+    await run();
+
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("withholds wars that began before capture could have been on", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await announce(warId, [{ tag: "#PYLQ8" }]);
+
+    // The war ends after the start, but its prep day does not.
+    await run(env(`${GUILD}=${at(0).toISOString()}`));
+
+    expect(await swapEntries()).toHaveLength(0);
+  });
+
+  it("is not affected by a later unrecorded repost", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await announce(warId, [{ tag: "#PYLQ8" }]);
+    await unrecordedPost(warId);
+
+    await run();
+
+    expect(await balance()).toBe(8);
+  });
+
+  it("lets no second account of a listed member earn, and stays inside the guild", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ9", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await swapWar({ sync: 1, endHours: 30, tag: "#PYLQ9" });
+    await announce(warId, [{ tag: "#PYLQ9", userId: MEMBER }]);
+
+    await run();
+
+    expect(await swapEntries()).toHaveLength(0);
+    expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
+  });
+
+  it("requires proven ownership and counts swaps inside the routine cap", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND, false);
+    for (let i = 1; i <= 4; i += 1) {
+      const warId = await swapWar({ sync: i, endHours: 25 + i * 10 });
+      await swapWar({ sync: i, endHours: 25 + i * 10, tag: "#PYLQ8" });
+      await announce(warId, [{ tag: "#PYLQ9" }]);
+    }
+
+    const result = await run();
+
+    expect(result.counts.CAP_REACHED).toBe(1);
+    expect(await balance()).toBe(24);
+    expect(await balance(SECOND)).toBe(0);
+  });
+
+  it("records no evidence where earning is not configured", async () => {
+    const input = {
+      guildId: OTHER_GUILD,
+      clanKind: "FWA" as const,
+      clanTag: CLAN_A,
+      warStartTime: at(1),
+      opponentTag: "#9LLYY",
+      rosterEvidence: { complete: true, playerTags: ROSTER },
+      entries: [],
+    };
+    expect(await beginBaseSwapPublication(input)).toBeNull();
+    expect(await admin.fwaBaseSwapPublication.count()).toBe(0);
+  });
+
+  /** Three compliant wars (so the quest), one rep action, and a swap announcement not listing the member. */
+  async function everyKindOfEarning() {
+    await link("#PYLQ2", MEMBER);
+    const first = await war({ sync: 1, endHours: 30 });
+    await war({ sync: 2, endHours: 60 });
+    await war({ sync: 3, endHours: 90 });
+    await repEvent({ kind: "mail", warHours: 100 });
+    await announce(first, [{ tag: "#PYLQ8" }]);
+  }
+  const OTHER_EARNINGS = 3 * 4 + 8 + 2;
+
+  it.each([
+    ["is unset", env(STARTED, "")],
+    ["names only another guild", env(STARTED, `${OTHER_GUILD}=${PROGRAM_START.toISOString()}`)],
+    ["has no start time", env(STARTED, GUILD)],
+    ["starts before deployment", env(STARTED, `${GUILD}=${new Date(DEPLOYED_AT.getTime() - 1).toISOString()}`)],
+    ["starts after the war", env(STARTED, `${GUILD}=${at(100).toISOString()}`)],
+  ])("keeps war, rep and quest earning when the proactive gate %s", async (_label, gated) => {
+    await everyKindOfEarning();
+
+    expect((await run(gated)).status).toBe("COMPLETED");
+
+    expect(await swapEntries()).toHaveLength(0);
+    expect(await balance()).toBe(OTHER_EARNINGS);
+  });
+
+  it("adds +8 only once the gate is valid", async () => {
+    await everyKindOfEarning();
+    await run(env(STARTED, ""));
+    await run(env(STARTED, `${GUILD}=${DEPLOYED_AT.toISOString()}`));
+
+    expect(await balance()).toBe(OTHER_EARNINGS + 8);
+  });
+
+  it.each([
+    ["the deployment time is unrecorded", async () => {
+      await admin.$executeRawUnsafe(`DELETE FROM "_prisma_migrations"`);
+    }],
+    ["the evidence cannot be read", async () => {
+      vi.spyOn(prisma.fwaBaseSwapPublication, "findMany").mockRejectedValueOnce(new Error("synthetic"));
+    }],
+  ])("keeps other earning when %s", async (_label, breakProactive) => {
+    await everyKindOfEarning();
+    await breakProactive();
+
+    expect((await run()).status).toBe("COMPLETED");
+
+    expect(await swapEntries()).toHaveLength(0);
+    expect(await balance()).toBe(OTHER_EARNINGS);
+  });
+
+  it("captures no evidence while the gate is off", async () => {
+    process.env.DUSK_EARNING_GUILDS = STARTED;
+    delete process.env.DUSK_PROACTIVE_SWAP_GUILDS;
+    const publication = beginBaseSwapPublication({
+      guildId: GUILD,
+      clanKind: "FWA",
+      clanTag: CLAN_A,
+      warStartTime: at(1),
+      opponentTag: "#9LLYY",
+      entries: [],
+    });
+
+    expect(await publication).toBeNull();
+    delete process.env.DUSK_EARNING_GUILDS;
+  });
+
+  describe("stored weekly quests", () => {
+    const RAID_START = 4 * 24 + 7;
+    const RAID_END = RAID_START + 72;
+    /** A settled weekend before the quest week, which is what makes a member eligible for raid quests. */
+    const HISTORY = RAID_START - 14 * 24;
+
+    beforeEach(async () => {
+      vi.stubEnv("GUILD_ID", GUILD);
+      vi.stubEnv("RAID_CLAN_GUILDS", "");
+      await admin.$executeRawUnsafe(
+        `UPDATE "PlayerLinkOwnershipEpoch" SET "validFrom" = '${new Date(at(-40 * 24).getTime()).toISOString()}'`,
+      );
+    });
+
+    async function raider(playerTag: string, discordUserId: string) {
+      await link(playerTag, discordUserId);
+      await admin.playerLinkOwnershipEvent.updateMany({ where: { playerTag }, data: { recordedAt: at(-30 * 24) } });
+      const binding = await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId } });
+      return binding.identityId;
+    }
+
+    type Weekend = { tag?: string; guildId?: string; startHours?: number; looted?: number; final?: boolean; clan?: string };
+    const weekend = ({ tag = "#PYLQ2", guildId = GUILD, startHours = RAID_START, ...input }: Weekend = {}) =>
+      admin.raidMemberWeekendRecord.create({
+        data: {
+          guildId,
+          sourceClanTag: input.clan ?? "2QGRJ",
+          raidSeasonStartTime: at(startHours),
+          raidSeasonEndTime: at(startHours + 72),
+          playerTag: tag.slice(1),
+          attacksUsed: 6,
+          capitalResourcesLooted: input.looted ?? 100,
+          observedAt: at(startHours + 73),
+          evidenceFinal: input.final ?? true,
+        },
+      });
+
+    type Clear = {
+      attackers?: string[];
+      district?: string;
+      guildId?: string;
+      final?: boolean;
+      reported?: number;
+      destroyed?: number;
+    };
+    async function clear(input: Clear = {}) {
+      const attackers = input.attackers ?? ["#PYLQ2", "#PYLQ2"];
+      await admin.raidDistrictHitHistory.createMany({
+        data: attackers.map((attacker, index) => ({
+          guildId: input.guildId ?? GUILD,
+          sourceClanTag: "2QGRJ",
+          raidSeasonStartTime: at(RAID_START),
+          defenderTag: "9LLYY",
+          districtName: input.district ?? "Wizard Valley",
+          attackOrder: index + 1,
+          attackerTag: attacker.slice(1),
+          districtFinalAttackCount: input.reported ?? attackers.length,
+          districtFinalDestructionPercent: input.destroyed ?? 100,
+          observedAt: at(RAID_END + 1),
+          evidenceFinal: input.final ?? true,
+        })),
+      });
+    }
+
+    const assign = (identityId: string, questId: string, threshold: number, guildId = GUILD) =>
+      admin.duskQuestAssignment.create({ data: { guildId, identityId, weekStart: WEEK, questId, threshold } });
+    const questEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventType: "dusk-weekly-quest" } });
+
+    it("keeps one random pick per member across retries, restarts and config changes", async () => {
+      const members: string[] = [];
+      for (let index = 0; index < 40; index += 1) {
+        const tag = `#PYL${"0289PYLQGRJCUV"[index % 14]}${"0289PYLQGRJCUV"[Math.floor(index / 14)]}`;
+        members.push(await raider(tag, String(200000000000000000n + BigInt(index))));
+        await weekend({ tag, startHours: HISTORY });
+      }
+      const pick = (overrides: Partial<Parameters<typeof loadDuskQuestAssignments>[0]> = {}) =>
+        loadDuskQuestAssignments({ guildId: GUILD, weekStart: WEEK, identityIds: members, persist: true, ...overrides });
+      const view = async (map: ReturnType<typeof pick>) =>
+        [...(await map)].map(([id, value]) => `${id}|${value.quest.id}|${value.threshold}`).sort();
+
+      // A mirror computes the same pick without storing it.
+      const computed = await view(pick({ persist: false }));
+      expect(await admin.duskQuestAssignment.count()).toBe(0);
+
+      const [first, second] = await Promise.all([view(pick()), view(pick())]);
+      expect(first).toEqual(computed);
+      expect(second).toEqual(computed);
+      expect(await admin.duskQuestAssignment.count()).toBe(40);
+      expect(new Set(first.map((row) => row.split("|")[1])).size).toBe(4);
+
+      const changed = { DUSK_QUEST_THRESHOLDS: "compliantWars=1,capitalGold=1,districtHits=9,peakHits=9" };
+      expect(await view(pick({ env: changed as NodeJS.ProcessEnv }))).toEqual(first);
+      expect(first.map((row) => row.split("|")[2]).sort()).not.toContain("9");
+
+      // Another guild has no raid history here, so only the war quest is open to the same members.
+      const other = await pick({ guildId: OTHER_GUILD });
+      expect(new Set([...other.values()].map((value) => value.quest.id))).toEqual(new Set(["three-compliant-wars"]));
+    });
+
+    it("offers raid quests only from settled, final, attended weekends", async () => {
+      const identity = await raider("#PYLQ2", MEMBER);
+      await weekend({ startHours: RAID_START - 7 * 24 });
+      await weekend({ startHours: HISTORY, final: false });
+      await assignDuskWeeklyQuests({ guildId: GUILD, weekStart: WEEK });
+
+      const stored = await admin.duskQuestAssignment.findMany({ where: { identityId: identity } });
+      expect(stored).toMatchObject([{ questId: "three-compliant-wars", threshold: 3 }]);
+    });
+
+    it.each([
+      ["capital-gold-looted", 20000, async () => weekend({ looted: 20000 })],
+      ["solo-district", 2, async () => { await weekend(); await clear(); }],
+      ["solo-capital-peak", 3, async () => {
+        await weekend();
+        await clear({ district: "Capital Peak", attackers: ["#PYLQ2", "#PYLQ2", "#PYLQ2"] });
+      }],
+    ])("pays the %s quest once from final records", async (questId, threshold, complete) => {
+      await assign(await raider("#PYLQ2", MEMBER), questId, threshold);
+      await complete();
+
+      await Promise.all([run(), run()]);
+      await run();
+
+      expect(await balance()).toBe(8);
+      expect(await questEntries()).toHaveLength(1);
+      expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
+    });
+
+    it.each([
+      ["the member record is partial", "solo-district", async () => { await weekend({ final: false }); await clear(); }],
+      ["the hits are partial", "solo-district", async () => { await weekend(); await clear({ final: false }); }],
+      ["a second player helped", "solo-district", async () => {
+        await weekend();
+        await clear({ attackers: ["#PYLQ2", "#PYLQ8"] });
+      }],
+      ["it took too many hits", "solo-district", async () => {
+        await weekend();
+        await clear({ attackers: ["#PYLQ2", "#PYLQ2", "#PYLQ2"] });
+      }],
+      ["a hit is missing", "solo-district", async () => {
+        await weekend();
+        await clear({ attackers: ["#PYLQ2"], reported: 2 });
+      }],
+      ["the district survived", "solo-district", async () => { await weekend(); await clear({ destroyed: 90 }); }],
+      ["only the Peak was cleared", "solo-district", async () => {
+        await weekend();
+        await clear({ district: "Capital Peak" });
+      }],
+      ["the hits are another guild's", "solo-district", async () => {
+        await weekend();
+        await clear({ guildId: OTHER_GUILD });
+      }],
+      ["the gold is another guild's", "capital-gold-looted", async () => weekend({ guildId: OTHER_GUILD, looted: 30000 })],
+      ["the gold is just short", "capital-gold-looted", async () => weekend({ looted: 19999 })],
+      ["the account changed hands mid-weekend", "capital-gold-looted", async () => {
+        await weekend({ looted: 30000 });
+        const other = await admin.duskIdentity.create({ data: {} });
+        await admin.playerLinkOwnershipEvent.create({
+          data: {
+            playerTag: "#PYLQ2",
+            kind: "BASELINE" as never,
+            ownerIdentityId: other.id,
+            ownerProven: true,
+            recordedAt: at(RAID_START + 24),
+          },
+        });
+      }],
+    ])("withholds a raid quest when %s", async (_label, questId, evidence) => {
+      await assign(await raider("#PYLQ2", MEMBER), questId, questId === "solo-district" ? 2 : 20000);
+      await evidence();
+
+      expect((await run()).status).toBe("COMPLETED");
+
+      expect(await questEntries()).toHaveLength(0);
+    });
+
+    it("gives extra accounts neither a second reward nor a summed total", async () => {
+      const identity = await raider("#PYLQ2", MEMBER);
+      await raider("#PYLQ9", MEMBER);
+      await assign(identity, "capital-gold-looted", 20000);
+      await weekend({ looted: 12000 });
+      await weekend({ tag: "#PYLQ9", clan: "8CUVP", looted: 12000 });
+      await run();
+      expect(await balance()).toBe(0);
+
+      await admin.raidMemberWeekendRecord.updateMany({ data: { capitalResourcesLooted: 25000 } });
+      await run();
+      await run();
+      expect(await balance()).toBe(8);
+    });
+
+    it("keeps the quest inside the routine cap", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "capital-gold-looted", 20000);
+      // Seven wars end before the weekend's cap position is reached: 28 of the 30.
+      for (let sync = 1; sync <= 7; sync += 1) await war({ sync, endHours: 10 + sync * 10 });
+      await weekend({ looted: 30000 });
+
+      const result = await run();
+
+      expect(result.counts.CAP_REACHED).toBe(1);
+      expect(await balance()).toBe(28);
+    });
+
+    const shared = `${GUILD},${OTHER_GUILD}`.split(",").map((id) => `${id}=2QGRJ`).join(";");
+    const otherEnv = (clanGuilds = "") =>
+      ({
+        ...env(`${STARTED},${OTHER_GUILD}=${PROGRAM_START.toISOString()}`),
+        RAID_CLAN_GUILDS: clanGuilds,
+      }) as NodeJS.ProcessEnv;
+    const runBoth = async (overrides: NodeJS.ProcessEnv) => {
+      await Promise.all([
+        runDuskEarnings({ guildId: GUILD, env: overrides }),
+        runDuskEarnings({ guildId: OTHER_GUILD, env: overrides }),
+      ]);
+    };
+    async function sameRaidInBothGuilds() {
+      const identityId = await raider("#PYLQ2", MEMBER);
+      for (const guildId of [GUILD, OTHER_GUILD]) {
+        await assign(identityId, "capital-gold-looted", 20000, guildId);
+        await weekend({ guildId, looted: 30000 });
+      }
+    }
+
+    it.each([
+      ["a clan both guilds are authorized for", shared],
+      ["copies left by an earlier reassignment", ""],
+      ["a clan since reassigned to the other guild", `${OTHER_GUILD}=2QGRJ`],
+    ])("pays neither guild for the same raid activity: %s", async (_label, clanGuilds) => {
+      await sameRaidInBothGuilds();
+      await runBoth(otherEnv(clanGuilds));
+      expect(await questEntries()).toHaveLength(0);
+    });
+
+    it("withholds a shared clan even while only one guild holds the record", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "capital-gold-looted", 20000);
+      await weekend({ looted: 30000 });
+      await run(otherEnv(shared));
+      expect(await questEntries()).toHaveLength(0);
+    });
+
+    it("pays a clan's activity only in the one guild authorized for it", async () => {
+      const identityId = await raider("#PYLQ2", MEMBER);
+      await assign(identityId, "capital-gold-looted", 20000, OTHER_GUILD);
+      await weekend({ guildId: OTHER_GUILD, looted: 30000 });
+
+      await runBoth(otherEnv());
+      expect(await questEntries()).toHaveLength(0);
+
+      await runBoth(otherEnv(`${OTHER_GUILD}=2QGRJ`));
+      await runBoth(otherEnv(`${OTHER_GUILD}=2QGRJ`));
+      expect((await questEntries()).map((entry) => entry.guildId)).toEqual([OTHER_GUILD]);
+    });
+
+    it("keeps war earning when quests cannot be evaluated, and pays the quest on the next run", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "capital-gold-looted", 20000);
+      await war({ sync: 1, endHours: 30 });
+      await weekend({ looted: 30000 });
+      vi.spyOn(prisma.raidMemberWeekendRecord, "findMany").mockRejectedValue(new Error("synthetic"));
+
+      expect((await run()).status).toBe("COMPLETED");
+      expect(await balance()).toBe(4);
+
+      vi.restoreAllMocks();
+      await run();
+      expect(await balance()).toBe(4 + 8);
+    });
+
+    it("pays only the assigned quest and does not show a running count for raid quests", async () => {
+      await assign(await raider("#PYLQ2", MEMBER), "three-compliant-wars", 3);
+      await weekend({ looted: 90000 });
+      await clear();
+
+      await run();
+
+      expect(await questEntries()).toHaveLength(0);
+      const progress = await getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(150) });
+      expect(progress).toMatchObject({ quest: { source: "war", target: 3 }, completed: 0 });
+    });
+  });
+});

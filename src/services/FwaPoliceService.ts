@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { createHash } from "crypto";
 import { Client, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { formatError } from "../helper/formatError";
@@ -1341,7 +1342,7 @@ export class FwaPoliceService {
     if (input.destination === "DM") {
       const user = await input.client.users.fetch(input.requestingUserId).catch(() => null);
       const dm = await user?.createDM().catch(() => null);
-      if (!dm) {
+      if (!dm || !platformGuildAccess.allows(input.guildId)) {
         return { ok: false, error: "DM_UNAVAILABLE" };
       }
       await dm.send({
@@ -1506,6 +1507,7 @@ export class FwaPoliceService {
       ]),
     );
     for (const classified of classifiedIssues) {
+      if (!platformGuildAccess.allows(input.guildId)) break;
       const issue = classified.issue;
       const violation = classified.violation;
       const playerTag = normalizePlayerTag(issue.playerTag);
@@ -1575,7 +1577,7 @@ export class FwaPoliceService {
             .fetch(linkedDiscordUserId)
             .catch(() => null);
           const dm = await user?.createDM().catch(() => null);
-          if (dm) {
+          if (dm && platformGuildAccess.allows(input.guildId)) {
             await dm.send({
               content: presentation.renderedTemplate,
               embeds: [presentation.embed],

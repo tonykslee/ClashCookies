@@ -30,8 +30,10 @@ import {
   DuskPendingReversalResolutionResult,
   DuskSourceEventAudit,
   duskLedgerService,
+  DuskBalanceSummary,
 } from "../services/DuskLedgerService";
 import { dozzleLog } from "../helper/dozzleLogger";
+import { runDuskAdminEntitlement } from "./duskAdminEntitlement";
 
 const AUDIT_PAGE_SIZE = 8;
 const RECENT_ENTRY_LIMIT = 5;
@@ -199,7 +201,7 @@ function addEntryFields(embed: EmbedBuilder, entries: DuskAuditLedgerEntry[]): v
 
 function buildWalletEmbed(input: {
   member: AuditMember;
-  balance: number;
+  balance: DuskBalanceSummary;
   lifetimeEarned: number;
   entries: DuskAuditLedgerEntry[];
   reversalCount: number;
@@ -208,7 +210,10 @@ function buildWalletEmbed(input: {
     .setTitle("Duskits administrator audit")
     .setDescription(`Target member: ${buildMemberLabel(input.member)}`);
   addBudgetedFields(embed, [
-      { name: "Available balance", value: `${input.balance} Duskits`, inline: true },
+      { name: "Available balance", value: `${input.balance.available} Duskits`, inline: true },
+      ...(input.balance.reserved > 0
+        ? [{ name: "Held for a purchase", value: `${input.balance.reserved} Duskits`, inline: true }]
+        : []),
       { name: "Lifetime qualifying earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       {
         name: "Reversal requests",
@@ -795,7 +800,7 @@ function formatMutationError(
     ].join("\n");
   }
   if (error instanceof DuskInsufficientBalanceError) {
-    return "No wallet change was recorded: this would make the balance negative.";
+    return "No wallet change was recorded: this is more than the available balance. Duskits held for a purchase cannot be debited.";
   }
   if (error instanceof DuskLedgerAlreadyReversedError) {
     return "No wallet change was recorded: that transaction is already reversed.";
@@ -1194,6 +1199,25 @@ export const DuskAdmin: Command = {
       type: ApplicationCommandOptionType.Subcommand,
       options: resolveOptionDefinitions(),
     },
+    {
+      name: "reconcile",
+      description: "Settle or return one held Duskits purchase from delivery evidence",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        { name: "user", description: "Member with a held purchase", type: ApplicationCommandOptionType.User, required: true },
+        { name: "reason", description: "Why this check is needed", type: ApplicationCommandOptionType.String, required: true },
+      ],
+    },
+    {
+      name: "consume-win",
+      description: "End a member's Duskits +1 entry after a verified giveaway win",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        { name: "user", description: "Giveaway winner", type: ApplicationCommandOptionType.User, required: true },
+        { name: "win-message", description: "Link to the message announcing the win", type: ApplicationCommandOptionType.String, required: true },
+        { name: "reason", description: "Win details", type: ApplicationCommandOptionType.String, required: true },
+      ],
+    },
   ],
   run: async (
     _client: Client,
@@ -1203,6 +1227,14 @@ export const DuskAdmin: Command = {
     const subcommand = getAdminSubcommand(interaction);
     if (subcommand === "adjust" || subcommand === "reverse" || subcommand === "resolve") {
       await runDuskAdminMutation(interaction, subcommand);
+      return;
+    }
+    if ((subcommand === "reconcile" || subcommand === "consume-win") && hasDuskAdministratorPermission(interaction)) {
+      await runDuskAdminEntitlement(interaction, subcommand, {
+        runtimeAllowed: () => isDuskMutationRuntimeAllowed(),
+        componentAllowed: (component) =>
+          isAuthorizedDuskAdminInteraction(component, interaction.user.id, component.user.id, interaction.guildId!),
+      });
       return;
     }
     if (!hasDuskAdministratorPermission(interaction)) {
@@ -1261,7 +1293,7 @@ export const DuskAdmin: Command = {
 
     try {
       const [balance, lifetimeEarned, recentPage, reversalRequests] = await Promise.all([
-        duskLedgerService.getBalance(guildId, target.id),
+        duskLedgerService.getBalanceSummary(guildId, target.id),
         duskLedgerService.getLifetimeEarned(guildId, target.id),
         duskLedgerService.listAuditEntryPage(guildId, target.id, null, RECENT_ENTRY_LIMIT),
         duskLedgerService.listReversalRequests(guildId, target.id, 50),

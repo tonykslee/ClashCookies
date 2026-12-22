@@ -1,0 +1,378 @@
+import { isDeepStrictEqual } from "node:util";
+import { Prisma } from "@prisma/client";
+
+import { formatError } from "../helper/formatError";
+import { prisma } from "../prisma";
+import { findBaseSwapCaptureDeployedAt, loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
+import {
+  loadCompliantWarEvidence,
+  loadRepActionEvidence,
+  type CompliantWarEvidence,
+} from "./DuskEarningEvidence";
+import {
+  DUSK_EARNING_POLICY,
+  DUSK_EARNING_SETTLE_MS,
+  DUSK_EARNING_WEEK_MS,
+  duskEarningBucketPrefix,
+  duskEarningDigest,
+  duskEarningWeekStart,
+  findDuskEarningProgram,
+  findDuskProactiveSwapGate,
+  type DuskEarningBucket,
+  type DuskEarningProgram,
+} from "./DuskEarningPolicy";
+import {
+  duskLedgerService,
+  DuskEarningCapReachedError,
+  DuskLedgerEventAlreadyClaimedError,
+  DuskLedgerIdempotencyConflictError,
+  DuskLedgerValidationError,
+} from "./DuskLedgerService";
+import { DUSK_REP_WORK_SOURCE_EVENT_TYPE } from "./DuskRewardReconciliationPreview";
+import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAssignmentService";
+import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
+import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
+import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
+
+export const DUSK_WAR_SOURCE_EVENT_TYPE = "dusk-fwa-war";
+export const DUSK_SWAP_SOURCE_EVENT_TYPE = "dusk-base-swap";
+export const DUSK_QUEST_SOURCE_EVENT_TYPE = "dusk-weekly-quest";
+
+export type DuskEarningOutcome = "CREDITED" | "ALREADY_CREDITED" | "CAP_REACHED" | "REFUSED";
+
+export type DuskEarningReward = {
+  guildId: string;
+  discordUserId: string;
+  bucket: DuskEarningBucket;
+  amount: number;
+  /** When the rewarded activity happened; it owns the cap week. */
+  at: Date;
+  sourceEventType: string;
+  sourceEventId: string;
+  keySuffix: string;
+  reason: string;
+};
+
+export type DuskEarningRun = {
+  status: "COMPLETED" | "DISABLED" | "NOT_ACTIVE_PRODUCTION_RUNTIME";
+  counts: Record<DuskEarningOutcome, number>;
+};
+
+export type DuskQuestProgress = {
+  quest: { id: string; source: "war" | "raid"; title: string; target: number };
+  completed: number;
+  reward: number;
+};
+
+export function isDuskEarningRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isActivePollingMode(env) && resolveRuntimeEnvironment(env) === "prod";
+}
+
+/** Purpose: store the approved rates once, and refuse to credit if the stored version says otherwise. */
+export async function ensureDuskEarningPolicy(): Promise<boolean> {
+  const { version, policyKey, definition } = DUSK_EARNING_POLICY;
+  // Not an upsert: overlapping first runs would both insert, and one would fail on the unique version.
+  await prisma.duskRewardPolicyVersion.createMany({
+    data: [{ version, policyKey, definition: definition as unknown as Prisma.InputJsonValue }],
+    skipDuplicates: true,
+  });
+  const stored = await prisma.duskRewardPolicyVersion.findUniqueOrThrow({ where: { version } });
+  return stored.policyKey === policyKey && isDeepStrictEqual(stored.definition, definition);
+}
+
+/** Purpose: the one write path for earnings; the ledger owns cap, idempotency and source claims. */
+export async function creditDuskReward(reward: DuskEarningReward): Promise<DuskEarningOutcome> {
+  const bucketPrefix = duskEarningBucketPrefix(reward.bucket, duskEarningWeekStart(reward.at));
+  try {
+    const result = await duskLedgerService.recordCappedEarning(
+      {
+        guildId: reward.guildId,
+        discordUserId: reward.discordUserId,
+        amount: reward.amount,
+        sourceEventType: reward.sourceEventType,
+        sourceEventId: reward.sourceEventId,
+        idempotencyKey: `${bucketPrefix}${reward.keySuffix}`,
+        reason: reward.reason,
+        policyVersion: DUSK_EARNING_POLICY.version,
+      },
+      { bucketPrefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps[reward.bucket] },
+    );
+    return result.outcome === "applied" && !result.duplicate ? "CREDITED" : "ALREADY_CREDITED";
+  } catch (error) {
+    if (error instanceof DuskEarningCapReachedError) return "CAP_REACHED";
+    if (error instanceof DuskLedgerEventAlreadyClaimedError || error instanceof DuskLedgerIdempotencyConflictError) {
+      return "ALREADY_CREDITED";
+    }
+    // A member whose identity cannot receive value must not stop everyone after them.
+    if (error instanceof DuskLedgerValidationError) return "REFUSED";
+    throw error;
+  }
+}
+
+async function bindingsFor(identityIds: readonly string[]): Promise<Map<string, string>> {
+  const bindings = await prisma.duskIdentityBinding.findMany({
+    where: { identityId: { in: [...new Set(identityIds)] } },
+    select: { identityId: true, discordUserId: true },
+  });
+  return new Map(bindings.map((binding) => [binding.identityId, binding.discordUserId]));
+}
+
+function groupWarsByMemberWeek(wars: readonly CompliantWarEvidence[]) {
+  const groups = new Map<string, { identityId: string; weekStart: Date; times: Date[] }>();
+  for (const war of wars) {
+    const weekStart = duskEarningWeekStart(war.at);
+    const key = `${war.identityId}|${weekStart.toISOString()}`;
+    const group = groups.get(key) ?? { identityId: war.identityId, weekStart, times: [] };
+    group.times.push(war.at);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
+/**
+ * Purpose: one quest reward per member and week, for this week's and last week's stored assignments.
+ * Raid quests are paid only from final records, whichever weekend day the evidence arrives.
+ */
+async function collectQuestRewards(input: {
+  program: DuskEarningProgram;
+  env: NodeJS.ProcessEnv;
+  from: Date;
+  now: Date;
+  wars: readonly CompliantWarEvidence[];
+}): Promise<DuskEarningReward[]> {
+  const { guildId } = input.program;
+  const raids = input.now > input.from ? await loadRaidQuestEvidence({ guildId, from: input.from, to: input.now, env: input.env }) : [];
+  const members = new Map<string, { identityId: string; weekStart: Date; evidence: DuskQuestEvidence }>();
+  const add = (identityId: string, weekStart: Date, evidence: Partial<DuskQuestEvidence>) => {
+    const key = `${identityId}|${weekStart.toISOString()}`;
+    const current = members.get(key)?.evidence ?? EMPTY_DUSK_QUEST_EVIDENCE;
+    members.set(key, { identityId, weekStart, evidence: { ...current, ...evidence } });
+  };
+  for (const group of groupWarsByMemberWeek(input.wars)) {
+    add(group.identityId, group.weekStart, { compliantWarTimes: group.times });
+  }
+  for (const raid of raids) {
+    add(raid.identityId, raid.weekStart, { capitalGold: raid.capitalGold, soloDistricts: raid.soloDistricts });
+  }
+
+  const userByIdentity = await bindingsFor([...members.values()].map((member) => member.identityId));
+  const rewards: DuskEarningReward[] = [];
+  const weeks = new Map([...members.values()].map((member) => [member.weekStart.getTime(), member.weekStart]));
+  for (const weekStart of weeks.values()) {
+    const inWeek = [...members.values()].filter((member) => member.weekStart.getTime() === weekStart.getTime());
+    const assignments = await loadDuskQuestAssignments({
+      guildId,
+      weekStart,
+      identityIds: inWeek.map((member) => member.identityId),
+      persist: true,
+      env: input.env,
+    });
+    const week = weekStart.toISOString().slice(0, 10);
+    for (const member of inWeek) {
+      const discordUserId = userByIdentity.get(member.identityId);
+      const assignment = assignments.get(member.identityId);
+      if (!discordUserId || !assignment) continue;
+      const { completedAt } = assignment.quest.evaluate(member.evidence, assignment.threshold);
+      if (!completedAt) continue;
+      rewards.push({
+        guildId,
+        discordUserId,
+        bucket: "routine",
+        amount: DUSK_EARNING_POLICY.definition.rates.weeklyQuest,
+        at: completedAt,
+        sourceEventType: DUSK_QUEST_SOURCE_EVENT_TYPE,
+        // No quest id: one paid quest per member per week, whichever quest it was.
+        sourceEventId: `week-${week}:${duskEarningDigest(guildId, member.identityId)}`,
+        keySuffix: "quest",
+        reason: `Weekly quest completed: ${assignment.quest.title(assignment.threshold)}`,
+      });
+    }
+  }
+  return rewards;
+}
+
+/** Purpose: this week and the previous one, never earlier than the program's start. */
+function earningWindowStart(program: DuskEarningProgram, now: Date): Date {
+  const previousWeek = duskEarningWeekStart(now).getTime() - DUSK_EARNING_WEEK_MS;
+  return new Date(Math.max(previousWeek, program.startsAt.getTime()));
+}
+
+/**
+ * Purpose: proactive swaps, only behind their own gate. A gate that starts before capture was deployed,
+ * or evidence that cannot be read, withholds this reward alone; other earnings carry on.
+ */
+async function loadGatedProactiveSwaps(input: {
+  program: DuskEarningProgram;
+  env: NodeJS.ProcessEnv;
+  from: Date;
+  to: Date;
+}): Promise<CompliantWarEvidence[]> {
+  const { guildId } = input.program;
+  const gate = findDuskProactiveSwapGate(guildId, input.env);
+  if (!gate) return [];
+  const startsAt = new Date(Math.max(gate.startsAt.getTime(), input.program.startsAt.getTime()));
+  const from = new Date(Math.max(input.from.getTime(), startsAt.getTime()));
+  if (input.to <= from) return [];
+  try {
+    const deployedAt = await findBaseSwapCaptureDeployedAt();
+    if (!deployedAt || gate.startsAt < deployedAt) {
+      console.warn(
+        `[dusk] proactive swap credit off guild=${guildId}: start ${gate.startsAt.toISOString()} is not at or after deployment ${deployedAt?.toISOString() ?? "(unknown)"}`,
+      );
+      return [];
+    }
+    return await loadProactiveSwapEvidence({ guildId, from, to: input.to, startsAt });
+  } catch (error) {
+    console.error(`[dusk] proactive swap evidence failed guild=${guildId}: ${formatError(error)}`);
+    return [];
+  }
+}
+
+/** Purpose: everything currently provable for one guild. Safe to repeat, overlap or resume. */
+export async function collectDuskRewards(
+  program: DuskEarningProgram,
+  now: Date,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DuskEarningReward[]> {
+  const { guildId } = program;
+  const { rates } = DUSK_EARNING_POLICY.definition;
+  const from = earningWindowStart(program, now);
+  const warsTo = new Date(now.getTime() - DUSK_EARNING_SETTLE_MS);
+  const [wars, swaps, repActions] = await Promise.all([
+    warsTo > from ? loadCompliantWarEvidence({ guildId, from, to: warsTo }) : [],
+    loadGatedProactiveSwaps({ program, env, from, to: warsTo }),
+    now > from ? loadRepActionEvidence({ guildId, from, to: now }) : [],
+  ]);
+  const userByIdentity = await bindingsFor([...wars, ...swaps].map((war) => war.identityId));
+  const rewards: DuskEarningReward[] = [];
+
+  for (const war of wars) {
+    const discordUserId = userByIdentity.get(war.identityId);
+    if (!discordUserId) continue;
+    rewards.push({
+      guildId,
+      discordUserId,
+      bucket: "routine",
+      amount: rates.fwaWar,
+      at: war.at,
+      sourceEventType: DUSK_WAR_SOURCE_EVENT_TYPE,
+      sourceEventId: `sync-${war.syncNumber}:${duskEarningDigest(guildId, war.identityId)}`,
+      keySuffix: `war:${war.syncNumber}`,
+      reason: `Compliant FWA war (sync ${war.syncNumber})`,
+    });
+  }
+
+  for (const swap of swaps) {
+    const discordUserId = userByIdentity.get(swap.identityId);
+    if (!discordUserId) continue;
+    rewards.push({
+      guildId,
+      discordUserId,
+      bucket: "routine",
+      amount: rates.proactiveSwap,
+      at: swap.at,
+      sourceEventType: DUSK_SWAP_SOURCE_EVENT_TYPE,
+      // One swap reward per member per sync, whichever account or announcement proved it.
+      sourceEventId: `sync-${swap.syncNumber}:${duskEarningDigest(guildId, swap.identityId)}`,
+      keySuffix: `swap:${swap.syncNumber}`,
+      reason: `Proactive base swap (sync ${swap.syncNumber})`,
+    });
+  }
+
+  // A quest that cannot be evaluated withholds the quest alone; other earnings carry on and it is retried.
+  try {
+    rewards.push(...(await collectQuestRewards({ program, env, from, now, wars })));
+  } catch (error) {
+    console.error(`[dusk] weekly quest evaluation failed guild=${guildId}: ${formatError(error)}`);
+  }
+
+  for (const action of repActions) {
+    rewards.push({
+      guildId,
+      discordUserId: action.discordUserId,
+      bucket: "repWork",
+      amount: rates.repAction,
+      at: action.at,
+      sourceEventType: DUSK_REP_WORK_SOURCE_EVENT_TYPE,
+      sourceEventId: action.eventId,
+      keySuffix: action.eventId,
+      reason: action.action === "MAIL_SENT" ? "Verified clan mail sent" : "Verified base-swap announcement posted",
+    });
+  }
+
+  // Chronological, so which rewards fit under a cap does not depend on their category.
+  return rewards.sort((a, b) => a.at.getTime() - b.at.getTime() || a.sourceEventId.localeCompare(b.sourceEventId));
+}
+
+export async function runDuskEarnings(input: {
+  guildId: string;
+  now?: Date;
+  env?: NodeJS.ProcessEnv;
+}): Promise<DuskEarningRun> {
+  const env = input.env ?? process.env;
+  const counts: Record<DuskEarningOutcome, number> = { CREDITED: 0, ALREADY_CREDITED: 0, CAP_REACHED: 0, REFUSED: 0 };
+  const program = findDuskEarningProgram(input.guildId, env);
+  if (!program) return { status: "DISABLED", counts };
+  if (!isDuskEarningRuntime(env)) return { status: "NOT_ACTIVE_PRODUCTION_RUNTIME", counts };
+  const now = input.now ?? new Date();
+  if (now >= program.startsAt) {
+    await assignDuskWeeklyQuests({ guildId: program.guildId, weekStart: duskEarningWeekStart(now), env }).catch(
+      (error) => console.error(`[dusk] weekly quest assignment failed guild=${program.guildId}: ${formatError(error)}`),
+    );
+  }
+  const rewards = await collectDuskRewards(program, now, env);
+  if (rewards.length === 0) return { status: "COMPLETED", counts };
+  if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
+  for (const reward of rewards) counts[await creditDuskReward(reward)] += 1;
+  return { status: "COMPLETED", counts };
+}
+
+/** Purpose: one member's quest for the current week; only active production stores a first pick. */
+export async function getDuskQuestProgress(input: {
+  guildId: string;
+  discordUserId: string;
+  now?: Date;
+  env?: NodeJS.ProcessEnv;
+}): Promise<DuskQuestProgress | { quest: null; reason: "UNVERIFIED_ACCOUNT" } | null> {
+  const program = findDuskEarningProgram(input.guildId, input.env ?? process.env);
+  const now = input.now ?? new Date();
+  if (!program || now < program.startsAt) return null;
+  const links = await prisma.playerLink.findMany({
+    where: { discordUserId: input.discordUserId, verificationMethod: "PLAYER_API_TOKEN", verificationStatus: "VERIFIED" },
+    select: { playerTag: true },
+  });
+  const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: input.discordUserId } });
+  if (links.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
+  const weekStart = duskEarningWeekStart(now);
+  const env = input.env ?? process.env;
+  const assignment = (
+    await loadDuskQuestAssignments({
+      guildId: input.guildId,
+      weekStart,
+      identityIds: [binding.identityId],
+      persist: isDuskEarningRuntime(env),
+      env,
+    })
+  ).get(binding.identityId);
+  if (!assignment) return null;
+  const { quest, threshold } = assignment;
+  const from = new Date(Math.max(weekStart.getTime(), program.startsAt.getTime()));
+  const playerTags = links.map((link) => link.playerTag);
+  const wars = await loadCompliantWarEvidence({ guildId: input.guildId, from, to: now, playerTags });
+  const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags, env })).find(
+    (candidate) => candidate.identityId === binding.identityId,
+  );
+  const { completed, target } = quest.evaluate(
+    {
+      compliantWarTimes: wars.filter((war) => war.identityId === binding.identityId).map((war) => war.at),
+      capitalGold: raid?.capitalGold ?? [],
+      soloDistricts: raid?.soloDistricts ?? [],
+    },
+    threshold,
+  );
+  return {
+    quest: { id: quest.id, source: quest.source, title: quest.title(threshold), target },
+    completed,
+    reward: DUSK_EARNING_POLICY.definition.rates.weeklyQuest,
+  };
+}

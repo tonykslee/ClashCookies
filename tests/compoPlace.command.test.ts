@@ -194,6 +194,7 @@ describe("/compo place command", () => {
         new EmbedBuilder().setTitle("Page 1"),
         new EmbedBuilder().setTitle("Page 2"),
         new EmbedBuilder().setTitle("Page 3"),
+        new EmbedBuilder().setTitle("Page 4"),
       ],
       trackedClanTags: ["#AAA111"],
       eligibleClanTags: ["#AAA111"],
@@ -209,6 +210,7 @@ describe("/compo place command", () => {
     expect(payload?.embeds).toHaveLength(1);
     expect(JSON.stringify(payload?.embeds ?? []).length).toBeLessThanOrEqual(6000);
     expect(getComponentCustomIds(payload)).toContain("compo-refresh:place:user-1:145000:p:0:next");
+    expect(payload?.components?.flatMap((row: any) => row.toJSON().components ?? []).map((button: any) => button.label)).toContain("Next · Composition");
 
     const pageInteraction: any = {
       customId: "compo-refresh:place:user-1:145000:p:0:next",
@@ -228,6 +230,7 @@ describe("/compo place command", () => {
     expect(pagePayload?.embeds).toHaveLength(1);
     expect(JSON.stringify(pagePayload?.embeds ?? []).length).toBeLessThanOrEqual(6000);
     expect(pagePayload?.embeds?.[0]?.toJSON?.().title).toBe("Page 2");
+    expect(pagePayload?.components?.flatMap((row: any) => row.toJSON().components ?? []).map((button: any) => button.label)).toContain("Next · Blacklist");
   });
 
   it("maps lower persisted weight buckets into the stable <=TH13 place bucket", async () => {

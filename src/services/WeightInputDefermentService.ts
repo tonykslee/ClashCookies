@@ -1,6 +1,7 @@
 import { Client } from "discord.js";
 import type { Prisma } from "@prisma/client";
 import { formatError } from "../helper/formatError";
+import { resolveTrackedClanLogChannel } from "./TrackedClanGuildConfigService";
 import { prisma } from "../prisma";
 import { CommandPermissionService } from "./CommandPermissionService";
 import { SettingsService } from "./SettingsService";
@@ -1366,6 +1367,7 @@ type ReminderDestination = {
 
 /** Purpose: resolve reminder routing from the player's current tracked-clan membership. */
 async function resolveCurrentReminderDestination(input: {
+  guildId: string;
   playerTag: string;
 }): Promise<ReminderDestination | null> {
   const playerTag = normalizeTag(input.playerTag);
@@ -1393,6 +1395,8 @@ async function resolveCurrentReminderDestination(input: {
   );
   if (candidateTags.length === 0) return null;
 
+  const owner = process.env.GUILD_ID?.trim();
+  const useLegacy = Boolean(owner && owner === input.guildId);
   const trackedRows = await prisma.trackedClan.findMany({
     where: {
       OR: candidateTags.map((value) => ({ tag: value })),
@@ -1400,18 +1404,15 @@ async function resolveCurrentReminderDestination(input: {
     select: {
       tag: true,
       name: true,
-      logChannelId: true,
+      logChannelId: useLegacy,
+      guildConfigs: {
+        where: { guildId: input.guildId },
+        select: { logChannelId: true },
+      },
     },
     take: candidateTags.length,
   });
-  const trackedByBare = new Map<
-    string,
-    {
-      tag: string;
-      name: string | null;
-      logChannelId: string | null;
-    }
-  >();
+  const trackedByBare = new Map<string, (typeof trackedRows)[number]>();
   for (const tracked of trackedRows) {
     const bare = normalizeTagBare(tracked.tag);
     if (!bare || trackedByBare.has(bare)) continue;
@@ -1424,7 +1425,10 @@ async function resolveCurrentReminderDestination(input: {
     const tracked = trackedByBare.get(bare);
     if (!tracked) continue;
     return {
-      channelId: tracked.logChannelId ?? null,
+      channelId: resolveTrackedClanLogChannel(
+        useLegacy ? tracked : null,
+        tracked.guildConfigs?.[0] ?? null,
+      ),
       clanTag: normalizeTag(tracked.tag),
       clanName: tracked.name?.trim() || null,
       currentWeight: membership.weight ?? null,
@@ -1487,7 +1491,7 @@ async function deliverStageMessage(input: {
   const channel = await input.client.channels
     .fetch(input.destination.channelId)
     .catch(() => null);
-  if (!channel || !channel.isTextBased() || !("send" in channel)) {
+  if (!channel || !("guildId" in channel) || channel.guildId !== input.guildId || !channel.isTextBased() || !("send" in channel)) {
     console.warn(
       `[defer] stage=${input.stage} guild=${input.guildId} player=${input.playerTag} route=invalid_channel channel=${input.destination.channelId}`
     );
@@ -1575,6 +1579,7 @@ export async function processWeightInputDefermentStages(
       if (!locked) continue;
       const dueStages = getDueDefermentStagesForTest(locked, now);
       const destination = await resolveCurrentReminderDestination({
+        guildId: locked.guildId,
         playerTag: locked.playerTag,
       });
       if (!destination) {

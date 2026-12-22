@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
   isRebuiltSinceReconciliation,
@@ -237,6 +238,7 @@ export async function runReminderSchedulerCycle(input: {
   let failed = 0;
 
   for (const reminder of schedulerRows) {
+    if (!platformGuildAccess.allows(reminder.guildId)) continue;
     for (const target of reminder.targetClans) {
       const context = resolveContextForReminderType({
         reminderType: reminder.type,
@@ -547,6 +549,7 @@ export async function fireBattleDayTransitionWar24hRemindersForClan(input: {
   let failed = 0;
 
   for (const reminder of eligibleReminders) {
+    if (!platformGuildAccess.allows(reminder.guildId)) continue;
     if (runtimeLifecycle.isShuttingDown()) break;
     evaluated += 1;
     dozzleLog.info(

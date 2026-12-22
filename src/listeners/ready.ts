@@ -1,3 +1,9 @@
+import {
+  publicGuildCommandRevocationRequested,
+  publicGuildCommandRolloutEnabled,
+  registerAdditionalGuildCommands,
+} from "../services/AdditionalGuildCommandRegistration";
+import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../services/WarStartupReconciliationGate";
 import {
@@ -101,8 +107,11 @@ import {
   type TodoLiveFetchStats,
 } from "../services/TodoSnapshotService";
 import { cwlStateService } from "../services/CwlStateService";
+import { RaidFinalCaptureService } from "../services/RaidFinalCaptureService";
 import { ReminderSchedulerService } from "../services/reminders/ReminderSchedulerService";
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
+import { startDuskEarningScheduler } from "../services/DuskEarningSchedulerService";
+import { startReleaseNoteWeeklyScheduler } from "../services/ReleaseNoteWeeklySchedulerService";
 import {
   botPollJobStatusService,
   type BotPollJobStatusService,
@@ -659,6 +668,18 @@ export default (client: Client, cocService: CoCService): void => {
       );
     }
 
+    void registerAdditionalGuildCommands({
+      client,
+      primaryId: guildId,
+      rawGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+      publicRolloutEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+      publicRevocationRequested: publicGuildCommandRevocationRequested(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+      guildPolicyAllows: (id) => platformGuildAccess.allows(id),
+      refreshGuildPolicy: () => platformGuildAccess.refresh(),
+      commands: commandsWithVisibility,
+      config: registrationConfig,
+    });
+
     // Armed before any war-dependent scheduler starts: their notifications stay suppressed
     // until this process has reconciled the relevant war.
     if (isActivePollingMode(process.env)) {
@@ -722,6 +743,7 @@ export default (client: Client, cocService: CoCService): void => {
         playerTag: string;
         clanTag: string | null;
         townHall: number | null;
+        observedAt: Date;
       }>;
       observedFwaClans: Array<{
         clanTag: string;
@@ -837,7 +859,7 @@ export default (client: Client, cocService: CoCService): void => {
       const failedTrackedClanTags: string[] = [];
       const observedPlayerCurrentByTag = new Map<
         string,
-        { clanTag: string | null; townHall: number | null }
+        { clanTag: string | null; townHall: number | null; observedAt: Date }
       >();
       const observedFwaClans: Array<{
         clanTag: string;
@@ -883,6 +905,7 @@ export default (client: Client, cocService: CoCService): void => {
               townHall: Number.isFinite(Number(entry?.townHall))
                 ? Math.trunc(Number(entry?.townHall))
                 : null,
+              observedAt: entry.observedAt,
             });
           }
           observedFwaClans.push({
@@ -937,6 +960,7 @@ export default (client: Client, cocService: CoCService): void => {
             playerTag,
             clanTag: value.clanTag,
             townHall: value.townHall,
+            observedAt: value.observedAt,
           }),
         ),
         observedFwaClans,
@@ -1195,6 +1219,8 @@ export default (client: Client, cocService: CoCService): void => {
       const autoRoleScheduler = new AutoRoleSchedulerService(client, cocService);
       autoRoleScheduler.start();
       console.log("Autorole scheduler loop initialized.");
+      // Final raid-weekend evidence is captured here so it never depends on someone opening /raids.
+      new RaidFinalCaptureService(cocService, () => [...client.guilds.cache.keys()]).start();
       // DB-only clan rep role reconcile (startup + hourly); no Clash API calls.
       getTrackedClanRepRoleSyncRuntime(client).start();
     } else {
@@ -2238,6 +2264,8 @@ export default (client: Client, cocService: CoCService): void => {
       );
       userActivityReminderScheduler.start();
       console.log("User activity reminder scheduler loop initialized.");
+      if (startDuskEarningScheduler()) console.log("Dusk earning loop enabled (every 60 minute(s)).");
+      if (startReleaseNoteWeeklyScheduler(client)) console.log("Owner-reviewed release note weekly check enabled by explicit day/time/timezone configuration.");
 
       if (runtimeEnvironment !== "staging") {
         const fwaBasesChecklistReminderScheduler = new FwaBasesChecklistReminderSchedulerService(client);

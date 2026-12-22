@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { readDashboardReminderOptIns } from "./SyncClaimEpochService";
 import { Client, EmbedBuilder } from "discord.js";
 import { Prisma } from "@prisma/client";
@@ -531,9 +532,6 @@ export function buildFwaMatchChecklistMessageContent(input: {
 }): string {
   return [
     "# Clan Mail Checklist",
-    ...(Number.isSafeInteger(input.syncNumber) && Number(input.syncNumber) > 0
-      ? [`Sync #${input.syncNumber}`]
-      : []),
     "",
     "React with your clan's badge to indicate that the in-game mails have been sent.",
     "",
@@ -2749,6 +2747,7 @@ function buildSyncReminderLeadershipPairs(input: {
 }
 
 async function sendSyncTimeReminderDms(input: {
+  guildId: string;
   client: Client;
   tracked: {
     messageId: string;
@@ -2818,6 +2817,7 @@ async function sendSyncTimeReminderDms(input: {
       };
     });
     const content = buildSyncReminderDmContent(userId, input.metadata.syncEpochSeconds, enrichedClans);
+    if (!platformGuildAccess.allows(input.guildId)) return;
     await user
       .send({ content, allowedMentions: { parse: [] } })
       .catch((err) => {
@@ -6217,6 +6217,7 @@ export class TrackedMessageService {
       reminderClaims: Array<{ clanTag: string; userId: string }> | null;
     }> = [];
     for (const tracked of due) {
+      if (!platformGuildAccess.allows(tracked.guildId)) continue;
       const metadata = parseSyncTimeMetadata(tracked.metadata);
       if (!metadata) {
         await prisma.trackedMessage.update({
@@ -6286,6 +6287,7 @@ export class TrackedMessageService {
       // remains independent and a transient schedule-write race can retry.
       if (!metadata.reminderSentAt && reminderClaims !== null) {
         await sendSyncTimeReminderDms({
+          guildId: tracked.guildId,
           client,
           tracked: {
             messageId: tracked.messageId,

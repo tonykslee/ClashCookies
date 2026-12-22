@@ -944,8 +944,8 @@ describe("/todo command", () => {
       playerTag: "#PYLQ0289",
       playerName: "Alpha",
     }) as any;
-    unknownSnapshot.lastUpdatedAt = null;
-    unknownSnapshot.updatedAt = null;
+    unknownSnapshot.lastUpdatedAt = new Date(0);
+    unknownSnapshot.updatedAt = new Date("2026-03-26T00:00:00.000Z");
     prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([unknownSnapshot]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
@@ -954,6 +954,10 @@ describe("/todo command", () => {
     prismaMock.currentCwlRound.findMany.mockResolvedValue([]);
     prismaMock.cwlRoundMemberCurrent.findMany.mockResolvedValue([]);
     vi.spyOn(cwlRotationService, "listActivePlanExports").mockResolvedValue([]);
+    vi.spyOn(todoSnapshotService, "refreshSnapshotsForPlayerTags").mockResolvedValue({
+      playerCount: 1,
+      updatedCount: 0,
+    });
 
     const pages = await buildTodoPagesForUser({
       discordUserId: "111111111111111111",

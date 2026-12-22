@@ -1,4 +1,5 @@
 import { prisma } from "../prisma";
+import { isRaidClanAuthorized } from "./RaidClanAuthorization";
 import { normalizeRaidTrackedClanTag } from "./RaidTrackedClanService";
 
 const RAID_HIT_STATS_WINDOW_DAYS = 30;
@@ -93,7 +94,9 @@ export async function buildRaidHitStatsByAttackerTag(
     select: { clanTag: true },
   });
   const canonicalTrackedSourceTags = buildCanonicalTrackedRaidClanSourceTags(
-    trackedClanRows.map((row) => row.clanTag),
+    trackedClanRows
+      .map((row) => row.clanTag)
+      .filter((clanTag) => !guildId || isRaidClanAuthorized(guildId, clanTag)),
   );
   const trackedSourceTagQueryFilter = buildTrackedRaidClanSourceTagQueryFilter(
     canonicalTrackedSourceTags,

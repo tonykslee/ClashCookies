@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { Client, Guild, GuildMember, PermissionFlagsBits, Role } from "discord.js";
 import { prisma } from "../prisma";
@@ -5,6 +6,7 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import { fetchGuildMember } from "../helper/discordGuildMember";
 import { formatError } from "../helper/formatError";
 import { onPlayerLinkChanged } from "./playerLinkChangeNotifier";
+import { commandPolicyKeyPrefix } from "./CommandPermissionService";
 import { isMirrorPollingMode } from "./PollingModeService";
 import {
   isPlayerLinkTrustedForAutorole,
@@ -205,7 +207,8 @@ export async function findRoleOwnershipConflicts(
       prisma.scheduledSyncPost.findMany({ where: { roleId: { in: ids } }, select: { roleId: true } }),
       prisma.$queryRaw<Array<{ key: string; value: string }>>`
         SELECT "key", "value" FROM "BotSetting"
-        WHERE "key" LIKE 'command_roles%' OR "key" LIKE 'fwa_leader_role%'`,
+        WHERE "key" LIKE ${`${commandPolicyKeyPrefix(guildId)}command_roles%`}
+          OR "key" = ${`fwa_leader_role:${guildId}`}`,
     ]);
 
   for (const clan of clans) {
@@ -899,6 +902,7 @@ export class TrackedClanRepRoleSyncRuntime {
   constructor(private readonly client: Client) {}
 
   private fire(label: string, work: () => Promise<unknown>): void {
+    if (!platformGuildAccess.allows(getConfiguredGuildId())) return;
     void runtimeLifecycle.run(work).catch((error) => {
       dozzleLog.error(`[clan-rep-role] event=reconcile_failed trigger=${label} error=${formatError(error)}`);
     });

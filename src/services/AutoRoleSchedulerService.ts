@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { type Client } from "discord.js";
 import { AutoRoleRunScope, AutoRoleRunTrigger } from "@prisma/client";
@@ -289,6 +290,7 @@ export class AutoRoleSchedulerService {
       const dueWork: AutoRoleScheduledGuildWork[] = [];
       let skipped = 0;
       for (const row of configRows) {
+        if (!platformGuildAccess.allows(row.guildId)) continue;
         const intervalMinutes = normalizeIntervalMinutes(row.syncIntervalMinutes);
         const intervalMs = intervalMinutes * 60_000;
         const lastCompletedRunAt = lastCompletedRunByGuildId.get(row.guildId) ?? null;

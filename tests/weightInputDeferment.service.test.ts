@@ -49,6 +49,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -700,6 +701,7 @@ describe("WeightInputDefermentService clan check", () => {
 describe("WeightInputDefermentService lifecycle processing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi
       .spyOn(CommandPermissionService.prototype, "getFwaLeaderRoleId")
       .mockResolvedValue("123456789012345678");
@@ -884,6 +886,58 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     errorSpy.mockRestore();
   });
 
+  it.each([
+    ["guild-1", "local-a", "local-a"],
+    ["guild-2", "local-b", "local-b"],
+    ["guild-1", undefined, "legacy"],
+    ["guild-2", undefined, null],
+    ["guild-1", null, null],
+    ["guild-2", "legacy", null],
+    ["guild-2", "deleted", null],
+    ["guild-2", "local-b", null, "123456789012345679"],
+  ] as const)("routes shared clan reminders for %s (local %s, expected %s, override %s)", async (
+    guildId, local, expected, override,
+  ) => {
+    const record: MutableRecord = {
+      id: "row", guildId, scopeKey: `guild:${guildId}|clan:AAA111`, clanTag: "#AAA111",
+      playerTag: "#ABC0289", deferredWeight: 145000, status: "open",
+      createdAt: new Date(Date.now() - 49 * 60 * 60 * 1000),
+      reminded48At: null, escalated5dAt: null, summarized7dAt: null,
+      processingLockToken: null, processingLockExpiresAt: null,
+    };
+    setupStatefulDefermentMocks(record);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      { clanTag: "#AAA111", weight: 144000, sourceSyncedAt: new Date() },
+    ]);
+    const configs = [
+      { guildId: guildId === "guild-1" ? "guild-2" : "guild-1", logChannelId: "foreign" },
+      ...(local === undefined ? [] : [{ guildId, logChannelId: local }]),
+    ];
+    prismaMock.trackedClan.findMany.mockImplementation(async ({ select }) => {
+      const filter = select.guildConfigs?.where?.guildId;
+      return [{
+        tag: "#AAA111", name: "Alpha", logChannelId: "legacy",
+        guildConfigs: configs.filter((row) => !filter || row.guildId === filter),
+      }];
+    });
+    if (override) {
+      vi.mocked(SettingsService.prototype.get).mockImplementation(async (key) =>
+        key.startsWith("defer_config_channel:") ? override : null,
+      );
+    }
+    const send = vi.fn();
+    const fetch = vi.fn(async (id: string) => id === "deleted" ? null : {
+      guildId: id === "local-b" ? "guild-2" : "guild-1", isTextBased: () => true, send,
+    });
+    await processWeightInputDefermentStages({ channels: { fetch } } as any, guildId);
+    expect(send).toHaveBeenCalledTimes(expected ? 1 : 0);
+    expect(Boolean(record.reminded48At)).toBe(Boolean(expected));
+    expect(record.processingLockToken).toBeNull();
+    if (expected) expect(fetch).toHaveBeenCalledWith(expected);
+    if (!expected && !local) expect(fetch).not.toHaveBeenCalled();
+    expect(SettingsService.prototype.set).not.toHaveBeenCalled();
+  });
+
   it("reroutes reminders to the player's current tracked clan log channel and pings guild-wide fwa leader role", async () => {
     const record: MutableRecord = {
       id: "row-1",
@@ -918,6 +972,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     ]);
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -990,6 +1045,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1045,6 +1101,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     });
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1100,6 +1157,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     ]);
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1158,6 +1216,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     ]);
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1208,6 +1267,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     ]);
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1258,6 +1318,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     ]);
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1294,6 +1355,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
     const send = vi.fn().mockResolvedValue(undefined);
     const fetch = vi.fn().mockResolvedValue({
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     });
@@ -1353,6 +1415,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     const client = {
       channels: {
         fetch: vi.fn().mockResolvedValue({
+          guildId: "guild-1",
           isTextBased: () => true,
           send,
         }),
@@ -1403,6 +1466,7 @@ describe("WeightInputDefermentService lifecycle processing", () => {
     const client = {
       channels: {
         fetch: vi.fn().mockResolvedValue({
+          guildId: "guild-1",
           isTextBased: () => true,
           send,
         }),

@@ -65,27 +65,53 @@ DATABASE_URL="$server/$schema_template" npx prisma db push --skip-generate
 # suite file | opt-in variable | database
 suites=(
   "tests/autorole.memberState.postgres.test.ts|AUTOROLE_PG_TEST_URL|autorole_replay"
+  "tests/platformGuildAccess.postgres.test.ts|PLATFORM_GUILD_PG_TEST_URL|platform_guild_test"
   "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
+  "tests/baseContestVoting.postgres.test.ts|BASE_CONTEST_VOTING_PG_TEST_URL|base_contest_test_voting"
   "tests/blacklistClan.postgres.test.ts|BLACKLIST_REGISTRY_PG_TEST_URL|blacklist_registry_test"
+  "tests/commandPermissionGuildScope.postgres.test.ts|COMMAND_PERMISSION_SCOPE_PG_TEST_URL|command_permission_scope_test"
+  "tests/duskEligibility.postgres.test.ts|DUSK_ELIGIBILITY_PG_TEST_URL|dusk_eligibility_test"
+  "tests/duskEarning.postgres.test.ts|DUSK_EARNING_PG_TEST_URL|dusk_earning_test"
+  "tests/duskMarket.postgres.test.ts|DUSK_MARKET_PG_TEST_URL|dusk_market_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
+  "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts|HEATMAPREF_REGEN_PG_TEST_URL|heatmapref_regen_test_regeneration"
   "tests/playerCurrent.postgres.test.ts|PLAYER_CURRENT_PG_TEST_URL|player_current_test"
   "tests/playerLinkImport.postgres.test.ts|PLAYER_LINK_IMPORT_PG_TEST_URL|player_link_import_test"
   "tests/raidEvidence.postgres.test.ts|RAID_EVIDENCE_PG_TEST_URL|raid_evidence_test"
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts|BASE_SWAP_TRACKED_PG_TEST_URL|base_swap_tracking_test"
+  "tests/transferHub.postgres.test.ts|TRANSFER_HUB_PG_TEST_URL|transfer_hub_test"
+  "tests/transferSwap.postgres.test.ts|TRANSFER_SWAP_PG_TEST_URL|transfer_swap_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
+  "tests/releaseAnnouncement.postgres.integration.test.ts|RELEASE_NOTE_PG_TEST_URL|release_note_test"
 )
 files=()
 opt_ins=()
 for suite in "${suites[@]}"; do
   IFS='|' read -r file variable database <<<"$suite"
-  create_suite_database "$database"
+  if [[ "$database" == "dusk_market_test" ]]; then
+    # Reservation safeguards are triggers, CHECKs and partial indexes, so this database is built from migration SQL.
+    create_database "$database"
+    for migration in 20261112120000_add_dusk_wallet_ledger_foundation 20261218210000_tb7_guild_local_wallets \
+      20261222000000_add_dusk_reservations_and_entitlements; do
+      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
+    done
+    sql "COMMENT ON DATABASE $database IS '$marker'"
+  elif [[ "$database" == "release_note_test" ]]; then
+    create_database "$database"
+    psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261222200000_release_announcement_pipeline/migration.sql
+    sql "COMMENT ON DATABASE $database IS '$marker'"
+  else
+    create_suite_database "$database"
+  fi
   files+=("$file")
   opt_ins+=("$variable=$server/$database")
 done
 # The blacklist fence compares UTC wall-clock columns, so it runs where the session is not UTC.
 sql "ALTER DATABASE blacklist_registry_test SET timezone TO '$blacklist_timezone'"
+# Archive history stores UTC wall-clock values; pagination must not skip ties in a non-UTC session.
+sql "ALTER DATABASE fwa_war_archive_test SET timezone TO 'America/Los_Angeles'"
 
 echo "::group::PostgreSQL suites"
 env "${opt_ins[@]}" CC_ENABLE_WAR_ARCHIVE_POSTGRES=1 BLACKLIST_REGISTRY_EXPECTED_TIMEZONE="$blacklist_timezone" \

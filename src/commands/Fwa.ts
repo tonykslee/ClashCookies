@@ -1,6 +1,12 @@
+import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import axios from "axios";
 import { loadFwaBasesCurrentRosterEvidence } from "../services/fwa/FwaBasesRosterEvidence";
 import { BaseSwapAccountabilityService } from "../services/fwa/baseSwapAccountabilityService";
+import {
+  beginBaseSwapPublication,
+  confirmBaseSwapPublication,
+  type BaseSwapRosterEvidence,
+} from "../services/DuskBaseSwapEvidence";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -702,6 +708,7 @@ type FwaBaseSwapSplitPostPayload = {
   opponentTag?: string | null;
   repeatPingUserIds?: string[];
   repeatPingHistoryUnavailable?: boolean;
+  rosterEvidence?: BaseSwapRosterEvidence | null;
   splitContents: [string, string];
 };
 
@@ -845,6 +852,8 @@ async function publishFwaBaseSwapAnnouncement(input: {
   commandText: string;
   baseSwapPhaseTimingLine: string | null;
   currentWarIdentity: BaseSwapRosterResolution["currentWarIdentity"];
+  /** FWA only: the roster the unswapped list was chosen from. */
+  rosterEvidence?: BaseSwapRosterEvidence | null;
   /** "publish" (CWL, already confirmed in the preview) posts both split parts directly instead of prompting again. */
   splitMode?: "prompt" | "publish";
 }): Promise<boolean> {
@@ -861,6 +870,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
     commandText,
     baseSwapPhaseTimingLine,
     currentWarIdentity,
+    rosterEvidence,
     splitMode,
   } = input;
   const resolvedPublishChannel = await resolveFwaBaseSwapPublishChannel({
@@ -977,6 +987,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
         currentWarIdentity?.startTime ?? null,
       opponentTag:
         currentWarIdentity?.opponentTag ?? null,
+      rosterEvidence,
       splitContents: renderPlan.splitContents,
     });
 
@@ -1025,10 +1036,20 @@ async function publishFwaBaseSwapAnnouncement(input: {
     return true;
   }
 
+  const publication = beginBaseSwapPublication({
+    guildId,
+    clanKind,
+    clanTag,
+    warStartTime: currentWarIdentity?.startTime ?? null,
+    opponentTag: currentWarIdentity?.opponentTag ?? null,
+    rosterEvidence,
+    entries,
+  });
   const posted = await publishChannel.send({
     content: renderPlan.singleContent,
     allowedMentions,
   });
+  void confirmBaseSwapPublication(publication, posted.id);
   await bestEffortPinFwaBaseSwapMessage({
     guildId: guildId,
     channelId: publishChannelId,
@@ -1431,6 +1452,15 @@ async function publishFwaBaseSwapSplitPayload(input: {
 
   {
     const clanKind = payload.clanKind ?? "FWA";
+    const publication = beginBaseSwapPublication({
+      guildId: payload.guildId,
+      clanKind,
+      clanTag: payload.clanTag,
+      warStartTime: payload.warStartTime ?? null,
+      opponentTag: payload.opponentTag ?? null,
+      rosterEvidence: payload.rosterEvidence,
+      entries: payload.entries,
+    });
     const postedA = await publishChannel.send({
       content: payload.splitContents[0],
       allowedMentions: { users: payload.mentionUserIds },
@@ -1457,6 +1487,8 @@ async function publishFwaBaseSwapSplitPayload(input: {
       clanName: payload.clanName,
       context: "split",
     });
+    // Both parts are out; a failure before this leaves the attempt unconfirmed.
+    void confirmBaseSwapPublication(publication, postedA.id);
 
     const expiresAt = new Date(Date.now() + FWA_BASE_SWAP_TTL_MS);
     await trackedMessageService.createFwaBaseSwapTrackedMessages({
@@ -2490,6 +2522,7 @@ async function deliverFwaBaseSwapDmMessages(input: {
     return "skipped_empty";
   }
 
+  if (!platformGuildAccess.allows(input.guildId)) return "failed_unnoticed";
   try {
     await input.sendDm(dmContent);
     console.info(
@@ -4683,9 +4716,17 @@ function buildInferredMatchWarningLines(params: {
 function shouldDisplayInferredMatchType(params: {
   inferredMatchType: boolean;
   appliedDraft: MatchRevisionFields | null | undefined;
+  confirmedBaseline?: MatchRevisionFields | null | undefined;
 }): boolean {
+  const confirmedMatchType = normalizeRevisionFields(
+    params.confirmedBaseline,
+  )?.matchType;
   return Boolean(
-    params.inferredMatchType && !normalizeRevisionFields(params.appliedDraft),
+    params.inferredMatchType &&
+      !normalizeRevisionFields(params.appliedDraft) &&
+      confirmedMatchType !== "FWA" &&
+      confirmedMatchType !== "BL" &&
+      confirmedMatchType !== "MM",
   );
 }
 
@@ -6546,6 +6587,7 @@ async function buildWarMailEmbedForTag(
   mailRevisionDecision: MailRevisionDecisionContract;
   renderResult: WarMailEmbedRenderResult;
 }> {
+  let resolvedMailSyncNumber: number | null = null;
   const normalizedTag = normalizeTag(tag);
   const trackedConfig = await getTrackedClanMailConfig(normalizedTag);
   if (!trackedConfig) {
@@ -6721,6 +6763,7 @@ async function buildWarMailEmbedForTag(
           ? { syncNumber: canonicalActiveCycle.syncNumber, conflict: false }
           : { syncNumber: null, conflict: false };
   let activeWarSyncConflict =
+    activeCycleDiscovery.conflict ||
     canonicalActiveCycle?.source === "active_war_ambiguous";
   const syncResolution = resolveActiveWarSyncNumberReadOnly({
     identity: syncIdentityForRender,
@@ -6738,6 +6781,7 @@ async function buildWarMailEmbedForTag(
     activeCycleConflict: activeCycleDiscovery.conflict,
   });
   let resolvedCurrentSyncNum = syncResolution.syncNumber;
+  resolvedMailSyncNumber = resolvedCurrentSyncNum;
   const lifecycle =
     syncRow === null
       ? null
@@ -7035,6 +7079,7 @@ async function buildWarMailEmbedForTag(
       warStartTime: warStartTimeForSync,
       activeCycleConflict: activeWarSyncConflict,
     });
+    resolvedMailSyncNumber = finalResolvedCurrentSyncNum;
     const safeFwaPointsProjection =
       !siteCurrent && matchType === "FWA" && warStartTimeForSync
         ? await resolveSafeFwaPointsProjection({
@@ -7147,11 +7192,11 @@ async function buildWarMailEmbedForTag(
     });
   const effectiveRevisionFields = mailRevisionDecision.effectiveRevisionFields;
   const mailMatchType = effectiveRevisionFields?.matchType ?? matchType;
-  const mailInferredMatchType = mailRevisionDecision.appliedDraftRevision
-    ? false
-    : mailRevisionDecision.confirmedRevisionBaseline
-      ? false
-      : inferredMatchType;
+  const mailInferredMatchType = shouldDisplayInferredMatchType({
+    inferredMatchType,
+    appliedDraft: mailRevisionDecision.appliedDraftRevision,
+    confirmedBaseline: mailRevisionDecision.confirmedRevisionBaseline,
+  });
   const mailExpectedOutcome =
     mailMatchType === "FWA"
       ? (effectiveRevisionFields?.expectedOutcome ?? outcome ?? "UNKNOWN")
@@ -7253,6 +7298,9 @@ async function buildWarMailEmbedForTag(
   if (!trackedConfig.mailChannelId) {
     unavailableReasons.push("Tracked clan mail channel is not configured.");
   }
+  const footerSyncNumber = warId !== null && warStartMs !== null
+    ? toComparableSyncNumber(resolvedMailSyncNumber)
+    : null;
 
   const embed = new EmbedBuilder()
     .setTitle(
@@ -7264,7 +7312,9 @@ async function buildWarMailEmbedForTag(
         expectedOutcome: mailExpectedOutcome,
       }),
     )
-    .setFooter({ text: `War ID: ${warId ?? "unknown"}` })
+    .setFooter({
+      text: `War ID: ${warId ?? "unknown"}${footerSyncNumber !== null ? ` • Sync#${footerSyncNumber}` : ""}`,
+    })
     .setTimestamp(new Date());
   embed.addFields(
     {
@@ -8302,6 +8352,7 @@ function buildOverviewMailDecisionProjection(params: {
   const effectiveInferredMatchType = shouldDisplayInferredMatchType({
     inferredMatchType: params.inferredMatchType,
     appliedDraft: params.decision.appliedDraftRevision,
+    confirmedBaseline: params.decision.confirmedRevisionBaseline,
   });
   const mailBlockedReason = mailSendGate.mailBlockedReason;
   return {
@@ -8322,7 +8373,7 @@ function buildOverviewMailDecisionProjection(params: {
       mailBlockedReason === null ||
       canOpenWarMailPreviewForManualFwaOutcome({
         mailBlockedReason,
-        inferredMatchType: params.inferredMatchType,
+        inferredMatchType: effectiveInferredMatchType,
         effectiveRevisionFields: params.decision.effectiveRevisionFields,
       }),
   };
@@ -8399,8 +8450,13 @@ async function resolveMailRevisionDecisionForRenderedState(params: {
   });
   const draftDiffersFromBaseline =
     effectiveRevisionState.draftDiffersFromBaseline;
-  const mailBlockedReason = getMailBlockedReasonFromRevisionState({
+  const effectiveInferredMatchType = shouldDisplayInferredMatchType({
     inferredMatchType: params.inferredMatchType,
+    appliedDraft: effectiveRevisionState.appliedDraft,
+    confirmedBaseline: confirmedRevisionBaseline,
+  });
+  const mailBlockedReason = getMailBlockedReasonFromRevisionState({
+    inferredMatchType: effectiveInferredMatchType,
     hasMailChannel: params.hasMailChannel,
     mailStatus: mailStatus.status,
     appliedDraft: effectiveRevisionState.appliedDraft,
@@ -17002,8 +17058,9 @@ async function buildTrackedMatchOverview(
       const clanProfile = await cocService
         .getClan(`#${clanTag}`)
         .catch(() => null);
-      const memberCount = Number.isFinite(Number(clanProfile?.members))
-        ? Number(clanProfile?.members)
+      // getClan returns members as a list.
+      const memberCount = Array.isArray(clanProfile?.members)
+        ? clanProfile.members.length
         : null;
       const livePoints = await getClanPointsCached(
         settings,
@@ -17013,18 +17070,20 @@ async function buildTrackedMatchOverview(
         warLookupCache,
       ).catch(() => null);
       const clanPoints = livePoints?.balance ?? sub?.fwaPoints ?? null;
-      const outOfSync =
-        sub?.fwaPoints !== null &&
-        sub?.fwaPoints !== undefined &&
-        livePoints?.balance !== null &&
-        livePoints?.balance !== undefined &&
-        Number(sub.fwaPoints) !== Number(livePoints.balance);
+      // Only claim in or out of sync when both balances are known.
+      const syncCheckLine =
+        sub?.fwaPoints === null ||
+        sub?.fwaPoints === undefined ||
+        livePoints?.balance === null ||
+        livePoints?.balance === undefined
+          ? null
+          : Number(sub.fwaPoints) !== Number(livePoints.balance)
+            ? ":warning: out of sync with points site"
+            : ":white_check_mark: data in sync with points site";
       const actual = actualByTag.get(clanTag) ?? null;
       const preWarHeader = `${mailStatusEmoji} | ${clanName} (#${clanTag})`;
       const preWarLines = [
-        outOfSync
-          ? ":warning: out of sync with points site"
-          : ":white_check_mark: data in sync with points site",
+        ...(syncCheckLine ? [syncCheckLine] : []),
         `Clan points: **${clanPoints !== null && clanPoints !== undefined ? clanPoints : "unknown"}**`,
         `Members: **${memberCount ?? "?"}/50**`,
         `Total weight (ACTUAL): **${actual?.totalWeight ?? "unknown"}**`,
@@ -19622,6 +19681,10 @@ export const Fwa: Command = {
         commandText,
         baseSwapPhaseTimingLine,
         currentWarIdentity: resolvedRosterResult.roster.currentWarIdentity,
+        rosterEvidence: {
+          complete: resolvedRosterResult.roster.rosterComplete === true,
+          playerTags: resolvedRosterResult.roster.rosterMembers.map((member) => member.playerTag),
+        },
       });
       return;
     }

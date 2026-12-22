@@ -1,0 +1,44 @@
+# Guild permission and settings scope audit (#2287 Phase 2)
+
+Static audit of `dev@c3b09ca1`, revalidated after merging `dev@d8052862`. It records what is still shared between servers after the command-permission slice. No production data was read.
+
+## Reachability today
+
+Slash commands are registered in `GUILD_ID`, and only `/help`, `/announce`, `/dusk` and `/base-contest` in opted-in test servers (`DISCORD_TEST_COMMAND_GUILD_IDS`). `!` clan, layout, help and welcome shortcuts answer only in `GUILD_ID`. Global state written by any other command is therefore not reachable from a second server through registered commands today. It becomes reachable as soon as that command is registered elsewhere, so each row below blocks widening registration.
+
+## Command permission policy (isolated by this slice)
+
+| Access | Before | After |
+| --- | --- | --- |
+| `CommandPermissionService` policy reads (every gated command, button, modal and `!` family) | four global `command_roles*` keys per target | the asking server's keys |
+| `/permission add`, `remove`, `list` | same global keys | the asking server's keys |
+| `/post sync time` leader-role fallback | global `command_roles:post*` | the asking server's keys |
+| Clan rep-role conflict check | every `command_roles%` and `fwa_leader_role%` row | the checked server's rows |
+| Unused whitelist setters on the service | wrote global keys, no callers | removed |
+| Public command directory | built-in defaults only, never stored policy | unchanged |
+
+`fwa_leader_role:<guildId>`, ticket staff roles, autorole, rosters and base-contest eligibility were already per server.
+
+`/permission` is not registered outside `GUILD_ID`, so another server cannot yet set its own policy; it gets the built-in defaults. In particular, a restriction the primary server placed on `/announce` or `/dusk` no longer applies in a test server.
+
+## Still shared between servers (not changed)
+
+| State | Writers | Why not in this slice |
+| --- | --- | --- |
+| `BotSetting` Google Sheet ids and tabs | `/sheet link`, `/sheet unlink` | Needs an owner decision: per-server sheets or one platform sheet |
+| `TrackedClan` columns not yet covered by `TrackedClanGuildConfig`, `RaidTrackedClan`, `CwlTrackedClan` | `/clan` | Clan identity and configuration conversion (DB-C), needs migration decisions |
+| `LayoutRecord`, `FwaLayouts`, layout and FWA weight alert configuration | `/layout`, `/fwa` | Shared-versus-server-owned is undecided; schema change |
+| Heat-map reference, native regeneration and Compo activation settings | staff FWA commands, schedulers | Platform-wide reference data; who may operate it is a platform-permission decision |
+| User time zone and last-viewed preferences | the user | Personal and portable by design |
+| Platform guild denylist and its audit (merged from `dev@d8052862`) | the platform owner | Platform-wide by design; it governs servers rather than belonging to one |
+| Activity, points-fetch and link-sync job state | schedulers | Operational state, not server settings |
+
+This table covers `BotSetting` and the clan and layout configuration models. It is not a column-by-column audit of every unscoped Prisma model.
+
+## Public command rollout boundary
+
+The default-off `DUSK_PUBLIC_GUILD_COMMANDS` switch can add only the #2586 audited set: `/help`, `/announce`, `/dusk`, and `/base-contest`. Additional guild command registration is per-command (fetch then create/edit), never a bulk replacement, and leaves the primary guild path unchanged. Startup takes one fresh `PlatformGuildAccess` snapshot for all joined guilds; each later join refreshes once. Unknown or malformed policy prevents registration. Slash, autocomplete and recognized Help/Dusk/Base Contest controls check the same feature gate and policy, so stale registrations and controls are inert after revocation. The owner can revoke a single guild with `!guild-access ban ID reason`; no other guild is changed. Setting the flag explicitly to `false` removes these four command names from allowed non-pilot guilds during startup, while preserving pilots, denied guilds and the primary registry. Existing explicitly configured pilots remain an independent route, still subject to the platform denylist.
+
+The set's handlers retain their existing boundaries: announcement template reads/writes target the invoking guild and require Manage Server; announcements require channel send permission and constrain role mentions to that guild. Dusk wallet and history are private and caller-only, while market and transfer buttons remain behind their own guild gates. Base-contest remains behind its per-guild operator gate; setup and resolution require Administrator, and entries/ballots are private and guild-scoped. `/permission`, `/dusk-admin`, link/account mutations and all other commands remain unavailable in additional guilds.
+
+Next slices before widening beyond these four: (1) audit shared `TrackedClan` and FWA/layout readers/writers and decide which data is platform-wide versus guild-owned; (2) audit raid/war data, points and collectors for cross-guild reads and event fan-out; (3) decide per-guild sheet configuration and permission management; (4) separately review verified link operations, ownership impact and account linking before exposing any `/link` path. The current remaining shared-state table is not a full audit of every Prisma model, so these domains stay blocked.

@@ -1712,6 +1712,7 @@ describe("/fwa match response normalization", () => {
     expect(result.expectedOutcome).toBe("WIN");
     expect(result.renderResult.kind).toBe("resolved_fwa");
     expect(result.mailRevisionDecision.mailBlockedReason).toBeNull();
+    expect(result.embed.toJSON().footer?.text).toBe("War ID: 7001 • Sync#102");
   });
 
   it("does not display stored points from a stale war identity during a blocked mail render", async () => {
@@ -1789,6 +1790,19 @@ describe("/fwa match response normalization", () => {
     );
     expect(result.expectedOutcome).toBeNull();
     expect(result.renderResult.kind).not.toBe("resolved_fwa_expected_outcome");
+    expect(result.embed.toJSON().footer?.text).toBe("War ID: unknown");
+  });
+
+  it("omits the mail footer sync when active-war sync identity is conflicting", async () => {
+    const { cocService } = configureRoutineMailRenderFixture({ sourceSyncNumber: 104 });
+    const result = await buildWarMailEmbedForTagForTest(
+      cocService as any,
+      "guild-1",
+      "#HOME",
+      { routine: true, fetchReason: "mail_refresh", activeCycleConflict: true },
+    );
+
+    expect(result.embed.toJSON().footer?.text).toBe("War ID: 7001");
   });
 
   it("shows unknown war-end stats in frozen mail when the log and scores are unavailable", async () => {
@@ -2697,7 +2711,14 @@ describe("/fwa match SKIP status", () => {
     prismaMock.trackedMessage.findFirst.mockResolvedValue(null);
   });
 
-  async function renderNotInWar(skippedTags: string[], storedMatchType: string) {
+  async function renderNotInWar(
+    skippedTags: string[],
+    storedMatchType: string,
+    pointsPage = "<main>Point Balance: 100</main>",
+  ) {
+    // The pre-war card reads the points page directly; keep it off the network.
+    clearPointsSnapshotCachesForTest();
+    vi.spyOn(axios, "get").mockResolvedValue({ status: 200, data: pointsPage } as any);
     prismaMock.currentWar.findMany.mockResolvedValue([
       { clanTag: "#HOME", state: "notInWar", matchType: storedMatchType, inferredMatchType: false },
     ]);
@@ -2706,7 +2727,10 @@ describe("/fwa match SKIP status", () => {
       clanTags: new Set(skippedTags),
     });
     const result = await buildTrackedMatchOverviewForTest(
-      { getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar" }) } as any,
+      {
+        getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar" }),
+        getClan: vi.fn().mockResolvedValue({ members: Array.from({ length: 48 }, () => ({})) }),
+      } as any,
       102,
       "guild-1",
       undefined,
@@ -2716,6 +2740,24 @@ describe("/fwa match SKIP status", () => {
     expect(skipSpy).toHaveBeenCalledWith("guild-1", ["#HOME"]);
     return result.singleViews.HOME;
   }
+
+  it("renders a notInWar clan as pre-war, not as battle day", async () => {
+    const view = await renderNotInWar([], "FWA");
+    const description = view.embed.toJSON().description;
+
+    expect(description).toContain("War State: **no war**");
+    expect(description).toContain("Members: **48/50**");
+    expect(description).toContain("Clan points: **100**");
+    expect(description).not.toContain("No active war opponent");
+  });
+
+  it("makes no points-sync claim when there is nothing to compare", async () => {
+    const view = await renderNotInWar([], "FWA", "<main></main>");
+    const description = view.embed.toJSON().description;
+
+    expect(description).toContain("Clan points: **unknown**");
+    expect(description).not.toContain("sync with points site");
+  });
 
   it("takes SKIP and its Undo binding from the sync's history record", async () => {
     const view = await renderNotInWar(["HOME"], "FWA");

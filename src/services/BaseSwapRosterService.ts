@@ -51,6 +51,8 @@ export type BaseSwapRosterResolution = {
   /** CWL only: identity of the persisted lineup the positions came from. */
   cwlLineup?: BaseSwapCwlLineupIdentity | null;
   phaseTiming: BaseSwapPhaseTiming | null;
+  /** FWA only: every war position 1..teamSize resolved to a distinct account. */
+  rosterComplete?: boolean;
   currentWarIdentity: {
     warId: string | number | null;
     opponentTag: string | null;
@@ -354,6 +356,15 @@ async function loadFwaBaseSwapRoster(input: {
     .filter(isBaseSwapRosterMember)
     .sort((a, b) => a.position - b.position);
 
+  const teamSize = toPositiveIntegerOrNull(war.teamSize);
+  const rosterComplete =
+    teamSize !== null &&
+    war.clan.members.length === teamSize &&
+    roster.length === teamSize &&
+    new Set(roster.map((member) => member.playerTag)).size === teamSize &&
+    new Set(roster.map((member) => member.position)).size === teamSize &&
+    roster.every((member) => member.position <= teamSize);
+
   const links = await listPlayerLinksForClanMembers({
     memberTagsInOrder: roster.map((member) => member.playerTag),
   });
@@ -378,6 +389,7 @@ async function loadFwaBaseSwapRoster(input: {
       clanTag: input.clanTag,
       clanName: normalizeDisplayName(trackedClan.name) ?? `#${input.clanTag}`,
       rosterMembers,
+      rosterComplete,
       currentWarIdentity: verifiedCurrentWarIdentity,
       phaseTiming: verifiedCurrentWarIdentity
         ? buildPhaseTimingLineSource({

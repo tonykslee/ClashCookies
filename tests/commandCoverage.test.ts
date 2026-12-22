@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Commands } from "../src/Commands";
 import {
+  Help,
   buildHelpDetailEmbeds,
   getHelpEmbedCharacterCount,
   getHelpDocumentedCommandNames,
@@ -43,6 +44,11 @@ function helpEmbedText(commandName: string): string {
 }
 
 describe("command coverage", () => {
+  it("keeps owner-only release notes out of public /help autocomplete", async () => {
+    const respond = vi.fn();
+    await Help.autocomplete!({ options: { getFocused: () => ({ name: "command", value: "release" }) }, respond } as any);
+    expect(respond).toHaveBeenCalledWith([]);
+  });
   it("explains missing war stats in notification and FWA mail help", () => {
     expect(helpEmbedText("notify")).toContain("War stats show `?`");
     expect(helpEmbedText("fwa")).toContain("War mail stats show `?`");
@@ -414,8 +420,8 @@ describe("command coverage", () => {
     expect(linkHelpText).toContain("only mode that shows the player tag");
     expect(linkHelpText).toContain("`Player Tag` stays in its own inline-code cell");
     expect(linkHelpText).toContain("while filler rows can show a trailing");
-    expect(linkHelpText).toContain("Compo uses persisted ACTUAL: `+`/`-` repeat per surplus/deficit");
-    expect(linkHelpText).toContain("over 50 shown as `+×N`/`-×N`");
+    expect(linkHelpText).toContain("Compo uses persisted ACTUAL: `+N`/`-N` show surplus/deficit, `=` is on target, and `?` is unavailable");
+    expect(linkHelpText).not.toContain("over 50 shown as `+×N`/`-×N`");
     expect(linkHelpText).toContain("partial evidence and ACTUAL source age are shown");
     expect(linkHelpText).toContain("marker outside inline code");
     expect(linkHelpText).toContain("Sort controls row order while columns control visible fields");

@@ -10,13 +10,20 @@ export const DISPOSABLE_DATABASE_MARKER = "clashcookies:disposable-test-database
 export type DisposableDatabaseBase =
   | "heatmapref_regen_test"
   | "autorole_replay"
+  | "platform_guild_test"
   | "war_archive_reconcile_test"
   | "player_link_ownership_test"
   | "player_link_import_test"
   | "base_swap_tracking_test"
+  | "fwa_war_archive_test"
   | "raid_evidence_test"
   | "base_contest_test"
-  | "dusk_rep_work_crediting_test";
+  | "dusk_rep_work_crediting_test"
+  | "dusk_eligibility_test"
+  | "dusk_earning_test"
+  | "dusk_market_test"
+  | "transfer_swap_test"
+  | "release_note_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export class UnsafeTestDatabaseError extends Error {

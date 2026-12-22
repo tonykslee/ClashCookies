@@ -62,6 +62,36 @@ beforeEach(() => {
 });
 
 describe("BaseSwapRosterService", () => {
+  it.each([
+    ["every war position resolved", 2, [1, 2], true],
+    ["a member missing", 3, [1, 2], false],
+    ["a repeated position", 2, [1, 1], false],
+    ["no team size", undefined, [1, 2], false],
+  ])("marks roster completeness: %s", async (_label, teamSize, positions, expected) => {
+    prismaMock.trackedClan.findFirst.mockResolvedValue({ tag: fwaClanTag, name: "Alpha FWA" });
+    const cocService = {
+      getCurrentWar: vi.fn().mockResolvedValue({
+        teamSize,
+        clan: {
+          members: positions.map((mapPosition, index) => ({
+            tag: [playerAlphaTag, playerBravoTag][index],
+            name: "Member",
+            mapPosition,
+          })),
+        },
+        opponent: { tag: opponentTag },
+      }),
+    };
+
+    const result = await resolveBaseSwapRosterForClan({
+      clanRef: `fwa:${fwaClanTag}`,
+      guildId: "guild-1",
+      cocService: cocService as any,
+    });
+
+    expect(result.ok && result.roster.rosterComplete).toBe(expected);
+  });
+
   it("resolves FWA tracked clans from the active war roster", async () => {
     const cocService = {
       getCurrentWar: vi.fn().mockResolvedValue({

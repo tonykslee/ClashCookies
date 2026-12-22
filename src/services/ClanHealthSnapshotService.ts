@@ -391,6 +391,7 @@ export class ClanHealthSnapshotService {
       guildId: input.guildId,
       trackedClan: input.trackedClan,
       now: compositionNow,
+      includeLineupSimilarity: true,
     });
     const homeRosterPromise = this.homeRosterReader.getClanHomeRoster({
       guildId: input.guildId,

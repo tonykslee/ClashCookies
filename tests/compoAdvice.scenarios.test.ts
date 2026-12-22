@@ -5,13 +5,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCompoAdviceResponsePayload } from "../src/commands/Compo";
 import { summarizeCompoWeights } from "../src/helper/compoAdviceRender";
-import { CompoAdviceService, countRushedCompoMembers } from "../src/services/CompoAdviceService";
+import { isCompoReferenceBandSupported } from "../src/helper/compoAdviceComparison";
+import { CompoAdviceService, countRushedCompoMembers, stabilizeFullRosterActions } from "../src/services/CompoAdviceService";
+import type { CompoCompletionResult } from "../src/helper/compoRosterCompletion";
 import type { CompoOperationalReference } from "../src/services/CompoOperationalReferenceService";
 import { classifyCompoWeight, createCompoWeightScheme, ACTIVE_COMPO_WEIGHT_SCHEME } from "../src/helper/compoWeightScheme";
 import { referencePopulation, seededRandom, syntheticRoster, syntheticRosters } from "./helpers/compoCompletionFixture";
 
 const mocks = vi.hoisted(() => ({
   loadActual: vi.fn(),
+  refreshActual: vi.fn(),
   prisma: {
     $transaction: vi.fn(),
     trackedClan: { findMany: vi.fn() },
@@ -28,6 +31,7 @@ vi.mock("../src/prisma", () => ({ prisma: mocks.prisma }));
 vi.mock("../src/services/CompoActualStateService", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/services/CompoActualStateService")>()),
   loadCompoActualStateContext: mocks.loadActual,
+  CompoActualStateService: class { refreshState = mocks.refreshActual; },
 }));
 
 const eligible: CompoOperationalReference = {
@@ -77,10 +81,10 @@ async function render(
   reference: CompoOperationalReference,
   mode: "actual" | "war" = "actual",
   includePlayerNames = true,
-  options: { details?: boolean; targetBandMax?: number } = {},
-): Promise<{ names: string[]; text: string }> {
+  options: { refresh?: boolean; details?: boolean; targetBandMax?: number } = {},
+): Promise<{ names: string[]; text: string; partialWeightRange: { min: number; max: number } | null; partialAdviceStable: boolean }> {
   const service = new CompoAdviceService({ load: async () => reference });
-  const advice = await service.readAdvice({
+  const advice = await service[options.refresh ? "refreshAdvice" : "readAdvice"]({
     guildId: "guild-1",
     targetTag: "#PYLQ",
     mode,
@@ -98,6 +102,8 @@ async function render(
   return {
     names: fields.map((field) => field.name),
     text: [embed.data.title, embed.data.description ?? "", ...fields.map((field) => `${field.name}\n${field.value}`), embed.data.footer?.text ?? ""].join("\n\n"),
+    partialWeightRange: advice.kind === "ready" ? advice.partialWeightRange : null,
+    partialAdviceStable: advice.kind === "ready" && advice.partialAdviceStable,
   };
 }
 
@@ -363,17 +369,144 @@ describe("unavailable and conditional evidence", () => {
     expect(details).toContain("With assumed weights");
   });
 
-  it("withholds advice when a weight is unknown everywhere", async () => {
-    mocks.loadActual.mockResolvedValue(
-      actualContext(typical.map((weight, i) => member(i, i === 3 ? null : weight))),
+  it("separates the blocking weight from two usable fallbacks after ACTUAL refresh", async () => {
+    const rosters = syntheticRosters(391, 7);
+    const reference: CompoOperationalReference = {
+      status: "ELIGIBLE",
+      ageDays: 12,
+      population: referencePopulation([
+        ...rosters,
+        { clanTag: "#LOW", weights: [...Array(49).fill(118_000), 100_000] },
+        { clanTag: "#HIGH", weights: [...Array(49).fill(177_000), 169_000] },
+      ]),
+    };
+    const weights = [7, 7, 4, 9, 7, 9, 6].flatMap((count, index) =>
+      Array<number>(count).fill(Math.max(130_000, 186_000 - index * 10_000)),
     );
-    const { names, text } = await render(eligible);
-    expect(names).toEqual(["Composition health", "Composition", "Advice withheld", "Check before acting"]);
-    expect(text).toContain("**UNKNOWN**");
-    expect(text).toContain("1 weight(s) are unknown and counted in no bucket.");
+    weights[0] = 188_000;
+    const members = weights.map((weight, i) => member(i, weight, i === 0 ? "war" : i === 1 ? "current" : "member"));
+    mocks.loadActual.mockResolvedValue(actualContext([...members, member(49, null)]));
+    const { text, partialWeightRange } = await render(reference, "actual", false, { refresh: true });
+    expect(mocks.refreshActual).toHaveBeenCalledWith("guild-1", { view: "auto" });
+    expect(text).toContain("Members 50/50 · known weight 7.63M");
+    expect(text).toContain("393 clans · 5.882–8.842M");
+    expect(partialWeightRange).not.toBeNull();
+    expect(text).toContain("anonymous");
+    expect(text).toContain("must not be read as a player-level weight");
+    expect(text).toContain("2 lower-confidence fallback weight(s)");
     expect(text).toMatch(/^\? +1$/m);
-    expect(text).not.toMatch(/to add|open\)/);
-    expect((await render(eligible, "actual", true, { details: true })).text).toContain("No usable weight: Demo 4");
+    const details = await render(reference, "actual", true, { details: true });
+    expect(details.text).toContain("no estimate is assigned to a named player");
+    expect(details.text).not.toContain("Demo 50");
+    expect(details.text).toContain("Fallback weight assumed for: Demo 1, Demo 2");
+
+    mocks.loadActual.mockResolvedValue(actualContext([...members, member(49, 150_000)]));
+    const resolved = await render(reference, "actual", false, { refresh: true });
+    expect(resolved.text).toMatch(/Composition vs .* reference · conditional/);
+    expect(resolved.text).toMatch(/TH19 +7 +\d+ +[+-]?\d+/);
+  });
+
+  it.each([1, 2, 3])("gives conditional best-fit advice with %i unknown weights on an otherwise complete roster", async (unknownCount) => {
+    const members = typical.map((weight, i) => member(i, i >= 50 - unknownCount ? null : weight));
+    mocks.loadActual.mockResolvedValue(actualContext(members));
+    const { names, text } = await render(eligible);
+    expect(names).toContain("Check before acting");
+    expect(names).not.toContain("Advice withheld");
+    expect(names.some((name) => name.startsWith("Action withheld") || name.startsWith("Replacements · conditional"))).toBe(true);
+    expect(text).toContain("anonymous");
+    expect(text).toContain("must not be read as a player-level weight");
+    expect(text).toMatch(/^\? +\d+$/m);
+    const details = (await render(eligible, "actual", true, { details: true })).text;
+    expect(details).toContain("no estimate is assigned to a named player");
+    expect(details).not.toContain("No usable weight:");
+  });
+
+  it("matches low and high known compositions to different anonymous missing-weight ranges", async () => {
+    const lowReference = Array.from({ length: 5 }, (_, index) => ({
+      clanTag: `#LOW${index}`,
+      weights: [...Array(48).fill(150_000), 110_000 + index * 1_000, 120_000 + index * 1_000],
+    }));
+    const highReference = Array.from({ length: 5 }, (_, index) => ({
+      clanTag: `#HIGH${index}`,
+      weights: [...Array(48).fill(180_000), 150_000 + index * 1_000, 160_000 + index * 1_000],
+    }));
+    const reference: CompoOperationalReference = {
+      status: "ELIGIBLE",
+      ageDays: 1,
+      population: referencePopulation([...lowReference, ...highReference]),
+    };
+    mocks.loadActual.mockResolvedValue(actualContext([
+      ...Array.from({ length: 48 }, (_, index) => member(index, 150_000)),
+      member(48, null), member(49, null),
+    ]));
+    const lowAdvice = await render(reference, "actual", true, { details: true });
+    mocks.loadActual.mockResolvedValue(actualContext([
+      ...Array.from({ length: 48 }, (_, index) => member(index, 180_000)),
+      member(48, null), member(49, null),
+    ]));
+    const highAdvice = await render(reference, "actual", true, { details: true });
+    expect(lowAdvice.partialWeightRange).not.toBeNull();
+    expect(highAdvice.partialWeightRange).not.toBeNull();
+    expect(lowAdvice.partialWeightRange!.max).toBeLessThan(highAdvice.partialWeightRange!.min);
+    expect(lowAdvice.text).toContain("anonymous");
+    expect(highAdvice.text).toContain("anonymous");
+    expect(lowAdvice.text).toContain("Plausible whole-roster total");
+    expect(highAdvice.text).toContain("Plausible whole-roster total");
+    expect(lowAdvice.text).not.toMatch(/Demo 49|Demo 50|TH\d+ assumed/);
+    expect(highAdvice.text).not.toMatch(/Demo 49|Demo 50|TH\d+ assumed/);
+  });
+
+  it("shows a conditional best-fit reference when the plausible total crosses a band", async () => {
+    const rosters = Array.from({ length: 40 }, (_, index) => ({
+      clanTag: `#REF${String(index).padStart(2, "0")}`,
+      weights: [...Array(49).fill(150_000), index % 2 === 0 ? 149_000 : 151_000],
+    }));
+    const reference: CompoOperationalReference = {
+      status: "ELIGIBLE",
+      ageDays: 1,
+      population: referencePopulation(rosters),
+    };
+    mocks.loadActual.mockResolvedValue(actualContext([
+      ...Array.from({ length: 49 }, (_, index) => member(index, 150_000)),
+      member(49, null),
+    ]));
+    const { text } = await render(reference);
+    expect(text).toMatch(/Composition vs .* reference · conditional/);
+    expect(text).toMatch(/Plausible total .* · conditional/);
+    expect(text).not.toContain("No reference row: the known weight is a subtotal");
+  });
+
+  it("withholds replacement advice when all sensitivity plans replace only unknown-weight players", () => {
+    const unknownOnly = {
+      status: "PLANNED",
+      memberWeights: Array.from({ length: 50 }, (_, index) => ({ playerTag: `#P${index}`, weight: 150_000, source: index === 49 ? "assumed" : "evidence" })),
+      replacements: [{ removePlayerTag: "#P49", removeWeight: 150_000, removeWeightSource: "assumed", addBucket: "TH15", addWeight: 150_000, score: 0, similarCountDelta: 1, proportionalGain: 0.1 }],
+      replacementSteps: [{ removePlayerTag: "#P49", removeWeight: 150_000, removeWeightSource: "assumed", addBucket: "TH15", addWeight: 150_000, score: 0, similarCountDelta: 1, proportionalGain: 0.1, removeBucket: "TH15", similarCount: 50, similarShare: 1, referenceCount: 50, totalWeight: 7_500_000 }],
+    } as unknown as CompoCompletionResult;
+    const result = stabilizeFullRosterActions(unknownOnly, unknownOnly, unknownOnly, new Set(["#P49"]));
+    expect(result.stable).toBe(false);
+    expect(result.completion.status).toBe("PLANNED");
+    if (result.completion.status === "PLANNED") {
+      expect(result.completion.replacements).toEqual([]);
+      expect(result.completion.replacementSteps).toEqual([]);
+    }
+  });
+
+  it("keeps sparse rosters unscored when more than three weights are unknown", async () => {
+    mocks.loadActual.mockResolvedValue(actualContext(typical.map((weight, i) => member(i, i < 4 ? null : weight))));
+    const { names, text } = await render(eligible);
+    expect(names).toContain("Advice withheld");
+    expect(text).toContain("4 missing weights prevent scoring.");
+    expect(text).not.toMatch(/Replacements|Recruit \d/);
+  });
+
+  it("keeps manual-band planning blocked when a weight is unknown", async () => {
+    const bandMax = eligible.population.bands?.find(isCompoReferenceBandSupported)?.weightMaxInclusive;
+    expect(bandMax).toBeDefined();
+    mocks.loadActual.mockResolvedValue(actualContext(typical.map((weight, i) => member(i, i === 49 ? null : weight))));
+    const { text } = await render(eligible, "actual", true, { targetBandMax: bandMax });
+    expect(text).not.toContain("anonymous");
+    expect(text).not.toContain("no estimate is assigned to a named player");
   });
 
   it("tells an unresolved weight from one outside every supported range and from a fallback", async () => {

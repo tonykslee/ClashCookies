@@ -306,6 +306,33 @@ def _write_test_verifier_wrapper(path: Path, fixtures: list[dict[str, object]]) 
     path.chmod(0o700)
 
 
+def _write_docker_fault_shim(directory: Path) -> Path:
+    """Wrap the real Docker CLI so one matching command fails or kills its caller."""
+    real = shutil.which("docker")
+    assert real is not None
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shim = directory / "docker"
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, subprocess, sys\n"
+        f"real = {real!r}\n"
+        "match = os.environ.get('CC_TEST_DOCKER_FAULT_MATCH')\n"
+        "marker = os.environ.get('CC_TEST_DOCKER_FAULT_MARKER')\n"
+        "if match and marker and match in ' '.join(sys.argv[1:]) + ' ' and not os.path.exists(marker):\n"
+        "    open(marker, 'w').close()\n"
+        "    mode = os.environ['CC_TEST_DOCKER_FAULT_MODE']\n"
+        "    if mode != 'error-before':\n"
+        "        subprocess.run([real, *sys.argv[1:]], capture_output=True, check=True)\n"
+        "    if mode == 'kill-after':\n"
+        "        os.kill(os.getppid(), signal.SIGKILL)\n"
+        "    sys.exit(1)\n"
+        "os.execv(real, [real, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o700)
+    return shim
+
+
 class PhaseSelectiveRetentionFsyncTests(unittest.TestCase):
     def test_shared_candidate_revision_allowlist_round_trips_without_docker(self) -> None:
         base = provenance.TrustedReleaseIdentity(
@@ -568,11 +595,11 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
 
-    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
+    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None, age: timedelta = timedelta(0)) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode, migration=migration)
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = datetime.now(timezone.utc).replace(microsecond=0) - age
         record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-key", scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
         envelope, _ = _sign_record(fixture["custody"], record, "integration-key", repository_root=fixture["checkout"])
         verified = provenance.verify_signed_authorization_record(envelope, fixture["trust"], identity, fixture["allowlist"], now=now)
@@ -893,6 +920,210 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertEqual(final["previous_known_good_release"], retention.LEGACY_BASELINE_ID)
             self.assertEqual(final["releases"][fixture["identity_digest"]]["roles"], ["retired"])
 
+    def _run_wrapper_with_docker_fault(self, fixture: dict[str, object], *, match: str, fault: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        shim = _write_docker_fault_shim(Path(fixture["root"]) / "fault-bin")
+        marker = Path(fixture["root"]) / f"docker-fault-{secrets.token_hex(4)}"
+        with patch.dict(os.environ, {"PATH": f"{shim.parent}{os.pathsep}{os.environ['PATH']}", "CC_TEST_DOCKER_FAULT_MATCH": match, "CC_TEST_DOCKER_FAULT_MODE": fault, "CC_TEST_DOCKER_FAULT_MARKER": str(marker)}):
+            completed = self._run_production_wrapper(fixture, **kwargs)
+        self.assertTrue(marker.exists(), f"Docker fault was never reached: {completed.stderr}")
+        self.assertNotEqual(completed.returncode, 0, completed.stdout)
+        return completed
+
+    def _signed_forward(self, fixture: dict[str, object], operation_id: str) -> dict[str, object]:
+        """Sign an operational code-only forward activation against current pointers."""
+        tx = self._transaction(fixture)
+        state = tx.store.load()
+        retry_key = f"{operation_id}-forward"
+        fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
+        plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=lifecycle.DockerClient(), network=str(fixture["lifecycle_network"]))
+        self.assertFalse(plan["required"])
+        envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], state["active_release"] or retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=plan)
+        return {"tx": tx, "plan": plan, "envelope": envelope, "operation_id": operation_id, "retry_key": retry_key}
+
+    def _signed_recovery(self, fixture: dict[str, object], forward: dict[str, object], recovery_kind: str) -> tuple[dict[str, object], str]:
+        state = forward["tx"].store.load()
+        operation = state["activation_operations"][forward["operation_id"]]
+        fixture.update({"forward_retry_key": forward["retry_key"], "incumbent_release": operation["incumbent_release"], "previous_known_good_release": operation["previous_known_good_release"]})
+        recovery_id = f"{forward['operation_id']}-recovery"
+        envelope, _ = self._activation_authorization(fixture, forward["operation_id"], recovery_id, state["pointer_generation"], operation["rollback_target"], recovery_kind, "activation-recovery", execution_mode="operational", migration=forward["plan"])
+        return envelope, recovery_id
+
+    def _history_sql(self, fixture: dict[str, object], statement: str) -> str:
+        """Run one statement against the disposable database the fixture deploys to."""
+        url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
+        completed = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"], "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", urlsplit(url).path.lstrip("/"), "-v", "ON_ERROR_STOP=1", "-At", "-c", statement], capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return completed.stdout
+
+    def _durable_snapshot(self, fixture: dict[str, object]) -> dict[str, object]:
+        """Everything a recovery attempt could change: state, journals, containers, history."""
+        files = [Path(fixture["publication"]) / "retention-state.json"]
+        for journal in (fixture["activation_journal"], fixture["delivery_journal"]):
+            files.extend(sorted(path for path in journal.root.rglob("*") if path.is_file() and "lock" not in path.name))
+        containers = subprocess.run(["docker", "container", "ls", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.State}} {{.CreatedAt}}"], capture_output=True, text=True, check=True, timeout=30).stdout
+        return {
+            "files": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
+            "containers": sorted(containers.splitlines()),
+            "history": self._history_sql(fixture, 'SELECT migration_name, checksum, finished_at, rolled_back_at FROM "_prisma_migrations" ORDER BY 1, 2'),
+        }
+
+    def _assert_refused_without_change(self, fixture: dict[str, object], label: str, expected: str, **kwargs: object) -> None:
+        before = self._durable_snapshot(fixture)
+        refused = self._run_production_wrapper(fixture, **kwargs)
+        self.assertNotEqual(refused.returncode, 0, f"{label}: {refused.stdout}")
+        self.assertIn(expected, refused.stderr, label)
+        self.assertEqual(self._durable_snapshot(fixture), before, label)
+        print(f"recovery-evidence: refused without change: {label}", flush=True)
+
+    def _remove_runtime_containers(self, fixture: dict[str, object]) -> None:
+        names = [str(fixture["lifecycle_container_name"])]
+        identity = fixture["legacy_identity"]
+        names.append(identity["container_observation"]["container_id"])
+        names.append(identity["image_observation"]["protected_container_id"])
+        subprocess.run(["docker", "rm", "-f", *names], check=False, capture_output=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
+    def test_real_public_lifecycle_interrupted_activation_recovery(self) -> None:
+        """Recover interrupted activations and rollbacks through the real wrapper and Docker."""
+        docker = lifecycle.DockerClient()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        with TemporaryDirectory() as directory_name:
+            root = Path(directory_name)
+
+            def phase(forward: dict[str, object]) -> str:
+                return forward["tx"].store.load()["activation_operations"][forward["operation_id"]]["phase"]
+
+            def names(fixture: dict[str, object]) -> list[str]:
+                return docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
+
+            def activate(fixture: dict[str, object], forward: dict[str, object]) -> subprocess.CompletedProcess[str]:
+                return self._run_production_wrapper(fixture, mode="activate", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+
+            def rollback(fixture: dict[str, object], forward: dict[str, object], envelope: dict[str, object], recovery_id: str) -> subprocess.CompletedProcess[str]:
+                return self._run_production_wrapper(fixture, mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
+
+            def incumbent_of(fixture: dict[str, object]) -> str:
+                return fixture["legacy_identity"]["container_observation"]["container_id"]
+
+            with self.subTest("process dies after the incumbent is removed; owner restores it"):
+                fixture = self._fixture(root / "removed-rollback", candidate_nonce="removed-rollback")
+                try:
+                    self._prepare_fixture_database(fixture)
+                    forward = self._signed_forward(fixture, "integration-removed-rollback")
+                    incumbent = incumbent_of(fixture)
+                    self._run_wrapper_with_docker_fault(fixture, match=f"container rm {incumbent} ", fault="kill-after", mode="activate", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                    self.assertEqual(phase(forward), "incumbent-stop-intent")
+                    self.assertEqual(names(fixture), [])
+                    envelope, recovery_id = self._signed_recovery(fixture, forward, "compensation")
+                    attempt = {"mode": "rollback", "operation_id": forward["operation_id"], "retry_key": recovery_id, "port": port, "envelope": envelope}
+                    generation = forward["tx"].store.load()["pointer_generation"]
+                    target = forward["tx"].store.load()["activation_operations"][forward["operation_id"]]["rollback_target"]
+
+                    def signed(stale_generation: int = 0, age: timedelta = timedelta(0)) -> dict[str, object]:
+                        record, _ = self._activation_authorization(fixture, forward["operation_id"], recovery_id, generation + stale_generation, target, "compensation", "activation-recovery", execution_mode="operational", migration=forward["plan"], age=age)
+                        return record
+
+                    self._assert_refused_without_change(fixture, "forward authority used as recovery", "scope", **{**attempt, "envelope": forward["envelope"]})
+                    self._assert_refused_without_change(fixture, "signature for another pointer generation", "not bound to the exact operation", **{**attempt, "envelope": signed(stale_generation=1)})
+                    self._assert_refused_without_change(fixture, "expired recovery signature", "stale or not yet valid", **{**attempt, "envelope": signed(age=timedelta(hours=48))})
+                    envelope = signed()
+                    attempt["envelope"] = envelope
+
+                    row = "INSERT INTO \"_prisma_migrations\" (id, checksum, migration_name, started_at, finished_at, applied_steps_count) VALUES ('cc-recovery-probe', repeat('0', 64), '99999999999999_recovery_probe', now(), {finished}, 0)"
+                    for label, finished, expected in (("unfinished migration", "NULL", "unfinished migration"), ("unknown applied migration", "now()", "not compatible with the actual migrated database state")):
+                        self._history_sql(fixture, row.format(finished=finished))
+                        try:
+                            self._assert_refused_without_change(fixture, f"rollback with {label}", expected, **attempt)
+                            self._assert_refused_without_change(fixture, f"resume with {label}", "migration", mode="reconcile", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                        finally:
+                            self._history_sql(fixture, "DELETE FROM \"_prisma_migrations\" WHERE id = 'cc-recovery-probe'")
+
+                    foreign = f"cc-recovery-foreign-{secrets.token_hex(4)}"
+                    subprocess.run(["docker", "create", "--name", foreign, "--label", "com.clashcookies.runtime=immutable", fixture["identity"].image, "true"], capture_output=True, check=True, timeout=30)
+                    try:
+                        self._assert_refused_without_change(fixture, "unknown application container present", "runtime singleton is not empty", **attempt)
+                    finally:
+                        subprocess.run(["docker", "rm", "-f", foreign], capture_output=True, check=False)
+
+                    restored = rollback(fixture, forward, envelope, recovery_id)
+                    self.assertEqual(restored.returncode, 0, restored.stderr)
+                    self.assertEqual(phase(forward), "successful-rollback")
+                    self.assertEqual(len(names(fixture)), 1)
+                    self.assertIsNone(forward["tx"].store.load()["active_release"])
+                    print("recovery-evidence: removed legacy incumbent (process killed) restored by owner rollback", flush=True)
+                finally:
+                    self._remove_runtime_containers(fixture)
+
+            with self.subTest("process dies after the incumbent is removed; resume, then survive an interrupted rollback"):
+                fixture = self._fixture(root / "removed-resume", candidate_nonce="removed-resume")
+                try:
+                    forward = self._signed_forward(fixture, "integration-removed-resume")
+                    self._run_wrapper_with_docker_fault(fixture, match=f"container rm {incumbent_of(fixture)} ", fault="kill-after", mode="activate", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                    resumed = self._run_production_wrapper(fixture, mode="reconcile", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                    self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                    self.assertEqual(phase(forward), "successful-activation")
+
+                    envelope, recovery_id = self._signed_recovery(fixture, forward, "post-activation")
+                    self._run_wrapper_with_docker_fault(fixture, match=f"--name {fixture['lifecycle_container_name']} ", fault="kill-after", mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
+                    self.assertEqual(phase(forward), "rollback-intent")
+                    [started_target] = names(fixture)
+                    print("recovery-evidence: removed incumbent resumed forward; rollback killed after target start", flush=True)
+
+                    # The first retry cannot inspect the started target and fails
+                    # closed. The next must adopt that exact container.
+                    interrupted = self._run_wrapper_with_docker_fault(fixture, match=f"container inspect --format {{{{json .}}}} {started_target} ", fault="error-before", mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
+                    self.assertIn("occupied by an unknown container", interrupted.stderr)
+                    self.assertEqual(phase(forward), "recovery-required")
+                    self.assertEqual(names(fixture), [started_target])
+                    retried = rollback(fixture, forward, envelope, recovery_id)
+                    self.assertEqual(retried.returncode, 0, retried.stderr)
+                    self.assertEqual(phase(forward), "successful-rollback")
+                    self.assertEqual(names(fixture), [started_target])
+                    print("recovery-evidence: unrecorded rollback target adopted without replacement", flush=True)
+                finally:
+                    self._remove_runtime_containers(fixture)
+
+            with self.subTest("Docker reports an error after removing an immutable incumbent"):
+                fixture = self._fixture(root / "removed-error", candidate_nonce="removed-error-first")
+                try:
+                    first = self._signed_forward(fixture, "integration-removed-error-first")
+                    committed = activate(fixture, first)
+                    self.assertEqual(committed.returncode, 0, committed.stderr)
+                    second_fixture = self._import_candidate_into_store(fixture, self._fixture(root / "removed-error-second", candidate_nonce="removed-error-second", legacy_baseline=fixture))
+                    second = self._signed_forward(second_fixture, "integration-removed-error-second")
+                    [incumbent] = names(fixture)
+                    self._run_wrapper_with_docker_fault(second_fixture, match=f"container rm {incumbent} ", fault="error-after", mode="activate", operation_id=second["operation_id"], retry_key=second["retry_key"], port=port, envelope=second["envelope"])
+                    self.assertEqual(phase(second), "recovery-required")
+                    self.assertEqual(names(second_fixture), [])
+                    envelope, recovery_id = self._signed_recovery(second_fixture, second, "compensation")
+                    restored = rollback(second_fixture, second, envelope, recovery_id)
+                    self.assertEqual(restored.returncode, 0, restored.stderr)
+                    self.assertEqual(phase(second), "successful-rollback")
+                    self.assertEqual(second["tx"].store.load()["active_release"], fixture["identity_digest"])
+                    self.assertEqual(len(names(second_fixture)), 1)
+                    print("recovery-evidence: removed immutable incumbent (Docker error) restored by owner rollback", flush=True)
+                finally:
+                    self._remove_runtime_containers(fixture)
+
+            with self.subTest("a refused rollback leaves recovery authority unused and resume available"):
+                fixture = self._fixture(root / "stop-failed", candidate_nonce="stop-failed")
+                try:
+                    forward = self._signed_forward(fixture, "integration-stop-failed")
+                    self._run_wrapper_with_docker_fault(fixture, match="container stop ", fault="error-before", mode="activate", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                    self.assertEqual(phase(forward), "recovery-required")
+                    envelope, recovery_id = self._signed_recovery(fixture, forward, "compensation")
+                    self._assert_refused_without_change(fixture, "incumbent still running", "runtime singleton is not empty", mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
+                    operation = forward["tx"].store.load()["activation_operations"][forward["operation_id"]]
+                    self.assertEqual(operation["phase"], "recovery-required")
+                    self.assertIsNone(operation["rollback_authorization_record_sha256"])
+                    resumed = self._run_production_wrapper(fixture, mode="reconcile", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                    self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                    self.assertEqual(phase(forward), "successful-activation")
+                finally:
+                    self._remove_runtime_containers(fixture)
+
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
     def test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback(self) -> None:
         """Exercise the observed Raid compatibility path through wrapper and durable lifecycle."""
@@ -1047,6 +1278,14 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 verified = self._run_launcher_final_verification(fixture, operation_id=operation_id, port=port, envelope=forward)
                 self.assertEqual(verified["status"], "PASS")
                 self.assertEqual((verified["result"]["migration"]["phase"], verified["result"]["migration"]["outcome"]), ("observed", "applied"))
+                after_apply = tx.store.load()
+                applied = after_apply["activation_operations"][operation_id]
+                fixture.update({"incumbent_release": applied["incumbent_release"], "previous_known_good_release": applied["previous_known_good_release"]})
+                incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-first-recovery", after_apply["pointer_generation"], applied["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
+                self._assert_refused_without_change(fixture, "applied migration", "rollback target is not compatible with the actual migrated database state", mode="rollback", operation_id=operation_id, retry_key="integration-migration-first-recovery", port=port, envelope=incompatible)
+                untouched = tx.store.load()["activation_operations"][operation_id]
+                self.assertEqual(untouched["phase"], "successful-activation")
+                self.assertIsNone(untouched["rollback_authorization_record_sha256"])
                 ids = docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
                 self.assertEqual(len(ids), 1)
                 killed = docker.run(["container", "kill", ids[0]], timeout=30)

@@ -361,6 +361,76 @@ model BannedPlayerJoinAlert {
   @@index([guildId, clanTag])
 }
 
+enum TransferSwapStatus {
+  PROPOSED
+  ACCEPTED
+  VERIFIED
+  DECLINED
+  EXPIRED
+  FAILED
+}
+
+enum TransferRewardStatus {
+  PENDING
+  PAID
+  SKIPPED
+  FAILED
+}
+
+/// One proposed or accepted reciprocal clan swap (#2605). Owned by TransferSwapService.
+model TransferSwap {
+  id                       String             @id @default(cuid())
+  guildId                  String
+  status                   TransferSwapStatus @default(PROPOSED)
+  proposerDiscordUserId    String
+  counterpartDiscordUserId String
+  referenceGenerationId    String
+  createdAt                DateTime           @default(now())
+  proposalExpiresAt        DateTime
+  acceptedAt               DateTime?
+  expiresAt                DateTime?
+  verifiedSyncTime         DateTime?
+  verifiedAt               DateTime?
+  closedReason             String?
+  legs                     TransferSwapLeg[]
+
+  @@index([guildId, status])
+}
+
+model TransferSwapLeg {
+  swapId            String
+  playerTag         String               @db.VarChar(16)
+  discordUserId     String
+  identityId        String?              @db.Uuid
+  fromClanTag       String               @db.VarChar(16)
+  toClanTag         String               @db.VarChar(16)
+  acceptedAt        DateTime?
+  /// The account's active Home period when both agreed; null when it had none.
+  sourceHomePeriodId String?
+  moveReward        TransferRewardStatus @default(PENDING)
+  retention         TransferRewardStatus @default(PENDING)
+  retentionSyncTime DateTime?
+  swap              TransferSwap         @relation(fields: [swapId], references: [id], onDelete: Cascade)
+
+  @@id([swapId, playerTag])
+  @@index([discordUserId])
+  @@index([playerTag])
+}
+
+/// Guild-local opt-in of one linked account to composition transfer offers (#2605). No row means not opted in.
+model TransferPreference {
+  guildId             String
+  playerTag           String   @db.VarChar(16)
+  discordUserId       String
+  /// Acceptable destination clans; empty means any clan in the server's transfer scope.
+  destinationClanTags String[] @default([])
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@id([guildId, playerTag])
+  @@index([guildId, discordUserId])
+}
+
 model FillerAccount {
   id                     String   @id @default(cuid())
   guildId                String
@@ -2951,6 +3021,7 @@ model DuskIdentity {
   actorReversalRequests DuskLedgerReversalRequest[]    @relation("DuskReversalRequestActor")
   actorResolutions    DuskLedgerReversalResolution[]  @relation("DuskReversalResolutionActor")
   createdPolicies     DuskRewardPolicyVersion[]        @relation("DuskPolicyCreator")
+  endedEntitlements   DuskEntitlement[]
   playerLinkOwnership PlayerLinkOwnershipEvent[]
 }
 
@@ -2976,12 +3047,15 @@ model DuskWallet {
   guildId           String
   identityId        String                         @db.Uuid
   balance           Int                            @default(0)
+  // Held Duskits, maintained by the DuskWalletReservation trigger. Never write it directly.
+  reservedBalance   Int                            @default(0)
   createdAt         DateTime                       @default(now())
   updatedAt         DateTime                       @updatedAt
   identity          DuskIdentity                   @relation(fields: [identityId], references: [id], onDelete: Restrict)
   entries           DuskLedgerEntry[]
   sourceEventClaims DuskLedgerSourceEventClaim[]
   reversalRequests  DuskLedgerReversalRequest[]
+  reservations      DuskWalletReservation[]
 
   @@unique([guildId, identityId])
   @@unique([walletId, guildId])
@@ -3016,6 +3090,7 @@ model DuskLedgerEntry {
   sourceEventClaim   DuskLedgerSourceEventClaim?
   reversalRequests   DuskLedgerReversalRequest[]   @relation("DuskReversalRequestOriginal")
   reversalResolution DuskLedgerReversalResolution? @relation("DuskReversalResolutionEntry")
+  settledReservation DuskWalletReservation?
 
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])
@@ -3114,6 +3189,39 @@ model DuskLedgerReversalResolution {
   @@unique([resolutionEntryId, guildId, walletId])
 }
 
+/// One /fwa base-swap publication attempt and the roster it was chosen from. Append-only Dusk evidence.
+/// The weekly quest picked for one member, with the threshold in force at that moment.
+model DuskQuestAssignment {
+  guildId    String
+  identityId String   @db.Uuid
+  weekStart  DateTime
+  questId    String
+  threshold  Int
+  createdAt  DateTime @default(now())
+
+  @@id([guildId, identityId, weekStart])
+}
+
+model FwaBaseSwapPublication {
+  id             String    @id @default(cuid())
+  guildId        String
+  clanTag        String
+  warStartTime   DateTime
+  opponentTag    String
+  rosterComplete Boolean
+  rosterTags     String[]
+  warBaseTags    String[]
+  fwaBaseTags    String[]
+  baseErrorTags  String[]
+  listedUserIds  String[]
+  createdAt      DateTime  @default(now())
+  /// Null means the send was never confirmed (failed or only partly posted).
+  messageId      String?
+  postedAt       DateTime?
+
+  @@index([guildId, warStartTime])
+}
+
 /// Opaque, immutable policy provenance. It stores versioned definitions but does not activate reward rates.
 model DuskRewardPolicyVersion {
   version                String            @id @db.VarChar(64)
@@ -3126,6 +3234,72 @@ model DuskRewardPolicyVersion {
 
   @@unique([policyKey, version])
   @@index([policyKey, createdAt])
+}
+
+enum DuskReservationState {
+  HELD
+  SETTLED
+  RELEASED
+}
+
+enum DuskEntitlementState {
+  PENDING
+  ACTIVE
+  FAILED
+  CONSUMED
+  REVOKED
+}
+
+// State changes, immutability and the wallet's held total are enforced by triggers in the SQL migration.
+model DuskWalletReservation {
+  id                String               @id @default(cuid())
+  guildId           String
+  walletId          String               @db.Uuid
+  amount            Int
+  state             DuskReservationState @default(HELD)
+  sourceEventType   String               @db.VarChar(64)
+  sourceEventId     String               @db.VarChar(128)
+  idempotencyKey    String               @db.VarChar(128)
+  reason            String               @db.VarChar(500)
+  settlementEntryId String?
+  resolutionReason  String?              @db.VarChar(500)
+  createdAt         DateTime             @default(now())
+  resolvedAt        DateTime?
+
+  wallet          DuskWallet       @relation(fields: [walletId, guildId], references: [walletId, guildId], onDelete: Restrict)
+  settlementEntry DuskLedgerEntry? @relation(fields: [settlementEntryId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
+  entitlement     DuskEntitlement?
+
+  @@unique([walletId, idempotencyKey])
+  @@unique([walletId, sourceEventType, sourceEventId], map: "DuskWalletReservation_walletId_source_key")
+  @@unique([settlementEntryId, guildId, walletId], map: "DuskWalletReservation_settlementEntry_key")
+  @@unique([id, guildId, walletId])
+}
+
+model DuskEntitlement {
+  id                String               @id @default(cuid())
+  guildId           String
+  walletId          String               @db.Uuid
+  itemKey           String               @db.VarChar(64)
+  roleId            String               @db.VarChar(32)
+  state             DuskEntitlementState @default(PENDING)
+  reservationId     String
+  requestId         String               @db.VarChar(128)
+  grantAttemptedAt  DateTime?
+  grantRejectedAt   DateTime?
+  activatedAt       DateTime?
+  expiresAt         DateTime?
+  endedAt           DateTime?
+  endReason         String?              @db.VarChar(500)
+  endedByIdentityId String?              @db.Uuid
+  createdAt         DateTime             @default(now())
+
+  reservation DuskWalletReservation @relation(fields: [reservationId, guildId, walletId], references: [id, guildId, walletId], onDelete: Restrict)
+  endedBy     DuskIdentity?         @relation(fields: [endedByIdentityId], references: [id], onDelete: Restrict)
+
+  // Partial uniqueness of one PENDING/ACTIVE row per wallet and item is enforced in the SQL migration.
+  @@unique([reservationId, guildId, walletId], map: "DuskEntitlement_reservation_key")
+  @@unique([walletId, requestId])
 }
 
 enum NativeHeatMapReferenceGenerationStatus {
@@ -3580,6 +3754,7 @@ model PlayerLinkOwnershipEpoch {
 enum BaseContestEntryStatus {
   PENDING
   PUBLISHED
+  WITHDRAWN
 }
 
 /// An organizer-configured FWA base-building contest in one guild. The row is the serialization point for
@@ -3594,9 +3769,25 @@ model BaseContestEvent {
   entryCounter           Int                @default(0)
   maxEntriesPerMember    Int                @default(3)
   eligibleRoleId         String?
+  votingOpensAt          DateTime?
+  votingClosesAt         DateTime?
+  maxVotesPerMember      Int                @default(3)
+  voterRoleId            String?
+  resultsChannelId       String?
+  resultsPlaces          Int                @default(3)
+  /// Exact public message, committed before it is sent; non-null means ranking and channel are frozen.
+  resultsContent                  String?
+  resultsClaimToken               String?
+  resultsClaimedAt                DateTime?
+  resultsAttemptedAt              DateTime?
+  resultsMessageId                String?
+  resultsPublishedAt              DateTime?
+  resultsPublishedByDiscordUserId String?
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @updatedAt
   entries                BaseContestEntry[]
+
+  resultsAttempts        BaseContestResultsAttempt[]
 
   @@unique([guildId, name])
 }
@@ -3623,11 +3814,175 @@ model BaseContestEntry {
   claimedAt          DateTime?
   version            Int                    @default(1)
   syncedVersion      Int                    @default(0)
+  syncedImageSha256  String?
+  /// Organizer's order inside a tie on votes; 1 is best.
+  tiebreakOrder      Int?
+  /// The revision a judge finished reviewing; the audit counts only while it equals `version`.
+  auditedVersion         Int?
+  auditedErrorCount      Int?
+  auditedByDiscordUserId String?
+  auditedAt              DateTime?
+  violations             BaseContestViolation[]
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
   event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  votes              BaseContestVote[]
 
   @@unique([eventId, sequence])
   @@unique([eventId, layoutId])
+  @@unique([eventId, id])
   @@index([eventId, ownerDiscordUserId])
+}
+
+/// One attempt to post final results. Kept after a discard so a late or missing post can be recovered.
+model BaseContestResultsAttempt {
+  /// The sender's claim token; only this attempt's response may publish what this attempt committed.
+  id                     String           @id
+  eventId                String
+  channelId              String
+  content                String
+  startedAt              DateTime
+  startedByDiscordUserId String
+  /// SENDING, PUBLISHED, REFUSED (nothing was sent) or DISCARDED (by an organizer).
+  status                 String           @default("SENDING")
+  /// A message of this attempt that exists in Discord, published or not.
+  messageId              String?
+  discardedAt            DateTime?
+  discardedByDiscordUserId String?
+  /// What the search showed when discarded: `none` or `incomplete`.
+  discardSearch          String?
+  event                  BaseContestEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId])
+}
+
+/// One rule a judge found broken in one submitted revision. Removed findings stay as audit evidence.
+model BaseContestViolation {
+  id                     String           @id @default(cuid())
+  entryId                String
+  number                 Int
+  entryVersion           Int
+  rule                   String
+  explanation            String
+  judgeDiscordUserId     String
+  createdAt              DateTime         @default(now())
+  removedAt              DateTime?
+  removedByDiscordUserId String?
+  entry                  BaseContestEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+
+  @@unique([entryId, number])
+}
+
+/// One member's private vote for one entry. Written only under the contest row lock.
+model BaseContestVote {
+  id                 String           @id @default(cuid())
+  eventId            String
+  entryId            String
+  voterDiscordUserId String
+  createdAt          DateTime         @default(now())
+  entry              BaseContestEntry @relation(fields: [eventId, entryId], references: [eventId, id], onDelete: Cascade)
+
+  @@unique([entryId, voterDiscordUserId])
+  @@index([eventId, voterDiscordUserId])
+}
+
+enum ReleaseNoteStatus {
+  DRAFT
+  DEFERRED
+  PUBLISHED
+}
+
+enum ReleaseNoteDeliveryStatus {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+enum ReleaseNoteCrosspostStatus {
+  NOT_STARTED
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+enum ReleaseNoteOwnerNotificationStatus {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+/// A single owner-edited candidate, fenced by revision and anchored to a manually verified activation.
+model ReleaseNoteDraft {
+  id                 String             @id @default(cuid())
+  activationId       String             @unique
+  productionSha      String             @db.VarChar(40)
+  verifiedAt         DateTime
+  verificationEvidence String           @db.Text
+  title              String
+  body               String             @db.Text
+  status             ReleaseNoteStatus  @default(DRAFT)
+  revision           Int                @default(1)
+  ownerDiscordUserId String
+  deferredUntil      DateTime?
+  weeklyScheduleKey  String?            @unique
+  ownerNotificationStatus ReleaseNoteOwnerNotificationStatus @default(PENDING)
+  ownerNotificationToken  String?
+  ownerNotifiedAt          DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  publishedRecord    PublicReleaseNote?
+  activationSummaries ReleaseNoteActivationSummary[]
+}
+
+/// Operator supplied, owner-attested summary of a verified production activation. Never populated from GitHub.
+model ReleaseNoteActivationSummary {
+  id                 String   @id @default(cuid())
+  activationId       String   @unique
+  productionSha      String   @db.VarChar(40)
+  verifiedAt         DateTime
+  verificationEvidence String @db.Text
+  summary            String   @db.Text
+  ownerDiscordUserId String
+  weeklyDraftId      String?
+  createdAt          DateTime @default(now())
+  weeklyDraft        ReleaseNoteDraft? @relation(fields: [weeklyDraftId], references: [id], onDelete: Restrict)
+
+  @@index([weeklyDraftId, verifiedAt])
+}
+
+/// The immutable public website changelog record created by explicit owner publication.
+model PublicReleaseNote {
+  id            String                      @id @default(cuid())
+  draftId       String                      @unique
+  activationId  String                      @unique
+  productionSha String                      @db.VarChar(40)
+  title         String
+  body          String                      @db.Text
+  publishedAt   DateTime                    @default(now())
+  draft         ReleaseNoteDraft            @relation(fields: [draftId], references: [id], onDelete: Restrict)
+  delivery      ReleaseNoteDiscordDelivery?
+
+  @@index([publishedAt])
+}
+
+/// One official native Announcement-channel post per public record. UNKNOWN is never auto-retried.
+model ReleaseNoteDiscordDelivery {
+  id                  String                    @id @default(cuid())
+  publicReleaseNoteId String                    @unique
+  channelId           String
+  status              ReleaseNoteDeliveryStatus @default(PENDING)
+  claimToken          String?
+  messageId           String?                   @unique
+  crosspostedAt       DateTime?
+  crosspostStatus     ReleaseNoteCrosspostStatus @default(NOT_STARTED)
+  lastFailureCode     String?
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+  releaseNote         PublicReleaseNote         @relation(fields: [publicReleaseNoteId], references: [id], onDelete: Restrict)
+
+  @@unique([publicReleaseNoteId, channelId])
+  @@index([status, updatedAt])
 }

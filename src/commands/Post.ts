@@ -1365,19 +1365,15 @@ function reactionMatchesBadge(
   return Boolean(reaction.emoji.name && badge.matchEmojiNames.includes(reaction.emoji.name));
 }
 
-function parseAllowedRoleIds(raw: string | null): string[] {
-  if (!raw) return [];
-  return [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => /^\d+$/.test(s)))];
-}
-
 async function getLeaderRoleIds(settings: SettingsService, guildId: string): Promise<string[]> {
   const preferredRole = await settings.get(`${FWA_LEADER_ROLE_SETTING_KEY}:${guildId}`);
   if (preferredRole && /^\d+$/.test(preferredRole.trim())) {
     return [preferredRole.trim()];
   }
-  const syncRoles = parseAllowedRoleIds(await settings.get("command_roles:post:sync:time"));
+  const permissions = new CommandPermissionService(settings);
+  const syncRoles = await permissions.getAllowedRoleIds("post:sync:time", guildId);
   if (syncRoles.length > 0) return syncRoles;
-  return parseAllowedRoleIds(await settings.get("command_roles:post"));
+  return permissions.getAllowedRoleIds("post", guildId);
 }
 
 function buildModalCustomId(userId: string): string {
