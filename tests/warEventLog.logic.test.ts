@@ -6220,6 +6220,8 @@ describe(
         {
           previousState: "preparation",
           candidateState: "preparation",
+          previousOpponentTag: "#OPP123",
+          observedOpponentTag: "#OPP123",
           previousWarStartTime: new Date("2026-03-11T14:21:56.000Z"),
           previousWarEndTime: new Date("2026-03-12T14:21:56.000Z"),
           warIdentityChanged: true,
@@ -6238,6 +6240,8 @@ describe(
         {
           previousState: "inWar",
           candidateState: "inWar",
+          previousOpponentTag: "#OPP123",
+          observedOpponentTag: "#OPP123",
           previousWarStartTime: new Date("2026-03-10T14:21:56.000Z"),
           previousWarEndTime: new Date("2026-03-11T08:30:00.000Z"),
           warIdentityChanged: true,
