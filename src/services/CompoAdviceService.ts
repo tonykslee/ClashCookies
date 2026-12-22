@@ -133,6 +133,50 @@ function sumKnown(weights: readonly (number | null)[]): number {
   return weights.reduce<number>((total, weight) => total + (weight ?? 0), 0);
 }
 
+/** Infer a bounded, explicitly conditional estimate only for a nearly complete ACTUAL roster. */
+function inferPartialRosterWeights(
+  input: CompoCompletionInput,
+  population: CompoReferencePopulation,
+): Record<string, number> | null {
+  const missing = input.members.filter((member) => {
+    const hasFallback = Object.keys(input.fallbackWeights ?? {}).some((tag) => normalizeFwaTag(tag) === normalizeFwaTag(member.playerTag));
+    return (member.weight === null || member.weight <= 0) && !hasFallback;
+  });
+  const knownCount = input.members.length - missing.length;
+  if (input.members.length !== COMPO_ROSTER_SIZE || missing.length === 0 || missing.length > 3 || knownCount < COMPO_ROSTER_SIZE - 3) return null;
+  const otherRosters = population.rosters.filter((roster) => normalizeFwaTag(roster.clanTag) !== normalizeFwaTag(input.clanTag ?? ""));
+
+  // Use an empirical per-account weight from this generation, not a guessed reference row. The planner labels these
+  // as assumptions and all factual roster fields stay null.
+  const observed = otherRosters.flatMap((roster) => roster.weights).filter((weight) =>
+    Number.isFinite(weight) && weight > 0 && ACTIVE_COMPO_WEIGHT_SCHEME.bands.some(
+      (band) => weight >= band.minInclusive && weight <= band.maxInclusive,
+    ),
+  ).sort((left, right) => left - right);
+  if (observed.length < COMPO_ROSTER_SIZE * 5) return null;
+  const percentile = (p: number) => observed[Math.floor((observed.length - 1) * p)]!;
+  const low = percentile(0.1);
+  const estimate = percentile(0.5);
+  const high = percentile(0.9);
+  if (!(low > 0 && low <= estimate && estimate <= high)) return null;
+  const fallbackByTag = new Map(
+    Object.entries(input.fallbackWeights ?? {}).map(([tag, weight]) => [normalizeFwaTag(tag), weight]),
+  );
+  const knownTotal = input.members.reduce((total, member) => {
+    const evidence = member.weight !== null && member.weight > 0
+      ? member.weight
+      : fallbackByTag.get(normalizeFwaTag(member.playerTag)) ?? 0;
+    return total + evidence;
+  }, 0);
+  const projectedTotal = knownTotal + missing.length * estimate;
+  const observedTotals = otherRosters.map((roster) => sumKnown(roster.weights));
+  if (observedTotals.length === 0 || projectedTotal < Math.min(...observedTotals) || projectedTotal > Math.max(...observedTotals)) return null;
+  if (!(population.bands ?? []).some((band) =>
+    isCompoReferenceBandSupported(band) && projectedTotal >= band.weightMinInclusive && projectedTotal <= band.weightMaxInclusive,
+  )) return null;
+  return Object.fromEntries(missing.map((member) => [member.playerTag, estimate]));
+}
+
 /** Coverage is what the comparison really has: the other clans' rosters and the totals they span. */
 function toReference(reference: CompoOperationalReference, clanTag: string): CompoAdviceReference {
   if (reference.status !== "ELIGIBLE") {
@@ -311,6 +355,10 @@ export class CompoAdviceService {
         }
       }
       const planner = createCompoRosterCompletionPlanner(reference.population);
+      const inferredWeights = targetBandMax === null && completionInput.membership === "confirmed"
+        ? inferPartialRosterWeights(planned, reference.population)
+        : null;
+      if (inferredWeights) planned = { ...planned, assumedWeights: { ...planned.assumedWeights, ...inferredWeights } };
       completion = planner.plan(planned);
       if (targetBandMax !== null) {
         target = await planTarget(planner, reference.population, completion, clan.clanTag, targetBandMax);

@@ -194,6 +194,12 @@ Advice unavailable
 Composition advice has not been enabled by an operator.
 ```
 
+For a confirmed, full ACTUAL roster with 1–3 truly unknown weights, automatic advice may use the median individual
+weight observed in the eligible reference population for those members. This is an explicit conditional planning
+assumption: factual counts and the known-weight subtotal remain unchanged, and More Details identifies the assumed
+members. Four or more unknown weights, an unconfirmed roster, unavailable reference evidence, and manual-band planning
+remain unscored. The reference comparison still uses only the loaded generation and its supported bands.
+
 ### 5. WAR mode
 
 Caption: the persisted war roster against its band; no recruitment or swaps.

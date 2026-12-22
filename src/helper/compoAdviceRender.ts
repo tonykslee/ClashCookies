@@ -458,6 +458,9 @@ function warningLines(view: CompoAdviceView): string[] {
   }
   const fallbacks = completion?.facts.fallbackWeightPlayerTags.length ?? roster.fallbackWeightCount;
   if (fallbacks > 0) lines.push(`${fallbacks} lower-confidence fallback weight(s); advice using them is conditional.`);
+  if (completion?.status === "PLANNED" && completion.facts.assumedWeightPlayerTags.length > 0) {
+    lines.push(`${completion.facts.assumedWeightPlayerTags.length} missing weight(s) use a typical weight from other reference rosters; this best fit is provisional and conditional.`);
+  }
   if (roster.estimatedWeightCount > 0) lines.push(`${roster.estimatedWeightCount} war weight(s) are estimated.`);
   if (view.mode === "war" && roster.memberCount < COMPO_ROSTER_SIZE) {
     lines.push("Missing war positions are not treated as clan vacancies.");
@@ -616,7 +619,8 @@ export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdvice
   const { roster, completion, reference } = view;
   // Planner facts list weights missing from primary sources, including usable fallbacks.
   const fallbackTags = completion?.facts.fallbackWeightPlayerTags ?? [];
-  const unusable = completion?.facts.unknownWeightPlayerTags.filter((tag) => !fallbackTags.includes(tag)) ?? [];
+  const assumedTags = completion?.facts.assumedWeightPlayerTags ?? [];
+  const unusable = completion?.facts.unknownWeightPlayerTags.filter((tag) => !fallbackTags.includes(tag) && !assumedTags.includes(tag)) ?? [];
   const scores = scoreDetails(view);
   const warnings = warningLines(view);
   // The evidence the answer rests on is repeated here and is never what gets cut for length.
@@ -636,6 +640,7 @@ export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdvice
         }`,
         ...(unusable.length > 0 ? [`No usable weight: ${names(unusable, view)}`] : []),
         ...(fallbackTags.length > 0 ? [`Fallback weight assumed for: ${names(fallbackTags, view)}`] : []),
+        ...(assumedTags.length > 0 ? [`Typical reference weight assumed for: ${names(assumedTags, view)}`] : []),
         ...(roster.rushedCount === null ? [] : [`Rushed: ${roster.rushedCount}`]),
         ...(view.fwaStatsUrl ? [`[FWA Stats](${view.fwaStatsUrl})`] : []),
       ]),

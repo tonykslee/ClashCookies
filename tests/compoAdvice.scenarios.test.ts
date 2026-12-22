@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { buildCompoAdviceResponsePayload } from "../src/commands/Compo";
 import { summarizeCompoWeights } from "../src/helper/compoAdviceRender";
+import { isCompoReferenceBandSupported } from "../src/helper/compoAdviceComparison";
 import { CompoAdviceService, countRushedCompoMembers } from "../src/services/CompoAdviceService";
 import type { CompoOperationalReference } from "../src/services/CompoOperationalReferenceService";
 import { classifyCompoWeight, createCompoWeightScheme, ACTIVE_COMPO_WEIGHT_SCHEME } from "../src/helper/compoWeightScheme";
@@ -386,14 +387,13 @@ describe("unavailable and conditional evidence", () => {
     expect(mocks.refreshActual).toHaveBeenCalledWith("guild-1", { view: "auto" });
     expect(text).toContain("Members 50/50 · known weight 7.63M");
     expect(text).toContain("393 clans · 5.882–8.842M");
-    expect(text).toContain("**UNKNOWN** — 1 missing weight");
-    expect(text).toContain("Open More Details");
-    expect(text).toContain("the known weight is a subtotal");
+    expect(text).toContain("(conditional)");
+    expect(text).toContain("provisional and conditional");
     expect(text).toContain("2 lower-confidence fallback weight(s)");
-    expect(text).not.toMatch(/Demo \d|outside the reference bands|Swap|Recruit/);
-    expect(text.match(/\d +\? +\?$/gm)).toHaveLength(7);
+    expect(text).toMatch(/Replacements · conditional|Recruit \d · conditional/);
+    expect(text).toMatch(/^\? +1$/m);
     const details = await render(reference, "actual", true, { details: true });
-    expect(details.text).toContain("No usable weight: Demo 50");
+    expect(details.text).toContain("Typical reference weight assumed for: Demo 50");
     expect(details.text).toContain("Fallback weight assumed for: Demo 1, Demo 2");
 
     mocks.loadActual.mockResolvedValue(actualContext([...members, member(49, 150_000)]));
@@ -402,17 +402,34 @@ describe("unavailable and conditional evidence", () => {
     expect(resolved.text).toMatch(/TH19 +7 +\d+ +[+-]?\d+/);
   });
 
-  it("withholds advice when a weight is unknown everywhere", async () => {
-    mocks.loadActual.mockResolvedValue(
-      actualContext(typical.map((weight, i) => member(i, i === 3 ? null : weight))),
-    );
+  it.each([1, 2, 3])("gives conditional best-fit advice with %i unknown weights on an otherwise complete roster", async (unknownCount) => {
+    const members = typical.map((weight, i) => member(i, i >= 50 - unknownCount ? null : weight));
+    mocks.loadActual.mockResolvedValue(actualContext(members));
     const { names, text } = await render(eligible);
-    expect(names).toEqual(["Composition health", "Composition", "Advice withheld", "Check before acting"]);
-    expect(text).toContain("**UNKNOWN**");
-    expect(text).toContain("1 weight(s) are unknown and counted in no bucket.");
-    expect(text).toMatch(/^\? +1$/m);
-    expect(text).not.toMatch(/to add|open\)/);
-    expect((await render(eligible, "actual", true, { details: true })).text).toContain("No usable weight: Demo 4");
+    expect(names).toContain("Check before acting");
+    expect(text).toContain("provisional and conditional");
+    expect(text).toMatch(/Replacements · conditional|Recruit \d · conditional/);
+    expect(text).toMatch(/^\? +\d+$/m);
+    const details = (await render(eligible, "actual", true, { details: true })).text;
+    expect(details).toContain("Typical reference weight assumed for:");
+    expect(details).not.toContain("No usable weight:");
+  });
+
+  it("keeps sparse rosters unscored when more than three weights are unknown", async () => {
+    mocks.loadActual.mockResolvedValue(actualContext(typical.map((weight, i) => member(i, i < 4 ? null : weight))));
+    const { names, text } = await render(eligible);
+    expect(names).toContain("Advice withheld");
+    expect(text).toContain("4 missing weights prevent scoring.");
+    expect(text).not.toMatch(/Replacements|Recruit \d/);
+  });
+
+  it("keeps manual-band planning blocked when a weight is unknown", async () => {
+    const bandMax = eligible.population.bands?.find(isCompoReferenceBandSupported)?.weightMaxInclusive;
+    expect(bandMax).toBeDefined();
+    mocks.loadActual.mockResolvedValue(actualContext(typical.map((weight, i) => member(i, i === 49 ? null : weight))));
+    const { text } = await render(eligible, "actual", true, { targetBandMax: bandMax });
+    expect(text).not.toContain("provisional and conditional");
+    expect(text).not.toMatch(/Target .*conditional|Replacements|Recruit \d|Typical reference weight assumed/);
   });
 
   it("tells an unresolved weight from one outside every supported range and from a fallback", async () => {
