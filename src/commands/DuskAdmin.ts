@@ -16,11 +16,6 @@ import { DuskLedgerTransactionType, DuskReversalResolutionType } from "@prisma/c
 import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import {
-  verifyDuskBaseSwap,
-  type DuskSwapKind,
-  type DuskSwapVerificationResult,
-} from "../services/DuskSwapVerificationService";
-import {
   DuskAuditEntryPage,
   DuskAuditLedgerEntry,
   DuskAuditReversalRequest,
@@ -1162,50 +1157,6 @@ async function runDuskAdminMutation(
   });
 }
 
-const SWAP_VERIFICATION_MESSAGES: Record<DuskSwapVerificationResult["outcome"], string> = {
-  CREDITED: "Base swap verified and credited.",
-  ALREADY_CREDITED: "This member already has a base-swap reward for that sync. Nothing changed.",
-  CAP_REACHED: "This member has reached the weekly routine cap. Nothing was credited.",
-  REFUSED: "The wallet refused this credit. Nothing changed.",
-  NOT_ENABLED: "Duskit earning is not enabled here. Nothing changed.",
-  SELF_VERIFICATION: "You cannot verify your own base swap. Ask another administrator.",
-  WAR_NOT_ELIGIBLE: "That war has not ended, is too old, or has no recorded roster for this server.",
-  OWNERSHIP_UNPROVEN: "This member has no token-verified account proven to be theirs in that war (`/link verify`).",
-  MEMBER_WAS_PROMPTED: "A base-swap post named this member (or could not be read), so it is not proactive.",
-  NOT_ACKNOWLEDGED: "No base-swap post for that war shows this member's acknowledgement.",
-};
-
-async function runDuskSwapVerification(interaction: ChatInputCommandInteraction): Promise<void> {
-  const reply = { ephemeral: true, allowedMentions: { parse: [] as never[] } };
-  if (!hasDuskAdministratorPermission(interaction)) {
-    await interaction.reply({ ...reply, content: "This requires the Discord Administrator permission in a guild." });
-    return;
-  }
-  await interaction.deferReply({ ephemeral: true });
-  try {
-    const target = interaction.options.getUser("user", true);
-    const member = await interaction.guild!.members.fetch({ user: target.id, force: true });
-    const result = await verifyDuskBaseSwap({
-      guildId: interaction.guildId!,
-      discordUserId: member.id,
-      actorDiscordUserId: interaction.user.id,
-      warId: interaction.options.getInteger("war-id", true),
-      kind: interaction.options.getString("type", true) as DuskSwapKind,
-    });
-    const amount = result.outcome === "CREDITED" && "amount" in result ? ` (+${result.amount} Duskits)` : "";
-    await interaction.editReply({
-      content: `${SWAP_VERIFICATION_MESSAGES[result.outcome]}${amount}`,
-      allowedMentions: reply.allowedMentions,
-    });
-  } catch (error) {
-    dozzleLog.warn(`[dusk-admin] swap_verification_failed guild=${interaction.guildId} error=${String(error)}`);
-    await interaction.editReply({
-      content: "The swap could not be verified. Running the command again is safe.",
-      allowedMentions: reply.allowedMentions,
-    });
-  }
-}
-
 export const DuskAdmin: Command = {
   name: "dusk-admin",
   enforcedAudience: { audience: "administrator" },
@@ -1243,37 +1194,6 @@ export const DuskAdmin: Command = {
       type: ApplicationCommandOptionType.Subcommand,
       options: resolveOptionDefinitions(),
     },
-    {
-      name: "verify-swap",
-      description: "Credit a base swap you have checked in game",
-      type: ApplicationCommandOptionType.Subcommand,
-      options: [
-        {
-          name: "user",
-          description: "Current member who swapped their base",
-          type: ApplicationCommandOptionType.User,
-          required: true,
-        },
-        {
-          name: "war-id",
-          description: "Ended war the swap was for",
-          type: ApplicationCommandOptionType.Integer,
-          required: true,
-          minValue: 1,
-          maxValue: 2_147_483_647,
-        },
-        {
-          name: "type",
-          description: "Proactive: swapped unprompted. Reactive: swapped after the post and acknowledged",
-          type: ApplicationCommandOptionType.String,
-          required: true,
-          choices: [
-            { name: "Proactive", value: "proactive" },
-            { name: "Reactive", value: "reactive" },
-          ],
-        },
-      ],
-    },
   ],
   run: async (
     _client: Client,
@@ -1281,10 +1201,6 @@ export const DuskAdmin: Command = {
     _cocService: CoCService,
   ) => {
     const subcommand = getAdminSubcommand(interaction);
-    if (subcommand === "verify-swap") {
-      await runDuskSwapVerification(interaction);
-      return;
-    }
     if (subcommand === "adjust" || subcommand === "reverse" || subcommand === "resolve") {
       await runDuskAdminMutation(interaction, subcommand);
       return;

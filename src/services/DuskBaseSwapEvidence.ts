@@ -1,0 +1,191 @@
+import type { FwaBaseSwapPublication } from "@prisma/client";
+
+import { normalizeClashTagWithHash } from "../helper/clashTag";
+import { formatError } from "../helper/formatError";
+import { prisma } from "../prisma";
+import { findDuskEarningProgram } from "./DuskEarningPolicy";
+import type { CompliantWarEvidence } from "./DuskEarningEvidence";
+import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
+
+const MAX_PUBLICATIONS = 2_000;
+const MAX_TRACKED_POSTS = 200;
+/** A war's prep day starts about a day before `warStartTime`; posts are looked up from before that. */
+const PROMPT_LOOKBACK_MS = 30 * 60 * 60 * 1000;
+/** A war ends within this long of starting, so earlier starts cannot fall in the window. */
+const WAR_LENGTH_LOOKBACK_MS = 3 * 24 * 60 * 60 * 1000;
+
+export type BaseSwapRosterEvidence = { complete: boolean; playerTags: string[] };
+
+/**
+ * Purpose: store what an announcement is about to claim, before it is sent, so that a failed or
+ * partial send still records who was named. Never blocks the announcement.
+ */
+export async function beginBaseSwapPublication(input: {
+  guildId: string;
+  clanKind: "FWA" | "CWL";
+  clanTag: string;
+  warStartTime: Date | null;
+  opponentTag: string | null;
+  rosterEvidence?: BaseSwapRosterEvidence | null;
+  entries: ReadonlyArray<{ playerTag: string; discordUserId: string | null; section: string }>;
+}): Promise<string | null> {
+  try {
+    if (input.clanKind !== "FWA" || !findDuskEarningProgram(input.guildId)) return null;
+    const opponentTag = normalizeClashTagWithHash(input.opponentTag ?? "");
+    // Without a verified war identity the post stays unrecorded, which withholds that war.
+    if (!input.warStartTime || !opponentTag) return null;
+    const rosterTags = [...new Set((input.rosterEvidence?.playerTags ?? []).map(normalizeClashTagWithHash))];
+    const roster = new Set(rosterTags);
+    const listed = input.entries.map((entry) => ({ ...entry, tag: normalizeClashTagWithHash(entry.playerTag) }));
+    const inSection = (section: string) => [
+      ...new Set(listed.filter((entry) => entry.section === section).map((entry) => entry.tag)),
+    ];
+    const row = await prisma.fwaBaseSwapPublication.create({
+      data: {
+        guildId: input.guildId,
+        clanTag: normalizeClashTagWithHash(input.clanTag),
+        warStartTime: input.warStartTime,
+        opponentTag,
+        rosterComplete:
+          input.rosterEvidence?.complete === true &&
+          rosterTags.every(Boolean) &&
+          listed.every((entry) => roster.has(entry.tag)),
+        rosterTags,
+        warBaseTags: inSection("war_bases"),
+        fwaBaseTags: inSection("fwa_bases"),
+        baseErrorTags: inSection("base_errors"),
+        listedUserIds: [...new Set(listed.flatMap((entry) => (entry.discordUserId ? [entry.discordUserId] : [])))],
+      },
+      select: { id: true },
+    });
+    return row.id;
+  } catch (error) {
+    console.error(`[dusk] base-swap evidence capture failed guild=${input.guildId}: ${formatError(error)}`);
+    return null;
+  }
+}
+
+/** Purpose: mark an attempt as fully posted. Never blocks the announcement. */
+export async function confirmBaseSwapPublication(id: string | null, messageId: string): Promise<void> {
+  if (!id) return;
+  try {
+    await prisma.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt: new Date() } });
+  } catch (error) {
+    console.error(`[dusk] base-swap evidence confirm failed publication=${id}: ${formatError(error)}`);
+  }
+}
+
+/** True when a post for this war went out before the evidence without being recorded itself. */
+async function hasUnrecordedEarlierPost(
+  evidence: FwaBaseSwapPublication,
+  recordedMessageIds: ReadonlySet<string>,
+): Promise<boolean> {
+  const posts = await prisma.trackedMessage.findMany({
+    where: {
+      guildId: evidence.guildId,
+      featureType: "FWA_BASE_SWAP",
+      clanTag: { in: [evidence.clanTag, evidence.clanTag.slice(1)] },
+      createdAt: { gte: new Date(evidence.warStartTime.getTime() - PROMPT_LOOKBACK_MS), lt: evidence.createdAt },
+    },
+    select: { messageId: true, metadata: true },
+    take: MAX_TRACKED_POSTS,
+  });
+  return posts.some((post) => {
+    if (recordedMessageIds.has(post.messageId)) return false;
+    const metadata = parseFwaBaseSwapMetadata(post.metadata);
+    if (!metadata?.warStartTimeIso) return true;
+    return metadata.clanKind !== "CWL" && Date.parse(metadata.warStartTimeIso) === evidence.warStartTime.getTime();
+  });
+}
+
+/**
+ * Purpose: proactive swaps in wars ending in `[from, to)`. The first fully posted announcement with a
+ * complete roster is the evidence: a roster account it does not list had already swapped. An account
+ * named there or in any earlier attempt, on any of the member's accounts in that sync, earns nothing.
+ */
+export async function loadProactiveSwapEvidence(input: {
+  guildId: string;
+  from: Date;
+  to: Date;
+}): Promise<CompliantWarEvidence[]> {
+  const publications = await prisma.fwaBaseSwapPublication.findMany({
+    where: {
+      guildId: input.guildId,
+      warStartTime: { gte: new Date(input.from.getTime() - WAR_LENGTH_LOOKBACK_MS), lt: input.to },
+    },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    take: MAX_PUBLICATIONS + 1,
+  });
+  if (publications.length > MAX_PUBLICATIONS) throw new Error("Dusk swap evidence exceeds its bounded row limit.");
+
+  const byWar = new Map<string, FwaBaseSwapPublication[]>();
+  for (const row of publications) {
+    const key = `${row.clanTag}|${row.warStartTime.toISOString()}|${row.opponentTag}`;
+    byWar.set(key, [...(byWar.get(key) ?? []), row]);
+  }
+
+  const bySync = new Map<string, CompliantWarEvidence & { blocked: boolean }>();
+  for (const rows of byWar.values()) {
+    const { clanTag, warStartTime, opponentTag } = rows[0];
+    const war = (
+      await prisma.clanWarHistory.findMany({
+        where: { warStartTime, warEndTime: { gte: input.from, lt: input.to } },
+      })
+    ).find(
+      (candidate) =>
+        normalizeClashTagWithHash(candidate.clanTag) === clanTag &&
+        normalizeClashTagWithHash(candidate.opponentTag ?? "") === opponentTag,
+    );
+    if (!war?.warEndTime || war.syncNumber === null) continue;
+    const endedAt = war.warEndTime;
+    const evidence = rows.find((row) => row.postedAt !== null && row.rosterComplete && row.postedAt < endedAt);
+    if (!evidence) continue;
+    // The war type says which list means "unswapped"; anything else is ambiguous.
+    const unswapped =
+      war.matchType === "FWA" ? evidence.warBaseTags : war.matchType === "BL" ? evidence.fwaBaseTags : [];
+    const opposite = war.matchType === "FWA" ? evidence.fwaBaseTags : evidence.warBaseTags;
+    if (unswapped.length === 0 || opposite.length > 0) continue;
+    const recorded = new Set(rows.flatMap((row) => (row.messageId ? [row.messageId] : [])));
+    if (await hasUnrecordedEarlierPost(evidence, recorded)) continue;
+
+    const named = rows.slice(0, rows.indexOf(evidence) + 1);
+    const namedTags = new Set(named.flatMap((row) => [...row.warBaseTags, ...row.fwaBaseTags, ...row.baseErrorTags]));
+    const namedIdentities = new Set(
+      (
+        await prisma.duskIdentityBinding.findMany({
+          where: { discordUserId: { in: named.flatMap((row) => row.listedUserIds) } },
+          select: { identityId: true },
+        })
+      ).map((binding) => binding.identityId),
+    );
+    const participants = new Set(
+      (
+        await prisma.clanWarParticipation.findMany({
+          where: { guildId: input.guildId, warId: String(war.warId) },
+          select: { playerTag: true },
+        })
+      ).map((row) => normalizeClashTagWithHash(row.playerTag)),
+    );
+    const roster = new Set(evidence.rosterTags);
+
+    for (const tag of new Set([...evidence.rosterTags, ...namedTags])) {
+      const owner = await resolveVerifiedOwner({ playerTag: tag, from: war.warStartTime, to: endedAt });
+      if (owner.status !== "KNOWN") continue;
+      const eligible = roster.has(tag) && participants.has(tag) && !namedTags.has(tag);
+      const blocked = namedTags.has(tag) || namedIdentities.has(owner.identityId);
+      if (!eligible && !blocked) continue;
+      const key = `${owner.identityId}|${war.syncNumber}`;
+      const current = bySync.get(key);
+      if (!current) {
+        bySync.set(key, { identityId: owner.identityId, syncNumber: war.syncNumber, at: endedAt, blocked });
+      } else {
+        current.blocked ||= blocked;
+        if (endedAt < current.at) current.at = endedAt;
+      }
+    }
+  }
+  return [...bySync.values()]
+    .filter((value) => !value.blocked)
+    .map(({ identityId, syncNumber, at }) => ({ identityId, syncNumber, at }));
+}

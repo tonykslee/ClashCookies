@@ -2,9 +2,9 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
+import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
 import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
-import { verifyDuskBaseSwap } from "../src/services/DuskSwapVerificationService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
@@ -26,6 +26,7 @@ const TABLES = [
   "WarPlanComplianceEvaluation",
   "RepWorkActivityEvent",
   "TrackedMessage",
+  "FwaBaseSwapPublication",
   "DuskLedgerReversalResolution",
   "DuskLedgerReversalRequest",
   "DuskLedgerSourceEventClaim",
@@ -44,7 +45,6 @@ const GUILD = "earning-guild-a";
 const OTHER_GUILD = "earning-guild-b";
 const MEMBER = "100000000000000001";
 const SECOND = "100000000000000002";
-const ADMIN = "100000000000000009";
 const CLAN_A = "#2QGRJ";
 const CLAN_B = "#8CUVP";
 
@@ -179,41 +179,48 @@ async function repEvent(input: {
   });
 }
 
-async function swapPost(warId: number, input: { tag: string; userId: string; acknowledged: boolean }) {
+type Listed = { tag: string; userId?: string; section?: "war_bases" | "fwa_bases" | "base_errors" };
+const ROSTER = ["#PYLQ2", "#PYLQ8", "#PYLQ9"];
+
+/** Publishes through the same two calls the command makes, around a send that may never finish. */
+async function announce(
+  warId: number,
+  listed: Listed[],
+  options: { complete?: boolean; posted?: boolean; roster?: string[] } = {},
+) {
   const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
-  await admin.trackedMessage.create({
-    data: {
-      guildId: GUILD,
-      channelId: "channel",
-      messageId: `post-${warId}-${input.tag}`,
-      featureType: "FWA_BASE_SWAP",
-      clanTag: history.clanTag,
-      createdAt: new Date(history.warStartTime.getTime() + HOUR),
-      metadata: {
-        clanName: "Synthetic",
-        createdByUserId: ADMIN,
-        createdAtIso: history.warStartTime.toISOString(),
-        warStartTimeIso: history.warStartTime.toISOString(),
-        entries: [
-          {
-            position: 1,
-            playerTag: input.tag,
-            playerName: "synthetic",
-            discordUserId: input.userId,
-            section: "war_bases",
-            acknowledged: input.acknowledged,
-          },
-        ],
-      },
-    },
+  const id = await beginBaseSwapPublication({
+    guildId: GUILD,
+    clanKind: "FWA",
+    clanTag: history.clanTag,
+    warStartTime: history.warStartTime,
+    opponentTag: history.opponentTag,
+    rosterEvidence: { complete: options.complete ?? true, playerTags: options.roster ?? ROSTER },
+    entries: listed.map((entry) => ({
+      playerTag: entry.tag,
+      discordUserId: entry.userId ?? null,
+      section: entry.section ?? "war_bases",
+    })),
+  });
+  expect(id).not.toBeNull();
+  if (options.posted === false) return;
+  eventNumber += 1;
+  await confirmBaseSwapPublication(id, `post-${eventNumber}`);
+  // The command cannot post after the war; place the synthetic send inside it.
+  await admin.fwaBaseSwapPublication.update({
+    where: { id: id! },
+    data: { postedAt: new Date(history.warStartTime.getTime() + HOUR) },
   });
 }
 
-const swap = (warId: number, kind: "proactive" | "reactive", actorDiscordUserId = ADMIN) =>
-  verifyDuskBaseSwap({ guildId: GUILD, discordUserId: MEMBER, actorDiscordUserId, warId, kind, env: env() });
+/** A war whose evaluation is unfinished, so only the swap path can pay. */
+const swapWar = (input: Partial<WarInput> & { sync: number; endHours: number }) =>
+  war({ evaluation: null, ...input });
+const swapEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventType: "dusk-base-swap" } });
 
 describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
   beforeEach(async () => {
+    process.env.DUSK_EARNING_GUILDS = env().DUSK_EARNING_GUILDS;
     await resetDisposableDatabase(admin, databaseUrl!, TABLES, BASE);
     await admin.$executeRawUnsafe(
       `INSERT INTO "PlayerLinkOwnershipEpoch" ("historyRelationOid", "databaseOid", "validFrom")
@@ -333,35 +340,126 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(await balance()).toBe(48);
   });
 
-  it("credits swaps only when an administrator verifies what stored data allows", async () => {
+  it("pays +8 once to roster accounts the first complete announcement does not list", async () => {
     await link("#PYLQ2", MEMBER);
-    const clean = await war({ sync: 1, endHours: 30 });
-    const ignored = await war({ sync: 2, endHours: 60 });
-    const answered = await war({ sync: 3, endHours: 90 });
-    await swapPost(ignored, { tag: "#PYLQ2", userId: MEMBER, acknowledged: false });
-    await swapPost(answered, { tag: "#PYLQ2", userId: MEMBER, acknowledged: true });
+    await link("#PYLQ8", SECOND);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await swapWar({ sync: 1, endHours: 30, tag: "#PYLQ8" });
+    await announce(warId, [{ tag: "#PYLQ8", userId: SECOND }]);
+    // A repeat drops the named member: it neither earns for them nor pays anyone twice.
+    await announce(warId, [{ tag: "#PYLQ9" }]);
 
-    // Acknowledgements alone earn nothing: the run pays wars and the quest only.
+    await Promise.all([run(), run()]);
     await run();
-    expect(await balance()).toBe(3 * 4 + 8);
 
-    expect(await swap(clean, "proactive", MEMBER)).toEqual({ outcome: "SELF_VERIFICATION" });
-    expect(await swap(clean, "reactive")).toEqual({ outcome: "NOT_ACKNOWLEDGED" });
-    expect(await swap(ignored, "reactive")).toEqual({ outcome: "NOT_ACKNOWLEDGED" });
-    expect(await swap(ignored, "proactive")).toEqual({ outcome: "MEMBER_WAS_PROMPTED" });
-    expect(await swap(answered, "proactive")).toEqual({ outcome: "MEMBER_WAS_PROMPTED" });
-    expect(await swap(clean, "proactive")).toEqual({ outcome: "CREDITED", amount: 8 });
-    expect(await swap(clean, "proactive")).toMatchObject({ outcome: "ALREADY_CREDITED" });
-    expect(await swap(answered, "reactive")).toEqual({ outcome: "CREDITED", amount: 2 });
-
-    expect(await balance()).toBe(3 * 4 + 8 + 8 + 2);
-    const verified = await admin.duskLedgerEntry.findMany({ where: { sourceEventType: "dusk-base-swap" } });
-    expect(verified.every((entry) => entry.actorIdentityId !== null)).toBe(true);
+    expect(await balance()).toBe(8);
+    expect(await balance(SECOND)).toBe(0);
+    expect(await swapEntries()).toHaveLength(1);
   });
 
-  it("refuses swap verification without proven ownership", async () => {
-    await link("#PYLQ2", MEMBER, false);
-    const warId = await war({ sync: 1, endHours: 30 });
-    expect(await swap(warId, "proactive")).toEqual({ outcome: "OWNERSHIP_UNPROVEN" });
+  it("uses the FWA-base list in a blacklist war", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30, matchType: "BL" });
+    await announce(warId, [{ tag: "#PYLQ8", section: "fwa_bases" }]);
+
+    await run();
+
+    expect(await balance()).toBe(8);
+  });
+
+  it("pays nothing from incomplete, ambiguous or failed evidence", async () => {
+    await link("#PYLQ2", MEMBER);
+    const other: Listed[] = [{ tag: "#PYLQ8" }];
+    await announce(await swapWar({ sync: 1, endHours: 30 }), other, { complete: false });
+    await announce(await swapWar({ sync: 2, endHours: 40 }), other, { posted: false });
+    await announce(await swapWar({ sync: 3, endHours: 50 }), [{ tag: "#PYLQ8", section: "base_errors" }]);
+    await announce(await swapWar({ sync: 4, endHours: 60 }), [{ tag: "#PYLQ8", section: "fwa_bases" }]);
+    await announce(await swapWar({ sync: 5, endHours: 70 }), [...other, { tag: "#PYLQ9", section: "fwa_bases" }]);
+    await announce(await swapWar({ sync: 6, endHours: 80 }), other, { roster: ["#PYLQ8"] });
+    await announce(await swapWar({ sync: null as never, endHours: 90 }), other);
+    await swapWar({ sync: 8, endHours: 100 });
+
+    await run();
+
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("keeps everyone named by an earlier failed or incomplete attempt unrewarded", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await swapWar({ sync: 1, endHours: 30, tag: "#PYLQ8" });
+    await announce(warId, [{ tag: "#PYLQ2", userId: MEMBER }], { posted: false });
+    await announce(warId, [{ tag: "#PYLQ9" }]);
+
+    await run();
+
+    expect(await balance()).toBe(0);
+    expect(await balance(SECOND)).toBe(8);
+  });
+
+  it("withholds a war whose earlier post was never recorded", async () => {
+    await link("#PYLQ2", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    const history = await admin.clanWarHistory.findUniqueOrThrow({ where: { warId } });
+    await admin.trackedMessage.create({
+      data: {
+        guildId: GUILD,
+        channelId: "channel",
+        messageId: "unrecorded",
+        featureType: "FWA_BASE_SWAP",
+        clanTag: history.clanTag,
+        createdAt: new Date(history.warStartTime.getTime() + HOUR),
+        metadata: {},
+      },
+    });
+    await announce(warId, [{ tag: "#PYLQ8" }]);
+
+    await run();
+
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("lets no second account of a listed member earn, and stays inside the guild", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ9", MEMBER);
+    const warId = await swapWar({ sync: 1, endHours: 30 });
+    await swapWar({ sync: 1, endHours: 30, tag: "#PYLQ9" });
+    await announce(warId, [{ tag: "#PYLQ9", userId: MEMBER }]);
+
+    await run();
+
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+    expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
+  });
+
+  it("requires proven ownership and counts swaps inside the routine cap", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND, false);
+    for (let i = 1; i <= 4; i += 1) {
+      const warId = await swapWar({ sync: i, endHours: 25 + i * 10 });
+      await swapWar({ sync: i, endHours: 25 + i * 10, tag: "#PYLQ8" });
+      await announce(warId, [{ tag: "#PYLQ9" }]);
+    }
+
+    const result = await run();
+
+    expect(result.counts.CAP_REACHED).toBe(1);
+    expect(await balance()).toBe(24);
+    expect(await balance(SECOND)).toBe(0);
+  });
+
+  it("records no evidence where earning is not configured", async () => {
+    const input = {
+      guildId: OTHER_GUILD,
+      clanKind: "FWA" as const,
+      clanTag: CLAN_A,
+      warStartTime: at(1),
+      opponentTag: "#9LLYY",
+      rosterEvidence: { complete: true, playerTags: ROSTER },
+      entries: [],
+    };
+    expect(await beginBaseSwapPublication(input)).toBeNull();
+    expect(await admin.fwaBaseSwapPublication.count()).toBe(0);
   });
 });

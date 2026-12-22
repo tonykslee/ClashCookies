@@ -12,6 +12,7 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
   clanWarHistory: { findMany: vi.fn() },
+  fwaBaseSwapPublication: { create: vi.fn(), update: vi.fn() },
   $queryRaw: vi.fn(),
   $executeRaw: vi.fn(),
   trackedMessage: {
@@ -5767,4 +5768,69 @@ describe("CWL base-swap preview workflow", () => {
     });
   });
 
+});
+
+describe("FWA base-swap Dusk evidence capture", () => {
+  const startTime = new Date("2026-06-20T12:00:00.000Z");
+
+  async function publish(send: () => Promise<unknown>) {
+    const run = makeBaseSwapCommandInteraction({ clanTag: "#2qg2c08up", warBases: "1", guildId: "guild-1", mailChannelId: "mail-1" });
+    baseSwapRosterMock.resolveBaseSwapRosterForClan.mockResolvedValue({
+      ok: true,
+      roster: {
+        clanKind: "FWA", clanTag: "2QG2C08UP", clanName: "Test Clan", rosterComplete: true,
+        rosterMembers: [
+          { position: 1, playerTag: "#PYLQ2", playerName: "Alpha", townhallLevel: 16, discordUserId: "111" },
+          { position: 2, playerTag: "#PYLQ8", playerName: "Bravo", townhallLevel: 16, discordUserId: "222" },
+        ],
+        phaseTiming: null,
+        currentWarIdentity: { warId: 902, opponentTag: "#9LLYY", state: "preparation", prepStartTime: null, startTime, endTime: null },
+      },
+    });
+    prismaMock.$queryRaw.mockResolvedValue([{ tag: "#2QG2C08UP", name: "Test Clan", mailChannelId: "mail-1", clanRoleId: null }]);
+    prismaMock.fwaBaseSwapPublication.create.mockReset().mockResolvedValue({ id: "publication-1" });
+    prismaMock.fwaBaseSwapPublication.update.mockReset().mockResolvedValue({});
+    vi.spyOn(repWorkActivityService, "recordBasesChecked").mockResolvedValue(true);
+    run.mailChannelSend.mockImplementation(send);
+    vi.stubEnv("DUSK_EARNING_GUILDS", "guild-1=2026-06-01T00:00:00Z");
+    try {
+      await Fwa.run({} as any, run.interaction as any, {} as any);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    return run;
+  }
+
+  it("stores the roster and listed accounts before sending, then confirms the post", async () => {
+    const run = await publish(async () => ({
+      id: "msg-1",
+      url: "https://discord.com/channels/guild-1/mail-1/msg-1",
+      react: vi.fn().mockResolvedValue(undefined),
+    }));
+
+    expect(prismaMock.fwaBaseSwapPublication.create.mock.calls[0]?.[0]?.data).toMatchObject({
+      rosterComplete: true,
+      rosterTags: ["#PYLQ2", "#PYLQ8"],
+      warBaseTags: ["#PYLQ2"],
+      fwaBaseTags: [],
+      opponentTag: "#9LLYY",
+      warStartTime: startTime,
+    });
+    expect(prismaMock.fwaBaseSwapPublication.create.mock.invocationCallOrder[0]).toBeLessThan(
+      run.mailChannelSend.mock.invocationCallOrder[0],
+    );
+    expect(prismaMock.fwaBaseSwapPublication.update).toHaveBeenCalledWith({
+      where: { id: "publication-1" },
+      data: { messageId: "msg-1", postedAt: expect.any(Date) },
+    });
+  });
+
+  it("leaves a failed announcement unconfirmed", async () => {
+    await publish(async () => {
+      throw new Error("send failed");
+    }).catch(() => undefined);
+
+    expect(prismaMock.fwaBaseSwapPublication.create).toHaveBeenCalledTimes(1);
+    expect(prismaMock.fwaBaseSwapPublication.update).not.toHaveBeenCalled();
+  });
 });

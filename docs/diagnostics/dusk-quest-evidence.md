@@ -14,4 +14,17 @@ The quest framework (`DuskQuestService`) picks one quest per member per week, ps
 
 ## Base swaps
 
-No stored data shows which base is active in game, before or after a prompt. A reaction on a swap post proves only the reaction. Swap rewards therefore require `/dusk-admin verify-swap`, where an administrator attests the in-game base and Dusk enforces what it can: token-proven ownership, war participation, whether the member was named in a swap post, and their acknowledgement for reactive swaps. The verifier is stored on the ledger entry.
+No stored or API data shows which base is active in game. The owner agreed (2026-12-22) that a leader's `/fwa base-swap` announcement is the evidence for **proactive** swaps: the first fully posted announcement for a war whose roster is complete. An account on that roster, but not on its list, had already swapped. It is credited automatically after the war (`DuskBaseSwapEvidence`).
+
+Nothing is paid when:
+
+- the roster does not cover every war position, or the war identity could not be verified at posting time;
+- the announcement was not confirmed as fully posted (a failed or partly sent attempt still excludes everyone it named);
+- an earlier post for that war was not recorded (for example, sent before earning was enabled for the server);
+- the list for the war type is empty or ambiguous: an FWA war needs `war-bases` and no `fwa-bases`, a BL war the reverse, and mismatch wars never qualify;
+- any of the member's accounts is listed (including under base errors) in that or an earlier announcement in the same sync;
+- the account lacks token-proven ownership or recorded war participation.
+
+CWL announcements are not evidence.
+
+**Reactive swaps (+2) are disabled.** An acknowledgement reaction does not show that the base changed, and no automatic source does. A later announcement that drops a member is not treated as proof: leaders may post follow-ups that list only some accounts. Enabling this path needs an agreed automatic signal, such as an explicit full recheck of the earlier list.

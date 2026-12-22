@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Prisma } from "@prisma/client";
 
 import { prisma } from "../prisma";
+import { loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
 import {
   loadCompliantWarEvidence,
   loadRepActionEvidence,
@@ -46,7 +47,6 @@ export type DuskEarningReward = {
   sourceEventId: string;
   keySuffix: string;
   reason: string;
-  actorDiscordUserId?: string;
 };
 
 export type DuskEarningRun = {
@@ -88,7 +88,6 @@ export async function creditDuskReward(reward: DuskEarningReward): Promise<DuskE
         sourceEventId: reward.sourceEventId,
         idempotencyKey: `${bucketPrefix}${reward.keySuffix}`,
         reason: reward.reason,
-        actorDiscordUserId: reward.actorDiscordUserId,
         policyVersion: DUSK_EARNING_POLICY.version,
       },
       { bucketPrefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps[reward.bucket] },
@@ -137,11 +136,12 @@ export async function collectDuskRewards(program: DuskEarningProgram, now: Date)
   const { rates } = DUSK_EARNING_POLICY.definition;
   const from = earningWindowStart(program, now);
   const warsTo = new Date(now.getTime() - DUSK_EARNING_SETTLE_MS);
-  const [wars, repActions] = await Promise.all([
+  const [wars, swaps, repActions] = await Promise.all([
     warsTo > from ? loadCompliantWarEvidence({ guildId, from, to: warsTo }) : [],
+    warsTo > from ? loadProactiveSwapEvidence({ guildId, from, to: warsTo }) : [],
     now > from ? loadRepActionEvidence({ guildId, from, to: now }) : [],
   ]);
-  const userByIdentity = await bindingsFor(wars.map((war) => war.identityId));
+  const userByIdentity = await bindingsFor([...wars, ...swaps].map((war) => war.identityId));
   const rewards: DuskEarningReward[] = [];
 
   for (const war of wars) {
@@ -157,6 +157,23 @@ export async function collectDuskRewards(program: DuskEarningProgram, now: Date)
       sourceEventId: `sync-${war.syncNumber}:${duskEarningDigest(guildId, war.identityId)}`,
       keySuffix: `war:${war.syncNumber}`,
       reason: `Compliant FWA war (sync ${war.syncNumber})`,
+    });
+  }
+
+  for (const swap of swaps) {
+    const discordUserId = userByIdentity.get(swap.identityId);
+    if (!discordUserId) continue;
+    rewards.push({
+      guildId,
+      discordUserId,
+      bucket: "routine",
+      amount: rates.proactiveSwap,
+      at: swap.at,
+      sourceEventType: DUSK_SWAP_SOURCE_EVENT_TYPE,
+      // One swap reward per member per sync, whichever account or announcement proved it.
+      sourceEventId: `sync-${swap.syncNumber}:${duskEarningDigest(guildId, swap.identityId)}`,
+      keySuffix: `swap:${swap.syncNumber}`,
+      reason: `Proactive base swap (sync ${swap.syncNumber})`,
     });
   }
 

@@ -2,6 +2,11 @@ import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import axios from "axios";
 import { loadFwaBasesCurrentRosterEvidence } from "../services/fwa/FwaBasesRosterEvidence";
 import { BaseSwapAccountabilityService } from "../services/fwa/baseSwapAccountabilityService";
+import {
+  beginBaseSwapPublication,
+  confirmBaseSwapPublication,
+  type BaseSwapRosterEvidence,
+} from "../services/DuskBaseSwapEvidence";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -703,6 +708,7 @@ type FwaBaseSwapSplitPostPayload = {
   opponentTag?: string | null;
   repeatPingUserIds?: string[];
   repeatPingHistoryUnavailable?: boolean;
+  rosterEvidence?: BaseSwapRosterEvidence | null;
   splitContents: [string, string];
 };
 
@@ -846,6 +852,8 @@ async function publishFwaBaseSwapAnnouncement(input: {
   commandText: string;
   baseSwapPhaseTimingLine: string | null;
   currentWarIdentity: BaseSwapRosterResolution["currentWarIdentity"];
+  /** FWA only: the roster the unswapped list was chosen from. */
+  rosterEvidence?: BaseSwapRosterEvidence | null;
   /** "publish" (CWL, already confirmed in the preview) posts both split parts directly instead of prompting again. */
   splitMode?: "prompt" | "publish";
 }): Promise<boolean> {
@@ -862,6 +870,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
     commandText,
     baseSwapPhaseTimingLine,
     currentWarIdentity,
+    rosterEvidence,
     splitMode,
   } = input;
   const resolvedPublishChannel = await resolveFwaBaseSwapPublishChannel({
@@ -978,6 +987,7 @@ async function publishFwaBaseSwapAnnouncement(input: {
         currentWarIdentity?.startTime ?? null,
       opponentTag:
         currentWarIdentity?.opponentTag ?? null,
+      rosterEvidence,
       splitContents: renderPlan.splitContents,
     });
 
@@ -1026,10 +1036,20 @@ async function publishFwaBaseSwapAnnouncement(input: {
     return true;
   }
 
+  const publicationId = await beginBaseSwapPublication({
+    guildId,
+    clanKind,
+    clanTag,
+    warStartTime: currentWarIdentity?.startTime ?? null,
+    opponentTag: currentWarIdentity?.opponentTag ?? null,
+    rosterEvidence,
+    entries,
+  });
   const posted = await publishChannel.send({
     content: renderPlan.singleContent,
     allowedMentions,
   });
+  await confirmBaseSwapPublication(publicationId, posted.id);
   await bestEffortPinFwaBaseSwapMessage({
     guildId: guildId,
     channelId: publishChannelId,
@@ -1432,6 +1452,15 @@ async function publishFwaBaseSwapSplitPayload(input: {
 
   {
     const clanKind = payload.clanKind ?? "FWA";
+    const publicationId = await beginBaseSwapPublication({
+      guildId: payload.guildId,
+      clanKind,
+      clanTag: payload.clanTag,
+      warStartTime: payload.warStartTime ?? null,
+      opponentTag: payload.opponentTag ?? null,
+      rosterEvidence: payload.rosterEvidence,
+      entries: payload.entries,
+    });
     const postedA = await publishChannel.send({
       content: payload.splitContents[0],
       allowedMentions: { users: payload.mentionUserIds },
@@ -1458,6 +1487,8 @@ async function publishFwaBaseSwapSplitPayload(input: {
       clanName: payload.clanName,
       context: "split",
     });
+    // Both parts are out; a failure before this leaves the attempt unconfirmed.
+    await confirmBaseSwapPublication(publicationId, postedA.id);
 
     const expiresAt = new Date(Date.now() + FWA_BASE_SWAP_TTL_MS);
     await trackedMessageService.createFwaBaseSwapTrackedMessages({
@@ -19650,6 +19681,10 @@ export const Fwa: Command = {
         commandText,
         baseSwapPhaseTimingLine,
         currentWarIdentity: resolvedRosterResult.roster.currentWarIdentity,
+        rosterEvidence: {
+          complete: resolvedRosterResult.roster.rosterComplete === true,
+          playerTags: resolvedRosterResult.roster.rosterMembers.map((member) => member.playerTag),
+        },
       });
       return;
     }
