@@ -1255,6 +1255,11 @@ export function getHelpCommandDoc(
   return doc ? { summary: doc.summary, examples: [...doc.examples] } : null;
 }
 
+/** Purpose: expose the existing help copy to build-time documentation generators. */
+export function getHelpCommandDetails(commandName: string): string[] {
+  return [...(COMMAND_DOCS[commandName]?.details ?? [])];
+}
+
 export function getHelpDocumentedCommandNames(): string[] {
   return Object.keys(COMMAND_DOCS).sort((a, b) => a.localeCompare(b));
 }
