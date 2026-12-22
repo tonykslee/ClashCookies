@@ -120,6 +120,10 @@
       "sha256": "b985faa38d4443b2265de2a0e29753d253c75beb109c2dfd5d15546bda7800b1"
     },
     {
+      "path": "prisma/migrations/20261222010000_add_dusk_quest_assignments/migration.sql",
+      "sha256": "c038f7d04b51fbdfcb3cafd3f356c14b0ad0ad787b46daa3f390c6e4acda0918"
+    },
+    {
       "path": "prisma/migrations/20261222100000_add_transfer_swaps/migration.sql",
       "sha256": "dfe1f5db5ff837bee4646d5e24fc1e277ed9b88b32078e53050c5d77193f76f0"
     },
