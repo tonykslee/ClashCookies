@@ -44,6 +44,7 @@ const ADMIN_SUBCOMMANDS: Record<string, string> = {
   setup: "Only administrators can configure a base contest.",
   voting: "Only administrators can configure base contest voting.",
   results: "Only administrators can view contest results.",
+  resolve: "Only administrators can resolve contest entries.",
 };
 
 type ContestFetch = (
@@ -52,7 +53,7 @@ type ContestFetch = (
 ) => Promise<{ ok: boolean; arrayBuffer: () => Promise<ArrayBuffer> }>;
 
 export type BaseContestCommandDeps = {
-  service?: Pick<BaseContestService, "configureEvent" | "resolveEvent" | "listEntries" | "submit" | "edit">;
+  service?: Pick<BaseContestService, "configureEvent" | "resolveEvent" | "listEntries" | "submit" | "edit" | "resolveEntry">;
   voting?: Pick<BaseContestVotingService, "configureVoting" | "resolveVotingEvent" | "getBallot" | "getProgress">;
   fetchImage?: (attachment: AttachmentLike) => Promise<ContestImage>;
 };
@@ -172,9 +173,13 @@ export async function runBaseContestCommand(
           maxVotesPerMember: interaction.options.getInteger("votes-per-member", false),
           voterRoleId: interaction.options.getRole("voter-role", false)?.id,
         });
+        const { unresolved } = await voting.getProgress({ guildId: interaction.guildId, eventId: event.id });
+        const hold = unresolved.length
+          ? `\n⚠️ ${unresolved.length} unresolved ${unresolved.length === 1 ? "entry holds" : "entries hold"} voting back; see \`/base-contest results\`.`
+          : "";
         await replyPrivate(
           interaction,
-          `Voting for **${event.name}** opens ${discordTime(event.votingOpensAt!)} and closes ${discordTime(event.votingClosesAt!)}: up to ${event.maxVotesPerMember} per member, ${event.voterRoleId ? `voter role <@&${event.voterRoleId}>` : "all members may vote"}.`,
+          `Voting for **${event.name}** opens ${discordTime(event.votingOpensAt!)} and closes ${discordTime(event.votingClosesAt!)}: up to ${event.maxVotesPerMember} per member, ${event.voterRoleId ? `voter role <@&${event.voterRoleId}>` : "all members may vote"}.${hold}`,
         );
         return;
       }
@@ -194,12 +199,28 @@ export async function runBaseContestCommand(
       );
       return;
     }
+    if (sub === "resolve") {
+      const action = interaction.options.getString("action", true) === "withdraw" ? "withdraw" : "retry";
+      const { entry } = await service.resolveEntry({
+        guildId: interaction.guildId,
+        contestName: contest,
+        sequence: interaction.options.getInteger("entry", true),
+        action,
+      });
+      await replyPrivate(
+        interaction,
+        action === "withdraw"
+          ? `Withdrew entry #${entry.sequence}; it is not on the ballot. ${entry.threadId ? `Delete or lock <#${entry.threadId}> yourself.` : "If a forum post for it exists, delete it yourself."}`
+          : `Entry #${entry.sequence} now matches its forum thread.`,
+      );
+      return;
+    }
     if (sub === "mine") {
       const event = await service.resolveEvent(interaction.guildId, contest);
       const entries = await service.listEntries(event.id, interaction.user.id);
       const open = Date.now() < event.submissionDeadline.getTime();
       const lines = entries.map((e) =>
-        `#${e.sequence} TH${e.townHall} ${e.title} - ${e.status === "PUBLISHED" && e.threadId ? `<#${e.threadId}>` : "not posted yet (submit it again to finish)"}${e.syncedVersion < e.version ? " (thread update pending)" : ""}`);
+        `#${e.sequence} TH${e.townHall} ${e.title} - ${e.status === "WITHDRAWN" ? "withdrawn by an organizer" : e.status === "PUBLISHED" && e.threadId ? `<#${e.threadId}>` : "not posted yet (submit it again to finish)"}${e.status === "PUBLISHED" && e.syncedVersion < e.version ? " (thread update pending)" : ""}`);
       await replyPrivate(
         interaction,
         `**${event.name}** - ${open ? `open until ${discordTime(event.submissionDeadline)}` : `locked since ${discordTime(event.submissionDeadline)}`}\n` +
@@ -319,6 +340,19 @@ export const BaseContest: Command = {
       description: "Vote privately for contest entries",
       type: ApplicationCommandOptionType.Subcommand,
       options: [CONTEST_OPTION],
+    },
+    {
+      name: "resolve",
+      description: "Retry or withdraw an unfinished entry after submissions close (administrators)",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        { name: "entry", description: "Entry number", type: ApplicationCommandOptionType.Integer, required: true, min_value: 1 },
+        {
+          name: "action", description: "Retry the thread update, or withdraw the entry", type: ApplicationCommandOptionType.String, required: true,
+          choices: [{ name: "retry", value: "retry" }, { name: "withdraw", value: "withdraw" }],
+        },
+        CONTEST_OPTION,
+      ],
     },
     {
       name: "results",

@@ -27,3 +27,11 @@ CREATE INDEX "BaseContestVote_eventId_voterDiscordUserId_idx" ON "BaseContestVot
 
 -- AddForeignKey: the composite reference keeps a vote inside its entry's contest.
 ALTER TABLE "BaseContestVote" ADD CONSTRAINT "BaseContestVote_eventId_entryId_fkey" FOREIGN KEY ("eventId", "entryId") REFERENCES "BaseContestEntry"("eventId", "id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AlterEnum: an organizer withdrawal keeps the row and removes it from the ballot.
+ALTER TYPE "BaseContestEntryStatus" ADD VALUE 'WITHDRAWN';
+
+-- AlterTable: which screenshot the forum thread is confirmed to show.
+ALTER TABLE "BaseContestEntry" ADD COLUMN "syncedImageSha256" TEXT;
+UPDATE "BaseContestEntry" SET "syncedImageSha256" = "imageSha256"
+    WHERE "status" = 'PUBLISHED' AND "syncedVersion" >= "version";

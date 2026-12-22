@@ -1,9 +1,10 @@
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import type { BaseContestEntry, BaseContestEvent } from "@prisma/client";
 import {
   BaseContestError,
   BaseContestGateway,
   BaseContestService,
+  findUnresolvedEntries,
   lockContestEvent,
 } from "./BaseContestService";
 
@@ -38,6 +39,8 @@ export type ContestProgress = {
   publishedEntries: number;
   voters: number;
   votesCast: number;
+  /** Entries that hold voting back until the entrant or an organizer resolves them. */
+  unresolved: Array<Pick<BaseContestEntry, "sequence" | "ownerDiscordUserId" | "status">>;
   /** Null until voting has closed; per-entry totals are never read before then. */
   results: Array<BallotEntry & { ownerDiscordUserId: string; votes: number; rank: number; tied: boolean }> | null;
 };
@@ -103,11 +106,14 @@ export class BaseContestVotingService {
       const locked = await lockContestEvent(tx, event.id);
       const nowMs = this.now().getTime();
       const phase = votingPhase(locked, nowMs);
-      if (phase === "closed") {
+      const hasVotes = Boolean(await tx.baseContestVote.findFirst({ where: { eventId: locked.id }, select: { id: true } }));
+      // A window nobody could or did vote in may be moved; once a vote exists the schedule's past is fixed.
+      if (phase === "closed" && hasVotes) {
         throw new BaseContestError("VOTING_CLOSED", "Voting has closed; its configuration and results are final.");
       }
       const opensAt = input.opensAt ?? locked.votingOpensAt ?? locked.submissionDeadline;
-      if (phase === "open" && opensAt.getTime() !== locked.votingOpensAt!.getTime()) {
+      const started = phase === "open" && (hasVotes || (await findUnresolvedEntries(tx, locked.id)).length === 0);
+      if (started && opensAt.getTime() !== locked.votingOpensAt!.getTime()) {
         throw new BaseContestError("INVALID_VOTING_WINDOW", "Voting is already open; its opening time cannot change.");
       }
       if (opensAt.getTime() < locked.submissionDeadline.getTime()) {
@@ -116,7 +122,7 @@ export class BaseContestVotingService {
       if (input.closesAt.getTime() <= opensAt.getTime() || input.closesAt.getTime() <= nowMs) {
         throw new BaseContestError("INVALID_VOTING_WINDOW", "Voting must close in the future and after it opens.");
       }
-      if (await tx.baseContestVote.findFirst({ where: { eventId: locked.id }, select: { id: true } })) {
+      if (hasVotes) {
         if (cap !== null && cap < locked.maxVotesPerMember) {
           throw new BaseContestError("EVENT_LOCKED", "The vote limit cannot be lowered after votes exist.");
         }
@@ -140,6 +146,7 @@ export class BaseContestVotingService {
   async getBallot(input: Voter): Promise<Ballot> {
     const event = await this.prisma.baseContestEvent.findUnique({ where: { id: input.eventId } });
     this.assertMayVote(event, input);
+    await this.assertBallotReady(this.prisma, event.id);
     const [published, votes] = await Promise.all([
       this.prisma.baseContestEntry.findMany({
         where: { eventId: event.id, status: "PUBLISHED" },
@@ -174,6 +181,7 @@ export class BaseContestVotingService {
       // The window, rules and existing votes are all read under the contest row lock.
       const event = await lockContestEvent(tx, input.eventId);
       this.assertMayVote(event, input);
+      await this.assertBallotReady(tx, event.id);
       const entries = await tx.baseContestEntry.findMany({
         where: { eventId: event.id, status: "PUBLISHED", id: { in: offered } },
         select: { id: true, ownerDiscordUserId: true },
@@ -227,7 +235,10 @@ export class BaseContestVotingService {
         where: { eventId: event.id },
         _count: { _all: true },
       });
+      const unresolved = (await findUnresolvedEntries(tx, event.id))
+        .map(({ sequence, ownerDiscordUserId, status }) => ({ sequence, ownerDiscordUserId, status }));
       const base = {
+        unresolved,
         event,
         phase,
         publishedEntries,
@@ -252,6 +263,12 @@ export class BaseContestVotingService {
       }));
       return { ...base, results };
     });
+  }
+
+  private async assertBallotReady(db: Prisma.TransactionClient | PrismaClient, eventId: string): Promise<void> {
+    if ((await findUnresolvedEntries(db, eventId)).length > 0) {
+      throw new BaseContestError("VOTING_ON_HOLD", "Voting is on hold while some entries are being finished. Try again later.");
+    }
   }
 
   private assertMayVote(event: BaseContestEvent | null, voter: Voter): asserts event is BaseContestEvent {

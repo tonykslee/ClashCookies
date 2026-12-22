@@ -136,11 +136,23 @@ export function renderProgress(progress: ContestProgress, requestedPage: number)
   if (phase !== "unconfigured") {
     lines.push(`Limit ${event.maxVotesPerMember} per member · ${event.voterRoleId ? `voter role <@&${event.voterRoleId}>` : "all members may vote"}`);
   }
+  if (progress.unresolved.length && !progress.results) {
+    const shown = progress.unresolved.slice(0, BASE_CONTEST_PAGE_SIZE);
+    lines.push(
+      `⚠️ Voting is on hold: ${progress.unresolved.length} unresolved ${progress.unresolved.length === 1 ? "entry" : "entries"}.`,
+      ...shown.map((entry) =>
+        `#${entry.sequence} by <@${entry.ownerDiscordUserId}> - ${entry.status === "PENDING" ? "never posted; entrant submits it again" : "thread out of date; entrant repeats the edit"}`),
+      ...(progress.unresolved.length > shown.length ? [`…and ${progress.unresolved.length - shown.length} more.`] : []),
+      "Once submissions close, use `/base-contest resolve` to retry a thread update or withdraw an entry.",
+    );
+  }
   if (!progress.results) {
     lines.push("Per-entry totals are hidden until voting closes.");
     return { content: lines.join("\n"), components: [navigationRow("r", event.id, 0, 1)], allowedMentions: { parse: [] as never[] } };
   }
   const { page, pages, items } = pageOf(progress.results, requestedPage);
+
+  if (progress.unresolved.length) lines.push(`⚠️ Unresolved entries: ${progress.unresolved.length}.`);
   lines.push(
     "",
     ...(items.length

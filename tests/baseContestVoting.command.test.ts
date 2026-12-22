@@ -97,7 +97,8 @@ describe("ballot controls", () => {
     expect(renderBallot(long, 0, "x".repeat(150)).content.length).toBeLessThanOrEqual(2000);
     const results = long.entries.map((e, n) => ({ ...e, ownerDiscordUserId: "1".repeat(19), votes: 9999, rank: n + 1, tied: true }));
     const closed = renderProgress(
-      { event: long.event, phase: "closed", publishedEntries: 9999, voters: 9999, votesCast: 99999, results }, 0);
+      { event: long.event, phase: "closed", publishedEntries: 9999, voters: 9999, votesCast: 99999, results,
+        unresolved: Array.from({ length: 99 }, () => ({ sequence: 9999, ownerDiscordUserId: "1".repeat(19), status: "PUBLISHED" as const })) }, 0);
     expect(closed.content.length).toBeLessThanOrEqual(2000);
   });
 
@@ -142,7 +143,7 @@ describe("ballot controls", () => {
 
   it("lets only administrators page results", async () => {
     const s = service();
-    s.getProgress.mockResolvedValue({ event, phase: "open", publishedEntries: 2, voters: 1, votesCast: 2, results: null });
+    s.getProgress.mockResolvedValue({ event, phase: "open", publishedEntries: 2, voters: 1, votesCast: 2, results: null, unresolved: [] });
     const denied = component(`base-contest:rf:${event.id}:0`);
     await handleBaseContestComponent(denied, { service: s });
     expect(s.getProgress).not.toHaveBeenCalled();
@@ -155,7 +156,7 @@ describe("ballot controls", () => {
 
 describe("organizer view", () => {
   it("shows participation while open and ranked totals after close", () => {
-    const base = { event, publishedEntries: 2, voters: 1, votesCast: 2 };
+    const base = { event, publishedEntries: 2, voters: 1, votesCast: 2, unresolved: [] };
     const open = renderProgress({ ...base, phase: "open", results: null }, 0);
     expect(open.content).toContain("voters: 1 · votes cast: 2");
     expect(open.content).toContain("hidden until voting closes");
@@ -188,10 +189,10 @@ describe("/base-contest voting subcommands", () => {
     configureVoting: vi.fn(async () => event),
     resolveVotingEvent: vi.fn(async () => event),
     getBallot: vi.fn(async () => ballot(2)),
-    getProgress: vi.fn(async () => ({ event, phase: "open", publishedEntries: 0, voters: 0, votesCast: 0, results: null })),
+    getProgress: vi.fn(async () => ({ event, phase: "open", publishedEntries: 0, voters: 0, votesCast: 0, results: null, unresolved: [] })),
   }) as any;
 
-  it.each(["voting", "results"])("refuses %s to non-administrators", async (sub) => {
+  it.each(["voting", "results", "resolve"])("refuses %s to non-administrators", async (sub) => {
     const v = voting();
     const i = command(sub, { closes: "2031-01-01T00:00:00Z" });
     await runBaseContestCommand(i, { voting: v });
@@ -211,6 +212,28 @@ describe("/base-contest voting subcommands", () => {
     });
   });
 
+  it("tells the organizer which unresolved entries hold voting back", async () => {
+    const v = voting();
+    v.getProgress.mockResolvedValue({
+      event, phase: "upcoming", publishedEntries: 1, voters: 0, votesCast: 0, results: null,
+      unresolved: [{ sequence: 2, ownerDiscordUserId: "7", status: "PENDING" }],
+    });
+    const configured = command("voting", { closes: "2031-01-02T00:00:00Z" }, true);
+    await runBaseContestCommand(configured, { voting: v });
+    expect(configured.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("1 unresolved entry holds voting back") }));
+    const results = command("results", {}, true);
+    await runBaseContestCommand(results, { voting: v });
+    expect(results.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("#2 by <@7> - never posted") }));
+  });
+
+  it("passes an organizer's resolution to the contest service", async () => {
+    const resolveEntry = vi.fn(async () => ({ entry: { sequence: 2, threadId: null }, event }));
+    const i = command("resolve", { entry: 2, action: "withdraw" }, true);
+    await runBaseContestCommand(i, { service: { resolveEntry } as any });
+    expect(resolveEntry).toHaveBeenCalledWith({ guildId: GUILD, contestName: null, sequence: 2, action: "withdraw" });
+    expect(i.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Withdrew entry #2") }));
+  });
+
   it("opens a private ballot for any member", async () => {
     const v = voting();
     const i = command("vote");
@@ -220,10 +243,10 @@ describe("/base-contest voting subcommands", () => {
   });
 
   it("declares the voting subcommands with administrator-default organizer targets", async () => {
-    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results"]));
+    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve"]));
     const permissions = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
     const actor = { inGuild: () => true, guildId: GUILD, user: { id: "u" }, member: { roles: [] }, memberPermissions: { has: () => false } } as any;
-    for (const target of ["base-contest:voting", "base-contest:results"]) {
+    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve"]) {
       expect(await permissions.canUseAnyTarget([target], actor)).toBe(false);
     }
   });

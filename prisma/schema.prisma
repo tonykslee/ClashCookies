@@ -3580,6 +3580,7 @@ model PlayerLinkOwnershipEpoch {
 enum BaseContestEntryStatus {
   PENDING
   PUBLISHED
+  WITHDRAWN
 }
 
 /// An organizer-configured FWA base-building contest in one guild. The row is the serialization point for
@@ -3627,6 +3628,7 @@ model BaseContestEntry {
   claimedAt          DateTime?
   version            Int                    @default(1)
   syncedVersion      Int                    @default(0)
+  syncedImageSha256  String?
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
   event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)
