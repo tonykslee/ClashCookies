@@ -30,6 +30,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/playerLinkImport.postgres.test.ts": "PLAYER_LINK_IMPORT_PG_TEST_URL",
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts": "BASE_SWAP_TRACKED_PG_TEST_URL",
   "tests/transferHub.postgres.test.ts": "TRANSFER_HUB_PG_TEST_URL",
+  "tests/transferSwap.postgres.test.ts": "TRANSFER_SWAP_PG_TEST_URL",
   "tests/warArchiveReconciliation.postgres.integration.test.ts": "WAR_ARCHIVE_TEST_DATABASE_URL",
 };
 

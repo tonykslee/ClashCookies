@@ -38,6 +38,8 @@ export type DuskEarningInput = CommonLedgerInput & {
 export type DuskEarningCap = {
   bucketPrefix: string;
   limit: number;
+  /** Count only earnings recorded at or after this instant, for a rolling window instead of a fixed bucket. */
+  since?: Date;
 };
 
 export type DuskSpendInput = CommonLedgerInput & {
@@ -1687,6 +1689,7 @@ export class DuskLedgerService {
           walletId: input.walletId,
           transactionType: DuskLedgerTransactionType.EARNING,
           idempotencyKey: { startsWith: input.cap.bucketPrefix },
+          ...(input.cap.since ? { createdAt: { gte: input.cap.since } } : {}),
           reversals: { none: {} },
         },
         _sum: { amount: true },
