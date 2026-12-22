@@ -679,4 +679,4 @@ unchanged and production remains `NO-GO`.
 
 Each alliance or scoped overview build records `command_stage` timings for command `fwa match`: `match_war_lookup`, `match_state_reads`, `match_clan_rows`, `match_points_wait` (the part of the row loop spent waiting for points pages) and `match_total` (`failure` status if the build throws). They cover overview builds, including those made for buttons and checklists, not the Discord defer or reply.
 
-Live points pages for match rendering are limited to three in flight per process. `tests/fwaMatchLatency.test.ts` benchmarks the build with stubbed dependencies and assumed latencies; set `FWA_MATCH_LATENCY_REPORT=1` to print it. The figures are not production measurements.
+Live points pages for match rendering are limited to three in flight per process. A lookup started ahead of its row is used only for the same matchup, war and source sync, and is refetched once it is 90 seconds old. `tests/fwaMatchLatency.test.ts` benchmarks the build with stubbed dependencies and assumed latencies; set `FWA_MATCH_LATENCY_REPORT=1` to print it. The figures are not production measurements.

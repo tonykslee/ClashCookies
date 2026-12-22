@@ -4331,8 +4331,8 @@ const fwaBaseSwapSplitPostPayloads = new Map<
 const fwaMailPollers = new Map<string, ReturnType<typeof setInterval>>();
 const pointsSnapshotCache = new Map<string, PointsSnapshotCacheEntry>();
 const pointsSnapshotInFlight = new Map<string, Promise<PointsSnapshot>>();
-/** Lookups started ahead of an overview's row loop; shared so commands never duplicate one. */
-const pointsPagePrefetch = new Map<string, Promise<PointsSnapshot>>();
+/** Lookups started ahead of an overview's row loop, keyed by the exact request. */
+const pointsPagePrefetch = new Map<string, PointsPrefetch>();
 /** Process-wide: how many match-render points pages may be in flight at once. */
 const MATCH_POINTS_CONCURRENCY = 3;
 let activeMatchPointsFetches = 0;
@@ -15233,39 +15233,139 @@ async function withMatchPointsSlot<T>(
   }
 }
 
+type PointsPrefetch = {
+  pending: Promise<PointsSnapshot>;
+  /** Renders still expecting to use this lookup. */
+  owners: Set<PointsPrefetchScope>;
+  started: boolean;
+  cancelled: boolean;
+  failed: boolean;
+  settledAtMs: number | null;
+};
+
+/** The lookups one render asked for. */
+type PointsPrefetchScope = Map<string, PointsPrefetch>;
+
+type PointsPrefetchRequest = {
+  tag: string;
+  opponentTag?: string | null;
+  guildId?: string | null;
+  warId?: string | number | null;
+  warStartTime?: Date | null;
+  sourceSync: number | null;
+};
+
+/** Purpose: share a lookup only between requests for the same matchup, war and sync. */
+function buildPointsPrefetchKey(request: PointsPrefetchRequest): string {
+  return [
+    normalizeTag(request.tag),
+    normalizeTag(String(request.opponentTag ?? "")),
+    request.guildId ?? "",
+    request.warId ?? "",
+    request.warStartTime?.getTime() ?? "",
+    request.sourceSync ?? "",
+  ].join("|");
+}
+
+/** A result or failure this old is no longer evidence about the war. */
+function isPointsPrefetchExpired(prefetch: PointsPrefetch, nowMs: number): boolean {
+  return (
+    prefetch.settledAtMs !== null &&
+    nowMs - prefetch.settledAtMs >= POINTS_SNAPSHOT_CACHE_TTL_MS
+  );
+}
+
+/** Purpose: hand a waiting lookup to the one request it was made for, if still fresh. */
+function takePointsPrefetch(
+  request: PointsPrefetchRequest,
+): Promise<PointsSnapshot> | null {
+  const key = buildPointsPrefetchKey(request);
+  const prefetch = pointsPagePrefetch.get(key);
+  if (!prefetch) return null;
+  pointsPagePrefetch.delete(key);
+  return isPointsPrefetchExpired(prefetch, Date.now()) ? null : prefetch.pending;
+}
+
+/** With no render waiting, a failure is dropped so a later request retries. */
+function dropUnwantedFailure(key: string, prefetch: PointsPrefetch): void {
+  if (
+    prefetch.failed &&
+    prefetch.owners.size === 0 &&
+    pointsPagePrefetch.get(key) === prefetch
+  ) {
+    pointsPagePrefetch.delete(key);
+  }
+}
+
 /**
  * Purpose: start points lookups an overview is certain to make, a few at a time.
- * Callers must pass only tags that their row loop will request, so volume is unchanged.
+ * Callers must pass only requests their row loop will make, so volume is unchanged.
  */
 function prefetchPointsPages(
-  tags: string[],
-  started: Map<string, Promise<PointsSnapshot>>,
+  requests: PointsPrefetchRequest[],
+  scope: PointsPrefetchScope,
 ): void {
   const now = Date.now();
-  for (const tag of tags) {
+  for (const [key, prefetch] of pointsPagePrefetch) {
+    if (isPointsPrefetchExpired(prefetch, now)) pointsPagePrefetch.delete(key);
+  }
+  for (const request of requests) {
+    const tag = normalizeTag(request.tag);
     const cached = pointsSnapshotCache.get(tag);
     const inFlight = [...pointsSnapshotInFlight.keys()].some((key) =>
       key.startsWith(`${tag}|`),
     );
     if ((cached && cached.expiresAtMs > now) || inFlight) continue;
-    if (pointsPagePrefetch.has(tag)) continue;
-    const pending = withMatchPointsSlot(
-      () => scrapeClanPoints(tag, "match_render"),
-      "behind",
-    );
-    // The row loop handles the failure when it consumes the lookup.
-    pending.catch(() => undefined);
-    pointsPagePrefetch.set(tag, pending);
-    started.set(tag, pending);
+    const key = buildPointsPrefetchKey(request);
+    let prefetch = pointsPagePrefetch.get(key);
+    if (!prefetch) {
+      // A free slot runs the lookup at once, so its state must exist first.
+      const record = {
+        owners: new Set<PointsPrefetchScope>(),
+        started: false,
+        cancelled: false,
+        failed: false,
+        settledAtMs: null as number | null,
+      };
+      const created: PointsPrefetch = Object.assign(record, {
+        pending: withMatchPointsSlot(async () => {
+          // Nobody holds a cancelled lookup, so this rejection is never read.
+          if (record.cancelled) throw new Error("points prefetch cancelled");
+          record.started = true;
+          return scrapeClanPoints(tag, "match_render");
+        }, "behind"),
+      });
+      // The row loop handles a failure when it takes the lookup.
+      created.pending.then(
+        () => {
+          created.settledAtMs = Date.now();
+        },
+        () => {
+          created.settledAtMs = Date.now();
+          created.failed = true;
+          dropUnwantedFailure(key, created);
+        },
+      );
+      pointsPagePrefetch.set(key, created);
+      prefetch = created;
+    }
+    prefetch.owners.add(scope);
+    scope.set(key, prefetch);
   }
 }
 
-/** Purpose: drop lookups a render started but never consumed, so none outlive it. */
-function releasePointsPrefetches(
-  started: Map<string, Promise<PointsSnapshot>>,
-): void {
-  for (const [tag, pending] of started) {
-    if (pointsPagePrefetch.get(tag) === pending) pointsPagePrefetch.delete(tag);
+/**
+ * Purpose: cancel queued lookups a finished render no longer wants. One already
+ * sent stays available to the same request, so it is not sent twice.
+ */
+function releasePointsPrefetches(scope: PointsPrefetchScope): void {
+  for (const [key, prefetch] of scope) {
+    prefetch.owners.delete(scope);
+    dropUnwantedFailure(key, prefetch);
+    if (prefetch.owners.size > 0 || prefetch.started) continue;
+    if (pointsPagePrefetch.get(key) !== prefetch) continue;
+    prefetch.cancelled = true;
+    pointsPagePrefetch.delete(key);
   }
 }
 
@@ -16091,9 +16191,19 @@ async function getClanPointsCached(
   });
   const prefetched =
     reason === "match_render"
-      ? pointsPagePrefetch.get(normalizedTag)
-      : undefined;
-  if (prefetched) pointsPagePrefetch.delete(normalizedTag);
+      ? takePointsPrefetch({
+          tag: normalizedTag,
+          opponentTag: requiredOpponentTag,
+          guildId: warContext?.guildId,
+          warId: warContext?.warId,
+          warStartTime: warContext?.warStartTime,
+          // A row's lookup passes its resolved sync as `sourceSync`; the
+          // render's source sync, known when prefetching, is in the context.
+          sourceSync: warContext
+            ? (warContext.sourceSyncNumber ?? null)
+            : sourceSync,
+        })
+      : null;
   // A lookup somebody is waiting on goes ahead of queued prefetches.
   const fetched =
     prefetched ??
@@ -16728,7 +16838,7 @@ async function buildTrackedMatchOverview(
 ): ReturnType<typeof renderTrackedMatchOverview> {
   const guildId = args[2];
   const startedAtMs = Date.now();
-  const prefetches = new Map<string, Promise<PointsSnapshot>>();
+  const prefetches: PointsPrefetchScope = new Map();
   let status: "success" | "failure" = "failure";
   try {
     const overview = await renderTrackedMatchOverview(prefetches, ...args);
@@ -16763,7 +16873,7 @@ type TrackedMatchOverviewArgs =
     : never;
 
 async function renderTrackedMatchOverview(
-  prefetches: Map<string, Promise<PointsSnapshot>>,
+  prefetches: PointsPrefetchScope,
   cocService: CoCService,
   sourceSync: number | null,
   guildId: string | null,
@@ -17166,9 +17276,11 @@ async function renderTrackedMatchOverview(
   if (!options?.pointsSnapshotProvider) {
     const opponentTagOf = (clanTag: string) =>
       normalizeTag(String(warByClanTag.get(clanTag)?.opponent?.tag ?? ""));
-    const tags = scopedTracked.flatMap((clan) => {
+    const requests = scopedTracked.flatMap((clan): PointsPrefetchRequest[] => {
       const clanTag = normalizeTag(clan.tag);
-      if (warStateByClanTag.get(clanTag) === "notInWar") return [clanTag];
+      if (warStateByClanTag.get(clanTag) === "notInWar") {
+        return [{ tag: clanTag, sourceSync }];
+      }
       const opponentTag = opponentTagOf(clanTag);
       const resolution = preLiveFallbackResolutionByClanTag.get(clanTag);
       // A confirmed matchup may not need the opponent page. Without a war row,
@@ -17181,9 +17293,17 @@ async function renderTrackedMatchOverview(
       ) {
         return [];
       }
+      const identity = syncIdentityByClanTag.get(clanTag);
+      const war = {
+        guildId,
+        warId: identity?.warId,
+        warStartTime: identity?.warStartTime,
+        sourceSync,
+      };
+      const opponent = { ...war, tag: opponentTag, opponentTag: clanTag };
       return warScopedSyncRowsByClanTag.get(clanTag)?.length
-        ? [opponentTag]
-        : [clanTag, opponentTag];
+        ? [opponent]
+        : [{ ...war, tag: clanTag, opponentTag }, opponent];
     });
     // A tag shared between rows keeps its original one-at-a-time reuse rules.
     const uses = [
@@ -17191,7 +17311,9 @@ async function renderTrackedMatchOverview(
       ...scopedTracked.map((clan) => opponentTagOf(normalizeTag(clan.tag))),
     ];
     prefetchPointsPages(
-      tags.filter((tag) => uses.filter((used) => used === tag).length === 1),
+      requests.filter(
+        ({ tag }) => uses.filter((used) => used === tag).length === 1,
+      ),
       prefetches,
     );
   }
