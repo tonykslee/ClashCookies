@@ -16,12 +16,10 @@ import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import {
   createReleaseDraft,
-  claimReleaseDraftNotification,
   deferReleaseDraft,
   deliverReleaseNoteOnce,
   editReleaseDraft,
   fenceInterruptedReleaseDelivery,
-  finishReleaseDraftNotification,
   getReleaseDraftForOwner,
   isReleaseAnnouncementEnabled,
   publishReleaseDraft,
@@ -32,6 +30,7 @@ import {
   retryReleaseNoteCrosspost,
   ReleaseAnnouncementError,
 } from "../services/ReleaseAnnouncementService";
+import { releaseNoteDraftControls, renderReleaseNoteDraft } from "../services/ReleaseNotePresentation";
 import { prisma } from "../prisma";
 
 const ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -49,28 +48,7 @@ function parseDate(value: string): Date {
   return result;
 }
 
-function controls(draftId: string, revision: number) {
-  return [new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(`rnotes:preview:${draftId}:${revision}`).setLabel("Preview").setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId(`rnotes:edit:${draftId}:${revision}`).setLabel("Edit").setStyle(ButtonStyle.Primary),
-    new ButtonBuilder().setCustomId(`rnotes:defer:${draftId}:${revision}`).setLabel("Defer").setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId(`rnotes:publish:${draftId}:${revision}`).setLabel("Publish").setStyle(ButtonStyle.Success),
-  )];
-}
-
-function renderDraft(draft: { id: string; revision: number; title: string; body: string; productionSha: string; activationId: string; verifiedAt: Date; verificationEvidence: string; deferredUntil?: Date | null }) {
-  return new EmbedBuilder().setColor(0xb5a1ff).setTitle(draft.title).setDescription(draft.body)
-    .addFields(
-      { name: "Draft revision", value: String(draft.revision), inline: true },
-      { name: "Verified production SHA", value: `\`${draft.productionSha}\``, inline: true },
-      { name: "Activation identity", value: `\`${draft.activationId}\``, inline: true },
-      { name: "Owner-attested evidence", value: draft.verificationEvidence.slice(0, 1000) },
-      { name: "Verified at", value: draft.verifiedAt.toISOString(), inline: true },
-      ...(draft.deferredUntil ? [{ name: "Deferred until", value: draft.deferredUntil.toISOString(), inline: true }] : []),
-    ).setFooter({ text: "Private owner draft · not public until Publish" });
-}
-
-async function openOwnerDm(interaction: ChatInputCommandInteraction, payload: { content?: string; embeds?: EmbedBuilder[]; components?: ReturnType<typeof controls> }) {
+async function openOwnerDm(interaction: ChatInputCommandInteraction, payload: { content?: string; embeds?: EmbedBuilder[]; components?: ReturnType<typeof releaseNoteDraftControls> }) {
   const dm = await interaction.user.createDM();
   await dm.send({ ...payload, allowedMentions: { parse: [] } });
   await interaction.reply({ content: "Sent to your private Dusk DM.", ephemeral: true });
@@ -126,7 +104,7 @@ const command: Command = {
         title: interaction.options.getString("title", true),
         body: interaction.options.getString("body", true),
       });
-      await openOwnerDm(interaction, { embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision) });
+      await openOwnerDm(interaction, { embeds: [renderReleaseNoteDraft(draft)], components: releaseNoteDraftControls(draft.id, draft.revision) });
       return;
     }
     if (action === "summary") {
@@ -164,28 +142,13 @@ const command: Command = {
     const draftId = interaction.options.getString("draft_id", true);
     if (!ID_RE.test(draftId)) throw new ReleaseAnnouncementError("Invalid draft ID.");
     const draft = await getReleaseDraftForOwner({ userId: interaction.user.id, draftId });
-    await openOwnerDm(interaction, { embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision) });
+    await openOwnerDm(interaction, { embeds: [renderReleaseNoteDraft(draft)], components: releaseNoteDraftControls(draft.id, draft.revision) });
   },
 };
 
 export const ReleaseNotes = command;
 export const isReleaseNoteButton = (id: string): boolean => id.startsWith("rnotes:");
 export const isReleaseNoteModal = (id: string): boolean => id.startsWith("rnotem:");
-
-export async function notifyWeeklyReleaseDraft(client: Client, draft: { id: string; revision: number; ownerDiscordUserId: string; title: string; body: string; productionSha: string; activationId: string; verifiedAt: Date; verificationEvidence: string; deferredUntil?: Date | null }) {
-  const token = await claimReleaseDraftNotification({ userId: draft.ownerDiscordUserId, draftId: draft.id, revision: draft.revision, now: new Date() });
-  if (!token) return false;
-  try {
-    const owner = await client.users.fetch(draft.ownerDiscordUserId);
-    const dm = await owner.createDM();
-    await dm.send({ content: "Your configured weekly Dusk release note is ready for private review. It is not public until you publish it.", embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision), allowedMentions: { parse: [] } });
-    await finishReleaseDraftNotification({ draftId: draft.id, token, outcome: "sent" });
-    return true;
-  } catch {
-    await finishReleaseDraftNotification({ draftId: draft.id, token, outcome: "unknown" });
-    return false;
-  }
-}
 
 export async function handleReleaseNoteButton(interaction: ButtonInteraction): Promise<void> {
   ownerOnly(interaction.user.id);
@@ -247,7 +210,7 @@ export async function handleReleaseNoteButton(interaction: ButtonInteraction): P
     const draft = await getReleaseDraftForOwner({ userId: interaction.user.id, draftId: rawId });
     if (draft.revision !== revision) throw new ReleaseAnnouncementError("This control is stale. Use /release-notes open for the latest revision.");
     if (action === "preview") {
-      await interaction.reply({ embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision), allowedMentions: { parse: [] } });
+      await interaction.reply({ embeds: [renderReleaseNoteDraft(draft)], components: releaseNoteDraftControls(draft.id, draft.revision), allowedMentions: { parse: [] } });
       return;
     }
     const modal = new ModalBuilder().setCustomId(`rnotem:${action}:${draft.id}:${draft.revision}`).setTitle(action === "edit" ? "Edit release draft" : "Defer release draft");
@@ -298,12 +261,12 @@ export async function handleReleaseNoteModal(interaction: ModalSubmitInteraction
   const revision = Number(rawRevision);
   if (action === "edit") {
     const draft = await editReleaseDraft({ userId: interaction.user.id, draftId: id, expectedRevision: revision, title: interaction.fields.getTextInputValue("title"), body: interaction.fields.getTextInputValue("body") });
-    await interaction.reply({ embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision), allowedMentions: { parse: [] } });
+    await interaction.reply({ embeds: [renderReleaseNoteDraft(draft)], components: releaseNoteDraftControls(draft.id, draft.revision), allowedMentions: { parse: [] } });
     return;
   }
   if (action === "defer") {
     const draft = await deferReleaseDraft({ userId: interaction.user.id, draftId: id, expectedRevision: revision, until: parseDate(interaction.fields.getTextInputValue("until")) });
-    await interaction.reply({ embeds: [renderDraft(draft)], components: controls(draft.id, draft.revision), allowedMentions: { parse: [] } });
+    await interaction.reply({ embeds: [renderReleaseNoteDraft(draft)], components: releaseNoteDraftControls(draft.id, draft.revision), allowedMentions: { parse: [] } });
     return;
   }
   if (action === "adopt") {

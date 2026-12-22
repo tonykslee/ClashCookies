@@ -1,9 +1,8 @@
 import { Client } from "discord.js";
 import { isDuskEarningRuntime } from "./DuskEarningService";
-import { prepareWeeklyReleaseDraft } from "./ReleaseAnnouncementService";
+import { notifyWeeklyReleaseDraft, prepareWeeklyReleaseDraft } from "./ReleaseAnnouncementService";
 import { latestReleaseNoteOccurrence, resolveReleaseNoteWeeklySchedule } from "./ReleaseNoteWeeklySchedule";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
-import { notifyWeeklyReleaseDraft } from "../commands/ReleaseNotes";
 
 export const RELEASE_NOTE_WEEKLY_CHECK_INTERVAL_MS = 60_000;
 let inFlight = false;

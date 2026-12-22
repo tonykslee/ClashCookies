@@ -7,6 +7,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { ChannelType, Client, EmbedBuilder, MessageFlags, NewsChannel } from "discord.js";
 import { prisma } from "../prisma";
+import { releaseNoteDraftControls, renderReleaseNoteDraft, type ReleaseNoteDraftView } from "./ReleaseNotePresentation";
 
 const SHA_RE = /^[a-f0-9]{40}$/i;
 const ACTIVATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -419,6 +420,22 @@ export async function finishReleaseDraftNotification(input: { draftId: string; t
     ownerNotificationStatus: ReleaseNoteOwnerNotificationStatus.SENT, ownerNotifiedAt: new Date(), ownerNotificationToken: null,
   } : { ownerNotificationStatus: ReleaseNoteOwnerNotificationStatus.UNKNOWN },
   });
+}
+
+/** Purpose: claim and privately notify the owner without sending duplicate weekly draft DMs. */
+export async function notifyWeeklyReleaseDraft(client: Client, draft: ReleaseNoteDraftView & { ownerDiscordUserId: string }): Promise<boolean> {
+  const token = await claimReleaseDraftNotification({ userId: draft.ownerDiscordUserId, draftId: draft.id, revision: draft.revision, now: new Date() });
+  if (!token) return false;
+  try {
+    const owner = await client.users.fetch(draft.ownerDiscordUserId);
+    const dm = await owner.createDM();
+    await dm.send({ content: "Your configured weekly Dusk release note is ready for private review. It is not public until you publish it.", embeds: [renderReleaseNoteDraft(draft)], components: releaseNoteDraftControls(draft.id, draft.revision), allowedMentions: { parse: [] } });
+    await finishReleaseDraftNotification({ draftId: draft.id, token, outcome: "sent" });
+    return true;
+  } catch {
+    await finishReleaseDraftNotification({ draftId: draft.id, token, outcome: "unknown" });
+    return false;
+  }
 }
 
 /** Owner-only restart recovery: rotate the attempt token before inspecting or retrying an interrupted operation. */

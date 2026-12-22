@@ -18,7 +18,7 @@ vi.mock("../src/prisma", () => ({ prisma: {
 
 import {
   createReleaseDraft, deferReleaseDraft, deliverReleaseNoteOnce, editReleaseDraft,
-  publishReleaseDraft, ReleaseAnnouncementError,
+  publishReleaseDraft, ReleaseAnnouncementError, notifyWeeklyReleaseDraft,
 } from "../src/services/ReleaseAnnouncementService";
 
 const env = { DUSK_PLATFORM_OWNER_ID: "owner-1", DUSK_RELEASE_ANNOUNCEMENTS_ENABLED: "true" };
@@ -176,4 +176,54 @@ describe("release announcement workflow", () => {
     await expect(recordReleaseActivationSummary({ userId: "owner-1", activationId: "activation-new", productionSha: "a".repeat(40), verifiedAt: new Date(Date.now() - 1000), verificationEvidence: "receipt", summary: "Meaningful feature change" })).rejects.toThrow(/disabled/);
     expect(mocks.summaryCreate).not.toHaveBeenCalled();
   });
+
+  it("claims the weekly notification before privately sending the shared owner draft", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const createDM = vi.fn().mockResolvedValue({ send });
+    const fetch = vi.fn().mockResolvedValue({ createDM });
+    const client = { users: { fetch } } as never;
+    const weeklyDraft = { ...draft, revision: 2, verifiedAt: new Date("2026-12-22T15:00:00Z"), deferredUntil: null };
+
+    await expect(notifyWeeklyReleaseDraft(client, weeklyDraft)).resolves.toBe(true);
+
+    expect(fetch).toHaveBeenCalledWith("owner-1");
+    expect(createDM).toHaveBeenCalledTimes(1);
+    const payload = send.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      content: "Your configured weekly Dusk release note is ready for private review. It is not public until you publish it.",
+      allowedMentions: { parse: [] },
+    });
+    expect(payload.embeds[0].toJSON()).toMatchObject({ title: "A release", description: "Visible changes" });
+    expect(payload.components[0].components.map((component: any) => component.data.custom_id)).toEqual([
+      "rnotes:preview:d1:2", "rnotes:edit:d1:2", "rnotes:defer:d1:2", "rnotes:publish:d1:2",
+    ]);
+    expect(mocks.draftUpdateMany).toHaveBeenCalledTimes(2);
+    const claim = mocks.draftUpdateMany.mock.calls[0][0];
+    expect(claim.where).toMatchObject({ id: "d1", ownerDiscordUserId: "owner-1", revision: 2, ownerNotificationStatus: "PENDING" });
+    expect(claim.data).toMatchObject({ ownerNotificationStatus: "CLAIMED" });
+    expect(mocks.draftUpdateMany.mock.calls[1][0]).toMatchObject({
+      where: { id: "d1", ownerNotificationStatus: "CLAIMED", ownerNotificationToken: claim.data.ownerNotificationToken },
+      data: { ownerNotificationStatus: "SENT" },
+    });
+  });
+
+  it("records an unknown owner notification after a DM send failure", async () => {
+    const send = vi.fn().mockRejectedValue(new Error("DM unavailable"));
+    const client = { users: { fetch: vi.fn().mockResolvedValue({ createDM: vi.fn().mockResolvedValue({ send }) }) } } as never;
+    await expect(notifyWeeklyReleaseDraft(client, { ...draft, revision: 1, verifiedAt: new Date("2026-12-22T15:00:00Z") })).resolves.toBe(false);
+    expect(mocks.draftUpdateMany).toHaveBeenCalledTimes(2);
+    expect(mocks.draftUpdateMany.mock.calls[1][0]).toMatchObject({
+      data: { ownerNotificationStatus: "UNKNOWN" },
+    });
+  });
+
+  it("does not send a weekly owner notification after losing its claim", async () => {
+    mocks.draftUpdateMany.mockResolvedValueOnce({ count: 0 });
+    const fetch = vi.fn();
+    const client = { users: { fetch } } as never;
+    await expect(notifyWeeklyReleaseDraft(client, { ...draft, revision: 1, verifiedAt: new Date("2026-12-22T15:00:00Z") })).resolves.toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(mocks.draftUpdateMany).toHaveBeenCalledTimes(1);
+  });
+
 });
