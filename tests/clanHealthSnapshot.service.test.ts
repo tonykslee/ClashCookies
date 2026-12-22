@@ -782,6 +782,7 @@ describe("ClanHealthSnapshotService", () => {
     );
     expect(prismaMock.clanWarHistory.findMany.mock.calls[0]?.[0]?.take).toBeUndefined();
     expect(compositionMock.readTrackedClanCurrentComposition).toHaveBeenCalledWith({
+      includeLineupSimilarity: true,
       guildId: "guild-1",
       trackedClan: expect.objectContaining({
         tag: "#AAA111",

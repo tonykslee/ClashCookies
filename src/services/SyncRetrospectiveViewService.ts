@@ -1,3 +1,4 @@
+import { formatFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
 import {
   ActionRowBuilder,
   EmbedBuilder,
@@ -52,14 +53,12 @@ function formatClanLine(clan: SyncRetrospectiveClanRow): string {
       : clan.violations.evaluationComplete && clan.violations.total !== null
         ? `${formatMetricNumber(clan.violations.total)} viol`
         : "— viol";
-  const deviation = clan.readiness.deviationScore === null
-    ? "Dev —"
-    : `Dev ${formatMetricNumber(clan.readiness.deviationScore)}`;
+  const similarity = `Similar ${formatFwaLineupSimilarity(clan.readiness.lineupSimilarity ?? null)}`;
   const fillers = clan.fillers.fillerCaptureComplete && clan.fillers.fillerCount !== null
     ? `${formatMetricNumber(clan.fillers.fillerCount)} filler${clan.fillers.fillerCount === 1 ? "" : "s"}`
     : "— fillers";
 
-  return `**${displayName}** — \`${stars} | ${missed} | ${violations} | ${deviation} | ${fillers}\``;
+  return `**${displayName}** — \`${stars} | ${missed} | ${violations} | ${similarity} | ${fillers}\``;
 }
 
 function chunkLines(lines: string[], limit: number): string[][] {
@@ -125,10 +124,8 @@ function buildMetricFields(result: SyncRetrospectiveResult) {
         result.fwaViolations.violationKnownTotal,
         `${result.fwaViolations.coverage.completedFwaEvaluations}/${result.fwaViolations.coverage.fwaWars} finalized`,
       );
-  const deviation = formatCoverageMetric(
-    result.readiness.averageDeviation,
-    `${result.readiness.deviationCoverage.valid}/${result.readiness.deviationCoverage.totalSnapshots} captured`,
-  );
+  const average = result.readiness.averageSimilarityPercent;
+  const similarity = `${average == null ? "n/a" : `${formatMetricNumber(average)}%`} · ${result.readiness.similarityCaptured ?? 0}/${result.readiness.deviationCoverage.totalSnapshots} captured`;
   const fillers = formatCoverageMetric(
     result.fillers.fillerKnownTotal,
     `${result.fillers.fillerCoverage.complete}/${result.fillers.fillerCoverage.totalSnapshots} captured`,
@@ -138,7 +135,7 @@ function buildMetricFields(result: SyncRetrospectiveResult) {
     { name: "Stars", value: stars, inline: true },
     { name: "Missed attacks", value: missed, inline: true },
     { name: "FWA violations", value: fwa, inline: true },
-    { name: "Average deviation", value: deviation, inline: true },
+    { name: "Average similar FWA lineups", value: similarity, inline: true },
     { name: "Fillers", value: fillers, inline: true },
   ];
 }
@@ -474,7 +471,7 @@ function buildReadinessRows(clan: SyncRetrospectiveClanRow): string[] {
   if (!clan.readiness.dataAvailable) return ["Sync-boundary readiness snapshot unavailable."];
   return [
     `Members: ${detailNumber(clan.readiness.memberCount)}`,
-    `Deviation: ${clan.readiness.projectionComplete ? detailNumber(clan.readiness.deviationScore) : UNKNOWN}`,
+    `Similar FWA lineups: ${formatFwaLineupSimilarity(clan.readiness.lineupSimilarity ?? null)}`,
   ];
 }
 

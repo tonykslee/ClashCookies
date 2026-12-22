@@ -52,10 +52,11 @@ export class NativeHeatMapRefPopulationService {
    * Purpose: load the population once per request. Any difference between the retained evidence and what the generation
    * recorded makes the whole population UNKNOWN rather than scoring against a partial or altered one.
    */
-  async loadCurrent(input: { now?: Date } = {}): Promise<NativeReferencePopulationResult> {
+  async loadCurrent(input: { now?: Date; signal?: AbortSignal } = {}): Promise<NativeReferencePopulationResult> {
     const unknown = (reason: string): NativeReferencePopulationResult => ({ status: "UNKNOWN", reason });
     const profileId = NATIVE_REFERENCE_PROFILE_ID;
     const policyVersion = NATIVE_REFERENCE_POLICY_VERSION;
+    input.signal?.throwIfAborted();
     const head = await this.db.nativeHeatMapReferenceHead.findUnique({
       where: { profileId_policyVersion: { profileId, policyVersion } },
     });
@@ -64,6 +65,7 @@ export class NativeHeatMapRefPopulationService {
       return unknown("native_head_profile_policy_mismatch");
     }
     // Generations, their lineage and observations are immutable, so these reads stay consistent with the head read.
+    input.signal?.throwIfAborted();
     const generation = await this.db.nativeHeatMapReferenceGeneration.findUnique({
       where: { generationId: head.generationId },
       include: { bands: true, buckets: true, targets: true, lineage: true },
@@ -71,6 +73,7 @@ export class NativeHeatMapRefPopulationService {
     if (!generation || generation.profileId !== profileId || generation.policyVersion !== policyVersion) {
       return unknown("native_generation_unverified");
     }
+    input.signal?.throwIfAborted();
     const invalid = validatePersistedNativeGeneration(generation);
     if (invalid) return unknown(invalid);
     const interpretation = resolveCompoWeightSchemeByFingerprint(generation.bucketDefinitionFingerprint);
@@ -91,6 +94,7 @@ export class NativeHeatMapRefPopulationService {
     const rosters: CompoReferenceRoster[] = [];
     for (let start = 0; start < selected.length; start += NATIVE_OBSERVATION_DETAIL_BATCH_SIZE) {
       const batch = selected.slice(start, start + NATIVE_OBSERVATION_DETAIL_BATCH_SIZE);
+      input.signal?.throwIfAborted();
       const observations = await this.db.fwaWarMembersObservation.findMany({
         where: { id: { in: batch.map((row) => row.observationId) } },
         select: {
@@ -106,6 +110,7 @@ export class NativeHeatMapRefPopulationService {
       for (const [index, row] of batch.entries()) {
         // Verifying a batch is CPU work; let other events in between small groups of rosters.
         if (index % OBSERVATIONS_PER_STEP === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        input.signal?.throwIfAborted();
         const observation = byId.get(row.observationId);
         // The stored fingerprint only counts if the stored members still produce it.
         if (

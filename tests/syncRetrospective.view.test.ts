@@ -125,7 +125,7 @@ describe("SyncRetrospectiveViewService", () => {
     const embeds = buildSyncRetrospectiveEmbeds(result({
       missedAttacks: { missedAttacksKnownTotal: 0, coverage: { completeClans: 9, warClans: 9 } },
       fwaViolations: { violationKnownTotal: 0, coverage: { completedFwaEvaluations: 9, fwaWars: 9 } },
-      readiness: { averageDeviation: 0, deviationCoverage: { valid: 9, totalSnapshots: 9 } },
+      readiness: { averageDeviation: 19, averageSimilarityPercent: 0, similarityCaptured: 9, deviationCoverage: { valid: 9, totalSnapshots: 9 } },
       fillers: { fillerKnownTotal: 0, fillerCoverage: { complete: 9, totalSnapshots: 9 } },
     }));
     const fields = embeds[0].toJSON().fields ?? [];
@@ -134,7 +134,7 @@ describe("SyncRetrospectiveViewService", () => {
     expect(values.get("Stars")).toBe("947 ★ · 9/9 clans");
     expect(values.get("Missed attacks")).toBe("0 · 9/9 complete");
     expect(values.get("FWA violations")).toBe("0 · 9/9 finalized");
-    expect(values.get("Average deviation")).toBe("0 · 9/9 captured");
+    expect(values.get("Average similar FWA lineups")).toBe("0% · 9/9 captured");
     expect(values.get("Fillers")).toBe("0 · 9/9 captured");
 
     const unknownFields = buildSyncRetrospectiveEmbeds(result({
@@ -148,7 +148,7 @@ describe("SyncRetrospectiveViewService", () => {
     expect(unknownValues.get("Stars")).toBe("— · 0/9 clans");
     expect(unknownValues.get("Missed attacks")).toBe("— · 0/9 complete");
     expect(unknownValues.get("FWA violations")).toBe("N/A · no FWA wars");
-    expect(unknownValues.get("Average deviation")).toBe("— · 0/9 captured");
+    expect(unknownValues.get("Average similar FWA lineups")).toBe("n/a · 0/9 captured");
     expect(unknownValues.get("Fillers")).toBe("— · 0/9 captured");
   });
 
@@ -291,7 +291,7 @@ describe("SyncRetrospectiveViewService", () => {
     expect(values).toContain("**Zulu** `#P2`");
     expect(values).toContain("Violations: 1");
     expect(values).toContain("Members: 49");
-    expect(values).toContain("Deviation: —");
+    expect(values).toContain("Similar FWA lineups: n/a");
     expect(values).toContain("Fillers: 1");
     expect(values).not.toContain("#P1");
     expect(values).not.toContain("Additional historical detail omitted due to Discord message limits.");

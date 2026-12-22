@@ -1,3 +1,4 @@
+import { formatFwaLineupSimilarity, fwaSimilarityPercent } from "../helper/fwaLineupSimilarity";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -582,27 +583,27 @@ export function buildClanHealthTrendsEmbed(
   };
   const formatDate = (date: Date | null): string =>
     date ? `<t:${Math.floor(date.getTime() / 1000)}:d>` : "—";
-  const deviation = report.deviation;
-  const deviationTrend =
-    deviation.change === null || deviation.oldest === null || deviation.latest === null
-      ? "Trend: unavailable"
-      : deviation.direction === "unchanged"
-        ? `${formatNumber(deviation.oldest)} → ${formatNumber(deviation.latest)} • Unchanged`
-        : `${formatNumber(deviation.oldest)} → ${formatNumber(deviation.latest)} • ${deviation.direction === "improved" ? "Improved" : "Worsened"} by ${formatNumber(Math.abs(deviation.change))}`;
+  const similarityValues = [...report.snapshots].reverse().flatMap((snapshot) =>
+    snapshot.lineupSimilarity ? [fwaSimilarityPercent(snapshot.lineupSimilarity)] : [],
+  );
+  const oldest = similarityValues[0];
+  const latest = similarityValues.at(-1);
+  const similarityTrend = oldest === undefined || latest === undefined
+    ? "Trend: unavailable"
+    : `${formatNumber(oldest)}% → ${formatNumber(latest)}% • ${formatSigned(latest - oldest)} pp`;
+  const similarityAverage = similarityValues.length === 0
+    ? null : similarityValues.reduce((sum, value) => sum + value, 0) / similarityValues.length;
   const fillerTrend =
     report.fillers.knownCount === 0
       ? "No complete filler captures in this window."
       : `${formatNumber(report.fillers.knownOldest, 0)} → ${formatNumber(report.fillers.knownLatest, 0)}\nAvg known filler count: **${formatNumber(report.fillers.averageKnown)}**`;
   const recentLines = report.displayedSnapshots.map((snapshot) => {
     const syncLabel = snapshot.syncNumber === null ? "Sync —" : `#${snapshot.syncNumber}`;
-    const deviationLabel =
-      snapshot.projectionComplete && snapshot.deviationScore !== null
-        ? formatNumber(snapshot.deviationScore)
-        : "—";
+    const similarityLabel = formatFwaLineupSimilarity(snapshot.lineupSimilarity ?? null);
     const fillerLabel = snapshot.fillerCaptureComplete
       ? String(snapshot.fillerPlayerTags.length)
       : "—";
-    return `${syncLabel} • ${formatDate(snapshot.syncTime)} • ${formatNumber(snapshot.memberCount, 0)}/50 • Dev ${deviationLabel} • Unresolved ${formatNumber(snapshot.unresolvedWeightCount, 0)} • Fillers ${fillerLabel}`;
+    return `${syncLabel} • ${formatDate(snapshot.syncTime)} • ${formatNumber(snapshot.memberCount, 0)}/50 • Similar ${similarityLabel} • Unresolved ${formatNumber(snapshot.unresolvedWeightCount, 0)} • Fillers ${fillerLabel}`;
   });
   const recentPrefix = report.coverage.total > 10
     ? `Showing latest 10 of ${report.coverage.total} captured sync boundaries.\n`
@@ -620,8 +621,8 @@ export function buildClanHealthTrendsEmbed(
         inline: false,
       },
       {
-        name: "Deviation",
-        value: `${deviationTrend}\nAvg ${formatNumber(deviation.average)} • Best ${formatNumber(deviation.best)} • Worst ${formatNumber(deviation.worst)}\nCoverage: ${deviation.validCount}/${report.coverage.total} complete snapshots${report.algorithmVersions.length > 1 ? `\n⚠️ Multiple algorithm versions: ${report.algorithmVersions.join(", ")}; scores may not be directly comparable.` : ""}`,
+        name: "Similar FWA lineups",
+        value: `${similarityTrend}\nAverage: ${similarityAverage === null ? "n/a" : `${formatNumber(similarityAverage)}%`}\nCoverage: ${similarityValues.length}/${report.coverage.total} captured`,
         inline: false,
       },
       {

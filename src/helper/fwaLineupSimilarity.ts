@@ -2,6 +2,7 @@ import type { CompoActualStateClanContext } from "../services/CompoActualStateSe
 import { buildCompoActualCompletionInput } from "./compoActualCompletionInput";
 import {
   COMPO_SIMILAR_CORE_POLICY,
+  COMPO_SCORING_MIN_REFERENCE_ROSTERS,
   createCompoRosterScorer,
   type CompoReferencePopulation,
 } from "./compoRosterScoring";
@@ -45,4 +46,27 @@ export function formatFwaLineupSimilarity(value: FwaLineupSimilarity | null): st
     ? "<1"
     : value.similarCount < value.referenceCount && whole === 100 ? ">99" : String(whole);
   return `${percent}% (${value.similarCount} of ${value.referenceCount})`;
+}
+
+
+/** Historical values come only from a versioned, validated sync-time capture. */
+export function readCapturedFwaLineupSimilarity(value: unknown): FwaLineupSimilarity | null {
+  if (typeof value !== "string") return null;
+  try {
+    const score = JSON.parse(value)?.fwaLineupSimilarity;
+    if (
+      score?.algorithmVersion !== COMPO_SIMILAR_CORE_POLICY.policyVersion ||
+      !Number.isSafeInteger(score.similarCount) ||
+      !Number.isSafeInteger(score.referenceCount) ||
+      score.similarCount < 0 || score.referenceCount < COMPO_SCORING_MIN_REFERENCE_ROSTERS ||
+      score.similarCount > score.referenceCount
+    ) return null;
+    return score;
+  } catch {
+    return null;
+  }
+}
+
+export function fwaSimilarityPercent(value: FwaLineupSimilarity): number {
+  return value.similarCount * 100 / value.referenceCount;
 }

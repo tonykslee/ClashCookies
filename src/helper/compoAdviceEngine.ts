@@ -107,13 +107,6 @@ export type CompoAdviceSummary = {
   customBandCount: number;
 };
 
-function formatScore(value: number | null): string {
-  if (value === null) {
-    return "n/a";
-  }
-  return Number.isInteger(value) ? `${value}` : value.toFixed(1);
-}
-
 function formatFullWeight(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return "unknown";
@@ -893,7 +886,6 @@ export function buildCompoAdviceContentLines(input: {
   void input.refreshLine;
   lines.push(`Mode: **${input.modeLabel}**`);
   lines.push(`Advice View: **${input.summary.viewLabel}**`);
-  lines.push(`Current Deviation Score: **${formatScore(input.summary.currentScore)}**`);
   lines.push(`Target Band: **${input.summary.targetBandLabel}**`);
   lines.push(`Resolved roster weight: ${formatFullWeight(input.summary.resolvedRosterWeight)}`);
   if (
@@ -967,7 +959,6 @@ export function buildCompoAdviceContentLines(input: {
           : "projected total"
     }`,
   );
-  lines.push(`Deviation Score: **${formatScore(input.summary.resultingScore)}**`);
   const adjacent = getAdjacentHeatMapRefs({
     heatMapRefs: input.summary.heatMapRefs,
     selectedHeatMapRef: input.summary.targetHeatMapRef,
