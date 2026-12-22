@@ -2711,7 +2711,14 @@ describe("/fwa match SKIP status", () => {
     prismaMock.trackedMessage.findFirst.mockResolvedValue(null);
   });
 
-  async function renderNotInWar(skippedTags: string[], storedMatchType: string) {
+  async function renderNotInWar(
+    skippedTags: string[],
+    storedMatchType: string,
+    pointsPage = "<main>Point Balance: 100</main>",
+  ) {
+    // The pre-war card reads the points page directly; keep it off the network.
+    clearPointsSnapshotCachesForTest();
+    vi.spyOn(axios, "get").mockResolvedValue({ status: 200, data: pointsPage } as any);
     prismaMock.currentWar.findMany.mockResolvedValue([
       { clanTag: "#HOME", state: "notInWar", matchType: storedMatchType, inferredMatchType: false },
     ]);
@@ -2720,7 +2727,10 @@ describe("/fwa match SKIP status", () => {
       clanTags: new Set(skippedTags),
     });
     const result = await buildTrackedMatchOverviewForTest(
-      { getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar" }) } as any,
+      {
+        getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar" }),
+        getClan: vi.fn().mockResolvedValue({ members: Array.from({ length: 48 }, () => ({})) }),
+      } as any,
       102,
       "guild-1",
       undefined,
@@ -2730,6 +2740,24 @@ describe("/fwa match SKIP status", () => {
     expect(skipSpy).toHaveBeenCalledWith("guild-1", ["#HOME"]);
     return result.singleViews.HOME;
   }
+
+  it("renders a notInWar clan as pre-war, not as battle day", async () => {
+    const view = await renderNotInWar([], "FWA");
+    const description = view.embed.toJSON().description;
+
+    expect(description).toContain("War State: **no war**");
+    expect(description).toContain("Members: **48/50**");
+    expect(description).toContain("Clan points: **100**");
+    expect(description).not.toContain("No active war opponent");
+  });
+
+  it("makes no points-sync claim when there is nothing to compare", async () => {
+    const view = await renderNotInWar([], "FWA", "<main></main>");
+    const description = view.embed.toJSON().description;
+
+    expect(description).toContain("Clan points: **unknown**");
+    expect(description).not.toContain("sync with points site");
+  });
 
   it("takes SKIP and its Undo binding from the sync's history record", async () => {
     const view = await renderNotInWar(["HOME"], "FWA");
