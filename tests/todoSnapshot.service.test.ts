@@ -539,6 +539,21 @@ describe("TodoSnapshotService", () => {
   it("does not refresh lastUpdatedAt when rebuilding only from persisted evidence", async () => {
     useNoPersistedSnapshotEvidence();
     const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#PQL0289",
+        playerName: "Alpha",
+        sourceSyncedAt: new Date("2026-04-01T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#PQL0289",
+        state: "inWar",
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
     prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
       buildSnapshotRow({
         playerTag: "#PYLQ0289",
@@ -555,15 +570,15 @@ describe("TodoSnapshotService", () => {
     expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(observedAt);
   });
 
-  it("uses a trustworthy persisted source timestamp for a first snapshot", async () => {
+  it("does not treat a persisted FWA feed sync timestamp as observation freshness", async () => {
     useNoPersistedSnapshotEvidence();
-    const sourceObservedAt = new Date("2026-03-26T00:00:00.000Z");
+    const feedSyncedAt = new Date("2026-03-26T00:00:00.000Z");
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
       {
         playerTag: "#PYLQ0289",
         clanTag: "#PQL0289",
         playerName: "Alpha",
-        sourceSyncedAt: sourceObservedAt,
+        sourceSyncedAt: feedSyncedAt,
       },
     ]);
 
@@ -573,11 +588,26 @@ describe("TodoSnapshotService", () => {
     });
 
     const call = prismaMock.todoPlayerSnapshot.upsert.mock.calls[0]?.[0] as any;
-    expect(call.create.lastUpdatedAt).toEqual(sourceObservedAt);
+    expect(call.create.lastUpdatedAt).toEqual(new Date(0));
   });
 
   it("marks a first snapshot unknown when no source has an observation timestamp", async () => {
     useNoPersistedSnapshotEvidence();
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#PQL0289",
+        playerName: "Alpha",
+        sourceSyncedAt: new Date("2026-04-01T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#PQL0289",
+        state: "inWar",
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
 
     await todoSnapshotService.refreshSnapshotsForPlayerTags({
       playerTags: ["#PYLQ0289"],

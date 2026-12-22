@@ -2791,14 +2791,6 @@ export class TodoSnapshotService {
       });
 
       const playerCurrentEvidenceAt = playerCurrentByTag.get(playerTag)?.lastFetchedAt ?? null;
-      const membershipEvidenceAt =
-        membershipContext.source === "fwa_member"
-          ? latestClanMember?.sourceSyncedAt ?? null
-          : membershipContext.source === "existing"
-            ? existing?.clanMembershipObservedAt ?? null
-            : null;
-      const resolvedWarEvidenceClanTag =
-        normalizeClanTag(finalWarState.warClanTag ?? "") || normalizeClanTag(resolvedClanTag ?? "");
       const resolvedCwlEvidenceClanTag = normalizeClanTag(finalResolvedCwlClanTag ?? "");
       const signalStateFreshnessMs = extractSignalStateFreshnessMsFromState(
         settingValueByKey.get(signalStateKeyByTag.get(playerTag) ?? ""),
@@ -2807,10 +2799,7 @@ export class TodoSnapshotService {
         existing?.lastUpdatedAt,
         observedFreshnessAt,
         existing?.clanMembershipObservedAt,
-        membershipEvidenceAt,
-        latestClanMember?.sourceSyncedAt,
         playerCurrentEvidenceAt,
-        currentWarByClanTag.get(resolvedWarEvidenceClanTag)?.updatedAt,
         finalWarState.warSourceUpdatedAt,
         currentCwlRoundByClanTag.get(resolvedCwlEvidenceClanTag)?.sourceUpdatedAt,
         raidSnapshotData.raidSourceUpdatedAt,
