@@ -2314,7 +2314,7 @@ describe("War outage recovery reconciliation", () => {
     return deleteSpy;
   }
 
-  it("suppresses prep-day outage recovery identity shifts and updates active row in place", async () => {
+  it("preserves prep-day outage recovery war identity while applying timestamp shifts in place", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-03-11T08:00:00.000Z"));
     const shiftedWar = {
@@ -2336,6 +2336,7 @@ describe("War outage recovery reconciliation", () => {
     const snapshots = [
       { war: null, observation: { kind: "failure" as const, statusCode: 503 } },
       { war: null, observation: { kind: "failure" as const, statusCode: 500 } },
+      { war: shiftedWar, observation: { kind: "success" as const } },
       { war: shiftedWar, observation: { kind: "success" as const } },
     ];
     const { service, sub, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
@@ -2364,16 +2365,30 @@ describe("War outage recovery reconciliation", () => {
       previousSync: 12,
       activeSync: 11,
     });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 13,
+      activeSync: 11,
+    });
 
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(allocateSpy).not.toHaveBeenCalled();
     expect(
       ensureSpy.mock.calls.some((call) => call?.[0]?.preserveExistingWarId === true),
     ).toBe(true);
-    // Failed cycles write nothing, and finalization rejects the shifted start.
-    expect(updateSpy).not.toHaveBeenCalled();
+    // Failed cycles write nothing; positive same-war recovery applies the
+    // shifted timestamps while retaining its physical war id and sync.
+    expect(updateSpy).toHaveBeenCalled();
+    expect(
+      updateSpy.mock.calls.some(
+        (call) =>
+          call[0]?.data?.startTime?.toISOString() === "2026-03-12T02:00:00.000Z" &&
+          call[0]?.data?.endTime?.toISOString() === "2026-03-13T02:00:00.000Z" &&
+          call[0]?.data?.warId === 1001 &&
+          call[0]?.data?.syncNumber === 11,
+      ),
+    ).toBe(true);
     expect(sub.warId).toBe(1001);
-    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T00:00:00.000Z");
+    expect(sub.syncNumber).toBe(11);
   });
 
   it("suppresses battle-day outage recovery identity shifts without duplicate battle_day emit", async () => {
@@ -2430,6 +2445,58 @@ describe("War outage recovery reconciliation", () => {
       ensureSpy.mock.calls.some((call) => call?.[0]?.preserveExistingWarId === true),
     ).toBe(true);
     expect(sub.warId).toBe(1001);
+  });
+
+  it("leaves outage timestamp shifts with missing opponent identity unresolved", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-11T08:00:00.000Z"));
+    const shiftedWar = {
+      state: "preparation",
+      clan: { tag: "#AAA111", name: "Alpha", stars: 0, attacks: 0, destructionPercentage: 0 },
+      opponent: { name: "Unknown", stars: 0, attacks: 0, destructionPercentage: 0 },
+      preparationStartTime: "20260311T020000.000Z",
+      startTime: "20260312T020000.000Z",
+      endTime: "20260313T020000.000Z",
+      teamSize: 50,
+      attacksPerMember: 2,
+    };
+    const { service, sub, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
+      buildOutageRecoveryService({
+        subOverrides: {
+          state: "preparation",
+          warId: 1001,
+          syncNumber: 11,
+          syncNum: 11,
+          startTime: new Date("2026-03-12T00:00:00.000Z"),
+          endTime: new Date("2026-03-13T00:00:00.000Z"),
+          prepStartTime: new Date("2026-03-11T00:00:00.000Z"),
+        },
+        snapshots: [
+          { war: null, observation: { kind: "failure", statusCode: 503 } },
+          { war: null, observation: { kind: "failure", statusCode: 500 } },
+          { war: shiftedWar, observation: { kind: "success" } },
+        ],
+      });
+
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 10,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 11,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 12,
+      activeSync: 11,
+    });
+
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(ensureSpy).not.toHaveBeenCalled();
+    expect(allocateSpy).not.toHaveBeenCalled();
+    expect(sub.warId).toBe(1001);
+    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T00:00:00.000Z");
   });
 
   it("skips archive recovery without matching old attack rows and continues new-war processing", async () => {

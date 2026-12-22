@@ -2177,6 +2177,8 @@ function isWarPhaseExpectedActive(input: {
 function shouldPreserveWarIdentityDuringOutageRecovery(input: {
   previousState: WarState;
   candidateState: WarState;
+  previousOpponentTag: string | null;
+  observedOpponentTag: string | null;
   previousWarStartTime: Date | null;
   previousWarEndTime: Date | null;
   warIdentityChanged: boolean;
@@ -2191,6 +2193,10 @@ function shouldPreserveWarIdentityDuringOutageRecovery(input: {
   if (!input.eventDerivedFromIdentityShift) return false;
   if (!isActiveWarState(input.previousState)) return false;
   if (!isActiveWarState(input.candidateState)) return false;
+  if (input.candidateState !== input.previousState) return false;
+  const previousOpponentTag = normalizeTag(input.previousOpponentTag);
+  const observedOpponentTag = normalizeTag(input.observedOpponentTag);
+  if (!previousOpponentTag || previousOpponentTag !== observedOpponentTag) return false;
 
   return isWarPhaseExpectedActive({
     state: input.previousState,
@@ -5034,10 +5040,12 @@ export class WarEventLogService {
       }
     }
     let effectiveWarIdentityChanged = warIdentityChanged;
-    if (
+    const preserveWarIdentityDuringOutageRecovery =
       shouldPreserveWarIdentityDuringOutageRecovery({
         previousState: prevState,
         candidateState,
+        previousOpponentTag: sub.opponentTag ?? null,
+        observedOpponentTag: war?.opponent?.tag ?? null,
         previousWarStartTime: sub.startTime ?? null,
         previousWarEndTime: sub.endTime ?? null,
         warIdentityChanged,
@@ -5045,8 +5053,20 @@ export class WarEventLogService {
         warFetchFailed: false,
         maintenanceSuspected: outageState.suspected,
         now: pollNow,
-      })
+      });
+    if (
+      outageState.suspected &&
+      eventDerivedFromIdentityShift &&
+      prevState === candidateState &&
+      isActiveWarState(prevState) &&
+      !normalizeTag(war?.opponent?.tag ?? null)
     ) {
+      // A timestamp-only identity change without the opponent's tag cannot
+      // prove either same-war recovery or a genuine rollover. Keep the
+      // persisted identity and leave reconciliation for a later poll.
+      return false;
+    }
+    if (preserveWarIdentityDuringOutageRecovery) {
       effectiveWarIdentityChanged = false;
       eventType = null;
       currentState = prevState;
@@ -5584,6 +5604,7 @@ export class WarEventLogService {
       };
       previousState: WarState;
       intendedState: WarState;
+      allowOutageRecoveryStartShift?: boolean;
     }): CurrentWarFinalizationClassification => {
       if (!input.snapshot) return "missing";
       if (input.snapshot.warId !== input.expectedPhysicalIdentity.warId) {
@@ -5597,8 +5618,9 @@ export class WarEventLogService {
         return "stale_physical_identity";
       }
       if (
+        !input.allowOutageRecoveryStartShift &&
         input.snapshot.startTime?.getTime() !==
-        input.expectedPhysicalIdentity.startTime?.getTime()
+          input.expectedPhysicalIdentity.startTime?.getTime()
       ) {
         return "stale_physical_identity";
       }
@@ -5990,6 +6012,8 @@ export class WarEventLogService {
         expectedPhysicalIdentity: expectedFinalizationIdentity,
         previousState: prevState,
         intendedState: currentState,
+        allowOutageRecoveryStartShift:
+          preserveWarIdentityDuringOutageRecovery,
       });
     if (
       currentWarBeforeFinalizeClassification === "missing" ||
@@ -6048,6 +6072,8 @@ export class WarEventLogService {
           expectedPhysicalIdentity: expectedFinalizationIdentity,
           previousState: prevState,
           intendedState: currentState,
+          allowOutageRecoveryStartShift:
+            preserveWarIdentityDuringOutageRecovery,
         });
       if (currentWarAfterFinalizeClassification !== "already_finalized_same_identity") {
         const finalizeLossReason =
