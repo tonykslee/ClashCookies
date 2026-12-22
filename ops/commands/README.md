@@ -15,7 +15,7 @@ The generator starts from the current registered command set and explicitly excl
 
 ## Route handoff
 
-The files are deliberately separate from `ops/legal-pages/index.html` and `ops/ingress/Caddyfile`. A merger/operator can map the exact public path `/commands` and its static assets `/commands/app.js`, `/commands/styles.css`, `/commands/catalog.json`, and `/commands/reviewed-screenshots.json` to this directory. Route `/commands` to `index.html` and `/commands/*` to the matching file under `/srv/dusk-commands`; do not add a catch-all or change the existing `/docs` API Docs route. The route is not active in this change. Copy/sync this directory to that root only as part of a separately reviewed routing handoff.
+The files are deliberately separate from `ops/legal-pages/index.html` and `ops/ingress/Caddyfile`. A merger/operator can map the exact public path `/commands` and its static assets `/commands/app.js`, `/commands/styles.css`, `/commands/catalog.json`, `/commands/reviewed-screenshots.json`, and `/commands/favicon.svg` to this directory. Route `/commands` to `index.html` and `/commands/*` to the matching file under `/srv/dusk-commands`; do not add a catch-all or change the existing `/docs` API Docs route. The route is not active in this change. Copy/sync this directory to that root only as part of a separately reviewed routing handoff.
 
 ## Screenshots
 

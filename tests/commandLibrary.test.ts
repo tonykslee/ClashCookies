@@ -59,7 +59,7 @@ describe("static command library", () => {
 
   it("keeps the static route assets present and only displays explicitly curated fixture screenshots", () => {
     const directory = resolve(root, "ops/commands");
-    for (const asset of ["index.html", "app.js", "styles.css", "catalog.json", "reviewed-screenshots.json"]) {
+    for (const asset of ["index.html", "app.js", "styles.css", "catalog.json", "reviewed-screenshots.json", "favicon.svg"]) {
       expect(existsSync(resolve(directory, asset))).toBe(true);
     }
     const registry = JSON.parse(readFileSync(resolve(directory, "reviewed-screenshots.json"), "utf8")) as {
