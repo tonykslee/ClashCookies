@@ -551,7 +551,7 @@ describe("CompoAdviceEngine", () => {
       } as any,
     });
 
-    expect(lines).toContain("Current Deviation Score: **32.5**");
+    expect(lines.join("\n")).not.toMatch(/deviation/i);
     expect(lines).toContain(
       "Displayed missing weights: 2 [FWA Stats](https://fwastats.com/Clan/AAA111/Weight)",
     );
@@ -563,7 +563,6 @@ describe("CompoAdviceEngine", () => {
     expect(lines).toContain("Missing-to-50 fills: 1");
     expect(lines).toContain("Band midpoint: +0");
     expect(lines).toContain("Target band source: projected total");
-    expect(lines).toContain("Deviation Score: **12.5**");
     expect(lines).toContain("Lower band: **0 - 999,999**");
     expect(lines).toContain("Higher band: **2,000,001 - 3,000,000**");
     expect(lines.join("\n")).not.toMatch(/matchrate/i);

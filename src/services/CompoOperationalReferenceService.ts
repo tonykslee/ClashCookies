@@ -38,6 +38,7 @@ export type CompoOperationalReference =
     };
 
 type Deps = {
+  signal?: AbortSignal;
   settings?: Pick<SettingsService, "get" | "set">;
   populations?: Pick<NativeHeatMapRefPopulationService, "loadCurrent">;
   now?: () => Date;
@@ -63,6 +64,7 @@ export class CompoOperationalReferenceService {
       if ((await this.getActivation()) !== "enabled") return unavailable("not_activated");
       return this.report(await this.evaluate());
     } catch (error) {
+      if (this.deps.signal?.aborted) return unavailable("reference_load_cancelled");
       logDozzle("error", `[compo-reference] status=UNAVAILABLE reason=reference_load_failed error=${formatError(error)}`);
       return unavailable("reference_load_failed");
     }
@@ -71,7 +73,7 @@ export class CompoOperationalReferenceService {
   /** Purpose: the same checks without the switch, so an operator can see readiness before enabling. */
   async evaluate(): Promise<CompoOperationalReference> {
     const now = this.deps.now?.() ?? new Date();
-    const loaded = await (this.deps.populations ?? new NativeHeatMapRefPopulationService()).loadCurrent({ now });
+    const loaded = await (this.deps.populations ?? new NativeHeatMapRefPopulationService()).loadCurrent({ now, signal: this.deps.signal });
     if (loaded.status !== "AVAILABLE") return unavailable(loaded.reason);
     const population = loaded.population;
 
