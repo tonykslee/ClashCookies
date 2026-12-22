@@ -2,6 +2,8 @@
 scripts/verify_fresh_bootstrap.py."""
 
 import hashlib
+import json
+import re
 import sys
 import tempfile
 import unittest
@@ -51,15 +53,39 @@ class FreshBootstrapTests(unittest.TestCase):
         with self.assertRaises(fresh.BootstrapRefused):
             fresh.check_identity("production", "production|command line")
 
-    def test_acceptance_fails_on_missing_objects_and_passes_only_on_an_empty_diff(self):
-        self.assertEqual(verify.acceptance_findings("-- This is an empty migration.\n"), [])
+    def test_acceptance_fails_on_missing_objects_and_passes_only_on_a_classified_diff(self):
+        self.assertEqual(verify.acceptance_findings("-- This is an empty migration.\n", {}), [])
         drift = ('ALTER TABLE "A" DROP CONSTRAINT "kept_fkey";\nCREATE TABLE "T" ("id" TEXT);\n'
                  'CREATE INDEX "T_idx" ON "T"("id");\nCREATE UNIQUE INDEX "A_key" ON "A"("id");\n'
                  'ALTER TABLE "A" ADD CONSTRAINT "kept_fkey" FOREIGN KEY ("x") REFERENCES "B"("y");\n'
                  'ALTER TABLE "A" ADD CONSTRAINT "new_fkey" FOREIGN KEY ("z") REFERENCES "B"("y");\n')
-        self.assertEqual(verify.acceptance_findings(drift)[:3],
+        everything = {statement: "historical_discrepancy" for statement in verify.drift_statements(drift)}
+        # Classifying a statement never excuses a missing object.
+        self.assertEqual(verify.acceptance_findings(drift, everything),
                          ["missing table: T", "missing foreign key: new_fkey", "missing index: A_key"])
 
+    def test_new_or_stale_drift_is_a_finding(self):
+        rename = 'ALTER INDEX "old" RENAME TO "new";'
+        self.assertEqual(verify.acceptance_findings(rename, {}), [f"unclassified drift: {rename.rstrip(';')}"])
+        self.assertEqual(verify.acceptance_findings(rename, {rename.rstrip(";"): "historical_discrepancy"}), [])
+        stale = verify.acceptance_findings("-- empty\n", {rename.rstrip(";"): "historical_discrepancy"})
+        self.assertTrue(stale[0].startswith("stale classification"))
+
+    def test_classification_manifest_is_well_formed_and_holds_no_missing_object(self):
+        classes = json.loads(verify.CLASSIFICATION.read_text("utf-8"))["classes"]
+        self.assertEqual(set(classes), {*verify.ACCEPTED_CLASSES, verify.DEFERRED_CLASS})
+        mapping = verify.load_classification()  # raises when a statement is classified twice
+        self.assertEqual(len(mapping), sum(len(v) for v in classes.values()))
+        self.assertEqual(verify.acceptance_findings("\n".join(s + ";" for s in mapping), mapping), [])
+        self.assertTrue(all(not re.match(r"(CREATE TABLE|CREATE (UNIQUE )?INDEX)", s) for s in mapping))
+
+    def test_repair_migration_is_guarded(self):
+        sql = (self.prisma / "migrations" / verify.REPAIR / "migration.sql").read_text("utf-8")
+        for name in (*verify.REPAIR_INDEXES, verify.REPAIR_FK):
+            self.assertIn(name, sql)
+        self.assertRegex(sql, r"RAISE EXCEPTION")
+        self.assertNotRegex(sql, r"(?i)\b(DROP|TRUNCATE)\b|DELETE\s+FROM|UPDATE\s+\"|INSERT\s+INTO")  # never rewrites or removes data
+        self.assertNotRegex(sql, r"(?i)(TABLE|INDEX)\s+IF NOT EXISTS")  # a same-named object of another shape must fail, not be skipped
 
 if __name__ == "__main__":
     unittest.main()

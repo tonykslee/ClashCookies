@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Real-PostgreSQL verification of scripts/fresh_bootstrap.py (#2216).
+"""Real-PostgreSQL verification of scripts/fresh_bootstrap.py and the #2216 forward repair.
 
 Two results are reported separately:
   MECHANICS   the staged replay runs the committed files safely. A failure exits 1.
-  ACCEPTANCE  the resulting schema matches prisma/schema.prisma. Known gaps make this FAILED; it is
-              reported, and only gates the exit code with --require-acceptance (exit 2).
+  ACCEPTANCE  the migrated schema has no missing object and its remaining drift from prisma/schema.prisma is
+              exactly the reviewed manifest. Anything else is FAILED; --require-acceptance makes that exit 2.
 
 The server must be freshly provisioned and disposable, started with cluster_name=cc-disposable-<32 hex>,
 logging_collector=on, log_destination=csvlog, log_rotation_age=0 and log_rotation_size=0. The URL must
@@ -345,18 +345,185 @@ def verify_populated(server: Server, prisma_dir: Path) -> None:
     check("the database rejects a second current owner for a clan", error and "CwlEventClan_current_clan_key" in error)
 
 
-def acceptance_findings(drift: str) -> list[str]:
-    """Summarize a `prisma migrate diff` script (database to schema.prisma). Any statement at all is a finding."""
+REPAIR = "20261222230000_repair_missing_schema_objects_2216"
+REPAIR_INDEXES = ["ClanNotifyConfig_guildId_idx", "ClanNotifyConfig_guildId_clanTag_key",
+                  "DuskLedgerEntry_walletId_sourceEventType_sourceEventId_bene_idx",
+                  "DuskLedgerReversalResolution_resolutionEntryId_guildId_wall_key", "DuskLedgerSourceEvent_createdAt_idx"]
+REPAIR_FK = "HomeAwaySyncAlertDelivery_alertScheduleId_fkey"
+WALLET = "00000000-0000-0000-0000-000000000001"
+ACTOR = "00000000-0000-0000-0000-000000000009"
+# Synthetic rows. Foreign keys are bypassed for the ledger rows only (session_replication_role): this checks that
+# index creation keeps rows, not ledger integrity.
+REPAIR_SEED = f"""
+INSERT INTO "HomeAwaySyncAlertSchedule" (id, "guildId", "scheduledSyncPostId", "syncTime", "fireAt", "updatedAt")
+  VALUES ('s1', 'g1', 'p1', '2026-12-01', '2026-12-01', now()), ('s2', 'g1', 'p2', '2026-12-02', '2026-12-02', now());
+INSERT INTO "HomeAwaySyncAlertDelivery" (id, "alertScheduleId", "guildId", "discordUserId", "messageContent", "updatedAt")
+  VALUES ('d1', 's1', 'g1', 'u1', 'm', now()), ('d2', 's1', 'g1', 'u2', 'm', now()), ('d3', 's2', 'g1', 'u1', 'm', now());
+SET session_replication_role = replica;
+INSERT INTO "DuskLedgerSourceEvent" (id, "sourceEventType", "sourceEventId", "beneficiaryMode", "responsibleGuildId")
+  VALUES ('e1', 'T', 'x1', 'SINGLE_RECIPIENT', 'g1'), ('e2', 'T', 'x2', 'SINGLE_RECIPIENT', 'g1');
+INSERT INTO "DuskLedgerReversalResolution" (id, "reversalRequestId", "resolutionEntryId", "resolutionType", reason, "guildId", "walletId", "actorIdentityId")
+  VALUES ('r1', 'q1', 'en1', 'APPLIED', 'x', 'g1', '{WALLET}', '{ACTOR}'),
+         ('r2', 'q2', 'en2', 'APPLIED', 'x', 'g1', '{WALLET}', '{ACTOR}');
+"""
+REPAIR_TABLES = ["HomeAwaySyncAlertSchedule", "HomeAwaySyncAlertDelivery", "DuskLedgerSourceEvent", "DuskLedgerReversalResolution"]
+REPAIR_EXISTING = f"""
+CREATE TABLE "ClanNotifyConfig" ("clanTag" TEXT NOT NULL, "guildId" TEXT NOT NULL, "channelId" TEXT NOT NULL, "roleId" TEXT,
+  "pingEnabled" BOOLEAN NOT NULL DEFAULT true, "embedEnabled" BOOLEAN NOT NULL DEFAULT true,
+  "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL);
+CREATE INDEX "ClanNotifyConfig_guildId_idx" ON "ClanNotifyConfig"("guildId");
+CREATE UNIQUE INDEX "ClanNotifyConfig_guildId_clanTag_key" ON "ClanNotifyConfig"("guildId", "clanTag");
+CREATE INDEX "DuskLedgerEntry_walletId_sourceEventType_sourceEventId_bene_idx" ON "DuskLedgerEntry"("walletId", "sourceEventType", "sourceEventId", "beneficiaryIdentityId");
+CREATE UNIQUE INDEX "DuskLedgerReversalResolution_resolutionEntryId_guildId_wall_key" ON "DuskLedgerReversalResolution"("resolutionEntryId", "guildId", "walletId");
+CREATE INDEX "DuskLedgerSourceEvent_createdAt_idx" ON "DuskLedgerSourceEvent"("createdAt");
+ALTER TABLE "HomeAwaySyncAlertDelivery" ADD CONSTRAINT "{REPAIR_FK}" FOREIGN KEY ("alertScheduleId") REFERENCES "HomeAwaySyncAlertSchedule"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+"""
+ORPHAN = ('INSERT INTO "HomeAwaySyncAlertDelivery" (id, "alertScheduleId", "guildId", "discordUserId", "messageContent", "updatedAt") '
+          "VALUES ('{id}', 'gone', 'g1', 'u-{id}', 'm', now());")
+
+
+def repair_objects(url: str) -> dict:
+    """Existence, identity (oid) and validity of the repaired objects."""
+    names = ",".join("'" + n + "'" for n in REPAIR_INDEXES)
+    return json.loads(fresh.psql(url, f"""SELECT json_build_object(
+      'table', (SELECT oid::int FROM pg_class WHERE oid = to_regclass('public."ClanNotifyConfig"')),
+      'indexes', COALESCE((SELECT json_object_agg(c.relname, c.oid::int) FROM pg_class c
+                            WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY (ARRAY[{names}])), '{{}}'::json),
+      'fk', (SELECT json_build_object('oid', oid::int, 'validated', convalidated) FROM pg_constraint WHERE conname = '{REPAIR_FK}'));"""))
+
+
+def before_repair(server: Server, prisma_dir: Path, name: str, prepare: str = "") -> str:
+    """A database holding the committed chain without the repair, plus `prepare`."""
+    before = prisma_dir.parent / f"before-{name}"
+    shutil.copytree(prisma_dir, before)
+    shutil.rmtree(before / "migrations" / REPAIR)
+    url = server.create(name)
+    server.bootstrap(name, before)
+    if prepare:
+        fresh.psql(url, prepare)
+    return url
+
+
+def verify_repair(server: Server, prisma_dir: Path) -> None:
+    print(f"\n== Forward repair {REPAIR}")
+    repair_sql = (prisma_dir / "migrations" / REPAIR / "migration.sql").read_text("utf-8")
+    with tempfile.TemporaryDirectory() as temporary:
+        work = Path(temporary)
+
+        # Control: without the repair the objects are absent (this is the defect).
+        url = before_repair(server, prisma_dir, "repair_without", REPAIR_SEED)
+        absent = repair_objects(url)
+        check("control: without the repair the table, indexes and foreign key are absent",
+              absent["table"] is None and not absent["indexes"] and absent["fk"] is None)
+
+        # Retained data: upgrade this database with the real `migrate deploy`.
+        rows = {t: rows_of(url, t) for t in REPAIR_TABLES}
+        check("seeded rows exist before the upgrade", all(rows.values()), ",".join(f"{t}={len(r)}" for t, r in rows.items()))
+        fresh.deploy(url, prisma_dir, work)
+        state = repair_objects(url)
+        check("after the upgrade the table, five indexes and the validated foreign key exist",
+              state["table"] and sorted(state["indexes"]) == sorted(REPAIR_INDEXES) and state["fk"] and state["fk"]["validated"])
+        recorded = [h for h in history(url) if h["name"] == REPAIR]
+        check("history records the repair once, finished", len(recorded) == 1 and recorded[0]["finished"] and not recorded[0]["rolled_back"])
+        check("every seeded row is unchanged", {t: rows_of(url, t) for t in REPAIR_TABLES} == rows)
+        catalog = fingerprint(url)
+        fresh.psql(url, repair_sql)
+        check("running the repair SQL again changes nothing", fingerprint(url) == catalog and repair_objects(url) == state)
+        check("repeat migrate deploy is a no-op", "No pending migrations" in fresh.deploy(url, prisma_dir, work))
+        refused = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(url, ORPHAN.format(id="dx")))
+        check("a delivery for a missing schedule is rejected", refused and REPAIR_FK in refused)
+        fresh.psql(url, "DELETE FROM \"HomeAwaySyncAlertSchedule\" WHERE id = 's1';")
+        check("deleting a schedule cascades to its deliveries",
+              fresh.psql(url, 'SELECT string_agg(id, \',\' ORDER BY id) FROM "HomeAwaySyncAlertDelivery";') == "d3")
+
+        # A database that already has the objects (created outside the chain): same objects afterwards.
+        url = before_repair(server, prisma_dir, "repair_existing", REPAIR_SEED + REPAIR_EXISTING)
+        existing = repair_objects(url)
+        catalog = fingerprint(url)
+        error = expect_error(fresh.BootstrapFailed, lambda: fresh.deploy(url, prisma_dir, work))
+        check("objects that already exist with the expected definitions are accepted", error is None, error or "")
+        check("they are left untouched (same objects, same catalog)", repair_objects(url) == existing and fingerprint(url) == catalog)
+
+        # Orphans: kept, the foreign key stays NOT VALID, new orphans are refused.
+        url = before_repair(server, prisma_dir, "repair_orphan", REPAIR_SEED + ORPHAN.format(id="o1"))
+        error = expect_error(fresh.BootstrapFailed, lambda: fresh.deploy(url, prisma_dir, work))
+        state = repair_objects(url)
+        check("orphaned deliveries do not block the repair", error is None, error or "")
+        check("the orphan row is kept and the foreign key is NOT VALID",
+              bool(state["fk"]) and state["fk"]["validated"] is False and
+              fresh.psql(url, 'SELECT count(*) FROM "HomeAwaySyncAlertDelivery" WHERE id = \'o1\';') == "1")
+        refused = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(url, ORPHAN.format(id="o2")))
+        check("a new orphan is still refused", refused and REPAIR_FK in refused)
+
+        # Negative controls: each must fail, say why, and leave the database and history unchanged. (Duplicates cannot
+        # block the new unique index: DuskLedgerReversalResolution.resolutionEntryId is already unique on its own.)
+        guild_text_clan = REPAIR_EXISTING.split("CREATE INDEX")[0].replace('"guildId" TEXT', '"guildId" VARCHAR(10)')
+        negatives = {
+            "different columns": (guild_text_clan, "unexpected columns"),
+            "same-named index with another definition": ('CREATE INDEX "DuskLedgerSourceEvent_createdAt_idx" ON "DuskLedgerSourceEvent"("responsibleGuildId");',
+                                                         "different definition"),
+            "foreign key with another rule": (f'ALTER TABLE "HomeAwaySyncAlertDelivery" ADD CONSTRAINT "{REPAIR_FK}" FOREIGN KEY ("alertScheduleId") '
+                                              'REFERENCES "HomeAwaySyncAlertSchedule"("id") ON DELETE RESTRICT;', "different definition"),
+        }
+        for label, (prepare, expected) in negatives.items():
+            name = "repair_neg_" + re.sub(r"\W+", "_", label)
+            url = before_repair(server, prisma_dir, name, prepare)
+            catalog, applied = fingerprint(url), history(url)
+            error = expect_error(fresh.BootstrapFailed, lambda: fresh.deploy(url, prisma_dir, work))
+            check(f"negative control ({label}): the repair fails with its reason", bool(error) and expected in error, (error or "")[-200:])
+            check(f"negative control ({label}): the whole repair rolled back", fingerprint(url) == catalog)
+            check(f"negative control ({label}): it is not recorded as applied",
+                  not [h for h in history(url) if h["name"] == REPAIR and h["finished"]] and
+                  [h["name"] for h in history(url) if h["finished"]] == [h["name"] for h in applied if h["finished"]])
+
+
+CLASSIFICATION = FIXTURES / "fresh-bootstrap-drift-classification.json"
+# intentional_sql_only: the database holds more or different integrity than schema.prisma can express, on purpose.
+# historical_discrepancy: names, defaults or declarations left by earlier migrations; behavior is unchanged.
+# production_decision: closing the gap changes a table that may hold production data, so it waits for the
+#   read-only production catalog capture (G0) and an owner decision. Reported on every run, never silently passing.
+ACCEPTED_CLASSES = ("intentional_sql_only", "historical_discrepancy")
+DEFERRED_CLASS = "production_decision"
+
+
+def drift_statements(drift: str) -> list[str]:
+    """The statements of a `prisma migrate diff` script, whitespace-normalized."""
+    return [" ".join(part.split()) for part in re.sub(r"(?m)^--.*$", "", drift).split(";") if part.strip()]
+
+
+def load_classification() -> dict[str, str]:
+    """Statement -> class, from the reviewed manifest."""
+    document = json.loads(CLASSIFICATION.read_text("utf-8"))
+    result: dict[str, str] = {}
+    for name, statements in document["classes"].items():
+        for statement in statements:
+            if statement in result:
+                raise ValueError(f"statement classified twice: {statement}")
+            result[statement] = name
+    return result
+
+
+def acceptance_findings(drift: str, classification: dict[str, str] | None = None) -> list[str]:
+    """Findings for a `prisma migrate diff` script (database to schema.prisma); none means accepted.
+
+    A missing object always fails. So does any statement the reviewed manifest does not list (new drift) and any
+    manifest entry that no longer appears (stale: the manifest must shrink when drift is repaired)."""
+    classification = load_classification() if classification is None else classification
     tables = re.findall(r'CREATE TABLE "(\w+)"', drift)
     indexes = [name for name, table in re.findall(r'CREATE (?:UNIQUE )?INDEX "([^"]+)" ON "(\w+)"', drift) if table not in tables]
     dropped = set(re.findall(r'DROP CONSTRAINT "([^"]+)"', drift))  # dropped and re-added means altered, not missing
     keys = [name for name in re.findall(r'ADD CONSTRAINT "([^"]+)" FOREIGN KEY', drift) if name not in dropped]
     findings = [f"missing table: {name}" for name in tables] + [f"missing foreign key: {name}" for name in keys]
     findings += [f"missing index: {name}" for name in indexes]
-    statements = [part for part in re.sub(r"(?m)^--.*$", "", drift).split(";") if part.strip()]
-    if statements:
-        findings.append(f"schema drift: {len(statements)} statements in total (drift.sql)")
+    statements = drift_statements(drift)
+    findings += [f"unclassified drift: {statement[:200]}" for statement in statements if statement not in classification]
+    findings += [f"stale classification (no longer drifting): {statement[:200]}" for statement in classification if statement not in statements]
     return findings
+
+
+def deferred_statements(drift: str, classification: dict[str, str] | None = None) -> list[str]:
+    classification = load_classification() if classification is None else classification
+    return [statement for statement in drift_statements(drift) if classification.get(statement) == DEFERRED_CLASS]
 
 
 def report_acceptance(url: str, prisma_dir: Path, report_dir: Path) -> list[str]:
@@ -369,8 +536,14 @@ def report_acceptance(url: str, prisma_dir: Path, report_dir: Path) -> list[str]
     drift = result.stdout
     (report_dir / "drift.sql").write_text(drift, encoding="utf-8")
     findings = acceptance_findings(drift)
+    classification = load_classification()
+    counts = {name: sum(1 for statement in drift_statements(drift) if classification.get(statement) == name)
+              for name in (*ACCEPTED_CLASSES, DEFERRED_CLASS)}
+    deferred = deferred_statements(drift)
     verdict = "FAILED" if findings else "PASSED"
     lines = [f"ACCEPTANCE: {verdict}"] + [f"  - {item}" for item in findings]
+    lines += [f"  classified drift: {json.dumps(counts)}"]
+    lines += [f"  DEFERRED (not accepted; needs a production decision): {statement[:160]}" for statement in deferred]
     print("\n".join(lines))
     (report_dir / "acceptance.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return findings
@@ -390,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         url = verify_replay(server, prisma_dir)
         verify_failures(server, prisma_dir)
         verify_populated(server, prisma_dir)
+        verify_repair(server, prisma_dir)
         findings = report_acceptance(url, prisma_dir, arguments.report_dir)
 
     failed = [label for ok, label in RESULTS if not ok]
@@ -399,7 +573,8 @@ def main(argv: list[str] | None = None) -> int:
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write(f"### Fresh database bootstrap (#2216)\n\n{mechanics}\n\n"
-                         f"**ACCEPTANCE: {'FAILED' if findings else 'PASSED'}**\n\n" + "".join(f"- {f}\n" for f in findings))
+                         f"**ACCEPTANCE: {'FAILED' if findings else 'PASSED'}**\n\n```\n"
+                         + (arguments.report_dir / "acceptance.txt").read_text("utf-8") + "```\n")
         if findings:
             print(f"::warning title=Fresh database acceptance FAILED::{'; '.join(findings)}")
     if failed:
