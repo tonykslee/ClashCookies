@@ -55,7 +55,9 @@ function buildService(rows: CompletedEvaluationRow[], identityData: PlayerIdenti
     loadCompletedEvaluations: vi.fn(async () => rows),
     loadPlayerIdentityData: vi.fn(async (tags: string[]) => (tags.length ? identityData : null)),
   };
-  // The database is never touched when a reader is supplied; any access fails loudly.
+  // Only getAllianceOverview is exercised here, and it reads solely through the reader. Other service
+  // methods still query the database directly and are not covered by this seam; a direct access from
+  // the exercised method fails loudly.
   const db = new Proxy({}, { get: () => { throw new Error("unexpected direct database access"); } });
   return { reader, service: new WarPlanViolationHistoryService(db as never, reader) };
 }
