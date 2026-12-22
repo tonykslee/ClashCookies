@@ -102,6 +102,10 @@
     {
       "path": "prisma/migrations/20261221090000_add_raid_member_weekend_record/migration.sql",
       "sha256": "58851f347247e74f62d43a6507cbccdc522b47ae9fb2876d8a1c98ea613e4750"
+    },
+    {
+      "path": "prisma/migrations/20261222000000_add_transfer_preferences/migration.sql",
+      "sha256": "b985faa38d4443b2265de2a0e29753d253c75beb109c2dfd5d15546bda7800b1"
     }
   ]
 }

@@ -180,6 +180,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Use `View History` to browse bounded pages of your own ledger. Wallet details and history are always private and never accept another user's ID.",
       "An uninitialized wallet is shown as zero without creating a wallet or ledger entry.",
       "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is not open yet: the preview shows your balance and eligibility (unavailable until Dusk can verify the evidence) and never charges or grants anything.",
+      "Where enabled, `Clan Transfers` lets you opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
     ],
     examples: ["/dusk"],
   },

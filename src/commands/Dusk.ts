@@ -1,21 +1,24 @@
 import {
   ActionRowBuilder,
   ButtonBuilder,
-  ButtonInteraction,
   ButtonStyle,
   ChatInputCommandInteraction,
   Client,
-  ComponentType,
   EmbedBuilder,
+  MessageComponentInteraction,
 } from "discord.js";
 import { DuskLedgerEntry, DuskLedgerTransactionType } from "@prisma/client";
 import { Command } from "../Command";
+import { logDozzle } from "../helper/dozzleLogger";
+import { formatError } from "../helper/formatError";
 import { CoCService } from "../services/CoCService";
 import {
   DuskLedgerEntryCursor,
   DuskLedgerEntryPage,
   duskLedgerService,
 } from "../services/DuskLedgerService";
+import { readTransferScope, transferHubService } from "../services/TransferHubService";
+import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import { DuskMarketPreview, duskMarketService } from "../services/DuskMarketService";
 
 const RECENT_ENTRY_LIMIT = 5;
@@ -117,7 +120,42 @@ function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuild
         .setStyle(ButtonStyle.Secondary),
     );
   }
+  if (readTransferScope(guildId)) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${customIdPrefix}:transfers`)
+        .setLabel("Clan Transfers")
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
   return row;
+}
+
+/** Purpose: apply one transfer control for the invoking member and redraw; scoring may outlast the click window. */
+async function handleTransferComponent(
+  component: MessageComponentInteraction,
+  prefix: string,
+  guildId: string,
+  discordUserId: string,
+): Promise<void> {
+  if (component.guildId !== guildId || !readTransferScope(guildId)) {
+    await component.reply({ content: "Clan transfers are not enabled here.", ephemeral: true });
+    return;
+  }
+  await component.deferUpdate();
+  const action = component.customId.slice(prefix.length + 1);
+  if (component.isStringSelectMenu()) {
+    if (action === "xfer-accounts") {
+      await transferHubService.setOptedInAccounts(guildId, discordUserId, component.values);
+    } else if (action === "xfer-dest") {
+      await transferHubService.setDestinations(guildId, discordUserId, component.values);
+    }
+  }
+  const view =
+    action === "xfer-offers"
+      ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId))
+      : buildTransferPanelView(prefix, await transferHubService.getPanel(guildId, discordUserId));
+  await component.editReply({ ...view, allowedMentions: { parse: [] } });
 }
 
 function buildMarketRow(customIdPrefix: string): ActionRowBuilder<ButtonBuilder> {
@@ -167,7 +205,7 @@ function buildHistoryState(page: DuskLedgerEntryPage, before: DuskLedgerEntryCur
   return { page, before };
 }
 
-async function replyToUnauthorizedButton(button: ButtonInteraction): Promise<void> {
+async function replyToUnauthorizedButton(button: MessageComponentInteraction): Promise<void> {
   await button.reply({
     content: "This wallet history belongs to another user.",
     ephemeral: true,
@@ -216,19 +254,23 @@ export const Dusk: Command = {
       if (!("createMessageComponentCollector" in message)) return;
 
       const collector = message.createMessageComponentCollector({
-        componentType: ComponentType.Button,
         time: HISTORY_TIMEOUT_MS,
         filter: (button) => button.customId.startsWith(customIdPrefix),
       });
       const historyPages: Array<ReturnType<typeof buildHistoryState>> = [];
 
-      collector.on("collect", async (button: ButtonInteraction) => {
+      collector.on("collect", async (button: MessageComponentInteraction) => {
         try {
           if (button.user.id !== discordUserId) {
             await replyToUnauthorizedButton(button);
             return;
           }
 
+          const action = button.customId.slice(customIdPrefix.length + 1);
+          if (action === "transfers" || action.startsWith("xfer-")) {
+            await handleTransferComponent(button, customIdPrefix, guildId, discordUserId);
+            return;
+          }
           if (button.customId === `${customIdPrefix}:history`) {
             const page = await duskLedgerService.listEntryPage(
               guildId,
@@ -294,12 +336,17 @@ export const Dusk: Command = {
             components: [buildHistoryRow(customIdPrefix, historyPages.length, current.page)],
             allowedMentions: { parse: [] },
           });
-        } catch {
+        } catch (error) {
+          logDozzle("warn", `[dusk] event=component_failed error=${formatError(error)}`);
           if (!button.replied && !button.deferred) {
             await button.reply({
               content: "Duskits wallet history is temporarily unavailable. Please try again later.",
               ephemeral: true,
             });
+          } else if (button.customId.startsWith(`${customIdPrefix}:xfer`) || button.customId === `${customIdPrefix}:transfers`) {
+            await button
+              .followUp({ content: "Clan transfers are temporarily unavailable. Please try again later.", ephemeral: true })
+              .catch(() => undefined);
           }
         }
       });
