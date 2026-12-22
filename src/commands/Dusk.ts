@@ -1,17 +1,19 @@
 import {
   ActionRowBuilder,
   ButtonBuilder,
-  ButtonInteraction,
   ButtonStyle,
   ChatInputCommandInteraction,
   Client,
-  ComponentType,
   EmbedBuilder,
+  MessageComponentInteraction,
 } from "discord.js";
 import { DuskLedgerEntry, DuskLedgerTransactionType } from "@prisma/client";
 import { randomUUID } from "node:crypto";
+import { logDozzle } from "../helper/dozzleLogger";
+import { formatError } from "../helper/formatError";
 import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
+import { getDuskQuestProgress } from "../services/DuskEarningService";
 import {
   DuskLedgerEntryCursor,
   DuskBalanceSummary,
@@ -29,6 +31,8 @@ import {
   duskMarketService,
   isDuskMarketPurchasingEnabled,
 } from "../services/DuskMarketService";
+import { readTransferScope, transferHubService } from "../services/TransferHubService";
+import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 
 const RECENT_ENTRY_LIMIT = 5;
 const HISTORY_PAGE_SIZE = 8;
@@ -64,15 +68,22 @@ function formatEntry(entry: DuskLedgerEntry): string {
   return `<t:${timestamp}:d> · **${transactionLabel(entry.transactionType)} ${formatAmount(entry.amount)}** · ${reason}`;
 }
 
+function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>): string {
+  if (!progress.quest) return "Verify an account with `/link verify` to take part.";
+  const { quest, completed, reward } = progress;
+  return `${quest.title} — **${completed}/${quest.target}** · +${reward} Duskits`;
+}
+
 function buildWalletEmbed(input: {
   balance: DuskBalanceSummary;
   lifetimeEarned: number;
   recentEntries: DuskLedgerEntry[];
+  quest: Awaited<ReturnType<typeof getDuskQuestProgress>>;
 }): EmbedBuilder {
   const recentTransactions = input.recentEntries.length
     ? input.recentEntries.map(formatEntry).join("\n")
     : "No transactions yet.";
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setTitle("Duskits Wallet")
     .setDescription("Duskits — alliance reward currency.")
     .addFields(
@@ -83,6 +94,8 @@ function buildWalletEmbed(input: {
       { name: "Lifetime earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
       { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
     );
+  if (input.quest) embed.addFields({ name: "Weekly quest", value: questText(input.quest) });
+  return embed;
 }
 
 function marketEligibilityText(preview: DuskMarketPreview): string {
@@ -151,6 +164,14 @@ function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuild
         .setStyle(ButtonStyle.Secondary),
     );
   }
+  if (readTransferScope(guildId)) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId(`${customIdPrefix}:transfers`)
+        .setLabel("Clan Transfers")
+        .setStyle(ButtonStyle.Secondary),
+    );
+  }
   return row;
 }
 
@@ -177,6 +198,33 @@ function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState): Act
     );
   }
   return row;
+}
+
+/** Purpose: apply one transfer control for the invoking member and redraw; scoring may outlast the click window. */
+async function handleTransferComponent(
+  component: MessageComponentInteraction,
+  prefix: string,
+  guildId: string,
+  discordUserId: string,
+): Promise<void> {
+  if (component.guildId !== guildId || !readTransferScope(guildId)) {
+    await component.reply({ content: "Clan transfers are not enabled here.", ephemeral: true });
+    return;
+  }
+  await component.deferUpdate();
+  const action = component.customId.slice(prefix.length + 1);
+  if (component.isStringSelectMenu()) {
+    if (action === "xfer-accounts") {
+      await transferHubService.setOptedInAccounts(guildId, discordUserId, component.values);
+    } else if (action === "xfer-dest") {
+      await transferHubService.setDestinations(guildId, discordUserId, component.values);
+    }
+  }
+  const view =
+    action === "xfer-offers"
+      ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId))
+      : buildTransferPanelView(prefix, await transferHubService.getPanel(guildId, discordUserId));
+  await component.editReply({ ...view, allowedMentions: { parse: [] } });
 }
 
 async function resolvePurchaseState(
@@ -251,7 +299,7 @@ function buildHistoryState(page: DuskLedgerEntryPage, before: DuskLedgerEntryCur
   return { page, before };
 }
 
-async function replyToUnauthorizedButton(button: ButtonInteraction): Promise<void> {
+async function replyToUnauthorizedButton(button: MessageComponentInteraction): Promise<void> {
   await button.reply({
     content: "This wallet history belongs to another user.",
     ephemeral: true,
@@ -280,12 +328,14 @@ export const Dusk: Command = {
     await interaction.deferReply({ ephemeral: true });
 
     try {
-      const [balance, lifetimeEarned, recentEntries] = await Promise.all([
+      const [balance, lifetimeEarned, recentEntries, quest] = await Promise.all([
         duskLedgerService.getBalanceSummary(guildId, discordUserId),
         duskLedgerService.getLifetimeEarned(guildId, discordUserId),
         duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
+        // The quest line is extra; its failure must not hide the wallet.
+        getDuskQuestProgress({ guildId, discordUserId }).catch(() => null),
       ]);
-      const walletEmbed = buildWalletEmbed({ balance, lifetimeEarned, recentEntries });
+      const walletEmbed = buildWalletEmbed({ balance, lifetimeEarned, recentEntries, quest });
       const customIdPrefix = `dusk:${interaction.id}`;
 
       await interaction.editReply({
@@ -300,7 +350,6 @@ export const Dusk: Command = {
       if (!("createMessageComponentCollector" in message)) return;
 
       const collector = message.createMessageComponentCollector({
-        componentType: ComponentType.Button,
         time: HISTORY_TIMEOUT_MS,
         filter: (button) => button.customId.startsWith(customIdPrefix),
       });
@@ -308,10 +357,16 @@ export const Dusk: Command = {
       // One ID per rendered offer, so repeated clicks on it are the same purchase.
       let purchaseRequestId = randomUUID();
 
-      collector.on("collect", async (button: ButtonInteraction) => {
+      collector.on("collect", async (button: MessageComponentInteraction) => {
         try {
           if (button.user.id !== discordUserId) {
             await replyToUnauthorizedButton(button);
+            return;
+          }
+
+          const action = button.customId.slice(customIdPrefix.length + 1);
+          if (action === "transfers" || action.startsWith("xfer-")) {
+            await handleTransferComponent(button, customIdPrefix, guildId, discordUserId);
             return;
           }
 
@@ -390,7 +445,7 @@ export const Dusk: Command = {
             ]);
             await button.update({
               content: "",
-              embeds: [buildWalletEmbed({ balance: summary, lifetimeEarned, recentEntries: latestEntries })],
+              embeds: [buildWalletEmbed({ balance: summary, lifetimeEarned, recentEntries: latestEntries, quest })],
               components: [
                 buildWalletRow(customIdPrefix, guildId),
               ],
@@ -423,12 +478,17 @@ export const Dusk: Command = {
             components: [buildHistoryRow(customIdPrefix, historyPages.length, current.page)],
             allowedMentions: { parse: [] },
           });
-        } catch {
+        } catch (error) {
+          logDozzle("warn", `[dusk] event=component_failed error=${formatError(error)}`);
           if (!button.replied && !button.deferred) {
             await button.reply({
               content: "Duskits wallet history is temporarily unavailable. Please try again later.",
               ephemeral: true,
             });
+          } else if (button.customId.startsWith(`${customIdPrefix}:xfer`) || button.customId === `${customIdPrefix}:transfers`) {
+            await button
+              .followUp({ content: "Clan transfers are temporarily unavailable. Please try again later.", ephemeral: true })
+              .catch(() => undefined);
           }
         }
       });
