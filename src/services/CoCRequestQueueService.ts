@@ -150,7 +150,11 @@ export class CoCQueueRequestTimeoutError extends Error {
   }
 }
 
-/** Purpose: provide one shared paced dispatcher for CoC API requests with strict interactive priority. */
+/**
+ * Purpose: provide one shared paced dispatcher for CoC API requests. Interactive work goes first, but
+ * waiting background work receives one dispatch after every `interactiveBurst` interactive dispatches,
+ * so sustained command demand cannot starve pollers. Spacing, backoff and single flight are unchanged.
+ */
 export class CoCRequestQueueService {
   private interactiveQueue: Array<PendingCoCQueueTask<unknown>> = [];
   private backgroundQueue: Array<PendingCoCQueueTask<unknown>> = [];
@@ -161,6 +165,7 @@ export class CoCRequestQueueService {
   private lastDegradedDelayLogAtMs = 0;
   private lastRecoveredLogAtMs = 0;
   private dispatchLoop: Promise<void> | null = null;
+  private interactiveDispatchesWhileBackgroundWaited = 0;
   private nextTaskId = 1;
   private lastInteractiveWaitMs = 0;
   private lastBackgroundWaitMs = 0;
@@ -172,6 +177,10 @@ export class CoCRequestQueueService {
   private readonly baseSpacingMs = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_BASE_SPACING_MS,
     120,
+  );
+  private readonly interactiveBurst = toPositiveInt(
+    process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST,
+    4,
   );
   private readonly maxPenaltyMs = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS,
@@ -194,7 +203,7 @@ export class CoCRequestQueueService {
     10_000,
   );
 
-  /** Purpose: enqueue one CoC-bound request under strict interactive-first dispatch and shared pacing. */
+  /** Purpose: enqueue one CoC-bound request under interactive-first dispatch and shared pacing. */
   async enqueue<T>(task: CoCQueueTask<T>): Promise<T> {
     const priority = task.priority;
     const source = String(task.source ?? "").trim();
@@ -262,6 +271,7 @@ export class CoCRequestQueueService {
     this.lastDegradedDelayLogAtMs = 0;
     this.lastRecoveredLogAtMs = 0;
     this.dispatchLoop = null;
+    this.interactiveDispatchesWhileBackgroundWaited = 0;
     this.nextTaskId = 1;
     this.lastInteractiveWaitMs = 0;
     this.lastBackgroundWaitMs = 0;
@@ -314,14 +324,17 @@ export class CoCRequestQueueService {
   }
 
   private pickNextDispatchableTask(): PendingCoCQueueTask<unknown> | null {
-    if (this.interactiveQueue.length > 0) {
-      return this.interactiveQueue.shift() ?? null;
+    const backgroundTurnDue =
+      this.interactiveDispatchesWhileBackgroundWaited >= this.interactiveBurst;
+    if (this.interactiveQueue.length > 0 && !backgroundTurnDue) {
+      return this.takeInteractive();
     }
 
     while (this.backgroundQueue.length > 0) {
       const next = this.backgroundQueue[0];
       const staleness = this.resolveBackgroundStaleness(next);
       if (!staleness.stale) {
+        this.interactiveDispatchesWhileBackgroundWaited = 0;
         return this.backgroundQueue.shift() ?? null;
       }
 
@@ -329,7 +342,15 @@ export class CoCRequestQueueService {
       this.noteBackgroundSkipped(next, staleness);
     }
 
-    return null;
+    // Every waiting background task was stale; the turn goes back to interactive work.
+    return this.takeInteractive();
+  }
+
+  private takeInteractive(): PendingCoCQueueTask<unknown> | null {
+    // Only interactive work that actually overtook waiting background work counts toward its turn.
+    this.interactiveDispatchesWhileBackgroundWaited =
+      this.backgroundQueue.length > 0 ? this.interactiveDispatchesWhileBackgroundWaited + 1 : 0;
+    return this.interactiveQueue.shift() ?? null;
   }
 
   private resolveBackgroundStaleness(task: PendingCoCQueueTask<unknown>): BackgroundStaleness {
