@@ -754,6 +754,7 @@ export async function buildTodoPagesForUser(input: {
   const renderRows = links.map((link, index) => {
     const normalizedTag = normalizePlayerTag(link.playerTag);
     const snapshot = snapshotByTag.get(normalizedTag) ?? null;
+    const snapshotFreshnessAtMs = resolveSnapshotFreshnessAtMs(snapshot);
     const missingSnapshot = snapshot === null;
     const staleSnapshot = snapshot ? isSnapshotStale(snapshot, nowMs) : false;
     const snapshotWarClanTag = snapshot
@@ -924,8 +925,7 @@ export async function buildTodoPagesForUser(input: {
     ].filter((value): value is number => Number.isFinite(value));
     const raidFreshnessAtMs = resolveFirstTimestampMs([
       snapshotRaidSourceUpdatedAt?.getTime() ?? null,
-      snapshot?.lastUpdatedAt?.getTime() ?? null,
-      snapshot?.updatedAt?.getTime() ?? null,
+      snapshotFreshnessAtMs,
     ]);
     const gamesFreshnessCandidates = [
       playerSignalStateFreshnessByTag.get(normalizedTag) ?? null,
@@ -959,9 +959,7 @@ export async function buildTodoPagesForUser(input: {
           : null),
       clanMembershipObservedAt:
         snapshotClanMembershipObservedAt ??
-        snapshot?.lastUpdatedAt ??
-        snapshot?.updatedAt ??
-        null,
+        (snapshotFreshnessAtMs === null ? null : new Date(snapshotFreshnessAtMs)),
       currentMembershipFresh,
       warAttackDetails: resolvedWarAttackDetails,
       warAttacksUsedObserved: warAttackDetailsRenderable
@@ -2423,6 +2421,21 @@ function resolveFirstTimestampMs(values: Array<number | null | undefined>): numb
     if (typeof value === "number" && Number.isFinite(value)) return value;
   }
   return null;
+}
+
+/** Purpose: treat the epoch freshness sentinel as unknown while retaining old valid timestamps. */
+function resolveSnapshotFreshnessAtMs(
+  snapshot: TodoSnapshotRecord | null,
+): number | null {
+  if (!snapshot) return null;
+  const lastUpdatedAt = snapshot.lastUpdatedAt?.getTime();
+  if (typeof lastUpdatedAt === "number" && Number.isFinite(lastUpdatedAt)) {
+    return lastUpdatedAt > 0 ? lastUpdatedAt : null;
+  }
+  const legacyUpdatedAt = snapshot.updatedAt?.getTime();
+  return typeof legacyUpdatedAt === "number" && Number.isFinite(legacyUpdatedAt)
+    ? legacyUpdatedAt
+    : null;
 }
 
 /** Purpose: keep status labels compact and deterministic for embed row rendering. */

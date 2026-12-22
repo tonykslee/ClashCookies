@@ -4,6 +4,7 @@ import { prisma } from "../prisma";
 import {
   buildPlayerSignalStateKey,
   extractGamesChampionTotalFromSignalState,
+  extractSignalStateFreshnessMsFromState,
 } from "./ActivitySignalService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 import { cwlEventResolutionService } from "./CwlEventResolutionService";
@@ -123,6 +124,7 @@ type ObservedLivePlayerCurrent = {
   clanTag: string | null;
   clanName?: string | null;
   townHall: number | null;
+  observedAt?: Date;
 };
 
 type ObservedLivePlayerCurrentByTag = Map<
@@ -131,6 +133,7 @@ type ObservedLivePlayerCurrentByTag = Map<
     clanTag: string;
     clanName?: string | null;
     townHall: number | null;
+    observedAt?: Date;
   }
 >;
 
@@ -154,7 +157,10 @@ type LiveClanTagEntry = {
   clanName: string | null;
   townHall: number | null;
   source: "observed_live" | "fetched_live";
+  observedAt?: Date;
 };
+
+const UNKNOWN_TODO_SNAPSHOT_FRESHNESS = new Date(0);
 
 type CurrentWarSnapshot = Awaited<ReturnType<CoCService["getCurrentWar"]>>;
 
@@ -968,6 +974,7 @@ export class TodoSnapshotService {
       cocService: input.cocService,
       playerTags: normalizedTags,
       observedLivePlayerCurrentByTag,
+      observedAt: now,
       producer: input.producer ?? null,
     });
 
@@ -1244,6 +1251,7 @@ export class TodoSnapshotService {
               roundState: true,
               startTime: true,
               endTime: true,
+              sourceUpdatedAt: true,
             },
           })
         : Promise.resolve([]),
@@ -1858,6 +1866,7 @@ export class TodoSnapshotService {
             roundState: row.roundState,
             startTime: row.startTime ?? null,
             endTime: row.endTime ?? null,
+            sourceUpdatedAt: row.sourceUpdatedAt,
           },
         ] as const)
         .filter(
@@ -1871,6 +1880,7 @@ export class TodoSnapshotService {
               roundState: string;
               startTime: Date | null;
               endTime: Date | null;
+              sourceUpdatedAt: Date;
             },
           ] => Boolean(entry[0]),
         ),
@@ -1994,6 +2004,21 @@ export class TodoSnapshotService {
         raidClanName: null,
         attacksUsed: 0,
       };
+      // `now` is the rebuild time, not proof that any player data was observed.
+      // Keep the previous freshness anchor unless this pass received fresh player
+      // or raid evidence; failed/deferred fetches must not clear staleness.
+      const liveClanTagEntry = liveClanTagByPlayerTag.get(playerTag) ?? null;
+      const observedLiveAt = liveClanTagEntry?.observedAt ?? null;
+      const observedFreshnessAt =
+        raidContext.status === "observed"
+          ? now
+          : liveClanTagEntry?.source === "fetched_live"
+            ? now
+            : liveClanTagEntry?.source === "observed_live" &&
+                observedLiveAt instanceof Date &&
+                Number.isFinite(observedLiveAt.getTime())
+              ? observedLiveAt
+              : null;
       const preserveExistingRaidData =
         Boolean(existing?.raidActive) &&
         existing?.raidEndsAt instanceof Date &&
@@ -2018,7 +2043,7 @@ export class TodoSnapshotService {
         raidAttacksUsed: 0,
         raidAttacksMax: 6,
         raidEndsAt: null,
-        raidSourceUpdatedAt: now,
+        raidSourceUpdatedAt: existing?.raidSourceUpdatedAt ?? null,
       };
       let raidSnapshotData: TodoRaidSnapshotState = clearedRaidData;
       if (raidWindow.active) {
@@ -2035,7 +2060,7 @@ export class TodoSnapshotService {
               raidSourceUpdatedAt: now,
             };
           } else {
-            raidSnapshotData = clearedRaidData;
+            raidSnapshotData = { ...clearedRaidData, raidSourceUpdatedAt: now };
             raidAuthoritativeClearCount += 1;
           }
         } else if (raidContext.status === "unavailable") {
@@ -2765,6 +2790,22 @@ export class TodoSnapshotService {
         existingPoints: existing?.gamesPoints ?? null,
       });
 
+      const playerCurrentEvidenceAt = playerCurrentByTag.get(playerTag)?.lastFetchedAt ?? null;
+      const resolvedCwlEvidenceClanTag = normalizeClanTag(finalResolvedCwlClanTag ?? "");
+      const signalStateFreshnessMs = extractSignalStateFreshnessMsFromState(
+        settingValueByKey.get(signalStateKeyByTag.get(playerTag) ?? ""),
+      );
+      const persistedEvidenceAt = latestTodoSnapshotEvidenceAt([
+        existing?.lastUpdatedAt,
+        observedFreshnessAt,
+        existing?.clanMembershipObservedAt,
+        playerCurrentEvidenceAt,
+        finalWarState.warSourceUpdatedAt,
+        currentCwlRoundByClanTag.get(resolvedCwlEvidenceClanTag)?.sourceUpdatedAt,
+        raidSnapshotData.raidSourceUpdatedAt,
+        signalStateFreshnessMs === null ? null : new Date(signalStateFreshnessMs),
+      ]);
+
       const data = {
         playerName: resolvedPlayerName,
         townHall: resolvedTownHall,
@@ -2804,7 +2845,7 @@ export class TodoSnapshotService {
         gamesSeasonBaseline: derivedGames.seasonBaseline,
         gamesCycleKey: derivedGames.cycleKey,
         gamesEndsAt: new Date(gamesWindow.endMs),
-        lastUpdatedAt: now,
+        lastUpdatedAt: persistedEvidenceAt ?? UNKNOWN_TODO_SNAPSHOT_FRESHNESS,
       };
       if (data.raidActive) {
         raidActiveTrueCount += 1;
@@ -3925,6 +3966,20 @@ function normalizeTodoWarOwnerSource(input: unknown): TodoWarOwnerSource {
   if (normalized === "LIVE_VERIFIED") return "LIVE_VERIFIED";
   if (normalized === "PERSISTED_FALLBACK") return "PERSISTED_FALLBACK";
   return "NONE";
+}
+
+/** Purpose: select the newest timestamp that came from an evidence owner, excluding row-write time. */
+function latestTodoSnapshotEvidenceAt(values: Array<Date | null | undefined>): Date | null {
+  let latest: Date | null = null;
+  for (const value of values) {
+    if (!(value instanceof Date) || !Number.isFinite(value.getTime()) || value.getTime() <= 0) {
+      continue;
+    }
+    if (!latest || value.getTime() > latest.getTime()) {
+      latest = value;
+    }
+  }
+  return latest;
 }
 
 function buildTodoWarOwnerIdentity(input: {
@@ -5303,6 +5358,7 @@ async function loadLiveClanTagsByPlayerTag(input: {
   cocService?: CoCService;
   playerTags: string[];
   observedLivePlayerCurrentByTag?: ObservedLivePlayerCurrentByTag;
+  observedAt: Date;
   producer?: WarEventLinkedPlayerRefreshProducer | null;
 }): Promise<{
   clanTagByPlayerTag: Map<string, LiveClanTagEntry>;
@@ -5400,7 +5456,10 @@ async function loadLiveClanTagsByPlayerTag(input: {
         const clanTag = normalizeClanTag(String(player?.clan?.tag ?? ""));
         const clanName = sanitizeDisplayText(String(player?.clan?.name ?? "")) || null;
         const townHall = normalizeRosterInt(player?.townHallLevel ?? player?.townHall ?? null);
-        return [playerTag, { clanTag, clanName, townHall, source: "fetched_live" }] as const;
+        return [
+          playerTag,
+          { clanTag, clanName, townHall, source: "fetched_live", observedAt: input.observedAt },
+        ] as const;
       }),
     );
     for (const entry of chunkEntries) {
@@ -5442,6 +5501,7 @@ function buildObservedLivePlayerCurrentMap(
       clanName: sanitizeDisplayText(observed.clanName ?? "") || null,
       townHall: observed.townHall,
       source: "observed_live",
+      observedAt: observed.observedAt,
     });
   }
   return map;
@@ -5644,6 +5704,7 @@ function buildObservedLivePlayerCurrentByTag(
       clanTag: normalizeClanTag(String(row?.clanTag ?? "")) || "",
       clanName: sanitizeDisplayText(String(row?.clanName ?? "")) || null,
       townHall: normalizeRosterInt(row?.townHall ?? null),
+      observedAt: row?.observedAt,
     });
   }
   return map;
