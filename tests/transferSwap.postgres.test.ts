@@ -21,6 +21,16 @@ import {
  */
 const context = vi.hoisted(() => ({ load: vi.fn() }));
 vi.mock("../src/services/CompoActualStateService", () => ({ loadCompoActualStateContext: context.load }));
+/** Syncs whose CWL timing is unresolved; every other sync is classified by the real rule. */
+const cwlUnknown = vi.hoisted(() => new Set<number>());
+vi.mock("../src/services/ClanHomeMembershipService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/services/ClanHomeMembershipService")>();
+  return {
+    ...actual,
+    classifyCwlBoundary: (...args: Parameters<typeof actual.classifyCwlBoundary>) =>
+      cwlUnknown.has(args[0].getTime()) ? "UNKNOWN" : actual.classifyCwlBoundary(...args),
+  };
+});
 
 import { prisma } from "../src/prisma";
 import { cwlAllianceActivityService } from "../src/services/CwlAllianceActivityService";
@@ -238,6 +248,7 @@ async function expectRefusedForHome(id: string) {
 describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
   beforeEach(async () => {
     now = START;
+    cwlUnknown.clear();
     for (const [key, value] of Object.entries(ENV)) vi.stubEnv(key, value!);
     vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", `${GUILD}=${CLAN_A},${CLAN_B};${OTHER_GUILD}=${CLAN_A},${CLAN_B}`);
     references.load.mockReset().mockResolvedValue({ status: "ELIGIBLE", population: transferPopulation(), ageDays: 1 });
@@ -577,6 +588,43 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     await capture(at(15 * 24), SWAPPED);
     await reconcileAt(15 * 24 + 1);
     vi.mocked(cwlAllianceActivityService.getCwlWindow).mockRestore();
+    expect([await balance(ME), await balance(THEM)]).toEqual([30, 30]);
+  });
+
+  it.each([
+    ["pays", SWAPPED, "PAID", 30],
+    ["fails", STAYED, "FAILED", 20],
+  ] as const)("holds the bonus while a middle sync has unknown CWL timing and %s once resolved", async (_label, where, status, total) => {
+    await verifiedSwap();
+    cwlUnknown.add(at(10 * 24).getTime());
+    await capture(at(10 * 24), where);
+    await capture(at(15 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 1);
+    expect([await balance(ME), await retentionOf(MINE)]).toEqual([20, "PENDING"]);
+
+    cwlUnknown.clear();
+    await reconcileAt(15 * 24 + 2);
+    expect([await balance(ME), await retentionOf(MINE)]).toEqual([total, status]);
+  });
+
+  it("does not let a later sync close retention while the closing sync has unknown CWL timing", async () => {
+    await verifiedSwap();
+    cwlUnknown.add(at(15 * 24).getTime());
+    await capture(at(15 * 24), SWAPPED);
+    await capture(at(16 * 24), SWAPPED);
+    await reconcileAt(16 * 24 + 1);
+    expect([await balance(ME), await retentionOf(MINE)]).toEqual([20, "PENDING"]);
+  });
+
+  it("requires numbering through the closing sync when it existed at verification and then stopped", async () => {
+    await numbered(100, at(24));
+    await verifiedSwap();
+    await capture(at(15 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 1);
+    expect([await balance(ME), await retentionOf(MINE)]).toEqual([20, "PENDING"]);
+
+    await numbered(101, at(15 * 24));
+    await reconcileAt(15 * 24 + 2);
     expect([await balance(ME), await balance(THEM)]).toEqual([30, 30]);
   });
 

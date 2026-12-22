@@ -317,7 +317,10 @@ export class TransferSwapService {
       if (await closeSwap(swap.id, "FAILED", "ownership_changed")) summary.failed += 1;
       return;
     }
-    const syncs = (await this.ordinarySyncsAfter(swap.guildId, acceptedAt, now)).slice(0, TRANSFER_VERIFY_SYNC_COUNT);
+    const syncs = (await this.syncsOutsideCwl(swap.guildId, acceptedAt, now))
+      .filter((sync) => sync.timing === "ORDINARY")
+      .map((sync) => sync.syncTime)
+      .slice(0, TRANSFER_VERIFY_SYNC_COUNT);
     for (const syncTime of syncs) {
       if (syncTime >= swap.expiresAt!) continue;
       const evidence = await readBoundaryEvidence(swap.guildId, syncTime, swap.legs);
@@ -371,13 +374,13 @@ export class TransferSwapService {
     });
   }
 
-  /** Purpose: the syncs after an instant that count, oldest first. CWL and unresolved CWL timing never count. */
-  private async ordinarySyncsAfter(
+  /** Purpose: the syncs after an instant that are not confirmed CWL, oldest first, with their timing. */
+  private async syncsOutsideCwl(
     guildId: string,
     after: Date,
     now: Date,
     numberedSyncTimes: readonly Date[] = [],
-  ): Promise<Date[]> {
+  ): Promise<Array<{ syncTime: Date; timing: "ORDINARY" | "UNKNOWN" }>> {
     const range = { gt: after, lte: now };
     const [posts, captures] = await Promise.all([
       prisma.scheduledSyncPost.findMany({
@@ -397,7 +400,7 @@ export class TransferSwapService {
     const known = [...posts.map((row) => row.syncTime), ...captures.map((row) => row.syncTime), ...numberedSyncTimes];
     const times = [...new Set(known.map((time) => time.getTime()))].sort((a, b) => a - b);
     const windows = new Map<string, PersistedCwlWindow>();
-    const ordinary: Date[] = [];
+    const found: Array<{ syncTime: Date; timing: "ORDINARY" | "UNKNOWN" }> = [];
     for (const time of times) {
       const season = resolveCurrentCwlSeasonKey(time);
       let window = windows.get(season);
@@ -405,9 +408,10 @@ export class TransferSwapService {
         window = await cwlAllianceActivityService.getCwlWindow({ season });
         windows.set(season, window);
       }
-      if (classifyCwlBoundary(new Date(time), window) === "ORDINARY") ordinary.push(new Date(time));
+      const timing = classifyCwlBoundary(new Date(time), window);
+      if (timing !== "CWL") found.push({ syncTime: new Date(time), timing });
     }
-    return ordinary;
+    return found;
   }
 
   private async payOwed(guildId: string, env: NodeJS.ProcessEnv, summary: TransferSwapSummary): Promise<void> {
@@ -470,10 +474,10 @@ export class TransferSwapService {
   }
 
   /**
-   * Purpose: the account has to be proven in its new clan at every ordinary sync after verification, up to and
-   * including the first one 14 days later. A sync with missing or ambiguous evidence keeps the bonus pending until
-   * that sync itself is proven; it is never skipped. A fresh sighting elsewhere, or a fresh roster without the
-   * account, ends it.
+   * Purpose: the account has to be proven in its new clan at every sync after verification that is not confirmed
+   * CWL, up to and including the first one 14 days later. A sync with unresolved CWL timing, or missing or ambiguous
+   * evidence, keeps the bonus pending until that sync itself is proven; it is never skipped. At an ordinary sync, a
+   * fresh sighting elsewhere, or a fresh roster without the account, ends it.
    */
   private async settleRetention(
     swap: SwapWithLegs,
@@ -491,12 +495,12 @@ export class TransferSwapService {
     const verifiedAt = swap.verifiedSyncTime!;
     const dueAt = verifiedAt.getTime() + TRANSFER_RETENTION_MS;
     const numbered = await readNumberedSyncs(swap.guildId, verifiedAt, now);
-    const syncs = await this.ordinarySyncsAfter(swap.guildId, verifiedAt, now, numbered.after);
-    const closing = syncs.find((syncTime) => syncTime.getTime() >= dueAt);
+    const syncs = await this.syncsOutsideCwl(swap.guildId, verifiedAt, now, numbered.after);
+    const closing = syncs.find((sync) => sync.syncTime.getTime() >= dueAt)?.syncTime;
     let complete = true;
-    for (const syncTime of closing ? syncs.filter((time) => time <= closing) : syncs) {
-      // Its capture may still be being written.
-      if (now.getTime() - syncTime.getTime() < CAPTURE_SETTLE_MS) {
+    for (const { syncTime, timing } of closing ? syncs.filter((sync) => sync.syncTime <= closing) : syncs) {
+      // It may turn out to be CWL, so it proves nothing either way. A capture may also still be being written.
+      if (timing === "UNKNOWN" || now.getTime() - syncTime.getTime() < CAPTURE_SETTLE_MS) {
         complete = false;
         continue;
       }
@@ -545,12 +549,12 @@ async function readNumberedSyncs(guildId: string, verifiedAt: Date, now: Date): 
 }
 
 /**
- * Purpose: where numbering is available, it must run consecutively up to a number at or after the closing sync;
- * a jump means a sync happened that nothing here observed. A server with no numbered sync since verification has
- * only its schedule and captures to go by.
+ * Purpose: where numbering exists, at verification or since, it must run consecutively up to a number at or after the
+ * closing sync; a jump or a missing number means a sync that nothing here observed. A server with no numbered sync at
+ * all has only its schedule and captures to go by.
  */
 function coversWithoutGap(numbered: NumberedSyncs, closing: Date): boolean {
-  if (!numbered.after.length) return true;
+  if (!numbered.chain.length) return true;
   const end = numbered.chain.findIndex((row) => row.syncTime >= closing);
   return (
     end >= 0 &&
