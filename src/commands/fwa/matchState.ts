@@ -31,9 +31,10 @@ function getSyncModeFromPrevious(previousSync: number | null): "high" | "low" | 
 }
 
 export function deriveWarState(rawState: string | null | undefined): WarStateForSync {
-  const state = String(rawState ?? "").toLowerCase();
-  if (state.includes("preparation")) return "preparation";
-  if (state.includes("inwar")) return "inWar";
+  // Exact match only: "notInWar" contains "inwar", so substring checks misread it.
+  const state = String(rawState ?? "").trim().toLowerCase();
+  if (state === "preparation") return "preparation";
+  if (state === "inwar") return "inWar";
   return "notInWar";
 }
 
