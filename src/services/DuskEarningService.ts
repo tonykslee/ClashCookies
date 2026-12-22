@@ -67,11 +67,12 @@ export function isDuskEarningRuntime(env: NodeJS.ProcessEnv = process.env): bool
 /** Purpose: store the approved rates once, and refuse to credit if the stored version says otherwise. */
 export async function ensureDuskEarningPolicy(): Promise<boolean> {
   const { version, policyKey, definition } = DUSK_EARNING_POLICY;
-  const stored = await prisma.duskRewardPolicyVersion.upsert({
-    where: { version },
-    create: { version, policyKey, definition: definition as unknown as Prisma.InputJsonValue },
-    update: {},
+  // Not an upsert: overlapping first runs would both insert, and one would fail on the unique version.
+  await prisma.duskRewardPolicyVersion.createMany({
+    data: [{ version, policyKey, definition: definition as unknown as Prisma.InputJsonValue }],
+    skipDuplicates: true,
   });
+  const stored = await prisma.duskRewardPolicyVersion.findUniqueOrThrow({ where: { version } });
   return stored.policyKey === policyKey && isDeepStrictEqual(stored.definition, definition);
 }
 
