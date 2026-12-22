@@ -68,6 +68,7 @@ suites=(
   "tests/platformGuildAccess.postgres.test.ts|PLATFORM_GUILD_PG_TEST_URL|platform_guild_test"
   "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
   "tests/blacklistClan.postgres.test.ts|BLACKLIST_REGISTRY_PG_TEST_URL|blacklist_registry_test"
+  "tests/commandPermissionGuildScope.postgres.test.ts|COMMAND_PERMISSION_SCOPE_PG_TEST_URL|command_permission_scope_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"

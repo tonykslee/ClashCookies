@@ -292,6 +292,10 @@ Rules:
 - Do not store derived data where it can be queried from the owner.
 - If a field appears in multiple tables, document which copy is authoritative and mark every other copy as derived or transitional.
 
+### Command permission storage
+
+`CommandPermissionService` is the only reader and writer of `/permission` policy in `BotSetting`; other consumers resolve it through that service or `commandPolicyKeyPrefix`, always for one server. The configured `GUILD_ID` server owns the unprefixed `command_roles*:<target>` keys; every other server owns `guild:<guildId>:command_roles*:<target>`. There is no fallback from one namespace to another and no copy between them. `fwa_leader_role:<guildId>` is already per server. The `OWNER_DISCORD_USER_IDS` bypass and the Discord Administrator bypass are unchanged. Changing `GUILD_ID` moves ownership of the unprefixed keys and therefore needs an explicit data step. [Audit of remaining global settings](diagnostics/guild-permission-scope-audit.md).
+
 ## 1) Runtime ownership model
 
 - `POLLING_MODE=active` owns upstream pollers and schedulers.
