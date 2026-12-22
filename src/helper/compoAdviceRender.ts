@@ -157,7 +157,12 @@ function unscoredReason(view: CompoAdviceView, reason: string): string {
         ? `Only ${roster.memberCount} of ${COMPO_ROSTER_SIZE} war positions have data. Missing positions are not treated as clan vacancies.`
         : `The roster has ${COMPO_ROSTER_SIZE - roster.memberCount} vacancies, so it has no score of its own yet.`;
     case "unknown_weight":
-      return `${roster.unknownWeightCount + roster.fallbackWeightCount} weight(s) are not confirmed.`;
+      if (roster.mode === "actual") {
+        return roster.unknownWeightCount === 1
+          ? "1 missing weight prevents scoring."
+          : `${roster.unknownWeightCount} missing weights prevent scoring.`;
+      }
+      return `${roster.unknownWeightCount} weight(s) are not confirmed.`;
     case "unsupported_weight":
       return `${roster.unclassifiedWeightCount} weight(s) are outside every supported weight range.`;
     case "duplicate_player":
@@ -324,7 +329,9 @@ function comparisonField(view: CompoAdviceView): CompoAdviceField {
       ...(band?.estimated ? ["* Reference row estimated from adjacent weight bands."] : []),
       ...(band && !verified && !projected ? ["No Diff: this roster is not complete and verified."] : []),
       ...(!band && !view.target && view.reference.status === "ELIGIBLE"
-        ? ["No reference row: the total is unknown or outside the reference bands."]
+        ? [view.mode === "actual" && view.roster.unknownWeightCount > 0
+            ? "No reference row: the known weight is a subtotal. Automatic best fit needs a complete total."
+            : "No reference row: the total is unknown or outside the reference bands."]
         : []),
     ]),
   };
@@ -427,7 +434,10 @@ function recommendationFields(view: CompoAdviceView): CompoAdviceField[] {
   if (view.target) return [targetField(view, completion)];
   if (!completion) return [];
   if (completion.status === "UNKNOWN") {
-    return [{ name: "Advice withheld", value: unscoredReason(view, completion.reason) }];
+    const value = completion.reason === "unknown_weight"
+      ? "Open More Details to see whose weight is missing. Update the missing data, then use Refresh Data."
+      : unscoredReason(view, completion.reason);
+    return [{ name: "Advice withheld", value }];
   }
   const scenario = confirmedScenario(completion);
   if (scenario) return [recruitmentField(scenario, completion.basis === "conditional" ? " · conditional" : "")];
@@ -604,8 +614,9 @@ function planDetails(view: CompoAdviceView): CompoAdviceField[] {
 /** Purpose: the More Details embed: what the default view leaves out, for the requester only. */
 export function buildCompoAdviceDetailFields(view: CompoAdviceView): CompoAdviceField[] {
   const { roster, completion, reference } = view;
-  const unusable = completion?.facts.unknownWeightPlayerTags ?? [];
+  // Planner facts list weights missing from primary sources, including usable fallbacks.
   const fallbackTags = completion?.facts.fallbackWeightPlayerTags ?? [];
+  const unusable = completion?.facts.unknownWeightPlayerTags.filter((tag) => !fallbackTags.includes(tag)) ?? [];
   const scores = scoreDetails(view);
   const warnings = warningLines(view);
   // The evidence the answer rests on is repeated here and is never what gets cut for length.

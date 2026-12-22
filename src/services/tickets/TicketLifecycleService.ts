@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 /**
  * Purpose: sole owner of ticket state: numbering, opening, provisioning, claiming, closing, scheduled
  * closing and recovery. PostgreSQL records intent before each Discord create or upload, so an interrupted step is
@@ -1244,6 +1245,7 @@ export class TicketLifecycleService {
       const stale = new Date(this.now().getTime() - WORK_CLAIM_TTL_MS);
       const pending = await this.db.ticket.findMany({
         where: {
+          ...platformGuildAccess.guildFilter(),
           status: "PROVISIONING",
           attemptCount: { lt: RECOVERY_MAX_ATTEMPTS },
           OR: [{ workClaimToken: null }, { workClaimedAt: { lt: stale } }],
@@ -1253,6 +1255,7 @@ export class TicketLifecycleService {
       });
       const closing = await this.db.ticket.findMany({
         where: {
+          ...platformGuildAccess.guildFilter(),
           status: "CLOSING",
           attemptCount: { lt: CLOSE_MAX_ATTEMPTS },
           OR: [{ workClaimToken: null }, { workClaimedAt: { lt: stale } }],
@@ -1261,7 +1264,7 @@ export class TicketLifecycleService {
         take: RECOVERY_BATCH_SIZE,
       });
       const due = await this.db.ticket.findMany({
-        where: { status: { in: SCHEDULABLE }, closeAt: { lte: this.now() }, attemptCount: { lt: CLOSE_MAX_ATTEMPTS } },
+        where: { ...platformGuildAccess.guildFilter(), status: { in: SCHEDULABLE }, closeAt: { lte: this.now() }, attemptCount: { lt: CLOSE_MAX_ATTEMPTS } },
         // Least recently tried first, so one that keeps failing does not hold back the rest.
         orderBy: { updatedAt: "asc" },
         take: RECOVERY_BATCH_SIZE,
@@ -1269,6 +1272,7 @@ export class TicketLifecycleService {
       // Soft-closed tickets whose closed-state access or notice is unfinished, or whose reopen was interrupted.
       const softPending = await this.db.ticket.findMany({
         where: {
+          ...platformGuildAccess.guildFilter(),
           status: "SOFT_CLOSED",
           OR: [
             { softAccessVerifiedAt: null },
@@ -1282,13 +1286,13 @@ export class TicketLifecycleService {
       });
       // Reopened tickets whose normal controls were not restored yet.
       const controlsPending = await this.db.ticket.findMany({
-        where: { status: "OPEN", controlsRestorePendingAt: { not: null } },
+        where: { ...platformGuildAccess.guildFilter(), status: "OPEN", controlsRestorePendingAt: { not: null } },
         orderBy: { updatedAt: "asc" },
         take: RECOVERY_BATCH_SIZE,
       });
       const handled = new Set<string>();
       for (const ticket of [...pending, ...closing, ...due, ...softPending, ...controlsPending]) {
-        if (handled.has(ticket.id)) continue;
+        if (handled.has(ticket.id) || !platformGuildAccess.allows(ticket.guildId)) continue;
         handled.add(ticket.id);
         const guild = client.guilds.cache.get(ticket.guildId);
         if (!guild) continue;
@@ -1320,7 +1324,7 @@ export class TicketLifecycleService {
       // Review panels whose post or last edit did not finish before a restart.
       for (const panel of await this.recruitment.panelsNeedingSync(RECOVERY_BATCH_SIZE)) {
         const guild = client.guilds.cache.get(panel.guildId);
-        if (guild) await this.recruitment.syncReviewPanelSafely(guild, panel.ticketId);
+        if (guild && platformGuildAccess.allows(panel.guildId)) await this.recruitment.syncReviewPanelSafely(guild, panel.ticketId);
       }
     } finally {
       this.recovering = false;

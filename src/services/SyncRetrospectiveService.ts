@@ -1,3 +1,4 @@
+import { fwaSimilarityPercent, readCapturedFwaLineupSimilarity, type FwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
 import { prisma } from "../prisma";
 import { normalizeTag } from "./war-events/core";
 import { readCapturedRetrospectiveReadiness } from "../helper/syncCompositionCapture";
@@ -81,6 +82,7 @@ export type SyncRetrospectiveClanRow = {
   readiness: {
     memberCount: number | null;
     deviationScore: number | null;
+    lineupSimilarity?: FwaLineupSimilarity | null;
     projectionComplete: boolean;
     dataAvailable: boolean;
   };
@@ -113,6 +115,8 @@ export type SyncRetrospectiveResult = {
   };
   readiness: {
     averageDeviation: number | null;
+    averageSimilarityPercent?: number | null;
+    similarityCaptured?: number;
     deviationCoverage: { valid: number; totalSnapshots: number };
   };
   fillers: {
@@ -768,6 +772,7 @@ function buildRetrospectiveResult(input: {
       },
       readiness: {
         memberCount: snapshot?.memberCount ?? null,
+        lineupSimilarity: readCapturedFwaLineupSimilarity(snapshot?.compositionCapture),
         deviationScore: snapshot?.projectionComplete && snapshot?.deviationScore !== null
           ? snapshot.deviationScore
           : null,
@@ -786,6 +791,10 @@ function buildRetrospectiveResult(input: {
   const completeMissed = clans.filter((clan) => clan.missedAttacks.coverageComplete);
   const applicableViolations = clans.filter((clan) => clan.violations.applicable);
   const completeViolations = applicableViolations.filter((clan) => clan.violations.evaluationComplete);
+  const validSimilarities = input.snapshots
+    .map((snapshot) => readCapturedFwaLineupSimilarity(snapshot.compositionCapture))
+    .filter((score): score is FwaLineupSimilarity => score !== null)
+    .map(fwaSimilarityPercent);
   const validDeviation = input.snapshots
     .filter((snapshot) => snapshot.projectionComplete && snapshot.deviationScore !== null && Number.isFinite(snapshot.deviationScore))
     .map((snapshot) => snapshot.deviationScore as number);
@@ -819,6 +828,10 @@ function buildRetrospectiveResult(input: {
       },
     },
     readiness: {
+      averageSimilarityPercent: validSimilarities.length > 0
+        ? validSimilarities.reduce((sum, value) => sum + value, 0) / validSimilarities.length
+        : null,
+      similarityCaptured: validSimilarities.length,
       averageDeviation: validDeviation.length > 0
         ? validDeviation.reduce((sum, value) => sum + value, 0) / validDeviation.length
         : null,

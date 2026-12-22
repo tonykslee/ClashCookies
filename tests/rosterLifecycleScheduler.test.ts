@@ -14,8 +14,8 @@ import {
   RosterLifecycleSchedulerService,
 } from "../src/services/RosterLifecycleSchedulerService";
 
-const rosterOne = { id: "roster-1" } as any;
-const rosterTwo = { id: "roster-2" } as any;
+const rosterOne = { id: "roster-1", guildId: "g1" } as any;
+const rosterTwo = { id: "roster-2", guildId: "g2" } as any;
 
 afterEach(() => {
   vi.useRealTimers();

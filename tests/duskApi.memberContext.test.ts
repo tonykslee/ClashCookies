@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 import { createHmac, randomBytes } from "node:crypto";
 import type http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -163,6 +164,15 @@ afterEach(async () => {
 });
 
 describe("protected member context over HTTP", () => {
+  it("denies valid signed access before a blocked guild lookup", async () => {
+    const api = await serve();
+    const access = vi.spyOn(platformGuildAccess, "allows").mockReturnValue(false);
+    try {
+      expect((await api.get()).status).toBe(403);
+      expect(api.getGuild).not.toHaveBeenCalled();
+    } finally { access.mockRestore(); }
+  });
+
   it("serves the documented multi-account response through the copyable Vercel client", async () => {
     const api = await serve();
     vi.stubEnv("DUSK_API_URL", api.baseUrl + "/api/v1");

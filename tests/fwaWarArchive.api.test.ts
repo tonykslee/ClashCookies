@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { readFileSync } from "node:fs";
@@ -42,6 +43,19 @@ async function serve(reader: FwaWarArchiveReader, config = true, requestsPerMinu
 afterEach(async () => { await Promise.all(servers.splice(0).map(closeDuskApiServer)); });
 
 describe("private FWA war archive HTTP API", () => {
+  it("narrows archive reads to allowed guilds and refuses an empty scope", async () => {
+    const reader = fixtureReader();
+    const request = await serve(reader);
+    const access = vi.spyOn(platformGuildAccess, "allows").mockImplementation(id => id === SECOND_ARCHIVE_GUILD);
+    try {
+      expect((await request(API)).status).toBe(200);
+      expect(reader.list).toHaveBeenCalledWith(expect.objectContaining({ guildIds: [SECOND_ARCHIVE_GUILD] }));
+      access.mockReturnValue(false);
+      expect((await request(API + "/100/roster")).status).toBe(403);
+      expect(reader.readRoster).not.toHaveBeenCalled();
+    } finally { access.mockRestore(); }
+  });
+
   it("requires separate credentials and approved source config; different credentials never reach readers", async () => {
     const reader = fixtureReader();
     const off = await serve(reader, false);

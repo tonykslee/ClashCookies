@@ -1,3 +1,5 @@
+import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
+import { scoreFwaLineupSimilarity, type FwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
 import { buildActualStateOverviewLines } from "../helper/compoStateOverview";
 import { hasCompoActualRosterCountEvidence } from "../helper/compoActualRosterEvidence";
 import type {
@@ -156,6 +158,7 @@ export type CompoActualStateTrackedClanComposition = {
   sourceAgeMs: number | null;
   selectedHeatMapRefAvailable: boolean;
   deviationScore: number | null;
+  lineupSimilarity?: FwaLineupSimilarity | null;
   healthy: boolean;
   projection: CompoActualStateProjection;
   members: CompoActualStateMemberContext[];
@@ -1108,6 +1111,7 @@ export async function readTrackedClanCurrentComposition(input: {
   now?: Date;
   /** Opt-in for display only; operational checks retain the existing reference policy. */
   comparison?: "current-informational";
+  includeLineupSimilarity?: boolean;
 }): Promise<CompoActualStateTrackedClanComposition | null> {
   const context = await loadCompoActualStateContextFromTrackedClans({
     guildId: input.guildId,
@@ -1129,6 +1133,10 @@ export async function readTrackedClanCurrentComposition(input: {
   const displayCounts = collapseCompoWarBucketCountsForDisplay(clan.base.bucketCounts);
   const sourceSyncedAt = context.latestSourceSyncedAt;
   const now = input.now ?? new Date();
+  const reference = input.includeLineupSimilarity &&
+    clan.base.rosterCoverage === "complete" && clan.members.length === 50
+    ? await new CompoOperationalReferenceService({ now: () => now }).load()
+    : null;
   const sourceAgeMs =
     sourceSyncedAt === null ? null : Math.max(0, now.getTime() - sourceSyncedAt.getTime());
 
@@ -1143,6 +1151,8 @@ export async function readTrackedClanCurrentComposition(input: {
     sourceAgeMs,
     selectedHeatMapRefAvailable: projection.selectedHeatMapRef !== null,
     deviationScore: projection.deviationScore ?? null,
+    lineupSimilarity: reference?.status === "ELIGIBLE"
+      ? scoreFwaLineupSimilarity(clan, reference.population, now) : null,
     healthy:
       clan.base.memberCount === 50 &&
       isCompoActualStateProjectionComplete(projection) &&

@@ -8,7 +8,7 @@
 
 Run these privately in a guild where you have Discord Administrator permission:
 
-- `/example ref:linklist-01` — typical Compo indicators (`=`, `+`, `−`).
+- `/example ref:linklist-01` — typical Compo indicators (`=`, `+1`, `-1`).
 - `/example ref:linklist-02` — mixed surplus and deficit (`++`, `−−`).
 - `/example ref:linklist-03` — missing or partial ACTUAL data (`—`, `?`).
 
