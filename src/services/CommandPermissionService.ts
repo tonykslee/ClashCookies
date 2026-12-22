@@ -35,6 +35,7 @@ export function formatPermissionTargetLabel(target: string): string {
 export const FWA_LEADER_ROLE_SETTING_KEY = "fwa_leader_role";
 
 export const COMMAND_PERMISSION_TARGETS = [
+  "release-notes",
   "announce:local-time",
   "announce:template",
   "help",
@@ -271,6 +272,12 @@ export const COMMAND_PERMISSION_TARGETS = [
   `${MANAGE_COMMAND_ROLES_COMMAND}:list`,
   ...PREFIX_COMMAND_PERMISSION_TARGETS,
 ] as const;
+
+const OWNER_ONLY_TARGETS = new Set<string>(["release-notes"]);
+
+function isOwnerOnlyTarget(target: string): boolean {
+  return OWNER_ONLY_TARGETS.has(target);
+}
 
 export type CommandPermissionTarget =
   (typeof COMMAND_PERMISSION_TARGETS)[number];
@@ -547,7 +554,7 @@ function isKnownTarget(target: string): target is CommandPermissionTarget {
   return (COMMAND_PERMISSION_TARGETS as readonly string[]).includes(target);
 }
 
-type PermissionDefaultKind = "everyone" | "fwa_leader" | "administrator";
+type PermissionDefaultKind = "everyone" | "fwa_leader" | "administrator" | "owner";
 
 type StoredPermissionPolicy = {
   legacyRoleIds: string[];
@@ -591,6 +598,7 @@ export type EffectiveAllowedRoleSummary = {
 
 /** Purpose: identify a target's built-in default policy. */
 function getPermissionDefaultKind(target: string): PermissionDefaultKind {
+  if (isOwnerOnlyTarget(target)) return "owner";
   if (isFwaLeaderDefaultTarget(target)) return "fwa_leader";
   if (isAdminDefaultTarget(target)) return "administrator";
   return "everyone";
@@ -984,6 +992,7 @@ export class CommandPermissionService {
     roleId: string,
     guildId: string,
   ): Promise<PermissionRoleMutation> {
+    if (isOwnerOnlyTarget(commandName)) throw new Error("COMMAND_PERMISSION_OWNER_ONLY");
     const normalizedRoleId = String(roleId ?? "").trim();
     if (!guildId) throw new Error("COMMAND_PERMISSION_GUILD_REQUIRED");
     const keys = commandPolicyKeys(commandName, guildId);
@@ -1088,6 +1097,7 @@ export class CommandPermissionService {
     roleId: string,
     guildId: string,
   ): Promise<PermissionRoleMutation> {
+    if (isOwnerOnlyTarget(commandName)) throw new Error("COMMAND_PERMISSION_OWNER_ONLY");
     const normalizedRoleId = String(roleId ?? "").trim();
     if (!guildId) throw new Error("COMMAND_PERMISSION_GUILD_REQUIRED");
     const keys = commandPolicyKeys(commandName, guildId);
@@ -1186,6 +1196,9 @@ export class CommandPermissionService {
     targets: string[],
     interaction: GuildInteraction,
   ): Promise<boolean> {
+    if (targets.some(isOwnerOnlyTarget)) {
+      return Boolean(process.env.DUSK_PLATFORM_OWNER_ID && interaction.user.id === process.env.DUSK_PLATFORM_OWNER_ID);
+    }
     if (hasOwnerBypass(interaction)) return true;
 
     if (targets.length === 0) return true;
@@ -1212,6 +1225,7 @@ export class CommandPermissionService {
     actor: PermissionActor,
     options: { exclusionsWin?: boolean } = {},
   ): Promise<boolean> {
+    if (targets.some(isOwnerOnlyTarget)) return Boolean(process.env.DUSK_PLATFORM_OWNER_ID && actor.userId === process.env.DUSK_PLATFORM_OWNER_ID);
     if (hasOwnerBypassForUser(actor.userId)) return true;
     if (targets.length === 0) return true;
     if (actor.isAdministrator) return true;
@@ -1225,6 +1239,7 @@ export class CommandPermissionService {
     userRoles: string[],
     exclusionsWin = false,
   ): Promise<boolean> {
+    if (targets.some(isOwnerOnlyTarget)) return false;
     const policy = await this.getPermissionPolicy(targets, guildId);
     if (targets.length === 1 && isPrefixPermissionTarget(targets[0]!)) {
       // Prefix families: every member holds @everyone (the guild id). Excluding it only switches the
@@ -1257,7 +1272,9 @@ export class CommandPermissionService {
       lines.push(`Inherited from \`/${policy.inheritedFrom}\`.`);
     }
 
-    if (policy.defaultKind === "legacy_restrictive") {
+    if (policy.defaultKind === "owner") {
+      lines.push("Effective default: configured platform owner only. Role grants cannot authorize this command.");
+    } else if (policy.defaultKind === "legacy_restrictive") {
       lines.push("Effective default: Legacy restrictive whitelist (built-in defaults excluded).");
       lines.push(
         `Explicitly allowed roles: ${formatPermissionRoleIds(policy.legacyRoleIds)}`,
@@ -1287,7 +1304,7 @@ export class CommandPermissionService {
     if (policy.excludedRoleIds.length > 0) {
       lines.push(`Excluded roles/defaults: ${formatPermissionRoleIds(policy.excludedRoleIds)}`);
     }
-    lines.push("Administrator bypass: always allowed.");
+    if (policy.defaultKind !== "owner") lines.push("Administrator bypass: always allowed.");
     return lines.join(" ");
   }
 }

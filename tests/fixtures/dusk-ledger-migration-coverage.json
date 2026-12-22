@@ -128,6 +128,10 @@
       "sha256": "dfe1f5db5ff837bee4646d5e24fc1e277ed9b88b32078e53050c5d77193f76f0"
     },
     {
+      "path": "prisma/migrations/20261222200000_release_announcement_pipeline/migration.sql",
+      "sha256": "6a202dfa01007436b5b7e6fb7a3bcf32775f3d24666466b6eb5a869b8595eb4a"
+    },
+    {
       "path": "prisma/migrations/20261223000000_add_base_contest_results/migration.sql",
       "sha256": "8491dc7e5167712b575c264d1012e3c050110f26ca45643f40a063a0955805f4"
     }

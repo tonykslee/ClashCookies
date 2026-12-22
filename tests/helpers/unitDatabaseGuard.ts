@@ -32,6 +32,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/transferHub.postgres.test.ts": "TRANSFER_HUB_PG_TEST_URL",
   "tests/transferSwap.postgres.test.ts": "TRANSFER_SWAP_PG_TEST_URL",
   "tests/warArchiveReconciliation.postgres.integration.test.ts": "WAR_ARCHIVE_TEST_DATABASE_URL",
+  "tests/releaseAnnouncement.postgres.integration.test.ts": "RELEASE_NOTE_PG_TEST_URL",
 };
 
 /** A suite that also requires an enable flag stays refused until that flag is "1", matching its own skip rule. */

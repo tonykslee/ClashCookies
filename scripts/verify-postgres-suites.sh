@@ -84,6 +84,7 @@ suites=(
   "tests/transferHub.postgres.test.ts|TRANSFER_HUB_PG_TEST_URL|transfer_hub_test"
   "tests/transferSwap.postgres.test.ts|TRANSFER_SWAP_PG_TEST_URL|transfer_swap_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
+  "tests/releaseAnnouncement.postgres.integration.test.ts|RELEASE_NOTE_PG_TEST_URL|release_note_test"
 )
 files=()
 opt_ins=()
@@ -96,6 +97,10 @@ for suite in "${suites[@]}"; do
       20261222000000_add_dusk_reservations_and_entitlements; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
+    sql "COMMENT ON DATABASE $database IS '$marker'"
+  elif [[ "$database" == "release_note_test" ]]; then
+    create_database "$database"
+    psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261222200000_release_announcement_pipeline/migration.sql
     sql "COMMENT ON DATABASE $database IS '$marker'"
   else
     create_suite_database "$database"

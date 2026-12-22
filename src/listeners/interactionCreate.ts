@@ -22,6 +22,7 @@ import { redactLogText } from "../helper/logRedaction";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CoCService } from "../services/CoCService";
+import { handleReleaseNoteButton, handleReleaseNoteModal, isReleaseNoteButton, isReleaseNoteModal } from "../commands/ReleaseNotes";
 import {
   handleBotPollJobRefreshButtonInteraction,
   handleBotPollStatusRefreshButtonInteraction,
@@ -1089,6 +1090,11 @@ const handleButtonInteraction = async (
 ): Promise<void> => {
   if (!interaction.isButton()) return;
 
+  if (isReleaseNoteButton(interaction.customId)) {
+    await handleReleaseNoteButton(interaction);
+    return;
+  }
+
   if (isTicketRecruitmentCustomId(interaction.customId)) {
     await handleRecruitmentButton(interaction, cocService);
     return;
@@ -2121,6 +2127,10 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isReleaseNoteModal(interaction.customId)) {
+    await handleReleaseNoteModal(interaction);
+    return;
+  }
   if (isTicketRecruitmentCustomId(interaction.customId)) {
     await handleRecruitmentModal(interaction, _cocService);
     return;

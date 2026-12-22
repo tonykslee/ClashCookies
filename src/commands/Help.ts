@@ -353,7 +353,7 @@ export type HelpRenderState = {
 };
 
 function getAllCommands(): Command[] {
-  return [...Commands].sort((a, b) => a.name.localeCompare(b.name));
+  return [...Commands].filter((command) => command.name !== "release-notes").sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function getOverviewEmbed(

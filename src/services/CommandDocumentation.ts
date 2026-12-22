@@ -105,6 +105,21 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  "release-notes": {
+    summary: "Platform-owner-only private release draft and delivery recovery controls.",
+    details: [
+      "This command is restricted to the configured platform owner. It cannot be granted to roles through `/permission`; ordinary members and server administrators do not receive access.",
+      "`/release-notes summary` records an operator-written, owner-attested summary for a healthy production activation. Dusk does not import GitHub commits or receiver records. `/release-notes test-preview` sends a one-off private preview without saving or publishing it.",
+      "A weekly private draft is created only when release announcements are enabled and the operator configures `DUSK_RELEASE_NOTES_WEEKLY_DAY` (1–7, Monday–Sunday), `DUSK_RELEASE_NOTES_WEEKLY_TIME` (`HH:MM`), and `DUSK_RELEASE_NOTES_TIMEZONE` (IANA zone). There is no default day, time, or timezone. Empty and already-covered weeks do not create another draft.",
+      "Use `/release-notes open` to recover a persisted editable draft in a new DM. Preview/Edit/Defer/Publish controls are owner-only and revision-bound. Publication creates an immutable public changelog record; Discord delivery is a separate owner-reviewed state.",
+      "Use `/release-notes recover release_id:<id>` to reopen uncertain delivery controls. UNKNOWN sends are never blindly retried. An interrupted CLAIMED attempt must first be fenced with its current token; inspect the exact channel result before confirming no post and retrying. Crosspost reconciliation inspects the existing source message and never creates a second source post.",
+    ],
+    examples: [
+      "/release-notes summary activation_id:prod-2026-12-22 production_sha:<full-sha> verified_at:<ISO-time> evidence:<owner-checked-receipt> summary:<user-facing-change>",
+      "/release-notes open draft_id:<draft-id>",
+      "/release-notes recover release_id:<public-record-id>",
+    ],
+  },
   example: {
     summary: "Preview synthetic /link list views for screenshots (Discord administrators only).",
     details: [

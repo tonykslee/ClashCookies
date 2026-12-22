@@ -3885,3 +3885,104 @@ model BaseContestVote {
   @@unique([entryId, voterDiscordUserId])
   @@index([eventId, voterDiscordUserId])
 }
+
+enum ReleaseNoteStatus {
+  DRAFT
+  DEFERRED
+  PUBLISHED
+}
+
+enum ReleaseNoteDeliveryStatus {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+enum ReleaseNoteCrosspostStatus {
+  NOT_STARTED
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+enum ReleaseNoteOwnerNotificationStatus {
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
+/// A single owner-edited candidate, fenced by revision and anchored to a manually verified activation.
+model ReleaseNoteDraft {
+  id                 String             @id @default(cuid())
+  activationId       String             @unique
+  productionSha      String             @db.VarChar(40)
+  verifiedAt         DateTime
+  verificationEvidence String           @db.Text
+  title              String
+  body               String             @db.Text
+  status             ReleaseNoteStatus  @default(DRAFT)
+  revision           Int                @default(1)
+  ownerDiscordUserId String
+  deferredUntil      DateTime?
+  weeklyScheduleKey  String?            @unique
+  ownerNotificationStatus ReleaseNoteOwnerNotificationStatus @default(PENDING)
+  ownerNotificationToken  String?
+  ownerNotifiedAt          DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  publishedRecord    PublicReleaseNote?
+  activationSummaries ReleaseNoteActivationSummary[]
+}
+
+/// Operator supplied, owner-attested summary of a verified production activation. Never populated from GitHub.
+model ReleaseNoteActivationSummary {
+  id                 String   @id @default(cuid())
+  activationId       String   @unique
+  productionSha      String   @db.VarChar(40)
+  verifiedAt         DateTime
+  verificationEvidence String @db.Text
+  summary            String   @db.Text
+  ownerDiscordUserId String
+  weeklyDraftId      String?
+  createdAt          DateTime @default(now())
+  weeklyDraft        ReleaseNoteDraft? @relation(fields: [weeklyDraftId], references: [id], onDelete: Restrict)
+
+  @@index([weeklyDraftId, verifiedAt])
+}
+
+/// The immutable public website changelog record created by explicit owner publication.
+model PublicReleaseNote {
+  id            String                      @id @default(cuid())
+  draftId       String                      @unique
+  activationId  String                      @unique
+  productionSha String                      @db.VarChar(40)
+  title         String
+  body          String                      @db.Text
+  publishedAt   DateTime                    @default(now())
+  draft         ReleaseNoteDraft            @relation(fields: [draftId], references: [id], onDelete: Restrict)
+  delivery      ReleaseNoteDiscordDelivery?
+
+  @@index([publishedAt])
+}
+
+/// One official native Announcement-channel post per public record. UNKNOWN is never auto-retried.
+model ReleaseNoteDiscordDelivery {
+  id                  String                    @id @default(cuid())
+  publicReleaseNoteId String                    @unique
+  channelId           String
+  status              ReleaseNoteDeliveryStatus @default(PENDING)
+  claimToken          String?
+  messageId           String?                   @unique
+  crosspostedAt       DateTime?
+  crosspostStatus     ReleaseNoteCrosspostStatus @default(NOT_STARTED)
+  lastFailureCode     String?
+  createdAt           DateTime                  @default(now())
+  updatedAt           DateTime                  @updatedAt
+  releaseNote         PublicReleaseNote         @relation(fields: [publicReleaseNoteId], references: [id], onDelete: Restrict)
+
+  @@unique([publicReleaseNoteId, channelId])
+  @@index([status, updatedAt])
+}
