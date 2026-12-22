@@ -1,11 +1,13 @@
 CREATE TYPE "ReleaseNoteStatus" AS ENUM ('DRAFT', 'DEFERRED', 'PUBLISHED');
 CREATE TYPE "ReleaseNoteDeliveryStatus" AS ENUM ('PENDING', 'CLAIMED', 'SENT', 'UNKNOWN');
+CREATE TYPE "ReleaseNoteCrosspostStatus" AS ENUM ('NOT_STARTED', 'PENDING', 'CLAIMED', 'SENT', 'UNKNOWN');
 
 CREATE TABLE "ReleaseNoteDraft" (
     "id" TEXT NOT NULL,
     "activationId" TEXT NOT NULL,
     "productionSha" VARCHAR(40) NOT NULL,
     "verifiedAt" TIMESTAMP(3) NOT NULL,
+    "verificationEvidence" TEXT NOT NULL,
     "title" TEXT NOT NULL,
     "body" TEXT NOT NULL,
     "status" "ReleaseNoteStatus" NOT NULL DEFAULT 'DRAFT',
@@ -51,6 +53,7 @@ CREATE TABLE "ReleaseNoteDiscordDelivery" (
     "claimToken" TEXT,
     "messageId" TEXT,
     "crosspostedAt" TIMESTAMP(3),
+    "crosspostStatus" "ReleaseNoteCrosspostStatus" NOT NULL DEFAULT 'NOT_STARTED',
     "lastFailureCode" TEXT,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,

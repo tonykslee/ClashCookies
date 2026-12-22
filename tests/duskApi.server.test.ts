@@ -765,6 +765,22 @@ describe("GET /api/v1/commands", () => {
   });
 });
 
+describe("GET /api/v1/changelog", () => {
+  it("serves only public release-note fields without an API key", async () => {
+    const { port } = await serve({ publicChangelogReader: async () => [{
+      id: "public-note-1", title: "Update", body: "Visible benefit", productionSha: "a".repeat(40), publishedAt: NOW,
+    }] });
+    const reply = await call(port, "/api/v1/changelog", { key: null, headers: { Origin: "https://duskhq.xyz" } });
+    expect(reply.status).toBe(200);
+    expect(reply.headers["access-control-allow-origin"]).toBe("https://duskhq.xyz");
+    expect(reply.body).toEqual({ updates: [{ id: "public-note-1", title: "Update", body: "Visible benefit", productionSha: "a".repeat(40), publishedAt: NOW.toISOString() }] });
+    expect(JSON.stringify(reply.body)).not.toContain("activationId");
+    expect(JSON.stringify(reply.body)).not.toContain("verificationEvidence");
+    expectError(await call(port, "/api/v1/changelog?draft=true", { key: null }), 400, "invalid_request");
+    expectError(await call(port, "/api/v1/changelog", { key: null, method: "POST" }), 405, "method_not_allowed");
+  });
+});
+
 describe("published examples", () => {
   it.each([
     ["commands.json", "CommandsResponse"],

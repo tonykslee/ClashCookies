@@ -1,10 +1,17 @@
-import { ReleaseNoteDeliveryStatus, ReleaseNoteStatus } from "@prisma/client";
+import {
+  ReleaseNoteCrosspostStatus,
+  ReleaseNoteDeliveryStatus,
+  ReleaseNoteStatus,
+} from "@prisma/client";
 import { randomUUID } from "node:crypto";
-import { ChannelType, Client } from "discord.js";
+import { ChannelType, Client, EmbedBuilder, MessageFlags, NewsChannel } from "discord.js";
 import { prisma } from "../prisma";
 
 const SHA_RE = /^[a-f0-9]{40}$/i;
 const ACTIVATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const DISCORD_ID_RE = /^[1-9]\d{16,19}$/;
+const MAX_TITLE_CHARS = 256;
+const MAX_BODY_CHARS = 4096;
 
 export class ReleaseAnnouncementError extends Error {}
 
@@ -18,33 +25,63 @@ function requireOwner(userId: string, env: NodeJS.ProcessEnv = process.env): voi
   }
 }
 
-function validateIdentity(activationId: string, productionSha: string, verifiedAt: Date): void {
-  if (!ACTIVATION_ID_RE.test(activationId) || !SHA_RE.test(productionSha) || !Number.isFinite(verifiedAt.getTime())) {
-    throw new ReleaseAnnouncementError("Provide an owner-verified production activation ID, full 40-character SHA, and verification time.");
+function validateConfiguredChannel(channelId: string): void {
+  if (!DISCORD_ID_RE.test(channelId) || channelId !== process.env.DUSK_RELEASE_ANNOUNCEMENT_CHANNEL_ID ||
+      !DISCORD_ID_RE.test(process.env.DUSK_RELEASE_ANNOUNCEMENT_GUILD_ID ?? "")) {
+    throw new ReleaseAnnouncementError("The official Announcement channel and guild must both be configured.");
+  }
+}
+
+function validateIdentity(activationId: string, productionSha: string, verifiedAt: Date, evidence: string): void {
+  if (!ACTIVATION_ID_RE.test(activationId) || !SHA_RE.test(productionSha) ||
+      !Number.isFinite(verifiedAt.getTime()) || verifiedAt.getTime() > Date.now() || !evidence.trim() || evidence.trim().length > 1000) {
+    throw new ReleaseAnnouncementError("Provide the owner-verified activation ID, full production SHA, past verification time, and concise evidence reference.");
   }
 }
 
 function validateCopy(title: string, body: string): void {
-  if (!title.trim() || title.trim().length > 180 || !body.trim() || body.trim().length > 6000) {
-    throw new ReleaseAnnouncementError("Release copy needs a title (1–180 characters) and body (1–6000 characters).");
+  if (!title.trim() || title.trim().length > MAX_TITLE_CHARS || !body.trim() || body.trim().length > MAX_BODY_CHARS) {
+    throw new ReleaseAnnouncementError(`Release copy needs a title (1–${MAX_TITLE_CHARS} characters) and body (1–${MAX_BODY_CHARS} characters).`);
   }
 }
 
+async function getConfiguredAnnouncementChannel(client: Client, channelId: string): Promise<NewsChannel> {
+  validateConfiguredChannel(channelId);
+  const channel = await client.channels.fetch(channelId);
+  if (!channel || channel.type !== ChannelType.GuildAnnouncement || channel.guildId !== process.env.DUSK_RELEASE_ANNOUNCEMENT_GUILD_ID) {
+    throw new ReleaseAnnouncementError("Configured channel is missing, is not an Announcement channel, or belongs to another guild.");
+  }
+  return channel;
+}
+
 export async function createReleaseDraft(input: {
-  userId: string; activationId: string; productionSha: string; verifiedAt: Date; title: string; body: string;
+  userId: string; activationId: string; productionSha: string; verifiedAt: Date;
+  verificationEvidence: string; title: string; body: string;
 }) {
   requireOwner(input.userId);
   if (!isReleaseAnnouncementEnabled()) throw new ReleaseAnnouncementError("Release announcements are disabled.");
-  validateIdentity(input.activationId, input.productionSha, input.verifiedAt);
+  validateIdentity(input.activationId, input.productionSha, input.verifiedAt, input.verificationEvidence);
   validateCopy(input.title, input.body);
   return prisma.releaseNoteDraft.create({ data: {
     activationId: input.activationId,
     productionSha: input.productionSha.toLowerCase(),
     verifiedAt: input.verifiedAt,
+    verificationEvidence: input.verificationEvidence.trim(),
     title: input.title.trim(),
     body: input.body.trim(),
     ownerDiscordUserId: input.userId,
   } });
+}
+
+export async function getReleaseDraftForOwner(input: { userId: string; draftId: string }) {
+  requireOwner(input.userId);
+  if (!isReleaseAnnouncementEnabled()) throw new ReleaseAnnouncementError("Release announcements are disabled.");
+  const draft = await prisma.releaseNoteDraft.findFirst({ where: {
+    id: input.draftId, ownerDiscordUserId: input.userId,
+    status: { in: [ReleaseNoteStatus.DRAFT, ReleaseNoteStatus.DEFERRED] },
+  } });
+  if (!draft) throw new ReleaseAnnouncementError("That owner draft is unavailable or has already been published.");
+  return draft;
 }
 
 export async function editReleaseDraft(input: {
@@ -59,7 +96,7 @@ export async function editReleaseDraft(input: {
     data: { title: input.title.trim(), body: input.body.trim(), revision: { increment: 1 }, status: ReleaseNoteStatus.DRAFT, deferredUntil: null },
   });
   if (changed.count !== 1) throw new ReleaseAnnouncementError("Draft changed or is no longer editable. Refresh the preview before editing.");
-  return prisma.releaseNoteDraft.findUniqueOrThrow({ where: { id: input.draftId } });
+  return getReleaseDraftForOwner({ userId: input.userId, draftId: input.draftId });
 }
 
 export async function deferReleaseDraft(input: { userId: string; draftId: string; expectedRevision: number; until: Date }) {
@@ -72,7 +109,7 @@ export async function deferReleaseDraft(input: { userId: string; draftId: string
     data: { status: ReleaseNoteStatus.DEFERRED, deferredUntil: input.until, revision: { increment: 1 } },
   });
   if (changed.count !== 1) throw new ReleaseAnnouncementError("Draft changed or is no longer deferrable. Refresh the preview.");
-  return prisma.releaseNoteDraft.findUniqueOrThrow({ where: { id: input.draftId } });
+  return getReleaseDraftForOwner({ userId: input.userId, draftId: input.draftId });
 }
 
 export async function publishReleaseDraft(input: {
@@ -80,9 +117,7 @@ export async function publishReleaseDraft(input: {
 }) {
   requireOwner(input.userId);
   if (!isReleaseAnnouncementEnabled()) throw new ReleaseAnnouncementError("Release announcements are disabled.");
-  if (!/^\d{17,20}$/.test(input.channelId) || input.channelId !== process.env.DUSK_RELEASE_ANNOUNCEMENT_CHANNEL_ID) {
-    throw new ReleaseAnnouncementError("The configured official Announcement channel is required.");
-  }
+  validateConfiguredChannel(input.channelId);
   return prisma.$transaction(async (tx) => {
     const draft = await tx.releaseNoteDraft.findFirst({ where: {
       id: input.draftId, ownerDiscordUserId: input.userId, revision: input.expectedRevision,
@@ -103,12 +138,16 @@ export async function publishReleaseDraft(input: {
   });
 }
 
-/** Claims before the first Discord call. A crash or ambiguous response is never retried automatically. */
+function releaseNoteEmbed(note: { title: string; body: string; productionSha: string }): EmbedBuilder {
+  validateCopy(note.title, note.body);
+  return new EmbedBuilder().setTitle(note.title).setDescription(note.body)
+    .setFooter({ text: `Production release ${note.productionSha}` });
+}
+
+/** A claimed send is never repeated after an ambiguous send result. The message id is saved before crossposting. */
 export async function deliverReleaseNoteOnce(input: { client: Client; publicReleaseNoteId: string; channelId: string }) {
   if (!isReleaseAnnouncementEnabled()) throw new ReleaseAnnouncementError("Release announcements are disabled.");
-  if (!/^\d{17,20}$/.test(input.channelId) || input.channelId !== process.env.DUSK_RELEASE_ANNOUNCEMENT_CHANNEL_ID) {
-    throw new ReleaseAnnouncementError("The configured official Announcement channel is required.");
-  }
+  validateConfiguredChannel(input.channelId);
   const token = randomUUID();
   const claimed = await prisma.releaseNoteDiscordDelivery.updateMany({
     where: { publicReleaseNoteId: input.publicReleaseNoteId, channelId: input.channelId, status: ReleaseNoteDeliveryStatus.PENDING },
@@ -117,31 +156,120 @@ export async function deliverReleaseNoteOnce(input: { client: Client; publicRele
   if (claimed.count !== 1) return { status: "not-claimed" as const };
   let sendAttempted = false;
   try {
-    const channel = await input.client.channels.fetch(input.channelId);
-    if (!channel || channel.type !== ChannelType.GuildAnnouncement || !channel.isTextBased() || !("send" in channel)) {
-      throw new Error("configured_announcement_channel_unavailable");
-    }
+    const channel = await getConfiguredAnnouncementChannel(input.client, input.channelId);
     const note = await prisma.publicReleaseNote.findUniqueOrThrow({ where: { id: input.publicReleaseNoteId } });
     sendAttempted = true;
-    const message = await channel.send({
-      content: `## ${note.title}\n${note.body}\n\nProduction release: \`${note.productionSha}\``,
-      allowedMentions: { parse: [] },
-    });
-    const crosspost = typeof (message as unknown as { crosspost?: unknown }).crosspost === "function"
-      ? await (message as unknown as { crosspost: () => Promise<unknown> }).crosspost().then(() => true, () => false)
-      : false;
+    const message = await channel.send({ embeds: [releaseNoteEmbed(note)], allowedMentions: { parse: [] } });
     await prisma.releaseNoteDiscordDelivery.update({ where: { publicReleaseNoteId: note.id }, data: {
-      status: ReleaseNoteDeliveryStatus.SENT, messageId: message.id, crosspostedAt: crosspost ? new Date() : null,
-      lastFailureCode: crosspost ? null : "crosspost_unknown",
+      status: ReleaseNoteDeliveryStatus.SENT,
+      messageId: message.id,
+      crosspostStatus: ReleaseNoteCrosspostStatus.PENDING,
+      claimToken: null,
+      lastFailureCode: null,
     } });
-    return { status: "sent" as const, messageId: message.id, crossposted: crosspost };
+    return await crosspostConfirmedReleaseNote({ client: input.client, publicReleaseNoteId: note.id, channelId: input.channelId });
   } catch (error) {
-    await prisma.releaseNoteDiscordDelivery.updateMany({
-      where: { publicReleaseNoteId: input.publicReleaseNoteId, claimToken: token, status: ReleaseNoteDeliveryStatus.CLAIMED },
-      data: sendAttempted
-        ? { status: ReleaseNoteDeliveryStatus.UNKNOWN, lastFailureCode: "discord_outcome_unknown" }
-        : { status: ReleaseNoteDeliveryStatus.PENDING, claimToken: null, lastFailureCode: "preflight_failed" },
-    });
+    if (sendAttempted) {
+      await prisma.releaseNoteDiscordDelivery.updateMany({
+        where: { publicReleaseNoteId: input.publicReleaseNoteId, claimToken: token, status: ReleaseNoteDeliveryStatus.CLAIMED },
+        data: { status: ReleaseNoteDeliveryStatus.UNKNOWN, lastFailureCode: "discord_send_outcome_unknown" },
+      });
+    } else {
+      await prisma.releaseNoteDiscordDelivery.updateMany({
+        where: { publicReleaseNoteId: input.publicReleaseNoteId, claimToken: token, status: ReleaseNoteDeliveryStatus.CLAIMED },
+        data: { status: ReleaseNoteDeliveryStatus.PENDING, claimToken: null, lastFailureCode: "preflight_failed" },
+      });
+    }
     throw error;
   }
+}
+
+/** Crossposts only the already persisted exact source message; this function can never create a second post. */
+export async function crosspostConfirmedReleaseNote(input: { client: Client; publicReleaseNoteId: string; channelId: string }) {
+  const channel = await getConfiguredAnnouncementChannel(input.client, input.channelId);
+  const delivery = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: input.publicReleaseNoteId } });
+  if (delivery.status !== ReleaseNoteDeliveryStatus.SENT || !delivery.messageId) {
+    throw new ReleaseAnnouncementError("A confirmed source message must be reconciled before crossposting.");
+  }
+  if (delivery.crosspostStatus === ReleaseNoteCrosspostStatus.SENT) return { status: "already-crossposted" as const, messageId: delivery.messageId };
+  const token = randomUUID();
+  const claim = await prisma.releaseNoteDiscordDelivery.updateMany({
+    where: { publicReleaseNoteId: input.publicReleaseNoteId, status: ReleaseNoteDeliveryStatus.SENT,
+      messageId: delivery.messageId, crosspostStatus: ReleaseNoteCrosspostStatus.PENDING },
+    data: { crosspostStatus: ReleaseNoteCrosspostStatus.CLAIMED, claimToken: token },
+  });
+  if (claim.count !== 1) return { status: "crosspost-not-claimed" as const, messageId: delivery.messageId };
+  try {
+    const message = await channel.messages.fetch(delivery.messageId);
+    if (!message.flags.has(MessageFlags.Crossposted)) await message.crosspost();
+    await prisma.releaseNoteDiscordDelivery.updateMany({ where: { publicReleaseNoteId: input.publicReleaseNoteId, claimToken: token }, data: {
+      crosspostStatus: ReleaseNoteCrosspostStatus.SENT, crosspostedAt: new Date(), claimToken: null, lastFailureCode: null,
+    } });
+    return { status: "crossposted" as const, messageId: delivery.messageId };
+  } catch {
+    await prisma.releaseNoteDiscordDelivery.updateMany({ where: { publicReleaseNoteId: input.publicReleaseNoteId, claimToken: token }, data: {
+      crosspostStatus: ReleaseNoteCrosspostStatus.UNKNOWN, claimToken: null, lastFailureCode: "crosspost_outcome_unknown",
+    } });
+    return { status: "crosspost-unknown" as const, messageId: delivery.messageId };
+  }
+}
+
+/** Owner reconciliation reads the exact persisted message first; it never creates a source message. */
+export async function reconcileReleaseNoteCrosspost(input: { client: Client; userId: string; publicReleaseNoteId: string }) {
+  requireOwner(input.userId);
+  if (!isReleaseAnnouncementEnabled()) throw new ReleaseAnnouncementError("Release announcements are disabled.");
+  const delivery = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: input.publicReleaseNoteId } });
+  if (!delivery.messageId || delivery.status !== ReleaseNoteDeliveryStatus.SENT ||
+      delivery.crosspostStatus !== ReleaseNoteCrosspostStatus.UNKNOWN &&
+      delivery.crosspostStatus !== ReleaseNoteCrosspostStatus.CLAIMED) {
+    throw new ReleaseAnnouncementError("Only an unresolved crosspost with a confirmed source message can be reconciled.");
+  }
+  const channel = await getConfiguredAnnouncementChannel(input.client, delivery.channelId);
+  const message = await channel.messages.fetch(delivery.messageId);
+  if (message.flags.has(MessageFlags.Crossposted)) {
+    await prisma.releaseNoteDiscordDelivery.update({ where: { publicReleaseNoteId: delivery.publicReleaseNoteId }, data: {
+      crosspostStatus: ReleaseNoteCrosspostStatus.SENT, crosspostedAt: new Date(), claimToken: null, lastFailureCode: null,
+    } });
+    return { status: "already-crossposted" as const, messageId: delivery.messageId };
+  }
+  await prisma.releaseNoteDiscordDelivery.update({ where: { publicReleaseNoteId: delivery.publicReleaseNoteId }, data: {
+    crosspostStatus: ReleaseNoteCrosspostStatus.PENDING, claimToken: null,
+  } });
+  return crosspostConfirmedReleaseNote({ client: input.client, publicReleaseNoteId: delivery.publicReleaseNoteId, channelId: delivery.channelId });
+}
+
+/** An explicit owner decision either adopts a found message or confirms no message was created before retry. */
+export async function reconcileReleaseNoteDelivery(input: {
+  client: Client; userId: string; publicReleaseNoteId: string; outcome: "message-found" | "confirmed-no-message"; messageId?: string;
+}) {
+  requireOwner(input.userId);
+  if (!isReleaseAnnouncementEnabled()) throw new ReleaseAnnouncementError("Release announcements are disabled.");
+  const delivery = await prisma.releaseNoteDiscordDelivery.findUniqueOrThrow({ where: { publicReleaseNoteId: input.publicReleaseNoteId } });
+  validateConfiguredChannel(delivery.channelId);
+  if (delivery.status !== ReleaseNoteDeliveryStatus.UNKNOWN && delivery.status !== ReleaseNoteDeliveryStatus.CLAIMED) {
+    throw new ReleaseAnnouncementError("Only an unresolved or interrupted claim can be reconciled.");
+  }
+  if (input.outcome === "confirmed-no-message") {
+    await prisma.releaseNoteDiscordDelivery.update({ where: { publicReleaseNoteId: delivery.publicReleaseNoteId }, data: {
+      status: ReleaseNoteDeliveryStatus.PENDING, claimToken: null, lastFailureCode: "owner_confirmed_no_message",
+    } });
+    return { status: "safe-to-retry" as const };
+  }
+  if (!input.messageId || !DISCORD_ID_RE.test(input.messageId)) throw new ReleaseAnnouncementError("Supply the exact Discord source message ID to adopt.");
+  const channel = await getConfiguredAnnouncementChannel(input.client, delivery.channelId);
+  const message = await channel.messages.fetch(input.messageId);
+  if (message.author.id !== input.client.user?.id) throw new ReleaseAnnouncementError("The message was not posted by this bot.");
+  const note = await prisma.publicReleaseNote.findUniqueOrThrow({ where: { id: delivery.publicReleaseNoteId } });
+  const embed = message.embeds[0];
+  if (embed?.title !== note.title || embed.description !== note.body || embed.footer?.text !== `Production release ${note.productionSha}`) {
+    throw new ReleaseAnnouncementError("The exact bot message does not match this public changelog record.");
+  }
+  const isCrossposted = message.flags.has(MessageFlags.Crossposted);
+  await prisma.releaseNoteDiscordDelivery.update({ where: { publicReleaseNoteId: delivery.publicReleaseNoteId }, data: {
+    status: ReleaseNoteDeliveryStatus.SENT, messageId: message.id, claimToken: null,
+    crosspostStatus: isCrossposted ? ReleaseNoteCrosspostStatus.SENT : ReleaseNoteCrosspostStatus.PENDING,
+    crosspostedAt: isCrossposted ? new Date() : null,
+    lastFailureCode: null,
+  } });
+  return { status: "message-adopted" as const, messageId: message.id, crossposted: isCrossposted };
 }

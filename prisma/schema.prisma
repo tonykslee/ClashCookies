@@ -3772,12 +3772,21 @@ enum ReleaseNoteDeliveryStatus {
   UNKNOWN
 }
 
+enum ReleaseNoteCrosspostStatus {
+  NOT_STARTED
+  PENDING
+  CLAIMED
+  SENT
+  UNKNOWN
+}
+
 /// A single owner-edited candidate, fenced by revision and anchored to a manually verified activation.
 model ReleaseNoteDraft {
   id                 String             @id @default(cuid())
   activationId       String             @unique
   productionSha      String             @db.VarChar(40)
   verifiedAt         DateTime
+  verificationEvidence String           @db.Text
   title              String
   body               String             @db.Text
   status             ReleaseNoteStatus  @default(DRAFT)
@@ -3813,6 +3822,7 @@ model ReleaseNoteDiscordDelivery {
   claimToken          String?
   messageId           String?                   @unique
   crosspostedAt       DateTime?
+  crosspostStatus     ReleaseNoteCrosspostStatus @default(NOT_STARTED)
   lastFailureCode     String?
   createdAt           DateTime                  @default(now())
   updatedAt           DateTime                  @updatedAt
