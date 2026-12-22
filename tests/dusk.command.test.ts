@@ -72,6 +72,27 @@ describe("/dusk", () => {
     });
   });
 
+  it("drops stale purchase confirmation after public rollout is revoked", async () => {
+    vi.stubEnv("GUILD_ID", "primary-guild");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "public-guild");
+    vi.stubEnv("POLLING_MODE", "active");
+    vi.stubEnv("POLLING_ENV", "prod");
+    vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    const purchase = vi.spyOn(duskEntitlementService, "purchase").mockResolvedValue({ status: "pending" });
+    const { interaction, collector } = makeInteraction("caller-only", "public-guild");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    expect(collect).toBeTypeOf("function");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
+
+    const button = { customId: "dusk:interaction-1:confirm", guildId: "public-guild", guild: {}, user: { id: "caller-only" }, deferUpdate: vi.fn(), reply: vi.fn(), editReply: vi.fn() };
+    await collect(button);
+    expect(purchase).not.toHaveBeenCalled();
+    expect(button.deferUpdate).not.toHaveBeenCalled();
+    expect(button.reply).not.toHaveBeenCalled();
+  });
+
   it("is registered, permission-targeted, and fixed private by default", () => {
     expect(Commands.find((command) => command.name === "dusk")).toBe(Dusk);
     expect(hasPermissionTargetForCommand("dusk")).toBe(true);
@@ -130,6 +151,17 @@ describe("/dusk", () => {
         expect.objectContaining({ name: "Lifetime earned", value: "80 Duskits" }),
       ]),
     );
+  });
+
+  it("keeps wallet reads and private replies scoped to each invoking guild", async () => {
+    const first = makeInteraction("same-user", "guild-a").interaction;
+    const second = makeInteraction("same-user", "guild-b").interaction;
+    await Dusk.run({} as any, first as any, {} as any);
+    await Dusk.run({} as any, second as any, {} as any);
+    expect(duskLedgerService.getBalanceSummary.mock.calls).toEqual([["guild-a", "same-user"], ["guild-b", "same-user"]]);
+    expect(duskLedgerService.getLifetimeEarned.mock.calls).toEqual([["guild-a", "same-user"], ["guild-b", "same-user"]]);
+    expect(first.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(second.deferReply).toHaveBeenCalledWith({ ephemeral: true });
   });
 
   it("keeps history pagination private and user-scoped", async () => {
