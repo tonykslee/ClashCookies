@@ -31,6 +31,7 @@ import {
   truncateDiscordContent,
 } from "../helper/discordContent";
 import { recordFetchEvent } from "../helper/fetchTelemetry";
+import { TelemetryIngestService } from "../services/telemetry/ingest";
 import { formatError } from "../helper/formatError";
 import {
   resolveSteadyStateLogLevel,
@@ -4330,6 +4331,12 @@ const fwaBaseSwapSplitPostPayloads = new Map<
 const fwaMailPollers = new Map<string, ReturnType<typeof setInterval>>();
 const pointsSnapshotCache = new Map<string, PointsSnapshotCacheEntry>();
 const pointsSnapshotInFlight = new Map<string, Promise<PointsSnapshot>>();
+/** Lookups started ahead of an overview's row loop; shared so commands never duplicate one. */
+const pointsPagePrefetch = new Map<string, Promise<PointsSnapshot>>();
+/** Process-wide: how many match-render points pages may be in flight at once. */
+const MATCH_POINTS_CONCURRENCY = 3;
+let activeMatchPointsFetches = 0;
+const waitingMatchPointsFetches: Array<() => void> = [];
 const fwaMatchTypeResolutionLogGate = new SteadyStateLogGate();
 const fwaRoutinePointsSkipLogGate = new SteadyStateLogGate();
 const fwaMailOutcomeResolutionLogGate = new SteadyStateLogGate();
@@ -14401,6 +14408,8 @@ export const getClanPointsCachedForTest = getClanPointsCached;
 export function clearPointsSnapshotCachesForTest(): void {
   pointsSnapshotCache.clear();
   pointsSnapshotInFlight.clear();
+  pointsPagePrefetch.clear();
+  actualSheetSnapshotCache = null;
 }
 /** Purpose: seed one points cache entry for deterministic cache behavior tests. */
 export function setPointsSnapshotCacheForTest(input: {
@@ -15199,6 +15208,65 @@ async function scrapeClanPoints(
     fetchedAtMs,
     refreshedForWarEndMs: null,
   };
+}
+
+/** Purpose: run one match-render points fetch within the shared limit. */
+async function withMatchPointsSlot<T>(
+  run: () => Promise<T>,
+  queue: "ahead" | "behind",
+): Promise<T> {
+  if (activeMatchPointsFetches >= MATCH_POINTS_CONCURRENCY) {
+    // The finishing fetch hands its slot to the next waiter.
+    await new Promise<void>((resolve) => {
+      if (queue === "ahead") waitingMatchPointsFetches.unshift(resolve);
+      else waitingMatchPointsFetches.push(resolve);
+    });
+  } else {
+    activeMatchPointsFetches += 1;
+  }
+  try {
+    return await run();
+  } finally {
+    const next = waitingMatchPointsFetches.shift();
+    if (next) next();
+    else activeMatchPointsFetches -= 1;
+  }
+}
+
+/**
+ * Purpose: start points lookups an overview is certain to make, a few at a time.
+ * Callers must pass only tags that their row loop will request, so volume is unchanged.
+ */
+function prefetchPointsPages(
+  tags: string[],
+  started: Map<string, Promise<PointsSnapshot>>,
+): void {
+  const now = Date.now();
+  for (const tag of tags) {
+    const cached = pointsSnapshotCache.get(tag);
+    const inFlight = [...pointsSnapshotInFlight.keys()].some((key) =>
+      key.startsWith(`${tag}|`),
+    );
+    if ((cached && cached.expiresAtMs > now) || inFlight) continue;
+    if (pointsPagePrefetch.has(tag)) continue;
+    const pending = withMatchPointsSlot(
+      () => scrapeClanPoints(tag, "match_render"),
+      "behind",
+    );
+    // The row loop handles the failure when it consumes the lookup.
+    pending.catch(() => undefined);
+    pointsPagePrefetch.set(tag, pending);
+    started.set(tag, pending);
+  }
+}
+
+/** Purpose: drop lookups a render started but never consumed, so none outlive it. */
+function releasePointsPrefetches(
+  started: Map<string, Promise<PointsSnapshot>>,
+): void {
+  for (const [tag, pending] of started) {
+    if (pointsPagePrefetch.get(tag) === pending) pointsPagePrefetch.delete(tag);
+  }
 }
 
 type ClanPointsFetchOptions = {
@@ -16021,7 +16089,21 @@ async function getClanPointsCached(
     source: "cache_miss",
     detail: `tag=${normalizedTag} reason=${reason}`,
   });
-  const pending = scrapeClanPoints(normalizedTag, reason)
+  const prefetched =
+    reason === "match_render"
+      ? pointsPagePrefetch.get(normalizedTag)
+      : undefined;
+  if (prefetched) pointsPagePrefetch.delete(normalizedTag);
+  // A lookup somebody is waiting on goes ahead of queued prefetches.
+  const fetched =
+    prefetched ??
+    (reason === "match_render"
+      ? withMatchPointsSlot(
+          () => scrapeClanPoints(normalizedTag, reason),
+          "ahead",
+        )
+      : scrapeClanPoints(normalizedTag, reason));
+  const pending = fetched
     .then((snapshot) => {
       const validatedSnapshot = validateFetchedPointsSnapshot(
         snapshot,
@@ -16031,7 +16113,9 @@ async function getClanPointsCached(
       );
       pointsSnapshotCache.set(normalizedTag, {
         snapshot: validatedSnapshot,
-        expiresAtMs: Date.now() + POINTS_SNAPSHOT_CACHE_TTL_MS,
+        // Freshness runs from the fetch, which may precede this use.
+        expiresAtMs:
+          validatedSnapshot.fetchedAtMs + POINTS_SNAPSHOT_CACHE_TTL_MS,
         requestContext: warContext,
       });
       return validatedSnapshot;
@@ -16638,7 +16722,48 @@ function buildSkipSyncViewActions(
     : { skipSyncAction: { tag }, undoSkipSyncAction: null };
 }
 
+/** Purpose: build the overview, timing it and releasing any unused lookups. */
 async function buildTrackedMatchOverview(
+  ...args: TrackedMatchOverviewArgs
+): ReturnType<typeof renderTrackedMatchOverview> {
+  const guildId = args[2];
+  const startedAtMs = Date.now();
+  const prefetches = new Map<string, Promise<PointsSnapshot>>();
+  let status: "success" | "failure" = "failure";
+  try {
+    const overview = await renderTrackedMatchOverview(prefetches, ...args);
+    status = "success";
+    return overview;
+  } finally {
+    releasePointsPrefetches(prefetches);
+    recordMatchStage(guildId, "match_total", Date.now() - startedAtMs, status);
+  }
+}
+
+/** Purpose: record one /fwa match stage duration under a fixed stage name. */
+function recordMatchStage(
+  guildId: string | null,
+  stage: string,
+  durationMs: number,
+  status: "success" | "failure" = "success",
+): void {
+  TelemetryIngestService.getInstance().recordStageTiming({
+    stage,
+    status,
+    guildId,
+    commandName: "fwa",
+    subcommand: "match",
+    durationMs,
+  });
+}
+
+type TrackedMatchOverviewArgs =
+  Parameters<typeof renderTrackedMatchOverview> extends [unknown, ...infer Rest]
+    ? Rest
+    : never;
+
+async function renderTrackedMatchOverview(
+  prefetches: Map<string, Promise<PointsSnapshot>>,
   cocService: CoCService,
   sourceSync: number | null,
   guildId: string | null,
@@ -16674,11 +16799,12 @@ async function buildTrackedMatchOverview(
     options?.onlyClanTags && options.onlyClanTags.length > 0
       ? new Set(options.onlyClanTags.map((tag) => normalizeTag(tag)))
       : null;
-  const actualByTag = includeActualSheet
-    ? await getActualSheetSnapshotCached(settings).catch(
-        () => new Map<string, ActualSheetClanSnapshot>(),
-      )
-    : new Map<string, ActualSheetClanSnapshot>();
+  let stageStartedAtMs = Date.now();
+  const endStage = (stage: string) => {
+    const nowMs = Date.now();
+    recordMatchStage(guildId, stage, nowMs - stageStartedAtMs);
+    stageStartedAtMs = nowMs;
+  };
   const tracked = await prisma.trackedClan.findMany({
     orderBy: { createdAt: "asc" },
     select: { tag: true, name: true, shortName: true, mailChannelId: true },
@@ -16767,6 +16893,14 @@ async function buildTrackedMatchOverview(
       }
     }),
   );
+  endStage("match_war_lookup");
+  // Only pre-war rows show sheet data.
+  const actualSheetPending =
+    includeActualSheet && [...warStateByClanTag.values()].includes("notInWar")
+      ? getActualSheetSnapshotCached(settings).catch(
+          () => new Map<string, ActualSheetClanSnapshot>(),
+        )
+      : null;
   const baselineWarStartMs =
     activeWarStarts.length > 0 ? Math.min(...activeWarStarts) : null;
   const nowMs = Date.now();
@@ -17022,9 +17156,55 @@ async function buildTrackedMatchOverview(
   );
   let hasAnyInferredMatchType = false;
   let syncActionAvailableCount = 0;
+  const actualByTag =
+    (await actualSheetPending) ?? new Map<string, ActualSheetClanSnapshot>();
   const sourceOfTruthSyncLine = `Latest persisted sync: ${formatResolvedSyncDisplay(
     sourceSync,
   )}`;
+
+  // Start only the lookups the row loop below is certain to make.
+  if (!options?.pointsSnapshotProvider) {
+    const opponentTagOf = (clanTag: string) =>
+      normalizeTag(String(warByClanTag.get(clanTag)?.opponent?.tag ?? ""));
+    const tags = scopedTracked.flatMap((clan) => {
+      const clanTag = normalizeTag(clan.tag);
+      if (warStateByClanTag.get(clanTag) === "notInWar") return [clanTag];
+      const opponentTag = opponentTagOf(clanTag);
+      const resolution = preLiveFallbackResolutionByClanTag.get(clanTag);
+      // A confirmed matchup may not need the opponent page. Without a war row,
+      // reconciliation creates one first and the points lock reads it.
+      if (
+        !opponentTag ||
+        !resolution ||
+        resolution.confirmedCurrent !== null ||
+        (guildId && !subByTag.get(clanTag))
+      ) {
+        return [];
+      }
+      return warScopedSyncRowsByClanTag.get(clanTag)?.length
+        ? [opponentTag]
+        : [clanTag, opponentTag];
+    });
+    // A tag shared between rows keeps its original one-at-a-time reuse rules.
+    const uses = [
+      ...scopedTracked.map((clan) => normalizeTag(clan.tag)),
+      ...scopedTracked.map((clan) => opponentTagOf(normalizeTag(clan.tag))),
+    ];
+    prefetchPointsPages(
+      tags.filter((tag) => uses.filter((used) => used === tag).length === 1),
+      prefetches,
+    );
+  }
+  endStage("match_state_reads");
+  let pointsWaitMs = 0;
+  const timePointsWait = async <T>(lookup: Promise<T>): Promise<T> => {
+    const startedAtMs = Date.now();
+    try {
+      return await lookup;
+    } finally {
+      pointsWaitMs += Date.now() - startedAtMs;
+    }
+  };
 
   for (const clan of scopedTracked) {
     const clanTag = normalizeTag(clan.tag);
@@ -17062,12 +17242,14 @@ async function buildTrackedMatchOverview(
       const memberCount = Array.isArray(clanProfile?.members)
         ? clanProfile.members.length
         : null;
-      const livePoints = await getClanPointsCached(
-        settings,
-        cocService,
-        clanTag,
-        sourceSync,
-        warLookupCache,
+      const livePoints = await timePointsWait(
+        getClanPointsCached(
+          settings,
+          cocService,
+          clanTag,
+          sourceSync,
+          warLookupCache,
+        ),
       ).catch(() => null);
       const clanPoints = livePoints?.balance ?? sub?.fwaPoints ?? null;
       // Only claim in or out of sync when both balances are known.
@@ -17395,7 +17577,7 @@ async function buildTrackedMatchOverview(
             warLookupCache,
             fetchOptions,
           );
-    const primaryPoints = await loadMatchPointsSnapshot(
+    const primaryPoints = await timePointsWait(loadMatchPointsSnapshot(
       clanTag,
       resolvedCurrentSyncNum,
       {
@@ -17411,7 +17593,7 @@ async function buildTrackedMatchOverview(
           sourceSyncNumber: sourceSync,
         },
       },
-    ).catch(() => null);
+    )).catch(() => null);
     let opponentPoints: PointsSnapshot | null = null;
     if (primaryPoints) {
       const siteUpdated = isPointsSiteUpdatedForOpponent(
@@ -17440,7 +17622,7 @@ async function buildTrackedMatchOverview(
     const needsLiveOpponentResolution =
       fallbackResolution.confirmedCurrent === null;
     if (!opponentPoints || needsLiveOpponentResolution) {
-      opponentPoints = await loadMatchPointsSnapshot(
+      opponentPoints = await timePointsWait(loadMatchPointsSnapshot(
         opponentTag,
         resolvedCurrentSyncNum,
         {
@@ -17456,7 +17638,7 @@ async function buildTrackedMatchOverview(
             sourceSyncNumber: sourceSync,
           },
         },
-      ).catch(() => null);
+      )).catch(() => null);
     }
     const siteSyncObservedForWrite = resolveObservedSyncNumberForMatchup({
       primarySnapshot: primaryPoints,
@@ -18170,6 +18352,8 @@ async function buildTrackedMatchOverview(
   if (overviewNotes.length > 0) {
     embed.setDescription(overviewNotes.join("\n\n"));
   }
+  endStage("match_clan_rows");
+  recordMatchStage(guildId, "match_points_wait", pointsWaitMs);
   logFwaMatchTelemetry(
     "overview_built",
     `clans=${includedTracked.length} inferred_match_type=${hasAnyInferredMatchType ? 1 : 0} sync_action_available=${syncActionAvailableCount} missed_sync=${missedSyncTags.size} source_sync=${sourceSync ?? "unknown"}`,
