@@ -99,3 +99,60 @@ provider_publish_github() {
     gh pr create --base "$base" --head "$branch" --title "$title" --body-file "$body_file" || return 2
   fi
 }
+
+# Existing-PR mode accepts only one matching GitHub fetch/push repository.
+provider_github_repo_from_url() {
+  local url="$1" repo
+  case "$url" in
+    https://github.com/*) repo="${url#https://github.com/}" ;;
+    git@github.com:*) repo="${url#git@github.com:}" ;;
+    ssh://git@github.com/*) repo="${url#ssh://git@github.com/}" ;;
+    *) return 1 ;;
+  esac
+  repo="${repo%.git}"
+  [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || return 1
+  printf '%s' "$repo" | tr '[:upper:]' '[:lower:]'
+}
+
+provider_github_origin_repo() {
+  local fetch_urls push_urls fetch_repo push_repo
+  fetch_urls="$(git remote get-url --all origin)" || return 1
+  push_urls="$(git remote get-url --push --all origin)" || return 1
+  fetch_repo="$(provider_github_repo_from_url "$fetch_urls")" || return 1
+  push_repo="$(provider_github_repo_from_url "$push_urls")" || return 1
+  [ "$fetch_repo" = "$push_repo" ] || return 1
+  printf '%s\n' "$push_repo"
+}
+
+# Read the explicitly named PR (not a branch-based search). Also verify its head
+# against the live origin ref, so an API response for a deleted or stale branch
+# cannot authorize a push. Output only the verified head SHA.
+provider_verify_existing_github() {
+  local repo="$1" number="$2" branch="$3" base="$4"
+  local metadata actual_number state base_repo base_ref head_repo head_ref head_sha remote_ref
+  metadata="$(gh api --hostname github.com "repos/$repo/pulls/$number" \
+    --jq '[.number, .state, (.base.repo.full_name // "" | ascii_downcase), .base.ref, (.head.repo.full_name // "" | ascii_downcase), .head.ref, .head.sha] | join("|")')" ||
+    return 1
+  IFS='|' read -r actual_number state base_repo base_ref head_repo head_ref head_sha <<< "$metadata"
+  [ "$actual_number" = "$number" ] && [ "$state" = open ] &&
+    [ "$base_repo" = "$repo" ] && [ "$base_ref" = "$base" ] &&
+    [ "$head_repo" = "$repo" ] && [ "$head_ref" = "$branch" ] &&
+    [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+  remote_ref="$(git ls-remote --refs origin "refs/heads/$branch")" || return 1
+  [ "$remote_ref" = "$head_sha"$'\t'"refs/heads/$branch" ] || return 1
+  printf '%s\n' "$head_sha"
+}
+
+provider_publish_existing_github() {
+  local repo="$1" number="$2" branch="$3" base="$4" expected="$5" head="$6" body_file="$7"
+  local verified
+  verified="$(provider_verify_existing_github "$repo" "$number" "$branch" "$base")" || return 1
+  [ "$verified" = "$expected" ] || return 1
+  if [ "$verified" != "$head" ]; then
+    git push origin "$head:refs/heads/$branch" || return 1
+    verified="$(provider_verify_existing_github "$repo" "$number" "$branch" "$base")" || return 1
+    [ "$verified" = "$head" ] || return 1
+  fi
+  [ -z "$body_file" ] || gh pr edit "$number" --repo "github.com/$repo" --body-file "$body_file" >/dev/null || return 1
+  printf 'Pull request: https://github.com/%s/pull/%s\n' "$repo" "$number"
+}

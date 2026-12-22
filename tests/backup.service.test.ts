@@ -269,17 +269,26 @@ describe("database-bound backup identity", () => {
 
   it("reads a bounded identity over the exact backup service and hashes only public target facts", async () => {
     const config = { ...baseConfig, stagingDirectory: "/tmp/backup" };
-    const command = vi.fn(async (_name: string, _args: string[], _options?: { env?: NodeJS.ProcessEnv }) => ({ stdout: JSON.stringify({ database: "clashcookies", schema: "public", server_address: "172.18.0.2", server_port: 5432, server_version: "17.9" }), stderr: "" }));
+    const command = vi.fn(async (_name: string, _args: string[], _options?: { env?: NodeJS.ProcessEnv }) => ({ stdout: JSON.stringify({ database: "clashcookies", schema: "public", server_address: "172.18.0.2", server_port: 5432, server_version: "170009" }), stderr: "" }));
     const identity = await createDatabaseIdentityProbe(config, command)();
-    expect(identity).toBe("5beb5cd58d6490ad73b52d930beada6db1ebe2c4b2ab90face1fd46654c87bdc");
+    expect(identity).toBe("61b8bd6bdc8557453d86612f8d3aa5a80c507c5575c7571de702729686841dda");
     expect(command).toHaveBeenCalledOnce();
     const [binary, args, options] = command.mock.calls[0];
     expect(binary).toBe(config.psqlPath);
     expect(args).toContain("service=" + config.databaseService);
     expect(args).toContain("-w");
+    expect(args[args.indexOf("-c") + 1]).toContain("current_setting('server_version_num')");
     expect(options?.env?.PGSERVICEFILE).toBe(config.pgServiceFile);
     expect(options?.env?.PGPASSFILE).toBe(config.pgPassFile);
     expect(JSON.stringify(options?.env)).not.toContain("DATABASE_URL");
+  });
+
+  it("uses the receiver's ASCII JSON encoding without changing database or schema values", async () => {
+    const command = async () => ({
+      stdout: JSON.stringify({ database: "clashcookies_é", schema: "公😀", server_address: "172.18.0.2", server_port: 5432, server_version: "170009" }),
+      stderr: "",
+    });
+    expect(await createDatabaseIdentityProbe(baseConfig, command)()).toBe("b7dbad3c5ee641778b5129e5f91d4bfd342724f9d14f5ddb83c3f3c24d9c306f");
   });
 
   it("refuses malformed database identity evidence", async () => {

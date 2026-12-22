@@ -6,6 +6,7 @@ import os
 import copy
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -24,10 +25,89 @@ POSTGRES_REHEARSAL_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values(
 POSTGRES_CATALOG_INSPECTION_AVAILABLE = os.name == "posix" and all(POSTGRES_TOOLS.values()) and shutil.which("postgres") is not None
 class MigrationCompatibilityContractTests(unittest.TestCase):
     def test_database_observation_identity_matches_backup_runner_contract(self) -> None:
-        server = {"database": "clashcookies", "schema": "public", "server_address": "172.18.0.2", "server_port": 5432, "server_version": "17.9"}
-        self.assertEqual(compatibility.database_observation_identity(server), "5beb5cd58d6490ad73b52d930beada6db1ebe2c4b2ab90face1fd46654c87bdc")
+        server = {"database": "clashcookies", "schema": "public", "server_address": "172.18.0.2", "server_port": 5432, "server_version": "170009"}
+        self.assertEqual(compatibility.database_observation_identity(server), "61b8bd6bdc8557453d86612f8d3aa5a80c507c5575c7571de702729686841dda")
+        self.assertEqual(compatibility.database_observation_identity({**server, "database": "clashcookies_é", "schema": "公😀"}), "b7dbad3c5ee641778b5129e5f91d4bfd342724f9d14f5ddb83c3f3c24d9c306f")
         with self.assertRaises(compatibility.MigrationCompatibilityError):
             compatibility.database_observation_identity({**server, "server_address": ""})
+
+    @unittest.skipUnless(
+        POSTGRES_CATALOG_INSPECTION_AVAILABLE
+        and shutil.which("node")
+        and (ROOT / "node_modules/ts-node/register/transpile-only.js").is_file(),
+        "disposable PostgreSQL and the Node/TypeScript test dependencies are required",
+    )
+    def test_real_tcp_backup_probe_matches_receiver_postgres_identity(self) -> None:
+        # Boot our own cluster. Never use DATABASE_URL or libpq configuration from the test host.
+        with tempfile.TemporaryDirectory(prefix="clashcookies-backup-identity-") as temp:
+            directory = Path(temp)
+            data = directory / "data"
+            cluster_name = f"cc-backup-identity-{uuid.uuid4().hex}"
+            env = {"PATH": os.environ.get("PATH", ""), "HOME": temp, "LANG": "C.UTF-8"}
+
+            def run(args: list[str]) -> str:
+                result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+
+            username = "identity_fixture"
+            tools = {key: str(value) for key, value in POSTGRES_TOOLS.items()}
+            run([tools["initdb"], "-D", str(data), "-U", username, "-A", "trust", "--locale=C", "--encoding=UTF8"])
+            with socket.socket() as reserve:
+                reserve.bind(("127.0.0.1", 0))
+                port = reserve.getsockname()[1]
+            postgres_options = f"-h 127.0.0.1 -p {port} -c unix_socket_directories= -c cluster_name={cluster_name}"
+            connect = ["-h", "127.0.0.1", "-p", str(port), "-U", username]
+            try:
+                log = directory / "postgres.log"
+                try:
+                    run([tools["pg_ctl"], "-D", str(data), "-l", str(log), "-o", postgres_options, "-w", "-t", "10", "start"])
+                except AssertionError as error:
+                    if log.is_file():
+                        self.fail(f"{error}\n{log.read_text(encoding='utf-8')}")
+                    raise
+                # Confirm the loopback endpoint is our own test cluster before creating anything in it.
+                self.assertEqual(run([tools["psql"], *connect, "-d", "postgres", "-XAtw", "-c", "SHOW cluster_name"]), cluster_name)
+                database = "identity_fixture_db"
+                run([tools["createdb"], *connect, database])
+                service = directory / "pg_service.conf"
+                service.write_text(
+                    f"[identity_fixture]\nhost=127.0.0.1\nport={port}\nuser={username}\ndbname={database}\n",
+                    encoding="utf-8",
+                )
+                pgpass = directory / "pgpass"
+                pgpass.touch(mode=0o600)
+                env.update({
+                    "DATABASE_URL": f"postgresql://{username}@127.0.0.1:{port}/{database}?schema=public",
+                    "BACKUP_IDENTITY_TEST_PSQL": tools["psql"],
+                    "BACKUP_IDENTITY_TEST_SERVICE_FILE": str(service),
+                    "BACKUP_IDENTITY_TEST_PGPASS_FILE": str(pgpass),
+                })
+                # Execute the real receiver inspection query via Prisma and the actual backup probe via psql.
+                observation = json.loads(run(["node", "-e", compatibility._inspection_script()]))["meta"]
+                producer = run(["node", "-r", "ts-node/register/transpile-only", "-e", """
+const { createDatabaseIdentityProbe } = require("./src/backup/BackupService");
+createDatabaseIdentityProbe({
+  psqlPath: process.env.BACKUP_IDENTITY_TEST_PSQL,
+  databaseService: "identity_fixture",
+  pgServiceFile: process.env.BACKUP_IDENTITY_TEST_SERVICE_FILE,
+  pgPassFile: process.env.BACKUP_IDENTITY_TEST_PGPASS_FILE,
+})().then(console.log, (error) => { console.error(error); process.exitCode = 1; });
+"""])
+                human_version = run([tools["psql"], *connect, "-d", database, "-XAtw", "-c", "SHOW server_version"])
+                self.assertNotEqual(human_version, observation["server_version"])
+                self.assertEqual(observation["database"], database)
+                self.assertEqual(observation["schema"], "public")
+                self.assertEqual(observation["server_address"], "127.0.0.1/32")
+                self.assertEqual(observation["server_port"], port)
+                self.assertRegex(observation["server_version"], r"^[0-9]+$")
+                legacy = compatibility.database_observation_identity({**observation, "server_version": human_version})
+                expected = compatibility.database_observation_identity(observation)
+                self.assertNotEqual(producer, legacy)
+                self.assertEqual(producer, expected)
+            finally:
+                if (data / "postmaster.pid").is_file():
+                    run([tools["pg_ctl"], "-D", str(data), "-m", "fast", "-w", "-t", "10", "stop"])
 
     def test_ci_dusk_baseline_fixture_tracks_canonical_foundation_catalog(self) -> None:
         foundation = ROOT / "prisma/migrations/20261112120000_add_dusk_wallet_ledger_foundation/migration.sql"

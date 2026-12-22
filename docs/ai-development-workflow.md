@@ -17,6 +17,8 @@ Use one issue/PR for small work; independently scoped slices share a parent with
   
   `bash ./scripts/commit-feature.sh`
   
+  For an existing GitHub PR (including review corrections and integration retries), use `bash ./scripts/commit-feature.sh --existing-pr NUMBER` from its original source branch. Never use the unguarded form to update an existing PR.
+
   It commits, integrates the latest `origin/dev`, pushes and creates or updates the GitHub pull request. Exit code 3 means `origin/dev` was merged into the branch and nothing was published: rerun the affected validation, then run it again. Read details for freshness, publication verification and partial failure. Default immediate return after verified publication: PR URL, exact SHA, targeted results, limitations, CI status. No separate publication approval; local-only mode available.
 - ChatGPT independently reviews actual GitHub PR diff, affected behavior, regression coverage, permissions, screenshots, review threads, mergeability and exact-head required CI. AI agents must not poll CI; use owner-provided status or provider notifications, and make at most one authenticated point-in-time status read when the task requires it. Correct on the same PR and re-review amended head. Diagnose real logs, not summaries. Never use superseded CI as evidence.
 - Code/schema/runtime/infrastructure merges require explicit owner approval after review and green exact-head required CI; recheck before merge. Never commit directly to dev/main. Docs-only PRs covering documentation, policy, roadmap, history and progress retain standing approval to merge to dev after exact diff, consistency, required CI, mergeability and review checks. No unrelated code tests for docs-only changes.
