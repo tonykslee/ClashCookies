@@ -181,6 +181,8 @@ Each domain concept must have exactly one authoritative owner.
 | Live war state | CurrentWar |
 | Ended-war canonical record | ClanWarHistory |
 | Canonical sync-number to scheduled-sync-time identity | SyncCycle |
+| Guild-local raid weekend evidence (written by `/raids` loads and `RaidFinalCaptureService`; final only from a complete ended-season payload, see `RaidSeasonFinality`) | RaidDistrictHitHistory / RaidMemberWeekendRecord |
+| Post-weekend raid capture retry state (latest completed weekend; active production only) | BotSetting `raid.final-capture.v1` (RaidFinalCaptureService) |
 | Ended-war player participation | ClanWarParticipation |
 | Finalized war-plan evaluation | WarPlanComplianceEvaluation |
 | Finalized war-plan player violation | WarPlanViolation |
