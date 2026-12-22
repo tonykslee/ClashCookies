@@ -2143,6 +2143,7 @@ function buildCompoRefreshComponents(input: {
   }
   if (input.refreshPayload.kind === "place" && input.placePage && input.placePage.totalPages > 1) {
     const page = Math.max(0, Math.min(input.placePage.totalPages - 1, Math.trunc(input.placePage.page)));
+    const pageNames = ["Recommended", "Composition", "Blacklist", "Inactivity + compo"];
     components.push(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder()
@@ -2164,7 +2165,7 @@ function buildCompoRefreshComponents(input: {
             page,
             pageDirection: "next",
           }))
-          .setLabel("Next")
+          .setLabel(page + 1 < input.placePage.totalPages ? `Next · ${pageNames[page + 1] ?? `Page ${page + 2}`}` : "Next")
           .setStyle(ButtonStyle.Secondary)
           .setDisabled(input.loading || page >= input.placePage.totalPages - 1),
       ),

@@ -1,5 +1,5 @@
 import { EmbedBuilder } from "discord.js";
-import { buildActionableCompoPlaceFields } from "../helper/compoPlaceShortlist";
+import { buildActionableCompoPlaceFields, buildCompoPlacePreferenceFields } from "../helper/compoPlaceShortlist";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import {
   buildCompoPlaceFields,
@@ -206,8 +206,12 @@ export class CompoPlaceService {
       allowNames,
       labels,
     }) : [];
+    const preferencePages = ["recommended", "composition", "blacklist", "inactivity"] as const;
     const fields = placement.reference?.status === "ELIGIBLE"
-      ? actionable.length ? actionable : [{ name: "No confirmed recommendation", value: "Use Show replacements to inspect available evidence." }]
+      ? preferencePages.map((view) => buildCompoPlacePreferenceFields({
+          view, clans: placement.clans, candidates: replacements.candidates, incomingBucket: placement.incomingBucket,
+          allowNames, labels,
+        })[0] ?? { name: view, value: "No evidence available." })
       : [];
     const details = buildCompoPlaceFields({ result: placement, observations: buildObservations(context, placement), labels })
       .filter((field) => placement.reference?.status !== "ELIGIBLE" ||
@@ -217,7 +221,12 @@ export class CompoPlaceService {
     const fits = placement.clans.filter((clan) => clan.verdict === "fits");
     return {
       content: actionable.length > 0 ? "" : buildCompoPlaceVerdict(placement),
-      embeds: [...buildBoundedCompoPlaceEmbeds(description, fields), ...buildBoundedCompoPlaceEmbeds(description, details)],
+      embeds: placement.reference?.status === "ELIGIBLE"
+        ? fields.flatMap((field, index) => buildBoundedCompoPlaceEmbeds(
+            `${description} · ${index + 1}/4 ${["Recommended", "Composition", "Blacklist", "Inactivity + compo"][index]}`,
+            [field],
+          ))
+        : buildBoundedCompoPlaceEmbeds(description, details),
       trackedClanTags: context.trackedClanTags,
       eligibleClanTags: evaluated.map((clan) => clan.clanTag),
       candidateCount: evaluated.length,

@@ -50,17 +50,22 @@ function swapReason(clan: CompoPlacementClan, player: CompoReplacementCandidate,
   if (!evidence?.nonLeader || !effect || effect.conditional || effect.gain < 0) return null;
   const filler = player.reasons.filler ? eligibleFillerBucket(clan, player.resolvedWeight, incomingBucket) : null;
   if (filler) return { stage: 1, label: filler };
-  if (effect.gain <= MIN_GAIN) return null;
-  if (evidence.noAttackWars || evidence.inactiveDays !== null) {
-    return { stage: 2, label: evidence.noAttackWars ? "no attacks in 3 wars" : `${evidence.inactiveDays}d inactive` };
+  if (evidence.noAttackWars || evidence.inactiveDays !== null || (evidence.linkKnown && evidence.knownUnlinked)) {
+    return {
+      stage: 2,
+      label: evidence.noAttackWars
+        ? "no attacks in 3 wars"
+        : evidence.inactiveDays !== null
+          ? `${evidence.inactiveDays}d inactive`
+          : "unlinked",
+    };
   }
+  if (effect.gain <= MIN_GAIN) return null;
   if (player.violationCount30d > 0) {
     return { stage: 3, label: `${player.violationCount30d} confirmed violation${player.violationCount30d === 1 ? "" : "s"}/30d` };
   }
   if (!evidence.linkKnown) return null;
-  return evidence.knownUnlinked
-    ? { stage: 5, label: "unlinked" }
-    : { stage: 4, label: "improves fit" };
+  return { stage: 4, label: "improves fit" };
 }
 
 function scoreChange(before: number, after: number): string {
@@ -151,4 +156,96 @@ export function buildActionableCompoPlaceFields(input: {
   if (lines.length) fields.push({ name: "Best options", value: lines.join("\n") });
   if (unconfirmed.length) fields.push({ name: "Other openings", value: unconfirmed.slice(0, 3).join("\n") });
   return fields;
+}
+
+export type CompoPlacePreferenceView = "recommended" | "composition" | "blacklist" | "inactivity";
+
+/** Compact, evidence-backed page contents for the four placement carousel modes. */
+export function buildCompoPlacePreferenceFields(input: {
+  view: CompoPlacePreferenceView;
+  clans: readonly CompoPlacementClan[];
+  candidates: readonly CompoReplacementCandidate[];
+  labels: ReadonlyMap<string, string>;
+  incomingBucket: string | null;
+  allowNames: boolean;
+}): CompoPlaceField[] {
+  const bucket = nativePlacementBucket(input.incomingBucket);
+  const label = (clan: CompoPlacementClan) => clean(input.labels.get(clan.clanTag) ?? clan.shortName ?? clan.clanName);
+  const signed = (n: number) => n > 0 ? `+${n}` : String(n);
+  if (input.view === "blacklist") {
+    return [{ name: "Blacklist preference unavailable", value: "This placement evaluation has no validated fixed blacklist target; blacklist preference is unavailable." }];
+  }
+  if (input.view === "recommended") {
+    const vacancyRows = input.clans.filter((clan) => clan.availability === "vacancy" && (clan.vacancyCount ?? 0) > 0)
+      .map((clan) => {
+        const actual = bucket ? clan.targetEvidence?.actual[bucket] : undefined;
+        const target = bucket ? clan.targetEvidence?.target[bucket] : undefined;
+        const delta = actual !== undefined && target != null ? ` · compo ${signed(actual - target)}` : " · compo ?";
+        return `**${label(clan)}** · ${clan.vacancyCount} open${delta}`;
+      });
+    const actionable = buildActionableCompoPlaceFields(input);
+    const ranked = actionable.filter((field) => field.name === "Best options").flatMap((field) => field.value.split("\n"));
+    const otherOpenings = actionable.filter((field) => field.name === "Other openings").flatMap((field) => field.value.split("\n"));
+    const unknowns = input.clans.filter((clan) => clan.verdict === "unknown")
+      .map((clan) => `**${label(clan)}** · ${describePlacementUnknownReason(clan) ?? "fit unavailable"}`);
+    return [{
+      name: `Recommended · Vacancies ${vacancyRows.length}`,
+      value: [
+        "**Recommended**",
+        ...(ranked.length ? ranked.slice(0, 5) : ["No confirmed recommendation"]),
+        "",
+        "**Vacancies**",
+        ...(vacancyRows.length ? vacancyRows.slice(0, 5) : ["No verified open slots."]),
+        ...(otherOpenings.length ? ["", "**Needs review**", ...otherOpenings.slice(0, 3)] : []),
+        ...(unknowns.length ? ["", "**Unavailable**", ...unknowns.slice(0, 3)] : []),
+        ...(unknowns.length > 3 || otherOpenings.length > 3 || ranked.length > 5 || vacancyRows.length > 5 ? ["More detail: Show replacements"] : []),
+      ].join("\n"),
+    }];
+  }
+  if (input.view === "composition") {
+    const clans = input.clans.filter((clan) => clan.verdict !== "unknown" && bucket && clan.targetEvidence?.target[bucket] != null)
+      .map((clan) => ({ clan, delta: clan.targetEvidence!.actual[bucket!] - clan.targetEvidence!.target[bucket!]! }))
+      .sort((a, b) => a.delta - b.delta || label(a.clan).localeCompare(label(b.clan)));
+    const byTag = new Map(input.candidates.map((player) => [`${player.clanTag}:${player.playerTag.replace(/^#/, "")}`, player]));
+    const rows = clans.slice(0, 8).map(({ clan, delta }) => {
+      const deltaText = `compo ${signed(delta)}`;
+      if (clan.availability !== "replacement" || clan.verdict === "unknown" || !clan.baseline) return `**${label(clan)}** · ${deltaText} · ${clan.vacancyCount ?? 0} open`;
+      const best = clan.swaps.filter((swap) => swap.beneficial).flatMap((swap) => {
+        const player = byTag.get(`${clan.clanTag}:${swap.removePlayerTag.replace(/^#/, "")}`);
+        const reason = player && bucket ? swapReason(clan, player, bucket) : null;
+        return player && reason ? [{ player, reason }] : [];
+      }).sort((a, b) => a.reason.stage - b.reason.stage ||
+        (b.player.compositionEffect?.gain ?? 0) - (a.player.compositionEffect?.gain ?? 0) ||
+        a.player.playerTag.localeCompare(b.player.playerTag))[0]?.player;
+      const replacement = best ? input.allowNames ? ` · replace ${clean(best.playerName)} \`${clean(best.playerTag)}\`` : " · replacement available" : " · no safe replacement evidence";
+      return `**${label(clan)}** · ${deltaText}${replacement}`;
+    });
+    const unknowns = input.clans.filter((clan) => clan.verdict === "unknown")
+      .slice(0, 3)
+      .map((clan) => `**${label(clan)}** · target unavailable · ${describePlacementUnknownReason(clan) ?? "fit unavailable"}`);
+    const body = [...rows, ...unknowns];
+    if (clans.length + input.clans.filter((clan) => clan.verdict === "unknown").length > body.length) body.push("More detail: Show replacements");
+    return [{ name: "Composition · most under target first", value: body.length ? body.join("\n") : "Composition target data unavailable." }];
+  }
+  const byTag = new Map(input.candidates.map((player) => [`${player.clanTag}:${player.playerTag.replace(/^#/, "")}`, player]));
+  const options: Array<{ clan: CompoPlacementClan; player: CompoReplacementCandidate; priority: number; reason: string; gain: number }> = [];
+  for (const clan of input.clans) {
+    if (clan.availability !== "replacement" || clan.verdict === "unknown") continue;
+    for (const swap of clan.swaps) {
+      const player = byTag.get(`${clan.clanTag}:${swap.removePlayerTag.replace(/^#/, "")}`);
+      if (!player?.shortlist?.nonLeader || !player.compositionEffect || player.compositionEffect.conditional || player.compositionEffect.gain < 0) continue;
+      const filler = player.reasons.filler && bucket ? eligibleFillerBucket(clan, player.resolvedWeight, bucket) : null;
+      const inactive = player.shortlist.noAttackWars || player.shortlist.inactiveDays !== null;
+      const unlinked = player.shortlist.linkKnown && player.shortlist.knownUnlinked;
+      const violation = player.violationCount30d > 0;
+      if (!filler && !inactive && !unlinked && !violation) continue;
+      const priority = filler ? 0 : inactive || unlinked ? 1 : violation ? 2 : 3;
+      const reason = filler ?? (inactive ? player.shortlist.noAttackWars ? "3 wars, no attacks" : `${player.shortlist.inactiveDays}d inactive` : unlinked ? "unlinked" : `${player.violationCount30d} violations/30d`);
+      options.push({ clan, player, priority, reason, gain: player.compositionEffect.gain });
+    }
+  }
+  options.sort((a, b) => a.priority - b.priority || b.gain - a.gain || a.player.playerTag.localeCompare(b.player.playerTag));
+  const rows = options.slice(0, 8).map(({ clan, player, reason, gain }) =>
+    `**${label(clan)}** · ${input.allowNames ? `${clean(player.playerName)} \`${clean(player.playerTag)}\` · ` : ""}${reason} · compo impact ${gain > 0 ? "+" : ""}${gain.toFixed(3)}`);
+  return [{ name: "Inactivity + composition", value: rows.join("\n") || "No confirmed inactive, unlinked, filler, or violation replacement candidates." }];
 }
