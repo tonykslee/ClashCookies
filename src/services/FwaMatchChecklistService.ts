@@ -642,9 +642,6 @@ export function buildFwaMatchChecklistMessageContent(input: {
   const checklistContent = buildFwaMatchChecklistContent(input);
   return [
     "# Clan Mail Checklist",
-    ...(Number.isSafeInteger(input.syncNumber) && Number(input.syncNumber) > 0
-      ? [`Sync #${input.syncNumber}`]
-      : []),
     "",
     "React with your clan's badge to indicate that the in-game mails have been sent.",
     "",

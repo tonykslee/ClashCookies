@@ -437,7 +437,7 @@ export class FwaMatchChecklistAutoPostService {
       return { posted: 0, skipped: 1, failed: 0 };
     }
     const rendered = renderFwaPreparationCountdown(countdown);
-    const content = `**Approximate preparation time remaining**\n${rendered}\nSync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`;
+    const content = `**Approximate preparation time remaining**\n${rendered}`;
     const channel = await params.client.channels.fetch(channelId).catch(() => null);
     if (!isSupportedChecklistDestination(channel) || channel.id !== channelId || (channel as any).guildId !== guildId) {
       if (claim.claimed && claim.sourceTrackedMessageId && claim.claimKey) {

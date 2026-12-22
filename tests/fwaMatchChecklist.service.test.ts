@@ -511,7 +511,7 @@ describe("FWA match checklist service", () => {
     expect(pin).not.toHaveBeenCalled();
   });
 
-  it("shows a known sync number in Mail content and omits an unknown one", () => {
+  it("keeps sync numbers out of Mail checklist content", () => {
     const known = buildFwaMatchChecklistMessageContent({
       rows: buildRows(),
       checkedClanTags: [],
@@ -522,7 +522,7 @@ describe("FWA match checklist service", () => {
       checkedClanTags: [],
       syncNumber: null,
     });
-    expect(known).toContain("Sync #604");
+    expect(known).not.toMatch(/Sync #/);
     expect(unknown).not.toMatch(/Sync #/);
   });
 
@@ -1508,7 +1508,7 @@ describe("FWA match checklist service", () => {
     });
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({
-        content: expect.stringContaining("# Clan Mail Checklist\nSync #604"),
+        content: expect.stringContaining("# Clan Mail Checklist"),
         embeds: [],
         components: expect.any(Array),
       }),

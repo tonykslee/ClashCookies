@@ -1016,7 +1016,7 @@ describe("FwaMatchChecklistAutoPostService", () => {
   it("keeps the earliest verified pin through a transient read failure and expiry", async () => {
     const earliestAt = "2026-05-13T00:12:00.000Z";
     const laterAt = "2026-05-13T00:30:00.000Z";
-    const message = { id: "countdown-message", content: "old", author: { id: "bot-1" }, channelId: "checklist-channel", guildId: "guild-1", edit: vi.fn(async (content: string) => { message.content = content; }) };
+    const message = { id: "countdown-message", content: "**Approximate preparation time remaining**\nPreparation ends <t:1778631120:R>.\nSync: https://discord.com/channels/guild-1/sync-channel/sync-message-1", author: { id: "bot-1" }, channelId: "checklist-channel", guildId: "guild-1", edit: vi.fn(async (content: string) => { message.content = content; }) };
     const record: any = {
       id: "count-id", messageId: message.id, referenceId: "sync-message-1", guildId: "guild-1",
       channelId: "checklist-channel", expiresAt: SYNC_FALLBACK_EXPIRES_AT, status: "ACTIVE", metadata: {},
@@ -1049,6 +1049,7 @@ describe("FwaMatchChecklistAutoPostService", () => {
 
     await tick("2026-05-13T00:00:00.000Z");
     expect(message.content).toContain("<t:1778631120:R>");
+    expect(message.content).not.toContain("Sync:");
     expect(record.metadata).toEqual(expect.objectContaining({
       preparationCountdownAtIso: earliestAt,
       preparationCountdownSourceClanTag: "EARLY",
@@ -1066,6 +1067,7 @@ describe("FwaMatchChecklistAutoPostService", () => {
 
     await tick("2026-05-13T00:13:00.000Z");
     expect(message.content).toContain("Preparation end time expired.");
+    expect(message.content).not.toContain("Sync:");
     expect(message.content).not.toContain("<t:1778632200:R>");
     expect(record.metadata).toEqual(expect.objectContaining({
       preparationCountdownAtIso: earliestAt,
