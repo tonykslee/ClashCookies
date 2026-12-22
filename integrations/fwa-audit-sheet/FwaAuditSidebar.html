@@ -1,0 +1,5 @@
+<!doctype html><html><head><base target="_top"><style>body{font:14px Arial,sans-serif;padding:12px}input,button{box-sizing:border-box;width:100%;padding:9px;margin:8px 0}#status{white-space:pre-wrap}</style></head><body>
+<p>Select one empty Issue 1–8 cell in the audit grid, then enter the issue below.</p>
+<input id="issue" maxlength="160" autocomplete="off" placeholder="Issue wording">
+<button onclick="add()">Add issue to selected player</button><div id="status" aria-live="polite"></div>
+<script>function add(){var s=document.getElementById('status');s.textContent='Saving…';google.script.run.withSuccessHandler(function(r){s.textContent='Added “'+r.issue+'” to '+r.playerName+'.';document.getElementById('issue').value='';}).withFailureHandler(function(e){s.textContent=(e&&e.message)||'Could not add issue.';}).fwaAuditAddIssue(document.getElementById('issue').value);}</script></body></html>
