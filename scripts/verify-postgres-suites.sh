@@ -71,6 +71,7 @@ suites=(
   "tests/blacklistClan.postgres.test.ts|BLACKLIST_REGISTRY_PG_TEST_URL|blacklist_registry_test"
   "tests/commandPermissionGuildScope.postgres.test.ts|COMMAND_PERMISSION_SCOPE_PG_TEST_URL|command_permission_scope_test"
   "tests/duskEligibility.postgres.test.ts|DUSK_ELIGIBILITY_PG_TEST_URL|dusk_eligibility_test"
+  "tests/duskEarning.postgres.test.ts|DUSK_EARNING_PG_TEST_URL|dusk_earning_test"
   "tests/duskMarket.postgres.test.ts|DUSK_MARKET_PG_TEST_URL|dusk_market_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
@@ -80,6 +81,7 @@ suites=(
   "tests/playerLinkImport.postgres.test.ts|PLAYER_LINK_IMPORT_PG_TEST_URL|player_link_import_test"
   "tests/raidEvidence.postgres.test.ts|RAID_EVIDENCE_PG_TEST_URL|raid_evidence_test"
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts|BASE_SWAP_TRACKED_PG_TEST_URL|base_swap_tracking_test"
+  "tests/transferHub.postgres.test.ts|TRANSFER_HUB_PG_TEST_URL|transfer_hub_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
 )
 files=()

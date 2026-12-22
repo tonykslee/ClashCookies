@@ -5,6 +5,7 @@ import { hasPermissionTargetForCommand } from "../src/services/CommandPermission
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
+import { transferHubService } from "../src/services/TransferHubService";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -301,5 +302,142 @@ describe("/dusk", () => {
         components: [],
       }),
     );
+  });
+});
+
+describe("/dusk clan transfers", () => {
+  const panel = {
+    clans: [
+      { clanTag: "#2PPP", clanName: "Alpha", ready: true },
+      { clanTag: "#2QQQ", clanName: "Bravo", ready: true },
+    ],
+    accounts: [
+      {
+        playerTag: "#PG00",
+        playerName: "@everyone",
+        optedIn: true,
+        clanTag: "#2PPP",
+        homeClanTag: "#2PPP",
+        blockers: [],
+        residenceProven: true,
+      },
+    ],
+    destinationClanTags: [],
+  };
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
+    vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
+    vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
+  });
+
+  const component = (action: string, extra: Record<string, unknown> = {}) => ({
+    customId: `dusk:interaction-1:${action}`,
+    guildId: "guild-1",
+    user: { id: "discord-1" },
+    values: [] as string[],
+    isButton: () => true,
+    isStringSelectMenu: () => false,
+    reply: vi.fn(),
+    update: vi.fn(),
+    deferUpdate: vi.fn(),
+    editReply: vi.fn(),
+    followUp: vi.fn().mockResolvedValue(undefined),
+    replied: false,
+    deferred: false,
+    ...extra,
+  });
+  const select = (action: string, values: string[]) =>
+    component(action, { values, isButton: () => false, isStringSelectMenu: () => true });
+  const ids = (payload: any) =>
+    payload.components.flatMap((row: any) => row.toJSON().components.map((entry: any) => entry.custom_id.split(":")[2]));
+
+  async function open() {
+    const { interaction, collector } = makeInteraction();
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    return { interaction, collect };
+  }
+
+  it("is hidden and rejected unless this server is in scope", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "other=#2PPP,#2QQQ");
+    const getPanel = vi.spyOn(transferHubService, "getPanel");
+    const { interaction, collect } = await open();
+
+    expect(ids(interaction.editReply.mock.calls[0][0])).toEqual(["history"]);
+    const forged = component("transfers");
+    await collect(forged);
+    expect(forged.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(getPanel).not.toHaveBeenCalled();
+  });
+
+  it("saves the caller's selections and shows a private preview with no accept control", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    vi.spyOn(transferHubService, "getPanel").mockResolvedValue(panel);
+    const saveAccounts = vi.spyOn(transferHubService, "setOptedInAccounts").mockResolvedValue();
+    const saveDestinations = vi.spyOn(transferHubService, "setDestinations").mockResolvedValue();
+    vi.spyOn(transferHubService, "getPreview").mockResolvedValue({
+      ...panel,
+      status: "ok",
+      names: { "#PG00": "Mine", "#YG00": "Theirs" },
+      offers: [
+        {
+          gain: 1,
+          moves: [
+            { playerTag: "#PG00", fromClanTag: "#2PPP", toClanTag: "#2QQQ" },
+            { playerTag: "#YG00", fromClanTag: "#2QQQ", toClanTag: "#2PPP" },
+          ],
+          effects: [
+            { clanTag: "#2PPP", clanName: "Alpha", similarCountBefore: 0, similarCountAfter: 6, referenceCount: 6 },
+          ],
+        },
+      ],
+    });
+    const { interaction, collect } = await open();
+    expect(ids(interaction.editReply.mock.calls[0][0])).toEqual(["history", "transfers"]);
+
+    const stranger = component("transfers", { user: { id: "someone-else" } });
+    await collect(stranger);
+    expect(stranger.deferUpdate).not.toHaveBeenCalled();
+
+    const openPanel = component("transfers");
+    await collect(openPanel);
+    const panelPayload = openPanel.editReply.mock.calls[0][0];
+    expect(ids(panelPayload)).toEqual(["xfer-accounts", "xfer-dest", "xfer-offers", "transfers", "wallet"]);
+    expect(panelPayload.embeds[0].toJSON().description).not.toContain("**@everyone");
+    expect(panelPayload.allowedMentions).toEqual({ parse: [] });
+
+    await collect(select("xfer-accounts", ["#PG00"]));
+    expect(saveAccounts).toHaveBeenCalledWith("guild-1", "discord-1", ["#PG00"]);
+    await collect(select("xfer-dest", ["#2QQQ"]));
+    expect(saveDestinations).toHaveBeenCalledWith("guild-1", "discord-1", ["#2QQQ"]);
+
+    const find = component("xfer-offers");
+    await collect(find);
+    expect(find.deferUpdate).toHaveBeenCalled();
+    const offers = find.editReply.mock.calls[0][0];
+    const text = JSON.stringify(offers.embeds[0].toJSON());
+    expect(text).toContain("similar rosters 0 → 6 of 6");
+    expect(text).toContain("no Duskits are awarded");
+    expect(ids(offers)).toEqual(["xfer-offers", "transfers", "wallet"]);
+  });
+
+  it("tells the caller privately when the transfer read fails", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    vi.spyOn(transferHubService, "getPanel").mockRejectedValue(new Error("db unavailable"));
+    const { collect } = await open();
+    const button = component("transfers", { deferred: true });
+
+    await collect(button);
+
+    expect(button.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(button.editReply).not.toHaveBeenCalled();
+  });
+  it("keeps Market and transfer controls available together", async () => {
+    vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "guild-1");
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    const { interaction } = await open();
+    expect(ids(interaction.editReply.mock.calls[0][0])).toEqual(["history", "market", "transfers"]);
   });
 });
