@@ -225,12 +225,16 @@ describe("/dusk-admin audit", () => {
     expect(hasPermissionTargetForCommand("dusk-admin:adjust")).toBe(true);
     expect(hasPermissionTargetForCommand("dusk-admin:reverse")).toBe(true);
     expect(hasPermissionTargetForCommand("dusk-admin:resolve")).toBe(true);
+    expect(hasPermissionTargetForCommand("dusk-admin:reconcile")).toBe(true);
+    expect(hasPermissionTargetForCommand("dusk-admin:consume-win")).toBe(true);
     expect(DuskAdmin.suppressVisibilityOption).toBe(true);
     expect(DuskAdmin.options?.map((option) => option.name)).toEqual([
       "audit",
       "adjust",
       "reverse",
       "resolve",
+      "reconcile",
+      "consume-win",
     ]);
   });
 

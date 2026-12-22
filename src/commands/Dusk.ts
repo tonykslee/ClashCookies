@@ -28,6 +28,7 @@ import {
   DuskMarketPreview,
   duskMarketService,
   isDuskMarketPurchasingEnabled,
+  resolveDuskMarketRoleId,
 } from "../services/DuskMarketService";
 
 const RECENT_ENTRY_LIMIT = 5;
@@ -85,10 +86,14 @@ function buildWalletEmbed(input: {
     );
 }
 
+function safeReason(reason: string): string {
+  return truncate(reason.replaceAll("@", "@\u200b").replaceAll(/\s+/g, " ").trim(), 300);
+}
+
 function marketEligibilityText(preview: DuskMarketPreview): string {
   const { eligibility } = preview;
   if (eligibility.status === "eligible") return "Eligible";
-  const reason = truncate(eligibility.reason.replaceAll("@", "@\u200b").replaceAll(/\s+/g, " ").trim(), 300);
+  const reason = safeReason(eligibility.reason);
   return eligibility.status === "ineligible" ? `Not eligible — ${reason}` : `Unavailable — ${reason}`;
 }
 
@@ -186,7 +191,9 @@ async function resolvePurchaseState(
   if (!isDuskMarketPurchasingEnabled(scope.guildId)) return "closed";
   const open = await duskEntitlementService.findOpen(scope);
   if (open) return open.state === "ACTIVE" ? "active" : "pending";
-  return preview.eligibility.status === "eligible" && preview.balance.available >= preview.item.priceDuskits
+  return resolveDuskMarketRoleId(scope.guildId) &&
+    preview.eligibility.status === "eligible" &&
+    preview.balance.available >= preview.item.priceDuskits
     ? "buy"
     : "none";
 }
@@ -209,7 +216,7 @@ function purchaseResultText(result: DuskPurchaseResult): string {
       return "Purchasing is not open here. Nothing was charged.";
     case "ineligible":
     case "unavailable":
-      return "You cannot buy this right now. Nothing was charged.";
+      return `You cannot buy this right now. ${safeReason(result.reason)} Nothing was charged.`;
   }
 }
 

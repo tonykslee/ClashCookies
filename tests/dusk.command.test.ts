@@ -243,6 +243,7 @@ describe("/dusk", () => {
   it("confirms before buying and replays repeated confirmations as one request", async () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "guild-1");
     vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "guild-1");
+    vi.stubEnv("DUSK_MARKET_ROLE_IDS", "guild-1:300000000000000001");
     vi.stubEnv("POLLING_MODE", "active");
     vi.stubEnv("POLLING_ENV", "prod");
     vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({

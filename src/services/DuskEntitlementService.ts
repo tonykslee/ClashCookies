@@ -1,5 +1,12 @@
 import { DuskEntitlement, DuskEntitlementState, Prisma } from "@prisma/client";
-import { DiscordAPIError, Guild, REST, type RESTOptions, Routes } from "discord.js";
+import {
+  DiscordAPIError,
+  Guild,
+  PermissionFlagsBits,
+  REST,
+  type RESTOptions,
+  Routes,
+} from "discord.js";
 
 import { dozzleLog } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
@@ -12,8 +19,9 @@ import {
   DUSK_MARKET_ITEM,
   DuskMarketEligibilityProvider,
   isDuskMarketPurchasingEnabled,
-  unavailableEligibilityProvider,
+  resolveDuskMarketRoleId,
 } from "./DuskMarketService";
+import { duskMarketEligibilityProvider } from "./DuskMarketEligibilityService";
 
 /**
  * Role-backed Dusk Market entitlements. The price is held while the role is delivered, spent only after a
@@ -29,12 +37,29 @@ export type DuskRoleRead = "present" | "absent" | "member_absent" | "unknown";
 export type DuskRoleGrant = "accepted" | "rejected" | "unknown";
 
 export interface DuskRoleGateway {
+  /** Why the bot may not grant this role here, or null when it safely can. */
+  grantProblem(roleId: string): Promise<string | null>;
   /** Must read current Discord state, never a cached member. */
   read(userId: string, roleId: string): Promise<DuskRoleRead>;
   grant(userId: string, roleId: string): Promise<DuskRoleGrant>;
 }
 
 const UNKNOWN_MEMBER = 10007;
+
+/** A purchasable role is cosmetic; one that carries moderation or management power is never sold. */
+const PRIVILEGED_PERMISSIONS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.ManageChannels,
+  PermissionFlagsBits.ManageWebhooks,
+  PermissionFlagsBits.ManageMessages,
+  PermissionFlagsBits.ManageNicknames,
+  PermissionFlagsBits.KickMembers,
+  PermissionFlagsBits.BanMembers,
+  PermissionFlagsBits.ModerateMembers,
+  PermissionFlagsBits.MentionEveryone,
+];
 
 /**
  * Purpose: a REST client that sends a role grant once. The shared client resends after a timeout or server
@@ -57,6 +82,21 @@ function grantClientFor(client: Guild["client"]): REST {
 
 export function createDiscordRoleGateway(guild: Guild, grantRest?: Pick<REST, "put">): DuskRoleGateway {
   return {
+    async grantProblem(roleId) {
+      try {
+        // Role IDs belong to one guild, so a role configured from another server is simply not found.
+        const role = await guild.roles.fetch(roleId, { force: true });
+        if (!role || role.id === guild.id || role.managed) return "The giveaway role is not set up in this server.";
+        if (role.permissions.any(PRIVILEGED_PERMISSIONS)) return "The giveaway role carries staff permissions.";
+        const bot = await guild.members.fetchMe({ force: true });
+        if (!bot.permissions.has(PermissionFlagsBits.ManageRoles)) return "Dusk lacks the Manage Roles permission.";
+        return bot.roles.highest.comparePositionTo(role) > 0
+          ? null
+          : "The giveaway role is not below Dusk's highest role.";
+      } catch {
+        return "The giveaway role could not be checked.";
+      }
+    },
     async read(userId, roleId) {
       try {
         const member = await guild.members.fetch({ user: userId, force: true });
@@ -117,7 +157,7 @@ export class DuskEntitlementService {
   constructor(private readonly options: DuskEntitlementServiceOptions = {}) {}
 
   private get eligibility(): DuskMarketEligibilityProvider {
-    return this.options.eligibilityProvider ?? unavailableEligibilityProvider;
+    return this.options.eligibilityProvider ?? duskMarketEligibilityProvider;
   }
 
   /** Purpose: the member's one open (pending or active) entitlement for the item. Read-only. */
@@ -162,7 +202,12 @@ export class DuskEntitlementService {
     const eligibility = await this.eligibility.evaluate(input);
     if (eligibility.status !== "eligible") return { status: eligibility.status, reason: eligibility.reason };
 
-    const role = await input.roles.read(input.discordUserId, item.roleId);
+    const roleId = resolveDuskMarketRoleId(input.guildId, this.options.env);
+    if (!roleId) return { status: "unavailable", reason: "The giveaway role is not set up for this server." };
+    const problem = await input.roles.grantProblem(roleId);
+    if (problem) return { status: "unavailable", reason: problem };
+
+    const role = await input.roles.read(input.discordUserId, roleId);
     if (role === "present") return { status: "role_already_held" };
     if (role !== "absent") return { status: "unavailable", reason: "Your current Discord roles could not be checked." };
 
@@ -184,7 +229,7 @@ export class DuskEntitlementService {
               guildId: input.guildId,
               walletId: reservation.walletId,
               itemKey: item.key,
-              roleId: item.roleId,
+              roleId,
               reservationId: reservation.id,
               requestId: input.requestId,
             },
@@ -276,8 +321,8 @@ export class DuskEntitlementService {
   ): Promise<DuskPurchaseResult> {
     // A purchase resumed before any grant was attempted is re-checked first.
     if (!justPurchased && entitlement.grantAttemptedAt === null) {
-      const recheck = await this.eligibility.evaluate(input);
-      if (recheck.status !== "eligible") {
+      const recheck = await this.recheck(entitlement, input);
+      if (recheck) {
         try {
           await this.release(entitlement, "Not eligible when delivery resumed", "never_attempted");
           return { status: recheck.status, reason: recheck.reason };
@@ -318,6 +363,20 @@ export class DuskEntitlementService {
       return { status: "not_delivered" };
     }
     return { status: "pending" };
+  }
+
+  /** Why a purchase that never reached Discord must not be delivered now, or null to deliver it. */
+  private async recheck(
+    entitlement: DuskEntitlement,
+    input: MemberScope & { roles: DuskRoleGateway },
+  ): Promise<{ status: "ineligible" | "unavailable"; reason: string } | null> {
+    const eligibility = await this.eligibility.evaluate(input);
+    if (eligibility.status !== "eligible") return eligibility;
+    if (resolveDuskMarketRoleId(input.guildId, this.options.env) !== entitlement.roleId) {
+      return { status: "unavailable", reason: "The giveaway role for this server has changed." };
+    }
+    const problem = await input.roles.grantProblem(entitlement.roleId);
+    return problem ? { status: "unavailable", reason: problem } : null;
   }
 
   /** Spends the hold for a verified role; a hold already resolved elsewhere reports that outcome. */

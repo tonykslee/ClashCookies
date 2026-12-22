@@ -1,4 +1,4 @@
-import { DiscordAPIError } from "discord.js";
+import { DiscordAPIError, PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import { createDiscordRoleGateway, createSingleAttemptRest } from "../src/services/DuskEntitlementService";
 
@@ -53,5 +53,32 @@ describe("Dusk Discord role gateway", () => {
     const { guild } = guildWith({});
     expect(await createDiscordRoleGateway(guild, rest).grant("user-1", "role-1")).toBe("unknown");
     expect(makeRequest).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["is safe to grant", {}, null],
+    ["is missing from this guild", { role: null }, "not set up"],
+    ["is managed by an integration", { role: { managed: true } }, "not set up"],
+    ["carries staff permissions", { role: { permissions: PermissionFlagsBits.ManageRoles } }, "staff permissions"],
+    ["cannot be managed", { botPermissions: 0n }, "Manage Roles"],
+    ["sits above the bot", { position: -1 }, "highest role"],
+  ] as const)("checks that the role %s", async (_label, options: any, expected) => {
+    const role = options.role === null ? null : {
+      id: "role-1",
+      managed: options.role?.managed ?? false,
+      permissions: new PermissionsBitField(options.role?.permissions ?? 0n),
+    };
+    const bot = {
+      permissions: new PermissionsBitField(options.botPermissions ?? PermissionFlagsBits.ManageRoles),
+      roles: { highest: { comparePositionTo: () => options.position ?? 1 } },
+    };
+    const guild = {
+      id: "guild-1",
+      roles: { fetch: async () => role },
+      members: { fetchMe: async () => bot },
+    } as any;
+    const problem = await createDiscordRoleGateway(guild).grantProblem("role-1");
+    if (expected === null) expect(problem).toBeNull();
+    else expect(problem).toContain(expected);
   });
 });

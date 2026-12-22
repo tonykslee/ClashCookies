@@ -1,8 +1,12 @@
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { DiscordAPIError, PermissionFlagsBits, PermissionsBitField, REST } from "discord.js";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
 import { duskLedgerService, DuskInsufficientBalanceError } from "../src/services/DuskLedgerService";
+import { Dusk } from "../src/commands/Dusk";
+import { DuskAdmin } from "../src/commands/DuskAdmin";
+import { duskMarketEligibilityProvider } from "../src/services/DuskMarketEligibilityService";
 import {
   DuskEntitlementService,
   type DuskRoleGateway,
@@ -41,7 +45,9 @@ const GUILD = "market-guild-a";
 const OTHER_GUILD = "market-guild-b";
 const MEMBER = "200000000000000001";
 const ADMIN = "200000000000000009";
+const ROLE = "300000000000000001";
 const ENABLED = {
+  DUSK_MARKET_ROLE_IDS: `${GUILD}:${ROLE},${OTHER_GUILD}:300000000000000002`,
   POLLING_MODE: "active",
   POLLING_ENV: "prod",
   DUSK_MARKET_PURCHASE_GUILD_IDS: GUILD,
@@ -53,6 +59,9 @@ const market = new DuskEntitlementService({ env: ENABLED, eligibilityProvider: e
 function discord(options: { grant?: DuskRoleGrant; lands?: boolean; read?: DuskRoleRead } = {}) {
   const state = { hasRole: false, grants: 0 };
   const roles: DuskRoleGateway = {
+    async grantProblem() {
+      return null;
+    },
     async read() {
       return options.read ?? (state.hasRole ? "present" : "absent");
     },
@@ -161,7 +170,7 @@ async function interrupted() {
       guildId: GUILD,
       walletId: reservation.walletId,
       itemKey: "DUSKITS_PLUS_ONE",
-      roleId: "synthetic-role",
+      roleId: ROLE,
       reservationId: reservation.id,
       requestId: next(),
     },
@@ -403,6 +412,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       const inFlight = gate();
       const { state, roles } = discord();
       const slow: DuskRoleGateway = {
+        grantProblem: roles.grantProblem,
         read: roles.read,
         grant: async (userId, roleId) => {
           await inFlight.wait();
@@ -466,6 +476,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       const { state, roles } = discord();
       const reconciling = reconcile(
         {
+          grantProblem: roles.grantProblem,
           grant: roles.grant,
           read: async () => {
             await reading.wait();
@@ -476,6 +487,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       );
       await reading.arrived;
       const purchase = buy({
+        grantProblem: roles.grantProblem,
         read: roles.read,
         grant: async (userId, roleId) => {
           await granting.wait();
@@ -656,13 +668,280 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
         const closed = new DuskEntitlementService({ env, eligibilityProvider: eligible });
         expect(await closed.purchase(request)).toEqual({ status: "disabled" });
       }
-      const unproven = new DuskEntitlementService({ env: ENABLED });
+      const unproven = new DuskEntitlementService({
+        env: ENABLED,
+        eligibilityProvider: { evaluate: async () => ({ status: "unavailable", reason: "no evidence" }) },
+      });
       expect((await unproven.purchase(request)).status).toBe("unavailable");
       expect(await buy(discord({ read: "present" }).roles)).toEqual({ status: "role_already_held" });
       await correction(-1);
       expect(await buy(roles)).toEqual({ status: "insufficient" });
       expect(state.grants).toBe(0);
       expect(await admin.duskWalletReservation.count()).toBe(0);
+    });
+  });
+
+  it("refuses a role the bot cannot grant, or a guild without its own mapping, before holding funds", async () => {
+    await fund(100);
+    const { roles, state } = discord();
+    const request = { guildId: GUILD, discordUserId: MEMBER, requestId: next() };
+    const blocked = { ...roles, grantProblem: async () => "above the bot" };
+    expect(await market.purchase({ ...request, roles: blocked })).toEqual({ status: "unavailable", reason: "above the bot" });
+    const unmapped = new DuskEntitlementService({
+      env: { ...ENABLED, DUSK_MARKET_ROLE_IDS: `${OTHER_GUILD}:${ROLE}` },
+      eligibilityProvider: eligible,
+    });
+    expect((await unmapped.purchase({ ...request, roles })).status).toBe("unavailable");
+    expect(state.grants).toBe(0);
+    expect(await admin.duskWalletReservation.count()).toBe(0);
+  });
+
+  it("returns an unsent hold when the configured role changed before delivery", async () => {
+    const { entitlement } = await interrupted();
+    const changed = new DuskEntitlementService({
+      env: { ...ENABLED, DUSK_MARKET_ROLE_IDS: `${GUILD}:300000000000000009` },
+      eligibilityProvider: eligible,
+    });
+    const { roles, state } = discord();
+    const result = await changed.purchase({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      requestId: entitlement.requestId,
+      roles,
+    });
+    expect(result.status).toBe("unavailable");
+    expect(state.grants).toBe(0);
+    expect(await summary()).toEqual(RETURNED);
+  });
+
+  describe("command path with a fake Discord", () => {
+    const WIN = `https://discord.com/channels/900000000000000001/900000000000000002/900000000000000003`;
+    const HOME = "900000000000000001";
+    let server: ReturnType<typeof fakeServer>;
+
+    function fakeServer() {
+      const state = { hasRole: false, puts: 0, put: "lands" as "lands" | "refused" | "lost", mentions: MEMBER, winAt: 0 };
+      vi.spyOn(REST.prototype, "put").mockImplementation(async () => {
+        state.puts += 1;
+        if (state.put === "refused") {
+          throw new DiscordAPIError({ code: 50013, message: "synthetic" }, 50013, 403, "PUT", "https://discord.invalid", {});
+        }
+        if (state.put === "lost") throw new Error("socket hang up");
+        state.hasRole = true;
+        return undefined;
+      });
+      const guild = (id: string) => ({
+        id,
+        client: { token: "synthetic-token" },
+        roles: { fetch: async () => ({ id: ROLE, managed: false, permissions: new PermissionsBitField(0n) }) },
+        members: {
+          fetchMe: async () => ({
+            permissions: new PermissionsBitField(PermissionFlagsBits.ManageRoles),
+            roles: { highest: { comparePositionTo: () => 1 } },
+          }),
+          fetch: async ({ user }: { user: string }) => ({
+            id: user,
+            displayName: "Synthetic",
+            roles: { cache: new Set(state.hasRole ? [ROLE] : []) },
+          }),
+        },
+        channels: {
+          fetch: async () => ({
+            isTextBased: () => true,
+            messages: {
+              fetch: async () => ({
+                mentions: { users: new Set([state.mentions]) },
+                createdTimestamp: state.winAt || Date.now() + 1000,
+              }),
+            },
+          }),
+        },
+      });
+      return { state, guild };
+    }
+
+    function collecting() {
+      let collect: ((component: any) => Promise<void>) | undefined;
+      const collector = {
+        on: (event: string, listener: any) => {
+          if (event === "collect") collect = listener;
+        },
+        stop: () => undefined,
+      };
+      return {
+        message: { createMessageComponentCollector: () => collector },
+        press: async (component: any) => collect!(component),
+      };
+    }
+
+    let interactions = 0;
+    async function openMarket(guildId = HOME) {
+      const id = `market-${++interactions}`;
+      const ui = collecting();
+      await Dusk.run(
+        {} as never,
+        {
+          id,
+          guildId,
+          user: { id: MEMBER },
+          reply: vi.fn(),
+          deferReply: vi.fn(),
+          editReply: vi.fn(),
+          fetchReply: async () => ui.message,
+        } as never,
+        {} as never,
+      );
+      const press = async (action: string) => {
+        const button = {
+          customId: `dusk:${id}:${action}`,
+          user: { id: MEMBER },
+          guildId,
+          guild: server.guild(guildId),
+          update: vi.fn(),
+          reply: vi.fn(),
+          deferUpdate: vi.fn(),
+          editReply: vi.fn(),
+        };
+        await ui.press(button);
+        return button;
+      };
+      await press("market");
+      return press;
+    }
+
+    async function admin_(subcommand: "reconcile" | "consume-win", options: { win?: string; guildId?: string } = {}) {
+      const id = `admin-${++interactions}`;
+      const guildId = options.guildId ?? HOME;
+      const ui = collecting();
+      const actor = {
+        user: { id: ADMIN },
+        guildId,
+        guild: server.guild(guildId),
+        member: {},
+        memberPermissions: { has: () => true },
+        inGuild: () => true,
+      };
+      const interaction = {
+        ...actor,
+        id,
+        options: {
+          getSubcommand: () => subcommand,
+          getUser: () => ({ id: MEMBER }),
+          getString: (name: string) => (name === "win-message" ? (options.win ?? WIN) : "synthetic"),
+        },
+        reply: vi.fn(),
+        deferReply: vi.fn(),
+        editReply: vi.fn(),
+        fetchReply: async () => ui.message,
+      };
+      await DuskAdmin.run({} as never, interaction as never, {} as never);
+      const preview = interaction.editReply.mock.calls.at(-1)?.[0];
+      if (!preview?.components?.length) return String(preview?.content);
+      const confirm = {
+        ...actor,
+        customId: `dusk-admin:entitlement:${id}:confirm`,
+        deferUpdate: vi.fn(),
+        editReply: vi.fn(),
+        update: vi.fn(),
+        reply: vi.fn(),
+      };
+      await ui.press(confirm);
+      return String(confirm.editReply.mock.calls.at(-1)?.[0].content);
+    }
+
+    const homeSummary = () => duskLedgerService.getBalanceSummary(HOME, MEMBER);
+    const states = async () =>
+      (await admin.duskEntitlement.findMany({ orderBy: { createdAt: "asc" } })).map((row) => row.state);
+
+    beforeEach(() => {
+      server = fakeServer();
+      for (const [name, value] of Object.entries({
+        GUILD_ID: HOME,
+        POLLING_MODE: "active",
+        POLLING_ENV: "prod",
+        NODE_ENV: "production",
+        DEPLOY_ENV: "",
+        APP_ENV: "",
+        ENVIRONMENT: "",
+        DUSK_WALLET_MUTATIONS_ENABLED: "true",
+        DUSK_MARKET_TEST_GUILD_IDS: HOME,
+        DUSK_MARKET_PURCHASE_GUILD_IDS: HOME,
+        DUSK_MARKET_ROLE_IDS: `${HOME}:${ROLE}`,
+      })) {
+        vi.stubEnv(name, value);
+      }
+      vi.spyOn(duskMarketEligibilityProvider, "evaluate").mockResolvedValue({ status: "eligible" });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+
+    it("buys once, records a verified win after the role is removed, and lets the member rebuy", async () => {
+      await fund(200, HOME);
+      const press = await openMarket();
+      await press("buy");
+      await Promise.all([press("confirm"), press("confirm")]);
+      expect(server.state.puts).toBe(1);
+      expect(await homeSummary()).toEqual({ balance: 100, reserved: 0, available: 100 });
+
+      expect(await admin_("consume-win")).toContain("Remove the member's Duskits +1 role");
+      expect(await states()).toEqual(["ACTIVE"]);
+
+      server.state.hasRole = false;
+      server.state.mentions = "200000000000000077";
+      expect(await admin_("consume-win")).toContain("does not mention");
+      server.state.mentions = MEMBER;
+      server.state.winAt = 1;
+      expect(await admin_("consume-win")).toContain("older than");
+      server.state.winAt = 0;
+      expect(await admin_("consume-win", { win: WIN.replace(HOME, "900000000000000099") })).toContain("this server");
+      expect(await admin_("consume-win", { guildId: "900000000000000099" })).toContain("no active Duskits entry");
+      expect(await states()).toEqual(["ACTIVE"]);
+
+      expect(await admin_("consume-win")).toContain("Entry consumed");
+      expect(await states()).toEqual(["CONSUMED"]);
+      const again = await openMarket();
+      await again("confirm");
+      expect(await states()).toEqual(["CONSUMED", "ACTIVE"]);
+      expect(await homeSummary()).toEqual({ balance: 0, reserved: 0, available: 0 });
+    });
+
+    it("keeps an uncertain grant held through retries until the role is proven", async () => {
+      await fund(100, HOME);
+      server.state.put = "lost";
+      const press = await openMarket();
+      await press("confirm");
+      await press("confirm");
+      expect(await admin_("reconcile")).toContain("stay held");
+      expect(server.state.puts).toBe(1);
+      expect(await homeSummary()).toEqual(HELD);
+
+      server.state.hasRole = true;
+      expect(await admin_("reconcile")).toContain("charged and active");
+      expect(await states()).toEqual(["ACTIVE"]);
+      expect(await homeSummary()).toEqual(CHARGED);
+    });
+
+    it("returns the hold when Discord refuses the grant", async () => {
+      await fund(100, HOME);
+      server.state.put = "refused";
+      const press = await openMarket();
+      const confirmed = await press("confirm");
+      expect(confirmed.editReply.mock.calls[0][0].content).toContain("nothing was spent");
+      expect(await homeSummary()).toEqual(RETURNED);
+      expect(await states()).toEqual(["FAILED"]);
+    });
+
+    it("changes nothing for an admin outside the enabled production runtime", async () => {
+      await fund(100, HOME);
+      server.state.put = "lost";
+      await (await openMarket())("confirm");
+      server.state.hasRole = true;
+      vi.stubEnv("DUSK_WALLET_MUTATIONS_ENABLED", "");
+      expect(await admin_("reconcile")).toContain("disabled outside");
+      expect(await homeSummary()).toEqual(HELD);
     });
   });
 });
