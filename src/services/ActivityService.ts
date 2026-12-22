@@ -13,6 +13,7 @@ type ObservedPlayerCurrent = {
   playerTag: string;
   clanTag: string | null;
   townHall: number | null;
+  observedAt: Date;
 };
 
 type ActivityObserveTelemetry = {
@@ -174,6 +175,7 @@ export class ActivityService {
           playerTag: observedPlayerTag,
           clanTag: observedClanTag,
           townHall: observedTownHall,
+          observedAt,
         });
       }
 

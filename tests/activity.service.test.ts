@@ -177,6 +177,7 @@ describe("ActivityService observeClanDetailed", () => {
           playerTag: "#PYLQ0289",
           clanTag: "#QGRJ2222",
           townHall: 16,
+          observedAt: expect.any(Date),
         },
       ],
       playerFetches: {
