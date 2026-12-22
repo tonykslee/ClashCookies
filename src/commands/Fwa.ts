@@ -6548,6 +6548,7 @@ async function buildWarMailEmbedForTag(
   mailRevisionDecision: MailRevisionDecisionContract;
   renderResult: WarMailEmbedRenderResult;
 }> {
+  let resolvedMailSyncNumber: number | null = null;
   const normalizedTag = normalizeTag(tag);
   const trackedConfig = await getTrackedClanMailConfig(normalizedTag);
   if (!trackedConfig) {
@@ -6723,6 +6724,7 @@ async function buildWarMailEmbedForTag(
           ? { syncNumber: canonicalActiveCycle.syncNumber, conflict: false }
           : { syncNumber: null, conflict: false };
   let activeWarSyncConflict =
+    activeCycleDiscovery.conflict ||
     canonicalActiveCycle?.source === "active_war_ambiguous";
   const syncResolution = resolveActiveWarSyncNumberReadOnly({
     identity: syncIdentityForRender,
@@ -6740,6 +6742,7 @@ async function buildWarMailEmbedForTag(
     activeCycleConflict: activeCycleDiscovery.conflict,
   });
   let resolvedCurrentSyncNum = syncResolution.syncNumber;
+  resolvedMailSyncNumber = resolvedCurrentSyncNum;
   const lifecycle =
     syncRow === null
       ? null
@@ -7037,6 +7040,7 @@ async function buildWarMailEmbedForTag(
       warStartTime: warStartTimeForSync,
       activeCycleConflict: activeWarSyncConflict,
     });
+    resolvedMailSyncNumber = finalResolvedCurrentSyncNum;
     const safeFwaPointsProjection =
       !siteCurrent && matchType === "FWA" && warStartTimeForSync
         ? await resolveSafeFwaPointsProjection({
@@ -7255,6 +7259,9 @@ async function buildWarMailEmbedForTag(
   if (!trackedConfig.mailChannelId) {
     unavailableReasons.push("Tracked clan mail channel is not configured.");
   }
+  const footerSyncNumber = warId !== null && warStartMs !== null
+    ? toComparableSyncNumber(resolvedMailSyncNumber)
+    : null;
 
   const embed = new EmbedBuilder()
     .setTitle(
@@ -7266,7 +7273,9 @@ async function buildWarMailEmbedForTag(
         expectedOutcome: mailExpectedOutcome,
       }),
     )
-    .setFooter({ text: `War ID: ${warId ?? "unknown"}` })
+    .setFooter({
+      text: `War ID: ${warId ?? "unknown"}${footerSyncNumber !== null ? ` • Sync#${footerSyncNumber}` : ""}`,
+    })
     .setTimestamp(new Date());
   embed.addFields(
     {

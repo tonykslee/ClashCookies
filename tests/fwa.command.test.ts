@@ -1712,6 +1712,7 @@ describe("/fwa match response normalization", () => {
     expect(result.expectedOutcome).toBe("WIN");
     expect(result.renderResult.kind).toBe("resolved_fwa");
     expect(result.mailRevisionDecision.mailBlockedReason).toBeNull();
+    expect(result.embed.toJSON().footer?.text).toBe("War ID: 7001 • Sync#102");
   });
 
   it("does not display stored points from a stale war identity during a blocked mail render", async () => {
@@ -1789,6 +1790,19 @@ describe("/fwa match response normalization", () => {
     );
     expect(result.expectedOutcome).toBeNull();
     expect(result.renderResult.kind).not.toBe("resolved_fwa_expected_outcome");
+    expect(result.embed.toJSON().footer?.text).toBe("War ID: unknown");
+  });
+
+  it("omits the mail footer sync when active-war sync identity is conflicting", async () => {
+    const { cocService } = configureRoutineMailRenderFixture({ sourceSyncNumber: 104 });
+    const result = await buildWarMailEmbedForTagForTest(
+      cocService as any,
+      "guild-1",
+      "#HOME",
+      { routine: true, fetchReason: "mail_refresh", activeCycleConflict: true },
+    );
+
+    expect(result.embed.toJSON().footer?.text).toBe("War ID: 7001");
   });
 
   it("shows unknown war-end stats in frozen mail when the log and scores are unavailable", async () => {
