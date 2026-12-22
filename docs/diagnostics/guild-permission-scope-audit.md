@@ -1,6 +1,6 @@
 # Guild permission and settings scope audit (#2287 Phase 2)
 
-Static audit of `dev@c3b09ca1`. It records what is still shared between servers after the command-permission slice. No production data was read.
+Static audit of `dev@c3b09ca1`, revalidated after merging `dev@d8052862`. It records what is still shared between servers after the command-permission slice. No production data was read.
 
 ## Reachability today
 
@@ -30,6 +30,7 @@ Slash commands are registered in `GUILD_ID`, and only `/help`, `/announce`, `/du
 | `LayoutRecord`, `FwaLayouts`, layout and FWA weight alert configuration | `/layout`, `/fwa` | Shared-versus-server-owned is undecided; schema change |
 | Heat-map reference, native regeneration and Compo activation settings | staff FWA commands, schedulers | Platform-wide reference data; who may operate it is a platform-permission decision |
 | User time zone and last-viewed preferences | the user | Personal and portable by design |
+| Platform guild denylist and its audit (merged from `dev@d8052862`) | the platform owner | Platform-wide by design; it governs servers rather than belonging to one |
 | Activity, points-fetch and link-sync job state | schedulers | Operational state, not server settings |
 
 This table covers `BotSetting` and the clan and layout configuration models. It is not a column-by-column audit of every unscoped Prisma model.
