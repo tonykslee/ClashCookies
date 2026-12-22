@@ -13,6 +13,9 @@ function matches(row: Row, where: Row): boolean {
     if (cond && typeof cond === "object" && !(cond instanceof Date) && "in" in cond) {
       return (cond as { in: unknown[] }).in.includes(row[key]);
     }
+    if (cond && typeof cond === "object" && "notIn" in cond) {
+      return !(cond as { notIn: unknown[] }).notIn.includes(row[key]);
+    }
     if (cond instanceof Date) return row[key]?.getTime() === cond.getTime();
     return row[key] === cond;
   });
@@ -121,6 +124,7 @@ function link(playerTag: string, playerName: string, extra: Row = {}): Row {
 
 describe("raid review service", () => {
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     db.hits = [];
     db.members = [];
     db.tracked = [{ clanTag: "2QG2C08UP", name: "Alpha" }];
@@ -163,6 +167,7 @@ describe("raid review service", () => {
 
 describe("member raid history service", () => {
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     db.hits = [];
     db.members = [];
     db.links = [link("#PYPYQ0R2", "Main"), link("#2YL8R0QP", "Alt")];
@@ -203,7 +208,35 @@ describe("member raid history service", () => {
   });
 });
 
+describe("raid evidence authorization", () => {
+  const read = async (guildId: string) => ({
+    review: (await loadRaidWeekendReview({ guildId, clanTag: "2QG2C08UP", now: NOW })).availableWeekends.length,
+    hits: (await loadMemberRaidHistory({ guildId, discordUserId: "111111111111111111", now: NOW })).hits.length,
+  });
+
+  beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
+    vi.stubEnv("RAID_CLAN_GUILDS", "");
+    // Rows already stored under a server that was never authorized stay hidden from it.
+    db.hits = [hit({}), hit({ guildId: "guild-2" })];
+    db.members = [memberRow({}), memberRow({ guildId: "guild-2" })];
+    db.links = [link("#PYPYQ0R2", "Main")];
+  });
+
+  it("shows an unlisted clan to the configured server only", async () => {
+    expect(await read("guild-1")).toEqual({ review: 1, hits: 1 });
+    expect(await read("guild-2")).toEqual({ review: 0, hits: 0 });
+  });
+
+  it("follows the clan's listed servers, including when the configured server is not one", async () => {
+    vi.stubEnv("RAID_CLAN_GUILDS", "guild-2=#2QG2C08UP");
+    expect(await read("guild-1")).toEqual({ review: 0, hits: 0 });
+    expect(await read("guild-2")).toEqual({ review: 1, hits: 1 });
+  });
+});
+
 describe("raid review views", () => {
+  beforeEach(() => vi.stubEnv("RAID_CLAN_GUILDS", ""));
   it("renders a labelled history page with accounts, clans and loot summary", async () => {
     db.links = [link("#PYPYQ0R2", "Main"), link("#2YL8R0QP", "Alt")];
     db.hits = [
