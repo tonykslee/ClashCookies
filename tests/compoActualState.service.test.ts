@@ -406,11 +406,14 @@ describe("CompoActualStateService", () => {
     expect(placement.eligibleClanTags).toEqual(["#AAA111"]);
     const [shortlist, ...details] = placement.embeds.map((embed) => embed.toJSON());
     expect(shortlist?.fields).toEqual([
-      expect.objectContaining({ name: "Best options", value: expect.stringContaining("49 open") }),
+      expect.objectContaining({
+        name: "Recommended · Vacancies 1",
+        value: expect.stringContaining("49 open · TH15 compo -9"),
+      }),
     ]);
     expect(JSON.stringify([shortlist, ...details])).not.toMatch(/CWL|returners/i);
     expect(details.flatMap((page) => page.fields ?? [])).toContainEqual(
-      expect.objectContaining({ name: "Factual observations", value: expect.stringContaining("observed 1 TH15") }),
+      expect.objectContaining({ name: "Composition · most under target first", value: expect.stringContaining("compo -9") }),
     );
 
     const replacement = await new CompoReplacementService().resolveReplacementCandidates({

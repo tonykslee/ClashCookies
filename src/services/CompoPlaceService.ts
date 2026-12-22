@@ -1,5 +1,5 @@
 import { EmbedBuilder } from "discord.js";
-import { buildActionableCompoPlaceFields } from "../helper/compoPlaceShortlist";
+import { buildActionableCompoPlaceFields, buildCompoPlacePreferenceFields } from "../helper/compoPlaceShortlist";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import {
   buildCompoPlaceFields,
@@ -27,6 +27,7 @@ import {
 export type CompoPlaceReadResult = {
   content: string;
   embeds: EmbedBuilder[];
+  pageLabels?: string[];
   trackedClanTags: string[];
   eligibleClanTags: string[];
   candidateCount: number;
@@ -206,18 +207,43 @@ export class CompoPlaceService {
       allowNames,
       labels,
     }) : [];
-    const fields = placement.reference?.status === "ELIGIBLE"
-      ? actionable.length ? actionable : [{ name: "No confirmed recommendation", value: "Use Show replacements to inspect available evidence." }]
-      : [];
+    const preferencePages = [
+      { view: "recommended", label: "Recommended" },
+      { view: "composition", label: "Composition" },
+      { view: "blacklist", label: "Blacklist" },
+      { view: "inactivity", label: "Inactivity + compo" },
+    ] as const;
     const details = buildCompoPlaceFields({ result: placement, observations: buildObservations(context, placement), labels })
       .filter((field) => placement.reference?.status !== "ELIGIBLE" ||
         ["Factual observations", "Not evaluated"].includes(field.name));
 
     const evaluated = placement.clans.filter((clan) => clan.verdict !== "unknown");
     const fits = placement.clans.filter((clan) => clan.verdict === "fits");
+    const embeds: EmbedBuilder[] = [];
+    const pageLabels: string[] = [];
+    if (placement.reference?.status === "ELIGIBLE") {
+      for (const mode of preferencePages) {
+        const fields = buildCompoPlacePreferenceFields({
+          view: mode.view, clans: placement.clans, candidates: replacements.candidates,
+          incomingBucket: placement.incomingBucket, allowNames, labels,
+        });
+        const pages = buildBoundedCompoPlaceEmbeds(`${description} · ${mode.label} · 999999/999999`, fields);
+        embeds.push(...pages);
+        pageLabels.push(...pages.map((_, index) => pages.length > 1 ? `${mode.label} · ${index + 1}/${pages.length}` : mode.label));
+      }
+    } else {
+      const pages = buildBoundedCompoPlaceEmbeds(description, details);
+      embeds.push(...pages);
+      pageLabels.push(...pages.map(() => "Details"));
+    }
+    embeds.forEach((embed, index) => {
+      const label = pageLabels[index] ?? "Details";
+      embed.setDescription(`${description} · ${label} · ${index + 1}/${embeds.length}`);
+    });
     return {
       content: actionable.length > 0 ? "" : buildCompoPlaceVerdict(placement),
-      embeds: [...buildBoundedCompoPlaceEmbeds(description, fields), ...buildBoundedCompoPlaceEmbeds(description, details)],
+      embeds,
+      pageLabels,
       trackedClanTags: context.trackedClanTags,
       eligibleClanTags: evaluated.map((clan) => clan.clanTag),
       candidateCount: evaluated.length,
