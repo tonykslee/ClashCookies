@@ -570,6 +570,11 @@ async function resolveChecklistEffectiveMatchState(input: {
     (input.currentWar?.inferredMatchType === true && !hasSafeActiveWarIdentity
       ? "UNKNOWN"
       : currentMatchType);
+  const mailConfirmedMatchType =
+    input.storedSyncRow?.confirmedByClanMail === true &&
+    (input.storedSyncRow.lastKnownMatchType === "FWA" ||
+      input.storedSyncRow.lastKnownMatchType === "BL" ||
+      input.storedSyncRow.lastKnownMatchType === "MM");
   const currentOutcomeIsWinLose =
     String(input.currentWar?.outcome ?? "").trim().toUpperCase() === "WIN" ||
     String(input.currentWar?.outcome ?? "").trim().toUpperCase() === "LOSE";
@@ -681,6 +686,7 @@ async function resolveChecklistEffectiveMatchState(input: {
       storedSyncRow: input.storedSyncRow ?? null,
     }),
     inferred:
+      !mailConfirmedMatchType &&
       effectiveResolution?.inferred === true &&
       (input.currentWar?.inferredMatchType === true ||
         effectiveResolution.source === "stored_sync"),
@@ -840,6 +846,7 @@ async function loadChecklistPersistedSyncRows(input: {
       opponentTag: true,
       isFwa: true,
       lastKnownMatchType: true,
+      confirmedByClanMail: true,
       syncNum: true,
       clanPoints: true,
       opponentPoints: true,

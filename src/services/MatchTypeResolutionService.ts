@@ -49,6 +49,7 @@ export type StoredSyncMatchTypeRow = {
   opponentTag: string;
   isFwa: boolean | null;
   lastKnownMatchType?: string | null;
+  confirmedByClanMail?: boolean | null;
 };
 
 export type OpponentPointsMatchTypeSignal = {

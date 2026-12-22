@@ -968,7 +968,112 @@ describe("fwa mail revision decision contract projection", () => {
       "Mail status: **Mail Sent (Up to Date)**"
     );
     expect(projection.mailActionEnabled).toBe(false);
-    expect(projection.effectiveInferredMatchType).toBe(true);
+    expect(projection.effectiveInferredMatchType).toBe(false);
+  });
+
+  it("uses an exact same-war mail-confirmed baseline to settle later inferred match type", () => {
+    const liveFields = {
+      warId: "1001",
+      opponentTag: "2TAG",
+      matchType: "MM" as const,
+      expectedOutcome: null,
+    };
+    const confirmedBaseline = resolveConfirmedRevisionBaselineForTest({
+      syncRow: {
+        warId: "1001",
+        opponentTag: "#2TAG",
+        lastKnownMatchType: "FWA",
+        lastKnownOutcome: "WIN",
+        isFwa: true,
+        confirmedByClanMail: true,
+      },
+      mailConfig: null,
+      liveFields,
+      lifecycleStatus: "posted",
+    });
+    const revision = resolveEffectiveRevisionStateForTest({
+      liveFields,
+      confirmedBaseline,
+      draft: null,
+    });
+    const effectiveInferredMatchType = shouldDisplayInferredMatchTypeForTest({
+      inferredMatchType: true,
+      appliedDraft: revision.appliedDraft,
+      confirmedBaseline,
+    });
+    const blockedReason = getMailBlockedReasonFromRevisionStateForTest({
+      inferredMatchType: effectiveInferredMatchType,
+      hasMailChannel: true,
+      mailStatus: "posted",
+      appliedDraft: revision.appliedDraft,
+      draftDiffersFromBaseline: revision.draftDiffersFromBaseline,
+      hasConfirmedBaseline: Boolean(confirmedBaseline),
+      effectiveMatchType: revision.effective?.matchType ?? "UNKNOWN",
+      effectiveExpectedOutcome: revision.effective?.expectedOutcome ?? null,
+    });
+
+    expect(confirmedBaseline?.matchType).toBe("FWA");
+    expect(revision.effective).toEqual(confirmedBaseline);
+    expect(effectiveInferredMatchType).toBe(false);
+    expect(blockedReason).toBe(
+      "Current mail is already up to date. Change match config before sending again.",
+    );
+  });
+
+  it.each([
+    {
+      title: "unknown confirmed type",
+      syncRow: {
+        warId: "1001",
+        opponentTag: "#2TAG",
+        lastKnownMatchType: null,
+        lastKnownOutcome: null,
+        isFwa: null,
+        confirmedByClanMail: true,
+      },
+    },
+    {
+      title: "old opponent confirmation",
+      syncRow: {
+        warId: "1001",
+        opponentTag: "#OLDTAG",
+        lastKnownMatchType: "FWA",
+        lastKnownOutcome: "WIN",
+        isFwa: true,
+        confirmedByClanMail: true,
+      },
+    },
+    {
+      title: "old war confirmation",
+      syncRow: {
+        warId: "999",
+        opponentTag: "#2TAG",
+        lastKnownMatchType: "FWA",
+        lastKnownOutcome: "WIN",
+        isFwa: true,
+        confirmedByClanMail: true,
+      },
+    },
+  ])("keeps inferred warnings for $title", ({ syncRow }) => {
+    const liveFields = {
+      warId: "1001",
+      opponentTag: "2TAG",
+      matchType: "FWA" as const,
+      expectedOutcome: "WIN" as const,
+    };
+    const confirmedBaseline = resolveConfirmedRevisionBaselineForTest({
+      syncRow,
+      mailConfig: null,
+      liveFields,
+      lifecycleStatus: "posted",
+    });
+    const inferred = shouldDisplayInferredMatchTypeForTest({
+      inferredMatchType: true,
+      appliedDraft: null,
+      confirmedBaseline,
+    });
+
+    expect(inferred).toBe(true);
   });
 
   it("enables action when a same-war draft differs from the posted baseline", () => {

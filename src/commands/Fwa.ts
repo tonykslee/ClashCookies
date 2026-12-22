@@ -4685,9 +4685,17 @@ function buildInferredMatchWarningLines(params: {
 function shouldDisplayInferredMatchType(params: {
   inferredMatchType: boolean;
   appliedDraft: MatchRevisionFields | null | undefined;
+  confirmedBaseline?: MatchRevisionFields | null | undefined;
 }): boolean {
+  const confirmedMatchType = normalizeRevisionFields(
+    params.confirmedBaseline,
+  )?.matchType;
   return Boolean(
-    params.inferredMatchType && !normalizeRevisionFields(params.appliedDraft),
+    params.inferredMatchType &&
+      !normalizeRevisionFields(params.appliedDraft) &&
+      confirmedMatchType !== "FWA" &&
+      confirmedMatchType !== "BL" &&
+      confirmedMatchType !== "MM",
   );
 }
 
@@ -7153,11 +7161,11 @@ async function buildWarMailEmbedForTag(
     });
   const effectiveRevisionFields = mailRevisionDecision.effectiveRevisionFields;
   const mailMatchType = effectiveRevisionFields?.matchType ?? matchType;
-  const mailInferredMatchType = mailRevisionDecision.appliedDraftRevision
-    ? false
-    : mailRevisionDecision.confirmedRevisionBaseline
-      ? false
-      : inferredMatchType;
+  const mailInferredMatchType = shouldDisplayInferredMatchType({
+    inferredMatchType,
+    appliedDraft: mailRevisionDecision.appliedDraftRevision,
+    confirmedBaseline: mailRevisionDecision.confirmedRevisionBaseline,
+  });
   const mailExpectedOutcome =
     mailMatchType === "FWA"
       ? (effectiveRevisionFields?.expectedOutcome ?? outcome ?? "UNKNOWN")
@@ -8313,6 +8321,7 @@ function buildOverviewMailDecisionProjection(params: {
   const effectiveInferredMatchType = shouldDisplayInferredMatchType({
     inferredMatchType: params.inferredMatchType,
     appliedDraft: params.decision.appliedDraftRevision,
+    confirmedBaseline: params.decision.confirmedRevisionBaseline,
   });
   const mailBlockedReason = mailSendGate.mailBlockedReason;
   return {
@@ -8333,7 +8342,7 @@ function buildOverviewMailDecisionProjection(params: {
       mailBlockedReason === null ||
       canOpenWarMailPreviewForManualFwaOutcome({
         mailBlockedReason,
-        inferredMatchType: params.inferredMatchType,
+        inferredMatchType: effectiveInferredMatchType,
         effectiveRevisionFields: params.decision.effectiveRevisionFields,
       }),
   };
@@ -8410,8 +8419,13 @@ async function resolveMailRevisionDecisionForRenderedState(params: {
   });
   const draftDiffersFromBaseline =
     effectiveRevisionState.draftDiffersFromBaseline;
-  const mailBlockedReason = getMailBlockedReasonFromRevisionState({
+  const effectiveInferredMatchType = shouldDisplayInferredMatchType({
     inferredMatchType: params.inferredMatchType,
+    appliedDraft: effectiveRevisionState.appliedDraft,
+    confirmedBaseline: confirmedRevisionBaseline,
+  });
+  const mailBlockedReason = getMailBlockedReasonFromRevisionState({
+    inferredMatchType: effectiveInferredMatchType,
     hasMailChannel: params.hasMailChannel,
     mailStatus: mailStatus.status,
     appliedDraft: effectiveRevisionState.appliedDraft,
