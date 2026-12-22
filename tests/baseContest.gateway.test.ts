@@ -1,6 +1,12 @@
-import { ChannelType } from "discord.js";
+import { ChannelType, DiscordAPIError } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
-import { MAX_ARCHIVED_PAGES, createDiscordBaseContestGateway } from "../src/services/BaseContestDiscordGateway";
+import {
+  MAX_ARCHIVED_PAGES,
+  MAX_RESULT_SEARCH_PAGES,
+  createDiscordBaseContestGateway,
+  createDiscordBaseContestResultsGateway,
+} from "../src/services/BaseContestDiscordGateway";
+import { ResultsNotSentError } from "../src/services/BaseContestResultsService";
 
 const BOT = "bot";
 const thread = (id: string, name: string, content: string, author = BOT) => ({
@@ -85,5 +91,95 @@ describe("contest destinations and roles are same-guild", () => {
     expect(await createDiscordBaseContestGateway(client(null, { guilds: { fetch: async () => other } })).checkEligibleRole("g1", "r")).toMatch(/does not belong/);
     const ok = { roles: { fetch: async () => ({ guild: { id: "g1" } }) } };
     expect(await createDiscordBaseContestGateway(client(null, { guilds: { fetch: async () => ok } })).checkEligibleRole("g1", "r")).toBeNull();
+  });
+});
+
+const apiError = (code: number, status: number) =>
+  new DiscordAPIError({ code, message: "x" }, code, status, "POST", "url", { files: [], body: undefined });
+const textChannel = (extra: Record<string, unknown>, readable = true) => ({
+  type: ChannelType.GuildText, guildId: "g1", guild: { members: { me: {} } }, permissionsFor: () => ({ has: () => readable }), ...extra,
+});
+const message = (id: string, content: string, author = BOT) => ({ id, content, author: { id: author } });
+const search = { channelId: "c", content: "final", since: new Date("2030-03-17T00:00:00Z") };
+
+describe("contest results message", () => {
+  it("sends without pings and with an enforced nonce", async () => {
+    const send = vi.fn(async () => ({ id: "m1" }));
+    const gateway = createDiscordBaseContestResultsGateway(client(textChannel({ send })));
+    expect(await gateway.sendResults({ channelId: "c", content: "final", nonce: "bc-1" })).toEqual({ messageId: "m1" });
+    expect(send).toHaveBeenCalledWith({ content: "final", allowedMentions: { parse: [] }, nonce: "bc-1", enforceNonce: true });
+  });
+
+  it.each([
+    [apiError(50013, 403), true],
+    [apiError(0, 500), false],
+    [new Error("socket hang up"), false],
+  ])("treats %o as definitely unsent: %s", async (failure, unsent) => {
+    const gateway = createDiscordBaseContestResultsGateway(client(textChannel({ send: async () => { throw failure; } })));
+    const error = await gateway.sendResults({ channelId: "c", content: "final", nonce: "n" }).catch((e) => e);
+    expect(error instanceof ResultsNotSentError).toBe(unsent);
+  });
+
+  it("finds only the bot's identical message on a later page, after the attempt", async () => {
+    const full = Array.from({ length: 100 }, (_, i) => message(String(10n ** 19n + BigInt(i)), "chatter"));
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(map(full))
+      .mockResolvedValueOnce(map([message("20000000000000000000", "final", "someone"), message("20000000000000000001", "final")]));
+    const gateway = createDiscordBaseContestResultsGateway(client(textChannel({ messages: { fetch } })));
+    expect(await gateway.findResults(search)).toEqual({ messageId: "20000000000000000001" });
+    expect(fetch.mock.calls[1][0].after).toBe(full[99].id);
+  });
+
+  it("refuses to call a post absent when history cannot be read", async () => {
+    const fetch = vi.fn(async () => map([]));
+    const gateway = createDiscordBaseContestResultsGateway(client(textChannel({ messages: { fetch } }, false)));
+    await expect(gateway.findResults(search)).rejects.toThrow("not readable");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("returns null only after a complete search or for a deleted channel, and otherwise throws", async () => {
+    const empty = createDiscordBaseContestResultsGateway(client(textChannel({ messages: { fetch: async () => map([]) } })));
+    expect(await empty.findResults(search)).toBeNull();
+    const busy = vi.fn(async () => map(Array.from({ length: 100 }, (_, i) => message(String(10n ** 19n + BigInt(i)), "x"))));
+    await expect(createDiscordBaseContestResultsGateway(client(textChannel({ messages: { fetch: busy } }))).findResults(search))
+      .rejects.toThrow("incomplete");
+    expect(busy).toHaveBeenCalledTimes(MAX_RESULT_SEARCH_PAGES);
+    const failing = (error: Error) => createDiscordBaseContestResultsGateway(
+      { user: { id: BOT }, channels: { fetch: async () => { throw error; } } } as any);
+    expect(await failing(apiError(10003, 404)).findResults(search)).toBeNull();
+    await expect(failing(apiError(50001, 403)).findResults(search)).rejects.toThrow();
+  });
+});
+
+describe("contest results verification", () => {
+  const verify = (fetch: () => Promise<unknown>) =>
+    createDiscordBaseContestResultsGateway(client(textChannel({ messages: { fetch } })))
+      .verifyResults({ channelId: "c", messageId: "1", content: "final" });
+
+  it("accepts only the bot's identical message", async () => {
+    expect(await verify(async () => message("1", "final"))).toBe(true);
+    expect(await verify(async () => message("1", "final", "someone"))).toBe(false);
+    expect(await verify(async () => message("1", "edited"))).toBe(false);
+    expect(await verify(async () => { throw apiError(10008, 404); })).toBe(false);
+    await expect(verify(async () => { throw new Error("timeout"); })).rejects.toThrow("timeout");
+  });
+});
+
+describe("contest screenshot export reads", () => {
+  const archived = (fetch: () => Promise<unknown>) => ({ isThread: () => true, archived: true, setArchived: vi.fn(), messages: { fetch } });
+  const ref = { threadId: "t", starterMessageId: "m" };
+
+  it("reads an archived thread's current attachment without unarchiving it", async () => {
+    const channel = archived(async () => ({ attachments: { first: () => ({ url: "https://cdn/x.png", size: 3 }) } }));
+    const fetchBytes = vi.fn(async () => ({ ok: true, arrayBuffer: async () => new TextEncoder().encode("png").buffer as ArrayBuffer }));
+    const gateway = createDiscordBaseContestResultsGateway(client(channel), fetchBytes);
+    expect((await gateway.readScreenshot(ref))!.toString()).toBe("png");
+    expect(channel.setArchived).not.toHaveBeenCalled();
+  });
+
+  it("reports a deleted post as gone but throws on an outage", async () => {
+    const read = (error: Error) => createDiscordBaseContestResultsGateway(client(archived(async () => { throw error; }))).readScreenshot(ref);
+    expect(await read(apiError(10008, 404))).toBeNull();
+    await expect(read(new Error("timeout"))).rejects.toThrow("timeout");
   });
 });

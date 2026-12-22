@@ -96,6 +96,7 @@ function review() {
 
 describe("final raid evidence persistence", () => {
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     store.hits = [];
     store.members = [];
     vi.clearAllMocks();

@@ -37,6 +37,7 @@ function buildHarness(input: {
   users?: Record<string, any>;
   random?: () => number;
   clock?: () => Date;
+  pausedPlayerTags?: (guildId: string, now: Date) => Promise<ReadonlySet<string>>;
 }) {
   const state = {
     sources: input.sources ?? [],
@@ -186,6 +187,7 @@ function buildHarness(input: {
     homeRosterService: rosterReader,
     random: input.random ?? (() => 0.5),
     clock: input.clock ?? (() => now),
+    pausedPlayerTags: input.pausedPlayerTags,
   });
   return { service, db, state, client, rosterReader };
 }
@@ -383,6 +385,32 @@ describe("HomeAwaySyncAlertService", () => {
     expect(content).not.toContain("fire");
     expect(harness.state.deliveries).toHaveLength(1);
     expect(harness.state.schedules[0].status).toBe("COMPLETED");
+  });
+
+  it("pauses the reminder only for accounts an accepted swap is moving", async () => {
+    const send = vi.fn().mockResolvedValue(undefined);
+    const pausedPlayerTags = vi.fn().mockResolvedValue(new Set(["#AWAY1"]));
+    const harness = buildHarness({
+      sources: [source("post-1", "PENDING", 4)],
+      homes: [{ clanTag: "#HOME" }],
+      trackedClans: [{ tag: "#HOME", name: "Rocky Road" }],
+      links: [
+        { playerTag: "#AWAY1", discordUserId: "user-1" },
+        { playerTag: "#AWAY2", discordUserId: "user-1" },
+      ],
+      rosters: {
+        "#HOME": roster("#HOME", [member("#AWAY1", "Away One", "AWAY"), member("#AWAY2", "Away Two", "AWAY")]),
+      },
+      users: { "user-1": { send } },
+      pausedPlayerTags,
+    });
+
+    await harness.service.runCycle(now);
+
+    expect(pausedPlayerTags).toHaveBeenCalledWith("guild-1", now);
+    const content = send.mock.calls[0][0].content as string;
+    expect(content).not.toContain("Away One");
+    expect(content).toContain("Away Two");
   });
 
   it("does not deliver unlinked Away accounts and completes zero-recipient alerts", async () => {
