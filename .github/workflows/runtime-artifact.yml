@@ -800,7 +800,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.ref == 'refs/heads/main' && '[{"scenario":"migration-activation","suffix":""}]' || '[{"scenario":"migration-activation","suffix":""},{"scenario":"migration-interruption","suffix":" (migration-interruption)"},{"scenario":"signed-activation","suffix":" (signed-activation)"},{"scenario":"raid-noop","suffix":" (raid-noop)"},{"scenario":"host-transition","suffix":" (host-transition)"}]') }}
+        include: ${{ fromJSON(github.ref == 'refs/heads/main' && '[{"scenario":"migration-activation","suffix":""}]' || '[{"scenario":"migration-activation","suffix":""},{"scenario":"migration-interruption","suffix":" (migration-interruption)"},{"scenario":"signed-activation","suffix":" (signed-activation)"},{"scenario":"raid-noop","suffix":" (raid-noop)"},{"scenario":"host-transition","suffix":" (host-transition)"},{"scenario":"interrupted-recovery","suffix":" (interrupted-recovery)"}]') }}
     permissions:
       contents: read
       actions: read
@@ -935,7 +935,7 @@ jobs:
           case "$LIFECYCLE_SCENARIO" in
             migration-activation) baseline_databases=(artifact_migration_incumbent) ;;
             migration-interruption) baseline_databases=(artifact_migration_baseline artifact_migration_interruption) ;;
-            signed-activation|host-transition) complete_history=true ;;
+            signed-activation|host-transition|interrupted-recovery) complete_history=true ;;
             raid-noop) raid_history=true ;;
             *) echo "unknown lifecycle scenario: $LIFECYCLE_SCENARIO" >&2; exit 1 ;;
           esac
@@ -1117,6 +1117,10 @@ jobs:
             host-transition)
               export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
               python -m unittest tests.test_host_transition_integration -v
+              ;;
+            interrupted-recovery)
+              export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PUBLIC_LIFECYCLE_DATABASE_URL"
+              python -m unittest tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_interrupted_activation_recovery -v
               ;;
             *) echo "unknown lifecycle scenario: $LIFECYCLE_SCENARIO" >&2; exit 1 ;;
           esac

@@ -692,6 +692,41 @@ class ActivationTransaction:
             return self.store.transition_rollback_progress(operation_id, phase, assume_locked=True)
         with self._locked():
             return self.store.transition_rollback_progress(operation_id, phase, assume_locked=True)
+    def verify_recovery_authorization(self, operation_id: str, envelope: dict[str, Any], *, now: datetime | None = None) -> None:
+        """Check new compensating recovery authority without binding or consuming it."""
+        state = self.store.load()
+        operation = state["activation_operations"].get(operation_id)
+        _require(operation is not None and operation["rollback_authorization_record_sha256"] is None, "recovery authorization is already bound")
+        identity = self._candidate_identity_for_authorization(operation["candidate_release"])
+        binding = self._operation_binding(operation, generation=state["pointer_generation"], recovery_kind="compensation", authorization_retry_key=self._authorization_retry_key(envelope))
+        self._verify_activation_authorization(envelope, identity, operation=ACTIVATION_AUTHORIZATION_RECOVERY, binding=binding, now=now)
+
+    def restore_stop_intent(self, operation_id: str, *, assume_locked: bool = False) -> dict[str, Any]:
+        """Return a failed incumbent stop to its recorded intent so rollback can observe it.
+
+        This needs no retained delivery envelope: the delivery and forward
+        consumption recorded before the incumbent was disrupted are required.
+        """
+        if assume_locked:
+            self._require_lock_owner()
+
+        def apply() -> dict[str, Any]:
+            self.store._reestablish_state_durability()
+            state = self.store.load()
+            operation = state["activation_operations"].get(operation_id)
+            _require(operation is not None and operation["rollback_authorization_record_sha256"] is None, "incumbent stop cannot be settled after recovery authority is bound")
+            _require(operation["delivery_consumption"] is not None and operation["expected_pointer_generation"] == state["pointer_generation"], "incumbent stop lacks its recorded delivery authority or pointer generation")
+            if operation["phase"] == "incumbent-stop-intent":
+                return operation
+            _require(operation["phase"] == "recovery-required" and operation["intent"].get("recovery_phase") == "incumbent-stop-intent", "activation did not fail while stopping the incumbent")
+            authority = self._consumed_authority(operation, recovery=False, assume_locked=True)
+            return self.store.transition_activation(operation_id, phase="incumbent-stop-intent", authority=authority, assume_locked=True)
+
+        if assume_locked:
+            return apply()
+        with self._locked():
+            return apply()
+
     def begin_rollback(self, operation_id: str, envelope: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
         """Bind and persist a separately authorized compensating recovery."""
         state = self.store.load()

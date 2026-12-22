@@ -453,6 +453,23 @@ forward delivery or activation authority for rollback. After interruption,
 reconcile the durable operation and replay journals before retrying. Preserve
 the legacy baseline, active/previous-known-good releases, retained evidence,
 and unresolved operations until an explicit bounded retirement decision.
+
+After a failed activation, choose by what actually happened. Rollback checks the
+retained target, the database history and the running containers before it binds
+or consumes recovery authority, so a refusal leaves `reconcile` available. These
+behaviors require a receiver running this revision's wrapper modules.
+
+| State | Recovery |
+| --- | --- |
+| Incumbent still running (its stop failed) | `reconcile` with the forward authorization; rollback is refused |
+| Incumbent removed, no migration applied | `reconcile` to finish forward, or `rollback` to restore the incumbent |
+| No migration applied, candidate unhealthy or absent | `rollback` |
+| Migration applied, candidate running | `reconcile`; rollback to the incumbent is refused |
+| Migration applied, candidate exited | No supported command; fix-forward recovery needs separate design (#2270) |
+| Migration state unreadable or unfinished | Rollback is refused; reconcile the database state manually first |
+
+Still open: a recovery authorization that expires after it was bound, but before
+it was consumed, cannot be replaced.
 After the existing manual deployment/reconciliation procedure is complete,
 record only local bookkeeping with:
 
