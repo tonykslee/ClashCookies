@@ -1,3 +1,4 @@
+import { registerAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../services/WarStartupReconciliationGate";
 import {
@@ -658,6 +659,14 @@ export default (client: Client, cocService: CoCService): void => {
         `[startup:commands] registration unavailable after ${registrationResult.attempts} attempt(s); startup continuing.`
       );
     }
+
+    void registerAdditionalGuildCommands({
+      client,
+      primaryId: guildId,
+      rawGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+      commands: commandsWithVisibility,
+      config: registrationConfig,
+    });
 
     // Armed before any war-dependent scheduler starts: their notifications stay suppressed
     // until this process has reconciled the relevant war.
