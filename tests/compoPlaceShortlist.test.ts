@@ -11,6 +11,31 @@ const vacancy = (tag: string, current: number): Extract<CompoPlacementClan, { ve
   targetEvidence: { actual: { TH15: current }, target: { TH15: 3 } },
 });
 describe("the placement shortlist", () => {
+  it("recommends a supported fitting vacancy before full-roster replacements and keeps other openings factual", () => {
+    const supported = vacancy("Supported", 3);
+    const surplus = vacancy("Too surplus", 4);
+    const filler = member("#F001", { clan: "Full", filler: true, gain: 0 });
+    const fields = buildCompoPlacePreferenceFields({
+      view: "recommended",
+      clans: [supported, surplus, full("Full", [filler])],
+      candidates: [filler], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    const page = fields[0]?.value ?? "";
+    expect(page.indexOf("**Supported**")).toBeLessThan(page.indexOf("**Full**"));
+    expect(page).toContain("**Recommended openings**");
+    expect(page).toContain("**Vacancies · 2 total**");
+    expect(page).toContain("**Too surplus**");
+    expect(page.match(/\*\*Supported\*\*/g)).toHaveLength(1);
+  });
+
+  it("treats a lone fitting vacancy as a real recommendation", () => {
+    const fields = buildCompoPlacePreferenceFields({
+      view: "recommended", clans: [vacancy("Only opening", 3)], candidates: [],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.value).toContain("**Recommended openings**\n**Only opening** · 1 open");
+  });
+
   it("shows every verified vacancy with signed target delta, including one over target", () => {
     const fields = buildCompoPlacePreferenceFields({
       view: "recommended",

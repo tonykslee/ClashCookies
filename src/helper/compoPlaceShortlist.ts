@@ -65,6 +65,15 @@ function swapReason(clan: CompoPlacementClan, player: CompoReplacementCandidate,
   return { stage: 4, label: "improves fit" };
 }
 
+function canRecommendVacancy(clan: CompoPlacementClan, bucket: string | null): boolean {
+  if (!bucket || clan.availability !== "vacancy" || (clan.vacancyCount ?? 0) < 1 ||
+      clan.membership !== "confirmed" || clan.verdict === "unknown" || !clan.vacancy || clan.basis !== "evidence") return false;
+  const target = clan.targetEvidence?.target[bucket];
+  const actual = clan.targetEvidence?.actual[bucket];
+  const projected = actual == null ? null : actual + 1;
+  return target != null && projected != null && projected <= target + 1;
+}
+
 function scoreChange(before: number, after: number): string {
   if (after === before) return "fit unchanged";
   if (after > before) return "improves fit";
@@ -107,8 +116,8 @@ export function buildActionableCompoPlaceFields(input: {
       const actual = bucket ? clan.targetEvidence?.actual[bucket] : null;
       const projected = actual == null ? null : actual + 1;
       // Bucket tolerance uses the actual roster; other consumers can still model hypothetical changes.
-      if (clan.membership === "confirmed" && clan.verdict !== "unknown" && clan.vacancy && bucket && target != null && projected != null &&
-          projected <= target + 1 && clan.basis === "evidence") {
+      if (canRecommendVacancy(clan, bucket) && clan.verdict !== "unknown" && clan.vacancy &&
+          bucket && projected != null && target != null) {
         options.push({ stage: 0, order, gain: clan.vacancy.retainedShare,
           lines: [`**${label}** · ${clan.vacancyCount} open · ${bucket} ${projected}/${target} · ${scoreChange(clan.vacancy.beforeScore, clan.vacancy.afterScore)}`] });
       } else {
@@ -168,13 +177,20 @@ export function buildCompoPlacePreferenceFields(input: {
     return [{ name: "Blacklist preference unavailable", value: "The existing blacklist reference is descriptive, not a placement target. Offline/synthetic previews are not validated runtime targets." }];
   }
   if (input.view === "recommended") {
-    const vacancyRows = input.clans.filter((clan) => clan.availability === "vacancy" && (clan.vacancyCount ?? 0) > 0)
-      .map((clan) => {
-        const actual = bucket ? clan.targetEvidence?.actual[bucket] : undefined;
-        const target = bucket ? clan.targetEvidence?.target[bucket] : undefined;
-        const delta = actual !== undefined && target != null ? ` · compo ${signed(actual - target)}` : " · compo ?";
-        return `**${label(clan)}** · ${clan.vacancyCount} open${delta}`;
-      });
+    const vacancyClans = input.clans.filter((clan) => clan.availability === "vacancy" && (clan.vacancyCount ?? 0) > 0);
+    const vacancyRows = vacancyClans.map((clan) => {
+      const actual = bucket ? clan.targetEvidence?.actual[bucket] : undefined;
+      const target = bucket ? clan.targetEvidence?.target[bucket] : undefined;
+      const delta = actual !== undefined && target != null ? ` · compo ${signed(actual - target)}` : " · compo ?";
+      return `**${label(clan)}** · ${clan.vacancyCount} open${delta}`;
+    });
+    const recommendedVacancies = input.clans.filter((clan) => canRecommendVacancy(clan, bucket)).map((clan) => {
+      const actual = clan.targetEvidence!.actual[bucket!]!;
+      const target = clan.targetEvidence!.target[bucket!]!;
+      return `**${label(clan)}** · ${clan.vacancyCount} open · ${input.incomingBucket} compo ${signed(actual - target)}`;
+    });
+    const recommendedTags = new Set(input.clans.filter((clan) => canRecommendVacancy(clan, bucket)).map((clan) => clan.clanTag));
+    const otherVacancyRows = vacancyRows.filter((_, index) => !recommendedTags.has(vacancyClans[index]!.clanTag));
     const actionable = buildActionableCompoPlaceFields({
       ...input,
       clans: input.clans.filter((clan) => clan.availability !== "vacancy"),
@@ -186,11 +202,16 @@ export function buildCompoPlacePreferenceFields(input: {
     return [{
       name: `Recommended · Vacancies ${vacancyRows.length}`,
       value: [
-        "**Recommended**",
+        "**Recommended openings**",
+        ...(recommendedVacancies.length ? recommendedVacancies : ["None with confirmed roster and target fit."]),
+        "",
+        "**Recommended replacements**",
         ...(ranked.length ? ranked : ["No confirmed recommendation"]),
         "",
-        "**Vacancies**",
-        ...(vacancyRows.length ? vacancyRows : ["No verified open slots."]),
+        `**Vacancies · ${vacancyRows.length} total**`,
+        ...(vacancyRows.length
+          ? otherVacancyRows.length ? otherVacancyRows : [`All ${vacancyRows.length} verified openings are listed above as recommendations.`]
+          : ["No verified open slots."]),
         ...(otherOpenings.length ? ["", "**Needs review**", ...otherOpenings] : []),
         ...(unknowns.length ? ["", "**Unavailable**", ...unknowns] : []),
       ].join("\n"),
