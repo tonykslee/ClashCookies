@@ -14,6 +14,7 @@ function snapshotQueueEnv() {
     maxPenalty: process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS,
     min429Penalty: process.env.COC_REQUEST_QUEUE_MIN_429_PENALTY_MS,
     recoveryStep: process.env.COC_REQUEST_QUEUE_RECOVERY_STEP_MS,
+    interactiveBurst: process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST,
   };
 }
 
@@ -22,6 +23,29 @@ function restoreQueueEnv(snapshot: ReturnType<typeof snapshotQueueEnv>): void {
   process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS = snapshot.maxPenalty;
   process.env.COC_REQUEST_QUEUE_MIN_429_PENALTY_MS = snapshot.min429Penalty;
   process.env.COC_REQUEST_QUEUE_RECOVERY_STEP_MS = snapshot.recoveryStep;
+  if (snapshot.interactiveBurst === undefined) {
+    delete process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST;
+  } else {
+    process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST = snapshot.interactiveBurst;
+  }
+}
+
+/** Enqueue labelled no-op tasks and record the order they are dispatched in. */
+function labelledEnqueuer(queue: CoCRequestQueueService, order: string[]) {
+  return (
+    priority: "interactive" | "background",
+    label: string,
+    nextScheduledAtMs?: number,
+  ) =>
+    queue.enqueue({
+      priority,
+      source: `test:${label}`,
+      operation: label,
+      nextScheduledAtMs,
+      run: async () => {
+        order.push(label);
+      },
+    });
 }
 
 describe("CoCRequestQueueService", () => {
@@ -34,6 +58,7 @@ describe("CoCRequestQueueService", () => {
     process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS = "1200";
     process.env.COC_REQUEST_QUEUE_MIN_429_PENALTY_MS = "400";
     process.env.COC_REQUEST_QUEUE_RECOVERY_STEP_MS = "200";
+    delete process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST;
     vi.spyOn(console, "info").mockImplementation(() => undefined);
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -98,6 +123,61 @@ describe("CoCRequestQueueService", () => {
     expect(order).toEqual(["int1", "int2", "bg1", "bg2"]);
     expect(queue.getStatus().interactiveDispatchedCount).toBe(2);
     expect(queue.getStatus().backgroundDispatchedCount).toBe(2);
+  });
+
+  it("gives waiting background work one dispatch after every four interactive dispatches", async () => {
+    const queue = new CoCRequestQueueService();
+    const order: string[] = [];
+    const enqueue = labelledEnqueuer(queue, order);
+
+    const pending = [
+      enqueue("background", "bg1"),
+      enqueue("background", "bg2"),
+      ...Array.from({ length: 10 }, (_, i) => enqueue("interactive", `int${i + 1}`)),
+    ];
+    await vi.runAllTimersAsync();
+    await Promise.all(pending);
+
+    expect(order).toEqual([
+      "int1", "int2", "int3", "int4", "bg1",
+      "int5", "int6", "int7", "int8", "bg2",
+      "int9", "int10",
+    ]);
+  });
+
+  it("does not bank interactive dispatches made while no background work waited", async () => {
+    const queue = new CoCRequestQueueService();
+    const order: string[] = [];
+    const enqueue = labelledEnqueuer(queue, order);
+
+    const earlier = Array.from({ length: 6 }, (_, i) => enqueue("interactive", `early${i + 1}`));
+    await vi.runAllTimersAsync();
+    await Promise.all(earlier);
+    order.length = 0;
+
+    const pending = [
+      enqueue("background", "bg1"),
+      ...Array.from({ length: 5 }, (_, i) => enqueue("interactive", `int${i + 1}`)),
+    ];
+    await vi.runAllTimersAsync();
+    await Promise.all(pending);
+
+    expect(order).toEqual(["int1", "int2", "int3", "int4", "bg1", "int5"]);
+  });
+
+  it("returns the background turn to interactive work when the waiting background task is stale", async () => {
+    const queue = new CoCRequestQueueService();
+    const order: string[] = [];
+    const enqueue = labelledEnqueuer(queue, order);
+
+    const stale = enqueue("background", "stale", Date.now() - 1);
+    const rejection = expect(stale).rejects.toBeInstanceOf(CoCQueueSkippedError);
+    const pending = Array.from({ length: 6 }, (_, i) => enqueue("interactive", `int${i + 1}`));
+    await vi.runAllTimersAsync();
+    await Promise.all([rejection, ...pending]);
+
+    expect(order).toEqual(["int1", "int2", "int3", "int4", "int5", "int6"]);
+    expect(queue.getStatus().backgroundSkippedCount).toBe(1);
   });
 
   it("maps queue wait levels to trace debug and warn by priority and threshold", () => {
