@@ -3670,6 +3670,16 @@ model BaseContestEvent {
   votingClosesAt         DateTime?
   maxVotesPerMember      Int                @default(3)
   voterRoleId            String?
+  resultsChannelId       String?
+  resultsPlaces          Int                @default(3)
+  /// Exact public message, committed before it is sent; non-null means ranking and channel are frozen.
+  resultsContent                  String?
+  resultsClaimToken               String?
+  resultsClaimedAt                DateTime?
+  resultsAttemptedAt              DateTime?
+  resultsMessageId                String?
+  resultsPublishedAt              DateTime?
+  resultsPublishedByDiscordUserId String?
   createdAt              DateTime           @default(now())
   updatedAt              DateTime           @updatedAt
   entries                BaseContestEntry[]
@@ -3700,6 +3710,8 @@ model BaseContestEntry {
   version            Int                    @default(1)
   syncedVersion      Int                    @default(0)
   syncedImageSha256  String?
+  /// Organizer's order inside a tie on votes; 1 is best.
+  tiebreakOrder      Int?
   createdAt          DateTime               @default(now())
   updatedAt          DateTime               @updatedAt
   event              BaseContestEvent       @relation(fields: [eventId], references: [id], onDelete: Cascade)

@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { PermissionFlagsBits } from "discord.js";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import {
   BaseContestError,
@@ -10,6 +12,13 @@ import {
   ContestThreadRender,
 } from "../src/services/BaseContestService";
 import { BaseContestVotingService } from "../src/services/BaseContestVotingService";
+import {
+  BaseContestResultsGateway,
+  BaseContestResultsService,
+  EXPORT_PAGE_FILES,
+  ResultsNotSentError,
+} from "../src/services/BaseContestResultsService";
+import { handleResultsPublishButton, runResultsSubcommand } from "../src/commands/BaseContestResults";
 
 /** Real-PostgreSQL voting scenarios with synthetic data; skipped unless BASE_CONTEST_VOTING_PG_TEST_URL is set. */
 const databaseUrl = process.env.BASE_CONTEST_VOTING_PG_TEST_URL;
@@ -80,10 +89,6 @@ describe.skipIf(!databaseUrl)("base-contest voting on PostgreSQL", () => {
     clock = new Date("2030-03-01T00:00:00Z");
     roleProblem = null;
     ({ id: eventId, entries: ids } = await seedContest(GUILD, "Winter", 5));
-  });
-  afterAll(async () => {
-    await clientA.$disconnect();
-    await clientB.$disconnect();
   });
 
   it("is closed until an organizer configures a window, and defaults to 3 votes from the submission deadline", async () => {
@@ -473,5 +478,269 @@ describe.skipIf(!databaseUrl)("base-contest ballot freeze on PostgreSQL", () => 
     await voteFor("v1");
     clock = closesAt;
     await expectCode(make().configureVoting({ guildId: GUILD, closesAt: new Date("2030-05-01T00:00:00Z") }), "VOTING_CLOSED");
+  });
+});
+
+/** A results channel and the forum screenshots, with the Discord failures that matter for publishing once. */
+class FakeResultsDiscord implements BaseContestResultsGateway {
+  messages: Array<{ id: string; channelId: string; content: string; nonce: string }> = [];
+  screenshots = new Map<string, Buffer>();
+  problem: string | null = null;
+  /** `lost`: delivered but unconfirmed; `dropped`: unconfirmed and not delivered; `refused`: definitely not sent. */
+  next: "lost" | "dropped" | "refused" | null = null;
+  searchFails = false;
+  channelDeleted = false;
+  readFails = false;
+  private made = 0;
+
+  private gate: { wait: Promise<void>; entered: () => void } | null = null;
+
+  /** The next send blocks until `release`; `entered` resolves once it is blocked. */
+  holdSend() {
+    let release!: () => void;
+    let entered!: () => void;
+    const wait = new Promise<void>((r) => { release = r; });
+    const reached = new Promise<void>((r) => { entered = r; });
+    this.gate = { wait, entered };
+    return { entered: reached, release };
+  }
+  async checkResultsChannel() { return this.channelDeleted ? "The results channel is missing." : this.problem; }
+  async sendResults({ channelId, content, nonce }: { channelId: string; content: string; nonce: string }) {
+    const mode = this.next;
+    this.next = null;
+    const gate = this.gate;
+    this.gate = null;
+    if (gate) {
+      gate.entered();
+      await gate.wait;
+    }
+    if (mode === "refused") throw new ResultsNotSentError("missing permissions");
+    if (mode === "dropped") throw new Error("timeout");
+    const id = `msg${(this.made += 1)}`;
+    this.messages.push({ id, channelId, content, nonce });
+    if (mode === "lost") throw new Error("timeout");
+    return { messageId: id };
+  }
+  async findResults({ channelId, content }: { channelId: string; content: string; since: Date }) {
+    if (this.channelDeleted) return null;
+    if (this.searchFails) throw new Error("search incomplete");
+    const found = this.messages.find((m) => m.channelId === channelId && m.content === content);
+    return found ? { messageId: found.id } : null;
+  }
+  async deleteResults({ messageId }: { messageId: string }) {
+    this.messages = this.messages.filter((m) => m.id !== messageId);
+  }
+  async readScreenshot({ threadId }: { threadId: string }) {
+    if (this.readFails) throw new Error("outage");
+    return this.screenshots.get(threadId) ?? null;
+  }
+}
+
+describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => {
+  let discord = new FakeResultsDiscord();
+  const results = (client: PrismaClient = clientA) => new BaseContestResultsService({ prisma: client, gateway: discord, now: () => clock });
+  const preview = (extra: { channelId?: string; places?: number } = { channelId: "results" }) =>
+    results().preview({ guildId: GUILD, ...extra });
+  const order = (...sequences: number[]) => results().setTiebreak({ guildId: GUILD, sequences });
+  const publish = (digest: string, client: PrismaClient = clientA) =>
+    results(client).publish({ guildId: GUILD, eventId, digest, actorUserId: "org" });
+  const stored = () => clientA.baseContestEvent.findUniqueOrThrow({ where: { id: eventId } });
+  const later = () => { clock = new Date(clock.getTime() + 120_000); };
+  /** Votes: #2 and #3 get two, #1 and #4 one, #5 none; then voting closes. */
+  const finishVoting = async () => {
+    await open();
+    await ballot("v1", [1, 2, 3]);
+    await ballot("v2", [2, 3]);
+    await ballot("v3", [4]);
+    clock = CLOSE;
+  };
+  const ready = async () => {
+    await finishVoting();
+    await order(3, 2);
+    await order(4, 1);
+    const shown = await preview();
+    if (shown.state !== "ready") throw new Error(`unexpected ${shown.state}`);
+    return shown;
+  };
+
+  beforeEach(async () => {
+    await resetDisposableDatabase(clientA, databaseUrl!, ["BaseContestVote", "BaseContestEntry", "BaseContestEvent"], "base_contest_test");
+    clock = new Date("2030-03-01T00:00:00Z");
+    discord = new FakeResultsDiscord();
+    ({ id: eventId, entries: ids } = await seedContest(GUILD, "Winter", 5));
+  });
+  afterAll(async () => {
+    await clientA.$disconnect();
+    await clientB.$disconnect();
+  });
+
+  it("reveals nothing and accepts no order until voting closes", async () => {
+    await open();
+    await ballot("v1", [1]);
+    clock = new Date(CLOSE.getTime() - 1);
+    await expectCode(preview(), "VOTING_NOT_CLOSED");
+    await expectCode(order(1, 2), "VOTING_NOT_CLOSED");
+    await expectCode(publish("0".repeat(20)), "VOTING_NOT_CLOSED");
+    expect((await stored()).resultsChannelId).toBeNull();
+  });
+
+  it("lists the ties that decide announced places, and accepts only one complete tie at a time", async () => {
+    await finishVoting();
+    expect(await preview()).toMatchObject({ state: "ties", ties: [{ votes: 2, sequences: [2, 3] }, { votes: 1, sequences: [1, 4] }] });
+    for (const bad of [[2], [2, 1], [2, 3, 1], [2, 2], [2, 9]]) await expectCode(order(...bad), "INVALID_TIEBREAK");
+    expect(await preview({ places: 2 })).toMatchObject({ state: "ties", ties: [{ votes: 2 }] });
+    expect((await order(3, 2)).places).toEqual([{ sequence: 3, rank: 1 }, { sequence: 2, rank: 2 }]);
+    const shown = await preview({});
+    expect(shown.state).toBe("ready");
+    const progress = await make().getProgress({ guildId: GUILD, eventId });
+    expect(progress.results!.map((r) => [r.sequence, r.rank, r.tied, r.tieBroken])).toEqual([
+      [3, 1, false, true], [2, 2, false, true], [1, 3, true, false], [4, 3, true, false], [5, 5, false, false],
+    ]);
+  });
+
+  it("previews the exact message in the organizer's order, omitting places and unvoted entries", async () => {
+    const shown = await ready();
+    const lines = shown.content.split("\n").slice(2);
+    expect(lines.map((line) => /^\*\*(\d)\.\*\* Base (\d)/.exec(line)!.slice(1, 3).join(":"))).toEqual(["1:3", "2:2", "3:4"]);
+    expect(discord.messages).toEqual([]);
+    const all = await preview({ places: 10 });
+    expect(all.state === "ready" && all.content).not.toContain("Base 5");
+  });
+
+  it("posts the previewed message once across concurrent clicks and later retries", async () => {
+    const shown = await ready();
+    const gate = discord.holdSend();
+    const first = publish(shown.digest);
+    await gate.entered;
+    // A second organizer click while the first send is still in flight must not send.
+    await expectCode(publish(shown.digest, clientB), "RESULTS_PENDING");
+    gate.release();
+    expect((await first).outcome).toBe("published");
+    later();
+    expect((await publish(shown.digest)).outcome).toBe("already-published");
+    expect(discord.messages.map((m) => [m.channelId, m.content])).toEqual([["results", shown.content]]);
+    discord.messages = [];
+    await publish(shown.digest);
+    expect(discord.messages).toEqual([]);
+    expect(await preview({})).toMatchObject({ state: "published" });
+    await expectCode(preview({ channelId: "elsewhere" }), "RESULTS_LOCKED");
+    await expectCode(order(2, 3), "RESULTS_LOCKED");
+    await expectCode(make().configureVoting({ guildId: GUILD, closesAt: new Date("2030-05-01T00:00:00Z") }), "VOTING_CLOSED");
+  });
+
+  it("refuses a preview that no longer matches", async () => {
+    const shown = await ready();
+    await order(2, 3);
+    await expectCode(publish(shown.digest), "RESULTS_CHANGED");
+    expect(discord.messages).toEqual([]);
+  });
+
+  it("adopts a delivered message whose confirmation was lost", async () => {
+    const shown = await ready();
+    discord.next = "lost";
+    expect((await publish(shown.digest)).outcome).toBe("published");
+    expect(discord.messages).toHaveLength(1);
+    expect((await stored()).resultsMessageId).toBe("msg1");
+  });
+
+  it("waits out an unconfirmed send, searches before resending, and stays frozen meanwhile", async () => {
+    const shown = await ready();
+    discord.next = "dropped";
+    await expectCode(publish(shown.digest), "RESULTS_PENDING");
+    await expectCode(publish(shown.digest), "RESULTS_PENDING");
+    await expectCode(order(2, 3), "RESULTS_LOCKED");
+    await expectCode(preview({ channelId: "elsewhere" }), "RESULTS_LOCKED");
+    expect(await preview({})).toMatchObject({ state: "pending", digest: shown.digest });
+    later();
+    discord.searchFails = true;
+    await expectCode(publish(shown.digest), "RESULTS_PENDING");
+    expect(discord.messages).toEqual([]);
+    discord.searchFails = false;
+    later();
+    await publish(shown.digest);
+    expect(discord.messages).toHaveLength(1);
+  });
+
+  it("recovers a post sent just before a crash without sending again", async () => {
+    const shown = await ready();
+    await clientA.baseContestEvent.update({
+      where: { id: eventId },
+      data: { resultsContent: shown.content, resultsClaimToken: "crashed", resultsClaimedAt: clock, resultsAttemptedAt: clock },
+    });
+    discord.messages.push({ id: "earlier", channelId: "results", content: shown.content, nonce: "n" });
+    later();
+    await publish(shown.digest, clientB);
+    expect(discord.messages).toHaveLength(1);
+    expect((await stored()).resultsMessageId).toBe("earlier");
+  });
+
+  it("releases the attempt when nothing can have been sent", async () => {
+    const shown = await ready();
+    discord.next = "refused";
+    await expectCode(publish(shown.digest), "RESULTS_CHANNEL");
+    expect(await stored()).toMatchObject({ resultsContent: null, resultsAttemptedAt: null, resultsMessageId: null });
+    discord.next = "dropped";
+    await expectCode(publish(shown.digest), "RESULTS_PENDING");
+    later();
+    discord.channelDeleted = true;
+    await expectCode(publish(shown.digest), "RESULTS_CHANNEL");
+    discord.channelDeleted = false;
+    const moved = await preview({ channelId: "new-results" });
+    if (moved.state !== "ready") throw new Error(moved.state);
+    await publish(moved.digest);
+    expect(discord.messages.map((m) => m.channelId)).toEqual(["new-results"]);
+  });
+
+  it("needs a channel and votes, and ignores other guilds", async () => {
+    await open();
+    clock = CLOSE;
+    await expectCode(preview({}), "RESULTS_CHANNEL");
+    await expectCode(preview(), "NO_VOTES");
+    await expectCode(results().preview({ guildId: OTHER_GUILD, eventId, channelId: "results" }), "EVENT_NOT_FOUND");
+    await expectCode(results().publish({ guildId: OTHER_GUILD, eventId, digest: "0".repeat(20), actorUserId: "x" }), "EVENT_NOT_FOUND");
+  });
+
+  it("publishes through the organizer command and button, for administrators only", async () => {
+    await finishVoting();
+    await order(3, 2);
+    await order(4, 1);
+    const options = { contest: null, places: null } as Record<string, unknown>;
+    const command = {
+      guildId: GUILD,
+      options: { getString: (n: string) => options[n] ?? null, getInteger: () => null, getChannel: () => ({ id: "results" }) },
+      editReply: vi.fn(async () => undefined),
+    } as any;
+    await runResultsSubcommand("publish", command, results());
+    const reply = command.editReply.mock.calls[0][0];
+    const customId = reply.components[0].toJSON().components[0].custom_id as string;
+    expect(customId.length).toBeLessThanOrEqual(100);
+    const click = (admin: boolean) => ({
+      customId, guildId: GUILD, user: { id: "org" }, client: {},
+      memberPermissions: { has: (f: bigint) => admin && f === PermissionFlagsBits.Administrator },
+      reply: vi.fn(async () => undefined), deferUpdate: vi.fn(async () => undefined), editReply: vi.fn(async () => undefined),
+    }) as any;
+    await handleResultsPublishButton(click(false), results());
+    expect(discord.messages).toEqual([]);
+    const admin = click(true);
+    await handleResultsPublishButton(admin, results());
+    expect(discord.messages.map((m) => m.content)).toEqual([reply.embeds[0].description]);
+    expect(admin.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Published:"), components: [] }));
+  });
+
+  it("exports screenshots in bounded pages and reports missing or changed ones", async () => {
+    const image = Buffer.from("real-png");
+    const hash = createHash("sha256").update(new Uint8Array(image)).digest("hex");
+    ({ id: eventId } = await seedContest(GUILD, "Spring", EXPORT_PAGE_FILES + 1));
+    await clientA.baseContestEntry.updateMany({ where: { eventId }, data: { imageSha256: hash } });
+    discord.screenshots.set(`Spring-${GUILD}-1`, image);
+    discord.screenshots.set(`Spring-${GUILD}-2`, Buffer.from("edited"));
+    const first = await results().exportEntries({ guildId: GUILD, contestName: "Spring", page: 1 });
+    expect(first).toMatchObject({ page: 1, pages: 2, totalEntries: EXPORT_PAGE_FILES + 1 });
+    expect(first.entries.slice(0, 3).map((e) => e.screenshot)).toEqual(["ok", "changed", "unavailable"]);
+    expect(first.files.map((f) => f.name)).toEqual(["entry-1.png", "entry-2.png"]);
+    expect(JSON.stringify(first.entries)).not.toContain("votes");
+    expect((await results().exportEntries({ guildId: GUILD, contestName: "Spring", page: 99 })).entries).toHaveLength(1);
+    discord.readFails = true;
+    await expect(results().exportEntries({ guildId: GUILD, contestName: "Spring", page: 1 })).rejects.toThrow("outage");
   });
 });

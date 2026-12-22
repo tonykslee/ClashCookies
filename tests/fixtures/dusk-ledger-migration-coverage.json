@@ -110,6 +110,10 @@
     {
       "path": "prisma/migrations/20261222000000_add_dusk_reservations_and_entitlements/migration.sql",
       "sha256": "d3bc8f5ac123035985540657c25f971cee501c8b7d0aeebfed5c750655e9c4ec"
+    },
+    {
+      "path": "prisma/migrations/20261223000000_add_base_contest_results/migration.sql",
+      "sha256": "753bf3fef145bbe0183e06995204ef128773cdc5178295bb96b708504da0ae42"
     }
   ]
 }

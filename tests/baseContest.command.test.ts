@@ -157,7 +157,7 @@ describe("/base-contest permissions and replies", () => {
     expect(await svc.canUseAnyTarget(["base-contest:submit", "base-contest"], actor(false))).toBe(true);
   });
   it("declares its subcommands", () => {
-    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(["setup", "submit", "edit", "mine", "voting", "vote", "resolve", "results"]);
+    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(["setup", "submit", "edit", "mine", "voting", "vote", "resolve", "results", "tiebreak", "publish", "export"]);
     const setup = BaseContest.options![0].options.map((o: any) => o.name);
     expect(setup).toEqual(expect.arrayContaining(["max-entries", "eligible-role"]));
   });

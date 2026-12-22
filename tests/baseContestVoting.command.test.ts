@@ -7,6 +7,7 @@ import {
   renderBallot,
   renderProgress,
 } from "../src/commands/BaseContestVoting";
+import { BASE_CONTEST_MAX_RESULT_PLACES, renderPublicResults } from "../src/services/BaseContestResultsService";
 import { BaseContestError } from "../src/services/BaseContestService";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
 
@@ -60,6 +61,15 @@ describe("base-contest rollout gate", () => {
       vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", bad);
       expect(isBaseContestEnabled(GUILD)).toBe(false);
     }
+  });
+
+  it.each([OUTSIDE, null])("blocks the publish button in guild %s even for an administrator", async (guildId) => {
+    const publish = vi.fn();
+    const i = component(`base-contest:pub:${event.id}:${"a".repeat(20)}`, {}, true);
+    i.guildId = guildId;
+    await handleBaseContestComponent(i, { results: { publish } });
+    expect(i.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(publish).not.toHaveBeenCalled();
   });
 
   it.each([OUTSIDE, null])("blocks components in guild %s before any service call", async (guildId) => {
@@ -155,6 +165,14 @@ describe("ballot controls", () => {
 });
 
 describe("organizer view", () => {
+  it("fits the longest public results into one message", () => {
+    const winners = Array.from({ length: BASE_CONTEST_MAX_RESULT_PLACES }, (_, i) => ({
+      id: `e${i}`, sequence: 9999, townHall: 18, title: "*".repeat(80), threadId: "1".repeat(20), ownerDiscordUserId: "1".repeat(20),
+      votes: 999999, rank: 10, tied: false, tieBroken: true, tiebreakOrder: 1, version: 1, syncedVersion: 1,
+    }));
+    expect(renderPublicResults({ name: "*".repeat(80) }, winners).length).toBeLessThanOrEqual(2000);
+  });
+
   it("shows participation while open and ranked totals after close", () => {
     const base = { event, publishedEntries: 2, voters: 1, votesCast: 2, unresolved: [] };
     const open = renderProgress({ ...base, phase: "open", results: null }, 0);
@@ -192,7 +210,7 @@ describe("/base-contest voting subcommands", () => {
     getProgress: vi.fn(async () => ({ event, phase: "open", publishedEntries: 0, voters: 0, votesCast: 0, results: null, unresolved: [] })),
   }) as any;
 
-  it.each(["voting", "results", "resolve"])("refuses %s to non-administrators", async (sub) => {
+  it.each(["voting", "results", "resolve", "tiebreak", "publish", "export"])("refuses %s to non-administrators", async (sub) => {
     const v = voting();
     const i = command(sub, { closes: "2031-01-01T00:00:00Z" });
     await runBaseContestCommand(i, { voting: v });
@@ -243,10 +261,10 @@ describe("/base-contest voting subcommands", () => {
   });
 
   it("declares the voting subcommands with administrator-default organizer targets", async () => {
-    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve"]));
+    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve", "tiebreak", "publish", "export"]));
     const permissions = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
     const actor = { inGuild: () => true, guildId: GUILD, user: { id: "u" }, member: { roles: [] }, memberPermissions: { has: () => false } } as any;
-    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve"]) {
+    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve", "base-contest:tiebreak", "base-contest:publish", "base-contest:export"]) {
       expect(await permissions.canUseAnyTarget([target], actor)).toBe(false);
     }
   });

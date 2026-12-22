@@ -40,7 +40,14 @@ export type BaseContestErrorCode =
   | "INVALID_VOTING_WINDOW"
   | "SELF_VOTE"
   | "VOTE_LIMIT_REACHED"
-  | "VOTING_ON_HOLD";
+  | "VOTING_ON_HOLD"
+  | "VOTING_NOT_CLOSED"
+  | "NO_VOTES"
+  | "INVALID_TIEBREAK"
+  | "RESULTS_LOCKED"
+  | "RESULTS_CHANNEL"
+  | "RESULTS_CHANGED"
+  | "RESULTS_PENDING";
 
 /** Purpose: carry a user-presentable failure reason without leaking storage or Discord internals. */
 export class BaseContestError extends Error {

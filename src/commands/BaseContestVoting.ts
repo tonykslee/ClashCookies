@@ -19,6 +19,11 @@ import {
 } from "../services/BaseContestVotingService";
 import { createDiscordBaseContestGateway } from "../services/BaseContestDiscordGateway";
 import { CommandPermissionService } from "../services/CommandPermissionService";
+import {
+  BASE_CONTEST_PUBLISH_PREFIX,
+  handleResultsPublishButton,
+  ResultsComponentService,
+} from "./BaseContestResults";
 
 export const BASE_CONTEST_CUSTOM_ID_PREFIX = "base-contest:";
 export const BASE_CONTEST_PAGE_SIZE = 10;
@@ -29,6 +34,7 @@ type ContestComponent = ButtonInteraction | StringSelectMenuInteraction;
 export type BaseContestComponentDeps = {
   service?: Pick<BaseContestVotingService, "getBallot" | "setVotes" | "getProgress">;
   canUse?: (interaction: ContestComponent) => Promise<boolean>;
+  results?: ResultsComponentService;
 };
 
 /**
@@ -157,10 +163,10 @@ export function renderProgress(progress: ContestProgress, requestedPage: number)
     "",
     ...(items.length
       ? items.map((entry) =>
-        `${entry.rank}. ${entryTitle(entry)} · <@${entry.ownerDiscordUserId}> · **${entry.votes}** ${entry.votes === 1 ? "vote" : "votes"}${entry.tied ? " (tie)" : ""}`)
+        `${entry.rank}. ${entryTitle(entry)} · <@${entry.ownerDiscordUserId}> · **${entry.votes}** ${entry.votes === 1 ? "vote" : "votes"}${entry.tied ? " (tie)" : entry.tieBroken ? " (tie broken)" : ""}`)
       : ["No published entries."]),
     "",
-    `${pages > 1 ? `Page ${page + 1}/${pages}. ` : ""}Raw vote counts. Rule violations and ties are for staff to decide; nothing is published or awarded automatically.`,
+    `${pages > 1 ? `Page ${page + 1}/${pages}. ` : ""}${event.resultsPublishedAt ? "Final results are published." : "Raw vote counts. Order ties with `/base-contest tiebreak`, then preview with `/base-contest publish`. Check rule violations yourself; nothing is awarded automatically."}`,
   );
   return { content: lines.join("\n"), components: [navigationRow("r", event.id, page, pages)], allowedMentions: { parse: [] as never[] } };
 }
@@ -178,6 +184,11 @@ export async function handleBaseContestComponent(
   interaction: ContestComponent,
   deps: BaseContestComponentDeps = {},
 ): Promise<void> {
+  // The publish button has its own id shape but the same rollout gate.
+  if (interaction.customId.startsWith(BASE_CONTEST_PUBLISH_PREFIX) && interaction.guildId && isBaseContestEnabled(interaction.guildId)) {
+    await handleResultsPublishButton(interaction as ButtonInteraction, deps.results);
+    return;
+  }
   const match = /^base-contest:(v[spnf]|r[pnf]):([A-Za-z0-9_-]{1,40}):(-?\d{1,4})$/.exec(interaction.customId);
   const guildId = interaction.guildId;
   if (!match || !guildId || !isBaseContestEnabled(guildId)) {

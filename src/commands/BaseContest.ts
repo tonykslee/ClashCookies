@@ -32,6 +32,12 @@ import {
   renderProgress,
 } from "./BaseContestVoting";
 import {
+  createResultsService,
+  ResultsCommandService,
+  RESULTS_SUBCOMMAND_OPTIONS,
+  runResultsSubcommand,
+} from "./BaseContestResults";
+import {
   MAX_LAYOUT_ATTACHMENT_BYTES,
   isLayoutAttachmentSizeSupported,
 } from "../services/LayoutPostPublicationService";
@@ -45,6 +51,9 @@ const ADMIN_SUBCOMMANDS: Record<string, string> = {
   voting: "Only administrators can configure base contest voting.",
   results: "Only administrators can view contest results.",
   resolve: "Only administrators can resolve contest entries.",
+  tiebreak: "Only administrators can order tied entries.",
+  publish: "Only administrators can publish contest results.",
+  export: "Only administrators can export contest entries.",
 };
 
 type ContestFetch = (
@@ -55,6 +64,7 @@ type ContestFetch = (
 export type BaseContestCommandDeps = {
   service?: Pick<BaseContestService, "configureEvent" | "resolveEvent" | "listEntries" | "submit" | "edit" | "resolveEntry">;
   voting?: Pick<BaseContestVotingService, "configureVoting" | "resolveVotingEvent" | "getBallot" | "getProgress">;
+  results?: ResultsCommandService;
   fetchImage?: (attachment: AttachmentLike) => Promise<ContestImage>;
 };
 
@@ -197,6 +207,10 @@ export async function runBaseContestCommand(
       await interaction.editReply(
         renderProgress(await voting.getProgress({ guildId: interaction.guildId, eventId: event.id }), 0),
       );
+      return;
+    }
+    if (sub === "tiebreak" || sub === "publish" || sub === "export") {
+      await runResultsSubcommand(sub, interaction, deps.results ?? createResultsService(interaction.client));
       return;
     }
     if (sub === "resolve") {
@@ -360,6 +374,7 @@ export const BaseContest: Command = {
       type: ApplicationCommandOptionType.Subcommand,
       options: [CONTEST_OPTION],
     },
+    ...RESULTS_SUBCOMMAND_OPTIONS(CONTEST_OPTION),
   ],
   suppressVisibilityOption: true,
   run: async (_client: Client, interaction: ChatInputCommandInteraction, _cocService: CoCService) =>
