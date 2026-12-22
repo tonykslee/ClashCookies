@@ -5,8 +5,15 @@ import {
 } from "./StartupCommandRegistrationService";
 
 // Only audited guild-scoped commands. In particular, do not register commands
-// that rely on shared ownership or primary-guild automation here.
-const TEST_COMMANDS = new Set(["help", "announce", "dusk", "base-contest"]);
+// that rely on shared ownership or primary-guild automation here. `permission` is guild-scoped
+// (policy keys are namespaced per server) and only exposes the targets of the other commands listed.
+export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
+  "help",
+  "announce",
+  "dusk",
+  "base-contest",
+  "permission",
+]);
 
 export function additionalCommandGuildIds(raw: string | undefined, primaryId: string): Set<string> {
   const ids = (raw ?? "").split(",").map((id) => id.trim()).filter(Boolean);
@@ -26,7 +33,7 @@ type Input = {
 export async function registerAdditionalGuildCommands(input: Input): Promise<void> {
   const ids = additionalCommandGuildIds(input.rawGuildIds, input.primaryId);
   if (!input.config.enabled || !ids.size) return;
-  const commands = input.commands.filter(({ name }) => TEST_COMMANDS.has(name));
+  const commands = input.commands.filter(({ name }) => ADDITIONAL_GUILD_COMMAND_NAMES.has(name));
   if (!commands.length) return;
   const pending = new Set<string>();
   const logger = input.logger ?? console;

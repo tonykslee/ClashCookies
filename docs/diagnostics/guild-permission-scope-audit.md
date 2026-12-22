@@ -19,7 +19,9 @@ Slash commands are registered in `GUILD_ID`, and only `/help`, `/announce`, `/du
 
 `fwa_leader_role:<guildId>`, ticket staff roles, autorole, rosters and base-contest eligibility were already per server.
 
-`/permission` is not registered outside `GUILD_ID`, so another server cannot yet set its own policy; it gets the built-in defaults. In particular, a restriction the primary server placed on `/announce` or `/dusk` no longer applies in a test server.
+`/permission` is registered, with the other audited commands, only in servers listed in `DISCORD_TEST_COMMAND_GUILD_IDS`. There it can show and change only the targets of commands registered in that server (`help`, `announce`, `dusk`, `base-contest` and `permission` itself). FWA, raid, ticket and other targets, and the `!` families that answer only in `GUILD_ID`, are refused ("Unknown command target"), absent from autocomplete and not listed, so another server cannot browse or pre-configure unreviewed commands. `GUILD_ID` keeps every target. `/permission add` and `remove` stay Administrator-only until that server grants a role, and each server's grants apply only to itself. A server with no stored policy gets the built-in defaults; in particular, a restriction the primary server placed on `/announce` or `/dusk` does not apply in a test server.
+
+Verification: `tests/commandPermissionGuildScope.postgres.test.ts` against real PostgreSQL covers two-server read/write isolation, the narrowed target set, refused out-of-scope writes (no rows written) and per-server enforcement of `permission:add`. Adding a command to `ADDITIONAL_GUILD_COMMAND_NAMES` widens what `/permission` can configure there, so it needs the same audit as registering it.
 
 ## Still shared between servers (not changed)
 

@@ -10,7 +10,7 @@ const otherId = "323456789012345678";
 const config = { enabled: true, maxAttempts: 1, baseBackoffMs: 1 };
 const commandNames = ["help", "dusk", "base-contest", "announce", "sync", "link", "permission", "dusk-admin"];
 const commands = commandNames.map((name) => ({ name }));
-const safe = commands.slice(0, 4);
+const safe = [...commands.slice(0, 4), commands[6]!];
 
 function guild(id: string) {
   return { id, commands: { set: vi.fn(async (_commands: unknown[]) => {}) } };
