@@ -17,15 +17,12 @@ export function isStaffPlacementCandidateRole(role: unknown): boolean {
   return ["member", "elder", "admin", "eld", "mem"].includes(String(role ?? "").trim().toLowerCase());
 }
 
-const SHORTLIST_ROWS = 6;
-const MAX_TIED_INLINE = 3;
 const MIN_GAIN = 1e-9;
 type Option = {
   stage: number;
   order: number;
   gain: number;
   lines: string[];
-  ties?: number;
 };
 
 const clean = (input: string) => escapeMarkdown(
@@ -50,17 +47,31 @@ function swapReason(clan: CompoPlacementClan, player: CompoReplacementCandidate,
   if (!evidence?.nonLeader || !effect || effect.conditional || effect.gain < 0) return null;
   const filler = player.reasons.filler ? eligibleFillerBucket(clan, player.resolvedWeight, incomingBucket) : null;
   if (filler) return { stage: 1, label: filler };
-  if (effect.gain <= MIN_GAIN) return null;
-  if (evidence.noAttackWars || evidence.inactiveDays !== null) {
-    return { stage: 2, label: evidence.noAttackWars ? "no attacks in 3 wars" : `${evidence.inactiveDays}d inactive` };
+  if (evidence.noAttackWars || evidence.inactiveDays !== null || (evidence.linkKnown && evidence.knownUnlinked)) {
+    return {
+      stage: 2,
+      label: evidence.noAttackWars
+        ? "no attacks in 3 wars"
+        : evidence.inactiveDays !== null
+          ? `${evidence.inactiveDays}d inactive`
+          : "unlinked",
+    };
   }
+  if (effect.gain <= MIN_GAIN) return null;
   if (player.violationCount30d > 0) {
     return { stage: 3, label: `${player.violationCount30d} confirmed violation${player.violationCount30d === 1 ? "" : "s"}/30d` };
   }
   if (!evidence.linkKnown) return null;
-  return evidence.knownUnlinked
-    ? { stage: 5, label: "unlinked" }
-    : { stage: 4, label: "improves fit" };
+  return { stage: 4, label: "improves fit" };
+}
+
+function canRecommendVacancy(clan: CompoPlacementClan, bucket: string | null): boolean {
+  if (!bucket || clan.availability !== "vacancy" || (clan.vacancyCount ?? 0) < 1 ||
+      clan.membership !== "confirmed" || clan.verdict === "unknown" || !clan.vacancy || clan.basis !== "evidence") return false;
+  const target = clan.targetEvidence?.target[bucket];
+  const actual = clan.targetEvidence?.actual[bucket];
+  const projected = actual == null ? null : actual + 1;
+  return target != null && projected != null && projected <= target + 1;
 }
 
 function scoreChange(before: number, after: number): string {
@@ -105,8 +116,8 @@ export function buildActionableCompoPlaceFields(input: {
       const actual = bucket ? clan.targetEvidence?.actual[bucket] : null;
       const projected = actual == null ? null : actual + 1;
       // Bucket tolerance uses the actual roster; other consumers can still model hypothetical changes.
-      if (clan.membership === "confirmed" && clan.verdict !== "unknown" && clan.vacancy && bucket && target != null && projected != null &&
-          projected <= target + 1 && clan.basis === "evidence") {
+      if (canRecommendVacancy(clan, bucket) && clan.verdict !== "unknown" && clan.vacancy &&
+          bucket && projected != null && target != null) {
         options.push({ stage: 0, order, gain: clan.vacancy.retainedShare,
           lines: [`**${label}** · ${clan.vacancyCount} open · ${bucket} ${projected}/${target} · ${scoreChange(clan.vacancy.beforeScore, clan.vacancy.afterScore)}`] });
       } else {
@@ -132,23 +143,155 @@ export function buildActionableCompoPlaceFields(input: {
       entry.reason.stage === best.reason.stage && Math.abs(entry.swap.proportionalGain - best.swap.proportionalGain) <= MIN_GAIN);
     const effect = scoreChange(clan.baseline.score, best.swap.score);
     const lines = input.allowNames
-      ? ties.slice(0, MAX_TIED_INLINE).map(({ player, reason }) =>
+      ? ties.map(({ player, reason }) =>
         `**${label}** · ${clean(player.playerName)} \`${player.playerTag}\` · ${reason.label === effect ? effect : `${reason.label} · ${effect}`}`)
       : [`**${label}** · replacement available · ${effect}`];
-    options.push({ stage: best.reason.stage, order, gain: best.swap.proportionalGain, lines, ties: input.allowNames ? ties.length : undefined });
+    options.push({ stage: best.reason.stage, order, gain: best.swap.proportionalGain, lines });
   }
   options.sort((left, right) => left.stage - right.stage || right.gain - left.gain || left.order - right.order);
   const lines: string[] = [];
-  let hiddenTiedPlayers = false;
   for (const option of options) {
-    const shown = option.lines.slice(0, SHORTLIST_ROWS - lines.length);
-    lines.push(...shown);
-    const tieCount = option.ties ?? 0;
-    if (tieCount > 1 && shown.length < tieCount) hiddenTiedPlayers = true;
+    lines.push(...option.lines);
   }
-  if (hiddenTiedPlayers) lines.push("More tied players: Show replacements → All");
   const fields: CompoPlaceField[] = [];
   if (lines.length) fields.push({ name: "Best options", value: lines.join("\n") });
-  if (unconfirmed.length) fields.push({ name: "Other openings", value: unconfirmed.slice(0, 3).join("\n") });
+  if (unconfirmed.length) fields.push({ name: "Other openings", value: unconfirmed.join("\n") });
   return fields;
+}
+
+export type CompoPlacePreferenceView = "recommended" | "composition" | "blacklist" | "inactivity";
+
+/** Compact, evidence-backed page contents for the four placement carousel modes. */
+export function buildCompoPlacePreferenceFields(input: {
+  view: CompoPlacePreferenceView;
+  clans: readonly CompoPlacementClan[];
+  candidates: readonly CompoReplacementCandidate[];
+  labels: ReadonlyMap<string, string>;
+  incomingBucket: string | null;
+  allowNames: boolean;
+}): CompoPlaceField[] {
+  const bucket = nativePlacementBucket(input.incomingBucket);
+  const label = (clan: CompoPlacementClan) => clean(input.labels.get(clan.clanTag) ?? clan.shortName ?? clan.clanName);
+  const signed = (n: number) => n > 0 ? `+${n}` : String(n);
+  if (input.view === "blacklist") {
+    return [{ name: "Blacklist preference unavailable", value: "The existing blacklist reference is descriptive, not a placement target. Offline/synthetic previews are not validated runtime targets." }];
+  }
+  if (input.view === "recommended") {
+    const vacancyClans = input.clans.filter((clan) => clan.availability === "vacancy" && (clan.vacancyCount ?? 0) > 0);
+    const vacancyRows = vacancyClans.map((clan) => {
+      const actual = bucket ? clan.targetEvidence?.actual[bucket] : undefined;
+      const target = bucket ? clan.targetEvidence?.target[bucket] : undefined;
+      const delta = actual !== undefined && target != null ? ` · compo ${signed(actual - target)}` : " · compo ?";
+      return `**${label(clan)}** · ${clan.vacancyCount} open${delta}`;
+    });
+    const recommendedVacancies = input.clans.filter((clan) => canRecommendVacancy(clan, bucket)).map((clan) => {
+      const actual = clan.targetEvidence!.actual[bucket!]!;
+      const target = clan.targetEvidence!.target[bucket!]!;
+      return `**${label(clan)}** · ${clan.vacancyCount} open · ${input.incomingBucket} compo ${signed(actual - target)}`;
+    });
+    const recommendedTags = new Set(input.clans.filter((clan) => canRecommendVacancy(clan, bucket)).map((clan) => clan.clanTag));
+    const otherVacancyRows = vacancyRows.filter((_, index) => !recommendedTags.has(vacancyClans[index]!.clanTag));
+    const actionable = buildActionableCompoPlaceFields({
+      ...input,
+      clans: input.clans.filter((clan) => clan.availability !== "vacancy"),
+    });
+    const ranked = actionable.filter((field) => field.name === "Best options").flatMap((field) => field.value.split("\n"));
+    const otherOpenings = actionable.filter((field) => field.name === "Other openings").flatMap((field) => field.value.split("\n"));
+    const unknowns = input.clans.filter((clan) => clan.verdict === "unknown")
+      .map((clan) => `**${label(clan)}** · ${describePlacementUnknownReason(clan) ?? "fit unavailable"}`);
+    return [{
+      name: `Recommended · Vacancies ${vacancyRows.length}`,
+      value: [
+        "**Recommended openings**",
+        ...(recommendedVacancies.length ? recommendedVacancies : ["None with confirmed roster and target fit."]),
+        "",
+        "**Recommended replacements**",
+        ...(ranked.length ? ranked : ["No confirmed recommendation"]),
+        "",
+        `**Vacancies · ${vacancyRows.length} total**`,
+        ...(vacancyRows.length
+          ? otherVacancyRows.length ? otherVacancyRows : [`All ${vacancyRows.length} verified openings are listed above as recommendations.`]
+          : ["No verified open slots."]),
+        ...(otherOpenings.length ? ["", "**Needs review**", ...otherOpenings] : []),
+        ...(unknowns.length ? ["", "**Unavailable**", ...unknowns] : []),
+      ].join("\n"),
+    }];
+  }
+  if (input.view === "composition") {
+    const clans = input.clans.filter((clan) => clan.verdict !== "unknown" && bucket && clan.targetEvidence?.target[bucket] != null)
+      .map((clan) => ({ clan, delta: clan.targetEvidence!.actual[bucket!] - clan.targetEvidence!.target[bucket!]! }))
+      .sort((a, b) => a.delta - b.delta || label(a.clan).localeCompare(label(b.clan)));
+    const byTag = new Map(input.candidates.map((player) => [`${player.clanTag}:${player.playerTag.replace(/^#/, "")}`, player]));
+    const rows = clans.flatMap(({ clan, delta }) => {
+      const deltaText = `compo ${signed(delta)}`;
+      if (clan.availability !== "replacement" || clan.verdict === "unknown" || !clan.baseline) return [`**${label(clan)}** · ${deltaText} · ${clan.vacancyCount ?? 0} open`];
+      const ranked = clan.swaps.filter((swap) => swap.beneficial).flatMap((swap) => {
+        const player = byTag.get(`${clan.clanTag}:${swap.removePlayerTag.replace(/^#/, "")}`);
+        const reason = player && bucket ? swapReason(clan, player, bucket) : null;
+        return player && reason ? [{ player, reason }] : [];
+      }).sort((a, b) => a.reason.stage - b.reason.stage ||
+        (b.player.compositionEffect?.gain ?? 0) - (a.player.compositionEffect?.gain ?? 0) ||
+        a.player.playerTag.localeCompare(b.player.playerTag));
+      const best = ranked[0];
+      const ties = best ? ranked.filter(({ reason, player }) => reason.stage === best.reason.stage &&
+        Math.abs((player.compositionEffect?.gain ?? 0) - (best.player.compositionEffect?.gain ?? 0)) <= MIN_GAIN) : [];
+      if (!best) return [`**${label(clan)}** · ${deltaText} · no safe replacement evidence`];
+      return input.allowNames
+        ? ties.map(({ player }, index) => `${index === 0 ? `**${label(clan)}**` : "↳"} · ${deltaText} · replace ${clean(player.playerName)} \`${clean(player.playerTag)}\``)
+        : [`**${label(clan)}** · ${deltaText} · replacement available`];
+    });
+    const unknowns = input.clans.filter((clan) => clan.verdict === "unknown")
+      .map((clan) => `**${label(clan)}** · target unavailable · ${describePlacementUnknownReason(clan) ?? "fit unavailable"}`);
+    const body = [...rows, ...unknowns];
+    if (clans.length + input.clans.filter((clan) => clan.verdict === "unknown").length > body.length) body.push("More detail: Show replacements");
+    return [{ name: "Composition · most under target first", value: body.length ? body.join("\n") : "Composition target data unavailable." }];
+  }
+  const byTag = new Map(input.candidates.map((player) => [`${player.clanTag}:${player.playerTag.replace(/^#/, "")}`, player]));
+  const options: Array<{ clan: CompoPlacementClan; player: CompoReplacementCandidate; priority: number; reason: string; gain: number }> = [];
+  const openings = input.clans.flatMap((clan) => {
+    const actual = bucket ? clan.targetEvidence?.actual[bucket] : undefined;
+    const target = bucket ? clan.targetEvidence?.target[bucket] : undefined;
+    if (clan.availability !== "vacancy" || !clan.vacancyCount || actual === undefined || target == null || actual >= target) return [];
+    return [{ clan, delta: actual - target }];
+  }).sort((a, b) => a.delta - b.delta || label(a.clan).localeCompare(label(b.clan)))
+    .map(({ clan, delta }) => `**${label(clan)}** · ${clan.vacancyCount} open · ${input.incomingBucket} target ${signed(delta)}`);
+  for (const clan of input.clans) {
+    if (clan.availability !== "replacement" || clan.verdict === "unknown") continue;
+    for (const swap of clan.swaps) {
+      const player = byTag.get(`${clan.clanTag}:${swap.removePlayerTag.replace(/^#/, "")}`);
+      if (!player?.shortlist?.nonLeader || !player.compositionEffect || player.compositionEffect.conditional || player.compositionEffect.gain <= MIN_GAIN) continue;
+      const filler = player.reasons.filler && bucket ? eligibleFillerBucket(clan, player.resolvedWeight, bucket) : null;
+      const inactive = player.shortlist.noAttackWars || player.shortlist.inactiveDays !== null;
+      const unlinked = player.shortlist.linkKnown && player.shortlist.knownUnlinked;
+      const violation = player.violationCount30d > 0;
+      if (!filler && !inactive && !unlinked && !violation) continue;
+      const priority = filler ? 0 : inactive || unlinked ? 1 : violation ? 2 : 3;
+      const reason = filler ?? (inactive ? player.shortlist.noAttackWars ? "3 wars, no attacks" : `${player.shortlist.inactiveDays}d inactive` : unlinked ? "unlinked" : `${player.violationCount30d} violations/30d`);
+      options.push({ clan, player, priority, reason, gain: player.compositionEffect.gain });
+    }
+  }
+  options.sort((a, b) => a.priority - b.priority || b.gain - a.gain || a.clan.clanTag.localeCompare(b.clan.clanTag) || a.player.playerTag.localeCompare(b.player.playerTag));
+  const grouped = new Map<string, typeof options>();
+  for (const option of options) {
+    const group = grouped.get(option.clan.clanTag) ?? [];
+    group.push(option);
+    grouped.set(option.clan.clanTag, group);
+  }
+  const replacementRows = [...grouped.values()].flatMap((group) => {
+    const best = group[0]!;
+    const tied = group.filter((option) => option.priority === best.priority && Math.abs(option.gain - best.gain) <= MIN_GAIN);
+    const delta = bucket && best.clan.targetEvidence?.actual[bucket] !== undefined && best.clan.targetEvidence?.target[bucket] != null
+      ? ` · ${bucket} target ${signed(best.clan.targetEvidence.actual[bucket]! - best.clan.targetEvidence.target[bucket]!)}`
+      : "";
+    const names = input.allowNames
+      ? tied.map(({ player }) => `${clean(player.playerName)} \`${clean(player.playerTag)}\``)
+      : [];
+    const chunks = input.allowNames ? Array.from({ length: Math.ceil(names.length / 3) }, (_, index) => names.slice(index * 3, index * 3 + 3).join(", ")) : [""];
+    return chunks.map((nameList, index) => ({
+      priority: best.priority + 1, gain: best.gain, clan: best.clan.clanTag,
+      row: `${index === 0 ? `**${label(best.clan)}** · ${best.reason}${delta} · fit improves` : "↳"}${nameList ? ` · ${nameList}` : ""}`,
+    }));
+  }).sort((a, b) => a.priority - b.priority || b.gain - a.gain || a.clan.localeCompare(b.clan)).map((item) => item.row);
+  const rows = [...openings, ...replacementRows];
+  return [{ name: "Inactivity + composition", value: rows.join("\n") || "No verified open-clan deficit or genuinely beneficial inactivity replacement." }];
 }
