@@ -1,3 +1,4 @@
+import { formatFwaLineupSimilarity, readCapturedFwaLineupSimilarity, type FwaLineupSimilarity } from "./fwaLineupSimilarity";
 import type { CompoActualStateClanContext } from "../services/CompoActualStateService";
 import { collapseCompoWarBucketCountsForDisplay } from "./compoWarBucketCounts";
 import { ACTIVE_COMPO_WEIGHT_SCHEME, deriveSchemeDisplayColumns } from "./compoWeightScheme";
@@ -10,6 +11,7 @@ export type SyncCompositionCapture = {
   memberCount: number;
   rosterComplete: boolean;
   /** Versioned retrospective score from the sync-time ACTUAL readiness projection. */
+  fwaLineupSimilarity?: FwaLineupSimilarity | null;
   retrospectiveReadiness?: {
     algorithmVersion: "compo-actual:readiness:v1";
     deviationScore: number | null;
@@ -22,6 +24,7 @@ export const SYNC_RETROSPECTIVE_READINESS_ALGORITHM_VERSION = "compo-actual:read
 export function serializeSyncCompositionCapture(
   clan: CompoActualStateClanContext,
   retrospectiveDeviationScore?: number | null,
+  fwaLineupSimilarity?: FwaLineupSimilarity | null,
 ): string {
   const capture: SyncCompositionCapture = {
     buckets: collapseCompoWarBucketCountsForDisplay(clan.base.bucketCounts) as Record<string, number>,
@@ -31,6 +34,7 @@ export function serializeSyncCompositionCapture(
     ).length,
     memberCount: clan.members.length,
     rosterComplete: clan.base.rosterCoverage === "complete",
+    ...(fwaLineupSimilarity === undefined ? {} : { fwaLineupSimilarity }),
     ...(retrospectiveDeviationScore === undefined ? {} : {
       retrospectiveReadiness: {
         algorithmVersion: SYNC_RETROSPECTIVE_READINESS_ALGORITHM_VERSION,
@@ -86,25 +90,15 @@ export function parseSyncCompositionCapture(value: unknown): SyncCompositionCapt
   }
 }
 
-/** Purpose: render captured composition and the captured /compo deviation without reading current weights. */
+/** Purpose: render captured composition and the captured FWA lineup similarity without reading current weights. */
 export function formatSyncCompositionRows(input: {
   compositionCapture: unknown;
   deviationScore: number | null;
   projectionComplete: boolean;
 }): string[] {
-  const readiness = readCapturedRetrospectiveReadiness(input.compositionCapture);
-  const deviationScore = readiness.status === "captured" ? readiness.deviationScore : input.deviationScore;
-  const deviation = readiness.status === "captured"
-    ? deviationScore !== null
-      ? `Deviation: ${deviationScore}`
-      : "Deviation: unavailable (sync-time readiness projection had no score)"
-    : readiness.status === "malformed"
-      ? "Deviation: unavailable (sync-time readiness evidence is malformed)"
-      : input.projectionComplete && deviationScore !== null
-        ? `Deviation: ${deviationScore} (legacy readiness capture)`
-        : "Deviation: unavailable (no complete reference comparison was captured)";
+  const similarity = `Similar FWA lineups: ${formatFwaLineupSimilarity(readCapturedFwaLineupSimilarity(input.compositionCapture))}`;
   const capture = parseSyncCompositionCapture(input.compositionCapture);
-  if (!capture) return ["Composition and weight were not captured for this sync.", deviation];
+  if (!capture) return ["Composition and weight were not captured for this sync.", similarity];
 
   const buckets = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME)
     .filter((column) => capture.buckets[column.id] !== undefined)
@@ -116,7 +110,7 @@ export function formatSyncCompositionRows(input: {
     buckets,
     complete ? `Total weight: ${total}` : `Known weight subtotal: ${total}`,
     `Weight coverage: ${capture.weightedMemberCount}/${capture.memberCount} members`,
-    deviation,
+    similarity,
     ...(capture.rosterComplete ? [] : ["The roster observation at sync was stale or incomplete."]),
   ];
 }

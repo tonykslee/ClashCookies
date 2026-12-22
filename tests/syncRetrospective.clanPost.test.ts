@@ -436,34 +436,29 @@ describe("at-sync composition", () => {
   }).join("\n");
 
   it("labels full totals, subtotals and missing deviation", () => {
-    expect(rows([150000], 4)).toContain("Total weight: 150,000\nWeight coverage: 1/1 members\nDeviation: 4");
+    expect(rows([150000], 4)).toContain("Total weight: 150,000\nWeight coverage: 1/1 members\nSimilar FWA lineups: n/a");
     const partial = rows([150000, null], null);
     expect(partial).toContain("Known weight subtotal: 150,000\nWeight coverage: 1/2 members");
-    expect(partial).toContain("Deviation: unavailable");
+    expect(partial).toContain("Similar FWA lineups: n/a");
     expect(partial).not.toContain("Total weight");
   });
 
-  it("prefers a captured native-aware score, preserves zero, and labels legacy or malformed evidence", () => {
-    const capture = (readiness: unknown) => JSON.stringify({
-      buckets: { TH18: 1 }, weightTotal: 1, weightedMemberCount: 1, memberCount: 1, rosterComplete: true,
-      retrospectiveReadiness: readiness,
-    });
-    const format = (compositionCapture: string, legacyScore: number | null = 9) => formatSyncCompositionRows({
-      compositionCapture,
-      deviationScore: legacyScore,
-      projectionComplete: legacyScore !== null,
+  it("displays captured similarity including true zero, never legacy deviation", () => {
+    const capture = (similarCount: number, referenceCount: number) =>
+      serializeSyncCompositionCapture(clan([150000]), 9, {
+        algorithmVersion: "similar-core-v1-provisional", similarCount, referenceCount,
+      });
+    const format = (compositionCapture: string | null) => formatSyncCompositionRows({
+      compositionCapture, deviationScore: 9, projectionComplete: true,
     }).at(-1);
 
-    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: 0 })))
-      .toBe("Deviation: 0");
-    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: null })))
-      .toContain("sync-time readiness projection had no score");
-    expect(format(serializeSyncCompositionCapture(clan([150000]))))
-      .toBe("Deviation: 9 (legacy readiness capture)");
-    expect(format(capture({ algorithmVersion: "compo-actual:readiness:v1", deviationScore: "9" })))
-      .toContain("evidence is malformed");
-    expect(formatSyncCompositionRows({ compositionCapture: null, deviationScore: null, projectionComplete: false }).at(-1))
-      .toContain("unavailable");
+    expect(format(capture(0, 10))).toBe("Similar FWA lineups: 0% (0 of 10)");
+    expect(format(capture(2, 10))).toBe("Similar FWA lineups: 20% (2 of 10)");
+    expect(format(capture(11, 10))).toBe("Similar FWA lineups: n/a");
+    expect(format(capture(1, 4))).toBe("Similar FWA lineups: n/a");
+    expect(format(serializeSyncCompositionCapture(clan([150000]), 0))).toBe("Similar FWA lineups: n/a");
+    expect(format("invalid")).toBe("Similar FWA lineups: n/a");
+    expect(format(null)).toBe("Similar FWA lineups: n/a");
   });
 });
 
