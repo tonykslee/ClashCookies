@@ -868,6 +868,7 @@ LIFECYCLE_SCENARIOS = {
     "signed-activation": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_activate_and_restart_with_signed_fixture": "artifact_code_only"},
     "raid-noop": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback": "artifact_raid_noop"},
     "host-transition": {"tests.test_host_transition_integration": "artifact_code_only"},
+    "interrupted-recovery": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_interrupted_activation_recovery": "artifact_code_only"},
 }
 LIFECYCLE_DATABASES = {
     "migration-activation": {"artifact_migration_incumbent"},
@@ -876,6 +877,7 @@ LIFECYCLE_DATABASES = {
     "signed-activation": {"artifact_code_only"},
     "raid-noop": {"artifact_raid_noop"},
     "host-transition": {"artifact_code_only"},
+    "interrupted-recovery": {"artifact_code_only"},
 }
 LIFECYCLE_STEPS = (
     "Initialize verified existing-schema migration baselines",

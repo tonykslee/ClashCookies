@@ -453,6 +453,70 @@ forward delivery or activation authority for rollback. After interruption,
 reconcile the durable operation and replay journals before retrying. Preserve
 the legacy baseline, active/previous-known-good releases, retained evidence,
 and unresolved operations until an explicit bounded retirement decision.
+
+After a failed activation, choose by what actually happened. Rollback checks the
+retained target, the database history and the running containers before it binds
+or consumes recovery authority, so a refusal leaves `reconcile` available. These
+behaviors require a receiver running this revision's wrapper modules.
+
+| State | Recovery |
+| --- | --- |
+| Incumbent still running (its stop failed) | `reconcile` with the forward authorization; rollback is refused |
+| Incumbent removed, no migration applied | `reconcile` to finish forward, or `rollback` to restore the incumbent |
+| No migration applied, candidate unhealthy or absent | `rollback` |
+| Migration applied, candidate running | `reconcile`; rollback to the incumbent is refused |
+| Migration applied, candidate exited | No supported command; fix-forward recovery needs separate design (#2270) |
+| Migration state unreadable or unfinished | Rollback is refused; reconcile the database state manually first |
+
+Still open: a recovery authorization that expires after it was bound, but before
+it was consumed, cannot be replaced.
+
+### Recovery signature preconditions
+
+Rollback accepts only an owner Ed25519 authorization that, at the time of use:
+
+- verifies against the configured trust key and revision allowlist;
+- has scope `activation-recovery` (forward authority is rejected);
+- is within its validity window (issued at or before now, not yet expired);
+- is bound to this operation ID, its retry key, the candidate, preparation
+  metadata, incumbent, previous known good, rollback target, current pointer
+  generation, destination, recovery kind, execution mode and migration plan.
+
+It is used in this order. A refusal in steps 1 to 4 leaves retention state, both
+replay journals and the application container as they were.
+
+1. Signature and binding verified, read only.
+2. Retained rollback target admitted.
+3. Database history checked (below).
+4. Container occupancy checked: nothing except this operation's candidate. For an
+   unrecorded incumbent stop, the incumbent must be recorded and nothing at all
+   may occupy the runtime.
+5. Unrecorded incumbent stop only: the stop is recorded as observed. The
+   operation stays resumable forward.
+6. **Reserved** in the replay journal. The same envelope may be retried until it
+   expires.
+7. **Bound** to the operation. Only this envelope can continue the rollback.
+8. **Consumed**, then rollback intent is recorded. The rollback path touches no
+   application container before this.
+
+Once an authorization is bound, no other envelope is recorded.
+
+### Database history preconditions
+
+For an operational activation, rollback requires all of the following, checked at
+step 3 and again after consumption, before any container is changed:
+
+- the database can be read, and its destination and schema identity match the
+  one bound to the activation;
+- no migration is unfinished (a `_prisma_migrations` row without `finished_at`
+  that is not marked rolled back);
+- applied history is exactly the rollback target's authenticated inventory:
+  same names and checksums, nothing missing or extra. The only exceptions are
+  the historical CWL and Raid checksum contracts, with their catalog evidence.
+
+Rows marked `rolled_back_at` are not counted as applied. Anything unreadable,
+unfinished or unrecognised refuses; reconcile the database manually first. Never
+edit migration history to make a rollback pass.
 After the existing manual deployment/reconciliation procedure is complete,
 record only local bookkeeping with:
 
