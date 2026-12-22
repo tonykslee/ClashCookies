@@ -1635,13 +1635,13 @@ function buildCompoStateOverflowContent(contentLines: readonly string[]): string
     : "Alliance state rendered in the table attachment; full state notes are attached.";
 }
 
-type CompoStateAutoRenderInfo = { refreshed: string; imageKey: string; unproven?: boolean[] };
+type CompoStateAutoRenderInfo = { refreshed: string; imageKey: string; unproven?: boolean[]; clanLabels?: (string | null)[] };
 
 function buildMobileCompoStatePayload(input: {
   stateRows: string[][];
   mobile?: CompoStateAutoRenderInfo;
 }): CompoRenderPayload {
-  const table = buildCompoStateMobileTable(input.stateRows, input.mobile?.unproven);
+  const table = buildCompoStateMobileTable(input.stateRows, input.mobile?.unproven, input.mobile?.clanLabels);
   return {
     content: input.mobile?.refreshed ?? "refreshed (not available)",
     files: [{
