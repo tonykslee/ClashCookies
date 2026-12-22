@@ -1,3 +1,4 @@
+import { formatFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
 import {
   ApplicationCommandOptionType,
   AutocompleteInteraction,
@@ -64,21 +65,6 @@ function formatCompositionSourceAge(ageMs: number | null): string {
   return `${minutes}m`;
 }
 
-/** Purpose: render the compact deviation label used by clan-health composition. */
-function formatCompositionDeviation(input: {
-  healthy: boolean;
-  deviationScore: number | null;
-  selectedHeatMapRefAvailable: boolean;
-}): string {
-  const prefix = input.healthy ? "✅" : "⚠️";
-  if (input.deviationScore === null || !input.selectedHeatMapRefAvailable) {
-    return `${prefix} n/a`;
-  }
-  return Number.isInteger(input.deviationScore)
-    ? `${prefix} ${input.deviationScore}`
-    : `${prefix} ${input.deviationScore.toFixed(1)}`;
-}
-
 /** Purpose: render the current persisted composition spread for tracked clans. */
 function buildTrackedCurrentCompositionLines(snapshot: ClanHealthTrackedSnapshot): string[] {
   const composition = snapshot.composition;
@@ -89,7 +75,7 @@ function buildTrackedCurrentCompositionLines(snapshot: ClanHealthTrackedSnapshot
   return [
     `TH19: **${th19Label}** | TH18: **${composition.displayCounts.TH18}** | TH17: **${composition.displayCounts.TH17}** | TH16: **${composition.displayCounts.TH16}** | TH15: **${composition.displayCounts.TH15}** | TH14: **${composition.displayCounts.TH14}** | <=TH13: **${composition.displayCounts["<=TH13"]}**`,
     `Members: **${composition.memberCount}/50** | Unresolved: **${composition.unresolvedWeightCount}**`,
-    `Deviation: **${formatCompositionDeviation(composition)}**`,
+    `Similar FWA lineups: **${formatFwaLineupSimilarity(composition.lineupSimilarity ?? null)}**`,
     `Source age: **${formatCompositionSourceAge(composition.sourceAgeMs)}**`,
   ];
 }
@@ -124,7 +110,7 @@ function buildExternalCurrentCompositionLines(snapshot: ClanHealthExternalSnapsh
   return [
     `TH19: **${count(composition.displayCounts.TH19)}** | TH18: **${count(composition.displayCounts.TH18)}** | TH17: **${count(composition.displayCounts.TH17)}** | TH16: **${count(composition.displayCounts.TH16)}** | TH15: **${count(composition.displayCounts.TH15)}** | TH14: **${count(composition.displayCounts.TH14)}** | <=TH13: **${count(composition.displayCounts["<=TH13"])}**`,
     `Members: **${composition.memberCount === null ? "?" : composition.memberCount}/50** | Unresolved: **${composition.unresolvedWeightCount}**`,
-    `Deviation: **${formatCompositionDeviation(composition)}**`,
+    "Similar FWA lineups: **n/a**",
     `Source age: **${formatCompositionSourceAge(composition.sourceAgeMs)}**`,
   ];
 }

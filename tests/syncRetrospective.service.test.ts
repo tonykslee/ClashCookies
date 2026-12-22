@@ -334,7 +334,7 @@ describe("SyncRetrospectiveService", () => {
         {
           guildId: "guild-1", syncTime, clanTag: "#AAA111", clanName: "Alpha", memberCount: 50,
           deviationScore: 0, projectionComplete: true, fillerCaptureComplete: true, fillerPlayerTags: [],
-          compositionCapture: JSON.stringify({ retrospectiveReadiness: { algorithmVersion: "compo-actual:readiness:v1", deviationScore: 8 } }),
+          compositionCapture: JSON.stringify({ fwaLineupSimilarity: { algorithmVersion: "similar-core-v1-provisional", similarCount: 2, referenceCount: 10 }, retrospectiveReadiness: { algorithmVersion: "compo-actual:readiness:v1", deviationScore: 8 } }),
         },
         {
           guildId: "guild-1", syncTime, clanTag: "#BBB222", clanName: "Bravo", memberCount: 49,
@@ -343,6 +343,7 @@ describe("SyncRetrospectiveService", () => {
         {
           guildId: "guild-1", syncTime, clanTag: "#CCC333", clanName: "Charlie", memberCount: 50,
           deviationScore: 4, projectionComplete: true, fillerCaptureComplete: true, fillerPlayerTags: ["#F1", "#F2"],
+          compositionCapture: JSON.stringify({ fwaLineupSimilarity: { algorithmVersion: "similar-core-v1-provisional", similarCount: 25, referenceCount: 50 } }),
         },
       ],
       participation: [
@@ -372,7 +373,7 @@ describe("SyncRetrospectiveService", () => {
     expect(result.warSummary).toEqual({ clanWarCount: 2, totalStarsKnown: 100, starsCoverage: { known: 1, total: 2 } });
     expect(result.missedAttacks).toEqual({ missedAttacksKnownTotal: 1, coverage: { completeClans: 2, warClans: 2 } });
     expect(result.fwaViolations).toEqual({ violationKnownTotal: 1, coverage: { completedFwaEvaluations: 1, fwaWars: 1 } });
-    expect(result.readiness).toEqual({ averageDeviation: 6, deviationCoverage: { valid: 2, totalSnapshots: 3 } });
+    expect(result.readiness).toEqual({ averageDeviation: 6, averageSimilarityPercent: 35, similarityCaptured: 2, deviationCoverage: { valid: 2, totalSnapshots: 3 } });
     expect(result.fillers).toEqual({ fillerKnownTotal: 2, fillerCoverage: { complete: 2, totalSnapshots: 3 } });
 
     const alpha = result.clans.find((clan) => clan.identity.clanTag === "#AAA111")!;
@@ -450,7 +451,7 @@ describe("SyncRetrospectiveService", () => {
     const result = await new SyncRetrospectiveService(db).getBySyncNumber({ guildId: "guild-1", syncNumber: 42 });
     expect(result.fwaViolations.violationKnownTotal).toBeNull();
     expect(result.fwaViolations.coverage).toEqual({ completedFwaEvaluations: 0, fwaWars: 1 });
-    expect(result.readiness).toEqual({ averageDeviation: null, deviationCoverage: { valid: 0, totalSnapshots: 1 } });
+    expect(result.readiness).toEqual({ averageDeviation: null, averageSimilarityPercent: null, similarityCaptured: 0, deviationCoverage: { valid: 0, totalSnapshots: 1 } });
     expect(result.clans[0].readiness.memberCount).toBeNull();
   });
 

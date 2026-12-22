@@ -1,3 +1,4 @@
+import { readCapturedFwaLineupSimilarity, type FwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
 import { prisma } from "../prisma";
 import { normalizeClashTagBareInput } from "../helper/clashTag";
 
@@ -28,6 +29,7 @@ export type ClanHealthTrendSnapshot = {
   memberCount: number;
   unresolvedWeightCount: number;
   deviationScore: number | null;
+  lineupSimilarity?: FwaLineupSimilarity | null;
   projectionComplete: boolean;
   algorithmVersion: string;
   fillerCaptureComplete: boolean;
@@ -133,6 +135,7 @@ function normalizeSnapshot(input: unknown, clanTag: string): ClanHealthTrendSnap
     clanName: String(row?.clanName ?? "").trim() || null,
     memberCount: normalizeNonNegativeMetric(row?.memberCount),
     unresolvedWeightCount: normalizeNonNegativeMetric(row?.unresolvedWeightCount),
+    lineupSimilarity: readCapturedFwaLineupSimilarity(row?.compositionCapture),
     deviationScore: rawDeviation !== null && Number.isFinite(rawDeviation) ? rawDeviation : null,
     projectionComplete: row?.projectionComplete === true,
     algorithmVersion,
@@ -332,6 +335,7 @@ export class ClanHealthTrendService {
         memberCount: true,
         unresolvedWeightCount: true,
         deviationScore: true,
+        compositionCapture: true,
         projectionComplete: true,
         algorithmVersion: true,
         fillerCaptureComplete: true,

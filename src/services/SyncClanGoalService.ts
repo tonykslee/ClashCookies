@@ -1,3 +1,6 @@
+import { scoreFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
+import { COMPO_ROSTER_SIZE, type CompoReferencePopulation } from "../helper/compoRosterScoring";
+import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
 import { ChannelType, type Client } from "discord.js";
 import { formatError } from "../helper/formatError";
 import {
@@ -165,6 +168,7 @@ export function buildSyncClanReadinessSnapshotRows(input: {
   context: CompoActualStateContext;
   fillerTags?: readonly string[];
   fillerCaptureComplete?: boolean;
+  similarityPopulation?: CompoReferencePopulation;
   readinessProjections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>;
 }): Array<{
   guildId: string;
@@ -232,7 +236,10 @@ export function buildSyncClanReadinessSnapshotRows(input: {
       fillerPlayerTags: fillerCaptureComplete
         ? normalizedFillerTags.filter((tag) => memberTags.has(tag))
         : [],
-      compositionCapture: serializeSyncCompositionCapture(clan, retrospectiveDeviationScore),
+      compositionCapture: serializeSyncCompositionCapture(
+        clan, retrospectiveDeviationScore,
+        input.similarityPopulation ? scoreFwaLineupSimilarity(clan, input.similarityPopulation, input.syncTime) : null,
+      ),
     };
   });
 }
@@ -325,6 +332,7 @@ export class SyncClanGoalService {
     const activeCaptureCandidates = captureCandidates.filter((schedule) =>
       schedule.status !== "CANCELLED" && schedule.status !== "REPLACED",
     );
+    let similarityReference: ReturnType<CompoOperationalReferenceService["load"]> | undefined;
     for (const schedule of activeCaptureCandidates) {
       const ageMs = captureNow.getTime() - schedule.syncTime.getTime();
       if (ageMs > SYNC_BOUNDARY_CAPTURE_GRACE_MS) {
@@ -378,6 +386,10 @@ export class SyncClanGoalService {
             `[sync-clan-goals] event=filler_registry_capture outcome=failure guild_id=${schedule.guildId} sync_identity=${schedule.syncTime.toISOString()} error=${formatError(error)}`,
           );
         }
+        if (context.clans.some((clan) => clan.base.rosterCoverage === "complete" && clan.members.length === COMPO_ROSTER_SIZE)) {
+          similarityReference ??= new CompoOperationalReferenceService({ now: () => captureNow }).load();
+        }
+        const reference = await similarityReference;
         const postFillerFreshnessNow = this.clock();
         if (postFillerFreshnessNow.getTime() - schedule.syncTime.getTime() > SYNC_BOUNDARY_CAPTURE_GRACE_MS) {
           summary.stale += 1;
@@ -389,6 +401,7 @@ export class SyncClanGoalService {
           scheduledSyncPostId: schedule.id,
           context,
           readinessProjections: readinessObservation.projectionMap,
+          similarityPopulation: reference?.status === "ELIGIBLE" ? reference.population : undefined,
           fillerTags,
           fillerCaptureComplete,
         });
