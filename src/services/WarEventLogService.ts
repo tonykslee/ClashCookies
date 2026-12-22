@@ -5088,6 +5088,11 @@ export class WarEventLogService {
       (!normalizeTag(sub.opponentTag ?? null) ||
         !normalizeTag(war?.opponent?.tag ?? null))
     ) {
+      this.restoreCocWarOutageState(
+        sub.clanTag,
+        previousOutageState,
+        options?.currentWarSnapshotCycleContext ?? null,
+      );
       // A timestamp-only identity change without the opponent's tag cannot
       // prove either same-war recovery or a genuine rollover. Keep the
       // persisted identity and leave reconciliation for a later poll.
@@ -6028,6 +6033,13 @@ export class WarEventLogService {
     };
     const currentWarBeforeFinalize = await readCurrentWarSnapshot();
     if (!currentWarBeforeFinalize) {
+      if (preserveWarIdentityDuringOutageRecovery) {
+        this.restoreCocWarOutageState(
+          sub.clanTag,
+          previousOutageState,
+          options?.currentWarSnapshotCycleContext ?? null,
+        );
+      }
       return false;
     }
     if (
