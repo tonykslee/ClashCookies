@@ -13,11 +13,16 @@ function compactWeight(text: string): string {
 }
 
 /** One header, one column per clan in the existing clan order. */
-export function buildCompoStateMobileTable(rows: readonly (readonly string[])[], unproven: readonly boolean[] = []): string[][] {
+export function buildCompoStateMobileTable(
+  rows: readonly (readonly string[])[],
+  unproven: readonly boolean[] = [],
+  configuredClanLabels: readonly (string | null)[] = [],
+): string[][] {
   const [head = [], ...clans] = rows;
   const used = new Set<string>();
-  const headers = clans.map(([raw = "?"]) => {
-    const base = abbreviate(raw);
+  const headers = clans.map(([raw = "?"], index) => {
+    const configured = configuredClanLabels[index]?.trim();
+    const base = configured || abbreviate(raw);
     let label = base;
     for (let suffix = 2; used.has(label); suffix++) {
       const tail = String(suffix);
@@ -27,9 +32,7 @@ export function buildCompoStateMobileTable(rows: readonly (readonly string[])[],
     return /~\s*$/.test(raw) ? label + "~" : label;
   });
   if (!clans.length) return [["Metric", "No data"]];
-  return [
-    ["Metric", ...headers],
-    ...head.flatMap((name, index) =>
+  const metrics = head.flatMap((name, index) =>
       index === 0 || name === "Resolved Total" ? [] : [[
         name === "Planning Total" ? "Plan Wt" : name === "DF" ? "Deferred" : name,
         ...clans.map((row, clanIndex) => {
@@ -38,6 +41,16 @@ export function buildCompoStateMobileTable(rows: readonly (readonly string[])[],
           return name === "Planning Total" ? compactWeight(cell) : cell;
         }),
       ]],
-    ),
-  ];
+    );
+  const playersIndex = metrics.findIndex((row) => row[0] === "Players");
+  const missingIndex = metrics.findIndex((row) => row[0] === "Missing");
+  if (playersIndex >= 0 && missingIndex >= 0 && playersIndex > missingIndex) {
+    metrics.splice(missingIndex, 0, ...metrics.splice(playersIndex, 1));
+  }
+  const deferredIndex = metrics.findIndex((row) => row[0] === "Deferred");
+  const th19Index = metrics.findIndex((row) => row[0] === "TH19");
+  if (deferredIndex >= 0 && th19Index > deferredIndex) {
+    metrics.splice(th19Index, 0, ["", ...headers.map(() => "")]);
+  }
+  return [["Metric", ...headers], ...metrics];
 }
