@@ -405,6 +405,8 @@ model TransferSwapLeg {
   fromClanTag       String               @db.VarChar(16)
   toClanTag         String               @db.VarChar(16)
   acceptedAt        DateTime?
+  /// The account's active Home period when both agreed; null when it had none.
+  sourceHomePeriodId String?
   moveReward        TransferRewardStatus @default(PENDING)
   retention         TransferRewardStatus @default(PENDING)
   retentionSyncTime DateTime?

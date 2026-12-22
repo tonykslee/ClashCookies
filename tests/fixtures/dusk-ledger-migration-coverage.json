@@ -121,7 +121,7 @@
     },
     {
       "path": "prisma/migrations/20261222100000_add_transfer_swaps/migration.sql",
-      "sha256": "78cb9557cd2ba320c1de4fd141a4d554e69910f1f056e66201820122214a5da4"
+      "sha256": "dfe1f5db5ff837bee4646d5e24fc1e277ed9b88b32078e53050c5d77193f76f0"
     }
   ]
 }

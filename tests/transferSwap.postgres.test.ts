@@ -23,6 +23,7 @@ const context = vi.hoisted(() => ({ load: vi.fn() }));
 vi.mock("../src/services/CompoActualStateService", () => ({ loadCompoActualStateContext: context.load }));
 
 import { prisma } from "../src/prisma";
+import { cwlAllianceActivityService } from "../src/services/CwlAllianceActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { TransferHubService } from "../src/services/TransferHubService";
 import { TransferSwapService } from "../src/services/TransferSwapService";
@@ -48,6 +49,7 @@ const TABLES = [
   "SyncClanMemberSnapshot",
   "SyncClanReadinessSnapshot",
   "ScheduledSyncPost",
+  "SyncCycle",
   "CwlTrackedClan",
   "DuskLedgerReversalResolution",
   "DuskLedgerReversalRequest",
@@ -134,7 +136,7 @@ async function own(playerTag: string, discordUserId: string, recordedAt = at(-30
 async function capture(
   syncTime: Date,
   where: { mine: string; theirs: string },
-  options: { guildId?: string; feedAgeMs?: number } = {},
+  options: { guildId?: string; feedAgeMs?: number; staleClanTag?: string } = {},
 ) {
   const guildId = options.guildId ?? GUILD;
   const rosters: Array<[string, string[]]> = [CLAN_A, CLAN_B].map((clanTag, index) => {
@@ -152,7 +154,9 @@ async function capture(
       memberCount: tags.length,
       unresolvedWeightCount: 0,
       projectionComplete: true,
-      sourceSyncedAt: new Date(syncTime.getTime() - (options.feedAgeMs ?? 5 * 60 * 1000)),
+      sourceSyncedAt: new Date(
+        syncTime.getTime() - (options.staleClanTag === clanTag ? 3 * HOUR : (options.feedAgeMs ?? 5 * 60 * 1000)),
+      ),
       algorithmVersion: "test",
     })),
   });
@@ -182,6 +186,54 @@ const balance = (discordUserId: string, guildId = GUILD) => duskLedgerService.ge
 const activeHome = async (playerTag: string) =>
   (await admin.clanHomeMembershipPeriod.findFirst({ where: { guildId: GUILD, playerTag, endedAtSyncTime: null } }))?.clanTag;
 const paused = () => listSwapPausedPlayerTags(GUILD, now, ENV);
+const retentionOf = async (playerTag: string) =>
+  (await admin.transferSwapLeg.findFirstOrThrow({ where: { playerTag } })).retention;
+const reconcileAt = async (hours: number) => {
+  now = at(hours);
+  return service.reconcile(ENV);
+};
+/** A sync that was scheduled, whether or not anything was captured at it. */
+const scheduled = (syncTime: Date) =>
+  admin.scheduledSyncPost.create({
+    data: { guildId: GUILD, channelId: "c", createdByUserId: ME, roleId: "r", syncTime, publishAt: syncTime },
+  });
+const numbered = (syncNumber: number, syncTime: Date) =>
+  admin.syncCycle.create({
+    data: { guildId: GUILD, syncNumber, syncTime, resolvedAt: syncTime, resolutionSource: "ENDED_WAR_CANONICAL" },
+  });
+
+/** A verified swap: the first sync after acceptance is at hour 24, so the bonus is due at hour 360. */
+async function verifiedSwap(): Promise<string> {
+  const id = await acceptedSwap();
+  await capture(at(24), SWAPPED);
+  await reconcileAt(25);
+  expect(await swapStatus(id)).toBe("VERIFIED");
+  return id;
+}
+
+/** A leader's confirmed transfer: the source Home ends and a successor starts, both before the swap's sync. */
+async function leaderMovesHome(db: Pick<PrismaClient, "clanHomeMembershipPeriod">, playerTag: string, clanTag: string) {
+  await db.clanHomeMembershipPeriod.updateMany({
+    where: { guildId: GUILD, playerTag, endedAtSyncTime: null },
+    data: { endedAtSyncTime: at(-1), endReason: "TRANSFERRED" },
+  });
+  await db.clanHomeMembershipPeriod.create({
+    data: {
+      guildId: GUILD,
+      playerTag,
+      clanTag,
+      startedAtSyncTime: at(-1),
+      qualifiedAtSyncTime: at(-1),
+      establishmentSource: "TRANSFER",
+    },
+  });
+}
+
+async function expectRefusedForHome(id: string) {
+  expect(await swapStatus(id)).toBe("FAILED");
+  expect((await admin.transferSwap.findUniqueOrThrow({ where: { id } })).closedReason).toBe("home_changed");
+  expect(await admin.duskLedgerEntry.count()).toBe(0);
+}
 
 describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
   beforeEach(async () => {
@@ -450,25 +502,186 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     expect(await service.reconcile({ ...ENV, DUSK_TRANSFER_ACCEPT_GUILDS: "" })).toMatchObject({ verified: 0 });
   });
 
-  it("pays the retention bonus once, after 14 days, and waits for usable evidence", async () => {
-    const id = await acceptedSwap();
-    await capture(at(24), SWAPPED);
+  it("pays the retention bonus once, at the first sync 14 days after verification", async () => {
+    const id = await verifiedSwap();
     await capture(at(10 * 24), SWAPPED);
-    now = at(10 * 24 + 1);
-    await service.reconcile(ENV);
+    await reconcileAt(10 * 24 + 1);
     expect(await balance(ME)).toBe(20);
 
-    await capture(at(15 * 24 + 1), SWAPPED, { feedAgeMs: 3 * HOUR });
-    now = at(15 * 24 + 2);
-    await service.reconcile(ENV);
-    expect(await balance(ME)).toBe(20);
-
-    await capture(at(16 * 24), SWAPPED);
-    now = at(16 * 24 + 1);
-    await service.reconcile(ENV);
+    await capture(at(15 * 24 + 1), SWAPPED);
+    await reconcileAt(15 * 24 + 2);
     await service.reconcile(ENV);
     expect([await balance(ME), await balance(THEM)]).toEqual([30, 30]);
     expect(await swapStatus(id)).toBe("VERIFIED");
+  });
+
+  it("never pays from a later sync when the closing sync is stale", async () => {
+    await verifiedSwap();
+    await capture(at(15 * 24 + 1), SWAPPED, { feedAgeMs: 3 * HOUR });
+    await capture(at(16 * 24), SWAPPED);
+    await reconcileAt(16 * 24 + 1);
+    expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+    expect(await retentionOf(MINE)).toBe("PENDING");
+  });
+
+  it.each([
+    ["pays", SWAPPED, "PAID", 30],
+    ["fails", STAYED, "FAILED", 20],
+  ] as const)("holds the bonus for a missing middle sync and %s when it appears", async (_label, where, status, total) => {
+    await verifiedSwap();
+    await scheduled(at(10 * 24));
+    await capture(at(15 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 1);
+    expect([await balance(ME), await retentionOf(MINE)]).toEqual([20, "PENDING"]);
+
+    await capture(at(10 * 24), where);
+    await reconcileAt(15 * 24 + 2);
+    expect([await balance(ME), await retentionOf(MINE)]).toEqual([total, status]);
+  });
+
+  it("waits until numbered syncs run without a gap up to the closing sync", async () => {
+    await verifiedSwap();
+    await numbered(100, at(24));
+    await capture(at(15 * 24), SWAPPED);
+    await numbered(101, at(10 * 24));
+    await capture(at(10 * 24), SWAPPED);
+    // The closing sync has no number yet.
+    await reconcileAt(15 * 24 + 1);
+    expect(await retentionOf(MINE)).toBe("PENDING");
+
+    // 102 was never observed.
+    await numbered(103, at(15 * 24));
+    await reconcileAt(15 * 24 + 2);
+    expect(await retentionOf(MINE)).toBe("PENDING");
+
+    await numbered(102, at(12 * 24));
+    await reconcileAt(15 * 24 + 3);
+    // Numbered but not captured is still missing.
+    expect(await retentionOf(MINE)).toBe("PENDING");
+    await capture(at(12 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 4);
+    expect([await balance(ME), await balance(THEM)]).toEqual([30, 30]);
+  });
+
+  it("does not require or judge a CWL sync", async () => {
+    await verifiedSwap();
+    vi.spyOn(cwlAllianceActivityService, "getCwlWindow").mockResolvedValue({
+      hasTrackedCwlClans: true,
+      resolvedEventCount: 1,
+      unresolvedCwlClans: [],
+      startTimingResolved: true,
+      startsAt: at(10 * 24 - 1),
+      endsAt: at(10 * 24 + 1),
+    } as never);
+    await capture(at(10 * 24), STAYED);
+    await capture(at(15 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 1);
+    vi.mocked(cwlAllianceActivityService.getCwlWindow).mockRestore();
+    expect([await balance(ME), await balance(THEM)]).toEqual([30, 30]);
+  });
+
+  it("treats a sighting elsewhere from a stale roster as unknown, not as leaving", async () => {
+    await verifiedSwap();
+    await capture(at(10 * 24), STAYED, { staleClanTag: CLAN_A });
+    await capture(at(15 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 1);
+    // Mine was listed in the stale clan; theirs in the fresh one, which is a confirmed departure.
+    expect([await retentionOf(MINE), await retentionOf(THEIRS)]).toEqual(["PENDING", "FAILED"]);
+    expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+  });
+
+  it("fails the bonus of an account relinked during retention", async () => {
+    await verifiedSwap();
+    await own(MINE, STRANGER, at(5 * 24));
+    await capture(at(15 * 24), SWAPPED);
+    await reconcileAt(15 * 24 + 1);
+    expect([await retentionOf(MINE), await retentionOf(THEIRS)]).toEqual(["FAILED", "PAID"]);
+    expect([await balance(ME), await balance(STRANGER), await balance(THEM)]).toEqual([20, 0, 30]);
+  });
+
+  it("does not overwrite a Home a leader is confirming while the swap verifies", async () => {
+    const id = await acceptedSwap();
+    await capture(at(24), SWAPPED);
+    now = at(25);
+    let commit!: () => void;
+    const gate = new Promise<void>((resolve) => (commit = resolve));
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => (held = resolve));
+    // The second account's Home, so the first one's change has to be rolled back.
+    const leader = admin.$transaction(
+      async (tx) => {
+        await leaderMovesHome(tx, THEIRS, "#2LLL");
+        held();
+        await gate;
+      },
+      { timeout: 20_000 },
+    );
+    await holding;
+    let settled = false;
+    const run = service.reconcile(ENV).finally(() => (settled = true));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(settled).toBe(false);
+    commit();
+    await Promise.all([leader, run]);
+
+    await expectRefusedForHome(id);
+    expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_A, "#2LLL"]);
+  });
+
+  it("does not end a Home period that began after the sync a late run verifies", async () => {
+    const id = await acceptedSwap();
+    await capture(at(24), SWAPPED);
+    await admin.clanHomeMembershipPeriod.updateMany({
+      where: { guildId: GUILD, playerTag: MINE },
+      data: { startedAtSyncTime: at(48) },
+    });
+    await reconcileAt(72);
+    await expectRefusedForHome(id);
+    expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_A, CLAN_B]);
+  });
+
+  it("respects a Keep Home decision made after both accepted", async () => {
+    const id = await acceptedSwap();
+    const home = await admin.clanHomeMembershipPeriod.findFirstOrThrow({ where: { playerTag: MINE } });
+    await admin.clanHomeTransferCandidate.create({
+      data: {
+        guildId: GUILD,
+        playerTag: MINE,
+        homeMembershipPeriodId: home.id,
+        fromClanTag: CLAN_A,
+        toClanTag: CLAN_B,
+        startedAtSyncTime: at(-48),
+        qualifiedAtSyncTime: at(-24),
+        status: "KEPT_HOME",
+        decidedAt: at(1),
+      },
+    });
+    await capture(at(24), SWAPPED);
+    await reconcileAt(25);
+    await expectRefusedForHome(id);
+    expect(await activeHome(MINE)).toBe(CLAN_A);
+  });
+
+  it.each([
+    ["replaces the automatic Home of the clan being left", "AUTO_3_SYNC", "VERIFIED"],
+    ["keeps any other Home that appeared", "TRANSFER", "FAILED"],
+  ] as const)("with no Home at acceptance, %s", async (_label, establishmentSource, status) => {
+    await admin.clanHomeMembershipPeriod.deleteMany({ where: { playerTag: MINE } });
+    const id = await acceptedSwap();
+    await admin.clanHomeMembershipPeriod.create({
+      data: {
+        guildId: GUILD,
+        playerTag: MINE,
+        clanTag: CLAN_A,
+        startedAtSyncTime: at(-48),
+        qualifiedAtSyncTime: at(-24),
+        establishmentSource,
+      },
+    });
+    await capture(at(24), SWAPPED);
+    await reconcileAt(25);
+    expect(await swapStatus(id)).toBe(status);
+    expect(await activeHome(MINE)).toBe(status === "VERIFIED" ? CLAN_B : CLAN_A);
   });
 
   it("forfeits the bonus of the one member who was seen elsewhere", async () => {

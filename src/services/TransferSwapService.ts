@@ -8,7 +8,7 @@ import { DuskLedgerBeneficiaryMode, Prisma, type TransferSwap, type TransferSwap
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
-import { classifyCwlBoundary, clanHomeMembershipService } from "./ClanHomeMembershipService";
+import { classifyCwlBoundary, clanHomeMembershipService, StaleHomeTransferError } from "./ClanHomeMembershipService";
 import { cwlAllianceActivityService, type PersistedCwlWindow } from "./CwlAllianceActivityService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 import { isDuskEarningRuntime } from "./DuskEarningService";
@@ -196,6 +196,17 @@ export class TransferSwapService {
           where: { swapId_playerTag: { swapId: swap.id, playerTag: ownLeg.playerTag } },
           data: { identityId, acceptedAt: now },
         });
+        // The Home each account had when both agreed; verification may only replace exactly that.
+        for (const leg of swap.legs) {
+          const home = await tx.clanHomeMembershipPeriod.findFirst({
+            where: { guildId, playerTag: leg.playerTag, endedAtSyncTime: null },
+            select: { id: true },
+          });
+          await tx.transferSwapLeg.update({
+            where: { swapId_playerTag: { swapId: swap.id, playerTag: leg.playerTag } },
+            data: { sourceHomePeriodId: home?.id ?? null },
+          });
+        }
       });
       return {
         ok: true,
@@ -323,7 +334,13 @@ export class TransferSwapService {
         return;
       }
       if (ownership.includes("UNKNOWN")) continue;
-      if (await this.verify(swap, syncTime, now)) summary.verified += 1;
+      try {
+        if (await this.verify(swap, syncTime, now)) summary.verified += 1;
+      } catch (error) {
+        if (!(error instanceof StaleHomeTransferError)) throw error;
+        // Nothing was written. A Home decided since acceptance stands, and the swap pays nothing.
+        if (await closeSwap(swap.id, "FAILED", "home_changed")) summary.failed += 1;
+      }
       return;
     }
     const lastSync = syncs[TRANSFER_VERIFY_SYNC_COUNT - 1];
@@ -344,28 +361,41 @@ export class TransferSwapService {
         data: { status: "VERIFIED", verifiedSyncTime: syncTime, verifiedAt: now },
       });
       if (claimed.count !== 1) return false;
-      await clanHomeMembershipService.applyVerifiedSwap(tx, { guildId: swap.guildId, syncTime, moves: swap.legs });
+      await clanHomeMembershipService.applyVerifiedSwap(tx, {
+        guildId: swap.guildId,
+        syncTime,
+        acceptedAt: swap.acceptedAt!,
+        moves: swap.legs,
+      });
       return true;
     });
   }
 
   /** Purpose: the syncs after an instant that count, oldest first. CWL and unresolved CWL timing never count. */
-  private async ordinarySyncsAfter(guildId: string, after: Date, now: Date): Promise<Date[]> {
+  private async ordinarySyncsAfter(
+    guildId: string,
+    after: Date,
+    now: Date,
+    numberedSyncTimes: readonly Date[] = [],
+  ): Promise<Date[]> {
     const range = { gt: after, lte: now };
     const [posts, captures] = await Promise.all([
       prisma.scheduledSyncPost.findMany({
         where: { guildId, syncTime: range, status: { notIn: ["CANCELLED", "REPLACED"] } },
         select: { syncTime: true },
+        orderBy: { syncTime: "asc" },
         take: 200,
       }),
       prisma.syncClanReadinessSnapshot.findMany({
         where: { guildId, syncTime: range },
         distinct: ["syncTime"],
         select: { syncTime: true },
+        orderBy: { syncTime: "asc" },
         take: 200,
       }),
     ]);
-    const times = [...new Set([...posts, ...captures].map((row) => row.syncTime.getTime()))].sort((a, b) => a - b);
+    const known = [...posts.map((row) => row.syncTime), ...captures.map((row) => row.syncTime), ...numberedSyncTimes];
+    const times = [...new Set(known.map((time) => time.getTime()))].sort((a, b) => a - b);
     const windows = new Map<string, PersistedCwlWindow>();
     const ordinary: Date[] = [];
     for (const time of times) {
@@ -440,8 +470,10 @@ export class TransferSwapService {
   }
 
   /**
-   * Purpose: the account has to be in its new clan at every captured ordinary sync up to the first one 14 days after
-   * verification. A sync without usable evidence proves nothing either way, so the bonus stays pending.
+   * Purpose: the account has to be proven in its new clan at every ordinary sync after verification, up to and
+   * including the first one 14 days later. A sync with missing or ambiguous evidence keeps the bonus pending until
+   * that sync itself is proven; it is never skipped. A fresh sighting elsewhere, or a fresh roster without the
+   * account, ends it.
    */
   private async settleRetention(
     swap: SwapWithLegs,
@@ -456,30 +488,86 @@ export class TransferSwapService {
     // A member who got no move reward for this swap gets no bonus for it either.
     if (leg.moveReward === "SKIPPED") return void (await close("SKIPPED"));
     const now = this.clock();
-    const dueAt = swap.verifiedSyncTime!.getTime() + TRANSFER_RETENTION_MS;
-    for (const syncTime of await this.ordinarySyncsAfter(swap.guildId, swap.verifiedSyncTime!, now)) {
-      const evidence = await readBoundaryEvidence(swap.guildId, syncTime, [leg]);
-      const seen = evidence.clansByPlayer.get(leg.playerTag) ?? new Set<string>();
-      const settled = now.getTime() - syncTime.getTime() >= CAPTURE_SETTLE_MS;
-      const present = evidence.usableClanTags.has(leg.toClanTag) && isOnlyIn(evidence, leg.playerTag, leg.toClanTag);
-      const elsewhere = seen.size === 1 && !seen.has(leg.toClanTag);
-      const absent = evidence.usableClanTags.has(leg.toClanTag) && seen.size === 0;
-      if (settled && (elsewhere || absent)) return void (await close("FAILED", syncTime));
-      if (!present || syncTime.getTime() < dueAt) continue;
-      const owner = await checkOwner(leg, syncTime);
-      if (owner === "CHANGED") return void (await close("FAILED", syncTime));
-      if (owner === "UNKNOWN") return;
-      const result = await duskLedgerService.recordEarning({
-        ...earning(swap, leg, RETENTION_EVENT_TYPE),
-        amount: TRANSFER_REWARD_POLICY.definition.retentionBonus,
-        idempotencyKey: `dusk-transfer:retention:${swap.id}`,
-        reason: "Clan transfer retained for 14 days",
-      });
-      if (result.outcome === "applied" && !result.duplicate) summary.retentionCredits += 1;
-      await close("PAID", syncTime);
-      return;
+    const verifiedAt = swap.verifiedSyncTime!;
+    const dueAt = verifiedAt.getTime() + TRANSFER_RETENTION_MS;
+    const numbered = await readNumberedSyncs(swap.guildId, verifiedAt, now);
+    const syncs = await this.ordinarySyncsAfter(swap.guildId, verifiedAt, now, numbered.after);
+    const closing = syncs.find((syncTime) => syncTime.getTime() >= dueAt);
+    let complete = true;
+    for (const syncTime of closing ? syncs.filter((time) => time <= closing) : syncs) {
+      // Its capture may still be being written.
+      if (now.getTime() - syncTime.getTime() < CAPTURE_SETTLE_MS) {
+        complete = false;
+        continue;
+      }
+      const verdict = judgeRetention(await readBoundaryEvidence(swap.guildId, syncTime, [leg]), leg);
+      if (verdict === "DEPARTED") return void (await close("FAILED", syncTime));
+      if (verdict === "UNPROVEN") complete = false;
     }
+    if (!closing || !complete || !coversWithoutGap(numbered, closing)) return;
+    const owner = await checkOwner(leg, closing);
+    if (owner === "CHANGED") return void (await close("FAILED", closing));
+    if (owner === "UNKNOWN") return;
+    const result = await duskLedgerService.recordEarning({
+      ...earning(swap, leg, RETENTION_EVENT_TYPE),
+      amount: TRANSFER_REWARD_POLICY.definition.retentionBonus,
+      idempotencyKey: `dusk-transfer:retention:${swap.id}`,
+      reason: "Clan transfer retained for 14 days",
+    });
+    if (result.outcome === "applied" && !result.duplicate) summary.retentionCredits += 1;
+    await close("PAID", closing);
   }
+}
+
+type NumberedSyncs = {
+  /** The newest numbered sync at or before verification, then every later one, oldest first. */
+  chain: Array<{ syncNumber: number; syncTime: Date }>;
+  after: Date[];
+};
+
+/** Purpose: the server's canonical numbered syncs around a retention window. */
+async function readNumberedSyncs(guildId: string, verifiedAt: Date, now: Date): Promise<NumberedSyncs> {
+  const select = { syncNumber: true, syncTime: true };
+  const [anchor, later] = await Promise.all([
+    prisma.syncCycle.findFirst({
+      where: { guildId, syncTime: { lte: verifiedAt } },
+      orderBy: { syncTime: "desc" },
+      select,
+    }),
+    prisma.syncCycle.findMany({
+      where: { guildId, syncTime: { gt: verifiedAt, lte: now } },
+      orderBy: { syncTime: "asc" },
+      take: 200,
+      select,
+    }),
+  ]);
+  return { chain: anchor ? [anchor, ...later] : later, after: later.map((row) => row.syncTime) };
+}
+
+/**
+ * Purpose: where numbering is available, it must run consecutively up to a number at or after the closing sync;
+ * a jump means a sync happened that nothing here observed. A server with no numbered sync since verification has
+ * only its schedule and captures to go by.
+ */
+function coversWithoutGap(numbered: NumberedSyncs, closing: Date): boolean {
+  if (!numbered.after.length) return true;
+  const end = numbered.chain.findIndex((row) => row.syncTime >= closing);
+  return (
+    end >= 0 &&
+    numbered.chain.slice(1, end + 1).every((row, index) => row.syncNumber === numbered.chain[index]!.syncNumber + 1)
+  );
+}
+
+/** Purpose: what one sync proves about an account that should be in its new clan. Conflicts prove nothing. */
+function judgeRetention(
+  evidence: BoundaryEvidence,
+  leg: { playerTag: string; toClanTag: string },
+): "PRESENT" | "DEPARTED" | "UNPROVEN" {
+  const seen = [...(evidence.clansByPlayer.get(leg.playerTag) ?? [])];
+  // A stale or partial sighting is no proof of being anywhere, and it also leaves absence in doubt.
+  if (seen.length > 1 || seen.some((clanTag) => !evidence.usableClanTags.has(clanTag))) return "UNPROVEN";
+  if (seen.length === 1) return seen[0] === leg.toClanTag ? "PRESENT" : "DEPARTED";
+  return evidence.usableClanTags.has(leg.toClanTag) ? "DEPARTED" : "UNPROVEN";
 }
 
 function earning(swap: SwapWithLegs, leg: TransferSwapLeg, sourceEventType: string) {
@@ -549,17 +637,20 @@ async function readBoundaryEvidence(
   syncTime: Date,
   legs: ReadonlyArray<{ playerTag: string; fromClanTag: string; toClanTag: string }>,
 ): Promise<BoundaryEvidence> {
-  const clanTags = [...new Set(legs.flatMap((leg) => [leg.fromClanTag, leg.toClanTag]))];
-  const [readiness, counts, sightings] = await Promise.all([
+  const sightings = await prisma.syncClanMemberSnapshot.findMany({
+    where: { guildId, syncTime, playerTag: { in: legs.map((leg) => leg.playerTag) } },
+    select: { playerTag: true, clanTag: true },
+  });
+  // Every clan an account was seen in needs the same freshness proof as the swap's own two.
+  const clanTags = [
+    ...new Set([...legs.flatMap((leg) => [leg.fromClanTag, leg.toClanTag]), ...sightings.map((row) => row.clanTag)]),
+  ];
+  const [readiness, counts] = await Promise.all([
     prisma.syncClanReadinessSnapshot.findMany({ where: { guildId, syncTime, clanTag: { in: clanTags } } }),
     prisma.syncClanMemberSnapshot.groupBy({
       by: ["clanTag"],
       where: { guildId, syncTime, clanTag: { in: clanTags } },
       _count: { _all: true },
-    }),
-    prisma.syncClanMemberSnapshot.findMany({
-      where: { guildId, syncTime, playerTag: { in: legs.map((leg) => leg.playerTag) } },
-      select: { playerTag: true, clanTag: true },
     }),
   ]);
   const maxAgeMs = getHomeRosterCoverageMaxAgeMs(getConfiguredClanMembersCadenceMinutes());

@@ -32,6 +32,7 @@ CREATE TABLE "TransferSwapLeg" (
     "fromClanTag" VARCHAR(16) NOT NULL,
     "toClanTag" VARCHAR(16) NOT NULL,
     "acceptedAt" TIMESTAMP(3),
+    "sourceHomePeriodId" TEXT,
     "moveReward" "TransferRewardStatus" NOT NULL DEFAULT 'PENDING',
     "retention" "TransferRewardStatus" NOT NULL DEFAULT 'PENDING',
     "retentionSyncTime" TIMESTAMP(3),
