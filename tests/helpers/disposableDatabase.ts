@@ -10,6 +10,7 @@ export const DISPOSABLE_DATABASE_MARKER = "clashcookies:disposable-test-database
 export type DisposableDatabaseBase =
   | "heatmapref_regen_test"
   | "autorole_replay"
+  | "platform_guild_test"
   | "war_archive_reconcile_test"
   | "player_link_ownership_test"
   | "player_link_import_test"

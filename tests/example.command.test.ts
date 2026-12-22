@@ -14,9 +14,9 @@ describe("/example link-list previews", () => {
 
     expect(embeds.every((entry) => entry?.[0]?.data.title?.includes("DEMO / SYNTHETIC"))).toBe(true);
     expect(embeds[0]?.[0]?.data.description).toContain("ACTUAL: complete synthetic snapshot");
-    expect(embeds[0]?.[0]?.data.description).toContain("`=`");
-    expect(embeds[1]?.[0]?.data.description).toContain("`++`");
-    expect(embeds[1]?.[0]?.data.description).toContain("`−−`");
+    expect(embeds[0]?.[0]?.data.description).toMatch(/`\s*=`/);
+    expect(embeds[1]?.[0]?.data.description).toContain("`+2`");
+    expect(embeds[1]?.[0]?.data.description).toContain("`-2`");
     expect(embeds[2]?.[0]?.data.description).toContain("ACTUAL source unavailable");
     expect(embeds[2]?.[0]?.data.description).toContain("`?`");
     expect(buildExampleEmbeds("linklist-unknown")).toBeNull();

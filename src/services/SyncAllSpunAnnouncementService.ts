@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import {
   ChannelType,
   PermissionFlagsBits,
@@ -284,6 +285,7 @@ export class SyncAllSpunAnnouncementService {
     initialSnapshot: CompletionSnapshot,
     now: Date,
   ): Promise<SyncAllSpunEvaluation> {
+    if (!platformGuildAccess.allows(root.guildId)) return { state: "skipped", reason: "guild_unavailable" };
     const destination = await this.resolveDestination(client, root.guildId).catch((error) => {
       dozzleLog.error(
         `[sync-all-spun] event=routing_lookup_failed guild_id=${root.guildId} root_message_id=${root.messageId} error=${formatError(error)}`,
@@ -522,6 +524,7 @@ export class SyncAllSpunAnnouncementService {
     });
     const terminalKeys = await this.findTerminalDeliveryKeys(roots, now);
     for (const root of roots) {
+      if (!platformGuildAccess.allows(root.guildId)) continue;
       summary.scanned += 1;
       const metadata = parseSyncTimeMetadata(root.metadata);
       const syncTime = metadata ? syncTimeFromMetadata(metadata) : null;
