@@ -103,7 +103,8 @@
    "DROP INDEX \"RecruitmentTemplate_clanTag_idx\"",
    "DROP INDEX \"WarAttacks_warId_playerTag_attackNumber_key\"",
    "ALTER TABLE \"NativeHeatMapReferenceLineage\" DROP CONSTRAINT \"NativeHeatMapReferenceLineage_pkey\", ALTER COLUMN \"generationId\" SET DATA TYPE VARCHAR(128), ADD CONSTRAINT \"NativeHeatMapReferenceLineage_pkey\" PRIMARY KEY (\"generationId\", \"ordinal\")",
-   "ALTER TABLE \"NativeHeatMapReferenceLineage\" ADD CONSTRAINT \"NativeHeatMapReferenceLineage_generationId_fkey\" FOREIGN KEY (\"generationId\") REFERENCES \"NativeHeatMapReferenceGeneration\"(\"generationId\") ON DELETE CASCADE ON UPDATE CASCADE"
+   "ALTER TABLE \"NativeHeatMapReferenceLineage\" ADD CONSTRAINT \"NativeHeatMapReferenceLineage_generationId_fkey\" FOREIGN KEY (\"generationId\") REFERENCES \"NativeHeatMapReferenceGeneration\"(\"generationId\") ON DELETE CASCADE ON UPDATE CASCADE",
+   "DROP INDEX \"ReleaseNoteDraft_status_updatedAt_idx\""
   ]
  }
 }

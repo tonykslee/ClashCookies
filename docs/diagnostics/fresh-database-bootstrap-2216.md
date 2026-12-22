@@ -4,7 +4,7 @@ Status: bootstrap and forward repair implemented; **not deployed**. A fresh data
 committed chain, which now ends with `20261223010000_repair_missing_schema_objects_2216`, and its drift from
 `prisma/schema.prisma` is exactly the reviewed classification
 (`tests/fixtures/fresh-bootstrap-drift-classification.json`). That is **classified-drift validation**, reported as
-"PASSED; NOT FULLY RESOLVED": eight statements stay deferred to a production decision and are **not** accepted, so
+"PASSED; NOT FULLY RESOLVED": nine statements stay deferred to a production decision and are **not** accepted, so
 schema acceptance is not fully resolved. The deferred objects are never dropped or narrowed by this work. No earlier migration file or checksum changed. Applying the repair to any
 existing database needs the owner's separate approval; production was never accessed.
 
@@ -52,7 +52,7 @@ Seven were genuinely missing objects; they are repaired. The other 96 are classi
 | genuine missing schema (repaired) | 7 | `ClanNotifyConfig` table plus its two indexes (used by `WarEventLogService`; no migration ever created it, #2216 comment of Dec 18); `HomeAwaySyncAlertDelivery_alertScheduleId_fkey`; three ledger indexes |
 | intentional SQL-only | 9 | Dusk ledger and heat-map composite foreign keys that exist only in SQL (`20261218210000_tb7_guild_local_wallets`, `20261124030000_...`) and enforce same-guild/wallet integrity Prisma cannot express. Dropping them would weaken integrity; schema.prisma declares the composite relation under another name (see the renames) |
 | historical discrepancy | 79 | 44 index and 15 foreign-key names that differ from Prisma's generated names (truncation, table renames: `WarHistoryAttack_*` on `WarAttacks`, `WarEventLogSubscription_*` on `CurrentWar`), 20 statements dropping 23 column defaults (one also renames `WarClanHistory_pkey`) where the database keeps `CURRENT_TIMESTAMP` or `'{}'` defaults and Prisma supplies values itself. Behavior is unchanged; renaming or dropping defaults would be metadata changes for no consumer benefit |
-| production decision (deferred) | 8 | `NativeHeatMapReferenceLineage.generationId` is `text`, schema says `VARCHAR(128)` (3 statements: drop key and foreign key, alter type, re-add); five indexes the database has and `schema.prisma` does not, including unique `WarClanHistory_clanTag_warStartTime_key`, `WarEventLogSubscription_guildId_clanTag_key` (on `CurrentWar`) and `WarAttacks_warId_playerTag_attackNumber_key`. These are stricter than the schema. Dropping a unique index or narrowing a column can reject production writes or data, and the repository cannot tell whether production kept them. **Stopped here**: needs G0 evidence and an owner decision |
+| production decision (deferred) | 9 | `NativeHeatMapReferenceLineage.generationId` is `text`, schema says `VARCHAR(128)` (3 statements: drop key and foreign key, alter type, re-add); six indexes the database has and `schema.prisma` does not (the sixth, `ReleaseNoteDraft_status_updatedAt_idx`, arrived with dev batch #2618-#2627 after this slice began, and the manifest check caught it), including unique `WarClanHistory_clanTag_warStartTime_key`, `WarEventLogSubscription_guildId_clanTag_key` (on `CurrentWar`) and `WarAttacks_warId_playerTag_attackNumber_key`. These are stricter than the schema. Dropping a unique index or narrowing a column can reject production writes or data, and the repository cannot tell whether production kept them. **Stopped here**: needs G0 evidence and an owner decision |
 
 `prisma migrate diff` does not compare triggers, check constraints or partial indexes; an empty diff would not
 prove those either.
@@ -86,7 +86,7 @@ states reachable from SQL here; a foreign key with another rule; the same key un
 flowchart TD
   G0["G0: owner-approved read-only production catalog capture"]
   D1["Deploy the repair: owner approval, restored-copy rehearsal"]
-  D2["Decide the 8 deferred statements"]
+  D2["Decide the 9 deferred statements"]
   V["Validate the HomeAway key if orphans were reported"]
   G0 --> D1 & D2
   D1 --> V
@@ -113,7 +113,7 @@ workflow warning say "not fully resolved" while deferred statements remain.
    `fresh_bootstrap.py` requires, run the same `prisma migrate deploy` of this repair, and compare the catalog before
    and after (only the five repaired objects may change). Repeat with each preflight finding reproduced (orphans,
    present-but-different objects). Time the index builds against the preflight sizes.
-3. **Decide** the foreign key (validate or resolve orphans) and the eight deferred statements from that evidence.
+3. **Decide** the foreign key (validate or resolve orphans) and the nine deferred statements from that evidence.
 4. **Deploy** only through the existing release procedure with its own approval. This repair is not a prerequisite for any
    release batch.
 
