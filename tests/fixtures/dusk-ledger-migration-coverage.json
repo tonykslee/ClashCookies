@@ -118,6 +118,10 @@
     {
       "path": "prisma/migrations/20261222000000_add_transfer_preferences/migration.sql",
       "sha256": "b985faa38d4443b2265de2a0e29753d253c75beb109c2dfd5d15546bda7800b1"
+    },
+    {
+      "path": "prisma/migrations/20261222100000_add_transfer_swaps/migration.sql",
+      "sha256": "78cb9557cd2ba320c1de4fd141a4d554e69910f1f056e66201820122214a5da4"
     }
   ]
 }

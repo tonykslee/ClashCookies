@@ -1,0 +1,500 @@
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { getCompoWarWeightBucket } from "../src/helper/compoWarWeightBuckets";
+import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
+import {
+  CLAN_A,
+  CLAN_B,
+  SWAP_INDEX_A,
+  SWAP_INDEX_B,
+  transferMembers,
+  transferPopulation,
+  transferTag,
+  WEIGHTS_A,
+  WEIGHTS_B,
+} from "./helpers/transferFixture";
+
+/**
+ * Real PostgreSQL scenarios for transfer swaps (#2605). Rosters are synthetic and stand in for the persisted feed;
+ * ownership, swaps, sync captures, Home and the ledger are real rows. Skipped unless TRANSFER_SWAP_PG_TEST_URL names
+ * a disposable loopback database.
+ */
+const context = vi.hoisted(() => ({ load: vi.fn() }));
+vi.mock("../src/services/CompoActualStateService", () => ({ loadCompoActualStateContext: context.load }));
+
+import { prisma } from "../src/prisma";
+import { duskLedgerService } from "../src/services/DuskLedgerService";
+import { TransferHubService } from "../src/services/TransferHubService";
+import { TransferSwapService } from "../src/services/TransferSwapService";
+import { listSwapPausedPlayerTags } from "../src/services/TransferSwapState";
+
+const databaseUrl = process.env.TRANSFER_SWAP_PG_TEST_URL;
+const BASE = "transfer_swap_test" as const;
+if (databaseUrl) {
+  assertDisposableDatabaseUrl(databaseUrl, BASE);
+  process.env.DATABASE_URL = databaseUrl;
+}
+const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
+
+const TABLES = [
+  "TransferSwapLeg",
+  "TransferSwap",
+  "TransferPreference",
+  "PlayerLinkOwnershipEvent",
+  "PlayerLinkOwnershipEpoch",
+  "PlayerLink",
+  "ClanHomeTransferCandidate",
+  "ClanHomeMembershipPeriod",
+  "SyncClanMemberSnapshot",
+  "SyncClanReadinessSnapshot",
+  "ScheduledSyncPost",
+  "CwlTrackedClan",
+  "DuskLedgerReversalResolution",
+  "DuskLedgerReversalRequest",
+  "DuskLedgerSourceEventClaim",
+  "DuskLedgerSourceEvent",
+  "DuskLedgerEntry",
+  "DuskWallet",
+  "DuskIdentityBinding",
+  "DuskIdentityErasure",
+  "DuskIdentity",
+  "DuskRewardPolicyVersion",
+];
+
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+const GUILD = "swap-guild-a";
+const OTHER_GUILD = "swap-guild-b";
+const ME = "111111111111111111";
+const THEM = "222222222222222222";
+const STRANGER = "333333333333333333";
+const MINE = transferTag("P", SWAP_INDEX_A);
+const THEIRS = transferTag("Y", SWAP_INDEX_B);
+
+// Twenty days ago, so the 14-day retention window lies entirely in the past.
+const START = new Date(Math.floor(Date.now() / HOUR) * HOUR - 20 * DAY);
+const at = (hours: number) => new Date(START.getTime() + hours * HOUR);
+let now = START;
+const clock = () => now;
+
+const ENV = {
+  DUSK_TRANSFER_ACCEPT_GUILDS: GUILD,
+  DUSK_TRANSFER_PAYOUT_GUILDS: `${GUILD}=${at(-24).toISOString()}`,
+  POLLING_MODE: "active",
+  DEPLOY_ENV: "production",
+} as NodeJS.ProcessEnv;
+const NO_PAYOUT = { ...ENV, DUSK_TRANSFER_PAYOUT_GUILDS: "" } as NodeJS.ProcessEnv;
+
+const references = { load: vi.fn() };
+const service = new TransferSwapService(new TransferHubService(references, clock), clock);
+const member = async () => true;
+
+function clanContext(clanTag: string, prefix: "P" | "Y", weights: readonly number[]) {
+  const members = transferMembers(prefix, weights).map((row) => ({
+    clanTag,
+    playerTag: row.playerTag,
+    playerName: row.playerTag,
+    role: "member",
+    resolvedWeight: row.weight,
+    resolvedBucket: getCompoWarWeightBucket(row.weight),
+    resolvedWeightSource: "member",
+  }));
+  const bucketCounts: Record<string, number> = {};
+  for (const row of members) bucketCounts[row.resolvedBucket!] = (bucketCounts[row.resolvedBucket!] ?? 0) + 1;
+  return {
+    clanTag,
+    clanName: clanTag,
+    shortName: null,
+    base: { memberCount: members.length, rosterCoverage: "complete", bucketCounts },
+    members,
+  };
+}
+
+/** A token-verified link and its ownership history, as the production triggers would record them. */
+async function own(playerTag: string, discordUserId: string, recordedAt = at(-30 * 24)) {
+  const proof = {
+    discordUserId,
+    verificationStatus: "VERIFIED" as const,
+    verificationMethod: "PLAYER_API_TOKEN" as const,
+    verifiedAt: recordedAt,
+    verifiedByDiscordUserId: discordUserId,
+  };
+  await admin.playerLink.upsert({ where: { playerTag }, create: { playerTag, ...proof }, update: proof });
+  const binding =
+    (await admin.duskIdentityBinding.findUnique({ where: { discordUserId } })) ??
+    (await admin.duskIdentityBinding.create({
+      data: { discordUserId, identityId: (await admin.duskIdentity.create({ data: {} })).id },
+    }));
+  await admin.playerLinkOwnershipEvent.create({
+    data: { playerTag, kind: "SET", ownerIdentityId: binding.identityId, ownerProven: true, recordedAt },
+  });
+}
+
+/** One captured sync. `where` says which clan each swapped account was in; both clans always list 50 members. */
+async function capture(
+  syncTime: Date,
+  where: { mine: string; theirs: string },
+  options: { guildId?: string; feedAgeMs?: number } = {},
+) {
+  const guildId = options.guildId ?? GUILD;
+  const rosters: Array<[string, string[]]> = [CLAN_A, CLAN_B].map((clanTag, index) => {
+    const prefix = index ? "Y" : "P";
+    const tags = Array.from({ length: 50 }, (_, i) => transferTag(prefix, i)).filter((tag) => tag !== MINE && tag !== THEIRS);
+    if (where.mine === clanTag) tags.push(MINE);
+    if (where.theirs === clanTag) tags.push(THEIRS);
+    return [clanTag, tags];
+  });
+  await admin.syncClanReadinessSnapshot.createMany({
+    data: rosters.map(([clanTag, tags]) => ({
+      guildId,
+      syncTime,
+      clanTag,
+      memberCount: tags.length,
+      unresolvedWeightCount: 0,
+      projectionComplete: true,
+      sourceSyncedAt: new Date(syncTime.getTime() - (options.feedAgeMs ?? 5 * 60 * 1000)),
+      algorithmVersion: "test",
+    })),
+  });
+  await admin.syncClanMemberSnapshot.createMany({
+    data: rosters.flatMap(([clanTag, tags]) => tags.map((playerTag) => ({ guildId, syncTime, clanTag, playerTag }))),
+  });
+}
+
+const STAYED = { mine: CLAN_A, theirs: CLAN_B };
+const SWAPPED = { mine: CLAN_B, theirs: CLAN_A };
+
+const propose = (discordUserId = ME, playerTag = MINE, counterpartPlayerTag = THEIRS) =>
+  service.propose({ guildId: GUILD, discordUserId, playerTag, counterpartPlayerTag, isServerMember: member });
+const accept = (swapId: string, discordUserId = THEM) =>
+  service.accept({ guildId: GUILD, discordUserId, swapId, isServerMember: member });
+
+async function acceptedSwap(): Promise<string> {
+  const proposed = await propose();
+  if (!proposed.ok) throw new Error(proposed.reason);
+  const accepted = await accept(proposed.swapId);
+  if (!accepted.ok) throw new Error(accepted.reason);
+  return proposed.swapId;
+}
+
+const swapStatus = async (id: string) => (await admin.transferSwap.findUniqueOrThrow({ where: { id } })).status;
+const balance = (discordUserId: string, guildId = GUILD) => duskLedgerService.getBalance(guildId, discordUserId);
+const activeHome = async (playerTag: string) =>
+  (await admin.clanHomeMembershipPeriod.findFirst({ where: { guildId: GUILD, playerTag, endedAtSyncTime: null } }))?.clanTag;
+const paused = () => listSwapPausedPlayerTags(GUILD, now, ENV);
+
+describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
+  beforeEach(async () => {
+    now = START;
+    for (const [key, value] of Object.entries(ENV)) vi.stubEnv(key, value!);
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", `${GUILD}=${CLAN_A},${CLAN_B};${OTHER_GUILD}=${CLAN_A},${CLAN_B}`);
+    references.load.mockReset().mockResolvedValue({ status: "ELIGIBLE", population: transferPopulation(), ageDays: 1 });
+    context.load.mockReset().mockResolvedValue({
+      clans: [clanContext(CLAN_A, "P", WEIGHTS_A), clanContext(CLAN_B, "Y", WEIGHTS_B)],
+    });
+    await resetDisposableDatabase(admin, databaseUrl!, TABLES, BASE);
+    await admin.$executeRawUnsafe(
+      `INSERT INTO "PlayerLinkOwnershipEpoch" ("historyRelationOid", "databaseOid", "validFrom")
+       SELECT to_regclass('public."PlayerLinkOwnershipEvent"')::oid::bigint,
+         (SELECT oid::bigint FROM pg_database WHERE datname = current_database()),
+         '${at(-60 * 24).toISOString()}'::timestamp`,
+    );
+    await own(MINE, ME);
+    await own(THEIRS, THEM);
+    await admin.transferPreference.createMany({
+      data: [
+        { guildId: GUILD, playerTag: MINE, discordUserId: ME },
+        { guildId: GUILD, playerTag: THEIRS, discordUserId: THEM },
+      ],
+    });
+    // Two syncs in the current clan before proposing.
+    await capture(at(-48), STAYED);
+    await capture(at(-24), STAYED);
+    await admin.clanHomeMembershipPeriod.createMany({
+      data: [MINE, THEIRS].map((playerTag, index) => ({
+        guildId: GUILD,
+        playerTag,
+        clanTag: index ? CLAN_B : CLAN_A,
+        startedAtSyncTime: at(-48),
+        qualifiedAtSyncTime: at(-24),
+        establishmentSource: "AUTO_3_SYNC" as const,
+      })),
+    });
+  });
+
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await admin.$disconnect();
+    await prisma.$disconnect();
+  });
+
+  it("needs both members, then verifies, moves Home and credits each member once", async () => {
+    const proposed = await propose();
+    expect(proposed.ok).toBe(true);
+    if (!proposed.ok) return;
+    expect(await paused()).toEqual(new Set());
+    expect((await accept(proposed.swapId, STRANGER)).ok).toBe(false);
+    expect((await accept(proposed.swapId)).ok).toBe(true);
+    expect(await paused()).toEqual(new Set([MINE, THEIRS]));
+
+    now = at(25);
+    await capture(at(24), SWAPPED);
+    const first = await service.reconcile(ENV);
+    const replay = await service.reconcile(ENV);
+
+    expect(first).toMatchObject({ verified: 1, moveCredits: 2 });
+    expect(replay).toMatchObject({ verified: 0, moveCredits: 0 });
+    expect(await swapStatus(proposed.swapId)).toBe("VERIFIED");
+    expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+    expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_B, CLAN_A]);
+    expect(await admin.clanHomeMembershipPeriod.count({ where: { endReason: "TRANSFERRED" } })).toBe(2);
+    expect(await paused()).toEqual(new Set());
+  });
+
+  it("finishes a payout interrupted after the first of the two credits", async () => {
+    const id = await acceptedSwap();
+    now = at(25);
+    await capture(at(24), SWAPPED);
+    const real = duskLedgerService.recordCappedEarning.bind(duskLedgerService);
+    let calls = 0;
+    const spy = vi.spyOn(duskLedgerService, "recordCappedEarning").mockImplementation(async (...args) => {
+      if (++calls === 2) throw new Error("injected");
+      return real(...args);
+    });
+    await service.reconcile(ENV);
+    spy.mockRestore();
+    expect((await balance(ME)) + (await balance(THEM))).toBe(20);
+
+    await service.reconcile(ENV);
+    expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+    expect(await swapStatus(id)).toBe("VERIFIED");
+  });
+
+  it("keeps the swap unverified and Home unchanged when the Home update fails", async () => {
+    const id = await acceptedSwap();
+    now = at(25);
+    await capture(at(24), SWAPPED);
+    // A second Home write that cannot succeed forces the transaction to roll back after the first account.
+    await admin.$executeRawUnsafe(
+      `CREATE FUNCTION fail_swap_home() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+         IF NEW."playerTag" = '${THEIRS}' THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$`,
+    );
+    await admin.$executeRawUnsafe(
+      `CREATE TRIGGER fail_swap_home BEFORE INSERT ON "ClanHomeMembershipPeriod" FOR EACH ROW EXECUTE FUNCTION fail_swap_home()`,
+    );
+    try {
+      await service.reconcile(ENV);
+      expect(await swapStatus(id)).toBe("ACCEPTED");
+      expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_A, CLAN_B]);
+      expect(await balance(ME)).toBe(0);
+    } finally {
+      await admin.$executeRawUnsafe(`DROP TRIGGER fail_swap_home ON "ClanHomeMembershipPeriod"`);
+      await admin.$executeRawUnsafe(`DROP FUNCTION fail_swap_home()`);
+    }
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("VERIFIED");
+  });
+
+  it.each([
+    ["only one account moves", { mine: CLAN_B, theirs: CLAN_B }],
+    ["neither moves", STAYED],
+  ])("expires after the second sync when %s", async (_label, where) => {
+    const id = await acceptedSwap();
+    await capture(at(24), where);
+    now = at(25);
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("ACCEPTED");
+    await capture(at(48), where);
+    now = at(49);
+    await service.reconcile(ENV);
+    // A later sync cannot revive it.
+    await capture(at(72), SWAPPED);
+    now = at(73);
+    await service.reconcile(ENV);
+
+    expect(await swapStatus(id)).toBe("EXPIRED");
+    expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_A, CLAN_B]);
+    expect([await balance(ME), await balance(THEM)]).toEqual([0, 0]);
+    expect(await paused()).toEqual(new Set());
+  });
+
+  it("verifies at the second sync when the first capture is stale", async () => {
+    const id = await acceptedSwap();
+    await capture(at(24), SWAPPED, { feedAgeMs: 3 * HOUR });
+    now = at(25);
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("ACCEPTED");
+    await capture(at(48), SWAPPED);
+    now = at(49);
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("VERIFIED");
+  });
+
+  it("does not count syncs while CWL timing is unresolved, and ends the swap after 14 days", async () => {
+    const id = await acceptedSwap();
+    const season = at(24).toISOString().slice(0, 7);
+    for (const month of new Set([season, at(15 * 24).toISOString().slice(0, 7)])) {
+      await admin.cwlTrackedClan.create({ data: { season: month, tag: CLAN_A } });
+    }
+    await capture(at(24), SWAPPED);
+    now = at(25);
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("ACCEPTED");
+    now = at(14 * 24 + 1);
+    expect(await paused()).toEqual(new Set());
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("EXPIRED");
+  });
+
+  it("fails the swap without paying when an account is relinked after acceptance", async () => {
+    const id = await acceptedSwap();
+    await own(THEIRS, STRANGER, at(2));
+    await capture(at(24), SWAPPED);
+    now = at(25);
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("FAILED");
+    expect(await balance(ME)).toBe(0);
+    expect(await activeHome(MINE)).toBe(CLAN_A);
+    expect(await paused()).toEqual(new Set());
+  });
+
+  it("refuses a second acceptance after ownership went away and came back", async () => {
+    const proposed = await propose();
+    if (!proposed.ok) throw new Error(proposed.reason);
+    await own(MINE, STRANGER, at(1));
+    await own(MINE, ME, at(2));
+    now = at(3);
+    expect(await accept(proposed.swapId)).toEqual({ ok: false, reason: "ownership_unverified" });
+  });
+
+  it("rechecks membership, eligibility, scoring and expiry at the second acceptance", async () => {
+    const proposed = await propose();
+    if (!proposed.ok) throw new Error(proposed.reason);
+    const gone = await service.accept({
+      guildId: GUILD,
+      discordUserId: THEM,
+      swapId: proposed.swapId,
+      isServerMember: async () => false,
+    });
+    expect(gone).toEqual({ ok: false, reason: "not_server_member" });
+
+    context.load.mockResolvedValueOnce({
+      clans: [clanContext(CLAN_A, "P", WEIGHTS_A), clanContext(CLAN_B, "Y", WEIGHTS_B.slice(0, 49))],
+    });
+    expect(await accept(proposed.swapId)).toEqual({ ok: false, reason: "not_eligible" });
+    references.load.mockResolvedValueOnce({ status: "UNAVAILABLE" });
+    expect(await accept(proposed.swapId)).toEqual({ ok: false, reason: "not_eligible" });
+
+    now = at(48);
+    expect(await accept(proposed.swapId)).toEqual({ ok: false, reason: "not_available" });
+    expect(await swapStatus(proposed.swapId)).toBe("PROPOSED");
+  });
+
+  it("lets only one of several concurrent acceptances claim the clans", async () => {
+    const otherMine = transferTag("P", SWAP_INDEX_A - 1);
+    await own(otherMine, STRANGER);
+    await admin.transferPreference.create({ data: { guildId: GUILD, playerTag: otherMine, discordUserId: STRANGER } });
+    await admin.syncClanMemberSnapshot.createMany({ data: [], skipDuplicates: true });
+    const first = await propose();
+    const second = await propose(STRANGER, otherMine, THEIRS);
+    if (!first.ok || !second.ok) throw new Error("both proposals should be open");
+
+    const results = await Promise.all([accept(first.swapId), accept(second.swapId), accept(first.swapId)]);
+
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    expect(await admin.transferSwap.count({ where: { status: "ACCEPTED" } })).toBe(1);
+  });
+
+  it("allows one open proposal per member", async () => {
+    const results = await Promise.all([propose(), propose()]);
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+  });
+
+  it("neither offers nor pays a member rewarded in the last 30 days", async () => {
+    const id = await acceptedSwap();
+    await duskLedgerService.recordEarning({
+      guildId: GUILD,
+      discordUserId: ME,
+      amount: 20,
+      sourceEventType: "transfer-swap",
+      sourceEventId: "an-earlier-swap",
+      idempotencyKey: "dusk-transfer:move:an-earlier-swap",
+      reason: "Earlier swap",
+    });
+    now = at(25);
+    await capture(at(24), SWAPPED);
+    await service.reconcile(ENV);
+
+    expect(await swapStatus(id)).toBe("VERIFIED");
+    expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+    const skipped = await admin.transferSwapLeg.findFirstOrThrow({ where: { swapId: id, playerTag: MINE } });
+    expect(skipped.moveReward).toBe("SKIPPED");
+    expect((await propose()).ok).toBe(false);
+  });
+
+  it("moves Home but pays nothing while payout is off, and never back-pays an earlier swap", async () => {
+    const id = await acceptedSwap();
+    now = at(25);
+    await capture(at(24), SWAPPED);
+    await service.reconcile(NO_PAYOUT);
+    expect(await swapStatus(id)).toBe("VERIFIED");
+    expect(await activeHome(MINE)).toBe(CLAN_B);
+    expect(await balance(ME)).toBe(0);
+    await service.reconcile({ ...ENV, DUSK_TRANSFER_PAYOUT_GUILDS: `${GUILD}=${at(1).toISOString()}` });
+    expect(await balance(ME)).toBe(0);
+  });
+
+  it("is off by default", async () => {
+    vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "");
+    expect(await propose()).toEqual({ ok: false, reason: "disabled" });
+    expect(await service.reconcile({ ...ENV, DUSK_TRANSFER_ACCEPT_GUILDS: "" })).toMatchObject({ verified: 0 });
+  });
+
+  it("pays the retention bonus once, after 14 days, and waits for usable evidence", async () => {
+    const id = await acceptedSwap();
+    await capture(at(24), SWAPPED);
+    await capture(at(10 * 24), SWAPPED);
+    now = at(10 * 24 + 1);
+    await service.reconcile(ENV);
+    expect(await balance(ME)).toBe(20);
+
+    await capture(at(15 * 24 + 1), SWAPPED, { feedAgeMs: 3 * HOUR });
+    now = at(15 * 24 + 2);
+    await service.reconcile(ENV);
+    expect(await balance(ME)).toBe(20);
+
+    await capture(at(16 * 24), SWAPPED);
+    now = at(16 * 24 + 1);
+    await service.reconcile(ENV);
+    await service.reconcile(ENV);
+    expect([await balance(ME), await balance(THEM)]).toEqual([30, 30]);
+    expect(await swapStatus(id)).toBe("VERIFIED");
+  });
+
+  it("forfeits the bonus of the one member who was seen elsewhere", async () => {
+    await acceptedSwap();
+    await capture(at(24), SWAPPED);
+    await capture(at(5 * 24), { mine: CLAN_A, theirs: CLAN_A });
+    await capture(at(16 * 24), SWAPPED);
+    now = at(16 * 24 + 1);
+    await service.reconcile(ENV);
+    expect([await balance(ME), await balance(THEM)]).toEqual([20, 30]);
+  });
+
+  it("uses only its own server's syncs and wallets", async () => {
+    const id = await acceptedSwap();
+    await capture(at(24), SWAPPED, { guildId: OTHER_GUILD });
+    now = at(25);
+    await service.reconcile(ENV);
+    expect(await swapStatus(id)).toBe("ACCEPTED");
+    expect(
+      await service.accept({ guildId: OTHER_GUILD, discordUserId: THEM, swapId: id, isServerMember: member }),
+    ).toMatchObject({ ok: false });
+
+    await capture(at(48), SWAPPED);
+    now = at(49);
+    await service.reconcile(ENV);
+    expect(await balance(ME)).toBe(20);
+    expect(await balance(ME, OTHER_GUILD)).toBe(0);
+  });
+});

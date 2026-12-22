@@ -361,6 +361,60 @@ model BannedPlayerJoinAlert {
   @@index([guildId, clanTag])
 }
 
+enum TransferSwapStatus {
+  PROPOSED
+  ACCEPTED
+  VERIFIED
+  DECLINED
+  EXPIRED
+  FAILED
+}
+
+enum TransferRewardStatus {
+  PENDING
+  PAID
+  SKIPPED
+  FAILED
+}
+
+/// One proposed or accepted reciprocal clan swap (#2605). Owned by TransferSwapService.
+model TransferSwap {
+  id                       String             @id @default(cuid())
+  guildId                  String
+  status                   TransferSwapStatus @default(PROPOSED)
+  proposerDiscordUserId    String
+  counterpartDiscordUserId String
+  referenceGenerationId    String
+  createdAt                DateTime           @default(now())
+  proposalExpiresAt        DateTime
+  acceptedAt               DateTime?
+  expiresAt                DateTime?
+  verifiedSyncTime         DateTime?
+  verifiedAt               DateTime?
+  closedReason             String?
+  legs                     TransferSwapLeg[]
+
+  @@index([guildId, status])
+}
+
+model TransferSwapLeg {
+  swapId            String
+  playerTag         String               @db.VarChar(16)
+  discordUserId     String
+  identityId        String?              @db.Uuid
+  fromClanTag       String               @db.VarChar(16)
+  toClanTag         String               @db.VarChar(16)
+  acceptedAt        DateTime?
+  moveReward        TransferRewardStatus @default(PENDING)
+  retention         TransferRewardStatus @default(PENDING)
+  retentionSyncTime DateTime?
+  swap              TransferSwap         @relation(fields: [swapId], references: [id], onDelete: Cascade)
+
+  @@id([swapId, playerTag])
+  @@index([discordUserId])
+  @@index([playerTag])
+}
+
 /// Guild-local opt-in of one linked account to composition transfer offers (#2605). No row means not opted in.
 model TransferPreference {
   guildId             String

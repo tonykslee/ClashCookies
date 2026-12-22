@@ -20,6 +20,7 @@ import {
   normalizeClanTag,
   normalizePlayerTag,
 } from "./PlayerLinkService";
+import { isTransferAcceptEnabled, readTransferReservations } from "./TransferSwapState";
 
 export const TRANSFER_SCOPE_ENV = "DUSK_TRANSFER_GUILD_CLANS";
 const MAX_SCOPE_CLANS = 12;
@@ -52,7 +53,9 @@ export type TransferBlocker =
   | "home_transfer_pending"
   | "recently_moved"
   | "unknown_weight"
-  | "clan_not_ready";
+  | "clan_not_ready"
+  | "swap_in_progress"
+  | "recently_rewarded";
 
 export type TransferAccountView = {
   playerTag: string;
@@ -81,6 +84,13 @@ export type TransferPreview = TransferPanel & {
   status: "ok" | "reference_unavailable";
   offers: TransferOffer[];
   names: Record<string, string>;
+};
+
+/** One specific swap, rechecked from current evidence for an acceptance. */
+export type TransferSwapEvaluation = {
+  offer: TransferOffer;
+  counterpartDiscordUserId: string;
+  referenceGenerationId: string;
 };
 
 type Preference = { playerTag: string; discordUserId: string; destinationClanTags: string[] };
@@ -133,6 +143,50 @@ export class TransferHubService {
       limit: OFFER_LIMIT,
     });
     return { ...panel, status: "ok", offers, names };
+  }
+
+  /**
+   * Purpose: whether two named accounts may be swapped right now, under the same rules as an offer plus proof that
+   * both have stayed in their clan. Null means no, for any reason.
+   */
+  async evaluateSwap(
+    guildId: string,
+    discordUserId: string,
+    playerTag: string,
+    counterpartPlayerTag: string,
+  ): Promise<TransferSwapEvaluation | null> {
+    const scope = this.requireScope(guildId);
+    const evidence = await this.loadEvidence(guildId, discordUserId, scope, "guild");
+    const own = evidence.accounts.get(playerTag);
+    const other = evidence.accounts.get(counterpartPlayerTag);
+    const ready = (account: typeof own) =>
+      account?.optedIn && account.residenceProven && account.blockers.length === 0 && account.clanTag
+        ? {
+            playerTag: account.playerTag,
+            discordUserId: account.discordUserId,
+            clanTag: account.clanTag,
+            destinationClanTags: account.destinationClanTags,
+          }
+        : null;
+    const mine = ready(own);
+    const theirs = ready(other);
+    if (!mine || !theirs || mine.discordUserId !== discordUserId || theirs.discordUserId === discordUserId) return null;
+    const reference = await this.references.load();
+    if (reference.status !== "ELIGIBLE") return null;
+    const [offer] = await findReciprocalOffers({
+      requesterDiscordUserId: discordUserId,
+      accounts: [mine, theirs],
+      clans: evidence.clans,
+      population: reference.population,
+      limit: 1,
+    });
+    return offer
+      ? {
+          offer,
+          counterpartDiscordUserId: theirs.discordUserId,
+          referenceGenerationId: reference.population.provenance.generationId,
+        }
+      : null;
   }
 
   /**
@@ -261,6 +315,8 @@ export class TransferHubService {
         take: RESIDENCE_BOUNDARIES,
       }),
     ]);
+    // Read only where swaps are open, so the preview alone behaves as before.
+    const reservations = isTransferAcceptEnabled(guildId) ? await readTransferReservations(guildId, this.clock()) : null;
     const enoughBoundaries = boundaries.length === RESIDENCE_BOUNDARIES;
     const stays = enoughBoundaries
       ? await prisma.syncClanMemberSnapshot.findMany({
@@ -312,6 +368,10 @@ export class TransferHubService {
       }
       if (fillerTags.has(playerTag)) blockers.push("filler");
       if (pendingTags.has(playerTag)) blockers.push("home_transfer_pending");
+      if (reservations?.playerTags.has(playerTag) || (current && reservations?.clanTags.has(current.clanTag))) {
+        blockers.push("swap_in_progress");
+      }
+      if (reservations?.cooldownUserIds.has(link.discordUserId)) blockers.push("recently_rewarded");
       accounts.set(playerTag, {
         playerTag,
         playerName: current?.member.playerName || link.playerName || playerTag,

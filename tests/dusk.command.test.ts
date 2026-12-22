@@ -6,6 +6,7 @@ import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
 import { transferHubService } from "../src/services/TransferHubService";
+import { transferSwapService } from "../src/services/TransferSwapService";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -420,6 +421,59 @@ describe("/dusk clan transfers", () => {
     expect(text).toContain("similar rosters 0 → 6 of 6");
     expect(text).toContain("no Duskits are awarded");
     expect(ids(offers)).toEqual(["xfer-offers", "transfers", "wallet"]);
+  });
+
+  it("offers propose and accept controls only where swaps are open, and messages the other member", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "guild-1");
+    vi.spyOn(transferHubService, "getPanel").mockResolvedValue(panel);
+    vi.spyOn(transferSwapService, "listForMember").mockResolvedValue([
+      {
+        id: "swap-1",
+        status: "PROPOSED",
+        proposerDiscordUserId: "discord-2",
+        counterpartDiscordUserId: "discord-1",
+        legs: [
+          { playerTag: "#PG00", toClanTag: "#2QQQ" },
+          { playerTag: "#YG00", toClanTag: "#2PPP" },
+        ],
+      } as any,
+    ]);
+    const accept = vi.spyOn(transferSwapService, "accept").mockResolvedValue({
+      ok: true,
+      swapId: "swap-1",
+      proposerDiscordUserId: "discord-2",
+      counterpartDiscordUserId: "discord-1",
+    });
+    const propose = vi.spyOn(transferSwapService, "propose").mockResolvedValue({ ok: false, reason: "already_in_swap" });
+    const send = vi.fn().mockRejectedValue(new Error("DMs closed"));
+    const discord = { guild: { name: "Test", members: { fetch: vi.fn() } }, client: { users: { send } } };
+    const { collect } = await open();
+
+    const answer = component("xfer-swap", {
+      ...discord,
+      values: ["accept:swap-1"],
+      isButton: () => false,
+      isStringSelectMenu: () => true,
+    });
+    await collect(answer);
+    expect(accept).toHaveBeenCalledWith(expect.objectContaining({ guildId: "guild-1", swapId: "swap-1" }));
+    expect(send).toHaveBeenCalledWith("discord-2", expect.objectContaining({ allowedMentions: { parse: [] } }));
+    const payload = answer.editReply.mock.calls[0][0];
+    expect(ids(payload)).toContain("xfer-swap");
+    expect(JSON.stringify(payload.embeds[0].toJSON())).toContain("could not be messaged");
+
+    const request = component("xfer-propose", {
+      ...discord,
+      values: ["#PG00|#YG00"],
+      isButton: () => false,
+      isStringSelectMenu: () => true,
+    });
+    await collect(request);
+    expect(propose).toHaveBeenCalledWith(
+      expect.objectContaining({ playerTag: "#PG00", counterpartPlayerTag: "#YG00" }),
+    );
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("tells the caller privately when the transfer read fails", async () => {

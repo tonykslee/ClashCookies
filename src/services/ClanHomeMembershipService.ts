@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -265,7 +266,7 @@ function normalizeTransferCandidate(row: any): TransferCandidateRecord | null {
 }
 
 /** Purpose: classify one persisted sync boundary against the shared CWL timing authority. */
-function classifyCwlBoundary(boundaryTime: Date, window: PersistedCwlWindow): "ORDINARY" | "CWL" | "UNKNOWN" {
+export function classifyCwlBoundary(boundaryTime: Date, window: PersistedCwlWindow): "ORDINARY" | "CWL" | "UNKNOWN" {
   if (!window.hasTrackedCwlClans) return "ORDINARY";
   if (
     window.resolvedEventCount <= 0 ||
@@ -562,6 +563,47 @@ export class ClanHomeMembershipService {
       );
     }
     return result;
+  }
+
+  /**
+   * Purpose: make a verified swap the permanent Home of both accounts, inside the caller's transaction so Home and
+   * the swap record change together or not at all. An account with no Home is left to normal establishment.
+   */
+  async applyVerifiedSwap(
+    tx: Prisma.TransactionClient,
+    input: { guildId: string; syncTime: Date; moves: ReadonlyArray<{ playerTag: string; toClanTag: string }> },
+  ): Promise<void> {
+    for (const move of input.moves) {
+      const home = await tx.clanHomeMembershipPeriod.findFirst({
+        where: { guildId: input.guildId, playerTag: move.playerTag, endedAtSyncTime: null },
+      });
+      if (!home) continue;
+      const pending = { homeMembershipPeriodId: home.id, status: "PENDING" as const };
+      await tx.clanHomeTransferCandidate.updateMany({
+        where: { ...pending, toClanTag: move.toClanTag },
+        data: { status: "CONFIRMED", decidedAt: input.syncTime },
+      });
+      await tx.clanHomeTransferCandidate.updateMany({
+        where: pending,
+        data: { status: "KEPT_HOME", decidedAt: input.syncTime },
+      });
+      if (normalizeTag(home.clanTag) === move.toClanTag) continue;
+      const ended = await tx.clanHomeMembershipPeriod.updateMany({
+        where: { id: home.id, endedAtSyncTime: null },
+        data: { endedAtSyncTime: input.syncTime, endReason: "TRANSFERRED" },
+      });
+      if (ended.count !== 1) throw new StaleHomeTransferError("HOME_PERIOD_NO_LONGER_MATCHES");
+      await tx.clanHomeMembershipPeriod.create({
+        data: {
+          guildId: input.guildId,
+          playerTag: move.playerTag,
+          clanTag: move.toClanTag,
+          startedAtSyncTime: input.syncTime,
+          qualifiedAtSyncTime: input.syncTime,
+          establishmentSource: "TRANSFER",
+        },
+      });
+    }
   }
 
   /** Purpose: reconcile the newest exact member boundary for every guild in one bounded active cycle. */
