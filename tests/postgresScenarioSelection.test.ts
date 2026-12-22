@@ -16,6 +16,9 @@ describe("PostgreSQL scenario selection", () => {
     "src/services/AutoRoleRefreshService.ts",
     "src/services/NativeHeatMapRefRegenerationService.ts",
     "src/services/war-events/archiveReconciliation.ts",
+    "src/services/TransferHubService.ts",
+    // The transfer suite reads real clan state, which TransferHubService computes through this helper.
+    "src/helper/compoActualStateView.ts",
     "tests/blacklistClan.postgres.test.ts",
     "tests/warArchiveReconciliation.postgres.integration.test.ts",
     "tests/helpers/disposableDatabase.ts",
@@ -27,7 +30,7 @@ describe("PostgreSQL scenario selection", () => {
   it.each([
     "src/commands/Accounts.ts",
     "src/services/BanDisplayService.ts",
-    "src/helper/compoActualStateView.ts",
+    "src/helper/compoAdviceEngine.ts",
     "tests/duskLedger.service.test.ts",
     "docs/commands.md",
   ])("does not run for %s", (path) => {

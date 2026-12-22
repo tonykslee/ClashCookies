@@ -5,7 +5,7 @@ import { normalizeClashTagWithHash } from "../helper/clashTag";
 /**
  * Who provably owned a game account at the time of an activity. Only this answers value
  * attribution; PlayerLink alone answers who is linked now, which display and roles keep using.
- * No consumer is wired yet: a future reward source must call resolveVerifiedOwner.
+ * Every reward source that attributes account activity must call resolveVerifiedOwner.
  */
 
 export type TokenOwnershipProofInput = {

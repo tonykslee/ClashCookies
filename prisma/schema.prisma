@@ -361,6 +361,20 @@ model BannedPlayerJoinAlert {
   @@index([guildId, clanTag])
 }
 
+/// Guild-local opt-in of one linked account to composition transfer offers (#2605). No row means not opted in.
+model TransferPreference {
+  guildId             String
+  playerTag           String   @db.VarChar(16)
+  discordUserId       String
+  /// Acceptable destination clans; empty means any clan in the server's transfer scope.
+  destinationClanTags String[] @default([])
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@id([guildId, playerTag])
+  @@index([guildId, discordUserId])
+}
+
 model FillerAccount {
   id                     String   @id @default(cuid())
   guildId                String
@@ -3117,6 +3131,27 @@ model DuskLedgerReversalResolution {
   @@unique([resolutionEntryId, guildId])
   @@unique([reversalRequestId, guildId, walletId], map: "DuskLedgerReversalResolution_request_guild_wallet_key")
   @@unique([resolutionEntryId, guildId, walletId])
+}
+
+/// One /fwa base-swap publication attempt and the roster it was chosen from. Append-only Dusk evidence.
+model FwaBaseSwapPublication {
+  id             String    @id @default(cuid())
+  guildId        String
+  clanTag        String
+  warStartTime   DateTime
+  opponentTag    String
+  rosterComplete Boolean
+  rosterTags     String[]
+  warBaseTags    String[]
+  fwaBaseTags    String[]
+  baseErrorTags  String[]
+  listedUserIds  String[]
+  createdAt      DateTime  @default(now())
+  /// Null means the send was never confirmed (failed or only partly posted).
+  messageId      String?
+  postedAt       DateTime?
+
+  @@index([guildId, warStartTime])
 }
 
 /// Opaque, immutable policy provenance. It stores versioned definitions but does not activate reward rates.
