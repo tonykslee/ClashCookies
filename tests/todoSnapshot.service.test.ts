@@ -199,6 +199,19 @@ function getTodoSnapshotUpsertUpdateForPlayer(playerTag: string): Record<string,
   return ((call[0] as { update?: Record<string, unknown> }).update ?? {}) as Record<string, unknown>;
 }
 
+function useNoPersistedSnapshotEvidence(): void {
+  prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+  prismaMock.fwaWarMemberCurrent.findMany.mockResolvedValue([]);
+  prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([]);
+  prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
+  prismaMock.playerCurrent.findMany.mockResolvedValue([]);
+  prismaMock.currentWar.findMany.mockResolvedValue([]);
+  prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
+  prismaMock.currentCwlRound.findMany.mockResolvedValue([]);
+  prismaMock.cwlRoundMemberCurrent.findMany.mockResolvedValue([]);
+  prismaMock.botSetting.findMany.mockResolvedValue([]);
+}
+
 function getConsoleMessages(spy: { mock: { calls: Array<[unknown, ...unknown[]]> } }): string[] {
   return spy.mock.calls.map(([message]) => String(message));
 }
@@ -521,6 +534,154 @@ describe("TodoSnapshotService", () => {
       interactiveDispatchedCount: 0,
       backgroundDispatchedCount: 0,
     });
+  });
+
+  it("does not refresh lastUpdatedAt when rebuilding only from persisted evidence", async () => {
+    useNoPersistedSnapshotEvidence();
+    const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#PQL0289",
+        playerName: "Alpha",
+        sourceSyncedAt: new Date("2026-04-01T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#PQL0289",
+        state: "inWar",
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({
+        playerTag: "#PYLQ0289",
+        lastUpdatedAt: observedAt,
+        updatedAt: new Date("2026-03-25T09:15:00.000Z"),
+      }),
+    ]);
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(observedAt);
+  });
+
+  it("does not treat a persisted FWA feed sync timestamp as observation freshness", async () => {
+    useNoPersistedSnapshotEvidence();
+    const feedSyncedAt = new Date("2026-03-26T00:00:00.000Z");
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#PQL0289",
+        playerName: "Alpha",
+        sourceSyncedAt: feedSyncedAt,
+      },
+    ]);
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    const call = prismaMock.todoPlayerSnapshot.upsert.mock.calls[0]?.[0] as any;
+    expect(call.create.lastUpdatedAt).toEqual(new Date(0));
+  });
+
+  it("marks a first snapshot unknown when no source has an observation timestamp", async () => {
+    useNoPersistedSnapshotEvidence();
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      {
+        playerTag: "#PYLQ0289",
+        clanTag: "#PQL0289",
+        playerName: "Alpha",
+        sourceSyncedAt: new Date("2026-04-01T00:00:00.000Z"),
+      },
+    ]);
+    prismaMock.currentWar.findMany.mockResolvedValue([
+      {
+        clanTag: "#PQL0289",
+        state: "inWar",
+        updatedAt: new Date("2026-04-02T00:00:00.000Z"),
+      },
+    ]);
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    const call = prismaMock.todoPlayerSnapshot.upsert.mock.calls[0]?.[0] as any;
+    expect(call.create.lastUpdatedAt).toEqual(new Date(0));
+  });
+
+  it("advances lastUpdatedAt when the refresh receives a new live player observation", async () => {
+    useNoPersistedSnapshotEvidence();
+    const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    const refreshedAt = new Date("2026-03-29T12:00:00.000Z");
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({ playerTag: "#PYLQ0289", lastUpdatedAt: observedAt }),
+    ]);
+    const cocService = {
+      getPlayerRaw: vi.fn().mockResolvedValue({
+        tag: "#PYLQ0289",
+        clan: { tag: "#PQL0289", name: "Clan One" },
+      }),
+    };
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      cocService: cocService as any,
+      nowMs: refreshedAt.getTime(),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(refreshedAt);
+  });
+
+  it("keeps lastUpdatedAt when every live observation fails", async () => {
+    useNoPersistedSnapshotEvidence();
+    const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({ playerTag: "#PYLQ0289", lastUpdatedAt: observedAt }),
+    ]);
+    const cocService = {
+      getPlayerRaw: vi.fn().mockRejectedValue(new Error("player fetch failed")),
+    };
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      cocService: cocService as any,
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(observedAt);
+  });
+
+  it("does not advance lastUpdatedAt when provided live player evidence is a replay", async () => {
+    useNoPersistedSnapshotEvidence();
+    const observedAt = new Date("2026-03-23T09:15:00.000Z");
+    const existingAt = new Date("2026-03-24T09:15:00.000Z");
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({ playerTag: "#PYLQ0289", lastUpdatedAt: existingAt }),
+    ]);
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      observedLivePlayerCurrent: [
+        {
+          playerTag: "#PYLQ0289",
+          clanTag: "#PQL0289",
+          townHall: 15,
+          observedAt,
+        },
+      ],
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(existingAt);
   });
 
   it("splits large player refresh sets into bounded chunks without a stagger delay", () => {
@@ -9838,6 +9999,14 @@ describe("TodoSnapshotService", () => {
     );
     expect(cocService.getClanCapitalRaidSeasons).toHaveBeenCalledWith("#PQL0289", 2);
 
+    const firstRefreshWrite = prismaMock.todoPlayerSnapshot.upsert.mock.calls.at(-1)?.[0] as any;
+    const persistedAfterFirstRefresh = {
+      ...buildSnapshotRow({ playerTag: "#PYLQ0289", playerName: "Alpha" }),
+      ...firstRefreshWrite.create,
+    };
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([persistedAfterFirstRefresh]);
+    txMock.todoPlayerSnapshot.findUnique.mockResolvedValue(persistedAfterFirstRefresh);
+
     prismaMock.todoPlayerSnapshot.upsert.mockClear();
     (cocService.getClanCapitalRaidSeasons as ReturnType<typeof vi.fn>).mockClear();
 
@@ -9855,7 +10024,7 @@ describe("TodoSnapshotService", () => {
           raidClanTag: null,
           raidClanName: null,
           raidEndsAt: null,
-          raidSourceUpdatedAt: new Date("2026-04-02T12:00:00.000Z"),
+          raidSourceUpdatedAt: new Date("2026-03-29T12:00:00.000Z"),
           lastUpdatedAt: new Date("2026-04-02T12:00:00.000Z"),
         }),
       }),
@@ -9864,6 +10033,7 @@ describe("TodoSnapshotService", () => {
   });
 
   it("preserves every raid field when the raid source is unavailable", async () => {
+    useNoPersistedSnapshotEvidence();
     const raidEndsAt = new Date("2026-03-30T07:00:00.000Z");
     const preservedLastUpdatedAt = new Date("2026-03-24T09:15:00.000Z");
     const preservedUpdatedAt = new Date("2026-03-25T09:15:00.000Z");
@@ -9895,7 +10065,7 @@ describe("TodoSnapshotService", () => {
       raidAttacksMax: 6,
       raidEndsAt,
       raidSourceUpdatedAt: preservedLastUpdatedAt,
-      lastUpdatedAt: new Date("2026-03-29T12:00:00.000Z"),
+      lastUpdatedAt: preservedLastUpdatedAt,
     });
   });
 
@@ -10032,8 +10202,8 @@ describe("TodoSnapshotService", () => {
       raidAttacksUsed: 0,
       raidAttacksMax: 6,
       raidEndsAt: null,
-      raidSourceUpdatedAt: refreshedAt,
-      lastUpdatedAt: refreshedAt,
+      raidSourceUpdatedAt: new Date("2026-03-22T09:15:00.000Z"),
+      lastUpdatedAt: new Date("2026-03-22T09:15:00.000Z"),
     });
   });
 
@@ -10084,7 +10254,7 @@ describe("TodoSnapshotService", () => {
       raidAttacksUsed: 0,
       raidAttacksMax: 6,
       raidEndsAt: null,
-      raidSourceUpdatedAt: refreshedAt,
+      raidSourceUpdatedAt: new Date("2026-03-22T09:15:00.000Z"),
       lastUpdatedAt: refreshedAt,
     });
   });
@@ -10117,6 +10287,7 @@ describe("TodoSnapshotService", () => {
           clanTag: "#2QG2C08UP",
           clanName: "Moved Clan",
           townHall: 15,
+          observedAt: new Date("2026-03-29T12:00:00.000Z"),
         },
       ],
     });

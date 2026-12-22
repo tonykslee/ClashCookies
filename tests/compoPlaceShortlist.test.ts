@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { buildActionableCompoPlaceFields } from "../src/helper/compoPlaceShortlist";
+import { buildActionableCompoPlaceFields, buildCompoPlacePreferenceFields } from "../src/helper/compoPlaceShortlist";
 import type { CompoPlacementClan } from "../src/helper/compoPlacement";
+import type { CompoReplacementCandidate } from "../src/services/CompoReplacementService";
 
 const vacancy = (tag: string, current: number): Extract<CompoPlacementClan, { verdict: "fits" | "does_not_fit" }> => ({
   clanTag: tag, clanName: tag, shortName: null, membership: "confirmed", memberCount: 49,
@@ -10,6 +11,87 @@ const vacancy = (tag: string, current: number): Extract<CompoPlacementClan, { ve
   targetEvidence: { actual: { TH15: current }, target: { TH15: 3 } },
 });
 describe("the placement shortlist", () => {
+  it("recommends a supported fitting vacancy before full-roster replacements and keeps other openings factual", () => {
+    const supported = vacancy("Supported", 3);
+    const surplus = vacancy("Too surplus", 4);
+    const filler = member("#F001", { clan: "Full", filler: true, gain: 0 });
+    const fields = buildCompoPlacePreferenceFields({
+      view: "recommended",
+      clans: [supported, surplus, full("Full", [filler])],
+      candidates: [filler], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    const page = fields[0]?.value ?? "";
+    expect(page.indexOf("**Supported**")).toBeLessThan(page.indexOf("**Full**"));
+    expect(page).toContain("**Recommended openings**");
+    expect(page).toContain("**Vacancies · 2 total**");
+    expect(page).toContain("**Too surplus**");
+    expect(page.match(/\*\*Supported\*\*/g)).toHaveLength(1);
+  });
+
+  it("treats a lone fitting vacancy as a real recommendation", () => {
+    const fields = buildCompoPlacePreferenceFields({
+      view: "recommended", clans: [vacancy("Only opening", 3)], candidates: [],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.value).toContain("**Recommended openings**\n**Only opening** · 1 open");
+  });
+
+  it("shows every verified vacancy with signed target delta, including one over target", () => {
+    const fields = buildCompoPlacePreferenceFields({
+      view: "recommended",
+      clans: [vacancy("Vacant", 4)],
+      candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    });
+    expect(fields[0]?.name).toContain("Vacancies 1");
+    expect(fields[0]?.value).toContain("Vacant** · 1 open · compo +1");
+  });
+
+  it("uses composition evidence for replacement recommendations and reports blacklist target as unavailable", () => {
+    const member: CompoReplacementCandidate = {
+      clanTag: "Full", clanName: "Full", playerTag: "#P1", playerName: "Player One", resolvedWeight: 145000,
+      resolvedBucket: "TH15", discordUserId: null, discordMention: null, inactiveLabel: null, lastSeenDays: null,
+      missedWars: null, rushed: false, violationCount30d: 0,
+      compositionEffect: { gain: 0.2, similarCountDelta: 1, conditional: false },
+      reasons: { filler: false, inactive: false, unlinked: false, improves: true },
+      shortlist: { nonLeader: true, inactiveDays: null, noAttackWars: false, knownUnlinked: false, linkKnown: true },
+    };
+    const clan = full("Full", [member]);
+    clan.targetEvidence = { actual: { TH15: 1 }, target: { TH15: 3 } };
+    const composition = buildCompoPlacePreferenceFields({
+      view: "composition", clans: [clan], candidates: [member], incomingBucket: "TH15",
+      allowNames: true, labels: new Map(),
+    });
+    expect(composition[0]?.value).toContain("compo -2");
+    expect(composition[0]?.value).toContain("Player One");
+    expect(buildCompoPlacePreferenceFields({
+      view: "blacklist", clans: [clan], candidates: [member], incomingBucket: "TH15",
+      allowNames: true, labels: new Map(),
+    })[0]?.value).toContain("descriptive");
+  });
+
+  it("keeps equivalent composition replacements and ranks deficit vacancies with useful activity evidence", () => {
+    const first = member("#T001", { clan: "Full", gain: 0.2 });
+    const tied = member("#T002", { clan: "Full", gain: 0.2 });
+    const inactive = member("#T003", { clan: "Full", days: 6, gain: 0.2 });
+    const fullClan = full("Full", [first, tied, inactive]);
+    fullClan.targetEvidence = { actual: { TH15: 3 }, target: { TH15: 3 } };
+    const openClan = vacancy("Open deficit", 2);
+    const composition = buildCompoPlacePreferenceFields({
+      view: "composition", clans: [fullClan], candidates: [first, tied],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    })[0]?.value ?? "";
+    expect(composition).toContain("#T001");
+    expect(composition).toContain("#T002");
+    const activity = buildCompoPlacePreferenceFields({
+      view: "inactivity", clans: [openClan, fullClan], candidates: [inactive],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    })[0]?.value ?? "";
+    expect(activity.indexOf("Open deficit")).toBeLessThan(activity.indexOf("Full"));
+    expect(activity).toContain("target -1");
+    expect(activity).toContain("6d inactive");
+    expect(activity).toContain("fit improves");
+    expect(activity).not.toContain("0.2");
+  });
   it("keeps a verified vacancy at target and will not recommend one already one over target", () => {
     const fields = buildActionableCompoPlaceFields({
       clans: [{
@@ -119,7 +201,7 @@ it("shows tied real filler identities privately, skips leaders and worsening swa
   };
   const main = buildActionableCompoPlaceFields({ ...inputs, allowNames: true })[0]?.value ?? "";
   expect(main.split("\n").map((line) => line.match(/\*\*([^*]+)\*\*/)?.[1])).toEqual([
-    "Open", "Fillers", "Fillers", "Inactive", "Violation", "Composition",
+    "Open", "Fillers", "Fillers", "Unlinked", "Inactive", "Violation", "Composition",
   ]);
   expect(main).toContain("`#P002`");
   expect(main).toContain("`#P008`");
@@ -145,15 +227,13 @@ it("treats only a strict six-day-old last seen with fresh observations as inacti
 });
 
 
-it("uses plain fit language and tells staff where all hidden tied names are listed", () => {
+it("uses plain fit language and preserves tied equivalent names inline", () => {
   const candidates = ["#P002", "#P008", "#P009", "#P022"].map((tag) => member(tag, { gain: 0.067 }));
   const fields = buildActionableCompoPlaceFields({ clans: [full("Full", candidates)], candidates,
     incomingBucket: "TH15", labels: new Map(), allowNames: true });
   expect(fields[0]?.value).toContain("improves fit");
   expect(fields[0]?.value).not.toMatch(/score|0.067/);
-  expect(fields[0]?.value).toContain("Show replacements");
-  expect(fields[0]?.value).toContain("All");
-  expect(fields[0]?.value).not.toContain("#P022");
+  for (const tag of ["#P002", "#P008", "#P009", "#P022"]) expect(fields[0]?.value).toContain(tag);
   expect(filterAndSortCompoReplacementCandidates({ candidates, filter: { view: "all" } }).candidates)
     .toHaveLength(4);
 });
