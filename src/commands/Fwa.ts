@@ -6724,6 +6724,7 @@ async function buildWarMailEmbedForTag(
           ? { syncNumber: canonicalActiveCycle.syncNumber, conflict: false }
           : { syncNumber: null, conflict: false };
   let activeWarSyncConflict =
+    activeCycleDiscovery.conflict ||
     canonicalActiveCycle?.source === "active_war_ambiguous";
   const syncResolution = resolveActiveWarSyncNumberReadOnly({
     identity: syncIdentityForRender,

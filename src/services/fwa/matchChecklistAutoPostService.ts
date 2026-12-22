@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { platformGuildAccess } from "../PlatformGuildAccess";
 import { Client, ChannelType } from "discord.js";
 import { formatError } from "../../helper/formatError";
@@ -44,6 +45,13 @@ export type FwaMatchChecklistAutoPostContext = {
 
 const CHECKLIST_VIEW_TYPES: ChecklistViewType[] = ["Mail", "Bases"];
 const BASES_CHECKLIST_READY_GRACE_MS = 15 * 60 * 1000;
+
+function buildPreparationCountdownNonce(claimKey: string | null): string | null {
+  const normalizedClaimKey = String(claimKey ?? "").trim();
+  return normalizedClaimKey
+    ? createHash("sha256").update(normalizedClaimKey).digest("hex").slice(0, 24)
+    : null;
+}
 
 function countTrackedClans(rows: FwaMatchChecklistTrackedRow[]): number {
   return new Set(
@@ -383,6 +391,7 @@ export class FwaMatchChecklistAutoPostService {
       syncMessageId,
       viewType: "prep_countdown",
     });
+    const recoveryNonce = buildPreparationCountdownNonce(claim.claimKey);
     const existing = await trackedMessageService.findFwaMatchChecklistPublicationBySyncReference({
       guildId,
       syncMessageId,
@@ -449,6 +458,10 @@ export class FwaMatchChecklistAutoPostService {
       return { posted: 0, skipped: 0, failed: 1 };
     }
 
+    if (claim.claimed && !recoveryNonce) {
+      return { posted: 0, skipped: 0, failed: 1 };
+    }
+
     if (existing) {
       const message = await channel.messages.fetch(existing.messageId).catch(() => null);
       if (!message) return { posted: 0, skipped: 1, failed: 1 };
@@ -491,8 +504,10 @@ export class FwaMatchChecklistAutoPostService {
       const recentMessages = recent && typeof recent.values === "function" ? Array.from(recent.values()) : [];
       const matches = Number.isFinite(claimAt) ? recentMessages.filter((message: any) =>
             typeof message?.content === "string" &&
-            message.content.startsWith("**Approximate preparation time remaining**\n") &&
-            message.content.split("\n").includes(`Sync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`) &&
+            ((recoveryNonce !== null && message.nonce === recoveryNonce) || (
+              message.content.startsWith("**Approximate preparation time remaining**\n") &&
+              message.content.split("\n").includes(`Sync: https://discord.com/channels/${guildId}/${params.tracked.channelId}/${syncMessageId}`)
+            )) &&
             message.author?.id === params.client.user?.id && message.channelId === channelId && message.guildId === guildId &&
             Number.isFinite(Number(message.createdTimestamp)) && Number(message.createdTimestamp) >= claimAt - 60_000 &&
             Number(message.createdTimestamp) <= claimAt + 5 * 60_000 && Number(message.createdTimestamp) <= params.nowMs + 60_000,
@@ -530,7 +545,7 @@ export class FwaMatchChecklistAutoPostService {
       return { posted: 0, skipped: 0, failed: 0 };
     }
     try {
-      const message = await channel.send(content);
+      const message = await channel.send({ content, nonce: recoveryNonce!, enforceNonce: true });
       await trackedMessageService.createFwaMatchChecklistTrackedMessage({
         guildId,
         channelId,
