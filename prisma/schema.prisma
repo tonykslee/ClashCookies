@@ -3719,6 +3719,8 @@ model BaseContestEvent {
   updatedAt              DateTime           @updatedAt
   entries                BaseContestEntry[]
 
+  resultsAttempts        BaseContestResultsAttempt[]
+
   @@unique([guildId, name])
 }
 
@@ -3762,6 +3764,28 @@ model BaseContestEntry {
   @@unique([eventId, layoutId])
   @@unique([eventId, id])
   @@index([eventId, ownerDiscordUserId])
+}
+
+/// One attempt to post final results. Kept after a discard so a late or missing post can be recovered.
+model BaseContestResultsAttempt {
+  /// The sender's claim token; only this attempt's response may publish what this attempt committed.
+  id                     String           @id
+  eventId                String
+  channelId              String
+  content                String
+  startedAt              DateTime
+  startedByDiscordUserId String
+  /// SENDING, PUBLISHED, REFUSED (nothing was sent) or DISCARDED (by an organizer).
+  status                 String           @default("SENDING")
+  /// A message of this attempt that exists in Discord, published or not.
+  messageId              String?
+  discardedAt            DateTime?
+  discardedByDiscordUserId String?
+  /// What the search showed when discarded: `none` or `incomplete`.
+  discardSearch          String?
+  event                  BaseContestEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId])
 }
 
 /// One rule a judge found broken in one submitted revision. Removed findings stay as audit evidence.

@@ -505,7 +505,27 @@ class FakeResultsDiscord implements BaseContestResultsGateway {
     this.gate = { wait, entered };
     return { entered: reached, release };
   }
-  async checkResultsChannel() { return this.channelDeleted ? "The results channel is missing." : this.problem; }
+  private checkGate: { wait: Promise<void>; entered: () => void } | null = null;
+  private verifyGate: { wait: Promise<void>; entered: () => void } | null = null;
+  private static gate() {
+    let release!: () => void;
+    let entered!: () => void;
+    const wait = new Promise<void>((r) => { release = r; });
+    const reached = new Promise<void>((r) => { entered = r; });
+    return { held: { wait, entered }, control: { entered: reached, release } };
+  }
+  /** Stall the next channel check, which happens between claiming an attempt and sending it. */
+  holdCheck() { const g = FakeResultsDiscord.gate(); this.checkGate = g.held; return g.control; }
+  holdVerify() { const g = FakeResultsDiscord.gate(); this.verifyGate = g.held; return g.control; }
+  private async stall(key: "checkGate" | "verifyGate") {
+    const gate = this[key];
+    this[key] = null;
+    if (gate) {
+      gate.entered();
+      await gate.wait;
+    }
+  }
+  async checkResultsChannel() { await this.stall("checkGate"); return this.channelDeleted ? "The results channel is missing." : this.problem; }
   async sendResults({ channelId, content, nonce }: { channelId: string; content: string; nonce: string }) {
     const mode = this.next;
     this.next = null;
@@ -517,7 +537,7 @@ class FakeResultsDiscord implements BaseContestResultsGateway {
     }
     if (mode === "refused") throw new ResultsNotSentError("missing permissions");
     if (mode === "dropped") throw new Error("timeout");
-    const id = `msg${(this.made += 1)}`;
+    const id = String(200_000_000_000_000_000n + BigInt((this.made += 1)));
     this.messages.push({ id, channelId, content, nonce });
     if (mode === "lost") throw new Error("timeout");
     return { messageId: id };
@@ -529,6 +549,7 @@ class FakeResultsDiscord implements BaseContestResultsGateway {
     return found ? { messageId: found.id } : null;
   }
   async verifyResults({ channelId, messageId, content }: { channelId: string; messageId: string; content: string }) {
+    await this.stall("verifyGate");
     if (this.readFails) throw new Error("outage");
     return this.messages.some((m) => m.id === messageId && m.channelId === channelId && m.content === content);
   }
@@ -562,7 +583,31 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     for (const n of [1, 2, 3, 4, 5]) await audit(n, errors[n] ?? 0);
   };
   const reconcile = (action: "adopt" | "discard", message?: string, client: PrismaClient = clientA) =>
-    results(client).reconcile({ guildId: GUILD, action, message });
+    results(client).reconcile({ guildId: GUILD, action, message, actorUserId: "org" });
+  const discard = (client: PrismaClient = clientA) =>
+    results(client).reconcile({ guildId: GUILD, action: "discard", confirm: true, actorUserId: "org" });
+  const attempts = () => clientA.baseContestResultsAttempt.findMany({ orderBy: { startedAt: "asc" } });
+  /** What a sender that died right after claiming leaves behind: the event claim and its attempt row. */
+  const crashedAfterClaim = async (content: string) => {
+    await clientA.baseContestResultsAttempt.create({
+      data: { id: "crashed", eventId, channelId: "results", content, startedAt: clock, startedByDiscordUserId: "org" },
+    });
+    await clientA.baseContestEvent.update({
+      where: { id: eventId },
+      data: { resultsContent: content, resultsClaimToken: "crashed", resultsClaimedAt: clock, resultsAttemptedAt: clock },
+    });
+  };
+  /** An attempt whose send is stalled past its claim, then discarded by an organizer. */
+  const stalledThenDiscarded = async () => {
+    const shown = await ready();
+    const gate = discord.holdSend();
+    const stalled = publish(shown.digest);
+    stalled.catch(() => undefined);
+    await gate.entered;
+    later();
+    await discard(clientB);
+    return { shown, stalled, release: gate.release };
+  };
   /** Votes: #2 and #3 get two, #1 and #4 one, #5 none; then voting closes. */
   const finishVoting = async () => {
     await open();
@@ -582,7 +627,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
   };
 
   beforeEach(async () => {
-    await resetDisposableDatabase(clientA, databaseUrl!, ["BaseContestViolation", "BaseContestVote", "BaseContestEntry", "BaseContestEvent"], "base_contest_test");
+    await resetDisposableDatabase(clientA, databaseUrl!, ["BaseContestResultsAttempt", "BaseContestViolation", "BaseContestVote", "BaseContestEntry", "BaseContestEvent"], "base_contest_test");
     clock = new Date("2030-03-01T00:00:00Z");
     discord = new FakeResultsDiscord();
     ({ id: eventId, entries: ids } = await seedContest(GUILD, "Winter", 5));
@@ -658,7 +703,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     discord.next = "lost";
     expect((await publish(shown.digest)).outcome).toBe("published");
     expect(discord.messages).toHaveLength(1);
-    expect((await stored()).resultsMessageId).toBe("msg1");
+    expect((await stored()).resultsMessageId).toBe("200000000000000001");
   });
 
   it("never resends an unconfirmed post, even after a complete search finds nothing", async () => {
@@ -678,7 +723,8 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     }
     expect(discord.messages).toEqual([]);
     discord.searchFails = false;
-    const outcomes = await Promise.allSettled([reconcile("discard"), reconcile("discard", undefined, clientB)]);
+    expect(await reconcile("discard")).toMatchObject({ outcome: "needs-confirmation", search: "none" });
+    const outcomes = await Promise.allSettled([discard(), discard(clientB)]);
     expect(outcomes.some((o) => o.status === "fulfilled" && o.value.outcome === "discarded")).toBe(true);
     expect(discord.messages).toEqual([]);
     await publish(shown.digest);
@@ -687,11 +733,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
 
   it("recovers a post sent just before a crash without sending again", async () => {
     const shown = await ready();
-    const crashed = () => clientA.baseContestEvent.update({
-      where: { id: eventId },
-      data: { resultsContent: shown.content, resultsClaimToken: "crashed", resultsClaimedAt: clock, resultsAttemptedAt: clock },
-    });
-    await crashed();
+    await crashedAfterClaim(shown.content);
     discord.messages.push({ id: "100000000000000001", channelId: "results", content: shown.content, nonce: "n" });
     later();
     await publish(shown.digest, clientB);
@@ -701,10 +743,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
 
   it("does not send after a crash that happened before the send", async () => {
     const shown = await ready();
-    await clientA.baseContestEvent.update({
-      where: { id: eventId },
-      data: { resultsContent: shown.content, resultsClaimToken: "crashed", resultsClaimedAt: clock, resultsAttemptedAt: clock },
-    });
+    await crashedAfterClaim(shown.content);
     later();
     await expectCode(publish(shown.digest), "RESULTS_UNCONFIRMED");
     expect(discord.messages).toEqual([]);
@@ -727,7 +766,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     await expectCode(reconcile("adopt", "100000000000000003"), "RESULTS_UNCONFIRMED");
     discord.readFails = false;
     expect((await reconcile("adopt", "100000000000000003")).outcome).toBe("published");
-    expect((await reconcile("discard")).outcome).toBe("already-published");
+    expect((await discard()).outcome).toBe("already-published");
     expect((await stored()).resultsMessageId).toBe("100000000000000003");
   });
 
@@ -737,7 +776,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     const stalled = publish(shown.digest);
     await gate.entered;
     later();
-    await reconcile("discard", undefined, clientB);
+    await discard(clientB);
     await publish(shown.digest, clientB);
     gate.release();
     expect((await stalled).outcome).toBe("already-published");
@@ -753,7 +792,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     await expectCode(publish(shown.digest), "RESULTS_UNCONFIRMED");
     later();
     discord.channelDeleted = true;
-    await reconcile("discard");
+    await discard();
     discord.channelDeleted = false;
     const moved = await preview({ channelId: "new-results" });
     if (moved.state !== "ready") throw new Error(moved.state);
@@ -794,7 +833,7 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     expect((await audits().getEntryAudit({ guildId: GUILD, sequence: 1 })).violations.map((v) => v.number)).toEqual([1, 2, 3, 4, 5, 6]);
     await expectCode(audits().addViolation({ ...target(1), guildId: OTHER_GUILD, rule: "x", explanation: "y" }), "EVENT_NOT_FOUND");
     await expectCode(audits().getOverview({ guildId: OTHER_GUILD, contestName: "Winter" }), "EVENT_NOT_FOUND");
-    await expectCode(results().reconcile({ guildId: OTHER_GUILD, contestName: "Winter", action: "discard" }), "EVENT_NOT_FOUND");
+    await expectCode(results().reconcile({ guildId: OTHER_GUILD, contestName: "Winter", action: "discard", confirm: true, actorUserId: "x" }), "EVENT_NOT_FOUND");
   });
 
   it("blocks results until every eligible entry is audited and synchronized", async () => {
@@ -854,6 +893,134 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     expect((await order(2, 3)).places).toEqual([{ sequence: 2, rank: 3 }, { sequence: 3, rank: 4 }]);
     await audit(5, 1);
     expect(await clientA.baseContestEntry.count({ where: { eventId, tiebreakOrder: { not: null } } })).toBe(0);
+  });
+
+  it("requires confirmation to discard when the search was incomplete, and keeps the attempt", async () => {
+    const shown = await ready();
+    discord.next = "dropped";
+    await expectCode(publish(shown.digest), "RESULTS_UNCONFIRMED");
+    later();
+    discord.searchFails = true;
+    expect(await reconcile("discard")).toMatchObject({ outcome: "needs-confirmation", search: "incomplete" });
+    expect((await stored()).resultsContent).toBe(shown.content);
+    expect((await discard()).outcome).toBe("discarded");
+    expect(await attempts()).toMatchObject([{
+      status: "DISCARDED", content: shown.content, channelId: "results", discardedByDiscordUserId: "org", discardSearch: "incomplete",
+    }]);
+  });
+
+  it("ignores a late response after a discard when an audit has since changed the result", async () => {
+    const { shown, stalled, release } = await stalledThenDiscarded();
+    await audit(3, 1);
+    release();
+    await expectCode(stalled, "RESULTS_CHANGED");
+    expect(await stored()).toMatchObject({ resultsContent: null, resultsMessageId: null, resultsPublishedAt: null });
+    await expectCode(reconcile("adopt", "200000000000000001"), "RESULTS_CHANGED");
+    // Only the two clean one-point entries are still tied.
+    await order(4, 1);
+    const next = await preview({});
+    if (next.state !== "ready") throw new Error(next.state);
+    expect(next.content).not.toBe(shown.content);
+    expect(next.late).toEqual([{ channelId: "results", messageId: "200000000000000001" }]);
+    await publish(next.digest);
+    expect(discord.messages.map((m) => m.content)).toEqual([next.content]);
+  });
+
+  it("ignores a late response after a discard when the channel has since changed", async () => {
+    const { stalled, release } = await stalledThenDiscarded();
+    const moved = await preview({ channelId: "new-results" });
+    if (moved.state !== "ready") throw new Error(moved.state);
+    release();
+    await expectCode(stalled, "RESULTS_CHANGED");
+    expect((await stored()).resultsMessageId).toBeNull();
+    await publish(moved.digest);
+    expect(discord.messages.map((m) => m.channelId)).toEqual(["new-results"]);
+    expect((await stored()).resultsChannelId).toBe("new-results");
+  });
+
+  it("lets a newer pending attempt keep its own identity against an older late response", async () => {
+    const { shown, stalled, release } = await stalledThenDiscarded();
+    discord.next = "dropped";
+    await expectCode(publish(shown.digest), "RESULTS_UNCONFIRMED");
+    release();
+    await expectCode(stalled, "RESULTS_CHANGED");
+    expect(await stored()).toMatchObject({ resultsMessageId: null, resultsContent: shown.content });
+    expect((await attempts()).map((a) => a.status)).toEqual(["DISCARDED", "SENDING"]);
+  });
+
+  it("can adopt a late post of a discarded attempt only while it is still exactly current", async () => {
+    const { stalled, release } = await stalledThenDiscarded();
+    release();
+    await expectCode(stalled, "RESULTS_CHANGED");
+    expect((await reconcile("adopt", "200000000000000001")).outcome).toBe("published");
+    expect((await stored()).resultsMessageId).toBe("200000000000000001");
+    expect(discord.messages).toHaveLength(1);
+  });
+
+  it("sends nothing for an attempt discarded before its send", async () => {
+    const shown = await ready();
+    const gate = discord.holdCheck();
+    const stalled = publish(shown.digest);
+    stalled.catch(() => undefined);
+    await gate.entered;
+    later();
+    await discard(clientB);
+    gate.release();
+    await expectCode(stalled, "RESULTS_CHANGED");
+    expect(discord.messages).toEqual([]);
+  });
+
+  /** A delivered but unrecorded post: the search fails, so only a named adopt can find it. */
+  const unrecorded = async () => {
+    const shown = await ready();
+    discord.searchFails = true;
+    discord.next = "lost";
+    await expectCode(publish(shown.digest), "RESULTS_UNCONFIRMED");
+    later();
+    return { shown, messageId: discord.messages[0].id };
+  };
+
+  it("does not let an adopt that lost to a discard record anything", async () => {
+    const { messageId } = await unrecorded();
+    const gate = discord.holdVerify();
+    const adopting = reconcile("adopt", messageId);
+    adopting.catch(() => undefined);
+    await gate.entered;
+    expect((await discard(clientB)).outcome).toBe("discarded");
+    gate.release();
+    await expectCode(adopting, "RESULTS_CHANGED");
+    expect(await stored()).toMatchObject({ resultsMessageId: null, resultsContent: null });
+    expect((await attempts())[0]).toMatchObject({ status: "DISCARDED", messageId });
+  });
+
+  it("settles concurrent adopt and discard one way, with matching history", async () => {
+    const { messageId } = await unrecorded();
+    await Promise.allSettled([reconcile("adopt", messageId), discard(clientB), reconcile("adopt", messageId, clientB), discard()]);
+    const event = await stored();
+    const [attempt] = await attempts();
+    if (event.resultsMessageId) {
+      expect(event).toMatchObject({ resultsMessageId: messageId });
+      expect(attempt.status).toBe("PUBLISHED");
+    } else {
+      expect(event.resultsContent).toBeNull();
+      expect(attempt.status).toBe("DISCARDED");
+    }
+    expect(discord.messages).toHaveLength(1);
+  });
+
+  it("refuses a judge's own entry for add, remove and complete", async () => {
+    await open();
+    clock = SUBMIT_END;
+    await audits().addViolation({ ...target(1), rule: "R", explanation: "seen" });
+    const own = { ...target(1), judgeUserId: "owner1" };
+    await expectCode(audits().addViolation({ ...own, rule: "Other", explanation: "x" }), "SELF_AUDIT");
+    await expectCode(audits().removeViolation({ ...own, number: 1 }), "SELF_AUDIT");
+    await expectCode(audits().completeAudit({ ...own, errors: 1 }), "SELF_AUDIT");
+    const seen = await audits().getEntryAudit({ guildId: GUILD, sequence: 1 });
+    expect(seen).toMatchObject({ errors: null, violations: [{ rule: "R" }] });
+    // The same judge may still review someone else's entry.
+    expect((await audits().completeAudit({ ...own, sequence: 2, errors: 0 })).errors).toBe(0);
+    expect((await audits().completeAudit({ ...target(1), errors: 1 })).errors).toBe(1);
   });
 
   it("needs a channel and votes, and ignores other guilds", async () => {

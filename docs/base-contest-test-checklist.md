@@ -48,6 +48,7 @@ Prepare a forum, a results text channel, an eligible role, and a contest with a 
 
 - [ ] Before the deadline `audit` is refused; after it, a finding records the rule, explanation and judge.
 - [ ] A clean entry needs `complete errors:0`; a wrong count is refused.
+- [ ] A judge is refused `add`, `remove` and `complete` on their own entry; another judge can.
 - [ ] With one entry unaudited, or one post out of date, `publish` names it and shows no button.
 - [ ] Give entries 0, 1, 2, 3 and 4 errors: the preview shows raw votes, errors and adjusted score; four errors is disqualified.
 - [ ] Equal adjusted scores rank the fewer-error entry first.
@@ -67,7 +68,7 @@ Prepare a forum, a results text channel, an eligible role, and a contest with a 
 These need a forced failure (stop the test bot while it posts). Run only if the operator can do that safely.
 
 - [ ] Restarted after a post landed: previewing and pressing **Look for the post** records it without a second message.
-- [ ] Restarted before it landed: nothing is sent; after two minutes `reconcile action:discard` allows a new publish.
+- [ ] Restarted before it landed: nothing is sent; after two minutes `reconcile action:discard` reports the search and changes nothing; with `confirm:True` it allows a new publish.
 - [ ] `reconcile action:adopt` rejects another message and accepts the bot's results link.
 
 ### Backup

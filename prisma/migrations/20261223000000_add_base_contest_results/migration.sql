@@ -41,3 +41,26 @@ CREATE UNIQUE INDEX "BaseContestViolation_entryId_number_key" ON "BaseContestVio
 
 -- AddForeignKey
 ALTER TABLE "BaseContestViolation" ADD CONSTRAINT "BaseContestViolation_entryId_fkey" FOREIGN KEY ("entryId") REFERENCES "BaseContestEntry"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- CreateTable: publish attempts survive a discard so a late or missing post can be recovered.
+CREATE TABLE "BaseContestResultsAttempt" (
+    "id" TEXT NOT NULL,
+    "eventId" TEXT NOT NULL,
+    "channelId" TEXT NOT NULL,
+    "content" TEXT NOT NULL,
+    "startedAt" TIMESTAMP(3) NOT NULL,
+    "startedByDiscordUserId" TEXT NOT NULL,
+    "status" TEXT NOT NULL DEFAULT 'SENDING',
+    "messageId" TEXT,
+    "discardedAt" TIMESTAMP(3),
+    "discardedByDiscordUserId" TEXT,
+    "discardSearch" TEXT,
+
+    CONSTRAINT "BaseContestResultsAttempt_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateIndex
+CREATE INDEX "BaseContestResultsAttempt_eventId_idx" ON "BaseContestResultsAttempt"("eventId");
+
+-- AddForeignKey
+ALTER TABLE "BaseContestResultsAttempt" ADD CONSTRAINT "BaseContestResultsAttempt_eventId_fkey" FOREIGN KEY ("eventId") REFERENCES "BaseContestEvent"("id") ON DELETE CASCADE ON UPDATE CASCADE;

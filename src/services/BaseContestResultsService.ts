@@ -50,6 +50,8 @@ export type ResultsPreview =
     digest: string;
     /** Private to organizers: raw votes, errors and adjusted score of every entry. */
     standings: string;
+    /** Posts from discarded attempts that did reach Discord. */
+    late: Array<{ channelId: string; messageId: string }>;
   };
 
 export type ExportedEntry = {
@@ -85,6 +87,9 @@ type ResultEntry = Pick<
   BaseContestEntry,
   "id" | "sequence" | "title" | "townHall" | "threadId" | "ownerDiscordUserId" | "tiebreakOrder"
 > & { votes: number; errors: number | null };
+
+/** The exact thing one sender committed: a response is accepted only while all of it is still current. */
+type Attempt = { id: string; eventId: string; channelId: string; content: string };
 
 /** One embed description; a longer table is cut and says how many lines are missing. */
 const STANDINGS_LIMIT = 3500;
@@ -269,6 +274,16 @@ export class BaseContestResultsService {
         this.assertNotInFlight(event);
         return { event, step: "find" as const };
       }
+      await tx.baseContestResultsAttempt.create({
+        data: {
+          id: token,
+          eventId: event.id,
+          channelId: event.resultsChannelId!,
+          content: preview.content,
+          startedAt: this.now(),
+          startedByDiscordUserId: input.actorUserId,
+        },
+      });
       const claimed = await tx.baseContestEvent.update({
         where: { id: event.id },
         data: {
@@ -286,39 +301,46 @@ export class BaseContestResultsService {
     const { event } = claim;
     const channelId = event.resultsChannelId!;
     const content = event.resultsContent!;
+    // Set together with the content; a resumed search speaks only for this attempt.
+    const attempt: Attempt = { id: event.resultsClaimToken!, eventId: event.id, channelId, content };
     const search = () => this.gateway.findResults({ channelId, content, since: event.resultsAttemptedAt! });
     const unconfirmed = () => new BaseContestError(
       "RESULTS_UNCONFIRMED",
-      `The post is unconfirmed and will not be sent again automatically. Check <#${channelId}>. If the message is there, run \`/base-contest reconcile action:adopt message:<link>\`; if it is not, run \`/base-contest reconcile action:discard\` and publish again.`,
+      `The post is unconfirmed and will not be sent again automatically. Check <#${channelId}>. If the message is there, run \`/base-contest reconcile action:adopt message:<link>\`; if it is not, run \`/base-contest reconcile action:discard\`.`,
     );
     if (claim.step === "find") {
       const found = await search().catch(() => null);
       if (!found) throw unconfirmed();
-      return this.recordPublished(event, content, found.messageId);
+      return this.recordPublished(attempt, found.messageId);
     }
     const problem = await this.gateway.checkResultsChannel(input.guildId, channelId);
     if (problem) {
-      await this.discardAttempt(event.id, token);
+      await this.releaseRefused(event.id, token);
       throw new BaseContestError("RESULTS_CHANNEL", problem);
+    }
+    // An organizer may have discarded this attempt while it stalled; then it must not send at all.
+    const current = await this.prisma.baseContestEvent.findUniqueOrThrow({ where: { id: event.id } });
+    if (current.resultsClaimToken !== attempt.id) {
+      throw new BaseContestError("RESULTS_CHANGED", "That publish attempt was discarded. Run the preview again.");
     }
     let sent: { messageId: string };
     try {
       sent = await this.gateway.sendResults({ channelId, content, nonce: `bc-${shortHash(`${event.id}\n${content}`)}` });
     } catch (error) {
       if (error instanceof ResultsNotSentError) {
-        await this.discardAttempt(event.id, token);
+        await this.releaseRefused(event.id, token);
         throw new BaseContestError("RESULTS_CHANNEL", "Discord refused the results post. Check the channel permissions and preview again.");
       }
       const found = await search().catch(() => null);
       if (!found) throw unconfirmed();
       sent = found;
     }
-    return this.recordPublished(event, content, sent.messageId);
+    return this.recordPublished(attempt, sent.messageId);
   }
 
   /**
-   * Purpose: the organizer's decision on an unconfirmed attempt. `adopt` records a verified existing message;
-   * `discard` states that none exists and returns to the preview. Neither sends anything.
+   * Purpose: the organizer's decision on an unconfirmed attempt. `adopt` records a verified existing message.
+   * `discard` needs `confirm`, because not finding a post is never proof that none will appear. Neither sends.
    */
   async reconcile(input: {
     guildId: string;
@@ -326,38 +348,111 @@ export class BaseContestResultsService {
     action: "adopt" | "discard";
     /** For `adopt`: the message id or link. */
     message?: string | null;
-  }): Promise<{ event: BaseContestEvent; outcome: "published" | "already-published" | "discarded" }> {
+    /** For `discard`: the organizer checked the channel and states that there is no post. */
+    confirm?: boolean;
+    actorUserId: string;
+  }): Promise<
+    | { event: BaseContestEvent; outcome: "published" | "already-published" | "discarded" }
+    | { event: BaseContestEvent; outcome: "needs-confirmation"; search: "none" | "incomplete" }
+  > {
     const { id } = await this.resolveResultsEvent(input.guildId, input.contestName);
-    const event = await this.prisma.$transaction(async (tx) => {
+    const { event, attempt } = await this.prisma.$transaction(async (tx) => {
       const locked = await this.lockClosed(tx, input.guildId, id);
-      if (!locked.resultsPublishedAt) {
-        if (!locked.resultsContent) {
-          throw new BaseContestError("RESULTS_CHANGED", "There is no unconfirmed publish to reconcile.");
-        }
+      if (locked.resultsPublishedAt) return { event: locked, attempt: null };
+      if (locked.resultsContent) {
         this.assertNotInFlight(locked);
+        return {
+          event: locked,
+          attempt: {
+            id: locked.resultsClaimToken!, eventId: locked.id,
+            channelId: locked.resultsChannelId!, content: locked.resultsContent,
+          } satisfies Attempt,
+        };
       }
-      return locked;
+      return { event: locked, attempt: null };
     });
     if (event.resultsPublishedAt) return { event, outcome: "already-published" };
-    const channelId = event.resultsChannelId!;
-    const content = event.resultsContent!;
-    if (input.action === "adopt") {
-      const messageId = this.parseMessage(input.message, event);
-      let verified: boolean;
-      try {
-        verified = await this.gateway.verifyResults({ channelId, messageId, content });
-      } catch {
-        throw new BaseContestError("RESULTS_UNCONFIRMED", "That message could not be read. Check the bot's access and try again.");
-      }
-      if (!verified) {
-        throw new BaseContestError("RESULTS_UNCONFIRMED", "That is not this contest's results message from this bot.");
-      }
-      return this.recordPublished(event, content, messageId);
+    if (input.action === "adopt") return this.adopt(event, attempt, input.message);
+    if (!attempt) throw new BaseContestError("RESULTS_CHANGED", "There is no unconfirmed publish to discard.");
+
+    let search: "none" | "incomplete" = "none";
+    try {
+      const found = await this.gateway.findResults({
+        channelId: attempt.channelId, content: attempt.content, since: event.resultsAttemptedAt!,
+      });
+      if (found) return this.recordPublished(attempt, found.messageId);
+    } catch {
+      search = "incomplete";
     }
-    const found = await this.gateway.findResults({ channelId, content, since: event.resultsAttemptedAt! }).catch(() => null);
-    if (found) return this.recordPublished(event, content, found.messageId);
-    await this.discardAttempt(event.id, event.resultsClaimToken!);
-    return { event, outcome: "discarded" };
+    if (!input.confirm) return { event, outcome: "needs-confirmation", search };
+    const discarded = await this.clearAttempt(attempt.eventId, attempt.id, {
+      status: "DISCARDED",
+      discardedAt: this.now(),
+      discardedByDiscordUserId: input.actorUserId,
+      discardSearch: search,
+    });
+    if (discarded) return { event, outcome: "discarded" };
+    // Another organizer settled this attempt first.
+    const current = await this.prisma.baseContestEvent.findUniqueOrThrow({ where: { id: event.id } });
+    if (current.resultsPublishedAt) return { event: current, outcome: "already-published" };
+    throw new BaseContestError("RESULTS_CHANGED", "That attempt was already settled. Run the preview again.");
+  }
+
+  /**
+   * Purpose: record a message the organizer names. It belongs to the pending attempt or, after a discard, to an
+   * attempt whose content and channel are exactly what would be published now.
+   */
+  private async adopt(event: BaseContestEvent, pending: Attempt | null, message: string | null | undefined): Promise<{
+    event: BaseContestEvent;
+    outcome: "published" | "already-published";
+  }> {
+    let attempt = pending;
+    let reviveFrom: Date | null = null;
+    if (!attempt) {
+      const preview = await this.prisma.$transaction(async (tx) =>
+        this.describe(tx, await this.lockClosed(tx, event.guildId, event.id)));
+      const discarded = preview.state === "ready"
+        ? await this.prisma.baseContestResultsAttempt.findFirst({
+          where: { eventId: event.id, status: "DISCARDED", content: preview.content, channelId: event.resultsChannelId! },
+          orderBy: { startedAt: "desc" },
+        })
+        : null;
+      if (!discarded) {
+        throw new BaseContestError(
+          "RESULTS_CHANGED",
+          "No publish attempt matches the current results and channel. A post of an older attempt is out of date; delete it.",
+        );
+      }
+      attempt = discarded;
+      reviveFrom = discarded.startedAt;
+    }
+    const messageId = this.parseMessage(message, event.guildId, attempt.channelId);
+    let verified: boolean;
+    try {
+      verified = await this.gateway.verifyResults({ channelId: attempt.channelId, messageId, content: attempt.content });
+    } catch {
+      throw new BaseContestError("RESULTS_UNCONFIRMED", "That message could not be read. Check the bot's access and try again.");
+    }
+    if (!verified) {
+      throw new BaseContestError("RESULTS_UNCONFIRMED", "That is not this contest's results message from this bot.");
+    }
+    if (reviveFrom) await this.reviveAttempt(event.guildId, attempt, reviveFrom);
+    return this.recordPublished(attempt, messageId);
+  }
+
+  /** Purpose: make a discarded attempt current again, only while it still says exactly what would be published. */
+  private async reviveAttempt(guildId: string, attempt: Attempt, startedAt: Date): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const locked = await this.lockClosed(tx, guildId, attempt.eventId);
+      const preview = locked.resultsContent || locked.resultsPublishedAt ? null : await this.describe(tx, locked);
+      if (preview?.state !== "ready" || preview.content !== attempt.content || locked.resultsChannelId !== attempt.channelId) {
+        throw new BaseContestError("RESULTS_CHANGED", "The results changed while reconciling. Run the preview again.");
+      }
+      await tx.baseContestEvent.update({
+        where: { id: locked.id },
+        data: { resultsContent: attempt.content, resultsClaimToken: attempt.id, resultsAttemptedAt: startedAt },
+      });
+    });
   }
 
   /** Purpose: while the sending claim is fresh, the send may still be running. */
@@ -367,10 +462,10 @@ export class BaseContestResultsService {
     }
   }
 
-  private parseMessage(input: string | null | undefined, event: BaseContestEvent): string {
+  private parseMessage(input: string | null | undefined, guildId: string, channelId: string): string {
     const text = input?.trim() ?? "";
     const link = /^https:\/\/(?:\w+\.)?discord\.com\/channels\/(\d+)\/(\d+)\/(\d+)$/.exec(text);
-    if (link && link[1] === event.guildId && link[2] === event.resultsChannelId) return link[3];
+    if (link && link[1] === guildId && link[2] === channelId) return link[3];
     if (/^\d{17,20}$/.test(text)) return text;
     throw new BaseContestError("RESULTS_UNCONFIRMED", "Pass `message` as the id or link of the post in the results channel.");
   }
@@ -412,34 +507,88 @@ export class BaseContestResultsService {
     return { event, page, pages: Math.max(1, pages.length), totalEntries: entries.length, entries: exported, files };
   }
 
-  /** Purpose: first confirmed message wins; a later duplicate from a stalled sender is removed. */
-  private async recordPublished(event: BaseContestEvent, content: string, messageId: string): Promise<{
+  /**
+   * Purpose: the only writer of a published result. The response must belong to the current attempt with its exact
+   * content and channel; anything else is remembered as a stray and changes nothing about the result.
+   */
+  private async recordPublished(attempt: Attempt, messageId: string): Promise<{
     event: BaseContestEvent;
     outcome: "published" | "already-published";
   }> {
-    const recorded = await this.prisma.baseContestEvent.updateMany({
-      // A sender from a discarded attempt must not be recorded over a newer attempt's content.
-      where: { id: event.id, resultsMessageId: null, OR: [{ resultsContent: content }, { resultsContent: null }] },
-      data: {
-        resultsContent: content,
-        resultsMessageId: messageId,
-        resultsPublishedAt: this.now(),
-        resultsClaimToken: null,
-        resultsClaimedAt: null,
-      },
+    const { event, result } = await this.prisma.$transaction(async (tx) => {
+      const locked = await lockContestEvent(tx, attempt.eventId);
+      if (locked.resultsMessageId === messageId) return { event: locked, result: "same" as const };
+      const current = !locked.resultsMessageId
+        && locked.resultsClaimToken === attempt.id
+        && locked.resultsContent === attempt.content
+        && locked.resultsChannelId === attempt.channelId;
+      await tx.baseContestResultsAttempt.update({
+        where: { id: attempt.id },
+        data: { messageId, ...(current ? { status: "PUBLISHED" } : {}) },
+      });
+      if (!current) return { event: locked, result: locked.resultsMessageId ? "duplicate" as const : "stale" as const };
+      const published = await tx.baseContestEvent.update({
+        where: { id: locked.id },
+        data: {
+          resultsMessageId: messageId,
+          resultsPublishedAt: this.now(),
+          resultsClaimToken: null,
+          resultsClaimedAt: null,
+        },
+      });
+      return { event: published, result: "recorded" as const };
     });
-    const current = await this.prisma.baseContestEvent.findUniqueOrThrow({ where: { id: event.id } });
-    if (recorded.count === 0 && current.resultsMessageId !== messageId) {
-      await this.gateway.deleteResults({ channelId: event.resultsChannelId!, messageId }).catch(() => undefined);
-      return { event: current, outcome: "already-published" };
+    if (result === "stale") {
+      // Nothing is published yet, so the post is left for the organizer to delete or adopt.
+      throw new BaseContestError(
+        "RESULTS_CHANGED",
+        `A discarded attempt was posted late: https://discord.com/channels/${event.guildId}/${attempt.channelId}/${messageId} . It was not recorded. Delete it, or adopt it if it is still current.`,
+      );
     }
-    return { event: current, outcome: "published" };
+    // Once a result is published, every other post of this contest is a duplicate and is removed.
+    if (result === "recorded" || result === "duplicate") await this.removeStrays(event);
+    return { event, outcome: result === "recorded" ? "published" : "already-published" };
   }
 
-  private async discardAttempt(eventId: string, token: string): Promise<void> {
-    await this.prisma.baseContestEvent.updateMany({
-      where: { id: eventId, resultsClaimToken: token, resultsMessageId: null },
-      data: { resultsContent: null, resultsClaimToken: null, resultsClaimedAt: null, resultsAttemptedAt: null },
+  private async removeStrays(event: BaseContestEvent): Promise<void> {
+    for (const stray of await this.readStrays(this.prisma, event)) {
+      await this.gateway.deleteResults(stray).catch(() => undefined);
+    }
+  }
+
+  /** Purpose: messages known to exist from attempts that did not publish. */
+  private async readStrays(
+    db: Prisma.TransactionClient | PrismaClient,
+    event: BaseContestEvent,
+  ): Promise<Array<{ channelId: string; messageId: string }>> {
+    const rows = await db.baseContestResultsAttempt.findMany({
+      where: { eventId: event.id, messageId: { not: null }, status: { not: "PUBLISHED" } },
+      orderBy: { startedAt: "asc" },
+    });
+    return rows
+      .filter((row) => row.messageId !== event.resultsMessageId)
+      .map((row) => ({ channelId: row.channelId, messageId: row.messageId! }));
+  }
+
+  private async releaseRefused(eventId: string, token: string): Promise<void> {
+    await this.clearAttempt(eventId, token, { status: "REFUSED" });
+  }
+
+  /** Purpose: end one attempt, and only that one; false when it is no longer the pending attempt. */
+  private async clearAttempt(
+    eventId: string,
+    token: string,
+    record: Prisma.BaseContestResultsAttemptUpdateInput,
+  ): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockContestEvent(tx, eventId);
+      const cleared = await tx.baseContestEvent.updateMany({
+        where: { id: eventId, resultsClaimToken: token, resultsMessageId: null },
+        data: { resultsContent: null, resultsClaimToken: null, resultsClaimedAt: null, resultsAttemptedAt: null },
+      });
+      if (cleared.count === 0) return false;
+      await tx.baseContestResultsAttempt.update({ where: { id: token }, data: record });
+      return true;
     });
   }
 
@@ -450,8 +599,9 @@ export class BaseContestResultsService {
     const entries = await this.readEntries(tx, event.id);
     const ranked = rankContestEntries(entries);
     const standings = renderStandings(ranked);
+    const late = await this.readStrays(tx, event);
     const ready = (state: "ready" | "pending", content: string): ResultsPreview =>
-      ({ state, event, content, standings, digest: resultsDigest(event.resultsChannelId!, content, standings) });
+      ({ state, event, content, standings, late, digest: resultsDigest(event.resultsChannelId!, content, standings) });
     // A committed message is already frozen; a later thread problem cannot change what it says.
     if (event.resultsContent) return ready("pending", event.resultsContent);
 

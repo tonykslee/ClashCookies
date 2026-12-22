@@ -161,6 +161,10 @@ export class BaseContestAuditService {
         throw new BaseContestError("RESULTS_LOCKED", "Results are published or being published; audits are final.");
       }
       const entry = await this.readEntry(tx, locked.id, input.sequence);
+      // Adding, removing and completing all change the score, so no judge does any of them for their own entry.
+      if (entry.ownerDiscordUserId === input.judgeUserId) {
+        throw new BaseContestError("SELF_AUDIT", "You cannot audit your own entry. Another judge must review it.");
+      }
       // The forum post is what the judge reads, so it must show the accepted revision.
       if (entry.status !== "PUBLISHED" || entry.syncedVersion < entry.version) {
         throw new BaseContestError(

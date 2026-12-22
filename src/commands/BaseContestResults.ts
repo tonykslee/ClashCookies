@@ -65,6 +65,7 @@ export function RESULTS_SUBCOMMAND_OPTIONS<T extends object>(option: T) {
           choices: [{ name: "adopt", value: "adopt" }, { name: "discard", value: "discard" }],
         },
         { name: "message", description: "For adopt: link or id of the posted results", type: ApplicationCommandOptionType.String, required: false },
+        { name: "confirm", description: "For discard: you checked the channel and there is no post", type: ApplicationCommandOptionType.Boolean, required: false },
         option,
       ],
     },
@@ -121,6 +122,9 @@ export function renderResultsPreview(preview: ResultsPreview) {
       "If it is not there, use `/base-contest reconcile action:discard`, then publish again.",
     ]
     : [`Preview only. Publishing posts the first box once in <#${preview.event.resultsChannelId}> and cannot be edited here. The second box stays private.`];
+  for (const post of preview.late.slice(0, 3)) {
+    notes.push(`⚠️ A discarded attempt was posted late: https://discord.com/channels/${preview.event.guildId}/${post.channelId}/${post.messageId} - delete it, or adopt it if it is still current.`);
+  }
   return {
     content: notes.join("\n"),
     // The message itself is shown as an embed so it keeps its full length beside the notes.
@@ -191,18 +195,25 @@ export async function runResultsSubcommand(
     return;
   }
   if (sub === "reconcile") {
-    const { event, outcome } = await service.reconcile({
+    const result = await service.reconcile({
       guildId,
       contestName,
       action: interaction.options.getString("action", true) === "adopt" ? "adopt" : "discard",
       message: interaction.options.getString("message", false),
+      confirm: interaction.options.getBoolean("confirm", false) ?? false,
+      actorUserId: interaction.user.id,
     });
-    await interaction.editReply({
-      content: outcome === "discarded"
-        ? "Discarded the unconfirmed attempt. Run `/base-contest publish` to preview and publish again."
-        : `${outcome === "published" ? "Recorded as published" : "Already published"}: ${messageLink(event)}`,
-      allowedMentions: NO_MENTIONS,
-    });
+    const content = result.outcome === "needs-confirmation"
+      ? [
+        result.search === "incomplete"
+          ? "⚠️ The channel could not be searched completely, so the post may exist."
+          : "No matching post was found. A delayed post can still appear.",
+        `Nothing changed. Check <#${result.event.resultsChannelId}> yourself. To discard the attempt, run \`/base-contest reconcile action:discard confirm:True\`.`,
+      ].join("\n")
+      : result.outcome === "discarded"
+        ? "Discarded the unconfirmed attempt; it is kept in the history. Run `/base-contest publish` to preview and publish again."
+        : `${result.outcome === "published" ? "Recorded as published" : "Already published"}: ${messageLink(result.event)}`;
+    await interaction.editReply({ content, allowedMentions: NO_MENTIONS });
     return;
   }
   await interaction.editReply(renderExport(
