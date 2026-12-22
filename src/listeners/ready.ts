@@ -732,6 +732,7 @@ export default (client: Client, cocService: CoCService): void => {
         playerTag: string;
         clanTag: string | null;
         townHall: number | null;
+        observedAt: Date;
       }>;
       observedFwaClans: Array<{
         clanTag: string;
@@ -847,7 +848,7 @@ export default (client: Client, cocService: CoCService): void => {
       const failedTrackedClanTags: string[] = [];
       const observedPlayerCurrentByTag = new Map<
         string,
-        { clanTag: string | null; townHall: number | null }
+        { clanTag: string | null; townHall: number | null; observedAt: Date }
       >();
       const observedFwaClans: Array<{
         clanTag: string;
@@ -893,6 +894,7 @@ export default (client: Client, cocService: CoCService): void => {
               townHall: Number.isFinite(Number(entry?.townHall))
                 ? Math.trunc(Number(entry?.townHall))
                 : null,
+              observedAt: entry.observedAt,
             });
           }
           observedFwaClans.push({
@@ -947,6 +949,7 @@ export default (client: Client, cocService: CoCService): void => {
             playerTag,
             clanTag: value.clanTag,
             townHall: value.townHall,
+            observedAt: value.observedAt,
           }),
         ),
         observedFwaClans,

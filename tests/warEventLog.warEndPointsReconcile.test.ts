@@ -2201,6 +2201,9 @@ describe("War outage recovery reconciliation", () => {
     subOverrides: Partial<Record<string, unknown>>;
     snapshots: Array<{ war: Record<string, unknown> | null; observation: { kind: "success" } | { kind: "failure"; statusCode: number | null } }>;
     warEventStore?: WarEventFixture;
+    rejectShiftedFinalizationOnce?: boolean;
+    refreshSubscriptionFromStore?: boolean;
+    missingCurrentWarSnapshotOnce?: boolean;
   }): {
     service: WarEventLogService;
     sub: Record<string, unknown>;
@@ -2220,17 +2223,37 @@ describe("War outage recovery reconciliation", () => {
     const currentWarStore = createCurrentWarStore(
       makeCurrentWarStateFromSubscription(sub),
     );
-    const queryRawSpy = vi.spyOn(prisma, "$queryRaw").mockResolvedValue([sub] as any);
-    vi.spyOn(prisma.currentWar, "findUnique").mockImplementation(
-      currentWarStore.findUnique,
-    );
+    const queryRawSpy = vi
+      .spyOn(prisma, "$queryRaw")
+      .mockImplementation(async () =>
+        [input.refreshSubscriptionFromStore ? currentWarStore.state : sub] as any,
+      );
+    let missingCurrentWarSnapshotOnce = input.missingCurrentWarSnapshotOnce ?? false;
+    vi.spyOn(prisma.currentWar, "findUnique").mockImplementation(async (args?: { where?: any }) => {
+      if (missingCurrentWarSnapshotOnce) {
+        missingCurrentWarSnapshotOnce = false;
+        return null as any;
+      }
+      return currentWarStore.findUnique(args);
+    });
     vi.spyOn(prisma.currentWar, "findFirst").mockImplementation(
       currentWarStore.findFirst,
     );
     vi.spyOn(prisma.warAttacks, "findFirst").mockResolvedValue(null as any);
     const updateSpy = vi
       .spyOn(prisma.currentWar, "updateMany")
-      .mockImplementation(currentWarStore.updateMany);
+      .mockImplementation(async (args?: { where?: any; data?: any }) => {
+        if (
+          input.rejectShiftedFinalizationOnce &&
+          args?.data?.startTime?.getTime?.() ===
+            new Date("2026-03-12T02:00:00.000Z").getTime() &&
+          args?.data?.fwaPoints !== undefined
+        ) {
+          input.rejectShiftedFinalizationOnce = false;
+          return { count: 0 };
+        }
+        return currentWarStore.updateMany(args);
+      });
     vi.spyOn(prisma.currentWar, "update").mockImplementation(
       currentWarStore.update,
     );
@@ -2314,7 +2337,7 @@ describe("War outage recovery reconciliation", () => {
     return deleteSpy;
   }
 
-  it("suppresses prep-day outage recovery identity shifts and updates active row in place", async () => {
+  it("preserves prep-day outage recovery war identity while applying timestamp shifts in place", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-03-11T08:00:00.000Z"));
     const shiftedWar = {
@@ -2337,6 +2360,7 @@ describe("War outage recovery reconciliation", () => {
       { war: null, observation: { kind: "failure" as const, statusCode: 503 } },
       { war: null, observation: { kind: "failure" as const, statusCode: 500 } },
       { war: shiftedWar, observation: { kind: "success" as const } },
+      { war: shiftedWar, observation: { kind: "success" as const } },
     ];
     const { service, sub, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
       buildOutageRecoveryService({
@@ -2345,11 +2369,13 @@ describe("War outage recovery reconciliation", () => {
           warId: 1001,
           syncNumber: 11,
           syncNum: 11,
+          opponentTag: "#0PP123",
           startTime: new Date("2026-03-12T00:00:00.000Z"),
           endTime: new Date("2026-03-13T00:00:00.000Z"),
           prepStartTime: new Date("2026-03-11T00:00:00.000Z"),
         },
         snapshots,
+        refreshSubscriptionFromStore: true,
       });
 
     await (service as any).processSubscription("guild-1", "#AAA111", {
@@ -2364,16 +2390,31 @@ describe("War outage recovery reconciliation", () => {
       previousSync: 12,
       activeSync: 11,
     });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 13,
+      activeSync: 11,
+    });
 
     expect(dispatchSpy).not.toHaveBeenCalled();
     expect(allocateSpy).not.toHaveBeenCalled();
     expect(
       ensureSpy.mock.calls.some((call) => call?.[0]?.preserveExistingWarId === true),
     ).toBe(true);
-    // Failed cycles write nothing, and finalization rejects the shifted start.
-    expect(updateSpy).not.toHaveBeenCalled();
+    // Failed cycles write nothing; positive same-war recovery applies the
+    // shifted timestamps while retaining its physical war id and sync.
+    expect(updateSpy).toHaveBeenCalled();
+    expect(
+      updateSpy.mock.calls.some(
+        (call) =>
+          call[0]?.data?.startTime?.toISOString() === "2026-03-12T02:00:00.000Z" &&
+          call[0]?.data?.endTime?.toISOString() === "2026-03-13T02:00:00.000Z" &&
+          call[0]?.data?.warId === 1001 &&
+          call[0]?.data?.syncNumber === 11,
+      ),
+    ).toBe(true);
     expect(sub.warId).toBe(1001);
-    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T00:00:00.000Z");
+    expect(sub.syncNumber).toBe(11);
+    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T02:00:00.000Z");
   });
 
   it("suppresses battle-day outage recovery identity shifts without duplicate battle_day emit", async () => {
@@ -2430,6 +2471,212 @@ describe("War outage recovery reconciliation", () => {
       ensureSpy.mock.calls.some((call) => call?.[0]?.preserveExistingWarId === true),
     ).toBe(true);
     expect(sub.warId).toBe(1001);
+  });
+
+  it.each([
+    { caseName: "missing observed opponent", persistedOpponentTag: "#OPP123", observedOpponentTag: null },
+    { caseName: "missing persisted opponent", persistedOpponentTag: null, observedOpponentTag: "#OPP123" },
+  ])("leaves shifts with $caseName unresolved", async (input) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-11T08:00:00.000Z"));
+    const shiftedWar = {
+      state: "preparation",
+      clan: { tag: "#AAA111", name: "Alpha", stars: 0, attacks: 0, destructionPercentage: 0 },
+      opponent: {
+        ...(input.observedOpponentTag ? { tag: input.observedOpponentTag } : {}),
+        name: "Unknown",
+        stars: 0,
+        attacks: 0,
+        destructionPercentage: 0,
+      },
+      preparationStartTime: "20260311T020000.000Z",
+      startTime: "20260312T020000.000Z",
+      endTime: "20260313T020000.000Z",
+      teamSize: 50,
+      attacksPerMember: 2,
+    };
+    const { service, sub, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
+      buildOutageRecoveryService({
+        subOverrides: {
+          state: "preparation",
+          warId: 1001,
+          syncNumber: 11,
+          syncNum: 11,
+          opponentTag: input.persistedOpponentTag,
+          startTime: new Date("2026-03-12T00:00:00.000Z"),
+          endTime: new Date("2026-03-13T00:00:00.000Z"),
+          prepStartTime: new Date("2026-03-11T00:00:00.000Z"),
+        },
+        snapshots: [
+          { war: null, observation: { kind: "failure", statusCode: 503 } },
+          { war: null, observation: { kind: "failure", statusCode: 500 } },
+          { war: shiftedWar, observation: { kind: "success" } },
+        ],
+      });
+
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 10,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 11,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 12,
+      activeSync: 11,
+    });
+
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(ensureSpy).not.toHaveBeenCalled();
+    expect(allocateSpy).not.toHaveBeenCalled();
+    expect(sub.warId).toBe(1001);
+    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T00:00:00.000Z");
+  });
+
+  it("retains outage suspicion across repeated ambiguous polls and a missing pre-finalize snapshot", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-11T08:00:00.000Z"));
+    const shiftedWar = {
+      state: "preparation",
+      clan: { tag: "#AAA111", name: "Alpha", stars: 0, attacks: 0, destructionPercentage: 0 },
+      opponent: { name: "Unknown", stars: 0, attacks: 0, destructionPercentage: 0 },
+      preparationStartTime: "20260311T020000.000Z",
+      startTime: "20260312T020000.000Z",
+      endTime: "20260313T020000.000Z",
+      teamSize: 50,
+      attacksPerMember: 2,
+    };
+    const confirmedShiftedWar = {
+      ...shiftedWar,
+      opponent: { ...shiftedWar.opponent, tag: "#OPP123", name: "Enemy" },
+    };
+    const recoveryLogs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((message?: unknown) => {
+      if (String(message).includes("outage recovery reconciled")) {
+        recoveryLogs.push(String(message));
+      }
+    });
+    const { service, sub, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
+      buildOutageRecoveryService({
+        subOverrides: {
+          state: "preparation",
+          warId: 1001,
+          syncNumber: 11,
+          syncNum: 11,
+          opponentTag: "#0PP123",
+          startTime: new Date("2026-03-12T00:00:00.000Z"),
+          endTime: new Date("2026-03-13T00:00:00.000Z"),
+          prepStartTime: new Date("2026-03-11T00:00:00.000Z"),
+        },
+        snapshots: [
+          { war: null, observation: { kind: "failure", statusCode: 503 } },
+          { war: null, observation: { kind: "failure", statusCode: 500 } },
+          { war: shiftedWar, observation: { kind: "success" } },
+          { war: shiftedWar, observation: { kind: "success" } },
+          { war: shiftedWar, observation: { kind: "success" } },
+          { war: confirmedShiftedWar, observation: { kind: "success" } },
+          { war: confirmedShiftedWar, observation: { kind: "success" } },
+        ],
+        refreshSubscriptionFromStore: true,
+        missingCurrentWarSnapshotOnce: true,
+      });
+
+    for (let poll = 0; poll < 7; poll += 1) {
+      await (service as any).processSubscription("guild-1", "#AAA111", {
+        previousSync: 10 + poll,
+        activeSync: 11,
+      });
+    }
+
+    expect(recoveryLogs).toHaveLength(2);
+    expect(recoveryLogs.every((message) => message.includes("suspected=true") && message.includes("recoveryStreak=1"))).toBe(true);
+    expect(sub.warId).toBe(1001);
+    expect(sub.syncNumber).toBe(11);
+    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T02:00:00.000Z");
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(allocateSpy).not.toHaveBeenCalled();
+    expect(ensureSpy.mock.calls.every((call) => call?.[0]?.preserveExistingWarId === true)).toBe(true);
+  });
+
+  it("retries same-war recovery after a finalization CAS refusal", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-11T08:00:00.000Z"));
+    const shiftedWar = {
+      state: "preparation",
+      clan: { tag: "#AAA111", name: "Alpha", stars: 0, attacks: 0, destructionPercentage: 0 },
+      opponent: { tag: "#OPP123", name: "Enemy", stars: 0, attacks: 0, destructionPercentage: 0 },
+      preparationStartTime: "20260311T020000.000Z",
+      startTime: "20260312T020000.000Z",
+      endTime: "20260313T020000.000Z",
+      teamSize: 50,
+      attacksPerMember: 2,
+    };
+    const recoveryLogs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((message?: unknown) => {
+      if (String(message).includes("outage recovery reconciled")) {
+        recoveryLogs.push(String(message));
+      }
+    });
+    const { service, sub, updateSpy, dispatchSpy, ensureSpy, allocateSpy } =
+      buildOutageRecoveryService({
+        subOverrides: {
+          state: "preparation",
+          warId: 1001,
+          syncNumber: 11,
+          syncNum: 11,
+          opponentTag: "#0PP123",
+          startTime: new Date("2026-03-12T00:00:00.000Z"),
+          endTime: new Date("2026-03-13T00:00:00.000Z"),
+          prepStartTime: new Date("2026-03-11T00:00:00.000Z"),
+        },
+        snapshots: [
+          { war: null, observation: { kind: "failure", statusCode: 503 } },
+          { war: null, observation: { kind: "failure", statusCode: 500 } },
+          { war: shiftedWar, observation: { kind: "success" } },
+          { war: shiftedWar, observation: { kind: "success" } },
+        ],
+        rejectShiftedFinalizationOnce: true,
+        refreshSubscriptionFromStore: true,
+      });
+    const attackDeleteSpy = vi
+      .spyOn(prisma.warAttacks, "deleteMany")
+      .mockResolvedValue({ count: 0 } as any);
+
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 10,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 11,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 12,
+      activeSync: 11,
+    });
+    await (service as any).processSubscription("guild-1", "#AAA111", {
+      previousSync: 13,
+      activeSync: 11,
+    });
+
+    const finalizationResults = await Promise.all(
+      updateSpy.mock.results.map((result) => result.value),
+    );
+    expect(finalizationResults).toContainEqual({ count: 0 });
+    expect(finalizationResults).toContainEqual({ count: 1 });
+    expect(recoveryLogs).toHaveLength(2);
+    expect(sub.warId).toBe(1001);
+    expect(sub.syncNumber).toBe(11);
+    expect((sub.startTime as Date).toISOString()).toBe("2026-03-12T02:00:00.000Z");
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    expect(allocateSpy).not.toHaveBeenCalled();
+    expect(
+      ensureSpy.mock.calls.every((call) => call?.[0]?.preserveExistingWarId === true),
+    ).toBe(true);
+    expect(attackDeleteSpy).not.toHaveBeenCalled();
   });
 
   it("skips archive recovery without matching old attack rows and continues new-war processing", async () => {
