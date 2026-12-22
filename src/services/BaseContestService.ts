@@ -31,7 +31,13 @@ export type BaseContestErrorCode =
   | "NO_CHANGES"
   | "FORUM_UNAVAILABLE"
   | "DISCORD_FAILED"
-  | "SYNC_FAILED";
+  | "SYNC_FAILED"
+  | "VOTING_NOT_CONFIGURED"
+  | "VOTING_NOT_OPEN"
+  | "VOTING_CLOSED"
+  | "INVALID_VOTING_WINDOW"
+  | "SELF_VOTE"
+  | "VOTE_LIMIT_REACHED";
 
 /** Purpose: carry a user-presentable failure reason without leaking storage or Discord internals. */
 export class BaseContestError extends Error {
@@ -148,6 +154,14 @@ function parseEntryLink(layoutLink: string): { layoutLink: string; layoutId: str
   return { layoutLink: parsed.layoutLink, layoutId: parsed.layoutId, townHall: parsed.townHall };
 }
 
+/** Purpose: serialize every write for one event; the row lock is the single owner of limits and deadlines. */
+export async function lockContestEvent(tx: Prisma.TransactionClient, eventId: string): Promise<BaseContestEvent> {
+  const rows = await tx.$queryRaw<Array<{ id: string }>>`
+    SELECT "id" FROM "BaseContestEvent" WHERE "id" = ${eventId} FOR UPDATE`;
+  if (rows.length === 0) throw new BaseContestError("EVENT_NOT_FOUND", "That contest no longer exists.");
+  return tx.baseContestEvent.findUniqueOrThrow({ where: { id: eventId } });
+}
+
 /** Purpose: own contest configuration and the submission/edit lifecycle for one FWA base-building contest. */
 export class BaseContestService {
   private readonly prisma: PrismaClient;
@@ -212,6 +226,10 @@ export class BaseContestService {
       if (this.now().getTime() >= locked.submissionDeadline.getTime()) {
         throw new BaseContestError("EVENT_LOCKED", "This contest's deadline has passed; its configuration is locked.");
       }
+      // Entries must be frozen before anyone votes on them.
+      if (locked.votingOpensAt && input.deadline.getTime() > locked.votingOpensAt.getTime()) {
+        throw new BaseContestError("INVALID_DEADLINE", "Voting opens before that deadline. Move the voting window first.");
+      }
       if (locked.forumChannelId !== input.forumChannelId && locked.entryCounter > 0) {
         throw new BaseContestError("EVENT_LOCKED", "The forum cannot change after entries exist.");
       }
@@ -232,7 +250,12 @@ export class BaseContestService {
   }
 
   /** Purpose: pick the event a member means: by name, else the guild's only event, else its only open one. */
-  async resolveEvent(guildId: string, name?: string | null): Promise<BaseContestEvent> {
+  async resolveEvent(
+    guildId: string,
+    name?: string | null,
+    /** Which contests count as "open" when no name is given and the guild has several. */
+    isOpen: (event: BaseContestEvent, nowMs: number) => boolean = (event, nowMs) => event.submissionDeadline.getTime() > nowMs,
+  ): Promise<BaseContestEvent> {
     if (name?.trim()) {
       const event = await this.prisma.baseContestEvent.findUnique({
         where: { guildId_name: { guildId, name: normalizeContestTitle(name) } },
@@ -244,7 +267,7 @@ export class BaseContestService {
     if (events.length === 0) throw new BaseContestError("EVENT_NOT_FOUND", "This server has no base-building contest.");
     if (events.length === 1) return events[0];
     const nowMs = this.now().getTime();
-    const open = events.filter((event) => event.submissionDeadline.getTime() > nowMs);
+    const open = events.filter((event) => isOpen(event, nowMs));
     if (open.length === 1) return open[0];
     throw new BaseContestError("EVENT_AMBIGUOUS", "Several contests exist; pass the `contest` name.");
   }
@@ -274,7 +297,7 @@ export class BaseContestService {
     const imageHash = sha256(input.image.data);
 
     const reservation = await this.prisma.$transaction(async (tx) => {
-      const locked = await this.lockEventById(tx, event.id);
+      const locked = await lockContestEvent(tx, event.id);
       this.assertEligible(locked, input.memberRoleIds);
       const nowMs = this.now().getTime();
       const open = nowMs < locked.submissionDeadline.getTime();
@@ -368,7 +391,7 @@ export class BaseContestService {
     const imageHash = input.image ? sha256(input.image.data) : null;
 
     const outcome = await this.prisma.$transaction(async (tx) => {
-      const locked = await this.lockEventById(tx, event.id);
+      const locked = await lockContestEvent(tx, event.id);
       this.assertEligible(locked, input.memberRoleIds);
       const open = this.now().getTime() < locked.submissionDeadline.getTime();
       const entry = await tx.baseContestEntry.findUnique({
@@ -546,14 +569,6 @@ export class BaseContestService {
     if (event.eligibleRoleId && !memberRoleIds.includes(event.eligibleRoleId)) {
       throw new BaseContestError("NOT_ELIGIBLE", "You are not eligible to enter this contest.");
     }
-  }
-
-  /** Purpose: serialize every write for one event; the row lock is the single owner of limits and deadline. */
-  private async lockEventById(tx: Prisma.TransactionClient, eventId: string): Promise<BaseContestEvent> {
-    const rows = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT "id" FROM "BaseContestEvent" WHERE "id" = ${eventId} FOR UPDATE`;
-    if (rows.length === 0) throw new BaseContestError("EVENT_NOT_FOUND", "That contest no longer exists.");
-    return tx.baseContestEvent.findUniqueOrThrow({ where: { id: eventId } });
   }
 
   private async lockEventByName(tx: Prisma.TransactionClient, guildId: string, name: string): Promise<BaseContestEvent> {

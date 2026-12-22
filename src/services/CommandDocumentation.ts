@@ -350,13 +350,16 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
   },
   "base-contest": {
-    summary: "Submit and edit entries for the FWA base-building contest.",
+    summary: "Submit, edit and privately vote on entries for the FWA base-building contest.",
     details: [
       "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp> [max-entries:<1-10>] [eligible-role:<role>]` (administrators) creates a contest, or moves the deadline/forum of one that is still open. After the deadline, configuration is locked.",
       "`/base-contest submit title:<text> link:<Clash layout link> image:<screenshot> [contest:<name>]` enters one original TH11+ base and creates exactly one forum thread. Each member may have up to the contest's cap (default 3) entries; only members with the optional eligible role may enter or edit; a layout can be entered once per contest.",
       "`/base-contest edit entry:<number> [title] [link] [image] [contest]` lets the owner change an entry until the deadline. From the deadline on, submissions and edits are locked for everyone.",
       "`/base-contest mine [contest]` lists your entries. All replies are private.",
-      "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Judging, voting and prizes are not part of this command yet.",
+      "`/base-contest voting closes:<time> [opens:<time>] [votes-per-member:<1-25>] [voter-role:<role>] [contest]` (administrators) sets the voting window and rules. Voting cannot open before submissions lock; after it closes, nothing changes.",
+      "`/base-contest vote [contest]` opens a private ballot: tick or untick entries to add or remove votes until voting closes. One vote per entry, no votes for your own entry, up to the contest's limit (default 3).",
+      "`/base-contest results [contest]` (administrators) shows participation while voting runs and ranked vote totals only after it closes. Ties are left to staff.",
+      "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Judging, public results and prizes are not part of this command yet.",
     ],
     examples: ["/base-contest setup name:Winter forum:#bases deadline:2031-01-31T23:59:00Z", "/base-contest submit title:\"Ring of Fire\" link:https://link.clashofclans.com/en?action=OpenLayout&id=TH16... image:base.png", "/base-contest edit entry:2 title:\"New title\""],
   },
