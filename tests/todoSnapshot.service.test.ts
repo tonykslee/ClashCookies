@@ -523,6 +523,64 @@ describe("TodoSnapshotService", () => {
     });
   });
 
+  it("does not refresh lastUpdatedAt when rebuilding only from persisted evidence", async () => {
+    const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({
+        playerTag: "#PYLQ0289",
+        lastUpdatedAt: observedAt,
+        updatedAt: new Date("2026-03-25T09:15:00.000Z"),
+      }),
+    ]);
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(observedAt);
+  });
+
+  it("advances lastUpdatedAt when the refresh receives a new live player observation", async () => {
+    const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    const refreshedAt = new Date("2026-03-29T12:00:00.000Z");
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({ playerTag: "#PYLQ0289", lastUpdatedAt: observedAt }),
+    ]);
+    const cocService = {
+      getPlayerRaw: vi.fn().mockResolvedValue({
+        tag: "#PYLQ0289",
+        clan: { tag: "#PQL0289", name: "Clan One" },
+      }),
+    };
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      cocService: cocService as any,
+      nowMs: refreshedAt.getTime(),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(refreshedAt);
+  });
+
+  it("keeps lastUpdatedAt when every live observation fails", async () => {
+    const observedAt = new Date("2026-03-24T09:15:00.000Z");
+    prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+      buildSnapshotRow({ playerTag: "#PYLQ0289", lastUpdatedAt: observedAt }),
+    ]);
+    const cocService = {
+      getPlayerRaw: vi.fn().mockRejectedValue(new Error("player fetch failed")),
+    };
+
+    await todoSnapshotService.refreshSnapshotsForPlayerTags({
+      playerTags: ["#PYLQ0289"],
+      cocService: cocService as any,
+      nowMs: Date.UTC(2026, 2, 29, 12, 0, 0, 0),
+    });
+
+    expect(getTodoSnapshotUpsertUpdateForPlayer("#PYLQ0289").lastUpdatedAt).toEqual(observedAt);
+  });
+
   it("splits large player refresh sets into bounded chunks without a stagger delay", () => {
     expect(
       resolveWarEventLinkedPlayerRefreshPlanForTest({
@@ -9849,13 +9907,13 @@ describe("TodoSnapshotService", () => {
 
     expect(prismaMock.todoPlayerSnapshot.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
-        update: expect.objectContaining({
+        create: expect.objectContaining({
           raidActive: false,
           raidAttacksUsed: 0,
           raidClanTag: null,
           raidClanName: null,
           raidEndsAt: null,
-          raidSourceUpdatedAt: new Date("2026-04-02T12:00:00.000Z"),
+          raidSourceUpdatedAt: null,
           lastUpdatedAt: new Date("2026-04-02T12:00:00.000Z"),
         }),
       }),
@@ -9895,7 +9953,7 @@ describe("TodoSnapshotService", () => {
       raidAttacksMax: 6,
       raidEndsAt,
       raidSourceUpdatedAt: preservedLastUpdatedAt,
-      lastUpdatedAt: new Date("2026-03-29T12:00:00.000Z"),
+      lastUpdatedAt: preservedLastUpdatedAt,
     });
   });
 
@@ -10032,8 +10090,8 @@ describe("TodoSnapshotService", () => {
       raidAttacksUsed: 0,
       raidAttacksMax: 6,
       raidEndsAt: null,
-      raidSourceUpdatedAt: refreshedAt,
-      lastUpdatedAt: refreshedAt,
+      raidSourceUpdatedAt: new Date("2026-03-22T09:15:00.000Z"),
+      lastUpdatedAt: new Date("2026-03-22T09:15:00.000Z"),
     });
   });
 
@@ -10084,7 +10142,7 @@ describe("TodoSnapshotService", () => {
       raidAttacksUsed: 0,
       raidAttacksMax: 6,
       raidEndsAt: null,
-      raidSourceUpdatedAt: refreshedAt,
+      raidSourceUpdatedAt: new Date("2026-03-22T09:15:00.000Z"),
       lastUpdatedAt: refreshedAt,
     });
   });

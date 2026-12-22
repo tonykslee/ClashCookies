@@ -1994,6 +1994,11 @@ export class TodoSnapshotService {
         raidClanName: null,
         attacksUsed: 0,
       };
+      // `now` is the rebuild time, not proof that any player data was observed.
+      // Keep the previous freshness anchor unless this pass received fresh player
+      // or raid evidence; failed/deferred fetches must not clear staleness.
+      const observedFreshEvidence =
+        liveClanTagByPlayerTag.has(playerTag) || raidContext.status === "observed";
       const preserveExistingRaidData =
         Boolean(existing?.raidActive) &&
         existing?.raidEndsAt instanceof Date &&
@@ -2018,7 +2023,7 @@ export class TodoSnapshotService {
         raidAttacksUsed: 0,
         raidAttacksMax: 6,
         raidEndsAt: null,
-        raidSourceUpdatedAt: now,
+        raidSourceUpdatedAt: existing?.raidSourceUpdatedAt ?? null,
       };
       let raidSnapshotData: TodoRaidSnapshotState = clearedRaidData;
       if (raidWindow.active) {
@@ -2035,7 +2040,7 @@ export class TodoSnapshotService {
               raidSourceUpdatedAt: now,
             };
           } else {
-            raidSnapshotData = clearedRaidData;
+            raidSnapshotData = { ...clearedRaidData, raidSourceUpdatedAt: now };
             raidAuthoritativeClearCount += 1;
           }
         } else if (raidContext.status === "unavailable") {
@@ -2804,7 +2809,9 @@ export class TodoSnapshotService {
         gamesSeasonBaseline: derivedGames.seasonBaseline,
         gamesCycleKey: derivedGames.cycleKey,
         gamesEndsAt: new Date(gamesWindow.endMs),
-        lastUpdatedAt: now,
+        lastUpdatedAt: observedFreshEvidence
+          ? now
+          : existing?.lastUpdatedAt ?? existing?.updatedAt ?? now,
       };
       if (data.raidActive) {
         raidActiveTrueCount += 1;
