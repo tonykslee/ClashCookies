@@ -17,6 +17,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/raidEvidence.postgres.test.ts": "RAID_EVIDENCE_PG_TEST_URL",
   "tests/blacklistClan.postgres.test.ts": "BLACKLIST_REGISTRY_PG_TEST_URL",
   "tests/commandPermissionGuildScope.postgres.test.ts": "COMMAND_PERMISSION_SCOPE_PG_TEST_URL",
+  "tests/duskEarning.postgres.test.ts": "DUSK_EARNING_PG_TEST_URL",
   "tests/duskRepWorkCrediting.postgres.test.ts": "DUSK_REP_WORK_CREDITING_PG_TEST_URL",
   "tests/fwaWarArchive.postgres.test.ts": "FWA_WAR_ARCHIVE_PG_TEST_URL",
   "tests/nativeHeatMapRefPopulation.postgres.test.ts": "HEATMAPREF_POPULATION_PG_TEST_URL",

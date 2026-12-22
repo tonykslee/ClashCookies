@@ -162,6 +162,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "Use `/dusk-admin audit user:<member>` to inspect a current member's balance, lifetime qualifying earnings, bounded ledger history, source-event provenance, and reversal review records.",
       "The command requires a live guild member record and an explicit Discord Administrator permission check at runtime. A clan-leader role or `/permission` grant cannot substitute for Administrator.",
       "Use `/dusk-admin adjust` for a signed, reasoned technical correction, `/dusk-admin reverse` for a technical reversal of one original ledger entry, and `/dusk-admin resolve` to apply or decline one pending insufficient-funds review. Each mutation previews privately and requires confirmation.",
+      "Use `/dusk-admin verify-swap user:<member> war-id:<id> type:<proactive|reactive>` to credit a base swap you checked in game. Stored data cannot prove a base changed, so your name is recorded as the verifier. The member needs a token-verified account in that war, you cannot verify yourself, proactive is refused if a swap post named them, and reactive requires their acknowledgement.",
       "Every response and confirmation is private. Corrections and reversals append immutable entries with actor, reason, signed amount, source reference, timestamp and idempotency provenance; valid voluntary refunds and routine unverified rewards are not supported.",
       "Wallet mutations fail closed unless the runtime explicitly verifies active production mode and the separate default-off mutation gate. Mirror, staging, dev, unknown, unset, and conflicting runtime settings reject the operation. Missing or contradictory source evidence is shown as UNKNOWN/unverified; a source reference alone is not proof.",
     ],
@@ -170,6 +171,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/dusk-admin adjust user:@member amount:-10 reason:Correct duplicate technical charge source-type:incident source-id:case-123 idempotency-key:case-123-adjust",
       "/dusk-admin reverse user:@member transaction:clx-entry reason:Failed technical fulfillment source-type:incident source-id:case-123 idempotency-key:case-123-reverse",
       "/dusk-admin resolve user:@member request:clx-request action:apply reason:Funds are now available",
+      "/dusk-admin verify-swap user:@member war-id:1234 type:proactive",
     ],
   },
   dusk: {
@@ -179,6 +181,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "The wallet hub shows available balance, lifetime qualifying earnings, and a bounded recent transaction list.",
       "Use `View History` to browse bounded pages of your own ledger. Wallet details and history are always private and never accept another user's ID.",
       "An uninitialized wallet is shown as zero without creating a wallet or ledger entry.",
+      "Where Duskit earning is enabled, the wallet also shows your weekly quest. War, swap and quest rewards require a token-verified account (`/link verify`). Routine rewards are capped at 30 per week (compliant FWA war +4, proactive swap +8, reactive swap +2, weekly quest +8); rep actions (clan mail or base-swap announcement sent through Dusk, +2) have a separate cap of 20.",
       "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is not open yet: the preview shows your balance and eligibility (unavailable until Dusk can verify the evidence) and never charges or grants anything.",
     ],
     examples: ["/dusk"],

@@ -31,6 +31,12 @@ export type DuskEarningInput = CommonLedgerInput & {
   beneficiaryIdentityId?: string | null;
 };
 
+/** Sum of unreversed earnings whose idempotency key starts with `bucketPrefix` may not exceed `limit`. */
+export type DuskEarningCap = {
+  bucketPrefix: string;
+  limit: number;
+};
+
 export type DuskSpendInput = CommonLedgerInput & {
   amount: number;
 };
@@ -372,6 +378,10 @@ export class DuskLedgerEventAlreadyClaimedError extends Error {
   readonly code = "DUSK_LEDGER_EVENT_ALREADY_CLAIMED";
 }
 
+export class DuskEarningCapReachedError extends Error {
+  readonly code = "DUSK_EARNING_CAP_REACHED";
+}
+
 export class DuskLedgerReversalPendingError extends Error {
   readonly code = "DUSK_LEDGER_REVERSAL_PENDING";
 }
@@ -395,6 +405,7 @@ type NormalizedLedgerInput = CommonLedgerInput & {
   beneficiaryMode?: DuskLedgerBeneficiaryMode | null;
   beneficiaryIdentityId?: string | null;
   reversalOfId?: string | null;
+  cap?: DuskEarningCap;
 };
 
 type PreparedCommonLedgerInput = CommonLedgerInput & {
@@ -496,6 +507,7 @@ function isDefinitelyUnappliedLedgerError(error: unknown): boolean {
     error instanceof DuskLedgerIdempotencyConflictError ||
     error instanceof DuskLedgerAlreadyReversedError ||
     error instanceof DuskLedgerEventAlreadyClaimedError ||
+    error instanceof DuskEarningCapReachedError ||
     error instanceof DuskLedgerReversalPendingError ||
     error instanceof DuskLedgerAmbiguousOutcomeError
   );
@@ -599,6 +611,25 @@ export class DuskLedgerService {
       amount: normalizeAmount(input.amount, false),
       transactionType: DuskLedgerTransactionType.EARNING,
       ...beneficiary,
+    });
+  }
+
+  /**
+   * Purpose: append an earning only while its cap bucket has room. The sum is read inside the same
+   * serializable transaction as the insert, so concurrent earnings cannot overshoot the limit.
+   * A replay of an already recorded idempotency key returns that entry without rechecking the cap.
+   */
+  async recordCappedEarning(input: DuskEarningInput, cap: DuskEarningCap): Promise<DuskLedgerMutationResult> {
+    const common = normalizeCommonInput(input);
+    if (!cap.bucketPrefix || !common.idempotencyKey.startsWith(cap.bucketPrefix)) {
+      throw new DuskLedgerValidationError("A capped earning's idempotency key must belong to its cap bucket.");
+    }
+    return this.appendSignedEntry({
+      ...common,
+      amount: normalizeAmount(input.amount, false),
+      transactionType: DuskLedgerTransactionType.EARNING,
+      ...normalizeBeneficiary(input),
+      cap,
     });
   }
 
@@ -1461,6 +1492,21 @@ export class DuskLedgerService {
     let sourceEventId: string | null = null;
     if (input.transactionType === DuskLedgerTransactionType.EARNING) {
       sourceEventId = await this.ensureEarningSourceEvent(tx, input);
+    }
+
+    if (input.cap) {
+      const bucket = await tx.duskLedgerEntry.aggregate({
+        where: {
+          walletId: input.walletId,
+          transactionType: DuskLedgerTransactionType.EARNING,
+          idempotencyKey: { startsWith: input.cap.bucketPrefix },
+          reversals: { none: {} },
+        },
+        _sum: { amount: true },
+      });
+      if ((bucket._sum.amount ?? 0) + input.amount > input.cap.limit) {
+        throw new DuskEarningCapReachedError("The weekly earning cap has no room for this reward.");
+      }
     }
 
     if (input.amount < 0) {

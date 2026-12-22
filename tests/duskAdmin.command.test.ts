@@ -231,6 +231,7 @@ describe("/dusk-admin audit", () => {
       "adjust",
       "reverse",
       "resolve",
+      "verify-swap",
     ]);
   });
 
