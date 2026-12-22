@@ -17004,8 +17004,9 @@ async function buildTrackedMatchOverview(
       const clanProfile = await cocService
         .getClan(`#${clanTag}`)
         .catch(() => null);
-      const memberCount = Number.isFinite(Number(clanProfile?.members))
-        ? Number(clanProfile?.members)
+      // getClan returns members as a list.
+      const memberCount = Array.isArray(clanProfile?.members)
+        ? clanProfile.members.length
         : null;
       const livePoints = await getClanPointsCached(
         settings,
@@ -17015,18 +17016,20 @@ async function buildTrackedMatchOverview(
         warLookupCache,
       ).catch(() => null);
       const clanPoints = livePoints?.balance ?? sub?.fwaPoints ?? null;
-      const outOfSync =
-        sub?.fwaPoints !== null &&
-        sub?.fwaPoints !== undefined &&
-        livePoints?.balance !== null &&
-        livePoints?.balance !== undefined &&
-        Number(sub.fwaPoints) !== Number(livePoints.balance);
+      // Only claim in or out of sync when both balances are known.
+      const syncCheckLine =
+        sub?.fwaPoints === null ||
+        sub?.fwaPoints === undefined ||
+        livePoints?.balance === null ||
+        livePoints?.balance === undefined
+          ? null
+          : Number(sub.fwaPoints) !== Number(livePoints.balance)
+            ? ":warning: out of sync with points site"
+            : ":white_check_mark: data in sync with points site";
       const actual = actualByTag.get(clanTag) ?? null;
       const preWarHeader = `${mailStatusEmoji} | ${clanName} (#${clanTag})`;
       const preWarLines = [
-        outOfSync
-          ? ":warning: out of sync with points site"
-          : ":white_check_mark: data in sync with points site",
+        ...(syncCheckLine ? [syncCheckLine] : []),
         `Clan points: **${clanPoints !== null && clanPoints !== undefined ? clanPoints : "unknown"}**`,
         `Members: **${memberCount ?? "?"}/50**`,
         `Total weight (ACTUAL): **${actual?.totalWeight ?? "unknown"}**`,
