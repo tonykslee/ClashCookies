@@ -1078,7 +1078,11 @@ class ImmutableRuntimeLifecycle:
                 raise
 
     def _admit_rollback(self, operation_id: str, recovery_envelope: dict[str, Any]) -> None:
-        """Refuse an impossible rollback before recovery authority is bound or consumed."""
+        """Refuse an unsigned or impossible rollback before recovery authority is used.
+
+        For authority that is not bound yet, a refusal leaves the retention
+        state, the replay journals and the runtime untouched.
+        """
         with self.transaction.lifecycle_lock():
             operation = self._operation(operation_id)
             # An incumbent removed before its stop was recorded needs that fact
@@ -1087,8 +1091,9 @@ class ImmutableRuntimeLifecycle:
                 operation["phase"] == "incumbent-stop-intent"
                 or (operation["phase"] == "recovery-required" and operation.get("intent", {}).get("recovery_phase") == "incumbent-stop-intent")
             )
-            if not unrecorded_stop and operation["phase"] not in {"successful-activation", "incumbent-stop-observed", "candidate-start-observed", "candidate-health-verified", "compensation-authorization-consumption-pending", "recovery-required"}:
-                return  # the transaction rejects these phases without using authority
+            _require(unrecorded_stop or operation["phase"] in {"successful-activation", "incumbent-stop-observed", "candidate-start-observed", "candidate-health-verified", "compensation-authorization-consumption-pending", "recovery-required"}, "rollback requires a failed candidate or successful activation")
+            if operation.get("rollback_authorization_record_sha256") is None:
+                self.transaction.verify_recovery_authorization(operation_id, recovery_envelope)
             target_release = operation["rollback_target"] or retention.LEGACY_BASELINE_ID
             target = self._legacy_contract(operation_id) if target_release == retention.LEGACY_BASELINE_ID else self._authenticated_target_contract(operation_id, target_release)
             self._assert_rollback_migration_compatibility(operation, target)
@@ -1099,7 +1104,6 @@ class ImmutableRuntimeLifecycle:
                 incumbent_id = self._expected_incumbent_id(operation)
                 _require(incumbent_id is not None, "there is no recorded incumbent to restore; resume the activation instead")
                 stopped = self._removed_incumbent_evidence(incumbent_release, incumbent_id)
-                self.transaction.verify_recovery_authorization(operation_id, recovery_envelope)
                 self.transaction.restore_stop_intent(operation_id, assume_locked=True)
                 self._record_incumbent_stopped(self._operation(operation_id), stopped)
 
@@ -1115,14 +1119,23 @@ class ImmutableRuntimeLifecycle:
         _require(labels.get("com.clashcookies.runtime") == "immutable" and labels.get("com.clashcookies.activation-operation") == operation["operation_id"] and labels.get("com.clashcookies.release") == operation["candidate_release"], "displaced candidate identity is not exact; rollback refused and recovery authority was not used")
         self._assert_singleton(exact_id=str(current["Id"]))
 
-    def rollback(self, operation_id: str, recovery_envelope: dict[str, Any]) -> dict[str, Any]:
-        """Execute separately authorized compensation or post-activation recovery."""
+    def rollback(self, operation_id: str, recovery_envelope: dict[str, Any], *, reserve: Callable[[], None] | None = None) -> dict[str, Any]:
+        """Execute separately authorized compensation or post-activation recovery.
+
+        ``reserve`` admits the envelope into the replay journal. It runs only
+        after the rollback is admitted, so a refusal records nothing, and never
+        once recovery authority is bound: that envelope is already recorded and
+        any other one must not be.
+        """
         operation = self._operation(operation_id)
+        if operation["phase"] not in {"rollback-intent", "rollback-observed", "successful-rollback"}:
+            self._admit_rollback(operation_id, recovery_envelope)
+        if reserve is not None and operation.get("rollback_authorization_record_sha256") is None:
+            reserve()
         if operation["phase"] == "successful-rollback":
             with self.transaction.lifecycle_lock():
                 return self._operation(operation_id)
         if operation["phase"] not in {"rollback-intent", "rollback-observed", "successful-rollback"}:
-            self._admit_rollback(operation_id, recovery_envelope)
             operation = self._operation(operation_id)
             if operation["phase"] == "compensation-authorization-consumption-pending":
                 self.transaction.consume_rollback(operation_id, recovery_envelope)

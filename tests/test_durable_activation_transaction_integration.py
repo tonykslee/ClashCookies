@@ -595,11 +595,11 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
 
-    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
+    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None, age: timedelta = timedelta(0)) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode, migration=migration)
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        now = datetime.now(timezone.utc).replace(microsecond=0) - age
         record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-key", scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
         envelope, _ = _sign_record(fixture["custody"], record, "integration-key", repository_root=fixture["checkout"])
         verified = provenance.verify_signed_authorization_record(envelope, fixture["trust"], identity, fixture["allowlist"], now=now)
@@ -948,6 +948,33 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         envelope, _ = self._activation_authorization(fixture, forward["operation_id"], recovery_id, state["pointer_generation"], operation["rollback_target"], recovery_kind, "activation-recovery", execution_mode="operational", migration=forward["plan"])
         return envelope, recovery_id
 
+    def _history_sql(self, fixture: dict[str, object], statement: str) -> str:
+        """Run one statement against the disposable database the fixture deploys to."""
+        url = next(line.split("=", 1)[1] for line in Path(fixture["runtime_env"]).read_text(encoding="utf-8").splitlines() if line.startswith("DATABASE_URL="))
+        completed = subprocess.run(["docker", "exec", "-e", "PGPASSWORD=artifact-test-password", os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"], "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", urlsplit(url).path.lstrip("/"), "-v", "ON_ERROR_STOP=1", "-At", "-c", statement], capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return completed.stdout
+
+    def _durable_snapshot(self, fixture: dict[str, object]) -> dict[str, object]:
+        """Everything a recovery attempt could change: state, journals, containers, history."""
+        files = [Path(fixture["publication"]) / "retention-state.json"]
+        for journal in (fixture["activation_journal"], fixture["delivery_journal"]):
+            files.extend(sorted(path for path in journal.root.rglob("*") if path.is_file() and "lock" not in path.name))
+        containers = subprocess.run(["docker", "container", "ls", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}} {{.State}} {{.CreatedAt}}"], capture_output=True, text=True, check=True, timeout=30).stdout
+        return {
+            "files": {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
+            "containers": sorted(containers.splitlines()),
+            "history": self._history_sql(fixture, 'SELECT migration_name, checksum, finished_at, rolled_back_at FROM "_prisma_migrations" ORDER BY 1, 2'),
+        }
+
+    def _assert_refused_without_change(self, fixture: dict[str, object], label: str, expected: str, **kwargs: object) -> None:
+        before = self._durable_snapshot(fixture)
+        refused = self._run_production_wrapper(fixture, **kwargs)
+        self.assertNotEqual(refused.returncode, 0, f"{label}: {refused.stdout}")
+        self.assertIn(expected, refused.stderr, label)
+        self.assertEqual(self._durable_snapshot(fixture), before, label)
+        print(f"recovery-evidence: refused without change: {label}", flush=True)
+
     def _remove_runtime_containers(self, fixture: dict[str, object]) -> None:
         names = [str(fixture["lifecycle_container_name"])]
         identity = fixture["legacy_identity"]
@@ -990,11 +1017,42 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                     self.assertEqual(phase(forward), "incumbent-stop-intent")
                     self.assertEqual(names(fixture), [])
                     envelope, recovery_id = self._signed_recovery(fixture, forward, "compensation")
+                    attempt = {"mode": "rollback", "operation_id": forward["operation_id"], "retry_key": recovery_id, "port": port, "envelope": envelope}
+                    generation = forward["tx"].store.load()["pointer_generation"]
+                    target = forward["tx"].store.load()["activation_operations"][forward["operation_id"]]["rollback_target"]
+
+                    def signed(stale_generation: int = 0, age: timedelta = timedelta(0)) -> dict[str, object]:
+                        record, _ = self._activation_authorization(fixture, forward["operation_id"], recovery_id, generation + stale_generation, target, "compensation", "activation-recovery", execution_mode="operational", migration=forward["plan"], age=age)
+                        return record
+
+                    self._assert_refused_without_change(fixture, "forward authority used as recovery", "scope", **{**attempt, "envelope": forward["envelope"]})
+                    self._assert_refused_without_change(fixture, "signature for another pointer generation", "not bound to the exact operation", **{**attempt, "envelope": signed(stale_generation=1)})
+                    self._assert_refused_without_change(fixture, "expired recovery signature", "stale or not yet valid", **{**attempt, "envelope": signed(age=timedelta(hours=48))})
+                    envelope = signed()
+                    attempt["envelope"] = envelope
+
+                    row = "INSERT INTO \"_prisma_migrations\" (id, checksum, migration_name, started_at, finished_at, applied_steps_count) VALUES ('cc-recovery-probe', repeat('0', 64), '99999999999999_recovery_probe', now(), {finished}, 0)"
+                    for label, finished, expected in (("unfinished migration", "NULL", "unfinished migration"), ("unknown applied migration", "now()", "not compatible with the actual migrated database state")):
+                        self._history_sql(fixture, row.format(finished=finished))
+                        try:
+                            self._assert_refused_without_change(fixture, f"rollback with {label}", expected, **attempt)
+                            self._assert_refused_without_change(fixture, f"resume with {label}", "migration", mode="reconcile", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
+                        finally:
+                            self._history_sql(fixture, "DELETE FROM \"_prisma_migrations\" WHERE id = 'cc-recovery-probe'")
+
+                    foreign = f"cc-recovery-foreign-{secrets.token_hex(4)}"
+                    subprocess.run(["docker", "create", "--name", foreign, "--label", "com.clashcookies.runtime=immutable", fixture["identity"].image, "true"], capture_output=True, check=True, timeout=30)
+                    try:
+                        self._assert_refused_without_change(fixture, "unknown application container present", "runtime singleton is not empty", **attempt)
+                    finally:
+                        subprocess.run(["docker", "rm", "-f", foreign], capture_output=True, check=False)
+
                     restored = rollback(fixture, forward, envelope, recovery_id)
                     self.assertEqual(restored.returncode, 0, restored.stderr)
                     self.assertEqual(phase(forward), "successful-rollback")
                     self.assertEqual(len(names(fixture)), 1)
                     self.assertIsNone(forward["tx"].store.load()["active_release"])
+                    print("recovery-evidence: removed legacy incumbent (process killed) restored by owner rollback", flush=True)
                 finally:
                     self._remove_runtime_containers(fixture)
 
@@ -1010,9 +1068,20 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                     envelope, recovery_id = self._signed_recovery(fixture, forward, "post-activation")
                     self._run_wrapper_with_docker_fault(fixture, match=f"--name {fixture['lifecycle_container_name']} ", fault="kill-after", mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
                     self.assertEqual(phase(forward), "rollback-intent")
+                    [started_target] = names(fixture)
+                    print("recovery-evidence: removed incumbent resumed forward; rollback killed after target start", flush=True)
+
+                    # The first retry cannot inspect the started target and fails
+                    # closed. The next must adopt that exact container.
+                    interrupted = self._run_wrapper_with_docker_fault(fixture, match=f"container inspect --format {{{{json .}}}} {started_target} ", fault="error-before", mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
+                    self.assertIn("occupied by an unknown container", interrupted.stderr)
+                    self.assertEqual(phase(forward), "recovery-required")
+                    self.assertEqual(names(fixture), [started_target])
                     retried = rollback(fixture, forward, envelope, recovery_id)
                     self.assertEqual(retried.returncode, 0, retried.stderr)
                     self.assertEqual(phase(forward), "successful-rollback")
+                    self.assertEqual(names(fixture), [started_target])
+                    print("recovery-evidence: unrecorded rollback target adopted without replacement", flush=True)
                 finally:
                     self._remove_runtime_containers(fixture)
 
@@ -1034,6 +1103,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                     self.assertEqual(phase(second), "successful-rollback")
                     self.assertEqual(second["tx"].store.load()["active_release"], fixture["identity_digest"])
                     self.assertEqual(len(names(second_fixture)), 1)
+                    print("recovery-evidence: removed immutable incumbent (Docker error) restored by owner rollback", flush=True)
                 finally:
                     self._remove_runtime_containers(fixture)
 
@@ -1044,13 +1114,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                     self._run_wrapper_with_docker_fault(fixture, match="container stop ", fault="error-before", mode="activate", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
                     self.assertEqual(phase(forward), "recovery-required")
                     envelope, recovery_id = self._signed_recovery(fixture, forward, "compensation")
-                    refused = rollback(fixture, forward, envelope, recovery_id)
-                    self.assertNotEqual(refused.returncode, 0)
-                    self.assertIn("runtime singleton is not empty", refused.stderr)
+                    self._assert_refused_without_change(fixture, "incumbent still running", "runtime singleton is not empty", mode="rollback", operation_id=forward["operation_id"], retry_key=recovery_id, port=port, envelope=envelope)
                     operation = forward["tx"].store.load()["activation_operations"][forward["operation_id"]]
                     self.assertEqual(operation["phase"], "recovery-required")
                     self.assertIsNone(operation["rollback_authorization_record_sha256"])
-                    self.assertEqual(fixture["activation_journal"].inspect(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-recovery")["state"], "reserved")
                     resumed = self._run_production_wrapper(fixture, mode="reconcile", operation_id=forward["operation_id"], retry_key=forward["retry_key"], port=port, envelope=forward["envelope"])
                     self.assertEqual(resumed.returncode, 0, resumed.stderr)
                     self.assertEqual(phase(forward), "successful-activation")
@@ -1215,13 +1282,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 applied = after_apply["activation_operations"][operation_id]
                 fixture.update({"incumbent_release": applied["incumbent_release"], "previous_known_good_release": applied["previous_known_good_release"]})
                 incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-first-recovery", after_apply["pointer_generation"], applied["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
-                refused = self._run_production_wrapper(fixture, mode="rollback", operation_id=operation_id, retry_key="integration-migration-first-recovery", port=port, envelope=incompatible)
-                self.assertNotEqual(refused.returncode, 0)
-                self.assertIn("rollback target is not compatible with the actual migrated database state", refused.stderr)
+                self._assert_refused_without_change(fixture, "applied migration", "rollback target is not compatible with the actual migrated database state", mode="rollback", operation_id=operation_id, retry_key="integration-migration-first-recovery", port=port, envelope=incompatible)
                 untouched = tx.store.load()["activation_operations"][operation_id]
                 self.assertEqual(untouched["phase"], "successful-activation")
                 self.assertIsNone(untouched["rollback_authorization_record_sha256"])
-                self.assertEqual(fixture["activation_journal"].inspect(incompatible, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-recovery")["state"], "reserved")
                 ids = docker.container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
                 self.assertEqual(len(ids), 1)
                 killed = docker.run(["container", "kill", ids[0]], timeout=30)

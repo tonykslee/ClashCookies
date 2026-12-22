@@ -693,12 +693,13 @@ class ActivationTransaction:
         with self._locked():
             return self.store.transition_rollback_progress(operation_id, phase, assume_locked=True)
     def verify_recovery_authorization(self, operation_id: str, envelope: dict[str, Any], *, now: datetime | None = None) -> None:
-        """Check new compensating recovery authority without binding or consuming it."""
+        """Check new recovery authority without reserving, binding or consuming it."""
         state = self.store.load()
         operation = state["activation_operations"].get(operation_id)
         _require(operation is not None and operation["rollback_authorization_record_sha256"] is None, "recovery authorization is already bound")
         identity = self._candidate_identity_for_authorization(operation["candidate_release"])
-        binding = self._operation_binding(operation, generation=state["pointer_generation"], recovery_kind="compensation", authorization_retry_key=self._authorization_retry_key(envelope))
+        recovery_kind = "post-activation" if state["active_release"] == operation["candidate_release"] else "compensation"
+        binding = self._operation_binding(operation, generation=state["pointer_generation"], recovery_kind=recovery_kind, authorization_retry_key=self._authorization_retry_key(envelope))
         self._verify_activation_authorization(envelope, identity, operation=ACTIVATION_AUTHORIZATION_RECOVERY, binding=binding, now=now)
 
     def restore_stop_intent(self, operation_id: str, *, assume_locked: bool = False) -> dict[str, Any]:

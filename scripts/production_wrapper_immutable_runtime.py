@@ -493,9 +493,10 @@ def run(mode: str) -> int:
             _result(coordinator.restart_committed(operation_id))
         elif mode == "rollback":
             _require(activation_envelope, "separately authenticated rollback authorization is required")
-            with transaction.lifecycle_lock():
-                _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-recovery")
-            _result(coordinator.rollback(operation_id, activation_envelope))
+            def reserve() -> None:
+                with transaction.lifecycle_lock():
+                    _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-recovery")
+            _result(coordinator.rollback(operation_id, activation_envelope, reserve=reserve))
         elif mode == "reconcile-rollback":
             _require(activation_envelope, "bound rollback authorization is required for rollback reconciliation")
             transaction.reconcile_rollback(operation_id, activation_envelope)

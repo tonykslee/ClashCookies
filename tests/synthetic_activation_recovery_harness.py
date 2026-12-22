@@ -296,12 +296,13 @@ class World:
     def rollback(self, name, op, envelope):
         candidate = self.ids[name]
         lc = self.lc(candidate)
-        with lc.transaction.lifecycle_lock():
-            replay = lc.transaction.journal
-            authorization = provenance.verify_signed_authorization_record(envelope, self.trust, self.identities[candidate], self.allow, historical=True)
-            if not replay._entry_exists(replay._path(authorization)):
-                replay.reserve(envelope, self.identities[candidate], self.allow, self.trust, operation="activation-recovery")
-        return lc.rollback(op, envelope)
+        def reserve():  # mirrors the wrapper's replay reservation
+            with lc.transaction.lifecycle_lock():
+                replay = lc.transaction.journal
+                authorization = provenance.verify_signed_authorization_record(envelope, self.trust, self.identities[candidate], self.allow, historical=True)
+                if not replay._entry_exists(replay._path(authorization)):
+                    replay.reserve(envelope, self.identities[candidate], self.allow, self.trust, operation="activation-recovery")
+        return lc.rollback(op, envelope, reserve=reserve)
 
     def op(self, op):
         return self.store().load()["activation_operations"][op]
@@ -349,6 +350,11 @@ class Scenarios(unittest.TestCase):
 
     def note(self, label, value=None):
         print(f"    [{self._testMethodName}] {label}: {value if value is not None else ''}")
+
+    def durable(self):
+        """Every byte of retention state and both replay journals."""
+        files = [self.w.root / "publication" / "retention-state.json", *sorted((self.w.root / "journal").rglob("*")), *sorted((self.w.root / "delivery-journal").rglob("*"))]
+        return {str(path): path.read_bytes() for path in files if path.is_file() and "lock" not in path.name}
 
     def fail_health(self, op="op-C"):
         self.w.health[self.C] = "bad"
@@ -416,11 +422,13 @@ class BeforeMigration(Scenarios):
             "other operation": lambda: self.recovery(tweak={"operation_id": "op-other"}),
             "stale generation": lambda: self.recovery(tweak={"expected_pointer_generation": 0}),
         }
+        before = self.durable()
         for label, make in cases.items():
             result = attempt(lambda: w.rollback("C", "op-C", make()))
             self.note(label, result)
             self.assertTrue(result.startswith("REFUSED"), label)
         self.assertEqual(len(w.docker.log), mark)
+        self.assertEqual(self.durable(), before)
         self.assertFalse(w.snapshot("op-C")["rollback_bound"])
         good = self.recovery()
         w.rollback("C", "op-C", good)
@@ -575,10 +583,11 @@ class AfterMigration(Scenarios):
         self.fail_health()
         w = self.w
         self.assertEqual(w.op("op-C")["migration"]["outcome"], "applied")
-        mark = len(w.docker.log)
+        mark, before = len(w.docker.log), self.durable()
         result = attempt(lambda: w.rollback("C", "op-C", self.recovery()))
         self.note("rollback", result)
         self.assertIn("not compatible", result)
+        self.assertEqual(self.durable(), before)
         self.assertEqual((len(w.docker.log), w.snapshot("op-C")["rollback_bound"]), (mark, False))
         w.health[self.C] = "ok"
         self.assertEqual(attempt(lambda: w.resume("C", "op-C")), "ok")
