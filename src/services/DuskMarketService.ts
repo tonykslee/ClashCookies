@@ -1,4 +1,5 @@
 import { duskLedgerService, DuskBalanceSummary } from "./DuskLedgerService";
+import { duskMarketEligibilityProvider } from "./DuskMarketEligibilityService";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
 
 /**
@@ -11,9 +12,26 @@ export const DUSK_MARKET_ITEM = Object.freeze({
   key: "DUSKITS_PLUS_ONE",
   name: "Duskits +1 giveaway entry",
   priceDuskits: 100,
-  /** The dedicated, user-confirmed role. Resolved by ID, never by display text. */
-  roleId: "1570682697649754142",
 });
+
+/** Rising Dawn's dedicated, user-confirmed role. It is valid only in the primary `GUILD_ID` server. */
+export const RISING_DAWN_PLUS_ONE_ROLE_ID = "1570682697649754142";
+
+/**
+ * Purpose: the configured role for this guild from `DUSK_MARKET_ROLE_IDS` (`guildId:roleId,...`).
+ * There is no default. A malformed or repeated entry, or Rising Dawn's role on another guild, gives none.
+ */
+export function resolveDuskMarketRoleId(guildId: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const entries = (env.DUSK_MARKET_ROLE_IDS ?? "")
+    .split(",")
+    .map((entry) => entry.split(":").map((part) => part.trim()))
+    .filter(([entryGuildId]) => entryGuildId === guildId);
+  if (entries.length !== 1 || entries[0].length !== 2) return null;
+  const roleId = entries[0][1];
+  if (!/^\d{15,22}$/.test(roleId)) return null;
+  if (roleId === RISING_DAWN_PLUS_ONE_ROLE_ID && guildId !== (env.GUILD_ID ?? "").trim()) return null;
+  return roleId;
+}
 
 /**
  * Purchasing is off unless this guild is listed and the process is the active production runtime, so a
@@ -37,16 +55,6 @@ export interface DuskMarketEligibilityProvider {
   evaluate(input: { guildId: string; discordUserId: string }): Promise<DuskMarketEligibility>;
 }
 
-/** Eligibility evidence (tenure, 30-day compliance, swaps, base errors) is not implemented, so it is unavailable. */
-export const unavailableEligibilityProvider: DuskMarketEligibilityProvider = {
-  async evaluate() {
-    return {
-      status: "unavailable",
-      reason: "Dusk cannot yet verify alliance tenure and 30-day compliance evidence for purchases.",
-    };
-  },
-};
-
 export type DuskMarketPreview = {
   item: typeof DUSK_MARKET_ITEM;
   balance: DuskBalanceSummary;
@@ -64,7 +72,7 @@ export class DuskMarketService {
 
   constructor(options: DuskMarketServiceOptions = {}) {
     this.ledger = options.ledger ?? duskLedgerService;
-    this.eligibilityProvider = options.eligibilityProvider ?? unavailableEligibilityProvider;
+    this.eligibilityProvider = options.eligibilityProvider ?? duskMarketEligibilityProvider;
   }
 
   /** Purpose: read-only member preview. It never creates a wallet, row or ledger entry and never calls Discord. */

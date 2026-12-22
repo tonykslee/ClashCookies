@@ -4,24 +4,42 @@ import {
   DuskMarketService,
   isDuskMarketPurchasingEnabled,
   duskMarketService,
-  unavailableEligibilityProvider,
+  resolveDuskMarketRoleId,
+  RISING_DAWN_PLUS_ONE_ROLE_ID,
 } from "../src/services/DuskMarketService";
 
 describe("Dusk Market preview service", () => {
   it("describes the one agreed item", () => {
-    expect(DUSK_MARKET_ITEM).toMatchObject({ priceDuskits: 100, roleId: "1570682697649754142" });
+    expect(DUSK_MARKET_ITEM).toMatchObject({ priceDuskits: 100 });
+    expect(RISING_DAWN_PLUS_ONE_ROLE_ID).toBe("1570682697649754142");
   });
 
-  it("reads the balance only and reports eligibility as unavailable by default", async () => {
+  it("takes the role only from this guild's own mapping, and keeps Rising Dawn's role at home", () => {
+    const env = {
+      GUILD_ID: "g1",
+      DUSK_MARKET_ROLE_IDS: ` g1:${RISING_DAWN_PLUS_ONE_ROLE_ID}, g2 : 300000000000000002 `,
+    };
+    expect(resolveDuskMarketRoleId("g1", env)).toBe(RISING_DAWN_PLUS_ONE_ROLE_ID);
+    expect(resolveDuskMarketRoleId("g2", env)).toBe("300000000000000002");
+    expect(resolveDuskMarketRoleId("g3", env)).toBeNull();
+    expect(resolveDuskMarketRoleId("g1", { GUILD_ID: "g1" })).toBeNull();
+    const elsewhere = { GUILD_ID: "g1", DUSK_MARKET_ROLE_IDS: `g2:${RISING_DAWN_PLUS_ONE_ROLE_ID}` };
+    expect(resolveDuskMarketRoleId("g2", elsewhere)).toBeNull();
+    for (const DUSK_MARKET_ROLE_IDS of ["g2:abc", "g2", "g2:300000000000000002:1", "g2:300000000000000002,g2:300000000000000003"]) {
+      expect(resolveDuskMarketRoleId("g2", { DUSK_MARKET_ROLE_IDS })).toBeNull();
+    }
+  });
+
+  it("reads the balance only and never creates anything", async () => {
     const getBalanceSummary = vi.fn().mockResolvedValue({ balance: 250, reserved: 100, available: 150 });
-    const service = new DuskMarketService({ ledger: { getBalanceSummary } });
+    const eligibilityProvider = { evaluate: async () => ({ status: "unavailable" as const, reason: "no evidence" }) };
+    const service = new DuskMarketService({ ledger: { getBalanceSummary }, eligibilityProvider });
     const preview = await service.getPreview({ guildId: "g1", discordUserId: "u1" });
     expect(getBalanceSummary).toHaveBeenCalledWith("g1", "u1");
     expect(preview).toMatchObject({ balance: { available: 150 }, eligibility: { status: "unavailable" } });
   });
 
-  it("never turns missing evidence into eligibility", async () => {
-    expect(await unavailableEligibilityProvider.evaluate()).toMatchObject({ status: "unavailable" });
+  it("passes the provider's refusal through", async () => {
     const service = new DuskMarketService({
       ledger: { getBalanceSummary: vi.fn().mockResolvedValue({ balance: 10_000, reserved: 0, available: 10_000 }) },
       eligibilityProvider: { evaluate: async () => ({ status: "ineligible", reason: "violation in the last 30 days" }) },
