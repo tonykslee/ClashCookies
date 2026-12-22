@@ -1,4 +1,9 @@
-import { registerAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
+import {
+  publicGuildCommandRevocationRequested,
+  publicGuildCommandRolloutEnabled,
+  registerAdditionalGuildCommands,
+} from "../services/AdditionalGuildCommandRegistration";
+import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../services/WarStartupReconciliationGate";
 import {
@@ -665,6 +670,10 @@ export default (client: Client, cocService: CoCService): void => {
       client,
       primaryId: guildId,
       rawGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+      publicRolloutEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+      publicRevocationRequested: publicGuildCommandRevocationRequested(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+      guildPolicyAllows: (id) => platformGuildAccess.allows(id),
+      refreshGuildPolicy: () => platformGuildAccess.refresh(),
       commands: commandsWithVisibility,
       config: registrationConfig,
     });

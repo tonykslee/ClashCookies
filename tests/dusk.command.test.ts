@@ -129,6 +129,17 @@ describe("/dusk", () => {
     );
   });
 
+  it("keeps wallet reads and private replies scoped to each invoking guild", async () => {
+    const first = makeInteraction("same-user", "guild-a").interaction;
+    const second = makeInteraction("same-user", "guild-b").interaction;
+    await Dusk.run({} as any, first as any, {} as any);
+    await Dusk.run({} as any, second as any, {} as any);
+    expect(duskLedgerService.getBalanceSummary.mock.calls).toEqual([["guild-a", "same-user"], ["guild-b", "same-user"]]);
+    expect(duskLedgerService.getLifetimeEarned.mock.calls).toEqual([["guild-a", "same-user"], ["guild-b", "same-user"]]);
+    expect(first.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(second.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+  });
+
   it("keeps history pagination private and user-scoped", async () => {
     const nextCursor = { id: "entry-1", createdAt: new Date("2026-11-12T20:00:00.000Z") };
     vi.spyOn(duskLedgerService, "listEntryPage")

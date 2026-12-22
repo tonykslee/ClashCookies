@@ -1,12 +1,9 @@
 import type { Client, Guild } from "discord.js";
-import {
-  registerGuildCommandsWithRetry,
-  type RegisterGuildCommandsInput,
-} from "./StartupCommandRegistrationService";
+import type { RegisterGuildCommandsInput } from "./StartupCommandRegistrationService";
 
-// Only audited guild-scoped commands. In particular, do not register commands
-// that rely on shared ownership or primary-guild automation here.
-const TEST_COMMANDS = new Set(["help", "announce", "dusk", "base-contest"]);
+// Audited by #2586. Keep this list deliberately small: no shared-clan, staff,
+// raid, role, platform-admin, or cross-guild config command may be added without an audit.
+export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "base-contest"]);
 
 export function additionalCommandGuildIds(raw: string | undefined, primaryId: string): Set<string> {
   const ids = (raw ?? "").split(",").map((id) => id.trim()).filter(Boolean);
@@ -14,29 +11,76 @@ export function additionalCommandGuildIds(raw: string | undefined, primaryId: st
   return new Set(ids.filter((id) => id !== primaryId));
 }
 
+/** Public install is an explicit operator opt-in. Invalid and unknown values stay off. */
+export function publicGuildCommandRolloutEnabled(raw: string | undefined): boolean {
+  return ["1", "true", "yes", "on"].includes((raw ?? "").trim().toLowerCase());
+}
+
+/** An explicit false value requests cleanup; an absent setting is simply the default-off state. */
+export function publicGuildCommandRevocationRequested(raw: string | undefined): boolean {
+  return ["0", "false", "no", "off"].includes((raw ?? "").trim().toLowerCase());
+}
+
+/** Runtime guard for stale Discord registrations and direct synthetic invocations. */
+export function isAdditionalGuildCommandAllowed(input: {
+  guildId: string | null | undefined;
+  commandName: string;
+  primaryId: string;
+  pilotGuildIds: string | undefined;
+  publicEnabled: boolean;
+  guildPolicyAllows: (guildId: string) => boolean;
+}): boolean {
+  const guildId = input.guildId?.trim();
+  if (!guildId) return false;
+  if (guildId === input.primaryId) return true;
+  if (!ADDITIONAL_SAFE_COMMAND_NAMES.has(input.commandName)) return false;
+  if (!input.guildPolicyAllows(guildId)) return false;
+  return additionalCommandGuildIds(input.pilotGuildIds, input.primaryId).has(guildId) || input.publicEnabled;
+}
+
+type CommandManager = {
+  fetch: () => Promise<{ find: (predicate: (command: { name: string }) => boolean) => { edit: (command: unknown) => Promise<unknown>; delete: () => Promise<unknown> } | undefined }>;
+  create: (command: unknown) => Promise<unknown>;
+};
 type Input = {
   client: Pick<Client, "guilds" | "on">;
   primaryId: string;
   rawGuildIds: string | undefined;
+  publicRolloutEnabled?: boolean;
+  publicRevocationRequested?: boolean;
+  guildPolicyAllows?: (guildId: string) => boolean;
+  refreshGuildPolicy?: () => Promise<void>;
   commands: Array<{ name: string }>;
   config: RegisterGuildCommandsInput["config"];
   logger?: RegisterGuildCommandsInput["logger"];
 };
 
+/** Register only the audited command names. Do not bulk-overwrite unrelated guild registrations. */
 export async function registerAdditionalGuildCommands(input: Input): Promise<void> {
   const ids = additionalCommandGuildIds(input.rawGuildIds, input.primaryId);
-  if (!input.config.enabled || !ids.size) return;
-  const commands = input.commands.filter(({ name }) => TEST_COMMANDS.has(name));
+  const publicEnabled = input.publicRolloutEnabled === true;
+  const revokePublic = input.publicRevocationRequested === true;
+  if (!input.config.enabled || (!ids.size && !publicEnabled && !revokePublic)) return;
+  const commands = input.commands.filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name));
   if (!commands.length) return;
   const pending = new Set<string>();
   const logger = input.logger ?? console;
+  const allowed = input.guildPolicyAllows ?? (() => true);
 
   const register = async (guild: Guild): Promise<void> => {
-    if (!ids.has(guild.id) || pending.has(guild.id)) return;
+    if (guild.id === input.primaryId) return;
+    if (pending.has(guild.id)) return;
+    if (!allowed(guild.id) || (!ids.has(guild.id) && !publicEnabled)) return;
     pending.add(guild.id);
     try {
-      const result = await registerGuildCommandsWithRetry({ guild, commands, config: input.config, logger });
-      logger.info?.(`[startup:commands] additional guild_id=${guild.id} status=${result.status}`);
+      const manager = guild.commands as unknown as CommandManager;
+      const existing = await manager.fetch();
+      for (const command of commands) {
+        const match = existing.find((registered) => registered.name === command.name);
+        if (match) await match.edit(command);
+        else await manager.create(command);
+      }
+      logger.info?.(`[startup:commands] additional guild_id=${guild.id} status=success`);
     } catch {
       logger.warn?.(`[startup:commands] additional registration unavailable guild_id=${guild.id}`);
     } finally {
@@ -44,6 +88,29 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     }
   };
 
-  input.client.on("guildCreate", (guild) => { void register(guild); });
-  for (const guild of input.client.guilds.cache.values()) await register(guild);
+  const refreshAndRegister = async (guild: Guild): Promise<void> => {
+    try {
+      await input.refreshGuildPolicy?.();
+    } catch {
+      return; // Unknown policy must never create a registration.
+    }
+    if (guild.id === input.primaryId || !allowed(guild.id)) return;
+    if (revokePublic && !ids.has(guild.id)) {
+      try {
+        const manager = guild.commands as unknown as CommandManager;
+        const existing = await manager.fetch();
+        for (const name of ADDITIONAL_SAFE_COMMAND_NAMES) {
+          const match = existing.find((registered) => registered.name === name);
+          if (match) await match.delete();
+        }
+        logger.info?.(`[startup:commands] public_revocation guild_id=${guild.id} status=success`);
+      } catch {
+        logger.warn?.(`[startup:commands] public_revocation unavailable guild_id=${guild.id}`);
+      }
+      return;
+    }
+    if (ids.has(guild.id) || publicEnabled) await register(guild);
+  };
+  input.client.on("guildCreate", (guild) => { void refreshAndRegister(guild); });
+  for (const guild of input.client.guilds.cache.values()) await refreshAndRegister(guild);
 }

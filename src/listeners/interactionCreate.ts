@@ -16,6 +16,8 @@ import {
   StringSelectMenuInteraction,
 } from "discord.js";
 import { Commands } from "../Commands";
+import { isAdditionalGuildCommandAllowed, publicGuildCommandRolloutEnabled } from "../services/AdditionalGuildCommandRegistration";
+import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
 import { redactLogText } from "../helper/logRedaction";
@@ -2210,6 +2212,17 @@ const handleModalSubmit = async (
 const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
+  if (!isAdditionalGuildCommandAllowed({
+    guildId: interaction.guildId,
+    commandName: interaction.commandName,
+    primaryId: process.env.GUILD_ID ?? "",
+    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+    guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
+  })) {
+    await interaction.respond([]).catch(() => undefined);
+    return;
+  }
   const slashCommand = Commands.find((c) => c.name === interaction.commandName);
   if (!slashCommand?.autocomplete) {
     try {
@@ -2238,6 +2251,18 @@ const handleSlashCommand = async (
   cocService: CoCService
 ): Promise<void> => {
   const slashCommand = Commands.find((c) => c.name === interaction.commandName);
+
+  if (!isAdditionalGuildCommandAllowed({
+    guildId: interaction.guildId,
+    commandName: interaction.commandName,
+    primaryId: process.env.GUILD_ID ?? "",
+    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+    guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
+  })) {
+    await interaction.reply({ ephemeral: true, content: "This command is not available in this server." });
+    return;
+  }
 
   if (!slashCommand) {
     try {
