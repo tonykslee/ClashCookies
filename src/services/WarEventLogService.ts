@@ -4412,6 +4412,27 @@ export class WarEventLogService {
     return next;
   }
 
+  /** Purpose: keep a rejected same-war recovery from consuming its outage retry opportunity. */
+  private restoreCocWarOutageState(
+    clanTagInput: string,
+    previous: CocWarOutageState | null,
+    currentWarSnapshotCycleContext?: CurrentWarSnapshotCycleContext | null,
+  ): void {
+    const key = normalizeTag(clanTagInput);
+    if (previous) {
+      this.cocWarOutageByClanTag.set(key, previous);
+      if (currentWarSnapshotCycleContext) {
+        (currentWarSnapshotCycleContext.outageStateByClanTag ??= new Map()).set(
+          key,
+          previous,
+        );
+      }
+      return;
+    }
+    this.cocWarOutageByClanTag.delete(key);
+    currentWarSnapshotCycleContext?.outageStateByClanTag?.delete(key);
+  }
+
   private async allocateNextWarId(): Promise<number | null> {
     const rows = await prisma.$queryRaw<Array<{ warId: bigint | number }>>(
       Prisma.sql`
@@ -4901,6 +4922,11 @@ export class WarEventLogService {
       options?.currentWarSnapshotCycleContext ?? null,
     );
     const war = warSnapshot.war;
+    const outageStateKey = normalizeTag(sub.clanTag);
+    const previousOutageState =
+      options?.currentWarSnapshotCycleContext?.outageStateByClanTag?.get(
+        outageStateKey,
+      ) ?? this.cocWarOutageByClanTag.get(outageStateKey) ?? null;
     const outageState = this.recordCocWarObservation(
       sub.clanTag,
       warSnapshot.observation,
@@ -5059,7 +5085,8 @@ export class WarEventLogService {
       eventDerivedFromIdentityShift &&
       prevState === candidateState &&
       isActiveWarState(prevState) &&
-      !normalizeTag(war?.opponent?.tag ?? null)
+      (!normalizeTag(sub.opponentTag ?? null) ||
+        !normalizeTag(war?.opponent?.tag ?? null))
     ) {
       // A timestamp-only identity change without the opponent's tag cannot
       // prove either same-war recovery or a genuine rollover. Keep the
@@ -5605,6 +5632,7 @@ export class WarEventLogService {
       previousState: WarState;
       intendedState: WarState;
       allowOutageRecoveryStartShift?: boolean;
+      originalOutageRecoveryStartTime?: Date | null;
     }): CurrentWarFinalizationClassification => {
       if (!input.snapshot) return "missing";
       if (input.snapshot.warId !== input.expectedPhysicalIdentity.warId) {
@@ -5617,10 +5645,15 @@ export class WarEventLogService {
       ) {
         return "stale_physical_identity";
       }
+      const snapshotStartTime = input.snapshot.startTime?.getTime() ?? null;
+      const expectedStartTime =
+        input.expectedPhysicalIdentity.startTime?.getTime() ?? null;
+      const originalStartTime =
+        input.originalOutageRecoveryStartTime?.getTime() ?? null;
       if (
-        !input.allowOutageRecoveryStartShift &&
-        input.snapshot.startTime?.getTime() !==
-          input.expectedPhysicalIdentity.startTime?.getTime()
+        snapshotStartTime !== expectedStartTime &&
+        (!input.allowOutageRecoveryStartShift ||
+          snapshotStartTime !== originalStartTime)
       ) {
         return "stale_physical_identity";
       }
@@ -6001,6 +6034,13 @@ export class WarEventLogService {
       currentWarBeforeFinalize.updatedAt.getTime() !==
       ownedCurrentWarRevisionAt.getTime()
     ) {
+      if (preserveWarIdentityDuringOutageRecovery) {
+        this.restoreCocWarOutageState(
+          sub.clanTag,
+          previousOutageState,
+          options?.currentWarSnapshotCycleContext ?? null,
+        );
+      }
       console.warn(
         `[war-events] event=current_war_finalization result=skipped reason=revision_not_owned guild=${sub.guildId} clan=${sub.clanTag} expected_war=${expectedFinalizationIdentity.warId ?? "none"} expected_state=${expectedFinalizationIdentity.state ?? "none"} expected_start=${expectedFinalizationIdentity.startTime?.toISOString() ?? "none"} expected_opponent=${expectedFinalizationIdentity.opponentTag ? `#${expectedFinalizationIdentity.opponentTag}` : "none"} expected_sync=${expectedFinalizationIdentity.syncNumber ?? "none"} observed_war=${currentWarBeforeFinalize?.warId ?? "none"} observed_state=${currentWarBeforeFinalize?.state ?? "none"} observed_start=${currentWarBeforeFinalize?.startTime?.toISOString() ?? "none"} observed_opponent=${currentWarBeforeFinalize?.opponentTag ? `#${normalizeTag(currentWarBeforeFinalize.opponentTag) ?? "unknown"}` : "none"} observed_sync=${currentWarBeforeFinalize?.syncNumber ?? "none"} observed_updated=${currentWarBeforeFinalize.updatedAt.toISOString()} owned_updated=${ownedCurrentWarRevisionAt.toISOString()}`,
       );
@@ -6014,11 +6054,19 @@ export class WarEventLogService {
         intendedState: currentState,
         allowOutageRecoveryStartShift:
           preserveWarIdentityDuringOutageRecovery,
+        originalOutageRecoveryStartTime: sub.startTime ?? null,
       });
     if (
       currentWarBeforeFinalizeClassification === "missing" ||
       currentWarBeforeFinalizeClassification === "stale_physical_identity"
     ) {
+      if (preserveWarIdentityDuringOutageRecovery) {
+        this.restoreCocWarOutageState(
+          sub.clanTag,
+          previousOutageState,
+          options?.currentWarSnapshotCycleContext ?? null,
+        );
+      }
       console.warn(
         `[war-events] event=current_war_finalization result=skipped reason=stale_before_finalize guild=${sub.guildId} clan=${sub.clanTag} expected_war=${expectedFinalizationIdentity.warId ?? "none"} expected_state=${expectedFinalizationIdentity.state ?? "none"} expected_start=${expectedFinalizationIdentity.startTime?.toISOString() ?? "none"} expected_opponent=${expectedFinalizationIdentity.opponentTag ? `#${expectedFinalizationIdentity.opponentTag}` : "none"} expected_sync=${expectedFinalizationIdentity.syncNumber ?? "none"} observed_war=${currentWarBeforeFinalize?.warId ?? "none"} observed_state=${currentWarBeforeFinalize?.state ?? "none"} observed_start=${currentWarBeforeFinalize?.startTime?.toISOString() ?? "none"} observed_opponent=${currentWarBeforeFinalize?.opponentTag ? `#${normalizeTag(currentWarBeforeFinalize.opponentTag) ?? "unknown"}` : "none"} observed_sync=${currentWarBeforeFinalize?.syncNumber ?? "none"}`,
       );
@@ -6061,6 +6109,13 @@ export class WarEventLogService {
         currentWarAfterFinalize.updatedAt.getTime() !==
           ownedCurrentWarRevisionAt.getTime()
       ) {
+        if (preserveWarIdentityDuringOutageRecovery) {
+          this.restoreCocWarOutageState(
+            sub.clanTag,
+            previousOutageState,
+            options?.currentWarSnapshotCycleContext ?? null,
+          );
+        }
         console.warn(
           `[war-events] finalize rejected guild=${sub.guildId} clan=${sub.clanTag} reason=revision_not_owned prev_updated=${ownedCurrentWarRevisionAt.toISOString()} current_updated=${currentWarAfterFinalize?.updatedAt?.toISOString() ?? "none"} expected_war=${expectedFinalizationIdentity.warId ?? "none"} expected_state=${expectedFinalizationIdentity.state ?? "none"} expected_start=${expectedFinalizationIdentity.startTime?.toISOString() ?? "none"} expected_opponent=${expectedFinalizationIdentity.opponentTag ? `#${expectedFinalizationIdentity.opponentTag}` : "none"} expected_sync=${expectedFinalizationIdentity.syncNumber ?? "none"} current_war=${currentWarAfterFinalize?.warId ?? "none"} current_state=${currentWarAfterFinalize?.state ?? "none"} current_start=${currentWarAfterFinalize?.startTime?.toISOString() ?? "none"} current_opponent=${currentWarAfterFinalize?.opponentTag ? `#${normalizeTag(currentWarAfterFinalize.opponentTag) ?? "unknown"}` : "none"} current_sync=${currentWarAfterFinalize?.syncNumber ?? "none"}`,
         );
@@ -6072,10 +6127,15 @@ export class WarEventLogService {
           expectedPhysicalIdentity: expectedFinalizationIdentity,
           previousState: prevState,
           intendedState: currentState,
-          allowOutageRecoveryStartShift:
-            preserveWarIdentityDuringOutageRecovery,
         });
       if (currentWarAfterFinalizeClassification !== "already_finalized_same_identity") {
+        if (preserveWarIdentityDuringOutageRecovery) {
+          this.restoreCocWarOutageState(
+            sub.clanTag,
+            previousOutageState,
+            options?.currentWarSnapshotCycleContext ?? null,
+          );
+        }
         const finalizeLossReason =
           currentWarAfterFinalizeClassification === "stale_physical_identity"
             ? "identity_changed"
