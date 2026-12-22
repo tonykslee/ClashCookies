@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { Client } from "discord.js";
 import { prisma } from "../prisma";
 import { autocompleteSyncTimeZones, normalizeSyncTimeZone } from "./syncTimeZone";
@@ -574,6 +575,7 @@ export async function processDueRecruitmentReminders(input: {
   let failed = 0;
 
   for (const rule of dueRules) {
+    if (!platformGuildAccess.allows(rule.guildId)) continue;
     evaluated += 1;
     const remindersEnabled = await recruitmentCountdownReminderPreferenceService.isEnabled(
       rule.guildId,
@@ -619,6 +621,7 @@ export async function processDueRecruitmentReminders(input: {
 
     try {
       const user = await input.client.users.fetch(rule.discordUserId);
+      if (!platformGuildAccess.allows(rule.guildId)) continue;
       await user.send({ content });
       const nextReminderAt =
         getNextRecruitmentReminderSlot({

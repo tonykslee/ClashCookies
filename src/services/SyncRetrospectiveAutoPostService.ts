@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import {
   ChannelType,
   PermissionFlagsBits,
@@ -254,6 +255,7 @@ export class SyncRetrospectiveAutoPostService {
       channelId: string;
     }> = [];
     for (const [guildId, guildCandidates] of candidatesByGuild) {
+      if (!platformGuildAccess.allows(guildId)) continue;
       try {
         const routing = await this.botLogChannels.getRoutingConfigForType(
           guildId,

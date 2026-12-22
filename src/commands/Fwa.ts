@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import axios from "axios";
 import { loadFwaBasesCurrentRosterEvidence } from "../services/fwa/FwaBasesRosterEvidence";
 import { BaseSwapAccountabilityService } from "../services/fwa/baseSwapAccountabilityService";
@@ -2490,6 +2491,7 @@ async function deliverFwaBaseSwapDmMessages(input: {
     return "skipped_empty";
   }
 
+  if (!platformGuildAccess.allows(input.guildId)) return "failed_unnoticed";
   try {
     await input.sendDm(dmContent);
     console.info(

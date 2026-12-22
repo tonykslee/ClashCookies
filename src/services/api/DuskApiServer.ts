@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import http, { IncomingMessage, ServerResponse } from "node:http";
@@ -475,7 +476,9 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
           throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
         }
         const params = new URLSearchParams(target.slice(pathname.length));
-        const input = { guildIds: archiveAuthorization.guildIds, asOf: now() };
+        const guildIds = archiveAuthorization.guildIds.filter(id => platformGuildAccess.allows(id));
+        if (!guildIds.length) throw new ApiError(403, "forbidden", "Guild access unavailable.");
+        const input = { guildIds, asOf: now() };
         const read = (work: () => Promise<unknown>) => runBounded(() => readOrUnavailable(
           "fwa_archive_read_failed", "FWA archive data is temporarily unavailable.", work,
         ));
@@ -520,6 +523,9 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
             restrictedRoute?.disclosure === "fwa_weight_health" ? FWA_WEIGHT_HEALTH_IDENTITY_SCOPE : restrictedRoute ? ROSTER_IDENTITY_SCOPE : undefined,
           );
           if (!userId) rejectAuthentication();
+          if (!platformGuildAccess.allows(memberContext.config.guildId)) {
+            throw new ApiError(403, "forbidden", "Guild access unavailable.");
+          }
           if (restrictedRoute) {
             const params = new URLSearchParams(target.slice(pathname.length));
             body = `${JSON.stringify(await readForApprovedMember(restrictedRoute, params, userId))}\n`;

@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { randomUUID } from "node:crypto";
 import {
   PermissionFlagsBits,
@@ -281,7 +282,7 @@ export class FwaAccountabilityNotificationService {
     const guildId = String(input.guildId ?? "").trim();
     const clanTag = normalizeClanTag(input.clanTag);
     const actorUserId = normalizeId(input.actorUserId);
-    if (!guildId || !clanTag || !actorUserId) return false;
+    if (!platformGuildAccess.allows(guildId) || !clanTag || !actorUserId) return false;
 
     let claim: any;
     try {

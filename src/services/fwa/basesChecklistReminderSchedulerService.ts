@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
@@ -306,6 +307,7 @@ export class FwaBasesChecklistReminderSchedulerService {
       let failed = 0;
 
       for (const candidate of candidates) {
+        if (!platformGuildAccess.allows(candidate.guildId)) continue;
         dozzleLog.debug(
           `[fwa bases-check reminder] candidate_evaluated guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId ?? "missing"} destinationChannelKind=${candidate.destinationChannelKind ?? "missing"}`,
         );

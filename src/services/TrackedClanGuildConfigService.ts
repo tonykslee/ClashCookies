@@ -116,6 +116,16 @@ export async function upsertTrackedClanGuildConfig(input: {
   });
 }
 
+/** Resolve a narrow log projection without loading unrelated Discord settings.
+ * A scoped row with a cleared channel still supersedes the legacy route.
+ */
+export function resolveTrackedClanLogChannel(
+  legacy: Pick<LegacyTrackedClanConfig, "logChannelId"> | null,
+  scoped: Pick<TrackedClanGuildConfig, "logChannelId"> | null,
+): string | null {
+  return scoped ? scoped.logChannelId : legacy?.logChannelId ?? null;
+}
+
 /** Additive compatibility reader. New guild-scoped settings win; absent rows retain legacy behavior. */
 export function resolveTrackedClanGuildConfig(
   guildId: string,
@@ -129,7 +139,7 @@ export function resolveTrackedClanGuildConfig(
     clanBadge: scoped ? scoped.clanBadge : legacy.clanBadge,
     shortName: scoped ? scoped.shortName : legacy.shortName,
     mailChannelId: scoped ? scoped.mailChannelId : legacy.mailChannelId,
-    logChannelId: scoped ? scoped.logChannelId : legacy.logChannelId,
+    logChannelId: resolveTrackedClanLogChannel(legacy, scoped),
     leaderChannelId: scoped ? scoped.leaderChannelId : legacy.leaderChannelId,
     chatChannelId: scoped ? scoped.chatChannelId : legacy.chatChannelId,
     clanRoleId: scoped ? scoped.clanRoleId : legacy.clanRoleId,
