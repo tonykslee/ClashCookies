@@ -1,0 +1,35 @@
+# Guild permission and settings scope audit (#2287 Phase 2)
+
+Static audit of `dev@c3b09ca1`. It records what is still shared between servers after the command-permission slice. No production data was read.
+
+## Reachability today
+
+Slash commands are registered in `GUILD_ID`, and only `/help`, `/announce`, `/dusk` and `/base-contest` in opted-in test servers (`DISCORD_TEST_COMMAND_GUILD_IDS`). `!` clan, layout, help and welcome shortcuts answer only in `GUILD_ID`. Global state written by any other command is therefore not reachable from a second server through registered commands today. It becomes reachable as soon as that command is registered elsewhere, so each row below blocks widening registration.
+
+## Command permission policy (isolated by this slice)
+
+| Access | Before | After |
+| --- | --- | --- |
+| `CommandPermissionService` policy reads (every gated command, button, modal and `!` family) | four global `command_roles*` keys per target | the asking server's keys |
+| `/permission add`, `remove`, `list` | same global keys | the asking server's keys |
+| `/post sync time` leader-role fallback | global `command_roles:post*` | the asking server's keys |
+| Clan rep-role conflict check | every `command_roles%` and `fwa_leader_role%` row | the checked server's rows |
+| Unused whitelist setters on the service | wrote global keys, no callers | removed |
+| Public command directory | built-in defaults only, never stored policy | unchanged |
+
+`fwa_leader_role:<guildId>`, ticket staff roles, autorole, rosters and base-contest eligibility were already per server.
+
+`/permission` is not registered outside `GUILD_ID`, so another server cannot yet set its own policy; it gets the built-in defaults. In particular, a restriction the primary server placed on `/announce` or `/dusk` no longer applies in a test server.
+
+## Still shared between servers (not changed)
+
+| State | Writers | Why not in this slice |
+| --- | --- | --- |
+| `BotSetting` Google Sheet ids and tabs | `/sheet link`, `/sheet unlink` | Needs an owner decision: per-server sheets or one platform sheet |
+| `TrackedClan` columns not yet covered by `TrackedClanGuildConfig`, `RaidTrackedClan`, `CwlTrackedClan` | `/clan` | Clan identity and configuration conversion (DB-C), needs migration decisions |
+| `LayoutRecord`, `FwaLayouts`, layout and FWA weight alert configuration | `/layout`, `/fwa` | Shared-versus-server-owned is undecided; schema change |
+| Heat-map reference, native regeneration and Compo activation settings | staff FWA commands, schedulers | Platform-wide reference data; who may operate it is a platform-permission decision |
+| User time zone and last-viewed preferences | the user | Personal and portable by design |
+| Activity, points-fetch and link-sync job state | schedulers | Operational state, not server settings |
+
+This table covers `BotSetting` and the clan and layout configuration models. It is not a column-by-column audit of every unscoped Prisma model.
