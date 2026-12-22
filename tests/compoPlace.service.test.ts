@@ -376,8 +376,9 @@ describe("CompoPlaceService", () => {
       (embed.fields ?? []).every((field) => (field.value?.length ?? 0) <= 1024),
     )).toBe(true);
     expect(payloads.every((embed) => serializedDiscordEmbedCharacterCount(embed) <= 6000)).toBe(true);
-    expect(payloads).toHaveLength(4);
-    expect(JSON.stringify(payloads)).toContain("More detail: Show replacements");
+    for (const mode of ["Recommended", "Composition", "Blacklist", "Inactivity + compo"]) {
+      expect(result.pageLabels?.some((label) => label.startsWith(mode))).toBe(true);
+    }
   });
 
   it("counts observations in the incoming account's own band, not its grouped column", async () => {
@@ -388,7 +389,10 @@ describe("CompoPlaceService", () => {
 
     const result = await new CompoPlaceService().readPlace(125000, "<=TH13", "guild-1");
 
-    expect(result.embeds).toHaveLength(4);
+    expect(result.pageLabels?.filter((label) => label === "Recommended")).toHaveLength(1);
+    for (const mode of ["Composition", "Blacklist", "Inactivity + compo"]) {
+      expect(result.pageLabels?.some((label) => label.startsWith(mode))).toBe(true);
+    }
   });
 
   it("pages a large alliance with recommendations without exceeding a message limit or dropping a clan", async () => {
@@ -417,6 +421,7 @@ describe("CompoPlaceService", () => {
       returners: null,
       baseline: null,
       swaps: [],
+      targetEvidence: { actual: { TH18: 0 }, target: { TH18: 1 } },
     }));
     const placement = {
       evaluate: async () => ({
@@ -431,12 +436,23 @@ describe("CompoPlaceService", () => {
     const result = await new CompoPlaceService(placement).readPlace(175000, "TH18", "guild-1");
     const pages = result.embeds.map((embed) => embed.toJSON());
 
-    expect(pages.length).toBe(4);
+    expect(pages.length).toBeGreaterThanOrEqual(4);
     expect(pages.every((page) => serializedDiscordEmbedCharacterCount(page) <= 6000)).toBe(true);
     expect(pages.every((page) => (page.fields?.length ?? 0) <= 25)).toBe(true);
-    const lines = pages.flatMap((page) => page.fields ?? []).flatMap((entry) => entry.value.split("\n"));
-    expect(pages[0]?.fields?.[0]?.name).toContain("Recommended");
-    expect(lines.join("\n")).toContain("More detail: Show replacements");
+    const recommendationText = pages.filter((page) => page.description?.includes("Recommended"))
+      .flatMap((page) => page.fields ?? []).map((field) => field.value).join("\n");
+    expect(recommendationText.match(/49 open/g) ?? []).toHaveLength(tracked.length);
+    expect(result.pageLabels?.filter((label) => label.startsWith("Recommended")).length).toBeGreaterThan(1);
+    expect(result.pageLabels?.some((label) => label.startsWith("Composition"))).toBe(true);
+    expect(result.pageLabels?.some((label) => label.startsWith("Blacklist"))).toBe(true);
+    expect(result.pageLabels?.some((label) => label.startsWith("Inactivity + compo"))).toBe(true);
+    expect(result.pageLabels?.filter((label) => label.startsWith("Composition")).length).toBeGreaterThan(1);
+    expect(result.pageLabels?.filter((label) => label.startsWith("Inactivity + compo")).length).toBeGreaterThan(1);
+    for (const mode of ["Composition", "Inactivity + compo"]) {
+      const modeText = pages.filter((page) => page.description?.includes(mode))
+        .flatMap((page) => page.fields ?? []).map((field) => field.value).join("\n");
+      expect(modeText.match(mode === "Composition" ? /compo -1/g : /target -1/g) ?? []).toHaveLength(tracked.length);
+    }
   });
 
   it("ranks persisted clans from one shared result without any sheet service", async () => {
@@ -467,13 +483,13 @@ describe("CompoPlaceService", () => {
     expect(field(result, "Best options")).toContain("1 open");
     expect(field(result, "Replacements - full clans")).toBe("");
     expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).not.toContain("Player ");
-    expect(result.embeds.map((embed) => embed.toJSON().description)).toEqual([
-      expect.stringContaining("1/4 Recommended"),
-      expect.stringContaining("2/4 Composition"),
-      expect.stringContaining("3/4 Blacklist"),
-      expect.stringContaining("4/4 Inactivity + compo"),
+    expect(result.pageLabels?.slice(0, 4)).toEqual([
+      "Recommended", "Composition", "Blacklist", "Inactivity + compo",
     ]);
-    expect(field(result, "Blacklist preference unavailable")).toContain("unavailable");
+    expect(result.embeds.map((embed) => embed.toJSON().description?.split(" · ").slice(-2, -1)[0])).toEqual([
+      "Recommended", "Composition", "Blacklist", "Inactivity + compo",
+    ]);
+    expect(field(result, "Blacklist preference unavailable")).toContain("descriptive");
   });
 
   it("lists a proven vacancy before tied eligible fillers with copyable tags", async () => {
@@ -515,8 +531,8 @@ describe("CompoPlaceService", () => {
       const [payload] = interaction.editReply.mock.calls.at(-1) ?? [];
       const lines: string[] = payload?.embeds[0]?.toJSON().fields?.find(({ name }: { name: string }) =>
         name.startsWith("Recommended"))?.value.split("\n").filter((line: string) => Boolean(line) && !line.startsWith("**Recommended**")) ?? [];
-      expect(lines[0]).toContain("North Keep");
-      expect(lines[0]).toContain("1 open");
+      const vacancy = lines.find((line) => line.includes("North Keep"));
+      expect(vacancy).toContain("1 open");
       const swaps = lines.filter((line) => line.includes("same-band filler"));
       expect(swaps.every((line) => line.includes("Sunset Bridge"))).toBe(true);
       expect(swaps).toHaveLength(2);
@@ -641,7 +657,7 @@ describe("CompoPlaceService", () => {
     expect(CompoOperationalReferenceService.prototype.load).toHaveBeenCalledTimes(1);
     const first = result.embeds[0]?.toJSON().fields ?? [];
     expect(first.length).toBe(1);
-    expect(result.embeds).toHaveLength(4);
+    expect(result.pageLabels).toEqual(["Recommended", "Composition", "Blacklist", "Inactivity + compo"]);
     expect(JSON.stringify(first)).not.toContain("Player ");
   });
 

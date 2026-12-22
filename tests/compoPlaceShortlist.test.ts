@@ -41,7 +41,31 @@ describe("the placement shortlist", () => {
     expect(buildCompoPlacePreferenceFields({
       view: "blacklist", clans: [clan], candidates: [member], incomingBucket: "TH15",
       allowNames: true, labels: new Map(),
-    })[0]?.value).toContain("unavailable");
+    })[0]?.value).toContain("descriptive");
+  });
+
+  it("keeps equivalent composition replacements and ranks deficit vacancies with useful activity evidence", () => {
+    const first = member("#T001", { clan: "Full", gain: 0.2 });
+    const tied = member("#T002", { clan: "Full", gain: 0.2 });
+    const inactive = member("#T003", { clan: "Full", days: 6, gain: 0.2 });
+    const fullClan = full("Full", [first, tied, inactive]);
+    fullClan.targetEvidence = { actual: { TH15: 3 }, target: { TH15: 3 } };
+    const openClan = vacancy("Open deficit", 2);
+    const composition = buildCompoPlacePreferenceFields({
+      view: "composition", clans: [fullClan], candidates: [first, tied],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    })[0]?.value ?? "";
+    expect(composition).toContain("#T001");
+    expect(composition).toContain("#T002");
+    const activity = buildCompoPlacePreferenceFields({
+      view: "inactivity", clans: [openClan, fullClan], candidates: [inactive],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(),
+    })[0]?.value ?? "";
+    expect(activity.indexOf("Open deficit")).toBeLessThan(activity.indexOf("Full"));
+    expect(activity).toContain("target -1");
+    expect(activity).toContain("6d inactive");
+    expect(activity).toContain("fit improves");
+    expect(activity).not.toContain("0.2");
   });
   it("keeps a verified vacancy at target and will not recommend one already one over target", () => {
     const fields = buildActionableCompoPlaceFields({
@@ -152,7 +176,7 @@ it("shows tied real filler identities privately, skips leaders and worsening swa
   };
   const main = buildActionableCompoPlaceFields({ ...inputs, allowNames: true })[0]?.value ?? "";
   expect(main.split("\n").map((line) => line.match(/\*\*([^*]+)\*\*/)?.[1])).toEqual([
-    "Open", "Fillers", "Fillers", "Unlinked", "Inactive", "Violation",
+    "Open", "Fillers", "Fillers", "Unlinked", "Inactive", "Violation", "Composition",
   ]);
   expect(main).toContain("`#P002`");
   expect(main).toContain("`#P008`");
@@ -178,15 +202,13 @@ it("treats only a strict six-day-old last seen with fresh observations as inacti
 });
 
 
-it("uses plain fit language and tells staff where all hidden tied names are listed", () => {
+it("uses plain fit language and preserves tied equivalent names inline", () => {
   const candidates = ["#P002", "#P008", "#P009", "#P022"].map((tag) => member(tag, { gain: 0.067 }));
   const fields = buildActionableCompoPlaceFields({ clans: [full("Full", candidates)], candidates,
     incomingBucket: "TH15", labels: new Map(), allowNames: true });
   expect(fields[0]?.value).toContain("improves fit");
   expect(fields[0]?.value).not.toMatch(/score|0.067/);
-  expect(fields[0]?.value).toContain("Show replacements");
-  expect(fields[0]?.value).toContain("All");
-  expect(fields[0]?.value).not.toContain("#P022");
+  for (const tag of ["#P002", "#P008", "#P009", "#P022"]) expect(fields[0]?.value).toContain(tag);
   expect(filterAndSortCompoReplacementCandidates({ candidates, filter: { view: "all" } }).candidates)
     .toHaveLength(4);
 });
