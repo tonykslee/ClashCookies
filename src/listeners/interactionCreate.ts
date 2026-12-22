@@ -16,12 +16,19 @@ import {
   StringSelectMenuInteraction,
 } from "discord.js";
 import { Commands } from "../Commands";
+import {
+  additionalSafeComponentCommand,
+  isAdditionalGuildCommandAllowed,
+  publicGuildCommandRolloutEnabled,
+} from "../services/AdditionalGuildCommandRegistration";
+import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
 import { redactLogText } from "../helper/logRedaction";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { CoCService } from "../services/CoCService";
+import { handleReleaseNoteButton, handleReleaseNoteModal, isReleaseNoteButton, isReleaseNoteModal } from "../commands/ReleaseNotes";
 import {
   handleBotPollJobRefreshButtonInteraction,
   handleBotPollStatusRefreshButtonInteraction,
@@ -667,6 +674,22 @@ export default (client: Client, cocService: CoCService): void => {
   registeredClients.add(client);
 
   client.on("interactionCreate", runtimeLifecycle.intake("interactionCreate", async (interaction: Interaction) => {
+    const customId = "customId" in interaction ? interaction.customId : undefined;
+    const componentCommand = typeof customId === "string" ? additionalSafeComponentCommand(customId) : undefined;
+    if (componentCommand && !isAdditionalGuildCommandAllowed({
+      guildId: interaction.guildId,
+      commandName: componentCommand,
+      primaryId: process.env.GUILD_ID ?? "",
+      pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+      publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+      guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
+    })) {
+      if ("reply" in interaction) {
+        await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
+      }
+      return;
+    }
+
     if (interaction.isAutocomplete()) {
       await runWithInteractiveQueueContext(
         `autocomplete:${interaction.commandName}`,
@@ -1088,6 +1111,11 @@ const handleButtonInteraction = async (
   cocService: CoCService
 ): Promise<void> => {
   if (!interaction.isButton()) return;
+
+  if (isReleaseNoteButton(interaction.customId)) {
+    await handleReleaseNoteButton(interaction);
+    return;
+  }
 
   if (isTicketRecruitmentCustomId(interaction.customId)) {
     await handleRecruitmentButton(interaction, cocService);
@@ -2121,6 +2149,10 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isReleaseNoteModal(interaction.customId)) {
+    await handleReleaseNoteModal(interaction);
+    return;
+  }
   if (isTicketRecruitmentCustomId(interaction.customId)) {
     await handleRecruitmentModal(interaction, _cocService);
     return;
@@ -2210,6 +2242,17 @@ const handleModalSubmit = async (
 const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
+  if (!isAdditionalGuildCommandAllowed({
+    guildId: interaction.guildId,
+    commandName: interaction.commandName,
+    primaryId: process.env.GUILD_ID ?? "",
+    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+    guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
+  })) {
+    await interaction.respond([]).catch(() => undefined);
+    return;
+  }
   const slashCommand = Commands.find((c) => c.name === interaction.commandName);
   if (!slashCommand?.autocomplete) {
     try {
@@ -2238,6 +2281,18 @@ const handleSlashCommand = async (
   cocService: CoCService
 ): Promise<void> => {
   const slashCommand = Commands.find((c) => c.name === interaction.commandName);
+
+  if (!isAdditionalGuildCommandAllowed({
+    guildId: interaction.guildId,
+    commandName: interaction.commandName,
+    primaryId: process.env.GUILD_ID ?? "",
+    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+    guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
+  })) {
+    await interaction.reply({ ephemeral: true, content: "This command is not available in this server." });
+    return;
+  }
 
   if (!slashCommand) {
     try {

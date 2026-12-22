@@ -345,7 +345,7 @@ def verify_populated(server: Server, prisma_dir: Path) -> None:
     check("the database rejects a second current owner for a clan", error and "CwlEventClan_current_clan_key" in error)
 
 
-REPAIR = "20261222230000_repair_missing_schema_objects_2216"
+REPAIR = "20261223010000_repair_missing_schema_objects_2216"
 REPAIR_INDEXES = ["ClanNotifyConfig_guildId_idx", "ClanNotifyConfig_guildId_clanTag_key",
                   "DuskLedgerEntry_walletId_sourceEventType_sourceEventId_bene_idx",
                   "DuskLedgerReversalResolution_resolutionEntryId_guildId_wall_key", "DuskLedgerSourceEvent_createdAt_idx"]

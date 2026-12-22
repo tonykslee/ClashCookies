@@ -1,7 +1,7 @@
 # Fresh PostgreSQL bootstrap (#2216)
 
 Status: bootstrap and forward repair implemented; **not deployed**. A fresh database initializes from the
-committed chain, which now ends with `20261222230000_repair_missing_schema_objects_2216`, and its drift from
+committed chain, which now ends with `20261223010000_repair_missing_schema_objects_2216`, and its drift from
 `prisma/schema.prisma` is exactly the reviewed classification
 (`tests/fixtures/fresh-bootstrap-drift-classification.json`). That is **classified-drift validation**, reported as
 "PASSED; NOT FULLY RESOLVED": eight statements stay deferred to a production decision and are **not** accepted, so
@@ -59,7 +59,7 @@ prove those either.
 
 ## Forward repair (implemented)
 
-`20261222230000_repair_missing_schema_objects_2216` is one transaction of guarded steps and never changes data:
+`20261223010000_repair_missing_schema_objects_2216` is one transaction of guarded steps and never changes data:
 
 - Each object is created only when absent. If an object of that name exists, its exact definition is compared
   (table columns, types, nullability and defaults; `pg_get_indexdef`; `pg_get_constraintdef`). An existing index must

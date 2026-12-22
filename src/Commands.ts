@@ -46,6 +46,7 @@ import { Dusk } from "./commands/Dusk";
 import { DuskAdmin } from "./commands/DuskAdmin";
 import { Ticket } from "./commands/Ticket";
 import { Example } from "./commands/Example";
+import { ReleaseNotes } from "./commands/ReleaseNotes";
 
 // ...existing code...
 export const Commands = [
@@ -98,4 +99,5 @@ export const Commands = [
   Ticket,
   CommandRole,
   Example,
+  ReleaseNotes,
 ];

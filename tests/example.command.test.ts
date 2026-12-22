@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Example, buildExampleEmbeds } from "../src/commands/Example";
 import { LINK_LIST_EXAMPLE_FIXTURES } from "../src/commands/exampleFixtures";
 import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
 
 describe("/example link-list previews", () => {
+  afterEach(() => vi.unstubAllEnvs());
   it("renders all three stable references through the shared link-list renderer", () => {
     expect(LINK_LIST_EXAMPLE_FIXTURES.map((fixture) => fixture.ref)).toEqual([
       "linklist-01",
@@ -90,6 +91,7 @@ describe("/example link-list previews", () => {
   });
 
   it("dispatches through the real slash listener without adding Post to Channel", async () => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     const { default: registerInteractionCreate } = await import("../src/listeners/interactionCreate");
     let interactionHandler: ((interaction: any) => Promise<void>) | undefined;
     const client: any = {
