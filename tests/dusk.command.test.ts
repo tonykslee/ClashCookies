@@ -6,6 +6,7 @@ import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
 import { transferHubService } from "../src/services/TransferHubService";
+import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -59,6 +60,7 @@ afterEach(() => vi.unstubAllEnvs());
 describe("/dusk", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
@@ -67,6 +69,27 @@ describe("/dusk", () => {
       hasMore: false,
       nextCursor: null,
     });
+  });
+
+  it("drops stale purchase confirmation after public rollout is revoked", async () => {
+    vi.stubEnv("GUILD_ID", "primary-guild");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "public-guild");
+    vi.stubEnv("POLLING_MODE", "active");
+    vi.stubEnv("POLLING_ENV", "prod");
+    vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    const purchase = vi.spyOn(duskEntitlementService, "purchase").mockResolvedValue({ status: "pending" });
+    const { interaction, collector } = makeInteraction("caller-only", "public-guild");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    expect(collect).toBeTypeOf("function");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
+
+    const button = { customId: "dusk:interaction-1:confirm", guildId: "public-guild", guild: {}, user: { id: "caller-only" }, deferUpdate: vi.fn(), reply: vi.fn(), editReply: vi.fn() };
+    await collect(button);
+    expect(purchase).not.toHaveBeenCalled();
+    expect(button.deferUpdate).not.toHaveBeenCalled();
+    expect(button.reply).not.toHaveBeenCalled();
   });
 
   it("is registered, permission-targeted, and fixed private by default", () => {
@@ -337,6 +360,7 @@ describe("/dusk clan transfers", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
@@ -431,6 +455,25 @@ describe("/dusk clan transfers", () => {
     expect(text).toContain("similar rosters 0 → 6 of 6");
     expect(text).toContain("no Duskits are awarded");
     expect(ids(offers)).toEqual(["xfer-offers", "transfers", "wallet"]);
+  });
+
+  it("drops stale transfer selections after public rollout is revoked", async () => {
+    vi.stubEnv("GUILD_ID", "primary-guild");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "public-guild=#2PPP,#2QQQ");
+    vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    const saveAccounts = vi.spyOn(transferHubService, "setOptedInAccounts").mockResolvedValue();
+    const { interaction, collector } = makeInteraction("discord-1", "public-guild");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
+
+    const select = { customId: "dusk:interaction-1:xfer-accounts", values: ["#PG00"], user: { id: "discord-1" }, deferUpdate: vi.fn(), reply: vi.fn(), editReply: vi.fn(), followUp: vi.fn(), replied: false, deferred: false };
+    await collect(select);
+    expect(saveAccounts).not.toHaveBeenCalled();
+    expect(select.deferUpdate).not.toHaveBeenCalled();
+    expect(select.reply).not.toHaveBeenCalled();
+    expect(select.followUp).not.toHaveBeenCalled();
   });
 
   it("tells the caller privately when the transfer read fails", async () => {

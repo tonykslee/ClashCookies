@@ -4,6 +4,7 @@ import {
   runWithTransientRetry,
   type RegisterGuildCommandsInput,
 } from "./StartupCommandRegistrationService";
+import { platformGuildAccess } from "./PlatformGuildAccess";
 
 // Audited by #2586. Keep this list deliberately small: no shared-clan, staff,
 // raid, role, platform-admin, or cross-guild config command may be added without an audit.
@@ -63,6 +64,21 @@ export function isAdditionalGuildCommandAllowed(input: {
   if (!ADDITIONAL_SAFE_COMMAND_NAMES.has(input.commandName)) return false;
   if (!input.guildPolicyAllows(guildId)) return false;
   return additionalCommandGuildIds(input.pilotGuildIds, input.primaryId).has(guildId) || input.publicEnabled;
+}
+
+/** Current runtime gate shared by independent component collectors and dispatchers. */
+export function isCurrentAdditionalGuildCommandAllowed(
+  guildId: string | null | undefined,
+  commandName: string,
+): boolean {
+  return isAdditionalGuildCommandAllowed({
+    guildId,
+    commandName,
+    primaryId: process.env.GUILD_ID ?? "",
+    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
+    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
+    guildPolicyAllows: (id) => platformGuildAccess.allows(id),
+  });
 }
 
 type RegisteredCommand = {

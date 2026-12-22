@@ -16,6 +16,7 @@ import { Command } from "../Command";
 import { Commands } from "../Commands";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import {
   buildUsageLines,
   COMMAND_DOCS,
@@ -621,6 +622,7 @@ export const Help: Command = {
       "collect",
       async (component: ButtonInteraction | StringSelectMenuInteraction) => {
         try {
+          if (!isCurrentAdditionalGuildCommandAllowed(interaction.guildId, "help")) return;
           if (component.user.id !== interaction.user.id) {
             await component.reply({
               ephemeral: true,
