@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11101a">
+  <title>Dusk Commands</title>
+  <link rel="icon" type="image/svg+xml" href="/commands/favicon.svg">
+  <link rel="stylesheet" href="/commands/styles.css">
+  <script defer src="/commands/app.js"></script>
+</head>
+<body>
+  <header class="topbar"><a class="brand" href="#top"><span class="brand-mark">D</span> DUSK <span class="brand-light">COMMANDS</span></a><a class="api-link" href="https://duskhq.xyz/docs">API Docs <span aria-hidden="true">↗</span></a></header>
+  <main id="top">
+    <section class="hero">
+      <div class="eyebrow"><span class="eyebrow-dot"></span> YOUR SERVER, IN SYNC</div>
+      <h1>Find your next<br><em>move.</em></h1>
+      <p class="hero-copy">A practical guide to Dusk commands. Search by task, browse by category, and get the exact options you need.</p>
+      <label class="search-box"><span class="search-icon" aria-hidden="true">⌕</span><input id="search" type="search" placeholder="Search commands, tasks, or options…" autocomplete="off"><kbd>/</kbd></label>
+      <div class="hero-foot"><span><b id="result-count">Loading</b> commands</span><span>Made for the moments that matter.</span></div>
+    </section>
+    <section class="catalog" aria-label="Command directory">
+      <div class="filter-row"><div class="filter-label">I AM A</div><div class="pills" id="audience-filters" role="group" aria-label="Filter by audience"></div><div class="filter-divider"></div><label class="category-select-label" for="category-filter">CATEGORY</label><select id="category-filter"><option value="all">All categories</option></select></div>
+      <div id="results" class="results" aria-live="polite"></div>
+      <div id="empty" class="empty" hidden><span>⌕</span><h2>No matches yet</h2><p>Try a different search or clear a filter.</p><button id="clear-filters">Clear filters</button></div>
+    </section>
+    <section class="captures" aria-labelledby="captures-title" hidden><div class="captures-head"><div><div class="eyebrow">CURATED DEMOS</div><h2 id="captures-title">Reviewed screenshots</h2></div></div><div id="capture-grid" class="capture-grid"></div></section>
+    <footer><span>© DUSK · BUILT FOR YOUR ALLIANCE</span><span>Command access and availability depend on your server configuration.</span></footer>
+  </main>
+  <template id="command-card-template"><article class="command-card"><div class="card-top"><div class="command-heading"><span class="command-glyph">/</span><h2></h2></div><span class="audience-badge"></span></div><p class="description"></p><div class="status" hidden></div><div class="command-code"><code class="usage"></code><button class="copy" type="button" aria-label="Copy command syntax">Copy</button></div><div class="options-wrap" hidden><h3>OPTIONS</h3><div class="options"></div></div><div class="details-wrap" hidden><h3>GOOD TO KNOW</h3><ul class="details"></ul></div><div class="examples-wrap" hidden><h3>EXAMPLES</h3><div class="examples"></div></div><a class="permalink" aria-label="Copy link to this command" title="Copy link to this command">↗</a></article></template>
+</body>
+</html>
