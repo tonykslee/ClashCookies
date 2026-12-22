@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { Client, Guild, GuildMember, PermissionFlagsBits, Role } from "discord.js";
 import { prisma } from "../prisma";
@@ -899,6 +900,7 @@ export class TrackedClanRepRoleSyncRuntime {
   constructor(private readonly client: Client) {}
 
   private fire(label: string, work: () => Promise<unknown>): void {
+    if (!platformGuildAccess.allows(getConfiguredGuildId())) return;
     void runtimeLifecycle.run(work).catch((error) => {
       dozzleLog.error(`[clan-rep-role] event=reconcile_failed trigger=${label} error=${formatError(error)}`);
     });

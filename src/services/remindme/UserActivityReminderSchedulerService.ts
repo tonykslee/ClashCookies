@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
   isRebuiltSinceReconciliation,
@@ -280,6 +281,7 @@ export async function runUserActivityReminderSchedulerCycle(input: {
   let failed = 0;
 
   for (const rule of rules) {
+    if (rule.method === "PING_HERE" && !platformGuildAccess.allows(rule.surfaceGuildId)) continue;
     const snapshot = snapshotByTag.get(rule.playerTag) ?? null;
     if (!snapshot) continue;
 

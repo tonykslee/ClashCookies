@@ -301,6 +301,44 @@ describe("FwaBaseSwapDmReminderSchedulerService", () => {
     };
   }
 
+  it("claims and sends only the allowed guild's DM in a mixed cycle", async () => {
+    plannerMocks.findPending.mockResolvedValue([
+      makeCandidate({ guildId: "guild-2", discordUserId: "222" }),
+      makeCandidate({ guildId: "guild-1", discordUserId: "111" }),
+    ]);
+    setPendingUserIds(["111", "222"]);
+    const { client, resolveLeaderChannel } = makeClient();
+    const scheduler = await createScheduler(client, resolveLeaderChannel);
+    const { platformGuildAccess } = await import("../src/services/PlatformGuildAccess");
+    const access = vi.spyOn(platformGuildAccess, "allows").mockImplementation(id => id === "guild-1");
+    try {
+      await expect(scheduler.runCycle(Date.parse("2026-06-27T17:00:58.000Z"))).resolves.toMatchObject({ sent: 1 });
+      expect(plannerMocks.claim).toHaveBeenCalledTimes(1);
+      expect(client.users.fetch).toHaveBeenCalledWith("111");
+      expect(client.users.fetch).not.toHaveBeenCalledWith("222");
+    } finally { access.mockRestore(); }
+  });
+
+  it("rechecks the originating guild when a ban lands during user lookup", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({ discordUserId: "111" })]);
+    setPendingUserIds(["111"]);
+    const { client, resolveLeaderChannel } = makeClient();
+    const scheduler = await createScheduler(client, resolveLeaderChannel);
+    const { platformGuildAccess } = await import("../src/services/PlatformGuildAccess");
+    const access = vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    const send = vi.fn();
+    client.users.fetch.mockImplementationOnce(async () => {
+      access.mockReturnValue(false);
+      return { send };
+    });
+    try {
+      await scheduler.runCycle(Date.parse("2026-06-27T17:00:58.000Z"));
+      expect(plannerMocks.release).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(resolveLeaderChannel).not.toHaveBeenCalled();
+    } finally { access.mockRestore(); }
+  });
+
   it("holds reminders without claiming them until the clan's war is reconciled", async () => {
     plannerMocks.findPending.mockResolvedValue([makeCandidate({ discordUserId: "111" })]);
     setPendingUserIds(["111"]);

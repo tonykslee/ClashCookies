@@ -1,6 +1,8 @@
 import "./bootstrap/installDozzleConsole";
 import { execSync } from "node:child_process";
 import { Client, GatewayIntentBits, Partials } from "discord.js";
+import { PlatformDiscordClient, guildRestRequest } from "./services/PlatformDiscordClient";
+import { platformGuildAccess } from "./services/PlatformGuildAccess";
 import ready from "./listeners/ready";
 import interactionCreate from "./listeners/interactionCreate";
 import messageReactionAdd from "./listeners/messageReactionAdd";
@@ -51,9 +53,12 @@ const runtimeBuildSha = resolveRuntimeBuildSha();
 dozzleLog.info(`[startup:discord-rest] timeout_ms=${discordRestTimeoutMs}`);
 dozzleLog.info(`[startup:build] git_sha=${runtimeBuildSha} build_sha=${runtimeBuildSha}`);
 
-const client = new Client({
+const stopGuildPolicy = platformGuildAccess.start();
+runtimeLifecycle.onIntakeClose("guild_policy", stopGuildPolicy);
+const client: Client = new PlatformDiscordClient({
   intents: [
     GatewayIntentBits.Guilds,
+    ...(process.env.DUSK_PLATFORM_OWNER_ID ? [GatewayIntentBits.DirectMessages] : []),
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.GuildMessageReactions,
@@ -63,6 +68,7 @@ const client = new Client({
   partials: [Partials.Message, Partials.Channel, Partials.Reaction, Partials.User],
   rest: {
     timeout: discordRestTimeoutMs,
+    makeRequest: guildRestRequest(() => client),
   },
 });
 
