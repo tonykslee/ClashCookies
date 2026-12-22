@@ -61,6 +61,7 @@ afterEach(() => vi.unstubAllEnvs());
 describe("/dusk", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
@@ -329,6 +330,7 @@ describe("/dusk clan transfers", () => {
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
