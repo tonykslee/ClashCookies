@@ -1,3 +1,6 @@
+import { isCompoActualStateProjectionComplete } from "../src/helper/compoActualStateView";
+import { CompoOperationalReferenceService } from "../src/services/CompoOperationalReferenceService";
+import * as similarity from "../src/helper/fwaLineupSimilarity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateSyncZeroDeviationGoal,
@@ -241,6 +244,7 @@ describe("SYNC_ZERO_DEVIATION", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -309,6 +313,58 @@ describe("SYNC_ZERO_DEVIATION", () => {
       allowedMentions: { parse: [] },
     }));
   });
+
+  it.each(["slow", "unavailable", "rejected", "reserve", "eligible"])(
+    "preserves core sync facts across guilds when the optional reference is %s",
+    async (scenario) => {
+      vi.useFakeTimers();
+      vi.mocked(isCompoActualStateProjectionComplete).mockReturnValue(true);
+      const now = scenario === "reserve"
+        ? new Date(SYNC_TIME.getTime() + SYNC_BOUNDARY_CAPTURE_GRACE_MS - 10_000)
+        : NOW;
+      const load = vi.spyOn(CompoOperationalReferenceService.prototype, "load");
+      const population = {} as any;
+      const score = { similarCount: 0, referenceCount: 10, algorithmVersion: "test" } as any;
+      const scorer = vi.spyOn(similarity, "scoreFwaLineupSimilarity").mockReturnValue(score);
+      if (scenario === "slow") load.mockImplementation(() => new Promise(() => {}));
+      else if (scenario === "rejected") load.mockRejectedValue(new Error("offline"));
+      else if (scenario === "eligible") load.mockResolvedValue({ status: "ELIGIBLE", population, ageDays: 0 });
+      else load.mockResolvedValue({ status: "UNAVAILABLE", reason: "disabled", ageDays: null });
+
+      const clan = makeContext().clans[0];
+      const members = Array.from({ length: 50 }, (_, index) => ({
+        playerTag: `#P2${"289PYLQG"[Math.floor(index / 8)]}${"289PYLQG"[index % 8]}`, clanTag: "#CLAN", resolvedWeight: 1,
+      }));
+      loadContextMock.mockResolvedValue({
+        ...makeContext(),
+        clans: [{ ...clan, members, base: { ...clan.base, rosterCoverage: "complete" } }],
+      });
+      prismaMock.scheduledSyncPost.findMany.mockResolvedValueOnce(["one", "two"].map((guildId) => ({
+        id: guildId, guildId, syncTime: SYNC_TIME, status: "PUBLISHED",
+      })));
+      prismaMock.syncClanReadinessSnapshot.findMany.mockResolvedValue([]);
+      fillerTagsMock.mockResolvedValue(["#P222"]);
+      const cycle = makeService({} as any, {} as any, () => now).runCycle(now);
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect((await cycle).stale).toBe(0);
+      expect(load).toHaveBeenCalledTimes(scenario === "reserve" ? 0 : 1);
+      expect(prismaMock.syncClanMemberSnapshot.createMany.mock.calls[0][0].data).toHaveLength(100);
+      const rows = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0][0].data;
+      expect(rows).toHaveLength(2);
+      for (const row of rows) {
+        expect(row).toMatchObject({
+          projectionComplete: true, deviationScore: 0, memberCount: 50,
+          fillerCaptureComplete: true, fillerPlayerTags: ["#P222"],
+        });
+        expect(JSON.parse(row.compositionCapture)).toMatchObject({
+          retrospectiveReadiness: { deviationScore: 7 },
+          fwaLineupSimilarity: scenario === "eligible" ? score : null,
+        });
+      }
+      if (scenario === "eligible") expect(scorer).toHaveBeenCalledWith(expect.anything(), population, SYNC_TIME);
+      else expect(scorer).not.toHaveBeenCalled();
+    },
+  );
 
   it("captures the exact sorted filler intersection from the ACTUAL roster", async () => {
     loadContextMock.mockResolvedValueOnce({
