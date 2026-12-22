@@ -204,6 +204,7 @@ function makePersistedSyncRow(params: {
   opponentPoints?: number | null;
   syncNum?: number | null;
   lastKnownMatchType?: string | null;
+  confirmedByClanMail?: boolean;
 }) {
   return {
     clanTag: "#PYPY",
@@ -212,6 +213,7 @@ function makePersistedSyncRow(params: {
     opponentTag: params.opponentTag ?? "#OPP1",
     isFwa: true,
     lastKnownMatchType: params.lastKnownMatchType ?? "FWA",
+    confirmedByClanMail: params.confirmedByClanMail ?? false,
     outcome: params.outcome ?? null,
     lastKnownOutcome: params.lastKnownOutcome ?? null,
     syncNum: params.syncNum ?? null,
@@ -3850,6 +3852,57 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     },
   );
 
+  it("uses exact-war mail confirmation to remove stale inferred checklist warnings", async () => {
+    const startTime = "2026-05-13T18:00:00.000Z";
+    const cocService = configureSingleClanChecklistScenario({
+      currentWar: makeCurrentWarRow({
+        clanTag: "#PYPY",
+        warId: 1001,
+        startTimeIso: startTime,
+        opponentTag: "#OPP1",
+        matchType: "FWA",
+        inferredMatchType: true,
+        outcome: "WIN",
+      }),
+      liveWar: makeLiveWarSnapshot({
+        startTimeIso: startTime,
+        opponentTag: "#OPP1",
+      }),
+      persistedSyncRows: [
+        makePersistedSyncRow({
+          startTimeIso: startTime,
+          opponentTag: "#OPP1",
+          lastKnownMatchType: "FWA",
+          lastKnownOutcome: "WIN",
+          outcome: "WIN",
+          confirmedByClanMail: true,
+        }),
+      ],
+    }).cocService;
+
+    const mailState = await buildFwaMatchChecklistRenderStateForGuild({
+      cocService,
+      guildId: "guild-1",
+      client: {} as any,
+      viewType: "Mail",
+    });
+    const basesState = await buildFwaMatchChecklistRenderStateForGuild({
+      cocService,
+      guildId: "guild-1",
+      client: {} as any,
+      viewType: "Bases",
+    });
+
+    expect(mailState.rows[0].compactCopyLine).toBe(
+      "📬 | 🟢 | A vs `Opponent` (`#OPP1`)",
+    );
+    expect(basesState.rows[0].compactCopyLine).toBe(
+      "A | 🟢 | ❌ Bases not checked",
+    );
+    expect(mailState.rows[0].matchStateInferred).toBe(false);
+    expect(basesState.rows[0].matchStateInferred).toBe(false);
+  });
+
   it("rejects prior-war or prior-opponent persisted projection evidence", async () => {
     const currentStartTime = "2026-05-13T18:00:00.000Z";
     const cocService = configureSingleClanChecklistScenario({
@@ -3867,6 +3920,7 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
           startTimeIso: "2026-05-12T18:00:00.000Z",
           opponentTag: "#OLDOPP",
           outcome: "WIN",
+          confirmedByClanMail: true,
         }),
       ],
     }).cocService;
