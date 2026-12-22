@@ -26,10 +26,14 @@ const TABLES = [
   "DuskIdentityBinding",
   "DuskIdentity",
   "AllianceClanMembershipInterval",
+  "TrackedClan",
+  "SyncCycle",
   "ClanWarHistory",
   "ClanWarParticipation",
+  "WarLookup",
   "WarPlanComplianceEvaluation",
   "WarPlanViolation",
+  "CwlTrackedClan",
   "CwlEventInstance",
 ];
 
@@ -39,16 +43,48 @@ const MEMBER = "200000000000000001";
 const SELLER = "200000000000000002";
 const MAIN = "#PYLQ0";
 const ALT = "#PYLQ2";
+const MATE = "#PYLQ8";
 const CLAN = "#2QG2C08UP";
 const SECOND_CLAN = "#2QG2C08UQ";
 
 const DAY = 24 * 60 * 60 * 1000;
 const HOUR = 60 * 60 * 1000;
-const ago = (days: number, hours = 0) => new Date(Date.now() - days * DAY - hours * HOUR);
+/** Fixed so that exactly one CWL week (June) falls inside the 30-day window on every run. */
+const NOW = new Date("2026-06-20T12:00:00.000Z");
+const ago = (days: number, hours = 0) => new Date(NOW.getTime() - days * DAY - hours * HOUR);
+const june = (day: number) => new Date(Date.UTC(2026, 5, day, 12));
 
-const provider = createDuskMarketEligibilityProvider();
-const evaluate = (guildId = GUILD) => provider.evaluate({ guildId, discordUserId: MEMBER });
+const provider = createDuskMarketEligibilityProvider({ now: () => NOW });
+const judge = (guildId = GUILD) => provider.evaluate({ guildId, discordUserId: MEMBER });
 const unavailable = (reason: string) => ({ status: "unavailable", reason });
+
+/** Number the guild's syncs in time order, one per recorded war plus one that predates the window. */
+async function recordSyncs() {
+  const wars = await admin.clanWarHistory.findMany({ orderBy: { warStartTime: "asc" } });
+  const times = [{ warId: null as number | null, at: ago(35) }, ...wars.map((row) => ({
+    warId: row.warId as number | null,
+    at: new Date(row.warStartTime.getTime() - DAY),
+  }))].sort((a, b) => a.at.getTime() - b.at.getTime());
+  for (const [index, sync] of times.entries()) {
+    await admin.syncCycle.create({
+      data: {
+        guildId: GUILD,
+        syncNumber: 500 + index,
+        syncTime: sync.at,
+        resolvedAt: sync.at,
+        resolutionSource: "ACTIVE_WAR_CONFIRMED",
+      },
+    });
+    if (sync.warId !== null) {
+      await admin.clanWarHistory.update({ where: { warId: sync.warId }, data: { syncNumber: 500 + index } });
+    }
+  }
+}
+
+async function evaluate(guildId = GUILD) {
+  await recordSyncs();
+  return judge(guildId);
+}
 
 async function identity(discordUserId: string): Promise<string> {
   const created = await admin.duskIdentity.create({ data: {} });
@@ -94,6 +130,8 @@ const membership = (input: Partial<{
     },
   });
 
+type ArchiveGap = "no archive" | "no team size" | "unknown team size" | "short archive" | "one row" | "no rows";
+
 let warSequence = 0;
 async function war(input: Partial<{
   matchType: "FWA" | "BL";
@@ -101,37 +139,75 @@ async function war(input: Partial<{
   evaluation: "COMPLETED" | "PENDING" | null;
   playerTag: string;
   attacksMissed: number;
-  rostered: boolean;
+  gap: ArchiveGap;
 }> = {}) {
   const start = ago((input.daysAgo ?? 5) + 1);
   const end = ago(input.daysAgo ?? 5);
   const matchType = input.matchType ?? "FWA";
-  const opponentTag = `#OPP${++warSequence}`;
+  const opponentTag = `#2PP${++warSequence}`;
   const history = await admin.clanWarHistory.create({
     data: { clanTag: CLAN, opponentTag, matchType, warStartTime: start, warEndTime: end },
   });
-  if (input.rostered ?? true) {
-    await admin.clanWarParticipation.create({
+  const roster = [
+    { playerTag: input.playerTag ?? MAIN, attacksMissed: input.attacksMissed ?? 0 },
+    { playerTag: MATE, attacksMissed: 0 },
+  ];
+  const stored = input.gap === "no rows" ? [] : input.gap === "one row" ? roster.slice(0, 1) : roster;
+  await admin.clanWarParticipation.createMany({
+    data: stored.map((row) => ({
+      guildId: GUILD,
+      warId: String(history.warId),
+      clanTag: CLAN,
+      playerTag: row.playerTag,
+      attacksUsed: 2 - row.attacksMissed,
+      attacksMissed: row.attacksMissed,
+      starsEarned: 4,
+      trueStars: 4,
+      missedBoth: row.attacksMissed === 2,
+      matchType,
+      warStartTime: start,
+      warEndTime: end,
+    })),
+  });
+  if (input.gap !== "no archive") {
+    await admin.warLookup.create({
       data: {
-        guildId: GUILD,
         warId: String(history.warId),
         clanTag: CLAN,
-        playerTag: input.playerTag ?? MAIN,
-        attacksUsed: 2 - (input.attacksMissed ?? 0),
-        attacksMissed: input.attacksMissed ?? 0,
-        starsEarned: 4,
-        trueStars: 4,
-        missedBoth: input.attacksMissed === 2,
-        matchType,
-        warStartTime: start,
-        warEndTime: end,
+        opponentTag,
+        startTime: start,
+        endTime: end,
+        payload: {
+          warMeta: {
+            warId: String(history.warId),
+            clanTag: CLAN,
+            opponentTag,
+            startTime: start.toISOString(),
+            state: "warEnded",
+            synced: true,
+            teamSize: input.gap === "no team size" ? null : input.gap === "short archive" ? 50 : 2,
+            teamSizeSource: input.gap === "unknown team size" ? "unknown" : "war_event_snapshot",
+          },
+          clan: { members: roster.map((row) => ({ tag: row.playerTag })) },
+          compliance: {
+            canonical: {
+              participants: roster.map((row) => ({ playerTag: row.playerTag, attacksUsed: 2 - row.attacksMissed })),
+              attacks: [],
+            },
+          },
+        },
       },
     });
   }
   const status = input.evaluation === undefined ? (matchType === "FWA" ? "COMPLETED" : null) : input.evaluation;
   const evaluation = status
     ? await admin.warPlanComplianceEvaluation.create({
-        data: { guildId: GUILD, warId: history.warId, status },
+        data: {
+          guildId: GUILD,
+          warId: history.warId,
+          status,
+          completedAt: status === "COMPLETED" ? end : null,
+        },
       })
     : null;
   return { history, evaluation };
@@ -151,17 +227,44 @@ const violate = (evaluationId: string, playerTag = MAIN) =>
   });
 
 /** A member whose account, ownership, tenure and recent war are all proven. */
-async function established() {
+async function established(historyFrom = ago(120)) {
   const [clock] = await admin.$queryRaw<{ relationOid: bigint; databaseOid: bigint }[]>`
     SELECT to_regclass('public."PlayerLinkOwnershipEvent"')::oid::bigint AS "relationOid",
       (SELECT oid::bigint FROM pg_database WHERE datname = current_database()) AS "databaseOid"`;
   await admin.playerLinkOwnershipEpoch.create({
-    data: { historyRelationOid: clock.relationOid, databaseOid: clock.databaseOid, validFrom: ago(120) },
+    data: { historyRelationOid: clock.relationOid, databaseOid: clock.databaseOid, validFrom: historyFrom },
   });
+  await admin.trackedClan.createMany({ data: [{ tag: CLAN }, { tag: SECOND_CLAN }] });
+  await admin.cwlTrackedClan.create({ data: { season: "2026-06", tag: "#9CWL" } });
   const memberId = await identity(MEMBER);
   await link(MAIN);
-  await owned(MAIN, memberId, ago(100));
+  await owned(MAIN, memberId, historyFrom);
   return memberId;
+}
+
+/** Enter the member's FWA clan in CWL and record its rounds. */
+async function cwlWeek(input: { rounds?: number; teamSize?: number; attacksUsed?: number } = {}) {
+  await admin.cwlTrackedClan.create({ data: { season: "2026-06", tag: CLAN } });
+  const event = await admin.cwlEventInstance.create({
+    data: { season: "2026-06", anchorWarTag: "#WAR1", firstObservedAt: june(2), lastObservedAt: june(10) },
+  });
+  for (let roundDay = 1; roundDay <= (input.rounds ?? 7); roundDay += 1) {
+    await admin.cwlRoundHistory.create({
+      data: {
+        eventInstanceId: event.id,
+        season: "2026-06",
+        clanTag: CLAN,
+        roundDay,
+        roundState: "warEnded",
+        teamSize: input.teamSize ?? 1,
+        endTime: june(2 + roundDay),
+        sourceUpdatedAt: june(2 + roundDay),
+        members: {
+          create: [{ season: "2026-06", playerTag: MAIN, playerName: "synthetic", attacksUsed: input.attacksUsed ?? 1 }],
+        },
+      },
+    });
+  }
 }
 
 describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () => {
@@ -182,12 +285,40 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
     expect(await evaluate()).toEqual({ status: "eligible" });
   });
 
+  it("does not require ownership history to reach back two months", async () => {
+    await established(ago(3));
+    await membership();
+    await war();
+    expect(await evaluate()).toEqual({ status: "eligible" });
+  });
+
+  it("accepts an account another member gave up before the two months", async () => {
+    const memberId = await established();
+    const sellerId = await identity(SELLER);
+    await admin.playerLinkOwnershipEvent.deleteMany();
+    await owned(MAIN, sellerId, ago(110));
+    await owned(MAIN, memberId, ago(80));
+    await membership();
+    await war();
+    expect(await evaluate()).toEqual({ status: "eligible" });
+  });
+
   it("counts a transfer between alliance clans as continuous membership", async () => {
     await established();
     await membership({ clanTag: SECOND_CLAN, endedAt: ago(20), seen: ago(20, 1), endReason: "TRANSFERRED" });
     await membership({ from: ago(20) });
     await war();
     expect(await evaluate()).toEqual({ status: "eligible" });
+  });
+
+  it("does not join two accounts' shorter histories into one tenure", async () => {
+    const memberId = await established();
+    await link(ALT);
+    await owned(ALT, memberId, ago(100));
+    await membership({ from: ago(30) });
+    await membership({ playerTag: ALT, endedAt: ago(30), seen: ago(30, 1), endReason: "DEPARTED" });
+    await war();
+    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.tenure));
   });
 
   it("does not use another guild's evidence", async () => {
@@ -217,7 +348,7 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
 
   it.each([
     ["was never token-proven", false, 100],
-    ["was acquired during the two months", true, 20],
+    ["was taken over from another member during the two months", true, 20],
   ])("rejects an account that %s", async (_label, proven, daysAgo) => {
     const memberId = await established();
     const sellerId = await identity(SELLER);
@@ -259,8 +390,13 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
   it.each([
     ["a pending compliance check", { evaluation: "PENDING" as const }, ELIGIBILITY_REASONS.compliancePending],
     ["no compliance check", { evaluation: null }, ELIGIBILITY_REASONS.compliancePending],
-    ["no roster for a war", { rostered: false }, ELIGIBILITY_REASONS.compliancePending],
     ["a missed attack", { matchType: "BL" as const, attacksMissed: 1 }, ELIGIBILITY_REASONS.missedAttack],
+    ["no war archive", { gap: "no archive" as const }, ELIGIBILITY_REASONS.rosterIncomplete],
+    ["no archived team size", { gap: "no team size" as const }, ELIGIBILITY_REASONS.rosterIncomplete],
+    ["an unsourced team size", { gap: "unknown team size" as const }, ELIGIBILITY_REASONS.rosterIncomplete],
+    ["fewer members than the team size", { gap: "short archive" as const }, ELIGIBILITY_REASONS.rosterIncomplete],
+    ["only one participation row", { gap: "one row" as const }, ELIGIBILITY_REASONS.rosterIncomplete],
+    ["no participation rows", { gap: "no rows" as const }, ELIGIBILITY_REASONS.rosterIncomplete],
   ])("stays unavailable with %s", async (_label, gap, reason) => {
     await established();
     await membership();
@@ -269,33 +405,74 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
     expect(await evaluate()).toEqual(unavailable(reason));
   });
 
-  it("stays unavailable when no finished war is recorded at all", async () => {
-    await established();
-    await membership();
-    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.noWarEvidence));
-  });
-
-  it("stays unavailable after a missed CWL attack", async () => {
+  it.each([
+    ["no sync from before the window", () => admin.syncCycle.deleteMany({ where: { syncTime: { lte: ago(30) } } })],
+    ["a skipped sync number", () => admin.syncCycle.updateMany({
+      where: { syncTime: { lte: ago(30) } },
+      data: { syncNumber: 100 },
+    })],
+    ["a sync with no recorded war", () => admin.clanWarHistory.updateMany({
+      where: { warEndTime: ago(9) },
+      data: { syncNumber: null },
+    })],
+  ])("stays unavailable with %s", async (_label, damage) => {
     await established();
     await membership();
     await war();
-    const event = await admin.cwlEventInstance.create({
-      data: { season: "2026-12", anchorWarTag: "#WAR1", firstObservedAt: ago(8), lastObservedAt: ago(5) },
-    });
-    await admin.cwlRoundHistory.create({
+    await war({ daysAgo: 9 });
+    await recordSyncs();
+    await damage();
+    expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.timelineIncomplete));
+  });
+
+  it("stays unavailable when the newest sync is too old to rule out later wars", async () => {
+    await established();
+    await membership();
+    await war({ daysAgo: 14 });
+    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.timelineIncomplete));
+  });
+
+  it("stays unavailable when no finished war is recorded at all", async () => {
+    await established();
+    await membership();
+    await recordSyncs();
+    await admin.syncCycle.create({
       data: {
-        eventInstanceId: event.id,
-        season: "2026-12",
-        clanTag: CLAN,
-        roundDay: 1,
-        roundState: "warEnded",
-        endTime: ago(6),
-        sourceUpdatedAt: ago(6),
-        members: {
-          create: [{ season: "2026-12", playerTag: MAIN, playerName: "synthetic", attacksUsed: 0 }],
-        },
+        guildId: GUILD,
+        syncNumber: 501,
+        syncTime: ago(1),
+        resolvedAt: ago(1),
+        resolutionSource: "ACTIVE_WAR_CONFIRMED",
       },
     });
-    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.missedAttack));
+    expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.noWarEvidence));
+  });
+
+  it("accepts a complete CWL week with every attack used", async () => {
+    await established();
+    await membership();
+    await war();
+    await cwlWeek();
+    expect(await evaluate()).toEqual({ status: "eligible" });
+  });
+
+  it.each([
+    ["a missing round", { rounds: 6 }, ELIGIBILITY_REASONS.cwlIncomplete],
+    ["a short lineup", { teamSize: 15 }, ELIGIBILITY_REASONS.cwlIncomplete],
+    ["a missed attack", { attacksUsed: 0 }, ELIGIBILITY_REASONS.missedAttack],
+  ])("stays unavailable after a CWL week with %s", async (_label, week, reason) => {
+    await established();
+    await membership();
+    await war();
+    await cwlWeek(week);
+    expect(await evaluate()).toEqual(unavailable(reason));
+  });
+
+  it("stays unavailable when the season's CWL clans were never recorded", async () => {
+    await established();
+    await admin.cwlTrackedClan.deleteMany();
+    await membership();
+    await war();
+    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.cwlIncomplete));
   });
 });

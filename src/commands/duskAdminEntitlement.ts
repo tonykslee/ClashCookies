@@ -39,6 +39,7 @@ async function verifyWinMessage(
     const channel = await guild.channels.fetch(channelId);
     if (!channel || !channel.isTextBased()) return "That win message could not be read.";
     const message = await channel.messages.fetch({ message: messageId, force: true });
+    if (message.guildId !== guild.id) return "Give a message link from this server.";
     if (!message.mentions.users.has(input.winnerUserId)) return "That message does not mention this member.";
     if (message.createdTimestamp <= input.activatedAt.getTime()) {
       return "That message is older than the member's current entry.";
@@ -108,6 +109,8 @@ export async function runDuskAdminEntitlement(
       content: [
         consuming ? "**Confirm giveaway win**" : "**Confirm delivery check**",
         `Member: <@${targetUser.id}>`,
+        `Entry: \`${entitlement.id}\` · bought <t:${Math.floor(entitlement.createdAt.getTime() / 1000)}:f>`,
+        ...(consuming ? [`Win message: <${link.trim().replaceAll(/[<>]/g, "")}>`, "You attest that it announces this member's win."] : []),
         `Reason: ${reason}`,
         consuming
           ? "Remove the member's Duskits +1 role first. Confirming ends this entry with no refund and lets them buy again."
@@ -153,7 +156,8 @@ export async function runDuskAdminEntitlement(
             ...request,
             outcome: "CONSUMED",
             actorDiscordUserId: interaction.user.id,
-            reason: `${reason} · win ${link.trim()}`.slice(0, 500),
+            // The reason is shortened first so the recorded win link is never cut off.
+            reason: `${reason.slice(0, Math.max(0, 493 - link.trim().length))} · win ${link.trim()}`,
           });
           content =
             outcome === "ended"

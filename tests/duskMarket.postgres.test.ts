@@ -720,7 +720,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
     let server: ReturnType<typeof fakeServer>;
 
     function fakeServer() {
-      const state = { hasRole: false, puts: 0, put: "lands" as "lands" | "refused" | "lost", mentions: MEMBER, winAt: 0 };
+      const state = { hasRole: false, puts: 0, put: "lands" as "lands" | "refused" | "lost", mentions: MEMBER, winAt: 0, messageGuild: "" };
       vi.spyOn(REST.prototype, "put").mockImplementation(async () => {
         state.puts += 1;
         if (state.put === "refused") {
@@ -751,6 +751,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
             messages: {
               fetch: async () => ({
                 mentions: { users: new Set([state.mentions]) },
+                guildId: state.messageGuild || id,
                 createdTimestamp: state.winAt || Date.now() + 1000,
               }),
             },
@@ -898,6 +899,9 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       server.state.winAt = 0;
       expect(await admin_("consume-win", { win: WIN.replace(HOME, "900000000000000099") })).toContain("this server");
       expect(await admin_("consume-win", { guildId: "900000000000000099" })).toContain("no active Duskits entry");
+      server.state.messageGuild = "900000000000000099";
+      expect(await admin_("consume-win")).toContain("this server");
+      server.state.messageGuild = "";
       expect(await states()).toEqual(["ACTIVE"]);
 
       expect(await admin_("consume-win")).toContain("Entry consumed");

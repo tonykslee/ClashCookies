@@ -185,7 +185,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "The wallet hub shows available balance, lifetime qualifying earnings, and a bounded recent transaction list.",
       "Use `View History` to browse bounded pages of your own ledger. Wallet details and history are always private and never accept another user's ID.",
       "An uninitialized wallet is shown as zero without creating a wallet or ledger entry.",
-      "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account verified as yours for two months, two months of continuous alliance membership, and complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
+      "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account that is token-verified as yours, has two months of continuous alliance membership and no recent change of owner, plus complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
     ],
     examples: ["/dusk"],
   },
