@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { createHash } from "crypto";
 import { Client, EmbedBuilder, PermissionFlagsBits } from "discord.js";
 import { formatError } from "../helper/formatError";
@@ -1506,6 +1507,7 @@ export class FwaPoliceService {
       ]),
     );
     for (const classified of classifiedIssues) {
+      if (!platformGuildAccess.allows(input.guildId)) break;
       const issue = classified.issue;
       const violation = classified.violation;
       const playerTag = normalizePlayerTag(issue.playerTag);

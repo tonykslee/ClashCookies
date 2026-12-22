@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 /**
  * Purpose: sole owner of recruitment onboarding state inside a ticket: which linked accounts the
  * applicant intends to join with, their claimed weights and base screenshots, rep decisions, the one
@@ -913,6 +914,7 @@ export class TicketRecruitmentService {
   async panelsNeedingSync(limit: number): Promise<Array<{ ticketId: string; guildId: string }>> {
     const rows = await this.db.ticketRecruitment.findMany({
       where: {
+        ...platformGuildAccess.guildFilter(),
         readyAt: { not: null },
         settledAt: null,
         // A soft-closed ticket takes no applicant changes; its panel is refreshed again once reopened.

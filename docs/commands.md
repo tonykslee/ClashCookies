@@ -248,3 +248,7 @@ Permissions required for live application:
 - The bot needs **Manage Nicknames** to change nicknames.
 - The bot's highest role must be above the target member's highest role.
 - Role autorole still requires **Manage Roles** and the bot's highest role above every managed role it adds or removes.
+
+### Platform owner
+
+The private [guild access controls](architecture-contract.md#private-operator-control) are available only to the configured Discord application owner by DM. Server administrators cannot change platform decisions through permissions or `/ban`.

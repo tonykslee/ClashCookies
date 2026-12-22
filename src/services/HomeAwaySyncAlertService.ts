@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { type Client } from "discord.js";
 import { randomUUID } from "node:crypto";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -494,6 +495,7 @@ export class HomeAwaySyncAlertService {
       counts.due = dueSchedules.length;
 
       for (const schedule of dueSchedules) {
+        if (!platformGuildAccess.allows(schedule.guildId)) continue;
         const claimed = await this.claimSchedule(schedule, now);
         if (!claimed) continue;
         const evaluation = await this.evaluateSchedule(claimed, now);
@@ -515,6 +517,7 @@ export class HomeAwaySyncAlertService {
         orderBy: [{ evaluatedAt: "asc" }, { createdAt: "asc" }],
       });
       for (const schedule of evaluatedSchedules) {
+        if (!platformGuildAccess.allows(schedule.guildId)) continue;
         const deliveryResult = await this.processDeliveries(schedule, now);
         counts.sent += deliveryResult.sent;
         counts.failed += deliveryResult.failed;

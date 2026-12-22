@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { ChannelType, type Client } from "discord.js";
 import { formatError } from "../helper/formatError";
 import {
@@ -547,6 +548,7 @@ export class SyncClanGoalService {
     const botChannelByGuild = new Map<string, Promise<string | null>>();
 
     for (const snapshot of undispatched) {
+      if (!platformGuildAccess.allows(snapshot.guildId)) continue;
       const tracked = trackedByTag.get(normalizeTag(snapshot.clanTag));
       const routingPromise = routingByGuild.get(snapshot.guildId) ??
         getClanGoalRoutingConfig(snapshot.guildId, this.botLogChannels);

@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { type Client } from "discord.js";
 import { LayoutAlertDeliveryStatus, LayoutAlertMode } from "@prisma/client";
 import { randomUUID } from "node:crypto";
@@ -306,6 +307,7 @@ export class LayoutAlertDeliveryService {
       input.counts.missingRouting += 1;
       return;
     }
+    if (!platformGuildAccess.allows(layout.discordGuildId)) return;
     const freshnessAnchor = deriveLayoutFreshnessTimestamp(layout);
     if (!freshnessAnchor || !isValidDate(freshnessAnchor)) {
       input.counts.unknownFreshness += 1;

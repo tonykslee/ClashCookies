@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { readDashboardReminderOptIns } from "./SyncClaimEpochService";
 import { Client, EmbedBuilder } from "discord.js";
 import { Prisma } from "@prisma/client";
@@ -6217,6 +6218,7 @@ export class TrackedMessageService {
       reminderClaims: Array<{ clanTag: string; userId: string }> | null;
     }> = [];
     for (const tracked of due) {
+      if (!platformGuildAccess.allows(tracked.guildId)) continue;
       const metadata = parseSyncTimeMetadata(tracked.metadata);
       if (!metadata) {
         await prisma.trackedMessage.update({

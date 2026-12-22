@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "../PlatformGuildAccess";
 import { runtimeLifecycle } from "../RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../WarStartupReconciliationGate";
 import { type Client } from "discord.js";
@@ -691,6 +692,7 @@ export class FwaBaseSwapDmReminderSchedulerService {
       };
 
       for (const candidate of candidates) {
+        if (!platformGuildAccess.allows(candidate.guildId)) continue;
         const group = getGroup(candidate);
         dozzleLog.debug(
           `[fwa base-swap dm-reminder] candidate_evaluated group=${group.groupKey} user=${candidate.discordUserId} offset=${candidate.dueOffsetHours}`,

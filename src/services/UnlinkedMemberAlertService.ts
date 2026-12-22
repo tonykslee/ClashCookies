@@ -1,3 +1,4 @@
+import { platformGuildAccess } from "./PlatformGuildAccess";
 import { ClanWar } from "../generated/coc-api";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
@@ -787,7 +788,7 @@ export class UnlinkedMemberAlertService {
     resolvedCount: number;
   }> {
     const guildId = normalizeGuildId(input.guildId);
-    if (!guildId) {
+    if (!platformGuildAccess.allows(guildId)) {
       return { unresolvedCount: 0, alertedCount: 0, resolvedCount: 0 };
     }
 
