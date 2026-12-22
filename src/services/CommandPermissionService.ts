@@ -73,6 +73,8 @@ export const COMMAND_PERMISSION_TARGETS = [
   "dusk-admin:adjust",
   "dusk-admin:reverse",
   "dusk-admin:resolve",
+  "dusk-admin:reconcile",
+  "dusk-admin:consume-win",
   "emoji",
   "emoji:add",
   "example",

@@ -30,6 +30,9 @@ export function readyAdvice(overrides: Partial<CompoAdviceReadyResult> = {}): Co
     refreshLine: "RAW Data last refreshed: <t:1709900000:F>",
     memberWeights: [],
     target: null,
+    partialWeightRange: null,
+    partialTotalRange: null,
+    partialAdviceStable: true,
     ...overrides,
   };
 }

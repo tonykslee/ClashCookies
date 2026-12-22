@@ -64,6 +64,12 @@ export type CompoAdviceReadyResult = {
   memberWeights: Array<number | null>;
   /** Null for automatic planning. */
   target: CompoAdviceTarget | null;
+  /** Anonymous plausible range for the small unknown set; never attached to individual players. */
+  partialWeightRange: { min: number; max: number } | null;
+  /** Plausible whole-roster totals inferred by nearby references. */
+  partialTotalRange: { min: number; max: number } | null;
+  /** Whether any actionable recommendation survived low/middle/high sensitivity checks. */
+  partialAdviceStable: boolean;
 };
 
 /** A leader-chosen total-weight band, named by its upper bound so the choice survives a republished reference. */
@@ -131,6 +137,155 @@ export function countRushedCompoMembers(
 
 function sumKnown(weights: readonly (number | null)[]): number {
   return weights.reduce<number>((total, weight) => total + (weight ?? 0), 0);
+}
+
+type PartialRosterEstimate = {
+  low: Record<string, number>;
+  middle: Record<string, number>;
+  high: Record<string, number>;
+  plausibleTotalRange: { min: number; max: number };
+  plausibleWeightRange: { min: number; max: number };
+};
+
+/** Match the known roster, in rank order, to the nearest reference weights and leave the unmatched slots as hypotheses. */
+function unmatchedReferenceWeights(known: readonly number[], reference: readonly number[]): { distance: number; unmatched: number[] } {
+  const rows = known.length;
+  const cols = reference.length;
+  const cost = Array.from({ length: rows + 1 }, () => new Float64Array(cols + 1).fill(Number.POSITIVE_INFINITY));
+  const matched = Array.from({ length: rows + 1 }, () => new Uint8Array(cols + 1));
+  cost[0]!.fill(0);
+  for (let row = 1; row <= rows; row += 1) {
+    for (let col = 1; col <= cols; col += 1) {
+      const skip = cost[row]![col - 1]!;
+      const take = cost[row - 1]![col - 1]! + Math.abs(known[row - 1]! - reference[col - 1]!);
+      if (take < skip) {
+        cost[row]![col] = take;
+        matched[row]![col] = 1;
+      } else {
+        cost[row]![col] = skip;
+      }
+    }
+  }
+  const selected = new Set<number>();
+  let row = rows;
+  let col = cols;
+  while (row > 0 && col > 0) {
+    if (matched[row]![col]) {
+      selected.add(col - 1);
+      row -= 1;
+    }
+    col -= 1;
+  }
+  return {
+    distance: cost[rows]![cols]! / Math.max(1, rows),
+    unmatched: reference.filter((_, index) => !selected.has(index)).sort((left, right) => right - left),
+  };
+}
+
+/** Build low/middle/high roster hypotheses from nearby reference rosters for a nearly complete ACTUAL roster. */
+function inferPartialRosterWeights(
+  input: CompoCompletionInput,
+  population: CompoReferencePopulation,
+): PartialRosterEstimate | null {
+  const missing = input.members.filter((member) => {
+    const hasFallback = Object.keys(input.fallbackWeights ?? {}).some((tag) => normalizeFwaTag(tag) === normalizeFwaTag(member.playerTag));
+    return (member.weight === null || member.weight <= 0) && !hasFallback;
+  });
+  const knownCount = input.members.length - missing.length;
+  if (input.members.length !== COMPO_ROSTER_SIZE || missing.length === 0 || missing.length > 3 || knownCount < COMPO_ROSTER_SIZE - 3) return null;
+  const otherRosters = population.rosters.filter((roster) => normalizeFwaTag(roster.clanTag) !== normalizeFwaTag(input.clanTag ?? ""));
+  const fallbackByTag = new Map(
+    Object.entries(input.fallbackWeights ?? {}).map(([tag, weight]) => [normalizeFwaTag(tag), weight]),
+  );
+  const known = input.members.flatMap((member) => {
+    const evidence = member.weight !== null && member.weight > 0
+      ? member.weight
+      : fallbackByTag.get(normalizeFwaTag(member.playerTag)) ?? null;
+    return evidence === null ? [] : [evidence];
+  }).sort((left, right) => right - left);
+  const neighbors = otherRosters.map((roster) => ({
+    ...unmatchedReferenceWeights(known, [...roster.weights].sort((left, right) => right - left)),
+    clanTag: roster.clanTag,
+  })).filter((entry) => entry.unmatched.length === missing.length)
+    .sort((left, right) => left.distance - right.distance || left.clanTag.localeCompare(right.clanTag))
+    .slice(0, 5);
+  if (neighbors.length < 5) return null;
+  const quantile = (values: number[], p: number) => values[Math.floor((values.length - 1) * p)]!;
+  const bySlot = Array.from({ length: missing.length }, (_, index) => neighbors.map((entry) => entry.unmatched[index]!).sort((a, b) => a - b));
+  const estimates = (p: number) => Object.fromEntries(missing.map((member, index) => [member.playerTag, quantile(bySlot[index]!, p)]));
+  const lowWeights = missing.map((_, index) => quantile(bySlot[index]!, 0.1));
+  const highWeights = missing.map((_, index) => quantile(bySlot[index]!, 0.9));
+  const fallbackTotal = input.members.reduce((total, member) => total + (member.weight && member.weight > 0
+    ? member.weight
+    : fallbackByTag.get(normalizeFwaTag(member.playerTag)) ?? 0), 0);
+  const minTotal = fallbackTotal + lowWeights.reduce((total, weight) => total + weight, 0);
+  const maxTotal = fallbackTotal + highWeights.reduce((total, weight) => total + weight, 0);
+  const observedTotals = otherRosters.map((roster) => sumKnown(roster.weights));
+  const supported = (total: number) => (population.bands ?? []).some((band) =>
+    isCompoReferenceBandSupported(band) && total >= band.weightMinInclusive && total <= band.weightMaxInclusive,
+  );
+  if (observedTotals.length === 0 || minTotal < Math.min(...observedTotals) || maxTotal > Math.max(...observedTotals) ||
+    !supported(minTotal) || !supported(maxTotal)) return null;
+  const allWeights = neighbors.flatMap((entry) => entry.unmatched);
+  return {
+    low: estimates(0.1),
+    middle: estimates(0.5),
+    high: estimates(0.9),
+    plausibleTotalRange: { min: minTotal, max: maxTotal },
+    plausibleWeightRange: { min: Math.min(...allWeights), max: Math.max(...allWeights) },
+  };
+}
+
+function completionRecommendationKey(completion: CompoCompletionResult, unknownTags: ReadonlySet<string>): string {
+  if (completion.status !== "PLANNED") return "unknown";
+  if (completion.scenarios.length > 0) {
+    const plan = completion.scenarios.find((scenario) => scenario.kind === "confirmed_only")?.plans[0];
+    return plan ? `recruit:${plan.recruits.map((row) => `${row.bucket}:${row.count}`).sort().join(",")}` : "no-recruit-plan";
+  }
+  const replacements = completion.replacements
+    .filter((replacement) => !unknownTags.has(normalizeFwaTag(replacement.removePlayerTag)))
+    .map((replacement) => `${normalizeFwaTag(replacement.removePlayerTag)}:${replacement.addBucket}`)
+    .sort().join(",");
+  const steps = completion.replacementSteps
+    .filter((step) => !unknownTags.has(normalizeFwaTag(step.removePlayerTag)))
+    .map((step) => `${normalizeFwaTag(step.removePlayerTag)}:${step.addBucket}`).join(",");
+  return `replace:${replacements}|steps:${steps}`;
+}
+
+export function stabilizeFullRosterActions(
+  middle: CompoCompletionResult,
+  low: CompoCompletionResult,
+  high: CompoCompletionResult,
+  unknownTags: ReadonlySet<string>,
+): { completion: CompoCompletionResult; stable: boolean } {
+  if (middle.status !== "PLANNED" || low.status !== "PLANNED" || high.status !== "PLANNED" ||
+      middle.memberWeights.length !== COMPO_ROSTER_SIZE || low.memberWeights.length !== COMPO_ROSTER_SIZE || high.memberWeights.length !== COMPO_ROSTER_SIZE) {
+    return { completion: middle, stable: false };
+  }
+  const knownReplacements = (plan: Extract<CompoCompletionResult, { status: "PLANNED" }>) =>
+    plan.replacements.filter((entry) => !unknownTags.has(normalizeFwaTag(entry.removePlayerTag)));
+  const replacementKey = (entry: { removePlayerTag: string; addBucket: string }) => `${normalizeFwaTag(entry.removePlayerTag)}:${entry.addBucket}`;
+  const replacementSets = [middle, low, high].map((plan) => new Set(knownReplacements(plan).map(replacementKey)));
+  const commonReplacements = new Set([...replacementSets[0]!].filter((key) => replacementSets.every((keys) => keys.has(key))));
+  const stableSteps: Array<(typeof middle.replacementSteps)[number]> = [];
+  for (let index = 0; index < Math.min(middle.replacementSteps.length, low.replacementSteps.length, high.replacementSteps.length); index += 1) {
+    const step = middle.replacementSteps[index]!;
+    if (unknownTags.has(normalizeFwaTag(step.removePlayerTag))) break;
+    const key = replacementKey(step);
+    if (replacementKey(low.replacementSteps[index]!) !== key || replacementKey(high.replacementSteps[index]!) !== key) break;
+    stableSteps.push(step);
+  }
+  const noCandidateRecommendsAnyReplacement = [middle, low, high].every((plan) =>
+    plan.replacements.length === 0 && plan.replacementSteps.length === 0,
+  );
+  return {
+    completion: {
+      ...middle,
+      replacements: knownReplacements(middle).filter((entry) => commonReplacements.has(replacementKey(entry))),
+      replacementSteps: stableSteps,
+    },
+    stable: stableSteps.length > 0 || noCandidateRecommendsAnyReplacement,
+  };
 }
 
 /** Coverage is what the comparison really has: the other clans' rosters and the totals they span. */
@@ -290,6 +445,9 @@ export class CompoAdviceService {
     const reference = await this.references.load();
     let completion: CompoCompletionResult | null = null;
     let target: CompoAdviceTarget | null = null;
+    let partialWeightRange: { min: number; max: number } | null = null;
+    let partialTotalRange: { min: number; max: number } | null = null;
+    let partialAdviceStable = true;
     if (reference.status === "ELIGIBLE") {
       let planned = completionInput;
       if (completionInput.membership === "confirmed" && clan.members.length < 50) {
@@ -311,7 +469,42 @@ export class CompoAdviceService {
         }
       }
       const planner = createCompoRosterCompletionPlanner(reference.population);
-      completion = planner.plan(planned);
+      const inferred = targetBandMax === null && completionInput.membership === "confirmed"
+        ? inferPartialRosterWeights(planned, reference.population)
+        : null;
+      const planWith = (assumed: Record<string, number>) => planner.plan({
+        ...planned,
+        assumedWeights: { ...planned.assumedWeights, ...assumed },
+      });
+      if (inferred) {
+        const low = planWith(inferred.low);
+        const middle = planWith(inferred.middle);
+        const high = planWith(inferred.high);
+        const unknownTags = new Set(Object.keys(inferred.middle).map(normalizeFwaTag));
+        const lowKey = completionRecommendationKey(low, unknownTags);
+        const middleKey = completionRecommendationKey(middle, unknownTags);
+        const highKey = completionRecommendationKey(high, unknownTags);
+        partialWeightRange = inferred.plausibleWeightRange;
+        partialTotalRange = inferred.plausibleTotalRange;
+        if (middle.status === "PLANNED" && middle.memberWeights.length === COMPO_ROSTER_SIZE &&
+            low.status === "PLANNED" && high.status === "PLANNED" &&
+            low.memberWeights.length === COMPO_ROSTER_SIZE && high.memberWeights.length === COMPO_ROSTER_SIZE) {
+          const stabilized = stabilizeFullRosterActions(middle, low, high, unknownTags);
+          completion = stabilized.completion;
+          partialAdviceStable = stabilized.stable;
+        } else if (lowKey === middleKey && middleKey === highKey) {
+          completion = middle;
+        } else {
+          partialAdviceStable = false;
+          if (middle.status === "PLANNED" && planned.members.length === COMPO_ROSTER_SIZE) {
+            completion = { ...middle, replacements: [], replacementSteps: [] };
+          } else {
+            completion = { ...middle, status: "UNKNOWN", reason: "unknown_weight" };
+          }
+        }
+      } else {
+        completion = planner.plan(planned);
+      }
       if (targetBandMax !== null) {
         target = await planTarget(planner, reference.population, completion, clan.clanTag, targetBandMax);
       }
@@ -333,6 +526,9 @@ export class CompoAdviceService {
       refreshLine,
       memberWeights: clan.members.map((member) => member.resolvedWeight),
       target,
+      partialWeightRange,
+      partialTotalRange,
+      partialAdviceStable,
     };
   }
 
@@ -428,6 +624,9 @@ export class CompoAdviceService {
       refreshLine,
       memberWeights: weights,
       target: null,
+      partialWeightRange: null,
+      partialTotalRange: null,
+      partialAdviceStable: true,
     };
   }
 
