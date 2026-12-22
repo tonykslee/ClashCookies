@@ -30,6 +30,7 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 - `/telemetry schedule show` - Show current telemetry schedule config and last posted window.
 - `/telemetry schedule disable` - Disable scheduled telemetry report posting.
 - `/telemetry schedule run-now` - Post one report for the current completed schedule window (idempotent per window).
+- `/permission` settings belong to the server where they are set. A server cannot list, apply or change another server's role access; a server with no settings of its own uses the built-in defaults. The configured primary server (`GUILD_ID`) keeps its existing settings.
 - `/permission add command:<name> role:<discordRole> [role2] [role3] [role4] [role5]` - Add one or more roles without replacing built-in defaults or previously added roles. It is idempotent; public-by-default commands remain public.
 - `/permission remove command:<name> role:<discordRole>` - Remove only the selected role's explicit access, or exclude that role from the target's built-in default access when applicable. Other roles and the unconditional Discord Administrator bypass remain unchanged.
 - `/permission list [command:<name>]` - Show effective default access, explicitly added roles, excluded roles/defaults, legacy restrictive whitelist state, and Administrator bypass for one target or all targets.

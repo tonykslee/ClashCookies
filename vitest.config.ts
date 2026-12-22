@@ -7,7 +7,7 @@ export default defineConfig({
   test: {
     environment: "node",
     // Fail closed: no test reaches a database unless tests/helpers/unitDatabaseGuard.ts opts it in.
-    setupFiles: ["tests/setup/databaseGuard.ts"],
+    setupFiles: ["tests/setup/isolateEnv.ts", "tests/setup/databaseGuard.ts"],
     threads: true,
     minThreads: 1,
     maxThreads: 2,
