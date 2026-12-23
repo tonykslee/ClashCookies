@@ -213,6 +213,51 @@ describe("/dusk", () => {
     expect(olderButton.update).toHaveBeenCalled();
   });
 
+  it("re-reads lifetime earnings on wallet refresh, and reports a failed refresh privately", async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 20, reserved: 0, available: 20 });
+    const lifetime = vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValueOnce(0).mockResolvedValueOnce(20);
+    vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
+    const { interaction, collector } = makeInteraction();
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
+    const press = () => ({
+      customId: "dusk:interaction-1:wallet",
+      guildId: "guild-1",
+      user: { id: "discord-1" },
+      replied: false,
+      deferred: false,
+      deferUpdate: vi.fn(async function (this: { deferred: boolean }) {
+        this.deferred = true;
+      }),
+      editReply: vi.fn(),
+      update: vi.fn(),
+      followUp: vi.fn().mockResolvedValue(undefined),
+      reply: vi.fn(),
+    });
+    vi.stubEnv("GUILD_ID", "guild-1");
+
+    const refresh = press();
+    await collect(refresh);
+    // Read whichever call redrew the message, so a stale value fails on the value itself.
+    const redraw = refresh.update.mock.calls[0] ?? refresh.editReply.mock.calls[0];
+    const fields = redraw[0].embeds[0].toJSON().fields;
+    expect(fields).toContainEqual(expect.objectContaining({ name: "Lifetime earned", value: "20 Duskits" }));
+
+    lifetime.mockRejectedValueOnce(new Error("db unavailable"));
+    const failed = press();
+    await collect(failed);
+    expect(failed.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(failed.editReply).not.toHaveBeenCalled();
+
+    // Discord no longer knows the interaction: neither the acknowledgement nor the notice can be sent.
+    const expired = press();
+    expired.deferUpdate.mockRejectedValueOnce(new Error("Unknown interaction"));
+    expired.reply.mockRejectedValueOnce(new Error("Unknown interaction"));
+    await expect(collect(expired)).resolves.toBeUndefined();
+    expect(expired.editReply).not.toHaveBeenCalled();
+  });
+
   it("shows a private, read-only Dusk Market preview with unavailable eligibility and no purchase control", async () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");
     const preview = vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
