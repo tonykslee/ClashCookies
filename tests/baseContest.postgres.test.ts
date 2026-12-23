@@ -90,6 +90,19 @@ describe.skipIf(!databaseUrl)("base-contest submissions on PostgreSQL", () => {
     await clientB.$disconnect();
   });
 
+  it("lifts an entry restriction when setup names @everyone, and keeps it when the option is omitted", async () => {
+    const setup = (eligibleRoleId?: string) =>
+      make(clientA).configureEvent({
+        guildId: GUILD, name: "Winter", forumChannelId: FORUM, deadline: DEADLINE, actorUserId: "org", eligibleRoleId,
+      });
+    await setup("entrants");
+    await expectCode(make(clientA).submit(base("outsider", "O1")), "NOT_ELIGIBLE");
+    expect((await setup()).event.eligibleRoleId).toBe("entrants");
+    // The @everyone role id is the guild id.
+    expect((await setup(GUILD)).event.eligibleRoleId).toBeNull();
+    expect((await make(clientA).submit(base("outsider", "O1"))).outcome).toBe("created");
+  });
+
   it("creates exactly one thread per entry and stores no CDN URL", async () => {
     const result = await make(clientA).submit(base("u1", "AAA"));
     expect(result.outcome).toBe("created");
