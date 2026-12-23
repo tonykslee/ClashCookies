@@ -862,8 +862,8 @@ function formatRosterSignupResultSummary(result: Awaited<ReturnType<typeof roste
   } else if (result.outcome === "minimum_weight_unavailable") {
     summary =
       result.blockedAccounts.length > 0
-        ? `Minimum weight could not be determined for: ${formatRosterAccountIdentityList(result.blockedAccounts)}.`
-        : "Minimum weight could not be determined for some selected accounts.";
+        ? `Account weight data is unavailable for: ${formatRosterAccountIdentityList(result.blockedAccounts)}.`
+        : "Account weight data is unavailable for some selected accounts.";
   } else if (result.outcome === "minimum_weight_below_minimum") {
     summary =
       result.blockedAccounts.length > 0
@@ -871,6 +871,13 @@ function formatRosterSignupResultSummary(result: Awaited<ReturnType<typeof roste
             result.blockedAccounts,
           )}.`
         : "Some selected accounts do not meet the minimum weight requirement.";
+  } else if (result.outcome === "maximum_weight_exceeded") {
+    summary =
+      result.blockedAccounts.length > 0
+        ? `Some selected accounts exceed the maximum weight limit: ${formatRosterAccountIdentityList(result.blockedAccounts)}.`
+        : "Some selected accounts exceed the maximum weight limit.";
+  } else if (result.outcome === "roster_settings_changed") {
+    summary = "Roster signup settings changed while you were choosing accounts. Reopen signup and try again.";
   } else if (result.outcome === "signup_role_required") {
     summary = `This roster requires <@&${result.requiredSignupRoleId}>. The no-role signup allowance has already been used.`;
   } else if (result.outcome === "cwl_roster_conflict") {

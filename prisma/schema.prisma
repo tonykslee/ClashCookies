@@ -1717,6 +1717,7 @@ model Roster {
   minTownhall            Int?
   maxTownhall            Int?
   minimumWeight          Int?
+  maximumWeight          Int?
   requiredSignupRoleId   String?
   noRoleSignupLimit      Int                  @default(0)
   rosterRoleId           String?

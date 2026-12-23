@@ -503,7 +503,7 @@ describe("RosterService", () => {
     prismaMock.roster.updateMany.mockResolvedValue({ count: 0 });
     prismaMock.roster.delete.mockResolvedValue({} as never);
     prismaMock.$queryRaw.mockResolvedValue([
-      { id: "roster-1", lifecycleState: "OPEN", endsAt: null },
+      { id: "roster-1", lifecycleState: "OPEN", endsAt: null, minimumWeight: null, maximumWeight: null },
     ]);
     prismaMock.rosterGroup.createMany.mockResolvedValue({ count: 2 });
     prismaMock.rosterGroup.findMany.mockResolvedValue([
@@ -615,6 +615,7 @@ describe("RosterService", () => {
       title: "CWL Alpha Signup",
       timezone: "PST",
       minimumWeight: 145000,
+      maximumWeight: 180000,
       createdByDiscordUserId: "111111111111111111",
     });
 
@@ -627,6 +628,7 @@ describe("RosterService", () => {
           timezone: "America/Los_Angeles",
           displayTimezone: "America/Los_Angeles",
           minimumWeight: 145000,
+          maximumWeight: 180000,
         }),
       }),
     );
@@ -640,6 +642,31 @@ describe("RosterService", () => {
         ),
       ),
     });
+  });
+
+  it("rejects a minimum account weight above the maximum on create", async () => {
+    await expect(
+      rosterService.createRoster({
+        guildId: "guild-1",
+        rosterType: "FWA",
+        title: "FWA signup",
+        minimumWeight: 180001,
+        maximumWeight: 180000,
+      }),
+    ).rejects.toThrow("Minimum account weight cannot be greater than maximum account weight.");
+    expect(prismaMock.roster.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid maximum account weight on create", async () => {
+    await expect(
+      rosterService.createRoster({
+        guildId: "guild-1",
+        rosterType: "FWA",
+        title: "FWA signup",
+        maximumWeight: 0,
+      }),
+    ).rejects.toThrow("maximum_weight must be a whole account weight from 1 to 1000000.");
+    expect(prismaMock.roster.create).not.toHaveBeenCalled();
   });
 
   it("keeps the built-in roster display column default in the new order", () => {
@@ -1506,7 +1533,10 @@ describe("RosterService", () => {
     });
   });
 
-  it("allows signup when the selected account meets the minimum weight requirement", async () => {
+  it("rejects a stale signup when the maximum weight changes before the locked write", async () => {
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      { id: "roster-1", lifecycleState: "OPEN", endsAt: null, minimumWeight: 150000, maximumWeight: 150000 },
+    ]);
     playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([
       { playerTag: "#PQL0289", linkedName: "Eligible", linkedAt: new Date("2026-04-20T00:00:00.000Z") },
     ]);
@@ -1526,6 +1556,7 @@ describe("RosterService", () => {
       minTownhall: null,
       maxTownhall: null,
       minimumWeight: 150000,
+      maximumWeight: 160000,
       requiredSignupRoleId: null,
       noRoleSignupLimit: 0,
       rosterRoleId: null,
@@ -1569,10 +1600,8 @@ describe("RosterService", () => {
       discordUserId: "111111111111111111",
     });
 
-    expect(result).toMatchObject({
-      outcome: "created",
-      createdTags: ["#PQL0289"],
-    });
+    expect(result).toMatchObject({ outcome: "roster_settings_changed", createdTags: [] });
+    expect(prismaMock.rosterSignup.createMany).not.toHaveBeenCalled();
   });
 
   it("rejects signup when the selected account is below the minimum weight", async () => {
@@ -1935,6 +1964,7 @@ describe("RosterService", () => {
       makeRosterRecord({
         requiredSignupRoleId: "123456789012345678",
         noRoleSignupLimit: 0,
+        maximumWeight: 150000,
       }),
     );
     prismaMock.rosterGroup.findFirst.mockResolvedValueOnce({
@@ -1978,7 +2008,10 @@ describe("RosterService", () => {
       linkedTags: ["#PQL0289"],
       createdTags: ["#PQL0289"],
       missingLinkedTags: [],
-      warnings: ["Override: #PQL0289 (#PQL0289) was already signed up on Champions CWL."],
+      warnings: expect.arrayContaining([
+        "#PQL0289 (#PQL0289) has unavailable weight; staff override applied.",
+        "Override: #PQL0289 (#PQL0289) was already signed up on Champions CWL.",
+      ]),
     });
     expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -6176,35 +6209,37 @@ describe("RosterService", () => {
   });
 
   it("moves roster signups to a different roster and preserves the resolved destination group per player", async () => {
-    prismaMock.roster.findUnique.mockResolvedValueOnce({
-      id: "roster-1",
-      guildId: "guild-1",
-      rosterType: "CWL",
-      rosterCategory: "signup",
-      title: "Source Roster",
-      clanTag: "#2QG2C08UP",
-      startsAt: new Date("2026-04-20T00:00:00.000Z"),
-      endsAt: null,
-      timezone: "America/Los_Angeles",
-      displayTimezone: "America/Los_Angeles",
-      maxMembers: null,
-      maxAccountsPerUser: null,
-      minTownhall: null,
-      maxTownhall: null,
-      rosterRoleId: null,
-      allowMultiSignup: true,
-      sortBy: null,
-      importMembers: false,
-      lifecycleState: "OPEN",
-      postedChannelId: null,
-      postedMessageId: null,
-      postedMessageUrl: null,
-      postedAt: null,
-      createdByDiscordUserId: "111111111111111111",
-      updatedByDiscordUserId: "111111111111111111",
-      createdAt: new Date("2026-04-20T00:00:00.000Z"),
-      updatedAt: new Date("2026-04-20T00:00:00.000Z"),
-    } as any);
+    prismaMock.roster.findUnique
+      .mockResolvedValueOnce({
+        id: "roster-1",
+        guildId: "guild-1",
+        rosterType: "CWL",
+        rosterCategory: "signup",
+        title: "Source Roster",
+        clanTag: "#2QG2C08UP",
+        startsAt: new Date("2026-04-20T00:00:00.000Z"),
+        endsAt: null,
+        timezone: "America/Los_Angeles",
+        displayTimezone: "America/Los_Angeles",
+        maxMembers: null,
+        maxAccountsPerUser: null,
+        minTownhall: null,
+        maxTownhall: null,
+        rosterRoleId: null,
+        allowMultiSignup: true,
+        sortBy: null,
+        importMembers: false,
+        lifecycleState: "OPEN",
+        postedChannelId: null,
+        postedMessageId: null,
+        postedMessageUrl: null,
+        postedAt: null,
+        createdByDiscordUserId: "111111111111111111",
+        updatedByDiscordUserId: "111111111111111111",
+        createdAt: new Date("2026-04-20T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+      } as any)
+      .mockResolvedValueOnce({ guildId: "guild-1", clanTag: "#2QG2C08UP", maximumWeight: 150000 } as any);
     prismaMock.roster.findFirst.mockResolvedValueOnce({
       id: "roster-2",
       guildId: "guild-1",
@@ -6340,6 +6375,10 @@ describe("RosterService", () => {
       movedTags: ["#PQL0289", "#CUV02898"],
       duplicateTags: ["#QGRJ2222"],
       missingTags: [],
+      warnings: expect.arrayContaining([
+        "#PQL0289 has unavailable weight; staff override applied.",
+        "#CUV02898 has unavailable weight; staff override applied.",
+      ]),
     });
     expect(result.movedAccounts).toEqual([
       {
@@ -8276,6 +8315,7 @@ describe("RosterService", () => {
   });
 
   it("builds a manager roster report view from current CWL clan members, not stale season roster participants", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 150000 }));
     prismaMock.rosterSignup.findMany.mockResolvedValue([
       {
         id: "signup-1",
@@ -8400,6 +8440,8 @@ describe("RosterService", () => {
 
     expect(report).toContain("Clan: RISING DAWN `#2QG2C08UP` ([Open in-game](<https://link.clashofclans.com/en/?action=OpenClanProfile&tag=2QG2C08UP>))");
     expect(report).toContain("**Groups**");
+    expect(report).toContain("Max. Weight: 150k");
+    expect(report).toContain("⚠️ weight unavailable");
     expect(report).toContain("**Confirmed** (1)");
     expect(report).toContain("- <:th16:116> Alpha <:yes:901>");
     expect(report).toContain("Unregistered members:");
@@ -8702,6 +8744,34 @@ describe("RosterService", () => {
     const view = await rosterService.getRosterView("roster-1");
 
     expect(view?.roster.visitorSignupOpensAt).toBe(visitorSignupOpensAt);
+  });
+
+  it("rejects a weight edit that makes the stored minimum exceed the effective maximum", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce({
+      id: "roster-1",
+      minimumWeight: 150000,
+      maximumWeight: 170000,
+    } as any);
+
+    await expect(
+      rosterService.updateRoster({ rosterId: "roster-1", minimumWeight: 180000 }),
+    ).rejects.toThrow("Minimum account weight cannot be greater than maximum account weight.");
+    expect(prismaMock.roster.update).not.toHaveBeenCalled();
+  });
+
+  it("clears the maximum weight without changing the stored minimum", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce({
+      id: "roster-1",
+      minimumWeight: 150000,
+      maximumWeight: 170000,
+    } as any);
+    prismaMock.roster.update.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: null }));
+
+    await rosterService.updateRoster({ rosterId: "roster-1", maximumWeight: null });
+
+    const updateData = (prismaMock.roster.update.mock.calls.at(-1)?.[0] as any).data;
+    expect(updateData.maximumWeight).toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(updateData, "minimumWeight")).toBe(false);
   });
 
   it("preserves visitor signup opening timestamps when omitted during roster edit", async () => {
