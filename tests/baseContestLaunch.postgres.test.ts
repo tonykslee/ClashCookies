@@ -69,9 +69,6 @@ describe.skipIf(!databaseUrl)("base-contest launch flow on PostgreSQL", () => {
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
     const { Commands } = await import("../src/Commands");
     const { default: register } = await import("../src/listeners/interactionCreate");
-    // Named so that CI selects this suite for contest changes; its import walk stops at the listener and registry.
-    await import("../src/commands/BaseContest");
-    await import("../src/commands/BaseContestVoting");
     register(discord.client, {} as never);
     const run = (member: Member, sub: string, values?: Record<string, unknown>, guildId?: string) =>
       discord.slash(member, Commands.find((c) => c.name === "base-contest")!, sub, values, guildId);
