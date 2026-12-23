@@ -421,6 +421,68 @@ class ImmutableRuntimeLifecycleTests(unittest.TestCase):
                 lifecycle.activate("operation-1")
             self.assertEqual(calls, [("resume", "incumbent-stop-observed")])
 
+    def test_only_reentry_after_the_incumbent_stopped_resumes_an_interrupted_migration(self) -> None:
+        migrations = lifecycle_module.migrations
+        inventory = [{"name": f"2026010{index}000000_step", "path": f"prisma/migrations/2026010{index}000000_step/migration.sql", "sha256": str(index) * 64} for index in range(1, 6)]
+        incumbent, candidate = inventory[:2], inventory
+        # Applied out of name order: complete incumbent plus the first pending migration.
+        partial = [{"name": item["name"], "checksum": item["sha256"]} for item in (inventory[1], inventory[0], inventory[2])]
+        refused = "historical prefix"
+        for label, phase, recovery_phase, applied, expected in (
+            ("interruption was recorded", "recovery-required", "incumbent-stop-observed", partial, None),
+            ("process died without recording it", "incumbent-stop-observed", None, partial, None),
+            ("first pass", "incumbent-stop-intent", None, partial, refused),
+            ("recovery that never reached migration", "recovery-required", "incumbent-stop-intent", partial, refused),
+            ("gap", "recovery-required", "incumbent-stop-observed", [*partial[:2], {"name": inventory[3]["name"], "checksum": inventory[3]["sha256"]}], "not the complete authenticated incumbent"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                operation = {
+                    "operation_id": "operation-1", "phase": phase, "execution_mode": "operational", "candidate_release": "a" * 64,
+                    "preparation_metadata_sha256": "b" * 64, "incumbent_release": None, "rollback_target": None, "rollback_authorization_record_sha256": None,
+                    "migration": {"required": True, "database_identity_sha256": "d" * 64}, "intent": {"recovery_phase": recovery_phase}, "observations": {},
+                }
+
+                class Tx:
+                    prepared_root = root / "prepared"
+                    trusted_root = root / "trusted"
+                    store = SimpleNamespace(root=root / "retention", repository_root=root / "checkout", load=lambda: {"activation_operations": {"operation-1": operation}})
+
+                    @contextmanager
+                    def lifecycle_lock(self):
+                        yield
+
+                    def advance(self, _operation_id, phase, **_kwargs):
+                        operation["phase"] = phase
+
+                    def resume_recovery(self, _operation_id, phase, **_kwargs):
+                        operation["phase"] = phase
+
+                    def revalidate_lifecycle_boundary(self, _operation_id, *, expected_phase, **_kwargs):
+                        assert operation["phase"] == expected_phase
+
+                lifecycle = lifecycle_module.ImmutableRuntimeLifecycle(Tx(), lifecycle_module.LifecycleConfig(container_name="cc", network="bridge", host_port=18080))
+                lifecycle._candidate_contract = lambda _operation_id, **_kwargs: SimpleNamespace(image_id="image", runtime_root=root, env_file=root / "env")
+                lifecycle._legacy_contract = lambda _operation_id: None
+                lifecycle._expected_incumbent_id = lambda _operation: None
+                lifecycle._assert_singleton = lambda **_kwargs: None
+                lifecycle._assert_migration_database_compatibility = lambda *_args, **_kwargs: None
+                lifecycle._record_incumbent_stopped = lambda *_args: operation.update(phase="incumbent-stop-observed")
+                lifecycle._migration_inventories = lambda *_args: (candidate, incumbent)
+                lifecycle._migration_runtime_binding = lambda *_args: None
+                lifecycle._migration_runners = lambda *_args: (None, None)
+                observed = migrations.DatabaseMigrationState("d" * 64, tuple(applied), {}, {}, True, 1)
+                with patch.object(migrations, "inspect_database", return_value=observed), \
+                        patch.object(migrations, "execute_migrations", side_effect=migrations.MigrationCompatibilityError("reached Prisma")) as execute:
+                    with self.assertRaisesRegex(migrations.MigrationCompatibilityError, expected or "reached Prisma"):
+                        lifecycle.activate("operation-1")
+                self.assertEqual(operation["phase"], "recovery-required")
+                if expected is None:
+                    self.assertIs(execute.call_args.kwargs["resuming"], True)
+                    self.assertEqual(execute.call_args.kwargs["completed_baseline"], incumbent)
+                else:
+                    execute.assert_not_called()
+
     def _runtime_env_fixture(self, root: Path, env_text: str):
         env_file = root / "runtime.env"
         env_file.write_text(env_text, encoding="utf-8")

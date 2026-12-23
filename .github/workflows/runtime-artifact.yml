@@ -869,7 +869,9 @@ jobs:
           interruption_db="artifact_migration_interruption"
           code_only_db="artifact_code_only"
           raid_noop_db="artifact_raid_noop"
-          for database in "$baseline_db" "$incumbent_db" "$interruption_db" "$code_only_db" "$raid_noop_db"; do
+          partial_repair_db="artifact_partial_repair"
+          partial_roster_db="artifact_partial_roster"
+          for database in "$baseline_db" "$incumbent_db" "$interruption_db" "$code_only_db" "$raid_noop_db" "$partial_repair_db" "$partial_roster_db"; do
             docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -h 127.0.0.1 -U postgres "$database"
           done
           echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${baseline_db}?schema=public" >> "$GITHUB_ENV"
@@ -877,6 +879,8 @@ jobs:
           echo "CC_INTERRUPTION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${interruption_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PUBLIC_LIFECYCLE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${code_only_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_RAID_NOOP_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${raid_noop_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_PARTIAL_REPAIR_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${partial_repair_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_PARTIAL_ROSTER_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${partial_roster_db}?schema=public" >> "$GITHUB_ENV"
 
       - name: Prepare mandatory migration rehearsal runtime
         if: env.RUNTIME_ARTIFACT_ARTIFACT_CLASS == 'development-runtime-evidence'
@@ -932,9 +936,10 @@ jobs:
           baseline_databases=()
           complete_history=false
           raid_history=false
+          partial_databases=()
           case "$LIFECYCLE_SCENARIO" in
             migration-activation) baseline_databases=(artifact_migration_incumbent) ;;
-            migration-interruption) baseline_databases=(artifact_migration_baseline artifact_migration_interruption) ;;
+            migration-interruption) baseline_databases=(artifact_migration_baseline artifact_migration_interruption); partial_databases=(artifact_partial_repair artifact_partial_roster) ;;
             signed-activation|host-transition|interrupted-recovery) complete_history=true ;;
             raid-noop) raid_history=true ;;
             *) echo "unknown lifecycle scenario: $LIFECYCLE_SCENARIO" >&2; exit 1 ;;
@@ -947,6 +952,43 @@ jobs:
             # Restore SQL-only Dusk foundation objects omitted by db push: checks, partial indexes, and all six immutable triggers.
             docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < tests/fixtures/dusk-pre-tb7-catalog.sql
           done
+          if [ "${#partial_databases[@]}" -gt 0 ]; then
+          # The complete incumbent that preceded the #2216 sequence, applied out
+          # of name order as in production (#2270).
+          partial_schema="$RUNNER_TEMP/migration-partial-incumbent.prisma"
+          git show 08e8c0c87687255e5ca7fa7bd95db719090d921e:prisma/schema.prisma > "$partial_schema"
+          test -s "$partial_schema"
+          partial_sql="$RUNNER_TEMP/migration-history-partial-incumbent.sql"
+          python - "$CC_MIGRATION_RUNTIME_ROOT" "$partial_sql" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+
+          output = Path(sys.argv[2])
+          inventory = migrations.migration_inventory(Path(sys.argv[1]))
+          ordered = [item for item in inventory if item["name"] < "20261223005000"]
+          for index in range(20, len(ordered) - 1, 2):
+              ordered[index], ordered[index + 1] = ordered[index + 1], ordered[index]
+          if ordered == inventory[:len(ordered)]:
+              raise SystemExit("out-of-order incumbent fixture was not constructed")
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMPTZ, migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMPTZ, started_at TIMESTAMPTZ NOT NULL DEFAULT now(), applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(ordered, 1):
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(item["sha256"])}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          for database in "${partial_databases[@]}"; do
+            url="postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${database}?schema=public"
+            docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$partial_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate --accept-data-loss
+            docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < "$partial_sql"
+          done
+          fi
           if [ "$complete_history" = true ]; then
           full_sql="$RUNNER_TEMP/migration-history-complete.sql"
           python - "$CC_MIGRATION_RUNTIME_ROOT" "$full_sql" <<'PY'
@@ -1086,6 +1128,10 @@ jobs:
               export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_INTERRUPTION_DATABASE_URL"
               python -m unittest \
                 tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_interruption_reconciles -v
+              CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PARTIAL_REPAIR_DATABASE_URL" python -m unittest \
+                tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_partial_history_after_normalization_recovers -v
+              CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_PARTIAL_ROSTER_DATABASE_URL" python -m unittest \
+                tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_partial_history_after_schema_repair_recovers -v
               trigger_database=artifact_migration_interruption
               ;;
             *) echo "unknown migration scenario: $LIFECYCLE_SCENARIO" >&2; exit 1 ;;

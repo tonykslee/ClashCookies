@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from typing import Callable
 import uuid
 
 import sys
@@ -313,6 +314,91 @@ createDatabaseIdentityProbe({
 
         extension = candidate + [{"name": "20261201000000_future_extension", "path": "prisma/migrations/20261201000000_future_extension/migration.sql", "sha256": "a" * 64}]
         self.assertEqual(compatibility.validate_candidate_history(applied, extension, completed_baseline=candidate), "incumbent-complete")
+
+    def _interrupted_history(self) -> tuple[list[dict[str, object]], list[dict[str, object]], Callable[..., list[dict[str, str]]]]:
+        """(incumbent, candidate, rows) where rows(k) is the incumbent, applied out of name order, plus k pending migrations."""
+        candidate = compatibility.migration_inventory(ROOT)
+        incumbent = candidate[:[item["name"] for item in candidate].index("20261223005000_normalize_legacy_clan_notify_config_timestamps")]
+
+        def rows(pending: int) -> list[dict[str, str]]:
+            applied = [{"name": item["name"], "checksum": item["sha256"]} for item in candidate[:len(incumbent) + pending]]
+            applied[20], applied[21] = applied[21], applied[20]
+            return applied
+
+        return incumbent, candidate, rows
+
+    def test_interrupted_history_is_admitted_only_when_resuming(self) -> None:
+        incumbent, candidate, rows = self._interrupted_history()
+        for pending in range(1, len(candidate) - len(incumbent)):
+            with self.subTest(pending=pending):
+                self.assertEqual(compatibility.validate_candidate_history(rows(pending), candidate, completed_baseline=incumbent, resuming=True), "interrupted")
+                self.assertEqual(compatibility.validate_candidate_history(list(reversed(rows(pending))), candidate, completed_baseline=incumbent, resuming=True), "interrupted")
+                with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "exact historical prefix"):
+                    compatibility.validate_candidate_history(rows(pending), candidate, completed_baseline=incumbent)
+                # Rollback still demands exactly the incumbent's history.
+                with self.assertRaises(compatibility.MigrationCompatibilityError):
+                    compatibility.validate_exact_history(rows(pending), incumbent)
+        self.assertEqual(compatibility.validate_candidate_history(rows(0), candidate, completed_baseline=incumbent, resuming=True), "incumbent-complete")
+        self.assertEqual(compatibility.validate_candidate_history(rows(len(candidate) - len(incumbent)), candidate, completed_baseline=incumbent, resuming=True), "complete")
+
+    def test_interrupted_history_rejects_every_other_shape(self) -> None:
+        incumbent, candidate, rows = self._interrupted_history()
+        first, second = ({"name": item["name"], "checksum": item["sha256"]} for item in candidate[len(incumbent):len(incumbent) + 2])
+        unknown = {"name": "20261223015000_unknown", "checksum": "a" * 64}
+        base = rows(0)
+        cases = {
+            "gap: second pending migration without the first": [*base, second],
+            "unknown migration": [*base, unknown],
+            "unknown migration beside a valid one": [*base, first, unknown],
+            "missing incumbent migration": [*base[1:], first],
+            "missing incumbent migration beside two pending": [*base[1:], first, second],
+            "incomplete incumbent alone": base[:-1],
+            "duplicate": [*base, first, first],
+            "duplicate replacing an incumbent migration": [*base[:-1], first, first],
+            "wrong checksum on a pending migration": [*base, {**first, "checksum": "0" * 64}],
+            "wrong checksum on an incumbent migration": [{**base[0], "checksum": "0" * 64}, *base[1:], first],
+        }
+        for label, applied in cases.items():
+            with self.subTest(label), self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "not the complete authenticated incumbent"):
+                compatibility.validate_candidate_history(applied, candidate, completed_baseline=incumbent, resuming=True)
+        with self.subTest("no authenticated incumbent"), self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "requires the authenticated incumbent"):
+            compatibility.validate_candidate_history(rows(1), candidate, resuming=True)
+        with self.subTest("candidate rewrites incumbent history"), self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "does not preserve"):
+            compatibility.validate_candidate_history(rows(1), candidate, completed_baseline=[{**incumbent[0], "sha256": "0" * 64}, *incumbent[1:]], resuming=True)
+
+    def test_execute_completes_interrupted_history_only_when_resuming(self) -> None:
+        incumbent, candidate, rows = self._interrupted_history()
+        complete = rows(len(candidate) - len(incumbent))
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / "runtime.env"
+            env_file.write_text("DATABASE_URL=postgresql://postgres:password@db:5432/test?schema=public\n", encoding="utf-8")
+
+            def run(first: list[dict[str, str]], *, resuming: bool, unfinished: bool = False) -> tuple[dict[str, object], list[list[str]]]:
+                observations = [first, complete]
+                commands: list[list[str]] = []
+
+                def inspector(_script: str, _timeout: float) -> str:
+                    applied = observations.pop(0)
+                    shape = [{**item, "pending": False} for item in applied] + ([{"name": candidate[len(incumbent) + 1]["name"], "checksum": "a" * 64, "pending": True}] if unfinished else [])
+                    return json.dumps({"meta": {"database": "test", "schema": "public", "server_address": "db", "server_port": 5432, "server_version": "170000", "history_table": "public._prisma_migrations", "application_object_count": 1}, "historyExists": True, "rows": shape})
+
+                def runner(args: list[str], _input: str | None, _root: Path, _timeout: float) -> subprocess.CompletedProcess[str]:
+                    commands.append(args)
+                    return subprocess.CompletedProcess(args, 0, "", "")
+
+                try:
+                    return compatibility.execute_migrations(ROOT, env_file, command_runner=runner, inspector=inspector, completed_baseline=incumbent, resuming=resuming), commands
+                except compatibility.MigrationCompatibilityError:
+                    self.assertEqual(commands, [], "a refused history must not reach Prisma")
+                    raise
+
+            result, commands = run(rows(1), resuming=True)
+            self.assertEqual((result["status"], result["compatibility"], result["observed_history_count"]), ("completed", None, len(candidate)))
+            self.assertEqual([command[:2] for command in commands], [["migrate", "deploy"]])
+            with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "exact historical prefix"):
+                run(rows(1), resuming=False)
+            with self.assertRaisesRegex(compatibility.MigrationCompatibilityError, "unfinished migration"):
+                run(rows(1), resuming=True, unfinished=True)
 
     def test_observed_raid_transition_is_noop_only_with_exact_catalog_evidence(self) -> None:
         candidate = compatibility.migration_inventory(ROOT)
