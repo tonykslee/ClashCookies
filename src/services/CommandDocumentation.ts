@@ -105,6 +105,21 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  "release-notes": {
+    summary: "Platform-owner-only private release draft and delivery recovery controls.",
+    details: [
+      "This command is restricted to the configured platform owner. It cannot be granted to roles through `/permission`; ordinary members and server administrators do not receive access.",
+      "`/release-notes summary` records an operator-written, owner-attested summary for a healthy production activation. Dusk does not import GitHub commits or receiver records. `/release-notes test-preview` sends a one-off private preview without saving or publishing it.",
+      "A weekly private draft is created only when release announcements are enabled and the operator configures `DUSK_RELEASE_NOTES_WEEKLY_DAY` (1–7, Monday–Sunday), `DUSK_RELEASE_NOTES_WEEKLY_TIME` (`HH:MM`), and `DUSK_RELEASE_NOTES_TIMEZONE` (IANA zone). There is no default day, time, or timezone. Empty and already-covered weeks do not create another draft.",
+      "Use `/release-notes open` to recover a persisted editable draft in a new DM. Preview/Edit/Defer/Publish controls are owner-only and revision-bound. Publication creates an immutable public changelog record; Discord delivery is a separate owner-reviewed state.",
+      "Use `/release-notes recover release_id:<id>` to reopen uncertain delivery controls. UNKNOWN sends are never blindly retried. An interrupted CLAIMED attempt must first be fenced with its current token; inspect the exact channel result before confirming no post and retrying. Crosspost reconciliation inspects the existing source message and never creates a second source post.",
+    ],
+    examples: [
+      "/release-notes summary activation_id:prod-2026-12-22 production_sha:<full-sha> verified_at:<ISO-time> evidence:<owner-checked-receipt> summary:<user-facing-change>",
+      "/release-notes open draft_id:<draft-id>",
+      "/release-notes recover release_id:<public-record-id>",
+    ],
+  },
   example: {
     summary: "Preview synthetic /link list views for screenshots (Discord administrators only).",
     details: [
@@ -366,8 +381,14 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "`/base-contest mine [contest]` lists your entries. All replies are private.",
       "`/base-contest voting closes:<time> [opens:<time>] [votes-per-member:<1-25>] [voter-role:<role>] [contest]` (administrators) sets the voting window and rules. Voting cannot open before submissions lock; after it closes, nothing changes.",
       "`/base-contest vote [contest]` opens a private ballot: tick or untick entries to add or remove votes until voting closes. One vote per entry, no votes for your own entry, up to the contest's limit (default 3).",
-      "`/base-contest results [contest]` (administrators) shows participation while voting runs and ranked vote totals only after it closes. Ties are left to staff.",
-      "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Judging, public results and prizes are not part of this command yet.",
+      "`/base-contest results [contest]` (administrators) shows participation while voting runs and ranked vote totals only after it closes. Unordered ties are marked.",
+      "`/base-contest audit action:<show|add|remove|complete> [entry] [rule] [explanation] [violation] [errors] [contest]` (judges; administrators by default) records rule violations on locked entries; nobody can judge their own entry. Finish each entry with `complete errors:<count>`, using 0 for a clean one.",
+      "Adjusted score is 100/75/50/25% of raw votes for 0-3 errors; 4 or more disqualifies. Fewer errors wins an equal score.",
+      "`/base-contest tiebreak order:<entry numbers, best first> [contest]` (administrators) orders one complete tie that score and errors leave, after voting closes.",
+      "`/base-contest publish [channel:<channel>] [places:<1-10>] [contest]` (administrators) stores the results channel and shows a private preview of the exact message. Only its Publish button posts it, once. Every eligible entry must be audited and in sync, and ties within the announced places ordered. No prizes are awarded.",
+      "`/base-contest reconcile action:<adopt|discard> [message:<link or id>] [confirm] [contest]` (administrators) settles an unconfirmed post. `discard` needs `confirm:True` after you check the channel. The bot never resends it on its own.",
+      "`/base-contest export [page] [contest]` (administrators) privately attaches entry screenshots and a manifest to keep. The screenshot exists only in its forum post, so export before deleting posts.",
+      "The screenshot is re-uploaded into the bot's forum post; Discord attachment URLs are not stored. Prizes are not part of this command.",
     ],
     examples: ["/base-contest setup name:Winter forum:#bases deadline:2031-01-31T23:59:00Z", "/base-contest submit title:\"Ring of Fire\" link:https://link.clashofclans.com/en?action=OpenLayout&id=TH16... image:base.png", "/base-contest edit entry:2 title:\"New title\""],
   },
@@ -1259,6 +1280,11 @@ export function getHelpCommandDoc(
 ): { summary: string; examples: string[] } | null {
   const doc = COMMAND_DOCS[commandName];
   return doc ? { summary: doc.summary, examples: [...doc.examples] } : null;
+}
+
+/** Purpose: expose the existing help copy to build-time documentation generators. */
+export function getHelpCommandDetails(commandName: string): string[] {
+  return [...(COMMAND_DOCS[commandName]?.details ?? [])];
 }
 
 export function getHelpDocumentedCommandNames(): string[] {

@@ -86,10 +86,12 @@ describe("interactionCreate /compo early acknowledgement", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.resetModules();
+    vi.stubEnv("GUILD_ID", "guild-1");
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it("does not pre-acknowledge /compo in the interaction listener", async () => {

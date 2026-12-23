@@ -15,6 +15,7 @@ import {
   type ClanHomeMembershipService,
 } from "./ClanHomeMembershipService";
 import { HomeAwaySyncAlertService } from "./HomeAwaySyncAlertService";
+import { transferSwapService, type TransferSwapService } from "./TransferSwapService";
 
 export const DEFAULT_SCHEDULED_SYNC_POST_INTERVAL_MS = 15 * 1000;
 export const SCHEDULED_SYNC_POST_SCHEDULER_JOB_KEY = "scheduled_sync_post_scheduler";
@@ -67,6 +68,7 @@ export class ScheduledSyncPostSchedulerService {
       new HomeAwaySyncAlertService(client),
     private readonly syncRetrospectiveClanPostService: Pick<SyncRetrospectiveClanPostService, "runCycle"> =
       new SyncRetrospectiveClanPostService(client),
+    private readonly transferSwaps: Pick<TransferSwapService, "reconcile"> = transferSwapService,
   ) {}
 
   start(): ScheduledSyncPostSchedulerStartResult {
@@ -156,6 +158,13 @@ export class ScheduledSyncPostSchedulerService {
         dozzleLog.error(
           `[scheduled-readiness-post] sync_clan_goal_cycle_failed error=${formatError(err)}`,
         );
+      }
+
+      // Before Home reconciliation and reminders, so both see verified and expired swaps.
+      try {
+        await this.transferSwaps.reconcile();
+      } catch (err) {
+        dozzleLog.error(`[scheduled-readiness-post] transfer_swap_reconciliation_failed error=${formatError(err)}`);
       }
 
       try {
