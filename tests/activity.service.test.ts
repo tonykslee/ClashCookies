@@ -13,6 +13,7 @@ const recordFetchEventMock = vi.hoisted(() => ({
 }));
 
 const activitySignalProcessPlayerMock = vi.hoisted(() => vi.fn());
+const recordContributionObservationsMock = vi.hoisted(() => vi.fn());
 
 const dozzleLogMock = vi.hoisted(() => ({
   trace: vi.fn(),
@@ -39,6 +40,10 @@ vi.mock("../src/services/ActivitySignalService", () => ({
   ActivitySignalService: class ActivitySignalServiceMock {
     processPlayer = activitySignalProcessPlayerMock;
   },
+}));
+
+vi.mock("../src/services/DuskContributionEvidence", () => ({
+  recordContributionObservations: recordContributionObservationsMock,
 }));
 
 import { ActivityService } from "../src/services/ActivityService";
@@ -131,6 +136,38 @@ describe("ActivityService observeClanDetailed", () => {
     expect(guildA.memberTags).toEqual(guildB.memberTags);
     expect(guildA.clanName).toBe(guildB.clanName);
     expect(getPlayerRaw).not.toHaveBeenCalled();
+  });
+
+  it("hands each player's own counters to contribution capture without another API read", async () => {
+    const getClan = vi.fn().mockResolvedValue({
+      tag: "#2QG2C08UP",
+      name: "Clan One",
+      members: [{ tag: "#PYLQ0289" }, { tag: "#PYLQ0288" }],
+    });
+    const getPlayerRaw = vi
+      .fn()
+      .mockResolvedValueOnce(makeLivePlayer({ tag: "#PYLQ0289", donationsReceived: undefined }))
+      .mockResolvedValueOnce(makeLivePlayer({ tag: "#PYLQ0288", clan: undefined }));
+    vi.spyOn(playerCurrentService, "listPlayerCurrentByTags").mockResolvedValue(new Map());
+    vi.spyOn(playerCurrentService, "upsertPlayerCurrentFromLivePlayer").mockResolvedValue({} as never);
+
+    await new ActivityService({ getClan, getPlayerRaw } as any).observeClanDetailed("guild-1", "#2QG2C08UP");
+
+    expect(getPlayerRaw).toHaveBeenCalledTimes(2);
+    expect(recordContributionObservationsMock).toHaveBeenCalledWith({
+      guildId: "guild-1",
+      // A missing counter stays missing, and a player outside any clan has no clan counters.
+      observations: [
+        {
+          playerTag: "#PYLQ0289",
+          clanTag: "#2QG2C08UP",
+          donations: 50,
+          donationsReceived: undefined,
+          capitalContributionsTotal: 77,
+          observedAt: expect.any(Date),
+        },
+      ],
+    });
   });
 
   it("updates PlayerActivity and PlayerCurrent from the same live player payload", async () => {
