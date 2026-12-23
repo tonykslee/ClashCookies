@@ -5,10 +5,11 @@ import {
   type RosterWeightSource,
 } from "./RosterWeightService";
 
-export type RosterSignupWeightGateStatus = "eligible" | "below_minimum" | "unavailable";
+export type RosterSignupWeightGateStatus = "eligible" | "below_minimum" | "above_maximum" | "unavailable";
 
 export type RosterSignupWeightGateRecord = ResolvedRosterCurrentWeightRecord & {
-  minimumWeight: number;
+  minimumWeight: number | null;
+  maximumWeight: number | null;
   status: RosterSignupWeightGateStatus;
 };
 
@@ -18,15 +19,18 @@ function normalizeRosterMinimumWeight(input: number | null | undefined): number 
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
-export async function loadRosterSignupMinimumWeightLookup(input: {
+/** Purpose: resolve authoritative signup weights once and apply the configured inclusive range. */
+export async function loadRosterSignupWeightLookup(input: {
   playerTags: string[];
   minimumWeight: number | null | undefined;
+  maximumWeight: number | null | undefined;
   guildId?: string | null;
   clanTag?: string | null;
 }): Promise<Map<string, RosterSignupWeightGateRecord>> {
   const minimumWeight = normalizeRosterMinimumWeight(input.minimumWeight);
+  const maximumWeight = normalizeRosterMinimumWeight(input.maximumWeight);
   const normalizedTags = [...new Set((input.playerTags ?? []).map((tag) => normalizePlayerTag(tag)).filter(Boolean))];
-  if (normalizedTags.length <= 0 || minimumWeight === null) {
+  if (normalizedTags.length <= 0 || (minimumWeight === null && maximumWeight === null)) {
     return new Map();
   }
 
@@ -47,12 +51,15 @@ export async function loadRosterSignupMinimumWeightLookup(input: {
     const status: RosterSignupWeightGateStatus =
       weightRecord.weight === null
         ? "unavailable"
-        : weightRecord.weight < minimumWeight
+        : minimumWeight !== null && weightRecord.weight < minimumWeight
           ? "below_minimum"
-          : "eligible";
+          : maximumWeight !== null && weightRecord.weight > maximumWeight
+            ? "above_maximum"
+            : "eligible";
     result.set(playerTag, {
       ...weightRecord,
       minimumWeight,
+      maximumWeight,
       status,
     });
   }
@@ -70,8 +77,11 @@ export function formatRosterSignupWeightGateDescription(record: {
   if (record.status === "below_minimum") {
     return "⚠️ below minimum weight";
   }
+  if (record.status === "above_maximum") {
+    return "⚠️ above maximum weight";
+  }
   if (record.weight === null) {
     return "⚠️ weight unavailable";
   }
-  return "⚠️ below minimum weight";
+  return "⚠️ weight out of range";
 }

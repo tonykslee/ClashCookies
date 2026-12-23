@@ -134,6 +134,14 @@
     {
       "path": "prisma/migrations/20261223000000_add_base_contest_results/migration.sql",
       "sha256": "8491dc7e5167712b575c264d1012e3c050110f26ca45643f40a063a0955805f4"
+    },
+    {
+      "path": "prisma/migrations/20261223010000_repair_missing_schema_objects_2216/migration.sql",
+      "sha256": "a49e347606f6638b6fd3b8a92c833b7bbaf8227e44ea9c1f6a2b1f404621fa96"
+    },
+    {
+      "path": "prisma/migrations/20261223020000_add_roster_maximum_weight/migration.sql",
+      "sha256": "d4de84cbcefea795b2412ff618bab6cc4edb7da3e48d82980d57b204f4fddb5f"
     }
   ]
 }

@@ -2183,6 +2183,50 @@ describe("/cwl command", () => {
     );
   });
 
+  it("reports maximum-weight blocks through the CWL signup confirmation wrapper", async () => {
+    (rosterService.peekRosterSelectionSession as any).mockResolvedValue({
+      outcome: "ready",
+      session: {
+        sessionId: "session-15",
+        mode: "signup",
+        rosterId: "roster-1",
+        ownerDiscordUserId: "111111111111111111",
+        selectedDiscordUserId: null,
+        selectedGroupKey: "confirmed",
+      },
+    });
+    (rosterService.findGuildRosterById as any).mockResolvedValue(makeSignupRoster());
+    (rosterService.confirmRosterSelectionPanel as any).mockResolvedValue({
+      outcome: "signup",
+      result: {
+        outcome: "maximum_weight_exceeded",
+        rosterId: "roster-1",
+        groupKey: "confirmed",
+        groupName: "Confirmed",
+        requestedTags: ["#PQL0289"],
+        linkedTags: ["#PQL0289"],
+        createdTags: [],
+        createdAccounts: [],
+        duplicateTags: [],
+        missingLinkedTags: [],
+        blockedTags: ["#PQL0289"],
+        blockedAccounts: [{ playerTag: "#PQL0289", playerName: "Alpha" }],
+        maximumWeight: 150000,
+      },
+    });
+    const interaction = makeRosterSelectionConfirmInteraction({
+      customId: "roster-selection:action:confirm:session-15",
+    });
+
+    await handleRosterSelectionActionButtonInteraction(interaction as any);
+
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("Some selected accounts exceed the maximum weight limit: Alpha `#PQL0289`"),
+      }),
+    );
+  });
+
   it("disables and edits the roster selection when confirming self-service removal", async () => {
     (rosterService.confirmRosterSelectionPanel as any).mockResolvedValue({
       outcome: "remove_user",

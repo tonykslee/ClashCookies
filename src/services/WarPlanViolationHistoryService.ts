@@ -6,6 +6,32 @@ import {
   normalizeClashTagWithHash,
 } from "../helper/clashTag";
 import { normalizeDiscordUserId } from "./PlayerLinkService";
+import {
+  PrismaWarPlanViolationEvidenceReader,
+  buildCompletedEvaluationWhere,
+  normalizeDisplayText,
+  normalizePositiveInteger,
+  normalizeTag,
+  type CompletedEvaluationRow,
+  type CurrentPlayerRow,
+  type FwaClanMemberCurrentRow,
+  type FwaPlayerCatalogRow,
+  type PlayerIdentityData,
+  type PlayerLinkRow,
+  type TodoPlayerSnapshotRow,
+  type WarPlanViolationEvidenceReader,
+} from "./WarPlanViolationEvidenceReader";
+
+export type {
+  CompletedEvaluationRow,
+  CurrentPlayerRow,
+  FwaClanMemberCurrentRow,
+  FwaPlayerCatalogRow,
+  PlayerIdentityData,
+  PlayerLinkRow,
+  TodoPlayerSnapshotRow,
+  WarPlanViolationEvidenceReader,
+};
 
 export type WarPlanViolationHistoryPeriod = "30d" | "lifetime";
 
@@ -273,22 +299,6 @@ export type WarPlanViolationHistoryClanPlayerViolationCountsResult = {
   violationCountByPlayerTag: Map<string, number>;
 };
 
-type CompletedEvaluationRow = {
-  warId: number;
-  warHistory: {
-    warId: number;
-    clanTag: string;
-    clanName: string | null;
-    warStartTime: Date;
-    warEndTime: Date | null;
-  } | null;
-  violations: Array<{
-    playerTag: string;
-    playerNameSnapshot: string | null;
-    townHallLevelSnapshot: number | null;
-  }>;
-};
-
 type PlayerHistoryEvaluationRow = {
   id: string;
   evaluationId: string;
@@ -349,37 +359,6 @@ type HistoryAggregation = {
   playerFallbacks: Map<string, PlayerSnapshotFallback>;
 };
 
-type CurrentPlayerRow = {
-  playerTag: string;
-  playerName: string | null;
-  townHall: number | null;
-};
-
-type FwaClanMemberCurrentRow = {
-  playerTag: string;
-  clanTag: string;
-  townHall: number | null;
-  sourceSyncedAt: Date;
-};
-
-type FwaPlayerCatalogRow = {
-  playerTag: string;
-  latestName: string | null;
-  latestTownHall: number | null;
-};
-
-type TodoPlayerSnapshotRow = {
-  playerTag: string;
-  playerName: string | null;
-  townHall: number | null;
-};
-
-type PlayerLinkRow = {
-  playerTag: string;
-  discordUserId: string | null;
-  verificationStatus: string;
-};
-
 type DiscordUserAggregateViolationRow = {
   id: string;
   playerTag: string;
@@ -422,14 +401,6 @@ type PlayerAutocompleteCandidate = {
   resolvedName: string;
 };
 
-type PlayerIdentityData = {
-  currentByTag: Map<string, CurrentPlayerRow>;
-  fwaMemberRowsByTag: Map<string, FwaClanMemberCurrentRow[]>;
-  fwaCatalogByTag: Map<string, FwaPlayerCatalogRow>;
-  todoSnapshotByTag: Map<string, TodoPlayerSnapshotRow>;
-  playerLinkByTag: Map<string, PlayerLinkRow>;
-};
-
 type PeriodWindow = {
   now: Date;
   cutoff: Date | null;
@@ -446,25 +417,6 @@ type ClanLeaderboardWindow =
 type ClanLeaderboardWindowMetadata =
   | Pick<WarPlanViolationHistoryClanLeaderboardSuccess, "period" | "cutoff">
   | Pick<WarPlanViolationHistoryClanLeaderboardBoundedSuccess, "reportingWindow">;
-
-/** Purpose: normalize free-form display text while preserving empty-as-null semantics. */
-function normalizeDisplayText(input: unknown): string | null {
-  const normalized = String(input ?? "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return normalized.length > 0 ? normalized : null;
-}
-
-/** Purpose: canonicalize stored or queried Clash tags into comparable #TAG form. */
-function normalizeTag(input: string | null | undefined): string {
-  return normalizeClashTagInput(input);
-}
-
-/** Purpose: normalize a positive integer snapshot field when present. */
-function normalizePositiveInteger(input: unknown): number | null {
-  const parsed = Math.trunc(Number(input));
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-}
 
 /** Purpose: rank FWA clan-member rows by newest sync and deterministic clan tag tie-breaker. */
 function compareFwaClanMemberRowsDesc(
@@ -749,37 +701,6 @@ function toClanSummaries(
       distinctPlayerCount: row.distinctPlayerTags.size,
     }))
     .sort(sortClanSummaries);
-}
-
-/** Purpose: build the Prisma where input for the completed-history query. */
-function buildCompletedEvaluationWhere(input: {
-  guildId: string;
-  cutoff: Date | null;
-  clanTag: string | null;
-  syncNumbers?: readonly number[];
-}): Prisma.WarPlanComplianceEvaluationWhereInput {
-  const warHistoryFilter: Prisma.ClanWarHistoryWhereInput = {};
-  if (input.cutoff) {
-    warHistoryFilter.warEndTime = { gte: input.cutoff };
-  }
-  if (input.syncNumbers) {
-    warHistoryFilter.syncNumber = { in: [...input.syncNumbers] };
-  }
-  if (input.clanTag) {
-    warHistoryFilter.clanTag = input.clanTag;
-  }
-
-  return {
-    guildId: input.guildId,
-    status: "COMPLETED",
-    ...(Object.keys(warHistoryFilter).length > 0
-      ? {
-          warHistory: {
-            is: warHistoryFilter,
-          },
-        }
-      : {}),
-  };
 }
 
 /** Purpose: build the Prisma where input for player-history violation lookups. */
@@ -1141,8 +1062,15 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
 
 /** Purpose: aggregate completed war-plan violations into read-only history summaries. */
 export class WarPlanViolationHistoryService {
-  /** Purpose: initialize service dependencies. */
-  constructor(private readonly db = prisma) {}
+  private readonly evidence: WarPlanViolationEvidenceReader;
+
+  /** Purpose: initialize service dependencies; `evidence` defaults to the Prisma-backed loaders below. */
+  constructor(
+    private readonly db = prisma,
+    evidence?: WarPlanViolationEvidenceReader,
+  ) {
+    this.evidence = evidence ?? new PrismaWarPlanViolationEvidenceReader(db);
+  }
 
   /** Purpose: build the alliance-wide read-only war-plan violation overview. */
   async getAllianceOverview(input: {
@@ -1170,7 +1098,7 @@ export class WarPlanViolationHistoryService {
       };
     }
 
-    const rows = await this.loadCompletedEvaluations({
+    const rows = await this.evidence.loadCompletedEvaluations({
       guildId,
       cutoff,
     });
@@ -1178,7 +1106,7 @@ export class WarPlanViolationHistoryService {
     const clanSummaries = toClanSummaries(aggregate.clans);
     const identityData =
       aggregate.players.size > 0
-        ? await this.loadPlayerIdentityData([...aggregate.players.keys()])
+        ? await this.evidence.loadPlayerIdentityData([...aggregate.players.keys()])
         : null;
     const topPlayers = toPlayerSummaries({
       players: aggregate.players,
@@ -1352,7 +1280,7 @@ export class WarPlanViolationHistoryService {
           },
         },
       }),
-      this.loadPlayerIdentityData(currentLinkedTags),
+      this.evidence.loadPlayerIdentityData(currentLinkedTags),
     ]);
 
     const orderedRows = [...(violationRows as DiscordUserAggregateViolationRow[])].sort(
@@ -1553,7 +1481,7 @@ export class WarPlanViolationHistoryService {
         guildId,
         playerTags: candidateTags,
       }),
-      this.loadPlayerIdentityData(candidateTags),
+      this.evidence.loadPlayerIdentityData(candidateTags),
     ]);
 
     const fallbackByTag = new Map<string, PlayerSnapshotFallback | undefined>();
@@ -2008,7 +1936,7 @@ export class WarPlanViolationHistoryService {
       };
     }
 
-    const rows = await this.loadCompletedEvaluations({
+    const rows = await this.evidence.loadCompletedEvaluations({
       guildId,
       cutoff:
         input.window.kind === "syncs"
@@ -2037,7 +1965,7 @@ export class WarPlanViolationHistoryService {
     const clanSummary = aggregate.clans.get(normalizedClanTag);
     const identityData =
       aggregate.players.size > 0
-        ? await this.loadPlayerIdentityData([...aggregate.players.keys()])
+        ? await this.evidence.loadPlayerIdentityData([...aggregate.players.keys()])
         : null;
     const players = toPlayerSummaries({
       players: aggregate.players,
@@ -2156,7 +2084,7 @@ export class WarPlanViolationHistoryService {
         return earliest;
       }, null) ?? null;
     const affectedWarCount = new Set(entries.map((entry) => entry.warId)).size;
-    const identityData = await this.loadPlayerIdentityData([normalizedPlayerTag]);
+    const identityData = await this.evidence.loadPlayerIdentityData([normalizedPlayerTag]);
     const identity = resolveEnrichedPlayerIdentity({
       playerTag: normalizedPlayerTag,
       fallback,
@@ -2184,144 +2112,6 @@ export class WarPlanViolationHistoryService {
     };
   }
 
-  /** Purpose: bulk-load persisted identity sources for one set of violating player tags. */
-  private async loadPlayerIdentityData(playerTags: string[]): Promise<PlayerIdentityData | null> {
-    const normalizedTags = [...new Set(playerTags.map((tag) => normalizeTag(tag)).filter(Boolean))];
-    if (normalizedTags.length === 0) return null;
-
-    const [
-      currentRows,
-      fwaMemberRows,
-      fwaCatalogRows,
-      todoSnapshotRows,
-      playerLinkRows,
-    ] = await Promise.all([
-      this.db.playerCurrent.findMany({
-        where: { playerTag: { in: normalizedTags } },
-        select: {
-          playerTag: true,
-          playerName: true,
-          townHall: true,
-        },
-      }),
-      this.db.fwaClanMemberCurrent.findMany({
-        where: { playerTag: { in: normalizedTags } },
-        select: {
-          playerTag: true,
-          clanTag: true,
-          townHall: true,
-          sourceSyncedAt: true,
-        },
-      }),
-      this.db.fwaPlayerCatalog.findMany({
-        where: { playerTag: { in: normalizedTags } },
-        select: {
-          playerTag: true,
-          latestName: true,
-          latestTownHall: true,
-        },
-      }),
-      this.db.todoPlayerSnapshot.findMany({
-        where: { playerTag: { in: normalizedTags } },
-        select: {
-          playerTag: true,
-          playerName: true,
-          townHall: true,
-        },
-      }),
-      this.db.playerLink.findMany({
-        where: { playerTag: { in: normalizedTags } },
-        select: {
-          playerTag: true,
-          discordUserId: true,
-          verificationStatus: true,
-        },
-      }),
-    ]);
-
-    const currentByTag = new Map<string, CurrentPlayerRow>();
-    for (const row of currentRows as Array<{ playerTag: string; playerName: string | null; townHall: number | null }>) {
-      const playerTag = normalizeTag(row.playerTag);
-      if (!playerTag) continue;
-      currentByTag.set(playerTag, {
-        playerTag,
-        playerName: normalizeDisplayText(row.playerName),
-        townHall: normalizePositiveInteger(row.townHall),
-      });
-    }
-
-    const fwaMemberRowsByTag = new Map<string, FwaClanMemberCurrentRow[]>();
-    for (const row of fwaMemberRows as Array<{
-      playerTag: string;
-      clanTag: string;
-      townHall: number | null;
-      sourceSyncedAt: Date;
-    }>) {
-      const playerTag = normalizeTag(row.playerTag);
-      if (!playerTag) continue;
-      const bucket = fwaMemberRowsByTag.get(playerTag) ?? [];
-      bucket.push({
-        playerTag,
-        clanTag: normalizeTag(row.clanTag),
-        townHall: normalizePositiveInteger(row.townHall),
-        sourceSyncedAt: row.sourceSyncedAt,
-      });
-      fwaMemberRowsByTag.set(playerTag, bucket);
-    }
-
-    const fwaCatalogByTag = new Map<string, FwaPlayerCatalogRow>();
-    for (const row of fwaCatalogRows as Array<{
-      playerTag: string;
-      latestName: string | null;
-      latestTownHall: number | null;
-    }>) {
-      const playerTag = normalizeTag(row.playerTag);
-      if (!playerTag) continue;
-      fwaCatalogByTag.set(playerTag, {
-        playerTag,
-        latestName: normalizeDisplayText(row.latestName),
-        latestTownHall: normalizePositiveInteger(row.latestTownHall),
-      });
-    }
-
-    const todoSnapshotByTag = new Map<string, TodoPlayerSnapshotRow>();
-    for (const row of todoSnapshotRows as Array<{
-      playerTag: string;
-      playerName: string | null;
-      townHall: number | null;
-    }>) {
-      const playerTag = normalizeTag(row.playerTag);
-      if (!playerTag) continue;
-      todoSnapshotByTag.set(playerTag, {
-        playerTag,
-        playerName: normalizeDisplayText(row.playerName),
-        townHall: normalizePositiveInteger(row.townHall),
-      });
-    }
-
-    const playerLinkByTag = new Map<string, PlayerLinkRow>();
-    for (const row of playerLinkRows as Array<{
-      playerTag: string;
-      discordUserId: string | null;
-      verificationStatus: string;
-    }>) {
-      const playerTag = normalizeTag(row.playerTag);
-      if (!playerTag) continue;
-      playerLinkByTag.set(playerTag, {
-        playerTag,
-        discordUserId: normalizeDiscordUserId(row.discordUserId),
-        verificationStatus: String(row.verificationStatus ?? ""),
-      });
-    }
-
-    return {
-      currentByTag,
-      fwaMemberRowsByTag,
-      fwaCatalogByTag,
-      todoSnapshotByTag,
-      playerLinkByTag,
-    };
-  }
 
   /** Purpose: count completed guild violations for a bounded set of autocomplete candidate tags. */
   private async loadPlayerAutocompleteViolationCounts(input: {
@@ -2401,43 +2191,5 @@ export class WarPlanViolationHistoryService {
       },
     });
     return rows as PlayerHistoryEvaluationRow[];
-  }
-
-  /** Purpose: load the completed canonical history rows needed for read-only aggregation. */
-  private async loadCompletedEvaluations(input: {
-    guildId: string;
-    cutoff: Date | null;
-    syncNumbers?: readonly number[];
-    clanTag?: string | null;
-  }): Promise<CompletedEvaluationRow[]> {
-    const where = buildCompletedEvaluationWhere({
-      guildId: input.guildId,
-      cutoff: input.cutoff,
-      syncNumbers: input.syncNumbers,
-      clanTag: input.clanTag ?? null,
-    });
-    const rows = await this.db.warPlanComplianceEvaluation.findMany({
-      where,
-      select: {
-        warId: true,
-        warHistory: {
-          select: {
-            warId: true,
-            clanTag: true,
-            clanName: true,
-            warStartTime: true,
-            warEndTime: true,
-          },
-        },
-        violations: {
-          select: {
-            playerTag: true,
-            playerNameSnapshot: true,
-            townHallLevelSnapshot: true,
-          },
-        },
-      },
-    });
-    return rows as CompletedEvaluationRow[];
   }
 }

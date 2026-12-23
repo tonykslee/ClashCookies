@@ -1717,6 +1717,7 @@ model Roster {
   minTownhall            Int?
   maxTownhall            Int?
   minimumWeight          Int?
+  maximumWeight          Int?
   requiredSignupRoleId   String?
   noRoleSignupLimit      Int                  @default(0)
   rosterRoleId           String?
@@ -3935,6 +3936,8 @@ model ReleaseNoteDraft {
   updatedAt          DateTime           @updatedAt
   publishedRecord    PublicReleaseNote?
   activationSummaries ReleaseNoteActivationSummary[]
+
+  @@index([status, updatedAt])
 }
 
 /// Operator supplied, owner-attested summary of a verified production activation. Never populated from GitHub.

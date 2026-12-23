@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   additionalCommandGuildIds,
+  additionalSafeComponentCommand,
   isAdditionalGuildCommandAllowed,
   publicGuildCommandRevocationRequested,
   publicGuildCommandRolloutEnabled,
@@ -61,7 +62,8 @@ describe("additional guild slash commands", () => {
       client: client.client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
       guildPolicyAllows: (id) => id !== bannedId, commands, config, logger: {},
     });
-    expect(pilot.commands.create.mock.calls.map(([command]) => command.name)).toEqual(safeNames);
+    // /permission is pilot-only: the public path never registers it.
+    expect(pilot.commands.create.mock.calls.map(([command]) => command.name)).toEqual([...safeNames, "permission"]);
     expect(publicGuild.commands.create.mock.calls.map(([command]) => command.name)).toEqual(safeNames);
     expect(pilot.registered.map(({ name }) => name)).toContain("unrelated");
     expect(publicGuild.registered.map(({ name }) => name)).toContain("other-app-feature");
@@ -92,6 +94,7 @@ describe("additional guild slash commands", () => {
     expect(refreshPolicy).toHaveBeenCalledTimes(1);
     client.join(allowedGuild);
     await vi.waitFor(() => expect(allowedGuild.commands.create).toHaveBeenCalledTimes(safeNames.length));
+    expect(allowedGuild.registered.map(({ name }) => name)).not.toContain("permission");
     expect(refreshPolicy).toHaveBeenCalledTimes(2);
     client.join(banned);
     await Promise.resolve();
@@ -108,6 +111,7 @@ describe("additional guild slash commands", () => {
     expect(isAdditionalGuildCommandAllowed({ ...base, guildId: testId, commandName: "help", guildPolicyAllows: (id) => id !== testId })).toBe(false);
     expect(isAdditionalGuildCommandAllowed({ ...base, guildId: "unknown", commandName: "help" })).toBe(false);
     expect(isAdditionalGuildCommandAllowed({ ...base, guildId: otherId, commandName: "permission" })).toBe(false);
+    expect(isAdditionalGuildCommandAllowed({ ...base, guildId: testId, commandName: "permission" })).toBe(true);
     expect(isAdditionalGuildCommandAllowed({ ...base, guildId: otherId, commandName: "help", publicEnabled: false, pilotGuildIds: undefined })).toBe(false);
   });
 
@@ -157,5 +161,75 @@ describe("additional guild slash commands", () => {
       commands: [{ name: "help" }], config: { ...config, maxAttempts: 2 }, logger: {},
     });
     expect(flaky.commands.create).toHaveBeenCalledTimes(2);
+  });
+
+  describe("/permission is pilot-only", () => {
+    const allowed = () => true;
+    const gate = (guildId: string, over: Partial<Parameters<typeof isAdditionalGuildCommandAllowed>[0]> = {}) =>
+      isAdditionalGuildCommandAllowed({
+        guildId, commandName: "permission", primaryId, pilotGuildIds: testId, publicEnabled: false,
+        guildPolicyAllows: allowed, ...over,
+      });
+
+    it("denies a guild that only the public rollout reaches, with or without the flag", () => {
+      expect(gate(otherId, { publicEnabled: true })).toBe(false);
+      expect(gate(otherId, { publicEnabled: false })).toBe(false);
+      expect(gate(otherId, { publicEnabled: true, commandName: "help" })).toBe(true);
+    });
+
+    it("allows an opted-in guild, the primary guild, and nothing else", () => {
+      expect(gate(testId)).toBe(true);
+      expect(gate(testId, { publicEnabled: true })).toBe(true);
+      expect(gate(primaryId, { pilotGuildIds: undefined })).toBe(true);
+      expect(gate("")).toBe(false);
+      expect(gate(testId, { commandName: "permission-admin" })).toBe(false);
+    });
+
+    it("denies a pilot that was removed from the list or denied by the platform policy", () => {
+      expect(gate(testId, { pilotGuildIds: otherId, publicEnabled: true })).toBe(false);
+      expect(gate(testId, { pilotGuildIds: undefined })).toBe(false);
+      expect(gate(testId, { guildPolicyAllows: (id) => id !== testId })).toBe(false);
+    });
+
+    it("routes the list paginator controls through the same gate", () => {
+      expect(additionalSafeComponentCommand("permission-list-prev")).toBe("permission");
+      expect(additionalSafeComponentCommand("permission-list-next")).toBe("permission");
+      expect(additionalSafeComponentCommand("permission-list-other")).toBeUndefined();
+    });
+
+    it("registers it only in pilot guilds and removes a stale copy from non-pilot guilds", async () => {
+      const pilot = guild(testId), stale = guild(otherId, ["permission", "help", "unrelated"]), fresh = guild(bannedId);
+      await registerAdditionalGuildCommands({
+        client: clientFor(pilot, stale, fresh).client as never, rawGuildIds: testId, primaryId,
+        publicRolloutEnabled: true, guildPolicyAllows: (id) => id !== bannedId, commands, config, logger: {},
+      });
+      expect(pilot.registered.map(({ name }) => name)).toContain("permission");
+      const permission = stale.registered.find(({ name }) => name === "permission");
+      expect(permission?.delete).toHaveBeenCalledOnce();
+      expect(stale.registered.find(({ name }) => name === "unrelated")?.delete).not.toHaveBeenCalled();
+      expect(stale.registered.find(({ name }) => name === "help")?.delete).not.toHaveBeenCalled();
+      expect(stale.commands.create.mock.calls.map(([command]) => command.name)).not.toContain("permission");
+      expect(fresh.commands.create).not.toHaveBeenCalled();
+    });
+
+    it("keeps a denied guild untouched and does nothing without a pilot or public setting", async () => {
+      const denied = guild(testId, ["permission"]);
+      await registerAdditionalGuildCommands({
+        client: clientFor(denied).client as never, rawGuildIds: testId, primaryId,
+        guildPolicyAllows: () => false, commands, config, logger: {},
+      });
+      expect(denied.commands.create).not.toHaveBeenCalled();
+      expect(denied.registered[0]?.delete).not.toHaveBeenCalled();
+    });
+
+    it("revokes it with the safe commands from non-pilot guilds but not from a pilot", async () => {
+      const publicGuild = guild(otherId, ["permission", "help"]), pilot = guild(testId, ["permission"]);
+      await registerAdditionalGuildCommands({
+        client: clientFor(publicGuild, pilot).client as never, rawGuildIds: testId, primaryId,
+        publicRevocationRequested: true, guildPolicyAllows: () => true, commands, config, logger: {},
+      });
+      expect(publicGuild.registered.find(({ name }) => name === "permission")?.delete).toHaveBeenCalledOnce();
+      expect(pilot.registered.find(({ name }) => name === "permission")?.delete).not.toHaveBeenCalled();
+    });
   });
 });
