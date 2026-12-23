@@ -19,6 +19,12 @@ describe("PostgreSQL scenario selection", () => {
     "src/services/TransferHubService.ts",
     // The transfer suite reads real clan state, which TransferHubService computes through this helper.
     "src/helper/compoActualStateView.ts",
+    // The listener-level contest suite: the files it stops walking at, and the contest modules it names itself.
+    "src/listeners/interactionCreate.ts",
+    "src/Commands.ts",
+    "src/commands/BaseContest.ts",
+    "src/commands/BaseContestVoting.ts",
+    "src/services/BaseContestDiscordGateway.ts",
     "tests/blacklistClan.postgres.test.ts",
     "tests/warArchiveReconciliation.postgres.integration.test.ts",
     "tests/helpers/disposableDatabase.ts",

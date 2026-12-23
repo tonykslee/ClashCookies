@@ -38,6 +38,12 @@ function staticImports(file, readSource) {
   return result;
 }
 
+/**
+ * These import every command, so walking them from a listener-level suite would select every source change. A change to
+ * one of them is still seen; such a suite names the feature modules it exercises.
+ */
+const COMPOSITION_ROOTS = ["src/listeners/interactionCreate.ts", "src/Commands.ts"];
+
 function databaseRequired(
   changed,
   roots,
@@ -50,6 +56,7 @@ function databaseRequired(
   const pending = roots.map((file) => resolve(file));
   const visited = new Set();
   const changedFiles = new Set(changed.map((file) => resolve(file)));
+  const boundaries = new Set(COMPOSITION_ROOTS.map((file) => resolve(file)));
   const inspect = (file) => staticImports(file, readSource).modules;
 
   // New persistence paths may precede their dedicated DB regressions.
@@ -63,6 +70,7 @@ function databaseRequired(
     if (changedFiles.has(file)) return true;
     if (visited.has(file)) continue;
     visited.add(file);
+    if (boundaries.has(file)) continue;
     for (const name of inspect(file)) {
       const module = ts.resolveModuleName(name, file, options, ts.sys).resolvedModule;
       if (module?.isExternalLibraryImport || name.startsWith("node:")) continue;
