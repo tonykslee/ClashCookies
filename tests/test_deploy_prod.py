@@ -874,7 +874,7 @@ class DeployProdTests(unittest.TestCase):
                 return {"expected_identity": "/srv/expectations/expected.json", "offline_expectation": "/srv/expectations/offline.json"}
             def binding_probe(_config, _candidate, generated_operation_id, _retry_key, _runner):
                 binding, digest = self._binding(candidate, generated_operation_id)
-                return {"binding": binding, "bindingDigest": digest}
+                return {"binding": binding, "bindingDigest": digest, "databaseObservationSha256": "c" * 64}
             def final_verification(_config, _candidate, generated_operation_id, _dispatch, _runner):
                 self.assertEqual(generated_operation_id, observed["operation_id"])
                 return {"status": "PASS", "operationId": generated_operation_id, "candidateRelease": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "pointerGeneration": 5, "expectedPointerGeneration": 4, "migration": {"required": False, "phase": "not-required", "outcome": None}, "runtime": {"identitySha256": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "operationId": generated_operation_id, "buildSha": candidate["targetSha"]}, "singleton": {"count": 1, "containerId": "synthetic-container"}, "authorization": {"pointerGeneration": 4}, "preparation": {"metadataSha256": "d" * 64}, "rollback": {"name": "legacy-runtime-baseline"}}
@@ -2319,6 +2319,85 @@ class DeployProdTests(unittest.TestCase):
                 self.assertIsNotNone(failure)
                 self.assertEqual(effects, expected_effects)
                 self.assertEqual(manifests()[0]["phase"], phase)
+
+    def _guarded_release(self) -> None:
+        names = ["20260101000000_base", deploy_prod.schema_preflight.REPAIR]
+        self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": names}
+
+    def test_incompatible_schema_stops_the_release_before_the_incumbent_is_touched(self) -> None:
+        """The refusal repeats at each point; none of them reaches the dispatch that stops the incumbent."""
+        self._guarded_release()
+        for refused_call, prompted, reconcile in ((1, 0, False), (2, 1, False), (3, 1, True)):
+            with self.subTest(call=refused_call), TemporaryDirectory() as directory:
+                self.slot.clear()
+                self.history.clear()
+                _config, run, effects, prompts, manifests = self._flow(directory, f"schema-{refused_call}", migration_required=True)
+                calls: list[str | None] = []
+
+                def inspect(_config, expectation, _runner, *, database_observation_sha256=None):
+                    self.assertEqual(expectation["newMigrations"], [deploy_prod.schema_preflight.REPAIR])
+                    calls.append(database_observation_sha256)
+                    if len(calls) == refused_call:
+                        raise deploy_prod.DeployProdError("production schema cannot accept this release's migrations", deploy_prod.EXIT_AUTHORIZATION)
+                    return {"status": "PASS"}
+
+                with patch.object(deploy_prod, "_inspect_schema_compatibility", side_effect=inspect):
+                    _code, failure, _stderr = run()
+                self.assertIn("schema cannot accept", str(failure))
+                self.assertEqual(len(prompts), prompted)
+                self.assertNotIn("request", effects)
+                self.assertNotIn("dispatch", effects)
+                self.assertEqual(calls, [None, None, "c" * 64][:refused_call])
+                self.assertEqual(manifests()[0]["mutationStarted"], reconcile)
+                if reconcile:
+                    self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
+                else:
+                    self.assertEqual((effects, self.slot, self.history), ([], [], set()))
+
+    def test_compatible_schema_is_checked_three_times_and_released(self) -> None:
+        self._guarded_release()
+        with TemporaryDirectory() as directory:
+            _config, run, effects, _prompts, _manifests = self._flow(directory, "schema-ok", migration_required=True)
+            with patch.object(deploy_prod, "_inspect_schema_compatibility", return_value={"status": "PASS"}) as inspect:
+                code, failure, _stderr = run()
+            self.assertIsNone(failure)
+            self.assertEqual((code, inspect.call_count), (deploy_prod.EXIT_OK, 3))
+            self.assertIn("dispatch", effects)
+
+    def test_schema_preflight_reads_through_the_running_incumbent(self) -> None:
+        preflight = deploy_prod.schema_preflight
+        server = {"database": "app", "schema": "public", "server_address": "10.0.0.2", "server_port": 5432, "server_version": "170012"}
+        observed = deploy_prod.migrations.database_observation_identity(server)
+        expectation = {"newMigrations": [preflight.REPAIR, "20270101000000_other"]}
+        calls: list[tuple[list[str], str]] = []
+        reply = {"contract": "clashcookies.migration-schema-preflight", "version": 1, "checks": len(preflight.checks(expectation["newMigrations"])), "problems": [], "server": server}
+
+        def runner(value, code=0):
+            def run(command, **kwargs):
+                calls.append((list(command), kwargs["input_text"]))
+                return deploy_prod.CommandResult(code, value if isinstance(value, str) else json.dumps(value), "")
+            return run
+
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            inspect = deploy_prod._inspect_schema_compatibility
+            result = inspect(config, expectation, runner(reply), database_observation_sha256=observed)
+            self.assertEqual((result["status"], result["guarded"], result["withoutSchemaCheck"]), ("PASS", [preflight.REPAIR], ["20270101000000_other"]))
+            self.assertEqual(calls, [(["ssh", "docker container exec --interactive --workdir /app clashcookies-app node -"], preflight.script(expectation["newMigrations"]))])
+            for value, kwargs, message in (
+                ({**reply, "problems": ["ClanNotifyConfig has an unsupported shape: x"]}, {}, "incumbent was not stopped: ClanNotifyConfig has an unsupported shape"),
+                (reply, {"database_observation_sha256": "0" * 64}, "different database"),
+                ({**reply, "checks": 0}, {}, "incomplete evidence"),
+                ({**reply, "server": {}}, {}, "incomplete evidence"),
+                ("", {}, "incomplete evidence"),
+            ):
+                with self.subTest(message=message, value=value), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
+                    inspect(config, expectation, runner(value), **kwargs)
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "receiver schema preflight failed"):
+                inspect(config, expectation, runner("", 1))
+            calls.clear()
+            self.assertEqual(inspect(config, {"newMigrations": ["20270101000000_other"]}, runner(""))["status"], "NOT_APPLICABLE")
+            self.assertEqual(calls, [])
 
     def test_unproven_incumbent_blocks_before_any_confirmation(self) -> None:
         with TemporaryDirectory() as directory:

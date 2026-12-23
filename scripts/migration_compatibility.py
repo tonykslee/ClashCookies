@@ -608,8 +608,23 @@ def validate_exact_history(applied: list[dict[str, str]], expected: list[dict[st
     _require(_history_matches(applied, expected, compatibility), "database migration history is not the exact authenticated history")
 
 
-def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None, completed_baseline: list[dict[str, Any]] | None = None) -> str:
-    """Classify the database after an interrupted candidate migration."""
+def validate_interrupted_history(applied: list[dict[str, str]], incumbent: list[dict[str, Any]], candidate: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None) -> None:
+    """Require the complete incumbent plus exactly the first pending candidate migrations.
+
+    Prisma commits each migration separately, so an interrupted deploy leaves
+    this shape.  Names and checksums decide; row order does not, because a
+    long-lived database may have applied its history in another order.
+    """
+    validate_candidate_extends_incumbent(incumbent, candidate)
+    _require(len(incumbent) < len(applied) < len(candidate) and _history_matches(applied, candidate[:len(applied)], compatibility), "interrupted database migration history is not the complete authenticated incumbent plus the first pending candidate migrations")
+
+
+def validate_candidate_history(applied: list[dict[str, str]], candidate: list[dict[str, Any]], *, compatibility: dict[str, Any] | None = None, completed_baseline: list[dict[str, Any]] | None = None, resuming: bool = False) -> str:
+    """Classify the database after an interrupted candidate migration.
+
+    ``resuming`` is only for an authorized operation re-entering its own
+    migration step; it replaces positional partial admission.
+    """
     _require(len(applied) <= len(candidate), "database contains an unknown migration")
     if len(applied) == len(candidate):
         validate_exact_history(applied, candidate, compatibility=compatibility)
@@ -621,6 +636,10 @@ def validate_candidate_history(applied: list[dict[str, str]], candidate: list[di
             pass
         else:
             return "incumbent-complete"
+    if resuming:
+        _require(completed_baseline is not None, "interrupted migration recovery requires the authenticated incumbent inventory")
+        validate_interrupted_history(applied, completed_baseline, candidate, compatibility=compatibility)
+        return "interrupted"
     validate_applied_history(applied, candidate, compatibility=compatibility)
     return "partial"
 
@@ -728,7 +747,7 @@ def _stage_historical_prefix(runtime_root: Path, prefix: list[dict[str, str]]) -
     return stage
 
 
-def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 300.0, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, inspector: Callable[[str, float], str] | None = None, completed_baseline: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_seconds: float = 300.0, command_runner: Callable[[list[str], str | None, Path, float], subprocess.CompletedProcess[str]] | None = None, inspector: Callable[[str, float], str] | None = None, completed_baseline: list[dict[str, Any]] | None = None, resuming: bool = False) -> dict[str, Any]:
     """Run an authenticated existing-schema migration delta or no-op."""
     _require(0 < timeout_seconds <= 900, "migration timeout is outside the bound")
     inventory = migration_inventory(runtime_root)
@@ -742,7 +761,7 @@ def execute_migrations(runtime_root: Path, env_file: Path | None, *, timeout_sec
         _fail("fresh historical migration initialization is unsupported in the production deployment path; use the verified existing-schema baseline or #2216")
     else:
         _require(not state.unfinished_history, "database migration history contains an unfinished migration; recovery is required before deployment")
-        validate_candidate_history(list(state.applied), inventory, compatibility=state.compatibility, completed_baseline=completed_baseline)
+        validate_candidate_history(list(state.applied), inventory, compatibility=state.compatibility, completed_baseline=completed_baseline, resuming=resuming)
     if _history_matches(list(state.applied), expected_inventory, state.compatibility):
         return {"status": "no-op", "tool": "retained-prisma", "compatibility": None, "historical_prefix_bootstrapped": prefix_bootstrapped, "observed_history_count": len(state.applied), "database_identity_sha256": state.identity_sha256}
     _require(len(state.applied) >= len(supported_baseline), "database must be at or beyond the supported existing-schema baseline prefix; historical replay is deferred to #2216")
@@ -862,6 +881,6 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 __all__ = [
     "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "HISTORICAL_RAID", "RAID_CANDIDATE_CHECKSUM", "RAID_CATALOG_COMPATIBILITY", "RAID_INCUMBENT_CHECKSUM", "RAID_INDEX_LAYOUTS", "RAID_TABLE", "RAID_TABLE_COLUMNS", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
     "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "database_observation_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
-    "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history", "validate_raid_inventory_transition", "validate_raid_inventory_transition_static",
+    "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history", "validate_interrupted_history", "validate_raid_inventory_transition", "validate_raid_inventory_transition_static",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",
 ]

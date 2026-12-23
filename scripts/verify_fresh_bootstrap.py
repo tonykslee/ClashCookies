@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fresh_bootstrap as fresh  # noqa: E402
+import migration_schema_preflight as preflight  # noqa: E402
 
 REPOSITORY = fresh.REPOSITORY
 FIXTURES = REPOSITORY / "tests" / "fixtures"
@@ -73,6 +74,10 @@ class Server:
         if marked:
             fresh.psql(admin, f"COMMENT ON DATABASE \"{name}\" IS '{fresh.MARKER}';")
         fresh.psql(admin, f"ALTER DATABASE \"{name}\" SET log_statement = 'all';")
+        return f"{self.url}/{name}"
+
+    def copy(self, source: str, name: str) -> str:
+        fresh.psql(f"{self.url}/postgres", f'CREATE DATABASE "{name}" TEMPLATE "{source}";')
         return f"{self.url}/{name}"
 
     def bootstrap(self, name: str, prisma_dir: Path, **options) -> str:
@@ -416,11 +421,12 @@ def repair_objects(url: str) -> dict:
       'fk', (SELECT json_build_object('oid', oid::int, 'validated', convalidated) FROM pg_constraint WHERE conname = '{REPAIR_FK}'));"""))
 
 
-def before_repair(server: Server, prisma_dir: Path, name: str, prepare: str = "") -> str:
-    """A database holding the committed chain without the repair, plus `prepare`."""
+def before_repair(server: Server, prisma_dir: Path, name: str, prepare: str = "", omit: tuple[str, ...] = (REPAIR,)) -> str:
+    """A database holding the committed chain without the `omit` migrations, plus `prepare`."""
     before = prisma_dir.parent / f"before-{name}"
     shutil.copytree(prisma_dir, before)
-    shutil.rmtree(before / "migrations" / REPAIR)
+    for migration in omit:
+        shutil.rmtree(before / "migrations" / migration)
     url = server.create(name)
     server.bootstrap(name, before)
     if prepare:
@@ -529,6 +535,148 @@ def verify_repair(server: Server, prisma_dir: Path) -> None:
                   [h["name"] for h in history(url) if h["finished"]] == [h["name"] for h in applied if h["finished"]])
 
 
+# Production's table before #2216: created outside the chain, with a UNIQUE constraint and timestamptz timestamps.
+LEGACY_NOTIFY = """
+CREATE TABLE "ClanNotifyConfig" ("clanTag" TEXT NOT NULL, "guildId" TEXT NOT NULL, "channelId" TEXT NOT NULL, "roleId" TEXT,
+  "pingEnabled" BOOLEAN NOT NULL DEFAULT true, "embedEnabled" BOOLEAN NOT NULL DEFAULT true,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(), "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT "ClanNotifyConfig_guildId_clanTag_key" UNIQUE ("guildId", "clanTag"));
+CREATE INDEX "ClanNotifyConfig_guildId_idx" ON "ClanNotifyConfig"("guildId");
+INSERT INTO "ClanNotifyConfig" ("clanTag", "guildId", "channelId", "roleId", "createdAt", "updatedAt") VALUES
+  ('A', 'g1', 'c1', NULL, '2026-03-06 04:05:06.123987+00', '2026-05-20 23:59:59.999999+00'),
+  ('B', 'g1', 'c2', 'r1', '2026-03-08 02:30:00.0005-08', '2026-03-08 03:30:00.9995-07'),
+  ('C', 'g2', 'c3', NULL, '2026-04-01 00:00:00+05:30', '2026-04-01 12:00:00.5+00');
+"""
+SEQUENCE = (preflight.NORMALIZE, REPAIR, preflight.ROSTER_WEIGHT)
+NOTIFY_ROWS = """SELECT string_agg(concat_ws('|', "guildId", "clanTag", "channelId", coalesce("roleId", '-'), "pingEnabled", "embedEnabled",
+  to_char({created}, 'YYYY-MM-DD HH24:MI:SS.US'), to_char({updated}, 'YYYY-MM-DD HH24:MI:SS.US')), E'\\n' ORDER BY "guildId", "clanTag") FROM "ClanNotifyConfig";"""
+UTC_MILLISECONDS = NOTIFY_ROWS.format(**{key: f"""date_trunc('milliseconds', "{key}At" AT TIME ZONE 'UTC')""" for key in ("created", "updated")})
+STORED = NOTIFY_ROWS.format(created='"createdAt"', updated='"updatedAt"')
+PRISMA_ROWS = """const { PrismaClient } = require('@prisma/client'); const p = new PrismaClient();
+p.clanNotifyConfig.findMany({ orderBy: [{ guildId: 'asc' }, { clanTag: 'asc' }] }).then((rows) => { process.stdout.write(JSON.stringify(rows)); return p.$disconnect(); });"""
+
+
+def run_node(url: str, program: str) -> str:
+    """Run a program as the launcher does: on stdin, resolving the installed Prisma client."""
+    result = subprocess.run(["node", "-"], input=program, cwd=REPOSITORY, capture_output=True, text=True, encoding="utf-8", timeout=120,
+                            env=dict(os.environ, DATABASE_URL=f"{url}?schema=public"))
+    if result.returncode:
+        raise RuntimeError(result.stderr[-600:])
+    return result.stdout
+
+
+def schema_problems(url: str, pending: tuple[str, ...]) -> list[str]:
+    return preflight.parse(run_node(url, preflight.script(list(pending))), list(pending))[0]
+
+
+def verify_normalization(server: Server, prisma_dir: Path) -> None:
+    print(f"\n== Production's legacy ClanNotifyConfig and {preflight.NORMALIZE}")
+    normalize_sql = (prisma_dir / "migrations" / preflight.NORMALIZE / "migration.sql").read_bytes().decode("utf-8")
+    before_repair(server, prisma_dir, "sequence_base", REPAIR_SEED, SEQUENCE)
+    legacy = server.copy("sequence_base", "sequence_legacy")
+    fresh.psql(legacy, LEGACY_NOTIFY)
+    with tempfile.TemporaryDirectory() as temporary:
+        work = Path(temporary)
+
+        # The incident: the same sequence without the normalization.
+        original = prisma_dir.parent / "original-sequence"
+        shutil.copytree(prisma_dir, original)
+        shutil.rmtree(original / "migrations" / preflight.NORMALIZE)
+        url = server.copy("sequence_legacy", "sequence_incident")
+        catalog = fingerprint(url)
+        found = schema_problems(url, SEQUENCE[1:])
+        check("control: the preflight refuses the original sequence on the legacy table", len(found) == 1 and "unsupported shape" in found[0], "; ".join(found)[:120])
+        error = expect_error(fresh.BootstrapFailed, lambda: fresh.deploy(url, original, work))
+        check("control: the original sequence fails on the legacy table and changes nothing",
+              error and "unexpected columns" in error and fingerprint(url) == catalog)
+
+        # The complete three-migration sequence.
+        url = server.copy("sequence_legacy", "sequence_full")
+        catalog, applied, seeded = fingerprint(url), history(url), {t: rows_of(url, t) for t in REPAIR_TABLES}
+        expected, observed = fresh.psql(url, UTC_MILLISECONDS), run_node(url, PRISMA_ROWS)
+        check("the preflight accepts the legacy table and writes nothing", schema_problems(url, SEQUENCE) == [] and fingerprint(url) == catalog)
+        fresh.deploy(url, prisma_dir, work)
+        rows = history(url)
+        check("the three migrations are recorded once each, in order, with the committed checksums",
+              rows[:len(applied)] == applied and [(r["name"], r["checksum"], r["finished"], r["steps"]) for r in rows[len(applied):]]
+              == [(name, fresh.checksum(prisma_dir, name), True, 1) for name in SEQUENCE], f"{len(applied)} + {len(rows) - len(applied)}")
+        check("every ClanNotifyConfig row holds its UTC instant truncated to milliseconds", fresh.psql(url, STORED) == expected)
+        check("Prisma reads exactly the values it read before", run_node(url, PRISMA_ROWS) == observed and len(json.loads(observed)) == 3)
+        check("the seeded rows of the other affected tables are unchanged", {t: rows_of(url, t) for t in REPAIR_TABLES} == seeded)
+        after = fingerprint(url).splitlines()
+        check("the UNIQUE constraint and index definitions survive", all(line in after for line in catalog.splitlines()
+              if line.startswith(("constraint", "index")) and "ClanNotifyConfig" in line))
+        refused = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(url, """INSERT INTO "ClanNotifyConfig" ("clanTag", "guildId", "channelId", "updatedAt") VALUES ('A', 'g1', 'x', now());"""))
+        check("a duplicate guild and clan is still rejected", refused and "ClanNotifyConfig_guildId_clanTag_key" in refused)
+        state = repair_objects(url)
+        refused = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(url, ORPHAN.format(id="nx")))
+        check("the foreign key is validated and rejects an orphan", state["fk"]["validated"] and refused and REPAIR_FK in refused)
+        fresh.psql(url, "DELETE FROM \"HomeAwaySyncAlertSchedule\" WHERE id = 's1';")
+        check("deleting a schedule still cascades to its deliveries", fresh.psql(url, 'SELECT string_agg(id, \',\') FROM "HomeAwaySyncAlertDelivery";') == "d3")
+        catalog = fingerprint(url)
+        check("repeat migrate deploy is a no-op", "No pending migrations" in fresh.deploy(url, prisma_dir, work) and fingerprint(url) == catalog)
+        fresh.psql(url, normalize_sql)
+        check("re-running the normalization on the declared shape changes nothing", fingerprint(url) == catalog and fresh.psql(url, STORED) == expected)
+
+        # The table is absent, as in a fresh database.
+        url = server.copy("sequence_base", "sequence_absent")
+        catalog = fingerprint(url)
+        fresh.psql(url, normalize_sql)
+        check("the normalization leaves an absent table absent", fingerprint(url) == catalog and repair_objects(url)["table"] is None)
+        check("the preflight accepts an absent table with or without the normalization",
+              schema_problems(url, SEQUENCE) == [] and schema_problems(url, SEQUENCE[1:]) == [])
+        fresh.deploy(url, prisma_dir, work)
+        check("the sequence then creates it", repair_objects(url)["table"] is not None)
+
+    # Conversion does not depend on the session time zone, and the comparison can detect a wrong one.
+    url = legacy
+    expected = fresh.psql(url, UTC_MILLISECONDS)
+    alter = 'ALTER TABLE "ClanNotifyConfig" ALTER COLUMN "createdAt" TYPE TIMESTAMP(3) USING {0}"createdAt"{1}, ALTER COLUMN "updatedAt" TYPE TIMESTAMP(3) USING {0}"updatedAt"{1};'
+    session = "BEGIN; SET LOCAL TimeZone = 'America/Los_Angeles';\n{0}\n" + STORED + "\nROLLBACK;"
+    check("a non-UTC session converts to the same instants", fresh.psql(url, session.format(normalize_sql)) == expected)
+    check("control: a cast in the session time zone is detected", fresh.psql(url, session.format(alter.format("", ""))) != expected)
+    check("control: rounding instead of truncating is detected", fresh.psql(url, session.format(alter.format("(", " AT TIME ZONE 'UTC')"))) != expected)
+
+    # Unexpected shapes: refused by the migration, rolled back, and reported by the preflight beforehand.
+    column = 'ALTER TABLE "ClanNotifyConfig" '
+    shapes = {
+        "only one column converted": column + 'ALTER "createdAt" DROP DEFAULT, ALTER "createdAt" TYPE TIMESTAMP(3), ALTER "createdAt" SET DEFAULT CURRENT_TIMESTAMP;',
+        "no default on updatedAt": column + 'ALTER "updatedAt" DROP DEFAULT;',
+        "nullable createdAt": column + 'ALTER "createdAt" DROP NOT NULL;',
+        "timestamptz(3)": column + 'ALTER "createdAt" TYPE TIMESTAMPTZ(3);',
+        "another key type": column + 'ALTER "guildId" TYPE VARCHAR(32);',
+        "an extra column": column + 'ADD "x" INTEGER;',
+    }
+    catalog = fingerprint(url)
+    for index, (label, change) in enumerate(shapes.items()):
+        error = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(url, f"BEGIN;\n{change}\n{normalize_sql}\nCOMMIT;"))
+        other = server.copy("sequence_legacy", f"sequence_shape_{index}")
+        fresh.psql(other, change)
+        found = schema_problems(other, SEQUENCE)
+        check(f"negative control ({label}): migration and preflight both refuse", error and "unrecognized shape" in error and any("unsupported shape" in p for p in found))
+    check("the refused migrations changed nothing", fingerprint(url) == catalog and fresh.psql(url, UTC_MILLISECONDS) == expected)
+
+    # Everything else the pending migrations would refuse.
+    conflicts = {
+        "view on a converted column": ('CREATE VIEW v AS SELECT "createdAt" FROM "ClanNotifyConfig";', "depends on ClanNotifyConfig.createdAt"),
+        "index with another definition": ('CREATE INDEX "DuskLedgerSourceEvent_createdAt_idx" ON "DuskLedgerSourceEvent"("responsibleGuildId");', "not the expected usable index"),
+        "foreign key with another rule": (f'ALTER TABLE "HomeAwaySyncAlertDelivery" ADD CONSTRAINT "{REPAIR_FK}" FOREIGN KEY ("alertScheduleId") '
+                                          'REFERENCES "HomeAwaySyncAlertSchedule"("id") ON DELETE RESTRICT;', "conflicts with"),
+        "same foreign key under another name": ('ALTER TABLE "HomeAwaySyncAlertDelivery" ADD CONSTRAINT "other_fk" FOREIGN KEY ("alertScheduleId") '
+                                                'REFERENCES "HomeAwaySyncAlertSchedule"("id") ON DELETE CASCADE ON UPDATE CASCADE;', "conflicts with"),
+        "duplicate rows without the unique key": ('ALTER TABLE "ClanNotifyConfig" DROP CONSTRAINT "ClanNotifyConfig_guildId_clanTag_key"; '
+                                                  'INSERT INTO "ClanNotifyConfig" SELECT * FROM "ClanNotifyConfig";', "duplicate"),
+        "roster column already present": ('ALTER TABLE "Roster" ADD "maximumWeight" INTEGER;', "maximumWeight already exists"),
+    }
+    with tempfile.TemporaryDirectory() as temporary:
+        for index, (label, (change, reason)) in enumerate(conflicts.items()):
+            other = server.copy("sequence_legacy", f"sequence_conflict_{index}")
+            fresh.psql(other, change)
+            found = schema_problems(other, SEQUENCE)
+            error = expect_error(fresh.BootstrapFailed, lambda: fresh.deploy(other, prisma_dir, Path(temporary)))
+            check(f"negative control ({label}): the preflight reports what migrate deploy then refuses", error and any(reason in p for p in found), "; ".join(found)[:120])
+
+
 CLASSIFICATION = FIXTURES / "fresh-bootstrap-drift-classification.json"
 # intentional_sql_only: the database holds more or different integrity than schema.prisma can express, on purpose.
 # historical_discrepancy: names, defaults or declarations left by earlier migrations; behavior is unchanged.
@@ -625,6 +773,7 @@ def main(argv: list[str] | None = None) -> int:
         verify_failures(server, prisma_dir)
         verify_populated(server, prisma_dir)
         verify_repair(server, prisma_dir)
+        verify_normalization(server, prisma_dir)
         findings = report_acceptance(url, prisma_dir, arguments.report_dir)
 
     failed = [label for ok, label in RESULTS if not ok]

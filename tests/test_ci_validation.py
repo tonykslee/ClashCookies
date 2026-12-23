@@ -1041,6 +1041,8 @@ LIFECYCLE_SCENARIOS = {
         BASELINE_PREFIX + "test_real_existing_schema_baseline_and_repeated_deployment": "artifact_migration_incumbent",
         BASELINE_PREFIX + "test_partial_interruption_is_classified_uncertain": "artifact_migration_incumbent",
         LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_interruption_reconciles": "artifact_migration_interruption",
+        LIFECYCLE_PREFIX + "test_real_public_lifecycle_partial_history_after_normalization_recovers": "artifact_partial_repair",
+        LIFECYCLE_PREFIX + "test_real_public_lifecycle_partial_history_after_schema_repair_recovers": "artifact_partial_roster",
     },
     "signed-activation": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_activate_and_restart_with_signed_fixture": "artifact_code_only"},
     "raid-noop": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback": "artifact_raid_noop"},
@@ -1050,7 +1052,7 @@ LIFECYCLE_SCENARIOS = {
 LIFECYCLE_DATABASES = {
     "migration-activation": {"artifact_migration_incumbent"},
     # The baseline rehearsal reads its own database through CC_MIGRATION_ENV_FILE.
-    "migration-interruption": {"artifact_migration_baseline", "artifact_migration_interruption"},
+    "migration-interruption": {"artifact_migration_baseline", "artifact_migration_interruption", "artifact_partial_repair", "artifact_partial_roster"},
     "signed-activation": {"artifact_code_only"},
     "raid-noop": {"artifact_raid_noop"},
     "host-transition": {"artifact_code_only"},
@@ -1111,6 +1113,8 @@ python() {
         "CC_INTERRUPTION_DATABASE_URL": "artifact_migration_interruption",
         "CC_PUBLIC_LIFECYCLE_DATABASE_URL": "artifact_code_only",
         "CC_RAID_NOOP_DATABASE_URL": "artifact_raid_noop",
+        "CC_PARTIAL_REPAIR_DATABASE_URL": "artifact_partial_repair",
+        "CC_PARTIAL_ROSTER_DATABASE_URL": "artifact_partial_roster",
     }
     output, executed = "", []
     for name in LIFECYCLE_STEPS:

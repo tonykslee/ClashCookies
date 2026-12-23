@@ -85,8 +85,9 @@ Any missing, contradictory, stale, expired, or ambiguous prerequisite is a
 refusal. Production stays untouched.
 
 Completed Prisma history is authenticated by unique migration-name membership
-and permitted checksums rather than filename order. Partial or interrupted
-history remains an exact prefix and unfinished rows remain a refusal. The
+and permitted checksums rather than filename order. Partial history remains an
+exact prefix, except when the same authorized operation resumes its own
+interrupted migration (section 9). Unfinished rows remain a refusal. The
 observed FB-028 Raid transition is admitted only when the incumbent and
 candidate inventories differ at that named migration and exact checksum pair,
 the schemas are identical, and the separately inspected Raid table/index
@@ -466,10 +467,126 @@ behaviors require a receiver running this revision's wrapper modules.
 | No migration applied, candidate unhealthy or absent | `rollback` |
 | Migration applied, candidate running | `reconcile`; rollback to the incumbent is refused |
 | Migration applied, candidate exited | No supported command; fix-forward recovery needs separate design (#2270) |
+| Some of several pending migrations applied, a later one failed | Resolve the failed row, then `reconcile`; rollback is refused (below) |
 | Migration state unreadable or unfinished | Rollback is refused; reconcile the database state manually first |
 
 Still open: a recovery authorization that expires after it was bound, but before
 it was consumed, cannot be replaced.
+
+### Partly applied migration sequence
+
+`prisma migrate deploy` commits each migration separately, so a release with
+several can stop between them, with the incumbent already removed. History is
+then neither the incumbent's nor the candidate's. `rollback` needs exactly the
+incumbent's inventory, so it stays refused; recovery is forward only.
+
+For the #2216 sequence, starting from 211 applied migrations:
+
+| Failure | Applied | Rollback after resolving the failed row | `reconcile` after resolving it |
+| --- | --- | --- | --- |
+| `20261223005000` (normalization) | 211 | Allowed | Allowed |
+| `20261223010000` (repair) | 212 | Refused | Allowed |
+| `20261223020000` (roster weight) | 213 | Refused | Allowed |
+
+`reconcile` finishes the remaining migrations only for the same authorized
+operation, after its incumbent was recorded as stopped, and only when the applied
+names and checksums are the complete authenticated incumbent inventory plus the
+candidate's first pending migrations with no gap. The order in which older
+migrations were applied does not matter. An unfinished row, or an unknown,
+missing, skipped or changed migration, is refused, and signature, replay and
+database identity checks are unchanged.
+
+Keep the bot down and, with separate owner approval:
+
+1. Find and fix the cause, then run the lingering-session check below until it
+   is clear.
+2. Compare the database with the failed migration's SQL and resolve only that
+   row, using the candidate's own retained runtime (command below):
+
+   | The migration's changes are | Do |
+   | --- | --- |
+   | All absent | `migrate resolve --rolled-back <failed migration>` |
+   | All present | `migrate resolve --applied <failed migration>` |
+   | Partly present, or uncertain | Stop; this procedure does not cover it |
+
+   An unfinished row does not say which case applies. Marking an applied
+   migration rolled back makes the next attempt run it again.
+3. Run `reconcile` with the original operation ID, retry key and forward
+   authorization. If it is interrupted again, repeat from step 1.
+
+#### Lingering migrator and database sessions
+
+Killing the migrator, the wrapper or the SSH session does not end the database
+session. It can keep waiting on a lock and apply the migration after the lock
+clears, while its row stays unfinished. Before reading the catalog or resolving
+anything, on the production host:
+
+```bash
+pgrep -af 'deploy-prod\.sh|production_wrapper_immutable_runtime'
+docker ps --no-trunc --filter label=com.clashcookies.migration-operation
+```
+
+Then, read-only, as the application's own database role or one with
+`pg_read_all_stats` (other roles cannot see the query text):
+
+```sql
+SELECT a.pid, a.usename, a.application_name, a.client_addr, a.backend_start, a.state,
+       a.wait_event_type, pg_blocking_pids(a.pid) AS blocked_by,
+       EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory'
+                AND l.objid = 72707369) AS holds_prisma_migrate_lock,
+       left(a.query, 120) AS query
+  FROM pg_stat_activity a
+ WHERE a.datname = current_database() AND a.backend_type = 'client backend'
+   AND a.pid <> pg_backend_pid()
+ ORDER BY a.backend_start;
+```
+
+It is clear when both host commands list nothing, no session holds Prisma's
+migration lock (72707369), none is running or waiting on the migration's SQL, and
+every remaining session is a known one, such as a backup or monitoring. The
+application is down at this point, so it should have none.
+
+If a migrator session remains, do not resolve the row. `blocked_by` names what it
+is waiting for. Let it finish, or, with owner approval for that exact PID, end it
+with `SELECT pg_terminate_backend(<pid>)`. End the waiting migrator before its
+blocker; the other order lets the migration run. Repeat the whole check, and only
+then compare the catalog.
+
+**Manual fallback, for a receiver without this change.** Older wrapper modules
+refuse `reconcile` here. After steps 1 and 2, complete the remaining migrations with
+`migrate deploy` from the same retained runtime, confirm that history is exactly
+the candidate's, then run `reconcile`, which records it as already applied. This
+bypasses the receiver's own migration step, so use it only with explicit owner
+approval for the exact operation. Both Prisma commands run in the pinned image:
+
+```bash
+docker run --rm --pull=never --network <deployment network> \
+  --env-file <private runtime environment file> \
+  --volume <prepared root>/candidate-<identity digest>/runtime:/app:ro \
+  --workdir /app --entrypoint /app/node_modules/.bin/prisma <pinned image@digest> \
+  migrate <resolve --rolled-back NAME | resolve --applied NAME | deploy> --schema /app/prisma/schema.prisma
+```
+
+Limits of the evidence:
+
+- The fallback was rehearsed on 2026-12-23 on disposable copies of production,
+  for the 212 and 213 states, with stand-ins for Docker, Discord readiness and
+  disk durability. It has not been run on the production host.
+- The built-in recovery is covered at both boundaries by the
+  `migration-interruption` job, with real Docker and PostgreSQL but synthetic
+  data, a legacy incumbent and a stubbed Discord check.
+- The orphaned session, the check above and both ways of resolving the row were
+  reproduced on a disposable PostgreSQL 17 with synthetic data, for the roster
+  weight migration only.
+- It takes effect only after the receiver's wrapper modules are updated, which is
+  separately authorized. Resolving the failed row always stays manual.
+- Restoring the backup taken for the release remains the last resort. It loses
+  later writes and has not been rehearsed for this case.
+
+Never edit or delete `_prisma_migrations` rows, or start the incumbent by hand.
+The launcher's schema preflight reduces the chance of reaching this state but does
+not remove it: it cannot foresee lock or statement timeouts, disk exhaustion, a
+lost connection, or a schema change after its last check.
 
 ### Recovery signature preconditions
 
