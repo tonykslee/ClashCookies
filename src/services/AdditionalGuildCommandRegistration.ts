@@ -10,6 +10,17 @@ import { platformGuildAccess } from "./PlatformGuildAccess";
 // raid, role, platform-admin, or cross-guild config command may be added without an audit.
 export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "base-contest"]);
 
+// Pilot-only: registered and honored only in servers named by DISCORD_TEST_COMMAND_GUILD_IDS, never by the
+// public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
+// separately approved for public servers. Never add a name to both sets.
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission"]);
+
+/** Every name this module may register or revoke in a non-primary server. */
+export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
+  ...ADDITIONAL_SAFE_COMMAND_NAMES,
+  ...ADDITIONAL_PILOT_COMMAND_NAMES,
+]);
+
 export function additionalCommandGuildIds(raw: string | undefined, primaryId: string): Set<string> {
   const ids = (raw ?? "").split(",").map((id) => id.trim()).filter(Boolean);
   if (ids.length > 5 || ids.some((id) => !/^[1-9]\d{16,19}$/.test(id))) return new Set();
@@ -26,10 +37,11 @@ export function publicGuildCommandRevocationRequested(raw: string | undefined): 
   return ["0", "false", "no", "off"].includes((raw ?? "").trim().toLowerCase());
 }
 
-/** Interaction custom IDs owned by the four audited commands. */
+/** Interaction custom IDs owned by the audited commands (the four safe ones and the pilot-only `/permission`). */
 export function additionalSafeComponentCommand(customId: string): string | undefined {
   if (customId.startsWith("dusk:")) return "dusk";
   if (customId.startsWith("base-contest:")) return "base-contest";
+  if (customId === "permission-list-prev" || customId === "permission-list-next") return "permission";
   if (["help-prev:", "help-next:", "help-back:", "help-close:", "help-post-channel:", "help-select:"]
     .some((prefix) => customId.startsWith(prefix))) return "help";
   return undefined;
@@ -61,9 +73,11 @@ export function isAdditionalGuildCommandAllowed(input: {
   const guildId = input.guildId?.trim();
   if (!guildId) return false;
   if (guildId === input.primaryId) return true;
-  if (!ADDITIONAL_SAFE_COMMAND_NAMES.has(input.commandName)) return false;
+  const safe = ADDITIONAL_SAFE_COMMAND_NAMES.has(input.commandName);
+  if (!safe && !ADDITIONAL_PILOT_COMMAND_NAMES.has(input.commandName)) return false;
   if (!input.guildPolicyAllows(guildId)) return false;
-  return additionalCommandGuildIds(input.pilotGuildIds, input.primaryId).has(guildId) || input.publicEnabled;
+  const pilot = additionalCommandGuildIds(input.pilotGuildIds, input.primaryId).has(guildId);
+  return pilot || (safe && input.publicEnabled);
 }
 
 /** Current runtime gate shared by independent component collectors and dispatchers. */
@@ -111,8 +125,9 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   const publicEnabled = input.publicRolloutEnabled === true;
   const revokePublic = input.publicRevocationRequested === true;
   if (!input.config.enabled || (!ids.size && !publicEnabled && !revokePublic)) return;
-  const commands = input.commands.filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name));
-  if (!commands.length) return;
+  const commandsFor = (pilot: boolean) => input.commands.filter(({ name }) =>
+    ADDITIONAL_SAFE_COMMAND_NAMES.has(name) || (pilot && ADDITIONAL_PILOT_COMMAND_NAMES.has(name)));
+  if (!commandsFor(true).length) return;
   const logger = input.logger ?? console;
   const allowed = input.guildPolicyAllows ?? (() => true);
   const pending = new Set<string>();
@@ -126,9 +141,12 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     if (guild.id === input.primaryId || !allowed(guild.id) || pending.has(guild.id)) return;
     pending.add(guild.id);
     const manager = guild.commands as unknown as CommandManager;
+    const pilot = ids.has(guild.id);
     const commandPayloads = revoke
-      ? [...ADDITIONAL_SAFE_COMMAND_NAMES].map((name) => ({ name }))
-      : commands;
+      ? [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name }))
+      : commandsFor(pilot);
+    // A guild that is no longer (or was never) a pilot must not keep a pilot-only command.
+    const staleNames = revoke || pilot ? [] : [...ADDITIONAL_PILOT_COMMAND_NAMES];
     try {
       const result = await runWithTransientRetry({
         execute: async () => {
@@ -142,6 +160,10 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
             } else {
               await manager.create(command);
             }
+          }
+          for (const name of staleNames) {
+            const stale = existing.find((registered) => registered.name === name);
+            if (stale) await stale.delete();
           }
         },
         config: retryConfig,
