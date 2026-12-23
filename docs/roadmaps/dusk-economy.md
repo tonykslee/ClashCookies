@@ -49,7 +49,7 @@ Checked against `dev@9f0bb20` (including #2647 and #2648), #2605, #2606 and #256
 
 **Closed or not built:**
 
-- **Personal +1 purchases:** merged but closed; how base-swap prompts and base errors are judged needs an owner decision, and role and dry-run checks have not run.
+- **Personal +1 purchases:** merged but closed; the base-swap and base-error rule was decided on 2026-12-23 (see M0b), and role and dry-run checks have not run.
 - **One-way moves, multi-clan rotations, campaigns, leader limit and exception controls:** not built.
 - **Swaps outside the primary server:** `/dusk` can be offered there, `/sync` cannot, so no sync captures exist to verify them.
 - **Production:** the owner reported `89294c3` deployed successfully (2026-12-23). It contains the slices in the table above, but not the later wallet refresh fix (#2647) or contest readiness checks (#2648). No flag is known to be set, and activation is not approved.
@@ -66,7 +66,7 @@ Operator steps: [test-server launch checklist](../runbooks/duskit-pilot-test-ser
 
 | PR | What it changed |
 | --- | --- |
-| #2652 | Personal +1 is unavailable when a base-swap or base-error post named the member in the last 30 days |
+| #2652 | Personal +1 checks base-swap and base-error posts from the last 30 days (now only unanswered ones block; see M0b) |
 | #2653 | Transfer swap outcome logs, recent results in `Clan Transfers`, a production-capture PostgreSQL scenario and a [pilot runbook](../runbooks/dusk-transfer-pilot.md) |
 | #2654 | Base-contest export warnings and a read-only `/base-contest feature` layout handoff |
 | #2656 | Unwired expiry and recipient rules for shop items, with [owner questions](../diagnostics/dusk-shop-entitlements.md) |
@@ -180,6 +180,12 @@ Routine categories share a **proposed cap of 30 per Discord user per week**; spe
 3. **All required attacks completed within compliance in the preceding 30 days.** Evaluate applicable participation only: no failure for a war the member was not obligated to attack in. Require persisted war-specific attack obligations, use and compliance evidence rather than assuming roster presence, zero recorded violations or a missing row proves completion.
 4. **Every applicable base-swap prompt honored in the preceding 30 days, with acknowledgment when the member was actually mentioned/requested to respond.** A member who **already swapped to the correct base before the prompt and was not mentioned** has no acknowledgment obligation. Do not penalize a user for a prompt they never received. If they *were* mentioned even though the base was already correct, clarify the acknowledgment requirement separately; don't infer an ignored prompt from a second ping alone.
 5. **Any flagged base error resolved within the sync in which it was posted, with reaction/acknowledgment on the base-swap post.** Use the canonical posting sync as the deadline; do not substitute a fabricated timestamp or automatically accept an unverified correction.
+
+**Owner decision, 2026-12-23 (criteria 4 and 5):** being mentioned in a base-swap or base-error request is not itself a penalty. A member is blocked only when they were mentioned and never reacted or actually swapped or fixed the base. Terms as implemented:
+- **Named:** listed by Discord ID in a stored `/fwa base-swap` post in this server from the last 30 days, in any section.
+- **Acknowledged:** their reaction on the post (the post's flag or `FwaBaseSwapAcknowledgment`). This is enough to not penalize, for base errors too. The sync deadline in criterion 5 is not applied: the post's flag has no time.
+- **Swapped or fixed:** no stored evidence is relied on yet, so a member who changed the base but never reacted stays blocked.
+- **One request:** one account in one section of one war's posts, so a reaction on a repost answers it.
 
 **Evidence / implementation constraints (not automatic eligibility yet):**
 - `WarPlanComplianceEvaluation`/`WarPlanViolation` and `ClanWarParticipation` are relevant to finalized findings, required attacks and coverage, but the historical clean-FWA simulation found canonical roster completeness unproven. `WarPlanViolationHistoryService` already supports a 30-day period; its query alone does **not** prove all five purchase requirements.
@@ -299,14 +305,13 @@ Use existing domain owners as **evidence only**, without writing currency into o
 
 ### Owner decisions, copy-ready (2026-12-23)
 
-1. **Personal +1 and base swaps:** "For buying the Duskits +1, should an acknowledged base-swap request count as satisfied? (a) No, any request in 30 days blocks. (b) Yes for war/FWA base swaps; base errors still block. (c) Yes, but only with a leader's attestation." `dev` implements (a) until answered (#2652).
-2. **Leader transfer controls:** "May a leader pause transfers for their clan and lock one account from offers, with no routine approval added? May a lock also cancel an accepted swap?"
-3. **One-way moves:** "Does a one-way mover earn the same +20 / +10? How low may the source clan go? Must a source-clan leader approve?"
-4. **Rotations:** "How many clans at most, and is all-or-nothing right when only one member fails to move?"
-5. **Base-contest winners:** "May a featured winner replace a canonical `/fwa layout` slot, which is shared by every server? Until then the handoff only shows the command."
-6. **Shop items:** nickname, custom response and clan-wide +1 questions are in the shop entitlement record added by #2656. Price (500 is a proposal), eligibility and limits for the clan-wide +1 are also open.
-7. **Examples contribution and social-follow rewards:** "Which actions earn Duskits, how much, what proves each one, and is each one-time or repeatable?"
-8. **Quest thresholds:** "Keep 500 net donated troop space and 20,000 contributed Capital Gold, or change them?"
+1. **Leader transfer controls:** "May a leader pause transfers for their clan and lock one account from offers, with no routine approval added? May a lock also cancel an accepted swap?"
+2. **One-way moves:** "Does a one-way mover earn the same +20 / +10? How low may the source clan go? Must a source-clan leader approve?"
+3. **Rotations:** "How many clans at most, and is all-or-nothing right when only one member fails to move?"
+4. **Base-contest winners:** "May a featured winner replace a canonical `/fwa layout` slot, which is shared by every server? Until then the handoff only shows the command."
+5. **Shop items:** nickname, custom response and clan-wide +1 questions are in the shop entitlement record added by #2656. Price (500 is a proposal), eligibility and limits for the clan-wide +1 are also open.
+6. **Examples contribution and social-follow rewards:** "Which actions earn Duskits, how much, what proves each one, and is each one-time or repeatable?"
+7. **Quest thresholds:** "Keep 500 net donated troop space and 20,000 contributed Capital Gold, or change them?"
 
 ### Earlier open items
 
