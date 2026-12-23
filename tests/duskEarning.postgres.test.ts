@@ -5,6 +5,7 @@ import { prisma } from "../src/prisma";
 import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
 import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
+import { buildDuskAffordabilityReport } from "../src/services/DuskAffordabilityReport";
 import { repWorkActivityService } from "../src/services/RepWorkActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { recordContributionObservations } from "../src/services/DuskContributionEvidence";
@@ -391,6 +392,29 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     expect(await balance()).toBe(4);
     expect(await balance(SECOND)).toBe(0);
+  });
+
+  it("projects the same rep earnings the ledger pays from the same stored events", async () => {
+    await link("#PYLQ2", MEMBER);
+    await link("#PYLQ8", SECOND);
+    await repEvent({ kind: "mail", warHours: 10 });
+    await repEvent({ kind: "swap", warHours: 10 });
+    // A repeat by the same member, and another member repeating the same action for the same war.
+    await repEvent({ kind: "mail", warHours: 10, eventHours: 12 });
+    await repEvent({ kind: "swap", warHours: 10, eventHours: 13, userId: SECOND });
+    await repEvent({ kind: "checklist", warHours: 30 });
+    await repEvent({ kind: "checklist", warHours: 50, userId: SECOND });
+
+    await run();
+    const report = buildDuskAffordabilityReport({
+      scope: { guildId: GUILD, from: WEEK, to: new Date(WEEK.getTime() + 7 * DAY), snapshotAt: new Date() },
+      events: await admin.repWorkActivityEvent.findMany({ where: { guildId: GUILD } }),
+      members: [{ discordUserId: MEMBER }, { discordUserId: SECOND }],
+      policy: { rateDuskits: 2, weeklyCapDuskits: 20, targetDuskits: 100 },
+    });
+
+    expect([await balance(), await balance(SECOND)]).toEqual([4, 0]);
+    expect(report.members.map((member) => member.weeks[0].cappedDuskits)).toEqual([4, 0]);
   });
 
   it("holds the rep and routine caps separately, including under concurrency", async () => {
