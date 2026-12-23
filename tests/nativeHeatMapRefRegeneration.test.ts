@@ -12,6 +12,7 @@ import {
   validatePersistedNativeGenerationTargets,
 } from "../src/services/NativeHeatMapReferencePublicationService";
 import { NativeHeatMapRefRegenerationService } from "../src/services/NativeHeatMapRefRegenerationService";
+import { OperatorAlertNotSentError } from "../src/services/OperatorAlertDelivery";
 import { buildNativeReferenceNoticeForTest } from "../src/services/HeatMapRefDisplayService";
 import {
   evaluateNativeRegenPopulationGates,
@@ -587,6 +588,53 @@ describe("readiness, alert privacy and expiry", () => {
     expect(message).not.toContain(cycleId);
     expect(message).not.toContain("no_baseline_generation");
     expect(message).not.toMatch(/\d{2}:\d{2}|<t:/);
+  });
+
+  it("keeps a refused alert for the next half-day instead of dropping or repeating it", async () => {
+    const world = createWorld();
+    world.mode("publish");
+    observeCohort(world);
+    world.nextCycle();
+    world.notify.mockRejectedValueOnce(new OperatorAlertNotSentError("channel_not_configured"));
+    await world.tick();
+    await deliverAlerts(world);
+    expect(world.notify).toHaveBeenCalledTimes(1);
+    expect(console.error).toHaveBeenCalledWith("[heatmapref-native] alert_not_sent reason=channel_not_configured");
+    world.advance(11 * HOUR);
+    await world.tick();
+    expect(world.notify).toHaveBeenCalledTimes(1);
+    world.advance(HOUR);
+    await world.tick();
+    await deliverAlerts(world);
+    expect(world.notify).toHaveBeenCalledTimes(2);
+    expect(world.notify.mock.calls[1]![0]).toBe(world.notify.mock.calls[0]![0]);
+  });
+
+  it("does not resend an alert whose send outcome is unknown", async () => {
+    const world = createWorld();
+    world.mode("publish");
+    observeCohort(world);
+    world.nextCycle();
+    world.notify.mockRejectedValueOnce(new Error("socket hang up"));
+    await world.tick();
+    await deliverAlerts(world);
+    await deliverAlerts(world);
+    expect(world.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a waiting alert once a later publication makes it untrue", async () => {
+    const world = createWorld();
+    world.mode("publish");
+    observeCohort(world);
+    world.nextCycle();
+    world.notify.mockRejectedValueOnce(new OperatorAlertNotSentError("send_rejected"));
+    await world.tick();
+    world.advance(12 * HOUR);
+    await world.tick();
+    await approve(world);
+    await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+    await deliverAlerts(world);
+    expect(world.notify).toHaveBeenCalledTimes(1);
   });
 
   it("expires operational eligibility by calendar day while keeping the reference readable", async () => {
