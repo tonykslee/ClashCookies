@@ -82,6 +82,7 @@ suites=(
   "tests/raidEvidence.postgres.test.ts|RAID_EVIDENCE_PG_TEST_URL|raid_evidence_test"
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts|BASE_SWAP_TRACKED_PG_TEST_URL|base_swap_tracking_test"
   "tests/transferHub.postgres.test.ts|TRANSFER_HUB_PG_TEST_URL|transfer_hub_test"
+  "tests/transferPilot.postgres.test.ts|TRANSFER_PILOT_PG_TEST_URL|transfer_pilot_test"
   "tests/transferSwap.postgres.test.ts|TRANSFER_SWAP_PG_TEST_URL|transfer_swap_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
   "tests/releaseAnnouncement.postgres.integration.test.ts|RELEASE_NOTE_PG_TEST_URL|release_note_test"

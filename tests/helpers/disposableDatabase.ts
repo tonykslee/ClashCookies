@@ -22,6 +22,7 @@ export type DisposableDatabaseBase =
   | "dusk_eligibility_test"
   | "dusk_earning_test"
   | "dusk_market_test"
+  | "transfer_pilot_test"
   | "transfer_swap_test"
   | "release_note_test"
   | "violation_history_test";
