@@ -7,6 +7,7 @@ import {
   normalizePersistedPlayerName,
   normalizePlayerTag,
 } from "./PlayerLinkService";
+import { PrismaBanEvidenceReader, type BanEvidenceReader } from "./BanEvidenceReader";
 import { type BanDisplayRecord } from "./BanDisplayService";
 
 export type BanMutationOutcome = "created" | "updated" | "invalid_target" | "invalid_clan";
@@ -54,46 +55,7 @@ function isActiveBanRecord(record: Pick<BanRecord, "removedAt" | "expiresAt">, n
   return record.expiresAt.getTime() > now.getTime();
 }
 
-function buildPlayerBanWhere(guildId: string, playerTag: string, now: Date) {
-  return {
-    guildId,
-    targetKind: BanTargetKind.PLAYER,
-    playerTag,
-    removedAt: null,
-    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-  };
-}
-
-function buildUserBanWhere(guildId: string, discordUserId: string, now: Date) {
-  return {
-    guildId,
-    targetKind: BanTargetKind.USER,
-    discordUserId,
-    removedAt: null,
-    OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-  };
-}
-
-async function findActiveBanRecord(input: {
-  guildId: string;
-  targetKind: BanTargetKind;
-  playerTag?: string | null;
-  discordUserId?: string | null;
-  now?: Date;
-}): Promise<BanRecord | null> {
-  const now = input.now ?? new Date();
-  const where =
-    input.targetKind === BanTargetKind.PLAYER
-      ? buildPlayerBanWhere(input.guildId, String(input.playerTag ?? ""), now)
-      : buildUserBanWhere(input.guildId, String(input.discordUserId ?? ""), now);
-
-  return prisma.banRecord.findFirst({
-    where,
-    orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
-  });
-}
-
-async function resolveBanClanContext(input: {
+async function resolveBanClanContext(reader: BanEvidenceReader, input: {
   clanTag?: string | null;
   clanName?: string | null;
 }): Promise<{ clanTag: string; clanName: string | null } | null | "invalid_clan"> {
@@ -103,10 +65,7 @@ async function resolveBanClanContext(input: {
   const clanTag = normalizeClanTag(rawClanTag);
   if (!clanTag) return "invalid_clan";
 
-  const trackedClan = await prisma.trackedClan.findUnique({
-    where: { tag: clanTag },
-    select: { tag: true, name: true },
-  });
+  const trackedClan = await reader.findTrackedClan(clanTag);
   if (!trackedClan) {
     return "invalid_clan";
   }
@@ -117,7 +76,7 @@ async function resolveBanClanContext(input: {
   };
 }
 
-async function loadBanDisplayData(input: {
+async function loadBanDisplayData(reader: BanEvidenceReader, input: {
   playerTags?: string[];
   discordUserIds?: string[];
 }): Promise<{
@@ -135,29 +94,8 @@ async function loadBanDisplayData(input: {
   }
 
   const [playerCurrentRows, playerLinkRows] = await Promise.all([
-    playerTags.length > 0
-      ? prisma.playerCurrent.findMany({
-          where: { playerTag: { in: playerTags } },
-          select: { playerTag: true, playerName: true },
-        })
-      : Promise.resolve([]),
-    playerTags.length > 0 || discordUserIds.length > 0
-      ? prisma.playerLink.findMany({
-          where:
-            playerTags.length > 0 && discordUserIds.length > 0
-              ? {
-                  OR: [
-                    { playerTag: { in: playerTags } },
-                    { discordUserId: { in: discordUserIds } },
-                  ],
-                }
-              : playerTags.length > 0
-                ? { playerTag: { in: playerTags } }
-                : { discordUserId: { in: discordUserIds } },
-          orderBy: [{ createdAt: "asc" }, { playerTag: "asc" }],
-          select: { playerTag: true, discordUserId: true, playerName: true, createdAt: true },
-        })
-      : Promise.resolve([]),
+    playerTags.length > 0 ? reader.listPlayerCurrentNames(playerTags) : Promise.resolve([]),
+    reader.listPlayerLinks({ playerTags, discordUserIds }),
   ]);
 
   const currentNameByTag = new Map<string, string | null>();
@@ -193,7 +131,7 @@ async function loadBanDisplayData(input: {
   };
 }
 
-async function enrichBanRecordForDisplay(record: BanRecord): Promise<BanDisplayRecord> {
+async function enrichBanRecordForDisplay(reader: BanEvidenceReader, record: BanRecord): Promise<BanDisplayRecord> {
   if (record.targetKind !== BanTargetKind.PLAYER) {
     return {
       ...record,
@@ -211,7 +149,7 @@ async function enrichBanRecordForDisplay(record: BanRecord): Promise<BanDisplayR
     };
   }
 
-  const { targetPlayerNameByTag } = await loadBanDisplayData({
+  const { targetPlayerNameByTag } = await loadBanDisplayData(reader, {
     playerTags: [playerTag],
   });
 
@@ -222,7 +160,7 @@ async function enrichBanRecordForDisplay(record: BanRecord): Promise<BanDisplayR
   };
 }
 
-async function upsertActiveBanRecord(input: {
+async function upsertActiveBanRecord(reader: BanEvidenceReader, input: {
   guildId: string;
   targetKind: BanTargetKind;
   playerTag?: string | null;
@@ -239,7 +177,7 @@ async function upsertActiveBanRecord(input: {
   const now = input.now ?? new Date();
   const reason = normalizeBanReason(input.reason);
   const expiresAt = input.expiresAt ?? null;
-  const clanContext = await resolveBanClanContext({
+  const clanContext = await resolveBanClanContext(reader, {
     clanTag: input.clanTag ?? null,
     clanName: input.clanName ?? null,
   });
@@ -247,13 +185,7 @@ async function upsertActiveBanRecord(input: {
     return { outcome: "invalid_clan", record: null };
   }
 
-  const existing = await findActiveBanRecord({
-    guildId: input.guildId,
-    targetKind: input.targetKind,
-    playerTag: input.playerTag ?? null,
-    discordUserId: input.discordUserId ?? null,
-    now,
-  });
+  const existing = await reader.findActiveBan(input.guildId, input, now);
 
   if (existing) {
     const updated = await prisma.banRecord.update({
@@ -279,7 +211,7 @@ async function upsertActiveBanRecord(input: {
     });
     return {
       outcome: "updated",
-      record: await enrichBanRecordForDisplay(updated),
+      record: await enrichBanRecordForDisplay(reader, updated),
     };
   }
 
@@ -307,19 +239,13 @@ async function upsertActiveBanRecord(input: {
     });
     return {
       outcome: "created",
-      record: await enrichBanRecordForDisplay(created),
+      record: await enrichBanRecordForDisplay(reader, created),
     };
   } catch (error) {
     const code = (error as { code?: string } | null | undefined)?.code ?? "";
     if (code !== "P2002") throw error;
 
-    const racedExisting = await findActiveBanRecord({
-      guildId: input.guildId,
-      targetKind: input.targetKind,
-      playerTag: input.playerTag ?? null,
-      discordUserId: input.discordUserId ?? null,
-      now,
-    });
+    const racedExisting = await reader.findActiveBan(input.guildId, input, now);
     if (!racedExisting) {
       throw error;
     }
@@ -347,12 +273,12 @@ async function upsertActiveBanRecord(input: {
     });
     return {
       outcome: "updated",
-      record: await enrichBanRecordForDisplay(updated),
+      record: await enrichBanRecordForDisplay(reader, updated),
     };
   }
 }
 
-async function removeActiveBanRecord(input: {
+async function removeActiveBanRecord(reader: BanEvidenceReader, input: {
   guildId: string;
   targetKind: BanTargetKind;
   playerTag?: string | null;
@@ -361,15 +287,7 @@ async function removeActiveBanRecord(input: {
   now?: Date;
 }): Promise<BanRemovalResult> {
   const now = input.now ?? new Date();
-  const where =
-    input.targetKind === BanTargetKind.PLAYER
-      ? buildPlayerBanWhere(input.guildId, String(input.playerTag ?? ""), now)
-      : buildUserBanWhere(input.guildId, String(input.discordUserId ?? ""), now);
-
-  const existing = await prisma.banRecord.findFirst({
-    where,
-    orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
-  });
+  const existing = await reader.findActiveBan(input.guildId, input, now);
   if (!existing) {
     return { outcome: "not_found", record: null };
   }
@@ -384,18 +302,20 @@ async function removeActiveBanRecord(input: {
   });
   return {
     outcome: "removed",
-    record: await enrichBanRecordForDisplay(removed),
+    record: await enrichBanRecordForDisplay(reader, removed),
   };
 }
 
 export class BanService {
+  constructor(private readonly reader: BanEvidenceReader = new PrismaBanEvidenceReader()) {}
+
   async addPlayerBan(input: BanTimestampInput & { playerTag: string }): Promise<BanMutationResult> {
     const playerTag = normalizePlayerTag(input.playerTag);
     if (!playerTag) {
       return { outcome: "invalid_target", record: null };
     }
 
-    return upsertActiveBanRecord({
+    return upsertActiveBanRecord(this.reader, {
       guildId: input.guildId,
       targetKind: BanTargetKind.PLAYER,
       playerTag,
@@ -418,27 +338,15 @@ export class BanService {
     const playerTag = normalizePlayerTag(input.playerTag);
     if (!playerTag) return null;
 
-    const directBan = await findActiveBanRecord({
-      guildId: input.guildId,
-      targetKind: BanTargetKind.PLAYER,
-      playerTag,
-      now: input.now,
-    });
+    const now = input.now ?? new Date();
+    const directBan = await this.reader.findActiveBan(input.guildId, { targetKind: BanTargetKind.PLAYER, playerTag }, now);
     if (directBan) return directBan;
 
-    const linked = await prisma.playerLink.findUnique({
-      where: { playerTag },
-      select: { discordUserId: true },
-    });
+    const linked = await this.reader.findPlayerLinkOwner(playerTag);
     const discordUserId = normalizeDiscordUserId(linked?.discordUserId);
     if (!discordUserId) return null;
 
-    return findActiveBanRecord({
-      guildId: input.guildId,
-      targetKind: BanTargetKind.USER,
-      discordUserId,
-      now: input.now,
-    });
+    return this.reader.findActiveBan(input.guildId, { targetKind: BanTargetKind.USER, discordUserId }, now);
   }
 
   async addUserBan(input: BanTimestampInput & { discordUserId: string }): Promise<BanMutationResult> {
@@ -447,7 +355,7 @@ export class BanService {
       return { outcome: "invalid_target", record: null };
     }
 
-    return upsertActiveBanRecord({
+    return upsertActiveBanRecord(this.reader, {
       guildId: input.guildId,
       targetKind: BanTargetKind.USER,
       discordUserId,
@@ -473,7 +381,7 @@ export class BanService {
       return { outcome: "invalid_target", record: null };
     }
 
-    return removeActiveBanRecord({
+    return removeActiveBanRecord(this.reader, {
       guildId: input.guildId,
       targetKind: BanTargetKind.PLAYER,
       playerTag,
@@ -493,7 +401,7 @@ export class BanService {
       return { outcome: "invalid_target", record: null };
     }
 
-    return removeActiveBanRecord({
+    return removeActiveBanRecord(this.reader, {
       guildId: input.guildId,
       targetKind: BanTargetKind.USER,
       discordUserId,
@@ -504,14 +412,7 @@ export class BanService {
 
   async listActiveBans(input: { guildId: string; now?: Date }): Promise<BanListRecord[]> {
     const now = input.now ?? new Date();
-    const rows = await prisma.banRecord.findMany({
-      where: {
-        guildId: input.guildId,
-        removedAt: null,
-        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-      },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    });
+    const rows = await this.reader.listActiveBans(input.guildId, now);
 
     const playerTags = [
       ...new Set(
@@ -530,7 +431,7 @@ export class BanService {
       ),
     ];
 
-    const { targetPlayerNameByTag, linkedPlayerTagsByUserId } = await loadBanDisplayData({
+    const { targetPlayerNameByTag, linkedPlayerTagsByUserId } = await loadBanDisplayData(this.reader, {
       playerTags,
       discordUserIds,
     });
