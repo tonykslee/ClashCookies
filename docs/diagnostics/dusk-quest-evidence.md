@@ -7,18 +7,34 @@ The quest framework (`DuskQuestService`) picks one quest per member per week, ps
 | Candidate | Stored evidence | Verdict | Missing before it can pay |
 | --- | --- | --- | --- |
 | Three compliant FWA wars | `ClanWarParticipation`, `ClanWarHistory.syncNumber`, completed `WarPlanComplianceEvaluation`, token-proven ownership | **Eligible** (in the pool) | — |
-| Donations / received | `FwaClanMemberCurrent.donated` / `received` hold only the current season counter and are overwritten; `PlayerActivity.lastDonationAt` is a change timestamp with no amount | **Not eligible** | Retained weekly baseline and end observations per account, season-reset and clan-move handling, and a rule against reciprocal farming between a member's own accounts |
+| Net donations | `DuskContributionWeek`: growth of the live `donations` and `donationsReceived` counters between activity polls, per account, clan and week | **Eligible** (in the pool, 500) | — |
+| Troops received | Same rows | **Not a quest** | Receiving is not a contribution and any clanmate can supply it; it is only subtracted from donations |
+| Capital Gold contributed | `DuskContributionWeek`: growth of the lifetime `clanCapitalContributions` counter | **Eligible** (in the pool, 20,000, one account) | — |
 | Solo district / Capital Peak clear | Final `RaidDistrictHitHistory` (one attacker, stored hits equal the district attack count, destroyed) and that account's final `RaidMemberWeekendRecord` | **Eligible** (in the pool, 2 and 3 hits) | — |
-| Capital Gold looted | `RaidMemberWeekendRecord.capitalResourcesLooted` with `evidenceFinal`, per account | **Eligible** (in the pool, 20,000) | Gold *contributed* is only a current profile total, so it stays out |
+| Capital Gold looted | `RaidMemberWeekendRecord.capitalResourcesLooted` with `evidenceFinal`, per account | **Eligible** (in the pool, 20,000) | — |
 | Useful Dusk activity | `TelemetryUserCommandAggregate` counts command invocations | **Not eligible** | Invocation counts are trivially spammable and do not show that anything useful happened. Needs a specific durable outcome to reward |
 
 Raid records are made final by the post-weekend capture (`RaidFinalCaptureService`), which works without anyone opening `/raids`. An incomplete payload stays partial and pays nothing. Its completeness rules have not been checked against a live payload, so confirm `[raid-final-capture]` reports captures before relying on raid quests.
 
 A raid clan authorized to several servers (`RAID_CLAN_GUILDS`), or an account's clan weekend also stored under another server (for example after a reassignment), cannot be attributed to one server. It earns and grants quest eligibility in none of them.
 
+## Contribution history
+
+The activity poll already reads each tracked clan member; it now keeps counter growth for servers enabled in `DUSK_EARNING_GUILDS`, on active production only, with no extra API calls. History starts when capture starts and cannot be backfilled.
+
+- A week's first observation per account and clan is a baseline, so growth between weeks is lost. A donation counter that goes back (season reset, rejoin) starts a new baseline. A missing counter is unknown, not zero. All of this under-counts.
+- Ownership must be token-proven for the whole observed span.
+- Donations from verified accounts have the troops received by **every linked account** subtracted, so passing troops between a member's linked accounts earns nothing. An **unlinked** second account cannot be detected, and a receiving account that leaves and rejoins between polls can hide what it received. The most this can earn is the one weekly quest (+8).
+- Capital Gold contributed is not transferable. It counts wherever it was contributed between two polls of the same clan and week.
+- The 500 and 20,000 thresholds are untuned test values; no production data was read.
+
+## Base-swap acknowledgments
+
+`FwaBaseSwapAcknowledgment` appends when a listed member first reacted to an FWA base-swap or base-error post (same gate as above). The tracked post only holds a mutable flag. This is evidence of **acknowledgment and its time only**, not of a swap or a fix, and nothing reads it yet. Reactions made while capture was off are not recorded.
+
 ## Weekly assignment
 
-`DuskQuestAssignment` stores one quest and threshold per server, identity and week. Active production picks at the start of the week for verified members seen in a war or raid in the last 31 days, and otherwise on first need. Raid quests need verified ownership and a final, attended record in one of the four weekends before the latest one, so the pick does not depend on when in the week it is made. War is the only quest without raid history.
+`DuskQuestAssignment` stores one quest and threshold per server, identity and week. Active production picks at the start of the week for verified members seen in a war or raid in the last 31 days, and otherwise on first need. Raid quests need verified ownership and a final, attended record in one of the four weekends before the latest one; contribution quests need a verified account observed in one of the two weeks before the quest week. Neither depends on when in the week the pick is made. War is the only quest without either history.
 
 ## Base swaps
 

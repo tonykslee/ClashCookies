@@ -1,5 +1,6 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { prisma } from "../prisma";
+import { loadContributionEligibleIdentities } from "./DuskContributionEvidence";
 import { loadRaidEligibleIdentities } from "./DuskRaidQuestEvidence";
 import { DUSK_QUESTS, resolveDuskQuestThresholds, selectDuskQuest, type DuskQuest } from "./DuskQuestService";
 
@@ -57,9 +58,20 @@ export async function loadDuskQuestAssignments(input: {
       playerTags: [...tags.values()].flat(),
       env: input.env,
     });
+    const contributionEligible = await loadContributionEligibleIdentities({
+      guildId,
+      weekStart,
+      playerTags: [...tags.values()].flat(),
+    });
     const thresholds = resolveDuskQuestThresholds(input.env);
     const picks = missing.flatMap((identityId) => {
-      const quest = selectDuskQuest({ guildId, identityId, weekStart, raidEligible: raidEligible.has(identityId) });
+      const quest = selectDuskQuest({
+        guildId,
+        identityId,
+        weekStart,
+        raidEligible: raidEligible.has(identityId),
+        contributionEligible: contributionEligible.has(identityId),
+      });
       return quest ? [{ guildId, identityId, weekStart, questId: quest.id, threshold: thresholds[quest.threshold] }] : [];
     });
     if (input.persist) {
@@ -81,7 +93,7 @@ export async function loadDuskQuestAssignments(input: {
 }
 
 /**
- * Purpose: assign this week's quests to verified members recently seen in a war or raid, so the pick is
+ * Purpose: assign this week's quests to verified members recently seen in a war, raid or clan, so the pick is
  * fixed early in the week and not when their first evidence lands.
  */
 export async function assignDuskWeeklyQuests(input: {
@@ -90,7 +102,7 @@ export async function assignDuskWeeklyQuests(input: {
   env?: NodeJS.ProcessEnv;
 }): Promise<void> {
   const since = new Date(input.weekStart.getTime() - ACTIVITY_LOOKBACK_MS);
-  const [wars, raids] = await Promise.all([
+  const [wars, raids, contributions] = await Promise.all([
     prisma.clanWarParticipation.findMany({
       where: { guildId: input.guildId, warEndTime: { gte: since } },
       select: { playerTag: true },
@@ -101,10 +113,17 @@ export async function assignDuskWeeklyQuests(input: {
       select: { playerTag: true },
       distinct: ["playerTag"],
     }),
+    prisma.duskContributionWeek.findMany({
+      where: { guildId: input.guildId, weekStart: { gte: since, lt: input.weekStart } },
+      select: { playerTag: true },
+      distinct: ["playerTag"],
+    }),
   ]);
   const links = await prisma.playerLink.findMany({
     where: {
-      playerTag: { in: [...new Set([...wars, ...raids].map((row) => normalizeClashTagWithHash(row.playerTag)))] },
+      playerTag: {
+        in: [...new Set([...wars, ...raids, ...contributions].map((row) => normalizeClashTagWithHash(row.playerTag)))],
+      },
       verificationMethod: "PLAYER_API_TOKEN",
       verificationStatus: "VERIFIED",
       discordUserId: { not: null },
