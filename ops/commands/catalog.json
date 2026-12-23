@@ -7562,7 +7562,7 @@
           "subcommandGroup": null,
           "subcommand": "create",
           "description": "Create a CWL or FWA roster",
-          "usage": "/roster create <clan:text> [category:text] [name:text] [title:text] [timezone:text] [start_time:text] [end_time:text] [visitor_signup_open_time:text] [max_members:number] [max_accounts_per_user:number] [min_townhall:number] [max_townhall:number] [minimum_weight:number] [required-role:@role] [no-role-signup-limit:number] [roster_role:text] [allow_multi_signup:true|false] [sort_by:text] [import_members:true|false]",
+          "usage": "/roster create <clan:text> [category:text] [name:text] [title:text] [timezone:text] [start_time:text] [end_time:text] [visitor_signup_open_time:text] [max_members:number] [max_accounts_per_user:number] [min_townhall:number] [max_townhall:number] [minimum_weight:number] [maximum_weight:number] [required-role:@role] [no-role-signup-limit:number] [roster_role:text] [allow_multi_signup:true|false] [sort_by:text] [import_members:true|false]",
           "examples": [
             "/roster create category:CWL clan:<clan-tag> name:CWL Alpha Signup timezone:America/Los_Angeles visitor_signup_open_time:2026-07-01 12:00 required-role:@Leaders no-role-signup-limit:0 import_members:true"
           ],
@@ -7658,6 +7658,13 @@
             {
               "name": "minimum_weight",
               "description": "Minimum account weight",
+              "type": "number",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "maximum_weight",
+              "description": "Maximum account weight (inclusive)",
               "type": "number",
               "required": false,
               "autocomplete": false
@@ -7941,7 +7948,7 @@
           "subcommandGroup": null,
           "subcommand": "edit",
           "description": "Edit roster metadata",
-          "usage": "/roster edit <roster:text> [name:text] [category:text] [clan:text] [timezone:text] [start_time:text] [end_time:text] [visitor_signup_open_time:text] [clear_visitor_signup_open_time:true|false] [max_members:number] [max_accounts_per_user:number] [min_townhall:number] [max_townhall:number] [minimum_weight:number] [required-role:@role] [no-role-signup-limit:number] [clear-required-role:true|false] [roster_role:text] [delete_role:true|false] [allow_multi_signup:true|false] [sort_by:text] [import_members:true|false] [display-timezone:text]",
+          "usage": "/roster edit <roster:text> [name:text] [category:text] [clan:text] [timezone:text] [start_time:text] [end_time:text] [visitor_signup_open_time:text] [clear_visitor_signup_open_time:true|false] [max_members:number] [max_accounts_per_user:number] [min_townhall:number] [max_townhall:number] [minimum_weight:number] [maximum_weight:number] [clear_weight_bound:text] [required-role:@role] [no-role-signup-limit:number] [clear-required-role:true|false] [roster_role:text] [delete_role:true|false] [allow_multi_signup:true|false] [sort_by:text] [import_members:true|false] [display-timezone:text]",
           "examples": [
             "/roster edit roster:roster_123 name:CWL Alpha Signup required-role:@Leaders no-role-signup-limit:0 timezone:America/New_York visitor_signup_open_time:2026-07-01 12:00",
             "/roster edit roster:roster_123 clear_visitor_signup_open_time:true"
@@ -8048,6 +8055,24 @@
               "type": "number",
               "required": false,
               "autocomplete": false
+            },
+            {
+              "name": "maximum_weight",
+              "description": "Maximum account weight (inclusive)",
+              "type": "number",
+              "required": false,
+              "autocomplete": false
+            },
+            {
+              "name": "clear_weight_bound",
+              "description": "Clear one weight limit without changing the other",
+              "type": "text",
+              "required": false,
+              "autocomplete": false,
+              "choices": [
+                "Minimum weight",
+                "Maximum weight"
+              ]
             },
             {
               "name": "required-role",
