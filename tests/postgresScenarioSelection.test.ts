@@ -8,6 +8,17 @@ const roots: string[] = execFileSync("git", ["ls-files", ...POSTGRES_SCENARIO_RO
   .filter(Boolean);
 const required = (...changed: string[]) => postgresScenariosRequired(changed, roots) as boolean;
 
+// This suite drives the real interaction listener, so it depends on everything the listener imports, commands included.
+const LISTENER_SUITE = "tests/baseContestLaunch.postgres.test.ts";
+const listenerRequires = (path: string) => postgresScenariosRequired([path], [LISTENER_SUITE]) as boolean;
+const otherSuitesRequire = (path: string) =>
+  postgresScenariosRequired([path], roots.filter((root) => root !== LISTENER_SUITE)) as boolean;
+const UNRELATED_TO_OTHER_SUITES = [
+  "src/commands/Accounts.ts",
+  "src/services/BanDisplayService.ts",
+  "src/helper/compoAdviceEngine.ts",
+];
+
 /** Walks the real import graph, so a later import change that drops a path is noticed here. */
 describe("PostgreSQL scenario selection", () => {
   it.each([
@@ -28,9 +39,26 @@ describe("PostgreSQL scenario selection", () => {
   }, 20_000);
 
   it.each([
-    "src/commands/Accounts.ts",
-    "src/services/BanDisplayService.ts",
-    "src/helper/compoAdviceEngine.ts",
+    // Guild authorization, command registration and runtime lifecycle, then the listener, registry and contest.
+    "src/services/CommandPermissionService.ts",
+    "src/services/PlatformGuildAccess.ts",
+    "src/services/AdditionalGuildCommandRegistration.ts",
+    "src/services/RuntimeLifecycle.ts",
+    "src/listeners/interactionCreate.ts",
+    "src/Commands.ts",
+    "src/commands/BaseContestVoting.ts",
+    "src/services/BaseContestDiscordGateway.ts",
+    // Other commands count too: the listener imports them, and leaving them out would hide real dependencies.
+    ...UNRELATED_TO_OTHER_SUITES,
+  ])("runs the listener-level suite for %s", (path) => {
+    expect(listenerRequires(path)).toBe(true);
+  }, 20_000);
+
+  it.each(UNRELATED_TO_OTHER_SUITES)("is not selected by any other suite for %s", (path) => {
+    expect(otherSuitesRequire(path)).toBe(false);
+  }, 20_000);
+
+  it.each([
     "tests/duskLedger.service.test.ts",
     "docs/commands.md",
   ])("does not run for %s", (path) => {
@@ -38,7 +66,7 @@ describe("PostgreSQL scenario selection", () => {
   }, 20_000);
 
   it("runs when any one changed path is relevant", () => {
-    expect(required("src/commands/Accounts.ts", "src/services/BlacklistClanService.ts")).toBe(true);
+    expect(required("docs/commands.md", "src/services/BlacklistClanService.ts")).toBe(true);
   });
 
   it("fails closed without a change list, roots or a readable import graph", () => {

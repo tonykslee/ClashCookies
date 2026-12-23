@@ -25,6 +25,11 @@ export const NATIVE_REGEN_LEASE_MS = 15 * 60_000;
 export const NATIVE_REGEN_RETRY_WINDOW_MS = 12 * 60 * 60_000;
 /** An approved review keeps its cutoff, so it must finish before publication treats that cutoff as a replay (24h). */
 export const NATIVE_REGEN_APPROVAL_WINDOW_MS = 23 * 60 * 60_000;
+/**
+ * Alerts are delivered only on fixed UTC boundaries this far apart, so delivery says no more than which half-day the
+ * cycle was evaluated in. A single daily slot could land after the 23h approval window; this leaves about 11h.
+ */
+export const NATIVE_REGEN_ALERT_SLOT_MS = 12 * 60 * 60_000;
 /** A full WarMembers sweep takes about 17.5h at default settings; older success means the clan was missed. Provisional. */
 export const NATIVE_REGEN_FEED_MAX_AGE_MS = 36 * 60 * 60_000;
 export const NATIVE_REGEN_MINIMUM_FRESH_FEED_SHARE = 0.9;
@@ -128,6 +133,8 @@ export type NativeRegenState = {
   approval: NativeRegenApproval | null;
   /** Consecutive cycles held per reason code; drives escalation without relying on identical content. */
   holdStreaks: Record<string, number>;
+  /** Outcomes of this cycle already queued for Discord; each is announced once. */
+  alerted?: NativeRegenStatus[];
 };
 
 export function parseNativeRegenState(raw: string | null | undefined): NativeRegenState | null {
@@ -178,6 +185,7 @@ export function decideNativeRegenClaim(input: {
     review: null,
     approval: null,
     holdStreaks: state?.holdStreaks ?? {},
+    alerted: state?.cycleId === cycle.cycleId ? state.alerted : undefined,
   };
   if (!state || cycle.syncEpochSeconds > state.syncEpochSeconds) return { kind: "claim", state: fresh };
   // Monotonic: a deleted or re-ordered post can never re-open an older cycle.
@@ -240,7 +248,7 @@ export type NativeRegenGatePolicy = {
 };
 
 export const NATIVE_REGEN_GATE_POLICY: NativeRegenGatePolicy = Object.freeze({
-  version: "population-shift-provisional-v1",
+  version: "population-shift-provisional-v2",
   minimumQualifiedClans: 200,
   maximumQualifiedClanDropRatio: 0.05,
   maximumLostSupportedBands: 1,
@@ -294,6 +302,7 @@ function supportedBandTargets(reference: NativeRegenReference): Map<string, Map<
 /**
  * Population-shift holds against the current head. They never replace integrity validation; an owner can waive a
  * named hold, never an integrity failure. Bands are compared by exact bounds, so layout extension is not movement.
+ * A retired supported band with no aligned successor cannot be compared at all, so replacing it needs one review.
  */
 export function evaluateNativeRegenPopulationGates(input: {
   previous: NativeRegenReference;
@@ -312,12 +321,14 @@ export function evaluateNativeRegenPopulationGates(input: {
   const after = supportedBandTargets(input.next);
   let lost = 0;
   let moved = false;
+  let uncomparable = false;
   for (const [key, counts] of before) {
     const current = after.get(key);
     if (!current) {
       const [weightMinInclusive, weightMaxInclusive] = key.split("-").map(Number) as [number, number];
-      // A historical open-ended catch-all band has no aligned successor; that is a layout change, not a loss.
+      // A historical open-ended catch-all band has no aligned successor: not a loss, but its movement is unmeasured.
       if (validateAlignedBandLayout([{ weightMinInclusive, weightMaxInclusive }], DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY) === null) lost += 1;
+      else uncomparable = true;
       continue;
     }
     const accounts = [...counts].reduce((sum, [bucketId, count]) => sum + Math.abs(count - (current.get(bucketId) ?? 0)), 0) / 2;
@@ -325,5 +336,6 @@ export function evaluateNativeRegenPopulationGates(input: {
   }
   if (lost > input.policy.maximumLostSupportedBands) holds.push("supported_band_loss");
   if (moved) holds.push("band_movement");
+  if (uncomparable) holds.push("uncomparable_band_layout");
   return holds;
 }
