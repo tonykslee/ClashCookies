@@ -2380,7 +2380,7 @@ class DeployProdTests(unittest.TestCase):
         commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, world["dev_parent"]), (main_sha, dev_sha))]
         ci_path = ".github/workflows/ci.yml"
         package_path, vitest_path = "package.json", "vitest.config.ts"
-        target_workflow = subprocess.run(["git", "show", "HEAD:" + ci_path], cwd=ROOT, check=True, capture_output=True).stdout.replace(b"\r\n", b"\n")
+        target_workflow = subprocess.run(["git", "cat-file", "blob", "bc910748da3417b39707f8fc08b274bfd8c2887d"], cwd=ROOT, check=True, capture_output=True).stdout.replace(b"\r\n", b"\n")
         route_env = b"        env:\n          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n"
         # This release-gate fixture is specifically the retained #2429 Docker
         # relocation shape. Keep it independent of today's working-tree CI
