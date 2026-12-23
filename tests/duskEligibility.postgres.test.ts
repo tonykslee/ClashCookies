@@ -1,7 +1,8 @@
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
+import { Dusk } from "../src/commands/Dusk";
 import {
   createDuskMarketEligibilityProvider,
   ELIGIBILITY_REASONS,
@@ -35,6 +36,9 @@ const TABLES = [
   "WarPlanViolation",
   "CwlTrackedClan",
   "CwlEventInstance",
+  "TrackedMessage",
+  "DuskEntitlement",
+  "DuskWalletReservation",
 ];
 
 const GUILD = "eligibility-guild-a";
@@ -223,6 +227,45 @@ const violate = (evaluationId: string, playerTag = MAIN) =>
       expectedBehavior: "synthetic",
       actualBehavior: "synthetic",
       attackDetails: {},
+    },
+  });
+
+let promptSequence = 0;
+/** A stored `/fwa base-swap` post, as the command and its reaction handler leave it. */
+const prompt = (
+  input: Partial<{
+    section: "war_bases" | "fwa_bases" | "base_errors";
+    discordUserId: string | null;
+    acknowledged: boolean;
+    daysAgo: number;
+    guildId: string;
+    status: "ACTIVE" | "EXPIRED" | "REPLACED" | "DELETED";
+  }> = {},
+) =>
+  admin.trackedMessage.create({
+    data: {
+      guildId: input.guildId ?? GUILD,
+      channelId: "300000000000000001",
+      messageId: `40000000000000000${++promptSequence}`,
+      featureType: "FWA_BASE_SWAP",
+      status: input.status ?? "ACTIVE",
+      clanTag: CLAN,
+      createdAt: ago(input.daysAgo ?? 3),
+      metadata: {
+        clanName: "synthetic",
+        createdByUserId: SELLER,
+        createdAtIso: ago(input.daysAgo ?? 3).toISOString(),
+        entries: [
+          {
+            position: 1,
+            playerTag: MAIN,
+            playerName: "synthetic",
+            discordUserId: input.discordUserId === undefined ? MEMBER : input.discordUserId,
+            section: input.section ?? "war_bases",
+            acknowledged: input.acknowledged ?? false,
+          },
+        ],
+      },
     },
   });
 
@@ -474,5 +517,97 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
     await membership();
     await war();
     expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.cwlIncomplete));
+  });
+
+  describe("base-swap requests", () => {
+    beforeEach(async () => {
+      await established();
+      await membership();
+      await war();
+    });
+
+    it.each(["war_bases", "fwa_bases", "base_errors"] as const)(
+      "does not pass a %s request that named the member and was never acknowledged",
+      async (section) => {
+        await prompt({ section });
+        expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.swapUnacknowledged));
+      },
+    );
+
+    it.each(["war_bases", "fwa_bases", "base_errors"] as const)(
+      "does not treat a reaction on a %s request as proof the base was changed",
+      async (section) => {
+        await prompt({ section, acknowledged: true });
+        expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.swapUnverified));
+      },
+    );
+
+    it.each(["EXPIRED", "REPLACED", "DELETED"] as const)("still counts a %s post", async (status) => {
+      await prompt({ status });
+      expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.swapUnacknowledged));
+    });
+
+    it("ignores posts that did not name the member, another server's and ones older than 30 days", async () => {
+      await prompt({ discordUserId: SELLER });
+      await prompt({ discordUserId: null });
+      await prompt({ guildId: OTHER_GUILD });
+      await prompt({ daysAgo: 31 });
+      expect(await evaluate()).toEqual({ status: "eligible" });
+    });
+
+    describe("through /dusk", () => {
+      beforeEach(() => {
+        vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+        vi.stubEnv("GUILD_ID", GUILD);
+        vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", GUILD);
+        vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", GUILD);
+        vi.stubEnv("DUSK_MARKET_ROLE_IDS", `${GUILD}:500000000000000001`);
+        vi.stubEnv("POLLING_MODE", "active");
+        vi.stubEnv("POLLING_ENV", "prod");
+      });
+      afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      });
+
+      it("shows why and refuses a forged confirmation without holding or granting anything", async () => {
+        await prompt({ acknowledged: true });
+        const collector = { on: vi.fn() };
+        const interaction = {
+          id: "interaction-1",
+          guildId: GUILD,
+          user: { id: MEMBER },
+          reply: vi.fn(),
+          deferReply: vi.fn(),
+          editReply: vi.fn(),
+          fetchReply: vi.fn().mockResolvedValue({ createMessageComponentCollector: () => collector }),
+        };
+        await Dusk.run({} as any, interaction as any, {} as any);
+        const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
+        const press = async (action: string) => {
+          const button = {
+            customId: `dusk:interaction-1:${action}`,
+            guildId: GUILD,
+            guild: {},
+            user: { id: MEMBER },
+            isStringSelectMenu: () => false,
+            deferUpdate: vi.fn(),
+            reply: vi.fn(),
+            update: vi.fn(),
+            editReply: vi.fn(),
+            followUp: vi.fn(),
+          };
+          await collect(button);
+          return JSON.stringify([button.update.mock.calls, button.editReply.mock.calls]);
+        };
+
+        const market = await press("market");
+        expect(market).toContain(`Unavailable — ${ELIGIBILITY_REASONS.swapUnverified}`);
+        expect(market).not.toContain("dusk:interaction-1:buy");
+        expect(await press("confirm")).toContain(ELIGIBILITY_REASONS.swapUnverified);
+        expect(await admin.duskEntitlement.count()).toBe(0);
+        expect(await admin.duskWalletReservation.count()).toBe(0);
+      });
+    });
   });
 });

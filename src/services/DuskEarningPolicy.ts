@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
+
 /**
  * Owner-approved earning rates (issue #2606). Changing any value needs a new `version`, because the
  * version is stored on every ledger entry as its rate provenance.
@@ -65,6 +67,11 @@ export function findDuskProactiveSwapGate(
   return (
     resolveDuskEarningPrograms(env, DUSK_PROACTIVE_SWAP_GUILDS_ENV).find((gate) => gate.guildId === guildId) ?? null
   );
+}
+
+/** Purpose: only active production credits value or captures the evidence for it. */
+export function isDuskEarningRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return isActivePollingMode(env) && resolveRuntimeEnvironment(env) === "prod";
 }
 
 /** Purpose: Monday 00:00 UTC of the week that owns an activity, its cap and its quest. */

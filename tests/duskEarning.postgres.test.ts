@@ -7,6 +7,8 @@ import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
 import { repWorkActivityService } from "../src/services/RepWorkActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
+import { recordContributionObservations } from "../src/services/DuskContributionEvidence";
+import { trackedMessageService } from "../src/services/TrackedMessageService";
 import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "../src/services/DuskQuestAssignmentService";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
@@ -29,7 +31,9 @@ const TABLES = [
   "RepWorkActivityEvent",
   "TrackedMessage",
   "FwaBaseSwapPublication",
+  "FwaBaseSwapAcknowledgment",
   "DuskQuestAssignment",
+  "DuskContributionWeek",
   "RaidMemberWeekendRecord",
   "RaidDistrictHitHistory",
   "DuskLedgerReversalResolution",
@@ -631,6 +635,284 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     expect(await publication).toBeNull();
     delete process.env.DUSK_EARNING_GUILDS;
+  });
+
+  describe("base-swap acknowledgment follow-up", () => {
+    const warStart = at(6);
+    const enable = (guilds = STARTED) => {
+      vi.stubEnv("POLLING_MODE", "active");
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("DUSK_EARNING_GUILDS", guilds);
+    };
+    const entry = (playerTag: string, userId: string, section: "war_bases" | "base_errors") => ({
+      position: 1,
+      playerTag,
+      playerName: "synthetic",
+      discordUserId: userId,
+      townhallLevel: 16,
+      section,
+      acknowledged: false,
+    });
+    const post = async (messageId: string, clanKind = "FWA") =>
+      admin.trackedMessage.create({
+        data: {
+          guildId: GUILD,
+          channelId: "channel",
+          messageId,
+          featureType: "FWA_BASE_SWAP",
+          clanTag: CLAN_A,
+          expiresAt: new Date(Date.now() + DAY),
+          metadata: {
+            clanName: "synthetic",
+            clanKind,
+            createdByUserId: POSTER,
+            createdAtIso: at(7).toISOString(),
+            warStartTimeIso: warStart.toISOString(),
+            swapReminder: true,
+            entries: [
+              entry("#PYLQ2", MEMBER, "war_bases"),
+              entry("#PYLQ9", MEMBER, "base_errors"),
+              entry("#PYLQ8", SECOND, "war_bases"),
+            ],
+          },
+        },
+      });
+    const react = (messageId: string, reactorUserId: string, edit: () => Promise<unknown> = async () => undefined) =>
+      trackedMessageService.handleFwaBaseSwapReaction({
+        messageId,
+        reactorUserId,
+        message: { id: messageId, channelId: "channel", edit },
+        render: () => "",
+      });
+    const stored = () =>
+      admin.fwaBaseSwapAcknowledgment.findMany({ orderBy: [{ playerTag: "asc" }] });
+
+    it("keeps who acknowledged each listed account, and when, without paying anything", async () => {
+      enable();
+      await post("800000000000009001");
+      const before = Date.now();
+
+      await react("800000000000009001", MEMBER);
+      await react("800000000000009001", MEMBER);
+
+      const rows = await stored();
+      expect(rows).toMatchObject([
+        { guildId: GUILD, clanTag: CLAN_A, playerTag: "#PYLQ2", discordUserId: MEMBER, section: "war_bases", warStartTime: warStart },
+        { playerTag: "#PYLQ9", discordUserId: MEMBER, section: "base_errors" },
+      ]);
+      expect(rows[0].acknowledgedAt.getTime()).toBeGreaterThanOrEqual(before);
+      expect(await admin.duskLedgerEntry.count()).toBe(0);
+    });
+
+    it("keeps the first acknowledgment time when the post edit fails and the member reacts again", async () => {
+      enable();
+      await post("800000000000009002");
+
+      await expect(
+        react("800000000000009002", SECOND, async () => {
+          throw new Error("discord unavailable");
+        }),
+      ).rejects.toThrow("discord unavailable");
+      const [first] = await stored();
+      await react("800000000000009002", SECOND);
+
+      expect(await stored()).toEqual([first]);
+    });
+
+    it.each([
+      ["earning is not enabled for the server", "", "FWA"],
+      ["the post is for CWL", STARTED, "CWL"],
+    ])("records nothing when %s", async (_label, guilds, clanKind) => {
+      enable(guilds);
+      await post("800000000000009003", clanKind);
+
+      expect(await react("800000000000009003", MEMBER)).toBe(true);
+
+      expect(await stored()).toEqual([]);
+    });
+  });
+
+  describe("donation and Capital Gold contribution quests", () => {
+    const ALT = "#PYLQ9";
+    beforeEach(async () => {
+      vi.stubEnv("POLLING_MODE", "active");
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("DUSK_EARNING_GUILDS", STARTED);
+    });
+
+    type Seen = { donated?: number | null; received?: number | null; gold?: number | null; tag?: string; clanTag?: string };
+    const observe = (hours: number, { tag = "#PYLQ2", clanTag = CLAN_A, ...seen }: Seen) =>
+      recordContributionObservations({
+        guildId: GUILD,
+        observations: [
+          {
+            playerTag: tag,
+            clanTag,
+            donations: seen.donated === undefined ? 0 : seen.donated,
+            donationsReceived: seen.received === undefined ? 0 : seen.received,
+            capitalContributionsTotal: seen.gold === undefined ? 0 : seen.gold,
+            observedAt: at(hours),
+          },
+        ],
+      });
+    const member = async () => {
+      await link("#PYLQ2", MEMBER);
+      return (await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId: MEMBER } })).identityId;
+    };
+    const assign = (identityId: string, questId: string, threshold: number) =>
+      admin.duskQuestAssignment.create({ data: { guildId: GUILD, identityId, weekStart: WEEK, questId, threshold } });
+    const questEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventType: "dusk-weekly-quest" } });
+    const weeks = () => admin.duskContributionWeek.findMany({ orderBy: [{ playerTag: "asc" }, { clanTag: "asc" }] });
+
+    it("keeps only what grew between two observations in one clan and week", async () => {
+      await observe(1, { donated: 100, received: 40, gold: 5_000 });
+      await observe(2, { donated: 300, received: 90, gold: 9_000 });
+      // A counter that went back (season reset, rejoin) starts a new baseline for donations.
+      await observe(3, { donated: 20, received: 0, gold: 9_000 });
+      await observe(4, { donated: 70, received: 0, gold: 10_000 });
+      // Replays and late arrivals change nothing.
+      await observe(4, { donated: 70, received: 0, gold: 10_000 });
+      await observe(2, { donated: 900, received: 0, gold: 99_000 });
+      // Another clan starts its own baseline.
+      await observe(5, { donated: 500, received: 0, gold: 10_000, clanTag: CLAN_B });
+
+      expect(await weeks()).toMatchObject([
+        { clanTag: CLAN_A, donated: 250, received: 50, capitalContributed: 5_000, weekStart: WEEK },
+        { clanTag: CLAN_B, donated: 0, received: 0, capitalContributed: 0 },
+      ]);
+    });
+
+    it("never treats a missing counter as zero", async () => {
+      await observe(1, { donated: null, received: null, gold: null });
+      await observe(2, { donated: 800, received: 10, gold: 2_000_000 });
+
+      expect(await weeks()).toMatchObject([{ donated: 0, received: 0, capitalContributed: 0 }]);
+    });
+
+    it.each([
+      ["earning is not enabled for the server", { DUSK_EARNING_GUILDS: "" }],
+      ["the runtime is a mirror", { POLLING_MODE: "mirror" }],
+    ])("records nothing when %s", async (_label, overrides) => {
+      for (const [name, value] of Object.entries(overrides)) vi.stubEnv(name, value);
+
+      await observe(1, { donated: 100 });
+
+      expect(await weeks()).toEqual([]);
+    });
+
+    it("pays the contribution quest once from one account's own growth", async () => {
+      await assign(await member(), "capital-gold-contributed", 20_000);
+      await observe(1, { gold: 100_000 });
+      await observe(30, { gold: 121_000 });
+
+      await run();
+      await run();
+
+      expect(await questEntries()).toMatchObject([{ amount: 8 }]);
+    });
+
+    it("does not add two accounts together for the contribution quest", async () => {
+      await assign(await member(), "capital-gold-contributed", 20_000);
+      await link(ALT, MEMBER);
+      for (const tag of ["#PYLQ2", ALT]) {
+        await observe(1, { tag, gold: 0 });
+        await observe(30, { tag, gold: 12_000 });
+      }
+
+      await run();
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("pays the donation quest for troops given beyond those received, once the week is over", async () => {
+      await assign(await member(), "net-donations", 500);
+      await observe(1, {});
+      await observe(30, { donated: 700, received: 100 });
+      const progress = (hours: number) =>
+        getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(hours) });
+
+      expect(await progress(31)).toMatchObject({ quest: { source: "contribution", target: 500 }, completed: 500 });
+      await runDuskEarnings({ guildId: GUILD, env: env(), now: at(100) });
+      expect(await questEntries()).toEqual([]);
+
+      await run();
+      await run();
+      expect(await questEntries()).toMatchObject([{ amount: 8 }]);
+    });
+
+    it.each([
+      ["a verified second account", true],
+      ["a linked but unverified second account", false],
+    ])("cancels donations passed to %s", async (_label, proven) => {
+      await assign(await member(), "net-donations", 500);
+      await link(ALT, MEMBER, proven);
+      await observe(1, {});
+      await observe(1, { tag: ALT });
+      await observe(30, { donated: 900 });
+      await observe(30, { tag: ALT, received: 900 });
+
+      await run();
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("still subtracts troops received on a record that started before the program", async () => {
+      await assign(await member(), "net-donations", 500);
+      await link(ALT, MEMBER);
+      await observe(1, { tag: ALT });
+      await observe(30, { tag: ALT, received: 900 });
+      await observe(21, {});
+      await observe(30, { donated: 900 });
+
+      await run(env(`${GUILD}=${at(20).toISOString()}`));
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("withholds contribution value from an account without proven ownership", async () => {
+      const identityId = await member();
+      await assign(identityId, "capital-gold-contributed", 1_000);
+      await link("#PYLQ8", MEMBER, false);
+      await observe(1, { tag: "#PYLQ8", gold: 0 });
+      await observe(30, { tag: "#PYLQ8", gold: 50_000 });
+
+      await run();
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("offers contribution quests only to members observed before the week began", async () => {
+      const identityId = await member();
+      const nextWeek = new Date(WEEK.getTime() + 7 * DAY);
+      const picks = async (weekStart: Date) => {
+        const found = new Set<string>();
+        for (let i = 0; i < 40; i += 1) {
+          const assigned = await loadDuskQuestAssignments({
+            guildId: `${GUILD}-${i}`,
+            weekStart,
+            identityIds: [identityId],
+            persist: false,
+          });
+          found.add(assigned.get(identityId)!.quest.id);
+        }
+        return found;
+      };
+      await admin.duskContributionWeek.createMany({
+        data: Array.from({ length: 40 }, (_, i) => ({
+          guildId: `${GUILD}-${i}`,
+          playerTag: "#PYLQ2",
+          clanTag: CLAN_A,
+          weekStart: WEEK,
+          firstObservedAt: at(1),
+          lastObservedAt: at(2),
+        })),
+      });
+
+      expect(await picks(WEEK)).toEqual(new Set(["three-compliant-wars"]));
+      expect(await picks(nextWeek)).toEqual(
+        new Set(["three-compliant-wars", "net-donations", "capital-gold-contributed"]),
+      );
+    });
   });
 
   describe("stored weekly quests", () => {

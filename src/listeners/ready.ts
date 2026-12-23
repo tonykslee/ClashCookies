@@ -43,6 +43,7 @@ import {
 } from "../services/PlayerLinkService";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { BotLogChannelService } from "../services/BotLogChannelService";
+import { sendOperatorAlert } from "../services/OperatorAlertDelivery";
 import { HeatMapRefRebuildService } from "../services/HeatMapRefRebuildService";
 import { NativeHeatMapRefRegenerationService } from "../services/NativeHeatMapRefRegenerationService";
 import { AutoRoleSchedulerService } from "../services/AutoRoleSchedulerService";
@@ -710,12 +711,12 @@ export default (client: Client, cocService: CoCService): void => {
     const heatMapRefRebuildService = new HeatMapRefRebuildService();
     // Native regeneration is disabled until a mode is persisted; GUILD_ID's sync posts are its only cycle source.
     const nativeHeatMapRefRegeneration = new NativeHeatMapRefRegenerationService({
-      notify: async (content) => {
-        const channelId = await new BotLogChannelService().getChannelId(guildId);
-        const channel = channelId ? await client.channels.fetch(channelId) : null;
-        if (!channel || !channel.isTextBased() || !("send" in channel)) return;
-        await channel.send({ content, allowedMentions: { parse: [] } });
-      },
+      notify: (content) => sendOperatorAlert({
+        client,
+        guildId,
+        getChannelId: () => new BotLogChannelService().getChannelId(guildId),
+        content,
+      }),
     });
     const warLookupCache: Map<string, Promise<unknown>> = new Map();
     const memoryAttributionService = MemoryAttributionService.getInstance();

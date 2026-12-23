@@ -301,8 +301,8 @@ async function resolveDecision(
   });
   if (currentState.state === "unchecked") return notEligible("explicit_uncheck", digest);
 
-  // Latest anchor: a confirmed earlier war whose reviewed roster is recorded.
-  const anchorRow = rows
+  // Anchor candidates: confirmed earlier wars whose reviewed roster is recorded, newest first.
+  const anchorCandidates = rows
     .filter(
       (row) =>
         row.status === "ACTIVE" &&
@@ -311,14 +311,23 @@ async function resolveDecision(
         row.metadata.warStartTimeIso &&
         new Date(row.metadata.warStartTimeIso).getTime() < startTime.getTime(),
     )
-    .sort((a, b) => new Date(b.metadata.warStartTimeIso!).getTime() - new Date(a.metadata.warStartTimeIso!).getTime())[0];
+    .sort((a, b) => new Date(b.metadata.warStartTimeIso!).getTime() - new Date(a.metadata.warStartTimeIso!).getTime());
+  // A confirmation recorded on a BL/MM war is not an FWA base check: it never anchors, and never hides the
+  // earlier FWA confirmation. That BL/MM war is still validated as part of the chain below.
+  let anchorRow: CompletionRow | null = null;
+  let anchorStart = startTime;
+  let history: HistoryWar[] = [];
+  for (const candidate of anchorCandidates) {
+    anchorRow = candidate;
+    anchorStart = new Date(candidate.metadata.warStartTimeIso!);
+    history = await deps.loadHistorySince({ clanTag, from: anchorStart, before: startTime });
+    const type = String(history[0]?.matchType ?? "").toUpperCase();
+    if (history[0]?.warStartTime.getTime() !== anchorStart.getTime() || (type !== "BL" && type !== "MM")) break;
+    anchorRow = null;
+  }
   if (!anchorRow) return notEligible("no_reviewed_confirmation", digest);
-  const anchorStart = new Date(anchorRow.metadata.warStartTimeIso!);
 
-  const [history, gameWarIds] = await Promise.all([
-    deps.loadHistorySince({ clanTag, from: anchorStart, before: startTime }),
-    deps.loadGameWarIds({ guildId, clanTag, from: anchorStart, before: startTime }),
-  ]);
+  const gameWarIds = await deps.loadGameWarIds({ guildId, clanTag, from: anchorStart, before: startTime });
   const gameIdsFor = (hist: HistoryWar): string[] =>
     gameWarIds
       .filter((entry) => entry.startMs === hist.warStartTime.getTime() && entry.opponentTag === normalizeClanTag(hist.opponentTag ?? ""))

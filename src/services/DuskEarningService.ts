@@ -4,6 +4,7 @@ import { Prisma } from "@prisma/client";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { findBaseSwapCaptureDeployedAt, loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
+import { loadContributionQuestEvidence } from "./DuskContributionEvidence";
 import {
   loadCompliantWarEvidence,
   loadRepActionEvidence,
@@ -18,6 +19,7 @@ import {
   duskEarningWeekStart,
   findDuskEarningProgram,
   findDuskProactiveSwapGate,
+  isDuskEarningRuntime,
   type DuskEarningBucket,
   type DuskEarningProgram,
 } from "./DuskEarningPolicy";
@@ -32,7 +34,8 @@ import { DUSK_REP_WORK_SOURCE_EVENT_TYPE } from "./DuskRewardReconciliationPrevi
 import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAssignmentService";
 import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
-import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
+
+export { isDuskEarningRuntime };
 
 export const DUSK_WAR_SOURCE_EVENT_TYPE = "dusk-fwa-war";
 export const DUSK_SWAP_SOURCE_EVENT_TYPE = "dusk-base-swap";
@@ -59,14 +62,10 @@ export type DuskEarningRun = {
 };
 
 export type DuskQuestProgress = {
-  quest: { id: string; source: "war" | "raid"; title: string; target: number };
+  quest: { id: string; source: "war" | "raid" | "contribution"; title: string; target: number };
   completed: number;
   reward: number;
 };
-
-export function isDuskEarningRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isActivePollingMode(env) && resolveRuntimeEnvironment(env) === "prod";
-}
 
 /** Purpose: store the approved rates once, and refuse to credit if the stored version says otherwise. */
 export async function ensureDuskEarningPolicy(): Promise<boolean> {
@@ -131,7 +130,8 @@ function groupWarsByMemberWeek(wars: readonly CompliantWarEvidence[]) {
 
 /**
  * Purpose: one quest reward per member and week, for this week's and last week's stored assignments.
- * Raid quests are paid only from final records, whichever weekend day the evidence arrives.
+ * Raid quests are paid only from final records, whichever weekend day the evidence arrives. Net donations can
+ * still fall until the week ends, so they are judged only after it.
  */
 async function collectQuestRewards(input: {
   program: DuskEarningProgram;
@@ -153,6 +153,16 @@ async function collectQuestRewards(input: {
   }
   for (const raid of raids) {
     add(raid.identityId, raid.weekStart, { capitalGold: raid.capitalGold, soloDistricts: raid.soloDistricts });
+  }
+
+  const contributions =
+    input.now > input.from ? await loadContributionQuestEvidence({ guildId, from: input.from, to: input.now }) : [];
+  for (const entry of contributions) {
+    const weekOver = entry.weekStart.getTime() + DUSK_EARNING_WEEK_MS <= input.now.getTime();
+    add(entry.identityId, entry.weekStart, {
+      netDonations: weekOver && entry.netDonations ? [entry.netDonations] : [],
+      capitalContributed: entry.capitalContributed,
+    });
   }
 
   const userByIdentity = await bindingsFor([...members.values()].map((member) => member.identityId));
@@ -358,15 +368,28 @@ export async function getDuskQuestProgress(input: {
   const { quest, threshold } = assignment;
   const from = new Date(Math.max(weekStart.getTime(), program.startsAt.getTime()));
   const playerTags = links.map((link) => link.playerTag);
+  // Received troops count from every linked account, so contributions are read for all of them.
+  const linkedPlayerTags = (
+    await prisma.playerLink.findMany({ where: { discordUserId: input.discordUserId }, select: { playerTag: true } })
+  ).map((link) => link.playerTag);
   const wars = await loadCompliantWarEvidence({ guildId: input.guildId, from, to: now, playerTags });
   const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags, env })).find(
     (candidate) => candidate.identityId === binding.identityId,
   );
+  const contributions = await loadContributionQuestEvidence({
+    guildId: input.guildId,
+    from,
+    to: now,
+    playerTags: linkedPlayerTags,
+  });
+  const contribution = contributions.find((candidate) => candidate.identityId === binding.identityId);
   const { completed, target } = quest.evaluate(
     {
       compliantWarTimes: wars.filter((war) => war.identityId === binding.identityId).map((war) => war.at),
       capitalGold: raid?.capitalGold ?? [],
       soloDistricts: raid?.soloDistricts ?? [],
+      netDonations: contribution?.netDonations ? [contribution.netDonations] : [],
+      capitalContributed: contribution?.capitalContributed ?? [],
     },
     threshold,
   );

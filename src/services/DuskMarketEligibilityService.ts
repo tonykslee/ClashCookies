@@ -2,13 +2,15 @@ import { prisma } from "../prisma";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 import { completeArchiveParticipantsForIdentity } from "./war-events/history";
 import type { DuskMarketEligibility, DuskMarketEligibilityProvider } from "./DuskMarketService";
 
 /**
  * Purchase eligibility from persisted evidence only. A recorded violation makes a member ineligible;
  * anything that cannot be proven is "unavailable", never a pass. Read-only and guild-scoped.
- * Not checked: base-swap prompts and flagged base errors, which have no timestamped evidence.
+ * A base-swap or base-error request naming the member withholds eligibility: nothing stored shows that the
+ * base was changed or fixed in time, and an acknowledgment reaction is not that proof.
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -31,6 +33,8 @@ const unavailable = (reason: string): DuskMarketEligibility => ({ status: "unava
 
 export const ELIGIBILITY_REASONS = {
   violation: "A war plan violation is recorded for your accounts in the last 30 days.",
+  swapUnacknowledged: "A base-swap request that named you in the last 30 days has no recorded acknowledgment.",
+  swapUnverified: "A base-swap request named you in the last 30 days, and Dusk cannot verify the swap or fix.",
   noVerifiedAccount: "No linked account is currently token-verified as yours without a recent change of owner.",
   tenure: "Two months of continuous alliance membership cannot be confirmed yet.",
   compliancePending: "A recent war for your clan has not finished its compliance check.",
@@ -158,7 +162,37 @@ async function evaluateEvidence(
   );
   if (!tenured) return unavailable(ELIGIBILITY_REASONS.tenure);
 
+  const swap = await evaluateBaseSwapRequests({ guildId, discordUserId, since: complianceSince });
+  if (swap) return unavailable(swap);
+
   return evaluateWars({ guildId, accountTags, intervals, since: complianceSince, now });
+}
+
+/**
+ * Every stored post counts, whatever its status now: replacing or expiring a post does not show that the
+ * request was met. Only posts that named the member count; one that never mentioned them asked nothing.
+ */
+async function evaluateBaseSwapRequests(input: {
+  guildId: string;
+  discordUserId: string;
+  since: Date;
+}): Promise<string | null> {
+  const posts = await prisma.trackedMessage.findMany({
+    where: {
+      guildId: input.guildId,
+      featureType: "FWA_BASE_SWAP",
+      createdAt: { gte: input.since },
+      metadata: { path: ["entries"], array_contains: [{ discordUserId: input.discordUserId }] },
+    },
+    select: { metadata: true },
+  });
+  if (posts.length === 0) return null;
+  const unacknowledged = posts.some((post) =>
+    parseFwaBaseSwapMetadata(post.metadata)?.entries.some(
+      (entry) => entry.discordUserId === input.discordUserId && !entry.acknowledged,
+    ),
+  );
+  return unacknowledged ? ELIGIBILITY_REASONS.swapUnacknowledged : ELIGIBILITY_REASONS.swapUnverified;
 }
 
 /**

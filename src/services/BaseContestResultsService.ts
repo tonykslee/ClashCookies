@@ -11,7 +11,13 @@ import {
   lockContestEvent,
 } from "./BaseContestService";
 import { votingPhase } from "./BaseContestVotingService";
-import { auditedErrors, formatScore, rankContestEntries, RankedEntry } from "./BaseContestRanking";
+import {
+  auditedErrors,
+  BASE_CONTEST_DISQUALIFYING_ERRORS,
+  formatScore,
+  rankContestEntries,
+  RankedEntry,
+} from "./BaseContestRanking";
 
 export const BASE_CONTEST_DEFAULT_RESULT_PLACES = 3;
 export const BASE_CONTEST_MAX_RESULT_PLACES = 10;
@@ -61,6 +67,8 @@ export type ExportedEntry = {
   townHall: number;
   layoutLink: string;
   threadId: string | null;
+  /** The entry's edit number; a later export with a higher one holds a newer submission. */
+  revision: number;
   expectedSha256: string;
   /** `changed`: the file differs from the accepted upload; `unavailable`: the post or attachment is gone. */
   screenshot: "ok" | "changed" | "unavailable";
@@ -72,6 +80,14 @@ export type ContestExport = {
   page: number;
   pages: number;
   totalEntries: number;
+  takenAt: Date;
+  /** False while entrants can still submit or edit, so the copy is not final. */
+  submissionsLocked: boolean;
+  /** Every exportable entry number across all pages, to check that no page is missing. */
+  publishedSequences: number[];
+  notExported: Array<{ sequence: number; reason: "not posted" | "withdrawn" }>;
+  /** Entries whose forum post does not show the latest revision yet. */
+  outOfSync: number[];
   entries: ExportedEntry[];
   files: Array<{ name: string; data: Buffer }>;
 };
@@ -473,10 +489,12 @@ export class BaseContestResultsService {
   /** Purpose: hand the organizer a private copy of entries and screenshots; it keeps and changes nothing. */
   async exportEntries(input: { guildId: string; contestName?: string | null; page: number }): Promise<ContestExport> {
     const event = await this.contests.resolveEvent(input.guildId, input.contestName);
-    const entries = await this.prisma.baseContestEntry.findMany({
-      where: { eventId: event.id, status: "PUBLISHED" },
+    const takenAt = this.now();
+    const all = await this.prisma.baseContestEntry.findMany({
+      where: { eventId: event.id },
       orderBy: { sequence: "asc" },
     });
+    const entries = all.filter((entry) => entry.status === "PUBLISHED");
     const pages = exportPages(entries);
     const page = Math.min(Math.max(1, input.page), Math.max(1, pages.length));
     const files: ContestExport["files"] = [];
@@ -497,6 +515,7 @@ export class BaseContestResultsService {
         townHall: entry.townHall,
         layoutLink: entry.layoutLink,
         threadId: entry.threadId,
+        revision: entry.version,
         expectedSha256: entry.imageSha256,
         screenshot: !data
           ? "unavailable"
@@ -504,7 +523,52 @@ export class BaseContestResultsService {
         filename,
       });
     }
-    return { event, page, pages: Math.max(1, pages.length), totalEntries: entries.length, entries: exported, files };
+    return {
+      event,
+      page,
+      pages: Math.max(1, pages.length),
+      totalEntries: entries.length,
+      takenAt,
+      submissionsLocked: takenAt.getTime() >= event.submissionDeadline.getTime(),
+      publishedSequences: entries.map((entry) => entry.sequence),
+      notExported: all
+        .filter((entry) => entry.status !== "PUBLISHED")
+        .map((entry) => ({ sequence: entry.sequence, reason: entry.status === "WITHDRAWN" ? "withdrawn" : "not posted" })),
+      outOfSync: entries.filter((entry) => entry.syncedVersion < entry.version).map((entry) => entry.sequence),
+      entries: exported,
+      files,
+    };
+  }
+
+  /**
+   * Purpose: give the organizer what they need to feature one entry through `/fwa layout`. It reads only: the layout
+   * catalog is shared by every server, so its own command and permission stay the only way to write it.
+   */
+  async featureHandoff(input: { guildId: string; contestName?: string | null; sequence: number }): Promise<{
+    event: BaseContestEvent;
+    entry: Pick<BaseContestEntry, "sequence" | "title" | "townHall" | "layoutLink" | "threadId" | "ownerDiscordUserId">;
+  }> {
+    const event = await this.contests.resolveEvent(
+      input.guildId,
+      input.contestName,
+      (candidate) => Boolean(candidate.resultsPublishedAt),
+    );
+    if (!event.resultsPublishedAt) {
+      throw new BaseContestError("RESULTS_NOT_PUBLISHED", "Publish this contest's results before featuring an entry.");
+    }
+    const entry = await this.prisma.baseContestEntry.findUnique({
+      where: { eventId_sequence: { eventId: event.id, sequence: input.sequence } },
+    });
+    if (!entry) throw new BaseContestError("ENTRY_NOT_FOUND", "No entry has that number in this contest.");
+    if (entry.status !== "PUBLISHED") {
+      throw new BaseContestError("ENTRY_WITHDRAWN", "That entry was not part of the results.");
+    }
+    const errors = auditedErrors(entry);
+    if (errors === null) throw new BaseContestError("AUDIT_INCOMPLETE", "That entry has no finished audit.");
+    if (errors >= BASE_CONTEST_DISQUALIFYING_ERRORS) {
+      throw new BaseContestError("ENTRY_DISQUALIFIED", "That entry was disqualified and cannot be featured.");
+    }
+    return { event, entry };
   }
 
   /**

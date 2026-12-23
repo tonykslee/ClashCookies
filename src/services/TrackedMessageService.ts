@@ -1,3 +1,4 @@
+import { recordBaseSwapAcknowledgments } from "./DuskBaseSwapFollowUp";
 import { platformGuildAccess } from "./PlatformGuildAccess";
 import { readDashboardReminderOptIns } from "./SyncClaimEpochService";
 import { Client, EmbedBuilder } from "discord.js";
@@ -4139,14 +4140,19 @@ export class TrackedMessageService {
       return false;
     }
 
-    let changed = false;
-    for (const entry of metadata.entries) {
-      if (entry.discordUserId === params.reactorUserId && !entry.acknowledged) {
-        entry.acknowledged = true;
-        changed = true;
-      }
-    }
-    if (!changed) return false;
+    const acknowledged = metadata.entries.filter(
+      (entry) => entry.discordUserId === params.reactorUserId && !entry.acknowledged,
+    );
+    if (acknowledged.length === 0) return false;
+    for (const entry of acknowledged) entry.acknowledged = true;
+    // Stored before the edits, so a Discord failure cannot lose the time of the reaction.
+    await recordBaseSwapAcknowledgments({
+      tracked,
+      clanKind: metadata.clanKind ?? "FWA",
+      warStartTimeIso: metadata.warStartTimeIso ?? null,
+      discordUserId: params.reactorUserId,
+      entries: acknowledged,
+    });
 
     const relatedRows =
       tracked.referenceId
