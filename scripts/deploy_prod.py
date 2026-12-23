@@ -62,9 +62,10 @@ MAX_CONSECUTIVE_POLL_ERRORS = 3
 MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".github/workflows/runtime-artifact.yml", "production candidate"))
 # This exact reviewed transition is the sole workflow shape that may omit the
 # Standard CI application steps after a same-tree dev PR merge.
+_LEGACY_FULL_CI_WORKFLOW_BLOB = "bc910748da3417b39707f8fc08b274bfd8c2887d"
 _TESTED_TREE_REUSE_WORKFLOW_BLOB = "65f64298839ea0cf54ccd8a0f8109a99847a8acc"
 _TESTED_TREE_REUSE_CLASSIFIER_BLOB = "a7c8fa032b0423c8dedd4e248ce1d7dbfc0e7223"
-_TESTED_TREE_REUSE_ADMISSION_BLOB = "6608934035a860b2072c0ef4c727e8462c4aad83"
+_TESTED_TREE_REUSE_ADMISSION_BLOB = "aa4d6affe1a7730bb9174f8f93e564b2d61ac050"
 # Import closure of each canonical receiver entry point. A regression test keeps
 # these equal to the repository imports.
 _PREPARATION_MODULES = ("durable_artifact_retention.py", "immutable_runtime_preparation.py", "runtime_artifact_provenance.py", "validate-runtime-artifact.py")
@@ -1027,6 +1028,8 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
                         code_blob = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
                         _require(code_blob == expected, f"tested-tree reuse {path} differs from its exact reviewed blob")
                     _verify_tested_tree_dev_attempt(config, workflow, row, run_attempt, runner, job_cache)
+                elif blob != _LEGACY_FULL_CI_WORKFLOW_BLOB:
+                    _fail("CI workflow is not an approved current dev validation shape")
             if row.get("conclusion") == "success" and run_attempt == 1:
                 continue
             failed_attempts: list[tuple[int, list[dict[str, Any]]]] = []

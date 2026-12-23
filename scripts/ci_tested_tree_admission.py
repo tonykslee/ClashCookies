@@ -17,7 +17,7 @@ from typing import Any
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 TRUSTED_ACTOR = "tonykslee"
-EVIDENCE_PREFIX = "Validated tree evidence "
+EVIDENCE_PREFIX = "Record tested tree evidence "
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 EVIDENCE_RE = re.compile(r"^[0-9a-f]{64}$")
 

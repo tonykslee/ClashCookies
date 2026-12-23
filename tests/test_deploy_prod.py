@@ -2515,6 +2515,38 @@ class DeployProdTests(unittest.TestCase):
                 with patch.object(deploy_prod, "_run_attempt_jobs", return_value=unsafe_docker):
                     deploy_prod._verify_tested_tree_dev_attempt(config, ".github/workflows/ci.yml", run, 1, deploy_prod._run, {})
 
+    def test_release_reuse_blob_pins_match_actual_reviewed_sources(self) -> None:
+        for relative, expected in (
+            (".github/workflows/ci.yml", deploy_prod._TESTED_TREE_REUSE_WORKFLOW_BLOB),
+            ("scripts/ci_validation.py", deploy_prod._TESTED_TREE_REUSE_CLASSIFIER_BLOB),
+            ("scripts/ci_tested_tree_admission.py", deploy_prod._TESTED_TREE_REUSE_ADMISSION_BLOB),
+        ):
+            content = (ROOT / relative).read_bytes()
+            actual = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+            with self.subTest(path=relative):
+                self.assertEqual(actual, expected)
+
+    def test_release_gate_rejects_unpinned_workflow_when_dev_tip_steps_are_skipped(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+            checks = {
+                "id": 131, "run_id": 13, "run_attempt": 1, "name": "checks", "conclusion": "success",
+                "steps": [{"number": index, "name": name, "conclusion": "skipped"} for index, name in enumerate(core, 1)]
+                    + [{"number": 7, "name": "Check exact merged PR validation evidence", "conclusion": "success"}],
+            }
+            docker = {
+                "id": 132, "run_id": 13, "run_attempt": 1, "name": "Real Docker lifecycle", "conclusion": "success",
+                "steps": [{"number": 1, "name": "Run production wrapper lifecycle tests", "conclusion": "success"}],
+            }
+            altered = (Path(ROOT) / ".github/workflows/ci.yml").read_bytes() + b"\n# unreviewed workflow edit\n"
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "not an approved current dev validation shape"):
+                self._release_gate(
+                    config,
+                    contents={("d" * 40, ".github/workflows/ci.yml"): altered},
+                    attempt_jobs={(13, 1): [checks, docker]},
+                )
+
     def test_activation_gate_retries_unanswered_reads_but_not_refusals(self) -> None:
         failure = {"workflow": "ci.yml", "runId": 1, "sha": "1" * 40}
         for errors, calls, outcome in (
@@ -2618,8 +2650,8 @@ class DeployProdTests(unittest.TestCase):
                 b"CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts,tests/example.test.ts\n",
             )
             same_named_green_jobs = [job(13, "checks", "success", "Test", "success"), job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")]
-            changed_selection = self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(13, 1): same_named_green_jobs}, contents={(dev_sha, ".github/workflows/ci.yml"): narrower_selection})
-            self.assertTrue(any(item["workflow"] == "ci.yml" and "reviewed Docker-suite relocation" in item["reason"] for item in changed_selection["supersededFailures"]))
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "not an approved current dev validation shape"):
+                self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(13, 1): same_named_green_jobs}, contents={(dev_sha, ".github/workflows/ci.yml"): narrower_selection})
             for overrides in (
                 {"dev": {older: failed, dev_sha: {**green, "event": "workflow_dispatch"}}},
                 {"dev_parent": "e" * 40},

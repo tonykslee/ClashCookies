@@ -505,6 +505,23 @@ class TestedTreeAdmissionTests(unittest.TestCase):
         value = ci_tested_tree_admission.admit_tested_tree(**self.evidence())
         self.assertTrue(value["reuse"], value)
 
+    def test_evidence_marker_matches_dynamic_ci_workflow_step_name(self):
+        evidence_sha = "e" * 64
+        integration_profile = "full"
+        step_name_template = next(
+            name for name in ci_jobs()["checks"][1]
+            if name.startswith("Record tested tree evidence ")
+        )
+        workflow_step_name = (
+            step_name_template
+            .replace("${{ steps.changes.outputs.evidence_sha }}", evidence_sha)
+            .replace("${{ steps.changes.outputs.integration_profile }}", integration_profile)
+        )
+        self.assertEqual(
+            workflow_step_name,
+            ci_tested_tree_admission.EVIDENCE_PREFIX + evidence_sha + " profile=" + integration_profile,
+        )
+
     def test_differing_tree_falls_back_to_full(self):
         case = self.evidence()
         case["reconstructed_tree"] = "f" * 40
