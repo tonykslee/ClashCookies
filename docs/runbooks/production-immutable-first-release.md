@@ -466,7 +466,7 @@ behaviors require a receiver running this revision's wrapper modules.
 | No migration applied, candidate unhealthy or absent | `rollback` |
 | Migration applied, candidate running | `reconcile`; rollback to the incumbent is refused |
 | Migration applied, candidate exited | No supported command; fix-forward recovery needs separate design (#2270) |
-| Some of several pending migrations applied, a later one failed | No supported command: both rollback and forward retry are refused (below) |
+| Some of several pending migrations applied, a later one failed | Resolve the failed row, then `reconcile`; rollback is refused (below) |
 | Migration state unreadable or unfinished | Rollback is refused; reconcile the database state manually first |
 
 Still open: a recovery authorization that expires after it was bound, but before
@@ -476,31 +476,67 @@ it was consumed, cannot be replaced.
 
 `prisma migrate deploy` commits each migration separately, so a release with
 several can stop between them, with the incumbent already removed. History is
-then neither the incumbent's nor the candidate's. Marking the failed row rolled
-back does not help: `rollback` needs exactly the incumbent's inventory, and
-forward retry accepts exactly the incumbent's or the complete candidate's.
+then neither the incumbent's nor the candidate's. `rollback` needs exactly the
+incumbent's inventory, so it stays refused; recovery is forward only.
 
 For the #2216 sequence, starting from 211 applied migrations:
 
-| Failure | Applied | Rollback after resolving the failed row | Forward retry |
+| Failure | Applied | Rollback after resolving the failed row | `reconcile` after resolving it |
 | --- | --- | --- | --- |
 | `20261223005000` (normalization) | 211 | Allowed | Allowed |
-| `20261223010000` (repair) | 212 | Refused | Refused |
-| `20261223020000` (roster weight) | 213 | Refused | Refused |
+| `20261223010000` (repair) | 212 | Refused | Allowed |
+| `20261223020000` (roster weight) | 213 | Refused | Allowed |
 
-Each failed migration itself rolls back completely, and `ClanNotifyConfig` in the
-normalized form is what the incumbent's `schema.prisma` already declares, so the
-data stays usable; the refusal is about history, not data loss. Keep the bot down
-rather than improvise. With separate owner approval, the options are:
+`reconcile` finishes the remaining migrations only for the same authorized
+operation, after its incumbent was recorded as stopped, and only when the applied
+names and checksums are the complete authenticated incumbent inventory plus the
+candidate's first pending migrations with no gap. The order in which older
+migrations were applied does not matter. An unfinished row, or an unknown,
+missing, skipped or changed migration, is refused, and signature, replay and
+database identity checks are unchanged.
 
-1. Fix the reported cause, mark only the failed row rolled back, and complete the
-   candidate's remaining migrations from its own retained files. Complete
-   history (214) is the state that forward `reconcile` recognizes as applied.
-2. Restore the backup taken for this release, losing any later writes.
+Keep the bot down and, with separate owner approval:
+
+1. Find and fix the cause. Confirm no database session is still running the
+   migration: a killed migrator can leave one waiting on a lock, and it would
+   still apply the migration after the lock clears.
+2. Confirm the failed migration left no change behind, then mark only that row
+   rolled back, using the candidate's own retained runtime (below) with
+   `migrate resolve --rolled-back <failed migration>`. If its changes are
+   present, stop: this procedure does not cover that state.
+3. Run `reconcile` with the original operation ID, retry key and forward
+   authorization. If it is interrupted again, repeat from step 1.
+
+**Manual fallback, for a receiver without this change.** Older wrapper modules
+refuse `reconcile` here. After step 2, complete the remaining migrations with
+`migrate deploy` from the same retained runtime, confirm that history is exactly
+the candidate's, then run `reconcile`, which records it as already applied. This
+bypasses the receiver's own migration step, so use it only with explicit owner
+approval for the exact operation. Both Prisma commands run in the pinned image:
+
+```bash
+docker run --rm --pull=never --network <deployment network> \
+  --env-file <private runtime environment file> \
+  --volume <prepared root>/candidate-<identity digest>/runtime:/app:ro \
+  --workdir /app --entrypoint /app/node_modules/.bin/prisma <pinned image@digest> \
+  migrate <resolve --rolled-back NAME | deploy> --schema /app/prisma/schema.prisma
+```
+
+Limits of the evidence:
+
+- The fallback was rehearsed on 2026-12-23 on disposable copies of production,
+  for the 212 and 213 states, with stand-ins for Docker, Discord readiness and
+  disk durability. It has not been run on the production host.
+- The built-in recovery is covered at both boundaries by the
+  `migration-interruption` job, with real Docker and PostgreSQL but synthetic
+  data, a legacy incumbent and a stubbed Discord check.
+- It takes effect only after the receiver's wrapper modules are updated, which is
+  separately authorized. Resolving the failed row always stays manual.
+- Restoring the backup taken for the release remains the last resort. It loses
+  later writes and has not been rehearsed for this case.
 
 Never edit or delete `_prisma_migrations` rows, or start the incumbent by hand.
-Neither option has a command or has been rehearsed end to end (#2270). The
-launcher's schema preflight reduces the chance of reaching this state but does
+The launcher's schema preflight reduces the chance of reaching this state but does
 not remove it: it cannot foresee lock or statement timeouts, disk exhaustion, a
 lost connection, or a schema change after its last check.
 

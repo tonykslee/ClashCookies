@@ -861,17 +861,19 @@ class ImmutableRuntimeLifecycle:
         with self.transaction.lifecycle_lock():
             operation = self._operation(operation_id)
             _require(operation.get("execution_mode") == "operational", "isolated transaction evidence cannot drive operational lifecycle")
-            recovery_migration = False
             if operation["phase"] == "recovery-required" and operation.get("rollback_authorization_record_sha256") is None:
                 resume_phase = operation.get("intent", {}).get("recovery_phase")
                 _require(isinstance(resume_phase, str), "forward recovery lacks an exact durable resume phase")
-                recovery_migration = resume_phase in {"migration-intent", "incumbent-stop-observed", "migration-observed"}
                 if resume_phase in retention.ACTIVATION_OBSERVED_PHASES:
                     self.transaction.resume_recovery(operation_id, resume_phase, assume_locked=True)
                 else:
                     self.transaction.advance(operation_id, resume_phase, assume_locked=True)
                 operation = self._operation(operation_id)
             _require(operation["phase"] in {"authorization-consumed", "migration-intent", "incumbent-stop-intent", "incumbent-stop-observed", "migration-observed", "candidate-start-intent", "candidate-start-observed", "candidate-health-verified"}, "activation is not at a resumable lifecycle phase")
+            # Only re-entry at this durable phase can follow this operation's
+            # own interrupted migration.  A first pass reaches it further down,
+            # after proving the exact incumbent history, and stays strict.
+            resuming_migration = operation["phase"] == "incumbent-stop-observed"
             # This is the hard admission boundary: prepared material, image
             # identity, and owned runtime integrity are all proven before any
             # Docker stop/update/run/remove command is allowed.
@@ -930,16 +932,16 @@ class ImmutableRuntimeLifecycle:
                     command_runner, inspector = self._migration_runners(contract)
                     before = migrations.inspect_database(contract.runtime_root, contract.env_file, timeout_seconds=min(self.config.migration_timeout_seconds, 30.0), inspector=inspector)
                     _require(before.identity_sha256 == operation["migration"]["database_identity_sha256"], "database destination or effective schema identity changed before migration")
-                    status = migrations.validate_candidate_history(list(before.applied), candidate_inventory, compatibility=before.compatibility, completed_baseline=incumbent_inventory)
+                    status = migrations.validate_candidate_history(list(before.applied), candidate_inventory, compatibility=before.compatibility, completed_baseline=incumbent_inventory, resuming=resuming_migration)
                     if status == "complete":
                         result = {"status": "already-applied", "tool": "retained-prisma", "compatibility": migrations.HISTORICAL_PK_REPAIR}
                         outcome = "already-applied"
                     else:
                         if status == "incumbent-complete":
                             migrations.validate_exact_history(list(before.applied), incumbent_inventory, compatibility=before.compatibility)
-                        else:
+                        elif status != "interrupted":
                             migrations.validate_applied_history(list(before.applied), incumbent_inventory, compatibility=before.compatibility)
-                        result = migrations.execute_migrations(contract.runtime_root, contract.env_file, timeout_seconds=self.config.migration_timeout_seconds, command_runner=command_runner, inspector=inspector, completed_baseline=incumbent_inventory)
+                        result = migrations.execute_migrations(contract.runtime_root, contract.env_file, timeout_seconds=self.config.migration_timeout_seconds, command_runner=command_runner, inspector=inspector, completed_baseline=incumbent_inventory, resuming=resuming_migration)
                         outcome = "applied"
                 except Exception:
                     self._mark_activation_recovery(operation_id)

@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -47,6 +48,11 @@ import durable_activation_transaction as activation
 import immutable_runtime_lifecycle as lifecycle
 import production_wrapper_immutable_runtime as production_wrapper
 import migration_compatibility as migrations
+import verify_fresh_bootstrap as bootstrap
+
+# The incumbent release that preceded the #2216 sequence: its schema, and the first migration it lacks.
+PARTIAL_INCUMBENT_SCHEMA = "08e8c0c87687255e5ca7fa7bd95db719090d921e"
+NORMALIZE, REPAIR, ROSTER_WEIGHT = bootstrap.SEQUENCE
 
 
 _DELIVERY_SPEC = importlib.util.spec_from_file_location("activation_integration_delivery_tests", ROOT / "tests" / "test_trusted_ssh_artifact_delivery.py")
@@ -447,7 +453,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False, standard_ci: bool = False) -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False, standard_ci: bool = False, partial_incumbent: bool = False) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -555,6 +561,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
+            if partial_incumbent:
+                (legacy_runtime / "prisma" / "schema.prisma").write_bytes(subprocess.check_output(["git", "show", f"{PARTIAL_INCUMBENT_SCHEMA}:prisma/schema.prisma"], cwd=ROOT, timeout=30))
+                _prune_historical_migration_directories(legacy_runtime / "prisma" / "migrations", NORMALIZE)
             if historical_raid_incumbent:
                 incumbent_raid_sql = subprocess.check_output(["git", "show", "5bdba1e41a661d9166359eea7e0c8e818ed1e144:prisma/migrations/20260508110000_add_raid_intel_layout_marks/migration.sql"], cwd=ROOT, timeout=30)
                 (legacy_runtime / "prisma" / "migrations" / migrations.HISTORICAL_RAID / "migration.sql").write_bytes(incumbent_raid_sql)
@@ -929,14 +938,14 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         self.assertNotEqual(completed.returncode, 0, completed.stdout)
         return completed
 
-    def _signed_forward(self, fixture: dict[str, object], operation_id: str) -> dict[str, object]:
-        """Sign an operational code-only forward activation against current pointers."""
+    def _signed_forward(self, fixture: dict[str, object], operation_id: str, *, migration: bool = False) -> dict[str, object]:
+        """Sign an operational forward activation, code-only by default, against current pointers."""
         tx = self._transaction(fixture)
         state = tx.store.load()
         retry_key = f"{operation_id}-forward"
         fixture.update({"forward_retry_key": retry_key, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"]})
         plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=lifecycle.DockerClient(), network=str(fixture["lifecycle_network"]))
-        self.assertFalse(plan["required"])
+        self.assertEqual(plan["required"], migration)
         envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], state["active_release"] or retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=plan)
         return {"tx": tx, "plan": plan, "envelope": envelope, "operation_id": operation_id, "retry_key": retry_key}
 
@@ -1523,6 +1532,196 @@ SELECT json_build_object(
                 final = tx.store.load()["activation_operations"][operation_id]
                 self.assertEqual(final["phase"], "successful-activation")
                 self.assertIn(final["migration"]["outcome"], {"applied", "already-applied"})
+
+    APPLIED_ROWS = 'SELECT id, checksum, migration_name, started_at, finished_at, applied_steps_count FROM "_prisma_migrations" WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY started_at, id'
+
+    def _partial_history_scenario(self, root: Path, nonce: str) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+        """(fixture, forward, run): the incumbent before #2216, with production's catalog drift and applied order."""
+        fixture = self._fixture(root / nonce, candidate_nonce=nonce, partial_incumbent=True)
+        self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
+        self._history_sql(fixture, 'DROP TABLE "ClanNotifyConfig";' + bootstrap.LEGACY_NOTIFY + 'ALTER TABLE "HomeAwaySyncAlertDelivery" DROP CONSTRAINT "HomeAwaySyncAlertDelivery_alertScheduleId_fkey"; DROP INDEX "DuskLedgerSourceEvent_createdAt_idx";')
+        names = [row.split("|")[2] for row in self._history_sql(fixture, self.APPLIED_ROWS).splitlines()]
+        self.assertNotEqual(names, sorted(names), "the fixture must apply history in a different order than the inventory")
+        self.assertEqual(sorted(names), [item["name"] for item in migrations.migration_inventory(Path(fixture["legacy_runtime"]))])
+        forward = self._signed_forward(fixture, f"integration-{nonce}", migration=True)
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        return fixture, forward, {"operation_id": forward["operation_id"], "retry_key": forward["retry_key"], "port": port, "envelope": forward["envelope"]}
+
+    def _interrupt_migration(self, fixture: dict[str, object], run: dict[str, object], *, mode: str, table: str, kill: str) -> None:
+        """Hold a lock the target migration needs, then kill the real migrator container or the whole wrapper."""
+        application = f"cc-partial-lock-{secrets.token_hex(4)}"
+        database = urlsplit(Path(fixture["runtime_env"]).read_text(encoding="utf-8").split("=", 1)[1].strip()).path.lstrip("/")
+        waiting = f"""SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = '{table}' AND NOT l.granted"""
+
+        def wait_for(statement: str, expected: str, seconds: int, process: subprocess.Popen[str] | None = None) -> None:
+            deadline = time.monotonic() + seconds
+            while (observed := self._history_sql(fixture, statement).strip()) != expected:
+                if process is not None and process.poll() is not None:
+                    self.fail(f"wrapper exited before the {table} boundary: {_sanitized_wrapper_diagnostic(*process.communicate(timeout=30))}")
+                self.assertLess(time.monotonic(), deadline, f"{table} boundary not reached: {observed!r} != {expected!r}")
+                time.sleep(0.5)
+
+        lock = subprocess.run(["docker", "exec", "-d", "-e", "PGPASSWORD=artifact-test-password", os.environ["CC_RUNTIME_ARTIFACT_POSTGRES"], "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", database, "-v", "ON_ERROR_STOP=1", "-c", f"SET application_name = '{application}'; BEGIN; LOCK TABLE \"{table}\" IN ROW EXCLUSIVE MODE; SELECT pg_sleep(900);"], capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(lock.returncode, 0, lock.stderr)
+        process: subprocess.Popen[str] | None = None
+        try:
+            wait_for(f"SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation JOIN pg_stat_activity a ON a.pid = l.pid WHERE c.relname = '{table}' AND l.granted AND a.application_name = '{application}' AND l.mode = 'RowExclusiveLock'", "1", 30)
+            process = self._run_production_wrapper(fixture, mode=mode, wait=False, **run)
+            assert isinstance(process, subprocess.Popen)
+            wait_for(waiting, "1", 240, process)
+            if kill == "migrator":
+                migrator = subprocess.run(["docker", "container", "ls", "-q", "--no-trunc", "--filter", f"label=com.clashcookies.migration-operation={run['operation_id']}", "--filter", "label=com.clashcookies.migration-purpose=mutating"], capture_output=True, text=True, check=True, timeout=30).stdout.split()
+                self.assertEqual(len(migrator), 1)
+                subprocess.run(["docker", "kill", migrator[0]], capture_output=True, check=True, timeout=30)
+            else:
+                family = [process.pid]
+                for parent in family:
+                    family.extend(int(pid) for pid in subprocess.run(["ps", "-o", "pid=", "--ppid", str(parent)], capture_output=True, text=True, check=False, timeout=10).stdout.split())
+                for pid in family:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            # A killed client leaves its server session waiting, and that session
+            # would still apply the migration once the lock clears. End it first.
+            self._history_sql(fixture, f"SELECT pg_terminate_backend(l.pid) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = '{table}' AND NOT l.granted")
+            wait_for(waiting, "0", 30)
+            stdout, stderr = process.communicate(timeout=120)
+            self.assertNotEqual(process.returncode, 0, _sanitized_wrapper_diagnostic(stdout, stderr))
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.communicate(timeout=30)
+            self._history_sql(fixture, f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{application}'")
+
+    def _assert_partial_history(self, fixture: dict[str, object], forward: dict[str, object], applied: list[str], unfinished: list[str]) -> None:
+        incumbent = {item["name"] for item in migrations.migration_inventory(Path(fixture["legacy_runtime"]))}
+        rows = self._history_sql(fixture, 'SELECT migration_name, finished_at IS NOT NULL FROM "_prisma_migrations" WHERE rolled_back_at IS NULL ORDER BY migration_name').split()
+        self.assertEqual({row.split("|")[0] for row in rows if row.endswith("|t")}, incumbent | set(applied))
+        self.assertEqual([row.split("|")[0] for row in rows if row.endswith("|f")], unfinished)
+        state = forward["tx"].store.load()
+        self.assertIsNone(state["active_release"])
+        self.assertEqual(lifecycle.DockerClient().container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30), [])
+
+    def _assert_recovery_refused(self, fixture: dict[str, object], forward: dict[str, object], label: str, expected: str, **kwargs: object) -> None:
+        """A refusal leaves history, both replay journals, pointers and recovery authority unchanged."""
+        def observed() -> tuple[object, ...]:
+            snapshot = self._durable_snapshot(fixture)
+            state = forward["tx"].store.load()
+            operation = state["activation_operations"][forward["operation_id"]]
+            return ({path: digest for path, digest in snapshot["files"].items() if not path.endswith("retention-state.json")}, snapshot["history"], state["active_release"], state["previous_known_good_release"], state["pointer_generation"], operation["authorization_record_sha256"], operation["rollback_authorization_record_sha256"])
+
+        before = observed()
+        refused = self._run_production_wrapper(fixture, **kwargs)
+        self.assertNotEqual(refused.returncode, 0, f"{label}: {refused.stdout}")
+        self.assertIn(expected, refused.stderr, label)
+        self.assertEqual(observed(), before, label)
+        self.assertEqual(forward["tx"].store.load()["activation_operations"][forward["operation_id"]]["phase"], "recovery-required", label)
+        print(f"partial-history-evidence: refused: {label}", flush=True)
+
+    def _resolve_rolled_back(self, fixture: dict[str, object], migration: str) -> None:
+        """The operator's supported Prisma resolution, from the candidate's own retained runtime."""
+        root = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
+        command, _ = migrations.docker_command_runner(docker_run=lifecycle.DockerClient().run, image=fixture["identity"].image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"resolve-{fixture['identity_digest'][:12]}")
+        resolved = command(["migrate", "resolve", "--rolled-back", migration, "--schema", "prisma/schema.prisma"], None, root, 120)
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+
+    def _assert_partial_history_recovered(self, fixture: dict[str, object], forward: dict[str, object], run: dict[str, object], applied_before: list[str], notify_before: str) -> None:
+        reconciled = self._run_production_wrapper(fixture, mode="reconcile", **run)
+        self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
+        candidate_root = Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"
+        inventory = migrations.migration_inventory(candidate_root)
+        applied = self._history_sql(fixture, self.APPLIED_ROWS).splitlines()
+        self.assertEqual(applied[:len(applied_before)], applied_before, "already-applied history changed")
+        self.assertEqual([row.split("|")[2] for row in applied[len(applied_before):]], [item["name"] for item in inventory[len(applied_before):]])
+        self.assertEqual({row.split("|")[2]: row.split("|")[1] for row in applied}, {item["name"]: item["sha256"] for item in inventory})
+        self.assertEqual(self._history_sql(fixture, bootstrap.STORED), notify_before)
+        self.assertEqual(self._history_sql(fixture, """SELECT count(*) FROM information_schema.columns WHERE table_name = 'Roster' AND column_name = 'maximumWeight'""").strip(), "1")
+        self.assertEqual(self._history_sql(fixture, """SELECT count(*) FROM pg_constraint WHERE conname = 'HomeAwaySyncAlertDelivery_alertScheduleId_fkey'""").strip(), "1")
+
+        state = forward["tx"].store.load()
+        operation = state["activation_operations"][forward["operation_id"]]
+        self.assertEqual((operation["phase"], operation["migration"]["outcome"]), ("successful-activation", "applied"))
+        self.assertEqual(state["active_release"], fixture["identity_digest"])
+        self.assertIsNone(operation["rollback_authorization_record_sha256"])
+        [container] = lifecycle.DockerClient().container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30)
+        # Both runtimes stay retained, so later operations can still authenticate them.
+        self.assertTrue((Path(fixture["publication"]) / f"release-{fixture['identity_digest']}").is_dir())
+        self.assertEqual(preparation._integrity(Path(fixture["legacy_runtime"]), maximum_bytes=preparation.MAX_LEGACY_BYTES, maximum_entries=preparation.MAX_LEGACY_ENTRIES), fixture["legacy_integrity"])
+
+        repeated = self._run_production_wrapper(fixture, mode="reconcile", **run)
+        self.assertNotEqual(repeated.returncode, 0)
+        self.assertIn("not at a resumable lifecycle phase", repeated.stderr)
+        after = forward["tx"].store.load()
+        self.assertEqual((after["pointer_generation"], after["active_release"]), (state["pointer_generation"], state["active_release"]))
+        self.assertEqual(lifecycle.DockerClient().container_ids(name=str(fixture["lifecycle_container_name"]), timeout=30), [container])
+        self.assertEqual(self._history_sql(fixture, self.APPLIED_ROWS).splitlines(), applied)
+        replayed = self._run_production_wrapper(fixture, mode="activate", **{**run, "operation_id": f"{run['operation_id']}-replay"})
+        self.assertNotEqual(replayed.returncode, 0)
+        self.assertIn("authorization replay detected", replayed.stderr)
+        self.assertNotIn(f"{run['operation_id']}-replay", forward["tx"].store.load()["activation_operations"])
+        print("partial-history-evidence: recovered by the same authorized operation; completed operation and replay refused", flush=True)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux partial migration recovery integration")
+    def test_real_public_lifecycle_partial_history_after_normalization_recovers(self) -> None:
+        """The wrapper dies inside the repair migration, then its recovery is itself interrupted one migration later."""
+        with TemporaryDirectory() as directory_name:
+            fixture, forward, run = self._partial_history_scenario(Path(directory_name), "partial-repair")
+            try:
+                notify = self._history_sql(fixture, bootstrap.UTC_MILLISECONDS)
+                self._interrupt_migration(fixture, run, mode="activate", table="HomeAwaySyncAlertDelivery", kill="wrapper")
+                self._assert_partial_history(fixture, forward, [NORMALIZE], [REPAIR])
+                self.assertEqual(forward["tx"].store.load()["activation_operations"][forward["operation_id"]]["phase"], "incumbent-stop-observed")
+                self._assert_recovery_refused(fixture, forward, "resume with an unfinished migration", "unfinished migration", mode="reconcile", **run)
+                self._resolve_rolled_back(fixture, REPAIR)
+                self._assert_partial_history(fixture, forward, [NORMALIZE], [])
+
+                expected = "not the complete authenticated incumbent"
+                checksum = self._history_sql(fixture, f"SELECT checksum FROM \"_prisma_migrations\" WHERE migration_name = '{NORMALIZE}'").strip()
+                self._history_sql(fixture, f"UPDATE \"_prisma_migrations\" SET checksum = repeat('0', 64) WHERE migration_name = '{NORMALIZE}'")
+                self._assert_recovery_refused(fixture, forward, "wrong checksum", expected, mode="reconcile", **run)
+                self._history_sql(fixture, f"UPDATE \"_prisma_migrations\" SET checksum = '{checksum}', migration_name = '20261223005001_unknown' WHERE migration_name = '{NORMALIZE}'")
+                self._assert_recovery_refused(fixture, forward, "unknown migration", expected, mode="reconcile", **run)
+                self._history_sql(fixture, f"UPDATE \"_prisma_migrations\" SET migration_name = '{NORMALIZE}' WHERE migration_name = '20261223005001_unknown'")
+
+                self._interrupt_migration(fixture, run, mode="reconcile", table="Roster", kill="migrator")
+                self._assert_partial_history(fixture, forward, [NORMALIZE, REPAIR], [ROSTER_WEIGHT])
+                self._assert_recovery_refused(fixture, forward, "second interruption left an unfinished migration", "unfinished migration", mode="reconcile", **run)
+                self._resolve_rolled_back(fixture, ROSTER_WEIGHT)
+                applied = self._history_sql(fixture, self.APPLIED_ROWS).splitlines()
+                self._assert_partial_history_recovered(fixture, forward, run, applied, notify)
+            finally:
+                self._remove_runtime_containers(fixture)
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux partial migration recovery integration")
+    def test_real_public_lifecycle_partial_history_after_schema_repair_recovers(self) -> None:
+        """The migrator dies in the last migration; signed rollback stays refused and forward recovery completes."""
+        with TemporaryDirectory() as directory_name:
+            fixture, forward, run = self._partial_history_scenario(Path(directory_name), "partial-roster")
+            try:
+                notify = self._history_sql(fixture, bootstrap.UTC_MILLISECONDS)
+                self._interrupt_migration(fixture, run, mode="activate", table="Roster", kill="migrator")
+                self._assert_partial_history(fixture, forward, [NORMALIZE, REPAIR], [ROSTER_WEIGHT])
+                self.assertEqual(forward["tx"].store.load()["activation_operations"][forward["operation_id"]]["phase"], "recovery-required")
+                self._assert_recovery_refused(fixture, forward, "resume with an unfinished migration", "unfinished migration", mode="reconcile", **run)
+                self._resolve_rolled_back(fixture, ROSTER_WEIGHT)
+                applied = self._history_sql(fixture, self.APPLIED_ROWS).splitlines()
+
+                envelope, recovery_id = self._signed_recovery(fixture, forward, "compensation")
+                self._assert_recovery_refused(fixture, forward, "signed rollback from partial history", "not compatible with the actual migrated database state", mode="rollback", **{**run, "retry_key": recovery_id, "envelope": envelope})
+
+                expected = "not the complete authenticated incumbent"
+                last_incumbent = migrations.migration_inventory(Path(fixture["legacy_runtime"]))[-1]["name"]
+                for label, missing in (("gap before an applied migration", NORMALIZE), ("missing incumbent migration", last_incumbent)):
+                    self._history_sql(fixture, f"UPDATE \"_prisma_migrations\" SET rolled_back_at = now() WHERE migration_name = '{missing}'")
+                    self._assert_recovery_refused(fixture, forward, label, expected, mode="reconcile", **run)
+                    self._history_sql(fixture, f"UPDATE \"_prisma_migrations\" SET rolled_back_at = NULL WHERE migration_name = '{missing}'")
+                self.assertEqual(self._history_sql(fixture, self.APPLIED_ROWS).splitlines(), applied)
+                self._assert_partial_history_recovered(fixture, forward, run, applied, notify)
+            finally:
+                self._remove_runtime_containers(fixture)
 
     @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1", "mandatory Linux coordinator integration")
     def test_real_coordinator_three_successive_activations_and_subsequent_rollback(self) -> None:
