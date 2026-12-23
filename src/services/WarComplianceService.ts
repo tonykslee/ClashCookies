@@ -1,5 +1,8 @@
-import { prisma } from "../prisma";
 import * as PlayerLinkService from "./PlayerLinkService";
+import {
+  PrismaWarComplianceEvidenceReader,
+  type WarComplianceEvidenceReader,
+} from "./WarComplianceEvidenceReader";
 import {
   type FwaLoseStyle,
   type MatchType,
@@ -102,12 +105,6 @@ export type WarComplianceEvaluation = {
   };
 };
 
-type WarSeedRow = {
-  warStartTime: Date;
-  warId: number;
-  warEndTime: Date | null;
-};
-
 type ComplianceContext = {
   guildId: string | null;
   useConfiguredFwaWinGate: boolean;
@@ -145,35 +142,6 @@ type ParsedWarLookupPayload = {
 
 const LEGACY_UNCONFIGURED_FWA_WIN_MIN_CLAN_STARS = 100;
 const LEGACY_UNCONFIGURED_FWA_WIN_OPEN_HOURS_LEFT = 12;
-
-/** Purpose: produce a reusable clan-tag OR filter that supports stored with/without `#`. */
-function buildClanTagWhere(tagInput: string): {
-  OR: Array<{ clanTag: string }>;
-} {
-  const normalized = normalizeTag(tagInput);
-  const bare = normalizeTagBare(tagInput);
-  if (!bare) {
-    return { OR: [{ clanTag: normalized }] };
-  }
-  if (normalized === bare) {
-    return { OR: [{ clanTag: normalized }] };
-  }
-  return { OR: [{ clanTag: normalized }, { clanTag: bare }] };
-}
-
-/** Purpose: produce a reusable tracked-clan tag OR filter that supports stored with/without `#`. */
-function buildTrackedClanTagWhere(tagInput: string): {
-  OR: Array<{ tag: { equals: string; mode: "insensitive" } }>;
-} {
-  const normalized = normalizeTag(tagInput);
-  const bare = normalizeTagBare(tagInput);
-  const values = normalized === bare ? [normalized] : [normalized, bare];
-  return {
-    OR: values.map((value) => ({
-      tag: { equals: value, mode: "insensitive" },
-    })),
-  };
-}
 
 /** Purpose: build a stable participant label from known name/tag fields. */
 function getParticipantLabel(input: {
@@ -779,95 +747,24 @@ function hasInsufficientData(context: ComplianceContext): boolean {
   return false;
 }
 
-/** Purpose: resolve lose-style configuration for a tracked clan with safe fallback. */
-async function getLoseStyleForClan(
-  clanTagInput: string,
-): Promise<FwaLoseStyle> {
-  const clanTag = normalizeTag(clanTagInput);
-  if (!clanTag) return "TRIPLE_TOP_30";
-  const row = await prisma.trackedClan.findFirst({
-    where: buildTrackedClanTagWhere(clanTag),
-    select: { loseStyle: true },
-  });
-  const loseStyle = String(row?.loseStyle ?? "").toUpperCase();
-  if (loseStyle === "TRADITIONAL" || loseStyle === "TRIPLE_TOP_30") {
-    return loseStyle;
-  }
-  return "TRIPLE_TOP_30";
-}
-
-/** Purpose: resolve ended-war seed row using explicit or latest war selection rules. */
-async function getWarSeed(input: {
-  clanTag: string;
-  preferredWarStartTime?: Date | null;
-  warId?: number | null;
-}): Promise<WarSeedRow | null> {
-  const clanTagWhere = buildClanTagWhere(input.clanTag);
-  if (input.preferredWarStartTime instanceof Date) {
-    const row = await prisma.warAttacks.findFirst({
-      where: {
-        ...clanTagWhere,
-        warStartTime: input.preferredWarStartTime,
-        warEndTime: { not: null },
-        attackOrder: 0,
-      },
-      orderBy: [{ warStartTime: "desc" }],
-      select: { warStartTime: true, warId: true, warEndTime: true },
-    });
-    if (!row) return null;
-    return {
-      warStartTime: row.warStartTime,
-      warId: Number.isFinite(Number(row.warId))
-        ? Math.trunc(Number(row.warId))
-        : 0,
-      warEndTime: row.warEndTime ?? null,
-    };
-  }
-  if (
-    input.warId !== null &&
-    input.warId !== undefined &&
-    Number.isFinite(input.warId)
-  ) {
-    const row = await prisma.warAttacks.findFirst({
-      where: {
-        ...clanTagWhere,
-        warId: Math.trunc(input.warId),
-        warEndTime: { not: null },
-        attackOrder: 0,
-      },
-      orderBy: [{ warStartTime: "desc" }],
-      select: { warStartTime: true, warId: true, warEndTime: true },
-    });
-    if (!row) return null;
-    return {
-      warStartTime: row.warStartTime,
-      warId: Number.isFinite(Number(row.warId))
-        ? Math.trunc(Number(row.warId))
-        : 0,
-      warEndTime: row.warEndTime ?? null,
-    };
-  }
-  const row = await prisma.warAttacks.findFirst({
-    where: {
-      ...clanTagWhere,
-      warEndTime: { not: null },
-      attackOrder: 0,
-    },
-    orderBy: [{ warStartTime: "desc" }],
-    select: { warStartTime: true, warId: true, warEndTime: true },
-  });
-  if (!row) return null;
-  return {
-    warStartTime: row.warStartTime,
-    warId: Number.isFinite(Number(row.warId))
-      ? Math.trunc(Number(row.warId))
-      : 0,
-    warEndTime: row.warEndTime ?? null,
-  };
-}
-
 /** Purpose: centralize DB-backed compliance evaluation shared by events and user commands. */
 export class WarComplianceService {
+  constructor(
+    private readonly evidence: WarComplianceEvidenceReader = new PrismaWarComplianceEvidenceReader(),
+  ) {}
+
+  /** Purpose: resolve the tracked clan's lose style with a safe fallback. */
+  private async getLoseStyle(clanTagInput: string): Promise<FwaLoseStyle> {
+    const clanTag = normalizeTag(clanTagInput);
+    if (!clanTag) return "TRIPLE_TOP_30";
+    const stored = await this.evidence.findLoseStyle(clanTag);
+    const loseStyle = String(stored ?? "").toUpperCase();
+    if (loseStyle === "TRADITIONAL" || loseStyle === "TRIPLE_TOP_30") {
+      return loseStyle;
+    }
+    return "TRIPLE_TOP_30";
+  }
+
   /** Purpose: resolve compliance snapshot names for a clan+war context without extra command logic. */
   async getComplianceSnapshot(input: {
     clanTag: string;
@@ -1021,7 +918,7 @@ export class WarComplianceService {
     });
 
     if (context.matchType !== "FWA") {
-      const loseStyle = await getLoseStyleForClan(context.clanTag);
+      const loseStyle = await this.getLoseStyle(context.clanTag);
       const report: WarComplianceReport = {
         clanTag: context.clanTag,
         clanName: context.clanName,
@@ -1119,50 +1016,13 @@ export class WarComplianceService {
       return null;
     }
 
-    const warSeed = await getWarSeed({
+    const endedWar = await this.evidence.loadEndedWar({
       clanTag,
       preferredWarStartTime: input.preferredWarStartTime ?? null,
       warId: input.warId ?? null,
     });
-    if (!warSeed) return null;
-    const clanTagWhere = buildClanTagWhere(clanTag);
-    const participants = await prisma.warAttacks.findMany({
-      where: {
-        ...clanTagWhere,
-        warStartTime: warSeed.warStartTime,
-        attackOrder: 0,
-      },
-      select: {
-        playerName: true,
-        playerTag: true,
-        attacksUsed: true,
-        playerPosition: true,
-      },
-      orderBy: [{ playerPosition: "asc" }, { playerName: "asc" }],
-    });
-    const attacks = await prisma.warAttacks.findMany({
-      where: {
-        ...clanTagWhere,
-        warStartTime: warSeed.warStartTime,
-        attackOrder: { gt: 0 },
-      },
-      select: {
-        playerTag: true,
-        playerName: true,
-        playerPosition: true,
-        defenderPosition: true,
-        stars: true,
-        trueStars: true,
-        attackSeenAt: true,
-        warEndTime: true,
-        attackOrder: true,
-      },
-      orderBy: [
-        { attackSeenAt: "asc" },
-        { attackOrder: "asc" },
-        { playerTag: "asc" },
-      ],
-    });
+    if (!endedWar) return null;
+    const { war, participants, attacks } = endedWar;
 
     const context: ComplianceContext = {
       guildId: null,
@@ -1170,15 +1030,15 @@ export class WarComplianceService {
       clanTag,
       clanName: clanTag,
       opponentName: null,
-      warId: Number.isFinite(Number(warSeed.warId))
-        ? Math.trunc(Number(warSeed.warId))
-        : null,
-      warStartTime: warSeed.warStartTime,
-      warEndTime: warSeed.warEndTime,
+      warId: Number.isFinite(Number(war.warId))
+        ? Math.trunc(Number(war.warId))
+        : 0,
+      warStartTime: war.warStartTime,
+      warEndTime: war.warEndTime ?? null,
       matchType: normalizeMatchType(input.matchType),
       expectedOutcome: normalizeOutcome(input.expectedOutcome),
-      participants: participants as WarComplianceParticipant[],
-      attacks: attacks as WarComplianceAttack[],
+      participants,
+      attacks,
       source: "war_attacks",
       warResolutionSource: "current_war",
     };
@@ -1193,90 +1053,13 @@ export class WarComplianceService {
     clanTag: string;
     warId: number;
   }): Promise<ComplianceContext | null> {
-    const clanTagWhere = buildClanTagWhere(input.clanTag);
-    const stateWhere = {
-      OR: [
-        //
-        { state: { equals: "preparation", mode: "insensitive" as const } },
-        { state: { equals: "inWar", mode: "insensitive" as const } },
-      ],
-    };
-    const current = await prisma.currentWar.findFirst({
-      where: {
-        guildId: input.guildId,
-        warId: input.warId,
-        AND: [clanTagWhere, stateWhere],
-      },
-      orderBy: [{ updatedAt: "desc" }],
-      select: {
-        warId: true,
-        startTime: true,
-        endTime: true,
-        matchType: true,
-        outcome: true,
-        clanName: true,
-        opponentName: true,
-      },
+    const activeWar = await this.evidence.loadActiveWar({
+      guildId: input.guildId,
+      clanTag: input.clanTag,
+      warId: input.warId,
     });
-    if (!current) return null;
-
-    const resolvedWarId =
-      current.warId !== null &&
-      current.warId !== undefined &&
-      Number.isFinite(Number(current.warId))
-        ? Math.trunc(Number(current.warId))
-        : null;
-    if (
-      resolvedWarId === null ||
-      resolvedWarId !== Math.trunc(Number(input.warId))
-    ) {
-      return null;
-    }
-
-    const warAttacksWhere: Record<string, unknown> = {
-      ...clanTagWhere,
-      warId: resolvedWarId,
-    };
-
-    const [participants, attacks] = await Promise.all([
-      prisma.warAttacks.findMany({
-        where: {
-          ...(warAttacksWhere as any),
-          attackOrder: 0,
-        },
-        select: {
-          playerName: true,
-          playerTag: true,
-          attacksUsed: true,
-          playerPosition: true,
-          warStartTime: true,
-        },
-        orderBy: [{ playerPosition: "asc" }, { playerName: "asc" }],
-      }),
-      prisma.warAttacks.findMany({
-        where: {
-          ...(warAttacksWhere as any),
-          attackOrder: { gt: 0 },
-        },
-        select: {
-          playerTag: true,
-          playerName: true,
-          playerPosition: true,
-          defenderPosition: true,
-          stars: true,
-          trueStars: true,
-          attackSeenAt: true,
-          warEndTime: true,
-          attackOrder: true,
-          warStartTime: true,
-        },
-        orderBy: [
-          { attackSeenAt: "asc" },
-          { attackOrder: "asc" },
-          { playerTag: "asc" },
-        ],
-      }),
-    ]);
+    if (!activeWar) return null;
+    const { current, resolvedWarId, participants, attacks } = activeWar;
 
     const warStartTime =
       (current.startTime instanceof Date ? current.startTime : null) ??
@@ -1303,8 +1086,8 @@ export class WarComplianceService {
       warEndTime,
       matchType: normalizeMatchType(current.matchType as string | null),
       expectedOutcome: normalizeOutcome(current.outcome),
-      participants: participants as WarComplianceParticipant[],
-      attacks: attacks as WarComplianceAttack[],
+      participants,
+      attacks,
       source: "war_attacks",
       warResolutionSource: "current_war",
     };
@@ -1316,46 +1099,13 @@ export class WarComplianceService {
     clanTag: string;
     warId: number;
   }): Promise<ComplianceContext | null> {
-    const clanTagWhere = buildClanTagWhere(input.clanTag);
-    const historyRow = await prisma.clanWarHistory.findFirst({
-      where: {
-        ...clanTagWhere,
-        warId: Math.trunc(input.warId),
-      },
-      select: {
-        warId: true,
-        warStartTime: true,
-        warEndTime: true,
-        matchType: true,
-        expectedOutcome: true,
-        actualOutcome: true,
-        clanName: true,
-        opponentName: true,
-      },
+    const archived = await this.evidence.loadArchivedWar({
+      guildId: input.guildId,
+      clanTag: input.clanTag,
+      warId: input.warId,
     });
-    if (!historyRow) return null;
-
-    const [lookupRow, participationRows] = await Promise.all([
-      prisma.warLookup.findUnique({
-        where: { warId: String(historyRow.warId) },
-        select: { payload: true, result: true, endTime: true },
-      }),
-      prisma.clanWarParticipation.findMany({
-        where: {
-          guildId: input.guildId,
-          warId: String(historyRow.warId),
-          ...clanTagWhere,
-        },
-        select: {
-          playerTag: true,
-          playerName: true,
-          playerPosition: true,
-          attacksUsed: true,
-          firstAttackAt: true,
-        },
-        orderBy: [{ playerName: "asc" }],
-      }),
-    ]);
+    if (!archived) return null;
+    const { historyRow, lookupRow, participationRows } = archived;
 
     const parsedLookup = parseWarLookupPayload(lookupRow?.payload ?? null);
     const firstAttackAtByPlayerTag = new Map<string, Date>();
@@ -1977,10 +1727,7 @@ export class WarComplianceService {
   private async resolveEffectiveFwaWinGateConfig(
     context: ComplianceContext,
   ): Promise<WarComplianceWinGateConfig | null> {
-    const normalizedClanTag = normalizeTag(context.clanTag);
-    const clanTagWithHash = normalizedClanTag || "";
-    const clanTagBare = normalizedClanTag.replace(/^#/, "");
-    const loseStyle = await getLoseStyleForClan(context.clanTag);
+    const loseStyle = await this.getLoseStyle(context.clanTag);
     const isTraditionalLoss =
       context.matchType === "FWA" &&
       context.expectedOutcome === "LOSE" &&
@@ -2017,43 +1764,12 @@ export class WarComplianceService {
       : { outcome: "LOSE" as const, loseStyle: "TRADITIONAL" as const };
 
     try {
-      const [customPlan, defaultPlan] = await Promise.all([
-        prisma.clanWarPlan.findFirst({
-          where: {
-            guildId: context.guildId,
-            scope: "CUSTOM",
-            OR: [
-              { clanTag: { equals: clanTagWithHash, mode: "insensitive" } },
-              { clanTag: { equals: clanTagBare, mode: "insensitive" } },
-            ],
-            matchType: "FWA",
-            outcome: planQuery.outcome,
-            loseStyle: planQuery.loseStyle,
-          },
-          select: {
-            nonMirrorTripleMinClanStars: true,
-            allBasesOpenHoursLeft: true,
-            traditionalRequireMirrorAfterOpen: true,
-            winRequireMirrorAfterOpen: true,
-          },
-        }),
-        prisma.clanWarPlan.findFirst({
-          where: {
-            guildId: context.guildId,
-            scope: "DEFAULT",
-            clanTag: "",
-            matchType: "FWA",
-            outcome: planQuery.outcome,
-            loseStyle: planQuery.loseStyle,
-          },
-          select: {
-            nonMirrorTripleMinClanStars: true,
-            allBasesOpenHoursLeft: true,
-            traditionalRequireMirrorAfterOpen: true,
-            winRequireMirrorAfterOpen: true,
-          },
-        }),
-      ]);
+      const { customPlan, defaultPlan } = await this.evidence.loadWarPlans({
+        guildId: context.guildId,
+        clanTag: context.clanTag,
+        outcome: planQuery.outcome,
+        loseStyle: planQuery.loseStyle,
+      });
 
       const resolved =
         resolveWarPlanComplianceConfigForPlan({
@@ -2116,7 +1832,7 @@ export class WarComplianceService {
   private async buildReportFromContext(
     context: ComplianceContext,
   ): Promise<WarComplianceReport | null> {
-    const loseStyle = await getLoseStyleForClan(context.clanTag);
+    const loseStyle = await this.getLoseStyle(context.clanTag);
     const linkedGroups = await this.resolveLinkedComplianceGroups(context.participants);
     const fwaWinGateConfig =
       context.matchType === "FWA" && context.expectedOutcome !== null
