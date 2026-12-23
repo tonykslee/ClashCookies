@@ -12,6 +12,7 @@ These repository skills were copied from the pinned sources below. Preserve the 
 | `grill-me`, `grilling` | `skills/productivity/<name>/SKILL.md` |
 | `grill-with-docs`, `domain-modeling`, `to-spec`, `to-tickets`, `diagnosing-bugs`, `retro`, `codebase-design`, `prototype` | `skills/engineering/<name>/SKILL.md` |
 | `tdd`, `code-review` (already in this PR) | `skills/engineering/<name>/SKILL.md` |
+| `implement-spec` | `skills/engineering/implement-spec/SKILL.md` |
 
 The supporting upstream files referenced by `create-verification-skill`, `domain-modeling`, `codebase-design`, `prototype`, `tdd`, and `code-review` are kept beside their skill bodies.
 
@@ -34,4 +35,4 @@ The supporting upstream files referenced by `create-verification-skill`, `domain
 - P-Stack `show-me-your-work` is deferred because its upstream skill requires a new executable logging helper and committed trail workflow.
 - `prototype` is included from Pocock's standalone skill. P-Stack's similarly named item is only a poteto-mode playbook and is not copied.
 
-No external plugin install, scheduler, production repair, or new executable tooling is included.
+This update adds the pinned `implement-spec` skill and a focused local integration test-preservation check. It does not add an external plugin, scheduler or production repair.
