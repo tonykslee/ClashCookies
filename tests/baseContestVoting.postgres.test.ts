@@ -1061,6 +1061,37 @@ describe.skipIf(!databaseUrl)("base-contest final results on PostgreSQL", () => 
     expect(admin.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Published:"), components: [] }));
   });
 
+  it("says whether an export is final and which entries it leaves out", async () => {
+    ({ id: eventId, entries: ids } = await seedContest(GUILD, "Spring", 4));
+    await clientA.baseContestEntry.update({ where: { id: ids[1] }, data: { status: "PENDING", threadId: null, starterMessageId: null } });
+    await clientA.baseContestEntry.update({ where: { id: ids[2] }, data: { version: 2 } });
+    await clientA.baseContestEntry.update({ where: { id: ids[3] }, data: { status: "WITHDRAWN" } });
+    clock = new Date(SUBMIT_END.getTime() - 1);
+    const early = await results().exportEntries({ guildId: GUILD, contestName: "Spring", page: 1 });
+    expect(early).toMatchObject({
+      takenAt: clock,
+      submissionsLocked: false,
+      publishedSequences: [1, 3],
+      notExported: [{ sequence: 2, reason: "not posted" }, { sequence: 4, reason: "withdrawn" }],
+      outOfSync: [3],
+    });
+    expect(early.entries.map((entry) => entry.revision)).toEqual([1, 2]);
+    clock = SUBMIT_END;
+    expect((await results().exportEntries({ guildId: GUILD, contestName: "Spring", page: 1 })).submissionsLocked).toBe(true);
+  });
+
+  it("hands a published, eligible entry to the layout command and nothing earlier or disqualified", async () => {
+    const handoff = (sequence: number, guildId = GUILD) => results().featureHandoff({ guildId, sequence });
+    await expectCode(handoff(1), "RESULTS_NOT_PUBLISHED");
+    const shown = await ready();
+    await publish(shown.digest);
+    expect(await handoff(1)).toMatchObject({ entry: { sequence: 1, title: "Base 1", townHall: 14, layoutLink: "https://l" } });
+    await expectCode(handoff(99), "ENTRY_NOT_FOUND");
+    await expectCode(handoff(1, OTHER_GUILD), "EVENT_NOT_FOUND");
+    await clientA.baseContestEntry.updateMany({ where: { eventId, sequence: 1 }, data: { auditedErrorCount: 4 } });
+    await expectCode(handoff(1), "ENTRY_DISQUALIFIED");
+  });
+
   it("exports screenshots in bounded pages and reports missing or changed ones", async () => {
     const image = Buffer.from("real-png");
     const hash = createHash("sha256").update(new Uint8Array(image)).digest("hex");

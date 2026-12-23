@@ -52,7 +52,9 @@ export type BaseContestErrorCode =
   | "AUDIT_NOT_OPEN"
   | "AUDIT_INCOMPLETE"
   | "INVALID_AUDIT"
-  | "SELF_AUDIT";
+  | "SELF_AUDIT"
+  | "RESULTS_NOT_PUBLISHED"
+  | "ENTRY_DISQUALIFIED";
 
 /** Purpose: carry a user-presentable failure reason without leaking storage or Discord internals. */
 export class BaseContestError extends Error {
