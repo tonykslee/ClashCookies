@@ -71,6 +71,7 @@ import {
 
 describe("RaidDashboardService", () => {
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.clearAllMocks();
     prismaMock.$transaction.mockImplementation(async (work) => work(prismaMock));
     prismaMock.$executeRaw.mockResolvedValue(0);

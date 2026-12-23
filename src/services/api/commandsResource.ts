@@ -96,6 +96,9 @@ const AUDIENCE_BADGES: Record<ApiDefaultAudience, string> = {
   unknown: "Unverified",
 };
 
+/** Owner controls are not part of a public command directory. */
+const PRIVATE_COMMANDS = new Set(["release-notes"]);
+
 /** Defaults only: this reader never returns stored per-server role overrides. */
 const defaultPolicyReader = new CommandPermissionService({
   get: async () => null,
@@ -143,6 +146,7 @@ async function resolveDefaultAudience(
 
   const { defaultKind } = await defaultPolicyReader.getPermissionPolicy(targets);
   if (defaultKind === "legacy_restrictive") return "unknown";
+  if (defaultKind === "owner") return "unknown"; // Not represented in the public audience schema; this command is filtered below.
   if (defaultKind !== "everyone") return defaultKind;
 
   // /help and the permission policy keep separate lists. Never publish "everyone" when they disagree.
@@ -203,7 +207,7 @@ export async function buildCommandsResponse(
   commands: readonly Command[],
 ): Promise<CommandsResponse> {
   const categories = new Map<string, ApiCommandCategory>();
-  for (const command of [...commands].sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const command of [...commands].filter((entry) => !PRIVATE_COMMANDS.has(entry.name)).sort((a, b) => a.name.localeCompare(b.name))) {
     const leaves = listLeaves(command);
     const grouped = leaves[0]?.subcommand != null;
     const categoryName = grouped ? toCategoryName(command.name) : UNGROUPED_CATEGORY;

@@ -14,6 +14,18 @@ import type {
   TransferPreview,
 } from "../services/TransferHubService";
 
+/** A proposal or accepted swap of the viewing member. */
+export type TransferSwapView = Readonly<{
+  id: string;
+  status: string;
+  proposerDiscordUserId: string;
+  counterpartDiscordUserId: string;
+  legs: ReadonlyArray<{ playerTag: string; toClanTag: string }>;
+}>;
+
+/** Present only where swaps are open; without it the views stay preview-only. */
+export type TransferSwapContext = Readonly<{ discordUserId: string; swaps: readonly TransferSwapView[] }>;
+
 const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   ownership_unverified: "verify ownership with `/link verify`",
   not_in_scope_clan: "not in a transfer clan right now",
@@ -23,7 +35,13 @@ const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   recently_moved: "stay in this clan for two syncs first",
   unknown_weight: "current weight is unknown",
   clan_not_ready: "this clan needs 50 members with known weights",
+  swap_in_progress: "a swap already involves this account or clan",
+  recently_rewarded: "one rewarded swap per 30 days",
 };
+
+const SWAP_TERMS =
+  "A swap is a permanent Home move for both members. Both move within the next two syncs; each then gets 20 Duskits " +
+  "where rewards are on, and 10 more after staying 14 days.";
 
 const NO_COMMITMENT = "Preview only: nothing moves, nothing is reserved and no Duskits are awarded.";
 
@@ -62,7 +80,52 @@ function buttonRow(prefix: string, offersDisabled: boolean): ActionRowBuilder<Bu
   );
 }
 
-export function buildTransferPanelView(prefix: string, panel: TransferPanel): DuskTransferView {
+function swapMoves(panel: TransferPanel, swap: TransferSwapView): string {
+  const name = (playerTag: string) =>
+    safe(panel.accounts.find((account) => account.playerTag === playerTag)?.playerName ?? playerTag);
+  return swap.legs.map((leg) => `${name(leg.playerTag)} → ${clanName(panel, leg.toClanTag)}`).join(", ");
+}
+
+function swapLine(panel: TransferPanel, swap: TransferSwapView, discordUserId: string): string {
+  const state =
+    swap.status === "ACCEPTED"
+      ? "Accepted — move before the second sync"
+      : swap.proposerDiscordUserId === discordUserId
+        ? "Waiting for the other member"
+        : "Waiting for you";
+  return `**${state}:** ${swapMoves(panel, swap)}`;
+}
+
+function swapRow(
+  prefix: string,
+  panel: TransferPanel,
+  context: TransferSwapContext,
+): ActionRowBuilder<StringSelectMenuBuilder> | null {
+  const options = context.swaps
+    .filter((swap) => swap.status === "PROPOSED")
+    .flatMap((swap) => {
+      const moves = swap.legs.map((leg) => `${leg.playerTag} → ${clanName(panel, leg.toClanTag)}`).join(", ");
+      const decline = { label: "Decline this swap", value: `decline:${swap.id}`, description: truncate(moves, 100) };
+      return swap.counterpartDiscordUserId === context.discordUserId
+        ? [{ label: "Accept this swap", value: `accept:${swap.id}`, description: truncate(moves, 100) }, decline]
+        : [{ ...decline, label: "Withdraw my proposal" }];
+    })
+    .slice(0, 25);
+  if (!options.length) return null;
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId(`${prefix}:xfer-swap`)
+      .setPlaceholder("Answer a proposed swap")
+      .addOptions(options),
+  );
+}
+
+export function buildTransferPanelView(
+  prefix: string,
+  panel: TransferPanel,
+  context?: TransferSwapContext,
+  notice?: string,
+): DuskTransferView {
   const optedIn = panel.accounts.filter((account) => account.optedIn);
   const embed = new EmbedBuilder()
     .setTitle("Clan transfers")
@@ -78,8 +141,13 @@ export function buildTransferPanelView(prefix: string, panel: TransferPanel): Du
       name: "How it works",
       value:
         "Choose the accounts you are willing to move and, optionally, where to. Opting in never moves you or commits you to anything. " +
-        NO_COMMITMENT,
+        (context ? SWAP_TERMS : NO_COMMITMENT),
     });
+  if (context?.swaps.length) {
+    const lines = context.swaps.map((swap) => swapLine(panel, swap, context.discordUserId)).join("\n");
+    embed.addFields({ name: "Your swaps", value: truncate(lines, 1024) });
+  }
+  if (notice) embed.addFields({ name: "Result", value: truncate(notice, 1024) });
   const components: Row[] = [];
   if (panel.accounts.length) {
     components.push(
@@ -118,6 +186,8 @@ export function buildTransferPanelView(prefix: string, panel: TransferPanel): Du
       ),
     );
   }
+  const answers = context ? swapRow(prefix, panel, context) : null;
+  if (answers) components.push(answers);
   components.push(buttonRow(prefix, optedIn.length === 0));
   return { embeds: [embed], components };
 }
@@ -142,7 +212,11 @@ function offerText(preview: TransferPreview, index: number): { name: string; val
   };
 }
 
-export function buildTransferOffersView(prefix: string, preview: TransferPreview): DuskTransferView {
+export function buildTransferOffersView(
+  prefix: string,
+  preview: TransferPreview,
+  canPropose = false,
+): DuskTransferView {
   const notReady = preview.clans.filter((clan) => !clan.ready).map((clan) => safe(clan.clanName));
   const summary =
     preview.status === "reference_unavailable"
@@ -154,9 +228,28 @@ export function buildTransferOffersView(prefix: string, preview: TransferPreview
     .setTitle("Clan transfer offers — preview")
     .setDescription(summary)
     .addFields(preview.offers.map((_, index) => offerText(preview, index)))
-    .setFooter({ text: truncate(`${NO_COMMITMENT} A real swap would be a permanent Home move.`, 2048) });
+    .setFooter({
+      text: truncate(canPropose ? SWAP_TERMS : `${NO_COMMITMENT} A real swap would be a permanent Home move.`, 2048),
+    });
   if (notReady.length) {
     embed.addFields({ name: "Clans not ready for scoring", value: truncate(notReady.join(", "), 1024) });
   }
-  return { embeds: [embed], components: [buttonRow(prefix, false)] };
+  const components: Row[] = [];
+  if (canPropose && preview.offers.length) {
+    components.push(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(`${prefix}:xfer-propose`)
+          .setPlaceholder("Propose a swap (permanent Home move)")
+          .addOptions(
+            preview.offers.map((offer, index) => ({
+              label: `Propose swap ${index + 1}`,
+              value: offer.moves.map((move) => move.playerTag).join("|"),
+            })),
+          ),
+      ),
+    );
+  }
+  components.push(buttonRow(prefix, false));
+  return { embeds: [embed], components };
 }

@@ -19,6 +19,7 @@ describe("RaidHitStatsService", () => {
   const now = new Date("2026-05-31T12:00:00.000Z");
 
   beforeEach(() => {
+    vi.stubEnv("GUILD_ID", "guild-1");
     vi.clearAllMocks();
     prismaMock.raidTrackedClan.findMany.mockResolvedValue([{ clanTag: "2QG2C08UP" }]);
     prismaMock.raidDistrictHitHistory.findMany.mockResolvedValue([]);

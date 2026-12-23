@@ -13,6 +13,7 @@ import {
   type HomeRosterMember,
   type HomeRosterService,
 } from "./HomeRosterService";
+import { listSwapPausedPlayerTags } from "./TransferSwapState";
 import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 
@@ -153,6 +154,8 @@ type HomeAwaySyncAlertDependencies = {
   homeRosterService?: Pick<HomeRosterService, "getClanHomeRoster">;
   random?: () => number;
   clock?: () => Date;
+  /** Accounts an accepted transfer swap is moving; they get no return-home reminder meanwhile. */
+  pausedPlayerTags?: (guildId: string, now: Date) => Promise<ReadonlySet<string>>;
 };
 
 type RecipientAccount = {
@@ -365,6 +368,7 @@ export class HomeAwaySyncAlertService {
   private readonly homeRosterReader: Pick<HomeRosterService, "getClanHomeRoster">;
   private readonly random: () => number;
   private readonly clock: () => Date;
+  private readonly pausedPlayerTags: NonNullable<HomeAwaySyncAlertDependencies["pausedPlayerTags"]>;
 
   /** Purpose: inject active Discord delivery, persistence, Home roster, and deterministic randomness dependencies. */
   constructor(
@@ -375,6 +379,7 @@ export class HomeAwaySyncAlertService {
     this.homeRosterReader = dependencies.homeRosterService ?? homeRosterService;
     this.random = dependencies.random ?? Math.random;
     this.clock = dependencies.clock ?? (() => new Date());
+    this.pausedPlayerTags = dependencies.pausedPlayerTags ?? ((guildId, now) => listSwapPausedPlayerTags(guildId, now));
   }
 
   /** Purpose: advance a deterministic cycle timestamp to the latest injected or wall-clock time. */
@@ -961,10 +966,12 @@ export class HomeAwaySyncAlertService {
     const rearmedAccounts = new Set(
       [...previouslyRemindedAccounts].filter((accountKey) => !suppressedAccounts.has(accountKey)),
     );
+    const paused = awayTags.length === 0 ? new Set<string>() : await this.pausedPlayerTags(schedule.guildId, now);
     const recipientAccounts = new Map<string, RecipientAccount[]>();
     let unlinked = 0;
     for (const entry of awayMembers) {
       const playerTag = normalizeId(entry.member.playerTag);
+      if (paused.has(playerTag)) continue;
       const discordUserId = linkedByTag.get(playerTag);
       if (!discordUserId) {
         unlinked += 1;
