@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CommandRole } from "../src/commands/CommandRole";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
 
@@ -6,8 +6,14 @@ const LEADER_ROLE = "111111111111111111";
 const FIRST_ROLE = "222222222222222222";
 const SECOND_ROLE = "333333333333333333";
 
+beforeEach(() => {
+  // These scenarios run in the configured server; other servers are covered by the PostgreSQL scope suite.
+  vi.stubEnv("GUILD_ID", "guild-1");
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function buildSettings(initial: Record<string, string> = {}) {
@@ -44,6 +50,7 @@ describe("additive command permission management", () => {
   it("offers fwa:mail:send in permission target autocomplete", async () => {
     const respond = vi.fn(async () => undefined);
     await CommandRole.autocomplete!({
+      guildId: "guild-1",
       options: {
         getFocused: vi.fn().mockReturnValue({ name: "command", value: "fwa:mail" }),
       },
@@ -479,6 +486,7 @@ describe("additive command permission management", () => {
 
   it("reports the effective access for a prefix family after @everyone is removed and a role is added", async () => {
     const GUILD = "100000000000000001"; // @everyone shares the guild id
+    vi.stubEnv("GUILD_ID", GUILD);
     const settings = buildSettings();
     const { SettingsService } = await import("../src/services/SettingsService");
     vi.spyOn(SettingsService.prototype, "get").mockImplementation(settings.get as any);

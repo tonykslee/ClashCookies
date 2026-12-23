@@ -13,10 +13,11 @@ import {
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
 import { safeReply } from "../helper/safeReply";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { CoCService } from "../services/CoCService";
 import {
-  COMMAND_PERMISSION_TARGETS,
   CommandPermissionService,
+  getPermissionTargetsForGuild,
   formatPermissionTargetLabel,
   MANAGE_COMMAND_ROLES_COMMAND,
   type PermissionRoleMutation,
@@ -25,8 +26,9 @@ const LIST_PAGE_SIZE = 8;
 const LIST_PREV_ID = "permission-list-prev";
 const LIST_NEXT_ID = "permission-list-next";
 
-function isPermissionTarget(value: string): value is (typeof COMMAND_PERMISSION_TARGETS)[number] {
-  return (COMMAND_PERMISSION_TARGETS as readonly string[]).includes(value);
+/** Purpose: whether the target may be managed from this server (see `getPermissionTargetsForGuild`). */
+function isPermissionTarget(value: string, guildId: string | null): boolean {
+  return (getPermissionTargetsForGuild(guildId) as readonly string[]).includes(value);
 }
 
 /** Purpose: explain one additive permission mutation to the command user. */
@@ -201,7 +203,7 @@ export const CommandRole: Command = {
 
     if (subcommand === "list") {
       const commandInput = interaction.options.getString("command", false);
-      if (commandInput && !isPermissionTarget(commandInput)) {
+      if (commandInput && !isPermissionTarget(commandInput, interaction.guildId)) {
         await safeReply(interaction, {
           ephemeral: true,
           content: "Unknown command target.",
@@ -219,14 +221,15 @@ export const CommandRole: Command = {
       }
 
       const allLines: string[] = [];
+      const permissionTargets = getPermissionTargetsForGuild(interaction.guildId);
       const fwaLeaderRoleId = await permissionService.getFwaLeaderRoleId(interaction.guildId);
-      if (!fwaLeaderRoleId) {
+      if (!fwaLeaderRoleId && permissionTargets.some((target) => target.startsWith("fwa:"))) {
         allLines.push(
           "Warning: `fwa-leader-role` is not set. Leader-default commands currently require Administrator. Use `/fwa leader-role`."
         );
         allLines.push("");
       }
-      for (const target of COMMAND_PERMISSION_TARGETS) {
+      for (const target of permissionTargets) {
         const summary = await permissionService.getPolicySummary(target, interaction.guildId);
         allLines.push(`- \`${formatPermissionTargetLabel(target)}\`: ${summary}`);
       }
@@ -258,8 +261,14 @@ export const CommandRole: Command = {
         time: 10 * 60 * 1000,
       });
 
+      // Pilot status or platform policy can change while the list is open; re-check before every response.
+      const stillAllowed = () => isCurrentAdditionalGuildCommandAllowed(interaction.guildId, MANAGE_COMMAND_ROLES_COMMAND);
       collector.on("collect", async (button: ButtonInteraction) => {
         try {
+          if (!stillAllowed()) {
+            collector.stop("guild_not_allowed");
+            return;
+          }
           if (button.user.id !== interaction.user.id) {
             await button.reply({
               content: "Only the command user can control this paginator.",
@@ -294,6 +303,7 @@ export const CommandRole: Command = {
       });
 
       collector.on("end", async () => {
+        if (!stillAllowed()) return;
         try {
           await interaction.editReply({ components: [] });
         } catch {
@@ -304,7 +314,7 @@ export const CommandRole: Command = {
     }
 
     const commandInput = interaction.options.getString("command", true);
-    if (!isPermissionTarget(commandInput)) {
+    if (!isPermissionTarget(commandInput, interaction.guildId)) {
       await safeReply(interaction, {
         ephemeral: true,
         content: "Unknown command target.",
@@ -381,7 +391,7 @@ export const CommandRole: Command = {
     }
 
     const query = String(focused.value ?? "").trim().toLowerCase();
-    const targets = [...COMMAND_PERMISSION_TARGETS];
+    const targets = [...getPermissionTargetsForGuild(interaction.guildId)];
     const starts = targets.filter((t) => t.toLowerCase().startsWith(query));
     const contains = targets.filter(
       (t) =>

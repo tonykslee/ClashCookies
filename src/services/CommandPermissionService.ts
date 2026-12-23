@@ -5,6 +5,7 @@ import {
   PermissionFlagsBits,
   StringSelectMenuInteraction,
 } from "discord.js";
+import { ADDITIONAL_GUILD_COMMAND_NAMES } from "./AdditionalGuildCommandRegistration";
 import { SettingsService } from "./SettingsService";
 
 export const MANAGE_COMMAND_ROLES_COMMAND = "permission";
@@ -281,6 +282,24 @@ function isOwnerOnlyTarget(target: string): boolean {
 
 export type CommandPermissionTarget =
   (typeof COMMAND_PERMISSION_TARGETS)[number];
+
+/**
+ * Purpose: the targets `/permission` may show or change in one server. The configured server
+ * (`GUILD_ID`) keeps every target. Any other server only sees targets of commands registered there,
+ * so its administrators cannot browse or pre-configure FWA, raid or other unreviewed commands, and the
+ * `!` families (answered only in the configured server) are never offered.
+ */
+export function getPermissionTargetsForGuild(
+  guildId: string | null | undefined,
+): readonly CommandPermissionTarget[] {
+  const primaryId = String(process.env.GUILD_ID ?? "").trim();
+  if (guildId && guildId === primaryId) return COMMAND_PERMISSION_TARGETS;
+  return COMMAND_PERMISSION_TARGETS.filter(
+    (target) =>
+      !isPrefixPermissionTarget(target) &&
+      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]),
+  );
+}
 
 type GuildInteraction =
   | ButtonInteraction
