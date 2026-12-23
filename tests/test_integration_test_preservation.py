@@ -1,23 +1,32 @@
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.check_integration_test_preservation import check, load_justifications, test_names as extract_test_names
+from scripts.check_integration_test_preservation import (
+    check,
+    load_justifications,
+    test_declarations as extract_test_declarations,
+)
 
 
 class IntegrationTestPreservationTests(unittest.TestCase):
-    def test_extracts_direct_parameterized_and_conditional_test_names(self):
-        """Cover test declaration forms used in the TypeScript and Python suites."""
-        self.assertEqual(
-            extract_test_names(
-                'it("direct case", () => {});\n'
-                'it.each([[1], [2]])("parameterized %s", () => {});\n'
-                'it.skipIf(false)("conditional case", () => {});\n'
-                'def test_python_case(self): pass\n'
-            ),
-            {"direct case", "parameterized %s", "conditional case", "test_python_case"},
+    def test_counts_direct_parameterized_python_and_skipped_declarations(self):
+        """Keep formats and active versus skipped states distinct in the multiset."""
+        declarations = extract_test_declarations(
+            'it("duplicate", () => {});\n'
+            'it("duplicate", () => {});\n'
+            'it.skip("disabled", () => {});\n'
+            'it.each([[1], [2]])("row %s", () => {});\n'
+            'it.skipIf(false)("conditional", () => {});\n'
+            'def test_python_case(self): pass\n'
         )
+        self.assertEqual(declarations[("direct", "duplicate", "active")], 2)
+        self.assertEqual(declarations[("direct", "disabled", "skipped")], 1)
+        self.assertEqual(declarations[("each", "row %s", "active")], 1)
+        self.assertEqual(declarations[("direct", "conditional", "conditional")], 1)
+        self.assertEqual(declarations[("python", "test_python_case", "active")], 1)
 
     def setUp(self):
         """Create a disposable Git history with one baseline test file."""
@@ -46,6 +55,13 @@ class IntegrationTestPreservationTests(unittest.TestCase):
         """Run a Git command against the scenario's disposable repository."""
         return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
 
+    def run_checker(self, *args):
+        """Run the preservation command-line interface against this fixture repository."""
+        checker = Path(__file__).resolve().parents[1] / "scripts/check_integration_test_preservation.py"
+        return subprocess.run(
+            [sys.executable, str(checker), *args], cwd=self.root, text=True, capture_output=True, check=False
+        )
+
     def test_detects_missing_case_from_source_head(self):
         """Reject an integration candidate that silently drops a source test."""
         self.write(
@@ -61,7 +77,7 @@ class IntegrationTestPreservationTests(unittest.TestCase):
         candidate = self.run_git("rev-parse", "HEAD")
 
         self.assertEqual(check(self.base, candidate, [source], set(), self.root), [
-            f"{source}: tests/slice.test.ts: drops stale confirmation"
+            f"{source}: tests/slice.test.ts: drops stale confirmation (1 declaration missing)"
         ])
 
     def test_accepts_missing_case_only_with_reviewed_justification(self):
@@ -112,7 +128,9 @@ class IntegrationTestPreservationTests(unittest.TestCase):
         first_source = self.run_git("rev-parse", "HEAD")
         self.write(
             "tests/slice.test.ts",
-            'test("keeps wallet scoped", () => {});\ntest("first slice", () => {});\ntest("dependent slice", () => {});\n',
+            'test("keeps wallet scoped", () => {});\n'
+            'test("first slice", () => {});\n'
+            'test("dependent slice", () => {});\n',
         )
         self.run_git("add", "tests/slice.test.ts")
         self.run_git("commit", "-qm", "dependent slice")
@@ -138,6 +156,88 @@ class IntegrationTestPreservationTests(unittest.TestCase):
         self.assertEqual(check(base, candidate, [source], set(), self.root), [
             f"{source}: tests/slice.test.ts: removed test old behavior needs justification"
         ])
+
+    def test_detects_loss_of_one_duplicate_named_declaration(self):
+        """Count declarations so one of two identically named source cases cannot vanish silently."""
+        self.write(
+            "tests/slice.test.ts",
+            'test("keeps wallet scoped", () => {});\n'
+            'test("duplicate case", () => {});\ntest("duplicate case", () => {});\n',
+        )
+        self.run_git("add", "tests/slice.test.ts")
+        self.run_git("commit", "-qm", "source duplicate cases")
+        source = self.run_git("rev-parse", "HEAD")
+        self.write(
+            "tests/slice.test.ts",
+            'test("keeps wallet scoped", () => {});\ntest("duplicate case", () => {});\n',
+        )
+        self.run_git("add", "tests/slice.test.ts")
+        self.run_git("commit", "-qm", "lose duplicate case")
+        candidate = self.run_git("rev-parse", "HEAD")
+
+        self.assertEqual(check(self.base, candidate, [source], set(), self.root), [
+            f"{source}: tests/slice.test.ts: duplicate case (1 declaration missing)"
+        ])
+        result = self.run_checker(
+            "--base", self.base, "--candidate", candidate, "--source", source
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("duplicate case (1 declaration missing)", result.stderr)
+
+    def test_detects_active_case_converted_to_direct_skip(self):
+        """Treat an active source test changed to it.skip as lost coverage."""
+        self.write(
+            "tests/slice.test.ts",
+            'test("keeps wallet scoped", () => {});\nit("active case", () => {});\n',
+        )
+        self.run_git("add", "tests/slice.test.ts")
+        self.run_git("commit", "-qm", "active source case")
+        source = self.run_git("rev-parse", "HEAD")
+        self.write(
+            "tests/slice.test.ts",
+            'test("keeps wallet scoped", () => {});\nit.skip("active case", () => {});\n',
+        )
+        self.run_git("add", "tests/slice.test.ts")
+        self.run_git("commit", "-qm", "skip source case")
+        candidate = self.run_git("rev-parse", "HEAD")
+
+        self.assertEqual(check(self.base, candidate, [source], set(), self.root), [
+            f"{source}: tests/slice.test.ts: active case (1 active declaration converted to skipped)"
+        ])
+
+    def test_preserves_conditional_skip_as_conditional_not_definitely_skipped(self):
+        """Do not infer that a skipIf condition evaluates to true on every platform."""
+        self.write(
+            "tests/slice.test.ts",
+            'test("keeps wallet scoped", () => {});\nit("active case", () => {});\n',
+        )
+        self.run_git("add", "tests/slice.test.ts")
+        self.run_git("commit", "-qm", "active source case")
+        source = self.run_git("rev-parse", "HEAD")
+        self.write(
+            "tests/slice.test.ts",
+            'test("keeps wallet scoped", () => {});\nit.skipIf(false)("active case", () => {});\n',
+        )
+        self.run_git("add", "tests/slice.test.ts")
+        self.run_git("commit", "-qm", "conditional case")
+        candidate = self.run_git("rev-parse", "HEAD")
+
+        self.assertEqual(check(self.base, candidate, [source], set(), self.root), [])
+
+    def test_rejects_invalid_candidate_even_when_source_has_no_test_changes(self):
+        """Validate refs before relying on the changed-test path list."""
+        with self.assertRaisesRegex(ValueError, "candidate ref does not resolve"):
+            check(self.base, "missing-candidate-ref", [self.base], set(), self.root)
+        result = self.run_checker(
+            "--base", self.base, "--candidate", "missing-candidate-ref", "--source", self.base
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("candidate ref does not resolve", result.stderr)
+
+    def test_rejects_invalid_source_even_when_no_test_paths_would_be_checked(self):
+        """Validate every source ref before looking for changed test files."""
+        with self.assertRaisesRegex(ValueError, "source ref does not resolve"):
+            check(self.base, self.base, ["missing-source-ref"], set(), self.root)
 
 
 if __name__ == "__main__":
