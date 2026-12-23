@@ -466,10 +466,43 @@ behaviors require a receiver running this revision's wrapper modules.
 | No migration applied, candidate unhealthy or absent | `rollback` |
 | Migration applied, candidate running | `reconcile`; rollback to the incumbent is refused |
 | Migration applied, candidate exited | No supported command; fix-forward recovery needs separate design (#2270) |
+| Some of several pending migrations applied, a later one failed | No supported command: both rollback and forward retry are refused (below) |
 | Migration state unreadable or unfinished | Rollback is refused; reconcile the database state manually first |
 
 Still open: a recovery authorization that expires after it was bound, but before
 it was consumed, cannot be replaced.
+
+### Partly applied migration sequence
+
+`prisma migrate deploy` commits each migration separately, so a release with
+several can stop between them, with the incumbent already removed. History is
+then neither the incumbent's nor the candidate's. Marking the failed row rolled
+back does not help: `rollback` needs exactly the incumbent's inventory, and
+forward retry accepts exactly the incumbent's or the complete candidate's.
+
+For the #2216 sequence, starting from 211 applied migrations:
+
+| Failure | Applied | Rollback after resolving the failed row | Forward retry |
+| --- | --- | --- | --- |
+| `20261223005000` (normalization) | 211 | Allowed | Allowed |
+| `20261223010000` (repair) | 212 | Refused | Refused |
+| `20261223020000` (roster weight) | 213 | Refused | Refused |
+
+Each failed migration itself rolls back completely, and `ClanNotifyConfig` in the
+normalized form is what the incumbent's `schema.prisma` already declares, so the
+data stays usable; the refusal is about history, not data loss. Keep the bot down
+rather than improvise. With separate owner approval, the options are:
+
+1. Fix the reported cause, mark only the failed row rolled back, and complete the
+   candidate's remaining migrations from its own retained files. Complete
+   history (214) is the state that forward `reconcile` recognizes as applied.
+2. Restore the backup taken for this release, losing any later writes.
+
+Never edit or delete `_prisma_migrations` rows, or start the incumbent by hand.
+Neither option has a command or has been rehearsed end to end (#2270). The
+launcher's schema preflight reduces the chance of reaching this state but does
+not remove it: it cannot foresee lock or statement timeouts, disk exhaustion, a
+lost connection, or a schema change after its last check.
 
 ### Recovery signature preconditions
 

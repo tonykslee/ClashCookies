@@ -101,8 +101,12 @@ identical to live production (3,108 definitions). The repair alone failed there 
 migrations then applied through the receiver's migration code: history went from 211 to exactly 214, rows of the 170 tables
 the migrations do not alter were identical, and there were no orphans or duplicates.
 
-If the normalization succeeds but a later migration fails, history is no longer the incumbent's and the receiver refuses
-an ordinary rollback. The preflight narrows that risk; it does not remove it.
+The preflight was then run read-only through the live incumbent container (`e4c4714c`, 2026-12-23): it passed for the three
+pending migrations against the database identity recorded by that day's backup, and refused the original two.
+
+If the normalization succeeds but a later migration fails, the receiver refuses both rollback and forward retry. The
+preflight narrows that risk; it does not remove it. See
+[partly applied migration sequence](../runbooks/production-immutable-first-release.md#partly-applied-migration-sequence).
 
 ## Remaining production-compatibility work
 
