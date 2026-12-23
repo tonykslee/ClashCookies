@@ -18,6 +18,7 @@ describe("/roster command shape", () => {
     const ping = Roster.options?.find((option) => option.name === "ping");
     const manage = Roster.options?.find((option) => option.name === "manage");
     const edit = Roster.options?.find((option) => option.name === "edit");
+    const clearWeightBound = Roster.options?.find((option) => option.name === "clear-weight-bound");
     const deleteOption = Roster.options?.find((option) => option.name === "delete");
     const report = Roster.options?.find((option) => option.name === "report");
     const refresh = Roster.options?.find((option) => option.name === "refresh");
@@ -35,6 +36,11 @@ describe("/roster command shape", () => {
     expect(manage?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(edit?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect((edit?.options?.length ?? 0)).toBeLessThanOrEqual(25);
+    expect(clearWeightBound?.type).toBe(ApplicationCommandOptionType.Subcommand);
+    expect(clearWeightBound?.options?.map((option: any) => option.name)).toEqual([
+      "roster", "bound", "minimum_weight", "maximum_weight",
+    ]);
+    expect(clearWeightBound?.options?.[0]?.autocomplete).toBe(true);
     expect(deleteOption?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(report?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(refresh?.type).toBe(ApplicationCommandOptionType.Subcommand);
@@ -164,7 +170,8 @@ describe("/roster command shape", () => {
     expect(edit?.options?.find((option: any) => option.name === "maximum_weight")?.type).toBe(
       ApplicationCommandOptionType.Integer,
     );
-    expect(edit?.options?.find((option: any) => option.name === "clear_weight_bound")?.choices?.map((choice: any) => choice.value)).toEqual([
+    expect(edit?.options?.find((option: any) => option.name === "clear_weight_bound")).toBeUndefined();
+    expect(clearWeightBound?.options?.find((option: any) => option.name === "bound")?.choices?.map((choice: any) => choice.value)).toEqual([
       "minimum",
       "maximum",
     ]);
