@@ -162,6 +162,10 @@ Routine categories share a **proposed cap of 30 per Discord user per week**; spe
 
 **Ledger visibility and authority (agreed):** Members can view their own contribution earnings and spend history; authorized admins can inspect all users' ledger and source-event audit trails. **Only admins may adjust or reverse Duskits** (including technical refunds); require actor identity, reason, signed amount, timestamp, source event/transaction and an append-only correcting entry. No direct balance overwrite, hidden edits, ordinary leader wallet privileges, or staging mutations. Final command names, review permissions and admin-role binding remain implementation details.
 
+### Cosmetics and clan-wide foundations
+
+The owner also wants a temporary clean nickname and custom Dusk responses (2026-12-23); neither has a price, duration or moderation rule. Pure rules, known gaps and open questions for these and the clan-wide +1 are in the [shop entitlement record](../diagnostics/dusk-shop-entitlements.md). Nothing is purchasable or wired.
+
 ## Alliance Transfer Pool — product shape
 
 - Member can opt into consideration and set preferences: open to offers / ask first / prefer staying; optional temporary vs permanent moves.
