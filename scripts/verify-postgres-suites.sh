@@ -85,6 +85,7 @@ suites=(
   "tests/transferSwap.postgres.test.ts|TRANSFER_SWAP_PG_TEST_URL|transfer_swap_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
   "tests/releaseAnnouncement.postgres.integration.test.ts|RELEASE_NOTE_PG_TEST_URL|release_note_test"
+  "tests/warPlanViolationHistory.postgres.test.ts|VIOLATION_HISTORY_PG_TEST_URL|violation_history_test"
 )
 files=()
 opt_ins=()
