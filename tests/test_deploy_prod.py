@@ -2380,8 +2380,11 @@ class DeployProdTests(unittest.TestCase):
         commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, world["dev_parent"]), (main_sha, dev_sha))]
         ci_path = ".github/workflows/ci.yml"
         package_path, vitest_path = "package.json", "vitest.config.ts"
-        target_workflow = (ROOT / ci_path).read_bytes().replace(b"\r\n", b"\n")
+        target_workflow = subprocess.run(["git", "cat-file", "blob", "bc910748da3417b39707f8fc08b274bfd8c2887d"], cwd=ROOT, check=True, capture_output=True).stdout.replace(b"\r\n", b"\n")
         route_env = b"        env:\n          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n"
+        # This release-gate fixture is specifically the retained #2429 Docker
+        # relocation shape. Keep it independent of today's working-tree CI
+        # workflow so the historical source/target relation remains exact.
         source_workflow = target_workflow.replace(route_env, b"", 1)
         package_bytes = (ROOT / package_path).read_bytes().replace(b"\r\n", b"\n")
         vitest_bytes = (ROOT / vitest_path).read_bytes().replace(b"\r\n", b"\n")
@@ -2411,8 +2414,9 @@ class DeployProdTests(unittest.TestCase):
                     failed = row.get("conclusion") != "success"
                     job_name = "build-runtime-artifact" if workflow_offset else "checks"
                     step_name = "Build runtime artifact in pinned Linux environment" if workflow_offset else "Test"
+                    check_steps = ([{"name": name, "conclusion": ("failure" if failed and name == "Test" else "success"), "number": index} for index, name in enumerate(("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build"), 1)] if not workflow_offset else [{"name": step_name, "conclusion": "failure" if failed else "success", "number": 1}])
                     jobs = [
-                        {"id": run_id * 10 + 1, "run_id": run_id, "run_attempt": attempt, "name": job_name, "conclusion": "failure" if failed else "success", "steps": [{"name": step_name, "conclusion": "failure" if failed else "success"}]},
+                        {"id": run_id * 10 + 1, "run_id": run_id, "run_attempt": attempt, "name": job_name, "conclusion": "failure" if failed else "success", "steps": check_steps},
                         {"id": run_id * 10 + 2, "run_id": run_id, "run_attempt": attempt, "name": "Real Docker lifecycle", "conclusion": "success", "steps": [{"name": "Run production wrapper lifecycle tests", "conclusion": "success", "number": 1}]},
                     ]
                     jobs[0]["steps"][0]["number"] = 1
@@ -2464,6 +2468,7 @@ class DeployProdTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(deploy_prod.DeployProdError, "no later run on a descendant"):
                     self._release_gate(config, **world)
+
             for message, world in (
                 ("being re-run", {"dev": {older: {**pending, "run_attempt": 2}}}),
                 ("ambiguous", {"duplicate": True}),
@@ -2481,6 +2486,66 @@ class DeployProdTests(unittest.TestCase):
             ):
                 with self.subTest(message=message, world=world), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
                     self._release_gate(config, **world)
+
+
+    def test_release_gate_requires_full_fallback_or_exact_reuse_steps(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            def job(run_id, name, steps):
+                return {"id": run_id * 10 + (1 if name == "checks" else 2), "run_id": run_id, "run_attempt": 1, "name": name, "conclusion": "success", "steps": [{"number": i, "name": step, "conclusion": state} for i, (step, state) in enumerate(steps, 1)]}
+
+            core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+            reuse_steps = [(name, "skipped") for name in core] + [("Check exact merged PR validation evidence", "success")]
+            reuse_jobs = [job(13, "checks", reuse_steps), job(13, "Real Docker lifecycle", [("Run production wrapper lifecycle tests", "success")])]
+            run = {"id": 13, "event": "push", "head_branch": "dev", "head_sha": "d" * 40, "path": ".github/workflows/ci.yml"}
+            with patch.object(deploy_prod, "_run_attempt_jobs", return_value=[job(13, "checks", [(name, "success") for name in core]), job(13, "Real Docker lifecycle", [("Run production wrapper lifecycle tests", "success")])]):
+                deploy_prod._verify_tested_tree_dev_attempt(config, ".github/workflows/ci.yml", run, 1, deploy_prod._run, {})
+            with patch.object(deploy_prod, "_run_attempt_jobs", return_value=reuse_jobs):
+                deploy_prod._verify_tested_tree_dev_attempt(config, ".github/workflows/ci.yml", run, 1, deploy_prod._run, {})
+            for states, evidence in (
+                ([(name, "skipped") for name in core[:-1]] + [(core[-1], "success")], "success"),
+                ([(name, "skipped") for name in core], "skipped"),
+            ):
+                jobs = [job(13, "checks", states + [("Check exact merged PR validation evidence", evidence)]), job(13, "Real Docker lifecycle", [("Run production wrapper lifecycle tests", "success")])]
+                with self.subTest(states=states, evidence=evidence), self.assertRaisesRegex(deploy_prod.DeployProdError, "partial or failed core validation|lacks successful exact evidence admission"):
+                    with patch.object(deploy_prod, "_run_attempt_jobs", return_value=jobs):
+                        deploy_prod._verify_tested_tree_dev_attempt(config, ".github/workflows/ci.yml", run, 1, deploy_prod._run, {})
+            unsafe_docker = [job(13, "checks", reuse_steps), job(13, "Real Docker lifecycle", [("Run production wrapper lifecycle tests", "skipped")])]
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "skipped production wrapper"):
+                with patch.object(deploy_prod, "_run_attempt_jobs", return_value=unsafe_docker):
+                    deploy_prod._verify_tested_tree_dev_attempt(config, ".github/workflows/ci.yml", run, 1, deploy_prod._run, {})
+
+    def test_release_reuse_blob_pins_match_actual_reviewed_sources(self) -> None:
+        for relative, expected in (
+            (".github/workflows/ci.yml", deploy_prod._TESTED_TREE_REUSE_WORKFLOW_BLOB),
+            ("scripts/ci_validation.py", deploy_prod._TESTED_TREE_REUSE_CLASSIFIER_BLOB),
+            ("scripts/ci_tested_tree_admission.py", deploy_prod._TESTED_TREE_REUSE_ADMISSION_BLOB),
+        ):
+            content = (ROOT / relative).read_bytes()
+            actual = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+            with self.subTest(path=relative):
+                self.assertEqual(actual, expected)
+
+    def test_release_gate_rejects_unpinned_workflow_when_dev_tip_steps_are_skipped(self) -> None:
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+            checks = {
+                "id": 131, "run_id": 13, "run_attempt": 1, "name": "checks", "conclusion": "success",
+                "steps": [{"number": index, "name": name, "conclusion": "skipped"} for index, name in enumerate(core, 1)]
+                    + [{"number": 7, "name": "Check exact merged PR validation evidence", "conclusion": "success"}],
+            }
+            docker = {
+                "id": 132, "run_id": 13, "run_attempt": 1, "name": "Real Docker lifecycle", "conclusion": "success",
+                "steps": [{"number": 1, "name": "Run production wrapper lifecycle tests", "conclusion": "success"}],
+            }
+            altered = (Path(ROOT) / ".github/workflows/ci.yml").read_bytes() + b"\n# unreviewed workflow edit\n"
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "not an approved current dev validation shape"):
+                self._release_gate(
+                    config,
+                    contents={("d" * 40, ".github/workflows/ci.yml"): altered},
+                    attempt_jobs={(13, 1): [checks, docker]},
+                )
 
     def test_activation_gate_retries_unanswered_reads_but_not_refusals(self) -> None:
         failure = {"workflow": "ci.yml", "runId": 1, "sha": "1" * 40}
@@ -2585,8 +2650,8 @@ class DeployProdTests(unittest.TestCase):
                 b"CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts,tests/example.test.ts\n",
             )
             same_named_green_jobs = [job(13, "checks", "success", "Test", "success"), job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")]
-            changed_selection = self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(13, 1): same_named_green_jobs}, contents={(dev_sha, ".github/workflows/ci.yml"): narrower_selection})
-            self.assertTrue(any(item["workflow"] == "ci.yml" and "reviewed Docker-suite relocation" in item["reason"] for item in changed_selection["supersededFailures"]))
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "not an approved current dev validation shape"):
+                self._release_gate(config, dev={older: failed, dev_sha: green}, attempt_jobs={(13, 1): same_named_green_jobs}, contents={(dev_sha, ".github/workflows/ci.yml"): narrower_selection})
             for overrides in (
                 {"dev": {older: failed, dev_sha: {**green, "event": "workflow_dispatch"}}},
                 {"dev_parent": "e" * 40},
@@ -2609,7 +2674,7 @@ class DeployProdTests(unittest.TestCase):
             docker = job(13, "Real Docker lifecycle", "success", "Run production wrapper lifecycle tests", "success")
             cases = (
                 ({"attempt_jobs": {(13, 1): [checks, {**checks, "id": checks["id"] + 1, "conclusion": "failure"}, docker]}}, "duplicate or incomplete job identity"),
-                ({"attempt_jobs": {(13, 1): [{**checks, "steps": [*checks["steps"], {**checks["steps"][0], "number": 2}]}, docker]}}, "duplicate or incomplete step identity"),
+                ({"attempt_jobs": {(13, 1): [{**checks, "steps": [*checks["steps"], {**checks["steps"][0], "number": 2}]}, docker]}}, "duplicate or incomplete (job|step) identity"),
                 ({"attempt_jobs": {(13, 1): [checks, docker]}, "attempt_totals": {(13, 1): 3}}, "listing ended before all jobs were read"),
             )
             for overrides, message in cases:

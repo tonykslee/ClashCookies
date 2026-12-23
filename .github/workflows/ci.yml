@@ -12,6 +12,8 @@ on:
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
 
 concurrency:
   # Only supersede runs for the same PR.  Push evidence on dev/main remains
@@ -58,19 +60,42 @@ jobs:
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
+          echo "evidence_sha=$(printf '%s' "$classification" | jq -r '.evidenceSha // empty')" >> "$GITHUB_OUTPUT"
+          echo "tree_sha=$(printf '%s' "$classification" | jq -r '.treeSha // empty')" >> "$GITHUB_OUTPUT"
           # A dev push is measured against main, so take the base the classifier actually used.
           echo "base_sha=$(printf '%s' "$classification" | jq -r '.baseSha')" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
 
+      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }}
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
+        run: test -n "${{ steps.changes.outputs.evidence_sha }}"
+
+      - name: Check exact merged PR validation evidence
+        id: reuse
+        if: github.event_name == 'push' && github.ref_name == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          RESULTING_SHA: ${{ github.sha }}
+          RESULTING_TREE: ${{ steps.changes.outputs.tree_sha }}
+          EVIDENCE_SHA: ${{ steps.changes.outputs.evidence_sha }}
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+        run: |
+          set -euo pipefail
+          decision="$(python scripts/ci_tested_tree_admission.py --repository "$REPOSITORY" --actor "$ACTOR" --sha "$RESULTING_SHA" --tree "$RESULTING_TREE" --evidence-sha "$EVIDENCE_SHA" --integration-profile "$INTEGRATION_PROFILE")"
+          printf '%s\n' "$decision" | jq -r '"Tested-tree reuse: \(.reuse) — \(.reason)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "run_reuse=$(printf '%s' "$decision" | jq -r '.reuse')" >> "$GITHUB_OUTPUT"
+
       - name: Setup Node.js
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
 
       - name: Install dependencies
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true'
         run: npm ci
 
       # Pushes and pull requests into main keep the separate Lint, Test and Build
@@ -78,11 +103,11 @@ jobs:
       # the same work concurrently in the following step. This stays one job
       # because admission also requires the exact job set.
       - name: Lint
-        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
         run: npm run lint
 
       - name: Test
-        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
         env:
           CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts
         run: |
@@ -95,7 +120,7 @@ jobs:
       # change that reaches a real-database suite. The full profile always runs them.
       - name: Select PostgreSQL scenarios
         id: postgres
-        if: steps.changes.outputs.run_full == 'true'
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true'
         shell: bash
         env:
           INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
@@ -113,12 +138,16 @@ jobs:
           echo "required=$required" >> "$GITHUB_OUTPUT"
           echo "PostgreSQL scenarios required: $required" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Record PostgreSQL selection required=${{ steps.postgres.outputs.required }}
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
+        run: test "${{ steps.postgres.outputs.required }}" = true -o "${{ steps.postgres.outputs.required }}" = false
+
       - name: Install PostgreSQL client for database profile
-        if: steps.postgres.outputs.required == 'true'
+        if: steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
         run: sudo apt-get update && sudo apt-get install --yes postgresql-client
 
       - name: Start disposable PostgreSQL for database scenarios
-        if: steps.postgres.outputs.required == 'true'
+        if: steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
         run: |
           set -euo pipefail
           # The identity the scenario script requires: new for this server, settable only at startup.
@@ -136,24 +165,24 @@ jobs:
       # Every real-database suite and the ledger scenario run here and only here; the general
       # Vitest run leaves them skipped because it sets no opt-in variable.
       - name: Run PostgreSQL scenarios
-        if: steps.postgres.outputs.required == 'true'
+        if: steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
         env:
           PGPASSWORD: ci-test-password
           CC_POSTGRES_SUITES_SERVER_URL: postgresql://postgres:ci-test-password@127.0.0.1:5432
         run: bash scripts/verify-postgres-suites.sh
 
       - name: Remove disposable PostgreSQL
-        if: always() && steps.postgres.outputs.required == 'true'
+        if: always() && steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
         run: docker rm --force ci-postgres || true
 
       - name: Build
-        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
         env:
           CI_TSC_MAX_OLD_SPACE_MB: "2048"
         run: npm run build
 
       - name: Lint, test and build in parallel
-        if: steps.changes.outputs.run_full == 'true' && github.event_name == 'pull_request' && github.base_ref == 'dev'
+        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && github.event_name == 'pull_request' && github.base_ref == 'dev'
         env:
           INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
         run: |
@@ -214,9 +243,8 @@ jobs:
           if [[ "$EVENT_NAME" == "pull_request" ]]; then base="$PR_BASE_SHA"; else base="$PUSH_BEFORE_SHA"; fi
           classification="$(python scripts/ci_validation.py classify --base "$base" --head "$GITHUB_SHA" --event "$EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$PR_BASE_REF" --pr-head-ref "$PR_HEAD_REF" --pr-head-sha "$PR_HEAD_SHA" --pr-head-repository "$PR_HEAD_REPOSITORY" --repository "$GITHUB_REPOSITORY")"
           echo "run_full=$(printf '%s' "$classification" | jq -r '.runFull')" >> "$GITHUB_OUTPUT"
-          head="$GITHUB_SHA"
-          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_HEAD_SHA" ]]; then head="$PR_HEAD_SHA"; fi
-          changed_paths="$(git diff --name-only "$base" "$head")"
+          echo "tree_sha=$(printf '%s' "$classification" | jq -r '.treeSha // empty')" >> "$GITHUB_OUTPUT"
+          changed_paths="$(printf '%s' "$classification" | jq -r '.changedFiles[]')"
           if printf '%s\n' "$changed_paths" | grep -Eq '^(ops/observability/|ops/ingress/|src/helper/logRedaction\.ts$|src/listeners/interactionCreate\.ts$|tests/victorialogsObservability\.test\.ts$|tests/interactionCreate\.test\.ts$|\.github/workflows/ci\.yml$)'; then
             echo 'run_observability=true' >> "$GITHUB_OUTPUT"
             echo 'Disposable observability acceptance: enabled for this change set' >> "$GITHUB_STEP_SUMMARY"
