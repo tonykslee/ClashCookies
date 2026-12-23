@@ -53,6 +53,7 @@ import {
   validatePersistedNativeGenerationTargets,
   validatePublishableCandidate,
 } from "./NativeHeatMapReferencePublicationService";
+import { OperatorAlertNotSentError } from "./OperatorAlertDelivery";
 import { SettingsService } from "./SettingsService";
 import { parseSyncTimeMetadata } from "./TrackedMessageService";
 
@@ -466,8 +467,12 @@ export class NativeHeatMapRefRegenerationService {
     // Cleared before sending: at most once.
     const alert = await this.withStateLock(async (tx) => {
       const current = due(await this.settings.get(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, tx));
-      if (current) await this.settings.set(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, "", tx);
-      return current;
+      if (!current) return null;
+      await this.settings.set(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, "", tx);
+      // An alert that waited past a later publication is no longer true.
+      if ((await this.readState(tx))?.status !== "published") return current;
+      console.log("[heatmapref-native] alert_superseded");
+      return null;
     });
     if (!alert) return;
     const held = alert.status === "held";
@@ -480,8 +485,23 @@ export class NativeHeatMapRefRegenerationService {
         `Native HeatMapRef automatic rebuild ${problem}.${alert.repeated ? " This has happened repeatedly." : ""} The previous reference is unchanged. ${action}`,
       );
     } catch (error) {
-      console.error(`[heatmapref-native] alert_failed error=${formatError(error)}`);
+      if (!(error instanceof OperatorAlertNotSentError)) {
+        console.error(`[heatmapref-native] alert_failed error=${formatError(error)}`);
+        return;
+      }
+      console.error(`[heatmapref-native] alert_not_sent reason=${error.reason}`);
+      await this.retainAlert(alert);
     }
+  }
+
+  /** Put back an alert that certainly was not sent, for a later half-day, unless a newer one is already waiting. */
+  private async retainAlert(alert: { status: string; repeated: boolean; notBeforeIso: string }): Promise<void> {
+    const due = Date.parse(alert.notBeforeIso);
+    const notBefore = due + (Math.floor((this.clock().getTime() - due) / NATIVE_REGEN_ALERT_SLOT_MS) + 1) * NATIVE_REGEN_ALERT_SLOT_MS;
+    await this.withStateLock(async (tx) => {
+      if (parseNativeRegenAlert(await this.settings.get(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, tx))) return;
+      await this.settings.set(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, JSON.stringify({ ...alert, notBeforeIso: new Date(notBefore).toISOString() }), tx);
+    });
   }
 
   private async appendApprovalAudit(entry: Record<string, unknown>, tx: Prisma.TransactionClient): Promise<void> {
