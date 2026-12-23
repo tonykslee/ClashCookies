@@ -738,6 +738,10 @@ export function getCommandTargetsFromInteraction(
     const target = group ? `ticket:${group}:${sub}` : `ticket:${sub}`;
     if (TICKET_STAFF_TARGETS.includes(target)) return [target];
   }
+  // Weight-bound clearing is a narrower roster edit and shares its existing staff policy.
+  if (command === "roster" && sub === "clear-weight-bound") {
+    raw.push("roster:edit");
+  }
   if (command === "autorole" && sub === "refresh" && group === null) {
     const user = interaction.options.getUser("user", false);
     const role = interaction.options.getRole("role", false);

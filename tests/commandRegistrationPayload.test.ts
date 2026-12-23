@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { Commands } from "../src/Commands";
+import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
 
 type Node = {
   name?: unknown;
   description?: unknown;
   options?: Node[];
+  required?: unknown;
   choices?: Array<{ name?: unknown; value?: unknown }>;
 };
 
@@ -17,6 +19,7 @@ function collectViolations(node: Node, path: string, out: string[]): void {
     out.push(`${path}: description length ${description.length} (1-100): "${description}"`);
   }
   if ((node.options?.length ?? 0) > 25) out.push(`${path}: ${node.options!.length} options (max 25)`);
+  if ((node.choices?.length ?? 0) > 25) out.push(`${path}: ${node.choices!.length} choices (max 25)`);
   for (const choice of node.choices ?? []) {
     const choiceName = String(choice.name ?? "");
     if (choiceName.length < 1 || choiceName.length > 100) out.push(`${path}: choice name length ${choiceName.length}`);
@@ -24,13 +27,22 @@ function collectViolations(node: Node, path: string, out: string[]): void {
       out.push(`${path}: choice value length ${choice.value.length}`);
     }
   }
+  let sawOptional = false;
+  for (const option of node.options ?? []) {
+    if (option.required !== true) sawOptional = true;
+    if (option.required === true && sawOptional) out.push(`${path}/${String(option.name)}: required option follows optional option`);
+  }
   for (const child of node.options ?? []) collectViolations(child, `${path}/${String(child.name)}`, out);
 }
 
 describe("slash command registration payload", () => {
   it("keeps every registered command, option and choice within Discord's length limits", () => {
     const violations: string[] = [];
-    for (const command of Commands as unknown as Node[]) {
+    // Startup registers this transformed payload, not the source command objects.
+    const serializedStartupPayload = JSON.parse(JSON.stringify(
+      Commands.map((command) => injectVisibilityOptionsForTest(command)),
+    )) as Node[];
+    for (const command of serializedStartupPayload) {
       collectViolations(command, `/${String(command.name)}`, violations);
     }
     expect(violations).toEqual([]);

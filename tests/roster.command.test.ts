@@ -101,6 +101,7 @@ type RosterSubcommand =
   | "ping"
   | "manage"
   | "edit"
+  | "clear-weight-bound"
   | "delete"
   | "report"
   | "refresh";
@@ -135,7 +136,7 @@ function makeInteraction(input: {
   maxTownhall?: number | null;
   minimumWeight?: number | null;
   maximumWeight?: number | null;
-  clearWeightBound?: string | null;
+  bound?: string | null;
   requiredRole?: string | null;
   noRoleSignupLimit?: number | null;
   clearRequiredRole?: boolean | null;
@@ -180,7 +181,7 @@ function makeInteraction(input: {
         if (name === "visitor_signup_open_time") return input.visitorSignupOpenTime ?? null;
         if (name === "roster_role") return input.rosterRole ?? null;
         if (name === "sort_by") return input.sortBy ?? null;
-        if (name === "clear_weight_bound") return input.clearWeightBound ?? null;
+        if (name === "bound") return input.bound ?? null;
         if (name === "player") return input.player ?? null;
         return null;
       }),
@@ -871,7 +872,7 @@ describe("/roster command", () => {
     );
   });
 
-  it("edits a maximum above one million and clears only the minimum bound", async () => {
+  it("edits a maximum above one million", async () => {
     (rosterService.findGuildRosterById as any).mockResolvedValue({
       id: "roster-1",
       guildId: "guild-1",
@@ -893,14 +894,109 @@ describe("/roster command", () => {
       subcommand: "edit",
       roster: "roster-1",
       maximumWeight: 1500000,
-      clearWeightBound: "minimum",
     }) as any;
 
     await Roster.run({} as any, interaction as any);
 
     expect(rosterService.updateRoster).toHaveBeenCalledWith(
-      expect.objectContaining({ rosterId: "roster-1", minimumWeight: null, maximumWeight: 1500000 }),
+      expect.objectContaining({ rosterId: "roster-1", maximumWeight: 1500000 }),
     );
+  });
+
+  it.each([
+    { bound: "minimum", expected: { minimumWeight: null, maximumWeight: undefined } },
+    { bound: "maximum", expected: { minimumWeight: undefined, maximumWeight: null } },
+  ])("clears only the $bound weight limit through the dedicated command", async ({ bound, expected }) => {
+    (rosterService.findGuildRosterById as any).mockResolvedValue({
+      id: "roster-1",
+      guildId: "guild-1",
+      rosterType: "FWA",
+      rosterCategory: "signup",
+      title: "FWA Alpha Signup",
+      clanTag: "#2QG2C08UP",
+      startsAt: new Date("2026-04-20T00:00:00.000Z"),
+      endsAt: null,
+      timezone: "UTC",
+      lifecycleState: "OPEN",
+      postedChannelId: null,
+      postedMessageId: null,
+      postedMessageUrl: null,
+    });
+    (rosterService.updateRoster as any).mockResolvedValue({ id: "roster-1", title: "FWA Alpha Signup" });
+
+    await Roster.run({} as any, makeInteraction({
+      subcommand: "clear-weight-bound",
+      roster: "roster-1",
+      bound,
+    }) as any);
+
+    expect(rosterService.updateRoster).toHaveBeenCalledWith(expect.objectContaining({
+      rosterId: "roster-1",
+      ...expected,
+    }));
+    expect(rosterService.findGuildRosterById).toHaveBeenCalledWith({ guildId: "guild-1", rosterId: "roster-1" });
+  });
+
+  it.each([
+    { bound: "minimum", minimumWeight: null, maximumWeight: 1500000 },
+    { bound: "maximum", minimumWeight: 1400000, maximumWeight: null },
+  ])("can clear the $bound while setting the opposite bound", async ({ bound, minimumWeight, maximumWeight }) => {
+    (rosterService.findGuildRosterById as any).mockResolvedValue({
+      id: "roster-1",
+      guildId: "guild-1",
+      rosterType: "FWA",
+      rosterCategory: "signup",
+      title: "FWA Alpha Signup",
+      clanTag: "#2QG2C08UP",
+      startsAt: new Date("2026-04-20T00:00:00.000Z"),
+      endsAt: null,
+      timezone: "UTC",
+      lifecycleState: "OPEN",
+      postedChannelId: null,
+      postedMessageId: null,
+      postedMessageUrl: null,
+    });
+    (rosterService.updateRoster as any).mockResolvedValue({ id: "roster-1", title: "FWA Alpha Signup" });
+
+    await Roster.run({} as any, makeInteraction({
+      subcommand: "clear-weight-bound",
+      roster: "roster-1",
+      bound,
+      minimumWeight: minimumWeight ?? undefined,
+      maximumWeight: maximumWeight ?? undefined,
+    }) as any);
+
+    expect(rosterService.updateRoster).toHaveBeenCalledWith(expect.objectContaining({
+      rosterId: "roster-1",
+      minimumWeight,
+      maximumWeight,
+    }));
+  });
+
+  it("refuses an unsupported weight bound without changing the roster", async () => {
+    await Roster.run({} as any, makeInteraction({
+      subcommand: "clear-weight-bound",
+      roster: "roster-1",
+      bound: "other",
+    }) as any);
+
+    expect(rosterService.updateRoster).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { bound: "minimum", minimumWeight: 1400000 },
+    { bound: "maximum", maximumWeight: 1600000 },
+  ])("refuses to set the $bound that is being cleared", async ({ bound, minimumWeight, maximumWeight }) => {
+    await Roster.run({} as any, makeInteraction({
+      subcommand: "clear-weight-bound",
+      roster: "roster-1",
+      bound,
+      minimumWeight,
+      maximumWeight,
+    }) as any);
+
+    expect(rosterService.findGuildRosterById).not.toHaveBeenCalled();
+    expect(rosterService.updateRoster).not.toHaveBeenCalled();
   });
 
   it("posts an existing roster later through /roster post", async () => {
