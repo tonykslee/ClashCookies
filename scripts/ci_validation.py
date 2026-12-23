@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -104,6 +105,18 @@ def _path_classification(entries: list[tuple[str, list[str]]]) -> tuple[str, str
     return "ordinary", "only ordinary application, unit test and documentation paths changed"
 
 
+def _validation_evidence_sha(base: str, tree: str, entries: list[tuple[str, list[str]]], profile: str) -> str:
+    """Fingerprint the exact tree, cumulative inputs and integration profile tested."""
+    payload = {
+        "baseSha": base.lower(),
+        "treeSha": tree.lower(),
+        "changedEntries": sorted((status, tuple(paths)) for status, paths in entries),
+        "integrationProfile": profile,
+    }
+    encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def classify_changes(
     *,
     root: Path,
@@ -120,7 +133,7 @@ def classify_changes(
     dev_push = event == "push" and ref_name == "dev"
     result: dict[str, Any] = {
         "contract": "clashcookies.ci-validation-classification",
-        "version": 3,
+        "version": 4,
         "event": event,
         "baseSha": base,
         "headSha": head,
@@ -153,11 +166,24 @@ def classify_changes(
             result["reasons"] = ["same-repository dev to main promotion whose merge tree equals the dev head tree"]
             return result
 
-        # A dev push carries every unreleased change, so its risk is measured
-        # against main rather than against the previous dev push.
+        validation_base_proven = False
+        # PRs targeting dev and dev pushes use the same cumulative main input
+        # range. This keeps the profile and evidence fingerprint equivalent.
         if dev_push:
             base = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
             result["baseSha"] = base
+            validation_base_proven = True
+        elif event == "pull_request" and pr_base_ref == "dev":
+            try:
+                cumulative_base = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+                if _SHA.fullmatch(cumulative_base):
+                    base = cumulative_base
+                    result["baseSha"] = base
+                    validation_base_proven = True
+            except (OSError, subprocess.CalledProcessError):
+                # Without cumulative main context the existing PR profile stays
+                # intact, but no reuse fingerprint is emitted.
+                pass
         if not base or not _SHA.fullmatch(base) or base == "0" * 40:
             raise ValueError("base SHA is missing or is an initial push")
         entries = _changed_entries(root, base, head)
@@ -168,7 +194,7 @@ def classify_changes(
         result["classification"] = classification
         result["reasons"] = [reason]
 
-        if event == "pull_request" and pr_base_ref == "dev":
+        if event == "pull_request" and pr_base_ref == "dev" and _SHA.fullmatch(base):
             if classification == "docs-only":
                 result.update(profile=DOCS_ONLY_PROFILE, integrationProfile=DOCS_ONLY_PROFILE, runFull=False)
             elif classification == "ordinary":
@@ -180,6 +206,18 @@ def classify_changes(
             result["reasons"].append("only dev pull requests and dev promotions may reduce validation")
         else:
             result["reasons"].append("this push retains the complete validation profile")
+        if event == "pull_request" and pr_base_ref == "dev" and validation_base_proven:
+            # The range already uses main as its base. Docs-only PRs keep their
+            # established lightweight check, but cannot prove dev push coverage.
+            result["validationBaseSha"] = base
+            result["evidenceSha"] = _validation_evidence_sha(
+                base, result["treeSha"], entries, result["integrationProfile"]
+            )
+        elif dev_push and classification in {"docs-only", "ordinary", "high-risk"}:
+            result["validationBaseSha"] = base
+            result["evidenceSha"] = _validation_evidence_sha(
+                base, result["treeSha"], entries, result["integrationProfile"]
+            )
         return result
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         result["reasons"] = [f"classification unavailable; full validation required: {error}"]

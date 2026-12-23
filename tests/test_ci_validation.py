@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts import ci_validation, runtime_artifact_provenance
+from scripts import ci_tested_tree_admission
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -206,6 +207,37 @@ def git_repository(directory):
 
 
 class ClassificationTests(unittest.TestCase):
+    def test_dev_pr_evidence_uses_cumulative_main_inputs_and_same_tree_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            run("checkout", "-b", "dev")
+            risk = commit("prisma/schema.prisma", "// schema\n")
+            target = commit("src/helper/score.ts", "export const score = 1;\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            pr = ci_validation.classify_changes(
+                root=root, base=risk, head=target, event="pull_request", pr_base_ref="dev"
+            )
+            push = ci_validation.classify_changes(
+                root=root, base=risk, head=target, event="push", ref_name="dev"
+            )
+            self.assertEqual(pr["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
+            self.assertEqual(pr["evidenceSha"], push["evidenceSha"])
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_dev_pr_without_main_context_has_no_reusable_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            base = commit("README.md", "base\n")
+            head = commit("src/helper/score.ts", "export const score = 1;\n")
+            value = ci_validation.classify_changes(
+                root=root, base=base, head=head, event="pull_request", pr_base_ref="dev"
+            )
+            self.assertTrue(value["runFull"])
+            self.assertNotIn("evidenceSha", value)
+
+
     def test_docs_classifier_differs_by_event_and_main_push_is_full(self):
         entries = [("M", ["docs/ci.md", "README.md"])]
         pr = classify_entries(entries)
@@ -432,6 +464,138 @@ test "$(cat "$root/bad.log")" = bad
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class TestedTreeAdmissionTests(unittest.TestCase):
+    def evidence(self):
+        evidence_sha = "e" * 64
+        base_sha = "a" * 40
+        run = {
+            "id": 42, "name": "CI", "run_attempt": 2, "path": ci_tested_tree_admission.WORKFLOW_PATH,
+            "event": "pull_request", "status": "completed", "conclusion": "success",
+            "actor": {"login": "tonykslee"}, "head_sha": "9" * 40,
+            "head_branch": "feature/ci-evidence", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:01:00Z",
+            "pull_requests": [{
+                "number": 91, "base": {"ref": "dev", "sha": base_sha, "repo": {"id": 7, "name": "ClashCookies"}},
+                "head": {"ref": "feature/ci-evidence", "sha": "9" * 40, "repo": {"id": 7, "name": "ClashCookies"}},
+            }],
+        }
+        merged_pr = {
+            "number": 91, "state": "closed", "merged": True, "merge_commit_sha": "c" * 40,
+            "base": {"ref": "dev", "repo": {"id": 7, "full_name": "tonykslee/ClashCookies"}},
+            "head": {"ref": "feature/ci-evidence", "sha": "9" * 40, "repo": {"id": 7, "full_name": "tonykslee/ClashCookies"}},
+            "user": {"login": "tonykslee"}, "merged_at": "2026-01-01T00:02:00Z",
+        }
+        checks_names = [
+            "Checkout code", "Classify changed files", "Setup Node.js", "Install dependencies",
+            "Lint, test and build in parallel", "Select PostgreSQL scenarios",
+            "Run PostgreSQL scenarios", "Record PostgreSQL selection required=true",
+            ci_tested_tree_admission.EVIDENCE_PREFIX + evidence_sha + " profile=full",
+        ]
+        jobs = [
+            {"name": "checks", "status": "completed", "conclusion": "success", "run_attempt": 2,
+             "steps": [{"name": name, "conclusion": "success"} for name in checks_names]},
+        ]
+        return {
+            "repository": "tonykslee/ClashCookies", "actor": "tonykslee", "resulting_sha": "c" * 40,
+            "resulting_tree": "d" * 40, "evidence_sha": evidence_sha, "integration_profile": "full",
+            "merged_pr": merged_pr, "run": run, "reconstructed_tree": "d" * 40, "jobs": jobs,
+            "jobs_attempt": 2,
+        }
+
+    def test_identical_tree_and_equivalent_full_coverage_is_admitted(self):
+        value = ci_tested_tree_admission.admit_tested_tree(**self.evidence())
+        self.assertTrue(value["reuse"], value)
+
+    def test_evidence_marker_matches_dynamic_ci_workflow_step_name(self):
+        evidence_sha = "e" * 64
+        integration_profile = "full"
+        step_name_template = next(
+            name for name in ci_jobs()["checks"][1]
+            if name.startswith("Record tested tree evidence ")
+        )
+        workflow_step_name = (
+            step_name_template
+            .replace("${{ steps.changes.outputs.evidence_sha }}", evidence_sha)
+            .replace("${{ steps.changes.outputs.integration_profile }}", integration_profile)
+        )
+        self.assertEqual(
+            workflow_step_name,
+            ci_tested_tree_admission.EVIDENCE_PREFIX + evidence_sha + " profile=" + integration_profile,
+        )
+
+    def test_differing_tree_falls_back_to_full(self):
+        case = self.evidence()
+        case["reconstructed_tree"] = "f" * 40
+        self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
+
+    def test_synthetic_merge_tree_is_reconstructed_from_immutable_base_and_head(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            base = commit("README.md", "base\n")
+            run("checkout", "-b", "feature/tested-tree")
+            head = commit("src/helper/score.ts", "export const score = 1;\n")
+            run("remote", "add", "origin", str(root))
+            tree = ci_tested_tree_admission._reconstruct_pr_tree(base, head, root)
+            expected = run("rev-parse", "HEAD^{tree}")
+            self.assertEqual(tree, expected)
+
+    def test_partial_skipped_missing_and_failed_checks_fall_back(self):
+        mutations = (
+            lambda c: c["jobs"][0]["steps"].pop(),
+            lambda c: c["jobs"][0]["steps"].__setitem__(6, {"name": "Run PostgreSQL scenarios", "conclusion": "skipped"}),
+            lambda c: c["jobs"][0]["steps"].__setitem__(4, {"name": "Lint, test and build in parallel", "conclusion": "failure"}),
+            lambda c: c["jobs"].pop(),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                case = self.evidence()
+                mutate(case)
+                self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
+
+    def test_wrong_base_attempt_event_and_revision_fall_back(self):
+        changes = (
+            lambda c: c["merged_pr"]["base"].update(ref="main"),
+            lambda c: c["jobs"][0].update(run_attempt=1),
+            lambda c: c["run"].update(event="push"),
+            lambda c: c["run"]["pull_requests"][0]["head"].update(sha="f" * 40),
+            lambda c: c["run"].update(updated_at="2026-01-01T00:03:00Z"),
+        )
+        for mutate in changes:
+            with self.subTest(mutate=mutate):
+                case = self.evidence()
+                mutate(case)
+                self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
+
+    def test_untrusted_source_malformed_evidence_and_inadequate_profile_fall_back(self):
+        changes = (
+            lambda c: c["merged_pr"]["head"]["repo"].update(id=99, full_name="fork/ClashCookies"),
+            lambda c: c.update(evidence_sha="self-attested"),
+            lambda c: c.update(integration_profile="docs-only-pr"),
+            lambda c: c.update(actor="untrusted"),
+        )
+        for mutate in changes:
+            with self.subTest(mutate=mutate):
+                case = self.evidence()
+                mutate(case)
+                self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
+
+    def test_ordinary_profile_cannot_satisfy_a_full_profile_evidence_marker(self):
+        case = self.evidence()
+        case["integration_profile"] = "ordinary-smoke"
+        self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
+
+    def test_cli_without_provider_token_returns_full_fallback(self):
+        environment = os.environ.copy()
+        environment["GITHUB_TOKEN"] = ""
+        result = subprocess.run(
+            [sys.executable, "scripts/ci_tested_tree_admission.py", "--repository", "tonykslee/ClashCookies",
+             "--actor", "tonykslee", "--sha", "c" * 40, "--tree", "d" * 40,
+             "--evidence-sha", "e" * 64, "--integration-profile", "full"],
+            cwd=ROOT, env=environment, capture_output=True, text=True, check=True,
+        )
+        self.assertFalse(json.loads(result.stdout)["reuse"])
+
+
+
 @unittest.skipUnless(shutil.which("node"), "node is required")
 class CompilerHeapTests(unittest.TestCase):
     def compiler_options(self, requested=None, node_options=""):
@@ -472,6 +636,19 @@ class CompilerHeapTests(unittest.TestCase):
 
 
 class StandardCiWorkflowTests(unittest.TestCase):
+    def test_tested_tree_reuse_is_dev_push_only_and_full_fallback_is_wired(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("actions: read", workflow)
+        self.assertIn("pull-requests: read", workflow)
+        self.assertIn("github.event_name == 'push' && github.ref_name == 'dev'", workflow)
+        self.assertIn("steps.reuse.outputs.run_reuse != 'true'", workflow)
+        for name in ("Setup Node.js", "Install dependencies", "Lint", "Test", "Build", "Lint, test and build in parallel"):
+            step = ci_jobs()["checks"][1][name]
+            self.assertIn("steps.reuse.outputs.run_reuse != 'true'", step, name)
+        docker = ci_jobs()["docker-lifecycle"][1]
+        self.assertIn("Run production wrapper lifecycle tests", docker)
+        self.assertNotIn("steps.reuse", "\n".join(docker.values()))
+
     def test_job_and_step_identities_match_release_admission(self):
         jobs = ci_jobs()
         by_name = {name: steps for name, steps in jobs.values()}
@@ -527,14 +704,14 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertIn('server_id="cc-disposable-$(openssl rand -hex 16)"', start)
         self.assertIn('-c cluster_name="$server_id"', start)
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count("steps.postgres.outputs"), 4)
+        self.assertEqual(workflow.count("steps.postgres.outputs"), 7)
         self.assertNotIn("--postgres-scenarios", (ROOT / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8"))
 
     def test_only_dev_pull_requests_leave_the_separate_steps(self):
         steps = ci_jobs()["checks"][1]
         for name in ("Lint", "Test", "Build"):
-            self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && !({DEV_PR_CONDITION})\n", steps[name], name)
-        self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && {DEV_PR_CONDITION}\n", steps[PARALLEL_STEP])
+            self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !({DEV_PR_CONDITION})\n", steps[name], name)
+        self.assertIn(f"if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && {DEV_PR_CONDITION}\n", steps[PARALLEL_STEP])
         self.assertIn("npm run test\n", steps["Test"])
         self.assertIn(f"CI_VITEST_EXCLUDE: {DOCKER_TEST}", steps["Test"])
         self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
