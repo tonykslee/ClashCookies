@@ -2,7 +2,7 @@ import { RepWorkActivityType } from "@prisma/client";
 
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { prisma } from "../prisma";
-import { classifyFwaRepWorkEvent } from "./duskHistoricalEarningsSimulation";
+import { selectPayableRepActions } from "./duskHistoricalEarningsSimulation";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 
 const MAX_PARTICIPATION_ROWS = 20_000;
@@ -107,15 +107,7 @@ export async function loadCompliantWarEvidence(input: {
     .sort((a, b) => a.at.getTime() - b.at.getTime() || a.identityId.localeCompare(b.identityId));
 }
 
-function metadataText(metadata: unknown, key: string): string {
-  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return "";
-  return String((metadata as Record<string, unknown>)[key] ?? "").trim();
-}
-
-/**
- * Purpose: bot-sent clan mail and base-swap posts in `[from, to)`. Only the first of each action per
- * clan war counts, whoever repeats it. Checklist reactions are not an accepted source.
- */
+/** Purpose: the payable rep actions (see `selectPayableRepActions`) in `[from, to)`. */
 export async function loadRepActionEvidence(input: {
   guildId: string;
   from: Date;
@@ -132,23 +124,7 @@ export async function loadRepActionEvidence(input: {
   });
   if (events.length > MAX_REP_EVENTS) throw new Error("Dusk rep evidence exceeds its bounded row limit.");
 
-  const seen = new Set<string>();
-  const actions: RepActionEvidence[] = [];
-  for (const event of events) {
-    const classification = classifyFwaRepWorkEvent(event);
-    if (classification.status !== "RECOGNIZED") continue;
-    const isMail =
-      classification.source === "fwa_match_mail_send" &&
-      metadataText(event.metadata, "mailMessageId") === event.sourceMessageId;
-    if (!isMail && classification.source !== "base_swap") continue;
-    if (!event.warStartTime || !event.clanTag || !event.sourceMessageId || !/^\d{15,22}$/.test(event.discordUserId)) continue;
-    const action = isMail ? "MAIL_SENT" : "BASE_SWAP_POSTED";
-    const slot = `${normalizeClashTagWithHash(event.clanTag)}|${event.warStartTime.toISOString()}|${action}`;
-    if (seen.has(slot)) continue;
-    seen.add(slot);
-    if (event.eventAt >= input.from) {
-      actions.push({ eventId: event.id, discordUserId: event.discordUserId, action, at: event.eventAt });
-    }
-  }
-  return actions;
+  return selectPayableRepActions(events)
+    .filter(({ event }) => event.eventAt >= input.from)
+    .map(({ event, action }) => ({ eventId: event.id, discordUserId: event.discordUserId, action, at: event.eventAt }));
 }

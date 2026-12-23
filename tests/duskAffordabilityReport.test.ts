@@ -45,7 +45,8 @@ function events(
       sourceMessageId: `message-${sequence}`,
       sourceTrackedMessageId: null,
       warId: "100",
-      warStartTime: null,
+      // Its own war: the earning rules pay one announcement per clan war.
+      warStartTime: eventAt,
       opponentTag: null,
       eventAt,
       dedupeKey: `dedupe-${sequence}`,
@@ -70,6 +71,27 @@ function build(overrides: Partial<DuskAffordabilityInput>) {
 }
 
 describe("Duskit affordability report", () => {
+  it("counts only what the earning rules pay: no checklist reactions, repeats or unidentified wars", () => {
+    const war = new Date("2026-01-06T00:00:00.000Z");
+    const report = build({
+      members: [{ discordUserId: A }, { discordUserId: B }],
+      events: [
+        ...events(A, 0, 1, { warStartTime: war }),
+        ...events(B, 0, 1, { warStartTime: war }),
+        ...events(A, 0, 1, { activityType: "MAIL_CHECKED", metadata: { source: "mail_checklist", viewType: "Mail" } }),
+        ...events(A, 0, 1, { activityType: "BASES_CHECKED", metadata: { source: "bases_checklist", viewType: "Bases" } }),
+        ...events(B, 0, 1, { warStartTime: null }),
+        ...events(B, 0, 1, { activityType: "MAIL_SENT", metadata: { source: "fwa_match_mail_send", mailMessageId: "other" } }),
+      ],
+    });
+
+    expect(report.members.map((member) => member.weeks[0])).toMatchObject([
+      { status: "AVAILABLE", eligibleEvents: 1, cappedDuskits: 2 },
+      { status: "AVAILABLE", eligibleEvents: 0, cappedDuskits: 0 },
+    ]);
+    expect(report.coverage).toMatchObject({ eligibleEvents: 1, notPayableEvents: 5 });
+  });
+
   it("keeps real zero, unresolved and unavailable evidence separate for sparse activity", () => {
     const report = build({
       members: [{ discordUserId: A }, { discordUserId: B }, { discordUserId: C }, { discordUserId: D }],
