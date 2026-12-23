@@ -32,6 +32,17 @@ def _valid_sha(value: Any, pattern: re.Pattern[str]) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
+def evidence_step_name(evidence_sha: str, integration_profile: str, pr_number: int,
+                       base_sha: str, head_sha: str, tree_sha: str) -> str:
+    """Return the marker a PR run must have recorded: its inputs and the checkout it tested.
+
+    GitHub empties a run's `pull_requests` once the PR merges, so ci.yml writes
+    the PR and its test-merge parents and tree into this step name.
+    """
+    return (f"{EVIDENCE_PREFIX}{evidence_sha} profile={integration_profile}"
+            f" pr={pr_number} base={base_sha} head={head_sha} tree={tree_sha}")
+
+
 def _steps(job: dict[str, Any]) -> dict[str, str | None]:
     """Index exact provider step names and conclusions, rejecting ambiguity."""
     steps = job.get("steps")
@@ -65,7 +76,7 @@ def _reconstruct_pr_tree(base_sha: str, head_sha: str, repository_root: Path | N
 
 def admit_tested_tree(
     *, repository: str, actor: str, resulting_sha: str, resulting_tree: str,
-    evidence_sha: str, integration_profile: str,
+    resulting_parents: list[str], evidence_sha: str, integration_profile: str,
     merged_pr: dict[str, Any], run: dict[str, Any], jobs_attempt: int,
     reconstructed_tree: str, jobs: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -97,13 +108,23 @@ def admit_tested_tree(
             return _fail("pull request author is not trusted")
         if not _valid_sha(head.get("sha"), SHA_RE):
             return _fail("merged pull request head identity is malformed")
+        if len(resulting_parents) != 2 or not all(_valid_sha(parent, SHA_RE) for parent in resulting_parents):
+            return _fail("resulting commit is not a two-parent merge")
+        base_sha, head_sha = resulting_parents
+        if head_sha != head["sha"]:
+            return _fail("resulting merge commit did not merge the pull request head")
+        number = merged_pr.get("number")
+        if not isinstance(number, int) or number <= 0:
+            return _fail("pull request number is malformed")
 
         if run.get("name") != "CI" or run.get("path") != WORKFLOW_PATH or run.get("event") != "pull_request":
             return _fail("evidence is from another workflow or event")
         if run.get("status") != "completed" or run.get("conclusion") != "success":
             return _fail("pull request workflow attempt is incomplete or unsuccessful")
-        if run.get("actor", {}).get("login") != TRUSTED_ACTOR:
+        if any(run.get(key, {}).get("login") != TRUSTED_ACTOR for key in ("actor", "triggering_actor")):
             return _fail("workflow run actor is not trusted")
+        if any(run.get(key, {}).get("id") != repo_id for key in ("repository", "head_repository")):
+            return _fail("workflow run base or source repository is not trusted")
         if run.get("head_branch") != head.get("ref"):
             return _fail("workflow run source branch differs from merged pull request")
         merged_at = merged_pr.get("merged_at")
@@ -121,22 +142,22 @@ def admit_tested_tree(
             return _fail("workflow run attempt is malformed")
         if jobs_attempt != run["run_attempt"]:
             return _fail("job metadata is from another workflow attempt")
-        pull_requests = run.get("pull_requests")
-        if not isinstance(pull_requests, list) or len(pull_requests) != 1:
-            return _fail("workflow run pull request association is missing or ambiguous")
-        run_pr = pull_requests[0]
-        if run_pr.get("number") != merged_pr.get("number"):
-            return _fail("workflow run belongs to another pull request")
-        if (run_pr.get("base", {}).get("ref") != "dev"
-                or run_pr.get("base", {}).get("repo", {}).get("id") != repo_id
-                or run_pr.get("head", {}).get("repo", {}).get("id") != repo_id):
-            return _fail("workflow run base or source repository is not trusted")
-        if run_pr.get("head", {}).get("sha", "").lower() != head["sha"].lower():
+        if run.get("head_sha") != head_sha:
             return _fail("workflow run source revision differs from merged pull request")
-        if not _valid_sha(run.get("head_sha"), SHA_RE):
-            return _fail("tested PR head commit is malformed")
-        if run.get("head_sha", "").lower() != run_pr.get("head", {}).get("sha", "").lower():
-            return _fail("workflow run head differs from its immutable PR association")
+        # The live view is normally empty after the merge. If GitHub does list
+        # anything, it must be exactly this pull request.
+        pull_requests = run.get("pull_requests")
+        if not isinstance(pull_requests, list) or len(pull_requests) > 1:
+            return _fail("workflow run pull request association is missing or ambiguous")
+        for run_pr in pull_requests:
+            if run_pr.get("number") != number:
+                return _fail("workflow run belongs to another pull request")
+            if (run_pr.get("base", {}).get("ref") != "dev"
+                    or run_pr.get("base", {}).get("repo", {}).get("id") != repo_id
+                    or run_pr.get("head", {}).get("repo", {}).get("id") != repo_id):
+                return _fail("workflow run base or source repository is not trusted")
+            if run_pr.get("head", {}).get("sha") != head_sha:
+                return _fail("workflow run source revision differs from merged pull request")
         if reconstructed_tree.lower() != resulting_tree.lower():
             return _fail("reconstructed synthetic merge tree differs from resulting dev tree")
 
@@ -145,12 +166,16 @@ def admit_tested_tree(
             return _fail("job identities are malformed or duplicated")
         if any(job.get("run_attempt") != run["run_attempt"] for job in jobs):
             return _fail("job result is from another workflow attempt")
+        if any(job.get("run_id") != run["id"] or job.get("head_sha") != head_sha for job in jobs):
+            return _fail("job result is from another workflow run or revision")
         checks = by_name.get("checks")
         if not checks or checks.get("status") != "completed" or checks.get("conclusion") != "success":
             return _fail("Standard CI job is missing or unsuccessful")
 
         check_steps = _steps(checks)
-        if check_steps.get(EVIDENCE_PREFIX + evidence_sha + " profile=" + integration_profile) != "success":
+        marker = evidence_step_name(evidence_sha, integration_profile, number, base_sha, head_sha, resulting_tree)
+        if ([name for name in check_steps if name.startswith(EVIDENCE_PREFIX)] != [marker]
+                or check_steps[marker] != "success"):
             return _fail("exact validation input marker is missing or unsuccessful")
         required = ("Checkout code", "Classify changed files", "Setup Node.js", "Install dependencies", "Lint, test and build in parallel", "Select PostgreSQL scenarios")
         if any(check_steps.get(name) != "success" for name in required):
@@ -205,47 +230,32 @@ def find_evidence(*, repository: str, actor: str, resulting_sha: str, resulting_
         if pr_number is None:
             return _fail("dev commit does not identify a merged pull request")
         merged_pr = _request(f"{api}/pulls/{pr_number}", token)
-        workflow_runs = _request(f"{api}/actions/workflows/ci.yml/runs?event=pull_request&per_page=100", token).get("workflow_runs")
-        if not isinstance(workflow_runs, list):
-            return _fail("workflow run metadata is malformed")
-        related = [run for run in workflow_runs if isinstance(run, dict) and any(
-            isinstance(pr, dict) and pr.get("number") == pr_number for pr in run.get("pull_requests", [])
-        )]
-        candidates = []
-        reconstructed: dict[tuple[str, str], str] = {}
-        for candidate in related:
-            if (candidate.get("name") != "CI" or candidate.get("path") != WORKFLOW_PATH
-                    or candidate.get("head_branch") != merged_pr.get("head", {}).get("ref")
-                    or not _valid_sha(candidate.get("head_sha"), SHA_RE)
-                    or candidate["head_sha"].lower() != merged_pr.get("head", {}).get("sha", "").lower()):
-                continue
-            run_prs = candidate.get("pull_requests", [])
-            if len(run_prs) != 1 or not isinstance(run_prs[0], dict):
-                continue
-            run_pr = run_prs[0]
-            base_sha = run_pr.get("base", {}).get("sha", "")
-            head_sha = run_pr.get("head", {}).get("sha", "")
-            if candidate["head_sha"].lower() != head_sha.lower():
-                continue
-            key = (base_sha.lower(), head_sha.lower())
-            if key not in reconstructed:
-                reconstructed[key] = _reconstruct_pr_tree(base_sha, head_sha)
-            tested_tree = reconstructed[key]
-            if tested_tree.lower() == resulting_tree.lower():
-                candidates.append((candidate, tested_tree))
-                if len(candidates) > 1:
-                    break
-        if len(candidates) != 1:
+        parents = [parent["sha"] for parent in commit["parents"]]
+        if len(parents) != 2 or not all(_valid_sha(parent, SHA_RE) for parent in parents):
+            return _fail("resulting commit is not a two-parent merge")
+        if commit["commit"]["tree"]["sha"] != resulting_tree:
+            return _fail("provider tree differs from the checked-out dev tree")
+        head_sha = merged_pr["head"]["sha"]
+        if not _valid_sha(head_sha, SHA_RE):
+            return _fail("merged pull request head identity is malformed")
+        # Look runs up by immutable head revision, not by the run's live
+        # pull_requests view. More than one run for it is ambiguous.
+        listing = _request(f"{api}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={head_sha}&per_page=100", token)
+        runs = listing["workflow_runs"]
+        if not isinstance(runs, list) or len(runs) != 1 or listing["total_count"] != 1:
             return _fail("exact tested-tree PR workflow run is missing or ambiguous")
-        run, tested_tree = candidates[0]
+        run = runs[0]
+        if not all(isinstance(run.get(key), int) and run[key] > 0 for key in ("id", "run_attempt")):
+            return _fail("workflow run identity is malformed")
         jobs_payload = _request(f"{api}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100", token)
         jobs = jobs_payload.get("jobs")
-        if not isinstance(jobs, list):
-            return _fail("attempt job metadata is malformed")
+        if not isinstance(jobs, list) or jobs_payload.get("total_count") != len(jobs):
+            return _fail("attempt job metadata is malformed or incomplete")
         return admit_tested_tree(
             repository=repository, actor=actor, resulting_sha=resulting_sha, resulting_tree=resulting_tree,
-            evidence_sha=evidence_sha, integration_profile=integration_profile, merged_pr=merged_pr,
-            run=run, reconstructed_tree=tested_tree, jobs=jobs, jobs_attempt=run["run_attempt"],
+            resulting_parents=parents, evidence_sha=evidence_sha, integration_profile=integration_profile,
+            merged_pr=merged_pr, run=run, reconstructed_tree=_reconstruct_pr_tree(*parents), jobs=jobs,
+            jobs_attempt=run["run_attempt"],
         )
     except Exception as error:  # malformed provider payloads also require the full fallback
         return _fail(f"GitHub evidence unavailable: {type(error).__name__}")
