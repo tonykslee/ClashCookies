@@ -100,6 +100,21 @@ describe("resolveFwaBasesCheckDecision", () => {
     expect(d).toMatchObject({ status: "carried_forward", originWarId: 50 });
   });
 
+  it("#2252: a confirmation recorded on an intervening BL/MM war never hides the FWA anchor", async () => {
+    for (const type of ["BL", "MM"]) {
+      const deps = makeDeps({ wars: [0, 1], types: { 1: type }, rows: [completionRow(1), completionRow(0)] });
+      const d = await resolveFwaBasesCheckDecision(current(2), null, deps);
+      expect(d).toMatchObject({ status: "carried_forward", originWarId: 50, carriedWarCount: 1 });
+    }
+    // Without an earlier FWA confirmation, a BL confirmation alone still cannot anchor carryover.
+    const onlyBl = await resolveFwaBasesCheckDecision(
+      current(1),
+      null,
+      makeDeps({ wars: [0], types: { 0: "BL" } }),
+    );
+    expect(onlyBl.status).toBe("not_eligible");
+  });
+
   it("lists exactly the incoming players; departures and position-only changes are ignored", async () => {
     const cur = [m(2, 1), m(20, 2, "Newbie"), m(0, 3), m(21, 4, "Zed")];
     const d = await resolveFwaBasesCheckDecision(current(1), null, makeDeps({ wars: [0], current: cur }));
