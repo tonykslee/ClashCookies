@@ -46,6 +46,7 @@ jobs:
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
@@ -64,9 +65,19 @@ jobs:
           echo "tree_sha=$(printf '%s' "$classification" | jq -r '.treeSha // empty')" >> "$GITHUB_OUTPUT"
           # A dev push is measured against main, so take the base the classifier actually used.
           echo "base_sha=$(printf '%s' "$classification" | jq -r '.baseSha')" >> "$GITHUB_OUTPUT"
+          # What this PR checkout really is, read from git. The dev push needs it to
+          # identify this run, because GitHub drops the run's PR link at merge.
+          tested_context=""
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            read -r tested_base tested_head tested_extra <<<"$(git log -1 --format=%P "$GITHUB_SHA")"
+            if [[ -n "$tested_head" && -z "$tested_extra" && "$tested_head" == "$PR_HEAD_SHA" ]]; then
+              tested_context="pr=$PR_NUMBER base=$tested_base head=$tested_head tree=$(git rev-parse "$GITHUB_SHA^{tree}")"
+            fi
+          fi
+          echo "tested_context=$tested_context" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
 
-      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }}
+      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }} ${{ steps.changes.outputs.tested_context }}
         if: github.event_name == 'pull_request' && github.base_ref == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
         run: test -n "${{ steps.changes.outputs.evidence_sha }}"
 
