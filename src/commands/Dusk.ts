@@ -104,6 +104,18 @@ function buildWalletEmbed(input: {
   return embed;
 }
 
+/** Purpose: the whole wallet view read together, so a refresh never mixes new balances with old totals. */
+async function loadWalletEmbed(guildId: string, discordUserId: string): Promise<EmbedBuilder> {
+  const [balance, lifetimeEarned, recentEntries, quest] = await Promise.all([
+    duskLedgerService.getBalanceSummary(guildId, discordUserId),
+    duskLedgerService.getLifetimeEarned(guildId, discordUserId),
+    duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
+    // The quest line is extra; its failure must not hide the wallet.
+    getDuskQuestProgress({ guildId, discordUserId }).catch(() => null),
+  ]);
+  return buildWalletEmbed({ balance, lifetimeEarned, recentEntries, quest });
+}
+
 function safeReason(reason: string): string {
   return truncate(reason.replaceAll("@", "@\u200b").replaceAll(/\s+/g, " ").trim(), 300);
 }
@@ -408,14 +420,7 @@ export const Dusk: Command = {
     await interaction.deferReply({ ephemeral: true });
 
     try {
-      const [balance, lifetimeEarned, recentEntries, quest] = await Promise.all([
-        duskLedgerService.getBalanceSummary(guildId, discordUserId),
-        duskLedgerService.getLifetimeEarned(guildId, discordUserId),
-        duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
-        // The quest line is extra; its failure must not hide the wallet.
-        getDuskQuestProgress({ guildId, discordUserId }).catch(() => null),
-      ]);
-      const walletEmbed = buildWalletEmbed({ balance, lifetimeEarned, recentEntries, quest });
+      const walletEmbed = await loadWalletEmbed(guildId, discordUserId);
       const customIdPrefix = `dusk:${interaction.id}`;
 
       await interaction.editReply({
@@ -522,13 +527,11 @@ export const Dusk: Command = {
           }
 
           if (button.customId === `${customIdPrefix}:wallet`) {
-            const [summary, latestEntries] = await Promise.all([
-              duskLedgerService.getBalanceSummary(guildId, discordUserId),
-              duskLedgerService.listEntries(guildId, discordUserId, RECENT_ENTRY_LIMIT),
-            ]);
-            await button.update({
+            // Quest evidence can take longer than Discord's reply window.
+            await button.deferUpdate();
+            await button.editReply({
               content: "",
-              embeds: [buildWalletEmbed({ balance: summary, lifetimeEarned, recentEntries: latestEntries, quest })],
+              embeds: [await loadWalletEmbed(guildId, discordUserId)],
               components: [
                 buildWalletRow(customIdPrefix, guildId),
               ],
@@ -564,10 +567,17 @@ export const Dusk: Command = {
         } catch (error) {
           logDozzle("warn", `[dusk] event=component_failed error=${formatError(error)}`);
           if (!button.replied && !button.deferred) {
-            await button.reply({
-              content: "Duskits wallet history is temporarily unavailable. Please try again later.",
-              ephemeral: true,
-            });
+            // An expired interaction rejects this too, and nothing above the collector would handle it.
+            await button
+              .reply({
+                content: "Duskits wallet history is temporarily unavailable. Please try again later.",
+                ephemeral: true,
+              })
+              .catch(() => undefined);
+          } else if (button.customId === `${customIdPrefix}:wallet`) {
+            await button
+              .followUp({ content: "Duskits wallet is temporarily unavailable. Please try again later.", ephemeral: true })
+              .catch(() => undefined);
           } else if (button.customId.startsWith(`${customIdPrefix}:xfer`) || button.customId === `${customIdPrefix}:transfers`) {
             await button
               .followUp({ content: "Clan transfers are temporarily unavailable. Please try again later.", ephemeral: true })

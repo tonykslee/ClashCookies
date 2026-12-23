@@ -217,7 +217,7 @@ export class BaseContestService {
     actorUserId: string;
     /** Omitted: 3 for a new contest, unchanged for an existing one. */
     maxEntriesPerMember?: number | null;
-    /** Omitted/null keeps the current restriction; a role id restricts entrants to that role. */
+    /** Omitted/null keeps the current restriction; the @everyone role id (the guild id) removes it. */
     eligibleRoleId?: string | null;
   }): Promise<{ event: BaseContestEvent; created: boolean }> {
     const name = normalizeContestTitle(input.name);
@@ -232,6 +232,7 @@ export class BaseContestService {
       );
     }
     // The @everyone role id equals the guild id and means "any member".
+    const roleGiven = Boolean(input.eligibleRoleId);
     const roleId = input.eligibleRoleId && input.eligibleRoleId !== input.guildId ? input.eligibleRoleId : null;
     const forumProblem = await this.gateway.checkForum(input.guildId, input.forumChannelId);
     if (forumProblem) throw new BaseContestError("FORUM_UNAVAILABLE", forumProblem);
@@ -274,7 +275,7 @@ export class BaseContestService {
           forumChannelId: input.forumChannelId,
           submissionDeadline: input.deadline,
           ...(cap !== null ? { maxEntriesPerMember: cap } : {}),
-          ...(roleId ? { eligibleRoleId: roleId } : {}),
+          ...(roleGiven ? { eligibleRoleId: roleId } : {}),
         },
       });
       return { event, created: false };

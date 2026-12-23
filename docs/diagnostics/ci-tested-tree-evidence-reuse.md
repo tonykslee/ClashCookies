@@ -7,11 +7,21 @@
 Keep every required pre-merge PR check, including the real integration/runtime checks. A post-merge `dev` push may skip only the repeated Standard CI application steps when a completed successful PR run for the exact merged PR proves all of the following:
 
 - GitHub run, PR, repository, actor, branch, base, head revision, workflow path, run attempt, job and step metadata identify trusted same-repository `tonykslee` validation of a `feature/*` PR into `dev`.
+- The PR run recorded, in the marker step name, the PR number and the two parents and tree of the test-merge commit it actually checked out. They must equal the merged PR and the resulting `dev` merge commit's own parents (base, then head) and tree.
+- Exactly one `ci.yml` pull-request run exists for the PR head SHA. Its repository, head repository, actors and branch match, and every job carries its run ID, attempt and head SHA. A head SHA alone admits nothing.
 - The immutable tested commit tree is identical to the resulting `dev` tree. The PR head commit and merge commit remain distinct identities; no artifact or SHA-bound release evidence crosses that boundary.
 - The exact validation input fingerprint matches: cumulative `main` base SHA, tested tree, changed Git paths/statuses, and actual integration profile. PR and push classifiers use the same cumulative `main` range. Missing main context produces no reusable proof.
 - The recorded Standard CI job, application validation steps, PostgreSQL selection and selected database scenario all succeeded in the exact completed attempt. Full profile requires the PostgreSQL scenario. Missing, skipped, failed, duplicated, stale, ambiguous, malformed, forked, wrong-base, wrong-attempt, or mismatched evidence falls back to the existing full dev-push Standard CI.
 
 Only the repeated Standard CI setup, lint, tests, PostgreSQL scenarios and build are eligible for reuse. Keep the required PR checks, `Real Docker lifecycle` dev-push job, `Runtime Artifact Round Trip`, artifact build/attestation/publication, main validation, release-candidate identity, deployment/receiver gates and prior-failure handling. No branch-protection, main-deployment or live-configuration changes are part of this slice.
+
+## Correction: empty PR association after merge (2026-12-23)
+
+The first version found the PR run through `run.pull_requests`. That field is a live view which GitHub leaves empty once the PR merges, so every canonical merge fell back to full CI with `exact tested-tree PR workflow run is missing or ambiguous`, including merges whose tree and fingerprint matched (PR [#2643](https://github.com/tonykslee/ClashCookies/pull/2643): run 51304131124, dev push 51308764772). `tests/fixtures/ci-tested-tree-pr2643.json` holds those responses.
+
+Runs are now found by head SHA and identified by the checkout they recorded. A non-empty `pull_requests` must still name only the merged PR. Runs from before this change recorded no checkout and are not reused.
+
+The marker is written by the workflow in the tested tree. It is trusted on the same basis as the step results: trusted author and actors, and a tree identical to the one now on `dev`.
 
 ## Design choice
 

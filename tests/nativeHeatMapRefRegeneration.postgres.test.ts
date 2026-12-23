@@ -16,6 +16,7 @@ import {
   NativeHeatMapReferencePublicationService,
 } from "../src/services/NativeHeatMapReferencePublicationService";
 import { NATIVE_REGEN_GATE_POLICY } from "../src/helper/nativeHeatMapRefLifecycle";
+import { seedHistoricalSeedLayoutHead } from "./helpers/historicalNativeGeneration";
 
 /**
  * Real PostgreSQL lock and transaction checks for native regeneration. Skipped unless
@@ -216,6 +217,32 @@ describe.skipIf(!databaseUrl)("native regeneration against real PostgreSQL", () 
     expect(selectedByClan(regenerated).has("#PG13")).toBe(true);
     await expect(publish(regenerated, "regenerated")).resolves.toMatchObject({ published: true });
     expect(await generationCount()).toBe(1);
+  });
+
+  it("replaces the historical open-ended layout after one approval and does not hold for it again", async () => {
+    const historical = await seedHistoricalSeedLayoutHead(prisma, new NativeHeatMapRefObservationCandidateService(prisma), new Date());
+    await service().setMode("publish");
+    await expect(tick()).resolves.toMatchObject({ status: "held", reason: "uncomparable_band_layout" });
+    const { state } = await service().readStatus();
+    await expect(service().approveHold({ cycleId: state!.cycleId, reviewId: nativeRegenReviewId(state!.review!) })).resolves.toMatchObject({ approved: true });
+    await expect(tick()).resolves.toMatchObject({ status: "published" });
+    const publication = new NativeHeatMapReferencePublicationService(prisma);
+    const published = await publication.readCurrent();
+    expect(published).toMatchObject({ status: "CURRENT", profileVersion: "native-reference-v3" });
+    expect(published.generationId).not.toBe(historical);
+
+    // The next sync cycle, three days on, with fresh fetches over the same retained rosters.
+    const later = new Date(Date.now() + 3 * DAY);
+    const syncAt = later.getTime() - 48 * HOUR;
+    await prisma.trackedMessage.create({
+      data: {
+        guildId: GUILD, channelId: "channel", messageId: "post-next", featureType: "SYNC_TIME_POST", status: "EXPIRED",
+        metadata: { syncTimeIso: new Date(syncAt).toISOString(), syncEpochSeconds: Math.floor(syncAt / 1000), roleId: "role", clans: [{ clanTag: "#2QG2C08UP", clanName: "Alpha", emojiInline: ":a:" }] },
+      },
+    });
+    await prisma.fwaFeedSyncState.updateMany({ data: { lastSuccessAt: later } });
+    const next = new NativeHeatMapRefRegenerationService({ clock: () => later, gatePolicy: { ...NATIVE_REGEN_GATE_POLICY, minimumQualifiedClans: 5 } });
+    await expect(tick(next)).resolves.toMatchObject({ status: "published", reason: null });
   });
 
   it("publishes one generation when ticks overlap", async () => {

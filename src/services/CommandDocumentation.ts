@@ -374,7 +374,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   "base-contest": {
     summary: "Submit, edit and privately vote on entries for the FWA base-building contest.",
     details: [
-      "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp> [max-entries:<1-10>] [eligible-role:<role>]` (administrators) creates a contest, or moves the deadline/forum of one that is still open. After the deadline, configuration is locked.",
+      "`/base-contest setup name:<name> forum:<forum channel> deadline:<ISO time with offset | Discord timestamp> [max-entries:<1-10>] [eligible-role:<role>]` (administrators) creates a contest, or moves the deadline/forum of one that is still open. It refuses a forum where the bot lacks a needed permission or tags are required. On an existing contest, `eligible-role:@everyone` removes the entrant restriction. After the deadline, configuration is locked.",
       "`/base-contest submit title:<text> link:<Clash layout link> image:<screenshot> [contest:<name>]` enters one original TH11+ base and creates exactly one forum thread. Each member may have up to the contest's cap (default 3) entries; only members with the optional eligible role may enter or edit; a layout can be entered once per contest.",
       "`/base-contest edit entry:<number> [title] [link] [image] [contest]` lets the owner change an entry until the deadline. From the deadline on, submissions and edits are locked for everyone.",
       "`/base-contest resolve entry:<number> action:<retry|withdraw> [contest]` (administrators) clears an entry that was never posted or whose thread is out of date, after submissions close. Voting stays on hold until none remain.",
