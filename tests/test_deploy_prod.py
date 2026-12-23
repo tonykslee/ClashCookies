@@ -2626,6 +2626,28 @@ class DeployProdTests(unittest.TestCase):
                     attempt_jobs={(13, 1): [checks, docker]},
                 )
 
+    def test_release_gate_admits_only_the_reviewed_reuse_sources(self) -> None:
+        dev_sha = "d" * 40
+        paths = (".github/workflows/ci.yml", "scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py")
+        reviewed = {(dev_sha, path): (ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in paths}
+
+        def job(number, name, steps):
+            return {"id": number, "run_id": 13, "run_attempt": 1, "name": name, "conclusion": "success",
+                    "steps": [{"number": index, "name": step, "conclusion": state} for index, (step, state) in enumerate(steps, 1)]}
+
+        core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+        jobs = [
+            job(131, "checks", [(name, "skipped") for name in core] + [("Check exact merged PR validation evidence", "success")]),
+            job(132, "Real Docker lifecycle", [("Run production wrapper lifecycle tests", "success")]),
+        ]
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            self._release_gate(config, contents=reviewed, attempt_jobs={(13, 1): jobs})
+            for path, message in zip(paths, ("not an approved current dev validation shape", "differs from its exact reviewed blob", "differs from its exact reviewed blob")):
+                altered = {**reviewed, (dev_sha, path): reviewed[(dev_sha, path)] + b"\n# unreviewed edit\n"}
+                with self.subTest(path=path), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
+                    self._release_gate(config, contents=altered, attempt_jobs={(13, 1): jobs})
+
     def test_activation_gate_retries_unanswered_reads_but_not_refusals(self) -> None:
         failure = {"workflow": "ci.yml", "runId": 1, "sha": "1" * 40}
         for errors, calls, outcome in (

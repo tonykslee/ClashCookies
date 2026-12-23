@@ -736,6 +736,7 @@ class TestedTreeReuseLookupTests(unittest.TestCase):
                 mutate(world)
                 self.assertFalse(self.lookup(world)["reuse"])
 
+    @unittest.skipUnless(all(map(shutil.which, ("git", "bash", "jq"))), "git, bash and jq are required")
     def test_recorded_pr_checkout_is_admitted_for_the_canonical_merge_commit(self):
         """Real git and the real workflow step on both sides; only the REST transport is replaced."""
         with tempfile.TemporaryDirectory() as directory:
