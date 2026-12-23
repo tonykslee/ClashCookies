@@ -512,6 +512,41 @@ describe("/dusk clan transfers", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the caller how their recent swaps ended", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "guild-1");
+    vi.spyOn(transferHubService, "getPanel").mockResolvedValue(panel);
+    const swap = (id: string, status: string, closedReason: string | null, moveReward: string, retention: string) => ({
+      id,
+      status,
+      closedReason,
+      proposerDiscordUserId: "discord-1",
+      counterpartDiscordUserId: "discord-2",
+      legs: [
+        { playerTag: "#PG00", toClanTag: "#2QQQ", discordUserId: "discord-1", moveReward, retention },
+        { playerTag: "#YG00", toClanTag: "#2PPP", discordUserId: "discord-2", moveReward: "PENDING", retention: "PENDING" },
+      ],
+    });
+    vi.spyOn(transferSwapService, "listForMember").mockResolvedValue([
+      swap("paid", "VERIFIED", null, "PAID", "PENDING"),
+      swap("limited", "VERIFIED", null, "SKIPPED", "SKIPPED"),
+      swap("expired", "EXPIRED", "not_moved_by_second_sync", "PENDING", "PENDING"),
+      swap("open", "ACCEPTED", null, "PENDING", "PENDING"),
+    ] as any);
+    const { collect } = await open();
+    const openPanel = component("transfers");
+
+    await collect(openPanel);
+
+    const payload = openPanel.editReply.mock.calls[0][0];
+    const text = payload.embeds[0].toJSON().fields.find((field: any) => field.name === "Your swaps").value;
+    expect(text).toContain("**Verified — Home moved** (20 Duskits paid; 10 more after 14 days):");
+    expect(text).toContain("**Verified — Home moved** (no Duskits: one rewarded swap per 30 days):");
+    expect(text).toContain("**Ended — not both moved by the second sync:**");
+    expect(text.startsWith("**Accepted — move before the second sync:**")).toBe(true);
+    expect(ids(payload)).not.toContain("xfer-swap");
+  });
+
   it("tells the caller privately when the transfer read fails", async () => {
     vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
     vi.spyOn(transferHubService, "getPanel").mockRejectedValue(new Error("db unavailable"));

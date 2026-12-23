@@ -32,6 +32,7 @@ vi.mock("../src/services/ClanHomeMembershipService", async (importOriginal) => {
   };
 });
 
+import { dozzleLog } from "../src/helper/dozzleLogger";
 import { prisma } from "../src/prisma";
 import { cwlAllianceActivityService } from "../src/services/CwlAllianceActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
@@ -312,6 +313,45 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_B, CLAN_A]);
     expect(await admin.clanHomeMembershipPeriod.count({ where: { endReason: "TRANSFERRED" } })).toBe(2);
     expect(await paused()).toEqual(new Set());
+  });
+
+  it("logs each swap outcome without naming members or accounts", async () => {
+    const info = vi.spyOn(dozzleLog, "info").mockImplementation(() => undefined);
+    const id = await verifiedSwap();
+
+    const lines = info.mock.calls.map(([line]) => String(line)).filter((line) => line.startsWith("[transfer-swap]"));
+    expect(lines).toEqual([
+      `[transfer-swap] event=proposed guild=${GUILD} swap=${id}`,
+      `[transfer-swap] event=accepted guild=${GUILD} swap=${id}`,
+      `[transfer-swap] event=verified guild=${GUILD} swap=${id} sync=${at(24).toISOString()}`,
+      `[transfer-swap] event=move_reward guild=${GUILD} swap=${id} result=PAID`,
+      `[transfer-swap] event=move_reward guild=${GUILD} swap=${id} result=PAID`,
+    ]);
+    info.mockRestore();
+  });
+
+  it("logs why a swap ended without a move", async () => {
+    const info = vi.spyOn(dozzleLog, "info").mockImplementation(() => undefined);
+    const id = await acceptedSwap();
+    await capture(at(24), STAYED);
+    await capture(at(48), STAYED);
+    await reconcileAt(49);
+
+    expect(info).toHaveBeenCalledWith(
+      `[transfer-swap] event=closed guild=${GUILD} swap=${id} status=EXPIRED reason=not_moved_by_second_sync`,
+    );
+    info.mockRestore();
+  });
+
+  it("keeps a member's ended and verified swaps visible for 30 days", async () => {
+    const id = await verifiedSwap();
+    const listed = async (userId: string) => (await service.listForMember(GUILD, userId)).map((swap) => [swap.id, swap.status]);
+
+    expect(await listed(ME)).toEqual([[id, "VERIFIED"]]);
+    expect(await listed(THEM)).toEqual([[id, "VERIFIED"]]);
+    expect(await listed(STRANGER)).toEqual([]);
+    now = at(31 * 24);
+    expect(await listed(ME)).toEqual([]);
   });
 
   it("finishes a payout interrupted after the first of the two credits", async () => {

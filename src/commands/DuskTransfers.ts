@@ -20,7 +20,14 @@ export type TransferSwapView = Readonly<{
   status: string;
   proposerDiscordUserId: string;
   counterpartDiscordUserId: string;
-  legs: ReadonlyArray<{ playerTag: string; toClanTag: string }>;
+  closedReason?: string | null;
+  legs: ReadonlyArray<{
+    playerTag: string;
+    toClanTag: string;
+    discordUserId?: string;
+    moveReward?: string;
+    retention?: string;
+  }>;
 }>;
 
 /** Present only where swaps are open; without it the views stay preview-only. */
@@ -37,6 +44,13 @@ const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   clan_not_ready: "this clan needs 50 members with known weights",
   swap_in_progress: "a swap already involves this account or clan",
   recently_rewarded: "one rewarded swap per 30 days",
+};
+
+const CLOSED_REASON_TEXT: Record<string, string> = {
+  not_moved_by_second_sync: "not both moved by the second sync",
+  no_second_sync: "no second sync within 14 days",
+  ownership_changed: "account ownership changed",
+  home_changed: "a Home was changed first",
 };
 
 const SWAP_TERMS =
@@ -86,7 +100,24 @@ function swapMoves(panel: TransferPanel, swap: TransferSwapView): string {
   return swap.legs.map((leg) => `${name(leg.playerTag)} → ${clanName(panel, leg.toClanTag)}`).join(", ");
 }
 
+/** The viewer's own rewards for a verified swap; pending never promises that rewards are on. */
+function rewardText(swap: TransferSwapView, discordUserId: string): string {
+  const leg = swap.legs.find((row) => row.discordUserId === discordUserId);
+  if (leg?.moveReward === "SKIPPED") return "no Duskits: one rewarded swap per 30 days";
+  if (leg?.moveReward !== "PAID") return "no Duskits paid yet";
+  if (leg.retention === "PAID") return "30 Duskits paid";
+  if (leg.retention === "FAILED") return "20 Duskits paid; 14-day bonus not met";
+  return "20 Duskits paid; 10 more after 14 days";
+}
+
 function swapLine(panel: TransferPanel, swap: TransferSwapView, discordUserId: string): string {
+  if (swap.status === "VERIFIED") {
+    return `**Verified — Home moved** (${rewardText(swap, discordUserId)}): ${swapMoves(panel, swap)}`;
+  }
+  if (swap.status === "EXPIRED" || swap.status === "FAILED") {
+    const reason = CLOSED_REASON_TEXT[swap.closedReason ?? ""] ?? "closed";
+    return `**Ended — ${reason}:** ${swapMoves(panel, swap)}`;
+  }
   const state =
     swap.status === "ACCEPTED"
       ? "Accepted — move before the second sync"
@@ -144,7 +175,9 @@ export function buildTransferPanelView(
         (context ? SWAP_TERMS : NO_COMMITMENT),
     });
   if (context?.swaps.length) {
-    const lines = context.swaps.map((swap) => swapLine(panel, swap, context.discordUserId)).join("\n");
+    // Open swaps first, so a long history can never truncate one that needs the member.
+    const open = (swap: TransferSwapView) => Number(swap.status === "PROPOSED" || swap.status === "ACCEPTED");
+    const lines = [...context.swaps].sort((a, b) => open(b) - open(a)).map((swap) => swapLine(panel, swap, context.discordUserId)).join("\n");
     embed.addFields({ name: "Your swaps", value: truncate(lines, 1024) });
   }
   if (notice) embed.addFields({ name: "Result", value: truncate(notice, 1024) });

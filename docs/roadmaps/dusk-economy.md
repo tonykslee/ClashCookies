@@ -136,6 +136,23 @@ Routine categories share a **proposed cap of 30 per Discord user per week**; spe
 - Verify actual clan membership through the owning roster state before completing a move or issuing Duskits; handle stale/unknown evidence without guessing.
 - Respect existing Home Clan periods, temporary Away status, return reminders and home-transfer review flow; mobility must not silently reassign Home.
 
+### Unsettled transfer rules (proposals, not agreed)
+
+In dependency order. None is implemented.
+
+1. **Leader exception controls** (needed before widening past a pilot). Proposed: a leader of a listed clan can pause
+   transfers for that clan and lock one account from being offered. A pause or lock blocks new proposals and
+   acceptances; an already accepted swap still verifies and pays. No routine approval is added. **Question:** agree,
+   and may a lock also cancel an accepted swap?
+2. **One-way moves into a vacancy.** Today both clans must list exactly 50. Proposed: a clan with 49 or fewer may
+   receive one account if its score does not drop and the source keeps at least 49; same acceptance, verification, Home
+   change, cooldown and retention, for the one mover only. **Questions:** does a one-way mover earn the same +20 / +10?
+   How low may the source clan go? Must a leader of the source clan approve, since it loses a member without a
+   replacement?
+3. **Multi-clan rotations** (three or more members). Proposed: after leader controls and one-way moves; every member
+   accepts, all legs show at the same sync, and no reward or Home change if any leg is missing. **Questions:** how many
+   clans at most, and is all-or-nothing right when only one member fails to move?
+
 ## Architecture fit and observability
 
 Use existing domain owners as **evidence only**, without writing currency into operational tables:
@@ -166,7 +183,7 @@ Use existing domain owners as **evidence only**, without writing currency into o
 | **M2 — Verified earning engine** | P0 | In progress — M2a Parts 1–2 merged (#1992, #1993); M2b earning implementation in the current batch, default-off and not activated | Read-only evidence evaluation and ledger reconciliation preview are in `dev`. Next: approved-policy design, durable active-only crediting and safe replay/recovery. Proactive base-swap earnings require verified timing; BL/clean-war require independent eligibility proof |
 | **DBH — Database health, legacy cleanup and growth audit** | P0 review prerequisite before live M2a crediting; P1 targeted optimization | **Part 1 repository audit complete; Part 1b bounded production measurements partially complete (2026-11-14/15 UTC); P1 player-signal diagnosis complete as docs-only work; no cleanup performed** | [DBH diagnostic](../diagnostics/database-health-audit.md) and focused [player-signal-state diagnosis](../diagnostics/database-health-player-signal-state.md): `BotSetting` ~32 MB physical with ~23 MB TOAST; `player_signal_state` 1,941 rows/~43 MB uncompressed values, 1,364 rows last updated 30+ days ago. Code stores serialized array representations instead of compact digests and rewrites complete JSON state. **Next:** separately reviewed implementation of compatibility-first compact fingerprints and evidence-based stale-tag retention; P2 remains small legacy keys and index/telemetry diagnostics. Old timestamps do not prove irrelevance. No deletion, migration, reward activation or backup gate waiver authorized |
 | **M3 — Personal Market redemption** | P1 | **In progress — M3a preview merged to `dev`; M3b ledger holds and purchase path merged to `dev`; default-off, not deployed; eligibility evidence and leader consumption command not started** | Personal +1 proof of concept: role ID `1570682697649754142`, one active Duskits entitlement per Discord member, 100-Duskit spend, enforce 2-month alliance tenure and 30-day compliance/swaps/error rules with evidence/leader review. Idempotent ledger/role grant, manual win-consumption cycles and technical corrections; no live grant until approved |
-| **M4 — Alliance Transfer Pool** | P1 | Preview slice in PR #2610, now batched for `dev`; not merged or deployed | Opt-in/preferences and read-only opportunities; acceptance, movement, verification and rewards remain separate follow-up work |
+| **M4 — Alliance Transfer Pool** | P1 | Preview (#2610) and reciprocal swaps (#2621) merged to `dev`, default-off; [pilot runbook](../runbooks/dusk-transfer-pilot.md). Not activated or verified in Discord | Live pilot; then leader controls, one-way moves and rotations once their rules are agreed |
 | **M5 — Engagement & recognition** | P2 | Not started | Weekly quests, profiles, configurable per-clan/alliance rankings, achievements; raw Clash stats separated from earned Duskits |
 | **M6 — Clan Sponsor / treasury** | P2 | Deferred | Extend verified role-entitlement fulfillment to multiple eligible unique members only after the personal flow works and sponsorship price, service rule, organizer budget, entry limits and authorization are confirmed. Pooled treasury optional |
 
