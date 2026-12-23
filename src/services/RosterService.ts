@@ -38,7 +38,7 @@ import {
 import { loadCwlRosterSignupConflictLookup } from "./RosterSignupConflictService";
 import {
   formatRosterSignupWeightGateDescription,
-  loadRosterSignupMinimumWeightLookup,
+  loadRosterSignupWeightLookup,
   type RosterSignupWeightGateRecord,
 } from "./RosterSignupWeightService";
 import {
@@ -127,6 +127,7 @@ export type RosterRecord = {
   minTownhall: number | null;
   maxTownhall: number | null;
   minimumWeight: number | null;
+  maximumWeight: number | null;
   requiredSignupRoleId: string | null;
   noRoleSignupLimit: number;
   rosterRoleId: string | null;
@@ -211,6 +212,7 @@ export type RosterSignupEligibilityIssueReason =
   | "townhall_out_of_range"
   | "minimum_weight_unavailable"
   | "minimum_weight_below_minimum"
+  | "maximum_weight_exceeded"
   | "cwl_roster_conflict"
   | "roster_conflict";
 
@@ -524,6 +526,7 @@ const ROSTER_RECORD_SELECT = {
   minTownhall: true,
   maxTownhall: true,
   minimumWeight: true,
+  maximumWeight: true,
   requiredSignupRoleId: true,
   noRoleSignupLimit: true,
   rosterRoleId: true,
@@ -560,6 +563,7 @@ export type CreateRosterInput = {
   minTownhall?: number | null;
   maxTownhall?: number | null;
   minimumWeight?: number | null;
+  maximumWeight?: number | null;
   requiredSignupRoleId?: string | null;
   noRoleSignupLimit?: number | null;
   rosterRoleId?: string | null;
@@ -677,6 +681,34 @@ export type SignupLinkedAccountsResult = (
       blockedAccounts: RosterAccountIdentity[];
       minimumWeight: number;
       eligibilityIssues?: RosterSignupEligibilityIssue[];
+    }
+  | {
+      outcome: "maximum_weight_exceeded";
+      rosterId: string;
+      groupKey: string;
+      groupName: string | null;
+      requestedTags: string[];
+      linkedTags: string[];
+      createdTags: string[];
+      createdAccounts: RosterAccountIdentity[];
+      duplicateTags: string[];
+      missingLinkedTags: string[];
+      blockedTags: string[];
+      blockedAccounts: RosterAccountIdentity[];
+      maximumWeight: number;
+      eligibilityIssues?: RosterSignupEligibilityIssue[];
+    }
+  | {
+      outcome: "roster_settings_changed";
+      rosterId: string;
+      groupKey: string;
+      groupName: string;
+      requestedTags: string[];
+      linkedTags: string[];
+      createdTags: string[];
+      createdAccounts: RosterAccountIdentity[];
+      duplicateTags: string[];
+      missingLinkedTags: string[];
     }
   | {
       outcome: "roster_conflict";
@@ -1219,6 +1251,23 @@ function normalizeRosterInt(input: unknown): number | null {
   if (input === null || input === undefined || input === "") return null;
   const parsed = Math.trunc(Number(input));
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/** Purpose: validate a configured account-weight bound without silently coercing invalid values. */
+function normalizeRosterWeightBound(input: unknown, fieldName: string): number | null {
+  if (input === null || input === undefined) return null;
+  const value = Number(input);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) {
+    throw new Error(`${fieldName} must be a whole account weight from 1 to 2147483647.`);
+  }
+  return value;
+}
+
+/** Purpose: enforce the inclusive minimum/maximum range invariant for roster settings. */
+function validateRosterWeightBounds(minimumWeight: number | null, maximumWeight: number | null): void {
+  if (minimumWeight !== null && maximumWeight !== null && minimumWeight > maximumWeight) {
+    throw new Error("Minimum account weight cannot be greater than maximum account weight.");
+  }
 }
 
 /** Purpose: normalize a delayed-signup role id list while preserving stable order. */
@@ -1851,6 +1900,7 @@ type RosterRecordLike = {
   minTownhall: number | null;
   maxTownhall: number | null;
   minimumWeight: number | null;
+  maximumWeight: number | null;
   requiredSignupRoleId: string | null;
   noRoleSignupLimit: number;
   rosterRoleId: string | null;
@@ -1888,6 +1938,7 @@ function mapRosterRecord(row: RosterRecordLike): RosterRecord {
     minTownhall: row.minTownhall,
     maxTownhall: row.maxTownhall,
     minimumWeight: normalizeRosterInt((row as { minimumWeight?: unknown }).minimumWeight ?? null),
+    maximumWeight: normalizeRosterInt((row as { maximumWeight?: unknown }).maximumWeight ?? null),
     requiredSignupRoleId: row.requiredSignupRoleId,
     noRoleSignupLimit: Number.isFinite(Number(row.noRoleSignupLimit)) ? Math.max(0, Math.trunc(Number(row.noRoleSignupLimit))) : 0,
     rosterRoleId: row.rosterRoleId,
@@ -3038,6 +3089,9 @@ function formatRosterSignupEligibilityIssueReason(issue: RosterSignupEligibility
   }
   if (issue.reason === "minimum_weight_below_minimum") {
     return "below minimum weight";
+  }
+  if (issue.reason === "maximum_weight_exceeded") {
+    return "above maximum weight";
   }
   if (issue.reason === "cwl_roster_conflict") {
     const rosterTitle = normalizeRosterText(issue.rosterTitle ?? null);
@@ -4329,6 +4383,7 @@ async function loadRosterSelectionOptions(input: {
     const minTownhall = normalizeRosterInt(roster.minTownhall);
     const maxTownhall = normalizeRosterInt(roster.maxTownhall);
     const minimumWeight = normalizeRosterInt(roster.minimumWeight);
+    const maximumWeight = normalizeRosterInt(roster.maximumWeight);
     const townHallGated = minTownhall !== null || maxTownhall !== null;
     const resolvedPlayersByTag = townHallGated
       ? await playerCurrentService.resolveCurrentPlayersForTags({
@@ -4366,10 +4421,11 @@ async function loadRosterSelectionOptions(input: {
     });
     const selectionAccounts = townHallGated ? signupOptions : linkedAccounts;
     const minimumWeightLookup =
-      minimumWeight !== null && selectionAccounts.length > 0
-        ? await loadRosterSignupMinimumWeightLookup({
+      (minimumWeight !== null || maximumWeight !== null) && selectionAccounts.length > 0
+        ? await loadRosterSignupWeightLookup({
             playerTags: selectionAccounts.map((account) => account.playerTag),
             minimumWeight,
+            maximumWeight,
             guildId: roster.guildId,
             clanTag: roster.clanTag,
           })
@@ -4390,7 +4446,7 @@ async function loadRosterSelectionOptions(input: {
         const playerTag = normalizePlayerTag(account.playerTag) ?? account.playerTag;
         const alreadySignedUp = existingTags.has(playerTag);
         const conflict = signupConflictLookup.get(playerTag) ?? null;
-        const weightGateRecord = minimumWeight !== null ? minimumWeightLookup.get(playerTag) ?? null : null;
+        const weightGateRecord = minimumWeight !== null || maximumWeight !== null ? minimumWeightLookup.get(playerTag) ?? null : null;
         const selectable = alreadySignedUp || !weightGateRecord || weightGateRecord.status === "eligible";
         return {
           value: account.playerTag,
@@ -4971,6 +5027,8 @@ function buildRosterManagerReportLines(view: RosterManagerReadinessView): string
     buildRosterReportClanLine(view),
     `Posted message: ${view.roster.postedMessageUrl ?? "not posted"}`,
     `Signed up: ${view.signupView.totalSignupCount}`,
+    `Min. Weight: ${formatRosterBoardWeightValue(view.roster.minimumWeight) ?? "-"}`,
+    `Max. Weight: ${formatRosterBoardWeightValue(view.roster.maximumWeight) ?? "-"}`,
     `Current clan members: ${view.trackedClanRoster.length}`,
     `Unregistered members: ${view.unsignedTrackedMembers.length}`,
   ];
@@ -4992,7 +5050,15 @@ function buildRosterManagerReportLines(view: RosterManagerReadinessView): string
         const stateEmoji = buildRosterReportStateEmoji(Boolean(playerTag && trackedTagSet.has(playerTag)));
         const townHall = formatRosterTownhallIconsValue(signup.townHall) ?? "-";
         const playerName = normalizeRosterText(signup.playerName ?? null) ?? signup.playerTag;
-        lines.push(`- ${townHall} ${playerName} ${stateEmoji}`);
+        const weightWarning =
+          view.roster.maximumWeight === null
+            ? ""
+            : signup.weight === null
+              ? " ⚠️ weight unavailable"
+              : signup.weight > view.roster.maximumWeight
+                ? " ⚠️ above maximum weight"
+                : "";
+        lines.push(`- ${townHall} ${playerName} ${stateEmoji}${weightWarning}`);
       }
     }
   }
@@ -5527,6 +5593,9 @@ async function buildRosterSignupPayloadFromView(
   if (resolvedView.roster.minimumWeight !== null && resolvedView.roster.minimumWeight !== undefined) {
     summaryParts.push(`Min. Weight: ${formatRosterBoardWeightValue(resolvedView.roster.minimumWeight) ?? "-"}`);
   }
+  if (resolvedView.roster.maximumWeight !== null && resolvedView.roster.maximumWeight !== undefined) {
+    summaryParts.push(`Max. Weight: ${formatRosterBoardWeightValue(resolvedView.roster.maximumWeight) ?? "-"}`);
+  }
   if (resolvedView.roster.maxTownhall !== null && resolvedView.roster.maxTownhall !== undefined) {
     summaryParts.push(`Max. TH ${String(resolvedView.roster.maxTownhall)}`);
   }
@@ -5696,6 +5765,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       minTownhall: true,
       maxTownhall: true,
       minimumWeight: true,
+      maximumWeight: true,
       requiredSignupRoleId: true,
       noRoleSignupLimit: true,
       rosterRoleId: true,
@@ -6335,7 +6405,9 @@ export class RosterService {
     const maxAccountsPerUser = normalizeRosterInt(input.maxAccountsPerUser);
     const minTownhall = normalizeRosterInt(input.minTownhall);
     const maxTownhall = normalizeRosterInt(input.maxTownhall);
-    const minimumWeight = normalizeRosterInt(input.minimumWeight);
+    const minimumWeight = normalizeRosterWeightBound(input.minimumWeight, "minimum_weight");
+    const maximumWeight = normalizeRosterWeightBound(input.maximumWeight, "maximum_weight");
+    validateRosterWeightBounds(minimumWeight, maximumWeight);
     const requiredSignupRoleId = normalizeRosterRoleId(input.requiredSignupRoleId);
     const noRoleSignupLimit = normalizeRosterNonNegativeInt(input.noRoleSignupLimit) ?? 0;
     const rosterRoleId = normalizeRosterRoleId(input.rosterRoleId);
@@ -6379,6 +6451,7 @@ export class RosterService {
           minTownhall,
           maxTownhall,
           minimumWeight,
+          maximumWeight,
           requiredSignupRoleId,
           noRoleSignupLimit,
           rosterRoleId,
@@ -7118,6 +7191,7 @@ export class RosterService {
     minTownhall?: number | null;
     maxTownhall?: number | null;
     minimumWeight?: number | null;
+    maximumWeight?: number | null;
     requiredSignupRoleId?: string | null;
     noRoleSignupLimit?: number | null;
     rosterRoleId?: string | null;
@@ -7132,6 +7206,8 @@ export class RosterService {
       where: { id: input.rosterId },
       select: {
         id: true,
+        minimumWeight: true,
+        maximumWeight: true,
       },
     });
     if (!roster) {
@@ -7187,7 +7263,16 @@ export class RosterService {
       data.maxTownhall = normalizeRosterInt(input.maxTownhall);
     }
     if (input.minimumWeight !== undefined) {
-      data.minimumWeight = normalizeRosterInt(input.minimumWeight);
+      data.minimumWeight = normalizeRosterWeightBound(input.minimumWeight, "minimum_weight");
+    }
+    if (input.maximumWeight !== undefined) {
+      data.maximumWeight = normalizeRosterWeightBound(input.maximumWeight, "maximum_weight");
+    }
+    if (input.minimumWeight !== undefined || input.maximumWeight !== undefined) {
+      validateRosterWeightBounds(
+        input.minimumWeight === undefined ? normalizeRosterInt(roster.minimumWeight) : data.minimumWeight,
+        input.maximumWeight === undefined ? normalizeRosterInt(roster.maximumWeight) : data.maximumWeight,
+      );
     }
     if (input.requiredSignupRoleId !== undefined) {
       data.requiredSignupRoleId = normalizeRosterRoleId(input.requiredSignupRoleId);
@@ -7217,11 +7302,23 @@ export class RosterService {
       data.updatedByDiscordUserId = normalizeDiscordUserId(input.updatedByDiscordUserId);
     }
 
-    const updated = await prisma.roster.update({
-      where: { id: roster.id },
-      data,
-      select: ROSTER_RECORD_SELECT,
-    });
+    let updated: any;
+    try {
+      updated = await prisma.roster.update({
+        where: { id: roster.id },
+        data,
+        select: ROSTER_RECORD_SELECT,
+      });
+    } catch (error) {
+      const candidate = error as { code?: unknown; meta?: unknown };
+      if (
+        candidate?.code === "P2004" &&
+        JSON.stringify(candidate.meta ?? {}).includes("Roster_weight_bounds_check")
+      ) {
+        throw new Error("Minimum account weight cannot be greater than maximum account weight.");
+      }
+      throw error;
+    }
     const mapped = mapRosterRecord(updated);
     if (input.importMembers) {
       await this.importRosterMembers({ rosterId: mapped.id });
@@ -7353,6 +7450,7 @@ export class RosterService {
       });
       if (result.outcome === "created") {
         importedCount += result.createdTags.length;
+        skippedCount += Math.max(0, playerTags.length - result.createdTags.length);
       } else if (result.outcome === "already_signed_up") {
         skippedCount += result.duplicateTags.length;
       } else {
@@ -7562,6 +7660,7 @@ export class RosterService {
         clanTag: true,
         minTownhall: true,
         maxTownhall: true,
+        maximumWeight: true,
         lifecycleState: true,
       },
     });
@@ -7765,6 +7864,36 @@ export class RosterService {
     }
 
     const overrideWarnings: string[] = [];
+    const maximumWeight = normalizeRosterInt(roster.maximumWeight);
+    if (maximumWeight !== null && createdTags.length > 0) {
+      let weightLookup: Map<string, RosterSignupWeightGateRecord> | null = null;
+      try {
+        weightLookup = await loadRosterSignupWeightLookup({
+          playerTags: createdTags,
+          minimumWeight: null,
+          maximumWeight,
+          guildId: roster.guildId,
+          clanTag: roster.clanTag,
+        });
+      } catch (error) {
+        const errorName = error instanceof Error ? error.name : "unknown";
+        console.warn(`[roster] manager_add_weight_warning_unavailable rosterId=${roster.id} errorName=${errorName}`);
+      }
+      for (const tag of createdTags) {
+        const status = weightLookup?.get(tag)?.status ?? "unavailable";
+        if (status !== "above_maximum" && status !== "unavailable") continue;
+        const name = resolveBestRosterPlayerName({
+          playerTag: tag,
+          playerCurrentName: nameSources?.playerCurrentNameByTag.get(tag) ?? null,
+          fwaPlayerName: nameSources?.fwaPlayerNameByTag.get(tag) ?? null,
+          snapshotPlayerName: nameSources?.snapshotByTag.get(tag)?.playerName ?? null,
+          playerLinkPlayerName: nameSources?.linkByTag.get(tag)?.playerName ?? null,
+        });
+        overrideWarnings.push(
+          `${name && name !== tag ? `${name} (${tag})` : tag} ${status === "above_maximum" ? `exceeds the ${formatRosterBoardWeightValue(maximumWeight)} maximum weight` : "weight status unavailable"}; staff override applied.`,
+        );
+      }
+    }
     if (roster.rosterType === "CWL" && createdTags.length > 0) {
       const conflictLookup = await loadCwlRosterSignupConflictLookup({
         guildId: roster.guildId,
@@ -8003,7 +8132,7 @@ export class RosterService {
       };
     }
 
-    return prisma.$transaction(async (tx: any) => {
+    const result = await prisma.$transaction(async (tx: any) => {
       const sourceRoster = await tx.roster.findUnique({
         where: { id: input.sourceRosterId },
         select: {
@@ -8618,6 +8747,66 @@ export class RosterService {
         warnings: overrideWarnings,
       });
     });
+    if (result.outcome !== "changed" || result.movedTags.length <= 0) {
+      return result;
+    }
+    let targetWeightConfig: { guildId: string; clanTag: string | null; maximumWeight: number | null } | null;
+    try {
+      targetWeightConfig = await prisma.roster.findUnique({
+        where: { id: result.targetRosterId },
+        select: { guildId: true, clanTag: true, maximumWeight: true },
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "unknown";
+      console.warn(
+        `[roster] change_roster_weight_config_unavailable sourceRosterId=${result.sourceRosterId} targetRosterId=${result.targetRosterId} errorName=${errorName}`,
+      );
+      return {
+        ...result,
+        warnings: [
+          ...(result.warnings ?? []),
+          ...result.movedTags.map((tag: string) => `${tag} weight status unavailable; staff override applied.`),
+        ],
+      };
+    }
+    if (!targetWeightConfig) {
+      return {
+        ...result,
+        warnings: [
+          ...(result.warnings ?? []),
+          ...result.movedTags.map((tag: string) => `${tag} target roster weight settings unavailable; staff override applied.`),
+        ],
+      };
+    }
+    const maximumWeight = normalizeRosterInt(targetWeightConfig.maximumWeight);
+    if (maximumWeight === null) {
+      return result;
+    }
+    let weightLookup: Map<string, RosterSignupWeightGateRecord> | null = null;
+    try {
+      weightLookup = await loadRosterSignupWeightLookup({
+        playerTags: result.movedTags,
+        minimumWeight: null,
+        maximumWeight,
+        guildId: targetWeightConfig.guildId,
+        clanTag: targetWeightConfig.clanTag,
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "unknown";
+      console.warn(
+        `[roster] change_roster_weight_warning_unavailable sourceRosterId=${result.sourceRosterId} targetRosterId=${result.targetRosterId} errorName=${errorName}`,
+      );
+    }
+    const weightWarnings = result.movedTags.flatMap((tag: string) => {
+      const status = weightLookup?.get(tag)?.status ?? "unavailable";
+      if (status !== "above_maximum" && status !== "unavailable") return [];
+      return [
+        `${tag} ${status === "above_maximum" ? `exceeds the ${formatRosterBoardWeightValue(maximumWeight)} maximum weight` : "weight status unavailable"}; staff override applied.`,
+      ];
+    });
+    return weightWarnings.length > 0
+      ? { ...result, warnings: [...(result.warnings ?? []), ...weightWarnings] }
+      : result;
   }
 
   async removeRosterSignupsAsManager(input: {
@@ -9900,7 +10089,10 @@ export class RosterService {
           action: session.action,
           rosterId: session.rosterId,
           targetRosterId: session.selectedTargetRosterId,
-          summary: `Processed ${result.movedTags.length} roster change(s) for ${session.rosterTitle}.`,
+          summary: appendRosterWarnings(
+            `Processed ${result.movedTags.length} roster change(s) for ${session.rosterTitle}.`,
+            result.warnings,
+          ),
         };
       }
 
@@ -10107,6 +10299,7 @@ export class RosterService {
         minTownhall: true,
         maxTownhall: true,
         minimumWeight: true,
+        maximumWeight: true,
         requiredSignupRoleId: true,
         noRoleSignupLimit: true,
         allowMultiSignup: true,
@@ -10319,6 +10512,7 @@ export class RosterService {
       }
 
       const minimumWeight = normalizeRosterInt(roster.minimumWeight);
+      const maximumWeight = normalizeRosterInt(roster.maximumWeight);
       const eligibilityIssues: RosterSignupEligibilityIssue[] = [];
       const eligibilityIssuesByTag = new Map<string, RosterSignupEligibilityIssue[]>();
       const recordEligibilityIssue = (issue: RosterSignupEligibilityIssue) => {
@@ -10417,10 +10611,11 @@ export class RosterService {
         }
       }
 
-      if (minimumWeight !== null && createdCandidates.length > 0) {
-        const weightLookup = await loadRosterSignupMinimumWeightLookup({
+      if ((minimumWeight !== null || maximumWeight !== null) && createdCandidates.length > 0) {
+        const weightLookup = await loadRosterSignupWeightLookup({
           playerTags: createdCandidates,
           minimumWeight,
+          maximumWeight,
           guildId: roster.guildId,
           clanTag: roster.clanTag,
         });
@@ -10439,6 +10634,13 @@ export class RosterService {
               playerTag: tag,
               playerName: null,
               reason: "minimum_weight_below_minimum",
+            });
+          }
+          if (weightRecord.status === "above_maximum") {
+            recordEligibilityIssue({
+              playerTag: tag,
+              playerName: null,
+              reason: "maximum_weight_exceeded",
             });
           }
         }
@@ -10468,10 +10670,10 @@ export class RosterService {
           // Lock the lifecycle owner before evaluating its current state. The lock
           // serializes this final write against manual and scheduler lifecycle updates.
           const lockedRosters = await tx.$queryRaw<
-            Array<Pick<RosterRecord, "id" | "lifecycleState" | "endsAt">>
+            Array<Pick<RosterRecord, "id" | "lifecycleState" | "endsAt" | "minimumWeight" | "maximumWeight">>
           >(
             Prisma.sql`
-              SELECT "id", "lifecycleState", "endsAt"
+              SELECT "id", "lifecycleState", "endsAt", "minimumWeight", "maximumWeight"
               FROM "Roster"
               WHERE "id" = ${roster.id}
               FOR UPDATE
@@ -10481,6 +10683,12 @@ export class RosterService {
           const finalNow = new Date();
           if (!lockedRoster || !isRosterSignupWindowOpen(lockedRoster, finalNow)) {
             return { outcome: "roster_closed" as const };
+          }
+          if (
+            normalizeRosterInt(lockedRoster.minimumWeight) !== minimumWeight ||
+            normalizeRosterInt(lockedRoster.maximumWeight) !== maximumWeight
+          ) {
+            return { outcome: "roster_settings_changed" as const };
           }
 
           await tx.rosterSignup.createMany({
@@ -10493,6 +10701,20 @@ export class RosterService {
         if (finalSignupWrite.outcome === "roster_closed") {
           return {
             outcome: "roster_closed",
+            rosterId: roster.id,
+            groupKey: group.key,
+            groupName: group.name,
+            requestedTags,
+            linkedTags: selectedTags,
+            createdTags: [],
+            createdAccounts: [],
+            duplicateTags,
+            missingLinkedTags,
+          };
+        }
+        if (finalSignupWrite.outcome === "roster_settings_changed") {
+          return {
+            outcome: "roster_settings_changed",
             rosterId: roster.id,
             groupKey: group.key,
             groupName: group.name,
@@ -10539,6 +10761,8 @@ export class RosterService {
                   ? "roster_conflict"
                   : primaryReason === "minimum_weight_unavailable"
                     ? "minimum_weight_unavailable"
+                    : primaryReason === "maximum_weight_exceeded"
+                      ? "maximum_weight_exceeded"
                     : "minimum_weight_below_minimum";
         const blockedIssues = eligibilityIssues.filter((issue) => issue.reason === primaryReason);
         const blockedTags = buildBlockedTags(blockedIssues.length > 0 ? blockedIssues : eligibilityIssues);
@@ -10614,6 +10838,15 @@ export class RosterService {
             blockedTags: blockedTagsForOutcome,
             blockedAccounts: blockedAccountsForOutcome,
             minimumWeight: minimumWeight ?? 0,
+          };
+        }
+        if (blockedOutcome === "maximum_weight_exceeded") {
+          return {
+            ...baseResult,
+            outcome: "maximum_weight_exceeded",
+            blockedTags: blockedTagsForOutcome,
+            blockedAccounts: blockedAccountsForOutcome,
+            maximumWeight: maximumWeight ?? 0,
           };
         }
         return {

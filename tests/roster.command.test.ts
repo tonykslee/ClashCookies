@@ -134,6 +134,8 @@ function makeInteraction(input: {
   minTownhall?: number | null;
   maxTownhall?: number | null;
   minimumWeight?: number | null;
+  maximumWeight?: number | null;
+  clearWeightBound?: string | null;
   requiredRole?: string | null;
   noRoleSignupLimit?: number | null;
   clearRequiredRole?: boolean | null;
@@ -178,6 +180,7 @@ function makeInteraction(input: {
         if (name === "visitor_signup_open_time") return input.visitorSignupOpenTime ?? null;
         if (name === "roster_role") return input.rosterRole ?? null;
         if (name === "sort_by") return input.sortBy ?? null;
+        if (name === "clear_weight_bound") return input.clearWeightBound ?? null;
         if (name === "player") return input.player ?? null;
         return null;
       }),
@@ -195,6 +198,7 @@ function makeInteraction(input: {
         if (name === "min_townhall") return input.minTownhall ?? null;
         if (name === "max_townhall") return input.maxTownhall ?? null;
         if (name === "minimum_weight") return input.minimumWeight ?? null;
+        if (name === "maximum_weight") return input.maximumWeight ?? null;
         if (name === "no-role-signup-limit") return input.noRoleSignupLimit ?? null;
         return null;
       }),
@@ -498,6 +502,7 @@ describe("/roster command", () => {
       title: "CWL Alpha Signup",
       timezone: "America/Los_Angeles",
       minimumWeight: 145000,
+      maximumWeight: 1500000,
     }) as any;
 
     await Roster.run({} as any, interaction as any);
@@ -506,6 +511,7 @@ describe("/roster command", () => {
       expect.objectContaining({
         name: "CWL Alpha Signup",
         minimumWeight: 145000,
+        maximumWeight: 1500000,
       }),
     );
     expect(String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
@@ -862,6 +868,38 @@ describe("/roster command", () => {
         requiredSignupRoleId: null,
         noRoleSignupLimit: 2,
       }),
+    );
+  });
+
+  it("edits a maximum above one million and clears only the minimum bound", async () => {
+    (rosterService.findGuildRosterById as any).mockResolvedValue({
+      id: "roster-1",
+      guildId: "guild-1",
+      rosterType: "FWA",
+      rosterCategory: "signup",
+      title: "FWA Alpha Signup",
+      clanTag: "#2QG2C08UP",
+      startsAt: new Date("2026-04-20T00:00:00.000Z"),
+      endsAt: null,
+      timezone: "UTC",
+      lifecycleState: "OPEN",
+      postedChannelId: null,
+      postedMessageId: null,
+      postedMessageUrl: null,
+    });
+    (rosterService.updateRoster as any).mockResolvedValue({ id: "roster-1", title: "FWA Alpha Signup" });
+
+    const interaction = makeInteraction({
+      subcommand: "edit",
+      roster: "roster-1",
+      maximumWeight: 1500000,
+      clearWeightBound: "minimum",
+    }) as any;
+
+    await Roster.run({} as any, interaction as any);
+
+    expect(rosterService.updateRoster).toHaveBeenCalledWith(
+      expect.objectContaining({ rosterId: "roster-1", minimumWeight: null, maximumWeight: 1500000 }),
     );
   });
 
@@ -1448,7 +1486,7 @@ describe("/roster command", () => {
       createdTags: ["#PQL0289", "#QGRJ2222"],
       duplicateTags: [],
       missingLinkedTags: [],
-      warnings: ["Override: Alpha (#PQL0289) was already signed up on Champions CWL."],
+      warnings: ["Override: Alpha (#PQL0289) was already signed up on Champions CWL.", "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied."],
     });
     (rosterService.moveRosterSignups as any)
       .mockResolvedValueOnce({
@@ -1508,7 +1546,7 @@ describe("/roster command", () => {
       missingTags: [],
       blockedTags: [],
       blockedAccounts: [],
-      warnings: ["Override: Alpha (#PQL0289) was already signed up on Champions CWL."],
+      warnings: ["Override: Alpha (#PQL0289) was already signed up on Champions CWL.", "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied."],
     });
     (rosterService.updateRosterLifecycleState as any).mockResolvedValue({
       outcome: "updated",
@@ -1535,6 +1573,9 @@ describe("/roster command", () => {
     expect(String(addInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain("Signed up #PQL0289, #QGRJ2222");
     expect(String(addInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Override: Alpha (#PQL0289) was already signed up on Champions CWL.",
+    );
+    expect(String(addInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
+      "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     );
     const getRosterViewCallsBeforeMove = rosterService.getRosterView.mock.calls.length;
 
@@ -1678,6 +1719,9 @@ describe("/roster command", () => {
     );
     expect(String(changeInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Override: Alpha (#PQL0289) was already signed up on Champions CWL.",
+    );
+    expect(String(changeInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
+      "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     );
 
     const closeInteraction = makeInteraction({
@@ -3135,8 +3179,9 @@ describe("/roster command", () => {
         missingTags: [],
         blockedTags: [],
         blockedAccounts: [],
+        warnings: ["Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied."],
       } as any,
-      summary: "Moved Alpha (#PQL0289) to Target CWL Signup - Confirmed.",
+      summary: "Moved Alpha (#PQL0289) to Target CWL Signup - Confirmed.\nAlpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     });
     (rosterService.getRosterView as any).mockImplementation(async (rosterId: string) => {
       if (rosterId === "roster-source") {
@@ -3311,8 +3356,8 @@ describe("/roster command", () => {
         ]),
       }),
     );
-    expect(String(interaction.editReply.mock.calls.at(-1)?.[0]?.content ?? "")).toBe(
-      "Moved Alpha (#PQL0289) to Target CWL Signup - Confirmed.",
+    expect(String(interaction.editReply.mock.calls.at(-1)?.[0]?.content ?? "")).toContain(
+      "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     );
   });
 
@@ -3517,9 +3562,10 @@ describe("/roster command", () => {
         ],
         duplicateTags: [],
         missingLinkedTags: [],
+        warnings: ["Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied."],
       },
       expectedContent:
-        "Added Alpha (#PQL0289) to CWL Alpha Signup - CWL Alpha\nAdded Bravo (#QGRJ2222) to CWL Alpha Signup - CWL Alpha",
+        "Added Alpha (#PQL0289) to CWL Alpha Signup - CWL Alpha\nAdded Bravo (#QGRJ2222) to CWL Alpha Signup - CWL Alpha\nAlpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     },
     {
       action: "remove_user" as const,

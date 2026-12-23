@@ -23,6 +23,7 @@ describe("/roster command shape", () => {
     const refresh = Roster.options?.find((option) => option.name === "refresh");
 
     expect(create?.type).toBe(ApplicationCommandOptionType.Subcommand);
+    expect((create?.options?.length ?? 0)).toBeLessThanOrEqual(25);
     expect(list?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(list?.options?.map((option: any) => option.name)).toEqual(["name", "user", "player", "clan"]);
     expect(show?.type).toBe(ApplicationCommandOptionType.Subcommand);
@@ -33,6 +34,7 @@ describe("/roster command shape", () => {
     expect(ping?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(manage?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(edit?.type).toBe(ApplicationCommandOptionType.Subcommand);
+    expect((edit?.options?.length ?? 0)).toBeLessThanOrEqual(25);
     expect(deleteOption?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(report?.type).toBe(ApplicationCommandOptionType.Subcommand);
     expect(refresh?.type).toBe(ApplicationCommandOptionType.Subcommand);
@@ -67,6 +69,9 @@ describe("/roster command shape", () => {
       ApplicationCommandOptionType.Integer,
     );
     expect(create?.options?.find((option: any) => option.name === "minimum_weight")?.type).toBe(
+      ApplicationCommandOptionType.Integer,
+    );
+    expect(create?.options?.find((option: any) => option.name === "maximum_weight")?.type).toBe(
       ApplicationCommandOptionType.Integer,
     );
     expect(create?.options?.find((option: any) => option.name === "roster_role")?.required).toBe(false);
@@ -156,6 +161,13 @@ describe("/roster command shape", () => {
     expect(edit?.options?.find((option: any) => option.name === "minimum_weight")?.type).toBe(
       ApplicationCommandOptionType.Integer,
     );
+    expect(edit?.options?.find((option: any) => option.name === "maximum_weight")?.type).toBe(
+      ApplicationCommandOptionType.Integer,
+    );
+    expect(edit?.options?.find((option: any) => option.name === "clear_weight_bound")?.choices?.map((choice: any) => choice.value)).toEqual([
+      "minimum",
+      "maximum",
+    ]);
     expect(edit?.options?.find((option: any) => option.name === "delete_role")?.type).toBe(
       ApplicationCommandOptionType.Boolean,
     );

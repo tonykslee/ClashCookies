@@ -14,7 +14,7 @@ vi.mock("../src/services/RosterWeightService", async () => {
   };
 });
 
-import { loadRosterSignupMinimumWeightLookup } from "../src/services/RosterSignupWeightService";
+import { loadRosterSignupWeightLookup } from "../src/services/RosterSignupWeightService";
 
 describe("RosterSignupWeightService", () => {
   beforeEach(() => {
@@ -38,9 +38,10 @@ describe("RosterSignupWeightService", () => {
       ]),
     );
 
-    const result = await loadRosterSignupMinimumWeightLookup({
+    const result = await loadRosterSignupWeightLookup({
       playerTags: ["#pl22cgc0"],
       minimumWeight: 170000,
+      maximumWeight: 180000,
       guildId: "1324040917602013261",
       clanTag: "#2JCJYGRCY",
     });
@@ -57,6 +58,7 @@ describe("RosterSignupWeightService", () => {
       weightMeasuredAt: new Date("2026-06-10T10:04:42.664Z"),
       trophies: null,
       minimumWeight: 170000,
+      maximumWeight: 180000,
       status: "eligible",
     });
   });
@@ -77,7 +79,7 @@ describe("RosterSignupWeightService", () => {
       ]),
     );
 
-    const result = await loadRosterSignupMinimumWeightLookup({
+    const result = await loadRosterSignupWeightLookup({
       playerTags: ["#PQL0289"],
       minimumWeight: 170000,
       guildId: "1324040917602013261",
@@ -85,5 +87,30 @@ describe("RosterSignupWeightService", () => {
     });
 
     expect(result.get("#PQL0289")?.status).toBe("below_minimum");
+  });
+
+  it("allows the inclusive maximum and blocks a weight above it", async () => {
+    rosterWeightServiceMock.resolveRosterCurrentWeightRecords.mockResolvedValueOnce(
+      new Map([
+        ["#PL22CGC0", { playerTag: "#PL22CGC0", weight: 180000, weightSource: "FWA", weightMeasuredAt: null, trophies: null }],
+        ["#PQL0289", { playerTag: "#PQL0289", weight: 180001, weightSource: "FWA", weightMeasuredAt: null, trophies: null }],
+      ]),
+    );
+
+    const result = await loadRosterSignupWeightLookup({
+      playerTags: ["#PL22CGC0", "#PQL0289"],
+      minimumWeight: 170000,
+      maximumWeight: 180000,
+    });
+
+    expect(result.get("#PL22CGC0")?.status).toBe("eligible");
+    expect(result.get("#PQL0289")?.status).toBe("above_maximum");
+  });
+
+  it("does not resolve account weights when neither bound is configured", async () => {
+    const result = await loadRosterSignupWeightLookup({ playerTags: ["#PL22CGC0"], minimumWeight: null, maximumWeight: null });
+
+    expect(result.size).toBe(0);
+    expect(rosterWeightServiceMock.resolveRosterCurrentWeightRecords).not.toHaveBeenCalled();
   });
 });

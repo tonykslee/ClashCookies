@@ -338,6 +338,9 @@ function buildRosterDiscordDisplayNameMap(interaction: { guild?: { members?: { c
 
 function buildRosterSignupResultSummary(result: Awaited<ReturnType<typeof rosterService.addRosterSignupsForManager>>): string {
   const warnings = result.warnings ?? [];
+  if (result.outcome === "roster_settings_changed") {
+    return "Roster signup settings changed while you were choosing accounts. Reopen signup and try again.";
+  }
   const issueWarning = warnings.find((warning) => warning.startsWith("Unable to sign up some accounts:")) ?? null;
   if (issueWarning) {
     const summary =
@@ -487,7 +490,8 @@ async function buildRosterMutationConfirmationContent(
   const hasMixedFailure =
     action === "add" ? addResult.duplicateTags.length > 0 : removeResult.notOwnedTags.length > 0;
   if (!hasMixedFailure) {
-    return lines.join("\n");
+    const warnings = action === "add" ? addResult.warnings ?? [] : [];
+    return warnings.length > 0 ? `${lines.join("\n")}\n${warnings.join("\n")}` : lines.join("\n");
   }
 
   return `${lines.join("\n")}\n\n${summary}`;
@@ -1095,6 +1099,11 @@ async function buildRosterInfoText(rosterId: string): Promise<string | null> {
       roster.minimumWeight === null || roster.minimumWeight === undefined
         ? "-"
         : formatRosterManageWeightK(roster.minimumWeight)
+    }`,
+    `Max. Weight: ${
+      roster.maximumWeight === null || roster.maximumWeight === undefined
+        ? "-"
+        : formatRosterManageWeightK(roster.maximumWeight)
     }`,
     ...buildRosterSignupRoleRequirementLines({
       requiredSignupRoleId: roster.requiredSignupRoleId,
@@ -3669,7 +3678,22 @@ async function handleRosterCreateSubcommand(
   const maxAccountsPerUser = parseRosterIntegerOption(interaction.options.getInteger("max_accounts_per_user", false));
   const minTownhall = parseRosterIntegerOption(interaction.options.getInteger("min_townhall", false));
   const maxTownhall = parseRosterIntegerOption(interaction.options.getInteger("max_townhall", false));
-  const minimumWeight = parseRosterIntegerOption(interaction.options.getInteger("minimum_weight", false));
+  const minimumWeightRaw = interaction.options.getInteger("minimum_weight", false);
+  const minimumWeight = parseRosterIntegerOption(minimumWeightRaw);
+  if (minimumWeightRaw !== null && (minimumWeight === null || minimumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for minimum_weight.");
+    return;
+  }
+  const maximumWeightRaw = interaction.options.getInteger("maximum_weight", false);
+  const maximumWeight = parseRosterIntegerOption(maximumWeightRaw);
+  if (maximumWeightRaw !== null && (maximumWeight === null || maximumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for maximum_weight.");
+    return;
+  }
+  if (minimumWeight !== null && maximumWeight !== null && minimumWeight > maximumWeight) {
+    await interaction.editReply("Minimum account weight cannot be greater than maximum account weight.");
+    return;
+  }
   const requiredSignupRoleId = interaction.options.getRole("required-role", false)?.id ?? null;
   const noRoleSignupLimitRaw = interaction.options.getInteger("no-role-signup-limit", false);
   const noRoleSignupLimit = parseRosterNonNegativeIntegerOption(noRoleSignupLimitRaw);
@@ -3707,6 +3731,7 @@ async function handleRosterCreateSubcommand(
     minTownhall,
     maxTownhall,
     minimumWeight,
+    maximumWeight,
     requiredSignupRoleId,
     noRoleSignupLimit: noRoleSignupLimit ?? 0,
     rosterRoleId,
@@ -4463,6 +4488,26 @@ async function handleRosterEditSubcommand(
   const minTownhall = optionalRosterIntegerOption(interaction.options.getInteger("min_townhall", false));
   const maxTownhall = optionalRosterIntegerOption(interaction.options.getInteger("max_townhall", false));
   const minimumWeight = optionalRosterIntegerOption(interaction.options.getInteger("minimum_weight", false));
+  const minimumWeightRaw = interaction.options.getInteger("minimum_weight", false);
+  if (minimumWeightRaw !== null && (minimumWeight === undefined || minimumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for minimum_weight.");
+    return;
+  }
+  const maximumWeightRaw = interaction.options.getInteger("maximum_weight", false);
+  const maximumWeight = optionalRosterIntegerOption(maximumWeightRaw);
+  const clearWeightBound = interaction.options.getString("clear_weight_bound", false);
+  if (maximumWeightRaw !== null && (maximumWeight === undefined || maximumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for maximum_weight.");
+    return;
+  }
+  if (
+    clearWeightBound &&
+    ((minimumWeight !== undefined && clearWeightBound === "minimum") ||
+      (maximumWeight !== undefined && clearWeightBound === "maximum"))
+  ) {
+    await interaction.editReply("Choose either a weight value or clear that same weight bound, not both.");
+    return;
+  }
   const allowMultiSignupRaw = interaction.options.getBoolean("allow_multi_signup", false);
   const allowMultiSignup = allowMultiSignupRaw === null ? undefined : allowMultiSignupRaw;
   const sortBySeed = interaction.options.getString("sort_by", false);
@@ -4500,6 +4545,8 @@ async function handleRosterEditSubcommand(
     minTownhall === undefined &&
     maxTownhall === undefined &&
     minimumWeight === undefined &&
+    maximumWeight === undefined &&
+    !clearWeightBound &&
     allowMultiSignup === undefined &&
     sortBy === undefined &&
     importMembers === undefined
@@ -4632,7 +4679,8 @@ async function handleRosterEditSubcommand(
     maxAccountsPerUser,
     minTownhall,
     maxTownhall,
-    minimumWeight,
+    minimumWeight: clearWeightBound === "minimum" ? null : minimumWeight,
+    maximumWeight: clearWeightBound === "maximum" ? null : maximumWeight,
     requiredSignupRoleId: clearRequiredSignupRole ? null : requiredSignupRoleId ?? undefined,
     noRoleSignupLimit:
       noRoleSignupLimit !== null
@@ -5143,6 +5191,12 @@ export const Roster: Command = {
           required: false,
         },
         {
+          name: "maximum_weight",
+          description: "Maximum account weight (inclusive)",
+          type: ApplicationCommandOptionType.Integer,
+          required: false,
+        },
+        {
           name: "required-role",
           description: "Discord role required for signup",
           type: ApplicationCommandOptionType.Role,
@@ -5496,6 +5550,22 @@ export const Roster: Command = {
           description: "Minimum account weight",
           type: ApplicationCommandOptionType.Integer,
           required: false,
+        },
+        {
+          name: "maximum_weight",
+          description: "Maximum account weight (inclusive)",
+          type: ApplicationCommandOptionType.Integer,
+          required: false,
+        },
+        {
+          name: "clear_weight_bound",
+          description: "Clear one weight limit without changing the other",
+          type: ApplicationCommandOptionType.String,
+          required: false,
+          choices: [
+            { name: "Minimum weight", value: "minimum" },
+            { name: "Maximum weight", value: "maximum" },
+          ],
         },
         {
           name: "required-role",
