@@ -25,6 +25,11 @@ export const NATIVE_REGEN_LEASE_MS = 15 * 60_000;
 export const NATIVE_REGEN_RETRY_WINDOW_MS = 12 * 60 * 60_000;
 /** An approved review keeps its cutoff, so it must finish before publication treats that cutoff as a replay (24h). */
 export const NATIVE_REGEN_APPROVAL_WINDOW_MS = 23 * 60 * 60_000;
+/**
+ * Alerts are delivered only on fixed UTC boundaries this far apart, so delivery says no more than which half-day the
+ * cycle was evaluated in. A single daily slot could land after the 23h approval window; this leaves about 11h.
+ */
+export const NATIVE_REGEN_ALERT_SLOT_MS = 12 * 60 * 60_000;
 /** A full WarMembers sweep takes about 17.5h at default settings; older success means the clan was missed. Provisional. */
 export const NATIVE_REGEN_FEED_MAX_AGE_MS = 36 * 60 * 60_000;
 export const NATIVE_REGEN_MINIMUM_FRESH_FEED_SHARE = 0.9;
@@ -128,6 +133,8 @@ export type NativeRegenState = {
   approval: NativeRegenApproval | null;
   /** Consecutive cycles held per reason code; drives escalation without relying on identical content. */
   holdStreaks: Record<string, number>;
+  /** Outcomes of this cycle already queued for Discord; each is announced once. */
+  alerted?: NativeRegenStatus[];
 };
 
 export function parseNativeRegenState(raw: string | null | undefined): NativeRegenState | null {
@@ -178,6 +185,7 @@ export function decideNativeRegenClaim(input: {
     review: null,
     approval: null,
     holdStreaks: state?.holdStreaks ?? {},
+    alerted: state?.cycleId === cycle.cycleId ? state.alerted : undefined,
   };
   if (!state || cycle.syncEpochSeconds > state.syncEpochSeconds) return { kind: "claim", state: fresh };
   // Monotonic: a deleted or re-ordered post can never re-open an older cycle.

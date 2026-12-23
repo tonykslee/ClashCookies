@@ -25,6 +25,7 @@ import {
 } from "../src/helper/nativeHeatMapRefLifecycle";
 import { evaluateCompoGenerationEligibility } from "../src/helper/compoWeightScheme";
 import { isNativeReferenceExpired, nativeReferenceAgeDays } from "../src/helper/nativeHeatMapRefExpiry";
+import { seedHistoricalSeedLayoutHead } from "./helpers/historicalNativeGeneration";
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -181,7 +182,7 @@ function createWorld() {
   const head = () => tables.heads[0]?.generationId ?? null;
 
   return {
-    tables, db, settings, generate, notify, publication, service, observe, syncPost, nextCycle, fetchFeeds, mode, state, tick, head, clock,
+    tables, db, settings, candidates: realCandidates, generate, notify, publication, service, observe, syncPost, nextCycle, fetchFeeds, mode, state, tick, head, clock,
     advance: (ms: number) => { now += ms; },
   };
 }
@@ -194,7 +195,7 @@ function approve(world: World, actorDiscordUserId = "owner") {
   return world.service().approveHold({ cycleId: state.cycleId, reviewId: nativeRegenReviewId(state.review), actorDiscordUserId });
 }
 
-/** Alerts are held back to the next UTC day; a later tick delivers them. */
+/** Alerts are held back to the next UTC half-day; a tick a day later has certainly passed it. */
 async function deliverAlerts(world: World) {
   world.advance(DAY);
   await world.tick();
@@ -503,6 +504,87 @@ describe("native regeneration publication lifecycle", () => {
   });
 });
 
+describe("first rebuild over the historical open-ended layout", () => {
+  it("holds once, publishes the exact approved review, then rebuilds without that hold", async () => {
+    const world = createWorld();
+    // Six clans in the interior 8.3M band, which stays comparable, and twelve above 8.4M in the catch-all.
+    for (let index = 0; index < 6; index += 1) world.observe(`MID${index}`, 2, { extra: -4_000 });
+    observeCohort(world);
+    const historical = await seedHistoricalSeedLayoutHead(world.db, world.candidates, world.clock());
+    const before = await world.publication.readCurrent();
+    expect(before).toMatchObject({ status: "CURRENT", profileVersion: "native-reference-v2" });
+    expect(before.bands.at(-1)).toEqual({ weightMinInclusive: 8_400_001, weightMaxInclusive: 9_999_999 });
+
+    world.mode("publish");
+    world.nextCycle();
+    await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: "uncomparable_band_layout" });
+    expect(world.head()).toBe(historical);
+    const reviewed = world.state().review;
+
+    await approve(world);
+    await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+    const after = await world.publication.readCurrent();
+    expect(after).toMatchObject({ status: "CURRENT", profileVersion: "native-reference-v3", evaluationAt: new Date(reviewed.cutoffIso) });
+    expect(after.bands.map((band) => band.weightMaxInclusive)).toEqual([8_400_000, 8_500_000, 8_600_000, 8_700_000]);
+
+    world.nextCycle();
+    await expect(world.tick()).resolves.toMatchObject({ status: "published", reason: null });
+  });
+});
+
+describe("hold alert timing", () => {
+  const HALF_DAY = 12 * HOUR;
+
+  /** Hold a cycle whose cutoff is `hour`:30 UTC, then tick every half hour until its alert arrives. */
+  async function heldAt(hour: number) {
+    const world = createWorld();
+    world.mode("publish");
+    observeCohort(world);
+    world.advance(((hour - 12 + 24) % 24) * HOUR + HOUR / 2);
+    world.nextCycle();
+    await expect(world.tick()).resolves.toMatchObject({ status: "held" });
+    const cutoff = Date.parse(world.state().review.cutoffIso);
+    for (let step = 0; step < 48 && world.notify.mock.calls.length === 0; step += 1) {
+      world.advance(HOUR / 2);
+      await world.tick();
+    }
+    return { world, cutoff, delivered: world.clock().getTime() };
+  }
+
+  it.each([0, 6, 11, 12, 18, 23])("leaves at least eleven hours to approve a hold cut off at %i:30 UTC", async (hour) => {
+    const { world, cutoff, delivered } = await heldAt(hour);
+    expect(world.notify).toHaveBeenCalledTimes(1);
+    expect(cutoff + 23 * HOUR - delivered).toBeGreaterThanOrEqual(11 * HOUR);
+    await expect(approve(world)).resolves.toMatchObject({ approved: true });
+    await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+  });
+
+  it("delivers on fixed UTC half-days, so times within one half-day look the same", async () => {
+    const [early, late] = [await heldAt(1), await heldAt(10)];
+    expect(early.delivered % HALF_DAY).toBe(0);
+    expect(late.delivered).toBe(early.delivered);
+  });
+
+  it("does not notify again when the same cycle is held again", async () => {
+    const { world } = await heldAt(6);
+    const reviewed = world.state().review;
+    await approve(world);
+    world.observe("LATE0", 2, { at: Date.parse(reviewed.cutoffIso) - HOUR });
+    await expect(world.tick()).resolves.toMatchObject({ status: "held" });
+    await deliverAlerts(world);
+    // The expired-review path re-evaluates the same cycle too.
+    await expect(approve(world)).resolves.toMatchObject({ approved: false, reason: "review_expired_reevaluation_scheduled" });
+    world.fetchFeeds(world.clock());
+    await expect(world.tick()).resolves.toMatchObject({ status: "held" });
+    await deliverAlerts(world);
+    expect(world.notify).toHaveBeenCalledTimes(1);
+    world.nextCycle();
+    await expect(world.tick()).resolves.toMatchObject({ status: "held" });
+    await deliverAlerts(world);
+    expect(world.notify).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("upgrade-wave population shift", () => {
   /** Every account that upgrades adds 10k, so the two cohorts move up whole aligned bands. */
   function wave(world: World, upgrades: number) {
@@ -614,7 +696,7 @@ describe("readiness, alert privacy and expiry", () => {
     await expect(world.tick()).resolves.toMatchObject({ status: "published" });
   });
 
-  it("delays alerts to the next UTC day and omits cycle identity, reasons and times", async () => {
+  it("delays alerts to a fixed UTC half-day and omits cycle identity, reasons and times", async () => {
     const world = createWorld();
     world.mode("publish");
     observeCohort(world);
