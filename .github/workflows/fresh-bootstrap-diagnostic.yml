@@ -1,6 +1,8 @@
-# Diagnostic for #2216. Not a required check. It fails only when the staged bootstrap itself misbehaves;
-# schema acceptance is reported in the job summary and as a warning, and is currently FAILED.
-name: Fresh database bootstrap diagnostic
+# Fresh-database acceptance for #2216. The job fails when the staged bootstrap misbehaves, when the migrated
+# schema has a missing object, or when its drift from prisma/schema.prisma differs from the reviewed manifest
+# tests/fixtures/fresh-bootstrap-drift-classification.json (exit 2). Whether it is a required check is a
+# repository setting, not set here. Deferred production decisions are listed in the job summary on every run.
+name: Fresh database bootstrap
 
 on:
   pull_request:
@@ -29,9 +31,13 @@ permissions:
 
 jobs:
   bootstrap:
-    name: Bootstrap mechanics (acceptance reported, not gating)
+    name: Fresh bootstrap and schema acceptance (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17", "18"]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -51,8 +57,8 @@ jobs:
           set -euo pipefail
           server_id="cc-disposable-$(openssl rand -hex 16)"
           echo "CC_BOOTSTRAP_SERVER_ID=$server_id" >> "$GITHUB_ENV"
-          # Production major version. Statement logging is the evidence that each migration file executed.
-          docker run --detach --name fresh-postgres --publish 127.0.0.1:5432:5432 --env POSTGRES_PASSWORD=ci-test-password postgres:17 \
+          # 17 is the production major version, 18 the next. Statement logging is the evidence that each migration file executed.
+          docker run --detach --name fresh-postgres --publish 127.0.0.1:5432:5432 --env POSTGRES_PASSWORD=ci-test-password postgres:${{ matrix.postgres }} \
             -c cluster_name="$server_id" -c logging_collector=on -c log_destination=csvlog -c log_rotation_age=0 -c log_rotation_size=0
           for attempt in $(seq 1 60); do
             if docker exec fresh-postgres pg_isready -h 127.0.0.1 -U postgres; then exit 0; fi
@@ -63,12 +69,12 @@ jobs:
       - name: Verify staged bootstrap
         run: |
           python3 scripts/verify_fresh_bootstrap.py --server-url postgresql://postgres:ci-test-password@127.0.0.1:5432 \
-            --report-dir "$RUNNER_TEMP/fresh-bootstrap"
+            --report-dir "$RUNNER_TEMP/fresh-bootstrap" --require-acceptance
       - name: Upload acceptance report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fresh-bootstrap-acceptance
+          name: fresh-bootstrap-acceptance-pg${{ matrix.postgres }}
           path: ${{ runner.temp }}/fresh-bootstrap
           if-no-files-found: ignore
       - name: Remove disposable PostgreSQL

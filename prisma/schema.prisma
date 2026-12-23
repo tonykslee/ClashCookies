@@ -3935,6 +3935,8 @@ model ReleaseNoteDraft {
   updatedAt          DateTime           @updatedAt
   publishedRecord    PublicReleaseNote?
   activationSummaries ReleaseNoteActivationSummary[]
+
+  @@index([status, updatedAt])
 }
 
 /// Operator supplied, owner-attested summary of a verified production activation. Never populated from GitHub.
