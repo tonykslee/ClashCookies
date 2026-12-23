@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BanService } from "../src/services/BanService";
 
 const prismaMock = vi.hoisted(() => ({
+  $transaction: vi.fn(),
+  $executeRaw: vi.fn(),
   banRecord: {
+    updateMany: vi.fn(),
     findFirst: vi.fn(),
     findMany: vi.fn(),
     create: vi.fn(),
@@ -120,6 +123,7 @@ function createBanStore(initialRows: ReturnType<typeof makeBanRecord>[] = []) {
 describe("BanService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    prismaMock.$transaction.mockImplementation(async (work: (tx: typeof prismaMock) => unknown) => work(prismaMock));
     prismaMock.banRecord.findFirst.mockReset();
     prismaMock.banRecord.findMany.mockReset();
     prismaMock.banRecord.create.mockReset();

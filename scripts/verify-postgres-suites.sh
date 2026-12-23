@@ -68,10 +68,12 @@ suites=(
   "tests/platformGuildAccess.postgres.test.ts|PLATFORM_GUILD_PG_TEST_URL|platform_guild_test"
   "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
   "tests/baseContestVoting.postgres.test.ts|BASE_CONTEST_VOTING_PG_TEST_URL|base_contest_test_voting"
+  "tests/baseContestLaunch.postgres.test.ts|BASE_CONTEST_LAUNCH_PG_TEST_URL|base_contest_test_launch"
   "tests/blacklistClan.postgres.test.ts|BLACKLIST_REGISTRY_PG_TEST_URL|blacklist_registry_test"
   "tests/commandPermissionGuildScope.postgres.test.ts|COMMAND_PERMISSION_SCOPE_PG_TEST_URL|command_permission_scope_test"
   "tests/duskEligibility.postgres.test.ts|DUSK_ELIGIBILITY_PG_TEST_URL|dusk_eligibility_test"
   "tests/duskEarning.postgres.test.ts|DUSK_EARNING_PG_TEST_URL|dusk_earning_test"
+  "tests/duskPilot.postgres.test.ts|DUSK_PILOT_PG_TEST_URL|dusk_pilot_test"
   "tests/duskMarket.postgres.test.ts|DUSK_MARKET_PG_TEST_URL|dusk_market_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
@@ -82,10 +84,14 @@ suites=(
   "tests/raidEvidence.postgres.test.ts|RAID_EVIDENCE_PG_TEST_URL|raid_evidence_test"
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts|BASE_SWAP_TRACKED_PG_TEST_URL|base_swap_tracking_test"
   "tests/transferHub.postgres.test.ts|TRANSFER_HUB_PG_TEST_URL|transfer_hub_test"
+  "tests/transferPilot.postgres.test.ts|TRANSFER_PILOT_PG_TEST_URL|transfer_pilot_test"
   "tests/transferSwap.postgres.test.ts|TRANSFER_SWAP_PG_TEST_URL|transfer_swap_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
   "tests/releaseAnnouncement.postgres.integration.test.ts|RELEASE_NOTE_PG_TEST_URL|release_note_test"
   "tests/warPlanViolationHistory.postgres.test.ts|VIOLATION_HISTORY_PG_TEST_URL|violation_history_test"
+  "tests/warCompliance.postgres.test.ts|WAR_COMPLIANCE_PG_TEST_URL|war_compliance_test"
+  "tests/autorole.refreshEvidence.postgres.test.ts|AUTOROLE_EVIDENCE_PG_TEST_URL|autorole_evidence_test"
+  "tests/ban.evidence.postgres.test.ts|BAN_EVIDENCE_PG_TEST_URL|ban_evidence_test"
 )
 files=()
 opt_ins=()

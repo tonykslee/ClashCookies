@@ -213,6 +213,51 @@ describe("/dusk", () => {
     expect(olderButton.update).toHaveBeenCalled();
   });
 
+  it("re-reads lifetime earnings on wallet refresh, and reports a failed refresh privately", async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 20, reserved: 0, available: 20 });
+    const lifetime = vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValueOnce(0).mockResolvedValueOnce(20);
+    vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
+    const { interaction, collector } = makeInteraction();
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
+    const press = () => ({
+      customId: "dusk:interaction-1:wallet",
+      guildId: "guild-1",
+      user: { id: "discord-1" },
+      replied: false,
+      deferred: false,
+      deferUpdate: vi.fn(async function (this: { deferred: boolean }) {
+        this.deferred = true;
+      }),
+      editReply: vi.fn(),
+      update: vi.fn(),
+      followUp: vi.fn().mockResolvedValue(undefined),
+      reply: vi.fn(),
+    });
+    vi.stubEnv("GUILD_ID", "guild-1");
+
+    const refresh = press();
+    await collect(refresh);
+    // Read whichever call redrew the message, so a stale value fails on the value itself.
+    const redraw = refresh.update.mock.calls[0] ?? refresh.editReply.mock.calls[0];
+    const fields = redraw[0].embeds[0].toJSON().fields;
+    expect(fields).toContainEqual(expect.objectContaining({ name: "Lifetime earned", value: "20 Duskits" }));
+
+    lifetime.mockRejectedValueOnce(new Error("db unavailable"));
+    const failed = press();
+    await collect(failed);
+    expect(failed.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(failed.editReply).not.toHaveBeenCalled();
+
+    // Discord no longer knows the interaction: neither the acknowledgement nor the notice can be sent.
+    const expired = press();
+    expired.deferUpdate.mockRejectedValueOnce(new Error("Unknown interaction"));
+    expired.reply.mockRejectedValueOnce(new Error("Unknown interaction"));
+    await expect(collect(expired)).resolves.toBeUndefined();
+    expect(expired.editReply).not.toHaveBeenCalled();
+  });
+
   it("shows a private, read-only Dusk Market preview with unavailable eligibility and no purchase control", async () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");
     const preview = vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
@@ -510,6 +555,41 @@ describe("/dusk clan transfers", () => {
       expect.objectContaining({ playerTag: "#PG00", counterpartPlayerTag: "#YG00" }),
     );
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the caller how their recent swaps ended", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "guild-1");
+    vi.spyOn(transferHubService, "getPanel").mockResolvedValue(panel);
+    const swap = (id: string, status: string, closedReason: string | null, moveReward: string, retention: string) => ({
+      id,
+      status,
+      closedReason,
+      proposerDiscordUserId: "discord-1",
+      counterpartDiscordUserId: "discord-2",
+      legs: [
+        { playerTag: "#PG00", toClanTag: "#2QQQ", discordUserId: "discord-1", moveReward, retention },
+        { playerTag: "#YG00", toClanTag: "#2PPP", discordUserId: "discord-2", moveReward: "PENDING", retention: "PENDING" },
+      ],
+    });
+    vi.spyOn(transferSwapService, "listForMember").mockResolvedValue([
+      swap("paid", "VERIFIED", null, "PAID", "PENDING"),
+      swap("limited", "VERIFIED", null, "SKIPPED", "SKIPPED"),
+      swap("expired", "EXPIRED", "not_moved_by_second_sync", "PENDING", "PENDING"),
+      swap("open", "ACCEPTED", null, "PENDING", "PENDING"),
+    ] as any);
+    const { collect } = await open();
+    const openPanel = component("transfers");
+
+    await collect(openPanel);
+
+    const payload = openPanel.editReply.mock.calls[0][0];
+    const text = payload.embeds[0].toJSON().fields.find((field: any) => field.name === "Your swaps").value;
+    expect(text).toContain("**Verified — Home moved** (20 Duskits paid; 10 more after 14 days):");
+    expect(text).toContain("**Verified — Home moved** (no Duskits: one rewarded swap per 30 days):");
+    expect(text).toContain("**Ended — not both moved by the second sync:**");
+    expect(text.startsWith("**Accepted — move before the second sync:**")).toBe(true);
+    expect(ids(payload)).not.toContain("xfer-swap");
   });
 
   it("tells the caller privately when the transfer read fails", async () => {

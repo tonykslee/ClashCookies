@@ -3989,3 +3989,40 @@ model ReleaseNoteDiscordDelivery {
   @@unique([publicReleaseNoteId, channelId])
   @@index([status, updatedAt])
 }
+
+/// Append-only: when a listed account's holder first reacted to a base-swap post. It proves an
+/// acknowledgment, never that a base changed.
+model FwaBaseSwapAcknowledgment {
+  id             String    @id @default(cuid())
+  guildId        String
+  clanTag        String
+  /// The post's reference id, shared by split posts; otherwise its message id.
+  postKey        String
+  playerTag      String
+  section        String
+  discordUserId  String
+  warStartTime   DateTime?
+  acknowledgedAt DateTime
+
+  @@unique([postKey, playerTag, section])
+  @@index([guildId, acknowledgedAt])
+}
+
+/// Growth of one account's donation and Capital Gold counters between observations in one clan and week.
+model DuskContributionWeek {
+  guildId            String
+  playerTag          String
+  clanTag            String
+  weekStart          DateTime
+  donated            Int      @default(0)
+  received           Int      @default(0)
+  capitalContributed Int      @default(0)
+  lastDonated        Int?
+  lastReceived       Int?
+  lastCapitalTotal   Int?
+  firstObservedAt    DateTime
+  lastObservedAt     DateTime
+
+  @@id([guildId, playerTag, clanTag, weekStart])
+  @@index([guildId, weekStart])
+}

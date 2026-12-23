@@ -473,6 +473,7 @@ class TestedTreeAdmissionTests(unittest.TestCase):
             "event": "pull_request", "status": "completed", "conclusion": "success",
             "actor": {"login": "tonykslee"}, "head_sha": "9" * 40,
             "head_branch": "feature/ci-evidence", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:01:00Z",
+            "triggering_actor": {"login": "tonykslee"}, "repository": {"id": 7}, "head_repository": {"id": 7},
             "pull_requests": [{
                 "number": 91, "base": {"ref": "dev", "sha": base_sha, "repo": {"id": 7, "name": "ClashCookies"}},
                 "head": {"ref": "feature/ci-evidence", "sha": "9" * 40, "repo": {"id": 7, "name": "ClashCookies"}},
@@ -488,15 +489,16 @@ class TestedTreeAdmissionTests(unittest.TestCase):
             "Checkout code", "Classify changed files", "Setup Node.js", "Install dependencies",
             "Lint, test and build in parallel", "Select PostgreSQL scenarios",
             "Run PostgreSQL scenarios", "Record PostgreSQL selection required=true",
-            ci_tested_tree_admission.EVIDENCE_PREFIX + evidence_sha + " profile=full",
+            ci_tested_tree_admission.evidence_step_name(evidence_sha, "full", 91, base_sha, "9" * 40, "d" * 40),
         ]
         jobs = [
             {"name": "checks", "status": "completed", "conclusion": "success", "run_attempt": 2,
+             "run_id": 42, "head_sha": "9" * 40,
              "steps": [{"name": name, "conclusion": "success"} for name in checks_names]},
         ]
         return {
             "repository": "tonykslee/ClashCookies", "actor": "tonykslee", "resulting_sha": "c" * 40,
-            "resulting_tree": "d" * 40, "evidence_sha": evidence_sha, "integration_profile": "full",
+            "resulting_tree": "d" * 40, "resulting_parents": [base_sha, "9" * 40], "evidence_sha": evidence_sha, "integration_profile": "full",
             "merged_pr": merged_pr, "run": run, "reconstructed_tree": "d" * 40, "jobs": jobs,
             "jobs_attempt": 2,
         }
@@ -506,21 +508,8 @@ class TestedTreeAdmissionTests(unittest.TestCase):
         self.assertTrue(value["reuse"], value)
 
     def test_evidence_marker_matches_dynamic_ci_workflow_step_name(self):
-        evidence_sha = "e" * 64
-        integration_profile = "full"
-        step_name_template = next(
-            name for name in ci_jobs()["checks"][1]
-            if name.startswith("Record tested tree evidence ")
-        )
-        workflow_step_name = (
-            step_name_template
-            .replace("${{ steps.changes.outputs.evidence_sha }}", evidence_sha)
-            .replace("${{ steps.changes.outputs.integration_profile }}", integration_profile)
-        )
-        self.assertEqual(
-            workflow_step_name,
-            ci_tested_tree_admission.EVIDENCE_PREFIX + evidence_sha + " profile=" + integration_profile,
-        )
+        expected = ci_tested_tree_admission.evidence_step_name("e" * 64, "full", 91, "a" * 40, "9" * 40, "d" * 40)
+        self.assertEqual(rendered_marker("e" * 64, "full", f"pr=91 base={'a' * 40} head={'9' * 40} tree={'d' * 40}"), expected)
 
     def test_differing_tree_falls_back_to_full(self):
         case = self.evidence()
@@ -583,6 +572,55 @@ class TestedTreeAdmissionTests(unittest.TestCase):
         case["integration_profile"] = "ordinary-smoke"
         self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
 
+    def test_mismatched_or_ambiguous_provenance_falls_back(self):
+        def marker(case, **overrides):
+            values = {"evidence_sha": "e" * 64, "integration_profile": "full", "pr_number": 91,
+                      "base_sha": "a" * 40, "head_sha": "9" * 40, "tree_sha": "d" * 40, **overrides}
+            case["jobs"][0]["steps"][-1]["name"] = ci_tested_tree_admission.evidence_step_name(**values)
+
+        def add_marker(case):
+            marker_step = dict(case["jobs"][0]["steps"][-1])
+            marker_step["name"] += " "
+            case["jobs"][0]["steps"].append(marker_step)
+
+        other_pr = {"number": 92, "base": {"ref": "dev", "repo": {"id": 7}}, "head": {"sha": "9" * 40, "repo": {"id": 7}}}
+        mutations = {
+            "marker for another pull request": lambda c: marker(c, pr_number=92),
+            "marker tested another base": lambda c: marker(c, base_sha="f" * 40),
+            "marker tested another head": lambda c: marker(c, head_sha="f" * 40),
+            "marker tested another tree": lambda c: marker(c, tree_sha="f" * 40),
+            "marker for other validation inputs": lambda c: marker(c, evidence_sha="f" * 64),
+            "marker without checkout context": lambda c: c["jobs"][0]["steps"][-1].update(
+                name=f"Record tested tree evidence {'e' * 64} profile=full"),
+            "marker skipped": lambda c: c["jobs"][0]["steps"][-1].update(conclusion="skipped"),
+            "second marker": add_marker,
+            "merge onto another base": lambda c: c.update(resulting_parents=["f" * 40, "9" * 40]),
+            "merge of another head": lambda c: c.update(resulting_parents=["a" * 40, "f" * 40]),
+            "swapped parents": lambda c: c.update(resulting_parents=["9" * 40, "a" * 40]),
+            "squash commit": lambda c: c.update(resulting_parents=["a" * 40]),
+            "octopus commit": lambda c: c.update(resulting_parents=["a" * 40, "9" * 40, "f" * 40]),
+            "run from a fork": lambda c: c["run"].update(head_repository={"id": 8}),
+            "run in another repository": lambda c: c["run"].update(repository={"id": 8}),
+            "run re-triggered by another actor": lambda c: c["run"].update(triggering_actor={"login": "other"}),
+            "run head differs": lambda c: c["run"].update(head_sha="f" * 40),
+            "run associated with another pull request": lambda c: c["run"].update(pull_requests=[other_pr]),
+            "run associated with two pull requests": lambda c: c["run"]["pull_requests"].append(other_pr),
+            "run association is not a list": lambda c: c["run"].update(pull_requests=None),
+            "job from another run": lambda c: c["jobs"][0].update(run_id=43),
+            "job tested another head": lambda c: c["jobs"][0].update(head_sha="f" * 40),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label):
+                case = self.evidence()
+                mutate(case)
+                self.assertFalse(ci_tested_tree_admission.admit_tested_tree(**case)["reuse"])
+
+    def test_empty_provider_association_is_admitted_on_recorded_checkout_evidence(self):
+        case = self.evidence()
+        case["run"]["pull_requests"] = []
+        value = ci_tested_tree_admission.admit_tested_tree(**case)
+        self.assertTrue(value["reuse"], value)
+
     def test_cli_without_provider_token_returns_full_fallback(self):
         environment = os.environ.copy()
         environment["GITHUB_TOKEN"] = ""
@@ -594,6 +632,179 @@ class TestedTreeAdmissionTests(unittest.TestCase):
         )
         self.assertFalse(json.loads(result.stdout)["reuse"])
 
+
+
+def step_script(step):
+    """The shell body of one parsed workflow step."""
+    lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
+    return "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
+
+
+def rendered_marker(evidence_sha, integration_profile, tested_context):
+    """Render the workflow's marker step name the way GitHub expands it."""
+    template = next(name for name in ci_jobs()["checks"][1] if name.startswith("Record tested tree evidence "))
+    for output, value in (("evidence_sha", evidence_sha), ("integration_profile", integration_profile),
+                          ("tested_context", tested_context)):
+        template = template.replace("${{ steps.changes.outputs." + output + " }}", value)
+    return template
+
+
+def run_classify_step(root, *, event, checkout, pr_number="", pr_base="", pr_head="", head_ref="", before=""):
+    """Run the real classify step in a checkout of `checkout` and return its step outputs."""
+    subprocess.run(["git", "checkout", "-q", "--detach", checkout], cwd=root, check=True)
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "output"
+        environment = {**os.environ, "EVENT_NAME": event, "PR_BASE_SHA": pr_base, "PR_BASE_REF": "dev" if pr_number else "",
+                       "PR_HEAD_REF": head_ref, "PR_HEAD_SHA": pr_head, "PR_NUMBER": pr_number,
+                       "PR_HEAD_REPOSITORY": "tonykslee/ClashCookies" if pr_number else "", "PUSH_BEFORE_SHA": before,
+                       "GITHUB_SHA": checkout, "GITHUB_REF_NAME": "dev" if event == "push" else f"{pr_number}/merge",
+                       "GITHUB_REPOSITORY": "tonykslee/ClashCookies", "GITHUB_OUTPUT": str(output),
+                       "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")}
+        script = step_script(ci_jobs()["checks"][1]["Classify changed files"])
+        script = script.replace("python scripts/ci_validation.py", f'"{sys.executable}" "{ROOT / "scripts/ci_validation.py"}"')
+        subprocess.run(["bash", "-c", script], cwd=root, env=environment, check=True, capture_output=True, text=True)
+        return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+
+class TestedTreeReuseLookupTests(unittest.TestCase):
+    """find_evidence over provider payloads shaped like the real REST responses."""
+
+    FIXTURE = json.loads((ROOT / "tests/fixtures/ci-tested-tree-pr2643.json").read_text(encoding="utf-8"))
+    EVIDENCE_SHA = "81e98502f6ccc7b06f920dd38a086d1a9d09d4e8dbccea800750c76c3913e2f8"
+
+    def world(self, *, recorded_context=True):
+        world = json.loads(json.dumps(self.FIXTURE))
+        if recorded_context:
+            base, head = (parent["sha"] for parent in world["commit"]["parents"])
+            self.marker_step(world)["name"] = rendered_marker(
+                self.EVIDENCE_SHA, "full",
+                f"pr={world['pull']['number']} base={base} head={head} tree={world['commit']['commit']['tree']['sha']}",
+            )
+        return world
+
+    def marker_step(self, world):
+        return next(step for job in world["jobs"]["jobs"] for step in job["steps"]
+                    if step["name"].startswith("Record tested tree evidence "))
+
+    def lookup(self, world):
+        run = world["runs"]["workflow_runs"][0] if world["runs"]["workflow_runs"] else {}
+        routes = {
+            f"/commits/{world['commit']['sha']}": world["commit"],
+            f"/pulls/{world['pull']['number']}": world["pull"],
+            f"/actions/workflows/ci.yml/runs?event=pull_request&head_sha={world['pull']['head']['sha']}&per_page=100": world["runs"],
+            f"/actions/runs/{run.get('id')}/attempts/{run.get('run_attempt')}/jobs?per_page=100": world["jobs"],
+        }
+        prefix = "https://api.github.com/repos/tonykslee/ClashCookies"
+        tree = self.FIXTURE["commit"]["commit"]["tree"]["sha"]
+        with mock.patch.object(ci_tested_tree_admission, "_request", lambda url, token: routes[url.removeprefix(prefix)]), \
+                mock.patch.object(ci_tested_tree_admission, "_reconstruct_pr_tree", return_value=tree):
+            return ci_tested_tree_admission.find_evidence(
+                repository="tonykslee/ClashCookies", actor="tonykslee", resulting_sha=self.FIXTURE["commit"]["sha"],
+                resulting_tree=tree, evidence_sha=self.EVIDENCE_SHA, integration_profile="full", token="token",
+            )
+
+    def test_merged_pull_request_with_empty_run_association_is_reused(self):
+        world = self.world()
+        self.assertEqual(world["runs"]["workflow_runs"][0]["pull_requests"], [])
+        value = self.lookup(world)
+        self.assertEqual((value["reuse"], value.get("runId"), value.get("runAttempt")), (True, 51304131124, 1), value)
+
+    def test_matching_commit_and_fingerprint_without_recorded_checkout_is_not_reused(self):
+        # The payload exactly as GitHub returned it: same head SHA, fingerprint and tree.
+        value = self.lookup(self.world(recorded_context=False))
+        self.assertEqual(value, {"reuse": False, "reason": "exact validation input marker is missing or unsuccessful"})
+
+    def test_ambiguous_or_incomplete_provider_listings_fall_back(self):
+        def second_run(world):
+            world["runs"]["workflow_runs"].append(dict(world["runs"]["workflow_runs"][0], id=51304131125))
+            world["runs"]["total_count"] = 2
+
+        mutations = {
+            "two runs for the head": second_run,
+            "truncated run listing": lambda w: w["runs"].update(total_count=2),
+            "no run for the head": lambda w: w["runs"].update(total_count=0, workflow_runs=[]),
+            "truncated job listing": lambda w: w["jobs"].update(total_count=3),
+            "commit is not a merge": lambda w: w["commit"]["parents"].pop(),
+            "provider tree differs": lambda w: w["commit"]["commit"]["tree"].update(sha="f" * 40),
+            "provider commit differs": lambda w: w["pull"].update(merge_commit_sha="f" * 40),
+            "latest attempt failed": lambda w: w["runs"]["workflow_runs"][0].update(run_attempt=2, conclusion="failure"),
+            "jobs kept from an earlier attempt": lambda w: w["runs"]["workflow_runs"][0].update(run_attempt=2),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label):
+                world = self.world()
+                mutate(world)
+                self.assertFalse(self.lookup(world)["reuse"])
+
+    @unittest.skipUnless(all(map(shutil.which, ("git", "bash", "jq"))), "git, bash and jq are required")
+    def test_recorded_pr_checkout_is_admitted_for_the_canonical_merge_commit(self):
+        """Real git and the real workflow step on both sides; only the REST transport is replaced."""
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            run("remote", "add", "origin", str(root))
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            base = commit("src/helper/existing.ts", "export const existing = 1;\n")
+            run("checkout", "-q", "-b", "feature/reuse")
+            head = commit("scripts/migration_compatibility.py", "value = 1\n")
+
+            # GitHub's PR test merge and the later dev merge: same parents and tree, different commit ids.
+            def merge(message):
+                run("checkout", "-q", "--detach", base)
+                run("merge", "-q", "--no-ff", "-m", message, head)
+                return run("rev-parse", "HEAD")
+
+            tested = merge(f"Merge {head} into {base}")
+            merged = merge("Merge pull request #91 from tonykslee/feature/reuse")
+            self.assertNotEqual(tested, merged)
+
+            pull_outputs = run_classify_step(root, event="pull_request", checkout=tested, pr_number="91",
+                                             pr_base=base, pr_head=head, head_ref="feature/reuse")
+            push_outputs = run_classify_step(root, event="push", checkout=merged, before=base)
+            tree = push_outputs["tree_sha"]
+            self.assertEqual(pull_outputs["evidence_sha"], push_outputs["evidence_sha"])
+            self.assertEqual(pull_outputs["tested_context"], f"pr=91 base={base} head={head} tree={tree}")
+            self.assertEqual(push_outputs["tested_context"], "")
+            # A checkout that is not the PR's two-parent test merge records nothing.
+            for checkout, pr_head in ((head, head), (tested, base)):
+                outputs = run_classify_step(root, event="pull_request", checkout=checkout, pr_number="91",
+                                            pr_base=base, pr_head=pr_head, head_ref="feature/reuse")
+                self.assertEqual(outputs["tested_context"], "")
+
+            repository = {"id": 7, "full_name": "tonykslee/ClashCookies"}
+            steps = [{"name": name, "conclusion": "success"} for name in (
+                "Checkout code", "Classify changed files", "Setup Node.js", "Install dependencies",
+                "Lint, test and build in parallel", "Select PostgreSQL scenarios", "Run PostgreSQL scenarios",
+                "Record PostgreSQL selection required=true",
+                rendered_marker(pull_outputs["evidence_sha"], pull_outputs["integration_profile"], pull_outputs["tested_context"]),
+            )]
+            payloads = {
+                "/commits/": {"parents": [{"sha": base}, {"sha": head}], "commit": {
+                    "message": "Merge pull request #91 from tonykslee/feature/reuse", "tree": {"sha": tree}}},
+                "/pulls/": {"number": 91, "state": "closed", "merged": True, "merge_commit_sha": merged,
+                            "merged_at": "2026-01-01T00:02:00Z", "user": {"login": "tonykslee"},
+                            "base": {"ref": "dev", "repo": repository},
+                            "head": {"ref": "feature/reuse", "sha": head, "repo": repository}},
+                "/runs?": {"total_count": 1, "workflow_runs": [{
+                    "id": 42, "name": "CI", "path": ci_tested_tree_admission.WORKFLOW_PATH, "event": "pull_request",
+                    "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": head,
+                    "head_branch": "feature/reuse", "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:01:00Z", "pull_requests": [], "actor": {"login": "tonykslee"},
+                    "triggering_actor": {"login": "tonykslee"}, "repository": repository, "head_repository": repository}]},
+                "/jobs?": {"total_count": 1, "jobs": [{"name": "checks", "status": "completed", "conclusion": "success",
+                                                       "run_id": 42, "run_attempt": 1, "head_sha": head, "steps": steps}]},
+            }
+            reconstruct = ci_tested_tree_admission._reconstruct_pr_tree
+            with mock.patch.object(ci_tested_tree_admission, "_request",
+                                   lambda url, token: next(value for key, value in payloads.items() if key in url)), \
+                    mock.patch.object(ci_tested_tree_admission, "_reconstruct_pr_tree",
+                                      lambda left, right: reconstruct(left, right, root)):
+                value = ci_tested_tree_admission.find_evidence(
+                    repository="tonykslee/ClashCookies", actor="tonykslee", resulting_sha=merged, resulting_tree=tree,
+                    evidence_sha=push_outputs["evidence_sha"], integration_profile=push_outputs["integration_profile"],
+                    token="token",
+                )
+            self.assertTrue(value["reuse"], value)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")

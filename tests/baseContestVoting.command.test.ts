@@ -210,7 +210,7 @@ describe("/base-contest voting subcommands", () => {
     getProgress: vi.fn(async () => ({ event, phase: "open", publishedEntries: 0, voters: 0, votesCast: 0, results: null, unresolved: [] })),
   }) as any;
 
-  it.each(["voting", "results", "resolve", "tiebreak", "publish", "reconcile", "export"])("refuses %s to non-administrators", async (sub) => {
+  it.each(["voting", "results", "resolve", "tiebreak", "publish", "reconcile", "export", "feature"])("refuses %s to non-administrators", async (sub) => {
     const v = voting();
     const i = command(sub, { closes: "2031-01-01T00:00:00Z" });
     await runBaseContestCommand(i, { voting: v });
@@ -271,11 +271,64 @@ describe("/base-contest voting subcommands", () => {
     expect(v.getBallot).toHaveBeenCalledWith({ guildId: GUILD, eventId: event.id, voterUserId: "v1", memberRoleIds: ["r1"] });
   });
 
+  it("warns that an export taken early or with missing entries is not a full final copy", async () => {
+    const exportEntries = vi.fn(async () => ({
+      event: { ...event, name: "Spring" }, page: 1, pages: 1, totalEntries: 2,
+      takenAt: new Date("2030-03-01T00:00:00Z"), submissionsLocked: false, publishedSequences: [1, 3],
+      notExported: [{ sequence: 2, reason: "not posted" }, { sequence: 4, reason: "withdrawn" }],
+      outOfSync: [3], entries: [], files: [],
+    }));
+    const i = command("export", {}, true);
+    await runBaseContestCommand(i, { results: { exportEntries } as any });
+    const { content, files } = i.editReply.mock.calls[0][0];
+    expect(content).toContain("not a final copy");
+    expect(content).toContain("Not included: #2 (not posted), #4 (withdrawn)");
+    expect(content).toContain("Forum post out of date: #3");
+    const manifest = JSON.parse(files.at(-1).attachment.toString());
+    expect(manifest).toMatchObject({
+      takenAt: "2030-03-01T00:00:00.000Z", submissionsLocked: false, publishedSequences: [1, 3], outOfSync: [3],
+      notExported: [{ sequence: 2, reason: "not posted" }, { sequence: 4, reason: "withdrawn" }],
+    });
+  });
+
+  const handoffResult = {
+    event: { ...event, name: "Spring" },
+    entry: {
+      sequence: 3, title: "Ring `of`\nFire type:ICE", townHall: 16, threadId: "555", ownerDiscordUserId: "7",
+      layoutLink: "https://link.clashofclans.com/en?action=OpenLayout&id=TH16%3AWB%3AAAAA",
+    },
+  };
+
+  it("gives the organizer the layout command to run, warns what it replaces and writes nothing", async () => {
+    const featureHandoff = vi.fn(async () => handoffResult);
+    const findCanonical = vi.fn(async () => ({ layoutRecord: { title: "Old base" } }));
+    const i = command("feature", { entry: 3, type: "BASIC" }, true);
+    await runBaseContestCommand(i, { results: { featureHandoff } as any, layouts: { findCanonical } as any });
+    expect(featureHandoff).toHaveBeenCalledWith({ guildId: GUILD, contestName: null, sequence: 3 });
+    expect(findCanonical).toHaveBeenCalledWith({ townhall: 16, type: "BASIC" });
+    const { content } = i.editReply.mock.calls[0][0];
+    expect(content).toContain(
+      "/fwa layout link:https://link.clashofclans.com/en?action=OpenLayout&id=TH16%3AWB%3AAAAA type:BASIC title:Ring of Fire type -ICE",
+    );
+    expect(content).toContain("replaces the current TH16 BASIC layout");
+    expect(content).toContain("every server");
+    expect(content).toContain("<#555>");
+  });
+
+  it("says so when the layout slot is empty", async () => {
+    const i = command("feature", { entry: 3, type: "ICE" }, true);
+    await runBaseContestCommand(i, {
+      results: { featureHandoff: vi.fn(async () => handoffResult) } as any,
+      layouts: { findCanonical: vi.fn(async () => null) } as any,
+    });
+    expect(i.editReply.mock.calls[0][0].content).toContain("TH16 ICE is empty");
+  });
+
   it("declares the voting subcommands with administrator-default organizer targets", async () => {
-    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve", "audit", "tiebreak", "publish", "reconcile", "export"]));
+    expect(BaseContest.options!.map((o: any) => o.name)).toEqual(expect.arrayContaining(["voting", "vote", "results", "resolve", "audit", "tiebreak", "publish", "reconcile", "export", "feature"]));
     const permissions = new CommandPermissionService({ get: vi.fn(async () => null) } as any);
     const actor = { inGuild: () => true, guildId: GUILD, user: { id: "u" }, member: { roles: [] }, memberPermissions: { has: () => false } } as any;
-    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve", "base-contest:tiebreak", "base-contest:publish", "base-contest:export", "base-contest:audit", "base-contest:reconcile"]) {
+    for (const target of ["base-contest:voting", "base-contest:results", "base-contest:resolve", "base-contest:tiebreak", "base-contest:publish", "base-contest:export", "base-contest:audit", "base-contest:reconcile", "base-contest:feature"]) {
       expect(await permissions.canUseAnyTarget([target], actor)).toBe(false);
     }
   });

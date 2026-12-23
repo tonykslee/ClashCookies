@@ -8,6 +8,8 @@ export const DUSK_QUEST_DEFAULT_THRESHOLDS = {
   capitalGold: 20_000,
   districtHits: 2,
   peakHits: 3,
+  netDonations: 500,
+  capitalContributed: 20_000,
 } as const;
 
 export type DuskQuestThresholds = Record<keyof typeof DUSK_QUEST_DEFAULT_THRESHOLDS, number>;
@@ -32,12 +34,18 @@ export type DuskQuestEvidence = {
   capitalGold: ReadonlyArray<{ at: Date; looted: number }>;
   /** Districts one account alone cleared in a finalized weekend, with the hits it took. */
   soloDistricts: ReadonlyArray<{ at: Date; hits: number; capitalPeak: boolean }>;
+  /** Troop space donated beyond what the member's accounts received this week. */
+  netDonations: ReadonlyArray<{ at: Date; net: number }>;
+  /** Capital Gold one account contributed this week; accounts are never added together. */
+  capitalContributed: ReadonlyArray<{ at: Date; contributed: number }>;
 };
 
 export const EMPTY_DUSK_QUEST_EVIDENCE: DuskQuestEvidence = {
   compliantWarTimes: [],
   capitalGold: [],
   soloDistricts: [],
+  netDonations: [],
+  capitalContributed: [],
 };
 
 export type DuskQuestResult = {
@@ -49,8 +57,8 @@ export type DuskQuestResult = {
 
 export type DuskQuest = {
   id: string;
-  /** Raid quests are offered only to members with recent finalized raid history. */
-  source: "war" | "raid";
+  /** Raid and contribution quests are offered only to members with recent history of that kind. */
+  source: "war" | "raid" | "contribution";
   threshold: keyof DuskQuestThresholds;
   title: (threshold: number) => string;
   evaluate: (evidence: DuskQuestEvidence, threshold: number) => DuskQuestResult;
@@ -68,6 +76,21 @@ function soloClear(capitalPeak: boolean): DuskQuest["evaluate"] {
         .map((clear) => clear.at),
     );
     return { completed: completedAt ? 1 : 0, target: 1, completedAt };
+  };
+}
+
+/** The best single entry counts; entries are never summed. */
+function bestOf(
+  read: (evidence: DuskQuestEvidence) => ReadonlyArray<{ at: Date; value: number }>,
+): DuskQuest["evaluate"] {
+  return (evidence, target) => {
+    const entries = read(evidence);
+    const best = Math.max(0, ...entries.map((entry) => entry.value));
+    return {
+      completed: Math.min(best, target),
+      target,
+      completedAt: earliest(entries.filter((entry) => entry.value >= target).map((entry) => entry.at)),
+    };
   };
 }
 
@@ -114,14 +137,40 @@ export const DUSK_QUESTS: readonly DuskQuest[] = [
     title: (hits) => `Solo the Capital Peak in ${hits} hits or fewer`,
     evaluate: soloClear(true),
   },
+  {
+    id: "net-donations",
+    source: "contribution",
+    threshold: "netDonations",
+    title: (space) => `Donate ${space.toLocaleString("en-US")} more troop space than you receive (paid after the week)`,
+    evaluate: bestOf((evidence) => evidence.netDonations.map(({ at, net }) => ({ at, value: net }))),
+  },
+  {
+    id: "capital-gold-contributed",
+    source: "contribution",
+    threshold: "capitalContributed",
+    title: (gold) => `Contribute ${gold.toLocaleString("en-US")} Capital Gold with one account`,
+    evaluate: bestOf((evidence) =>
+      evidence.capitalContributed.map(({ at, contributed }) => ({ at, value: contributed })),
+    ),
+  },
 ];
 
 /** Purpose: pseudo-random but repeatable weekly pick among the quests this member can complete. */
 export function selectDuskQuest(
-  input: { guildId: string; identityId: string; weekStart: Date; raidEligible: boolean },
+  input: {
+    guildId: string;
+    identityId: string;
+    weekStart: Date;
+    raidEligible: boolean;
+    contributionEligible?: boolean;
+  },
   quests: readonly DuskQuest[] = DUSK_QUESTS,
 ): DuskQuest | null {
-  const eligible = quests.filter((quest) => quest.source !== "raid" || input.raidEligible);
+  const eligible = quests.filter(
+    (quest) =>
+      (quest.source !== "raid" || input.raidEligible) &&
+      (quest.source !== "contribution" || input.contributionEligible === true),
+  );
   if (eligible.length === 0) return null;
   const digest = duskEarningDigest("quest", input.guildId, input.identityId, input.weekStart.toISOString());
   return eligible[parseInt(digest.slice(0, 8), 16) % eligible.length];

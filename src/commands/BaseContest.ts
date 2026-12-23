@@ -33,6 +33,7 @@ import {
 } from "./BaseContestVoting";
 import {
   createResultsService,
+  FeatureLayoutReader,
   ResultsCommandService,
   RESULTS_SUBCOMMAND_OPTIONS,
   runResultsSubcommand,
@@ -57,6 +58,7 @@ const ADMIN_SUBCOMMANDS: Record<string, string> = {
   tiebreak: "Only administrators can order tied entries.",
   publish: "Only administrators can publish contest results.",
   export: "Only administrators can export contest entries.",
+  feature: "Only administrators can feature contest entries.",
   reconcile: "Only administrators can reconcile contest results.",
 };
 
@@ -69,6 +71,7 @@ export type BaseContestCommandDeps = {
   service?: Pick<BaseContestService, "configureEvent" | "resolveEvent" | "listEntries" | "submit" | "edit" | "resolveEntry">;
   voting?: Pick<BaseContestVotingService, "configureVoting" | "resolveVotingEvent" | "getBallot" | "getProgress">;
   results?: ResultsCommandService;
+  layouts?: FeatureLayoutReader;
   audits?: AuditCommandService;
   canAudit?: (interaction: ChatInputCommandInteraction) => Promise<boolean>;
   fetchImage?: (attachment: AttachmentLike) => Promise<ContestImage>;
@@ -226,8 +229,8 @@ export async function runBaseContestCommand(
       await runAuditSubcommand(interaction, deps.audits ?? new BaseContestAuditService({ prisma }));
       return;
     }
-    if (sub === "tiebreak" || sub === "publish" || sub === "reconcile" || sub === "export") {
-      await runResultsSubcommand(sub, interaction, deps.results ?? createResultsService(interaction.client));
+    if (sub === "tiebreak" || sub === "publish" || sub === "reconcile" || sub === "export" || sub === "feature") {
+      await runResultsSubcommand(sub, interaction, deps.results ?? createResultsService(interaction.client), deps.layouts);
       return;
     }
     if (sub === "resolve") {
@@ -322,7 +325,7 @@ export const BaseContest: Command = {
         { name: "forum", description: "Forum channel for entries", type: ApplicationCommandOptionType.Channel, required: true, channel_types: [ChannelType.GuildForum] },
         { name: "deadline", description: "ISO time with offset (2027-01-31T23:59:00Z) or Discord timestamp <t:...>", type: ApplicationCommandOptionType.String, required: true },
         { name: "max-entries", description: `Entries per member (default ${BASE_CONTEST_DEFAULT_ENTRIES_PER_MEMBER})`, type: ApplicationCommandOptionType.Integer, required: false, min_value: 1, max_value: BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES },
-        { name: "eligible-role", description: "Only members with this role may enter (default: everyone)", type: ApplicationCommandOptionType.Role, required: false },
+        { name: "eligible-role", description: "Only members with this role may enter (@everyone removes the limit)", type: ApplicationCommandOptionType.Role, required: false },
       ],
     },
     {

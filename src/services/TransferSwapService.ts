@@ -132,6 +132,7 @@ export class TransferSwapService {
           },
         });
       });
+      logSwap("proposed", swap);
       return { ok: true, swapId: swap.id, proposerDiscordUserId: discordUserId, counterpartDiscordUserId: counterpart };
     });
   }
@@ -208,6 +209,7 @@ export class TransferSwapService {
           });
         }
       });
+      logSwap("accepted", swap);
       return {
         ok: true,
         swapId: swap.id,
@@ -229,10 +231,11 @@ export class TransferSwapService {
       },
       data: { status: "DECLINED" },
     });
+    if (result.count === 1) logSwap("declined", { guildId: input.guildId, id: input.swapId });
     return result.count === 1;
   }
 
-  /** Purpose: the member's proposals and accepted swaps that still matter. */
+  /** Purpose: the member's open swaps, and those accepted in the last 30 days that verified or ended. */
   async listForMember(guildId: string, discordUserId: string): Promise<SwapWithLegs[]> {
     if (!isTransferAcceptEnabled(guildId)) return [];
     const now = this.clock();
@@ -245,6 +248,10 @@ export class TransferSwapService {
             OR: [
               { status: "PROPOSED", proposalExpiresAt: { gt: now } },
               { status: "ACCEPTED", expiresAt: { gt: now } },
+              {
+                status: { in: ["VERIFIED", "EXPIRED", "FAILED"] },
+                acceptedAt: { gt: new Date(now.getTime() - TRANSFER_COOLDOWN_MS) },
+              },
             ],
           },
         ],
@@ -314,7 +321,7 @@ export class TransferSwapService {
     const now = this.clock();
     const acceptedAt = swap.acceptedAt!;
     if (!(await currentlyTokenOwned(swap.legs))) {
-      if (await closeSwap(swap.id, "FAILED", "ownership_changed")) summary.failed += 1;
+      if (await closeSwap(swap, "FAILED", "ownership_changed")) summary.failed += 1;
       return;
     }
     const syncs = (await this.syncsOutsideCwl(swap.guildId, acceptedAt, now))
@@ -333,23 +340,26 @@ export class TransferSwapService {
       if (!moved) continue;
       const ownership = await Promise.all(swap.legs.map((leg) => checkOwner(leg, syncTime)));
       if (ownership.includes("CHANGED")) {
-        if (await closeSwap(swap.id, "FAILED", "ownership_changed")) summary.failed += 1;
+        if (await closeSwap(swap, "FAILED", "ownership_changed")) summary.failed += 1;
         return;
       }
       if (ownership.includes("UNKNOWN")) continue;
       try {
-        if (await this.verify(swap, syncTime, now)) summary.verified += 1;
+        if (await this.verify(swap, syncTime, now)) {
+          summary.verified += 1;
+          logSwap("verified", swap, `sync=${syncTime.toISOString()}`);
+        }
       } catch (error) {
         if (!(error instanceof StaleHomeTransferError)) throw error;
         // Nothing was written. A Home decided since acceptance stands, and the swap pays nothing.
-        if (await closeSwap(swap.id, "FAILED", "home_changed")) summary.failed += 1;
+        if (await closeSwap(swap, "FAILED", "home_changed")) summary.failed += 1;
       }
       return;
     }
     const lastSync = syncs[TRANSFER_VERIFY_SYNC_COUNT - 1];
     const missed = lastSync !== undefined && now.getTime() - lastSync.getTime() >= CAPTURE_SETTLE_MS;
     if (missed || swap.expiresAt! <= now) {
-      if (await closeSwap(swap.id, "EXPIRED", missed ? "not_moved_by_second_sync" : "no_second_sync")) {
+      if (await closeSwap(swap, "EXPIRED", missed ? "not_moved_by_second_sync" : "no_second_sync")) {
         summary.expired += 1;
       }
     }
@@ -470,6 +480,7 @@ export class TransferSwapService {
       where: { swapId_playerTag: { swapId: swap.id, playerTag: leg.playerTag } },
       data: { moveReward: status },
     });
+    logSwap("move_reward", swap, `result=${status}`);
     return status;
   }
 
@@ -484,11 +495,13 @@ export class TransferSwapService {
     leg: TransferSwapLeg,
     summary: TransferSwapSummary,
   ): Promise<void> {
-    const close = (retention: "PAID" | "SKIPPED" | "FAILED", retentionSyncTime?: Date) =>
-      prisma.transferSwapLeg.update({
+    const close = async (retention: "PAID" | "SKIPPED" | "FAILED", retentionSyncTime?: Date) => {
+      await prisma.transferSwapLeg.update({
         where: { swapId_playerTag: { swapId: swap.id, playerTag: leg.playerTag } },
         data: { retention, retentionSyncTime },
       });
+      logSwap("retention", swap, `result=${retention}`);
+    };
     // A member who got no move reward for this swap gets no bonus for it either.
     if (leg.moveReward === "SKIPPED") return void (await close("SKIPPED"));
     const now = this.clock();
@@ -683,11 +696,21 @@ function isOnlyIn(evidence: BoundaryEvidence, playerTag: string, clanTag: string
   return seen?.size === 1 && seen.has(clanTag);
 }
 
-async function closeSwap(swapId: string, status: "EXPIRED" | "FAILED", closedReason: string): Promise<boolean> {
+/** Purpose: one line per swap outcome for operators; members and accounts are never named. */
+function logSwap(event: string, swap: { guildId: string; id: string }, detail?: string): void {
+  dozzleLog.info(`[transfer-swap] event=${event} guild=${swap.guildId} swap=${swap.id}${detail ? ` ${detail}` : ""}`);
+}
+
+async function closeSwap(
+  swap: { guildId: string; id: string },
+  status: "EXPIRED" | "FAILED",
+  closedReason: string,
+): Promise<boolean> {
   const result = await prisma.transferSwap.updateMany({
-    where: { id: swapId, status: "ACCEPTED" },
+    where: { id: swap.id, status: "ACCEPTED" },
     data: { status, closedReason },
   });
+  if (result.count === 1) logSwap("closed", swap, `status=${status} reason=${closedReason}`);
   return result.count === 1;
 }
 

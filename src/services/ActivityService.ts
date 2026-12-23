@@ -4,6 +4,7 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import { recordFetchEvent } from "../helper/fetchTelemetry";
 import { CoCService } from "./CoCService";
 import { ActivitySignalService } from "./ActivitySignalService";
+import { recordContributionObservations, type ContributionObservation } from "./DuskContributionEvidence";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { playerCurrentService } from "./PlayerCurrentService";
 import { isCoCQueueSkippedError } from "./CoCRequestQueueService";
@@ -90,6 +91,7 @@ export class ActivityService {
     const observedTags: string[] = [];
     const observedMembers: Array<{ playerTag: string; playerName: string }> = [];
     const observedPlayerCurrent: ObservedPlayerCurrent[] = [];
+    const contributionObservations: ContributionObservation[] = [];
 
     for (const member of clan.members) {
       if (member?.tag) {
@@ -165,6 +167,18 @@ export class ActivityService {
         now,
       });
 
+      // Only a player still reported in a clan has counters that belong to it.
+      if (player.clan?.tag) {
+        contributionObservations.push({
+          playerTag: player.tag,
+          clanTag: player.clan.tag,
+          donations: player.donations,
+          donationsReceived: player.donationsReceived,
+          capitalContributionsTotal: player.clanCapitalContributions,
+          observedAt,
+        });
+      }
+
       const observedPlayerTag = normalizePlayerTag(player.tag);
       const observedClanTag = normalizeClanTag(String(player.clan?.tag ?? "")) || null;
       const observedTownHall = normalizePositiveInt(
@@ -195,6 +209,8 @@ export class ActivityService {
         );
       }
     }
+
+    await recordContributionObservations({ guildId: inputGuildId, observations: contributionObservations });
 
     if (playerApiCalls > 0) {
       recordFetchEvent({

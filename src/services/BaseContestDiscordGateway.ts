@@ -1,4 +1,4 @@
-import { AnyThreadChannel, ChannelType, Client, DiscordAPIError, PermissionFlagsBits } from "discord.js";
+import { AnyThreadChannel, ChannelFlags, ChannelType, Client, DiscordAPIError, PermissionFlagsBits } from "discord.js";
 import { BaseContestResultsGateway, ResultsNotSentError } from "./BaseContestResultsService";
 import { MAX_LAYOUT_ATTACHMENT_BYTES } from "./LayoutPostPublicationService";
 import type {
@@ -11,6 +11,7 @@ import type {
 const REQUIRED_FORUM_PERMISSIONS: Array<[bigint, string]> = [
   [PermissionFlagsBits.ViewChannel, "View Channel"],
   [PermissionFlagsBits.SendMessages, "Send Messages"],
+  [PermissionFlagsBits.SendMessagesInThreads, "Send Messages in Posts"],
   [PermissionFlagsBits.AttachFiles, "Attach Files"],
   [PermissionFlagsBits.ReadMessageHistory, "Read Message History"],
 ];
@@ -36,7 +37,11 @@ export function createDiscordBaseContestGateway(client: Client): BaseContestGate
       const permissions = me ? forum.permissionsFor(me) : null;
       if (!permissions) return "The bot's permissions in the contest forum could not be read.";
       const missing = REQUIRED_FORUM_PERMISSIONS.filter(([flag]) => !permissions.has(flag)).map(([, label]) => label);
-      return missing.length ? `The bot needs these permissions in the contest forum: ${missing.join(", ")}.` : null;
+      if (missing.length) return `The bot needs these permissions in the contest forum: ${missing.join(", ")}.`;
+      // Entries are posted without a tag, so Discord would refuse every one of them.
+      return forum.flags.has(ChannelFlags.RequireTag)
+        ? "The contest forum has \"Require people to select tags when posting\" enabled. Edit the forum and turn it off."
+        : null;
     },
 
     async checkEligibleRole(guildId, roleId) {
