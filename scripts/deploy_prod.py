@@ -44,6 +44,7 @@ import durable_activation_transaction as activation
 import durable_artifact_retention as retention
 import immutable_runtime_lifecycle as lifecycle
 import migration_compatibility as migrations
+import migration_schema_preflight as schema_preflight
 import runtime_artifact_provenance as provenance
 import trusted_ssh_artifact_delivery as sender
 
@@ -1839,6 +1840,31 @@ def _migration_expectation(candidate: dict[str, Any], incumbent: dict[str, Any])
     return {"expected": required, "candidateInventorySha256": summary["inventorySha256"], "incumbentInventorySha256": incumbent["inventorySha256"], "candidateSchemaSha256": summary["schemaSha256"], "incumbentSchemaSha256": incumbent["schemaSha256"], "newMigrations": sorted(set(summary["migrationNames"]) - set(incumbent["migrationNames"]))}
 
 
+def _inspect_schema_compatibility(config: DeployConfig, expectation: dict[str, Any], runner: Runner, *, database_observation_sha256: str | None = None) -> dict[str, Any]:
+    """Refuse pending migrations the live schema cannot accept, while the incumbent still runs.
+
+    Runs read-only inside the incumbent container, so no container is created that
+    a singleton check could count. After binding, the database it read must also
+    be the one the receiver bound for the migration.
+    """
+    pending = list(expectation["newMigrations"])
+    guarded = [name for name in pending if name in schema_preflight.GUARDED]
+    evidence = {"check": "migration-schema-preflight", "guarded": guarded, "withoutSchemaCheck": [name for name in pending if name not in guarded]}
+    if not guarded:
+        return {**evidence, "status": "NOT_APPLICABLE"}
+    container = str(config.receiver.get("container_name", "clashcookies-app"))
+    command = ["docker", "container", "exec", "--interactive", "--workdir", "/app", container, "node", "-"]
+    result = _remote(config, command, runner, timeout=120, input_text=schema_preflight.script(pending), retry_read_only_transport=True, label="receiver schema preflight")
+    try:
+        problems, server = schema_preflight.parse(result.stdout, pending)
+        observed = migrations.database_observation_identity(server)
+    except (ValueError, migrations.MigrationCompatibilityError):
+        _fail("receiver schema preflight returned incomplete evidence", EXIT_AUTHORIZATION)
+    _require(not problems, "production schema cannot accept this release's migrations, and the incumbent was not stopped: " + "; ".join(problems), EXIT_AUTHORIZATION)
+    _require(database_observation_sha256 is None or observed == database_observation_sha256, "receiver schema preflight read a different database from the one bound for migration", EXIT_AUTHORIZATION)
+    return {**evidence, "status": "PASS"}
+
+
 def _migration_is_covered(migration: dict[str, Any], expectation: dict[str, Any]) -> bool:
     """Whether the release confirmation covered the receiver's exact migration."""
     if not migration["required"]:
@@ -3059,6 +3085,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
         incumbent = incumbent_evidence["incumbent"]
         expectation = _migration_expectation(candidate, incumbent)
+        print(json.dumps(_inspect_schema_compatibility(config, expectation, runner), sort_keys=True))
         print(json.dumps({"check": "receiver-preflight", "devValidation": dev_validation, "incumbent": {"release": incumbent["release"], "checks": incumbent_evidence["checks"]}, "evidence": policy_evidence, "migrationExpectation": expectation, "enforcedLaterByReceiver": ["preparation headroom admission", "database identity and migration admission", "binding, replay, and pointer checks under lock"], "notVerified": ["recent recoverable backup", "staging gate or waiver", "host memory headroom"]}, sort_keys=True))
         manifest.update({"phase": "preflight-passed", "devValidation": dev_validation, "migrationExpectation": expectation})
         _write_manifest(workspace, manifest)
@@ -3080,6 +3107,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         # Everything read before ownership may be stale: read it again under it.
         _assert_release_current_with_retries(config, candidate, dev_validation, runner)
         _require(_inspect_incumbent(config, candidate, runner)["incumbent"] == incumbent, "the incumbent changed before this release took ownership; start again")
+        _inspect_schema_compatibility(config, expectation, runner)
         owned_policy = _receiver_policy_preflight(config, candidate, runner)
         policy_evidence = {**owned_policy, "exactRevisionUpdatePlan": policy_evidence["exactRevisionUpdatePlan"]}
         if automatic:
@@ -3227,6 +3255,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     timings.start("dispatch")
     try:
         _assert_release_current_with_retries(config, candidate, dev_validation, runner)
+        _inspect_schema_compatibility(config, expectation, runner, database_observation_sha256=binding_result["databaseObservationSha256"])
     except (DeployProdError, OSError, ValueError, KeyError) as error:
         _mark_reconciliation(workspace, manifest, f"release changed or validation failed before activation: {error}")
         _fail(f"activation was not authorized or dispatched; reconcile the prepared operation: {error}", EXIT_RECONCILIATION)

@@ -328,6 +328,16 @@ receiver update and verification.
   Duplicate, stopped, restarting, unlabeled legacy, same-name, same-port and
   image-name-only occupants still block, and the failure names each by sanitized
   name, short ID, state and evidence kind, never environment, labels or commands.
+- Migration schema: when the candidate adds a migration listed in
+  `scripts/migration_schema_preflight.py`, one `READ ONLY` transaction inside the
+  running incumbent container checks that the live schema meets that migration's
+  own preconditions. An incompatible schema is refused, with the reason, while
+  the incumbent keeps serving. It runs before the confirmation, again under
+  ownership, and again before activation is signed, where it must also have read
+  the database the receiver bound. Migrations without a check are listed as
+  `withoutSchemaCheck`; a newer migration that can `RAISE EXCEPTION` must have
+  one (`tests/test_fresh_bootstrap.py`). It does not predict lock waits, disk
+  exhaustion, or changes made after the last check.
 - Policy, selectors, allowlist, custody, and trust use the canonical downstream
   validators. `vm_readiness` remains unchanged; its untrusted evidence path
   cannot establish `PASS`.

@@ -80,6 +80,30 @@ controls (different columns; same-named index with another definition, on anothe
 invalid index left by a real failed concurrent build; an index not ready or not live, both synthetic catalog edits because PostgreSQL does not leave such
 states reachable from SQL here; a foreign key with another rule; the same key under another name) plus the missing-objects control without the repair fail for the stated reason and roll back completely.
 
+## Production's legacy `ClanNotifyConfig` (implemented, not deployed)
+
+The first production activation of the repair (`412155e8`, 2026-12-23) failed with P0001 and rolled back completely:
+production's `ClanNotifyConfig` was created outside the chain with `timestamptz NOT NULL DEFAULT now()` for both
+timestamps. The receiver had already stopped the incumbent, so the refusal was an outage until the approved rollback.
+
+`20261223005000_normalize_legacy_clan_notify_config_timestamps` sorts before the repair, whose file is unchanged:
+
+- It converts only that exact shape, does nothing when the table is absent or already as declared, and raises for
+  anything else. The UNIQUE constraint, indexes and rows are kept.
+- Instants are converted `AT TIME ZONE 'UTC'` and truncated to milliseconds. Truncation is what Prisma already returned
+  for these rows; rounding would have changed 9 of the 12 production rows.
+- `scripts/migration_schema_preflight.py` lets the launcher detect an incompatible schema before the incumbent stops
+  ([deployment](../deployment.md)). `tests/test_fresh_bootstrap.py` freezes the bytes of the 214 migrations through
+  `20261223020000`, and `verify_fresh_bootstrap.py` runs the legacy, declared, absent and unexpected shapes.
+
+G0 and the restored-copy rehearsal were done on 2026-12-23 with a verified backup taken that day, whose public catalog was
+identical to live production (3,108 definitions). The repair alone failed there exactly as in production. The three pending
+migrations then applied through the receiver's migration code: history went from 211 to exactly 214, rows of the 170 tables
+the migrations do not alter were identical, and there were no orphans or duplicates.
+
+If the normalization succeeds but a later migration fails, history is no longer the incumbent's and the receiver refuses
+an ordinary rollback. The preflight narrows that risk; it does not remove it.
+
 ## Remaining production-compatibility work
 
 ```mermaid
@@ -92,7 +116,7 @@ flowchart TD
   D1 --> V
 ```
 
-**G0.** For every repaired object record from production whether it exists and its exact definition, orphaned
+**G0 (done 2026-12-23, see above).** For every repaired object record from production whether it exists and its exact definition, orphaned
 `HomeAwaySyncAlertDelivery` rows, the applied migration names and checksums, and the sizes of the five indexed
 tables. If production already has the objects, the repair must be a no-op there; if it has them in another shape the
 repair will refuse, which is the intended outcome. Rehearse on a restored copy before any approval to deploy.
@@ -101,7 +125,7 @@ The first revision of this migration was only ever applied to disposable test da
 change goes into a new migration. A green check from this job means classified-drift validation only; the verdict line and a
 workflow warning say "not fully resolved" while deferred statements remain.
 
-## Preflight and rehearsal plan (needs separate approval; nothing here has been run on production)
+## Preflight and rehearsal plan (steps 1 and 2 were done on 2026-12-23; deploying still needs separate approval)
 
 1. **Read-only preflight** (G0): [`fresh-database-production-preflight-2216.sql`](fresh-database-production-preflight-2216.sql),
    run by the owner or an approved session with a read-only role. It sets `default_transaction_read_only`, a

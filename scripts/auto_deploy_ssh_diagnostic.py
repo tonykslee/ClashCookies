@@ -25,7 +25,7 @@ CONNECT_TIMEOUT_SECONDS = 10
 # Failure evidence: run 50181883265 on main 3985edc67a174b51b61066d2b74a2107514e4460;
 # owner also matched run 50196666452 to UFW LIMIT blocks.
 # The source digest pins the runner-local shared OpenSSH transport path.
-REVIEWED_DEPLOY_PROD_SHA256 = "74ec46d40b92f69e416e67eab1ba29ddf41b98fb6cbbd6e79eb8d594290ba5d6"
+REVIEWED_DEPLOY_PROD_SHA256 = "514dff0e79dd29b7aef82943d6adafad7b2a6fafbac3b16c2b30111b9d419c95"
 
 
 def _git_blob_sha(path: Path) -> str:
