@@ -16,10 +16,25 @@ identifies before writing. Never give a test variable or that script a productio
 **Never run `prisma db push` against production.** Production schema changes go only through the release's migrations
 ([deployment](../deployment.md)).
 
+## Readiness checklist
+
+Tick each line before starting. The approvals are separate, and none is given by this runbook.
+
+- [ ] **Release.** The production commit includes [#2648](https://github.com/tonykslee/ClashCookies/issues/2648) (setup
+      checks, lifting the entrant role) and `0b7a5e8` (export warnings, `/base-contest feature`). As checked on
+      2026-12-23, production `89294c3b` has submissions, voting, judging and publishing but **neither of these two**.
+      Owner approval: `dev` → `main`, then activation ([deployment](../deployment.md)).
+- [ ] **Migrations.** The three `base_contest` migrations are applied by that deployment.
+- [ ] **Settings.** The owner approved the two environment entries below, and the bot was restarted.
+- [ ] **Commands.** In the test server, `/base-contest` lists `feature` and `/permission` is offered.
+- [ ] **Server and accounts.** Forum, results channel, roles and four accounts are ready (see below).
+- [ ] **Files.** Six different TH11+ layout links that are yours to use, and six screenshots under 1 MB each, so the
+      export fits one page. Have a seventh of each for the refusal steps.
+- [ ] **Time.** One person can stay through the deadline and the voting close (a bit over an hour with the times below).
+
 ## Before the pilot
 
-1. The release running in production contains the contest, and its three `base_contest` migrations are applied by the
-   normal deployment. Merging to `dev` does neither.
+1. The release and migration lines above are met. Merging to `dev` does neither.
 2. The owner approves two entries in the production runtime's environment file, applied by the normal restart:
 
    | Setting | Value |
@@ -74,6 +89,8 @@ mark them not testable. Record pass or fail and the deployed commit SHA. All com
 | 13 | Archive #1's post; E1 `edit entry:1 title:… image:…` | Post reopens with the new title and image |
 | 14 | E2 `edit entry:1` | "no entry with that number" |
 | 15 | E1 `mine`; V `vote` | E1's three entries; "Voting opens …" |
+| 15a | A `export` | Six images, `manifest-1.json`, and "Submissions are still open, so this is not a final copy" |
+| 15b | E1 runs `feature entry:1 type:BASIC`; then A runs it | Refused: administrators only. Then "Publish this contest's results before featuring an entry" |
 
 A failed forum post saves nothing but can leave a gap in entry numbers. If so, map the numbers in the tables below.
 
@@ -115,9 +132,17 @@ V runs `audit action:add entry:N rule:… explanation:…` once per error, then 
 | 19 | Deny Send Messages in #results; click **Publish results** | Names the permission, posts nothing. Restore it |
 | 20 | A `publish`; double-click **Publish results** | Exactly one message, no pings |
 | 21 | A `publish`; V `audit action:add …` | "already published"; audits are final |
-| 22 | A `export` | Six images and `manifest-1.json`, no vote data |
+| 22 | A `export` | "Export page 1/1 · 6 published entries", no warnings, no vote data; the manifest lists 1–6 in `publishedSequences` |
 | 23 | Delete #6's post; `export` again | #6 reported unavailable |
 | 24 | Delete the results message; A `publish` | Not posted again |
+| 25 | A `feature entry:4 type:BASIC` | Private `/fwa layout` command and whether that slot is empty or would be replaced. **Do not run it** |
+| 26 | A `feature entry:3 type:BASIC` | Refused: disqualified |
+
+**Do not run the command from step 25.** The `/fwa layout` list is shared by every server, so a synthetic pilot layout
+would replace a real one. `feature` itself changes nothing.
+
+The export warnings for a withdrawn, unposted or out-of-date entry need a failed Discord write, which this pilot does not
+force. Automated tests cover them.
 
 Confirm that no Duskits or roles changed.
 
@@ -146,7 +171,11 @@ Capture from the pilot server only. Crop member names and anything outside the c
 | 4 | One entry's audit view | Findings and error count |
 | 5 | The tie listing and the publish preview | Private standings, **Publish results** |
 | 6 | The published results message | Places and adjusted points |
-| 7 | The export reply after step 23 | Files and the "unavailable" warning |
+| 7 | The export reply at step 15a | Files and the "still open" warning |
+| 8 | The export reply after step 23 | Files and the "unavailable" warning |
+| 9 | The feature reply at step 25 | The command, the slot note, "Nothing was changed" |
+
+Tick as captured: [ ] 1 [ ] 2 [ ] 3 [ ] 4 [ ] 5 [ ] 6 [ ] 7 [ ] 8 [ ] 9
 
 ## Screenshot retention
 
@@ -159,7 +188,9 @@ grow backups without a bound.
 2. Download every file, including each `manifest-<page>.json`, and keep them together somewhere the organizers control.
    The reply is private and temporary.
 3. Read the warnings: `unavailable` means the post or attachment is gone; `changed` means the file no longer matches
-   the accepted upload.
+   the accepted upload. The reply also warns when submissions are still open, when an entry is left out (withdrawn or not
+   posted) and when a forum post is out of date. Check the manifests' `publishedSequences` against the files you hold to
+   spot a missing page.
 4. Delete forum posts only after checking the files. Archiving keeps the image; deleting does not.
 
 Restoring a lost image is manual: the organizer posts the saved file. The manifest names members by Discord id, so treat
