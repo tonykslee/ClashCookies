@@ -3085,14 +3085,19 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
         incumbent = incumbent_evidence["incumbent"]
         expectation = _migration_expectation(candidate, incumbent)
+        _require(
+            not (automatic and expectation["expected"]),
+            "automatic deployment cannot activate a database migration; use an owner-approved manual release",
+            EXIT_AUTHORIZATION,
+        )
         print(json.dumps(_inspect_schema_compatibility(config, expectation, runner), sort_keys=True))
         print(json.dumps({"check": "receiver-preflight", "devValidation": dev_validation, "incumbent": {"release": incumbent["release"], "checks": incumbent_evidence["checks"]}, "evidence": policy_evidence, "migrationExpectation": expectation, "enforcedLaterByReceiver": ["preparation headroom admission", "database identity and migration admission", "binding, replay, and pointer checks under lock"], "notVerified": ["recent recoverable backup", "staging gate or waiver", "host memory headroom"]}, sort_keys=True))
         manifest.update({"phase": "preflight-passed", "devValidation": dev_validation, "migrationExpectation": expectation})
         _write_manifest(workspace, manifest)
         if automatic:
             dev_validation = _await_dev_validation(config, candidate, incumbent["sourceSha"], dev_validation, runner)
-            # Code-only releases reuse the established freshness gate. A
-            # migration gets a new database-bound backup after receiver binding.
+            # Migration-bearing candidates were refused immediately above;
+            # automatic releases reuse the established code-only freshness gate.
             if not expectation["expected"]:
                 backup_evidence = _assert_backup_current(config, runner)
         else:
