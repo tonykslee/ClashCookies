@@ -14,6 +14,7 @@ import {
   NATIVE_HEATMAPREF_REGEN_APPROVALS_KEY,
   NATIVE_HEATMAPREF_REGEN_MODE_KEY,
   NATIVE_HEATMAPREF_REGEN_STATE_KEY,
+  NATIVE_REGEN_ALERT_SLOT_MS,
   nativeRegenAttemptWindowMs,
   nativeRegenReviewId,
   NATIVE_REGEN_APPROVAL_WINDOW_MS,
@@ -442,17 +443,18 @@ export class NativeHeatMapRefRegenerationService {
   }
 
   /**
-   * Alerts wait for the next UTC midnight so their timing says nothing about the sync, and carry no cycle identity
-   * or reason detail.
+   * Alerts wait for the next fixed UTC half-day so their timing says little about the sync, and carry no cycle
+   * identity or reason detail.
    */
   private async queueAlert(state: NativeRegenState, tx: Prisma.TransactionClient): Promise<void> {
-    const dayMs = 24 * 60 * 60 * 1000;
+    if (state.alerted?.includes(state.status)) return;
+    await this.writeState({ ...state, alerted: [...(state.alerted ?? []), state.status] }, tx);
     const pending = parseNativeRegenAlert(await this.settings.get(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, tx));
     const streak = Math.max(0, ...Object.values(state.holdStreaks));
     await this.settings.set(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, JSON.stringify({
       status: state.status,
       repeated: state.status === "held" && streak >= this.policy.holdEscalationCycles,
-      notBeforeIso: pending?.notBeforeIso ?? new Date((Math.floor(this.clock().getTime() / dayMs) + 1) * dayMs).toISOString(),
+      notBeforeIso: pending?.notBeforeIso ?? new Date((Math.floor(this.clock().getTime() / NATIVE_REGEN_ALERT_SLOT_MS) + 1) * NATIVE_REGEN_ALERT_SLOT_MS).toISOString(),
     }), tx);
   }
 
@@ -473,10 +475,14 @@ export class NativeHeatMapRefRegenerationService {
       return null;
     });
     if (!alert) return;
-    const problem = alert.status === "held" ? "is held for owner review" : "did not complete";
+    const held = alert.status === "held";
+    const problem = held ? "is held for owner review" : "did not complete";
+    const action = held
+      ? "A review expires: operators should check `native-reference regen-status` soon, and again after approving."
+      : "Operators can check `native-reference regen-status`.";
     try {
       await this.notify(
-        `Native HeatMapRef automatic rebuild ${problem}.${alert.repeated ? " This has happened repeatedly." : ""} The previous reference is unchanged. Operators can check \`native-reference regen-status\`.`,
+        `Native HeatMapRef automatic rebuild ${problem}.${alert.repeated ? " This has happened repeatedly." : ""} The previous reference is unchanged. ${action}`,
       );
     } catch (error) {
       if (!(error instanceof OperatorAlertNotSentError)) {
@@ -490,9 +496,8 @@ export class NativeHeatMapRefRegenerationService {
 
   /** Put back an alert that certainly was not sent, for a later half-day, unless a newer one is already waiting. */
   private async retainAlert(alert: { status: string; repeated: boolean; notBeforeIso: string }): Promise<void> {
-    const retryMs = 12 * 60 * 60 * 1000;
     const due = Date.parse(alert.notBeforeIso);
-    const notBefore = due + (Math.floor((this.clock().getTime() - due) / retryMs) + 1) * retryMs;
+    const notBefore = due + (Math.floor((this.clock().getTime() - due) / NATIVE_REGEN_ALERT_SLOT_MS) + 1) * NATIVE_REGEN_ALERT_SLOT_MS;
     await this.withStateLock(async (tx) => {
       if (parseNativeRegenAlert(await this.settings.get(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, tx))) return;
       await this.settings.set(NATIVE_HEATMAPREF_REGEN_ALERT_KEY, JSON.stringify({ ...alert, notBeforeIso: new Date(notBefore).toISOString() }), tx);
