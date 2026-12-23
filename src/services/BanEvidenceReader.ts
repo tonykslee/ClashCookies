@@ -1,4 +1,4 @@
-import { BanTargetKind, type BanRecord } from "@prisma/client";
+import { BanTargetKind, type BanRecord, type Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 
 /** The player tag or Discord user a ban lookup is about. */
@@ -9,8 +9,8 @@ export type BanTarget = { targetKind: BanTargetKind; playerTag?: string | null; 
  * no expiry or one after `now`. Rows come back as persisted; callers pass normalized values.
  */
 export interface BanEvidenceReader {
-  /** The most recently updated active ban on the target. */
-  findActiveBan(guildId: string, target: BanTarget, now: Date): Promise<BanRecord | null>;
+  /** The most recently updated active ban on the target. A writer passes its transaction as `db`. */
+  findActiveBan(guildId: string, target: BanTarget, now: Date, db?: Prisma.TransactionClient): Promise<BanRecord | null>;
   /** Every active ban, newest first. */
   listActiveBans(guildId: string, now: Date): Promise<BanRecord[]>;
   findTrackedClan(clanTag: string): Promise<{ tag: string; name: string | null } | null>;
@@ -27,17 +27,21 @@ function activeAt(now: Date) {
   return { removedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] };
 }
 
+/** Purpose: match every active ban on one player or Discord user in a guild. */
+export function activeTargetBanWhere(guildId: string, target: BanTarget, now: Date) {
+  const subject =
+    target.targetKind === BanTargetKind.PLAYER
+      ? { playerTag: String(target.playerTag ?? "") }
+      : { discordUserId: String(target.discordUserId ?? "") };
+  return { guildId, targetKind: target.targetKind, ...subject, ...activeAt(now) };
+}
+
 /** Purpose: the Prisma queries behind ban evidence, one per method. */
 export class PrismaBanEvidenceReader implements BanEvidenceReader {
   /** Purpose: load the current active ban on one player or Discord user. */
-  findActiveBan(guildId: string, target: BanTarget, now: Date) {
-    const subject =
-      target.targetKind === BanTargetKind.PLAYER
-        ? { playerTag: String(target.playerTag ?? "") }
-        : { discordUserId: String(target.discordUserId ?? "") };
-
-    return prisma.banRecord.findFirst({
-      where: { guildId, targetKind: target.targetKind, ...subject, ...activeAt(now) },
+  findActiveBan(guildId: string, target: BanTarget, now: Date, db: Prisma.TransactionClient = prisma) {
+    return db.banRecord.findFirst({
+      where: activeTargetBanWhere(guildId, target, now),
       orderBy: [{ updatedAt: "desc" }, { createdAt: "desc" }],
     });
   }

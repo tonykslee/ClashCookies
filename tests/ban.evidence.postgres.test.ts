@@ -155,4 +155,32 @@ describe.skipIf(!databaseUrl)("ban evidence on PostgreSQL", () => {
     expect(updated.record).toMatchObject({ id: created.record!.id, reason: "second", clanTag: CLAN, clanName: "Alpha Clan" });
     expect(await prisma.banRecord.count()).toBe(1);
   });
+
+  it.each([
+    ["player", (s: BanService) => s.addPlayerBan({ guildId: GUILD, playerTag: TAG, bannedByDiscordUserId: ADMIN, now: NOW }), (s: BanService) => s.removePlayerBan({ guildId: GUILD, playerTag: TAG, removedByDiscordUserId: ADMIN, now: NOW })],
+    ["user", (s: BanService) => s.addUserBan({ guildId: GUILD, discordUserId: USER, bannedByDiscordUserId: ADMIN, now: NOW }), (s: BanService) => s.removeUserBan({ guildId: GUILD, discordUserId: USER, removedByDiscordUserId: ADMIN, now: NOW })],
+  ])("keeps one active %s ban when adds arrive at once, so one unban lifts it", async (_kind, add, remove) => {
+    const results = await Promise.all(Array.from({ length: 8 }, () => add(service)));
+
+    expect(results.map((result) => result.outcome).sort()).toEqual(["created", ...Array(7).fill("updated")]);
+    expect(await listedIds()).toHaveLength(1);
+    expect((await remove(service)).outcome).toBe("removed");
+    expect(await listedIds()).toEqual([]);
+  });
+
+  it("lifts every active duplicate on one unban and touches nothing else", async () => {
+    await seedBan({ id: "older", playerTag: TAG, updatedAt: before(2_000) });
+    await seedBan({ id: "newer", playerTag: TAG, updatedAt: before(1_000) });
+    await seedBan({ id: "expired", playerTag: TAG, expiresAt: before(1) });
+    await seedBan({ id: "other-target", playerTag: ALT_TAG });
+    await seedBan({ id: "other-guild", guildId: OTHER_GUILD, playerTag: TAG });
+    await seedBan({ id: "user", discordUserId: USER });
+
+    const result = await service.removePlayerBan({ guildId: GUILD, playerTag: TAG, removedByDiscordUserId: ADMIN, now: NOW });
+
+    expect(result).toMatchObject({ outcome: "removed", record: { id: "newer" } });
+    expect(await activeIdFor(TAG)).toBeNull();
+    const removed = await prisma.banRecord.findMany({ where: { removedAt: { not: null } }, orderBy: { id: "asc" } });
+    expect(removed.map((row) => [row.id, row.removedByDiscordUserId])).toEqual([["newer", ADMIN], ["older", ADMIN]]);
+  });
 });
