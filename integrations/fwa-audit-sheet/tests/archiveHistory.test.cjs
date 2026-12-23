@@ -40,9 +40,9 @@ test('known dated recent rows prove distinct archive matchups; archive war IDs n
   assert.equal(state.archiveWars[0].warNo,undefined); assert.equal(state.recentFwaStats[0].warNo,1);
 });
 test('Load older reads next distinct page set; duplicate rows do not replace newer canonical matchups', () => {
-  const c=load(), p=port({FIRST:{status:200,body:page(Array.from({length:10},(_,i)=>war(30-i)),'C1')},C1:{status:200,body:page([war(21),...Array.from({length:9},(_,i)=>war(20-i))],'C2')},C2:{status:200,body:page(Array.from({length:9},(_,i)=>war(11-i)),'C3')}});
+  const c=load(), p=port({FIRST:{status:200,body:page(Array.from({length:10},(_,i)=>war(30-i,'#P0LY','#Q0LY',new Date(Date.UTC(2025,11,12)-(i)*86400000).toISOString())),'C1')},C1:{status:200,body:page([war(21,'#P0LY','#Q0LY',new Date(Date.UTC(2025,11,3)).toISOString()),...Array.from({length:9},(_,i)=>war(20-i))],'C2')},C2:{status:200,body:page(Array.from({length:9},(_,i)=>war(11-i)),'C3')}});
   let s=c.fwaArchiveLoadLatest(c.fwaArchiveStartState([],'#P0LY'),p); s=c.fwaArchiveLoadOlder(s,p);
-  assert.equal(s.lastPageDistinctCount,18); assert.equal(s.archiveWars.length,28); assert.ok(p.calls.slice(0,2).every(x=>clanQuery(x,'#P0LY')));
+  assert.equal(s.lastPageDistinctCount,17); assert.equal(s.archiveWars.length,27); assert.equal(c.fwaArchiveChoices(s).choices.length,20); assert.ok(p.calls.slice(0,2).every(x=>clanQuery(x,'#P0LY')));
   assert.ok(s.nextCursor); assert.equal(c.fwaArchiveChoices(s).pageIncomplete,false);
 });
 test('duplicate and empty cursor pages are bounded and reported rather than claimed as ten', () => {
@@ -84,4 +84,32 @@ test('current Dusk API source and OpenAPI expose authorized guild scope and exac
   const list=spec.paths['/api/v1/fwa/wars'].get, clanParam=list.parameters.find(p=>p.name==='clanTag'); assert.equal(clanParam.required,undefined); assert.equal(list.parameters.find(p=>p.name==='limit').schema.maximum,50);
   assert.match(impl,/const clan = input\.clanTag \? /); assert.match(impl,/buildFwaWarArchiveList/); assert.match(impl,/validArchiveGuildScope\(input\.guildIds\)/); assert.match(impl,/Never union guilds/);
   const variants=spec.components.schemas.FwaArchiveWarRoster.properties.roster.oneOf, statuses=variants.flatMap(v=>v.properties.status.const?[v.properties.status.const]:v.properties.status.enum).sort(); assert.deepEqual(statuses,['ambiguous','complete','incomplete','unavailable']);
+});
+
+test('Load older reveals the next ten combined choices and a second click reveals ten more', () => {
+  const c=load(), p=port({FIRST:{status:200,body:page(Array.from({length:10},(_,i)=>war(50-i,'#P0LY','#Q0LY',new Date(Date.UTC(2026,0,1)-i*86400000).toISOString())),'C1')},C1:{status:200,body:page(Array.from({length:10},(_,i)=>war(40-i,'#P0LY','#Q0LY',new Date(Date.UTC(2025,11,22)-(i)*86400000).toISOString())),'C2')},C2:{status:200,body:page(Array.from({length:10},(_,i)=>war(30-i,'#P0LY','#Q0LY',new Date(Date.UTC(2025,11,12)-(i)*86400000).toISOString())),null)}});
+  let s=c.fwaArchiveLoadLatest(c.fwaArchiveStartState([],'#P0LY'),p);
+  assert.equal(c.fwaArchiveChoices(s).choices.length,10);
+  s=c.fwaArchiveLoadOlder(s,p); assert.equal(c.fwaArchiveChoices(s).choices.length,20); assert.equal(c.fwaArchiveChoices(s).choices[19].archiveWarId,'31');
+  s=c.fwaArchiveLoadOlder(s,p); assert.equal(c.fwaArchiveChoices(s).choices.length,30); assert.equal(c.fwaArchiveChoices(s).choices[29].archiveWarId,'21');
+});
+test('Load older reveals a buffered tail after repeated canonical rows and rejects hidden selection', () => {
+  const c=load(), rows=[];
+  for(let i=0;i<5;i++){ const d=new Date(Date.UTC(2026,0,1)-i*86400000).toISOString(); rows.push(war(70-i,'#P0LY','#Q0LY',d),war(60-i,'#P0LY','#Q0LY',d)); }
+  const p=port({FIRST:{status:200,body:page(rows,'C1')},C1:{status:200,body:page(Array.from({length:6},(_,i)=>war(50-i,'#P0LY','#R0LY',new Date(Date.UTC(2025,11,27)-i*86400000).toISOString())),null)}});
+  const s=c.fwaArchiveLoadLatest(c.fwaArchiveStartState([],'#P0LY'),p);
+  assert.equal(s.archiveWars.length,11); assert.equal(s.nextCursor,null); assert.equal(c.fwaArchiveChoices(s).choices.length,10);
+  const hidden=s.archiveWars.find(w=>!c.fwaArchiveChoices(s).choices.some(x=>x.identity===w.identity));
+  assert.ok(hidden); assert.throws(()=>c.fwaArchiveSelect(s,hidden.identity),/stale selection/);
+  const visible=c.fwaArchiveChoices(s).choices.map(x=>x.identity), more=c.fwaArchiveLoadOlder(s,port({}));
+  assert.equal(c.fwaArchiveChoices(more).choices.length,11); assert.ok(visible.every(id=>c.fwaArchiveChoices(more).choices.some(x=>x.identity===id)));
+});
+test('Load older consumes duplicate/overlap buffer before cursor pages, then reveals only actual distinct choices', () => {
+  const c=load(), recent=[recentRow({battleStartedAt:'2026-01-01T00:00:00.000Z',endedAt:'2026-01-01T01:00:00.000Z'})];
+  const overlap=war(80,'#P0LY','#Q0LY','2026-01-01T00:00:00.000Z');
+  const p=port({FIRST:{status:200,body:page([overlap,...Array.from({length:9},(_,i)=>war(79-i))],'C1')},C1:{status:200,body:page([overlap,...Array.from({length:9},(_,i)=>war(69-i))],'C2')},C2:{status:200,body:page([],'C3')},C3:{status:200,body:page([war(59)],null)}});
+  let s=c.fwaArchiveLoadLatest(c.fwaArchiveStartState(recent,'#P0LY'),p); assert.equal(c.fwaArchiveChoices(s).choices.length,10);
+  s=c.fwaArchiveLoadOlder(s,p); const view=c.fwaArchiveChoices(s);
+  assert.equal(view.choices.length,20); assert.equal(view.verifiedDistinctCount,20); assert.equal(view.unverifiedAlternativeCount,0);
+  assert.equal(view.hasOlder,false); assert.equal(s.nextCursor,null); assert.ok(p.calls.slice(0,4).every(path=>clanQuery(path,'#P0LY')));
 });

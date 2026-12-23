@@ -8,7 +8,7 @@ function fwaArchiveNormalizeClanTag(value) {
 function fwaArchiveStartState(recentFwaStats, clanTag) {
   var tag = fwaArchiveNormalizeClanTag(clanTag);
   var recent = (Array.isArray(recentFwaStats) ? recentFwaStats : []).filter(function(row) { try { return row && ['fwastats','coc','coc-current'].indexOf(row.source) >= 0 && fwaArchiveNormalizeClanTag(row.clanTag) === tag; } catch (e) { return false; } }).slice(0, 3);
-  return { clanTag: tag, recentFwaStats: recent, archiveWars: [], nextCursor: null, loaded: false, cursorTrail: [], selectedIdentity: null, revision: 1 };
+  return { clanTag: tag, recentFwaStats: recent, archiveWars: [], nextCursor: null, loaded: false, cursorTrail: [], selectedIdentity: null, visibleChoiceLimit: 10, revision: 1 };
 }
 function fwaArchiveSwitchClan(state, nextTag, recentFwaStats) {
   var tag = fwaArchiveNormalizeClanTag(nextTag);
@@ -17,18 +17,19 @@ function fwaArchiveSwitchClan(state, nextTag, recentFwaStats) {
 }
 function fwaArchiveLoadLatest(state, port) {
   if (!state || !state.clanTag || state.loaded) throw new Error('fresh selected-clan state required');
-  return fwaArchiveReadPages_(state, port, true);
+  return fwaArchiveReadPages_(state, port, true, state.visibleChoiceLimit || FWA_ARCHIVE_HISTORY.pageSize);
 }
 function fwaArchiveLoadOlder(state, port) {
   if (!state || !state.loaded) throw new Error('load latest archive page first');
-  if (!state.nextCursor) return Object.assign({}, state, { lastPageDistinctCount: 0, hasOlder: false });
-  return fwaArchiveReadPages_(state, port, false);
+  var next = Object.assign({}, state, { visibleChoiceLimit: (state.visibleChoiceLimit || 10) + FWA_ARCHIVE_HISTORY.pageSize });
+  if (!state.nextCursor) return Object.assign(next, { lastPageDistinctCount: 0, pagesRead: 0 });
+  return fwaArchiveReadPages_(next, port, false, next.visibleChoiceLimit);
 }
-function fwaArchiveReadPages_(state, port, latest) {
+function fwaArchiveReadPages_(state, port, latest, targetChoiceCount) {
   var cursor = latest ? null : state.nextCursor, trail = state.cursorTrail.slice(), rows = latest ? [] : state.archiveWars.slice();
   var startCount = rows.length, calls = 0, cursorSeen = Object.create(null);
   trail.forEach(function(c) { cursorSeen[c] = true; });
-  while (calls < FWA_ARCHIVE_HISTORY.maxPagesPerAction && rows.length - startCount < FWA_ARCHIVE_HISTORY.pageSize) {
+  while (calls < FWA_ARCHIVE_HISTORY.maxPagesPerAction && fwaArchiveChoiceCandidates_(Object.assign({}, state, { archiveWars: rows })).length < targetChoiceCount) {
     if (cursor && cursorSeen[cursor]) throw new Error('archive cursor repeated; refusing pagination loop');
     var page = fwaArchiveRequestPage_(port, state.clanTag, cursor); calls++;
     if (cursor) { trail.push(cursor); cursorSeen[cursor] = true; }
@@ -72,30 +73,35 @@ function fwaArchiveMerge_(existing, incoming) {
   });
   rows.sort(function(a,b){ return Date.parse(b.endedAt)-Date.parse(a.endedAt)||Number(b.archiveWarId)-Number(a.archiveWarId); }); return rows;
 }
-function fwaArchiveChoices(state) {
-  var recent=state.recentFwaStats.slice(0,3), archive=[], verified=recent.length, slots=Math.max(0,10-recent.length);
+function fwaArchiveChoiceCandidates_(state) {
+  var recent=state.recentFwaStats.slice(0,3), archive=[];
   state.archiveWars.forEach(function(w) {
     var exact=recent.some(function(r){ return r.clanTag===w.clanTag && r.opponentTag===w.opponentTag && r.battleStartedAt===w.battleStartedAt && r.endedAt===w.endedAt; });
-    if (exact) return; // Exact canonical overlap is the same matchup, never a second choice.
+    if (exact) return;
     var canProveDistinct=recent.every(function(r){ return fwaArchiveDate_(r.battleStartedAt) && fwaArchiveDate_(r.endedAt) && fwaArchiveTag_(r.opponentTag); });
-    w=Object.assign({},w,{overlapStatus:canProveDistinct?'verified-distinct':'unverified-alternative'});
-    archive.push(w);
-    if (canProveDistinct) verified++;
+    archive.push(Object.assign({},w,{overlapStatus:canProveDistinct?'verified-distinct':'unverified-alternative'}));
   });
-  archive=archive.slice(0,slots);
-  verified=Math.min(10, recent.length+archive.filter(function(w){return w.overlapStatus==='verified-distinct';}).length);
-  return { clanTag:state.clanTag, recentFwaStats:recent, archiveWars:archive, choices:recent.concat(archive), verifiedDistinctCount:verified,
-    unverifiedAlternativeCount:archive.filter(function(w){return w.overlapStatus==='unverified-alternative';}).length,
-    hasOlder:!!state.nextCursor, lastPageDistinctCount:state.lastPageDistinctCount||0, pageIncomplete:!!state.nextCursor && (state.lastPageDistinctCount||0)<10 };
+  return recent.concat(archive);
+}
+function fwaArchiveChoices(state) {
+  var candidates=fwaArchiveChoiceCandidates_(state), limit=state.visibleChoiceLimit||FWA_ARCHIVE_HISTORY.pageSize, choices=candidates.slice(0,limit);
+  var recent=choices.filter(function(r){return r.source!=='dusk-archive';}), archive=choices.filter(function(r){return r.source==='dusk-archive';});
+  var verified=recent.length+archive.filter(function(w){return w.overlapStatus==='verified-distinct';}).length;
+  return { clanTag:state.clanTag, recentFwaStats:recent, archiveWars:archive, choices:choices,
+    verifiedDistinctCount:verified, unverifiedAlternativeCount:archive.filter(function(w){return w.overlapStatus==='unverified-alternative';}).length,
+    hasOlder:candidates.length>choices.length||!!state.nextCursor, lastPageDistinctCount:state.lastPageDistinctCount||0,
+    pageIncomplete:!!state.nextCursor && (state.lastPageDistinctCount||0)<10 };
 }
 function fwaArchiveSelect(state, identity) {
-  var found=state.recentFwaStats.find(function(r){return fwaArchiveFwaStatsIdentity_(r)===identity;});
+  var found=fwaArchiveChoices(state).choices.find(function(r){return r.source!=='dusk-archive'&&fwaArchiveFwaStatsIdentity_(r)===identity;});
   if(found){state.selectedIdentity=identity;return found;}
-  found=state.archiveWars.find(function(r){return r.identity===identity&&r.clanTag===state.clanTag;});
+  found=fwaArchiveChoices(state).choices.find(function(r){return r.source==='dusk-archive'&&r.identity===identity&&r.clanTag===state.clanTag;});
   if(!found) throw new Error('stale selection; refresh this clan and select a current option'); state.selectedIdentity=identity; return found;
 }
 function fwaArchiveReadRoster(state, selected, port) {
   if(!state||!selected||selected.source!=='dusk-archive'||selected.clanTag!==state.clanTag||state.selectedIdentity!==selected.identity) return fwaArchiveUnavailable_('invalid, stale, or foreign archive selection');
+  var offered=fwaArchiveChoices(state).choices.some(function(r){return r.source==='dusk-archive'&&r.identity===selected.identity;});
+  if(!offered) return fwaArchiveUnavailable_('archive selection is hidden or stale');
   var current=state.archiveWars.find(function(r){return r.identity===selected.identity&&r.archiveWarId===selected.archiveWarId&&r.clanTag===state.clanTag;});
   if(!current||current.opponentTag!==selected.opponentTag||current.battleStartedAt!==selected.battleStartedAt||current.endedAt!==selected.endedAt) return fwaArchiveUnavailable_('stale or forged archive selection');
   var reply; try { reply=port.get('/api/v1/fwa/wars/'+encodeURIComponent(current.archiveWarId)+'/roster'); } catch(err){ return fwaArchiveUnavailable_('archive roster request failed'); }
