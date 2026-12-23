@@ -240,7 +240,7 @@ export type NativeRegenGatePolicy = {
 };
 
 export const NATIVE_REGEN_GATE_POLICY: NativeRegenGatePolicy = Object.freeze({
-  version: "population-shift-provisional-v1",
+  version: "population-shift-provisional-v2",
   minimumQualifiedClans: 200,
   maximumQualifiedClanDropRatio: 0.05,
   maximumLostSupportedBands: 1,
@@ -294,6 +294,7 @@ function supportedBandTargets(reference: NativeRegenReference): Map<string, Map<
 /**
  * Population-shift holds against the current head. They never replace integrity validation; an owner can waive a
  * named hold, never an integrity failure. Bands are compared by exact bounds, so layout extension is not movement.
+ * A retired supported band with no aligned successor cannot be compared at all, so replacing it needs one review.
  */
 export function evaluateNativeRegenPopulationGates(input: {
   previous: NativeRegenReference;
@@ -312,12 +313,14 @@ export function evaluateNativeRegenPopulationGates(input: {
   const after = supportedBandTargets(input.next);
   let lost = 0;
   let moved = false;
+  let uncomparable = false;
   for (const [key, counts] of before) {
     const current = after.get(key);
     if (!current) {
       const [weightMinInclusive, weightMaxInclusive] = key.split("-").map(Number) as [number, number];
-      // A historical open-ended catch-all band has no aligned successor; that is a layout change, not a loss.
+      // A historical open-ended catch-all band has no aligned successor: not a loss, but its movement is unmeasured.
       if (validateAlignedBandLayout([{ weightMinInclusive, weightMaxInclusive }], DEFAULT_NATIVE_REFERENCE_BAND_LAYOUT_POLICY) === null) lost += 1;
+      else uncomparable = true;
       continue;
     }
     const accounts = [...counts].reduce((sum, [bucketId, count]) => sum + Math.abs(count - (current.get(bucketId) ?? 0)), 0) / 2;
@@ -325,5 +328,6 @@ export function evaluateNativeRegenPopulationGates(input: {
   }
   if (lost > input.policy.maximumLostSupportedBands) holds.push("supported_band_loss");
   if (moved) holds.push("band_movement");
+  if (uncomparable) holds.push("uncomparable_band_layout");
   return holds;
 }

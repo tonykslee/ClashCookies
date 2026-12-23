@@ -503,6 +503,51 @@ describe("native regeneration publication lifecycle", () => {
   });
 });
 
+describe("upgrade-wave population shift", () => {
+  /** Every account that upgrades adds 10k, so the two cohorts move up whole aligned bands. */
+  function wave(world: World, upgrades: number) {
+    for (let index = 0; index < 6; index += 1) world.observe(`LOW${index}`, 2 + upgrades);
+    for (let index = 0; index < 6; index += 1) world.observe(`HIGH${index}`, 10 + upgrades);
+  }
+  const bandUpperBounds = async (world: World) => (await world.publication.readCurrent()).bands.map((band) => band.weightMaxInclusive);
+
+  it("publishes a gradual wave without review, measuring each step from the last publication", async () => {
+    const world = createWorld();
+    await publishBaseline(world);
+    for (const upgrades of [5, 10, 15]) {
+      world.nextCycle();
+      wave(world, upgrades);
+      await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+    }
+    expect((await bandUpperBounds(world)).at(-1)).toBe(8_800_000);
+  });
+
+  it("accumulates movement against the unchanged head in evaluate-only mode", async () => {
+    const world = createWorld();
+    await publishBaseline(world);
+    world.mode("evaluate_only");
+    const published = world.head();
+    world.nextCycle();
+    wave(world, 10);
+    await expect(world.tick()).resolves.toMatchObject({ status: "evaluated" });
+    world.nextCycle();
+    wave(world, 20);
+    await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: "supported_band_loss" });
+    expect(world.head()).toBe(published);
+  });
+
+  it("holds a sudden wave and publishes it after one approval", async () => {
+    const world = createWorld();
+    await publishBaseline(world);
+    world.nextCycle();
+    wave(world, 20);
+    await expect(world.tick()).resolves.toMatchObject({ status: "held", reason: "supported_band_loss" });
+    await approve(world);
+    await expect(world.tick()).resolves.toMatchObject({ status: "published" });
+    expect((await bandUpperBounds(world)).at(-1)).toBe(8_900_000);
+  });
+});
+
 describe("owner approval is bound to the reviewed evidence", () => {
   async function heldWorld() {
     const world = createWorld();
@@ -627,6 +672,18 @@ describe("population gates", () => {
     const dropped = (count: number) => reference(bands.map((band, index) => (index < count ? { ...band, counts: null } : band)));
     expect(gates(reference(bands), dropped(1))).toEqual([]);
     expect(gates(reference(bands), dropped(2))).toEqual(["supported_band_loss"]);
+  });
+
+  it("holds once when a supported catch-all band is replaced, since its movement cannot be measured", () => {
+    const aligned = reference([{ min: 8_400_000, counts: [0, 50], clans: 100 }]);
+    const catchAll = (counts: [number, number] | null) => {
+      const previous = reference([{ min: 8_400_000, counts, clans: 100 }]);
+      previous.bands[0]!.weightMaxInclusive = Number.MAX_SAFE_INTEGER;
+      return previous;
+    };
+    expect(gates(catchAll([50, 0]), aligned)).toEqual(["uncomparable_band_layout"]);
+    expect(gates(catchAll(null), aligned)).toEqual([]);
+    expect(gates(aligned, aligned)).toEqual([]);
   });
 });
 
