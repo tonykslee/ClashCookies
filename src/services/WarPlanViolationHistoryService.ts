@@ -273,7 +273,7 @@ export type WarPlanViolationHistoryClanPlayerViolationCountsResult = {
   violationCountByPlayerTag: Map<string, number>;
 };
 
-type CompletedEvaluationRow = {
+export type CompletedEvaluationRow = {
   warId: number;
   warHistory: {
     warId: number;
@@ -349,32 +349,32 @@ type HistoryAggregation = {
   playerFallbacks: Map<string, PlayerSnapshotFallback>;
 };
 
-type CurrentPlayerRow = {
+export type CurrentPlayerRow = {
   playerTag: string;
   playerName: string | null;
   townHall: number | null;
 };
 
-type FwaClanMemberCurrentRow = {
+export type FwaClanMemberCurrentRow = {
   playerTag: string;
   clanTag: string;
   townHall: number | null;
   sourceSyncedAt: Date;
 };
 
-type FwaPlayerCatalogRow = {
+export type FwaPlayerCatalogRow = {
   playerTag: string;
   latestName: string | null;
   latestTownHall: number | null;
 };
 
-type TodoPlayerSnapshotRow = {
+export type TodoPlayerSnapshotRow = {
   playerTag: string;
   playerName: string | null;
   townHall: number | null;
 };
 
-type PlayerLinkRow = {
+export type PlayerLinkRow = {
   playerTag: string;
   discordUserId: string | null;
   verificationStatus: string;
@@ -422,7 +422,7 @@ type PlayerAutocompleteCandidate = {
   resolvedName: string;
 };
 
-type PlayerIdentityData = {
+export type PlayerIdentityData = {
   currentByTag: Map<string, CurrentPlayerRow>;
   fwaMemberRowsByTag: Map<string, FwaClanMemberCurrentRow[]>;
   fwaCatalogByTag: Map<string, FwaPlayerCatalogRow>;
@@ -1140,9 +1140,35 @@ function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** Purpose: aggregate completed war-plan violations into read-only history summaries. */
+/**
+ * Purpose: public read seam for the persisted evidence behind the aggregate reports. Callers and tests
+ * can supply plain rows here instead of reproducing Prisma query semantics.
+ */
+export interface WarPlanViolationEvidenceReader {
+  /** Completed, guild-scoped evaluations (optionally clan/sync/cutoff-bounded) with their violations. */
+  loadCompletedEvaluations(input: {
+    guildId: string;
+    cutoff: Date | null;
+    syncNumbers?: readonly number[];
+    clanTag?: string | null;
+  }): Promise<CompletedEvaluationRow[]>;
+  /** Persisted identity facts for violating tags, or null when no tags are supplied. */
+  loadPlayerIdentityData(playerTags: string[]): Promise<PlayerIdentityData | null>;
+}
+
 export class WarPlanViolationHistoryService {
-  /** Purpose: initialize service dependencies. */
-  constructor(private readonly db = prisma) {}
+  private readonly evidence: WarPlanViolationEvidenceReader;
+
+  /** Purpose: initialize service dependencies; `evidence` defaults to the Prisma-backed loaders below. */
+  constructor(
+    private readonly db = prisma,
+    evidence?: WarPlanViolationEvidenceReader,
+  ) {
+    this.evidence = evidence ?? {
+      loadCompletedEvaluations: (input) => this.loadCompletedEvaluations(input),
+      loadPlayerIdentityData: (playerTags) => this.loadPlayerIdentityData(playerTags),
+    };
+  }
 
   /** Purpose: build the alliance-wide read-only war-plan violation overview. */
   async getAllianceOverview(input: {
@@ -1170,7 +1196,7 @@ export class WarPlanViolationHistoryService {
       };
     }
 
-    const rows = await this.loadCompletedEvaluations({
+    const rows = await this.evidence.loadCompletedEvaluations({
       guildId,
       cutoff,
     });
@@ -1178,7 +1204,7 @@ export class WarPlanViolationHistoryService {
     const clanSummaries = toClanSummaries(aggregate.clans);
     const identityData =
       aggregate.players.size > 0
-        ? await this.loadPlayerIdentityData([...aggregate.players.keys()])
+        ? await this.evidence.loadPlayerIdentityData([...aggregate.players.keys()])
         : null;
     const topPlayers = toPlayerSummaries({
       players: aggregate.players,
@@ -1352,7 +1378,7 @@ export class WarPlanViolationHistoryService {
           },
         },
       }),
-      this.loadPlayerIdentityData(currentLinkedTags),
+      this.evidence.loadPlayerIdentityData(currentLinkedTags),
     ]);
 
     const orderedRows = [...(violationRows as DiscordUserAggregateViolationRow[])].sort(
@@ -1553,7 +1579,7 @@ export class WarPlanViolationHistoryService {
         guildId,
         playerTags: candidateTags,
       }),
-      this.loadPlayerIdentityData(candidateTags),
+      this.evidence.loadPlayerIdentityData(candidateTags),
     ]);
 
     const fallbackByTag = new Map<string, PlayerSnapshotFallback | undefined>();
@@ -2008,7 +2034,7 @@ export class WarPlanViolationHistoryService {
       };
     }
 
-    const rows = await this.loadCompletedEvaluations({
+    const rows = await this.evidence.loadCompletedEvaluations({
       guildId,
       cutoff:
         input.window.kind === "syncs"
@@ -2037,7 +2063,7 @@ export class WarPlanViolationHistoryService {
     const clanSummary = aggregate.clans.get(normalizedClanTag);
     const identityData =
       aggregate.players.size > 0
-        ? await this.loadPlayerIdentityData([...aggregate.players.keys()])
+        ? await this.evidence.loadPlayerIdentityData([...aggregate.players.keys()])
         : null;
     const players = toPlayerSummaries({
       players: aggregate.players,
@@ -2156,7 +2182,7 @@ export class WarPlanViolationHistoryService {
         return earliest;
       }, null) ?? null;
     const affectedWarCount = new Set(entries.map((entry) => entry.warId)).size;
-    const identityData = await this.loadPlayerIdentityData([normalizedPlayerTag]);
+    const identityData = await this.evidence.loadPlayerIdentityData([normalizedPlayerTag]);
     const identity = resolveEnrichedPlayerIdentity({
       playerTag: normalizedPlayerTag,
       fallback,
