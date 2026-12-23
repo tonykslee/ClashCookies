@@ -138,6 +138,10 @@
     {
       "path": "prisma/migrations/20261223010000_repair_missing_schema_objects_2216/migration.sql",
       "sha256": "a49e347606f6638b6fd3b8a92c833b7bbaf8227e44ea9c1f6a2b1f404621fa96"
+    },
+    {
+      "path": "prisma/migrations/20261223020000_add_roster_maximum_weight/migration.sql",
+      "sha256": "d4de84cbcefea795b2412ff618bab6cc4edb7da3e48d82980d57b204f4fddb5f"
     }
   ]
 }
