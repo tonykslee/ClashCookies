@@ -1,4 +1,4 @@
-> **Current release path:** An owner-approved `dev` → `main` merge authorizes an ordinary release when `AUTO_DEPLOY_ENABLED=true`; GitHub Actions runs the automatic deployment workflow and its fail-closed readiness gates. The separate owner-dispatched `Deploy Production` workflow remains available for approved recovery and exceptional releases. A successful candidate build alone does not deploy. Keep the exact run, receiver-owned request and production health evidence with the release record.
+> **Current release path:** An owner-approved `dev` → `main` merge authorizes an ordinary code-only release when `AUTO_DEPLOY_ENABLED=true`; GitHub Actions runs the automatic deployment workflow and its fail-closed readiness gates. Database migrations require the owner-operated manual release path. The separate owner-dispatched `Deploy Production` workflow remains available for approved recovery and exceptional releases. A successful candidate build alone does not deploy. Keep the exact run, receiver-owned request and production health evidence with the release record.
 
 # Deployment and Install Links
 
@@ -18,12 +18,16 @@ Production and staging *when provisioned* use droplet-hosted containers with hea
 runs on a push to `main`, only when the repository variable
 `AUTO_DEPLOY_ENABLED` is exactly `true`. It is configured `true` in the current
 GitHub repository. When enabled, the owner-approved `dev` → `main` merge is the authorization for that
-ordinary release, including the standing waiver of the decommissioned staging
-gate. It runs `deploy_prod.py --automatic`, which is the Windows launcher with
-the confirmation replaced by gates that fail closed. Code-only releases retain
-the existing timer/object freshness gate. For an exact candidate migration,
-the approved main merge authorizes the backup-first path without another
-confirmation:
+ordinary code-only release, including the standing waiver of the decommissioned
+staging gate. It runs `deploy_prod.py --automatic`, which is the Windows
+launcher with the confirmation replaced by gates that fail closed. Code-only
+releases retain the existing timer/object freshness gate. If the verified
+candidate's migration inventory or schema differs from the running incumbent,
+the automatic launcher refuses before claiming the release slot or writing
+release history, changing allowlists, publishing expectations, delivering or
+preparing the candidate, starting a backup, or dispatching activation. Use the
+owner-operated manual release path for database migrations; the receiver's
+routine authorization key cannot activate them.
 
 - the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
   run refuses instead of releasing newer code;
@@ -48,15 +52,9 @@ confirmation:
   remain unresolved; same-SHA complete retries remain eligible. Unresolved
   failures stay blocking in automatic releases with their missing evidence
   named;
-- an expected Prisma migration proceeds only after exact candidate delivery
-  and preparation, receiver migration binding, and one fresh receiver backup.
-  The fixed backup service queries its actual database/server identity before
-  and after `pg_dump`; the encrypted B2 object carries that digest. The caller
-  compares it with a fresh receiver inspection for the prepared candidate and
-  requires successful service and protected-object evidence. Old receiver
-  code, missing fixed permission, timeout, changed identity, failed service,
-  missing/mismatched object, or ambiguous evidence blocks activation. Code-only
-  releases never start a new backup;
+- the routine authorization key can activate code-only candidates only. The
+  owner-operated manual path retains its separate owner-authorized migration
+  confirmation and migration admission checks;
 - `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
   preparation enforces disk headroom;
 - the installed wrapper's own host resource admission;
@@ -79,9 +77,9 @@ main-only read-only hosted diagnostic uses the same Linux runner transport and
 remains guarded by `AUTO_DEPLOY_ENABLED == 'false'`.
 
 The receiver limits the routine key to forward delivery and forward activation
-for the exact approved main candidate, including its expected migration after
-the verified backup gate. It cannot authorize recovery, rollback custody, or
-host transition. A failed activation can still leave the bot down until manual
+for the exact approved main candidate when no database migration is required.
+It cannot authorize database migration, recovery, rollback custody, or host
+transition. A failed activation can still leave the bot down until manual
 recovery (#2270).
 
 ### Receiver release marker
