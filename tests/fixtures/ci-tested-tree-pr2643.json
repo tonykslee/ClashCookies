@@ -1,0 +1,304 @@
+{
+ "_source": "Sanitized GitHub REST responses for PR #2643 and its Standard CI run, read 2026-12-23 after the merge. Only fields are removed.",
+ "commit": {
+  "sha": "9b19b970c04d9b02ff3598679b4ea94b76779946",
+  "parents": [
+   {
+    "sha": "203d95717bdeb49209c1122a69194fab543e441d"
+   },
+   {
+    "sha": "935d919c2952a373d36e9a90e30d054d16c7bf3b"
+   }
+  ],
+  "commit": {
+   "message": "Merge pull request #2643 from tonykslee/feature/recover-partial-migration-history",
+   "tree": {
+    "sha": "0304d3b5fcbf8003313c9e3dd5acf25c13d73eef"
+   }
+  }
+ },
+ "pull": {
+  "number": 2643,
+  "state": "closed",
+  "merged": true,
+  "merge_commit_sha": "9b19b970c04d9b02ff3598679b4ea94b76779946",
+  "merged_at": "2026-12-23T10:24:16Z",
+  "user": {
+   "login": "tonykslee"
+  },
+  "base": {
+   "ref": "dev",
+   "sha": "203d95717bdeb49209c1122a69194fab543e441d",
+   "repo": {
+    "id": 668452496,
+    "full_name": "tonykslee/ClashCookies"
+   }
+  },
+  "head": {
+   "ref": "feature/recover-partial-migration-history",
+   "sha": "935d919c2952a373d36e9a90e30d054d16c7bf3b",
+   "repo": {
+    "id": 668452496,
+    "full_name": "tonykslee/ClashCookies"
+   }
+  }
+ },
+ "runs": {
+  "total_count": 1,
+  "workflow_runs": [
+   {
+    "id": 51304131124,
+    "name": "CI",
+    "path": ".github/workflows/ci.yml",
+    "event": "pull_request",
+    "status": "completed",
+    "conclusion": "success",
+    "run_attempt": 1,
+    "head_sha": "935d919c2952a373d36e9a90e30d054d16c7bf3b",
+    "head_branch": "feature/recover-partial-migration-history",
+    "created_at": "2026-12-23T10:00:31Z",
+    "updated_at": "2026-12-23T10:09:20Z",
+    "pull_requests": [],
+    "actor": {
+     "login": "tonykslee"
+    },
+    "triggering_actor": {
+     "login": "tonykslee"
+    },
+    "repository": {
+     "id": 668452496,
+     "full_name": "tonykslee/ClashCookies"
+    },
+    "head_repository": {
+     "id": 668452496,
+     "full_name": "tonykslee/ClashCookies"
+    }
+   }
+  ]
+ },
+ "jobs": {
+  "total_count": 2,
+  "jobs": [
+   {
+    "id": 158486395168,
+    "run_id": 51304131124,
+    "run_attempt": 1,
+    "head_sha": "935d919c2952a373d36e9a90e30d054d16c7bf3b",
+    "name": "Real Docker lifecycle",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 1
+     },
+     {
+      "name": "Checkout code",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 2
+     },
+     {
+      "name": "Classify changed files",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 3
+     },
+     {
+      "name": "Setup Node.js",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 4
+     },
+     {
+      "name": "Install dependencies",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 5
+     },
+     {
+      "name": "Acquire wrapper lifecycle test image",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 6
+     },
+     {
+      "name": "Run production wrapper lifecycle tests",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 7
+     },
+     {
+      "name": "Run disposable observability runtime acceptance",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 8
+     },
+     {
+      "name": "Run disposable Grafana ingress acceptance",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 9
+     },
+     {
+      "name": "Upload disposable observability evidence",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 10
+     },
+     {
+      "name": "Post Setup Node.js",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 19
+     },
+     {
+      "name": "Post Checkout code",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 20
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 21
+     }
+    ]
+   },
+   {
+    "id": 158486395952,
+    "run_id": 51304131124,
+    "run_attempt": 1,
+    "head_sha": "935d919c2952a373d36e9a90e30d054d16c7bf3b",
+    "name": "checks",
+    "status": "completed",
+    "conclusion": "success",
+    "steps": [
+     {
+      "name": "Set up job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 1
+     },
+     {
+      "name": "Checkout code",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 2
+     },
+     {
+      "name": "Classify changed files",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 3
+     },
+     {
+      "name": "Record tested tree evidence 81e98502f6ccc7b06f920dd38a086d1a9d09d4e8dbccea800750c76c3913e2f8 profile=full",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 4
+     },
+     {
+      "name": "Check exact merged PR validation evidence",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 5
+     },
+     {
+      "name": "Setup Node.js",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 6
+     },
+     {
+      "name": "Install dependencies",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 7
+     },
+     {
+      "name": "Lint",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 8
+     },
+     {
+      "name": "Test",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 9
+     },
+     {
+      "name": "Select PostgreSQL scenarios",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 10
+     },
+     {
+      "name": "Record PostgreSQL selection required=true",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 11
+     },
+     {
+      "name": "Install PostgreSQL client for database profile",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 12
+     },
+     {
+      "name": "Start disposable PostgreSQL for database scenarios",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 13
+     },
+     {
+      "name": "Run PostgreSQL scenarios",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 14
+     },
+     {
+      "name": "Remove disposable PostgreSQL",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 15
+     },
+     {
+      "name": "Build",
+      "status": "completed",
+      "conclusion": "skipped",
+      "number": 16
+     },
+     {
+      "name": "Lint, test and build in parallel",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 17
+     },
+     {
+      "name": "Post Setup Node.js",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 33
+     },
+     {
+      "name": "Post Checkout code",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 34
+     },
+     {
+      "name": "Complete job",
+      "status": "completed",
+      "conclusion": "success",
+      "number": 35
+     }
+    ]
+   }
+  ]
+ }
+}
