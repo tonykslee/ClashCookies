@@ -490,7 +490,8 @@ async function buildRosterMutationConfirmationContent(
   const hasMixedFailure =
     action === "add" ? addResult.duplicateTags.length > 0 : removeResult.notOwnedTags.length > 0;
   if (!hasMixedFailure) {
-    return lines.join("\n");
+    const warnings = action === "add" ? addResult.warnings ?? [] : [];
+    return warnings.length > 0 ? `${lines.join("\n")}\n${warnings.join("\n")}` : lines.join("\n");
   }
 
   return `${lines.join("\n")}\n\n${summary}`;
@@ -3679,14 +3680,14 @@ async function handleRosterCreateSubcommand(
   const maxTownhall = parseRosterIntegerOption(interaction.options.getInteger("max_townhall", false));
   const minimumWeightRaw = interaction.options.getInteger("minimum_weight", false);
   const minimumWeight = parseRosterIntegerOption(minimumWeightRaw);
-  if (minimumWeightRaw !== null && (minimumWeight === null || minimumWeight > 1_000_000)) {
-    await interaction.editReply("Use a whole account weight from 1 to 1000000 for minimum_weight.");
+  if (minimumWeightRaw !== null && (minimumWeight === null || minimumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for minimum_weight.");
     return;
   }
   const maximumWeightRaw = interaction.options.getInteger("maximum_weight", false);
   const maximumWeight = parseRosterIntegerOption(maximumWeightRaw);
-  if (maximumWeightRaw !== null && (maximumWeight === null || maximumWeight > 1_000_000)) {
-    await interaction.editReply("Use a whole account weight from 1 to 1000000 for maximum_weight.");
+  if (maximumWeightRaw !== null && (maximumWeight === null || maximumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for maximum_weight.");
     return;
   }
   if (minimumWeight !== null && maximumWeight !== null && minimumWeight > maximumWeight) {
@@ -4488,15 +4489,15 @@ async function handleRosterEditSubcommand(
   const maxTownhall = optionalRosterIntegerOption(interaction.options.getInteger("max_townhall", false));
   const minimumWeight = optionalRosterIntegerOption(interaction.options.getInteger("minimum_weight", false));
   const minimumWeightRaw = interaction.options.getInteger("minimum_weight", false);
-  if (minimumWeightRaw !== null && (minimumWeight === undefined || minimumWeight > 1_000_000)) {
-    await interaction.editReply("Use a whole account weight from 1 to 1000000 for minimum_weight.");
+  if (minimumWeightRaw !== null && (minimumWeight === undefined || minimumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for minimum_weight.");
     return;
   }
   const maximumWeightRaw = interaction.options.getInteger("maximum_weight", false);
   const maximumWeight = optionalRosterIntegerOption(maximumWeightRaw);
   const clearWeightBound = interaction.options.getString("clear_weight_bound", false);
-  if (maximumWeightRaw !== null && (maximumWeight === undefined || maximumWeight > 1_000_000)) {
-    await interaction.editReply("Use a whole account weight from 1 to 1000000 for maximum_weight.");
+  if (maximumWeightRaw !== null && (maximumWeight === undefined || maximumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for maximum_weight.");
     return;
   }
   if (

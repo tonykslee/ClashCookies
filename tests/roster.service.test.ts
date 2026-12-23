@@ -368,6 +368,7 @@ import {
 } from "../src/services/RosterService";
 import { resolveCurrentCwlSeasonKey } from "../src/services/CwlRegistryService";
 import { PLAYER_CURRENT_SIGNUP_MAX_AGE_MS } from "../src/services/PlayerCurrentService";
+import * as rosterWeightServiceModule from "../src/services/RosterWeightService";
 
 describe("RosterService", () => {
   function mockConflictLookupForLifecycleState(
@@ -665,7 +666,7 @@ describe("RosterService", () => {
         title: "FWA signup",
         maximumWeight: 0,
       }),
-    ).rejects.toThrow("maximum_weight must be a whole account weight from 1 to 1000000.");
+    ).rejects.toThrow("maximum_weight must be a whole account weight from 1 to 2147483647.");
     expect(prismaMock.roster.create).not.toHaveBeenCalled();
   });
 
@@ -1533,6 +1534,189 @@ describe("RosterService", () => {
     });
   });
 
+  it("allows signup when the selected account meets the minimum weight requirement", async () => {
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      { id: "roster-1", lifecycleState: "OPEN", endsAt: null, minimumWeight: 150000, maximumWeight: null },
+    ]);
+    playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([
+      { playerTag: "#PQL0289", linkedName: "Eligible", linkedAt: new Date("2026-04-20T00:00:00.000Z") },
+    ]);
+    prismaMock.roster.findUnique.mockResolvedValueOnce({
+      id: "roster-1",
+      guildId: "guild-1",
+      rosterType: "CWL",
+      rosterCategory: "signup",
+      title: "CWL Alpha Signup",
+      clanTag: "#2QG2C08UP",
+      startsAt: new Date("2026-04-20T00:00:00.000Z"),
+      endsAt: null,
+      timezone: "America/Los_Angeles",
+      displayTimezone: "America/Los_Angeles",
+      maxMembers: null,
+      maxAccountsPerUser: null,
+      minTownhall: null,
+      maxTownhall: null,
+      minimumWeight: 150000,
+      requiredSignupRoleId: null,
+      noRoleSignupLimit: 0,
+      rosterRoleId: null,
+      allowMultiSignup: true,
+      sortBy: null,
+      displayColumns: null,
+      importMembers: false,
+      postButtonMode: "standard",
+      lifecycleState: "OPEN",
+      postedChannelId: null,
+      postedMessageId: null,
+      postedMessageUrl: null,
+      postedAt: null,
+      createdByDiscordUserId: "111111111111111111",
+      updatedByDiscordUserId: "111111111111111111",
+      createdAt: new Date("2026-04-20T00:00:00.000Z"),
+      updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+    } as any);
+    prismaMock.rosterSignup.findMany.mockResolvedValueOnce([] as any);
+    playerCurrentServiceMock.resolveCurrentPlayersForTags.mockResolvedValueOnce(
+      new Map([["#PQL0289", makeResolvedPlayerCurrent("#PQL0289", 15)]]),
+    );
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
+      new Map([
+        [
+          "#PQL0289",
+          makeResolvedPlayerCurrent("#PQL0289", 15, {
+            currentWeight: 160000,
+            currentWeightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+          }),
+        ],
+      ]),
+    );
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([] as any);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([] as any);
+    prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([] as any);
+
+    const result = await rosterService.signupLinkedAccounts({
+      rosterId: "roster-1",
+      groupKey: "confirmed",
+      discordUserId: "111111111111111111",
+    });
+
+    expect(result).toMatchObject({
+      outcome: "created",
+      createdTags: ["#PQL0289"],
+    });
+  });
+
+  it("accepts an account at the cap and blocks only the over-cap account in a mixed signup", async () => {
+    const atCapTag = "#PQL0289";
+    const overCapTag = "#QGRJ2222";
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 150000 }));
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      { id: "roster-1", lifecycleState: "OPEN", endsAt: null, minimumWeight: null, maximumWeight: 150000 },
+    ]);
+    playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([
+      { playerTag: atCapTag, linkedName: "At Cap", linkedAt: new Date("2026-04-20T00:00:00.000Z") },
+      { playerTag: overCapTag, linkedName: "Over Cap", linkedAt: new Date("2026-04-20T00:00:00.000Z") },
+    ]);
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
+      new Map([
+        [atCapTag, makeResolvedPlayerCurrent(atCapTag, 15, { currentWeight: 150000 })],
+        [overCapTag, makeResolvedPlayerCurrent(overCapTag, 15, { currentWeight: 150001 })],
+      ]),
+    );
+
+    const result = await rosterService.signupLinkedAccounts({
+      rosterId: "roster-1",
+      groupKey: "confirmed",
+      discordUserId: "111111111111111111",
+    });
+
+    expect(result).toMatchObject({ outcome: "created", createdTags: [atCapTag] });
+    expect(result.eligibilityIssues).toContainEqual(
+      expect.objectContaining({ playerTag: overCapTag, reason: "maximum_weight_exceeded" }),
+    );
+    expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: [expect.objectContaining({ playerTag: atCapTag })] }),
+    );
+  });
+
+  it("blocks max-only signup when the selected account weight is unknown", async () => {
+    const playerTag = "#PQL0289";
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 150000 }));
+    playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([
+      { playerTag, linkedName: "Unknown", linkedAt: new Date("2026-04-20T00:00:00.000Z") },
+    ]);
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(new Map());
+
+    const result = await rosterService.signupLinkedAccounts({
+      rosterId: "roster-1",
+      groupKey: "confirmed",
+      discordUserId: "111111111111111111",
+    });
+
+    expect(result).toMatchObject({ outcome: "minimum_weight_unavailable", blockedTags: [playerTag] });
+    expect(prismaMock.rosterSignup.createMany).not.toHaveBeenCalled();
+  });
+
+  it("retains an existing signup when the roster maximum is tightened above its current weight", async () => {
+    const playerTag = "#PQL0289";
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 150000 }));
+    playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([
+      { playerTag, linkedName: "Existing", linkedAt: new Date("2026-04-20T00:00:00.000Z") },
+    ]);
+    prismaMock.rosterSignup.findMany.mockResolvedValueOnce([{ playerTag, groupId: "group-confirmed" }] as any);
+
+    const result = await rosterService.signupLinkedAccounts({
+      rosterId: "roster-1",
+      groupKey: "confirmed",
+      discordUserId: "111111111111111111",
+    });
+
+    expect(result).toMatchObject({ outcome: "already_signed_up", duplicateTags: [playerTag] });
+    expect(prismaMock.rosterSignup.createMany).not.toHaveBeenCalled();
+    expect(prismaMock.rosterSignup.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("imports only accounts within the cap and counts over-cap candidates as skipped", async () => {
+    const atCapTag = "#PQL0289";
+    const overCapTag = "#QGRJ2222";
+    prismaMock.roster.findUnique.mockImplementation(async () =>
+      makeRosterRecord({ rosterType: "FWA", importMembers: true, maximumWeight: 150000, noRoleSignupLimit: 10 }),
+    );
+    prismaMock.fwaClanMemberCurrent.findMany
+      .mockResolvedValueOnce([
+        { playerTag: atCapTag, playerName: "At Cap" },
+        { playerTag: overCapTag, playerName: "Over Cap" },
+      ] as any)
+      .mockResolvedValue([] as any);
+    prismaMock.playerLink.findMany.mockImplementation(async (args: any) => {
+      const tags = args?.where?.playerTag?.in as string[] | undefined;
+      return (tags ?? [atCapTag, overCapTag]).map((playerTag) => ({
+        playerTag,
+        discordUserId: playerTag === atCapTag ? "111111111111111111" : "222222222222222222",
+        playerName: playerTag === atCapTag ? "At Cap" : "Over Cap",
+      })) as any;
+    });
+    playerLinkServiceMock.listPlayerLinksForDiscordUser.mockImplementation(async ({ discordUserId }: { discordUserId: string }) => {
+      const playerTag = discordUserId === "111111111111111111" ? atCapTag : overCapTag;
+      return [{ playerTag, linkedName: playerTag === atCapTag ? "At Cap" : "Over Cap", linkedAt: new Date("2026-04-20T00:00:00.000Z") }];
+    });
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockImplementation(async (tags: string[]) =>
+      new Map(tags.map((tag) => [tag, makeResolvedPlayerCurrent(tag, 15, { currentWeight: tag === atCapTag ? 150000 : 150001 })])),
+    );
+    prismaMock.$queryRaw.mockImplementation(async () => [
+      { id: "roster-1", lifecycleState: "OPEN", endsAt: null, minimumWeight: null, maximumWeight: 150000 },
+    ]);
+    prismaMock.rosterSignup.createMany.mockResolvedValue({ count: 1 });
+    const result = await rosterService.importRosterMembers({ rosterId: "roster-1" });
+
+    expect(result).toEqual({ importedCount: 1, skippedCount: 1 });
+    expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.rosterSignup.createMany.mock.calls[0]?.[0].data).toEqual([
+      expect.objectContaining({ playerTag: atCapTag }),
+    ]);
+  });
+
+
   it("rejects a stale signup when the maximum weight changes before the locked write", async () => {
     prismaMock.$queryRaw.mockResolvedValueOnce([
       { id: "roster-1", lifecycleState: "OPEN", endsAt: null, minimumWeight: 150000, maximumWeight: 150000 },
@@ -1602,6 +1786,123 @@ describe("RosterService", () => {
 
     expect(result).toMatchObject({ outcome: "roster_settings_changed", createdTags: [] });
     expect(prismaMock.rosterSignup.createMany).not.toHaveBeenCalled();
+  });
+
+  it("keeps an authorized manager add successful when advisory weight lookup fails", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 150000 }));
+    prismaMock.rosterGroup.findFirst.mockResolvedValueOnce({ id: "group-confirmed", key: "confirmed", name: "Confirmed" } as any);
+    prismaMock.playerLink.findMany.mockResolvedValueOnce([
+      { playerTag: "#PQL0289", discordUserId: "111111111111111111", playerName: "Alpha" },
+    ] as any);
+    prismaMock.rosterSignup.findMany.mockResolvedValueOnce([] as any);
+    prismaMock.rosterSignup.createMany.mockResolvedValueOnce({ count: 1 });
+    vi.spyOn(rosterWeightServiceModule, "resolveRosterCurrentWeightRecords").mockRejectedValueOnce(
+      new Error("weight sources unavailable"),
+    );
+
+    const result = await rosterService.addRosterSignupsForManager({
+      rosterId: "roster-1",
+      groupKey: "confirmed",
+      playerTags: ["#PQL0289"],
+      updatedByDiscordUserId: "999999999999999999",
+      bypassEligibility: true,
+    });
+
+    expect(result).toMatchObject({ outcome: "created", createdTags: ["#PQL0289"] });
+    expect(result.warnings).toContain("#PQL0289 weight status unavailable; staff override applied.");
+    expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows an authorized manager add above the cap and reports the override", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 150000 }));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PQL0289", discordUserId: "111111111111111111", playerName: "Alpha" },
+    ] as any);
+    prismaMock.rosterSignup.findMany.mockResolvedValue([] as any);
+    prismaMock.rosterSignup.createMany.mockResolvedValueOnce({ count: 1 });
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
+      new Map([["#PQL0289", makeResolvedPlayerCurrent("#PQL0289", 15, { currentWeight: 150001 })]]),
+    );
+
+    const result = await rosterService.addRosterSignupsForManager({
+      rosterId: "roster-1",
+      groupKey: "confirmed",
+      playerTags: ["#PQL0289"],
+      updatedByDiscordUserId: "999999999999999999",
+      bypassEligibility: true,
+    });
+
+    expect(result).toMatchObject({ outcome: "created", createdTags: ["#PQL0289"] });
+    expect(result.warnings).toContain("Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.");
+    expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a committed authorized transfer successful when advisory weight lookup fails", async () => {
+    prismaMock.roster.findUnique
+      .mockResolvedValueOnce(makeRosterRecord({ id: "roster-1", title: "Source" }))
+      .mockResolvedValueOnce({ guildId: "guild-1", clanTag: "#2QG2C08UP", maximumWeight: 150000 } as any);
+    prismaMock.roster.findFirst.mockResolvedValueOnce(
+      makeRosterRecord({ id: "roster-2", title: "Target" }),
+    );
+    prismaMock.rosterGroup.findMany.mockResolvedValueOnce([
+      { id: "group-confirmed", key: "confirmed", name: "Confirmed", description: "", sortOrder: 0 },
+    ] as any);
+    prismaMock.rosterSignup.findMany.mockImplementation(async (args: any) => {
+      return args?.where?.rosterId === "roster-1"
+        ? [{ id: "signup-1", rosterId: "roster-1", groupId: "group-confirmed", playerTag: "#PQL0289", playerName: "Alpha", discordUserId: "111111111111111111", group: { id: "group-confirmed", key: "confirmed", name: "Confirmed", description: "", sortOrder: 0 } }] as any
+        : [] as any;
+    });
+    prismaMock.rosterSignup.createMany.mockResolvedValueOnce({ count: 1 });
+    prismaMock.rosterSignup.deleteMany.mockResolvedValueOnce({ count: 1 });
+    vi.spyOn(rosterWeightServiceModule, "resolveRosterCurrentWeightRecords").mockRejectedValueOnce(
+      new Error("weight sources unavailable"),
+    );
+
+    const result = await rosterService.changeRosterSignups({
+      sourceRosterId: "roster-1",
+      targetRosterId: "roster-2",
+      playerTags: ["#PQL0289"],
+      updatedByDiscordUserId: "999999999999999999",
+      bypassEligibility: true,
+    });
+
+    expect(result).toMatchObject({ outcome: "changed", movedTags: ["#PQL0289"] });
+    expect(result.warnings).toContain("#PQL0289 weight status unavailable; staff override applied.");
+    expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.rosterSignup.deleteMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows an authorized transfer above the target cap and reports the override", async () => {
+    prismaMock.roster.findUnique
+      .mockResolvedValueOnce(makeRosterRecord({ id: "roster-1", title: "Source" }))
+      .mockResolvedValueOnce({ guildId: "guild-1", clanTag: "#2QG2C08UP", maximumWeight: 150000 } as any);
+    prismaMock.roster.findFirst.mockResolvedValueOnce(makeRosterRecord({ id: "roster-2", title: "Target" }));
+    prismaMock.rosterGroup.findMany.mockResolvedValueOnce([
+      { id: "group-confirmed", key: "confirmed", name: "Confirmed", description: "", sortOrder: 0 },
+    ] as any);
+    prismaMock.rosterSignup.findMany.mockImplementation(async (args: any) =>
+      args?.where?.rosterId === "roster-1"
+        ? [{ id: "signup-1", rosterId: "roster-1", groupId: "group-confirmed", playerTag: "#PQL0289", playerName: "Alpha", discordUserId: "111111111111111111", group: { id: "group-confirmed", key: "confirmed", name: "Confirmed", description: "", sortOrder: 0 } }] as any
+        : [] as any,
+    );
+    prismaMock.rosterSignup.createMany.mockResolvedValueOnce({ count: 1 });
+    prismaMock.rosterSignup.deleteMany.mockResolvedValueOnce({ count: 1 });
+    playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
+      new Map([["#PQL0289", makeResolvedPlayerCurrent("#PQL0289", 15, { currentWeight: 150001 })]]),
+    );
+
+    const result = await rosterService.changeRosterSignups({
+      sourceRosterId: "roster-1",
+      targetRosterId: "roster-2",
+      playerTags: ["#PQL0289"],
+      updatedByDiscordUserId: "999999999999999999",
+      bypassEligibility: true,
+    });
+
+    expect(result).toMatchObject({ outcome: "changed", movedTags: ["#PQL0289"] });
+    expect(result.warnings).toContain("#PQL0289 exceeds the 150k maximum weight; staff override applied.");
+    expect(prismaMock.rosterSignup.createMany).toHaveBeenCalledTimes(1);
+    expect(prismaMock.rosterSignup.deleteMany).toHaveBeenCalledTimes(1);
   });
 
   it("rejects signup when the selected account is below the minimum weight", async () => {
@@ -2009,7 +2310,7 @@ describe("RosterService", () => {
       createdTags: ["#PQL0289"],
       missingLinkedTags: [],
       warnings: expect.arrayContaining([
-        "#PQL0289 (#PQL0289) has unavailable weight; staff override applied.",
+        "#PQL0289 weight status unavailable; staff override applied.",
         "Override: #PQL0289 (#PQL0289) was already signed up on Champions CWL.",
       ]),
     });
@@ -2764,6 +3065,7 @@ describe("RosterService", () => {
   });
 
   it("renders grouped signup entries and shows the compact roster board header", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce(makeRosterRecord({ maximumWeight: 90000 }));
     prismaMock.rosterSignup.findMany.mockResolvedValueOnce([
       {
         id: "signup-1",
@@ -2920,6 +3222,8 @@ describe("RosterService", () => {
     );
     expect(description).toContain("**Confirmed - 1**");
     expect(description).toContain("**Substitute - 1**");
+    expect(description).toContain("Max. Weight: 90k");
+    expect(description).not.toContain("above maximum weight");
     expect(description).toContain("TonyLee");
     expect(description).toContain("\nTotal 2/");
     expect(description).not.toContain("```");
@@ -6376,8 +6680,8 @@ describe("RosterService", () => {
       duplicateTags: ["#QGRJ2222"],
       missingTags: [],
       warnings: expect.arrayContaining([
-        "#PQL0289 has unavailable weight; staff override applied.",
-        "#CUV02898 has unavailable weight; staff override applied.",
+        "#PQL0289 weight status unavailable; staff override applied.",
+        "#CUV02898 weight status unavailable; staff override applied.",
       ]),
     });
     expect(result.movedAccounts).toEqual([
@@ -8254,6 +8558,7 @@ describe("RosterService", () => {
       maxAccountsPerUser: null,
       minTownhall: null,
       maxTownhall: null,
+      maximumWeight: 150000,
       rosterRoleId: null,
       allowMultiSignup: true,
       sortBy: null,
@@ -8410,9 +8715,9 @@ describe("RosterService", () => {
       },
     ] as any);
     playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(
-      makePlayerCurrentMap([
-        ["#PQL0289", 16],
-        ["#OLD1111", 14],
+      new Map([
+        ["#PQL0289", makeResolvedPlayerCurrent("#PQL0289", 16, { currentWeight: 150001 })],
+        ["#OLD1111", makeResolvedPlayerCurrent("#OLD1111", 14)],
       ]),
     );
     prismaMock.playerLink.findMany.mockResolvedValue([
@@ -8441,6 +8746,7 @@ describe("RosterService", () => {
     expect(report).toContain("Clan: RISING DAWN `#2QG2C08UP` ([Open in-game](<https://link.clashofclans.com/en/?action=OpenClanProfile&tag=2QG2C08UP>))");
     expect(report).toContain("**Groups**");
     expect(report).toContain("Max. Weight: 150k");
+    expect(report).toContain("⚠️ above maximum weight");
     expect(report).toContain("⚠️ weight unavailable");
     expect(report).toContain("**Confirmed** (1)");
     expect(report).toContain("- <:th16:116> Alpha <:yes:901>");
@@ -8757,6 +9063,39 @@ describe("RosterService", () => {
       rosterService.updateRoster({ rosterId: "roster-1", minimumWeight: 180000 }),
     ).rejects.toThrow("Minimum account weight cannot be greater than maximum account weight.");
     expect(prismaMock.roster.update).not.toHaveBeenCalled();
+  });
+
+  it("returns a readable weight-range error when a concurrent bound edit violates the database constraint", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce({
+      id: "roster-1",
+      minimumWeight: 150000,
+      maximumWeight: null,
+    } as any);
+    prismaMock.roster.update.mockRejectedValueOnce({
+      code: "P2004",
+      meta: { database_error: "violates check constraint Roster_weight_bounds_check" },
+    });
+
+    await expect(rosterService.updateRoster({ rosterId: "roster-1", maximumWeight: 170000 })).rejects.toThrow(
+      "Minimum account weight cannot be greater than maximum account weight.",
+    );
+    expect(prismaMock.roster.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves unrelated edits when a legacy minimum weight exceeds the new command range", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce({
+      id: "roster-1",
+      minimumWeight: 1500000,
+      maximumWeight: null,
+    } as any);
+    prismaMock.roster.update.mockResolvedValueOnce(makeRosterRecord({ title: "Updated title", minimumWeight: 1500000 }));
+
+    const updated = await rosterService.updateRoster({ rosterId: "roster-1", title: "Updated title" });
+
+    expect(updated?.minimumWeight).toBe(1500000);
+    expect(prismaMock.roster.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ title: "Updated title" }) }),
+    );
   });
 
   it("clears the maximum weight without changing the stored minimum", async () => {

@@ -181,6 +181,30 @@ def verify_replay(server: Server, prisma_dir: Path) -> str:
     problems = executed(log, prisma_dir, names)
     check(f"PostgreSQL logged all {len(names)} committed SQL files executing, once each, in order", not problems, "; ".join(problems[:4]))
     check("no server error during the replay", not [m for s, m in log if s == "ERROR"])
+    weight_bounds_check = fresh.psql(url, """
+SELECT EXISTS (
+  SELECT 1 FROM pg_constraint
+  WHERE conrelid = 'public."Roster"'::regclass
+    AND conname = 'Roster_weight_bounds_check'
+    AND contype = 'c'
+);""") == "t"
+    check("roster weight bounds constraint is installed", weight_bounds_check)
+    rejected_concurrent_bounds = expect_error(fresh.BootstrapFailed, lambda: fresh.psql(url, """
+DO $$
+BEGIN
+  INSERT INTO "Roster" ("id", "guildId", "rosterType", "title", "timezone", "minimumWeight", "maximumWeight", "createdAt", "updatedAt")
+  VALUES ('roster_weight_bounds_control', 'guild-weight-bounds-control', 'CWL', 'Constraint control', 'UTC', 150000, 150000, now(), now());
+  BEGIN
+    UPDATE "Roster" SET "minimumWeight" = 150001 WHERE "id" = 'roster_weight_bounds_control';
+    RAISE EXCEPTION 'the weight bounds constraint accepted minimum greater than maximum';
+  EXCEPTION WHEN check_violation THEN
+    NULL;
+  END;
+  DELETE FROM "Roster" WHERE "id" = 'roster_weight_bounds_control';
+END $$;"""))
+    check("roster weight bounds constraint rejects a concurrent invalid effective range",
+          rejected_concurrent_bounds is None,
+          "the UPDATE was rejected inside a PostgreSQL check_violation handler")
     for before, after in (("before-current-war-step", "after-current-war-step"), ("before-war-attacks-step", "after-war-attacks-step"),
                           ("before-cwl-step", "after-cwl-step")):
         check(f"{after.removeprefix('after-')} changes the catalog but not migration history",
