@@ -322,7 +322,7 @@ export const BaseContest: Command = {
         { name: "forum", description: "Forum channel for entries", type: ApplicationCommandOptionType.Channel, required: true, channel_types: [ChannelType.GuildForum] },
         { name: "deadline", description: "ISO time with offset (2027-01-31T23:59:00Z) or Discord timestamp <t:...>", type: ApplicationCommandOptionType.String, required: true },
         { name: "max-entries", description: `Entries per member (default ${BASE_CONTEST_DEFAULT_ENTRIES_PER_MEMBER})`, type: ApplicationCommandOptionType.Integer, required: false, min_value: 1, max_value: BASE_CONTEST_MAX_CONFIGURABLE_ENTRIES },
-        { name: "eligible-role", description: "Only members with this role may enter (default: everyone)", type: ApplicationCommandOptionType.Role, required: false },
+        { name: "eligible-role", description: "Only members with this role may enter (@everyone removes the limit)", type: ApplicationCommandOptionType.Role, required: false },
       ],
     },
     {

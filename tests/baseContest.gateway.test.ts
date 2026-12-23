@@ -1,4 +1,4 @@
-import { ChannelType, DiscordAPIError } from "discord.js";
+import { ChannelFlags, ChannelFlagsBitField, ChannelType, DiscordAPIError, PermissionFlagsBits, PermissionsBitField } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   MAX_ARCHIVED_PAGES,
@@ -75,6 +75,32 @@ describe("contest thread recovery", () => {
     };
     await createDiscordBaseContestGateway(client(t)).updateEntryThread({ ref: { threadId: "t", starterMessageId: "t" }, render: { name: "new", content: "c" } });
     expect(calls).toEqual(["unarchive", "name", "edit"]);
+  });
+});
+
+describe("contest forum readiness", () => {
+  /** A forum where the bot holds the named permissions, using discord.js's own flag bitfields. */
+  const readiness = (options: { flags?: ChannelFlags[]; missing?: bigint[] } = {}) => {
+    const granted = [
+      PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.SendMessagesInThreads,
+      PermissionFlagsBits.AttachFiles, PermissionFlagsBits.ReadMessageHistory,
+    ].filter((flag) => !options.missing?.includes(flag));
+    const forum = {
+      type: ChannelType.GuildForum, guildId: "g1", guild: { members: { me: {} } },
+      flags: new ChannelFlagsBitField(options.flags ?? []),
+      permissionsFor: () => new PermissionsBitField(granted),
+    };
+    return createDiscordBaseContestGateway(client(forum)).checkForum("g1", "f");
+  };
+
+  it("accepts a forum the bot can fully use", async () => {
+    expect(await readiness()).toBeNull();
+  });
+  it("names Send Messages in Posts, which reopening an archived entry needs", async () => {
+    expect(await readiness({ missing: [PermissionFlagsBits.SendMessagesInThreads] })).toMatch(/Send Messages in Posts/);
+  });
+  it("tells the organizer to turn off required tags, because entries are posted without one", async () => {
+    expect(await readiness({ flags: [ChannelFlags.RequireTag] })).toMatch(/Require people to select tags.*turn it off/i);
   });
 });
 
