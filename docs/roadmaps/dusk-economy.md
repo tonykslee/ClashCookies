@@ -15,15 +15,15 @@ Make Dusk more than an operations bot: a rewarding, welcoming part of alliance l
 
 1. **One hybrid economy:** Reward Clash achievements and alliance service; neither should dominate.
 2. **Verified, not claimed:** Currency requires defensible persisted evidence. Never infer an action from an unrelated button, reaction, or missing record.
-3. **Opt-in mobility:** Dusk suggests beneficial moves; it never coerces, kicks, auto-moves, or treats a surplus member as disposable.
-4. **One person, one wallet:** Reward earnings consolidate across linked accounts to one Discord identity, with protections against multi-account farming.
-5. **Accessible long-term rewards:** Aim for one personal +1 giveaway entry after roughly 1–2 months of dependable participation; create a special ~6-month path to sponsor a clan-wide +1.
-6. **No disruption to operations:** Economy and transfer faults must not block war tracking, mail, reminders, compliance, or other essential bot behavior.
-7. **Simple member UX:** Say “Duskits — alliance reward currency” on first exposure, with a welcoming “What the heck are Duskits?” explanation in the proposed `/dusk` hub.
+2. **Opt-in mobility:** Dusk suggests beneficial moves; it never coerces, kicks, auto-moves, or treats a surplus member as disposable.
+3. **One person, one wallet:** Reward earnings consolidate across linked accounts to one Discord identity, with protections against multi-account farming.
+4. **Accessible long-term rewards:** Aim for one personal +1 giveaway entry after roughly 1–2 months of dependable participation; create a special ~6-month path to sponsor a clan-wide +1.
+5. **No disruption to operations:** Economy and transfer faults must not block war tracking, mail, reminders, compliance, or other essential bot behavior.
+6. **Simple member UX:** Say “Duskits — alliance reward currency” on first exposure, with a welcoming “What the heck are Duskits?” explanation in the proposed `/dusk` hub.
 
 ## Launch scope (reconciled 2026-12-23)
 
-Checked against `dev@9b19b97`, #2605, #2606, #2622 and #2623. The issue checklists predate these merges. "Automated" means synthetic Discord interactions or PostgreSQL scenarios; nothing below is verified in Discord.
+Checked against `dev@9f0bb20` (including #2647 and #2648), #2605, #2606 and #2567. The issue checklists predate these merges; see [issue checklists](#issue-checklists-against-dev). "Automated" means synthetic Discord interactions or PostgreSQL scenarios; nothing below is verified in Discord.
 
 | Feature | State | Gate |
 | --- | --- | --- |
@@ -45,18 +45,59 @@ Checked against `dev@9b19b97`, #2605, #2606, #2622 and #2623. The issue checklis
 **Unsupported (no rule reads them):**
 
 - **+2 reactive swap:** disabled; no automatic evidence of the actual base change.
-- **Donation and receive quests, Capital Gold contributed, Useful Dusk activity quests:** stored data cannot prove them ([assessment](../diagnostics/dusk-quest-evidence.md)).
+- **Useful Dusk activity quests:** stored data cannot prove them ([assessment](../diagnostics/dusk-quest-evidence.md)). Donation and Capital Gold contribution quests are on `dev` since #2658; their history starts only when capture is enabled.
 
 **Closed or not built:**
 
 - **Personal +1 purchases:** merged but closed; how base-swap prompts and base errors are judged needs an owner decision, and role and dry-run checks have not run.
 - **One-way moves, multi-clan rotations, campaigns, leader limit and exception controls:** not built.
 - **Swaps outside the primary server:** `/dusk` can be offered there, `/sync` cannot, so no sync captures exist to verify them.
-- **Production:** the slices are on `main` and were in the last successful deploy seen (`e4c4714c`, 2026-12-23); a later deploy failed, so the running revision is unconfirmed. No flag is known to be set, and activation is not approved.
+- **Production:** the owner reported `89294c3` deployed successfully (2026-12-23). It contains the slices in the table above, but not the later wallet refresh fix (#2647) or contest readiness checks (#2648). No flag is known to be set, and activation is not approved.
 
 A swap needs acceptance by both members and **no leader approval** (owner decision, 2026-12-23).
 
+The M3b bullet below is partly out of date: eligibility checks, `/dusk-admin reconcile` and `consume-win` merged in #2617.
+
 Operator steps: [test-server launch checklist](../runbooks/duskit-pilot-test-server-launch.md).
+
+### Merged since that check (2026-12-23)
+
+#2655 put these on `dev`; none is deployed or enabled.
+
+| PR | What it changed |
+| --- | --- |
+| #2652 | Personal +1 is unavailable when a base-swap or base-error post named the member in the last 30 days |
+| #2653 | Transfer swap outcome logs, recent results in `Clan Transfers`, a production-capture PostgreSQL scenario and a [pilot runbook](../runbooks/dusk-transfer-pilot.md) |
+| #2654 | Base-contest export warnings and a read-only `/base-contest feature` layout handoff |
+| #2656 | Unwired expiry and recipient rules for shop items, with [owner questions](../diagnostics/dusk-shop-entitlements.md) |
+| #2658 | Donation and Capital Gold contribution history with two quests, and base-swap acknowledgment times; default-off, one migration |
+
+### Issue checklists against `dev`
+
+The checkboxes on the issues are unchecked. This records what the code supports; it does not close any item.
+
+| Issue item | State on `dev` |
+| --- | --- |
+| #2605 PR A: scope, opt-in, shared-scorer offers, guild-scoped preview | Merged (#2610) |
+| #2605 PR B: dual acceptance, same-sync verification, Home change, +20 / +10, 30-day limit | Merged (#2621) |
+| #2605 later: one-way moves, rotations, leader limit and exception controls | Not built; rules unsettled |
+| #2606: nothing credited or scheduled without configuration; war +4; rep +2; caps; weekly quest once | Merged (#2612, #2623) |
+| #2606: "base swaps credit only after an administrator verifies them" | **Superseded** 2026-12-22: the leader's announcement is proactive evidence; reactive stays disabled |
+| #2606: quest evidence assessed and documented | Merged; [assessment](../diagnostics/dusk-quest-evidence.md) |
+| #2567 first slice and follow-ons: submissions, judging, private voting, multipliers, ties, publish, export | Merged; not run in live Discord. [Live pilot runbook](../runbooks/base-contest-live-pilot.md) |
+| #2567 remaining: export completeness warnings and feature handoff to layouts | Merged (#2654) |
+
+Base-building contest rewards are manual: the contest awards no Duskits, roles or prizes.
+
+### Next slices, in dependency order
+
+1. Release what `dev` has beyond `89294c3` (owner approval), and confirm migrations applied.
+2. Owner-run test-server pilots: wallet, market preview and transfer opt-in ([checklist](../runbooks/duskit-pilot-test-server-launch.md)); base contest ([runbook](../runbooks/base-contest-live-pilot.md)). Each setting change needs approval.
+3. Real transfer pilot in the primary server, which needs its sync captures ([pilot runbook](../runbooks/dusk-transfer-pilot.md)).
+4. Personal +1: decide question 1 below, then measure how many members have complete evidence, run the [dry-run](../runbooks/dusk-market-test-guild-dry-run.md) and verify role permissions and giveaway counting before enabling purchases.
+5. Earning: compare real earnings with the 100-Duskit price using the [affordability report](../diagnostics/dusk-affordability-report.md) and tune quest thresholds.
+6. Transfers: leader exception controls, then one-way moves, then rotations (questions 2 to 4).
+7. Clan-wide +1, nickname and custom responses (question 6), then one-time and contribution rewards (question 7). None can be issued or sold before its answer.
 
 ## Product vocabulary
 
@@ -220,10 +261,10 @@ Use existing domain owners as **evidence only**, without writing currency into o
 | Milestone | Priority | Status | Outcome / exit criterion |
 | --- | --- | --- | --- |
 | **M0 — Policy and evidence audit** | P0 | In progress — M0a complete; M0b role ID and eligibility policy confirmed, enforceability pending | Evidence audit and SELECT-only simulation reviewed. Dedicated role ID `1570682697649754142` is user-confirmed created; 100-Duskit price, one-active limit, manual leader winner-consumption and five eligibility criteria agreed. Evidence coverage, actual role counting, permissions and technical error corrections require verification. Clean-FWA UNKNOWN; no issuance approved |
-| **M1 — Ledger and Dusk hub** | P0 | **Foundation merged — M1a #1975, M1b Part 1 #1977, Part 2a #1980, Part 2b #1991; TB7 guild-local wallet slice in draft PR review** | [TB7 implementation/recovery record](../diagnostics/tb7-guild-local-wallets.md): opaque identity, guild-scoped wallet/ledger references, global event/policy keys, empty-table guard and preserved immutable triggers. No reward sources, role grants, spending or backfill are wired. Admin correction/reversal/resolve commands remain behind the production-only, default-off mutation gate; production rollout or activation is not authorized |
-| **M2 — Verified earning engine** | P0 | In progress — M2a Parts 1–2 merged (#1992, #1993); M2b earning implementation in the current batch, default-off and not activated | Read-only evidence evaluation and ledger reconciliation preview are in `dev`. Next: approved-policy design, durable active-only crediting and safe replay/recovery. Proactive base-swap earnings require verified timing; BL/clean-war require independent eligibility proof |
+| **M1 — Ledger and Dusk hub** | P0 | **Foundation merged — M1a #1975, M1b Part 1 #1977, Part 2a #1980, Part 2b #1991; TB7 guild-local wallets merged (#2467)** | [TB7 implementation/recovery record](../diagnostics/tb7-guild-local-wallets.md): opaque identity, guild-scoped wallet/ledger references, global event/policy keys, empty-table guard and preserved immutable triggers. No reward sources, role grants, spending or backfill are wired. Admin correction/reversal/resolve commands remain behind the production-only, default-off mutation gate; production rollout or activation is not authorized |
+| **M2 — Verified earning engine** | P0 | M2a Parts 1–2 (#1992, #1993) and M2b earning and quests (#2612, #2623) merged to `dev`, default-off; not activated | War, rep-action and proactive-swap earning and weekly quests are in `dev`. Next: a test-server pilot, then affordability and threshold tuning. BL war rewards still require independent eligibility proof |
 | **DBH — Database health, legacy cleanup and growth audit** | P0 review prerequisite before live M2a crediting; P1 targeted optimization | **Part 1 repository audit complete; Part 1b bounded production measurements partially complete (2026-11-14/15 UTC); P1 player-signal diagnosis complete as docs-only work; no cleanup performed** | [DBH diagnostic](../diagnostics/database-health-audit.md) and focused [player-signal-state diagnosis](../diagnostics/database-health-player-signal-state.md): `BotSetting` ~32 MB physical with ~23 MB TOAST; `player_signal_state` 1,941 rows/~43 MB uncompressed values, 1,364 rows last updated 30+ days ago. Code stores serialized array representations instead of compact digests and rewrites complete JSON state. **Next:** separately reviewed implementation of compatibility-first compact fingerprints and evidence-based stale-tag retention; P2 remains small legacy keys and index/telemetry diagnostics. Old timestamps do not prove irrelevance. No deletion, migration, reward activation or backup gate waiver authorized |
-| **M3 — Personal Market redemption** | P1 | **In progress — M3a preview merged to `dev`; M3b ledger holds and purchase path merged to `dev`; default-off, not deployed; eligibility evidence and leader consumption command not started** | Personal +1 proof of concept: role ID `1570682697649754142`, one active Duskits entitlement per Discord member, 100-Duskit spend, enforce 2-month alliance tenure and 30-day compliance/swaps/error rules with evidence/leader review. Idempotent ledger/role grant, manual win-consumption cycles and technical corrections; no live grant until approved |
+| **M3 — Personal Market redemption** | P1 | **In progress — M3a preview merged to `dev`; M3b ledger holds and purchase path merged to `dev`; default-off, not deployed; eligibility checks and leader consumption command merged (#2617, #2652); purchases not enabled** | Personal +1 proof of concept: role ID `1570682697649754142`, one active Duskits entitlement per Discord member, 100-Duskit spend, enforce 2-month alliance tenure and 30-day compliance/swaps/error rules with evidence/leader review. Idempotent ledger/role grant, manual win-consumption cycles and technical corrections; no live grant until approved |
 | **M4 — Alliance Transfer Pool** | P1 | Opt-in, offers, dual acceptance, sync verification and rewards merged to `dev`, default-off; not verified in Discord. [Pilot runbook](../runbooks/dusk-transfer-pilot.md) | Live pilot; remaining: one-way moves, rotations, campaigns and leader controls |
 | **M5 — Engagement & recognition** | P2 | **Weekly quests merged (M2b); the rest not started** | Weekly quests, profiles, configurable per-clan/alliance rankings, achievements; raw Clash stats separated from earned Duskits |
 | **M6 — Clan Sponsor / treasury** | P2 | Deferred | Extend verified role-entitlement fulfillment to multiple eligible unique members only after the personal flow works and sponsorship price, service rule, organizer budget, entry limits and authorization are confirmed. Pooled treasury optional |
@@ -245,7 +286,7 @@ Use existing domain owners as **evidence only**, without writing currency into o
 - [ ] **DBH Part 2 — Controlled improvements (after audit and explicit scope approval):** Address proven high-value issues through small isolated PRs (e.g., typed `BotSetting` ownership/refactoring, safe bounded retention/archival, query/index improvements, removal of genuinely unused schema/code). Establish service ownership, regression tests, query/row-growth baselines, backward compatibility, and migration rollout/rollback plans. Do not delete production data, prune history, drop tables/indexes, rewrite ledger/accounting, or run maintenance commands without explicit approval and a verified off-host backup/retrieval/disposable-restore recovery gate. Prefer non-destructive changes first; preserve immutable Dusk ledgers/claims, compliance, war history, membership, provenance and other operational evidence.
 - [ ] M2a Part 3 (**partially implemented, default-off; no live crediting**): the `DuskRepWorkCreditingService` credits only verified bot-posted FWA mail (`MAIL_SENT` / `fwa_match_mail_send`) under an explicit `DuskRewardPolicyVersion` named by `DUSK_REP_WORK_CREDITING_POLICY_VERSION`, on the active production runtime only, with idempotent ledger claims keyed by the immutable event id, and explicit verified corrections as compensating reversals; nothing calls it yet, and rates, caps, scheduling, other sources and activation remain undecided. No verified persisted spin-confirmation rep-work event exists (root claims are reminder opt-ins). Original scope: One reliable reward source with approved policy, active-production-only reconciliation/crediting, durable claim ownership, safe retry/ambiguous-outcome recovery, correction handling, bounded observability, and rollback/reversal tests. Implementation can proceed separately, but do **not activate live crediting** until the DBH Part 1 findings relevant to reward integrity and storage have been reviewed, migration compatibility is verified, and release/recovery gates pass. Part 2's preview does not issue or authorize Duskits.
 - [x] M2b (**merged to `dev` in #2612 and #2623, default-off**, #2606): approved rates and caps, war, rep-action and announcement-evidenced proactive base-swap earning (reactive swap earning disabled: no automatic evidence), and the weekly quest framework: stored random assignment over war, Capital Gold, solo district and solo Capital Peak quests (test thresholds). [Quest evidence assessment](../diagnostics/dusk-quest-evidence.md). Not activated or deployed. It supersedes the unwired M2a Part 3 crediting path, which shares its ledger source claims so neither can pay an event twice.
-- [ ] M2b follow-up (**implemented, default-off; in a PR to `dev`**, #2606): weekly donation and Capital Gold contribution history with two quests (net donations, Capital Gold contributed), and timestamped base-swap acknowledgments. Reactive swap earning stays disabled. Test thresholds need owner tuning. [Quest evidence assessment](../diagnostics/dusk-quest-evidence.md). Not activated or deployed.
+- [ ] M2b follow-up (**merged to `dev` in #2658, default-off**, #2606): weekly donation and Capital Gold contribution history with two quests (net donations, Capital Gold contributed), and timestamped base-swap acknowledgments. Reactive swap earning stays disabled. Test thresholds need owner tuning. [Quest evidence assessment](../diagnostics/dusk-quest-evidence.md). Not activated or deployed.
 - [ ] **M3b — Ledger holds and the personal +1 purchase path (owner-requested; merged to `dev`, not deployed or enabled).** `reserve`/`settle`/`release` with database-enforced held funds; every debit, including admin corrections and reversals, uses the available balance (a reversal that would take held funds becomes a pending review). `DuskEntitlement` allows one open entry per member and item, spends only after verified role delivery, and keeps uncertain outcomes held: a hold returns only when no grant was sent or Discord refused the single attempt. An uncertain grant has no release path; it settles once the role is present (including a manual grant). `expiresAt` is reserved for later temporary items; no such item exists and nothing expires yet. **Next slice:** real tenure/compliance eligibility and a guild-specific test role mapping. **Still blocking activation:** eligibility evidence (purchases remain `unavailable`), an authorized command and permission for recording win consumption and reconciling held deliveries (service methods only today), role permission and giveaway-count verification, and migration preflight.
 - [ ] **M3c — Personal +1 eligibility and administration (owner-requested; merged to `dev` in #2617, not deployed or enabled).** Eligibility needs current token-verified ownership and two months of continuous observed membership on the same account (absences up to 24 hours bridged), withholding accounts with another known owner inside those months; ownership history does not have to reach back that far. The 30-day evidence must be provably complete: gap-free numbered syncs, a recorded war per sync for the member's FWA clans, archived rosters with a sourced team size matching participation rows, completed compliance checks, and full CWL rounds. Per-guild role configuration with permission and hierarchy checks; Administrator `reconcile` and manually attested `consume-win` bound to one entry and a same-server message; [synthetic test-guild dry-run](../runbooks/dusk-market-test-guild-dry-run.md) (not yet run in Discord). **Base-swap prompts and base errors (interim, fail-closed):** any stored base-swap post in the server that named the member in the last 30 days makes eligibility unavailable, acknowledged or not, because nothing proves the swap or fix happened in time. Posts that never mentioned the member are ignored. A prompt whose post was never stored cannot be seen. **Owner decision before enabling purchases:** whether an acknowledgment, or a leader's attestation, should count. **Unmeasured:** how many real members have complete evidence. A war without a sourced archive, a skipped match or a season without recorded CWL clans makes eligibility unavailable. This supersedes the "eligibility evidence", "authorized command" and "test role mapping" items listed under M3b.
 - [x] **M3a — Private preview (PR #2568, merged to `dev`; not deployed).** `/dusk` shows a private read-only Dusk Market preview behind `DUSK_MARKET_TEST_GUILD_IDS`. The ledger reservation contract it was blocked on is delivered by M3b.
@@ -255,6 +296,19 @@ Use existing domain owners as **evidence only**, without writing currency into o
 **Mandatory release gates:** no architecture ownership conflicts, no accidental reward issuance in staging, deterministic repeated-event handling, no negative wallet or double redemption, no regression to existing war/mail/sync/reminder flows, migration safety, documented permission targets, robust tests, production metrics and a rollback/disable switch.
 
 ## Open questions / decisions to make before launch
+
+### Owner decisions, copy-ready (2026-12-23)
+
+1. **Personal +1 and base swaps:** "For buying the Duskits +1, should an acknowledged base-swap request count as satisfied? (a) No, any request in 30 days blocks. (b) Yes for war/FWA base swaps; base errors still block. (c) Yes, but only with a leader's attestation." `dev` implements (a) until answered (#2652).
+2. **Leader transfer controls:** "May a leader pause transfers for their clan and lock one account from offers, with no routine approval added? May a lock also cancel an accepted swap?"
+3. **One-way moves:** "Does a one-way mover earn the same +20 / +10? How low may the source clan go? Must a source-clan leader approve?"
+4. **Rotations:** "How many clans at most, and is all-or-nothing right when only one member fails to move?"
+5. **Base-contest winners:** "May a featured winner replace a canonical `/fwa layout` slot, which is shared by every server? Until then the handoff only shows the command."
+6. **Shop items:** nickname, custom response and clan-wide +1 questions are in the shop entitlement record added by #2656. Price (500 is a proposal), eligibility and limits for the clan-wide +1 are also open.
+7. **Examples contribution and social-follow rewards:** "Which actions earn Duskits, how much, what proves each one, and is each one-time or repeatable?"
+8. **Quest thresholds:** "Keep 500 net donated troop space and 20,000 contributed Capital Gold, or change them?"
+
+### Earlier open items
 
 - [ ] **Discord role fulfillment boundaries:** User-confirmed new role `1570682697649754142` (display `+1 [Giveaway Entry];`). Verify its counted +1, bot permissions and inclusion in **manual leader winner cleanup**. Consumption provenance and technical correction flow are unimplemented; maintain one active Duskits role, idempotent purchase and no discretionary refund. Sponsorship deferred.
 - [ ] **Existing bonus-role coexistence:** The original three +1 roles continue to stack and are **untouched by Dusk**. A member may hold all three plus **one Duskits +1** (four total). Confirm the giveaway counts the new role as an independent entry and Elle's winner-removal workflow covers it. No Rising Maple API requirement.
