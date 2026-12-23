@@ -1,6 +1,6 @@
 # Dusk Economy & Alliance Mobility — Living Roadmap
 
-> **Status:** Verified earning, weekly quests, transfer swaps and the personal +1 purchase path are merged to `dev` behind default-off gates. None is activated, verified in Discord or verified deployed to production. See [launch scope](#launch-scope-reconciled-2026-12-23).
+> **Status:** Verified earning, weekly quests, transfer swaps and the personal +1 purchase path are merged to `dev` behind default-off gates. None is known to be activated or verified in Discord. See [launch scope](#launch-scope-reconciled-2026-12-23).
 > **Last updated:** 2026-12-23
 > **Product:** ClashCookies / Dusk · Rising Dawn alliance  
 > **Purpose:** Canonical, editable vision and decision log for the Duskits economy and voluntary alliance transfer pool.
@@ -23,27 +23,38 @@ Make Dusk more than an operations bot: a rewarding, welcoming part of alliance l
 
 ## Launch scope (reconciled 2026-12-23)
 
-Checked against `dev@9b19b97`, #2605 and #2606. The issue checklists predate these merges. "Automated" means synthetic Discord interactions or PostgreSQL scenarios; nothing below is verified in Discord.
+Checked against `dev@9b19b97`, #2605, #2606, #2622 and #2623. The issue checklists predate these merges. "Automated" means synthetic Discord interactions or PostgreSQL scenarios; nothing below is verified in Discord.
 
 | Feature | State | Gate |
 | --- | --- | --- |
 | Private `/dusk` wallet, lifetime earned, history | Merged, automated | None (reads only) |
 | +4 compliant FWA war, +2 rep mail or base-swap post, caps 30 routine and 20 rep | Merged, automated (#2612) | `DUSK_EARNING_GUILDS`, active production runtime |
 | +8 proactive base swap | Merged, automated (#2612) | Also `DUSK_PROACTIVE_SWAP_GUILDS`, starting at or after capture was deployed |
-| +8 weekly quest (wars, Capital Gold, solo district, solo Peak) | Merged, automated; thresholds are test values (#2623) | `DUSK_EARNING_GUILDS` |
+| +8 weekly quest: compliant wars, Capital Gold looted, or raid efficiency (solo district or solo Peak) | Merged, automated; thresholds are test values (#2623) | `DUSK_EARNING_GUILDS` |
+| Final raid-weekend capture that the raid quests read | Merged, automated (#2622); not checked against a live payload | Active production runtime; `RAID_CLAN_GUILDS` outside the primary server |
 | Transfer opt-in and offers | Merged, automated (#2610) | `DUSK_TRANSFER_GUILD_CLANS` and a published composition reference |
 | Two acceptances, ordinary-sync verification, Home change | Merged, automated (#2621) | `DUSK_TRANSFER_ACCEPT_GUILDS` |
 | +20 verified swap, +10 after 14 days, one per 30 days | Merged, automated (#2621) | `DUSK_TRANSFER_PAYOUT_GUILDS`, active production runtime |
 
-**Not available at launch:**
+**Implemented but withheld without captured evidence** (nothing pays until it exists):
+
+- **Raid quests (Capital Gold, solo district, solo Peak):** need a final capture for a clan authorized to exactly one server, verified ownership for the whole weekend, and an attended weekend among the four before the latest one. Partial or shared-clan records count for nothing ([assessment](../diagnostics/dusk-quest-evidence.md)).
+- **War earning and the war quest:** need that server's completed compliance checks on recorded FWA wars.
+- **Proactive base swap:** needs a fully posted `/fwa base-swap` announcement covering the whole roster.
+
+**Unsupported (no rule reads them):**
 
 - **+2 reactive swap:** disabled; no automatic evidence of the actual base change.
-- **Donation, receive, raid-efficiency and Useful Dusk activity quests:** evidence not sufficient ([assessment](../diagnostics/dusk-quest-evidence.md)).
+- **Donation and receive quests, Capital Gold contributed, Useful Dusk activity quests:** stored data cannot prove them ([assessment](../diagnostics/dusk-quest-evidence.md)).
+
+**Closed or not built:**
+
 - **Personal +1 purchases:** merged but closed; how base-swap prompts and base errors are judged needs an owner decision, and role and dry-run checks have not run.
 - **One-way moves, multi-clan rotations, campaigns, leader limit and exception controls:** not built.
-- **Leader approval of a swap:** the reward design table below lists it; the merged flow needs only both members, following #2605's low-micromanagement objective. Confirm which is intended.
 - **Swaps outside the primary server:** `/dusk` can be offered there, `/sync` cannot, so no sync captures exist to verify them.
-- **Production:** `dev` to `main` promotion, migrations, backup gates and activation are each unapproved or unverified here.
+- **Production:** the slices are on `main` and were in the last successful deploy seen (`e4c4714c`, 2026-12-23); a later deploy failed, so the running revision is unconfirmed. No flag is known to be set, and activation is not approved.
+
+A swap needs acceptance by both members and **no leader approval** (owner decision, 2026-12-23).
 
 Operator steps: [test-server launch checklist](../runbooks/duskit-pilot-test-server-launch.md).
 
@@ -96,7 +107,7 @@ Operator steps: [test-server launch checklist](../runbooks/duskit-pilot-test-ser
 | Attributable FWA rep action | +2 | Use existing deduplicated rep-work events; bounded rate and per-user cap |
 | Active rep weekly stipend | +4 | Only after a defined threshold of verified work; no passive title-only income |
 | Paid weekly quest | +8 | One paid quest per member per week in initial design; prevent duplicate underlying claims |
-| Beneficial transfer confirmed | +20 | Member consent, leader approval, actual roster move, anti-farming cooldown |
+| Beneficial transfer confirmed | +20 | Both members' acceptance (no leader approval), actual roster move, anti-farming cooldown |
 | Continued destination membership | +10 | Verified after 14 days and qualifying transfer remains valid |
 
 Routine categories share a **proposed cap of 30 per Discord user per week**; special transfer rewards are separately limited (initial idea: at most one rewarded transfer per user per 30 days). Caps, reward values and valid evidence need simulation before activation.
@@ -193,7 +204,7 @@ Use existing domain owners as **evidence only**, without writing currency into o
 | **DBH — Database health, legacy cleanup and growth audit** | P0 review prerequisite before live M2a crediting; P1 targeted optimization | **Part 1 repository audit complete; Part 1b bounded production measurements partially complete (2026-11-14/15 UTC); P1 player-signal diagnosis complete as docs-only work; no cleanup performed** | [DBH diagnostic](../diagnostics/database-health-audit.md) and focused [player-signal-state diagnosis](../diagnostics/database-health-player-signal-state.md): `BotSetting` ~32 MB physical with ~23 MB TOAST; `player_signal_state` 1,941 rows/~43 MB uncompressed values, 1,364 rows last updated 30+ days ago. Code stores serialized array representations instead of compact digests and rewrites complete JSON state. **Next:** separately reviewed implementation of compatibility-first compact fingerprints and evidence-based stale-tag retention; P2 remains small legacy keys and index/telemetry diagnostics. Old timestamps do not prove irrelevance. No deletion, migration, reward activation or backup gate waiver authorized |
 | **M3 — Personal Market redemption** | P1 | **In progress — M3a preview merged to `dev`; M3b ledger holds and purchase path merged to `dev`; default-off, not deployed; eligibility evidence and leader consumption command not started** | Personal +1 proof of concept: role ID `1570682697649754142`, one active Duskits entitlement per Discord member, 100-Duskit spend, enforce 2-month alliance tenure and 30-day compliance/swaps/error rules with evidence/leader review. Idempotent ledger/role grant, manual win-consumption cycles and technical corrections; no live grant until approved |
 | **M4 — Alliance Transfer Pool** | P1 | Opt-in, offers, dual acceptance, sync verification and rewards merged to `dev`, default-off; not verified in Discord | Remaining: one-way moves, rotations, campaigns and leader controls |
-| **M5 — Engagement & recognition** | P2 | Not started | Weekly quests, profiles, configurable per-clan/alliance rankings, achievements; raw Clash stats separated from earned Duskits |
+| **M5 — Engagement & recognition** | P2 | **Weekly quests merged (M2b); the rest not started** | Weekly quests, profiles, configurable per-clan/alliance rankings, achievements; raw Clash stats separated from earned Duskits |
 | **M6 — Clan Sponsor / treasury** | P2 | Deferred | Extend verified role-entitlement fulfillment to multiple eligible unique members only after the personal flow works and sponsorship price, service rule, organizer budget, entry limits and authorization are confirmed. Pooled treasury optional |
 
 ### Implementation slices — scoped PRs, not one giant change
@@ -252,6 +263,7 @@ This is the **vision/roadmap source of truth**, not an implementation spec or au
 
 | Date | Decision / discussion | State |
 | --- | --- | --- |
+| 2026-12-23 | Owner kept acceptance by both members for transfer swaps, with no mandatory leader approval (#2605) | **Agreed**; matches the merged flow |
 | 2026-12-22 | Owner approved earning rates: compliant FWA war +4, proactive base swap +8, completed and acknowledged reactive swap +2, verified rep action +2, weekly quest +8 once per week; routine cap 30, separate rep-work cap 20; checklist reactions and spin claims earn nothing (#2606). Supersedes the draft amounts in the reward design table for these actions; activation is not authorized | **Agreed rates**; implementation default-off |
 | 2026-12-22 | Owner agreed that the first successfully posted, complete leader `/fwa base-swap` announcement is proactive-swap evidence: an eligible roster account absent from its unswapped list has already swapped. Reactive rewards need evidence of the actual swap plus acknowledgement; no routine administrator verification (#2606) | **Agreed evidence**; proactive automatic and default-off, reactive disabled pending automatic evidence |
 | 2026-11-14 | Add a cross-cutting database-health audit to the Duskits development plan, prioritizing `BotSetting`, legacy/dead data ownership and growth, query/index efficiency, and retention; position read-only diagnosis before live M2a crediting and defer any destructive work to separate approvals and verified recovery safeguards | Agreed audit priority and ordering; actual inefficiency, obsolete data and growth remain unverified |

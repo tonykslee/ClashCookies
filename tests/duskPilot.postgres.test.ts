@@ -374,6 +374,16 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
     expect(field(accepted, "Result")).toContain("Accepted");
     expect(directMessages.mock.calls.map(([userId]) => userId)).toEqual([THEM, ME]);
 
+    // Replayed controls change nothing: one swap, one acceptance, no second message.
+    const replayedAccept = await theirs.use("xfer-swap", [`accept:${swapId}`]);
+    expect(field(replayedAccept, "Result")).toBe("That proposal is no longer open.");
+    const replayedProposal = await mine.use("xfer-propose", [`${MINE}|${THEIRS}`]);
+    expect(field(replayedProposal, "Result")).not.toContain("Proposed. It stays open");
+    expect(await admin.transferSwap.findMany({ select: { id: true, status: true } })).toEqual([
+      { id: swapId, status: "ACCEPTED" },
+    ]);
+    expect(directMessages).toHaveBeenCalledTimes(2);
+
     // Another server's capture of the same move, and a sync where only the rosters stayed put, pay nothing.
     await capture(5.5, true, OTHER_GUILD);
     setDay(5.6);

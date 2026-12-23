@@ -231,6 +231,7 @@ describe("/dusk", () => {
         this.deferred = true;
       }),
       editReply: vi.fn(),
+      update: vi.fn(),
       followUp: vi.fn().mockResolvedValue(undefined),
       reply: vi.fn(),
     });
@@ -238,7 +239,9 @@ describe("/dusk", () => {
 
     const refresh = press();
     await collect(refresh);
-    const fields = refresh.editReply.mock.calls[0][0].embeds[0].toJSON().fields;
+    // Read whichever call redrew the message, so a stale value fails on the value itself.
+    const redraw = refresh.update.mock.calls[0] ?? refresh.editReply.mock.calls[0];
+    const fields = redraw[0].embeds[0].toJSON().fields;
     expect(fields).toContainEqual(expect.objectContaining({ name: "Lifetime earned", value: "20 Duskits" }));
 
     lifetime.mockRejectedValueOnce(new Error("db unavailable"));
@@ -246,6 +249,13 @@ describe("/dusk", () => {
     await collect(failed);
     expect(failed.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
     expect(failed.editReply).not.toHaveBeenCalled();
+
+    // Discord no longer knows the interaction: neither the acknowledgement nor the notice can be sent.
+    const expired = press();
+    expired.deferUpdate.mockRejectedValueOnce(new Error("Unknown interaction"));
+    expired.reply.mockRejectedValueOnce(new Error("Unknown interaction"));
+    await expect(collect(expired)).resolves.toBeUndefined();
+    expect(expired.editReply).not.toHaveBeenCalled();
   });
 
   it("shows a private, read-only Dusk Market preview with unavailable eligibility and no purchase control", async () => {

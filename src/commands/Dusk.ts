@@ -567,10 +567,13 @@ export const Dusk: Command = {
         } catch (error) {
           logDozzle("warn", `[dusk] event=component_failed error=${formatError(error)}`);
           if (!button.replied && !button.deferred) {
-            await button.reply({
-              content: "Duskits wallet history is temporarily unavailable. Please try again later.",
-              ephemeral: true,
-            });
+            // An expired interaction rejects this too, and nothing above the collector would handle it.
+            await button
+              .reply({
+                content: "Duskits wallet history is temporarily unavailable. Please try again later.",
+                ephemeral: true,
+              })
+              .catch(() => undefined);
           } else if (button.customId === `${customIdPrefix}:wallet`) {
             await button
               .followUp({ content: "Duskits wallet is temporarily unavailable. Please try again later.", ephemeral: true })
