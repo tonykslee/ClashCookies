@@ -1,3 +1,5 @@
+import { normalizeClashTagWithHash } from "../helper/clashTag";
+
 export const CLEAN_FWA_PARTICIPATION_DUSKITS = 4;
 export const FWA_REP_ACTION_DUSKITS = 2;
 export const ROUTINE_WEEKLY_CAP_DUSKITS = 30;
@@ -458,6 +460,41 @@ export function classifyFwaRepWorkEvent(event: HistoricalRepWorkEventRow): FwaRe
     return { status: "RECOGNIZED", source: source.toLowerCase(), isBaseSwapPublisher: false };
   }
   return { status: "UNKNOWN", reason: "REP_EVENT_SOURCE_UNKNOWN" };
+}
+
+export type PayableRepAction = {
+  event: HistoricalRepWorkEventRow & { id: string };
+  action: "MAIL_SENT" | "BASE_SWAP_POSTED";
+};
+
+/**
+ * Purpose: the rep actions that earn under the approved rates (#2606): bot-sent clan mail and base-swap
+ * announcements, the first of each per clan war, whoever repeats it. Checklist reactions never earn.
+ * Earning and the affordability projection both use it, so pass one guild's events, including any earlier
+ * ones that may already hold a war's slot.
+ */
+export function selectPayableRepActions(events: readonly HistoricalRepWorkEventRow[]): PayableRepAction[] {
+  const ordered = [...events].sort(
+    (a, b) => a.eventAt.getTime() - b.eventAt.getTime() || String(a.id ?? "").localeCompare(String(b.id ?? "")),
+  );
+  const seen = new Set<string>();
+  const actions: PayableRepAction[] = [];
+  for (const event of ordered) {
+    const classification = classifyFwaRepWorkEvent(event);
+    if (classification.status !== "RECOGNIZED") continue;
+    const isMail =
+      classification.source === "fwa_match_mail_send" &&
+      String(parseMetadata(event.metadata).mailMessageId ?? "").trim() === event.sourceMessageId;
+    if (!isMail && classification.source !== "base_swap") continue;
+    const { id, warStartTime, clanTag, sourceMessageId, discordUserId } = event;
+    if (!id || !warStartTime || !clanTag || !sourceMessageId || !/^\d{15,22}$/.test(discordUserId)) continue;
+    const action = isMail ? "MAIL_SENT" : "BASE_SWAP_POSTED";
+    const slot = `${normalizeClashTagWithHash(clanTag)}|${warStartTime.toISOString()}|${action}`;
+    if (seen.has(slot)) continue;
+    seen.add(slot);
+    actions.push({ event: { ...event, id }, action });
+  }
+  return actions;
 }
 
 function buildDistribution(values: readonly number[]): DistributionSummary {

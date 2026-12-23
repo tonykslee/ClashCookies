@@ -5,6 +5,7 @@ import {
 } from "./DuskRepWorkRewardEvaluator";
 import {
   normalizeSimulationDiscordUserId,
+  selectPayableRepActions,
   startOfSimulationUtcWeek,
   type HistoricalEarningsSimulationScope,
   type HistoricalRepWorkEventRow,
@@ -99,7 +100,7 @@ export type DuskAffordabilityWeek = {
 
 export type DuskAffordabilityReport = {
   report: "dusk-affordability-report";
-  reportVersion: "1";
+  reportVersion: "2";
   readOnly: true;
   simulationOnly: true;
   evaluator: DuskRepWorkRewardEvaluation["evaluator"];
@@ -113,6 +114,8 @@ export type DuskAffordabilityReport = {
   coverage: {
     sourceRows: number;
     eligibleEvents: number;
+    /** Recorded rep work the earning rules do not pay: checklist reactions, repeats for one war, no war identity. */
+    notPayableEvents: number;
     duplicateEvents: number;
     unresolvedEvents: number;
     eligibleEventsOutsideCohort: number;
@@ -165,7 +168,8 @@ function share(count: number, total: number): number | null {
 
 /**
  * Purpose: project weekly Duskit earnings and affordability for a caller-supplied candidate policy
- * from evaluator-classified rep-work evidence. Pure and read-only; it never issues or records Duskits.
+ * from evaluator-classified rep-work evidence that the earning rules would pay. Pure and read-only; it
+ * never issues or records Duskits.
  */
 export function buildDuskAffordabilityReport(input: DuskAffordabilityInput): DuskAffordabilityReport {
   validatePolicy(input.policy);
@@ -200,8 +204,18 @@ export function buildDuskAffordabilityReport(input: DuskAffordabilityInput): Dus
   let eligibleOutsideCohort = 0;
   let unattributedTotal = 0;
   const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
+  const payable = new Set(
+    selectPayableRepActions(input.events.filter((event) => event.guildId === input.scope.guildId)).map(
+      (action) => action.event.id,
+    ),
+  );
+  let notPayable = 0;
   for (const event of evaluation.events) {
     if (event.classification === "INELIGIBLE") continue;
+    if (event.classification === "ELIGIBLE" && !payable.has(event.sourceEventId ?? "")) {
+      notPayable += 1;
+      continue;
+    }
     const index = event.eventAt ? weekIndex.get(startOfSimulationUtcWeek(event.eventAt).toISOString()) : undefined;
     const known = event.discordUserId !== null && cohort.has(event.discordUserId);
     if (event.classification === "ELIGIBLE") {
@@ -288,7 +302,7 @@ export function buildDuskAffordabilityReport(input: DuskAffordabilityInput): Dus
   const allWeeks = members.flatMap((member) => member.weeks);
   return {
     report: "dusk-affordability-report",
-    reportVersion: "1",
+    reportVersion: "2",
     readOnly: true,
     simulationOnly: true,
     evaluator: evaluation.evaluator,
@@ -301,7 +315,8 @@ export function buildDuskAffordabilityReport(input: DuskAffordabilityInput): Dus
     },
     coverage: {
       sourceRows: evaluation.summary.sourceRows,
-      eligibleEvents: evaluation.summary.eligibleEvents,
+      eligibleEvents: evaluation.summary.eligibleEvents - notPayable,
+      notPayableEvents: notPayable,
       duplicateEvents: evaluation.summary.duplicateEvents,
       unresolvedEvents: evaluation.summary.unknownEvents,
       eligibleEventsOutsideCohort: eligibleOutsideCohort,
@@ -313,6 +328,7 @@ export function buildDuskAffordabilityReport(input: DuskAffordabilityInput): Dus
     members,
     notes: [
       "Candidate policy only: no rate, cap or price here is approved, and no Duskits are issued or recorded.",
+      "Only bot-sent clan mail and base-swap announcements count, the first of each per clan war, as live earning pays them.",
       "Members are counted once per Discord user; linked accounts share one weekly cap and one balance.",
       "A cap or balance for an UNAVAILABLE member-week is unknown, not zero; shares are given as a lower and an upper bound.",
       "Balances accumulate with no spending and cover rep-work evidence only; other earning sources are not modeled.",
@@ -346,7 +362,7 @@ export function formatDuskAffordabilityReport(report: DuskAffordabilityReport): 
     `Guild ${report.scope.guildId}, ${report.scope.from} to ${report.scope.to}`,
     `Policy: ${policy.rateDuskits}/event, weekly cap ${policy.weeklyCapDuskits ?? "none"}, target ${policy.targetDuskits}`,
     `Cohort: ${report.cohort.discordMembers} Discord members (${report.cohort.linkedAccounts} linked accounts, ${report.cohort.membersWithMultipleAccounts} with several)`,
-    `Evidence: ${report.coverage.eligibleEvents} eligible, ${report.coverage.duplicateEvents} duplicate, ${report.coverage.unresolvedEvents} unresolved, ${report.coverage.eligibleEventsOutsideCohort} eligible outside cohort`,
+    `Evidence: ${report.coverage.eligibleEvents} eligible, ${report.coverage.notPayableEvents} not payable, ${report.coverage.duplicateEvents} duplicate, ${report.coverage.unresolvedEvents} unresolved, ${report.coverage.eligibleEventsOutsideCohort} eligible outside cohort`,
     `Member-weeks: ${report.coverage.unavailableMemberWeeks} unavailable, ${report.coverage.partialMemberWeeks} partial`,
     "",
     "week | avail/partial/unavail | zero | earning | capped | lost to cap | reached target (low-high)",

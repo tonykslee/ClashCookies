@@ -6,6 +6,8 @@ Tracks #2287 and the **Coin budget** item in the [economy roadmap](../roadmaps/d
 
 `buildDuskAffordabilityReport` (`src/services/DuskAffordabilityReport.ts`) is a pure function. It reuses `evaluateDuskRepWorkRewards` for dedupe and ELIGIBLE / INELIGIBLE / UNKNOWN classification and applies the caller's candidate rate, weekly cap and target on top. It does not re-implement classification and does not use the evaluator's fixed draft rate or cap.
 
+A **rep-work event** is anything recorded as rep work. A **rep action** is the subset that earns under the approved rules (#2606): a bot-sent clan mail or a base-swap announcement, the first of each per clan war, whoever repeats it. Only rep actions are counted, through the same `selectPayableRepActions` rule that live earning uses. Checklist reactions, repeats and rows without a war identity are reported as `notPayableEvents`. Supply earlier events too when a war may have started before `from`, because they can already hold that war's slot.
+
 The reconciliation preview is intentionally not part of the pipeline: it compares evaluated evidence with ledger claims, and explicitly supplied evidence has no ledger. Rewards remain unwired.
 
 Run it on a JSON file that you supply (synthetic or approved sanitized evidence). It opens no database and needs no credentials:
