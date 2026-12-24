@@ -214,6 +214,7 @@ import {
   PointsDirectFetchBlockedError,
   isPointsDirectFetchBlockedError,
 } from "../services/PointsDirectFetchGateService";
+import { FwaPointsBaselineService } from "../services/FwaPointsBaselineService";
 import {
   buildFwaMailBackCustomId,
   buildFwaMailGateResumeCustomId,
@@ -375,6 +376,7 @@ const activeWarSyncResolutionService = new ActiveWarSyncResolutionService(
 );
 const warComplianceService = new WarComplianceService();
 const pointsDirectFetchGate = new PointsDirectFetchGateService();
+const fwaPointsBaselineService = new FwaPointsBaselineService();
 
 type FwaWeightTarget = { tag: string; clanName: string };
 
@@ -15174,6 +15176,12 @@ async function scrapeClanPoints(
   const syncMode = getSyncMode(effectiveSync);
 
   const fetchedAtMs = Date.now();
+  await fwaPointsBaselineService.recordFromPointsPage({
+    clanTag: normalizedTag,
+    balance,
+    header: topHeader,
+    observedAtMs: fetchedAtMs,
+  });
   await pointsDirectFetchGate
     .recordObservedPointValue({
       clanTag: normalizedTag,

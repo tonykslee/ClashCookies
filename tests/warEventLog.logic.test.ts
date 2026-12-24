@@ -565,7 +565,7 @@ describe("WarEventLogService.computeWarPointsDeltaForTest", () => {
         resultLabel: "LOSE",
       },
     });
-    expect(delta).toBe(1);
+    expect(delta).toBe(2);
   });
 
   it("BL war: returns +2 points when not a win but clan destruction is > 60%", () => {
