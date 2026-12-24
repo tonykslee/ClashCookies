@@ -1,0 +1,760 @@
+"""Disabled-by-default, isolated intake endpoint for sanitized Weight Lab samples."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+from wsgiref.simple_server import WSGIRequestHandler, make_server
+
+
+CREATE_PATH = "/api/research/v1/contributions"
+MAX_BODY_BYTES = 65_536
+MAX_RECORD_BYTES = 32_768
+MAX_DEFENSE_ROWS = 200
+MAX_COUNT = 1_000
+MAX_ACTIVE_RECORDS = 10_000
+MAX_TOMBSTONE_BYTES = 64 * 1024 * 1024
+# Reserve enough room for the receipt, retry-key, token, and binding tombstones
+# before accepting a row. This keeps deletion possible for every admitted row.
+TOMBSTONE_RESERVE_BYTES_PER_ROW = 400
+MAX_REQUESTS_PER_DAY = 1_000
+MAX_VISIBLE_WEIGHT = 10_000_000
+RETENTION = timedelta(days=365)
+BACKUP_MAX_AGE_DAYS = 30
+MAX_CAPTURE_AGE = timedelta(hours=24)
+MAX_FUTURE_SKEW = timedelta(minutes=5)
+WEIGHT_CATALOG_SNAPSHOT = "71ed75d6d186171c79a9d9061dbd32fdc4635bea"
+SUPPORTED_PARSER_VERSIONS = frozenset({"weight-lab-native-import-v1"})
+ALLOWED_BUILDING_IDS = frozenset({
+    1000009, 1000012, 1000015, 1000019, 1000021, 1000067,
+    1000079, 1000084, 1000085, 1000107, 1000108,
+})
+# Pinned supported levels and counts from the Weight Lab catalog snapshot.
+MAX_LEVEL_BY_TOWN_HALL = {
+    1000012: {17: 15, 18: 16, 19: 17},
+    1000019: {17: 16, 18: 17, 19: 18},
+    1000021: {17: 12, 18: 13, 19: 14},
+    1000084: {17: 3, 18: 4, 19: 5},
+    1000079: {17: 2, 18: 3, 19: 4},
+    1000085: {17: 3, 18: 4, 19: 5},
+    1000015: {17: 7, 18: 8, 19: 9},
+    1000107: {17: 0, 18: 0, 19: 2},
+    1000108: {17: 0, 18: 0, 19: 2},
+    # These two records are only eligible merge-candidate counts, not full village inventories.
+    1000009: {17: 0, 18: 0, 19: 21},
+    1000067: {17: 0, 18: 0, 19: 7},
+}
+COPY_LIMIT_BY_TOWN_HALL = {
+    1000012: {17: 4, 18: 4, 19: 5},
+    1000019: {17: 5, 18: 5, 19: 5},
+    1000021: {17: 4, 18: 4, 19: 4},
+    1000084: {17: 3, 18: 3, 19: 3},
+    1000079: {17: 1, 18: 1, 19: 1},
+    1000085: {17: 3, 18: 3, 19: 3},
+    1000015: {17: 5, 18: 5, 19: 5},
+    1000107: {17: 0, 18: 0, 19: 2},
+    1000108: {17: 0, 18: 0, 19: 2},
+    1000009: {17: 0, 18: 0, 19: 2},
+    1000067: {17: 0, 18: 0, 19: 2},
+}
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+class ValidationError(ValueError):
+    """A rejected contribution payload or request field."""
+
+
+class TombstoneLedger:
+    """Keep receipt and idempotency hashes outside the research database for safe restore replay."""
+
+    def __init__(self, path: Path, witness_path: Path | None = None):
+        """Bind the ledger to a separately persisted head witness excluded from data backups."""
+        self.path = path
+        self.witness_path = witness_path or path.with_name(path.name + ".head")
+        self._signature: tuple[int, int, int, int] | None = None
+        self._cached_entries: set[str] = set()
+
+    def entries(self) -> set[str]:
+        """Read only well-formed opaque hashes from the external deletion ledger."""
+        try:
+            stat_result = self.path.stat()
+            witness_stat = self.witness_path.stat()
+            signature = (stat_result.st_size, stat_result.st_mtime_ns, witness_stat.st_size, witness_stat.st_mtime_ns)
+            if signature == self._signature:
+                return self._cached_entries
+            data = self.path.read_bytes()
+            lines = data.decode("ascii").splitlines()
+            witness = self.witness_path.read_text(encoding="ascii")
+        except FileNotFoundError as error:
+            self._signature = None
+            self._cached_entries = set()
+            raise RuntimeError("Tombstone ledger is missing or its independent head witness is missing; refusing intake or restore writes.") from error
+        if not lines or lines[0] != "v 1" or any(not re.fullmatch(r"(?:[rid] [0-9a-f]{64}|x [0-9a-f]{64} [0-9a-f]{64})", line) for line in lines[1:]):
+            raise RuntimeError("Tombstone ledger is malformed; refusing to accept or restore writes.")
+        if not hmac.compare_digest(witness, hashlib.sha256(data).hexdigest() + "\n"):
+            raise RuntimeError("Tombstone ledger does not match its independent head witness; refusing intake or restore writes.")
+        self._cached_entries = set(lines[1:])
+        self._signature = signature
+        return self._cached_entries
+
+    def initialize(self) -> None:
+        """Create the durable ledger marker before the first accepted row."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.path.parent, stat.S_IRWXU)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, b"v 1\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        self._write_witness(b"v 1\n")
+        self._signature = None
+        self._cached_entries = set()
+        self.entries()
+
+    def add(self, receipt_id: str, idempotency_hash: str, delete_token_hash: str) -> None:
+        """Durably append receipt, retry-key, and deletion-token hashes before removing data."""
+        self.add_many([(receipt_id, idempotency_hash, delete_token_hash)])
+
+    def add_many(self, records: list[tuple[str, str, str]]) -> None:
+        """Append a batch of opaque hashes once while avoiding repeated ledger scans."""
+        entries = set(self.entries())
+        additions = []
+        for receipt_id, idempotency_hash, delete_token_hash in records:
+            receipt_hash = hashlib.sha256(receipt_id.encode("ascii")).hexdigest()
+            for line in (f"r {receipt_hash}", f"i {idempotency_hash}", f"d {delete_token_hash}", f"x {receipt_hash} {delete_token_hash}"):
+                if line not in entries:
+                    additions.append(line)
+                    entries.add(line)
+        if not additions:
+            return
+        current_size = self.path.stat().st_size
+        addition_bytes = len(("\n".join(additions) + "\n").encode("ascii"))
+        if current_size + addition_bytes > MAX_TOMBSTONE_BYTES:
+            raise RuntimeError("Tombstone ledger is at its safe size limit; refusing deletion or retention purge.")
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.path.parent, stat.S_IRWXU)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+            data = ("\n".join(additions) + "\n").encode("ascii")
+            offset = 0
+            while offset < len(data):
+                offset += os.write(fd, data[offset:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._write_witness(self.path.read_bytes())
+        directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        stat_result = self.path.stat()
+        witness_stat = self.witness_path.stat()
+        self._signature = (stat_result.st_size, stat_result.st_mtime_ns, witness_stat.st_size, witness_stat.st_mtime_ns)
+        self._cached_entries = entries
+
+    def _write_witness(self, ledger_data: bytes) -> None:
+        """Atomically persist a digest on a control volume kept outside data backups."""
+        self.witness_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.witness_path.parent, stat.S_IRWXU)
+        temporary = self.witness_path.with_name(self.witness_path.name + ".tmp-" + secrets.token_hex(8))
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            data = (hashlib.sha256(ledger_data).hexdigest() + "\n").encode("ascii")
+            offset = 0
+            while offset < len(data):
+                offset += os.write(fd, data[offset:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, self.witness_path)
+        os.chmod(self.witness_path, stat.S_IRUSR | stat.S_IWUSR)
+        directory_fd = os.open(self.witness_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+
+class ResearchStore:
+    """Store only versioned sanitized research records and receipt metadata."""
+
+    def __init__(self, database_path: Path, tombstone_path: Path, max_records: int = MAX_ACTIVE_RECORDS, tombstone_witness_path: Path | None = None):
+        """Configure isolated SQLite and tombstone locations without opening them."""
+        self.database_path = Path(database_path)
+        self.tombstones = TombstoneLedger(Path(tombstone_path), Path(tombstone_witness_path) if tombstone_witness_path else None)
+        self.max_records = max_records
+        if self.database_path.resolve() == self.tombstones.path.resolve():
+            raise ValueError("Research database and tombstone ledger must use separate files.")
+
+    def _connect(self) -> sqlite3.Connection:
+        """Open a private SQLite connection and create the minimum intake schema."""
+        self.database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.database_path.parent, stat.S_IRWXU)
+        connection = sqlite3.connect(self.database_path, timeout=5, isolation_level=None)
+        connection.execute("PRAGMA busy_timeout=5000")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA journal_mode=DELETE")
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA secure_delete=ON")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS contributions (
+                receipt_id TEXT PRIMARY KEY,
+                idempotency_hash TEXT NOT NULL UNIQUE,
+                delete_token_hash TEXT NOT NULL,
+                record_digest TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                UNIQUE(record_digest)
+            )
+        """)
+        connection.execute("CREATE TABLE IF NOT EXISTS intake_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        try:
+            os.chmod(self.database_path, stat.S_IRUSR | stat.S_IWUSR)
+        except FileNotFoundError:
+            pass
+        return connection
+
+    def replay_tombstones(self) -> int:
+        """Remove any rows resurrected by restoring a snapshot older than deletion."""
+        if not self.database_path.exists():
+            return 0
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
+            entries = self.tombstones.entries()
+            receipt_hashes = {line[2:] for line in entries if line.startswith("r ")}
+            if not receipt_hashes:
+                connection.commit()
+                return 0
+            rows = connection.execute("SELECT receipt_id FROM contributions").fetchall()
+            expired = [row[0] for row in rows if hashlib.sha256(row[0].encode("ascii")).hexdigest() in receipt_hashes]
+            connection.executemany("DELETE FROM contributions WHERE receipt_id = ?", ((receipt,) for receipt in expired))
+            connection.commit()
+            return len(expired)
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def purge_expired(self, now: datetime | None = None) -> int:
+        """Delete records at the retention deadline and preserve restore tombstones."""
+        now = now or datetime.now(timezone.utc)
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
+            rows = connection.execute("SELECT receipt_id, idempotency_hash, delete_token_hash FROM contributions WHERE expires_at <= ?", (iso(now),)).fetchall()
+            self.tombstones.add_many(rows)
+            for receipt_id, idempotency_hash, delete_token_hash in rows:
+                connection.execute("DELETE FROM contributions WHERE receipt_id = ?", (receipt_id,))
+            connection.commit()
+            return len(rows)
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def create(self, *, idempotency_hash: str, record_digest: str, receipt_id: str, delete_token_hash: str, record: dict[str, Any], now: datetime) -> tuple[str, bool]:
+        """Commit one normalized sample or return the matching durable retry receipt."""
+        encoded = canonical_json(record)
+        if len(encoded.encode("utf-8")) > MAX_RECORD_BYTES:
+            raise ValidationError("Normalized contribution exceeds its storage limit.")
+        if not re.fullmatch(r"[0-9a-f]{64}", record_digest):
+            raise ValueError("Internal record digest is invalid.")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
+            if f"i {idempotency_hash}" in self.tombstones.entries():
+                raise ValidationError("This idempotency key has already been deleted. Start a new contribution with a fresh key.")
+            existing = connection.execute("SELECT receipt_id, record_digest FROM contributions WHERE idempotency_hash = ?", (idempotency_hash,)).fetchone()
+            if existing:
+                if not hmac.compare_digest(existing[1], record_digest):
+                    raise ConflictError("This idempotency key was already used for a different contribution.")
+                connection.commit()
+                return existing[0], False
+            if connection.execute("SELECT 1 FROM contributions WHERE record_digest = ?", (record_digest,)).fetchone():
+                raise ConflictError("An identical sanitized sample has already been received.")
+            if connection.execute("SELECT count(*) FROM contributions").fetchone()[0] >= self.max_records:
+                raise CapacityError("The research store is at its current capacity. Manual entry remains available.")
+            active_count = connection.execute("SELECT count(*) FROM contributions").fetchone()[0]
+            ledger_size = self.tombstones.path.stat().st_size
+            if ledger_size + (active_count + 1) * TOMBSTONE_RESERVE_BYTES_PER_ROW > MAX_TOMBSTONE_BYTES:
+                raise CapacityError("The deletion ledger is at its safe capacity. Manual entry remains available.")
+            connection.execute(
+                "INSERT INTO contributions VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (receipt_id, idempotency_hash, delete_token_hash, record_digest, encoded, iso(now), iso(now + RETENTION)),
+            )
+            connection.execute("INSERT OR IGNORE INTO intake_meta (key, value) VALUES ('ledger_initialized', 'v1')")
+            connection.commit()
+            return receipt_id, True
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def delete(self, receipt_id: str, delete_token_hash: str) -> bool:
+        """Token-check and immediately delete one sample while recording restore protection."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
+            row = connection.execute("SELECT delete_token_hash, idempotency_hash FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            if not row:
+                # Opaque receipt IDs make retrying an already completed deletion harmless.
+                connection.commit()
+                entries = self.tombstones.entries()
+                receipt_hash = hashlib.sha256(receipt_id.encode("ascii")).hexdigest()
+                return f"x {receipt_hash} {delete_token_hash}" in entries
+            if not hmac.compare_digest(row[0], delete_token_hash):
+                connection.rollback()
+                return False
+            self.tombstones.add(receipt_id, row[1], row[0])
+            connection.execute("DELETE FROM contributions WHERE receipt_id = ?", (receipt_id,))
+            connection.commit()
+            return True
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _ensure_ledger(self, connection: sqlite3.Connection) -> None:
+        """Initialize only a genuinely empty store; fail closed if an existing ledger vanished."""
+        initialized = connection.execute("SELECT value FROM intake_meta WHERE key = 'ledger_initialized'").fetchone()
+        row_count = connection.execute("SELECT count(*) FROM contributions").fetchone()[0]
+        if self.tombstones.path.exists():
+            self.tombstones.entries()
+        elif initialized or row_count:
+            raise RuntimeError("Tombstone ledger is missing; refusing intake or restore writes.")
+        else:
+            self.tombstones.initialize()
+        connection.execute("INSERT OR IGNORE INTO intake_meta (key, value) VALUES ('ledger_initialized', 'v1')")
+
+
+class ConflictError(ValueError):
+    """An idempotency key is being replayed with different normalized data."""
+
+
+class CapacityError(RuntimeError):
+    """The bounded anonymous store has reached its active-row ceiling."""
+
+
+class EphemeralRateLimiter:
+    """Bound in-memory request counts without writing client addresses to disk."""
+
+    def __init__(self, limit: int = 120, window_seconds: int = 900, max_clients: int = 4096):
+        """Set bounded process-memory request limits."""
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.max_clients = max_clients
+        self.events: dict[str, list[float]] = {}
+
+    def allow(self, client_key: str, now: float | None = None) -> bool:
+        """Apply bounded process-memory throttling without persisting client addresses."""
+        now = now if now is not None else time.monotonic()
+        cutoff = now - self.window_seconds
+        for key in list(self.events):
+            kept = [at for at in self.events[key] if at > cutoff]
+            if kept:
+                self.events[key] = kept
+            else:
+                del self.events[key]
+        if client_key not in self.events and len(self.events) >= self.max_clients:
+            return False
+        events = self.events.setdefault(client_key, [])
+        if len(events) >= self.limit:
+            return False
+        events.append(now)
+        return True
+
+
+class ResearchService:
+    """Expose only exact same-origin contribution and deletion POSTs when explicitly enabled."""
+
+    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None, trusted_proxy_addr: str | None = None):
+        """Configure an exact-origin service that stays unavailable unless enabled."""
+        self.store = store
+        self.allowed_origin = allowed_origin
+        self.token_secret = token_secret
+        self.enabled = enabled
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.trusted_proxy_addr = trusted_proxy_addr
+        if trusted_proxy_addr is not None:
+            try:
+                ipaddress.ip_address(trusted_proxy_addr)
+            except ValueError as error:
+                raise ValueError("Trusted proxy address must be one exact IP address.") from error
+        self.limiter = EphemeralRateLimiter()
+        self.global_limiter = EphemeralRateLimiter(limit=MAX_REQUESTS_PER_DAY, window_seconds=86_400, max_clients=1)
+        if enabled and (not valid_origin(allowed_origin) or len(token_secret) < 32):
+            raise ValueError("Enabled service requires an exact HTTPS origin and a 32-byte token secret.")
+
+    def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        """Dispatch only the two approved POST routes after origin and rate checks."""
+        if not self.enabled:
+            return respond(start_response, 404, b"")
+        path = environ.get("PATH_INFO", "")
+        method = environ.get("REQUEST_METHOD", "")
+        if method != "POST":
+            return respond(start_response, 405, b"", (("Allow", "POST"),))
+        if environ.get("HTTP_ORIGIN") != self.allowed_origin:
+            return respond(start_response, 403, error_body("Exact same-origin request required."))
+        remote_addr = environ.get("REMOTE_ADDR", "")
+        client_key = remote_addr if not is_loopback(remote_addr) else None
+        if self.trusted_proxy_addr is not None and remote_addr == self.trusted_proxy_addr:
+            try:
+                client_key = str(ipaddress.ip_address(environ.get("HTTP_X_WEIGHT_LAB_CLIENT", "")))
+            except ValueError:
+                return respond(start_response, 403, error_body("Trusted proxy client address is required."))
+        if not self.global_limiter.allow("service") or (client_key is not None and not self.limiter.allow(client_key)):
+            return respond(start_response, 429, error_body("Request limit reached. Try again later."))
+        if path == CREATE_PATH:
+            return self._create(environ, start_response)
+        match = re.fullmatch(re.escape(CREATE_PATH) + r"/([A-Za-z0-9_-]{32})/delete", path)
+        if match:
+            return self._delete(environ, start_response, match.group(1))
+        return respond(start_response, 404, b"")
+
+    def _create(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        """Validate consented input and return only a receipt after SQLite commits."""
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
+            return respond(start_response, 415, error_body("Content-Type must be application/json."))
+        raw = read_body(environ)
+        if isinstance(raw, int):
+            return respond(start_response, raw, error_body("Request body is invalid or too large."))
+        key = environ.get("HTTP_IDEMPOTENCY_KEY", "")
+        if not TOKEN_RE.fullmatch(key):
+            return respond(start_response, 400, error_body("A fresh random idempotency key is required."))
+        try:
+            value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=no_duplicate_keys)
+            record = validate_payload(value, self.clock())
+            idem_hash = hmac_hex(self.token_secret, "idempotency:" + key)
+            digest = hmac_hex(self.token_secret, "record:" + canonical_json(record))
+            receipt_id = token(self.token_secret, "receipt:" + key)
+            delete_token = token(self.token_secret, "delete:" + key)
+            self.store.purge_expired(self.clock())
+            saved_id, created = self.store.create(
+                idempotency_hash=idem_hash,
+                record_digest=digest,
+                receipt_id=receipt_id,
+                delete_token_hash=hashlib.sha256(delete_token.encode("ascii")).hexdigest(),
+                record=record,
+                now=self.clock(),
+            )
+            status = 201 if created else 200
+            return respond(start_response, status, json_body({"receiptId": saved_id, "deleteToken": delete_token, "evidenceStatus": "self-reported", "expiresAfterDays": 365}))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ConflictError) as error:
+            status = 409 if isinstance(error, ConflictError) else 400
+            return respond(start_response, status, error_body(str(error)))
+        except CapacityError as error:
+            return respond(start_response, 503, error_body(str(error)))
+        except Exception:
+            return respond(start_response, 500, error_body("Contribution could not be saved. Manual entry remains available."))
+
+    def _delete(self, environ: dict[str, Any], start_response: Callable[..., Any], receipt_id: str) -> list[bytes]:
+        """Authenticate a deletion token and remove the linked research record."""
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
+            return respond(start_response, 415, error_body("Content-Type must be application/json."))
+        raw = read_body(environ)
+        if isinstance(raw, int):
+            return respond(start_response, raw, error_body("Request body is invalid or too large."))
+        try:
+            value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=no_duplicate_keys)
+            require_keys(value, {"deleteToken"}, "Deletion request")
+            delete_token = value["deleteToken"]
+            if not isinstance(delete_token, str) or not TOKEN_RE.fullmatch(delete_token):
+                raise ValidationError("A valid deletion token is required.")
+            valid = self.store.delete(receipt_id, hashlib.sha256(delete_token.encode("ascii")).hexdigest())
+            if not valid:
+                return respond(start_response, 403, error_body("Receipt or deletion token is invalid."))
+            return respond(start_response, 200, json_body({"deleted": True, "activeStoreDeleted": True, "backupExpiryDays": BACKUP_MAX_AGE_DAYS}))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as error:
+            return respond(start_response, 400, error_body(str(error)))
+        except Exception:
+            return respond(start_response, 500, error_body("Deletion could not be confirmed."))
+
+
+def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
+    """Allowlist and normalize a self-reported sample without accepting identity or raw exports."""
+    require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "source", "defenses", "measurement"}, "Contribution")
+    if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1:
+        raise ValidationError("Unsupported contribution schema version.")
+    if value["consent"] is not True:
+        raise ValidationError("Explicit research consent is required.")
+    if value["consentVersion"] != "weight-research-v1":
+        raise ValidationError("Unsupported research consent version.")
+    town_hall = integer(value["townHall"], "Town Hall", 17, 19)
+    source = value["source"]
+    require_keys(source, {"schema", "parser", "catalog"}, "Source")
+    if any(not isinstance(source[key], str) or not VERSION_RE.fullmatch(source[key]) for key in ("schema", "parser", "catalog")):
+        raise ValidationError("Source versions must be short version identifiers.")
+    if source["schema"] != "coc-native-v1" or source["catalog"] != WEIGHT_CATALOG_SNAPSHOT or source["parser"] not in SUPPORTED_PARSER_VERSIONS:
+        raise ValidationError("Native export schema or catalog snapshot is not supported by this intake version.")
+    defenses = value["defenses"]
+    if not isinstance(defenses, list) or not 1 <= len(defenses) <= MAX_DEFENSE_ROWS:
+        raise ValidationError("Defense list must contain 1 to 200 normalized records.")
+    cleaned_defenses = []
+    seen = set()
+    copies_by_id: dict[int, int] = {}
+    total_count = 0
+    for item in defenses:
+        require_keys(item, {"buildingId", "level", "count", "upgrading"}, "Defense record")
+        building_id = integer(item["buildingId"], "Building ID", 1, 2_147_483_647)
+        if building_id not in ALLOWED_BUILDING_IDS:
+            raise ValidationError("Defense list includes an unsupported building ID.")
+        level = integer(item["level"], "Defense level", 0, 100)
+        count = integer(item["count"], "Defense count", 1, MAX_COUNT)
+        if not isinstance(item["upgrading"], bool):
+            raise ValidationError("Defense upgrade status must be boolean.")
+        if level == 0 and not item["upgrading"]:
+            raise ValidationError("Level zero requires an in-progress construction status.")
+        max_level = MAX_LEVEL_BY_TOWN_HALL[building_id][town_hall]
+        copy_limit = COPY_LIMIT_BY_TOWN_HALL[building_id][town_hall]
+        if copy_limit < 1 or level > max_level or (item["upgrading"] and level >= max_level):
+            raise ValidationError("Defense level or upgrade state is unavailable at this Town Hall in the pinned catalog.")
+        merge_candidate_level = {1000009: 21, 1000067: 7}.get(building_id)
+        if merge_candidate_level is not None and level != merge_candidate_level:
+            raise ValidationError("Merge inputs must be represented only at their verified candidate level.")
+        row_key = (building_id, level, item["upgrading"])
+        if row_key in seen:
+            raise ValidationError("Duplicate defense records are not allowed.")
+        seen.add(row_key)
+        total_count += count
+        if total_count > 10_000:
+            raise ValidationError("Total defense count exceeds the bounded import range.")
+        copies_by_id[building_id] = copies_by_id.get(building_id, 0) + count
+        if copies_by_id[building_id] > copy_limit:
+            raise ValidationError("Defense records exceed the verified per-building Town Hall copy limit.")
+        cleaned_defenses.append({"buildingId": building_id, "level": level, "count": count, "upgrading": item["upgrading"]})
+
+    measure = value["measurement"]
+    if not isinstance(measure, dict):
+        raise ValidationError("Measurement must be an object.")
+    mode = measure.get("mode")
+    expected = {"mode", "captureAt", "method", "visibleWeight"} if mode == "visible" else {"mode", "captureAt", "method", "storageValue"} if mode == "warStorage" else set()
+    if not expected:
+        raise ValidationError("Measurement mode must be visible or warStorage.")
+    require_keys(measure, expected, "Measurement")
+    captured_at = parse_timestamp(measure["captureAt"])
+    now = ensure_utc(now)
+    if captured_at < now - MAX_CAPTURE_AGE or captured_at > now + MAX_FUTURE_SKEW:
+        raise ValidationError("Measurement must be from the last 24 hours and cannot be in the future.")
+    method = measure["method"]
+    if method not in ("friendlyChallenge", "battleDayWar"):
+        raise ValidationError("Capture method must be a friendly challenge or battle-day war.")
+    if mode == "visible":
+        visible_weight = integer(measure["visibleWeight"], "Visible defensive weight", 1, MAX_VISIBLE_WEIGHT)
+    else:
+        storage_value = integer(measure["storageValue"], "War gold storage value", 1, MAX_VISIBLE_WEIGHT // 5)
+        visible_weight = storage_value * 5
+    cleaned_defenses.sort(key=lambda row: (row["buildingId"], row["level"], row["upgrading"], row["count"]))
+    return {
+        "schemaVersion": 1,
+        "consentVersion": value["consentVersion"],
+        "townHall": town_hall,
+        "source": dict(source),
+        "defenses": cleaned_defenses,
+        "measurement": {"visibleWeight": visible_weight, "captureAt": iso(captured_at), "method": method, "sourceMode": mode},
+        "evidenceStatus": "self-reported",
+    }
+
+
+def valid_origin(value: str) -> bool:
+    """Accept only a bare HTTPS origin suitable for exact same-origin comparison."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        host = parsed.hostname
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and bool(host) and (port is None or 1 <= port <= 65535) and not parsed.path and not parsed.query and not parsed.fragment and "?" not in value and "#" not in value and parsed.username is None and parsed.password is None
+
+
+def is_loopback(value: str) -> bool:
+    """Avoid treating every visitor behind a loopback proxy as one rate-limit client."""
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def read_body(environ: dict[str, Any]) -> bytes | int:
+    """Read a bounded fixed-length body and reject transfer encodings or truncation."""
+    if environ.get("HTTP_TRANSFER_ENCODING"):
+        return 400
+    try:
+        length = int(environ.get("CONTENT_LENGTH", ""))
+    except (TypeError, ValueError):
+        return 400
+    if length < 0:
+        return 400
+    if length > MAX_BODY_BYTES:
+        return 413
+    body = environ["wsgi.input"].read(length)
+    if len(body) != length:
+        return 400
+    return body
+
+
+def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON object keys at every nesting level."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValidationError("Duplicate JSON keys are not allowed.")
+        result[key] = value
+    return result
+
+
+def require_keys(value: Any, expected: set[str], label: str) -> None:
+    """Require an object to contain exactly the approved field names."""
+    if not isinstance(value, dict) or set(value) != expected:
+        raise ValidationError(f"{label} has missing or unsupported fields.")
+
+
+def integer(value: Any, label: str, minimum: int, maximum: int) -> int:
+    """Validate a strict JSON integer while rejecting booleans and coercions."""
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ValidationError(f"{label} must be a whole number from {minimum} to {maximum}.")
+    return value
+
+
+def parse_timestamp(value: Any) -> datetime:
+    """Parse a timezone-qualified ISO capture time for the 24-hour rule."""
+    if not isinstance(value, str):
+        raise ValidationError("Measurement time must be ISO 8601 text.")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ValidationError("Measurement time must be a valid ISO 8601 timestamp.") from error
+    if parsed.tzinfo is None:
+        raise ValidationError("Measurement time must include a timezone.")
+    return ensure_utc(parsed)
+
+
+def ensure_utc(value: datetime) -> datetime:
+    """Require timezone-aware input and normalize it to UTC."""
+    if value.tzinfo is None:
+        raise ValidationError("A timezone is required.")
+    return value.astimezone(timezone.utc)
+
+
+def iso(value: datetime) -> str:
+    """Format an aware timestamp as canonical UTC ISO text."""
+    return ensure_utc(value).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def canonical_json(value: Any) -> str:
+    """Serialize normalized records deterministically for hashing and storage."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def hmac_hex(secret: bytes, value: str) -> str:
+    """Derive an opaque stable keyed digest without persisting request credentials."""
+    return hmac.new(secret, value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def token(secret: bytes, value: str) -> str:
+    """Create an opaque URL-safe receipt or deletion bearer token."""
+    raw = hmac.new(secret, value.encode("utf-8"), hashlib.sha256).digest()[:24]
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def json_body(value: Any) -> bytes:
+    """Serialize a response object as compact UTF-8 JSON."""
+    return canonical_json(value).encode("utf-8")
+
+
+def error_body(message: str) -> bytes:
+    """Build a small safe JSON error response."""
+    return json_body({"error": message})
+
+
+def respond(start_response: Callable[..., Any], status: int, body: bytes, extra_headers: tuple[tuple[str, str], ...] = ()) -> list[bytes]:
+    """Send a no-store response with fixed security headers and known status text."""
+    phrases = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}
+    headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")]
+    if body:
+        headers += [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(body)))]
+    else:
+        headers.append(("Content-Length", "0"))
+    headers += list(extra_headers)
+    start_response(f"{status} {phrases[status]}", headers)
+    return [body]
+
+
+class QuietRequestHandler(WSGIRequestHandler):
+    """Keep the standard-library server from logging request paths or client addresses."""
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Suppress default request logging, which includes client addresses and paths."""
+        return
+
+
+def service_from_env() -> ResearchService:
+    """Build the endpoint from explicit environment configuration, disabled by default."""
+    enabled = os.environ.get("WEIGHT_RESEARCH_ENABLED", "0") == "1"
+    allowed_origin = os.environ.get("WEIGHT_RESEARCH_ALLOWED_ORIGIN", "")
+    secret_text = os.environ.get("WEIGHT_RESEARCH_TOKEN_SECRET", "")
+    if enabled and len(secret_text.encode("utf-8")) < 32:
+        raise RuntimeError("Enabled intake requires WEIGHT_RESEARCH_TOKEN_SECRET with at least 32 bytes.")
+    database = Path(os.environ.get("WEIGHT_RESEARCH_DB", "/var/lib/weight-research/research.sqlite3"))
+    tombstones = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONES", "/var/lib/weight-research-tombstones/tombstones.log"))
+    witness = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONE_WITNESS", "/var/lib/weight-research-control/ledger.sha256"))
+    return ResearchService(ResearchStore(database, tombstones, tombstone_witness_path=witness), allowed_origin=allowed_origin, token_secret=secret_text.encode("utf-8"), enabled=enabled, trusted_proxy_addr=os.environ.get("WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR") or None)
+
+
+def main() -> None:
+    """Run only a loopback listener or the bounded retention command when configured."""
+    if "--purge-expired" in sys.argv:
+        service = service_from_env()
+        if not service.store.database_path.exists():
+            raise SystemExit("No research store exists; retention maintenance has nothing to do.")
+        service.store.replay_tombstones()
+        print(f"Purged {service.store.purge_expired()} expired sanitized records.")
+        return
+    service = service_from_env()
+    if not service.enabled:
+        raise SystemExit("Weight research intake is disabled. Set WEIGHT_RESEARCH_ENABLED=1 only in an approved isolated environment.")
+    host = os.environ.get("WEIGHT_RESEARCH_BIND", "127.0.0.1")
+    if host not in ("127.0.0.1", "::1"):
+        raise SystemExit("This package only binds to loopback; network listener configuration requires a separately reviewed deployment change.")
+    service.store.replay_tombstones()
+    service.store.purge_expired()
+    with make_server(host, int(os.environ.get("WEIGHT_RESEARCH_PORT", "8767")), service, handler_class=QuietRequestHandler) as server:
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

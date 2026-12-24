@@ -38,6 +38,7 @@ import {
   getTrackedClanRepRoleSyncRuntime,
 } from "../src/services/TrackedClanRepRoleSyncService";
 import { notifyPlayerLinkChanged, onPlayerLinkChanged } from "../src/services/playerLinkChangeNotifier";
+import { FwaWeightAlertDeliveryService } from "../src/services/FwaWeightAlertDeliveryService";
 
 const GUILD_ID = "guild-1";
 const OTHER_GUILD_ID = "guild-2";
@@ -195,6 +196,27 @@ function seed(opts: {
     return opts.links.filter((l) => tags.includes(l.playerTag));
   });
   prismaMock.autoRoleRule.findMany.mockResolvedValue((opts.autoroleRuleRoleIds ?? []).map((id) => ({ discordRoleId: id })));
+}
+
+function makeWeightAlertDb(repRoleId: string | null) {
+  const deliveryRows: any[] = [];
+  const submittedAt = new Date("2026-01-01T00:00:00.000Z");
+  const db: any = {
+    fwaWeightAlertConfig: { findMany: vi.fn(async () => [{ clanTag: CLAN_A, thresholdDays: 1 }]) },
+    fwaClanCatalog: { findMany: vi.fn(async () => [{ clanTag: CLAN_A, name: "Alpha", weightSubmitDate: submittedAt }]) },
+    trackedClan: { findMany: vi.fn(async () => [{ tag: CLAN_A, name: "Alpha", leaderChannelId: "channel-1", repRoleId }]) },
+    fwaWeightAlertDelivery: {
+      findUnique: vi.fn(async () => null),
+      create: vi.fn(async ({ data }: any) => {
+        const row = { id: "delivery-1", ...data };
+        deliveryRows.push(row);
+        return row;
+      }),
+      updateMany: vi.fn(async () => ({ count: 1 })),
+    },
+    $transaction: vi.fn(async (callback: (tx: any) => Promise<unknown>) => callback(db)),
+  };
+  return { db, submittedAt, deliveryRows };
 }
 
 describe("TrackedClanRepRoleSyncService", () => {
@@ -1012,6 +1034,57 @@ describe("TrackedClanRepRoleSyncService", () => {
       expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" })).toMatchObject({
         ok: false,
         reason: "validation_read_failed",
+      });
+    });
+  });
+
+  describe("weight alert delivery with the real rep-role resolver", () => {
+    async function deliver(params: {
+      guildId?: string;
+      roleFlags?: RoleFlags;
+      roleMissing?: boolean;
+      throwValidationRead?: boolean;
+    }) {
+      seed({ bindings: [{ tag: CLAN_A, repRoleId: "rep-a" }], reps: [], links: [] });
+      if (params.throwValidationRead) {
+        prismaMock.trackedClan.findMany.mockRejectedValueOnce(new Error("validation database unavailable"));
+      }
+      const { db, submittedAt } = makeWeightAlertDb("rep-a");
+      const send = vi.fn(async () => ({ id: "alert-message" }));
+      const client = makeClient({ members: [], roles: params.roleMissing ? {} : { "rep-a": params.roleFlags ?? {} } });
+      const channel = {
+        guildId: params.guildId ?? GUILD_ID,
+        isTextBased: () => true,
+        permissionsFor: () => ({ has: () => false }),
+        send,
+      };
+      client.channels = { fetch: vi.fn(async () => channel) };
+      const result = await new FwaWeightAlertDeliveryService({ db, randomUUID: () => "claim-1" } as any)
+        .evaluateAndDeliver({ client, now: new Date(submittedAt.getTime() + 24 * 60 * 60 * 1000) });
+      return { result, send };
+    }
+
+    it("uses the real resolver and allows only the safe rep role in the outgoing payload", async () => {
+      const { result, send } = await deliver({});
+      expect(result.counts.sentCount).toBe(1);
+      expect(send).toHaveBeenCalledWith({
+        content: expect.stringContaining("<@&rep-a>"),
+        allowedMentions: { parse: [], roles: ["rep-a"] },
+      });
+    });
+
+    it.each([
+      ["destination guild mismatch", { guildId: OTHER_GUILD_ID }],
+      ["missing role", { roleFlags: undefined, roleMissing: true }],
+      ["privileged role", { roleFlags: { privileged: true } }],
+      ["unmentionable role", { roleFlags: { mentionable: false } }],
+      ["resolver validation read throws", { throwValidationRead: true }],
+    ] as const)("sends without a role ping for %s", async (_label, scenario) => {
+      const { result, send } = await deliver(scenario as any);
+      expect(result.counts.sentCount).toBe(1);
+      expect(send).toHaveBeenCalledWith({
+        content: expect.not.stringMatching(/<@&/),
+        allowedMentions: { parse: [], roles: [] },
       });
     });
   });
