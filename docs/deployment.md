@@ -29,6 +29,13 @@ preparing the candidate, starting a backup, or dispatching activation. Use the
 owner-operated manual release path for database migrations; the receiver's
 routine authorization key cannot activate them.
 
+A `dev` → `main` promotion pull request that carries such a change is labelled
+`manual-release-required` by the `Migration Release Flag` workflow, which
+compares it with the revision of the last successful `Deploy Production` run.
+The label is routing only: it does not show that a migration is safe to
+activate, and its absence does not show that an automatic release will succeed.
+The launcher's comparison with the running incumbent remains authoritative.
+
 - the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
   run refuses instead of releasing newer code;
 - the signing key is the receiver's routine key (policy version 2);
