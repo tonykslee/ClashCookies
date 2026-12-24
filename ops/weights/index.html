@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A transparent what-if calculator for verified Town Hall 19 defensive war-weight changes.">
+  <title>Defense Weight Lab · Dusk</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.mjs">
+</script>
+</head>
+<body>
+  <header class="topbar">
+<a class="brand" href="https://duskhq.xyz/" aria-label="Dusk home">
+<span class="brand-mark">D</span>
+<span>DUSK</span>
+<span class="brand-sub">WEIGHT LAB</span>
+</a>
+<a class="back-link" href="https://www.youtube.com/@TiloHQ">TiloHQ <span aria-hidden="true">↗</span>
+</a>
+</header>
+  <main class="shell">
+    <section class="hero" aria-labelledby="page-title">
+<div class="eyebrow">
+<span class="live-dot">
+</span> UNOFFICIAL FAN TOOL · DEFENSE WHAT-IF · TH19</div>
+<h1 id="page-title">See what a defense<br>
+<span>could add to your weight.</span>
+</h1>
+<p>Try verified new builds, upgrades, and the Firecracker Tower merge. Your scenario stays in this browser.</p>
+</section>
+    <section class="notice" aria-label="Important model limits">
+<strong>Estimated impact, not a game prediction.</strong>
+<span>Exact static StrengthWeight changes are shown separately from a provisional estimate anchored to your measured defensive war weight. TH19’s relationship is not calibrated or validated.</span>
+</section>
+    <form id="scenario-form" novalidate>
+      <section class="panel baseline-panel" aria-labelledby="baseline-title">
+<div class="step-heading">
+<span class="step">01</span>
+<div>
+<h2 id="baseline-title">Anchor your scenario</h2>
+<p>Use the current defensive war weight shown in game.</p>
+</div>
+</div>
+<label class="field-label" for="baseline">Measured defensive war weight <span>required</span>
+</label>
+<div class="input-wrap">
+<input id="baseline" name="baseline" type="number" min="1" step="1" inputmode="numeric" placeholder="e.g. 1,450,000" required>
+<span>weight</span>
+</div>
+<label class="field-label goal-label" for="goal">Optional goal <span>your number</span>
+</label>
+<div class="input-wrap">
+<input id="goal" name="goal" type="number" min="1" step="1" inputmode="numeric" placeholder="Set a target to see the gap">
+<span>weight</span>
+</div>
+</section>
+      <section class="panel inventory-panel" aria-labelledby="inventory-title">
+<div class="step-heading">
+<span class="step">02</span>
+<div>
+<h2 id="inventory-title">Declare starting defenses</h2>
+<p>Counts you enter are user-declared, not independently checked.</p>
+</div>
+</div>
+<div class="inventory-grid">
+        <label class="count-field">
+<span>Spiky Tower · level 1</span>
+<input name="spiky1" type="number" min="0" max="2" step="1" value="0" inputmode="numeric">
+</label>
+        <label class="count-field">
+<span>Spiky Tower · level 2</span>
+<input name="spiky2" type="number" min="0" max="2" step="1" value="0" inputmode="numeric">
+</label>
+        <label class="count-field">
+<span>Firecracker Tower · level 1</span>
+<input name="firecracker1" type="number" min="0" max="2" step="1" value="0" inputmode="numeric">
+</label>
+        <label class="count-field">
+<span>Firecracker Tower · level 2</span>
+<input name="firecracker2" type="number" min="0" max="2" step="1" value="0" inputmode="numeric">
+</label>
+        <label class="count-field">
+<span>Archer Tower · level 21</span>
+<input name="archer21" type="number" min="0" step="1" value="0" inputmode="numeric">
+</label>
+        <label class="count-field">
+<span>Scattershot · level 7</span>
+<input name="scattershot7" type="number" min="0" step="1" value="0" inputmode="numeric">
+</label>
+      </div>
+<p class="microcopy">A merge consumes one declared level 21 Archer Tower and one level 7 Scattershot per Firecracker Tower.</p>
+</section>
+      <section class="panel actions-panel" aria-labelledby="actions-title">
+<div class="step-heading action-heading">
+<span class="step">03</span>
+<div>
+<h2 id="actions-title">Build your what-if</h2>
+<p>Actions apply in order and cannot reuse the same defense.</p>
+</div>
+</div>
+<div id="actions" class="actions-list" aria-live="polite">
+</div>
+<button id="add-action" class="add-button" type="button">
+<span aria-hidden="true">＋</span> Add an action</button>
+<div class="action-help">Supported: build or upgrade Spiky Tower and Firecracker Tower, or merge max level inputs. Verified limits: 2 of each new tower at Town Hall 19.</div>
+</section>
+      <div class="form-actions">
+<button class="calculate-button" type="submit">Calculate scenario <span aria-hidden="true">→</span>
+</button>
+<button class="reset-button" type="reset">Clear scenario</button>
+</div>
+    </form>
+    <div id="message" class="message" role="status" aria-live="polite">
+</div>
+    <section id="results" class="results" aria-live="polite" hidden>
+      <div class="result-top">
+<div>
+<div class="eyebrow">YOUR SCENARIO</div>
+<h2>Weight impact</h2>
+</div>
+<span class="conditional-tag">CONDITIONAL ON YOUR INPUTS</span>
+</div>
+      <div class="result-grid">
+<article class="result-card static-card">
+<span class="result-label">Exact static StrengthWeight change</span>
+<strong id="static-delta">—</strong>
+<p>For the listed actions only</p>
+</article>
+<article class="result-card estimate-card">
+<span class="result-label">Provisional visible-weight range</span>
+<strong id="estimate-range">—</strong>
+<p>Anchored to your measured starting weight · rounded to ~1,000</p>
+</article>
+</div>
+      <div id="goal-gap" class="goal-gap" hidden>
+</div>
+<div class="breakdown">
+<h3>Action breakdown</h3>
+<ul id="breakdown-list">
+</ul>
+</div>
+      <p class="estimate-note">The 0.07–0.12 sensitivity range is illustrative only. It is not a calibrated confidence interval, guarantee, or validated TH19 conversion. Actual game weight can differ and is displayed in rounded increments.</p>
+    </section>
+    <section class="source-panel" aria-labelledby="source-title">
+<div class="source-icon" aria-hidden="true">i</div>
+<div>
+<h2 id="source-title">Sources &amp; limits</h2>
+<p>Static values originate from <a href="https://github.com/tonykslee/ClashCookies/blob/dev/ops/weights/weight-data.mjs">this small published fact extract</a>, sourced from <a href="https://github.com/ClashKingInc/clashy.py/blob/main/coc/static/static_data.json">ClashKing’s processed static data</a>. The input blob is <code>71ed75d6d186171c79a9d9061dbd32fdc4635bea</code>, captured in a Nov 23, 2026 snapshot whose full historical file is not publicly accessible. TH19 unlocks, count caps, and the merge recipe are verified against <a href="https://supercell.com/en/games/clashofclans/blog/release-notes/the-clash-of-titans-update-is-rolling-out/">Supercell’s Nov 16, 2026 release notes</a>. Other defenses are unavailable where source weights or feasibility evidence are incomplete. These values are not official game data and are not independently verified from Supercell’s CDN.</p>
+<p class="fan-notice">Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p>
+</div>
+</section>
+    <footer>
+<span>Made for careful what-ifs.</span>
+<span>
+<a href="https://duskhq.xyz/">Dusk</a>
+<span aria-hidden="true"> · </span>
+<a href="https://www.youtube.com/@TiloHQ">TiloHQ</a>
+</span>
+</footer>
+  </main>
+</body>
+</html>

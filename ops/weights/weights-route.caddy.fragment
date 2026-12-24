@@ -1,0 +1,26 @@
+# Inactive route handoff. Keep outside every live Caddy include path until the owner
+# explicitly approves activation. The complete site has a closed static file allowlist.
+weights.duskhq.xyz {
+	@weights_nonread not method GET HEAD
+	handle @weights_nonread {
+		respond "Method Not Allowed" 405
+	}
+
+	@weights_static path / /index.html /app.mjs /model.mjs /weight-data.mjs /styles.css
+	handle @weights_static {
+		root * /srv/dusk-weights/current
+		rewrite / /index.html
+		header {
+			Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+			X-Content-Type-Options nosniff
+			Referrer-Policy no-referrer
+			X-Frame-Options DENY
+			Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		}
+		file_server
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}
