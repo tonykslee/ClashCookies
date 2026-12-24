@@ -25,7 +25,7 @@ WEIGHT_EVIDENCE_DEDUPE_SECRET='replace-with-the-same-secret' \
   python3 evidence.py accept EVIDENCE_ID visible_weight_and_context
 ```
 
-The CLI is not an HTTP authentication mechanism. Run it only as the authorized owner/operator on the isolated host after private deployment and access controls are reviewed. Its default database and object paths are under `/var/lib/weight-research-private/`, outside the static site root. No evidence fixture in this repository is a real player screenshot.
+The CLI is not an HTTP authentication mechanism. Run it only as the authorized owner/operator on the isolated host after private deployment and access controls are reviewed. Its default database and object paths are under `/var/lib/weight-research-private/`, outside the static site root. `purge-expired` also removes unreferenced object files left if a process stopped between a database status commit and file deletion. No evidence fixture in this repository is a real player screenshot.
 
 ## Disposable verification
 

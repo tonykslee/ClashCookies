@@ -95,8 +95,8 @@ class EvidenceStore:
             raise ValueError("Evidence dedupe secret must contain at least 32 bytes.")
         for web_root in web_roots:
             root = Path(web_root).resolve()
-            if self.object_dir == root or root in self.object_dir.parents:
-                raise ValueError("Evidence object directory must be outside every served web root.")
+            if self.database == root or root in self.database.parents or self.object_dir == root or root in self.object_dir.parents:
+                raise ValueError("Evidence database and object directory must be outside every served web root.")
 
     def _connect(self) -> sqlite3.Connection:
         """Open a private evidence-only SQLite database with restrictive permissions."""
@@ -201,6 +201,8 @@ class EvidenceStore:
         """Accept or reject pending evidence; rejection removes bytes immediately."""
         if reason not in REVIEW_REASON_CODES:
             raise EvidenceError("Choose one approved staff review reason code.")
+        if (accept and reason != "visible_weight_and_context") or (not accept and reason == "visible_weight_and_context"):
+            raise EvidenceError("Evidence outcome and review reason do not match.")
         now = now or utc_now()
         connection = self._connect()
         object_path: Path | None = None
@@ -277,6 +279,22 @@ class EvidenceStore:
                 path.unlink(missing_ok=True)
         return len(rows)
 
+    def purge_orphan_objects(self) -> int:
+        """Remove private objects left behind if a process stopped after a status commit."""
+        if not self.object_dir.exists():
+            return 0
+        connection = self._connect()
+        try:
+            referenced = {row[0] for row in connection.execute("SELECT object_key FROM evidence WHERE object_key IS NOT NULL").fetchall()}
+        finally:
+            connection.close()
+        removed = 0
+        for path in self.object_dir.iterdir():
+            if path.is_file() and path.name not in referenced:
+                path.unlink(missing_ok=True)
+                removed += 1
+        return removed
+
     def _row(self, evidence_id: str) -> dict[str, Any] | None:
         """Load one evidence row without exposing its object path to callers."""
         connection = self._connect()
@@ -321,7 +339,9 @@ def cli() -> None:
     elif args.command == "withdraw":
         store.withdraw(args.evidence_id)
     else:
-        print(f"Deleted bytes for {store.purge_expired()} expired evidence records.")
+        expired = store.purge_expired()
+        orphaned = store.purge_orphan_objects()
+        print(f"Deleted bytes for {expired} expired evidence records and {orphaned} interrupted orphan files.")
 
 
 if __name__ == "__main__":

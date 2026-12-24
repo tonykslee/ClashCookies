@@ -87,6 +87,8 @@ class EvidenceTests(unittest.TestCase):
     def test_rejection_and_withdrawal_delete_private_bytes_immediately(self):
         rejected = self.store.submit(RECEIPT, image_bytes(), now=NOW)
         rejected_path = next(self.objects.iterdir())
+        with self.assertRaisesRegex(EvidenceError, "outcome and review reason"):
+            self.store.review(rejected, accept=True, reason="wrong_context", now=NOW)
         self.store.review(rejected, accept=False, reason="wrong_context", now=NOW)
         self.assertFalse(rejected_path.exists())
         self.assertEqual(self.store._row(rejected)["status"], "REJECTED")
@@ -108,6 +110,13 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.store._row(accepted)["status"], "EXPIRED")
         self.assertEqual(list(self.objects.iterdir()), [])
 
+    def test_retention_rehearsal_cleans_orphan_bytes_after_interrupted_review(self):
+        self.objects.mkdir(parents=True, mode=0o700)
+        orphan = self.objects / ("synthetic-orphan" + ".png")
+        orphan.write_bytes(b"synthetic bytes")
+        self.assertEqual(self.store.purge_orphan_objects(), 1)
+        self.assertFalse(orphan.exists())
+
     def test_invalid_receipt_bad_dimensions_and_web_root_are_rejected(self):
         with self.assertRaises(EvidenceError):
             self.store.submit("claimed-tag-not-a-receipt", image_bytes(), now=NOW)
@@ -116,6 +125,8 @@ class EvidenceTests(unittest.TestCase):
             sanitize_image(oversized_dimensions)
         with self.assertRaisesRegex(ValueError, "outside every served web root"):
             EvidenceStore(self.root / "served" / "evidence.db", self.root / "served" / "files", dedupe_secret=SECRET, web_roots=(self.web,))
+        with self.assertRaisesRegex(ValueError, "outside every served web root"):
+            EvidenceStore(self.root / "served" / "evidence.db", self.root / "private" / "files", dedupe_secret=SECRET, web_roots=(self.web,))
 
 
 if __name__ == "__main__":
