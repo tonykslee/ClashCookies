@@ -4,6 +4,7 @@ import io
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -28,6 +29,26 @@ def image_bytes(kind="PNG", metadata=False, size=(128, 128)):
         options["pnginfo"] = png
     image.save(stream, format=kind, **options)
     return stream.getvalue()
+
+
+def image_with_sensitive_metadata(kind):
+    """Build an image with synthetic EXIF/GPS, ICC, text, and trailing-byte markers."""
+    image = Image.new("RGB", (64, 48), (70, 40, 130))
+    exif = Image.Exif()
+    exif[0x010E] = "synthetic-private-description"
+    exif[0x8825] = {1: "N", 2: (1, 2, 3), 3: "W", 4: (4, 5, 6)}
+    stream = io.BytesIO()
+    options = {"exif": exif.tobytes(), "icc_profile": b"synthetic-private-icc-profile"}
+    if kind == "PNG":
+        png = PngImagePlugin.PngInfo()
+        png.add_text("Comment", "synthetic-private-text")
+        options["pnginfo"] = png
+    elif kind == "JPEG":
+        options["comment"] = b"synthetic-private-text"
+    else:
+        options["xmp"] = b"synthetic-private-text"
+    image.save(stream, format=kind, **options)
+    return stream.getvalue() + b"synthetic-private-trailing-bytes"
 
 
 class EvidenceTests(unittest.TestCase):
@@ -62,6 +83,22 @@ class EvidenceTests(unittest.TestCase):
         for invalid in (b"not an image", b"", b"x" * (5 * 1024 * 1024 + 1)):
             with self.subTest(length=len(invalid)), self.assertRaises(EvidenceError):
                 sanitize_image(invalid)
+
+    def test_all_formats_drop_exif_gps_icc_text_and_trailing_bytes(self):
+        for kind in ("PNG", "JPEG", "WEBP"):
+            with self.subTest(format=kind):
+                raw = image_with_sensitive_metadata(kind)
+                self.assertIn(b"synthetic-private-text", raw)
+                with Image.open(io.BytesIO(raw)) as source:
+                    self.assertTrue(source.getexif().get_ifd(0x8825), "fixture must include a real synthetic GPS IFD")
+                    self.assertEqual(source.info.get("icc_profile"), b"synthetic-private-icc-profile")
+                clean, _, _, _ = sanitize_image(raw)
+                for marker in (b"synthetic-private-description", b"synthetic-private-text", b"synthetic-private-icc-profile", b"synthetic-private-trailing-bytes"):
+                    self.assertNotIn(marker, clean)
+                with Image.open(io.BytesIO(clean)) as image:
+                    self.assertFalse(image.getexif(), "the output must not carry EXIF or GPS IFDs")
+                    self.assertNotIn("icc_profile", image.info)
+                    self.assertNotIn("Comment", image.info)
 
     def test_store_is_private_deduplicated_and_pending_until_staff_accepts(self):
         evidence_id = self.store.submit(RECEIPT, image_bytes(), now=NOW)
@@ -116,6 +153,84 @@ class EvidenceTests(unittest.TestCase):
         orphan.write_bytes(b"synthetic bytes")
         self.assertEqual(self.store.purge_orphan_objects(), 1)
         self.assertFalse(orphan.exists())
+
+    def test_submit_and_orphan_purge_serialize_before_private_file_publication(self):
+        import threading
+        import time
+
+        reached_publish = threading.Event()
+        allow_submit = threading.Event()
+        submitted = []
+        original_write = self.store._write_private_object
+        def pause_after_durable_file(path, content):
+            original_write(path, content)
+            reached_publish.set()
+            self.assertTrue(allow_submit.wait(timeout=3))
+        self.store._write_private_object = pause_after_durable_file
+        submitter = threading.Thread(target=lambda: submitted.append(self.store.submit(RECEIPT, image_bytes(), now=NOW)))
+        submitter.start()
+        self.assertTrue(reached_publish.wait(timeout=3))
+        purged = []
+        purger = threading.Thread(target=lambda: purged.append(self.store.purge_orphan_objects()))
+        purger.start()
+        time.sleep(0.05)
+        self.assertTrue(purger.is_alive(), "orphan purge must wait for the submission's durable write lock")
+        allow_submit.set()
+        submitter.join(timeout=3)
+        purger.join(timeout=3)
+        self.assertFalse(submitter.is_alive())
+        self.assertFalse(purger.is_alive())
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(self.store.read_pending(submitted[0])[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_capacity_limits_active_records_and_bytes(self):
+        import evidence
+
+        with patch.object(evidence, "MAX_ACTIVE_EVIDENCE_RECORDS", 1):
+            self.store.submit(RECEIPT, image_bytes(), now=NOW)
+            with self.assertRaisesRegex(EvidenceError, "capacity"):
+                self.store.submit("B" * 32, image_bytes("JPEG"), now=NOW)
+
+        clean, _, _, _ = sanitize_image(image_bytes("JPEG"))
+        with patch.object(evidence, "MAX_ACTIVE_EVIDENCE_BYTES", len(clean) - 1):
+            with self.assertRaisesRegex(EvidenceError, "capacity"):
+                self.store.submit("C" * 32, image_bytes("JPEG"), now=NOW)
+            self.assertEqual(len(list(self.objects.iterdir())), 1, "capacity rejection must not publish an additional object")
+
+    def test_rejection_reports_failure_until_crash_safe_cleanup_retry_finishes(self):
+        evidence_id = self.store.submit(RECEIPT, image_bytes(), now=NOW)
+        object_path = next(self.objects.iterdir())
+        real_unlink = Path.unlink
+        def fail_once(path, *args, **kwargs):
+            if path == object_path:
+                raise OSError("synthetic unlink interruption")
+            return real_unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", fail_once):
+            with self.assertRaisesRegex(OSError, "synthetic unlink interruption"):
+                self.store.review(evidence_id, accept=False, reason="wrong_context", now=NOW)
+        self.assertTrue(object_path.exists())
+        self.assertEqual(self.store._row(evidence_id)["status"], "DELETE_PENDING")
+        self.assertEqual(self.store.recover_pending_deletions(), 1)
+        self.assertFalse(object_path.exists())
+        self.assertEqual(self.store._row(evidence_id)["status"], "REJECTED")
+
+    def test_expired_or_missing_objects_cannot_be_read_or_accepted(self):
+        expired = self.store.submit(RECEIPT, image_bytes(), now=NOW)
+        with sqlite3.connect(self.root / "private" / "evidence.sqlite3") as db:
+            db.execute("UPDATE evidence SET expires_at = ? WHERE evidence_id = ?", ((NOW - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"), expired))
+        with self.assertRaisesRegex(EvidenceError, "expired"):
+            self.store.read_pending(expired)
+        with self.assertRaisesRegex(EvidenceError, "expired"):
+            self.store.review(expired, accept=True, reason="visible_weight_and_context", now=NOW)
+        self.assertEqual(self.store._row(expired)["status"], "EXPIRED")
+
+        missing = self.store.submit("B" * 32, image_bytes("JPEG"), now=NOW)
+        missing_row = self.store._row(missing)
+        (self.objects / missing_row["object_key"]).unlink()
+        with self.assertRaisesRegex(EvidenceError, "unavailable"):
+            self.store.read_pending(missing)
+        with self.assertRaisesRegex(EvidenceError, "unavailable"):
+            self.store.review(missing, accept=True, reason="visible_weight_and_context", now=NOW)
 
     def test_invalid_receipt_bad_dimensions_and_web_root_are_rejected(self):
         with self.assertRaises(EvidenceError):
