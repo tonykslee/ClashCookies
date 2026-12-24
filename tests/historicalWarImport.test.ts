@@ -8,6 +8,9 @@ const prismaMock = vi.hoisted(() => ({
   trackedClan: { findFirst: vi.fn(async () => null), findUnique: vi.fn(async () => null) },
 }));
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
+vi.mock("../src/services/war-events/warIdAllocator", () => ({
+  nextWarId: vi.fn(async (db: any) => 900 + db.tables.clanWarHistory.length),
+}));
 
 import { parseImportHistoricalWarsArgs } from "../src/scripts/importHistoricalWars";
 import { parseChocolateClashWarPage } from "../src/services/ChocolateClashWarPage";

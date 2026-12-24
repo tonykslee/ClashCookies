@@ -25,7 +25,7 @@ const prismaMock = vi.hoisted(() => {
       findMany: async ({ where }: any) => store.history.filter((row) => matchesSkip(row, where)),
       findUnique: async () => null,
       create: async ({ data }: any) => {
-        const row = { warId: data.warId ?? 100, prepStartTime: null, ...data };
+        const row = { prepStartTime: null, ...data, warId: data.warId ?? 100 };
         store.history.push(row);
         return { warId: row.warId };
       },
@@ -62,6 +62,9 @@ const prismaMock = vi.hoisted(() => {
   );
   return client;
 });
+vi.mock("../src/services/war-events/warIdAllocator", () => ({
+  nextWarId: vi.fn(async () => undefined),
+}));
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
 
 import axios from "axios";

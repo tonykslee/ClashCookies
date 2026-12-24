@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { parseCocApiTime } from "../utils/cocTime";
+import { nextWarId } from "./war-events/warIdAllocator";
 
 // A SKIP is a clan's nonparticipation in one canonical sync. Its only record is a
 // ClanWarHistory row for that clan at the sync time; CurrentWar is never changed (#2279).
@@ -282,7 +283,7 @@ export async function recordSkipSync(
         : null;
     const created = await tx.clanWarHistory.create({
       data: {
-        ...(reusableWarId !== null ? { warId: reusableWarId } : {}),
+        warId: reusableWarId ?? (await nextWarId(tx)),
         syncNumber: target.syncNumber,
         matchType: "SKIP",
         warStartTime: target.syncTime,
