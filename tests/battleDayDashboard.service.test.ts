@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DiscordAPIError, EmbedBuilder, type Client } from "discord.js";
 import { reconcileBattleDayDashboard, refreshBattleDayDashboard } from "../src/services/BattleDayDashboardService";
-import { changeDashboardClaim, readDashboardReminderOptIns } from "../src/services/SyncClaimEpochService";
+import { changeDashboardClaim, hasSyncPassedSinceDashboardOpened, readDashboardReminderOptIns } from "../src/services/SyncClaimEpochService";
 
 const db = vi.hoisted(() => ({
   $transaction: vi.fn(), $executeRaw: vi.fn(),
@@ -51,6 +51,9 @@ const active = () => ({
 function discord() {
   const old = { id: "active-message", edit: vi.fn().mockResolvedValue(undefined), pinned: true,
     unpin: vi.fn().mockResolvedValue(undefined),
+    react: vi.fn().mockResolvedValue(undefined),
+    reactions: { cache: new Map([["💤", { me: true }]]) },
+    components: [{ components: [{ customId: "fwa-dashboard-status" }] }],
     embeds: [new EmbedBuilder().setTitle("FWA Readiness").setDescription("80% similar").setColor(0x57f287).toJSON()],
   };
   const posted = { id: "new-message", channelId: "sync-channel", edit: vi.fn().mockResolvedValue(undefined),
@@ -235,12 +238,68 @@ describe("Battle Day readiness and claims", () => {
     db.trackedMessage.findUnique.mockResolvedValue({ ...active(), updatedAt: NOW });
     expect(await refreshBattleDayDashboard({ client, guildId: "guild-1", now: NOW })).toBe(true);
     expect(old.edit).toHaveBeenCalledWith({
-      embeds: [expect.any(EmbedBuilder)], components: [], allowedMentions: { parse: [] },
+      content: expect.stringContaining("React with 💤"),
+      embeds: [expect.any(EmbedBuilder)], components: [expect.anything()], allowedMentions: { parse: [] },
     });
+    expect(old.react).not.toHaveBeenCalled();
     expect(JSON.stringify(old.edit.mock.calls)).toContain("n/a (not match odds)");
     expect(channel.send).not.toHaveBeenCalled();
     db.trackedMessage.findMany.mockResolvedValue([]);
     expect(await refreshBattleDayDashboard({ client, guildId: "guild-1", now: NOW })).toBe(false);
     expect(old.edit).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens with a 💤 reaction, a status button and dashboard-owned availability", async () => {
+    const { client, channel, posted } = discord();
+    expect(await reconcileBattleDayDashboard(observation(client))).toBe(true);
+    expect(posted.react.mock.calls.map((call) => call[0])).toEqual(["rr:111", "💤"]);
+    const sent = channel.send.mock.calls[0][0];
+    expect(sent.content).toContain("💤");
+    expect(JSON.stringify(sent.components)).toContain("View Availability & Claims");
+    expect(db.trackedMessage.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ metadata: expect.objectContaining({ unavailableOnDashboard: true }) }),
+    }));
+  });
+
+  it("keeps the status button when the readiness renderer is unavailable", async () => {
+    const { client, channel } = discord();
+    readiness.mockRejectedValueOnce(new Error("projection unavailable"));
+    await reconcileBattleDayDashboard(observation(client));
+    expect(JSON.stringify(channel.send.mock.calls[0][0].components)).toContain("View Availability & Claims");
+  });
+
+  it("upgrades a live dashboard once with 💤 and the status button without claiming availability ownership", async () => {
+    const { client, old } = discord();
+    old.components = [];
+    old.reactions.cache.clear();
+    db.trackedMessage.findUnique.mockResolvedValue({ ...active(), updatedAt: NOW });
+    readiness.mockResolvedValue({ embeds: [EmbedBuilder.from(old.embeds[0])], components: [], metadata: {} });
+    expect(await refreshBattleDayDashboard({ client, guildId: "guild-1", now: NOW })).toBe(true);
+    expect(old.react).toHaveBeenCalledWith("💤");
+    expect(JSON.stringify(old.edit.mock.calls[0][0].components)).toContain("View Availability & Claims");
+    expect(db.trackedMessage.create).not.toHaveBeenCalled();
+    expect(db.trackedMessage.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it("warns only after a sync has passed since the dashboard opened", async () => {
+    const epoch = active().metadata;
+    db.syncCycle.findFirst.mockResolvedValue({ id: "cycle-7" });
+    db.scheduledSyncPost.findFirst.mockResolvedValue(null);
+    expect(await hasSyncPassedSinceDashboardOpened("guild-1", epoch, NOW)).toBe(false);
+    db.syncCycle.findFirst.mockResolvedValue({ id: "cycle-8" });
+    expect(await hasSyncPassedSinceDashboardOpened("guild-1", epoch, NOW)).toBe(true);
+    db.syncCycle.findFirst.mockResolvedValue({ id: "cycle-7" });
+    db.scheduledSyncPost.findFirst.mockResolvedValue({ id: "elapsed" });
+    expect(await hasSyncPassedSinceDashboardOpened("guild-1", epoch, NOW)).toBe(true);
+    expect(db.scheduledSyncPost.findFirst).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ guildId: "guild-1", syncTime: { gt: openedAt, lte: NOW } }),
+    }));
+  });
+
+  it("never records a 💤 reaction as a claim or history", async () => {
+    expect(await changeDashboardClaim({ guildId: "guild-1", channelId: "sync-channel", messageId: "active-message",
+      userId: "rep-2", emoji: { id: null, name: "💤" }, action: "ADD", observedAt: NOW })).toBe(false);
+    expect(db.trackedMessageClaim.createMany).not.toHaveBeenCalled();
+    expect(db.syncReactionHistory.create).not.toHaveBeenCalled();
   });
 });

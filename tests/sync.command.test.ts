@@ -12,6 +12,8 @@ import {
 } from "../src/services/SyncTimePostPublisherService";
 
 const prismaMock = vi.hoisted(() => ({
+  syncCycle: { findFirst: vi.fn() },
+  scheduledSyncPost: { findFirst: vi.fn() },
   trackedClan: {
     findMany: vi.fn(),
   },
@@ -71,7 +73,12 @@ vi.mock("../src/services/fwa/matchChecklistAutoPostService", () => ({
   fwaMatchChecklistAutoPostService: checklistAutoPostMock,
 }));
 
-import { buildSyncClaimLeadersPages, Post, handlePostModalSubmit } from "../src/commands/Post";
+import {
+  buildSyncClaimLeadersPages,
+  handleDashboardStatusButton,
+  Post,
+  handlePostModalSubmit,
+} from "../src/commands/Post";
 
 function makeSendableChannel(input: {
   id: string;
@@ -2942,5 +2949,188 @@ describe("/sync time post modal submit", () => {
     expect(payload.components[0].components[0].data.custom_id).toBe(
       "sync-leaders:v1:123456789012345678:0",
     );
+  });
+});
+
+describe("Battle Day dashboard availability and claims", () => {
+  const OPENED = "2026-06-15T02:00:00.000Z";
+  const legacyContent = (iso: string) => {
+    const epoch = Math.floor(Date.parse(iso) / 1000);
+    return `# Sync time :gem:\n\n<t:${epoch}:F> (<t:${epoch}:R>)`;
+  };
+  const sleepers = (ids: string[]) => makeStatusReaction({ id: null, name: "💤" }, ids);
+
+  function dashboardRow(unavailableOnDashboard: boolean) {
+    return {
+      id: "epoch-1", guildId: "guild-1", messageId: "dashboard-1", channelId: "channel-1",
+      status: "ACTIVE", featureType: "FWA_BATTLE_DAY_DASHBOARD", referenceId: "cycle-8",
+      metadata: {
+        openingCycleId: "cycle-8", openingSyncNumber: 8, openedAtIso: OPENED,
+        ...(unavailableOnDashboard ? { unavailableOnDashboard: true } : {}),
+        clans: [{ clanTag: "#PYPY", code: "RR", label: "Rocky Road", emojiInline: "<:rr:111>", emojiId: "111", emojiName: "rr" }],
+      },
+      claims: [{ userId: "admin-user", clanTag: "PYPY" }],
+    };
+  }
+
+  function setup(input: {
+    owned?: boolean;
+    dashboardSleepers?: string[] | "unreadable";
+    legacy?: { syncTimeIso: string; sleepers: string[] };
+    button?: { messageId?: string };
+  }) {
+    const row = dashboardRow(input.owned ?? true);
+    prismaMock.trackedMessage.findMany.mockImplementation(async (args: any) =>
+      !args?.where?.messageId || args.where.messageId === row.messageId ? [row] : []);
+    const legacy = input.legacy && {
+      id: "123456789012345678", channelId: "channel-1", author: { bot: true },
+      content: legacyContent(input.legacy.syncTimeIso),
+      reactions: { cache: new Map([["💤", sleepers(input.legacy.sleepers)]]) },
+    };
+    if (legacy) {
+      vi.spyOn(trackedMessageService, "resolveLatestActiveSyncPost").mockResolvedValue({
+        guildId: "guild-1", channelId: "channel-1", messageId: legacy.id, referenceId: null,
+        featureType: "SYNC_TIME_POST", status: "ACTIVE", expiresAt: null,
+      } as any);
+    }
+    const dashboardMessage = {
+      id: row.messageId,
+      reactions: {
+        cache: new Map(input.dashboardSleepers === "unreadable"
+          ? [["💤", { emoji: { id: null, name: "💤" }, users: { fetch: vi.fn().mockRejectedValue(new Error("x")) } }]]
+          : [["💤", sleepers(input.dashboardSleepers ?? [])]]),
+      },
+    };
+    const base = makeStatusInteraction({
+      group: "post", messageId: "", message: null,
+      membersById: { "admin-user": makeStatusMember({ admin: true }) },
+    });
+    base.guild.channels.fetch = vi.fn(async () => ({
+      isTextBased: () => true,
+      messages: {
+        fetch: vi.fn(async (arg: any) => (typeof arg === "string" ? legacy ?? null : dashboardMessage)),
+      },
+    })) as any;
+    return {
+      ...base,
+      customId: "fwa-dashboard-status",
+      channelId: "channel-1",
+      message: { id: input.button?.messageId ?? row.messageId },
+    };
+  }
+
+  const description = (interaction: any) =>
+    interaction.editReply.mock.calls[0]?.[0].embeds[0].toJSON().description as string;
+  const run = (interaction: any) => Post.run({} as any, interaction, {} as any);
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    prismaMock.trackedClan.findMany.mockResolvedValue([]);
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(null);
+    prismaMock.syncCycle.findFirst.mockResolvedValue({ id: "cycle-8" });
+    prismaMock.scheduledSyncPost.findFirst.mockResolvedValue(null);
+    vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
+    vi.spyOn(trackedMessageService, "resolveLatestActiveSyncPost").mockResolvedValue(null);
+    vi.spyOn(trackedMessageService, "fetchSyncTrackedMessageWithClaims").mockResolvedValue(null);
+    vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
+  });
+
+  it("reads dashboard reactions fresh from Discord, so a restart or a removed reaction is reflected", async () => {
+    const interaction = setup({ dashboardSleepers: [] });
+    const fetch = vi.fn(async () => ({ reactions: { cache: new Map([["💤", sleepers([])]]) } }));
+    interaction.guild.channels.fetch = vi.fn(async () => ({ isTextBased: () => true, messages: { fetch } })) as any;
+    await run(interaction);
+    expect(fetch).toHaveBeenCalledWith({ message: "dashboard-1", force: true });
+    expect(description(interaction)).toContain("Unavailable (💤): **0**");
+  });
+
+  it("reads 💤 from the dashboard alone once the dashboard owns it", async () => {
+    const interaction = setup({
+      dashboardSleepers: ["sleepy"],
+      legacy: { syncTimeIso: "2026-06-16T02:00:00.000Z", sleepers: ["legacy-only"] },
+    });
+    await run(interaction);
+    expect(description(interaction)).toContain("Unavailable (💤): **1**");
+    expect(description(interaction)).toContain("<@sleepy>");
+    expect(description(interaction)).not.toContain("legacy-only");
+  });
+
+  it("merges the current sync post once per user for a dashboard opened before the change", async () => {
+    const interaction = setup({
+      owned: false, dashboardSleepers: ["both"],
+      legacy: { syncTimeIso: "2026-06-16T02:00:00.000Z", sleepers: ["both", "legacy-only"] },
+    });
+    await run(interaction);
+    expect(description(interaction)).toContain("Unavailable (💤): **2**");
+  });
+
+  it("ignores 💤 from a sync post for an earlier sync", async () => {
+    const interaction = setup({
+      owned: false, legacy: { syncTimeIso: "2026-06-14T02:00:00.000Z", sleepers: ["stale-user"] },
+    });
+    await run(interaction);
+    expect(description(interaction)).toContain("Unavailable (💤): **0**");
+  });
+
+  it("says unavailable is unknown when reactions cannot be read", async () => {
+    const interaction = setup({ dashboardSleepers: "unreadable" });
+    await run(interaction);
+    expect(description(interaction)).toContain("Unavailable (💤): **unknown**");
+  });
+
+  it("labels claims as previous-cycle once a sync has passed", async () => {
+    prismaMock.syncCycle.findFirst.mockResolvedValue({ id: "cycle-9" });
+    const interaction = setup({ dashboardSleepers: ["sleepy"] });
+    await run(interaction);
+    expect(description(interaction)).toContain("not confirmed availability for the next spin");
+    expect(description(interaction)).toContain("Previous-cycle claims: **1/1**");
+    expect(description(interaction)).not.toContain("Claimed: **");
+    expect(description(interaction)).not.toContain("<t:");
+  });
+
+  it("shows the button presser the same embed as the command, privately", async () => {
+    const command = setup({ dashboardSleepers: ["sleepy"] });
+    await run(command);
+    const button = setup({ dashboardSleepers: ["sleepy"] });
+    await handleDashboardStatusButton(button as any);
+    expect(button.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(description(button)).toBe(description(command));
+    expect(description(button)).not.toContain("<t:");
+    expect(description(button)).not.toContain("discord.com/channels");
+    expect(CommandPermissionService.prototype.canUseAnyTarget)
+      .toHaveBeenCalledWith(["sync:post:status", "sync"], button);
+  });
+
+  it("lets a role granted on /sync use the button, as it can the command", async () => {
+    vi.mocked(CommandPermissionService.prototype.canUseAnyTarget).mockRestore();
+    vi.spyOn(SettingsService.prototype, "get").mockImplementation(async (key: string) =>
+      key.endsWith("command_roles_additions:sync") ? "333333333333333333" : null);
+    const interaction = {
+      ...setup({}),
+      memberPermissions: { has: () => false },
+      member: { roles: ["333333333333333333"] },
+    };
+    await handleDashboardStatusButton(interaction as any);
+    expect(description(interaction)).toContain("active Battle Day dashboard");
+  });
+
+  it("refuses the button without the /sync post status permission", async () => {
+    vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(false);
+    const interaction = setup({});
+    await handleDashboardStatusButton(interaction as any);
+    expect(interaction.editReply).toHaveBeenCalledWith("You do not have permission to view sync claim status.");
+    expect(prismaMock.trackedMessage.findMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses a button on an archived or foreign message without falling back to the sync post", async () => {
+    const interaction = setup({
+      button: { messageId: "old-dashboard" },
+      legacy: { syncTimeIso: "2026-06-16T02:00:00.000Z", sleepers: ["x"] },
+    });
+    await handleDashboardStatusButton(interaction as any);
+    expect(interaction.editReply).toHaveBeenCalledWith(
+      "This dashboard is no longer current. Use the button on the newest Battle Day dashboard.",
+    );
+    expect(trackedMessageService.resolveLatestActiveSyncPost).not.toHaveBeenCalled();
   });
 });

@@ -8821,7 +8821,8 @@
             "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
             "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
             "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-            "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
+            "React 💤 on the dashboard if you are unavailable for the next spin.",
+            "`/sync post status`, and the dashboard's `View Availability & Claims` button, privately show claims, unavailable users and leader eligibility. Both use the same permission. After a sync passes, older claims are labelled previous-cycle. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
             "`sync time` is admin-only by default."
           ],
           "audienceLabel": "FWA Leader",
@@ -8879,7 +8880,8 @@
             "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
             "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
             "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-            "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
+            "React 💤 on the dashboard if you are unavailable for the next spin.",
+            "`/sync post status`, and the dashboard's `View Availability & Claims` button, privately show claims, unavailable users and leader eligibility. Both use the same permission. After a sync passes, older claims are labelled previous-cycle. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
             "`sync time` is admin-only by default."
           ],
           "audienceLabel": "FWA Leader",
@@ -8937,7 +8939,8 @@
             "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
             "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
             "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-            "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
+            "React 💤 on the dashboard if you are unavailable for the next spin.",
+            "`/sync post status`, and the dashboard's `View Availability & Claims` button, privately show claims, unavailable users and leader eligibility. Both use the same permission. After a sync passes, older claims are labelled previous-cycle. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
             "`sync time` is admin-only by default."
           ],
           "audienceLabel": "FWA Leader",
@@ -8983,7 +8986,8 @@
             "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
             "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
             "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-            "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
+            "React 💤 on the dashboard if you are unavailable for the next spin.",
+            "`/sync post status`, and the dashboard's `View Availability & Claims` button, privately show claims, unavailable users and leader eligibility. Both use the same permission. After a sync passes, older claims are labelled previous-cycle. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
             "`sync time` is admin-only by default."
           ],
           "audienceLabel": "FWA Leader",
@@ -9036,7 +9040,8 @@
             "Retrospective metrics are persisted historical facts. Coverage is shown for partial data; `—` means historical data is unavailable or incomplete rather than zero.",
             "The retrospective is DB-first, mirror-safe, and does not claim coverage for periods before the historical snapshot/war evidence was introduced.",
             "`/sync spin status` shows the compact tracked Sync Spin Status for the stored active sync post, or a provided message ID. Its persistent `My Leader Accounts` button is available to any guild member and returns an ephemeral, viewer-specific list of linked persisted Leader/Co-Leader accounts for every clan in that sync; it uses no live CoC request.",
-            "`/sync post status` shows dashboard claims and leader eligibility privately. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
+            "React 💤 on the dashboard if you are unavailable for the next spin.",
+            "`/sync post status`, and the dashboard's `View Availability & Claims` button, privately show claims, unavailable users and leader eligibility. Both use the same permission. After a sync passes, older claims are labelled previous-cycle. The owner-only `Leaders` toggle uses persisted roster and link data, not live CoC requests.",
             "`sync time` is admin-only by default."
           ],
           "audienceLabel": "FWA Leader",

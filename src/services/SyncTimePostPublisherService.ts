@@ -1,3 +1,4 @@
+import { DASHBOARD_UNAVAILABLE_EMOJI, hasActiveDashboard } from "./SyncClaimEpochService";
 import { type Guild, type MessageMentionOptions } from "discord.js";
 import { findSyncBadgeEmojiForClan } from "../helper/syncBadgeEmoji";
 import { formatError } from "../helper/formatError";
@@ -21,7 +22,6 @@ import {
 
 const CUSTOM_EMOJI_PATTERN = /^<(a?):([A-Za-z0-9_]+):(\d+)>$/;
 const SHORTCODE_EMOJI_PATTERN = /^:([A-Za-z0-9_]+):$/;
-const SYNC_UNAVAILABLE_EMOJI = "\u{1F4A4}";
 const SEND_MESSAGES_PERMISSION = BigInt(1 << 11);
 const MENTION_EVERYONE_PERMISSION = BigInt(1 << 17);
 
@@ -545,13 +545,20 @@ export class SyncTimePostPublisherService {
     const badgeReactionCount = 0;
     const badgeReactionsSucceeded = 0;
 
-    let unavailableSucceeded = false;
+    // An active dashboard owns 💤; this reaction is only the fallback when there is none.
+    const dashboardOwnsUnavailable = await hasActiveDashboard(guild.id).catch((err) => {
+      console.warn(`[sync-time-announcement] dashboard_lookup_failed guild_id=${guild.id} error=${formatError(err)}`);
+      return false;
+    });
+    let unavailableSucceeded = dashboardOwnsUnavailable;
     try {
-      await message.react(SYNC_UNAVAILABLE_EMOJI);
-      unavailableSucceeded = true;
+      if (!dashboardOwnsUnavailable) {
+        await message.react(DASHBOARD_UNAVAILABLE_EMOJI);
+        unavailableSucceeded = true;
+      }
     } catch (err) {
       console.error(
-        `[sync-time-announcement] react_failed guild_id=${guild.id} channel_id=${message.channelId} message_id=${message.id} emoji=${SYNC_UNAVAILABLE_EMOJI} created_by_user_id=${input.createdByUserId} sync_epoch=${syncEpochSeconds} error=${formatError(err)}`,
+        `[sync-time-announcement] react_failed guild_id=${guild.id} channel_id=${message.channelId} message_id=${message.id} emoji=${DASHBOARD_UNAVAILABLE_EMOJI} created_by_user_id=${input.createdByUserId} sync_epoch=${syncEpochSeconds} error=${formatError(err)}`,
       );
     }
 
