@@ -91,7 +91,7 @@ CwlSeasonDraft / CwlSeasonDraftClan
     ->
 private `/roster season` panel
 
-The draft owns only planning state for one guild and month: settings, preset snapshot, clan types, seed targets and decisions. It writes no registry, roster or signup data, and its preset snapshot is never the settings authority for an existing roster.
+The draft owns only planning state for one guild and month: settings, preset snapshot, clan types, seed targets, decisions, each clan's own roster and signup roles (carried to later drafts) and one-month overrides. It writes no registry, roster or signup data, and its preset snapshot is never the settings authority for an existing roster.
 
 CWL alliance activity reporting:
 

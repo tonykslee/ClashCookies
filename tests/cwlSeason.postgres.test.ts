@@ -308,6 +308,226 @@ describe.skipIf(!databaseUrl)("CWL season draft on PostgreSQL", () => {
   });
 });
 
+describe.skipIf(!databaseUrl)("CWL season editing on PostgreSQL", () => {
+  beforeEach(async () => {
+    await resetDisposableDatabase(
+      database,
+      databaseUrl!,
+      ["CwlSeasonDraft", "CwlSeasonDraftClan", "CwlTrackedClan", "Roster", "PlayerLink", "BotSetting"],
+      "cwl_season_test",
+    );
+    live = {
+      [CHAMP]: { name: "Alpha", leagueName: "Champion League III" },
+      [MASTER_A]: { name: "Bravo", leagueName: "Master League I" },
+      [MASTER_B]: { name: "Charlie", leagueName: "Master League I" },
+      [CRYSTAL]: { name: "Delta", leagueName: "Crystal League I" },
+      [UNREADABLE]: { name: "Echo", leagueName: "Master League II" },
+    };
+    await seedRegistry();
+  });
+
+  const APRIL_23 = new Date("2030-04-23T00:00:00Z");
+
+  async function draft(now: Date = NOW) {
+    const panel = await service(now);
+    const opened = await panel.open({ guildId: GUILD, userId: ADMIN });
+    const change = async (next: any) =>
+      (await panel.apply({ guildId: GUILD, draftId: opened.draftId, userId: ADMIN, change: next })).view;
+    return { panel, opened, change };
+  }
+
+  const rosterFor = (view: { rosters: Array<{ clanTag: string; settings: any }> }, tag: string) =>
+    view.rosters.find((roster) => roster.clanTag === tag)!.settings;
+  const M1_LAZY = { kind: "preset", league: "M1", clanType: "LAZY" } as const;
+
+  it("applies a preset edit to its league and type and carries it to the next season", async () => {
+    await seedRoster(MASTER_A, "Masters 1 [A] | Bravo | 2030-03", { maxMembers: 40, minTownhall: 18 });
+    const before = await protectedState();
+    const { change } = await draft();
+
+    const view = await change({
+      kind: "setRules",
+      scope: M1_LAZY,
+      rules: { maxMembers: "45", minTownhall: "", maxAccountsPerUser: "2" },
+    });
+
+    for (const tag of [MASTER_A, MASTER_B]) {
+      expect(rosterFor(view, tag)).toMatchObject({ maxMembers: 45, minTownhall: null, maxAccountsPerUser: 2 });
+    }
+    expect(rosterFor(view, CHAMP)).toMatchObject({ maxMembers: null, maxAccountsPerUser: null });
+    // Published rosters are never rewritten by a preset.
+    expect(await protectedState()).toEqual(before);
+    const next = (await draft(APRIL_23)).opened;
+    expect(rosterFor(next, MASTER_B)).toMatchObject({ maxMembers: 45, minTownhall: null, maxAccountsPerUser: 2 });
+  });
+
+  it("changes only the overridden clan for this month, and can reset it", async () => {
+    const { change } = await draft();
+    await change({ kind: "setRules", scope: M1_LAZY, rules: { maxMembers: "45", minTownhall: "18" } });
+    const scope = { kind: "clan", clanTag: MASTER_A } as const;
+
+    // An unchanged prefilled value keeps following the preset; a blank one removes the limit.
+    const view = await change({ kind: "setRules", scope, rules: { maxMembers: "45", minTownhall: "" } });
+    await change({ kind: "setRules", scope: M1_LAZY, rules: { maxMembers: "50" } });
+    const after = await change({ kind: "setClanType", clanTag: MASTER_A, clanType: "LAZY" });
+
+    expect(rosterFor(view, MASTER_B)).toMatchObject({ maxMembers: 45, minTownhall: 18 });
+    expect(rosterFor(after, MASTER_A)).toMatchObject({ maxMembers: 50, minTownhall: null });
+    expect(byTag(after.clans, MASTER_A).overrides).toEqual({ minTownhall: null });
+    const next = (await draft(APRIL_23)).opened;
+    expect(rosterFor(next, MASTER_A)).toMatchObject({ maxMembers: 50, minTownhall: 18 });
+
+    const reset = await change({ kind: "clearOverrides", clanTag: MASTER_A });
+    expect(rosterFor(reset, MASTER_A)).toMatchObject({ maxMembers: 50, minTownhall: 18 });
+  });
+
+  it("moves one clan to another preset without changing its league title", async () => {
+    const { change } = await draft();
+    await change({ kind: "setRules", scope: { kind: "preset", league: "M2", clanType: "NORMAL" }, rules: { maxMembers: "15" } });
+
+    const view = await change({ kind: "setPresetSource", clanTag: MASTER_A, source: { league: "M2", clanType: "NORMAL" } });
+
+    expect(rosterFor(view, MASTER_A).maxMembers).toBe(15);
+    expect(rosterFor(view, MASTER_B).maxMembers).toBeNull();
+    expect(view.rosters.find((roster) => roster.clanTag === MASTER_A)!.title).toBe("Masters 1 [A] | Bravo | 2030-04");
+    const back = await change({ kind: "setPresetSource", clanTag: MASTER_A, source: null });
+    expect(rosterFor(back, MASTER_A).maxMembers).toBeNull();
+  });
+
+  it("refuses rules that cannot be read or contradict each other, keeping what was saved", async () => {
+    const { panel, opened, change } = await draft();
+    await change({ kind: "setRules", scope: M1_LAZY, rules: { minimumWeight: "170k" } });
+    const refuse = (rules: any, scope: any = M1_LAZY) => expect(change({ kind: "setRules", scope, rules })).rejects;
+
+    await refuse({ maxMembers: "lots" }).toThrow("Max members must be a whole number");
+    await refuse({ maximumWeight: "160,000" }).toThrow("minimum signup weight cannot be greater");
+    await refuse({ maximumWeight: "160000" }, { kind: "clan", clanTag: MASTER_A }).toThrow("cannot be greater");
+
+    const saved = await panel.view({ guildId: GUILD, draftId: opened.draftId });
+    expect(rosterFor(saved, MASTER_A)).toMatchObject({ minimumWeight: 170000, maximumWeight: null, maxMembers: null });
+  });
+
+  it("skips a clan for one month without retiring it", async () => {
+    const { change } = await draft();
+    const view = await change({ kind: "setDecision", clanTag: MASTER_A, decision: "SKIP" });
+
+    expect(view.rosters.map((roster) => roster.clanTag)).not.toContain(MASTER_A);
+    expect(byTag(view.clans, MASTER_A).effectiveDecision).toBe("SKIP");
+    expect(byTag((await draft(APRIL_23)).opened.clans, MASTER_A).effectiveDecision).toBe("CARRY");
+  });
+
+  it("keeps each clan's own roster roles over the preset, unless the organiser changes them", async () => {
+    const roles = (roster: string | null, required: string | null) => ({ rosterRoleId: roster, requiredSignupRoleId: required });
+    await seedRoster(MASTER_A, "Masters 1 [A] | Bravo | 2030-03", roles("role-bravo", "need-bravo"));
+    await seedRoster(MASTER_B, "Masters 1 [B] | Charlie | 2030-03", roles("role-charlie", null));
+    const { opened, change } = await draft();
+
+    expect(rosterFor(opened, MASTER_A)).toMatchObject(roles("role-bravo", "need-bravo"));
+    expect(rosterFor(opened, MASTER_B)).toMatchObject(roles("role-charlie", null));
+
+    const presetEdited = await change({
+      kind: "setRules",
+      scope: M1_LAZY,
+      rules: { rosterRoleId: "role-preset", requiredSignupRoleId: "need-preset" },
+    });
+    expect(rosterFor(presetEdited, MASTER_A)).toMatchObject(roles("role-bravo", "need-bravo"));
+    expect(rosterFor(presetEdited, MASTER_B)).toMatchObject(roles("role-charlie", null));
+
+    const view = await change({
+      kind: "setRules",
+      scope: { kind: "clan", clanTag: MASTER_A },
+      rules: { rosterRoleId: "role-new" },
+    });
+    expect(rosterFor(view, MASTER_A)).toMatchObject(roles("role-new", "need-bravo"));
+    await change({ kind: "clearOverrides", clanTag: MASTER_A });
+
+    // The role stays with the clan in the next draft, even with last month's rosters gone.
+    await database.roster.deleteMany();
+    const next = (await draft(APRIL_23)).opened;
+    expect(rosterFor(next, MASTER_A)).toMatchObject(roles("role-new", "need-bravo"));
+    expect(rosterFor(next, MASTER_B)).toMatchObject(roles("role-charlie", null));
+  });
+
+  it("takes a role from a roster made after the earlier draft", async () => {
+    await seedRoster(MASTER_A, "Masters 1 | Bravo | 2030-03", { rosterRoleId: "role-old" });
+    await draft();
+    await seedRoster(MASTER_A, "Masters 1 | Bravo | 2030-04", { rosterRoleId: "role-manual", createdAt: new Date(Date.now() + 60_000) });
+
+    expect(rosterFor((await draft(APRIL_23)).opened, MASTER_A).rosterRoleId).toBe("role-manual");
+  });
+
+  it("takes the first draft's closing time, visitor opening, timezone and channel from last month", async () => {
+    for (const [index, tag] of [MASTER_A, MASTER_B].entries()) {
+      await seedRoster(tag, `Masters 1 | ${index} | 2030-03`, {
+        timezone: "America/New_York",
+        displayTimezone: "America/New_York",
+        // 1 March 18:30 in New York.
+        endsAt: new Date("2030-03-01T23:30:00Z"),
+        visitorSignupOpensAt: new Date("2030-02-28T23:30:00Z"),
+        postedChannelId: "channel-cwl",
+      });
+    }
+    await seedRoster(CHAMP, "Champions 3 | Alpha | 2030-03", { endsAt: new Date("2030-03-02T12:00:00Z") });
+
+    const { opened } = await draft();
+
+    expect(opened.settings).toMatchObject({
+      timezone: "America/New_York",
+      closeDay: 1,
+      closeTime: "18:30",
+      visitorSignupLeadMinutes: 1440,
+      channelId: "channel-cwl",
+    });
+    // 18:30 New York in April is UTC-4.
+    expect(opened.rosters[0].closesAt.toISOString()).toBe("2030-04-01T22:30:00.000Z");
+    expect(rosterFor(opened, MASTER_A)).toMatchObject({ timezone: "America/New_York", visitorSignupLeadMinutes: 1440 });
+    // This roster closed without a visitor window, and keeps none.
+    expect(rosterFor(opened, CHAMP)).toMatchObject({ timezone: "UTC", visitorSignupLeadMinutes: null });
+  });
+
+  it("edits the season settings and thresholds and carries them to the next season", async () => {
+    const { panel, opened, change } = await draft();
+    await change({ kind: "setNewSeeds", normal: NEW_NORMAL, lazy: "" });
+    live[NEW_NORMAL] = { name: "Nova", leagueName: "Unranked" };
+
+    const view = await change({
+      kind: "setSettings",
+      values: {
+        publishDay: "22", openTime: "9:00", closeDay: "2", closeTime: "20:15",
+        visitorHours: "12", timezone: "EST", channelId: "channel-new",
+        thresholds: { CH2: "186k", CH3: "181,000" },
+      },
+    });
+
+    expect(view.settings).toMatchObject({
+      publishDay: 22, openTime: "09:00", closeDay: 2, closeTime: "20:15",
+      visitorSignupLeadMinutes: 720, timezone: "America/New_York", channelId: "channel-new",
+      seedThresholds: {
+        CH1: { weight: 188000, status: "experimental" },
+        CH2: { weight: 186000, status: "required" },
+        CH3: { weight: 181000, status: "provisional" },
+      },
+    });
+    expect(view.rosters[0].opensAt.toISOString()).toBe("2030-03-22T13:00:00.000Z");
+    expect(view.rosters[0].closesAt.toISOString()).toBe("2030-04-03T00:15:00.000Z");
+    expect(rosterFor(view, MASTER_A)).toMatchObject({ timezone: "America/New_York", visitorSignupLeadMinutes: 720 });
+    const preview = await panel.preview({ guildId: GUILD, draftId: opened.draftId });
+    expect(preview.pool.map((line) => line.threshold.weight)).toEqual([186000]);
+
+    const refuse = (values: any) => expect(change({ kind: "setSettings", values })).rejects;
+    await refuse({ closeDay: "31" }).toThrow("between 1 and 28");
+    await refuse({ closeTime: "25:00" }).toThrow("HH:MM");
+    await refuse({ timezone: "Mars/Base" }).toThrow("timezone");
+    await refuse({ thresholds: { CH2: "" } }).toThrow("Champions 2 threshold");
+
+    const next = (await draft(APRIL_23)).opened;
+    expect(next.settings).toEqual(view.settings);
+    expect(next.rosters.find((roster) => roster.clanTag === MASTER_A)!.closesAt.toISOString()).toBe(
+      "2030-05-03T00:15:00.000Z",
+    );
+  });
+});
+
 /** A Discord interaction as the panel sees it; every payload it sends is kept in order. */
 function interaction(input: {
   customId?: string;
@@ -350,6 +570,7 @@ const cocService = { getClan: async (tag: string) => {
 const controlsOf = (payload: any): any[] => (payload.components ?? []).flatMap((row: any) => row.components);
 const control = (payload: any, label: string) => controlsOf(payload).find((entry) => entry.label === label);
 const screen = (payload: any) => payload.embeds[0].description as string;
+const inputsOf = (modal: any): any[] => modal.components.flatMap((row: any) => row.components);
 
 describe.skipIf(!databaseUrl)("/roster season panel on PostgreSQL", () => {
   beforeEach(async () => {
@@ -431,6 +652,87 @@ describe.skipIf(!databaseUrl)("/roster season panel on PostgreSQL", () => {
 
     const march = await press(control(await press(control(preview, "Back to clans").custom_id), "Draft 2030-03").custom_id);
     expect(march.embeds[0].title).toContain("2030-03");
+  });
+
+  it("edits season settings, thresholds and channel from the panel", async () => {
+    await database.cwlTrackedClan.create({ data: { season: "2030-03", tag: CHAMP } });
+    const opened = await openPanel();
+    const settings = await press(control(opened, "Season settings").custom_id);
+    expect(screen(settings)).toContain("182,000+ (provisional)");
+    expect(screen(settings)).toContain("188,000+ (experimental)");
+
+    const dates = await press(control(settings, "Dates & times").custom_id);
+    expect(inputsOf(dates).map((entry) => entry.value ?? "")).toEqual(["23", "08:00", "1", "08:00", ""]);
+    const saved = await press(dates.custom_id, {
+      kind: "modal",
+      fields: { publishDay: "23", openTime: "08:00", closeDay: "2", closeTime: "19:00", visitorHours: "24" },
+    });
+    expect(screen(saved)).toContain("day 2 at 19:00");
+
+    const thresholds = await press(control(saved, "Seed thresholds").custom_id);
+    const raised = await press(thresholds.custom_id, {
+      kind: "modal",
+      fields: { CH1: "188000", CH2: "186000", CH3: "182000" },
+    });
+    expect(screen(raised)).toContain("186,000+ (required)");
+
+    const channel = controlsOf(raised).find((entry) => entry.placeholder === "Signup channel");
+    const moved = await press(channel.custom_id, { kind: "select", values: ["channel-new"] });
+    expect(screen(moved)).toContain("<#channel-new>");
+
+    const bad = await press((await press(control(moved, "Timezone").custom_id)).custom_id, {
+      kind: "modal",
+      fields: { timezone: "Mars/Base" },
+    });
+    expect(bad.content).toContain("Unknown timezone");
+  });
+
+  it("edits a preset and then overrides one clan from the panel", async () => {
+    await database.cwlTrackedClan.create({ data: { season: "2030-03", tag: CHAMP } });
+    const opened = await openPanel();
+
+    const list = await press(control(opened, "Rules presets").custom_id);
+    const preset = await press(controlsOf(list)[0].custom_id, { kind: "select", values: ["CH3.LAZY"] });
+    const limits = await press(control(preset, "Limits").custom_id);
+    expect(inputsOf(limits)).toHaveLength(5);
+    const limited = await press(limits.custom_id, {
+      kind: "modal",
+      fields: { maxMembers: "30", maxAccountsPerUser: "", minTownhall: "17", maxTownhall: "", noRoleSignupLimit: "0" },
+    });
+    expect(screen(limited)).toContain("Max 30 members");
+    const single = await press(control(limited, "Several accounts: yes").custom_id);
+    expect(screen(single)).toContain("One account per user");
+
+    const roles = await press(control(single, "Roles & display").custom_id);
+    const roster = controlsOf(roles).find((entry) => entry.placeholder === "Roster role");
+    const withRole = await press(roster.custom_id, { kind: "select", values: ["role-new"] });
+    expect(screen(withRole)).toContain("Roster role <@&role-new>");
+    const sort = controlsOf(withRole).find((entry) => entry.placeholder === "Sort signups by");
+    const sorted = await press(sort.custom_id, { kind: "select", values: ["weight"] });
+    expect(screen(sorted)).toContain("Sorted by weight");
+    const cleared = await press(control(sorted, "No roster role").custom_id);
+    expect(screen(cleared)).not.toContain("Roster role <@&");
+
+    const presetRules = await press(control(cleared, "Back").custom_id);
+    const presetList = await press(control(presetRules, "Back").custom_id);
+    const clans = await press(control(presetList, "Back to clans").custom_id);
+    const picked = await press(controlsOf(clans)[0].custom_id, { kind: "select", values: [CHAMP] });
+    const own = await press(control(picked, "Rules").custom_id);
+    const weights = await press(control(own, "Weights & timing").custom_id);
+    const overridden = await press(weights.custom_id, {
+      kind: "modal",
+      fields: { minimumWeight: "180k", maximumWeight: "", visitorHours: "", timezone: "" },
+    });
+    expect(screen(overridden)).toContain("Signup weight 180,000+");
+    expect((await database.cwlSeasonDraftClan.findFirstOrThrow()).overrides).toEqual({ minimumWeight: 180000 });
+
+    const source = controlsOf(overridden).find((entry) => entry.placeholder === "Use another preset");
+    expect(source.options).toHaveLength(13);
+    const borrowed = await press(source.custom_id, { kind: "select", values: ["M1.LAZY"] });
+    expect(screen(borrowed)).toContain("Masters 1 lazy");
+    const reset = await press(control(borrowed, "Use preset values").custom_id);
+    expect(screen(reset)).not.toContain("180,000");
+    expect(screen(reset)).toContain("Max 30 members");
   });
 
   it("refuses someone without the permission and changes nothing", async () => {

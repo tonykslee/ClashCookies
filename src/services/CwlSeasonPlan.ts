@@ -2,6 +2,7 @@
  * Pure planning rules for the monthly CWL season panel: months, war leagues, presets, the planned rosters and
  * the account pool. No database, Discord or Clash API access.
  */
+import { toEpochSeconds } from "../helper/zonedDateTime";
 
 export const SEASON_LEAGUE_KEYS = ["CH1", "CH2", "CH3", "M1", "M2", "M3"] as const;
 export type SeasonLeagueKey = (typeof SEASON_LEAGUE_KEYS)[number];
@@ -30,11 +31,18 @@ export type RosterPreset = {
   noRoleSignupLimit: number;
   rosterRoleId: string | null;
   allowMultiSignup: boolean;
+  /** Add the clan's current members when the roster is created; old signups are never copied. */
+  importMembers: boolean;
   sortBy: string | null;
   displayColumns: string[] | null;
-  timezone: string;
+  /** Null uses the season's timezone. */
+  timezone: string | null;
+  /** Null uses the season's visitor opening; 0 means no delayed visitor opening. */
   visitorSignupLeadMinutes: number | null;
 };
+
+/** A roster's rules once the season's timezone and visitor opening are filled in. */
+export type ResolvedRosterRules = RosterPreset & { timezone: string };
 
 export type SeasonPresets = Record<string, RosterPreset>;
 
@@ -42,9 +50,15 @@ export type SeedThreshold = { weight: number; status: "required" | "provisional"
 
 export type SeasonSettings = {
   timezone: string;
+  /** Signups open on this day and time of the month before the CWL month. */
   publishDay: number;
+  openTime: string;
+  /** Signups close on this day and time of the CWL month. */
   closeDay: number;
   closeTime: string;
+  visitorSignupLeadMinutes: number | null;
+  /** Where rosters are posted; null means the channel publishing is run in. */
+  channelId: string | null;
   accountsPerSeed: number;
   seedThresholds: Record<SeedTarget, SeedThreshold>;
 };
@@ -52,8 +66,11 @@ export type SeasonSettings = {
 export const DEFAULT_SEASON_SETTINGS: SeasonSettings = {
   timezone: "UTC",
   publishDay: 23,
+  openTime: "08:00",
   closeDay: 1,
   closeTime: "08:00",
+  visitorSignupLeadMinutes: null,
+  channelId: null,
   accountsPerSeed: 15,
   seedThresholds: {
     CH1: { weight: 188_000, status: "experimental" },
@@ -74,6 +91,12 @@ export const LEAGUE_KEY_LABELS: Record<SeasonLeagueKey, string> = {
   M3: "Masters 3",
 };
 
+/** One month's changes for one clan; `presetKey` borrows another preset's rules. */
+export type ClanOverrides = Partial<RosterPreset> & { presetKey?: string };
+
+/** Roles a clan keeps of its own; they win over the preset and carry to later seasons. */
+export type ClanRoles = Partial<Pick<RosterPreset, "requiredSignupRoleId" | "rosterRoleId">>;
+
 export type SeasonClan = {
   tag: string;
   name: string | null;
@@ -83,7 +106,8 @@ export type SeasonClan = {
   seedTarget: SeedTarget | null;
   /** The organiser's explicit choice; null follows the proposal. */
   decision: SeasonDecision | null;
-  overrides: Partial<RosterPreset> | null;
+  clanRoles: ClanRoles | null;
+  overrides: ClanOverrides | null;
 };
 
 export type PlannedRoster = {
@@ -93,7 +117,8 @@ export type PlannedRoster = {
   league: SeasonLeagueKey;
   clanType: SeasonClanType;
   isNewSeed: boolean;
-  settings: RosterPreset;
+  settings: ResolvedRosterRules;
+  opensAt: Date;
   closesAt: Date;
 };
 
@@ -119,15 +144,38 @@ export function seasonOf(now: Date): string {
   return now.toISOString().slice(0, 7);
 }
 
-/** Purpose: when signups close for one season's CWL, from the configured UTC day and time of that month. */
-export function seasonCloseAt(season: string, settings: Pick<SeasonSettings, "closeDay" | "closeTime">): Date {
+type CloseSettings = Pick<SeasonSettings, "closeDay" | "closeTime" | "timezone">;
+
+/** Purpose: one day and time of a month in the season's timezone. */
+function seasonInstant(year: number, month: number, day: number, time: string, timeZone: string): Date {
+  const [hour, minute] = time.split(":").map(Number);
+  return new Date(toEpochSeconds(year, month, day, hour, minute, timeZone) * 1000);
+}
+
+/** Purpose: when signups close for one season's CWL. */
+export function seasonCloseAt(season: string, settings: CloseSettings): Date {
   const [year, month] = season.split("-").map(Number);
-  const [hour, minute] = settings.closeTime.split(":").map(Number);
-  return new Date(Date.UTC(year, month - 1, settings.closeDay, hour, minute));
+  return seasonInstant(year, month, settings.closeDay, settings.closeTime, settings.timezone);
+}
+
+/** Purpose: when signups open for one season's CWL, in the month before it. */
+export function seasonOpenAt(
+  season: string,
+  settings: Pick<SeasonSettings, "publishDay" | "openTime" | "timezone">,
+): Date {
+  const [year, month] = season.split("-").map(Number);
+  const before = new Date(Date.UTC(year, month - 2, 1));
+  return seasonInstant(
+    before.getUTCFullYear(),
+    before.getUTCMonth() + 1,
+    settings.publishDay,
+    settings.openTime,
+    settings.timezone,
+  );
 }
 
 /** Purpose: the current month while its signups are still open, otherwise the next month. */
-export function defaultTargetSeason(now: Date, settings: Pick<SeasonSettings, "closeDay" | "closeTime">): string {
+export function defaultTargetSeason(now: Date, settings: CloseSettings): string {
   const current = seasonOf(now);
   return now.getTime() < seasonCloseAt(current, settings).getTime() ? current : nextSeason(current);
 }
@@ -163,6 +211,12 @@ export function presetKey(league: SeasonLeagueKey, clanType: SeasonClanType): st
   return `${league}:${clanType}`;
 }
 
+/** Purpose: the name of one preset slot, such as `Masters 1 lazy`. */
+export function presetLabel(key: string): string {
+  const [league, clanType] = key.split(":");
+  return `${LEAGUE_KEY_LABELS[league as SeasonLeagueKey]} ${clanType.toLowerCase()}`;
+}
+
 export const BLANK_PRESET: RosterPreset = {
   maxMembers: null,
   maxAccountsPerUser: null,
@@ -174,9 +228,10 @@ export const BLANK_PRESET: RosterPreset = {
   noRoleSignupLimit: 0,
   rosterRoleId: null,
   allowMultiSignup: true,
+  importMembers: false,
   sortBy: null,
   displayColumns: null,
-  timezone: "UTC",
+  timezone: null,
   visitorSignupLeadMinutes: null,
 };
 
@@ -193,8 +248,27 @@ export function plannedLeague(clan: SeasonClan): SeasonLeagueKey | null {
   return league === "UNRANKED" || league === "UNKNOWN" ? null : league;
 }
 
+/** Purpose: fill in what a preset leaves to the season. */
+export function resolveRules(rules: RosterPreset, settings: SeasonSettings): ResolvedRosterRules {
+  const lead = rules.visitorSignupLeadMinutes ?? settings.visitorSignupLeadMinutes;
+  return { ...rules, timezone: rules.timezone ?? settings.timezone, visitorSignupLeadMinutes: lead || null };
+}
+
 /** Roster ordering reads brackets A to E only; later rosters in a league go unlettered. */
 const BRACKET_LETTERS = "ABCDE";
+
+/** Purpose: the rules one clan's preset gives it, before this month's override. */
+export function presetRules(presets: SeasonPresets, clan: SeasonClan): RosterPreset {
+  const league = plannedLeague(clan);
+  const key = clan.overrides?.presetKey ?? (league ? presetKey(league, clan.clanType) : null);
+  return { ...BLANK_PRESET, ...(key ? presets[key] : undefined) };
+}
+
+/** Purpose: the rules one clan's roster gets. */
+export function clanRules(presets: SeasonPresets, clan: SeasonClan): RosterPreset {
+  const { presetKey: _source, ...overrides } = clan.overrides ?? {};
+  return { ...presetRules(presets, clan), ...clan.clanRoles, ...overrides };
+}
 
 /** Purpose: build the deterministic roster plan, ordered by league, then normal before lazy, then name. */
 export function planRosters(input: {
@@ -218,6 +292,7 @@ export function planRosters(input: {
   const leagueSizes = new Map<SeasonLeagueKey, number>();
   for (const { league } of planned) leagueSizes.set(league, (leagueSizes.get(league) ?? 0) + 1);
   const used = new Map<SeasonLeagueKey, number>();
+  const opensAt = seasonOpenAt(input.season, input.settings);
   const closesAt = seasonCloseAt(input.season, input.settings);
   return planned.map(({ clan, league }) => {
     const index = used.get(league) ?? 0;
@@ -231,11 +306,8 @@ export function planRosters(input: {
       league,
       clanType: clan.clanType,
       isNewSeed: clan.isNewSeed,
-      settings: {
-        ...BLANK_PRESET,
-        ...input.presets[presetKey(league, clan.clanType)],
-        ...(clan.overrides ?? {}),
-      },
+      settings: resolveRules(clanRules(input.presets, clan), input.settings),
+      opensAt,
       closesAt,
     };
   });

@@ -4059,6 +4059,8 @@ model CwlSeasonDraftClan {
   seedTarget      String?
   decision        String?
   overrides       Json?
+  /// The clan's own roster and signup roles. Unlike overrides, they carry to later seasons.
+  clanRoles       Json?
   rosterId        String?
   publishProgress Json?
   createdAt       DateTime       @default(now())

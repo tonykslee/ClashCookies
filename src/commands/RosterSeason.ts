@@ -7,11 +7,13 @@ import {
   ButtonBuilder,
   ButtonInteraction,
   ButtonStyle,
+  ChannelSelectMenuInteraction,
   ChatInputCommandInteraction,
   EmbedBuilder,
   escapeMarkdown,
   ModalBuilder,
   ModalSubmitInteraction,
+  RoleSelectMenuInteraction,
   StringSelectMenuBuilder,
   StringSelectMenuInteraction,
   TextInputBuilder,
@@ -23,8 +25,9 @@ import { CommandPermissionService } from "../services/CommandPermissionService";
 import {
   LEAGUE_KEY_LABELS,
   SEED_TARGETS,
-  type PlannedRoster,
+  type SeasonClanType,
   type SeasonDecision,
+  type SeasonLeagueKey,
   type SeedTarget,
 } from "../services/CwlSeasonPlan";
 import {
@@ -35,20 +38,31 @@ import {
   type SeasonDraftView,
   type SeasonPreview,
 } from "../services/CwlSeasonService";
-
-const PREFIX = "cwl-season";
+import {
+  buildForm,
+  pickedRule,
+  readForm,
+  readScope,
+  renderDisplayRules,
+  renderPresetList,
+  renderRules,
+  renderSettings,
+  type FormName,
+} from "./RosterSeasonEditing";
+import { buttonRow, customId, describeRules, pageButton, PREFIX, weight } from "./RosterSeasonControls";
 const CLANS_PER_PAGE = 25;
 const ROSTERS_PER_PAGE = 8;
 const permissionService = new CommandPermissionService();
 
-type PanelInteraction = ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
+type PanelInteraction =
+  | ButtonInteraction
+  | StringSelectMenuInteraction
+  | RoleSelectMenuInteraction
+  | ChannelSelectMenuInteraction
+  | ModalSubmitInteraction;
 
 export function isCwlSeasonCustomId(customId: string): boolean {
   return String(customId ?? "").startsWith(`${PREFIX}:`);
-}
-
-function customId(...parts: Array<string | number>): string {
-  return [PREFIX, ...parts].join(":");
 }
 
 /** Purpose: build the season service with live clan facts from the Clash API. */
@@ -84,7 +98,7 @@ export async function handleCwlSeasonInteraction(
 ): Promise<void> {
   const [, action, draftId, ...args] = interaction.customId.split(":");
   const guildId = interaction.guildId;
-  const opensModal = action === "seeds";
+  const opensModal = action === "seeds" || action === "form";
   // A modal must be the first response, so only that control answers without deferring.
   if (!opensModal) await interaction.deferUpdate();
   const tell = (content: string) =>
@@ -100,7 +114,10 @@ export async function handleCwlSeasonInteraction(
     const service = seasonService(cocService);
     const scope = { guildId, draftId };
     if (opensModal) {
-      await (interaction as ButtonInteraction).showModal(buildSeedModal(await service.view(scope)));
+      const view = await service.view(scope);
+      await (interaction as ButtonInteraction).showModal(
+        action === "seeds" ? buildSeedModal(view) : buildForm(view, args[0] as FormName, args[1]),
+      );
       return;
     }
 
@@ -109,6 +126,12 @@ export async function handleCwlSeasonInteraction(
     const value = (interaction as StringSelectMenuInteraction).values?.[0];
     const change = async (next: SeasonDraftChange) =>
       service.apply({ ...scope, userId: interaction.user.id, change: next });
+    const fields = (interaction as ModalSubmitInteraction).fields;
+    /** The rules screens name a preset or a clan in their first argument. */
+    const rulesScope = args[0];
+    const showRules = async (next: SeasonDraftChange, render = renderRules) => {
+      await interaction.editReply(render((await change(next)).view, rulesScope));
+    };
     const showClan = async (next: SeasonDraftChange) => {
       await interaction.editReply(renderClanList((await change(next)).view, page, clanTag));
     };
@@ -117,8 +140,67 @@ export async function handleCwlSeasonInteraction(
       case "prev":
       case "next":
       case "list":
-        await interaction.editReply(renderClanList(await service.view(scope), page));
+        await interaction.editReply(renderClanList(await service.view(scope), page, clanTag));
         return;
+      case "settings":
+        await interaction.editReply(renderSettings(await service.view(scope)));
+        return;
+      case "channel":
+      case "nochannel": {
+        const channelId = action === "channel" ? (value ?? null) : null;
+        const result = await change({ kind: "setSettings", values: { channelId } });
+        await interaction.editReply(renderSettings(result.view));
+        return;
+      }
+      case "presets":
+        await interaction.editReply(renderPresetList(await service.view(scope)));
+        return;
+      case "preset":
+        await interaction.editReply(renderRules(await service.view(scope), value));
+        return;
+      case "rules":
+        await interaction.editReply(renderRules(await service.view(scope), rulesScope));
+        return;
+      case "display":
+        await interaction.editReply(renderDisplayRules(await service.view(scope), rulesScope));
+        return;
+      case "toggle":
+        await showRules({
+          kind: "setRules",
+          scope: readScope(rulesScope),
+          rules: { [args[1]]: args[2] === "1" },
+        });
+        return;
+      case "rule":
+        await showRules(
+          {
+            kind: "setRules",
+            scope: readScope(rulesScope),
+            rules: pickedRule(args[1], (interaction as StringSelectMenuInteraction).values ?? []),
+          },
+          renderDisplayRules,
+        );
+        return;
+      case "source": {
+        const [league, clanType] = String(value).split(".");
+        await showRules({
+          kind: "setPresetSource",
+          clanTag: rulesScope,
+          source: league === "own" ? null : { league: league as SeasonLeagueKey, clanType: clanType as SeasonClanType },
+        });
+        return;
+      }
+      case "reset":
+        await showRules({ kind: "clearOverrides", clanTag: rulesScope });
+        return;
+      case "formm": {
+        const [form, target] = args as [FormName, string | undefined];
+        const result = await change(readForm(form, target, (id) => fields.getTextInputValue(id)));
+        await interaction.editReply(
+          target ? renderRules(result.view, target) : renderSettings(result.view),
+        );
+        return;
+      }
       case "pick":
         await interaction.editReply(renderClanList(await service.view(scope), page, value));
         return;
@@ -132,7 +214,6 @@ export async function handleCwlSeasonInteraction(
         await showClan({ kind: "setSeedTarget", clanTag, target: value as SeedTarget });
         return;
       case "seedsm": {
-        const fields = (interaction as ModalSubmitInteraction).fields;
         const result = await change({
           kind: "setNewSeeds",
           normal: fields.getTextInputValue("normal"),
@@ -202,14 +283,6 @@ function clanLine(clan: SeasonClanView): string {
   return `• **${escapeMarkdown(clanName(clan))}** \`${clan.tag}\` · ${league} · ${type} · ${describeDecision(clan)}`;
 }
 
-function pageButton(label: string, id: string, disabled = false, style = ButtonStyle.Secondary): ButtonBuilder {
-  return new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setDisabled(disabled);
-}
-
-function buttonRow(...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder> {
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
-}
-
 /** Purpose: the controls for the one clan picked from the menu. */
 function clanControls(view: SeasonDraftView, page: number, clan: SeasonClanView) {
   const decide = (label: string, decision: SeasonDecision) =>
@@ -229,6 +302,7 @@ function clanControls(view: SeasonDraftView, page: number, clan: SeasonClanView)
         otherType === "NORMAL" ? "Make normal" : "Make lazy",
         customId("type", view.draftId, page, clan.tag, otherType),
       ),
+      pageButton("Rules", customId("rules", view.draftId, clan.tag)),
     ),
   ];
   if (clan.isNewSeed) {
@@ -253,9 +327,11 @@ function clanControls(view: SeasonDraftView, page: number, clan: SeasonClanView)
 /** Purpose: one page of the clan list, with controls for the selected clan. */
 function renderClanList(view: SeasonDraftView, requestedPage: number, selectedTag?: string) {
   const pages = Math.max(1, Math.ceil(view.clans.length / CLANS_PER_PAGE));
-  const page = Math.min(Math.max(requestedPage, 0), pages - 1);
+  const selectedIndex = view.clans.findIndex((clan) => clan.tag === selectedTag);
+  const selected = view.clans[selectedIndex];
+  const wanted = selected ? Math.floor(selectedIndex / CLANS_PER_PAGE) : requestedPage;
+  const page = Math.min(Math.max(wanted, 0), pages - 1);
   const clans = view.clans.slice(page * CLANS_PER_PAGE, (page + 1) * CLANS_PER_PAGE);
-  const selected = view.clans.find((clan) => clan.tag === selectedTag);
   const otherSeason = view.selectableSeasons.find((season) => season !== view.season);
 
   const embed = new EmbedBuilder()
@@ -295,34 +371,16 @@ function renderClanList(view: SeasonDraftView, requestedPage: number, selectedTa
       pageButton("Preview", customId("preview", view.draftId, 0), false, ButtonStyle.Primary),
       ...(otherSeason ? [pageButton(`Draft ${otherSeason}`, customId("month", view.draftId, otherSeason))] : []),
     ),
+    buttonRow(
+      pageButton("Season settings", customId("settings", view.draftId)),
+      pageButton("Rules presets", customId("presets", view.draftId)),
+    ),
   );
   return { embeds: [embed], components, allowedMentions: { parse: [] } };
 }
 
-function weight(value: number): string {
-  return value.toLocaleString("en-US");
-}
-
-/** Purpose: one planned roster's signup rules in plain words. */
-function describeRules(roster: PlannedRoster): string {
-  const rules = roster.settings;
-  const parts = [
-    rules.maxMembers !== null && `Max ${rules.maxMembers} members`,
-    rules.maxAccountsPerUser !== null && `Max ${rules.maxAccountsPerUser} accounts per user`,
-    rules.minTownhall !== null && `TH${rules.minTownhall}+`,
-    rules.maxTownhall !== null && `up to TH${rules.maxTownhall}`,
-    rules.minimumWeight !== null && `Signup weight ${weight(rules.minimumWeight)}+`,
-    rules.maximumWeight !== null && `Signup weight up to ${weight(rules.maximumWeight)}`,
-    rules.requiredSignupRoleId &&
-      `Needs <@&${rules.requiredSignupRoleId}> (${rules.noRoleSignupLimit} without)`,
-    rules.rosterRoleId && `Roster role <@&${rules.rosterRoleId}>`,
-    !rules.allowMultiSignup && "One account per user",
-    rules.sortBy && `Sorted by ${rules.sortBy.replace(/_/g, " ")}`,
-    rules.displayColumns && "Custom columns",
-    rules.visitorSignupLeadMinutes !== null &&
-      `Visitors ${Math.round(rules.visitorSignupLeadMinutes / 60)}h before close`,
-  ].filter(Boolean);
-  return parts.length > 0 ? parts.join(" · ") : "No signup limits";
+function timestamp(at: Date): string {
+  return `<t:${Math.floor(at.getTime() / 1000)}:f>`;
 }
 
 /** Purpose: one page of planned rosters, with the account pool and warnings on the first. */
@@ -332,10 +390,10 @@ function renderPreview(preview: SeasonPreview, requestedPage: number) {
   const rosters = preview.rosters.slice(page * ROSTERS_PER_PAGE, (page + 1) * ROSTERS_PER_PAGE);
   const lines = rosters.map(
     (roster) =>
-      `**${escapeMarkdown(roster.title)}**${roster.isNewSeed ? " · new seed" : ""} · ${roster.clanType.toLowerCase()}\n${describeRules(roster)}`,
+      `**${escapeMarkdown(roster.title)}**${roster.isNewSeed ? " · new seed" : ""} · ${roster.clanType.toLowerCase()}\n${describeRules(roster.settings)}`,
   );
   const closes = preview.rosters[0]
-    ? `\n\nSignups close <t:${Math.floor(preview.rosters[0].closesAt.getTime() / 1000)}:f>.`
+    ? `\n\nSignups open ${timestamp(preview.rosters[0].opensAt)} and close ${timestamp(preview.rosters[0].closesAt)}.`
     : "";
 
   const embed = new EmbedBuilder()

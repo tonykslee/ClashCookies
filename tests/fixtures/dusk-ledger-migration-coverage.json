@@ -154,6 +154,10 @@
     {
       "path": "prisma/migrations/20261224010000_add_cwl_season_drafts/migration.sql",
       "sha256": "004cd03b15b610d6bc47884b23f558981c92d9507101f200935e12c381bdd787"
+    },
+    {
+      "path": "prisma/migrations/20261224020000_add_cwl_season_clan_roles/migration.sql",
+      "sha256": "810ab4a0dfbb743dfc58582748bb06b068ba49731e6ec17804497f91ff6ee053"
     }
   ]
 }
