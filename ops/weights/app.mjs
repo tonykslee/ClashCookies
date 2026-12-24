@@ -1,4 +1,5 @@
 import { simulateScenario, provisionalRange, defenses, source } from './model.mjs';
+import { parseVillageExport } from './import.mjs';
 
 const form = document.querySelector('#scenario-form');
 const list = document.querySelector('#actions');
@@ -8,6 +9,10 @@ const townHallSelect = document.querySelector('#town-hall');
 const inventoryGrid = document.querySelector('#inventory-grid');
 const inventoryNote = document.querySelector('#inventory-note');
 let nextActionId = 0;
+
+const localImportEnabled = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1';
+const importPanel = document.querySelector('#local-import-preview');
+if (localImportEnabled) importPanel.hidden = false;
 
 /** Read the selected verified Town Hall. */
 function selectedTownHall() { return Number(townHallSelect.value); }
@@ -185,8 +190,14 @@ function showError(error) {
   message.textContent = error.message;
 }
 
-form.addEventListener('input', (event) => { if (event.target.id !== 'town-hall') clearStaleResults(); });
-form.addEventListener('change', (event) => { if (event.target.id !== 'town-hall') clearStaleResults(); });
+form.addEventListener('input', (event) => {
+  if (event.target.id !== 'town-hall') clearStaleResults();
+  if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
+});
+form.addEventListener('change', (event) => {
+  if (event.target.id !== 'town-hall') clearStaleResults();
+  if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
+});
 townHallSelect.addEventListener('change', () => { clearStaleResults(); renderInventory(); });
 form.addEventListener('submit', (event) => {
   event.preventDefault();
@@ -224,6 +235,48 @@ document.querySelector('#add-action').addEventListener('click', () => {
   row.querySelector('select').focus();
   clearStaleResults();
 });
+if (localImportEnabled) {
+  const jsonInput = document.querySelector('#village-json');
+  const fileInput = document.querySelector('#village-file');
+  const importMessage = document.querySelector('#import-message');
+  const setImportStatus = (kind, text) => {
+    importMessage.className = `message ${kind}`;
+    importMessage.textContent = text;
+  };
+  jsonInput.addEventListener('input', () => { clearStaleResults(); importMessage.textContent = ''; importMessage.className = 'message'; });
+  const applyVillage = (text) => {
+    clearStaleResults();
+    if (!text.trim()) { setImportStatus('error', 'Paste or choose a village export first. Manual entry remains available.'); return; }
+    try {
+      const imported = parseVillageExport(text);
+      townHallSelect.value = String(imported.townHall);
+      renderInventory();
+      for (const [key, levels] of Object.entries(imported.inventory)) {
+        for (const [level, count] of Object.entries(levels)) {
+          const field = form.elements.namedItem(`inv-${key}-${level}`);
+          if (field) field.value = String(count);
+        }
+      }
+      for (const key of ['archerTower21', 'scattershot7']) {
+        const field = form.elements.namedItem(key);
+        if (field) field.value = String(imported.inventory[key]);
+      }
+      setImportStatus('success', `${imported.summary} Baseline unchanged. Review the counts, then calculate.`);
+    } catch (error) {
+      setImportStatus('error', `${error.message} Manual entry remains available; no import fields were changed.`);
+    }
+  };
+  document.querySelector('#apply-import').addEventListener('click', () => applyVillage(jsonInput.value));
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    if (file.size > 1_000_000) { clearStaleResults(); setImportStatus('error', 'Export is over the 1 MB limit. Manual entry remains available.'); fileInput.value = ''; return; }
+    try { jsonInput.value = await file.text(); applyVillage(jsonInput.value); }
+    catch { clearStaleResults(); setImportStatus('error', 'Could not read that file. Manual entry remains available.'); }
+    fileInput.value = '';
+  });
+  document.querySelector('#clear-import').addEventListener('click', () => { jsonInput.value = ''; fileInput.value = ''; setImportStatus('', 'Import text cleared. Existing manual values were left as entered.'); });
+}
 form.addEventListener('reset', () => {
   queueMicrotask(() => {
     list.replaceChildren();

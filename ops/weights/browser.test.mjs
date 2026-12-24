@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
-test('desktop and mobile calculator flow, stale-result clearing, and merge-only controls', async (t) => {
+test('gated village import preview and desktop/mobile calculator flow without network requests', async (t) => {
   const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore' });
   let browser;
   t.after(async () => {
@@ -21,7 +21,12 @@ test('desktop and mobile calculator flow, stale-result clearing, and merge-only 
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const requestedOrigins = new Set();
   page.on('request', (request) => requestedOrigins.add(new URL(request.url()).origin));
-  await page.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
+  const manualPage = await browser.newPage();
+  await manualPage.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
+  assert.equal(await manualPage.locator('#local-import-preview').isVisible(), false, 'production-default UI remains gated');
+  await manualPage.close();
+  await page.goto('http://127.0.0.1:8766/?local-import-preview=1', { waitUntil: 'networkidle' });
+  assert.equal(await page.locator('#local-import-preview').isVisible(), true);
   assert.equal(await page.locator('#town-hall').inputValue(), '19');
   assert.equal(await page.locator('#actions input').first().getAttribute('max'), '2');
   assert.equal(await page.locator('#catalog-sources-list li').count(), 9);
@@ -44,6 +49,41 @@ test('desktop and mobile calculator flow, stale-result clearing, and merge-only 
   await page.locator('button[type="submit"]').click();
   assert.equal(await page.locator('#results').isVisible(), true);
   assert.equal(await page.locator('#static-delta').innerText(), '+350');
+
+  const exported = JSON.stringify({ playerTag: '#IGNORED', data: [
+    { data: 1000001, lvl: 19, cnt: 1, timer: 0 },
+    { data: 1000012, lvl: 16, cnt: 3, timer: 0 },
+    { data: 1000019, lvl: 18, cnt: 2, timer: 0 },
+    { data: 1000108, lvl: 1, cnt: 1, timer: 0 },
+    { data: 1000009, lvl: 21, cnt: 1, timer: 0 },
+    { data: 1000067, lvl: 7, cnt: 1, timer: 0 },
+    { data: 9999999, lvl: 100, cnt: 1, timer: 0 },
+  ] });
+  await page.locator('#baseline').fill('177000');
+  await page.locator('#village-json').fill(exported);
+  await page.locator('#apply-import').click();
+  assert.equal(await page.locator('#town-hall').inputValue(), '19');
+  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3');
+  assert.equal(await page.locator('[name="inv-hiddenTesla-18"]').inputValue(), '2');
+  assert.equal(await page.locator('[name="inv-firecrackerTower-1"]').inputValue(), '1');
+  assert.equal(await page.locator('[name="archerTower21"]').inputValue(), '1');
+  assert.equal(await page.locator('#baseline').inputValue(), '177000', 'baseline remains manual');
+  assert.match(await page.locator('#import-message').innerText(), /1 record outside supported calculator levels left unmodeled/);
+  await page.locator('#actions select').first().selectOption('none');
+  await page.locator('button[type="submit"]').click();
+  assert.equal(await page.locator('#static-delta').innerText(), '+0');
+
+  const beforeInvalid = await page.locator('[name="inv-airDefense-16"]').inputValue();
+  await page.locator('#village-json').fill(JSON.stringify({ data: [
+    { data: 1000001, lvl: 19, cnt: 1, timer: 0 },
+    { data: 1000012, lvl: 16, cnt: 1, timer: 12 },
+  ] }));
+  await page.locator('#apply-import').click();
+  assert.equal(await page.locator('#results').isVisible(), false, 'rejected changes clear stale results');
+  assert.match(await page.locator('#import-message').innerText(), /is upgrading/);
+  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), beforeInvalid, 'invalid import leaves all manual fields untouched');
+  await page.locator('#village-file').setInputFiles({ name: 'synthetic-village.json', mimeType: 'application/json', buffer: Buffer.from(exported) });
+  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3', 'file picker uses the same parser');
 
   await action.selectOption('none');
   await page.locator('button[type="submit"]').click();
