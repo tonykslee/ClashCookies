@@ -225,6 +225,7 @@ function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState): Act
 
 const SWAP_REFUSAL_TEXT: Record<TransferSwapRefusal, string> = {
   disabled: "Swaps are not open here.",
+  leader_blocked: "A leader has paused one of these clans or locked one of these accounts.",
   paused: "That step is paused for now. Nothing you already agreed to is cancelled.",
   not_available: "That proposal is no longer open.",
   not_eligible: "That swap no longer qualifies. Check both accounts and find offers again.",

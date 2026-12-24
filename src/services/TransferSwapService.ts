@@ -17,6 +17,7 @@ import { getConfiguredClanMembersCadenceMinutes, getHomeRosterCoverageMaxAgeMs }
 import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { isMirrorPollingMode } from "./PollingModeService";
+import { readTransferBlocks } from "./TransferControls";
 import { readTransferHold, readTransferHoldLocked } from "./TransferHold";
 import { transferHubService, type TransferHubService } from "./TransferHubService";
 import {
@@ -41,6 +42,7 @@ const RECONCILE_LIMIT = 100;
 export type TransferSwapRefusal =
   | "disabled"
   | "paused"
+  | "leader_blocked"
   | "not_available"
   | "not_eligible"
   | "not_server_member"
@@ -300,6 +302,10 @@ export class TransferSwapService {
     discordUserIds: string[],
     moves: ReadonlyArray<{ playerTag: string; fromClanTag: string; toClanTag: string }>,
   ): Promise<void> {
+    const blocks = await readTransferBlocks(guildId, tx);
+    if (moves.some((m) => blocks.accountLocked(m.playerTag) || blocks.clanPaused(m.fromClanTag) || blocks.clanPaused(m.toClanTag))) {
+      throw new SwapRefused("leader_blocked");
+    }
     const held = await readTransferReservations(guildId, now, tx);
     if (discordUserIds.some((id) => held.cooldownUserIds.has(id))) throw new SwapRefused("recently_rewarded");
     if (moves.some((move) => held.playerTags.has(move.playerTag) || held.clanTags.has(move.fromClanTag))) {

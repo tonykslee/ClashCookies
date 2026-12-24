@@ -22,6 +22,7 @@ import {
 } from "./PlayerLinkService";
 import { isTransferAcceptEnabled, readTransferReservations } from "./TransferSwapState";
 import { readTransferHold } from "./TransferHold";
+import { readTransferBlocks } from "./TransferControls";
 
 export const TRANSFER_SCOPE_ENV = "DUSK_TRANSFER_GUILD_CLANS";
 const MAX_SCOPE_CLANS = 12;
@@ -56,7 +57,9 @@ export type TransferBlocker =
   | "unknown_weight"
   | "clan_not_ready"
   | "swap_in_progress"
-  | "recently_rewarded";
+  | "recently_rewarded"
+  | "clan_paused"
+  | "account_locked";
 
 export type TransferAccountView = {
   playerTag: string;
@@ -318,6 +321,7 @@ export class TransferHubService {
       }),
     ]);
     // Read only where swaps are open, so the preview alone behaves as before.
+    const blocks = await readTransferBlocks(guildId);
     const reservations = isTransferAcceptEnabled(guildId) ? await readTransferReservations(guildId, this.clock()) : null;
     const enoughBoundaries = boundaries.length === RESIDENCE_BOUNDARIES;
     const stays = enoughBoundaries
@@ -368,6 +372,8 @@ export class TransferHubService {
           blockers.push("clan_not_ready");
         }
       }
+      if (current && blocks.clanPaused(current.clanTag)) blockers.push("clan_paused");
+      if (blocks.accountLocked(playerTag)) blockers.push("account_locked");
       if (fillerTags.has(playerTag)) blockers.push("filler");
       if (pendingTags.has(playerTag)) blockers.push("home_transfer_pending");
       if (reservations?.playerTags.has(playerTag) || (current && reservations?.clanTags.has(current.clanTag))) {

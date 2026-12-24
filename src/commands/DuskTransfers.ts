@@ -47,6 +47,8 @@ const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   recently_moved: "stay in this clan for two syncs first",
   unknown_weight: "current weight is unknown",
   clan_not_ready: "this clan needs 50 members with known weights",
+  clan_paused: "a leader paused transfers for this clan",
+  account_locked: "a leader locked this account",
   swap_in_progress: "a swap already involves this account or clan",
   recently_rewarded: "one rewarded swap per 30 days",
 };

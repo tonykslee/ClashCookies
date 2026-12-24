@@ -193,6 +193,19 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/dusk-admin consume-win user:@member win-message:<message-link> reason:Weekly giveaway",
     ],
   },
+  "transfer-control": {
+    summary: "Pause clan transfers or lock an account from new transfers.",
+    details: [
+      "A transfer clan's lead role controls that clan and the accounts currently in it; Discord Administrators control every transfer clan. This is checked when the command runs, whatever `/permission` allows.",
+      "A pause or lock stops new offers, proposals and acceptances until it is lifted. A swap both members already accepted still completes and pays.",
+      "Every reply is private and each change records who made it and why.",
+    ],
+    examples: [
+      "/transfer-control pause clan:Example reason:War week",
+      "/transfer-control lock player:#PYLQ reason:Needed here",
+      "/transfer-control status",
+    ],
+  },
   dusk: {
     summary: "View your private Duskits wallet and transaction history.",
     details: [

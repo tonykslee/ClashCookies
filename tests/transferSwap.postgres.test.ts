@@ -38,6 +38,7 @@ import { cwlAllianceActivityService } from "../src/services/CwlAllianceActivityS
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { readTransferHold, releaseTransferHold, setTransferHold } from "../src/services/TransferHold";
 import { TransferHubService } from "../src/services/TransferHubService";
+import { listTransferControls, setTransferControl } from "../src/services/TransferControls";
 import { TransferSwapService } from "../src/services/TransferSwapService";
 import { listSwapPausedPlayerTags } from "../src/services/TransferSwapState";
 
@@ -652,6 +653,53 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
       finishWriter();
       await Promise.all([writer, setting]);
       expect(set).toBe(true);
+    });
+  });
+
+  describe("clan pause and account lock", () => {
+    const by = { actorDiscordUserId: STRANGER, reason: "war week" };
+    const pause = (kind: "clan" | "account", tag: string, on = true) =>
+      setTransferControl({ guildId: GUILD, kind, tag, on, ...by });
+
+    it.each([
+      ["a clan pause", "clan" as const, CLAN_B],
+      ["an account lock", "account" as const, THEIRS],
+    ])("blocks new proposals under %s until it is lifted", async (_name, kind, tag) => {
+      await pause(kind, tag);
+
+      expect((await propose()).ok).toBe(false);
+      const hub = new TransferHubService(references, clock);
+      expect(await hub.getPreview(GUILD, ME)).toMatchObject({ offers: [] });
+
+      await pause(kind, tag, false);
+      expect((await propose()).ok).toBe(true);
+    });
+
+    it("blocks the acceptance of a proposal made before the pause", async () => {
+      const proposed = await propose();
+      if (!proposed.ok) throw new Error(proposed.reason);
+      await pause("clan", CLAN_A);
+
+      expect((await accept(proposed.swapId)).ok).toBe(false);
+      expect(await swapStatus(proposed.swapId)).toBe("PROPOSED");
+    });
+
+    it("lets an already accepted swap verify and pay", async () => {
+      const id = await acceptedSwap();
+      await pause("clan", CLAN_A);
+      await pause("account", MINE);
+      await capture(at(24), SWAPPED);
+      await reconcileAt(25);
+
+      expect(await swapStatus(id)).toBe("VERIFIED");
+      expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+    });
+
+    it("records who paused and why, per server", async () => {
+      await pause("clan", CLAN_A);
+
+      expect((await listTransferControls(GUILD)).clans[CLAN_A]).toMatchObject({ actor: STRANGER, reason: "war week" });
+      expect((await listTransferControls(OTHER_GUILD)).clans).toEqual({});
     });
   });
 
