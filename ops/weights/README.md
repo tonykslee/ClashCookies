@@ -1,26 +1,36 @@
 # Dusk Defense Weight Lab — inactive static handoff
 
-`ops/weights` is a public, browser-local what-if calculator for verified Town Hall 19 defense scenarios. It does not connect to Dusk’s API, read a player account, store inputs, or make network requests from the page. All scenario values are entered by the visitor and remain in the page’s memory.
+`ops/weights` is a browser-local what-if calculator for selected, user-declared defense copies at Town Hall 17–19. It does not call Dusk APIs, read player accounts, store inputs, or make external runtime requests. It has no login, ads, analytics, or game art.
 
-## Current supported evidence
+## Supported catalog and limits
 
-| Action | Evidence and exact static values |
-| --- | --- |
-| Build up to 2 Spiky Towers at TH19; levels 1→2 | StrengthWeight 24,000→25,000 per copy. Supercell’s November 16, 2026 release notes verify TH19 unlock, two-copy maximum, and two levels. |
-| Build up to 2 Firecracker Towers at TH19; levels 1→2 | StrengthWeight 30,000→31,000 per copy. Official notes verify TH19 unlock, two-copy maximum, two levels, and merge inputs. |
-| Merge 1 max Archer Tower + 1 max Scattershot per new Firecracker Tower | Archer Tower level 21 = 1,577; Scattershot level 7 = 23,850; Firecracker level 1 = 30,000; net static change = +4,573 per merge. |
+| Defense | TH17 → TH19 supported levels | Maximum copies at TH17 / TH18 / TH19 | Supported action |
+| --- | --- | --- | --- |
+| Air Defense | tracked 14–17 (max 15 / 16 / 17) | 4 / 4 / 5 | Upgrade existing copies |
+| Hidden Tesla | tracked 15–18 (max 16 / 17 / 18) | 5 / 5 / 5 | Upgrade existing copies |
+| X-Bow | tracked 11–14 (max 12 / 13 / 14) | 4 / 4 / 4 | Upgrade existing copies |
+| Multi-Archer Tower | tracked 2–5 (max 3 / 4 / 5) | 3 / 3 / 3 | Upgrade existing copies |
+| Multi-Gear Tower | tracked 1–4 (max 2 / 3 / 4) | 1 / 1 / 1 | Upgrade existing copies |
+| Ricochet Cannon | tracked 2–5 (max 3 / 4 / 5) | 3 / 3 / 3 | Upgrade existing copies |
+| Builder’s Hut | tracked 6–9 (max 7 / 8 / 9) | 5 / 5 / 5 | Upgrade existing copies |
+| Spiky Tower | 1 → 2 (TH19) | 0 / 0 / 2 | Build level 1; upgrade one level |
+| Firecracker Tower | 1 → 2 (TH19) | 0 / 0 / 2 | Merge only; upgrade existing copies |
 
-Static numbers are from `tonykslee/Gaming-Progression-Tracking` snapshot `clash-of-clans/weight-data/snapshots/2026-11-23-clashy-71ed75d6.json`, file blob `89b0a0e7d3bc425deccf298eadca533cf5f3dd30`. Its upstream is `ClashKingInc/clashy.py` processed `coc/static/static_data.json`, blob `71ed75d6d186171c79a9d9061dbd32fdc4635bea`, captured 2026-11-23. The GitHub connector currently reports the tracker repository as private, so outside visitors cannot access that complete snapshot. This package exposes only the used static values and their provenance in [`weight-data.mjs`](weight-data.mjs), and links to the public upstream source. The upstream data owner states that it has not been independently extracted from the Supercell CDN. `null` is unavailable, never treated as zero.
+The level bands shown are selected upgrade paths through TH19 plus the previous Town Hall’s max level; lower starting levels are unavailable in this version. The seven TH19 defense max levels come from Supercell’s Nov. 16, 2026 release notes. Per-level static numbers and TH prerequisites are selected rows from the captured processed static data. Each catalog record carries a dated source snapshot version and an item-specific ClashMasters page. Copy caps are cross-checked with ClashRecord’s [TH17](https://www.clashrecord.com/max-levels/th17), [TH18](https://www.clashrecord.com/max-levels/th18), and [TH19](https://www.clashrecord.com/max-levels/th19) building tables; TH19 adds a fifth Air Defense, from four. Build actions for those seven defenses remain disabled: the calculator only upgrades relevant copies declared by the visitor.
 
-Supercell’s November 16, 2026 release notes verify the new-defense counts and merge recipe: <https://supercell.com/en/games/clashofclans/blog/release-notes/the-clash-of-titans-update-is-rolling-out/>. Its Fan Content Policy is <https://supercell.com/en/fan-content-policy/>. No game art or logos are included. **Before public activation, the owner must review whether publishing these derived numeric rows and this fan-made calculator complies with source redistribution terms and the current Fan Content Policy.** The source snapshot’s licensing is not established by this handoff.
+The Firecracker Tower is merge-only. Official notes specify a max level 21 Archer Tower plus max level 7 Scattershot. Inputs are limited to two declared candidate copies per input type, and the simulator enforces `existing Firecracker copies + merged copies ≤ 2`. These candidate counts are explicitly not a check of every Archer Tower or Scattershot in a village. Starting inventory for all modeled types is checked against the chosen Town Hall’s verified copy cap, levels, and upgrade availability. This is not a full village validator.
+
+## Facts, sources, and release gate
+
+Static values originate from `tonykslee/Gaming-Progression-Tracking` snapshot `clash-of-clans/weight-data/snapshots/2026-11-23-clashy-71ed75d6.json`, blob `89b0a0e7d3bc425deccf298eadca533cf5f3dd30`. The upstream is `ClashKingInc/clashy.py` processed `coc/static/static_data.json`, blob `71ed75d6d186171c79a9d9061dbd32fdc4635bea`, captured 2026-11-23. The tracker repository is private; its historical snapshot is not publicly inspectable. The package carries only the selected numeric rows required for supported actions, not the full snapshot or account records. The upstream data has not been independently extracted from Supercell’s CDN. `null` is unavailable data, never zero.
+
+Cross-checks: [Supercell’s TH19 release notes](https://supercell.com/en/games/clashofclans/blog/release-notes/the-clash-of-titans-update-is-rolling-out/) for TH19 levels, Spiky Tower limits, and Firecracker merge; [ClashMasters’ Town Hall level table](https://clashmasters.app/max-levels/th19/) and dated item pages embedded in [`weight-data.mjs`](weight-data.mjs) for TH17–19 level eligibility; ClashRecord’s [TH17](https://www.clashrecord.com/max-levels/th17), [TH18](https://www.clashrecord.com/max-levels/th18), and [TH19](https://www.clashrecord.com/max-levels/th19) tables for per-TH copy caps. Verification date: 2026-12-24. Source fact ownership/redistribution terms are not established here. **Before public activation, the owner must review the right to publish these derived numeric rows and review Supercell’s current [Fan Content Policy](https://supercell.com/en/fan-content-policy/).** This is a release gate; the input snapshot is not represented as public or licensed for redistribution.
 
 ## Weight estimate
 
-The exact output is the net change in the covered static `StrengthWeight` rows. It is not displayed visible war weight and does not represent the whole base. A second range applies the existing exploratory `0.07–0.12 × covered static delta` sensitivity to a measured visible defensive war-weight anchor. It is intentionally labeled provisional and unvalidated for TH19, rounded to roughly 1,000, and is not a calibrated confidence interval or guarantee. The goal comparison is only a distance from the entered goal; it does not imply a CWL league placement. Actual game rounding, hidden terms, other defense systems, and source changes can alter results.
+The exact output is the net change in covered static `StrengthWeight` rows. It is not visible war weight and does not represent the whole village. A second, separately labeled range applies the exploratory `0.07–0.12 × covered static delta` sensitivity to a measured visible defensive war-weight anchor. It is not validated or calibrated for TH19, is not a confidence interval or guarantee, and is rounded to roughly 1,000. If the static delta is zero, the shown range equals the exact baseline. The baseline and goal accept integers from 1 to 10,000,000. Goal gap is only a distance from the entered number; it does not imply CWL placement.
 
-The calculator supports only TH19 because its broader copy caps, prerequisites, and item coverage cannot be safely established from the current source. The visitor declares relevant starting counts; the site does not verify them against a village. Multiple scenario actions apply in order, and each upgrade or merge consumes the declared copies. Unsupported equipment and defenses—including missing Guardian Shrine weights—are unavailable.
-
-## Local preview and tests
+## Local preview and verification
 
 From the repository root:
 
@@ -28,42 +38,58 @@ From the repository root:
 python3 ops/weights/preview.py
 ```
 
-Open `http://127.0.0.1:8766/`; stop with Ctrl-C. Only GET and HEAD are supported. Unknown paths return 404. The local server sends the same restrictive CSP and browser security headers as the Caddy handoff.
+Open `http://127.0.0.1:8766/`; stop with Ctrl-C. The preview serves only the six static allowlisted paths, GET and HEAD, with restrictive browser security headers.
 
-Run model and static preview contract tests:
+Required before any proposed public activation, run the fast model and HTTP contract tests. They remain an explicit operator gate instead of expanding the general repository CI profile:
 
 ```sh
 node --test ops/weights/model.test.mjs && python3 -m unittest ops/weights/test_preview.py
 ```
 
-Validate and exercise the Caddy handoff on the repository-pinned image in a disposable local container:
+Run the reusable real-browser check when Playwright and Chromium are available. `NODE_PATH` must point to a Node module directory containing Playwright; set `CHROMIUM_PATH` if Chromium is not at `/usr/bin/chromium`:
+
+```sh
+NODE_PATH=/path/to/node_modules node --test ops/weights/browser.test.mjs
+```
+
+This checks a desktop scenario, seven-defense upgrade selection, merge-only UI, blank baseline rejection, stale-result clearing, TH17 inventory changes, mobile overflow, and absence of external requests. It is an explicit operator check and is not added to the repository CI profile.
+
+Validate the ingress fragment on a disposable local Caddy container:
 
 ```sh
 bash ops/weights/check-caddy.sh
 ```
 
-The check validates a temporary version of the fragment, starts Caddy on loopback port 18765, checks GET/HEAD for every allowed path, checks POST 405 and unknown paths 404, verifies CSP, then removes the container. It requires Docker and uses the same pinned Caddy image digest as the ingress compose file.
+This uses the ingress compose file’s pinned Caddy image digest, a temporary file tree and `--network none`; it checks config validation, each GET/HEAD allowlisted path, POST 405, unknown paths 404, and CSP. It does not change the live host.
 
-## Inactive domain handoff — owner activation required
+## Inactive domain handoff
 
-The separate [`weights-route.caddy.fragment`](weights-route.caddy.fragment) is not included by any live Caddy file. It serves only `/`, `/index.html`, `/app.mjs`, `/model.mjs`, `/weight-data.mjs`, and `/styles.css`, for GET and HEAD. Unsupported methods return 405, unknown paths return 404, and there is no reverse proxy or catch-all upstream. CSP disables connections and third-party resources.
+[`weights-route.caddy.fragment`](weights-route.caddy.fragment) is not included in the live Caddy configuration. It allows only GET/HEAD for `/`, `/index.html`, `/app.mjs`, `/model.mjs`, `/weight-data.mjs`, and `/styles.css`. Other methods return 405; other paths return 404. There is no API proxy or fallback. CSP disables connections and third-party resources.
 
-The owner has reported an A record for `weights.duskhq.xyz` to `192.99.70.6` (TTL 600). This checkout does not verify or change DNS. Before activation, the operator must confirm that the target address is still correct and that the existing Caddy instance will obtain a certificate for the host. DNS resolution alone does not prove HTTPS or app health.
+The existing ingress compose file currently mounts `/srv/docs` and `/srv/spec`, but **does not mount `/srv/dusk-weights`**. The fragment roots files at `/srv/dusk-weights/current`, so the route would not serve from the current Caddy container without a separately reviewed compose change. The required read-only mount line is:
 
-### Prepared deployment procedure (not run here)
+```yaml
+- /srv/dusk-weights:/srv/dusk-weights:ro
+```
 
-1. Obtain explicit owner approval for activating this host. Complete the source redistribution/Fan Content Policy review above first.
-2. Review the exact PR head and successful required CI. On the production operator’s machine, confirm the existing Caddy checkout, include paths, active site blocks, TLS automation and free `/srv/dusk-weights` destination using the repository’s current ingress procedure. Do not overwrite an existing path. Stop on ambiguity.
-3. Transfer this whole package to an isolated staging directory, for example `/srv/dusk-weight-staging/<reviewed-commit>/`, then run `cd /srv/dusk-weight-staging/<reviewed-commit> && sha256sum -c SHA256SUMS`. Create `/srv/dusk-weights/releases/<reviewed-commit>/` and copy only `index.html`, `app.mjs`, `model.mjs`, `weight-data.mjs`, and `styles.css` there as root-owned mode `0644`. As the host operator, run `ln -s releases/<reviewed-commit> /srv/dusk-weights/current.next && mv -Tf /srv/dusk-weights/current.next /srv/dusk-weights/current` to switch versions atomically. Serve it read-only to Caddy and keep the previous release directory for rollback.
-4. Copy the inactive fragment into a new temporary full Caddy config used only for validation, then validate with the installed Caddy binary. Review the resulting config and confirm that this host has no proxy handler. Add the fragment to the approved live config only under the separate activation approval.
-5. Validate the changed full config before reload. Reload through the existing ingress procedure. Verify the final HTTPS host with GET and HEAD for each of `/`, `/index.html`, `/app.mjs`, `/model.mjs`, `/weight-data.mjs`, and `/styles.css`; verify POST is 405 and `/api`, `/anything`, and missing asset paths are 404. Confirm all security headers, no calls to external hosts, and no credentials. Monitor TLS and web logs using normal host procedures.
+The host path must contain version directories and a `current` symlink, for example `/srv/dusk-weights/releases/<reviewed-commit>/` and `/srv/dusk-weights/current -> releases/<reviewed-commit>`. Do not add this line to a production compose file or recreate the container without the separate owner-approved ingress change. The disposable Caddy check mounts an isolated temp tree to the same container path and validates the exact route in that layout.
+
+The owner reported an A record `weights.duskhq.xyz → 192.99.70.6`, TTL 600. DNS was not checked or changed. Before activation, the operator must confirm the record, existing Caddy TLS behavior, destination availability, and source/policy release gate.
+
+### Prepared activation procedure (not performed)
+
+1. Obtain owner approval for activation and complete the source redistribution/Fan Content Policy review.
+2. Review the exact PR head and required CI. Follow the repo’s ingress runbook on the production operator’s machine. Confirm the current compose/Caddy paths and that `/srv/dusk-weights` is unused; stop on ambiguity.
+3. Transfer the full package to an isolated staging directory such as `/srv/dusk-weight-staging/<reviewed-commit>/`. Verify it with `cd /srv/dusk-weight-staging/<reviewed-commit> && sha256sum -c SHA256SUMS`. Create `/srv/dusk-weights/releases/<reviewed-commit>/`; copy only `index.html`, `app.mjs`, `model.mjs`, `weight-data.mjs`, and `styles.css` there as root-owned mode `0644`. Create `/srv/dusk-weights/current.next -> releases/<reviewed-commit>` and atomically rename it to `/srv/dusk-weights/current` with `mv -Tf`. Keep the old release directory.
+4. In a separate reviewed ingress compose change, add the read-only mount shown above. Also add the Caddy fragment to the approved config. Do not route the domain through the API container. Build a temporary full config from the active config plus the fragment and run `caddy validate` with the pinned image before changing the live config.
+5. Review the complete Caddy config diff, recreate/reload only through the existing ingress procedure after approval, then verify HTTPS GET and HEAD for the six allowlisted paths; POST 405; `/api`, `/anything`, and missing assets 404; CSP/security headers present; no external browser requests or credentials. Confirm neighboring ingress hosts remain healthy.
 
 ### Rollback
 
-If any check fails after activation, remove only this host’s newly activated Caddy block, validate the restored full config, and reload through the normal procedure. Point the site back to its previous release with `ln -s releases/<previous-commit> /srv/dusk-weights/current.rollback && mv -Tf /srv/dusk-weights/current.rollback /srv/dusk-weights/current`. Keep DNS untouched. Verify `weights.duskhq.xyz` no longer serves the failed version and that neighboring hosts still respond. Do not stop/restart shared Caddy, alter certificates, DNS, API routing, or production app settings as a rollback shortcut.
+Remove only this host’s Caddy block, validate the restored full config, and revert the separate compose mount change if it is no longer needed. Recreate/reload through the normal ingress procedure. Point `/srv/dusk-weights/current` back to the previous release with `ln -s releases/<previous-commit> /srv/dusk-weights/current.rollback && mv -Tf /srv/dusk-weights/current.rollback /srv/dusk-weights/current`. Keep DNS untouched. Verify the failed release is no longer served and neighboring hosts still respond. Do not stop shared Caddy, alter certificates/DNS, or change API routing/settings as a rollback shortcut.
 
 ## Review notes
 
-- The file manifest is generated after implementation with `sha256sum README.md index.html app.mjs model.mjs weight-data.mjs styles.css weights-route.caddy.fragment preview.py check-caddy.sh model.test.mjs test_preview.py > SHA256SUMS` from this directory. Run `sha256sum -c SHA256SUMS` in the transferred versioned package before copying its serving assets.
-- A local preview and disposable Caddy check are development evidence only, not production or DNS verification.
-- No merge, deployment, route activation, DNS edit, or live Caddy change is part of this work.
+- Regenerate `SHA256SUMS` after the final changes using the tracked package files listed there, including `browser.test.mjs`; verify the manifest before transfer.
+- The preview and disposable Caddy checks do not prove production DNS, HTTPS, or host readiness.
+- No merge, deployment, route activation, DNS edit, compose mount edit, or live Caddy change is part of this handoff.

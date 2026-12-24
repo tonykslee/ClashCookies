@@ -1,56 +1,105 @@
-import { simulateScenario, provisionalRange } from './model.mjs';
+import { simulateScenario, provisionalRange, defenses, source } from './model.mjs';
 
 const form = document.querySelector('#scenario-form');
 const list = document.querySelector('#actions');
 const results = document.querySelector('#results');
 const message = document.querySelector('#message');
+const townHallSelect = document.querySelector('#town-hall');
+const inventoryGrid = document.querySelector('#inventory-grid');
+const inventoryNote = document.querySelector('#inventory-note');
 let nextActionId = 0;
 
-/** Build an accessible labeled action selector from its option pairs. */
-function makeSelect(label, options, value) {
-  const wrap = document.createElement('label');
-  wrap.className = 'action-control';
-  const caption = document.createElement('span');
-  caption.textContent = label;
-  const select = document.createElement('select');
-  options.forEach(([optionValue, text]) => {
-    const option = document.createElement('option');
-    option.value = optionValue;
-    option.textContent = text;
-    select.append(option);
-  });
-  select.value = value;
-  wrap.append(caption, select);
-  return { wrap, select };
+/** Read the selected verified Town Hall. */
+function selectedTownHall() { return Number(townHallSelect.value); }
+/** Hide stale estimates after any scenario input changes. */
+function clearStaleResults() {
+  results.hidden = true;
+  message.textContent = '';
+  message.className = 'message';
 }
-
-/** Append one configurable scenario action and wire its removal and type changes. */
-function addAction(initial = 'build-spikyTower') {
+/** Create a labeled count field for the declared defense inventory. */
+function countField(label, name, max) {
+  const wrap = document.createElement('label');
+  wrap.className = 'count-field';
+  const text = document.createElement('span');
+  text.textContent = label;
+  const input = document.createElement('input');
+  input.name = name;
+  input.type = 'number';
+  input.min = '0';
+  input.max = String(max);
+  input.step = '1';
+  input.value = '0';
+  input.inputMode = 'numeric';
+  input.setAttribute('aria-label', label);
+  wrap.append(text, input);
+  return wrap;
+}
+/** Render only the sourced levels and relevant merge candidates for the Town Hall. */
+function renderInventory() {
+  const th = selectedTownHall();
+  const sourceList = document.querySelector('#catalog-sources-list');
+  sourceList.replaceChildren();
+  inventoryGrid.replaceChildren();
+  for (const [key, spec] of Object.entries(defenses)) {
+    const cap = spec.villageLimitByTownHall[th];
+    if (!cap) continue;
+    const sourceRow = document.createElement('li');
+    const itemLink = document.createElement('a');
+    itemLink.href = spec.evidence.levelUrl.replace('th=19', `th=${th}`);
+    itemLink.textContent = `${spec.name} level availability`;
+    const countLink = document.createElement('a');
+    countLink.href = spec.evidence.countUrls[th];
+    countLink.textContent = `TH${th} copy count`;
+    sourceRow.append(itemLink, document.createTextNode(' · '), countLink, document.createTextNode(` · ClashKing static ${source.providerBlob.slice(0, 12)} captured ${source.capturedOn} · checked ${spec.evidence.verifiedOn}`));
+    sourceList.append(sourceRow);
+    for (const level of Object.keys(spec.staticWeight).map(Number).filter((n) => spec.requiredTownHall[n] <= th)) {
+      inventoryGrid.append(countField(`${spec.name} · level ${level}`, `inv-${key}-${level}`, cap));
+    }
+  }
+  if (th === 19) {
+    inventoryGrid.append(countField('Archer Tower · level 21 (merge candidates only)', 'archerTower21', 2));
+    inventoryGrid.append(countField('Scattershot · level 7 (merge candidates only)', 'scattershot7', 2));
+    inventoryNote.textContent = 'Only the shown tracked levels are supported; earlier starting levels are unavailable. Firecracker merges consume one of each declared candidate. These counts do not validate your full village.';
+  } else inventoryNote.textContent = 'Only the shown tracked levels are supported; earlier starting levels are unavailable. Counts are user-declared and are not a full village check.';
+  renderActions();
+}
+/** List feasible action choices supported by the selected Town Hall's source rows. */
+function actionOptions(th) {
+  const options = [];
+  if (th === 19) options.push(['build|spikyTower|1', 'Build · Spiky Tower 1']);
+  if (th === 19) options.push(['merge|firecrackerTower', 'Merge · Firecracker Tower']);
+  for (const [key, spec] of Object.entries(defenses)) {
+    for (const level of Object.keys(spec.staticWeight).map(Number)) {
+      if (spec.requiredTownHall[level] <= th && spec.requiredTownHall[level + 1] <= th && spec.staticWeight[level + 1] !== undefined) {
+        options.push([`upgrade|${key}|${level}`, `Upgrade · ${spec.name} ${level} → ${level + 1}`]);
+      }
+    }
+  }
+  options.push(['none', 'No change · baseline only']);
+  return options;
+}
+/** Add an accessible, removable action row with an evidence-derived copy maximum. */
+function addAction(initialValue) {
   const id = nextActionId++;
   const row = document.createElement('div');
   row.className = 'action-row';
   row.dataset.actionId = String(id);
-  const kind = makeSelect('Action', [
-    ['build-spikyTower', 'Build · Spiky Tower'],
-    ['upgrade-spikyTower', 'Upgrade · Spiky Tower'],
-    ['build-firecrackerTower', 'Build · Firecracker Tower'],
-    ['upgrade-firecrackerTower', 'Upgrade · Firecracker Tower'],
-    ['mergeFirecracker', 'Merge · Firecracker Tower'],
-  ], initial);
-  row.append(kind.wrap);
-  if (initial !== 'mergeFirecracker') {
-    const [action, defense] = initial.split('-');
-    if (action === 'upgrade') {
-      const level = makeSelect('From level', [['1', 'Level 1'], ['2', 'Level 2 · no upgrade available']], '1');
-      level.select.lastElementChild.disabled = true;
-      row.append(level.wrap);
-      row.dataset.fromLevel = '1';
-      level.select.addEventListener('change', () => { row.dataset.fromLevel = level.select.value; });
-    } else {
-      row.dataset.level = '1';
-    }
-    row.dataset.defense = defense;
-  }
+  const wrap = document.createElement('label');
+  wrap.className = 'action-control';
+  const caption = document.createElement('span');
+  caption.textContent = 'Scenario action';
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', `Scenario action ${id + 1}`);
+  const options = actionOptions(selectedTownHall());
+  options.forEach(([value, label]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    select.append(option);
+  });
+  if (initialValue && options.some(([value]) => value === initialValue)) select.value = initialValue;
+  wrap.append(caption, select);
   const countWrap = document.createElement('label');
   countWrap.className = 'action-control count-control';
   const countLabel = document.createElement('span');
@@ -58,72 +107,87 @@ function addAction(initial = 'build-spikyTower') {
   const count = document.createElement('input');
   count.type = 'number';
   count.min = '1';
-  count.max = '2';
+  count.max = '5';
   count.step = '1';
   count.value = '1';
   count.inputMode = 'numeric';
   count.setAttribute('aria-label', `Copies for action ${id + 1}`);
   countWrap.append(countLabel, count);
-  row.append(countWrap);
   const remove = document.createElement('button');
   remove.type = 'button';
   remove.className = 'remove-action';
   remove.textContent = 'Remove';
   remove.setAttribute('aria-label', `Remove action ${id + 1}`);
-  remove.addEventListener('click', () => row.remove());
-  row.append(remove);
-  kind.select.addEventListener('change', () => {
-    const selected = kind.select.value;
-    const replacement = addAction(selected);
-    row.replaceWith(replacement);
-  });
+  remove.addEventListener('click', () => { row.remove(); clearStaleResults(); });
+  row.append(wrap, countWrap, remove);
+  /** Keep the count control in sync with the selected action's copy cap. */
+  const syncCount = () => {
+    const [kind, defense] = select.value.split('|');
+    countWrap.hidden = kind === 'none';
+    count.max = String(kind === 'merge' ? 2 : defenses[defense]?.villageLimitByTownHall[selectedTownHall()] ?? 2);
+  };
+  syncCount();
+  select.addEventListener('change', () => { syncCount(); clearStaleResults(); });
+  count.addEventListener('input', () => clearStaleResults());
   list.append(row);
   return row;
 }
-
-/** Parse a count without converting blank, fractional, or negative input to zero. */
-function readCount(formData, name) {
-  const raw = formData.get(name);
+/** Rebuild the action rows after a Town Hall change. */
+function renderActions() {
+  list.replaceChildren();
+  nextActionId = 0;
+  const options = actionOptions(selectedTownHall());
+  if (options.length) addAction(options[0][0]);
+}
+/** Parse an exact integer from a form field, rejecting empty and unsafe values. */
+function parseCount(raw, label, { min = 0, max = 5 } = {}) {
+  if (raw === null || String(raw).trim() === '') throw new Error(`${label} is required.`);
   const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < 0) throw new Error('Defense counts must be whole numbers of 0 or more.');
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${label} must be a whole number from ${min} to ${max.toLocaleString()}.`);
   return value;
 }
-
-/** Read the form into a baseline, goal, inventory, and ordered action list. */
+/** Read the form into a validated baseline, goal, inventory, and ordered actions. */
 function readScenario() {
   const data = new FormData(form);
-  const actions = [...list.querySelectorAll('.action-row')].map((row) => {
-    const [kind, defense] = row.querySelector('select').value.split('-');
-    const count = Number(row.querySelector('input').value);
-    if (kind === 'mergeFirecracker') return { kind, count };
-    if (kind === 'build') return { kind, defense, level: 1, count };
-    const fromLevel = Number(row.dataset.fromLevel);
-    return { kind, defense, fromLevel, toLevel: fromLevel + 1, count };
+  const th = selectedTownHall();
+  const baseline = parseCount(data.get('baseline'), 'Measured defensive war weight', { min: 1, max: 10_000_000 });
+  const goalRaw = data.get('goal');
+  const goal = goalRaw === '' ? null : parseCount(goalRaw, 'Optional goal', { min: 1, max: 10_000_000 });
+  const inventory = {};
+  for (const [key, spec] of Object.entries(defenses)) {
+    const cap = spec.villageLimitByTownHall[th];
+    if (!cap) continue;
+    const levels = {};
+    for (const level of Object.keys(spec.staticWeight).map(Number).filter((n) => spec.requiredTownHall[n] <= th)) levels[level] = parseCount(data.get(`inv-${key}-${level}`), `${spec.name} level ${level} count`, { max: cap });
+    inventory[key] = levels;
+  }
+  if (th === 19) {
+    inventory.archerTower21 = parseCount(data.get('archerTower21'), 'Archer Tower level 21 merge candidates', { max: 2 });
+    inventory.scattershot7 = parseCount(data.get('scattershot7'), 'Scattershot level 7 merge candidates', { max: 2 });
+  }
+  const actions = [...list.querySelectorAll('.action-row')].map((row, index) => {
+    const [kind, defense, levelText] = row.querySelector('select').value.split('|');
+    if (kind === 'none') return { kind: 'noChange' };
+    const spec = defenses[defense];
+    const max = kind === 'merge' ? 2 : spec?.villageLimitByTownHall[th] ?? 2;
+    const count = parseCount(row.querySelector('input').value, `Action ${index + 1} copies`, { min: 1, max });
+    if (kind === 'merge') return { kind: 'mergeFirecracker', count };
+    if (kind === 'build') return { kind: 'build', defense, level: 1, count };
+    const fromLevel = Number(levelText);
+    return { kind: 'upgrade', defense, fromLevel, toLevel: fromLevel + 1, count };
   });
-  return {
-    baseline: Number(data.get('baseline')),
-    goal: data.get('goal') === '' ? null : Number(data.get('goal')),
-    scenario: {
-      townHall: 19,
-      inventory: {
-        spikyTower: { 1: readCount(data, 'spiky1'), 2: readCount(data, 'spiky2') },
-        firecrackerTower: { 1: readCount(data, 'firecracker1'), 2: readCount(data, 'firecracker2') },
-        archerTower21: readCount(data, 'archer21'),
-        scattershot7: readCount(data, 'scattershot7'),
-      },
-      actions,
-    },
-  };
+  return { baseline, goal, scenario: { townHall: th, inventory, actions } };
 }
-
-/** Show a fail-closed input message and hide stale results. */
+/** Display a validation error and keep the prior estimate hidden. */
 function showError(error) {
   results.hidden = true;
   message.className = 'message error';
   message.textContent = error.message;
-  message.focus?.();
 }
 
+form.addEventListener('input', (event) => { if (event.target.id !== 'town-hall') clearStaleResults(); });
+form.addEventListener('change', (event) => { if (event.target.id !== 'town-hall') clearStaleResults(); });
+townHallSelect.addEventListener('change', () => { clearStaleResults(); renderInventory(); });
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   message.textContent = '';
@@ -132,7 +196,6 @@ form.addEventListener('submit', (event) => {
     const input = readScenario();
     const result = simulateScenario(input.scenario);
     const range = provisionalRange(input.baseline, result.staticDelta);
-    if (input.goal !== null && (!Number.isSafeInteger(input.goal) || input.goal < 1)) throw new Error('The optional goal must be a whole number greater than 0.');
     document.querySelector('#static-delta').textContent = `${result.staticDelta >= 0 ? '+' : '−'}${Math.abs(result.staticDelta).toLocaleString()}`;
     document.querySelector('#estimate-range').textContent = `${range.low.toLocaleString()}–${range.high.toLocaleString()}`;
     const gap = document.querySelector('#goal-gap');
@@ -154,25 +217,21 @@ form.addEventListener('submit', (event) => {
     }));
     results.hidden = false;
     results.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  } catch (error) {
-    showError(error);
-  }
+  } catch (error) { showError(error); }
 });
-
 document.querySelector('#add-action').addEventListener('click', () => {
   const row = addAction();
   row.querySelector('select').focus();
+  clearStaleResults();
 });
-
 form.addEventListener('reset', () => {
   queueMicrotask(() => {
     list.replaceChildren();
     nextActionId = 0;
-    addAction();
+    renderInventory();
     results.hidden = true;
     message.textContent = '';
     message.className = 'message';
   });
 });
-
-addAction();
+renderInventory();

@@ -209,6 +209,21 @@ body {
   color: #656071;
   font-weight: 450
 }
+.baseline-panel select {
+  width: min(100%,380px);
+  height: 44px;
+  margin: 0 0 18px;
+  padding: 0 12px;
+  color: var(--text);
+  background: #0e0c13;
+  border: 1px solid #393446;
+  border-radius: 8px;
+  font: inherit
+}
+.baseline-panel select:focus-visible {
+  outline: 2px solid #a68bff;
+  outline-offset: 1px
+}
 .input-wrap>span {
   white-space: nowrap;
   color: #777184;
@@ -254,6 +269,29 @@ body {
   color: #898497;
   line-height: 1.6;
   margin: 15px 0 0
+}
+.catalog-sources {
+  margin-top: 16px;
+  border-top: 1px solid #282431;
+  padding-top: 12px;
+  color: #a9a2b5;
+  font-size: 11px
+}
+.catalog-sources summary {
+  color: #c8b8ff;
+  cursor: pointer;
+  font-weight: 650
+}
+.catalog-sources ul {
+  display: grid;
+  gap: 8px;
+  margin: 11px 0 0;
+  padding-left: 18px;
+  line-height: 1.55
+}
+.catalog-sources a {
+  color: #c8b8ff;
+  text-underline-offset: 2px
 }
 .actions-list {
   display: grid;
