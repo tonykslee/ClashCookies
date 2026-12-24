@@ -23,6 +23,20 @@ Runs are now found by head SHA and identified by the checkout they recorded. A n
 
 The marker is written by the workflow in the tested tree. It is trusted on the same basis as the step results: trusted author and actors, and a tree identical to the one now on `dev`.
 
+## Main push reuse (2026-12-24)
+
+Approved by the owner on 2026-12-24, including the release-admission change and one receiver reinstall. A `main` push skips `Lint`, `Test` and `Build` only when all of these hold; otherwise it runs full CI:
+
+- The push is a two-parent merge whose first parent is the previous `main` and whose tree equals the tree of the second parent (the `dev` head). The push actor is `tonykslee`.
+- The promotion changes no validation policy file (`POLICY_PATHS` in the admission script: both CI scripts, the workflow, the PostgreSQL and test selection scripts and the Vitest configs).
+- Exactly one `ci.yml` `dev` push run exists for the `dev` head: first attempt, completed, successful, trusted repository and actors, updated within 7 days.
+- Its two jobs succeeded for that run and revision, including the Docker lifecycle tests.
+- Either that run executed setup, lint, tests, PostgreSQL selection and build successfully, or it skipped all of them with a successful admission step and the exact merged PR run is admitted again under the inputs recomputed against the previous `main`.
+
+Coverage is not reduced: when the earlier evidence did not run the PostgreSQL scenarios, or ran the `ordinary-smoke` profile without the readiness suite, the `main` run executes them itself. The `Real Docker lifecycle` job always runs.
+
+Release admission accepts the skipped steps only together with a successful `Reuse exact dev tree validation` step and the successful admission, checkout and classification steps; the retained candidate context records them as skipped. Mixed or unmarked skipped results are refused. Like every other step result, the marker is trusted because it comes from the workflow in the exact approved `main` tree.
+
 ## Design choice
 
 Two designs were compared. Reusing a generated cross-run evidence artifact would add a user-controlled payload and tempt reuse across different commit identities; it is rejected. The selected design queries GitHub’s immutable PR/workflow/job/step metadata and compares the tested commit’s Git tree and classifier-produced input fingerprint. It has one owner for the decision, needs no evidence artifact or persistent service, and returns false on ambiguity. The step-name fingerprint is only an index into GitHub’s successful step metadata; it cannot make failed test steps pass.
