@@ -1,0 +1,38 @@
+name: Migration Release Flag
+
+# Labels a dev -> main promotion PR whose release would need a database
+# migration. Informational only: not a required check and not release
+# authorization. See scripts/flag_manual_release.py.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  actions: read # reads the last successful Deploy Production run
+  issues: write # creates the label and the sticky comment
+  pull-requests: write
+
+concurrency:
+  group: migration-release-flag-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  flag:
+    name: Flag pending migrations
+    if: github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Flag the promotion PR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 scripts/flag_manual_release.py --pr "$PR_NUMBER"
