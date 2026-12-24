@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
-test('desktop and mobile calculator flow, stale-result clearing, and merge-only controls', async (t) => {
+test('gated village import preview and desktop/mobile calculator flow without network requests', async (t) => {
   const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore' });
   let browser;
   t.after(async () => {
@@ -21,7 +21,12 @@ test('desktop and mobile calculator flow, stale-result clearing, and merge-only 
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const requestedOrigins = new Set();
   page.on('request', (request) => requestedOrigins.add(new URL(request.url()).origin));
-  await page.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
+  const manualPage = await browser.newPage();
+  await manualPage.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
+  assert.equal(await manualPage.locator('#local-import-preview').isVisible(), false, 'production-default UI remains gated');
+  await manualPage.close();
+  await page.goto('http://127.0.0.1:8766/?local-import-preview=1', { waitUntil: 'networkidle' });
+  assert.equal(await page.locator('#local-import-preview').isVisible(), true);
   assert.equal(await page.locator('#town-hall').inputValue(), '19');
   assert.equal(await page.locator('#actions input').first().getAttribute('max'), '2');
   assert.equal(await page.locator('#catalog-sources-list li').count(), 9);
@@ -44,6 +49,64 @@ test('desktop and mobile calculator flow, stale-result clearing, and merge-only 
   await page.locator('button[type="submit"]').click();
   assert.equal(await page.locator('#results').isVisible(), true);
   assert.equal(await page.locator('#static-delta').innerText(), '+350');
+
+  const exported = JSON.stringify({ tag: '#IGNORED', timestamp: '2026-12-24T18:00:00Z', buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000012, lvl: 16, cnt: 3 },
+    { data: 1000019, lvl: 18, cnt: 2 },
+    { data: 1000084, lvl: 4, timer: 1251351 },
+    { data: 1000084, lvl: 4 },
+    { data: 1000108, lvl: 1 },
+    { data: 1000107, lvl: 0, cnt: 2, timer: 1200 },
+    { data: 1000009, lvl: 21 },
+    { data: 1000067, lvl: 7 },
+    { data: 1000097, types: [{ id: 1 }] },
+    { data: 1000040, lvl: 10, village: 'builderBase' },
+    { data: 9999999, lvl: 100 },
+  ], traps: [{ data: 1000033, lvl: 8 }], heroes: [{ data: 1000002, lvl: 100 }] });
+  await page.locator('#baseline').fill('177000');
+  await page.locator('#village-json').fill(exported);
+  await page.locator('#apply-import').click();
+  assert.equal(await page.locator('#town-hall').inputValue(), '19');
+  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3');
+  assert.equal(await page.locator('[name="inv-hiddenTesla-18"]').inputValue(), '2');
+  assert.equal(await page.locator('[name="inv-multiArcherTower-4"]').inputValue(), '2');
+  assert.equal(await page.locator('[name="inv-multiArcherTower-4"]').getAttribute('data-pending-count'), '1');
+  assert.match(await page.locator('.pending-hint').filter({ hasText: 'currently upgrading' }).first().innerText(), /counted at this level/i);
+  assert.equal(await page.locator('[name="inv-firecrackerTower-1"]').inputValue(), '1');
+  assert.equal(await page.locator('[name="archerTower21"]').inputValue(), '1');
+  assert.equal(await page.locator('#baseline').inputValue(), '177000', 'baseline remains manual');
+  assert.match(await page.locator('#import-message').innerText(), /1 unrelated building record left unmodeled/);
+  assert.match(await page.locator('#import-message').innerText(), /partial coverage/);
+  await page.locator('#actions select').first().selectOption('none');
+  await page.locator('button[type="submit"]').click();
+  assert.equal(await page.locator('#static-delta').innerText(), '+0');
+  await page.locator('#actions select').first().selectOption('build|spikyTower|1');
+  await page.locator('button[type="submit"]').click();
+  assert.match(await page.locator('#message').innerText(), /verified Spiky Tower village limit is 2/);
+  assert.equal(await page.locator('#results').isVisible(), false, 'constructing unmodeled copies reserve the build cap');
+  await page.locator('#actions select').first().selectOption('none');
+  await page.locator('button[type="submit"]').click();
+  await page.locator('#actions select').first().selectOption('upgrade|multiArcherTower|4');
+  await page.locator('#actions input').first().fill('1');
+  await page.locator('button[type="submit"]').click();
+  assert.equal(await page.locator('#results').isVisible(), true, 'idle copies remain usable during another copy’s upgrade');
+  await page.locator('#actions input').first().fill('2');
+  await page.locator('button[type="submit"]').click();
+  assert.match(await page.locator('#message').innerText(), /Only 1 Multi-Archer Tower level 4 copies are idle/);
+  assert.equal(await page.locator('#results').isVisible(), false);
+
+  const beforeInvalid = await page.locator('[name="inv-airDefense-16"]').inputValue();
+  await page.locator('#village-json').fill(JSON.stringify({ timestamp: '2026-12-24T18:00:00Z', buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000012, lvl: '16' },
+  ] }));
+  await page.locator('#apply-import').click();
+  assert.equal(await page.locator('#results').isVisible(), false, 'rejected changes clear stale results');
+  assert.match(await page.locator('#import-message').innerText(), /native export values must be JSON integers/);
+  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), beforeInvalid, 'invalid import leaves all manual fields untouched');
+  await page.locator('#village-file').setInputFiles({ name: 'synthetic-village.json', mimeType: 'application/json', buffer: Buffer.from(exported) });
+  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3', 'file picker uses the same parser');
 
   await action.selectOption('none');
   await page.locator('button[type="submit"]').click();

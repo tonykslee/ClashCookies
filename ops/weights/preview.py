@@ -9,6 +9,7 @@ FILES = {
     "/": "index.html",
     "/index.html": "index.html",
     "/app.mjs": "app.mjs",
+    "/import.mjs": "import.mjs",
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
     "/styles.css": "styles.css",

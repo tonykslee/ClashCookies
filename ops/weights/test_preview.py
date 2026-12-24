@@ -51,6 +51,9 @@ class PreviewContractTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, b"")
         self.assertGreater(int(headers["Content-Length"]), 0)
+        status, body, headers = self.request("GET", "/import.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"parseVillageExport", body)
         self.assertEqual(self.request("GET", "/api")[0], 404)
         self.assertEqual(self.request("GET", "/missing.js")[0], 404)
 

@@ -20,8 +20,10 @@ function total(map, label) {
   return Object.values(map).reduce((sum, count) => safeAdd(sum, count, label), 0);
 }
 /** Normalize supported starting levels and enforce the selected Town Hall's cap. */
-function getLevelMap(inventory, key, townHall) {
+function getLevelMap(inventory, key, townHall, reservedCount = 0) {
   const spec = defenses[key];
+  const cap = spec.villageLimitByTownHall[townHall];
+  safeCount(reservedCount, `${spec.name} unmodeled occupancy`, cap);
   const map = inventory[key] ?? {};
   if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error(`Starting ${spec.name} counts are invalid.`);
   const result = Object.fromEntries(Object.keys(spec.staticWeight).map((level) => [level, 0]));
@@ -29,24 +31,26 @@ function getLevelMap(inventory, key, townHall) {
     const level = Number(rawLevel);
     if (!Object.hasOwn(spec.staticWeight, level)) throw new Error(`${spec.name} level ${rawLevel} is unavailable in this version.`);
     if (spec.requiredTownHall[level] > townHall) throw new Error(`${spec.name} level ${level} is not available at Town Hall ${townHall}.`);
-    result[level] = safeCount(rawCount, `${spec.name} level ${level} count`, spec.villageLimitByTownHall[townHall]);
+    result[level] = safeCount(rawCount, `${spec.name} level ${level} count`, cap - reservedCount);
   }
   const declared = total(result, `${spec.name} copy count`);
-  const cap = spec.villageLimitByTownHall[townHall];
-  if (declared > cap) throw new Error(`Declared starting ${spec.name} count exceeds the verified Town Hall ${townHall} limit of ${cap}.`);
+  if (declared + reservedCount > cap) throw new Error(`Declared starting ${spec.name} count exceeds the verified Town Hall ${townHall} limit of ${cap}.`);
   return result;
 }
 
 /** Apply ordered builds/upgrades/merge to relevant, user-declared inventory only. */
-export function simulateScenario({ townHall, inventory = {}, actions = [] }) {
+export function simulateScenario({ townHall, inventory = {}, occupancy = {}, actions = [] }) {
   if (!SUPPORTED_TOWN_HALLS.has(townHall)) throw new Error('Choose a supported Town Hall 17, 18, or 19.');
   if (!inventory || typeof inventory !== 'object' || Array.isArray(inventory)) throw new Error('Starting inventory is invalid.');
+  if (!occupancy || typeof occupancy !== 'object' || Array.isArray(occupancy)) throw new Error('Imported unmodeled occupancy is invalid.');
   if (!Array.isArray(actions) || actions.length === 0 || actions.length > 20) throw new Error('Add 1 to 20 build, upgrade, or merge actions.');
   for (const key of Object.keys(inventory)) {
     if (!Object.hasOwn(defenses, key) && !Object.hasOwn(inputWeights, key)) throw new Error(`${key} has no verified weight data and cannot be modeled.`);
   }
 
-  const state = Object.fromEntries(Object.keys(defenses).map((key) => [key, getLevelMap(inventory, key, townHall)]));
+  for (const key of Object.keys(occupancy)) if (!Object.hasOwn(defenses, key)) throw new Error(`${key} has no verified building cap.`);
+  const reserved = Object.fromEntries(Object.keys(defenses).map((key) => [key, occupancy[key] ?? 0]));
+  const state = Object.fromEntries(Object.keys(defenses).map((key) => [key, getLevelMap(inventory, key, townHall, reserved[key])]));
   // Merge inputs are only the declared candidate copies, not all village Archer Towers or Scattershots.
   state.archerTower21 = safeCount(inventory.archerTower21 ?? 0, 'Archer Tower level 21 candidate count', 2);
   state.scattershot7 = safeCount(inventory.scattershot7 ?? 0, 'Scattershot level 7 candidate count', 2);
@@ -73,7 +77,7 @@ export function simulateScenario({ townHall, inventory = {}, actions = [] }) {
     if (action.kind === 'mergeFirecracker') {
       if (townHall < 19) throw new Error('Firecracker Tower merges unlock at Town Hall 19.');
       if (state.archerTower21 < count || state.scattershot7 < count) throw new Error('Each Firecracker Tower needs one declared level 21 Archer Tower and one level 7 Scattershot candidate.');
-      if (total(state.firecrackerTower, 'Firecracker Tower copy count') + count > defenses.firecrackerTower.villageLimitByTownHall[townHall]) throw new Error('The verified Firecracker Tower village limit is 2.');
+      if (total(state.firecrackerTower, 'Firecracker Tower copy count') + reserved.firecrackerTower + count > defenses.firecrackerTower.villageLimitByTownHall[townHall]) throw new Error('The verified Firecracker Tower village limit is 2.');
       state.archerTower21 -= count;
       state.scattershot7 -= count;
       state.firecrackerTower[1] += count;
@@ -88,7 +92,7 @@ export function simulateScenario({ townHall, inventory = {}, actions = [] }) {
       if (spec.actionPolicy === 'merge-only') throw new Error(`${spec.name} is merge-only and cannot be built directly.`);
       if (spec.actionPolicy !== 'build-level-1') throw new Error(`Direct builds for ${spec.name} are unavailable; only verified existing copies can be upgraded.`);
       if (townHall < spec.unlockTownHall || action.level !== 1) throw new Error(`${spec.name} level 1 build unlocks at Town Hall ${spec.unlockTownHall}.`);
-      if (total(current, `${spec.name} copy count`) + count > spec.villageLimitByTownHall[townHall]) throw new Error(`The verified ${spec.name} village limit is ${spec.villageLimitByTownHall[townHall]}.`);
+      if (total(current, `${spec.name} copy count`) + reserved[action.defense] + count > spec.villageLimitByTownHall[townHall]) throw new Error(`The verified ${spec.name} village limit is ${spec.villageLimitByTownHall[townHall]}.`);
       current[1] = safeAdd(current[1], count, `${spec.name} level 1 count`);
       breakdown.push({ label: `Build ${count} ${spec.name} (level 1)`, delta: count * spec.staticWeight[1] });
       continue;
