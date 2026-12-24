@@ -37,7 +37,8 @@ import {
   isBotPollStatusRefreshButtonCustomId,
   isBotStatusRefreshButtonCustomId,
 } from "../commands/Bot";
-import { handlePostModalSubmit, isPostModalCustomId } from "../commands/Post";
+import { handleDashboardStatusButton, handlePostModalSubmit, isPostModalCustomId } from "../commands/Post";
+import { isDashboardStatusButtonCustomId } from "../services/SyncClaimEpochService";
 import {
   handleRecruitmentModalSubmit,
   isRecruitmentModalCustomId,
@@ -1352,6 +1353,18 @@ const handleButtonInteraction = async (
           content: "Failed to refresh link list data.",
         });
       }
+    }
+    return;
+  }
+
+  if (isDashboardStatusButtonCustomId(interaction.customId)) {
+    try {
+      await handleDashboardStatusButton(interaction);
+    } catch (err) {
+      console.error(`Dashboard status button failed: ${formatError(err)}`);
+      const content = "Failed to load availability and claims.";
+      if (interaction.deferred || interaction.replied) await interaction.editReply(content).catch(() => undefined);
+      else await interaction.reply({ ephemeral: true, content }).catch(() => undefined);
     }
     return;
   }

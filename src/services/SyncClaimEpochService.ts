@@ -1,4 +1,5 @@
 import { Prisma, type TrackedMessage } from "@prisma/client";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle } from "discord.js";
 import { prisma } from "../prisma";
 import { isMirrorPollingMode } from "./PollingModeService";
 
@@ -6,9 +7,31 @@ export const BATTLE_DAY_DASHBOARD_FEATURE = "FWA_BATTLE_DAY_DASHBOARD" as const;
 export const BATTLE_DAY_DASHBOARD_EVENT = "fwa_battle_day_dashboard:post";
 const TITLE = "# Battle Day · FWA readiness and claims";
 export const BATTLE_DAY_DASHBOARD_OPEN_CONTENT = `${TITLE}
-React with your clan’s badge to claim the next sync. Remove your reaction to unclaim.`;
+React with your clan’s badge to claim the next sync. Remove your reaction to unclaim.
+React with 💤 if you are unavailable for it.`;
 export const BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT = `${TITLE}
 Archived · claims are closed.`;
+
+export const DASHBOARD_UNAVAILABLE_EMOJI = "\u{1F4A4}";
+export const DASHBOARD_STATUS_BUTTON_CUSTOM_ID = "fwa-dashboard-status";
+
+/** Purpose: route the dashboard status button. */
+export function isDashboardStatusButtonCustomId(customId: string): boolean {
+  return customId === DASHBOARD_STATUS_BUTTON_CUSTOM_ID;
+}
+
+/** Purpose: keep the status button on every Battle Day dashboard component set. */
+export function withDashboardStatusButton<T>(components: readonly T[]) {
+  return [
+    ...components,
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(DASHBOARD_STATUS_BUTTON_CUSTOM_ID)
+        .setLabel("View Availability & Claims")
+        .setStyle(ButtonStyle.Secondary),
+    ),
+  ];
+}
 
 export type DashboardClanBadge = {
   clanTag: string;
@@ -24,6 +47,8 @@ export type DashboardClaimEpoch = {
   openingSyncNumber: number;
   openedAtIso: string;
   clans: DashboardClanBadge[];
+  /** Absent on dashboards opened before 💤 moved here; those still merge the sync post's reactions. */
+  unavailableOnDashboard?: boolean;
 };
 
 export function normalizeBattleClanTag(tag: string): string {
@@ -106,6 +131,36 @@ export async function readActiveDashboardClaimStatus(guildId: string, messageId?
       rows[0].featureType !== BATTLE_DAY_DASHBOARD_FEATURE || rows[0].status !== "ACTIVE") return null;
   const epoch = readDashboardEpoch(rows[0]);
   return epoch ? { ...rows[0], epoch } : null;
+}
+
+/** Purpose: tell whether a sync has passed since this dashboard opened, without exposing its time. */
+export async function hasSyncPassedSinceDashboardOpened(
+  guildId: string,
+  epoch: DashboardClaimEpoch,
+  now: Date = new Date(),
+): Promise<boolean> {
+  const [latestCycle, elapsedSchedule] = await Promise.all([
+    prisma.syncCycle.findFirst({
+      where: { guildId, syncTime: { lte: now } }, orderBy: { syncTime: "desc" }, select: { id: true },
+    }),
+    prisma.scheduledSyncPost.findFirst({
+      where: {
+        guildId, syncTime: { gt: new Date(epoch.openedAtIso), lte: now },
+        status: { notIn: ["REPLACED", "CANCELLED"] },
+      },
+      select: { id: true },
+    }),
+  ]);
+  return Boolean(elapsedSchedule) || Boolean(latestCycle && latestCycle.id !== epoch.openingCycleId);
+}
+
+/** Purpose: the legacy 💤 reaction is seeded only while a guild has no active dashboard. */
+export async function hasActiveDashboard(guildId: string): Promise<boolean> {
+  const row = await prisma.trackedMessage.findFirst({
+    where: { guildId, featureType: BATTLE_DAY_DASHBOARD_FEATURE, status: "ACTIVE" },
+    select: { id: true },
+  });
+  return Boolean(row);
 }
 
 /** Dashboard claims replace legacy announcement reminder opt-ins only; never count as spins. */

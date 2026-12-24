@@ -192,6 +192,7 @@ describe("additional guild slash commands", () => {
     });
 
     it("routes the list paginator controls through the same gate", () => {
+      expect(additionalSafeComponentCommand("fwa-dashboard-status")).toBe("sync");
       expect(additionalSafeComponentCommand("permission-list-prev")).toBe("permission");
       expect(additionalSafeComponentCommand("permission-list-next")).toBe("permission");
       expect(additionalSafeComponentCommand("permission-list-other")).toBeUndefined();
