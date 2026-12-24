@@ -55,9 +55,10 @@ class IntakeTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.db = self.root / "research.sqlite3"
         self.tombstones = self.root / "tombstones.log"
+        self.witness = self.root / "control" / "ledger.sha256"
         self.secret = b"synthetic-test-secret-at-least-32-bytes"
         self.service = ResearchService(
-            ResearchStore(self.db, self.tombstones),
+            ResearchStore(self.db, self.tombstones, tombstone_witness_path=self.witness),
             allowed_origin=ORIGIN,
             token_secret=self.secret,
             enabled=True,
@@ -89,7 +90,7 @@ class IntakeTests(unittest.TestCase):
         return self.request(value or payload(), key=key)
 
     def test_default_disabled_service_writes_nothing(self):
-        disabled = ResearchService(ResearchStore(self.db, self.tombstones), allowed_origin=ORIGIN, token_secret=self.secret)
+        disabled = ResearchService(ResearchStore(self.db, self.tombstones, tombstone_witness_path=self.witness), allowed_origin=ORIGIN, token_secret=self.secret)
         status, _, body = self.request_for(disabled, payload())
         self.assertEqual(status, 404)
         self.assertEqual(body, b"")
@@ -131,6 +132,8 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(json.loads(serialized)["evidenceStatus"], "self-reported")
         self.assertEqual(json.loads(serialized)["consentVersion"], "weight-research-v1")
         self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.witness.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.witness.parent.stat().st_mode & 0o777, 0o700)
         record = json.loads(serialized)
         with sqlite3.connect(self.db) as db:
             expiry = db.execute("SELECT created_at, expires_at FROM contributions").fetchone()
@@ -273,11 +276,62 @@ class IntakeTests(unittest.TestCase):
         self.assertGreaterEqual(self.tombstones.stat().st_size, 64)
         # Simulate restoring a database snapshot taken before deletion.
         copyfile(backup, self.db)
-        store = ResearchStore(self.db, self.tombstones)
+        store = ResearchStore(self.db, self.tombstones, tombstone_witness_path=self.witness)
         self.assertEqual(store.replay_tombstones(), 1)
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 0)
         self.assertEqual(self.create()[0], 400, "restored tombstones prevent replaying the deleted idempotency key")
+
+    def test_crash_after_durable_tombstone_before_sql_delete_is_replayed_after_stale_restore(self):
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        backup = self.root / "before-crash.sqlite3"
+        copyfile(self.db, backup)
+        row = self.service.store._connect()
+        try:
+            idem_hash, delete_hash = row.execute(
+                "SELECT idempotency_hash, delete_token_hash FROM contributions WHERE receipt_id = ?",
+                (receipt["receiptId"],),
+            ).fetchone()
+        finally:
+            row.close()
+        self.service.store.tombstones.add(receipt["receiptId"], idem_hash, delete_hash)
+        # Model a crash after ledger fsync and before SQLite DELETE/commit.
+        copyfile(backup, self.db)
+        self.assertEqual(self.service.store.replay_tombstones(), 1)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 0)
+        self.assertEqual(self.create()[0], 400)
+
+    def test_stale_ledger_restore_is_rejected_by_independent_head_witness(self):
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        stale_ledger = self.root / "stale-tombstones.log"
+        copyfile(self.tombstones, stale_ledger)
+        path = f"/api/research/v1/contributions/{receipt['receiptId']}/delete"
+        self.assertEqual(self.request({"deleteToken": receipt["deleteToken"]}, path=path)[0], 200)
+        copyfile(stale_ledger, self.tombstones)
+        with self.assertRaisesRegex(RuntimeError, "independent head witness"):
+            self.service.store.replay_tombstones()
+
+    def test_crash_between_ledger_fsync_and_witness_update_fails_closed(self):
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        row = self.service.store._connect()
+        try:
+            idem_hash, delete_hash = row.execute(
+                "SELECT idempotency_hash, delete_token_hash FROM contributions WHERE receipt_id = ?",
+                (receipt["receiptId"],),
+            ).fetchone()
+        finally:
+            row.close()
+        with patch.object(self.service.store.tombstones, "_write_witness", side_effect=OSError("synthetic process crash")):
+            with self.assertRaises(OSError):
+                self.service.store.tombstones.add(receipt["receiptId"], idem_hash, delete_hash)
+        with self.assertRaisesRegex(RuntimeError, "independent head witness"):
+            self.service.store.replay_tombstones()
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 1)
 
     def test_deleted_receipt_requires_the_bound_delete_token(self):
         _, _, created = self.create()
@@ -312,6 +366,22 @@ class IntakeTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 1)
 
+    def test_capacity_reserves_tombstone_space_before_admitting_each_receipt(self):
+        import app
+
+        status, _, created = self.create()
+        self.assertEqual(status, 201)
+        receipt = json.loads(created)
+        ledger_size = self.tombstones.stat().st_size
+        with patch.object(app, "MAX_TOMBSTONE_BYTES", ledger_size + app.TOMBSTONE_RESERVE_BYTES_PER_ROW):
+            different = payload(measurement={
+                "mode": "visible", "visibleWeight": 179000,
+                "captureAt": iso(datetime.now(timezone.utc) - timedelta(minutes=13)), "method": "battleDayWar",
+            })
+            self.assertEqual(self.create(different, key=KEY + "reserve2")[0], 503)
+            path = f"/api/research/v1/contributions/{receipt['receiptId']}/delete"
+            self.assertEqual(self.request({"deleteToken": receipt["deleteToken"]}, path=path)[0], 200)
+
     def test_sqlite_uses_secure_delete_without_wal_files(self):
         self.assertEqual(self.create()[0], 201)
         db = self.service.store._connect()
@@ -339,6 +409,45 @@ class IntakeTests(unittest.TestCase):
             self.service(env, lambda result, _: status.append(result))
             self.assertEqual(status[0][:3], "201")
         self.assertEqual(self.service.limiter.events, {}, "the loopback proxy address must not act as each user's limiter key")
+
+    def test_trusted_proxy_uses_only_overwritten_dedicated_client_header_for_ephemeral_throttle(self):
+        from app import ResearchService
+
+        service = ResearchService(self.service.store, allowed_origin=ORIGIN, token_secret=self.secret, enabled=True, trusted_proxy_addr="172.30.0.2")
+        service.limiter.limit = 1
+        def proxied(key, client, spoofed):
+            body = json.dumps(payload(measurement={
+                "mode": "visible", "visibleWeight": 177000 + int(key[-1], 36),
+                "captureAt": iso(datetime.now(timezone.utc) - timedelta(minutes=15)), "method": "battleDayWar",
+            })).encode()
+            env = {
+                "REQUEST_METHOD": "POST", "PATH_INFO": CREATE_PATH, "QUERY_STRING": "",
+                "CONTENT_LENGTH": str(len(body)), "CONTENT_TYPE": "application/json", "HTTP_ORIGIN": ORIGIN,
+                "HTTP_IDEMPOTENCY_KEY": key, "HTTP_X_WEIGHT_LAB_CLIENT": client,
+                "HTTP_X_FORWARDED_FOR": spoofed, "REMOTE_ADDR": "172.30.0.2", "wsgi.input": io.BytesIO(body),
+            }
+            status = []
+            service(env, lambda result, _: status.append(result))
+            return int(status[0].split(" ", 1)[0])
+        self.assertEqual(proxied(KEY + "a", "198.51.100.40", "203.0.113.9"), 201)
+        self.assertEqual(proxied(KEY + "b", "198.51.100.40", "203.0.113.10"), 429)
+        self.assertEqual(proxied(KEY + "c", "198.51.100.41", "198.51.100.40"), 201)
+        self.assertEqual(set(service.limiter.events), {"198.51.100.40", "198.51.100.41"})
+
+    def test_trusted_proxy_requires_valid_client_header_and_ignores_forwarded_header(self):
+        from app import ResearchService
+
+        service = ResearchService(self.service.store, allowed_origin=ORIGIN, token_secret=self.secret, enabled=True, trusted_proxy_addr="172.30.0.2")
+        body = json.dumps(payload()).encode()
+        env = {
+            "REQUEST_METHOD": "POST", "PATH_INFO": CREATE_PATH, "CONTENT_LENGTH": str(len(body)),
+            "CONTENT_TYPE": "application/json", "HTTP_ORIGIN": ORIGIN, "HTTP_IDEMPOTENCY_KEY": KEY,
+            "HTTP_X_FORWARDED_FOR": "198.51.100.51", "REMOTE_ADDR": "172.30.0.2", "wsgi.input": io.BytesIO(body),
+        }
+        statuses = []
+        service(env, lambda result, _: statuses.append(result))
+        self.assertTrue(statuses[0].startswith("403"))
+        self.assertEqual(service.limiter.events, {})
 
     def test_expired_records_are_purged_and_tombstoned(self):
         self.create()
