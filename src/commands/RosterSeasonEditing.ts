@@ -29,7 +29,7 @@ import {
   type SeasonClanType,
   type SeasonLeagueKey,
 } from "../services/CwlSeasonPlan";
-import type { RulesInput } from "../services/CwlSeasonEdits";
+import { formatVisitorLead, type RulesInput } from "../services/CwlSeasonEdits";
 import {
   CwlSeasonError,
   type SeasonDraftChange,
@@ -38,7 +38,7 @@ import {
 } from "../services/CwlSeasonService";
 import { buttonRow, customId, describeRules, pageButton, weight } from "./RosterSeasonControls";
 
-export type FormName = "dates" | "timezone" | "thresholds" | "limits" | "weights";
+export type FormName = "dates" | "timezone" | "thresholds" | "minimums" | "limits" | "weights";
 
 type Row = ActionRowBuilder<
   ButtonBuilder | StringSelectMenuBuilder | RoleSelectMenuBuilder | ChannelSelectMenuBuilder
@@ -103,6 +103,12 @@ export function renderSettings(view: SeasonDraftView) {
       return `${LEAGUE_KEY_LABELS[target]}: ${weight(threshold.weight)}+ (${threshold.status})`;
     }),
     "",
+    "**New seed signup minimums** (preset weights never apply to new seeds)",
+    ...SEED_TARGETS.map((target) => {
+      const minimum = settings.seedSignupMinimums[target];
+      return `${LEAGUE_KEY_LABELS[target]}: ${minimum === null ? "none" : `${weight(minimum)}+`}`;
+    }),
+    "",
     "These carry to next month.",
   ];
   return panel(view, "settings", lines.join("\n"), [
@@ -110,6 +116,7 @@ export function renderSettings(view: SeasonDraftView) {
       pageButton("Dates & times", customId("form", view.draftId, "dates")),
       pageButton("Timezone", customId("form", view.draftId, "timezone")),
       pageButton("Seed thresholds", customId("form", view.draftId, "thresholds")),
+      pageButton("Seed signup minimums", customId("form", view.draftId, "minimums")),
     ),
     new ActionRowBuilder<ChannelSelectMenuBuilder>().addComponents(
       new ChannelSelectMenuBuilder()
@@ -188,7 +195,11 @@ export function renderRules(view: SeasonDraftView, value: string) {
           ]),
       ),
       buttonRow(
-        pageButton("Use preset values", customId("reset", view.draftId, value), !clan.overrides),
+        pageButton(
+          "Use preset values",
+          customId("reset", view.draftId, value),
+          !clan.overrides && Object.keys(clan.clanRoles ?? {}).length === 0,
+        ),
         backToClans(view, clan.tag),
       ),
     );
@@ -272,10 +283,11 @@ const FORM_FIELDS: Record<FormName, Array<[id: string, label: string]>> = {
     ["openTime", "Signups open: time (HH:MM)"],
     ["closeDay", "Signups close: day of the CWL month"],
     ["closeTime", "Signups close: time (HH:MM)"],
-    ["visitorHours", "Visitors: hours before close (blank=off)"],
+    ["visitorHours", "Visitor hours, or 90m (blank=off)"],
   ],
   timezone: [["timezone", "Timezone, for example America/New_York"]],
   thresholds: SEED_TARGETS.map((target) => [target, `${LEAGUE_KEY_LABELS[target]} seed weight`]),
+  minimums: SEED_TARGETS.map((target) => [target, `${LEAGUE_KEY_LABELS[target]} seed signup min (blank=none)`]),
   limits: [
     ["maxMembers", "Max members (blank = no limit)"],
     ["maxAccountsPerUser", "Max accounts per user (blank = no limit)"],
@@ -286,7 +298,7 @@ const FORM_FIELDS: Record<FormName, Array<[id: string, label: string]>> = {
   weights: [
     ["minimumWeight", "Min signup weight (blank = no limit)"],
     ["maximumWeight", "Max signup weight (blank = no limit)"],
-    ["visitorHours", "Visitor hours (blank=season, 0=off)"],
+    ["visitorHours", "Visitor hours/90m (blank=season, 0=off)"],
     ["timezone", "Timezone (blank = season's)"],
   ],
 };
@@ -297,7 +309,8 @@ export function buildForm(view: SeasonDraftView, form: FormName, scope?: string)
   const rules = scope ? rulesFor(view, scope).rules : null;
   const lead = rules ? rules.visitorSignupLeadMinutes : settings.visitorSignupLeadMinutes;
   const current = (field: string): string => {
-    if (field === "visitorHours") return lead === null ? "" : String(lead / 60);
+    if (field === "visitorHours") return lead === null ? "" : formatVisitorLead(lead);
+    if (form === "minimums") return String(settings.seedSignupMinimums[field as "CH1"] ?? "");
     if (form === "thresholds") return String(settings.seedThresholds[field as "CH1"].weight);
     const source = (rules ?? settings) as unknown as Record<string, unknown>;
     return String(source[field] ?? "");
@@ -324,5 +337,7 @@ export function buildForm(view: SeasonDraftView, form: FormName, scope?: string)
 export function readForm(form: FormName, scope: string | undefined, read: (id: string) => string): SeasonDraftChange {
   const values = Object.fromEntries(FORM_FIELDS[form].map(([id]) => [id, read(id)]));
   if (scope) return { kind: "setRules", scope: readScope(scope), rules: values };
-  return { kind: "setSettings", values: form === "thresholds" ? { thresholds: values } : values };
+  if (form === "thresholds") return { kind: "setSettings", values: { thresholds: values } };
+  if (form === "minimums") return { kind: "setSettings", values: { seedMinimums: values } };
+  return { kind: "setSettings", values };
 }

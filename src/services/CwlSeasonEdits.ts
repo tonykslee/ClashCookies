@@ -47,6 +47,8 @@ export type SettingsInput = Partial<
 > & {
   channelId?: string | null;
   thresholds?: Partial<Record<SeedTarget, string>>;
+  /** Blank means new seeds for that target start with no signup minimum. */
+  seedMinimums?: Partial<Record<SeedTarget, string>>;
 };
 
 /** Purpose: read one whole number; blank is null, and `185k` or `185,000` are accepted. */
@@ -79,8 +81,15 @@ export function parseRules(input: RulesInput): Partial<RosterPreset> {
   return rules;
 }
 
-/** Purpose: hours before close that visitors may sign up, stored in minutes. */
+/** Purpose: that same text for a stored value, so a form saved unchanged keeps it exactly. */
+export function formatVisitorLead(minutes: number): string {
+  return minutes % 60 === 0 ? String(minutes / 60) : `${minutes}m`;
+}
+
+/** Purpose: how long before close visitors may sign up: whole hours, or minutes as `90m`; stored in minutes. */
 function parseVisitorLead(text: string): number | null {
+  const minutes = text.trim().match(/^(\d+)\s*m$/i);
+  if (minutes) return parseWholeNumber(minutes[1], "Visitor opening (minutes before close)", 0);
   const hours = parseWholeNumber(text, "Visitor opening (hours before close)", 0);
   return hours === null ? null : hours * 60;
 }
@@ -126,18 +135,35 @@ export function applySettings(current: SeasonSettings, input: SettingsInput): Se
     thresholds[target] = { ...thresholds[target], weight };
   }
   next.seedThresholds = thresholds;
+  const minimums = { ...current.seedSignupMinimums };
+  for (const target of SEED_TARGETS) {
+    const text = input.seedMinimums?.[target];
+    if (text !== undefined) {
+      minimums[target] = parseWholeNumber(text, `${LEAGUE_KEY_LABELS[target]} seed signup minimum`);
+    }
+  }
+  next.seedSignupMinimums = minimums;
   return next;
 }
 
-/** Purpose: refuse a lower bound above its upper bound in the rules a roster would actually get. */
-export function assertRuleBounds(rules: RosterPreset): void {
-  const bounds = [
-    ["town hall", rules.minTownhall, rules.maxTownhall],
-    ["signup weight", rules.minimumWeight, rules.maximumWeight],
-  ] as const;
-  for (const [label, min, max] of bounds) {
-    if (min !== null && max !== null && min > max) {
-      throw new CwlSeasonError(`The minimum ${label} cannot be greater than the maximum.`);
-    }
-  }
+const BOUNDS = [
+  ["town hall", "minTownhall", "maxTownhall"],
+  ["signup weight", "minimumWeight", "maximumWeight"],
+] as const;
+
+/** Purpose: each lower bound above its upper bound in the rules a roster would actually get. */
+export function ruleConflicts(rules: RosterPreset): string[] {
+  return BOUNDS.flatMap(([label, minField, maxField]) => {
+    const min = rules[minField];
+    const max = rules[maxField];
+    if (min === null || max === null || min <= max) return [];
+    const values = `${min.toLocaleString("en-US")} > ${max.toLocaleString("en-US")}`;
+    return [`the minimum ${label} cannot be greater than the maximum (${values}).`];
+  });
+}
+
+/** Purpose: refuse rules with contradicting bounds. */
+export function assertRuleBounds(rules: RosterPreset, owner: string): void {
+  const [conflict] = ruleConflicts(rules);
+  if (conflict) throw new CwlSeasonError(`${owner}: ${conflict}`);
 }

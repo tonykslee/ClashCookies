@@ -61,6 +61,8 @@ export type SeasonSettings = {
   channelId: string | null;
   accountsPerSeed: number;
   seedThresholds: Record<SeedTarget, SeedThreshold>;
+  /** Per-player signup minimum a new seed starts with, by seed target; null means none. */
+  seedSignupMinimums: Record<SeedTarget, number | null>;
 };
 
 export const DEFAULT_SEASON_SETTINGS: SeasonSettings = {
@@ -77,6 +79,7 @@ export const DEFAULT_SEASON_SETTINGS: SeasonSettings = {
     CH2: { weight: 185_000, status: "required" },
     CH3: { weight: 182_000, status: "provisional" },
   },
+  seedSignupMinimums: { CH1: null, CH2: null, CH3: null },
 };
 
 export const DEFAULT_SEED_TARGET: SeedTarget = "CH2";
@@ -257,17 +260,23 @@ export function resolveRules(rules: RosterPreset, settings: SeasonSettings): Res
 /** Roster ordering reads brackets A to E only; later rosters in a league go unlettered. */
 const BRACKET_LETTERS = "ABCDE";
 
-/** Purpose: the rules one clan's preset gives it, before this month's override. */
-export function presetRules(presets: SeasonPresets, clan: SeasonClan): RosterPreset {
+/**
+ * Purpose: the rules one clan's preset gives it, before this month's override. A preset's signup weights describe
+ * established rosters, so a new seed gets the season's minimum for its target instead.
+ */
+export function presetRules(presets: SeasonPresets, settings: SeasonSettings, clan: SeasonClan): RosterPreset {
   const league = plannedLeague(clan);
   const key = clan.overrides?.presetKey ?? (league ? presetKey(league, clan.clanType) : null);
-  return { ...BLANK_PRESET, ...(key ? presets[key] : undefined) };
+  const rules = { ...BLANK_PRESET, ...(key ? presets[key] : undefined) };
+  if (!clan.isNewSeed) return rules;
+  const minimumWeight = settings.seedSignupMinimums[clan.seedTarget ?? DEFAULT_SEED_TARGET];
+  return { ...rules, minimumWeight, maximumWeight: null };
 }
 
 /** Purpose: the rules one clan's roster gets. */
-export function clanRules(presets: SeasonPresets, clan: SeasonClan): RosterPreset {
+export function clanRules(presets: SeasonPresets, settings: SeasonSettings, clan: SeasonClan): RosterPreset {
   const { presetKey: _source, ...overrides } = clan.overrides ?? {};
-  return { ...presetRules(presets, clan), ...clan.clanRoles, ...overrides };
+  return { ...presetRules(presets, settings, clan), ...clan.clanRoles, ...overrides };
 }
 
 /** Purpose: build the deterministic roster plan, ordered by league, then normal before lazy, then name. */
@@ -306,7 +315,7 @@ export function planRosters(input: {
       league,
       clanType: clan.clanType,
       isNewSeed: clan.isNewSeed,
-      settings: resolveRules(clanRules(input.presets, clan), input.settings),
+      settings: resolveRules(clanRules(input.presets, input.settings, clan), input.settings),
       opensAt,
       closesAt,
     };

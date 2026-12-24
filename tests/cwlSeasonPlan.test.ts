@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { compareCwlRosterOrderingEntries } from "../src/services/CwlRosterOrdering";
-import { classifyWarLeague, DEFAULT_SEASON_SETTINGS, planRosters, type SeasonClan } from "../src/services/CwlSeasonPlan";
+import { BLANK_PRESET, classifyWarLeague, DEFAULT_SEASON_SETTINGS, planRosters, type SeasonClan } from "../src/services/CwlSeasonPlan";
 
 const clan = (index: number): SeasonClan => ({
   tag: `#2PP${index}`,
@@ -30,6 +30,23 @@ describe("CWL season planning", () => {
       const lower = { rosterTitle: "Champions 3 | b", leagueLabel: null, name: "b", tag: "#B" };
       expect(compareCwlRosterOrderingEntries(entry, lower)).toBeLessThan(0);
     }
+  });
+
+  it("gives a new seed no signup weight limits from its league preset, but keeps the other rules", () => {
+    const rules = { ...BLANK_PRESET, maxMembers: 30, minimumWeight: 180_000, maximumWeight: 200_000 };
+    const plan = (entry: SeasonClan) =>
+      planRosters({
+        season: "2030-04",
+        settings: DEFAULT_SEASON_SETTINGS,
+        presets: { "CH2:LAZY": rules },
+        clans: [entry],
+      })[0].settings;
+    const seed = { ...clan(0), isNewSeed: true, seedTarget: "CH2" as const };
+
+    expect(plan(seed)).toMatchObject({ maxMembers: 30, minimumWeight: null, maximumWeight: null });
+    expect(plan(clan(0))).toMatchObject({ minimumWeight: 180_000, maximumWeight: 200_000 });
+    // A limit set on the clan itself still applies.
+    expect(plan({ ...seed, overrides: { minimumWeight: 150_000 } })).toMatchObject({ minimumWeight: 150_000 });
   });
 
   it("classifies war leagues and leaves anything unrecognised unknown", () => {
