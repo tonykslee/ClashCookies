@@ -33,7 +33,8 @@ export const FWA_MATCH_CHECKLIST_AUTO_POST_SCHEDULER_JOB_KEY =
 export const FWA_MATCH_CHECKLIST_AUTO_POST_SCHEDULER_DISPLAY_NAME =
   "FWA match checklist auto-post scheduler";
 export const FWA_MATCH_CHECKLIST_AUTO_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
-export const FWA_MATCH_CHECKLIST_AUTO_REFRESH_SAFETY_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** Covers the whole war of the sync (about 23h preparation plus 24h battle day). */
+export const FWA_MATCH_CHECKLIST_AUTO_REFRESH_SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 type ChecklistViewType = "Mail" | "Bases";
 export type FwaMatchChecklistAutoPostSchedulerStartResult =
@@ -356,7 +357,15 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         !isValidFutureExpiry(target.expiresAt, params.nowMs)
       ) continue;
       const viewType = targetMetadata.kind === "bases_checklist" ? "Bases" : "Mail";
-      if (!params.startupFence.isGuildWarReconciled(guildId)) continue;
+      // Hold back only the rows whose war this process has not re-read yet. One unreadable clan
+      // must not stop every other row in the guild from refreshing.
+      const isHeld = (clanTag: string) => !params.startupFence.isWarReconciled(clanTag, guildId);
+      if (targetMetadata.rows.every((row) => isHeld(row.clanTag))) {
+        dozzleLog.debug(
+          `[fwa-checklist-auto-refresh] event=skipped guild=${guildId} sync_identity=${syncIdentity} view_type=${viewType.toLowerCase()} message_id=${target.messageId} reason=war_not_reconciled`,
+        );
+        continue;
+      }
 
         const claim = await trackedMessageService
           .claimFwaMatchChecklistAutoRefresh({
@@ -364,6 +373,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
             nowMs: params.nowMs,
             safetyCutoffAtMs,
             intervalMs: FWA_MATCH_CHECKLIST_AUTO_REFRESH_INTERVAL_MS,
+            syncEpochMs: target.syncEpochSeconds * 1000,
           })
           .catch(() => null);
         if (!claim || !claim.claimed || !claim.claimToken || !claim.metadata) {
@@ -401,11 +411,27 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           continue;
         }
 
-        const completion = assessFwaMatchChecklistCompletion({
+        const previousRows = new Map(claim.metadata.rows.map((row) => [row.clanTag, row]));
+        let heldRows = 0;
+        state = {
+          ...state,
+          rows: state.rows.flatMap((row) => {
+            if (!isHeld(row.clanTag)) return [row];
+            heldRows += 1;
+            const previous = previousRows.get(row.clanTag);
+            return previous ? [previous] : [];
+          }),
+        };
+
+        const assessed = assessFwaMatchChecklistCompletion({
           rows: state.rows,
           expectedTrackedClanTags: state.expectedTrackedClanTags,
           viewType,
+          syncEpochMs: target.syncEpochSeconds * 1000,
         });
+        const completion = heldRows
+          ? { ...assessed, complete: false, reason: "war_not_reconciled" }
+          : assessed;
         const changed =
           !areFwaMatchChecklistRowsEqual(claim.metadata.rows, state.rows) ||
           (claim.metadata.scopeKey ?? null) !== state.scopeKey ||

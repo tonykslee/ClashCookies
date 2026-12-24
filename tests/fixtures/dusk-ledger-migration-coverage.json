@@ -152,6 +152,10 @@
       "sha256": "a48d1b0f9a67b846d8155b8f9ad3ebec9eaa44149c85719ac54e96b8cc62f88f"
     },
     {
+      "path": "prisma/migrations/20261224000000_add_fwa_clan_points_baseline/migration.sql",
+      "sha256": "f59b9e7fc2ee11ea8975729212f944826b91f4a26ca2a809bcc60f60f19d7817"
+    },
+    {
       "path": "prisma/migrations/20261224010000_add_cwl_season_drafts/migration.sql",
       "sha256": "004cd03b15b610d6bc47884b23f558981c92d9507101f200935e12c381bdd787"
     },

@@ -15,6 +15,7 @@ import {
   buildFwaMatchChecklistContent,
   buildFwaMatchChecklistRowContextKey,
   parseFwaMatchChecklistMetadata,
+  parseSyncTimeMetadata,
   shouldApplyFwaMatchChecklistBadgeReaction,
   trackedMessageService,
   resolveFwaMatchChecklistViewType,
@@ -37,6 +38,8 @@ const FWA_MATCH_CHECKLIST_MANUAL_REFRESH_TIMEOUT_MS = 30_000;
 
 type FwaChecklistViewType = "Mail" | "Bases";
 const FWA_SAVED_MATCH_CHECKLIST_REFRESH_DEADLINE_MS = 10_000;
+/** A sync's war can still be running this long after the sync (about 23h preparation plus 24h battle). */
+const FWA_SYNC_CHECKLIST_LIFETIME_MS = 48 * 60 * 60 * 1000;
 
 type FwaChecklistMatchSaveIdentity = {
   guildId: string;
@@ -890,9 +893,40 @@ export type FwaMatchChecklistPublishResult = {
 };
 
 /** Purpose: finalize a public checklist publication after the message has been created. */
+/**
+ * Purpose: keep a sync's checklist alive for that sync's war. At posting time the only known war
+ * end is often the previous war's, which would expire the post before its first auto-refresh.
+ */
+async function resolveSyncBoundChecklistExpiresAt(input: {
+  referenceId?: string | null;
+  expiresAt?: Date | null;
+}): Promise<Date | null> {
+  const expiresAt = input.expiresAt ?? null;
+  if (!input.referenceId) return expiresAt;
+  let root: { metadata: unknown } | null = null;
+  try {
+    root = await prisma.trackedMessage.findUnique({
+      where: { messageId: input.referenceId },
+      select: { metadata: true },
+    });
+  } catch (err) {
+    console.warn(
+      `[fwa match checklist] event=sync_expiry_floor_unavailable sync_message=${input.referenceId} error=${formatError(err)}`,
+    );
+  }
+  const sync = root ? parseSyncTimeMetadata(root.metadata) : null;
+  if (!sync) return expiresAt;
+  const floorMs = sync.syncEpochSeconds * 1000 + FWA_SYNC_CHECKLIST_LIFETIME_MS;
+  return new Date(Math.max(floorMs, expiresAt?.getTime() ?? 0));
+}
+
 export async function finalizeFwaMatchChecklistPublication(
-  params: FwaMatchChecklistPublicationInput,
+  publication: FwaMatchChecklistPublicationInput,
 ): Promise<void> {
+  const params = {
+    ...publication,
+    expiresAt: await resolveSyncBoundChecklistExpiresAt(publication),
+  };
   if ((params.viewType ?? "Mail") === "Bases") {
     await trackedMessageService.createFwaMatchChecklistTrackedMessage({
       guildId: params.guildId,

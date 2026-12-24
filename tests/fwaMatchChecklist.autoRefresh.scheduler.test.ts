@@ -140,8 +140,9 @@ describe("FWA checklist automatic-refresh production path", () => {
     expect(trackedMessageServiceMock.claimFwaMatchChecklistAutoRefresh).toHaveBeenCalledWith({
       messageId: "mail-1",
       nowMs: refreshAt,
-      safetyCutoffAtMs: new Date("2026-05-13T06:00:00.000Z").getTime(),
+      safetyCutoffAtMs: new Date("2026-05-15T00:00:00.000Z").getTime(),
       intervalMs: FWA_MATCH_CHECKLIST_AUTO_REFRESH_INTERVAL_MS,
+      syncEpochMs: syncEpochSeconds * 1000,
     });
     expect(trackedMessageServiceMock.refreshFwaMatchChecklistMessage).toHaveBeenCalled();
   });

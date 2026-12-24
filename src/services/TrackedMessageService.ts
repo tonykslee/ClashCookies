@@ -155,6 +155,7 @@ export type FwaMatchChecklistTrackedRow = {
   matchType?: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN" | null;
   /** True when the displayed match state came from unconfirmed/current or persisted inference. */
   matchStateInferred?: boolean;
+  outcomeInferred?: boolean;
   /** Typed outcome used by automatic completion decisions; older rows may omit it. */
   outcome?: "WIN" | "LOSE" | "UNKNOWN" | null;
   contextKey?: string | null;
@@ -806,6 +807,7 @@ const FWA_CHECKLIST_WAR_IDENTITY_ROW_FIELDS = new Set([
   "basesStatus",
   "matchType",
   "matchStateInferred",
+  "outcomeInferred",
   "outcome",
   "contextKey",
   "detailLines",
@@ -1993,6 +1995,7 @@ function parseFwaMatchChecklistRow(value: unknown): FwaMatchChecklistTrackedRow 
     basesStatus,
     matchType,
     matchStateInferred: value.matchStateInferred === true,
+    ...(value.outcomeInferred === true ? { outcomeInferred: true } : {}),
     outcome:
       String(value.outcome ?? "").trim().toUpperCase() === "WIN" ||
       String(value.outcome ?? "").trim().toUpperCase() === "LOSE" ||
@@ -2208,11 +2211,25 @@ export function parseFwaMatchChecklistMetadata(
   };
 }
 
+/**
+ * Purpose: identify rows that later evidence may still change: inferred values, or a war that
+ * started before this sync and is therefore the previous sync's war.
+ */
+function isProvisionalFwaMatchChecklistRow(
+  row: FwaMatchChecklistTrackedRow,
+  syncEpochMs: number | null | undefined,
+): boolean {
+  if (row.matchStateInferred === true || row.outcomeInferred === true) return true;
+  const warStartTimeMs = row.warStartTimeIso ? Date.parse(row.warStartTimeIso) : NaN;
+  return Boolean(syncEpochMs) && Number.isFinite(warStartTimeMs) && warStartTimeMs <= syncEpochMs!;
+}
+
 /** Purpose: decide automatic-refresh completion from typed row state, never rendered Discord text. */
 export function assessFwaMatchChecklistCompletion(params: {
   rows: FwaMatchChecklistTrackedRow[];
   expectedTrackedClanTags?: string[] | null;
   viewType?: "Mail" | "Bases";
+  syncEpochMs?: number | null;
 }): { complete: boolean; unresolvedCount: number; reason: string } {
   const expected = [
     ...new Set(
@@ -2250,6 +2267,7 @@ export function assessFwaMatchChecklistCompletion(params: {
     const outcome = String(row.outcome ?? "").trim().toUpperCase();
     const resolvedOutcome = outcome === "WIN" || outcome === "LOSE";
     const resolved =
+      !isProvisionalFwaMatchChecklistRow(row, params.syncEpochMs) &&
       hasActualOpponent &&
       hasValidWarIdentity &&
       resolvedMatchType &&
@@ -2288,6 +2306,7 @@ export function areFwaMatchChecklistRowsEqual(
     basesStatus: row.basesStatus ?? null,
     matchType: row.matchType ?? null,
     matchStateInferred: row.matchStateInferred === true,
+    outcomeInferred: row.outcomeInferred === true,
     outcome: row.outcome ?? null,
     contextKey: row.contextKey ?? null,
     detailLines: row.detailLines ?? null,
@@ -4722,6 +4741,7 @@ export class TrackedMessageService {
     nowMs: number;
     safetyCutoffAtMs: number;
     intervalMs: number;
+    syncEpochMs?: number;
   }): Promise<FwaMatchChecklistAutoRefreshClaim> {
     const tracked = await prisma.trackedMessage.findUnique({
       where: { messageId: params.messageId },
@@ -4745,7 +4765,10 @@ export class TrackedMessageService {
           row.basesStatus !== "all_good" &&
           !row.rosterDigest,
       );
-    if (metadata.autoRefreshCompletedAtIso && !hasUnboundFwaBasesRows) {
+    const reopen =
+      hasUnboundFwaBasesRows ||
+      metadata.rows.some((row) => isProvisionalFwaMatchChecklistRow(row, params.syncEpochMs));
+    if (metadata.autoRefreshCompletedAtIso && !reopen) {
       return { claimed: false, reason: "completed", claimToken: null, metadata };
     }
     if (metadata.autoRefreshStoppedAtIso) {
@@ -4789,7 +4812,7 @@ export class TrackedMessageService {
     const claimToken = `fwa-checklist-auto-refresh:${params.messageId}:${params.nowMs}:${Math.random().toString(36).slice(2)}`;
     const nextMetadata: FwaMatchChecklistTrackedMetadata = {
       ...metadata,
-      ...(hasUnboundFwaBasesRows ? { autoRefreshCompletedAtIso: null } : {}),
+      ...(reopen ? { autoRefreshCompletedAtIso: null } : {}),
       autoRefreshLastAttemptAtIso: new Date(params.nowMs).toISOString(),
       autoRefreshClaimToken: claimToken,
     };

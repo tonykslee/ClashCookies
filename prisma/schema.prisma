@@ -2725,6 +2725,18 @@ model FwaClanWarLogCurrent {
   @@index([sourceSyncedAt])
 }
 
+model FwaClanPointsBaseline {
+  id          String   @id @default(cuid())
+  clanTag     String
+  opponentTag String
+  syncNumber  Int
+  balance     Int
+  observedAt  DateTime
+
+  @@unique([clanTag, syncNumber, opponentTag])
+  @@index([clanTag, observedAt])
+}
+
 model FwaClanMatchStatsCurrent {
   clanTag             String   @id
   fwaWarCount         Int
