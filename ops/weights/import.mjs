@@ -74,7 +74,8 @@ export function parseVillageExport(input) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Village export must be a JSON object.');
   if (!Array.isArray(raw.buildings)) throw new Error('Native village export must contain the root `buildings` array.');
   if (raw.buildings.length === 0 || raw.buildings.length > MAX_BUILDINGS) throw new Error('Native village export must contain a bounded, nonempty building list.');
-  if (!validTimestamp(raw.timestamp)) throw new Error('Native village export is missing its timestamp. Use a complete in-game export.');
+  const exportCapturedAt = parseExportTimestamp(raw.timestamp);
+  if (!exportCapturedAt) throw new Error('Native village export is missing or has an implausible timestamp. Use a complete in-game export.');
 
   const rows = [];
   for (const [index, row] of raw.buildings.entries()) {
@@ -186,6 +187,7 @@ export function parseVillageExport(input) {
   const unmodeledTextSummary = unmodeledText ? ` Unmodeled supported-category levels: ${unmodeledText}.` : '';
   return Object.freeze({
     townHall,
+    exportCapturedAt: exportCapturedAt.toISOString(),
     timestampValid: true,
     townHallUpgrading: townHallTimer > 0,
     inventory,
@@ -202,14 +204,19 @@ export function parseVillageExport(input) {
 }
 
 function validTimestamp(value) {
+  return parseExportTimestamp(value) !== null;
+}
+function parseExportTimestamp(value) {
   const minSeconds = 946684800; // 2000-01-01 UTC
   const maxSeconds = 4102444800; // 2100-01-01 UTC
   if (typeof value === 'number' && Number.isSafeInteger(value)) {
-    return (value >= minSeconds && value <= maxSeconds) || (value >= minSeconds * 1000 && value <= maxSeconds * 1000);
+    const milliseconds = value >= minSeconds && value <= maxSeconds ? value * 1000 : value;
+    const parsed = new Date(milliseconds);
+    return Number.isFinite(parsed.getTime()) && parsed.getTime() >= minSeconds * 1000 && parsed.getTime() <= maxSeconds * 1000 ? parsed : null;
   }
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return false;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
   const parsed = Date.parse(value);
-  return Number.isFinite(parsed) && parsed >= minSeconds * 1000 && parsed <= maxSeconds * 1000;
+  return Number.isFinite(parsed) && parsed >= minSeconds * 1000 && parsed <= maxSeconds * 1000 ? new Date(parsed) : null;
 }
 function strictInteger(value, label) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error(`${label} is missing or invalid; native export values must be JSON integers.`);

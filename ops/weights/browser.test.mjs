@@ -187,7 +187,8 @@ test('research preview applies imported values only after a same-origin receipt 
   assert.equal((await deletionReceiptDownload).suggestedFilename(), 'weight-lab-private-deletion-receipt.json');
   assert.equal(sentPayloads.length, 2);
   for (const payload of sentPayloads) {
-    assert.deepEqual(Object.keys(payload).sort(), ['consent', 'consentVersion', 'defenses', 'measurement', 'schemaVersion', 'source', 'townHall']);
+    assert.deepEqual(Object.keys(payload).sort(), ['consent', 'consentVersion', 'defenses', 'exportCapturedAt', 'measurement', 'schemaVersion', 'source', 'townHall']);
+    assert.equal(payload.schemaVersion, 2);
     assert.equal(payload.consent, true);
     assert.equal(payload.source.parser, 'weight-lab-native-import-v1');
     assert.equal(JSON.stringify(payload).includes('SYNTHETIC_PRIVATE_TAG'), false);

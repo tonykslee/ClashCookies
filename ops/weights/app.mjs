@@ -339,10 +339,11 @@ if (localImportEnabled) {
       [mode === 'warStorage' ? 'storageValue' : 'visibleWeight']: measuredValue,
     };
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       consent: document.querySelector('#research-consent').checked,
-      consentVersion: 'weight-research-v1',
+      consentVersion: 'weight-research-v2',
       townHall: pendingContributionImport.townHall,
+      exportCapturedAt: pendingContributionImport.exportCapturedAt,
       source: { schema: 'coc-native-v1', parser: 'weight-lab-native-import-v1', catalog: '71ed75d6d186171c79a9d9061dbd32fdc4635bea' },
       defenses: defensesForResearch,
       measurement,
