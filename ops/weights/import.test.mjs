@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseVillageExport } from './import.mjs';
+import { contributionDefenseRows, parseVillageExport } from './import.mjs';
 
 function nativeSample(overrides = {}) {
   return {
@@ -44,6 +44,20 @@ test('reads native root buildings with default count/timer, grouped and individu
   assert.equal(result.pendingDetails[0].currentLevel, 4);
   assert.equal(result.pendingDetails[0].pendingLevel, 5);
   assert.equal(JSON.stringify(result).includes('SYNTHETIC_PRIVATE_TAG'), false);
+});
+
+test('creates an explicit allowlisted current-defense contribution summary with pending counts separated', () => {
+  const imported = parseVillageExport(JSON.stringify(nativeSample()));
+  assert.deepEqual(contributionDefenseRows(imported), [
+    { buildingId: 1000009, level: 21, count: 1, upgrading: false },
+    { buildingId: 1000012, level: 16, count: 3, upgrading: false },
+    { buildingId: 1000019, level: 18, count: 2, upgrading: false },
+    { buildingId: 1000067, level: 7, count: 1, upgrading: false },
+    { buildingId: 1000084, level: 4, count: 1, upgrading: true },
+    { buildingId: 1000107, level: 1, count: 2, upgrading: false },
+    { buildingId: 1000108, level: 1, count: 1, upgrading: false },
+  ]);
+  assert.equal(JSON.stringify(contributionDefenseRows(imported)).includes('SYNTHETIC_PRIVATE_TAG'), false);
 });
 
 test('preserves lower out-of-catalog copy counts and active status as explicitly unmodeled', () => {
