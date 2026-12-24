@@ -49,7 +49,14 @@ import {
   renderSettings,
   type FormName,
 } from "./RosterSeasonEditing";
+import {
+  EARLIER_PER_PAGE,
+  publicationSummary,
+  renderConfirmation,
+  runPublication,
+} from "./RosterSeasonPublishing";
 import { buttonRow, customId, describeRules, pageButton, PREFIX, weight } from "./RosterSeasonControls";
+const STATE_LABELS: Record<string, string> = { PUBLISHING: "partly published", PUBLISHED: "published" };
 const CLANS_PER_PAGE = 25;
 const ROSTERS_PER_PAGE = 8;
 const permissionService = new CommandPermissionService();
@@ -121,6 +128,7 @@ export async function handleCwlSeasonInteraction(
       return;
     }
 
+    const confirmationScope = { ...scope, showsPool: () => false };
     const page = Number(args[0]) || 0;
     const clanTag = args[1];
     const value = (interaction as StringSelectMenuInteraction).values?.[0];
@@ -225,8 +233,25 @@ export async function handleCwlSeasonInteraction(
       }
       case "preview":
       case "pprev":
-      case "pnext":
-        await interaction.editReply(renderPreview(await service.preview(scope), page));
+      case "pnext": {
+        // The account pool is on the first page only; a page past the end falls back to an earlier one.
+        const showsPool = (view: SeasonDraftView) => Math.min(page, previewPages(view) - 1) <= 0;
+        await interaction.editReply(renderPreview(await service.preview({ ...scope, showsPool }), page));
+        return;
+      }
+      case "publish":
+        await interaction.editReply(renderConfirmation(await service.preview(confirmationScope), page));
+        return;
+      case "keep": {
+        const { publication } = await service.preview(confirmationScope);
+        const shown = publication.earlier.slice(page * EARLIER_PER_PAGE, (page + 1) * EARLIER_PER_PAGE);
+        const kept = (interaction as StringSelectMenuInteraction).values;
+        await change({ kind: "setKeptOpen", shown: shown.map((roster) => roster.id), kept });
+        await interaction.editReply(renderConfirmation(await service.preview(confirmationScope), page));
+        return;
+      }
+      case "confirm":
+        await runPublication(interaction as ButtonInteraction, service, draftId, args[0]);
         return;
       case "month": {
         const view = await service.open({ guildId, userId: interaction.user.id, season: args[0] });
@@ -280,7 +305,8 @@ function describeDecision(clan: SeasonClanView): string {
 function clanLine(clan: SeasonClanView): string {
   const league = clan.leagueName ?? "⚠️ league unreadable";
   const type = clan.clanType === "NORMAL" ? "Normal" : "Lazy";
-  return `• **${escapeMarkdown(clanName(clan))}** \`${clan.tag}\` · ${league} · ${type} · ${describeDecision(clan)}`;
+  const made = clan.started ? " · roster made" : "";
+  return `• **${escapeMarkdown(clanName(clan))}** \`${clan.tag}\` · ${league} · ${type} · ${describeDecision(clan)}${made}`;
 }
 
 /** Purpose: the controls for the one clan picked from the menu. */
@@ -335,11 +361,11 @@ function renderClanList(view: SeasonDraftView, requestedPage: number, selectedTa
   const otherSeason = view.selectableSeasons.find((season) => season !== view.season);
 
   const embed = new EmbedBuilder()
-    .setTitle(`CWL season ${view.season} · draft`)
+    .setTitle(`CWL season ${view.season} · ${STATE_LABELS[view.state] ?? "draft"}`)
     .setDescription(
       (clans.map(clanLine).join("\n") || "No CWL clans are listed yet. Add the new seeds below.").slice(0, 4096),
     )
-    .setFooter({ text: `Page ${page + 1}/${pages} · ${view.rosters.length} roster(s) planned · nothing is published` });
+    .setFooter({ text: `Page ${page + 1}/${pages} · ${view.rosters.length} roster(s) planned` });
   if (view.warnings.length > 0) {
     embed.addFields({ name: "Check", value: view.warnings.join("\n").slice(0, 1024) });
   }
@@ -362,7 +388,8 @@ function renderClanList(view: SeasonDraftView, requestedPage: number, selectedTa
       ),
     );
   }
-  if (selected) components.push(...clanControls(view, page, selected));
+  // A published roster is changed with /roster edit, not here.
+  if (selected && !selected.started) components.push(...clanControls(view, page, selected));
   components.push(
     buttonRow(
       pageButton("Previous", customId("prev", view.draftId, page - 1), page === 0),
@@ -383,9 +410,14 @@ function timestamp(at: Date): string {
   return `<t:${Math.floor(at.getTime() / 1000)}:f>`;
 }
 
+/** Purpose: how many preview pages the planned rosters fill. */
+function previewPages(view: SeasonDraftView): number {
+  return Math.max(1, Math.ceil(view.rosters.length / ROSTERS_PER_PAGE));
+}
+
 /** Purpose: one page of planned rosters, with the account pool and warnings on the first. */
 function renderPreview(preview: SeasonPreview, requestedPage: number) {
-  const pages = Math.max(1, Math.ceil(preview.rosters.length / ROSTERS_PER_PAGE));
+  const pages = previewPages(preview);
   const page = Math.min(Math.max(requestedPage, 0), pages - 1);
   const rosters = preview.rosters.slice(page * ROSTERS_PER_PAGE, (page + 1) * ROSTERS_PER_PAGE);
   const lines = rosters.map(
@@ -398,9 +430,12 @@ function renderPreview(preview: SeasonPreview, requestedPage: number) {
 
   const embed = new EmbedBuilder()
     .setTitle(`CWL season ${preview.season} · preview`)
-    .setDescription(`${(lines.join("\n\n") || "No rosters are planned.").slice(0, 4000)}${closes}`)
-    .setFooter({ text: `Page ${page + 1}/${pages} · ${preview.rosters.length} roster(s) · nothing is published` });
+    // Leaves room for the fields within Discord's limit on a whole embed.
+    .setDescription(`${(lines.join("\n\n") || "No rosters are planned.").slice(0, 2500)}${closes}`)
+    .setFooter({ text: `Page ${page + 1}/${pages} · ${preview.rosters.length} roster(s)` });
+  const publication = publicationSummary(preview);
   if (page === 0) {
+    embed.addFields(publication.fields);
     if (preview.pool.length > 0) {
       embed.addFields({
         name: "Seed qualification (accounts on file, not signups)",
@@ -425,6 +460,7 @@ function renderPreview(preview: SeasonPreview, requestedPage: number) {
         pageButton("Previous", customId("pprev", preview.draftId, page - 1), page === 0),
         pageButton("Next", customId("pnext", preview.draftId, page + 1), page >= pages - 1),
         pageButton("Back to clans", customId("list", preview.draftId, 0)),
+        publication.button,
       ),
     ],
     allowedMentions: { parse: [] },

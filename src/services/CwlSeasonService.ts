@@ -44,9 +44,25 @@ import {
   assertRuleBounds,
   CwlSeasonError,
   parseRules,
+  ruleConflicts,
   type RulesInput,
   type SettingsInput,
 } from "./CwlSeasonEdits";
+import {
+  describePublication,
+  isPublishing,
+  loadSeasonRosters,
+  publishKey,
+  publishSeason,
+  readProgress,
+  type DraftRow,
+  type Publication,
+  type PublishInput,
+  type PublishPorts,
+  type PublishResult,
+} from "./CwlSeasonPublish";
+
+export type { Publication, PublishInput, PublishProgressUpdate, PublishResult } from "./CwlSeasonPublish";
 
 /** Upper bound on new seed tags in one draft; five are expected. */
 const MAX_NEW_SEEDS = 25;
@@ -57,6 +73,8 @@ export type LoadSeasonClan = (clanTag: string) => Promise<{ name: string | null;
 export type SeasonClanView = SeasonClan & {
   league: SeasonLeague;
   proposed: SeasonDecision;
+  /** Publishing made this clan's roster, so its choices are fixed. */
+  started: boolean;
   /** The explicit choice, otherwise the proposal. */
   effectiveDecision: SeasonDecision;
   /** This clan's preset, own roles and override together; the season still fills in blank timing. */
@@ -76,7 +94,7 @@ export type SeasonDraftView = {
   warnings: string[];
 };
 
-export type SeasonPreview = SeasonDraftView & { pool: SeedPoolLine[] };
+export type SeasonPreview = SeasonDraftView & { pool: SeedPoolLine[]; publication: Publication };
 
 export type SeasonDraftChange =
   | { kind: "setNewSeeds"; normal: string; lazy: string }
@@ -86,7 +104,9 @@ export type SeasonDraftChange =
   | { kind: "setRules"; scope: SeasonRulesScope; rules: RulesInput }
   | { kind: "setPresetSource"; clanTag: string; source: { league: SeasonLeagueKey; clanType: SeasonClanType } | null }
   | { kind: "clearOverrides"; clanTag: string }
-  | { kind: "setSettings"; values: SettingsInput };
+  | { kind: "setSettings"; values: SettingsInput }
+  /** Of the earlier rosters shown, the ones publishing must leave open. */
+  | { kind: "setKeptOpen"; shown: string[]; kept: string[] };
 
 /** A preset changes every clan using it; a clan scope changes one clan. */
 export type SeasonRulesScope =
@@ -98,11 +118,13 @@ type SavedChange = Exclude<SeasonDraftChange, NewSeedsChange>;
 
 export { CwlSeasonError };
 
-type DraftWithClans = Prisma.CwlSeasonDraftGetPayload<{ include: { clans: true } }>;
+type DraftWithClans = DraftRow;
 
 export class CwlSeasonService {
   /** Purpose: keep the Clash API and the clock injectable. */
-  constructor(private readonly ports: { loadClan: LoadSeasonClan; now?: () => Date }) {}
+  constructor(
+    private readonly ports: { loadClan: LoadSeasonClan; now?: () => Date; afterStep?: PublishPorts["afterStep"] },
+  ) {}
 
   /** Purpose: create or resume one month's draft and bring its clan list and live leagues up to date. */
   async open(input: { guildId: string; userId: string; season?: string }): Promise<SeasonDraftView> {
@@ -111,15 +133,15 @@ export class CwlSeasonService {
     this.assertSelectable(season, now);
     let draft = await loadDraft({ guildId_season: { guildId: input.guildId, season } });
     draft ??= await createDraft(input.guildId, season, input.userId, now);
-    if (draft.state === "DRAFT") {
+    if (!isPublishing(draft, now)) {
       await reconcileClanList(draft, now);
       await inheritClanRoles(draft);
-      await this.refreshLiveClans(draft.id);
+      await this.refreshLiveClans(draft);
     }
     return this.view({ guildId: input.guildId, draftId: draft.id });
   }
 
-  /** Purpose: record one organiser choice on an unpublished draft. */
+  /** Purpose: record one organiser choice; rosters already published are not changed by it. */
   async apply(input: {
     guildId: string;
     draftId: string;
@@ -127,12 +149,12 @@ export class CwlSeasonService {
     change: SeasonDraftChange;
   }): Promise<{ view: SeasonDraftView; notices: string[] }> {
     const draft = await requireDraft(input.guildId, input.draftId);
-    if (draft.state !== "DRAFT") throw new CwlSeasonError("This season can no longer be edited.");
+    assertNotPublishing(draft, this.now());
     this.assertSelectable(draft.season, this.now());
     const notices =
       input.change.kind === "setNewSeeds"
         ? await this.setNewSeeds(draft, input.change)
-        : await applySavedChange(input.guildId, input.draftId, input.change);
+        : await applySavedChange(input.guildId, input.draftId, input.change, this.now());
     await prisma.cwlSeasonDraft.update({ where: { id: draft.id }, data: { updatedByDiscordUserId: input.userId } });
     return { view: await this.view(input), notices };
   }
@@ -142,11 +164,17 @@ export class CwlSeasonService {
     const draft = await requireDraft(input.guildId, input.draftId);
     const settings = readSettings(draft.settings);
     const presets = draft.presets as unknown as SeasonPresets;
+    const existing = await loadSeasonRosters(draft.guildId, draft.season);
+    const keys = new Set(existing.map((roster) => roster.seasonPublishKey));
     const clans = draft.clans
       .map(toClanView)
-      .map((clan) => ({ ...clan, rules: clanRules(presets, clan) }))
+      .map((clan) => ({
+        ...clan,
+        started: keys.has(publishKey(draft.guildId, draft.season, clan.tag)),
+        rules: clanRules(presets, settings, clan),
+      }))
       .sort(compareClans);
-    const rosters = planRosters({ season: draft.season, settings, presets, clans });
+    const rosters = planRosters({ season: draft.season, settings, presets, clans, existing });
     const current = seasonOf(this.now());
     return {
       draftId: draft.id,
@@ -161,16 +189,48 @@ export class CwlSeasonService {
     };
   }
 
-  /** Purpose: the planned rosters plus how many distinct linked accounts could qualify the seeds. */
-  async preview(input: { guildId: string; draftId: string }): Promise<SeasonPreview> {
+  /**
+   * Purpose: the planned rosters, what confirming would do, and how many distinct linked accounts could qualify
+   * the seeds. `showsPool` lets a caller skip reading every linked account when the pool will not be shown.
+   */
+  async preview(input: {
+    guildId: string;
+    draftId: string;
+    showsPool?: (view: SeasonDraftView) => boolean;
+  }): Promise<SeasonPreview> {
     const view = await this.view(input);
+    const publication = await describePublication(await this.publishPlan(input, view), this.now());
+    if (input.showsPool && !input.showsPool(view)) return { ...view, pool: [], publication };
     const seedTargets = view.rosters.flatMap((roster) => (roster.isNewSeed ? [roster.league as SeedTarget] : []));
     const pool = evaluateSeedPool({
       settings: view.settings,
       seedTargets,
       weights: seedTargets.length > 0 ? await loadLinkedAccountWeights(input.guildId) : [],
     });
-    return { ...view, pool };
+    return { ...view, pool, publication };
+  }
+
+  /**
+   * Purpose: publish what the preview showed: registry rows, rosters and posts for the target month, then close
+   * earlier rosters. Repeating it only completes what is missing.
+   */
+  async publish(input: PublishInput): Promise<PublishResult> {
+    const draft = await requireDraft(input.guildId, input.draftId);
+    this.assertSelectable(draft.season, this.now());
+    return publishSeason(input, { now: () => this.now(), afterStep: this.ports.afterStep }, async () =>
+      this.publishPlan(input, await this.view(input)),
+    );
+  }
+
+  private async publishPlan(input: { guildId: string; draftId: string }, view: SeasonDraftView) {
+    const draft = await requireDraft(input.guildId, input.draftId);
+    const retired = view.clans.filter((clan) => clan.effectiveDecision === "RETIRE").map((clan) => clan.tag);
+    return {
+      draft,
+      rosters: view.rosters,
+      retired: new Set(retired),
+      channelId: view.settings.channelId ?? draft.publishChannelId,
+    };
   }
 
   private now(): Date {
@@ -206,8 +266,8 @@ export class CwlSeasonService {
   }
 
   /** Purpose: store live names and leagues; a failed read keeps what this draft already read. */
-  private async refreshLiveClans(draftId: string): Promise<void> {
-    const rows = await prisma.cwlSeasonDraftClan.findMany({ where: { draftId } });
+  private async refreshLiveClans(draft: DraftWithClans): Promise<void> {
+    const rows = await prisma.cwlSeasonDraftClan.findMany({ where: { draftId: draft.id, rosterId: null } });
     await Promise.all(
       rows.map(async (row) => {
         const live = await this.readClan(row.clanTag);
@@ -242,9 +302,16 @@ export class CwlSeasonService {
         [...wanted.keys()].map(async (tag) => [tag, await this.readClan(tag)] as const),
       ),
     );
+    const started = await startedClanTags(draft);
     await prisma.$transaction(async (tx) => {
+      await lockDraft(tx, draft.guildId, draft.id, this.now());
+      const before = await effectiveConflicts(tx, draft.id);
       for (const row of draft.clans) {
         if (!row.isNewSeed || wanted.has(row.clanTag)) continue;
+        if (started.has(row.clanTag)) {
+          notices.push(`${row.clanTag} is already published and stays.`);
+          continue;
+        }
         if (listed.has(row.clanTag)) {
           await tx.cwlSeasonDraftClan.update({ where: { id: row.id }, data: { isNewSeed: false, seedTarget: null } });
         } else {
@@ -253,6 +320,7 @@ export class CwlSeasonService {
       }
       for (const [clanTag, clanType] of wanted) {
         const row = existing.get(clanTag);
+        if (started.has(clanTag)) continue;
         if (row && !row.isNewSeed) notices.push(`${clanTag} was already listed and is now a new seed.`);
         const read = live.get(clanTag)!;
         const data = {
@@ -270,6 +338,7 @@ export class CwlSeasonService {
           update: data,
         });
       }
+      await assertNoNewConflicts(tx, draft.id, before);
     });
     return notices;
   }
@@ -353,7 +422,39 @@ async function createDraft(guildId: string, season: string, userId: string, now:
   }
 }
 
-/** Purpose: match a resumed draft to the current clan list without touching the registry. */
+/** Purpose: the clans whose roster publishing already made. */
+async function startedClanTags(draft: DraftWithClans): Promise<Set<string>> {
+  const rosters = await loadSeasonRosters(draft.guildId, draft.season);
+  const keys = new Set(rosters.map((roster) => roster.seasonPublishKey));
+  return new Set(
+    draft.clans.map((row) => row.clanTag).filter((tag) => keys.has(publishKey(draft.guildId, draft.season, tag))),
+  );
+}
+
+function assertNotPublishing(draft: { publishLeaseExpiresAt: Date | null }, now: Date): void {
+  if (isPublishing(draft, now)) throw new CwlSeasonError("This season is being published. Try again when it is done.");
+}
+
+/** Purpose: lock the draft row for one edit, refusing while a publisher holds it. */
+async function lockDraft(
+  tx: Prisma.TransactionClient,
+  guildId: string,
+  draftId: string,
+  now: Date,
+): Promise<DraftWithClans> {
+  await tx.$queryRaw`SELECT "id" FROM "CwlSeasonDraft" WHERE "id" = ${draftId} FOR UPDATE`;
+  const draft = await tx.cwlSeasonDraft.findUnique({ where: { id: draftId }, include: { clans: true } });
+  if (!draft || draft.guildId !== guildId) {
+    throw new CwlSeasonError("This season draft was not found. Run `/roster season` again.");
+  }
+  assertNotPublishing(draft, now);
+  return draft;
+}
+
+/**
+ * Purpose: match a resumed draft to the current clan list without touching the registry. Once publishing has
+ * started, clans are only added.
+ */
 async function reconcileClanList(draft: DraftWithClans, now: Date): Promise<void> {
   const source = await loadSourceRegistry(now);
   if (!source.season) return;
@@ -365,19 +466,27 @@ async function reconcileClanList(draft: DraftWithClans, now: Date): Promise<void
       .map((clan) => ({ draftId: draft.id, clanTag: clan.tag, name: clan.name })),
     skipDuplicates: true,
   });
+  if (draft.state !== "DRAFT") return;
   await prisma.cwlSeasonDraftClan.deleteMany({
     where: { draftId: draft.id, isNewSeed: false, clanTag: { notIn: [...listed] } },
   });
 }
 
 /** Purpose: apply one change under a row lock, so two organisers cannot overwrite each other's edit. */
-async function applySavedChange(guildId: string, draftId: string, change: SavedChange): Promise<string[]> {
+async function applySavedChange(
+  guildId: string,
+  draftId: string,
+  change: SavedChange,
+  now: Date,
+): Promise<string[]> {
   await prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT "id" FROM "CwlSeasonDraft" WHERE "id" = ${draftId} FOR UPDATE`;
-    const draft = await tx.cwlSeasonDraft.findUnique({ where: { id: draftId }, include: { clans: true } });
-    if (!draft || draft.guildId !== guildId || draft.state !== "DRAFT") {
-      throw new CwlSeasonError("This season can no longer be edited.");
+    const draft = await lockDraft(tx, guildId, draftId, now);
+    const scope = change.kind === "setRules" && change.scope.kind === "clan" ? change.scope : null;
+    const clanTag = "clanTag" in change ? change.clanTag : scope?.clanTag;
+    if (clanTag && (await startedClanTags(draft)).has(clanTag)) {
+      throw new CwlSeasonError("That clan's roster is already published; change it with /roster edit.");
     }
+    const before = await effectiveConflicts(tx, draftId);
     if (change.kind === "setRules") await setRules(tx, draft, change);
     else if (change.kind === "setSettings") {
       const settings = applySettings(readSettings(draft.settings), change.values);
@@ -385,14 +494,40 @@ async function applySavedChange(guildId: string, draftId: string, change: SavedC
         where: { id: draft.id },
         data: { settings: settings as unknown as Prisma.InputJsonValue },
       });
+    } else if (change.kind === "setKeptOpen") {
+      const others = draft.keepOpenRosterIds.filter((id) => !change.shown.includes(id));
+      const kept = change.kept.filter((id) => change.shown.includes(id));
+      await tx.cwlSeasonDraft.update({ where: { id: draft.id }, data: { keepOpenRosterIds: [...others, ...kept] } });
     } else await setClanChoice(tx, draft, change);
+    await assertNoNewConflicts(tx, draftId, before);
   });
   return [];
 }
 
+/** Purpose: the contradicting limits in what each clan's roster would actually get. */
+async function effectiveConflicts(tx: Prisma.TransactionClient, draftId: string): Promise<string[]> {
+  const draft = await tx.cwlSeasonDraft.findUniqueOrThrow({ where: { id: draftId }, include: { clans: true } });
+  const settings = readSettings(draft.settings);
+  const presets = draft.presets as unknown as SeasonPresets;
+  return draft.clans.flatMap((row) => {
+    const clan = toClanView(row);
+    return ruleConflicts(clanRules(presets, settings, clan)).map((conflict) => `${clan.name ?? clan.tag}: ${conflict}`);
+  });
+}
+
 /**
- * Purpose: give each listed clan the roles it has today: those of its latest CWL roster, or those of the earlier
- * draft when no roster was made since that draft. A clan that already has its own roles keeps them.
+ * Purpose: roll back a change that would leave some clan with contradicting limits. A conflict that was already
+ * there, such as after a league change, does not block unrelated edits.
+ */
+async function assertNoNewConflicts(tx: Prisma.TransactionClient, draftId: string, before: string[]): Promise<void> {
+  const conflict = (await effectiveConflicts(tx, draftId)).find((entry) => !before.includes(entry));
+  if (conflict) throw new CwlSeasonError(conflict);
+}
+
+/**
+ * Purpose: give each listed clan the roles it has of its own: those of its latest CWL roster where they differ
+ * from what the earlier draft gave it, otherwise those the earlier draft held. A missing role follows the preset;
+ * a stored null is the organiser's "no role". A clan that already has its own roles keeps them.
  */
 async function inheritClanRoles(draft: DraftWithClans): Promise<void> {
   const missing = await prisma.cwlSeasonDraftClan.findMany({
@@ -416,13 +551,24 @@ async function inheritClanRoles(draft: DraftWithClans): Promise<void> {
     select: { clanTag: true, createdAt: true, rosterRoleId: true, requiredSignupRoleId: true },
   });
   for (const row of missing) {
+    const earlierRow = earlier?.clans.find((entry) => entry.clanTag === row.clanTag);
+    const clanRoles: ClanRoles = { ...(earlierRow?.clanRoles as ClanRoles | null) };
     const roster = rosters.find((entry) => entry.clanTag === row.clanTag);
-    const previous = earlier?.clans.find((entry) => entry.clanTag === row.clanTag)?.clanRoles as ClanRoles | null;
-    const fromRoster = roster && (!previous || roster.createdAt > earlier!.createdAt);
-    const clanRoles = fromRoster
-      ? { rosterRoleId: roster.rosterRoleId, requiredSignupRoleId: roster.requiredSignupRoleId }
-      : previous;
-    if (!clanRoles) continue;
+    if (roster && (!earlierRow?.clanRoles || roster.createdAt > earlier!.createdAt)) {
+      // A role the earlier draft already gave, by preset or choice, is not newly the clan's own. What publishing
+      // recorded counts first, as the preset may have changed since.
+      const given =
+        earlierRow &&
+        (readProgress(earlierRow.publishProgress).roles ??
+          clanRules(earlier!.presets as unknown as SeasonPresets, readSettings(earlier!.settings), toClanView(earlierRow)));
+      for (const field of ["rosterRoleId", "requiredSignupRoleId"] as const) {
+        const role = roster[field];
+        if (given && role === given[field]) continue;
+        if (role) clanRoles[field] = role;
+        else delete clanRoles[field];
+      }
+    }
+    if (Object.keys(clanRoles).length === 0) continue;
     await prisma.cwlSeasonDraftClan.updateMany({
       where: { id: row.id, clanRoles: { equals: Prisma.DbNull } },
       data: { clanRoles },
@@ -451,7 +597,7 @@ async function setRules(
   if (change.scope.kind === "preset") {
     const key = presetKey(change.scope.league, change.scope.clanType);
     const preset = { ...BLANK_PRESET, ...presets[key], ...rules };
-    assertRuleBounds(preset);
+    assertRuleBounds(preset, `${presetLabel(key)} preset`);
     await tx.cwlSeasonDraft.update({
       where: { id: draft.id },
       data: { presets: { ...presets, [key]: preset } as unknown as Prisma.InputJsonValue },
@@ -461,7 +607,7 @@ async function setRules(
 
   const row = requireClan(draft, change.scope.clanTag);
   const clan = toClanView(row);
-  const base = presetRules(presets, clan);
+  const base = presetRules(presets, readSettings(draft.settings), clan);
   const { rosterRoleId, requiredSignupRoleId, ...monthly } = rules;
   const picked = Object.fromEntries(
     Object.entries({ rosterRoleId, requiredSignupRoleId }).filter(([, value]) => value !== undefined),
@@ -472,7 +618,6 @@ async function setRules(
     if (JSON.stringify(value) === JSON.stringify(base[field as keyof RosterPreset])) delete overrides[field];
     else overrides[field] = value;
   }
-  assertRuleBounds({ ...base, ...overrides });
   await saveOverrides(tx, row.id, overrides);
   if (Object.keys(picked).length > 0) {
     await tx.cwlSeasonDraftClan.update({ where: { id: row.id }, data: { clanRoles } });
@@ -497,7 +642,7 @@ async function saveOverrides(
 async function setClanChoice(
   tx: Prisma.TransactionClient,
   draft: DraftWithClans,
-  change: Exclude<SavedChange, { kind: "setRules" | "setSettings" }>,
+  change: Exclude<SavedChange, { kind: "setRules" | "setSettings" | "setKeptOpen" }>,
 ): Promise<void> {
   const row = requireClan(draft, change.clanTag);
   if (change.kind === "setSeedTarget" && !row.isNewSeed) {
@@ -508,6 +653,8 @@ async function setClanChoice(
   }
   if (change.kind === "clearOverrides") {
     await saveOverrides(tx, row.id, {});
+    // Empty, not unset, so last season's roles are not inherited back: the clan follows the preset.
+    await tx.cwlSeasonDraftClan.update({ where: { id: row.id }, data: { clanRoles: {} } });
     return;
   }
   if (change.kind === "setPresetSource") {
@@ -524,7 +671,7 @@ async function setClanChoice(
         ? { seedTarget: change.target }
         : change.kind === "setClanType"
           ? { clanType: change.clanType }
-          : { decision: change.decision },
+          : { decision: change.decision, publishProgress: Prisma.DbNull },
   });
 }
 
@@ -576,7 +723,14 @@ async function deriveFromRosters(
 
   const presets: SeasonPresets = {};
   for (const [league, candidates] of byLeague) {
-    const preset = mostCommon(candidates)!;
+    // A role only some of the league's clans have stays with those clans; the preset must not hand it to the rest.
+    const agreed = (field: "rosterRoleId" | "requiredSignupRoleId") =>
+      candidates.every((entry) => entry[field] === candidates[0][field]) ? candidates[0][field] : null;
+    const preset = {
+      ...mostCommon(candidates)!,
+      rosterRoleId: agreed("rosterRoleId"),
+      requiredSignupRoleId: agreed("requiredSignupRoleId"),
+    };
     for (const clanType of SEASON_CLAN_TYPES) presets[presetKey(league, clanType)] = preset;
   }
   return { settings, presets };
@@ -676,7 +830,7 @@ async function loadLinkedAccountWeights(guildId: string): Promise<number[]> {
 }
 
 /** Purpose: turn a stored row into the planning shape with its proposal. */
-function toClanView(row: DraftWithClans["clans"][number]): Omit<SeasonClanView, "rules"> {
+function toClanView(row: DraftWithClans["clans"][number]): Omit<SeasonClanView, "rules" | "started"> {
   const clan: SeasonClan = {
     tag: row.clanTag,
     name: row.name,
@@ -736,6 +890,9 @@ function buildWarnings(
     if (threshold && threshold.status !== "required") {
       warnings.push(`The ${LEAGUE_KEY_LABELS[target]} seed threshold (${threshold.weight}) is ${threshold.status}.`);
     }
+  }
+  for (const clan of clans) {
+    for (const conflict of ruleConflicts(clan.rules)) warnings.push(`${clan.name ?? clan.tag}: ${conflict}`);
   }
   return warnings;
 }

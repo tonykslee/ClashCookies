@@ -577,6 +577,8 @@ export type CreateRosterInput = {
   updatedByDiscordUserId?: string | null;
   groups?: RosterGroupSeed[];
   cocService?: CoCService | null;
+  /** Unique per season publication; a second create with the same key fails. */
+  seasonPublishKey?: string | null;
 };
 
 export type SignupLinkedAccountsResult = (
@@ -5706,6 +5708,11 @@ async function loadRosterSignupNameSourceMaps(playerTags: string[]): Promise<Ros
   };
 }
 
+/** Purpose: the CWL month whose registry names a roster: a season panel roster keeps its own. */
+function rosterRegistrySeason(roster: { seasonPublishKey?: string | null }): string {
+  return roster.seasonPublishKey?.split(":")[1] ?? resolveCurrentCwlSeasonKey();
+}
+
 async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions): Promise<RosterSignupView | null> {
   const roster = await prisma.roster.findUnique({
     where: { id: rosterId },
@@ -5744,6 +5751,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       updatedByDiscordUserId: true,
       createdAt: true,
       updatedAt: true,
+      seasonPublishKey: true,
     },
   });
   if (!roster) return null;
@@ -5819,7 +5827,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
     roster.rosterType === "CWL" && roster.clanTag
       ? await prisma.cwlTrackedClan.findFirst({
           where: {
-            season: resolveCurrentCwlSeasonKey(),
+            season: rosterRegistrySeason(roster),
             tag: normalizeClanTag(roster.clanTag),
           },
           select: {
@@ -6423,6 +6431,7 @@ export class RosterService {
           lifecycleState,
           createdByDiscordUserId,
           updatedByDiscordUserId,
+          seasonPublishKey: input.seasonPublishKey ?? null,
         },
       });
 
@@ -6720,6 +6729,7 @@ export class RosterService {
         guildId: true,
         rosterType: true,
         clanTag: true,
+        seasonPublishKey: true,
       },
     });
     if (!roster) return false;
@@ -6834,7 +6844,9 @@ export class RosterService {
     if (cocService && roster.rosterType === "CWL" && roster.clanTag) {
       await refreshCwlTrackedClanMetadataForSeason({
         clanTags: [roster.clanTag],
-        season: resolveCurrentCwlSeasonKey(),
+        season: rosterRegistrySeason(roster),
+        // Season publishing wrote this month's registry; a refresh must not add a clan back to it.
+        ensureRows: !roster.seasonPublishKey,
         cocService,
       }).catch((err) => {
         console.error(

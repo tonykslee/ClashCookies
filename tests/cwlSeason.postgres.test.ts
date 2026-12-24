@@ -431,7 +431,8 @@ describe.skipIf(!databaseUrl)("CWL season editing on PostgreSQL", () => {
       rules: { rosterRoleId: "role-preset", requiredSignupRoleId: "need-preset" },
     });
     expect(rosterFor(presetEdited, MASTER_A)).toMatchObject(roles("role-bravo", "need-bravo"));
-    expect(rosterFor(presetEdited, MASTER_B)).toMatchObject(roles("role-charlie", null));
+    // Charlie has no signup role of its own, so the preset one applies.
+    expect(rosterFor(presetEdited, MASTER_B)).toMatchObject(roles("role-charlie", "need-preset"));
 
     const view = await change({
       kind: "setRules",
@@ -439,13 +440,109 @@ describe.skipIf(!databaseUrl)("CWL season editing on PostgreSQL", () => {
       rules: { rosterRoleId: "role-new" },
     });
     expect(rosterFor(view, MASTER_A)).toMatchObject(roles("role-new", "need-bravo"));
-    await change({ kind: "clearOverrides", clanTag: MASTER_A });
 
     // The role stays with the clan in the next draft, even with last month's rosters gone.
     await database.roster.deleteMany();
     const next = (await draft(APRIL_23)).opened;
     expect(rosterFor(next, MASTER_A)).toMatchObject(roles("role-new", "need-bravo"));
-    expect(rosterFor(next, MASTER_B)).toMatchObject(roles("role-charlie", null));
+    expect(rosterFor(next, MASTER_B)).toMatchObject(roles("role-charlie", "need-preset"));
+  });
+
+  it("applies preset roles to every clan that has no role of its own", async () => {
+    await seedRoster(MASTER_A, "Masters 1 [A] | Bravo | 2030-03", { rosterRoleId: "role-bravo" });
+    await seedRoster(MASTER_B, "Masters 1 [B] | Charlie | 2030-03");
+    const { opened, change } = await draft();
+    expect(rosterFor(opened, MASTER_B)).toMatchObject({ rosterRoleId: null, requiredSignupRoleId: null });
+
+    const view = await change({
+      kind: "setRules",
+      scope: M1_LAZY,
+      rules: { rosterRoleId: "role-preset", requiredSignupRoleId: "need-preset" },
+    });
+
+    expect(rosterFor(view, MASTER_B)).toMatchObject({ rosterRoleId: "role-preset", requiredSignupRoleId: "need-preset" });
+    expect(rosterFor(view, MASTER_A)).toMatchObject({ rosterRoleId: "role-bravo", requiredSignupRoleId: "need-preset" });
+  });
+
+  it("keeps an explicit no-role choice, and reset goes back to following the preset", async () => {
+    await seedRoster(MASTER_A, "Masters 1 [A] | Bravo | 2030-03", { rosterRoleId: "role-bravo" });
+    const { change } = await draft();
+    await change({ kind: "setRules", scope: M1_LAZY, rules: { rosterRoleId: "role-preset" } });
+    const scope = { kind: "clan", clanTag: MASTER_A } as const;
+    const none = await change({ kind: "setRules", scope, rules: { rosterRoleId: null } });
+    expect(rosterFor(none, MASTER_A).rosterRoleId).toBeNull();
+    // The roster made with no role must not undo the choice, and neither must reopening.
+    await seedRoster(MASTER_A, "Masters 1 | Bravo | 2030-04", { createdAt: new Date(Date.now() + 60_000) });
+    expect(rosterFor((await draft(APRIL_23)).opened, MASTER_A).rosterRoleId).toBeNull();
+
+    const reset = await change({ kind: "clearOverrides", clanTag: MASTER_A });
+    expect(rosterFor(reset, MASTER_A).rosterRoleId).toBe("role-preset");
+    expect(rosterFor((await draft()).opened, MASTER_A).rosterRoleId).toBe("role-preset");
+  });
+
+  it("does not turn a followed preset role into the clan's own when its roster carries it", async () => {
+    const { change } = await draft();
+    await change({ kind: "setRules", scope: M1_LAZY, rules: { rosterRoleId: "role-preset" } });
+    await seedRoster(MASTER_A, "Masters 1 | Bravo | 2030-04", {
+      rosterRoleId: "role-preset",
+      createdAt: new Date(Date.now() + 60_000),
+    });
+    const next = await draft(APRIL_23);
+
+    const view = await next.change({ kind: "setRules", scope: M1_LAZY, rules: { rosterRoleId: "role-later" } });
+
+    expect(rosterFor(view, MASTER_A).rosterRoleId).toBe("role-later");
+  });
+
+  it("gives new seeds no preset signup weights, only the season's seed minimum or their own", async () => {
+    await seedRoster(MASTER_A, "Champions 2 | Bravo | 2030-03", { minimumWeight: 180_000, maximumWeight: 200_000 });
+    live[NEW_NORMAL] = { name: "Nova", leagueName: "Unranked" };
+    const { change } = await draft();
+    const seeded = await change({ kind: "setNewSeeds", normal: NEW_NORMAL, lazy: "" });
+    expect(seeded.settings.seedSignupMinimums).toEqual({ CH1: null, CH2: null, CH3: null });
+    expect(rosterFor(seeded, NEW_NORMAL)).toMatchObject({ minimumWeight: null, maximumWeight: null });
+
+    const set = await change({ kind: "setSettings", values: { seedMinimums: { CH2: "150k", CH3: "" } } });
+    expect(rosterFor(set, NEW_NORMAL).minimumWeight).toBe(150_000);
+    // Saving the prefilled value stores no override, so the clan keeps following the season.
+    const scope = { kind: "clan", clanTag: NEW_NORMAL } as const;
+    const same = await change({ kind: "setRules", scope, rules: { minimumWeight: "150000" } });
+    expect(byTag(same.clans, NEW_NORMAL).overrides).toBeNull();
+    const own = await change({ kind: "setRules", scope, rules: { minimumWeight: "160k" } });
+    expect(rosterFor(own, NEW_NORMAL).minimumWeight).toBe(160_000);
+
+    live[NEW_NORMAL] = { name: "Nova", leagueName: "Unranked" };
+    const next = await draft(APRIL_23);
+    expect(next.opened.settings.seedSignupMinimums).toEqual({ CH1: null, CH2: 150_000, CH3: null });
+    const reseeded = await next.change({ kind: "setNewSeeds", normal: "#2QQ2", lazy: "" });
+    expect(rosterFor(reseeded, "#2QQ2").minimumWeight).toBe(150_000);
+  });
+
+  it("checks weight and town hall limits against what each roster would actually get", async () => {
+    const { panel, opened, change } = await draft();
+    const clanScope = { kind: "clan", clanTag: MASTER_A } as const;
+    await change({ kind: "setRules", scope: clanScope, rules: { minimumWeight: "170k" } });
+    await change({ kind: "setRules", scope: { kind: "preset", league: "M2", clanType: "LAZY" }, rules: { maxTownhall: "15" } });
+    await change({ kind: "setRules", scope: { kind: "clan", clanTag: MASTER_B }, rules: { minTownhall: "17" } });
+
+    await expect(change({ kind: "setRules", scope: M1_LAZY, rules: { maximumWeight: "160k" } })).rejects.toThrow(
+      "Bravo: the minimum signup weight cannot be greater than the maximum (170,000 > 160,000)",
+    );
+    await expect(
+      change({ kind: "setPresetSource", clanTag: MASTER_B, source: { league: "M2", clanType: "LAZY" } }),
+    ).rejects.toThrow("Charlie: the minimum town hall cannot be greater than the maximum (17 > 15)");
+
+    const saved = await panel.view({ guildId: GUILD, draftId: opened.draftId });
+    expect(rosterFor(saved, MASTER_A).maximumWeight).toBeNull();
+    expect(byTag(saved.clans, MASTER_B).overrides).toEqual({ minTownhall: 17 });
+
+    // A season seed minimum may not pass a seed's own maximum.
+    live[NEW_NORMAL] = { name: "Nova", leagueName: "Unranked" };
+    await change({ kind: "setNewSeeds", normal: NEW_NORMAL, lazy: "" });
+    await change({ kind: "setRules", scope: { kind: "clan", clanTag: NEW_NORMAL }, rules: { maximumWeight: "150k" } });
+    await expect(change({ kind: "setSettings", values: { seedMinimums: { CH2: "155k" } } })).rejects.toThrow(
+      "Nova: the minimum signup weight cannot be greater",
+    );
   });
 
   it("takes a role from a roster made after the earlier draft", async () => {
@@ -646,7 +743,10 @@ describe.skipIf(!databaseUrl)("/roster season panel on PostgreSQL", () => {
     const preview = await press(control(retargeted, "Preview").custom_id);
     expect(screen(preview)).toContain("Champions 3 [A] | Nova | 2030-04");
     expect(screen(preview)).toContain("Max 30 members");
-    expect(screen(preview)).toContain("Signup weight 180,000+");
+    // The carried clan keeps the league preset's signup minimum; the new seed gets none.
+    const rulesOf = (name: string) => screen(preview).split("**Champions").find((block) => block.includes(name));
+    expect(rulesOf("Alpha")).toContain("Signup weight 180,000+");
+    expect(rulesOf("Nova")).not.toContain("Signup weight");
     expect(JSON.stringify(preview.embeds)).toContain("accounts on file, not signups");
     expect(JSON.stringify(preview.embeds)).toContain("182,000+, provisional");
 
@@ -685,6 +785,35 @@ describe.skipIf(!databaseUrl)("/roster season panel on PostgreSQL", () => {
       fields: { timezone: "Mars/Base" },
     });
     expect(bad.content).toContain("Unknown timezone");
+  });
+
+  it("edits the seed signup minimums from the panel", async () => {
+    await database.cwlTrackedClan.create({ data: { season: "2030-03", tag: CHAMP } });
+    const settings = await press(control(await openPanel(), "Season settings").custom_id);
+    const form = await press(control(settings, "Seed signup minimums").custom_id);
+    expect(inputsOf(form).map((entry) => entry.value ?? "")).toEqual(["", "", ""]);
+
+    const saved = await press(form.custom_id, { kind: "modal", fields: { CH1: "", CH2: "150k", CH3: "" } });
+
+    expect(screen(saved)).toContain("Champions 2: 150,000+");
+    expect(screen(saved)).toContain("Champions 1: none");
+  });
+
+  it("prefills a visitor opening that is not whole hours so it can be saved unchanged", async () => {
+    await database.cwlTrackedClan.create({ data: { season: "2030-03", tag: CHAMP } });
+    await seedRoster(CHAMP, "Champions 3 | Alpha | 2030-03", {
+      endsAt: new Date("2030-03-01T08:00:00Z"),
+      visitorSignupOpensAt: new Date("2030-03-01T06:30:00Z"),
+    });
+    const settings = await press(control(await openPanel(), "Season settings").custom_id);
+    const dates = await press(control(settings, "Dates & times").custom_id);
+    const prefilled = Object.fromEntries(inputsOf(dates).map((entry) => [entry.custom_id, entry.value ?? ""]));
+    expect(prefilled.visitorHours).toBe("90m");
+
+    const saved = await press(dates.custom_id, { kind: "modal", fields: { ...prefilled, closeTime: "19:00" } });
+
+    expect(screen(saved)).toContain("day 1 at 19:00");
+    expect((await database.cwlSeasonDraft.findFirstOrThrow()).settings).toMatchObject({ visitorSignupLeadMinutes: 90 });
   });
 
   it("edits a preset and then overrides one clan from the panel", async () => {
@@ -733,6 +862,30 @@ describe.skipIf(!databaseUrl)("/roster season panel on PostgreSQL", () => {
     const reset = await press(control(borrowed, "Use preset values").custom_id);
     expect(screen(reset)).not.toContain("180,000");
     expect(screen(reset)).toContain("Max 30 members");
+  });
+
+  it("reads the account pool only when the first preview page is shown", async () => {
+    for (let index = 0; index < 10; index += 1) {
+      const tag = `#PPPP0${"0289PYLQGRJCUV"[index]}`;
+      live[tag] = { name: `Clan ${index}`, leagueName: "Master League I" };
+      await database.cwlTrackedClan.create({ data: { season: "2030-03", tag } });
+    }
+    live[NEW_NORMAL] = { name: "Nova", leagueName: "Unranked" };
+    const opened = await openPanel();
+    const modal = await press(control(opened, "New seeds").custom_id);
+    const seeded = await press(modal.custom_id, { kind: "modal", fields: { normal: NEW_NORMAL, lazy: "" } });
+    const { prisma } = await import("../src/prisma");
+    const accountReads = vi.spyOn(prisma.playerLink, "findMany");
+
+    const first = await press(control(seeded, "Preview").custom_id);
+    expect(accountReads).toHaveBeenCalledTimes(1);
+    const second = await press(control(first, "Next").custom_id);
+    expect(second.embeds[0].footer.text).toContain("Page 2/2");
+    expect(accountReads).toHaveBeenCalledTimes(1);
+    const back = await press(control(second, "Previous").custom_id);
+    expect(JSON.stringify(back.embeds)).toContain("accounts on file, not signups");
+    expect(accountReads).toHaveBeenCalledTimes(2);
+    accountReads.mockRestore();
   });
 
   it("refuses someone without the permission and changes nothing", async () => {

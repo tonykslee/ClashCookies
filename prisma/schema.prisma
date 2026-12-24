@@ -1733,6 +1733,8 @@ model Roster {
   postedAt               DateTime?
   createdByDiscordUserId String?
   updatedByDiscordUserId String?
+  /// Set only on rosters the season panel made: one per guild, season and clan.
+  seasonPublishKey       String?              @unique
   createdAt              DateTime             @default(now())
   updatedAt              DateTime             @updatedAt
   groups                 RosterGroup[]
@@ -4037,6 +4039,10 @@ model CwlSeasonDraft {
   presets                Json
   publishLeaseToken      String?
   publishLeaseExpiresAt  DateTime?
+  /// The channel the first publication used when the season settings name none.
+  publishChannelId       String?
+  /// Earlier rosters the organiser chose not to close when this season is published.
+  keepOpenRosterIds      String[]             @default([])
   indexRefs              Json?
   createdByDiscordUserId String?
   updatedByDiscordUserId String?
