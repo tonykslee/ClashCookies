@@ -1,0 +1,14 @@
+# Inert, private-only sample. Do not import this into the live public site.
+# The intake service must be reachable only from this fixed proxy address on a
+# dedicated internal network; configure the same address in
+# WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR. Caddy overwrites the custom throttle key
+# from the socket peer, so incoming X-Weight-Lab-Client and X-Forwarded-For
+# values cannot choose the bucket.
+@weight_research path /api/research/v1/contributions /api/research/v1/contributions/*
+handle @weight_research {
+	reverse_proxy {$WEIGHT_RESEARCH_UPSTREAM} {
+		header_up X-Weight-Lab-Client {remote_host}
+		header_up -X-Forwarded-For
+		header_up -X-Real-IP
+	}
+}

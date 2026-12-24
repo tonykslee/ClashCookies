@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import sys
@@ -27,6 +28,9 @@ MAX_DEFENSE_ROWS = 200
 MAX_COUNT = 1_000
 MAX_ACTIVE_RECORDS = 10_000
 MAX_TOMBSTONE_BYTES = 64 * 1024 * 1024
+# Reserve enough room for the receipt, retry-key, token, and binding tombstones
+# before accepting a row. This keeps deletion possible for every admitted row.
+TOMBSTONE_RESERVE_BYTES_PER_ROW = 400
 MAX_REQUESTS_PER_DAY = 1_000
 MAX_VISIBLE_WEIGHT = 10_000_000
 RETENTION = timedelta(days=365)
@@ -78,26 +82,32 @@ class ValidationError(ValueError):
 class TombstoneLedger:
     """Keep receipt and idempotency hashes outside the research database for safe restore replay."""
 
-    def __init__(self, path: Path):
-        """Bind the deletion ledger to its separately mounted file path."""
+    def __init__(self, path: Path, witness_path: Path | None = None):
+        """Bind the ledger to a separately persisted head witness excluded from data backups."""
         self.path = path
-        self._signature: tuple[int, int] | None = None
+        self.witness_path = witness_path or path.with_name(path.name + ".head")
+        self._signature: tuple[int, int, int, int] | None = None
         self._cached_entries: set[str] = set()
 
     def entries(self) -> set[str]:
         """Read only well-formed opaque hashes from the external deletion ledger."""
         try:
             stat_result = self.path.stat()
-            signature = (stat_result.st_size, stat_result.st_mtime_ns)
+            witness_stat = self.witness_path.stat()
+            signature = (stat_result.st_size, stat_result.st_mtime_ns, witness_stat.st_size, witness_stat.st_mtime_ns)
             if signature == self._signature:
                 return self._cached_entries
-            lines = self.path.read_text(encoding="ascii").splitlines()
+            data = self.path.read_bytes()
+            lines = data.decode("ascii").splitlines()
+            witness = self.witness_path.read_text(encoding="ascii")
         except FileNotFoundError as error:
             self._signature = None
             self._cached_entries = set()
-            raise RuntimeError("Tombstone ledger is missing; refusing intake or restore writes.") from error
+            raise RuntimeError("Tombstone ledger is missing or its independent head witness is missing; refusing intake or restore writes.") from error
         if not lines or lines[0] != "v 1" or any(not re.fullmatch(r"(?:[rid] [0-9a-f]{64}|x [0-9a-f]{64} [0-9a-f]{64})", line) for line in lines[1:]):
             raise RuntimeError("Tombstone ledger is malformed; refusing to accept or restore writes.")
+        if not hmac.compare_digest(witness, hashlib.sha256(data).hexdigest() + "\n"):
+            raise RuntimeError("Tombstone ledger does not match its independent head witness; refusing intake or restore writes.")
         self._cached_entries = set(lines[1:])
         self._signature = signature
         return self._cached_entries
@@ -117,6 +127,7 @@ class TombstoneLedger:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+        self._write_witness(b"v 1\n")
         self._signature = None
         self._cached_entries = set()
         self.entries()
@@ -153,23 +164,47 @@ class TombstoneLedger:
             os.fsync(fd)
         finally:
             os.close(fd)
+        self._write_witness(self.path.read_bytes())
         directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
         stat_result = self.path.stat()
-        self._signature = (stat_result.st_size, stat_result.st_mtime_ns)
+        witness_stat = self.witness_path.stat()
+        self._signature = (stat_result.st_size, stat_result.st_mtime_ns, witness_stat.st_size, witness_stat.st_mtime_ns)
         self._cached_entries = entries
+
+    def _write_witness(self, ledger_data: bytes) -> None:
+        """Atomically persist a digest on a control volume kept outside data backups."""
+        self.witness_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.witness_path.parent, stat.S_IRWXU)
+        temporary = self.witness_path.with_name(self.witness_path.name + ".tmp-" + secrets.token_hex(8))
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            data = (hashlib.sha256(ledger_data).hexdigest() + "\n").encode("ascii")
+            offset = 0
+            while offset < len(data):
+                offset += os.write(fd, data[offset:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, self.witness_path)
+        os.chmod(self.witness_path, stat.S_IRUSR | stat.S_IWUSR)
+        directory_fd = os.open(self.witness_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
 
 
 class ResearchStore:
     """Store only versioned sanitized research records and receipt metadata."""
 
-    def __init__(self, database_path: Path, tombstone_path: Path, max_records: int = MAX_ACTIVE_RECORDS):
+    def __init__(self, database_path: Path, tombstone_path: Path, max_records: int = MAX_ACTIVE_RECORDS, tombstone_witness_path: Path | None = None):
         """Configure isolated SQLite and tombstone locations without opening them."""
         self.database_path = Path(database_path)
-        self.tombstones = TombstoneLedger(Path(tombstone_path))
+        self.tombstones = TombstoneLedger(Path(tombstone_path), Path(tombstone_witness_path) if tombstone_witness_path else None)
         self.max_records = max_records
         if self.database_path.resolve() == self.tombstones.path.resolve():
             raise ValueError("Research database and tombstone ledger must use separate files.")
@@ -269,6 +304,10 @@ class ResearchStore:
                 raise ConflictError("An identical sanitized sample has already been received.")
             if connection.execute("SELECT count(*) FROM contributions").fetchone()[0] >= self.max_records:
                 raise CapacityError("The research store is at its current capacity. Manual entry remains available.")
+            active_count = connection.execute("SELECT count(*) FROM contributions").fetchone()[0]
+            ledger_size = self.tombstones.path.stat().st_size
+            if ledger_size + (active_count + 1) * TOMBSTONE_RESERVE_BYTES_PER_ROW > MAX_TOMBSTONE_BYTES:
+                raise CapacityError("The deletion ledger is at its safe capacity. Manual entry remains available.")
             connection.execute(
                 "INSERT INTO contributions VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (receipt_id, idempotency_hash, delete_token_hash, record_digest, encoded, iso(now), iso(now + RETENTION)),
@@ -361,13 +400,19 @@ class EphemeralRateLimiter:
 class ResearchService:
     """Expose only exact same-origin contribution and deletion POSTs when explicitly enabled."""
 
-    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None):
+    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None, trusted_proxy_addr: str | None = None):
         """Configure an exact-origin service that stays unavailable unless enabled."""
         self.store = store
         self.allowed_origin = allowed_origin
         self.token_secret = token_secret
         self.enabled = enabled
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.trusted_proxy_addr = trusted_proxy_addr
+        if trusted_proxy_addr is not None:
+            try:
+                ipaddress.ip_address(trusted_proxy_addr)
+            except ValueError as error:
+                raise ValueError("Trusted proxy address must be one exact IP address.") from error
         self.limiter = EphemeralRateLimiter()
         self.global_limiter = EphemeralRateLimiter(limit=MAX_REQUESTS_PER_DAY, window_seconds=86_400, max_clients=1)
         if enabled and (not valid_origin(allowed_origin) or len(token_secret) < 32):
@@ -384,7 +429,13 @@ class ResearchService:
         if environ.get("HTTP_ORIGIN") != self.allowed_origin:
             return respond(start_response, 403, error_body("Exact same-origin request required."))
         remote_addr = environ.get("REMOTE_ADDR", "")
-        if not self.global_limiter.allow("service") or (not is_loopback(remote_addr) and not self.limiter.allow(remote_addr)):
+        client_key = remote_addr if not is_loopback(remote_addr) else None
+        if self.trusted_proxy_addr is not None and remote_addr == self.trusted_proxy_addr:
+            try:
+                client_key = str(ipaddress.ip_address(environ.get("HTTP_X_WEIGHT_LAB_CLIENT", "")))
+            except ValueError:
+                return respond(start_response, 403, error_body("Trusted proxy client address is required."))
+        if not self.global_limiter.allow("service") or (client_key is not None and not self.limiter.allow(client_key)):
             return respond(start_response, 429, error_body("Request limit reached. Try again later."))
         if path == CREATE_PATH:
             return self._create(environ, start_response)
@@ -680,7 +731,8 @@ def service_from_env() -> ResearchService:
         raise RuntimeError("Enabled intake requires WEIGHT_RESEARCH_TOKEN_SECRET with at least 32 bytes.")
     database = Path(os.environ.get("WEIGHT_RESEARCH_DB", "/var/lib/weight-research/research.sqlite3"))
     tombstones = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONES", "/var/lib/weight-research-tombstones/tombstones.log"))
-    return ResearchService(ResearchStore(database, tombstones), allowed_origin=allowed_origin, token_secret=secret_text.encode("utf-8"), enabled=enabled)
+    witness = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONE_WITNESS", "/var/lib/weight-research-control/ledger.sha256"))
+    return ResearchService(ResearchStore(database, tombstones, tombstone_witness_path=witness), allowed_origin=allowed_origin, token_secret=secret_text.encode("utf-8"), enabled=enabled, trusted_proxy_addr=os.environ.get("WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR") or None)
 
 
 def main() -> None:
