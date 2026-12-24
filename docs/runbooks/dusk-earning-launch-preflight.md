@@ -24,13 +24,15 @@ disposable synthetic fixtures.
 5. Treat proactive swaps as a separate opt-in. Keep `DUSK_PROACTIVE_SWAP_GUILDS` unset until the owner approves it and its
    per-guild start is no earlier than both the earning start and the successful base-swap capture migration's
    `finished_at`. The complete, first-announcement evidence rules still apply; missing or ambiguous evidence withholds credit.
-6. Resolve the existing quest threshold decision before enabling `DUSK_EARNING_GUILDS`. There is no separate quest gate, so
-   this gate also permits weekly quest credit. Current defaults are test values: 3 compliant wars, 20,000 raid Capital Gold,
-   2 district hits, 3 peak hits, 500 net donated troop space, and 20,000 contributed Capital Gold. The owner must explicitly
-   approve the existing values or keep earning disabled. Do not change thresholds as part of launch preparation.
+6. Tony approved these existing thresholds provisionally for beta: 3 compliant wars; 20,000 Capital Gold looted by one
+   account in one finalized raid weekend; solo a district in 2 hits or fewer; solo Capital Peak in 3 hits or fewer; 500 net
+   donated troop space; and 20,000 Capital Gold contributed by one account. Verify `DUSK_QUEST_THRESHOLDS` is unset or
+   matches those values exactly; it is global across servers. There is no separate quest gate, so `DUSK_EARNING_GUILDS` also
+   permits weekly quest credit. Each assigned quest pays +8 once per member/guild/UTC week, within the existing caps. Monitor
+   outcomes and tune after the pilot through the normal policy process; do not change thresholds as part of this launch.
 7. Confirm policy provenance is compatible with `earning-v1` (rates +4 FWA war, +2 verified rep action, +8 proactive swap,
-   +8 weekly quest; routine weekly cap 30 and rep-work cap 20). A policy-definition mismatch fails closed. Do not create or
-   edit policy rows manually.
+   +8 weekly quest; routine weekly cap 30 and rep-work cap 20). A policy-definition mismatch fails closed. This threshold
+   approval does not activate a flag, authorize issuance, or permit backpay. Do not create or edit policy rows manually.
 
 ## Expected first credit timing
 
