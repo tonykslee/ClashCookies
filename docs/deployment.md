@@ -128,6 +128,18 @@ these same probe helpers and emits per-attempt phase, elapsed time, and
 sanitized result; it marks recovered transient failures separately from
 exhaustion.
 
+A release that stops with an error prints one
+`[deploy-prod] failure reason_code=... incumbent=... receiver_mutation=...` line
+(also an annotation in GitHub Actions) before the `blocked:` message.
+`incumbent=stopped` means the receiver journal durably recorded the stop and no
+verified restore. `healthy` means the incumbent passed the read-only identity,
+singleton and health inspection at that moment. Anything else is `unknown`,
+including an unreadable receiver, a restore in progress, a dispatched activation
+that may still run, or a marker held by another release. `unknown` is not
+evidence that production is up. The line carries fixed codes only and the
+operation ID; the same result is retained as `failure-report.json` in the
+operation workspace. A declined confirmation or an interrupted run prints no line.
+
 Manual and automatic releases both create `.release-in-flight` under
 `receiver.activation_request_root` before the first receiver change and remove
 it only after verified success or a stop that changed nothing. While it exists,
