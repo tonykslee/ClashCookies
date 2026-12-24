@@ -286,6 +286,9 @@ is that decision for ordinary releases when the owner enables it.
   executed failed step. The reviewed #2429 `ci.yml` source-to-target selection
   is verified from the exact workflow, package and Vitest files; its retained
   general suite and relocated Docker suite must both pass on that same attempt.
+  The current tested-tree reuse condition on `Test` is accepted only when the
+  source and target `ci.yml` are identical; a reused run that skipped `Test`
+  covers nothing.
   Exact job names keep matrix legs distinct, and required profile steps must
   actually run. Runtime-artifact descendant selection has no reviewed mapping
   yet and remains blocking; complete same-SHA retries are still accepted.

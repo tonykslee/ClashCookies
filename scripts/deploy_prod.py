@@ -845,7 +845,7 @@ def _github_file_at(config: DeployConfig, revision: str, path: str, runner: Runn
 
 
 def _verify_ci_test_selection(config: DeployConfig, source_sha: str, target_sha: str, runner: Runner, cache: dict[tuple[str, str], bytes]) -> tuple[bool, str]:
-    """Verify the reviewed #2429 source-to-target test-selection change only."""
+    """Verify the reviewed retained Test selection: #2429, or one unchanged current workflow."""
     paths = (".github/workflows/ci.yml", "package.json", "vitest.config.ts")
     source_files = {path: _github_file_at(config, source_sha, path, runner, cache) for path in paths}
     target_files = {path: _github_file_at(config, target_sha, path, runner, cache) for path in paths}
@@ -857,12 +857,16 @@ def _verify_ci_test_selection(config: DeployConfig, source_sha: str, target_sha:
         return False, "CI workflow differs beyond the reviewed Docker-suite relocation"
     test_prefix = b"      - name: Test\n        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')\n"
     test_commands = b"        run: |\n          set -euo pipefail\n          npm run test\n          python -m unittest tests.test_ci_validation\n          python -m unittest tests.test_deploy_prod\n"
-    source_selection_ok = test_prefix + test_commands in source_workflow or test_prefix + route_env + test_commands in source_workflow
-    target_selection_ok = test_prefix + test_commands in target_workflow or test_prefix + route_env + test_commands in target_workflow
-    if not source_selection_ok or not target_selection_ok:
-        return False, "general Test step does not match the reviewed retained-check selection"
-    if source_workflow != target_workflow and (test_prefix + test_commands not in source_workflow or test_prefix + route_env + test_commands not in target_workflow):
-        return False, "source-to-target CI test selection is not the reviewed Docker-only relocation"
+    # The tested-tree reuse condition is reviewed only for an unchanged workflow;
+    # it never extends the #2429 relocation across two workflow versions.
+    reuse_test_step = b"      - name: Test\n        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')\n" + route_env + test_commands
+    if source_workflow != target_workflow or reuse_test_step not in target_workflow:
+        source_selection_ok = test_prefix + test_commands in source_workflow or test_prefix + route_env + test_commands in source_workflow
+        target_selection_ok = test_prefix + test_commands in target_workflow or test_prefix + route_env + test_commands in target_workflow
+        if not source_selection_ok or not target_selection_ok:
+            return False, "general Test step does not match the reviewed retained-check selection"
+        if source_workflow != target_workflow and (test_prefix + test_commands not in source_workflow or test_prefix + route_env + test_commands not in target_workflow):
+            return False, "source-to-target CI test selection is not the reviewed Docker-only relocation"
     try:
         package_value = json.loads(target_files["package.json"])
     except (UnicodeError, json.JSONDecodeError):

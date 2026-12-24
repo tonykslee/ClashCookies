@@ -2693,6 +2693,63 @@ class DeployProdTests(unittest.TestCase):
             })
             self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in same_sha["supersededFailures"]))
 
+    def test_release_gate_covers_failed_dev_checks_under_the_current_ci_workflow(self) -> None:
+        older, dev_sha = "1" * 40, "d" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        rerun = {"status": "completed", "conclusion": "success", "run_attempt": 2}
+        failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+        # The reviewed workflow itself: the blob pin test ties these bytes to the release gate.
+        current = (ROOT / ".github/workflows/ci.yml").read_bytes().replace(b"\r\n", b"\n")
+
+        def jobs(run_id, attempt, test):
+            # "reused" is a tested-tree reuse run: every core step is skipped.
+            core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+            if test == "reused":
+                states = [(name, "skipped") for name in core] + [("Check exact merged PR validation evidence", "success")]
+            else:
+                states = [(name, test if name == "Test" else "success") for name in core]
+            checks = "failure" if test == "failure" else "success"
+            return [
+                {"id": run_id * 100 + attempt * 10 + 1, "run_id": run_id, "run_attempt": attempt, "name": "checks", "conclusion": checks, "steps": [{"name": name, "conclusion": state, "number": index} for index, (name, state) in enumerate(states, 1)]},
+                {"id": run_id * 100 + attempt * 10 + 2, "run_id": run_id, "run_attempt": attempt, "name": "Real Docker lifecycle", "conclusion": "success", "steps": [{"name": "Run production wrapper lifecycle tests", "conclusion": "success", "number": 1}]},
+            ]
+
+        def workflows(older_workflow, tip_workflow=current):
+            pinned = {(dev_sha, path): (ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in ("scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py")}
+            return {**pinned, (older, ".github/workflows/ci.yml"): older_workflow, (dev_sha, ".github/workflows/ci.yml"): tip_workflow}
+
+        def ci_failures(result):
+            return [item for item in result["supersededFailures"] if item["workflow"] == "ci.yml"]
+
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            same_sha = {"dev": {older: rerun, dev_sha: green}, "attempt_jobs": {(1, 1): jobs(1, 1, "failure"), (1, 2): jobs(1, 2, "success")}}
+            descendant = {"dev": {older: failed, dev_sha: green}, "attempt_jobs": {(1, 1): jobs(1, 1, "failure"), (13, 1): jobs(13, 1, "success")}}
+            for world in (same_sha, descendant):
+                with self.subTest(world=world):
+                    self.assertEqual(ci_failures(self._release_gate(config, contents=workflows(current), **world)), [])
+
+            reused = {"dev": {older: failed, dev_sha: green}, "attempt_jobs": {(1, 1): jobs(1, 1, "failure"), (13, 1): jobs(13, 1, "reused")}}
+            [item] = ci_failures(self._release_gate(config, contents=workflows(current), **reused))
+            self.assertIn("was not executed successfully", item["reason"])
+
+            condition = b"steps.reuse.outputs.run_reuse != 'true' && !(github.event_name"
+            command = b"          npm run test\n          python -m unittest tests.test_ci_validation\n"
+            for before, after in ((condition, b"steps.reuse.outputs.run_reuse == 'false' && !(github.event_name"), (command, b"          npm run test\n")):
+                altered = current.replace(before, after)
+                self.assertNotEqual(altered, current)
+                with self.subTest(altered=after):
+                    [item] = ci_failures(self._release_gate(config, contents=workflows(altered), **same_sha))
+                    self.assertIn("general Test step does not match", item["reason"])
+
+            # Coverage never crosses two workflow versions under the current condition.
+            route_env = b"        env:\n          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n"
+            for earlier in (current.replace(route_env, b"", 1), current.replace(condition, b"!(github.event_name"), current + b"# edit\n"):
+                self.assertNotEqual(earlier, current)
+                with self.subTest(earlier=len(earlier)):
+                    [item] = ci_failures(self._release_gate(config, contents=workflows(earlier), **descendant))
+                    self.assertRegex(item["reason"], "differs beyond|general Test step does not match")
+
     def test_release_gate_accepts_descendant_docker_check_and_rejects_weak_evidence(self) -> None:
         older, dev_sha = "1" * 40, "d" * 40
         green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
