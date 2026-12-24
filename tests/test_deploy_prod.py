@@ -41,6 +41,8 @@ class DeployProdTests(unittest.TestCase):
         # saved originals are exercised directly by their own tests.
         self.real_assert_release_current = deploy_prod._assert_release_current
         self.real_inspect_incumbent = deploy_prod._inspect_incumbent
+        self.real_read_incumbent_journal = deploy_prod._read_incumbent_journal
+        self.journal = {"present": False, "phase": None, "stopObserved": False, "rollbackStarted": False}
         self.real_candidate_migration_summary = deploy_prod._candidate_migration_summary
         self.incumbent = {"release": None, "sourceSha": "9" * 40, "inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
         self.candidate_migrations = {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
@@ -48,6 +50,7 @@ class DeployProdTests(unittest.TestCase):
             ("_assert_release_current", lambda *_args: dict(VALIDATION)),
             ("_inspect_incumbent", lambda *_args: {"status": "PASS", "checks": [], "incumbent": self.incumbent}),
             ("_candidate_migration_summary", lambda *_args: self.candidate_migrations),
+            ("_read_incumbent_journal", lambda *_args: dict(self.journal)),
         ):
             patcher = patch.object(deploy_prod, name, side_effect=replacement)
             patcher.start()
@@ -2220,6 +2223,110 @@ class DeployProdTests(unittest.TestCase):
             denied = subprocess.run(["bash", script], env=environment, capture_output=True, text=True, timeout=60)
             self.assertNotEqual(denied.returncode, 0)
             self.assertIn("resource_admission=denied reason=insufficient_memory", denied.stdout + denied.stderr)
+
+    def _failure_report(self, stderr: str) -> str:
+        lines = [line for line in stderr.splitlines() if line.startswith("[deploy-prod] failure ")]
+        self.assertEqual(len(lines), 1, stderr)
+        return lines[0]
+
+    def test_failure_before_dispatch_reports_reason_and_verified_healthy_incumbent(self) -> None:
+        with TemporaryDirectory() as directory:
+            config, run, _effects, _prompts, _manifests = self._flow(directory, "report-delivery")
+            with patch.object(deploy_prod, "_deliver_candidate_over_ssh", side_effect=RuntimeError("token=hunter2")):
+                _code, _failure, stderr = run()
+            report = self._failure_report(stderr)
+            self.assertIn("reason_code=delivery-failed incumbent=healthy receiver_mutation=yes", report)
+            self.assertNotIn("hunter2", stderr)
+            recorded = next(config.custody_path("workspace").glob("activate-*/failure-report.json"))
+            self.assertEqual(json.loads(recorded.read_text(encoding="utf-8")), {"reasonCode": "delivery-failed", "incumbent": "healthy"})
+
+    def test_failure_report_incumbent_state_follows_durable_journal_then_health(self) -> None:
+        absent = {"present": False, "phase": None, "stopObserved": False, "rollbackStarted": False}
+        record = lambda phase, stopped=False, rollback=False: {"present": True, "phase": phase, "stopObserved": stopped, "rollbackStarted": rollback}
+        unhealthy = deploy_prod.DeployProdError("receiver incumbent preflight is BLOCKED")
+        for name, journal, health_error, expected in (
+            ("observed stop", record("recovery-required", True), None, "stopped"),
+            ("committed candidate", record("successful-activation", True), None, "stopped"),
+            ("verified restore", record("successful-rollback", True, True), None, "healthy"),
+            ("unverified restore", record("successful-rollback", True, True), unhealthy, "unknown"),
+            ("restore in progress", record("rollback-observed", True, True), None, "unknown"),
+            ("gave up before stopping", record("recovery-required"), None, "healthy"),
+            ("unhealthy without stop", record("recovery-required"), unhealthy, "unknown"),
+            ("activation may still run", record("authorization-consumed"), None, "unknown"),
+            ("dispatch not yet admitted", absent, None, "unknown"),
+            ("unreadable journal", None, None, "unknown"),
+        ):
+            with self.subTest(name), TemporaryDirectory() as directory:
+                self.slot.clear()  # each case is a separate receiver
+                self.history.clear()
+                _config, run, _effects, _prompts, _manifests = self._flow(directory, "journal", dispatch_error=True)
+                read = deploy_prod.DeployProdError("unreadable") if journal is None else [journal]
+                checks = {"calls": 0}
+
+                def inspect(*_args):
+                    checks["calls"] += 1
+                    # Preflight reads pass; only the post-failure read may refuse.
+                    if health_error and checks["calls"] > 2:
+                        raise health_error
+                    return {"status": "PASS", "checks": [], "incumbent": self.incumbent}
+
+                with patch.object(deploy_prod, "_read_incumbent_journal", side_effect=read), patch.object(deploy_prod, "_inspect_incumbent", side_effect=inspect):
+                    _code, failure, stderr = run()
+                self.assertEqual(failure.code, deploy_prod.EXIT_RECONCILIATION)
+                self.assertIn(f"reason_code=activation-dispatch-failed incumbent={expected} ", self._failure_report(stderr))
+
+    def test_actionable_refusals_have_their_own_reason_codes(self) -> None:
+        with TemporaryDirectory() as directory:
+            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
+            _config, run, _effects, _prompts, _manifests = self._flow(directory, "report-migration", migration_required=True, automatic=True)
+            _code, _failure, stderr = run()
+            self.assertIn("reason_code=migration-requires-manual-release incumbent=healthy receiver_mutation=no", self._failure_report(stderr))
+
+    def test_release_marker_refusals_name_their_reason(self) -> None:
+        claim = self.real_release_slot[0]
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_ssh_args", return_value=["ssh"]):
+            config = self._config(Path(directory))
+            config.receiver["activation_request_root"] = "/srv/requests"
+            for returncode, reason in ((3, "release-in-flight"), (4, "sha-already-released")):
+                with self.subTest(reason), self.assertRaises(deploy_prod.DeployProdError) as raised:
+                    claim(config, "activate-x", "a" * 40, lambda *_a, **_k: deploy_prod.CommandResult(returncode))
+                self.assertEqual(raised.exception.reason, reason)
+
+    def test_failure_before_any_operation_still_reports_unknown_incumbent(self) -> None:
+        stderr = io.StringIO()
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {deploy_prod.AUTOMATIC_ROOT_ENV: str(Path(directory) / "auto"), "DEPLOY_RECEIVER_CONFIG": ""}), contextlib.redirect_stderr(stderr):
+            code = deploy_prod.main(["--automatic"])
+        self.assertEqual(code, deploy_prod.EXIT_BLOCKED)
+        self.assertIn("reason_code=setup-failed incumbent=unknown", self._failure_report(stderr.getvalue()))
+
+    def test_declined_confirmation_is_not_reported_as_a_failure(self) -> None:
+        with TemporaryDirectory() as directory:
+            _config, run, _effects, _prompts, _manifests = self._flow(directory, "report-decline", answers=["n"])
+            _code, _failure, stderr = run()
+            self.assertNotIn("[deploy-prod] failure ", stderr)
+
+    def test_incumbent_journal_probe_reads_durable_state_without_echoing_receiver_output(self) -> None:
+        operation = "activate-probe"
+        entry = {"phase": "recovery-required", "observations": {"incumbent-stop-observed": {"outcome": "stopped"}}, "rollback_authorization_record_sha256": None}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "durable_artifact_retention.py").write_text("import json, os\nclass RetentionStore:\n    def __init__(self, *a, **k): pass\n    def load(self): return json.loads(os.environ['CC_TEST_STATE'])\n", encoding="utf-8")
+            config = self._config(root)
+            config.receiver.update({"adapter_script": str(root / "a.py"), "publication_root": "/srv/p", "repository_root": "/srv/r"})
+
+            def journal(state, code=0):
+                def remote(_config, command, _runner, **kwargs):
+                    environment = {**os.environ, "CC_TEST_STATE": json.dumps(state), "PYTHONDONTWRITEBYTECODE": "1"}
+                    result = subprocess.run([sys.executable, "-", *command[-4:]], input=kwargs["input_text"], env=environment, capture_output=True, text=True, timeout=30)
+                    return deploy_prod.CommandResult(result.returncode, result.stdout, result.stderr)
+
+                with patch.object(deploy_prod, "_remote", side_effect=remote):
+                    return self.real_read_incumbent_journal(config, operation, lambda *_a, **_k: None)
+
+            self.assertEqual(journal({"activation_operations": {operation: entry}}), {"present": True, "phase": "recovery-required", "stopObserved": True, "rollbackStarted": False})
+            self.assertEqual(journal({"activation_operations": {}}), {"present": False, "phase": None, "stopObserved": False, "rollbackStarted": False})
+            with self.assertRaises(deploy_prod.DeployProdError):
+                journal({"activation_operations": {operation: {"phase": "token=hunter2"}}})
 
     def test_declined_confirmation_changes_nothing_and_is_retryable(self) -> None:
         with TemporaryDirectory() as directory:
