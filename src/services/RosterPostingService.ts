@@ -1,15 +1,13 @@
-import { PermissionFlagsBits, type Client } from "discord.js";
+import type { Client } from "discord.js";
+import { findOwnMessage } from "../helper/discordOwnMessages";
 import { formatError } from "../helper/formatError";
 import { CoCService } from "./CoCService";
+import { refreshSeasonIndexForRoster } from "./CwlSeasonIndex";
 import { syncRosterRoleAssignments } from "./RosterRoleSyncService";
 import { buildRosterPostActionButtonCustomId, rosterService } from "./RosterService";
 
 const UNKNOWN_CHANNEL = 10003;
 const UNKNOWN_MESSAGE = 10008;
-const HISTORY_PAGE_SIZE = 100;
-const HISTORY_MAX_PAGES = 10;
-/** Allows for clock drift between the database and Discord message timestamps. */
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 export type RosterPostingInput = {
   client: Client;
@@ -118,6 +116,8 @@ export async function postRosterSignupMessage(
   }
 
   const message = await sendAndRecord(input, input.channel, payload);
+  // A new message has a new link.
+  if (message) void refreshSeasonIndexForRoster(input.client, rosterView.roster);
   return message
     ? { outcome: "posted", postedMessageUrl: message.url }
     : { outcome: "failed", postedMessageUrl };
@@ -153,43 +153,16 @@ function rosterButtonIds(rosterId: string): Set<string> {
   );
 }
 
-/**
- * Purpose: find a signup message the bot sent but never recorded. Returns null only when history
- * back to the roster's creation was read and holds none; "UNKNOWN" when that cannot be shown.
- */
-async function findUnrecordedPost(
+/** Purpose: the roster's signup message if the bot sent one, recorded or not. */
+function findUnrecordedPost(
   client: Client,
   channel: any,
   roster: RosterView["roster"],
 ): Promise<any | null | "UNKNOWN"> {
-  const botUserId = client.user?.id;
-  // Without Read Message History, Discord returns an empty list rather than an error.
-  if (!botUserId || !channel.messages || !channel.permissionsFor?.(botUserId)?.has(PermissionFlagsBits.ReadMessageHistory)) {
-    return "UNKNOWN";
-  }
-
   const ids = rosterButtonIds(roster.id);
-  const notBefore = roster.createdAt.getTime() - CLOCK_SKEW_MS;
-  let before: string | undefined;
-  try {
-    for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
-      const messages: any[] = [
-        ...(await channel.messages.fetch({ limit: HISTORY_PAGE_SIZE, before, cache: false })).values(),
-      ];
-      const found = messages.find(
-        (message) =>
-          message.author?.id === botUserId && customIdsOf(message.components ?? []).some((id) => ids.has(id)),
-      );
-      if (found) return found;
-      if (messages.length < HISTORY_PAGE_SIZE) return null;
-      const oldest = messages.reduce((a, b) => (a.createdTimestamp <= b.createdTimestamp ? a : b));
-      if (oldest.createdTimestamp < notBefore) return null;
-      before = oldest.id;
-    }
-  } catch (error) {
-    console.error(`[roster] post_history_read_failed rosterId=${roster.id} error=${formatError(error)}`);
-  }
-  return "UNKNOWN";
+  return findOwnMessage(client, channel, roster.createdAt, (message) =>
+    customIdsOf(message.components ?? []).some((id) => ids.has(id)),
+  );
 }
 
 /** Purpose: false only when the channel is gone or its history shows no signup message for the roster. */

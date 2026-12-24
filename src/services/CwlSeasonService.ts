@@ -495,9 +495,10 @@ async function applySavedChange(
     if (change.kind === "setRules") await setRules(tx, draft, change);
     else if (change.kind === "setSettings") {
       const settings = applySettings(readSettings(draft.settings), change.values);
+      // A posted index may show the old thresholds until it is redrawn.
       await tx.cwlSeasonDraft.update({
         where: { id: draft.id },
-        data: { settings: settings as unknown as Prisma.InputJsonValue },
+        data: { settings: settings as unknown as Prisma.InputJsonValue, indexStale: Boolean(draft.indexRefs) },
       });
     } else if (change.kind === "setKeptOpen") {
       const others = draft.keepOpenRosterIds.filter((id) => !change.shown.includes(id));

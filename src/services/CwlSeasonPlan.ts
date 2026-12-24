@@ -363,3 +363,40 @@ export function evaluateSeedPool(input: {
       return { ...line, needed, onFile, available };
     });
 }
+
+export type SeedSignups = {
+  clanTag: string;
+  /** The weight an account needs for this seed. */
+  weight: number;
+  signups: Array<{ playerTag: string; weight: number | null }>;
+};
+
+export type SeedReadiness = { qualifying: number; unknown: number };
+
+/**
+ * Purpose: the accounts that qualify each seed, counting every account once across all of them. An account that
+ * could count for several goes to the one closest to complete that still needs it, so seeds listed first win ties.
+ * Accounts with fewer choices are placed first. An unknown weight never qualifies.
+ */
+export function evaluateSeedReadiness(input: {
+  accountsPerSeed: number;
+  seeds: SeedSignups[];
+}): Map<string, SeedReadiness> {
+  const result = new Map<string, SeedReadiness>();
+  const choices = new Map<string, string[]>();
+  for (const seed of input.seeds) {
+    result.set(seed.clanTag, { qualifying: 0, unknown: seed.signups.filter((entry) => entry.weight === null).length });
+    for (const { playerTag, weight } of seed.signups) {
+      if (weight === null || weight < seed.weight) continue;
+      choices.set(playerTag, [...(choices.get(playerTag) ?? []), seed.clanTag]);
+    }
+  }
+  const ordered = [...choices].sort(([a, x], [b, y]) => x.length - y.length || a.localeCompare(b));
+  for (const [, clanTags] of ordered) {
+    const seeds = clanTags.map((tag) => result.get(tag)!);
+    const needing = seeds.filter((seed) => seed.qualifying < input.accountsPerSeed);
+    const chosen = needing.sort((a, b) => b.qualifying - a.qualifying)[0] ?? seeds[0];
+    chosen.qualifying += 1;
+  }
+  return result;
+}

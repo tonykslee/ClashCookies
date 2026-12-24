@@ -27,15 +27,15 @@ function fit(lines: string[], limit: number): string {
 
 /** Purpose: whether confirming could still do something. */
 function canPublish(preview: SeasonPreview): boolean {
-  const { items, blocker, registryChanges } = preview.publication;
+  const { items, blocker, registryChanges, indexPending } = preview.publication;
   return (
     !blocker &&
-    (preview.state !== "PUBLISHED" || registryChanges > 0 || items.some((item) => item.status === "pending"))
+    (preview.state !== "PUBLISHED" || indexPending || registryChanges > 0 || items.some((item) => item.status === "pending"))
   );
 }
 
 function counts(preview: SeasonPreview): string {
-  const { items, channelId, blocker, notImported, registryChanges } = preview.publication;
+  const { items, channelId, blocker, notImported, registryChanges, indexPending } = preview.publication;
   const count = (status: string) => items.filter((item) => item.status === status).length;
   const handMade = items.filter((item) => item.status === "hand_made");
   return [
@@ -44,6 +44,7 @@ function counts(preview: SeasonPreview): string {
     handMade.length > 0 &&
       `Made by hand, not duplicated: ${handMade.map((item) => escapeMarkdown(item.roster.title)).join(", ")}`,
     registryChanges > 0 && `Clan list updates: ${registryChanges}`,
+    indexPending && "Signup index: update",
     notImported.length > 0 &&
       `Members not imported (only possible during ${preview.season}): ${notImported.length} roster(s)`,
     `Post in: ${channelId ? `<#${channelId}>` : "the channel you confirm in"}`,
@@ -148,7 +149,12 @@ function renderResult(draftId: string, result: PublishResult) {
       name: result.complete ? "Closed earlier rosters" : "Next",
       value: result.complete
         ? fit(closed, FIELD_LIMIT) || "None."
-        : "Earlier rosters stay open. Fix what is listed, open the preview and publish again; only what is missing is made.",
+        : [
+            result.indexProblem,
+            "Earlier rosters stay open. Fix what is listed, open the preview and publish again; only what is missing is made.",
+          ]
+            .filter(Boolean)
+            .join("\n"),
     });
   return {
     content: "",

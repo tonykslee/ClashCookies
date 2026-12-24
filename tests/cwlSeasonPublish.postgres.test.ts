@@ -32,6 +32,8 @@ const loadClan = async (tag: string) => {
   return clan;
 };
 
+const plain = (embeds: any[] = []) => embeds.map((embed) => JSON.parse(JSON.stringify(embed)));
+
 /** An in-memory Discord: channels keep their messages; guild members keep their roles. */
 function fakeDiscord() {
   const channels = new Map<string, any>();
@@ -49,7 +51,8 @@ function fakeDiscord() {
       id,
       messages: {
         list: messages,
-        fetch: async (query: any) => {
+        fetch: async (request: any) => {
+          const query = typeof request === "string" ? { message: request } : request;
           if (query.message) {
             const found = messages.find((entry) => entry.id === query.message);
             if (!found) throw Object.assign(new Error("Unknown Message"), { code: 10008 });
@@ -77,9 +80,14 @@ function fakeDiscord() {
           author: { id: BOT },
           createdAt: new Date(),
           createdTimestamp: Date.now(),
-          components: payload.components,
-          embeds: payload.embeds,
-          edit: async () => undefined,
+          components: payload.components ?? [],
+          embeds: plain(payload.embeds),
+          edit: async (next: any) => {
+            if (next.embeds) message.embeds = plain(next.embeds);
+          },
+          delete: async () => {
+            messages.splice(messages.indexOf(message), 1);
+          },
         };
         messages.push(message);
         if (fault === "lose") throw new Error("socket hang up");
@@ -122,9 +130,13 @@ function fakeDiscord() {
     },
   } as any;
 
-  /** Every message sent anywhere, oldest first, by the roster title on its embed. */
-  const sent = () => [...channels.values()].flatMap((entry) => entry.messages.list);
-  return { client, channel, channels, sent, faults, gate, roleAdds };
+  const all = () => [...channels.values()].flatMap((entry) => entry.messages.list);
+  /** Every roster signup post anywhere, oldest first. */
+  const sent = () => all().filter((message) => message.components.length > 0);
+  /** Every message of a season index. */
+  const index = () => all().filter((message) => message.components.length === 0);
+  const indexText = () => index().map((message) => message.embeds[0].description).join("\n\n");
+  return { client, channel, channels, sent, index, indexText, faults, gate, roleAdds };
 }
 
 let discord: ReturnType<typeof fakeDiscord>;
@@ -272,7 +284,7 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     await expectPublishedOnce();
   });
 
-  it.each(["registry", "created", "channel", "posted", "done", "closed"])(
+  it.each(["registry", "created", "channel", "posted", "done", "index", "closed"])(
     "finishes without duplicates after stopping at the '%s' step",
     async (step) => {
       const old = await seedRoster(ALPHA, "Champions 3 | Alpha | 2030-03");
@@ -721,6 +733,160 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     const alpha = next.clans.find((clan) => clan.tag === ALPHA)!;
     expect(alpha.rules.rosterRoleId).toBe("700000000000000002");
     expect(alpha.clanRoles?.rosterRoleId).toBeUndefined();
+  });
+
+  async function sign(rosterId: string, playerTag: string, weight: number | null) {
+    await database.rosterSignup.create({ data: { rosterId, playerTag, discordUserId: "800000000000000001" } });
+    if (weight !== null) {
+      await database.externalPlayerWeightCurrent.create({ data: { playerTag, weight, measuredAt: NOW, source: "test" } });
+    }
+  }
+  const rosterOf = (clanTag: string) => database.roster.findFirstOrThrow({ where: { clanTag, title: { contains: "2030-04" } } });
+  /** Redraw one roster post, as every signup change does. */
+  async function redraw(rosterId: string) {
+    const { rosterService } = await import("../src/services/RosterService");
+    await rosterService.refreshPostedRoster({ rosterId, client: discord.client });
+  }
+  /** A draft with one new Champions 2 seed alongside the two carried clans. */
+  async function seeded() {
+    const made = await draft();
+    live[NOVA] = { name: "Nova", leagueName: "Unranked" };
+    await made.panel.apply({
+      guildId: GUILD,
+      draftId: made.draftId,
+      userId: ADMIN,
+      change: { kind: "setNewSeeds", normal: NOVA, lazy: "" },
+    });
+    return made;
+  }
+
+  it("posts one index linking every roster in league order, after the rosters", async () => {
+    const { draftId } = await seeded();
+
+    await publish({ draftId });
+
+    expect(discord.index()).toHaveLength(1);
+    const text = discord.indexText();
+    const [nova, alpha, bravo] = await Promise.all([NOVA, ALPHA, BRAVO].map(rosterOf));
+    const positions = [nova, alpha, bravo].map((roster) => text.indexOf(roster.postedMessageUrl!));
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+    expect(positions.every((position) => position >= 0)).toBe(true);
+    expect(text).toContain("0 signups");
+    expect(text).toContain("0/15 at 185,000+");
+    expect(discord.index()[0].embeds[0].title).toBe("CWL 2030-04 signups");
+  });
+
+  it("keeps the index current as people sign up and leave, editing it in place", async () => {
+    const { draftId } = await seeded();
+    await publish({ draftId });
+    const message = discord.index()[0];
+    const seed = await rosterOf(NOVA);
+    await sign(seed.id, "#PPPP00", 190_000);
+    await sign(seed.id, "#PPPP02", 100_000);
+    await sign(seed.id, "#PPPP08", null);
+
+    await redraw(seed.id);
+
+    await vi.waitFor(() => expect(discord.indexText()).toContain("3 signups"));
+    expect(discord.indexText()).toContain("1/15 at 185,000+ · 1 unknown weight");
+    expect(discord.index().map((entry) => entry.id)).toEqual([message.id]);
+
+    await database.rosterSignup.deleteMany({ where: { rosterId: seed.id } });
+    await redraw(seed.id);
+
+    await vi.waitFor(() => expect(discord.indexText()).toContain("0/15"));
+    expect(discord.index()).toHaveLength(1);
+  });
+
+  it("adopts an index message that was delivered before the reply was lost, and closes nothing until it is out", async () => {
+    const old = await seedRoster(ALPHA, "Champions 3 | Alpha | 2030-03");
+    const { draftId } = await draft();
+    discord.faults.send = (payload) => (payload.components ? null : "lose");
+
+    const first = await publish({ draftId });
+
+    expect(first.complete).toBe(false);
+    expect(first.indexProblem).toContain("index");
+    expect(await lifecycle(old.id)).toBe("OPEN");
+    discord.faults.send = null;
+
+    const second = await publish({ draftId });
+
+    expect(second.complete).toBe(true);
+    expect(discord.index()).toHaveLength(1);
+    expect(await lifecycle(old.id)).toBe("CLOSED");
+  });
+
+  it("picks up a clan added afterwards in the same index message", async () => {
+    const { draftId, panel } = await draft();
+    await publish({ draftId });
+    const id = discord.index()[0].id;
+    live[NOVA] = { name: "Nova", leagueName: "Unranked" };
+    await panel.apply({ guildId: GUILD, draftId, userId: ADMIN, change: { kind: "setNewSeeds", normal: NOVA, lazy: "" } });
+
+    await publish({ draftId });
+
+    expect(discord.index().map((message) => message.id)).toEqual([id]);
+    expect(discord.indexText()).toContain("Nova");
+  });
+
+  it("offers to publish again when the index of a published season could not be updated", async () => {
+    const { draftId, panel } = await draft();
+    await publish({ draftId });
+    const channel = discord.channel(CHANNEL);
+    channel.canSend = false;
+    await panel.apply({ guildId: GUILD, draftId, userId: ADMIN, change: { kind: "setSettings", values: { thresholds: { CH2: "186000" } } } });
+
+    const preview = await panel.preview({ guildId: GUILD, draftId });
+    expect(preview.publication.indexPending).toBe(true);
+    const failed = await publish({ draftId });
+    expect(failed.indexProblem).toContain("cannot post");
+    channel.canSend = true;
+
+    expect((await publish({ draftId })).complete).toBe(true);
+    expect((await panel.preview({ guildId: GUILD, draftId })).publication.indexPending).toBe(false);
+  });
+
+  it("leaves a redraw to whoever holds the index, and offers publishing again if that never finishes", async () => {
+    const { draftId, panel } = await draft();
+    await publish({ draftId });
+    await database.cwlSeasonDraft.update({
+      where: { id: draftId },
+      data: { indexLeaseToken: "other", indexLeaseExpiresAt: new Date(Date.now() + 60_000) },
+    });
+    const roster = await rosterOf(BRAVO);
+    await sign(roster.id, "#PPPP00", 190_000);
+
+    await redraw(roster.id);
+
+    await vi.waitFor(async () =>
+      expect((await panel.preview({ guildId: GUILD, draftId })).publication.indexPending).toBe(true),
+    );
+    expect(discord.indexText()).not.toContain("1 signup");
+  });
+
+  it("splits a long index past Discord's limit and removes messages it no longer needs", async () => {
+    const { draftId } = await draft();
+    for (let index = 0; index < 40; index += 1) {
+      await seedRoster(ALPHA, `Extra ${index} ${"x".repeat(150)} 2030-04`, {
+        postedChannelId: CHANNEL,
+        postedMessageId: `hand-${index}`,
+        postedMessageUrl: `https://discord.com/channels/${GUILD}/${CHANNEL}/hand-${index}`,
+      });
+    }
+
+    await publish({ draftId });
+
+    expect(discord.index().length).toBeGreaterThan(1);
+    expect(discord.index().every((message) => message.embeds[0].description.length <= 4096)).toBe(true);
+    expect(discord.indexText().match(/Extra \d+/g)).toHaveLength(40);
+    const first = discord.index()[0].id;
+
+    await database.roster.deleteMany({ where: { title: { startsWith: "Extra" } } });
+    await redraw((await rosterOf(BRAVO)).id);
+
+    await vi.waitFor(() => expect(discord.index()).toHaveLength(1));
+    expect(discord.index()[0].id).toBe(first);
   });
 
   it("refuses a confirmation of a plan that has since changed, or whose signups would already be closed", async () => {

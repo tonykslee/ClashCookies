@@ -4066,6 +4066,10 @@ model CwlSeasonDraft {
   /// Earlier rosters the organiser chose not to close when this season is published.
   keepOpenRosterIds      String[]             @default([])
   indexRefs              Json?
+  indexLeaseToken        String?
+  indexLeaseExpiresAt    DateTime?
+  /// Something changed that the posted index may not show yet.
+  indexStale             Boolean              @default(false)
   createdByDiscordUserId String?
   updatedByDiscordUserId String?
   createdAt              DateTime             @default(now())

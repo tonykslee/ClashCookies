@@ -1,18 +1,21 @@
 /**
- * Publishing a season draft: registry rows, rosters, signup posts and closing earlier rosters.
+ * Publishing a season draft: registry rows, rosters, signup posts, the index and closing earlier rosters.
  *
  * Nothing can be made twice, because every step looks for what it made before:
  * - one publisher per draft holds a lease stored on the draft row;
  * - `Roster.seasonPublishKey` is unique per guild, season and clan;
  * - the channel is stored before posting, so an unrecorded message is found there and adopted;
- * - registry rows and finished clans are marked on the draft and left alone afterwards.
+ * - registry rows and finished clans are marked on the draft and left alone afterwards;
+ * - the season index keeps its own lease and message ids (see CwlSeasonIndex).
  */
 import { createHash, randomUUID } from "node:crypto";
 import { Prisma } from "@prisma/client";
-import { PermissionFlagsBits, type Client } from "discord.js";
+import type { Client } from "discord.js";
+import { resolvePostingChannel } from "../helper/discordOwnMessages";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CwlSeasonError } from "./CwlSeasonEdits";
+import { publishSeasonIndex } from "./CwlSeasonIndex";
 import { seasonOf, type ClanRoles, type PlannedRoster } from "./CwlSeasonPlan";
 import { mayHoldRosterPost, publishRosterSignupMessage, type RosterPublishResult } from "./RosterPostingService";
 import { ROSTER_LIFECYCLE_STATE, rosterService } from "./RosterService";
@@ -49,6 +52,8 @@ export type Publication = {
   notImported: string[];
   /** Clans whose listing in an already published month still has to be updated. */
   registryChanges: number;
+  /** A published season whose index is missing or may be out of date. */
+  indexPending: boolean;
   /** Null posts in the channel publishing is confirmed in. */
   channelId: string | null;
   /** Why nothing may be published now. */
@@ -68,7 +73,9 @@ export type PublishResult = {
   season: string;
   clans: PublishedClan[];
   closed: string[];
-  /** Every planned roster exists and is posted. */
+  /** Why the season index is missing or out of date, or null. */
+  indexProblem: string | null;
+  /** Every planned roster exists and is posted, and the index is current. */
   complete: boolean;
 };
 
@@ -169,8 +176,10 @@ export async function describePublication(plan: PublishPlan, now: Date): Promise
     draft.state === "PUBLISHED" ? draft.clans.filter((row) => !readProgress(row.publishProgress).registered) : [];
   const pending = items.filter((item) => item.status === "pending").map((item) => item.roster);
 
+  const indexPending = draft.state === "PUBLISHED" && (!draft.indexRefs || draft.indexStale);
+
   let blocker: string | null = null;
-  if (items.length === 0 && unlisted.length === 0) blocker = "No rosters are planned.";
+  if (items.length === 0 && unlisted.length === 0 && !indexPending) blocker = "No rosters are planned.";
   else if (pending.some((roster) => roster.closesAt.getTime() <= now.getTime())) {
     blocker = "Signups would already be closed. Change the close day or time under Season settings.";
   }
@@ -181,6 +190,7 @@ export async function describePublication(plan: PublishPlan, now: Date): Promise
         closing: closing.map((roster) => roster.id),
         channel: plan.channelId,
         listing: unlisted.map((row) => [row.clanTag, plan.retired.has(row.clanTag)]),
+        index: indexPending,
       }),
     )
     .digest("hex")
@@ -194,6 +204,7 @@ export async function describePublication(plan: PublishPlan, now: Date): Promise
     closing,
     notImported,
     registryChanges: unlisted.length,
+    indexPending,
     channelId: plan.channelId,
     blocker,
     fingerprint,
@@ -391,31 +402,6 @@ async function prepareUnposted(
   return "Its roster closed before it was posted and already has signups. Reopen it with /roster edit, then publish again.";
 }
 
-/** Purpose: a channel the bot can post in and read back, or the reason it cannot. */
-async function resolveChannel(
-  client: Client,
-  channelId: string,
-): Promise<{ channel: unknown } | { problem: string }> {
-  try {
-    const channel = (await client.channels.fetch(channelId)) as any;
-    const needed = [
-      PermissionFlagsBits.ViewChannel,
-      channel?.isThread?.() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
-      PermissionFlagsBits.EmbedLinks,
-      PermissionFlagsBits.ReadMessageHistory,
-    ];
-    const permissions = channel?.permissionsFor?.(client.user?.id);
-    if (!channel?.isTextBased?.() || !needed.every((flag) => permissions?.has(flag))) {
-      return {
-        problem: `The bot cannot post in <#${channelId}>. It needs View Channel, Send Messages, Embed Links and Read Message History.`,
-      };
-    }
-    return { channel };
-  } catch {
-    return { problem: `<#${channelId}> could not be opened.` };
-  }
-}
-
 const POST_PROBLEMS: Partial<Record<RosterPublishResult["outcome"], string>> = {
   history_unavailable: "Discord history could not be checked, so nothing was sent. Publish again, or check the channel and use /roster post.",
   failed: "Discord refused the signup message. Publish again.",
@@ -424,10 +410,10 @@ const POST_PROBLEMS: Partial<Record<RosterPublishResult["outcome"], string>> = {
 export type PublishPorts = {
   now: () => Date;
   /** Called after each durable step; a throw stops publication there, as a crash would. */
-  afterStep?: (step: "registry" | "created" | "channel" | "posted" | "done" | "closed") => void;
+  afterStep?: (step: "registry" | "created" | "channel" | "posted" | "done" | "index" | "closed") => void;
 };
 
-/** Purpose: create and post every missing planned roster, then close earlier ones; safe to repeat. */
+/** Purpose: create and post every missing planned roster and the index, then close earlier ones; safe to repeat. */
 export async function publishSeason(
   input: PublishInput,
   ports: PublishPorts,
@@ -445,7 +431,13 @@ export async function publishSeason(
     const plan = await loadPlan();
     const { draft } = plan;
     const publication = await describePublication(plan, ports.now());
-    const result: PublishResult = { season: draft.season, clans: [], closed: [], complete: false };
+    const result: PublishResult = {
+      season: draft.season,
+      clans: [],
+      closed: [],
+      indexProblem: null,
+      complete: false,
+    };
     const outcomeOf = (item: PublicationItem, outcome: PublishedClan["outcome"], detail: string | null = null) => ({
       clanTag: item.roster.clanTag,
       title: item.roster.title,
@@ -455,6 +447,7 @@ export async function publishSeason(
     if (input.fingerprint !== publication.fingerprint) {
       const nothingLeft =
         publication.closing.length === 0 &&
+        !publication.indexPending &&
         publication.registryChanges === 0 && publication.items.every((item) => item.status === "published");
       if (!nothingLeft) {
         throw new CwlSeasonError("The season changed after this preview. Check the preview and confirm again.");
@@ -510,6 +503,18 @@ export async function publishSeason(
     result.complete = result.clans.every(
       (clan, index) => clan.outcome === "published" || clan.outcome === "already" || publication.items[index].posted,
     );
+    // A season that already has an index keeps it current even when some clan still failed.
+    if (result.complete || draft.indexRefs) {
+      await lease.renew();
+      result.indexProblem = await publishSeasonIndex({
+        client: input.client,
+        draftId: draft.id,
+        channelId: defaultChannelId,
+        now: ports.now,
+      });
+      if (result.indexProblem) result.complete = false;
+      else step("index");
+    }
     if (result.complete && draft.state !== "PUBLISHED") {
       // Everything a new season needs must be out before anything earlier closes.
       await lease.renew();
@@ -544,7 +549,7 @@ async function publishRoster(
   const keepAim =
     aimed && aimed !== defaultChannelId && (await mayHoldRosterPost(input.client, aimed, rosterId));
   const channelId = keepAim ? aimed : defaultChannelId;
-  const resolved = await resolveChannel(input.client, channelId);
+  const resolved = await resolvePostingChannel(input.client, channelId);
   if ("problem" in resolved) return resolved.problem;
   await saveProgress(prisma, row.id, { channelId });
   step("channel");

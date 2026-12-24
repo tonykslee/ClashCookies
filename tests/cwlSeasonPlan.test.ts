@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { compareCwlRosterOrderingEntries } from "../src/services/CwlRosterOrdering";
-import { BLANK_PRESET, classifyWarLeague, DEFAULT_SEASON_SETTINGS, planRosters, type SeasonClan } from "../src/services/CwlSeasonPlan";
+import { BLANK_PRESET, classifyWarLeague, DEFAULT_SEASON_SETTINGS, evaluateSeedReadiness, planRosters, type SeasonClan } from "../src/services/CwlSeasonPlan";
 
 const clan = (index: number): SeasonClan => ({
   tag: `#2PP${index}`,
@@ -55,5 +55,45 @@ describe("CWL season planning", () => {
         classifyWarLeague,
       ),
     ).toEqual(["CH1", "M3", "BELOW", "UNRANKED", "UNKNOWN", "UNKNOWN"]);
+  });
+
+  const account = (playerTag: string, weight: number | null) => ({ playerTag, weight });
+
+  it("counts only known weights at the seed's own threshold, and says how many are unknown", () => {
+    const readiness = evaluateSeedReadiness({
+      accountsPerSeed: 15,
+      seeds: [
+        { clanTag: "#A", weight: 185_000, signups: [account("#1", 185_000), account("#2", 184_999), account("#3", null)] },
+        { clanTag: "#B", weight: 182_000, signups: [account("#4", 182_000)] },
+      ],
+    });
+
+    expect(readiness.get("#A")).toEqual({ qualifying: 1, unknown: 1 });
+    expect(readiness.get("#B")).toEqual({ qualifying: 1, unknown: 0 });
+  });
+
+  it("counts an account signed up for several seeds once, where it is still needed", () => {
+    const shared = account("#1", 190_000);
+    const readiness = evaluateSeedReadiness({
+      accountsPerSeed: 2,
+      seeds: [
+        { clanTag: "#A", weight: 185_000, signups: [shared, account("#2", 190_000), account("#3", 190_000)] },
+        { clanTag: "#B", weight: 185_000, signups: [shared, account("#4", 190_000)] },
+      ],
+    });
+
+    expect([...readiness.values()].map((seed) => seed.qualifying)).toEqual([2, 2]);
+  });
+
+  it("never counts one account twice, even when no other seed needs it", () => {
+    const readiness = evaluateSeedReadiness({
+      accountsPerSeed: 15,
+      seeds: [
+        { clanTag: "#A", weight: 185_000, signups: [account("#1", 190_000)] },
+        { clanTag: "#B", weight: 182_000, signups: [account("#1", 190_000)] },
+      ],
+    });
+
+    expect([...readiness.values()].map((seed) => seed.qualifying)).toEqual([1, 0]);
   });
 });

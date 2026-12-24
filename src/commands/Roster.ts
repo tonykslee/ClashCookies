@@ -84,6 +84,7 @@ import {
 } from "../services/RosterWeightService";
 import { showRosterMutationApplyingState } from "../services/RosterInteractionStateService";
 import { syncRosterRoleAssignments } from "../services/RosterRoleSyncService";
+import { refreshSeasonIndexForRoster } from "../services/CwlSeasonIndex";
 import {
   postRosterSignupMessage,
   syncRosterRolesForRoster,
@@ -868,6 +869,7 @@ async function refreshExistingRosterPost(
   cocService?: CoCService | null,
 ): Promise<boolean> {
   const rosterView = await rosterService.getRosterView(rosterId);
+  if (rosterView) void refreshSeasonIndexForRoster(interaction.client, rosterView.roster);
   if (!rosterView?.roster.postedChannelId || !rosterView.roster.postedMessageId) {
     return false;
   }
@@ -1419,6 +1421,7 @@ export async function handleRosterPostRefreshButtonInteraction(
     embeds: [payload.embed],
     components: payload.components,
   });
+  void refreshSeasonIndexForRoster(interaction.client, parsed.rosterId);
 }
 
 export async function handleRosterPostSettingsButtonInteraction(
@@ -4719,6 +4722,7 @@ async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInterac
     return;
   }
 
+  void refreshSeasonIndexForRoster(interaction.client, deleted.roster);
   await interaction.editReply(
     deleted.roster.postedMessageId
       ? `Deleted roster ${deleted.roster.title} after removing its posted Discord message and persisted signup data.`

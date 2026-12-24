@@ -29,6 +29,7 @@ import {
 } from "./CwlRegistryService";
 import { cwlStateService } from "./CwlStateService";
 import { FwaClanMembersSyncService } from "./fwa-feeds/FwaClanMembersSyncService";
+import { refreshSeasonIndexForRoster } from "./CwlSeasonIndex";
 import {
   formatRosterWeightAge,
   resolveRosterCurrentWeightRecords,
@@ -6581,6 +6582,7 @@ export class RosterService {
     if (!rosterView) {
       return { outcome: "roster_not_found", rosterId: input.rosterId };
     }
+    void refreshSeasonIndexForRoster(input.client, rosterView.roster);
     if (!rosterView.roster.postedChannelId || !rosterView.roster.postedMessageId) {
       return { outcome: "not_posted", rosterId: input.rosterId };
     }
