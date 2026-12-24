@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
 import uuid
 from typing import Any, Callable, Sequence
 import zipfile
@@ -59,14 +61,16 @@ MAX_OUTPUT = 4 * 1024 * 1024
 DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC = "canonical deployment lock contention"
 CI_WAIT_TIMEOUT_SECONDS = 3600
 CI_POLL_INTERVAL_SECONDS = 30
+# An early incumbent read older than this is read again rather than reused.
+EARLY_READ_REUSE_SECONDS = 120
 MAX_CONSECUTIVE_POLL_ERRORS = 3
 MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".github/workflows/runtime-artifact.yml", "production candidate"))
 # This exact reviewed transition is the sole workflow shape that may omit the
 # Standard CI application steps after a same-tree dev PR merge.
 _LEGACY_FULL_CI_WORKFLOW_BLOB = "bc910748da3417b39707f8fc08b274bfd8c2887d"
-_TESTED_TREE_REUSE_WORKFLOW_BLOB = "58d87bb51dbfae08d7933932785204d9fc8ccc78"
-_TESTED_TREE_REUSE_CLASSIFIER_BLOB = "a7c8fa032b0423c8dedd4e248ce1d7dbfc0e7223"
-_TESTED_TREE_REUSE_ADMISSION_BLOB = "d14d4fec881249ac0a560bd48b327d7ed1a80822"
+_TESTED_TREE_REUSE_WORKFLOW_BLOB = "725be4447bec5ea07b2ef3930bde7d36b732a48b"
+_TESTED_TREE_REUSE_CLASSIFIER_BLOB = "e9979235e66c26b209e1039ebe13a1b5cae12937"
+_TESTED_TREE_REUSE_ADMISSION_BLOB = "df843c7a393ff04e1acb63b1b1100a74137be476"
 # Import closure of each canonical receiver entry point. A regression test keeps
 # these equal to the repository imports.
 _PREPARATION_MODULES = ("durable_artifact_retention.py", "immutable_runtime_preparation.py", "runtime_artifact_provenance.py", "validate-runtime-artifact.py")
@@ -113,9 +117,12 @@ EXIT_RECONCILIATION = 7
 
 
 class DeployProdError(RuntimeError):
-    def __init__(self, message: str, code: int = EXIT_BLOCKED) -> None:
+    def __init__(self, message: str, code: int = EXIT_BLOCKED, reason: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        # A fixed reason code for the failure report; never derived from output.
+        self.reason = reason
+        self.reported = False
 
 
 @dataclass(frozen=True)
@@ -133,13 +140,13 @@ class GitHubQueryError(DeployProdError):
 Runner = Callable[..., CommandResult]
 
 
-def _fail(message: str, code: int = EXIT_BLOCKED) -> None:
-    raise DeployProdError(message, code)
+def _fail(message: str, code: int = EXIT_BLOCKED, reason: str | None = None) -> None:
+    raise DeployProdError(message, code, reason)
 
 
-def _require(condition: bool, message: str, code: int = EXIT_BLOCKED) -> None:
+def _require(condition: bool, message: str, code: int = EXIT_BLOCKED, reason: str | None = None) -> None:
     if not condition:
-        _fail(message, code)
+        _fail(message, code, reason)
 
 
 def _canonical(value: Any) -> bytes:
@@ -714,7 +721,7 @@ def _await_main_validation(config: DeployConfig, target_sha: str, runner: Runner
             if errors >= MAX_CONSECUTIVE_POLL_ERRORS:
                 raise
         elapsed = clock() - started
-        _require(elapsed < CI_WAIT_TIMEOUT_SECONDS, f"exact-main validation did not complete within {CI_WAIT_TIMEOUT_SECONDS} seconds ({', '.join(pending)} not complete for {target_sha}); nothing was sent to the receiver")
+        _require(elapsed < CI_WAIT_TIMEOUT_SECONDS, f"exact-main validation did not complete within {CI_WAIT_TIMEOUT_SECONDS} seconds ({', '.join(pending)} not complete for {target_sha}); nothing on the receiver was changed")
         print(f"Waiting for exact-main validation of {target_sha}: {', '.join(pending)} not complete ({int(elapsed)}s of {CI_WAIT_TIMEOUT_SECONDS}s).", flush=True)
         sleep_fn(CI_POLL_INTERVAL_SECONDS)
 
@@ -1184,8 +1191,10 @@ def _selection_request(provenance: Any, config: DeployConfig, target_sha: str, c
     }
 
 
-def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _run) -> dict[str, Any]:
+def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _run, *, on_target: Callable[[str], None] | None = None) -> dict[str, Any]:
     target_sha = _git_origin_main_sha(config, runner)
+    if on_target is not None:
+        on_target(target_sha)
     wait_started = time.perf_counter()
     standard_run, candidate_run = _await_main_validation(config, target_sha, runner)
     ci_wait_seconds = time.perf_counter() - wait_started
@@ -1204,7 +1213,7 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
         "candidateRun": {"id": request.get("run_id"), "attempt": request.get("run_attempt")},
         "standardCiRun": {"id": request.get("standard_ci_run_id"), "attempt": request.get("standard_ci_run_attempt")},
     }, sort_keys=True))
-    _require(all(isinstance(request.get(field), str) and request[field] != "" for field in ("producer_revision", "signer_revision", "signer_workflow")), "proposed candidate revisions are incomplete; no receiver contact or signing is permitted", EXIT_AUTHORIZATION)
+    _require(all(isinstance(request.get(field), str) and request[field] != "" for field in ("producer_revision", "signer_revision", "signer_workflow")), "proposed candidate revisions are incomplete; no receiver change or signing is permitted", EXIT_AUTHORIZATION)
     _require(allowlist_path is not None, "local authorization allowlist path is required before candidate verification", EXIT_AUTHORIZATION)
     allowlist, revision_allowlist, allowlist_sha256, allowlist_bytes = _read_canonical_allowlist(allowlist_path)
     allowlist_plan = _allowlist_update_plan(allowlist, str(request["producer_revision"]), str(request["signer_revision"]))
@@ -2507,13 +2516,14 @@ def _record_terminal_inspection(workspace: Path, manifest: dict[str, Any], candi
     _write_manifest(workspace, manifest)
 
 
-def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifest: dict[str, Any], *, runner: Runner) -> int:
+def _continue_dispatch_locked(config: DeployConfig, manifest_path: Path, manifest: dict[str, Any], context: dict[str, Any], *, runner: Runner) -> int:
     workspace = manifest_path.parent
     resume_phase = _dispatch_resume_phase(manifest)
     _require(resume_phase in {"request-published", "dispatch-started", "activation-dispatched"}, "prior operation is unresolved before exact dispatch observation; use the existing recovery runbook", EXIT_RECONCILIATION)
     operation_id = str(manifest.get("operationId"))
     try:
         candidate = _load_dispatch_candidate(workspace, manifest)
+        context["candidate"] = candidate
         delivery_envelope = _load_retained_authorization(config, candidate["deliveryPath"], candidate, scope="forward-release", verification_digest=candidate["contextDigest"], destination=config.receiver_path("destination"))
         activation_envelope = _load_retained_authorization(config, candidate["activationPath"], candidate, scope="activation-forward", verification_digest=candidate["bindingDigest"], destination=None)
         request_path = _path_in_workspace(manifest.get("request"), workspace, "retained activation request")
@@ -2574,6 +2584,7 @@ def _refuse_same_candidate_after_mutation(workspace_root: Path, candidate: dict[
 
 def _record_stop(workspace: Path, manifest: dict[str, Any], *, uncertain: bool, reason: str) -> None:
     previous = manifest.get("phase")
+    manifest.setdefault("failedPhase", previous)
     manifest.update({"phase": "reconciliation-required" if uncertain else "declined", "stopReason": reason, "mutationStarted": uncertain})
     if uncertain and "uncertainFromPhase" not in manifest:
         manifest["uncertainFromPhase"] = previous
@@ -2583,6 +2594,7 @@ def _record_stop(workspace: Path, manifest: dict[str, Any], *, uncertain: bool, 
 def _mark_reconciliation(workspace: Path, manifest: dict[str, Any], reason: str) -> None:
     previous = manifest.get("phase")
     original_uncertain_phase = manifest.get("uncertainFromPhase")
+    manifest.setdefault("failedPhase", previous)
     manifest.update({"phase": "reconciliation-required", "failure": reason, "mutationStarted": True})
     if original_uncertain_phase is None:
         manifest["uncertainFromPhase"] = previous
@@ -2627,8 +2639,8 @@ def _claim_release_slot(config: DeployConfig, operation_id: str, target_sha: str
         holder = result.stdout.strip()
         holder = holder if RELEASE_SLOT_HOLDER_RE.fullmatch(holder) else "unreadable"
         if result.returncode == 4:
-            _fail(f"same-candidate deployment is not retryable after receiver mutation (operation and SHA: {holder}); promote a new revision", EXIT_RECONCILIATION)
-        _fail(f"another release is in flight or unresolved on the receiver (operation and SHA: {holder}); reconcile it, then clear it with --clear-in-flight", EXIT_RECONCILIATION)
+            _fail(f"same-candidate deployment is not retryable after receiver mutation (operation and SHA: {holder}); promote a new revision", EXIT_RECONCILIATION, "sha-already-released")
+        _fail(f"another release is in flight or unresolved on the receiver (operation and SHA: {holder}); reconcile it, then clear it with --clear-in-flight", EXIT_RECONCILIATION, "release-in-flight")
     _require(result.returncode == 0, _safe_failure("receiver release marker", result), EXIT_RECONCILIATION)
 
 
@@ -2906,7 +2918,7 @@ def _assert_host_admission(
     )
     reason = re.search(r"resource_admission=denied reason=([a-z_]+)", result.stdout + result.stderr)
     if result.returncode != 0 and reason:
-        _fail(f"production host resource admission refused: {reason[1]}", EXIT_AUTHORIZATION)
+        _fail(f"production host resource admission refused: {reason[1]}", EXIT_AUTHORIZATION, "host-admission-refused")
     if result.returncode != 0:
         _fail(_safe_ssh_failure("production host admission-only probe", result), EXIT_RECONCILIATION)
     _require(result.returncode == 0 and "resource_admission=approved" in result.stdout + result.stderr, "production host resource admission refused: " + (reason[1] if reason else "admission probe did not complete"), EXIT_AUTHORIZATION)
@@ -2993,7 +3005,113 @@ def _assert_promoted_revision(config: DeployConfig, promoted_sha: str, runner: R
     """An unattended run releases only the push it was started for, with that code."""
     _require(GIT_SHA_RE.fullmatch(promoted_sha) is not None, "GITHUB_SHA of the promotion push is required for automatic release")
     _require(_checkout_head_sha(config, runner) == promoted_sha, "the checked-out revision is not the promoted GITHUB_SHA")
-    _require(_git_origin_main_sha(config, runner) == promoted_sha, "this run was superseded: origin/main is no longer its GITHUB_SHA")
+    _require(_git_origin_main_sha(config, runner) == promoted_sha, "this run was superseded: origin/main is no longer its GITHUB_SHA", reason="run-superseded")
+
+
+# Failure report: one fixed-vocabulary line saying why a release stopped and what
+# that left running. Only strings written here are printed.
+_PHASE_REASON_CODES = {
+    "started": "candidate-verification-failed",
+    "candidate-verified": "preflight-refused",
+    "invocation-authorized": "preflight-refused",
+    "preflight-passed": "release-gate-refused",
+    "receiver-allowlist-update-started": "receiver-allowlist-update-failed",
+    "receiver-policy-verified": "release-history-write-failed",
+    "delivery-authorized": "release-history-write-failed",
+    "receiver-expectations-started": "expectation-publication-failed",
+    "receiver-expectations-published": "delivery-failed",
+    "delivered": "preparation-failed",
+    "prepared": "binding-inspection-failed",
+    "binding-inspected": "activation-gate-refused",
+    "activation-authorized": "request-publication-failed",
+    "request-publication-started": "request-publication-failed",
+    "request-published": "activation-dispatch-failed",
+    "dispatch-started": "activation-dispatch-failed",
+    "activation-dispatched": "final-verification-failed",
+    "verified": "release-marker-cleanup-failed",
+}
+_REASON_ACTIONS = {
+    "migration-requires-manual-release": "run the owner-approved manual release",
+    "release-in-flight": "reconcile the release that holds the receiver marker",
+    "sha-already-released": "promote a new revision",
+    "run-superseded": "follow the run for the newer main revision",
+    "host-admission-refused": "free production host resources, then retry",
+}
+_UNCHANGED_ACTION = "read the blocked message below and fix its cause, then retry"
+_CHANGED_ACTION = "read the blocked message below, then follow " + RECOVERY_PROCEDURE
+
+_JOURNAL_PROBE = r'''import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import durable_artifact_retention as retention
+state = retention.RetentionStore(Path(sys.argv[2]), repository_root=Path(sys.argv[3])).load()
+item = state["activation_operations"].get(sys.argv[4])
+if item is None:
+    print(json.dumps({"present": False, "phase": None, "stopObserved": False, "rollbackStarted": False}))
+else:
+    observed = (item.get("observations") or {}).get("incumbent-stop-observed") or {}
+    print(json.dumps({"present": True, "phase": item.get("phase"), "stopObserved": observed.get("outcome") == "stopped", "rollbackStarted": item.get("rollback_authorization_record_sha256") is not None}))
+'''
+
+
+def _read_incumbent_journal(config: DeployConfig, operation_id: str, runner: Runner) -> dict[str, Any]:
+    """Read what the receiver durably recorded about one operation; change nothing."""
+    command = [str(config.receiver.get("receiver_python_executable", "python3")), "-", str(PurePosixPath(config.receiver_path("adapter_script")).parent), config.receiver_path("publication_root"), config.receiver_path("repository_root"), operation_id]
+    result = _remote(config, command, runner, timeout=60, input_text=_JOURNAL_PROBE)
+    try:
+        value = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        value = None
+    _require(isinstance(value, dict) and all(type(value.get(key)) is bool for key in ("present", "stopObserved", "rollbackStarted")) and (value.get("phase") is None or value.get("phase") in retention.ACTIVATION_PHASES), "receiver journal evidence is malformed", EXIT_RECONCILIATION)
+    return {key: value.get(key) for key in ("present", "phase", "stopObserved", "rollbackStarted")}
+
+
+def _incumbent_state(config: DeployConfig, candidate: dict[str, Any] | None, operation_id: str, reason_code: str, dispatched: bool, runner: Runner) -> str:
+    """stopped: the receiver recorded the stop. healthy: verified now. Else unknown."""
+    # Another release may be acting on the receiver while its marker is held.
+    if candidate is None or reason_code == "release-in-flight":
+        return "unknown"
+    try:
+        journal = _read_incumbent_journal(config, operation_id, runner)
+        restored = journal["phase"] == "successful-rollback"
+        if journal["stopObserved"] and not restored:
+            return "unknown" if journal["rollbackStarted"] else "stopped"
+        # A dispatched activation may still stop the incumbent unless it ended.
+        if dispatched and not (restored or journal["phase"] == "recovery-required"):
+            return "unknown"
+        _inspect_incumbent(config, candidate, runner)
+        return "healthy"
+    except Exception:
+        # The report must never replace the original failure.
+        return "unknown"
+
+
+def _print_failure_report(reason_code: str, incumbent: str, mutation: str, operation_id: str) -> None:
+    line = f"failure reason_code={reason_code} incumbent={incumbent} receiver_mutation={mutation} operation={operation_id}"
+    action = _REASON_ACTIONS.get(reason_code, _UNCHANGED_ACTION if mutation == "no" else _CHANGED_ACTION)
+    print(f"[deploy-prod] {line} next_action={action!r}", file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error title=Production release failed::{line}", flush=True)
+
+
+def _report_failure(config: DeployConfig, workspace: Path, manifest: dict[str, Any], error: BaseException, candidate: dict[str, Any] | None, runner: Runner) -> None:
+    if isinstance(error, DeployProdError):
+        error.reported = True
+        # The owner said no; that is not a failure.
+        if error.code == EXIT_DECLINED:
+            return
+    phase = manifest.get("failedPhase") or manifest.get("phase")
+    reason_code = getattr(error, "reason", None) or _PHASE_REASON_CODES.get(str(phase), "release-failed")
+    operation_id = str(manifest.get("operationId"))
+    dispatched = phase in {"dispatch-started", "activation-dispatched"}
+    incumbent = _incumbent_state(config, candidate, operation_id, reason_code, dispatched, runner)
+    mutation = "yes" if manifest.get("mutationStarted") is True else "no"
+    _print_failure_report(reason_code, incumbent, mutation, operation_id)
+    try:
+        # Beside the manifest, which stays exactly as recovery expects it.
+        _write_json(workspace / "failure-report.json", {"reasonCode": reason_code, "incumbent": incumbent})
+    except OSError:
+        print("[deploy-prod] failure report could not be recorded.", file=sys.stderr)
 
 
 def _new_operation_id() -> str:
@@ -3011,7 +3129,12 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     prior_dispatch = _find_dispatch_operation(workspace_root)
     if prior_dispatch is not None:
         manifest_path, manifest = prior_dispatch
-        return _continue_dispatch_locked(config, manifest_path, manifest, runner=runner)
+        context: dict[str, Any] = {}
+        try:
+            return _continue_dispatch_locked(config, manifest_path, manifest, context, runner=runner)
+        except (DeployProdError, OSError, ValueError, KeyError) as error:
+            _report_failure(config, manifest_path.parent, manifest, error, context.get("candidate"), runner)
+            raise
     _ensure_no_unresolved_operations(workspace_root)
     operation_id = _new_operation_id()
     retry_key = operation_id
@@ -3020,8 +3143,12 @@ def _deploy_locked(config: DeployConfig, *, runner: Runner = _run, input_fn: Cal
     manifest: dict[str, Any] = {"phase": "started", "operationId": operation_id, "retryKey": retry_key, "repository": config.repository, "mutationStarted": False}
     _write_manifest(workspace, manifest)
     timings = _Timings()
+    context: dict[str, Any] = {}
     try:
-        return _release_locked(config, workspace_root, workspace, manifest, timings, runner=runner, input_fn=input_fn, promoted_sha=promoted_sha)
+        return _release_locked(config, workspace_root, workspace, manifest, timings, context, runner=runner, input_fn=input_fn, promoted_sha=promoted_sha)
+    except (DeployProdError, OSError, ValueError, KeyError) as error:
+        _report_failure(config, workspace, manifest, error, context.get("candidate"), runner)
+        raise
     finally:
         if manifest.get("releaseSlot") == "claimed" and manifest.get("mutationStarted") is False:
             try:
@@ -3043,7 +3170,44 @@ def _receiver_policy_preflight(config: DeployConfig, candidate: dict[str, Any], 
     return policy_evidence
 
 
-def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path, manifest: dict[str, Any], timings: _Timings, *, runner: Runner, input_fn: Callable[[str], str], promoted_sha: str | None = None) -> int:
+def _early_preflight(config: DeployConfig, target_sha: str, runner: Runner, *, capacity: bool) -> dict[str, Any]:
+    """Read-only receiver, migration and capacity checks run while exact-main validation is pending.
+
+    Advisory only: nothing here refuses or authorizes a release. A problem is
+    reported early, and the gate that owns it reads again and decides. Capacity
+    is read only where such a gate exists (an automatic release).
+    """
+    started = time.perf_counter()
+
+    def attempt(check: str, action: Callable[[], Any]) -> Any:
+        try:
+            return action()
+        except Exception as error:
+            # DeployProdError text is sanitized at its source; anything else is not.
+            detail = str(error) if isinstance(error, DeployProdError) else type(error).__name__
+            print(f"[deploy-prod] early warning ({check}): {detail}", file=sys.stderr)
+            return None
+
+    def migration_notice(incumbent: dict[str, Any]) -> None:
+        listing = _gh_json(config, f"repos/{config.repository}/contents/prisma/migrations?ref={target_sha}", runner)
+        _require(isinstance(listing, list), "migration listing is malformed")
+        names = {item["name"] for item in listing if item.get("type") == "dir"}
+        pending = sorted(names - set(incumbent["migrationNames"]))
+        if pending:
+            print(f"[deploy-prod] early warning (migration): pending database migrations: {', '.join(pending)}. An automatic release will refuse them; a manual release will ask you to approve them.", file=sys.stderr)
+            _inspect_schema_compatibility(config, {"newMigrations": pending}, runner)
+
+    probe = {"targetSha": target_sha, "identity": SimpleNamespace(source_sha=target_sha)}
+    incumbent = attempt("receiver", lambda: _inspect_incumbent(config, probe, runner))
+    read_at = time.perf_counter()
+    if incumbent is not None:
+        attempt("migration", lambda: migration_notice(incumbent["incumbent"]))
+    if capacity:
+        attempt("capacity", lambda: _assert_host_admission(config, probe, runner))
+    return {"targetSha": target_sha, "incumbent": incumbent, "readAt": read_at, "seconds": time.perf_counter() - started}
+
+
+def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path, manifest: dict[str, Any], timings: _Timings, context: dict[str, Any], *, runner: Runner, input_fn: Callable[[str], str], promoted_sha: str | None = None) -> int:
     operation_id = manifest["operationId"]
     retry_key = manifest["retryKey"]
     mutation_started = False
@@ -3060,12 +3224,23 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         if promoted_sha is not None:
             _assert_promoted_revision(config, promoted_sha, runner)
         resolve_started = time.perf_counter()
-        candidate = resolve_candidate(config, workspace, runner)
+        # Leaving the executor joins the probes, so none outlives this step or the
+        # shared SSH transport, including when candidate resolution fails.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            probes: list[Any] = []
+            candidate = resolve_candidate(config, workspace, runner, on_target=lambda sha: probes.append(executor.submit(_early_preflight, config, sha, runner, capacity=automatic)))
+            context["candidate"] = candidate
+            resolve_seconds = time.perf_counter() - resolve_started
+        join_seconds = time.perf_counter() - resolve_started - resolve_seconds
+        early = probes[0].result() if probes else None
+        if early is not None:
+            timings.add("earlyPreflight", early["seconds"])
+            timings.add("earlyPreflightJoin", join_seconds)
         _validate_local_delivery_inputs(candidate, config.repository_root)
         _require(promoted_sha is None or candidate["targetSha"] == promoted_sha, "this run was superseded: the selected release is not its GITHUB_SHA")
         ci_wait = float(candidate.get("ciWaitSeconds", 0.0))
         timings.add("ciWait", ci_wait)
-        timings.add("verification", time.perf_counter() - resolve_started - ci_wait)
+        timings.add("verification", resolve_seconds - ci_wait)
         _refuse_same_candidate_after_mutation(workspace_root, candidate)
     except (DeployProdError, OSError, ValueError, KeyError):
         _record_stop(workspace, manifest, uncertain=False, reason="candidate verification or same-candidate reuse was refused before receiver mutation")
@@ -3083,7 +3258,11 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     _write_manifest(workspace, manifest)
     try:
         timings.start("preflight")
-        incumbent_evidence = _inspect_incumbent(config, candidate, runner)
+        # An unattended release reuses the read taken during the CI wait, since
+        # nothing is approved from it and ownership reads it again below. A
+        # manual release confirms facts to a person, so it always reads fresh.
+        reusable = early["incumbent"] if automatic and early is not None and early["targetSha"] == candidate["targetSha"] and time.perf_counter() - early["readAt"] <= EARLY_READ_REUSE_SECONDS else None
+        incumbent_evidence = reusable if reusable is not None else _inspect_incumbent(config, candidate, runner)
         dev_validation = _assert_release_current(config, candidate, incumbent_evidence["incumbent"]["sourceSha"], runner)
         policy_evidence = _receiver_policy_preflight(config, candidate, runner)
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
@@ -3093,6 +3272,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             not (automatic and expectation["expected"]),
             "automatic deployment cannot activate a database migration; use an owner-approved manual release",
             EXIT_AUTHORIZATION,
+            "migration-requires-manual-release",
         )
         print(json.dumps(_inspect_schema_compatibility(config, expectation, runner), sort_keys=True))
         print(json.dumps({"check": "receiver-preflight", "devValidation": dev_validation, "incumbent": {"release": incumbent["release"], "checks": incumbent_evidence["checks"]}, "evidence": policy_evidence, "migrationExpectation": expectation, "enforcedLaterByReceiver": ["preparation headroom admission", "database identity and migration admission", "binding, replay, and pointer checks under lock"], "notVerified": ["recent recoverable backup", "staging gate or waiver", "host memory headroom"]}, sort_keys=True))
@@ -3246,7 +3426,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
             migration_backup = _run_migration_backup(config, target_sha=candidate["targetSha"], operation_id=operation_id, database_observation_sha256=binding_result["databaseObservationSha256"], runner=runner)
         except (DeployProdError, OSError, ValueError, KeyError) as error:
             _mark_reconciliation(workspace, manifest, "migration backup was not verified; activation remains unauthorized")
-            _fail(f"migration backup was not verified; activation was not authorized: {error}", EXIT_RECONCILIATION)
+            _fail(f"migration backup was not verified; activation was not authorized: {error}", EXIT_RECONCILIATION, "migration-backup-unverified")
         manifest["releaseConfirmation"] = {"status": "AUTOMATIC_MIGRATION_BACKUP_VERIFIED", "targetSha": candidate["targetSha"], "candidateIdentitySha256": candidate["identityDigest"], "activationBindingSha256": binding_digest, "databaseIdentitySha256": migration.get("database_identity_sha256"), "backup": migration_backup, "confirmedAt": _now_stamp()}
         _write_manifest(workspace, manifest)
     elif automatic and expectation["expected"]:
@@ -3405,6 +3585,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_RECONCILIATION
     except (DeployProdError, OSError, ValueError, KeyError) as error:
         code = error.code if isinstance(error, DeployProdError) else EXIT_BLOCKED
+        releasing = not (args.status or args.resolve_operation or args.clear_in_flight)
+        if releasing and code != EXIT_DECLINED and not getattr(error, "reported", False):
+            _print_failure_report(getattr(error, "reason", None) or "setup-failed", "unknown", "unknown", "none")
         print(f"[deploy-prod] blocked: {error}", file=sys.stderr)
         return code
 

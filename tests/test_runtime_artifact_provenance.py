@@ -17,6 +17,7 @@ import subprocess
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -489,6 +490,60 @@ def actual_standard_ci_jobs(attempt: int) -> list[dict[str, object]]:
         }
         for name, steps in provenance.STANDARD_CI_REQUIRED_JOBS.items()
     ]
+
+
+class MainTreeReuseStandardCiTests(unittest.TestCase):
+    """Release admission accepts skipped checks only in the one reviewed reuse shape."""
+
+    def verify(self, overrides: dict[str, str | None] | None = None, *, reused: bool = True) -> dict[str, object]:
+        request = main_selection_request()
+        jobs = standard_ci_jobs(request)
+        checks = next(job for job in jobs if job["name"] == "checks")
+        conclusions = dict(provenance.STANDARD_CI_REUSE_CHECKS_STEPS) if reused else {step["name"]: "success" for step in checks["steps"]}
+        conclusions.update(overrides or {})
+        checks["steps"] = [{"name": name, "status": "completed", "conclusion": value} for name, value in conclusions.items() if value is not None]
+        run = {"id": STANDARD_CI_RUN_ID, "run_attempt": STANDARD_CI_RUN_ATTEMPT, "path": provenance.STANDARD_CI_WORKFLOW,
+               "event": "push", "status": "completed", "conclusion": "success", "head_sha": request.source_sha, "head_branch": "main",
+               "created_at": "2026-11-25T19:40:00Z", "run_started_at": "2026-11-25T19:40:00Z", "updated_at": "2026-11-25T19:45:00Z"}
+        return provenance.validate_standard_ci_run(request.source_sha, STANDARD_CI_RUN_ID, STANDARD_CI_RUN_ATTEMPT, run, jobs)
+
+    def context_check(self, value: dict[str, object]) -> None:
+        provenance._validate_standard_ci_context(value, SimpleNamespace(source_sha=value["sourceSha"]))
+
+    def test_reuse_shape_is_accepted_and_retained_as_skipped(self) -> None:
+        value = self.verify()
+        checks = next(job for job in value["jobs"] if job["name"] == "checks")
+        self.assertEqual({step["name"]: step["conclusion"] for step in checks["steps"]}, provenance.STANDARD_CI_REUSE_CHECKS_STEPS)
+        self.context_check(json.loads(json.dumps(value)))
+
+    def test_full_run_with_the_unused_marker_skipped_keeps_the_full_shape(self) -> None:
+        value = self.verify({"Reuse exact dev tree validation": "skipped"}, reused=False)
+        checks = next(job for job in value["jobs"] if job["name"] == "checks")
+        self.assertEqual({step["name"] for step in checks["steps"]}, provenance.STANDARD_CI_REQUIRED_JOBS["checks"])
+        self.context_check(value)
+
+    def test_incomplete_or_mixed_reuse_evidence_is_rejected(self) -> None:
+        for name, expected in provenance.STANDARD_CI_REUSE_CHECKS_STEPS.items():
+            for conclusion in {"success", "skipped", "failure", None} - {expected}:
+                with self.subTest(step=name, conclusion=conclusion), self.assertRaises(provenance.ProvenanceError):
+                    self.verify({name: conclusion})
+
+    def test_skipped_checks_without_the_marker_are_rejected(self) -> None:
+        with self.assertRaises(provenance.ProvenanceError):
+            self.verify({"Lint": "skipped", "Test": "skipped", "Build": "skipped"}, reused=False)
+
+    def test_tampered_retained_reuse_context_is_rejected(self) -> None:
+        for name, conclusion in (("Lint", "success"), ("Reuse exact dev tree validation", "skipped"), ("Checkout code", "skipped")):
+            value = self.verify()
+            checks = next(job for job in value["jobs"] if job["name"] == "checks")
+            next(step for step in checks["steps"] if step["name"] == name)["conclusion"] = conclusion
+            with self.subTest(step=name), self.assertRaises(provenance.ProvenanceError):
+                self.context_check(value)
+        value = self.verify()
+        checks = next(job for job in value["jobs"] if job["name"] == "checks")
+        checks["steps"] = [step for step in checks["steps"] if step["name"] != "Reuse exact dev tree validation"]
+        with self.assertRaises(provenance.ProvenanceError):
+            self.context_check(value)
 
 
 def authoritative_evidence_for(identity: object) -> object:

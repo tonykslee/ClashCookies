@@ -83,7 +83,7 @@ jobs:
 
       - name: Check exact merged PR validation evidence
         id: reuse
-        if: github.event_name == 'push' && github.ref_name == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
+        if: github.event_name == 'push' && steps.changes.outputs.run_full == 'true' && (github.ref_name == 'main' || (github.ref_name == 'dev' && steps.changes.outputs.evidence_sha != ''))
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
@@ -92,21 +92,32 @@ jobs:
           RESULTING_TREE: ${{ steps.changes.outputs.tree_sha }}
           EVIDENCE_SHA: ${{ steps.changes.outputs.evidence_sha }}
           INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          decision="$(python scripts/ci_tested_tree_admission.py --repository "$REPOSITORY" --actor "$ACTOR" --sha "$RESULTING_SHA" --tree "$RESULTING_TREE" --evidence-sha "$EVIDENCE_SHA" --integration-profile "$INTEGRATION_PROFILE")"
+          decision="$(python scripts/ci_tested_tree_admission.py --repository "$REPOSITORY" --actor "$ACTOR" --sha "$RESULTING_SHA" --tree "$RESULTING_TREE" --evidence-sha "$EVIDENCE_SHA" --integration-profile "$INTEGRATION_PROFILE" --ref-name "$REF_NAME" --before "$BEFORE_SHA")"
           printf '%s\n' "$decision" | jq -r '"Tested-tree reuse: \(.reuse) — \(.reason)"' | tee -a "$GITHUB_STEP_SUMMARY"
           echo "run_reuse=$(printf '%s' "$decision" | jq -r '.reuse')" >> "$GITHUB_OUTPUT"
+          # Set only for main: checks the earlier evidence did not run.
+          echo "run_postgres=$(printf '%s' "$decision" | jq -r '.runPostgres == true')" >> "$GITHUB_OUTPUT"
+          echo "run_readiness=$(printf '%s' "$decision" | jq -r '.runReadiness == true')" >> "$GITHUB_OUTPUT"
+
+      # Release admission requires this step by name before it accepts skipped
+      # Lint, Test and Build steps on a main push.
+      - name: Reuse exact dev tree validation
+        if: github.event_name == 'push' && github.ref_name == 'main' && steps.reuse.outputs.run_reuse == 'true'
+        run: echo "Lint, Test and Build are proven by the dev evidence admitted above."
 
       - name: Setup Node.js
-        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true'
+        if: steps.changes.outputs.run_full == 'true' && (steps.reuse.outputs.run_reuse != 'true' || steps.reuse.outputs.run_postgres == 'true' || steps.reuse.outputs.run_readiness == 'true')
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
 
       - name: Install dependencies
-        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true'
+        if: steps.changes.outputs.run_full == 'true' && (steps.reuse.outputs.run_reuse != 'true' || steps.reuse.outputs.run_postgres == 'true' || steps.reuse.outputs.run_readiness == 'true')
         run: npm ci
 
       # Pushes and pull requests into main keep the separate Lint, Test and Build
@@ -131,7 +142,7 @@ jobs:
       # change that reaches a real-database suite. The full profile always runs them.
       - name: Select PostgreSQL scenarios
         id: postgres
-        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true'
+        if: steps.changes.outputs.run_full == 'true' && (steps.reuse.outputs.run_reuse != 'true' || steps.reuse.outputs.run_postgres == 'true')
         shell: bash
         env:
           INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
@@ -154,11 +165,11 @@ jobs:
         run: test "${{ steps.postgres.outputs.required }}" = true -o "${{ steps.postgres.outputs.required }}" = false
 
       - name: Install PostgreSQL client for database profile
-        if: steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
+        if: steps.postgres.outputs.required == 'true'
         run: sudo apt-get update && sudo apt-get install --yes postgresql-client
 
       - name: Start disposable PostgreSQL for database scenarios
-        if: steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
+        if: steps.postgres.outputs.required == 'true'
         run: |
           set -euo pipefail
           # The identity the scenario script requires: new for this server, settable only at startup.
@@ -176,15 +187,22 @@ jobs:
       # Every real-database suite and the ledger scenario run here and only here; the general
       # Vitest run leaves them skipped because it sets no opt-in variable.
       - name: Run PostgreSQL scenarios
-        if: steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
+        if: steps.postgres.outputs.required == 'true'
         env:
           PGPASSWORD: ci-test-password
           CC_POSTGRES_SUITES_SERVER_URL: postgresql://postgres:ci-test-password@127.0.0.1:5432
         run: bash scripts/verify-postgres-suites.sh
 
       - name: Remove disposable PostgreSQL
-        if: always() && steps.reuse.outputs.run_reuse != 'true' && steps.postgres.outputs.required == 'true'
+        if: always() && steps.postgres.outputs.required == 'true'
         run: docker rm --force ci-postgres || true
+
+      - name: Run readiness suite excluded from reused evidence
+        if: steps.reuse.outputs.run_readiness == 'true'
+        run: |
+          set -euo pipefail
+          npx prisma generate
+          npx vitest run tests/deploy-prod-readiness.test.ts
 
       - name: Build
         if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')
