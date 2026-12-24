@@ -10,6 +10,9 @@ import {
   BATTLE_DAY_DASHBOARD_EVENT,
   BATTLE_DAY_DASHBOARD_OPEN_CONTENT,
   BATTLE_DAY_DASHBOARD_FEATURE,
+  DASHBOARD_STATUS_BUTTON_CUSTOM_ID,
+  DASHBOARD_UNAVAILABLE_EMOJI,
+  withDashboardStatusButton,
   lockDashboardGuild,
   normalizeBattleClanTag,
   readDashboardEpoch,
@@ -236,7 +239,7 @@ export async function reconcileBattleDayDashboard(input: {
   const message = await destination.send({
     content: BATTLE_DAY_DASHBOARD_OPEN_CONTENT,
     embeds: payload.embeds,
-    components: payload.components,
+    components: withDashboardStatusButton(payload.components),
     allowedMentions: { parse: [] },
   }).catch(async (error: unknown) => {
     // Only explicit request refusals guarantee Discord did not create a message.
@@ -254,6 +257,7 @@ export async function reconcileBattleDayDashboard(input: {
     openingCycleId: cycle.id,
     openingSyncNumber: cycle.syncNumber,
     openedAtIso: now.toISOString(),
+    unavailableOnDashboard: true,
     clans: badges.map((badge) => ({
       clanTag: badge.clanTag, code: badge.code, label: badge.label,
       emojiId: badge.id, emojiName: badge.name, emojiInline: badge.emojiInline,
@@ -280,9 +284,11 @@ export async function reconcileBattleDayDashboard(input: {
     return false;
   }
 
-  for (const badge of badges) await message.react(badge.reactionIdentifier).catch((error) => {
-    console.warn(`[battle-day-dashboard] reaction_failed guild=${guildId} message=${message.id} error=${formatError(error)}`);
-  });
+  for (const identifier of [...badges.map((badge) => badge.reactionIdentifier), DASHBOARD_UNAVAILABLE_EMOJI]) {
+    await message.react(identifier).catch((error) => {
+      console.warn(`[battle-day-dashboard] reaction_failed guild=${guildId} message=${message.id} error=${formatError(error)}`);
+    });
+  }
   await message.pin().catch((error) => {
     console.warn(`[battle-day-dashboard] pin_failed guild=${guildId} message=${message.id} error=${formatError(error)}`);
   });
@@ -321,12 +327,21 @@ export async function refreshBattleDayDashboard(input: {
   if (!channel?.isTextBased() || channel.guildId !== guildId) return false;
   const message = await channel.messages.fetch(current.messageId).catch(() => null);
   if (!message) return false;
+  // Dashboards published before 💤 moved here gain the reaction on their next refresh.
+  if (!message.reactions.cache.get(DASHBOARD_UNAVAILABLE_EMOJI)?.me) {
+    await message.react(DASHBOARD_UNAVAILABLE_EMOJI).catch((error) => {
+      console.warn(`[battle-day-dashboard] reaction_failed guild=${guildId} message=${message.id} error=${formatError(error)}`);
+    });
+  }
   const payload = await buildSyncReadinessMessagePayload({
     guildId, now, baseMetadata: metadata,
     clanTags: epoch.clans.map((row) => row.clanTag),
   });
   // The sender's returned embed types may include provider-added fields; compare the rendered fields we own.
-  const same = payload.embeds.length === message.embeds.length &&
+  const hasStatusButton = message.components.some((row) =>
+    "components" in row && row.components.some((part) =>
+      "customId" in part && part.customId === DASHBOARD_STATUS_BUTTON_CUSTOM_ID));
+  const same = hasStatusButton && payload.embeds.length === message.embeds.length &&
     payload.embeds.every((embed, index) => {
       const rendered = embed.toJSON();
       return rendered.title === message.embeds[index].title &&
@@ -338,7 +353,12 @@ export async function refreshBattleDayDashboard(input: {
   const fresh = await reread();
   if (fresh?.status !== "ACTIVE" || fresh.updatedAt.getTime() !== now.getTime()) return false;
   const originalEmbeds = [...message.embeds];
-  await message.edit({ embeds: payload.embeds, components: payload.components, allowedMentions: { parse: [] } });
+  await message.edit({
+    content: BATTLE_DAY_DASHBOARD_OPEN_CONTENT,
+    embeds: payload.embeds,
+    components: withDashboardStatusButton(payload.components),
+    allowedMentions: { parse: [] },
+  });
   if ((await reread())?.status !== "ACTIVE") {
     // Recover the last displayed snapshot if this edit raced the archive edit.
     await message.edit({

@@ -305,7 +305,8 @@ describe("SyncTimeFwaClanListViewService", () => {
     { name: "zero qualifying lineups", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "0% (0 of 6)", stale: false },
     { name: "an expired cohort", refs: candidateReferences, date: "2026-05-25T00:00:00Z", size: 50, expected: "n/a", stale: false },
     { name: "too few references after excluding the tested clan", refs: [...candidateReferences.slice(0, 4), { clanTag: "#2QG2C08UP", weight: 150000 }], date: "2026-06-09T00:00:00Z", size: 50, expected: "n/a", stale: false },
-    { name: "an incomplete lineup", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 49, expected: "n/a", stale: false },
+    ...[47, 48, 49].map((size) => ({ name: `a confirmed ${size}-member lineup`, refs: candidateReferences, date: "2026-06-09T00:00:00Z", size, expected: "~0%", stale: false })),
+    { name: "more than three combined vacancies", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 46, expected: "n/a", stale: false },
     { name: "a stale ACTUAL observation", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "n/a", stale: true },
   ])("uses $expected for $name", async ({ refs, date, size, expected, stale }) => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -317,6 +318,22 @@ describe("SyncTimeFwaClanListViewService", () => {
       guildId: "guild-1", baseMetadata: makeBaseMetadata(), now,
     });
     expect(payload.embeds[0].toJSON().description).toContain(`${size}/50 | ${expected}`);
+    if (expected.startsWith("~")) {
+      expect(payload.embeds[0].toJSON().description).toContain("range");
+      expect(payload.embeds[0].toJSON().description).toContain("unknown weights stay unassigned to players");
+    }
+  });
+
+  it.each([1, 2, 3])("estimates a full roster with %i unknown weights", async (unknownCount) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(comparisonTime);
+    const rows = makeCompleteReadinessRows(150000).map((row, index) => index < unknownCount ? { ...row, weight: null } : row);
+    mockEligibleLineups(candidateReferences);
+    mockReadinessState(rows, makeReadinessHeatMapRef(50, 0));
+    const payload = await buildSyncTimeFwaClanListMessagePayload({
+      guildId: "guild-1", baseMetadata: makeBaseMetadata(), now: comparisonTime,
+    });
+    expect(payload.embeds[0].toJSON().description).toContain("~0%");
   });
 
   it("builds the sync-time payload with the shared FWA readiness embed and refresh button", async () => {
@@ -822,6 +839,40 @@ describe("SyncTimeFwaClanListViewService", () => {
     expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
     expect(interaction.message.edit).not.toHaveBeenCalled();
     expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("keeps the status button on a Battle Day dashboard through a manual refresh and a failure", async () => {
+    const dashboard = {
+      id: "dashboard-1", guildId: "guild-1", channelId: "channel-1", messageId: "sync-message-1",
+      updatedAt: new Date("2026-06-10T12:00:00.000Z"),
+      featureType: "FWA_BATTLE_DAY_DASHBOARD", status: "ACTIVE", referenceId: "cycle-8",
+      metadata: {
+        readinessEnabled: true, createdAtIso: "2026-06-10T12:00:00.000Z",
+        openingCycleId: "cycle-8", openingSyncNumber: 8, openedAtIso: "2026-06-10T12:00:00.000Z",
+        clans: [{ clanTag: "#2QG2C08UP", emojiInline: "<:rr:111>", emojiId: "111", emojiName: "rr" }],
+      },
+    };
+    mockReadinessState();
+    vi.spyOn(FwaClanMembersSyncService.prototype, "syncAllTrackedClans")
+      .mockResolvedValue({ clanCount: 1, rowCount: 1, changedRowCount: 1, failedClans: [] });
+    vi.spyOn(FwaClanMembersSyncService.prototype, "refreshCurrentClanMembersForClanTags")
+      .mockResolvedValue({ clanCount: 1, rowCount: 1, changedRowCount: 1, failedClans: [] });
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(dashboard);
+    prismaMock.trackedMessage.updateMany.mockResolvedValue({ count: 1 });
+    const ids = (call: any) => call.components.flatMap((row: any) =>
+      row.toJSON().components.map((part: any) => part.custom_id));
+
+    const interaction = makeButtonInteraction();
+    await handleSyncTimeFwaClanListRefreshButton(interaction as any);
+    for (const [call] of interaction.message.edit.mock.calls) {
+      expect(ids(call)).toContain("fwa-dashboard-status");
+    }
+
+    const failing = makeButtonInteraction();
+    failing.message.edit.mockRejectedValueOnce(new Error("edit refused"));
+    await handleSyncTimeFwaClanListRefreshButton(failing as any);
+    expect(ids(failing.message.edit.mock.calls.at(-1)![0])).toContain("fwa-dashboard-status");
+    prismaMock.trackedMessage.findUnique.mockReset();
   });
 
   it("keeps manual standalone readiness refreshable when no expiry is recorded", async () => {

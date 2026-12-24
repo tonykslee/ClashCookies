@@ -35,6 +35,21 @@ describe("roster permission defaults", () => {
     expect(getCommandTargetsFromInteraction(interaction)).toEqual(["roster:ping"]);
   });
 
+  it("keeps the season panel administrator-only until a role is granted", async () => {
+    const interaction = {
+      commandName: "roster",
+      options: {
+        getSubcommandGroup: vi.fn().mockReturnValue(null),
+        getSubcommand: vi.fn().mockReturnValue("season"),
+      },
+    } as any;
+    expect(getCommandTargetsFromInteraction(interaction)).toEqual(["roster:season"]);
+
+    const service = new CommandPermissionService({ get: vi.fn().mockResolvedValue(null) } as any);
+    await expect(service.canUseAnyTarget(["roster:season"], buildInteraction())).resolves.toBe(false);
+    await expect(service.canUseAnyTarget(["roster:season"], buildInteraction({ isAdmin: true }))).resolves.toBe(true);
+  });
+
   it("maps weight-bound clearing to the existing roster edit policy and its role grants", async () => {
     const interaction = {
       commandName: "roster",

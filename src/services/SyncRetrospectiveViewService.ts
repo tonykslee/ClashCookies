@@ -125,7 +125,7 @@ function buildMetricFields(result: SyncRetrospectiveResult) {
         `${result.fwaViolations.coverage.completedFwaEvaluations}/${result.fwaViolations.coverage.fwaWars} finalized`,
       );
   const average = result.readiness.averageSimilarityPercent;
-  const similarity = `${average == null ? "n/a" : `${formatMetricNumber(average)}%`} · ${result.readiness.similarityCaptured ?? 0}/${result.readiness.deviationCoverage.totalSnapshots} captured`;
+  const similarity = `${average == null ? "n/a" : `${result.readiness.averageSimilarityEstimated ? "~" : ""}${formatMetricNumber(average)}%`} · ${result.readiness.similarityCaptured ?? 0}/${result.readiness.deviationCoverage.totalSnapshots} captured${result.readiness.averageSimilarityEstimated ? " (includes five-nearest-reference estimates)" : ""}`;
   const fillers = formatCoverageMetric(
     result.fillers.fillerKnownTotal,
     `${result.fillers.fillerCoverage.complete}/${result.fillers.fillerCoverage.totalSnapshots} captured`,
@@ -472,6 +472,9 @@ function buildReadinessRows(clan: SyncRetrospectiveClanRow): string[] {
   return [
     `Members: ${detailNumber(clan.readiness.memberCount)}`,
     `Similar FWA lineups: ${formatFwaLineupSimilarity(clan.readiness.lineupSimilarity ?? null)}`,
+    ...(clan.readiness.lineupSimilarity?.estimated
+      ? ["~ is a conditional estimate from five nearby reference rosters; no weight is assigned to a player."]
+      : []),
   ];
 }
 

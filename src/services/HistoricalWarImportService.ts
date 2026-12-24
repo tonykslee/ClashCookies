@@ -14,6 +14,7 @@ import {
   type RecoveryWar,
 } from "./UnarchivedWarRecoveryService";
 import { buildParticipationRows } from "./war-events/participationRowBuilder";
+import { nextWarId } from "./war-events/warIdAllocator";
 
 // One-time, operator-run import of ended wars that survive only as saved ChocolateClash
 // pages (#2279). Insert-only: ClanWarHistory, WarLookup, ClanWarParticipation and, for FWA
@@ -480,7 +481,7 @@ export class HistoricalWarImportService {
       const war = check.war;
       const { history } = buildImportedArchive(guildId, war, 0);
       const { warId } = await tx.clanWarHistory.create({
-        data: history,
+        data: { ...history, warId: await nextWarId(tx) },
         select: { warId: true },
       });
       const archive = buildImportedArchive(guildId, war, warId);

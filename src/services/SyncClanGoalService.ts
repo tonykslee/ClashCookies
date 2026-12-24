@@ -1,5 +1,4 @@
-import { scoreFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
-import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
+import { hasFwaLineupSimilarityCandidate, scoreFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
 import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
 import { platformGuildAccess } from "./PlatformGuildAccess";
 import { ChannelType, type Client } from "discord.js";
@@ -475,7 +474,7 @@ export class SyncClanGoalService {
       boundary.readinessRows?.forEach((row, index) => {
         rowsToCreate.push(row);
         const clan = boundary.context.clans[index];
-        if (clan.base.rosterCoverage === "complete" && clan.members.length === COMPO_ROSTER_SIZE) {
+        if (hasFwaLineupSimilarityCandidate(clan)) {
           candidates.set(row, clan);
         }
       });

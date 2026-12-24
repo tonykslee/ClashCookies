@@ -41,6 +41,26 @@ describe("FWA checklist automatic-refresh typed logic", () => {
         rows: [row({ outcome: "WIN", matchStateInferred: true })],
         expectedTrackedClanTags: ["#PYPY"],
       }),
+    ).toMatchObject({ complete: false, unresolvedCount: 1 });
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row({ outcomeInferred: true })],
+        expectedTrackedClanTags: ["#PYPY"],
+      }),
+    ).toMatchObject({ complete: false, unresolvedCount: 1 });
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row()],
+        expectedTrackedClanTags: ["#PYPY"],
+        syncEpochMs: Date.parse("2026-05-13T00:00:00.000Z"),
+      }),
+    ).toMatchObject({ complete: false, unresolvedCount: 1 });
+    expect(
+      assessFwaMatchChecklistCompletion({
+        rows: [row()],
+        expectedTrackedClanTags: ["#PYPY"],
+        syncEpochMs: Date.parse("2026-05-12T01:00:00.000Z"),
+      }),
     ).toMatchObject({ complete: true, unresolvedCount: 0 });
   });
 

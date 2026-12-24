@@ -1547,6 +1547,7 @@ async function buildFwaMatchBasesRenderStateForGuild(params: {
       basesStatus,
       matchType,
       matchStateInferred: effectiveMatchState.inferred,
+      ...(effectiveMatchState.outcomeInferred ? { outcomeInferred: true } : {}),
       outcome,
       warId: activeCurrentWar?.warId ?? null,
       opponentTag: activeCurrentWar?.opponentTag ?? null,
@@ -1933,6 +1934,7 @@ export async function buildFwaMatchChecklistRenderStateForGuild(params: {
   const singleViews: Record<string, FwaMatchChecklistSingleView> = {};
   const copyLines: string[] = [];
   const inferredByTag = new Map<string, boolean>();
+  const outcomeInferredTags = new Set<string>();
   const outcomeByTag = new Map<string, "WIN" | "LOSE" | "UNKNOWN" | null>();
   const rowMetadataByTag = new Map<string, {
     warId: number | string | null;
@@ -2069,6 +2071,7 @@ export async function buildFwaMatchChecklistRenderStateForGuild(params: {
       matchType: effectiveMatchState.matchType,
     });
     inferredByTag.set(clanTag, effectiveMatchState.inferred);
+    if (effectiveMatchState.outcomeInferred) outcomeInferredTags.add(clanTag);
     outcomeByTag.set(clanTag, effectiveMatchState.outcome);
     copyLines.push(
       `${compactCopyLine}${effectiveMatchState.inferred || effectiveMatchState.outcomeInferred ? " ⚠️" : ""}`,
@@ -2086,6 +2089,9 @@ export async function buildFwaMatchChecklistRenderStateForGuild(params: {
   }).map((row) => ({
     ...row,
     matchStateInferred: inferredByTag.get(normalizeChecklistClanTag(row.clanTag)) === true,
+    ...(outcomeInferredTags.has(normalizeChecklistClanTag(row.clanTag))
+      ? { outcomeInferred: true }
+      : {}),
     outcome: outcomeByTag.get(normalizeChecklistClanTag(row.clanTag)) ?? null,
   }));
   const preservedRows = preserveMailRowsAfterUnavailableLookup({

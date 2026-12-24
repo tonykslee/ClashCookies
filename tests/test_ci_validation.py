@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 import hashlib
 import os
 import re
@@ -634,6 +635,191 @@ class TestedTreeAdmissionTests(unittest.TestCase):
 
 
 
+class MainTreeReuseTests(unittest.TestCase):
+    """A main push may reuse dev evidence only for the identical, fully proven tree."""
+
+    CORE = ("Lint", "Test", "Build")
+    API = "https://api.github.com/repos/tonykslee/ClashCookies"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "ci@example.invalid")
+        self.git("config", "user.name", "ci")
+        for path in ci_tested_tree_admission.POLICY_PATHS:
+            self.write(path, "policy v1\n")
+        self.write("src/services/Thing.ts", "one\n")
+        self.before = self.commit("base")
+        self.git("checkout", "-q", "-b", "dev")
+        self.write("src/services/Thing.ts", "two\n")
+        self.dev = self.commit("dev change")
+
+    def git(self, *arguments):
+        return subprocess.run(["git", *arguments], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+
+    def write(self, path, text):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def promote(self):
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "promote", self.dev)
+        return self.git("rev-parse", "HEAD")
+
+    def dev_run(self, **changes):
+        run = {
+            "id": 7001, "run_attempt": 1, "path": ci_tested_tree_admission.WORKFLOW_PATH, "event": "push",
+            "status": "completed", "conclusion": "success", "head_sha": self.dev, "head_branch": "dev",
+            "actor": {"login": "tonykslee"}, "triggering_actor": {"login": "tonykslee"},
+            "repository": {"full_name": "tonykslee/ClashCookies"},
+            "head_repository": {"full_name": "tonykslee/ClashCookies"},
+            "updated_at": "2026-06-01T00:00:00Z",
+        }
+        run.update(changes)
+        return run
+
+    def dev_jobs(self, *, reused=False, postgres="success", overrides=None):
+        steps = {"Checkout code": "success", "Classify changed files": "success",
+                 "Check exact merged PR validation evidence": "success"}
+        core = "skipped" if reused else "success"
+        for name in ("Setup Node.js", "Install dependencies", "Select PostgreSQL scenarios", *self.CORE):
+            steps[name] = core
+        steps["Run PostgreSQL scenarios"] = "skipped" if reused else postgres
+        steps.update(overrides or {})
+        jobs = [
+            {"name": "checks", "steps": steps},
+            {"name": "Real Docker lifecycle", "steps": {"Run production wrapper lifecycle tests": "success"}},
+        ]
+        return [{"name": job["name"], "status": "completed", "conclusion": "success", "run_id": 7001,
+                 "run_attempt": 1, "head_sha": self.dev,
+                 "steps": [{"name": name, "conclusion": value} for name, value in job["steps"].items()]}
+                for job in jobs]
+
+    def lookup(self, *, sha=None, runs=None, jobs=None, pull_request=None, actor="tonykslee", now="2026-06-02T00:00:00Z"):
+        sha = sha or self.promote()
+        runs = [self.dev_run()] if runs is None else runs
+        jobs = self.dev_jobs() if jobs is None else jobs
+        routes = {
+            f"/actions/workflows/ci.yml/runs?branch=dev&event=push&head_sha={self.dev}&per_page=100": {"total_count": len(runs), "workflow_runs": runs},
+            "/actions/runs/7001/attempts/1/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
+        }
+        with mock.patch.object(ci_tested_tree_admission, "_request", lambda url, token: routes[url.removeprefix(self.API)]), \
+                mock.patch.object(ci_tested_tree_admission, "find_evidence", return_value=pull_request) as find:
+            value = ci_tested_tree_admission.find_main_evidence(
+                repository="tonykslee/ClashCookies", actor=actor, resulting_sha=sha,
+                resulting_tree=self.git("rev-parse", f"{sha}^{{tree}}"), before_sha=self.before, token="token",
+                root=self.root, now=datetime.fromisoformat(now.replace("Z", "+00:00")),
+            )
+        self.pull_request_lookup = find
+        return value
+
+    def assertFallback(self, value, fragment):
+        self.assertFalse(value["reuse"], value)
+        self.assertIn(fragment, value["reason"])
+
+    def test_executed_dev_push_of_the_identical_tree_is_reused(self):
+        value = self.lookup()
+        self.assertTrue(value["reuse"], value)
+        self.assertEqual((value["runPostgres"], value["runReadiness"], value["devRunId"]), (False, False, 7001))
+
+    def test_dev_push_without_postgres_scenarios_leaves_them_for_main(self):
+        value = self.lookup(jobs=self.dev_jobs(postgres="skipped"))
+        self.assertEqual((value["reuse"], value["runPostgres"], value["runReadiness"]), (True, True, False), value)
+
+    def test_reused_dev_push_is_followed_back_to_the_exact_pull_request_run(self):
+        value = self.lookup(jobs=self.dev_jobs(reused=True),
+                            pull_request={"reuse": True, "runId": 6000, "runAttempt": 1, "postgresRan": True, "reason": "ok"})
+        self.assertEqual((value["reuse"], value["runPostgres"], value["runReadiness"]), (True, False, True), value)
+        call = self.pull_request_lookup.call_args.kwargs
+        profile, evidence = ci_validation.dev_validation_inputs(self.root, self.before, self.dev)
+        self.assertEqual((call["resulting_sha"], call["resulting_tree"], call["evidence_sha"], call["integration_profile"]),
+                         (self.dev, self.git("rev-parse", f"{self.dev}^{{tree}}"), evidence, profile))
+        self.assertEqual(profile, "ordinary-smoke")
+
+    def test_rejected_pull_request_evidence_falls_back(self):
+        value = self.lookup(jobs=self.dev_jobs(reused=True), pull_request={"reuse": False, "reason": "marker missing"})
+        self.assertFallback(value, "marker missing")
+
+    def test_tree_drift_falls_back(self):
+        self.git("checkout", "-q", "main")
+        self.write("src/services/Other.ts", "hotfix on main\n")
+        self.before = self.commit("main only")
+        self.assertFallback(self.lookup(), "tree differs")
+
+    def test_changed_validation_policy_falls_back(self):
+        for path in ci_tested_tree_admission.POLICY_PATHS:
+            with self.subTest(path=path):
+                self.setUp()
+                self.write(path, "policy v2\n")
+                self.dev = self.commit("change policy")
+                self.assertFallback(self.lookup(), "policy")
+
+    def test_non_promotion_commits_fall_back(self):
+        self.git("checkout", "-q", "main")
+        self.write("src/services/Thing.ts", "direct\n")
+        self.assertFallback(self.lookup(sha=self.commit("direct push")), "promotion merge")
+
+    def test_untrusted_actor_falls_back(self):
+        self.assertFallback(self.lookup(actor="someone"), "not trusted")
+
+    def test_missing_ambiguous_or_untrusted_dev_runs_fall_back(self):
+        sha = self.promote()
+        cases = {
+            "none": [], "two": [self.dev_run(), self.dev_run(id=7002)],
+            "failed": [self.dev_run(conclusion="failure")], "running": [self.dev_run(status="in_progress", conclusion=None)],
+            "rerun": [self.dev_run(run_attempt=2)], "workflow": [self.dev_run(path=".github/workflows/other.yml")],
+            "event": [self.dev_run(event="workflow_dispatch")], "branch": [self.dev_run(head_branch="feature/x")],
+            "revision": [self.dev_run(head_sha="0" * 40)], "actor": [self.dev_run(triggering_actor={"login": "someone"})],
+            "fork": [self.dev_run(head_repository={"full_name": "someone/ClashCookies"})],
+        }
+        for name, runs in cases.items():
+            with self.subTest(name):
+                self.assertFalse(self.lookup(sha=sha, runs=runs)["reuse"])
+
+    def test_stale_evidence_falls_back(self):
+        self.assertFallback(self.lookup(now="2026-06-20T00:00:00Z"), "stale")
+
+    def test_failed_skipped_or_missing_checks_fall_back(self):
+        sha = self.promote()
+        cases = {}
+        for name in (*self.CORE, "Setup Node.js", "Install dependencies", "Select PostgreSQL scenarios"):
+            cases[f"{name} failed"] = self.dev_jobs(overrides={name: "failure"})
+            cases[f"{name} skipped alone"] = self.dev_jobs(overrides={name: "skipped"})
+        cases["postgres failed"] = self.dev_jobs(postgres="failure")
+        cases["reuse without admission"] = self.dev_jobs(reused=True, overrides={"Check exact merged PR validation evidence": "skipped"})
+        cases["partial reuse"] = self.dev_jobs(reused=True, overrides={"Lint": "success"})
+        cases["no docker job"] = self.dev_jobs()[:1]
+        failed_job = self.dev_jobs()
+        failed_job[1]["conclusion"] = "failure"
+        cases["docker failed"] = failed_job
+        skipped_docker = self.dev_jobs()
+        skipped_docker[1]["steps"][0]["conclusion"] = "skipped"
+        cases["docker step skipped"] = skipped_docker
+        other_revision = self.dev_jobs()
+        other_revision[0]["head_sha"] = "0" * 40
+        cases["job from another revision"] = other_revision
+        for name, jobs in cases.items():
+            with self.subTest(name):
+                value = self.lookup(sha=sha, jobs=jobs, pull_request={"reuse": True, "postgresRan": True, "reason": "ok"})
+                self.assertFalse(value["reuse"], value)
+
+    def test_provider_errors_fall_back(self):
+        sha = self.promote()
+        with mock.patch.object(ci_tested_tree_admission, "_request", side_effect=OSError("down")):
+            value = ci_tested_tree_admission.find_main_evidence(
+                repository="tonykslee/ClashCookies", actor="tonykslee", resulting_sha=sha,
+                resulting_tree=self.git("rev-parse", f"{sha}^{{tree}}"), before_sha=self.before, token="t", root=self.root)
+        self.assertFallback(value, "unavailable")
+
+
 def step_script(step):
     """The shell body of one parsed workflow step."""
     lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
@@ -847,11 +1033,16 @@ class CompilerHeapTests(unittest.TestCase):
 
 
 class StandardCiWorkflowTests(unittest.TestCase):
-    def test_tested_tree_reuse_is_dev_push_only_and_full_fallback_is_wired(self):
+    def test_tested_tree_reuse_is_push_only_and_full_fallback_is_wired(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("actions: read", workflow)
         self.assertIn("pull-requests: read", workflow)
-        self.assertIn("github.event_name == 'push' && github.ref_name == 'dev'", workflow)
+        self.assertIn("github.event_name == 'push' && steps.changes.outputs.run_full == 'true' && (github.ref_name == 'main'", workflow)
+        steps = ci_jobs()["checks"][1]
+        self.assertIn("github.ref_name == 'main' && steps.reuse.outputs.run_reuse == 'true'", steps["Reuse exact dev tree validation"])
+        for name in ("Select PostgreSQL scenarios", "Setup Node.js", "Install dependencies"):
+            self.assertIn("steps.reuse.outputs.run_postgres == 'true'", steps[name], name)
+        self.assertIn("tests/deploy-prod-readiness.test.ts", steps["Run readiness suite excluded from reused evidence"])
         self.assertIn("steps.reuse.outputs.run_reuse != 'true'", workflow)
         for name in ("Setup Node.js", "Install dependencies", "Lint", "Test", "Build", "Lint, test and build in parallel"):
             step = ci_jobs()["checks"][1][name]
@@ -866,6 +1057,7 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertEqual(set(by_name), set(runtime_artifact_provenance.STANDARD_CI_REQUIRED_JOBS))
         for name, required in runtime_artifact_provenance.STANDARD_CI_REQUIRED_JOBS.items():
             self.assertLessEqual(required, set(by_name[name]), name)
+        self.assertLessEqual(set(runtime_artifact_provenance.STANDARD_CI_REUSE_CHECKS_STEPS), set(by_name["checks"]))
 
     def test_postgres_scenarios_refuse_an_unidentified_server_before_writing(self):
         refused = {

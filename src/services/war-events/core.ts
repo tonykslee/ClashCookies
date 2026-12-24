@@ -283,13 +283,14 @@ export function computeExpectedWarEndPointsForTest(input: {
   if (input.matchType === "BL") {
     const teamSize = Number.isFinite(Number(input.teamSize)) ? Math.trunc(Number(input.teamSize)) : null;
     const perfectWar =
-      teamSize === 50
+      Number(input.finalResult.clanDestruction ?? 0) >= 100 ||
+      (teamSize === 50
         ? Number(input.finalResult.clanStars ?? 0) === 150
         : teamSize === 45
           ? Number(input.finalResult.clanStars ?? 0) === 135
-          : false;
+          : false);
     if (resolvedOutcome === "WIN" || perfectWar) return before + 3;
-    if (Number(input.finalResult.clanDestruction ?? 0) > 60) return before + 2;
+    if (Number(input.finalResult.clanDestruction ?? 0) >= 60) return before + 2;
     return before + 1;
   }
 

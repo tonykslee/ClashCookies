@@ -7,6 +7,12 @@ import {
   type WarEndResultSnapshot,
 } from "./war-events/core";
 import { ActiveWarSyncResolutionService } from "./ActiveWarSyncResolutionService";
+import {
+  isDefiniteBlacklistAward,
+  reconstructFwaPoints,
+  type LedgerAnchor,
+  type LedgerWarLogRow,
+} from "./fwaPointsLedger";
 
 type PointsSyncReadRow = {
   clanTag: string;
@@ -62,6 +68,8 @@ export type PointsEstimateReadDb = {
   clanWarHistory: ReadDelegate;
   warLookup?: ReadDelegate;
   syncCycle?: FindFirstDelegate;
+  fwaClanWarLogCurrent?: ReadDelegate;
+  fwaClanPointsBaseline?: ReadDelegate;
 };
 
 export type PointsEstimateActiveWarContext = {
@@ -94,6 +102,7 @@ export type PointsEstimateSource =
   | "validated_same_war"
   | "validated_same_war_opponent_observation"
   | "history_reconstruction"
+  | "war_log_reconstruction"
   | "last_known_observed"
   | "last_known_derived"
   | "unavailable";
@@ -180,6 +189,9 @@ type BalanceCandidate = {
   isOpponentObservation?: boolean;
   baselineUnresolvedReason?: string | null;
 };
+
+/** Wars and observations read per clan; far more than one baseline ever spans. */
+const LEDGER_ROW_LIMIT = 30;
 
 /** Purpose: normalize a finite persisted number to an integer without turning null into zero. */
 function finiteInt(value: unknown): number | null {
@@ -286,17 +298,22 @@ function finiteNumber(value: unknown): number | null {
   return Number.isFinite(number) ? number : null;
 }
 
-/** Purpose: prevent the shared BL rule from deciding an award when missing inputs could change it. */
+/** Purpose: prevent the shared BL rule from deciding an award the evidence cannot settle. */
 function canComputeDefinitiveBlDelta(row: WarHistoryReadRow, teamSize: number | null): boolean {
   const outcome = independentlyVerifiedActualOutcome(row);
   if (outcome === "WIN") return true;
+  if (outcome !== null && (finiteNumber(row.clanDestruction) ?? 0) >= 100) return true;
   const stars = finiteInt(row.clanStars);
   // Missing stars can still hide a perfect war, even when destruction is known.
   if (stars === null) return false;
-  const perfect = teamSize === 50 ? stars === 150 : teamSize === 45 ? stars === 135 : false;
-  if (perfect) return true;
   if (teamSize === null && (stars === 150 || stars === 135)) return false;
-  return finiteNumber(row.clanDestruction) !== null;
+  // Below 60% a non-win is only known once the points site shows the balance.
+  return isDefiniteBlacklistAward({
+    outcome,
+    clanStars: stars,
+    clanDestruction: finiteNumber(row.clanDestruction),
+    teamSize,
+  });
 }
 
 /** Purpose: apply the shared point rules only when this match type has its own sufficient evidence. */
@@ -554,6 +571,13 @@ export class PointsEstimateResolverService {
       }
 
       const historyForClan = historyRows.filter((row) => sameTag(row.clanTag, clanTag));
+      const ledger = await this.reconstructFromWarLog({
+        guildId: input.guildId,
+        clanTag,
+        activeWar: input.activeWar,
+        syncNumber: resolvedSync.conflict ? null : syncNumber,
+        pointRows,
+      });
       const lookupRows = historyForClan.filter(needsTeamSizeEvidence);
       const lookupTeamSizes = await this.loadTeamSizes(lookupRows);
       const historyBaseline = pointBaseline ?? this.chooseHistoryBaseline({
@@ -563,6 +587,7 @@ export class PointsEstimateResolverService {
         activeSyncNumber: syncNumber,
       });
       if (!historyBaseline) {
+        if (ledger?.ok) return this.ledgerResult(clanTag, ledger, syncNumber, resolvedSync.source);
         this.logChosenSource(clanTag, "unavailable", "no_safe_baseline", syncNumber);
         return empty("no_safe_persisted_baseline", syncNumber, resolvedSync.source);
       }
@@ -590,12 +615,122 @@ export class PointsEstimateResolverService {
         syncNumber,
         syncNumberSource: resolvedSync.source,
       };
+      if (ledger?.ok) {
+        if (!result.projectionSafe) {
+          return this.ledgerResult(clanTag, ledger, syncNumber, resolvedSync.source);
+        }
+        if (result.balance !== ledger.balance) {
+          this.logChosenSource(clanTag, result.source, "war_log_contradiction", syncNumber);
+          return {
+            ...result,
+            coverage: "last_known_unresolved_history" as const,
+            projectionSafe: false,
+            reason: "war_log_contradiction",
+          };
+        }
+      }
       this.logChosenSource(clanTag, result.source, result.reason, syncNumber);
       return result;
     } catch (error) {
       dozzleLog.warn(`[points-estimate] event=resolve outcome=read_failed clan_tag=${clanTag} error=${String(error)}`);
       return empty("database_read_failed");
     }
+  }
+
+  /** Purpose: rebuild a balance from a pre-war baseline and the external war log. */
+  private async reconstructFromWarLog(input: {
+    guildId: string;
+    clanTag: string;
+    activeWar: PointsEstimateActiveWarContext;
+    syncNumber: number | null;
+    pointRows: PointsSyncReadRow[];
+  }) {
+    const warLogDb = this.db.fwaClanWarLogCurrent;
+    const baselineDb = this.db.fwaClanPointsBaseline;
+    if (!warLogDb || !baselineDb || input.syncNumber === null) return null;
+    try {
+      const where = { clanTag: input.clanTag };
+      const [baselines, warLog, ownHistory, meetings] = await Promise.all([
+        baselineDb.findMany({ where, orderBy: { observedAt: "desc" }, take: LEDGER_ROW_LIMIT }),
+        warLogDb.findMany({ where, orderBy: { endTime: "desc" }, take: LEDGER_ROW_LIMIT }),
+        this.db.clanWarHistory.findMany({
+          where,
+          select: { opponentTag: true, warStartTime: true, matchType: true },
+          orderBy: { warStartTime: "desc" },
+          take: LEDGER_ROW_LIMIT,
+        }),
+        // Earlier meetings with any of our clans also stored this clan's balance.
+        this.db.clanPointsSync.findMany({
+          where: { guildId: input.guildId, opponentTag: input.clanTag },
+          orderBy: { warStartTime: "desc" },
+          take: LEDGER_ROW_LIMIT,
+        }),
+      ]);
+      const own = input.pointRows.filter((row) => sameTag(row.clanTag, input.clanTag));
+      const pointAnchors = [
+        ...own.map((row) => ({ row, opponentTag: row.opponentTag, balance: row.clanPoints })),
+        ...(meetings as PointsSyncReadRow[]).map((row) => ({
+          row,
+          opponentTag: row.clanTag,
+          balance: row.opponentPoints,
+        })),
+      ].flatMap(({ row, opponentTag, balance }): LedgerAnchor[] => {
+        const observedAt = observationFetchedAt(row);
+        const points = finiteInt(balance);
+        const syncNumber = finiteInt(row.syncNum);
+        return observedAt && points !== null && syncNumber !== null
+          ? [{ opponentTag, balance: points, syncNumber, observedAt, warStartTime: row.warStartTime, sourceClanTag: row.clanTag }]
+          : [];
+      });
+      const pageAnchors = (baselines as Array<Omit<LedgerAnchor, "warStartTime" | "sourceClanTag">>)
+        .map((row) => ({ ...row, warStartTime: null, sourceClanTag: input.clanTag }));
+      return reconstructFwaPoints({
+        anchors: [...pageAnchors, ...pointAnchors],
+        warLog: warLog as LedgerWarLogRow[],
+        history: ownHistory as Array<{ opponentTag: string | null; warStartTime: Date; matchType: MatchType }>,
+        activeWar: {
+          warStartTime: input.activeWar.warStartTime,
+          opponentTag: input.activeWar.opponentTag,
+          syncNumber: input.syncNumber,
+        },
+      });
+    } catch (error) {
+      dozzleLog.debug(`[points-estimate] event=war_log_read_failed clan_tag=${input.clanTag} error=${String(error)}`);
+      return null;
+    }
+  }
+
+  /** Purpose: present a war-log reconstruction as an inferred, never confirmed, balance. */
+  private ledgerResult(
+    clanTag: string,
+    ledger: { balance: number; anchor: LedgerAnchor; appliedWars: number },
+    syncNumber: number | null,
+    syncNumberSource: PointsEstimateResult["syncNumberSource"],
+  ): PointsEstimateResult {
+    const baseline: PointsEstimateBaseline = {
+      clanTag,
+      sourceClanTag: ledger.anchor.sourceClanTag,
+      warId: null,
+      syncNumber: ledger.anchor.syncNumber,
+      warStartTime: ledger.anchor.warStartTime,
+      observedAt: ledger.anchor.observedAt,
+      kind: "observed",
+    };
+    this.logChosenSource(clanTag, "war_log_reconstruction", `wars_applied_${ledger.appliedWars}`, syncNumber);
+    return {
+      balance: ledger.balance,
+      source: "war_log_reconstruction",
+      provenance: baseline,
+      baseline,
+      isEstimate: true,
+      isValidatedCurrentMatchupEvidence: false,
+      coverage: "complete_reconstruction",
+      projectionSafe: true,
+      syncNumber,
+      syncNumberSource,
+      appliedWarIds: [],
+      reason: "war_log_deltas_applied",
+    };
   }
 
   /** Purpose: compatibility alias for callers that prefer estimate terminology. */
