@@ -201,7 +201,7 @@ candidate verifier requires exact, canonical allowlist bytes:
 2. The producer and signer revisions must be that exact promoted main SHA; the
    owner's promotion review covers the workflow files at that revision.
 3. The launcher rejects malformed, stale, conflicting, or noncanonical local
-   bytes before receiver contact. After the release confirmation, a missing
+   bytes before any receiver change. After the release confirmation, a missing
    exact revision is appended to both local and
    receiver allowlists only through the existing protected custody boundaries.
    The append is exact, preserves every historical entry, is re-read and
@@ -292,7 +292,16 @@ is that decision for ordinary releases when the owner enables it.
 
 - Exact-main Standard CI and the candidate workflow are polled every 30 seconds
   for at most 60 minutes. A failed or ambiguous run, a timeout, or three
-  consecutive unanswered GitHub reads stops before receiver contact.
+  consecutive unanswered GitHub reads stops before any receiver change.
+- While that wait and candidate verification run, the launcher reads the
+  receiver over SSH: incumbent health and drift, pending migration names, and,
+  for an automatic release, the host admission-only policy. These reads change nothing and refuse
+  nothing. A problem is printed to stderr as `early warning (...)`, and the
+  gate that owns it reads again and decides. An automatic release reuses a
+  successful early incumbent read no older than 120 seconds, and in every case
+  reads it again under the release marker,
+  stopping if it changed. A manual release always reads it again before the
+  confirmation. The `earlyPreflight` timing overlaps the CI wait.
 - `origin/main` must stay the selected SHA, the two selected exact-`main` runs
   must still be the single successful run and attempt, and `main` must be a
   merge commit whose promoted parent is a `dev` revision.
