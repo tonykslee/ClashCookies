@@ -324,7 +324,11 @@ describe("SYNC_ZERO_DEVIATION", () => {
         : NOW;
       const load = vi.spyOn(CompoOperationalReferenceService.prototype, "load");
       const population = {} as any;
-      const score = { similarCount: 0, referenceCount: 10, algorithmVersion: "test" } as any;
+      const score = {
+        similarCount: 0, referenceCount: 10, algorithmVersion: "test", estimated: true,
+        missingWeightCount: 2, conditionalRange: { minSimilarCount: 0, maxSimilarCount: 3 },
+        generationId: "generation-1", fenceToken: "fence-1", capturedAt: SYNC_TIME.toISOString(),
+      } as any;
       const scorer = vi.spyOn(similarity, "scoreFwaLineupSimilarity").mockReturnValue(score);
       if (scenario === "slow") load.mockImplementation(() => new Promise(() => {}));
       else if (scenario === "rejected") load.mockRejectedValue(new Error("offline"));

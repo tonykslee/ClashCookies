@@ -305,7 +305,8 @@ describe("SyncTimeFwaClanListViewService", () => {
     { name: "zero qualifying lineups", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "0% (0 of 6)", stale: false },
     { name: "an expired cohort", refs: candidateReferences, date: "2026-05-25T00:00:00Z", size: 50, expected: "n/a", stale: false },
     { name: "too few references after excluding the tested clan", refs: [...candidateReferences.slice(0, 4), { clanTag: "#2QG2C08UP", weight: 150000 }], date: "2026-06-09T00:00:00Z", size: 50, expected: "n/a", stale: false },
-    { name: "an incomplete lineup", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 49, expected: "n/a", stale: false },
+    ...[47, 48, 49].map((size) => ({ name: `a confirmed ${size}-member lineup`, refs: candidateReferences, date: "2026-06-09T00:00:00Z", size, expected: "~0%", stale: false })),
+    { name: "more than three combined vacancies", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 46, expected: "n/a", stale: false },
     { name: "a stale ACTUAL observation", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "n/a", stale: true },
   ])("uses $expected for $name", async ({ refs, date, size, expected, stale }) => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -317,6 +318,22 @@ describe("SyncTimeFwaClanListViewService", () => {
       guildId: "guild-1", baseMetadata: makeBaseMetadata(), now,
     });
     expect(payload.embeds[0].toJSON().description).toContain(`${size}/50 | ${expected}`);
+    if (expected.startsWith("~")) {
+      expect(payload.embeds[0].toJSON().description).toContain("range");
+      expect(payload.embeds[0].toJSON().description).toContain("unknown weights stay unassigned to players");
+    }
+  });
+
+  it.each([1, 2, 3])("estimates a full roster with %i unknown weights", async (unknownCount) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(comparisonTime);
+    const rows = makeCompleteReadinessRows(150000).map((row, index) => index < unknownCount ? { ...row, weight: null } : row);
+    mockEligibleLineups(candidateReferences);
+    mockReadinessState(rows, makeReadinessHeatMapRef(50, 0));
+    const payload = await buildSyncTimeFwaClanListMessagePayload({
+      guildId: "guild-1", baseMetadata: makeBaseMetadata(), now: comparisonTime,
+    });
+    expect(payload.embeds[0].toJSON().description).toContain("~0%");
   });
 
   it("builds the sync-time payload with the shared FWA readiness embed and refresh button", async () => {

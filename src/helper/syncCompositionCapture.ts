@@ -96,9 +96,13 @@ export function formatSyncCompositionRows(input: {
   deviationScore: number | null;
   projectionComplete: boolean;
 }): string[] {
-  const similarity = `Similar FWA lineups: ${formatFwaLineupSimilarity(readCapturedFwaLineupSimilarity(input.compositionCapture))}`;
+  const capturedSimilarity = readCapturedFwaLineupSimilarity(input.compositionCapture);
+  const similarity = `Similar FWA lineups: ${formatFwaLineupSimilarity(capturedSimilarity)}`;
   const capture = parseSyncCompositionCapture(input.compositionCapture);
-  if (!capture) return ["Composition and weight were not captured for this sync.", similarity];
+  const estimateNote = capturedSimilarity?.estimated
+    ? ["~ is a conditional estimate from five nearby reference rosters; no weight is assigned to a player."]
+    : [];
+  if (!capture) return ["Composition and weight were not captured for this sync.", similarity, ...estimateNote];
 
   const buckets = deriveSchemeDisplayColumns(ACTIVE_COMPO_WEIGHT_SCHEME)
     .filter((column) => capture.buckets[column.id] !== undefined)
@@ -111,6 +115,7 @@ export function formatSyncCompositionRows(input: {
     complete ? `Total weight: ${total}` : `Known weight subtotal: ${total}`,
     `Weight coverage: ${capture.weightedMemberCount}/${capture.memberCount} members`,
     similarity,
+    ...estimateNote,
     ...(capture.rosterComplete ? [] : ["The roster observation at sync was stale or incomplete."]),
   ];
 }
