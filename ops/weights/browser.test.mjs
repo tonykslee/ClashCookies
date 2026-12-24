@@ -57,6 +57,7 @@ test('gated village import preview and desktop/mobile calculator flow without ne
     { data: 1000084, lvl: 4, timer: 1251351 },
     { data: 1000084, lvl: 4 },
     { data: 1000108, lvl: 1 },
+    { data: 1000107, lvl: 0, cnt: 2, timer: 1200 },
     { data: 1000009, lvl: 21 },
     { data: 1000067, lvl: 7 },
     { data: 1000097, types: [{ id: 1 }] },
@@ -76,9 +77,16 @@ test('gated village import preview and desktop/mobile calculator flow without ne
   assert.equal(await page.locator('[name="archerTower21"]').inputValue(), '1');
   assert.equal(await page.locator('#baseline').inputValue(), '177000', 'baseline remains manual');
   assert.match(await page.locator('#import-message').innerText(), /1 unrelated building record left unmodeled/);
+  assert.match(await page.locator('#import-message').innerText(), /partial coverage/);
   await page.locator('#actions select').first().selectOption('none');
   await page.locator('button[type="submit"]').click();
   assert.equal(await page.locator('#static-delta').innerText(), '+0');
+  await page.locator('#actions select').first().selectOption('build|spikyTower|1');
+  await page.locator('button[type="submit"]').click();
+  assert.match(await page.locator('#message').innerText(), /verified Spiky Tower village limit is 2/);
+  assert.equal(await page.locator('#results').isVisible(), false, 'constructing unmodeled copies reserve the build cap');
+  await page.locator('#actions select').first().selectOption('none');
+  await page.locator('button[type="submit"]').click();
   await page.locator('#actions select').first().selectOption('upgrade|multiArcherTower|4');
   await page.locator('#actions input').first().fill('1');
   await page.locator('button[type="submit"]').click();
@@ -89,7 +97,7 @@ test('gated village import preview and desktop/mobile calculator flow without ne
   assert.equal(await page.locator('#results').isVisible(), false);
 
   const beforeInvalid = await page.locator('[name="inv-airDefense-16"]').inputValue();
-  await page.locator('#village-json').fill(JSON.stringify({ timestamp: '2026-12-24', buildings: [
+  await page.locator('#village-json').fill(JSON.stringify({ timestamp: '2026-12-24T18:00:00Z', buildings: [
     { data: 1000001, lvl: 19 },
     { data: 1000012, lvl: '16' },
   ] }));

@@ -113,3 +113,42 @@ test('rejects malformed input, oversized input, and over-cap known inventory ato
     { data: 1000001, lvl: 20 },
   ] })), /outside the supported/);
 });
+
+test('reserves caps across modeled and unmodeled known defense levels', () => {
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000012, lvl: 13, cnt: 2 },
+    { data: 1000012, lvl: 14, cnt: 4 },
+  ] })), /above the verified TH19 limit/);
+  const result = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000108, lvl: 3, cnt: 2 },
+    { data: 1000009, lvl: 21 },
+    { data: 1000067, lvl: 7 },
+  ] }));
+  assert.equal(result.occupancy.firecrackerTower, 2);
+  assert.equal(result.mergeInputs.archerTower21, 0);
+  assert.equal(result.mergeInputs.scattershot7, 0);
+});
+
+test('accepts level zero only while constructing and reserves its copy against cap', () => {
+  const result = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000107, lvl: 0, cnt: 2, timer: 1200 },
+  ] }));
+  assert.equal(result.occupancy.spikyTower, 2);
+  assert.ok(result.unmodeledDefenses.some((item) => item.name === 'Spiky Tower' && item.level === 0 && item.constructing));
+  assert.match(result.summary, /2 unmodeled defense copies still occupy verified caps/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000107, lvl: 0 },
+  ] })), /level 0 requires a positive construction timer/);
+});
+
+test('validates timestamp shape and warns that native exports are not fully modeled', () => {
+  for (const timestamp of ['yesterday', 'not a timestamp', 12, 999999999999999]) {
+    assert.throws(() => parseVillageExport(nativeSample({ timestamp })), /timestamp/);
+  }
+  assert.equal(parseVillageExport(nativeSample({ timestamp: 1798135200 })).timestampValid, true);
+  const result = parseVillageExport(nativeSample());
+  assert.match(result.coverageWarning, /partial coverage/);
+});

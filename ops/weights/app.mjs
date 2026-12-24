@@ -10,6 +10,9 @@ const inventoryGrid = document.querySelector('#inventory-grid');
 const inventoryNote = document.querySelector('#inventory-note');
 let nextActionId = 0;
 let importedPendingUpgrades = {};
+let importedOccupancy = {};
+let importedSummary = '';
+let importedStateActive = false;
 
 const localImportEnabled = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1';
 const importPanel = document.querySelector('#local-import-preview');
@@ -65,7 +68,7 @@ function renderInventory() {
     sourceRow.append(itemLink, document.createTextNode(' · '), countLink, document.createTextNode(` · ClashKing static ${source.providerBlob.slice(0, 12)} captured ${source.capturedOn} · checked ${spec.evidence.verifiedOn}`));
     sourceList.append(sourceRow);
     for (const level of Object.keys(spec.staticWeight).map(Number).filter((n) => spec.requiredTownHall[n] <= th)) {
-      inventoryGrid.append(countField(`${spec.name} · level ${level}`, `inv-${key}-${level}`, cap, importedPendingUpgrades[key]?.[level] ?? 0));
+      inventoryGrid.append(countField(`${spec.name} · level ${level}`, `inv-${key}-${level}`, Math.max(0, cap - (importedOccupancy[key] ?? 0)), importedPendingUpgrades[key]?.[level] ?? 0));
     }
   }
   if (th === 19) {
@@ -211,7 +214,7 @@ function readScenario() {
     ready[defense][fromLevel + 1] = (ready[defense][fromLevel + 1] ?? 0) + count;
     return { kind: 'upgrade', defense, fromLevel, toLevel: fromLevel + 1, count };
   });
-  return { baseline, goal, scenario: { townHall: th, inventory, actions } };
+  return { baseline, goal, scenario: { townHall: th, inventory, occupancy: importedOccupancy, actions } };
 }
 /** Display a validation error and keep the prior estimate hidden. */
 function showError(error) {
@@ -222,13 +225,29 @@ function showError(error) {
 
 form.addEventListener('input', (event) => {
   if (event.target.id !== 'town-hall') clearStaleResults();
-  if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
+  if (localImportEnabled && importedStateActive) {
+    const status = document.querySelector('#import-message');
+    status.className = 'message success';
+    status.textContent = `${importedSummary} Imported unmodeled occupancy and pending counts remain enforced while you edit fields.`;
+  } else if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
 });
 form.addEventListener('change', (event) => {
   if (event.target.id !== 'town-hall') clearStaleResults();
-  if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
+  if (localImportEnabled && importedStateActive) {
+    const status = document.querySelector('#import-message');
+    status.className = 'message success';
+    status.textContent = `${importedSummary} Imported unmodeled occupancy and pending counts remain enforced while you edit fields.`;
+  } else if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
 });
-townHallSelect.addEventListener('change', () => { importedPendingUpgrades = {}; clearStaleResults(); renderInventory(); });
+townHallSelect.addEventListener('change', () => {
+  importedPendingUpgrades = {};
+  importedOccupancy = {};
+  importedSummary = '';
+  importedStateActive = false;
+  if (localImportEnabled) { const status = document.querySelector('#import-message'); status.textContent = ''; status.className = 'message'; }
+  clearStaleResults();
+  renderInventory();
+});
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   message.textContent = '';
@@ -280,6 +299,9 @@ if (localImportEnabled) {
     try {
       const imported = parseVillageExport(text);
       importedPendingUpgrades = imported.pendingUpgrades;
+      importedOccupancy = imported.occupancy;
+      importedSummary = `${imported.summary} ${imported.coverageWarning}`;
+      importedStateActive = true;
       townHallSelect.value = String(imported.townHall);
       renderInventory();
       for (const [key, levels] of Object.entries(imported.inventory)) {
@@ -292,7 +314,7 @@ if (localImportEnabled) {
         const field = form.elements.namedItem(key);
         if (field) field.value = String(imported.inventory[key]);
       }
-      setImportStatus('success', `${imported.summary} Baseline unchanged. Review the counts, then calculate.`);
+      setImportStatus('success', `${importedSummary} Baseline unchanged. Review the counts, then calculate.`);
     } catch (error) {
       setImportStatus('error', `${error.message} Manual entry remains available; no import fields were changed.`);
     }
@@ -311,6 +333,10 @@ if (localImportEnabled) {
 form.addEventListener('reset', () => {
   queueMicrotask(() => {
     importedPendingUpgrades = {};
+    importedOccupancy = {};
+    importedSummary = '';
+    importedStateActive = false;
+    if (localImportEnabled) { const status = document.querySelector('#import-message'); status.textContent = ''; status.className = 'message'; }
     list.replaceChildren();
     nextActionId = 0;
     renderInventory();

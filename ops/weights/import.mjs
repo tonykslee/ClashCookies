@@ -67,6 +67,7 @@ export function parseVillageExport(input) {
     key,
     Object.fromEntries(Object.keys(defenses[key].staticWeight).map((level) => [level, 0])),
   ]));
+  const occupancy = Object.fromEntries(Object.keys(defenses).map((key) => [key, 0]));
   inventory.archerTower21 = 0;
   inventory.scattershot7 = 0;
   const pendingUpgrades = Object.fromEntries(Object.keys(defenses).map((key) => [key, {}]));
@@ -88,11 +89,11 @@ export function parseVillageExport(input) {
     if (!key && !mergeName) { unmodeledRecords += 1; continue; }
 
     const name = key ? defenses[key].name : mergeName;
-    const level = strictInteger(row.lvl, `${name} level`);
     const count = optionalCount(row.cnt, `${name} count`);
-    if (count === 0) continue;
     const timer = optionalTimer(row.timer, `${name} timer`);
     const upgrading = timer > 0;
+    const level = key ? defenseLevel(row.lvl, `${name} level`, upgrading) : strictInteger(row.lvl, `${name} level`);
+    if (count === 0) continue;
     const pendingLevel = upgrading ? level + 1 : null;
 
     if (mergeName) {
@@ -110,16 +111,26 @@ export function parseVillageExport(input) {
     }
 
     const spec = defenses[key];
-    if (!Object.hasOwn(spec.staticWeight, level) || spec.requiredTownHall[level] > townHall) {
+    totals[key] = safeAdd(totals[key], count, `${name} copy count`);
+    const cap = spec.villageLimitByTownHall[townHall];
+    if (totals[key] > cap) throw new Error(`Export has ${totals[key]} ${name} copies, above the verified TH${townHall} limit of ${cap}. The import was not applied.`);
+    if (Object.hasOwn(spec.requiredTownHall, level) && spec.requiredTownHall[level] > townHall) {
+      throw new Error(`Export has ${name} level ${level}, which is unavailable at Town Hall ${townHall}. The import was not applied.`);
+    }
+    if (level === 0) {
+      occupancy[key] = safeAdd(occupancy[key], count, `${name} unmodeled occupancy`);
+      unmodeledDefenses.push({ name, key, level, count, upgrading, constructing: true, pendingLevel: 1 });
+      pendingDetails.push({ name, key, currentLevel: 0, pendingLevel: 1, count, constructing: true });
+      continue;
+    }
+    if (!Object.hasOwn(spec.staticWeight, level)) {
+      occupancy[key] = safeAdd(occupancy[key], count, `${name} unmodeled occupancy`);
       unmodeledDefenses.push({ name, key, level, count, upgrading, pendingLevel });
       if (upgrading) pendingDetails.push({ name, currentLevel: level, pendingLevel, count });
       continue;
     }
 
     recognized += 1;
-    totals[key] = safeAdd(totals[key], count, `${name} copy count`);
-    const cap = spec.villageLimitByTownHall[townHall];
-    if (totals[key] > cap) throw new Error(`Export has ${totals[key]} ${name} copies, above the verified TH${townHall} limit of ${cap}. The import was not applied.`);
     inventory[key][level] = safeAdd(inventory[key][level], count, `${name} level ${level} count`);
     if (upgrading) {
       pendingUpgrades[key][level] = safeAdd(pendingUpgrades[key][level] ?? 0, count, `${name} pending upgrade count`);
@@ -144,23 +155,40 @@ export function parseVillageExport(input) {
   const unmodeledTextSummary = unmodeledText ? ` Unmodeled supported-category levels: ${unmodeledText}.` : '';
   return Object.freeze({
     townHall,
+    timestampValid: true,
     townHallUpgrading: townHallTimer > 0,
     inventory,
+    occupancy,
     pendingUpgrades,
     pendingDetails,
     unmodeledDefenses,
     recognized,
     unmodeledRecords,
     mergeInputs: { archerTower21: inventory.archerTower21, scattershot7: inventory.scattershot7 },
-    summary: `${recognized} supported defense record${recognized === 1 ? '' : 's'} read at current TH${townHall}; ${unmodeledRecords} unrelated building record${unmodeledRecords === 1 ? '' : 's'} left unmodeled. ${possibleMerges} complete Firecracker merge pair${possibleMerges === 1 ? '' : 's'} ready within the two-tower cap.${pendingText}${mergePendingText}${unmodeledTextSummary}`,
+    coverageWarning: 'This is partial coverage: a defense import, not a complete village profile. Unmodeled levels reserve known building caps but have no static weight; verify the remaining inventory manually.',
+    summary: `${recognized} supported defense record${recognized === 1 ? '' : 's'} read at current TH${townHall}; ${unmodeledRecords} unrelated building record${unmodeledRecords === 1 ? '' : 's'} left unmodeled. ${possibleMerges} complete Firecracker merge pair${possibleMerges === 1 ? '' : 's'} ready within the two-tower cap.${pendingText}${mergePendingText}${unmodeledTextSummary}${Object.values(occupancy).reduce((sum, count) => sum + count, 0) ? ` ${Object.values(occupancy).reduce((sum, count) => sum + count, 0)} unmodeled defense copies still occupy verified caps.` : ''}`,
   });
 }
 
 function validTimestamp(value) {
-  return (typeof value === 'string' && value.trim().length > 0) || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+  const minSeconds = 946684800; // 2000-01-01 UTC
+  const maxSeconds = 4102444800; // 2100-01-01 UTC
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return (value >= minSeconds && value <= maxSeconds) || (value >= minSeconds * 1000 && value <= maxSeconds * 1000);
+  }
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return false;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && parsed >= minSeconds * 1000 && parsed <= maxSeconds * 1000;
 }
 function strictInteger(value, label) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error(`${label} is missing or invalid; native export values must be JSON integers.`);
+  return value;
+}
+function defenseLevel(value, label, constructing) {
+  if (value === 0 && constructing) return 0;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(value === 0 ? `${label} level 0 requires a positive construction timer.` : `${label} is missing or invalid; native export values must be JSON integers.`);
+  }
   return value;
 }
 function optionalCount(value, label) {

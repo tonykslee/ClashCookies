@@ -131,6 +131,28 @@ test('catalog covers the seven updated TH19 defenses with data-driven adjacent-T
   ] }), /starting Air Defense count exceeds/);
 });
 
+test('reserved imported occupancy blocks extra builds and Firecracker merges without weighting unknown levels', () => {
+  assert.throws(() => simulateScenario({
+    townHall: 19,
+    inventory: { spikyTower: { 1: 0, 2: 0 } },
+    occupancy: { spikyTower: 2 },
+    actions: [{ kind: 'build', defense: 'spikyTower', level: 1, count: 1 }],
+  }), /verified Spiky Tower village limit/);
+  assert.throws(() => simulateScenario({
+    townHall: 19,
+    inventory: { firecrackerTower: { 1: 0, 2: 0 }, archerTower21: 1, scattershot7: 1 },
+    occupancy: { firecrackerTower: 2 },
+    actions: [{ kind: 'mergeFirecracker', count: 1 }],
+  }), /verified Firecracker Tower village limit/);
+  const unchanged = simulateScenario({
+    townHall: 19,
+    inventory: { spikyTower: { 1: 0, 2: 0 } },
+    occupancy: { spikyTower: 1 },
+    actions: [{ kind: 'noChange' }],
+  });
+  assert.equal(unchanged.staticDelta, 0, 'unmodeled occupancy reserves cap without inventing static weight');
+});
+
 test('reports exact net changes for each supported TH19 defense upgrade', () => {
   const cases = [
     ['airDefense', 16, 17, 350],
