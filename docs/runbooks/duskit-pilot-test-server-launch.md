@@ -11,10 +11,10 @@ against production or Discord.
 
 ## 0. Confirm what is running
 
-- The last successful production deploy seen on 2026-12-23 was `e4c4714c`, which contains the Dusk slices. A later
-  deploy of `412155e8` **failed**, and `main` (`89294c3`) had no deploy run. Confirm the running revision and that
-  its migrations are complete before changing any setting.
-- Until #2647 is deployed, the `Wallet` button shows a stale lifetime total and quest; run `/dusk` again instead.
+- Confirm the exact running revision and completed migrations in the live runtime before changing any setting; this
+  checkout cannot establish current production state. For earning, use the [Dusk earning launch preflight](dusk-earning-launch-preflight.md).
+- Confirm the running command UI and wallet behavior from the live runtime; repository history alone cannot establish
+  which revision is deployed.
 
 ## 1. What the live test server can exercise without sync captures
 
