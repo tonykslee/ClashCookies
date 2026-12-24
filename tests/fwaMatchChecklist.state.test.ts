@@ -1,3 +1,5 @@
+import { PointsEstimateResolverService } from "../src/services/PointsEstimateResolverService";
+import { deriveFwaProjectedOutcomeFromPreparedSync } from "../src/services/MatchTypeResolutionService";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
@@ -3303,6 +3305,71 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     expect(basesState.rows[0].compactCopyLine).toBe(
       "A | 🔘 | ❌ Bases not checked ⚠️",
     );
+  });
+
+  // `true` is what the poller persists when only registry membership classified the war.
+  it.each([false, true])("shows an inferred tiebreak outcome in Mail and Bases from war logs while the site is stale (inferred match type: %s)", async (inferredMatchType) => {
+    const startTime = "2026-05-13T18:00:00.000Z";
+    const cocService = configureSingleClanChecklistScenario({
+      currentWar: makeCurrentWarRow({
+        clanTag: "#PYPY",
+        warId: 1001,
+        startTimeIso: startTime,
+        prepStartTimeIso: "2026-05-12T18:00:00.000Z",
+        opponentTag: "#OPP1",
+        matchType: "FWA",
+        inferredMatchType,
+        outcome: null,
+      }),
+      liveWar: makeLiveWarSnapshot({ startTimeIso: startTime, opponentTag: "#OPP1", warId: 1001 }),
+    }).cocService;
+    configureActiveChecklistChronology();
+    // One sync ago: our clan won (10 -> 9), the external opponent lost (8 -> 9).
+    const rows = (byTag: Record<string, unknown>) =>
+      vi.fn(async (args: any) => (byTag[args.where.clanTag] ? [byTag[args.where.clanTag]] : []));
+    const war = (result: "win" | "lose") => ({
+      opponentTag: "#RVL",
+      endTime: new Date("2026-05-12T18:00:00.000Z"),
+      result,
+      teamSize: 50,
+      clanStars: result === "win" ? 101 : 90,
+      opponentStars: result === "win" ? 90 : 101,
+      clanDestructionPercentage: 75,
+      opponentDestructionPercentage: 75,
+      opponentInfo: "FWA",
+    });
+    const baseline = (balance: number) => ({
+      opponentTag: "#RVL",
+      syncNumber: 101,
+      balance,
+      observedAt: new Date("2026-05-11T19:00:00.000Z"),
+    });
+    const resolver = new PointsEstimateResolverService({
+      clanPointsSync: { findMany: vi.fn().mockResolvedValue([]) },
+      clanWarHistory: { findMany: vi.fn().mockResolvedValue([]) },
+      fwaClanPointsBaseline: { findMany: rows({ "#PYPY": baseline(10), "#0PP1": baseline(8) }) },
+      fwaClanWarLogCurrent: { findMany: rows({ "#PYPY": war("win"), "#0PP1": war("lose") }) },
+    });
+    const expected = deriveFwaProjectedOutcomeFromPreparedSync({
+      clanTag: "#PYPY",
+      opponentTag: "#OPP1",
+      clanPoints: 9,
+      opponentPoints: 9,
+      syncNum: 102,
+    });
+
+    for (const viewType of ["Mail", "Bases"] as const) {
+      const state = await buildFwaMatchChecklistRenderStateForGuild({
+        cocService,
+        guildId: "guild-1",
+        client: {} as any,
+        viewType,
+        pointsEstimateResolver: resolver,
+      });
+      expect(expected).not.toBeNull();
+      expect(state.rows[0].outcome).toBe(expected);
+      expect(state.rows[0].compactCopyLine.endsWith("⚠️")).toBe(true);
+    }
   });
 
   it("uses a safe current-sync projection in Mail and Bases without persisting it", async () => {

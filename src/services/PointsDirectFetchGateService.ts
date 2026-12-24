@@ -61,6 +61,8 @@ type PointsLockRuntimeSnapshot = {
   latestKnownPoints: number | null;
   postedSyncAtMs: number | null;
   hasReusableWarSnapshot: boolean;
+  /** False while the current war's match type, or FWA outcome, is still open. */
+  classificationResolved?: boolean;
 };
 
 export type EvaluatePointsDirectFetchInput = {
@@ -210,9 +212,43 @@ function resolveLatestKnownPoints(input: {
   );
 }
 
+/** Purpose: a war may only be locked or reused once its own evidence settles match type and outcome. */
+function isWarClassificationResolved(input: {
+  currentWar: {
+    startTime?: Date | null;
+    opponentTag?: string | null;
+    matchType?: string | null;
+    outcome?: string | null;
+  } | null;
+  syncRow: {
+    warStartTime?: Date | null;
+    opponentTag?: string | null;
+    lastKnownMatchType?: string | null;
+    lastKnownOutcome?: string | null;
+    outcome?: string | null;
+  } | null;
+}): boolean {
+  const { currentWar, syncRow } = input;
+  if (!currentWar || !syncRow) return false;
+  const warStartMs = toEpochMs(currentWar.startTime ?? null);
+  const rowStartMs = toEpochMs(syncRow.warStartTime ?? null);
+  if (warStartMs !== null && rowStartMs !== null && warStartMs !== rowStartMs) return false;
+  const opponentTag = normalizeTag(currentWar.opponentTag);
+  const rowOpponentTag = normalizeTag(syncRow.opponentTag);
+  if (opponentTag && rowOpponentTag && opponentTag !== rowOpponentTag) return false;
+  const matchType = normalizeMatchType(currentWar.matchType ?? syncRow.lastKnownMatchType ?? null);
+  if (matchType === null || matchType === "UNKNOWN") return false;
+  if (matchType !== "FWA") return true;
+  const outcome = String(currentWar.outcome ?? syncRow.lastKnownOutcome ?? syncRow.outcome ?? "")
+    .trim()
+    .toUpperCase();
+  return outcome === "WIN" || outcome === "LOSE";
+}
+
 /** Purpose: determine whether active-war mail-confirmed lock should be applied. */
 function hasActiveWarMailLock(runtime: PointsLockRuntimeSnapshot): boolean {
   if (runtime.warState === "notInWar") return false;
+  if (runtime.classificationResolved === false) return false;
   if (runtime.mailLifecycleStatus !== WarMailLifecycleStatus.POSTED) return false;
   if (!runtime.lifecycle) return false;
   if (runtime.lifecycle.needsValidation) return false;
@@ -1006,6 +1042,7 @@ export class PointsDirectFetchGateService {
           endTime: true,
           opponentTag: true,
           matchType: true,
+          outcome: true,
           fwaPoints: true,
         },
       }),
@@ -1018,17 +1055,15 @@ export class PointsDirectFetchGateService {
         : null
     );
     const warStartTime = currentWar?.startTime ?? null;
-    const syncWhereOr = [
-      ...(warId ? [{ warId }] : []),
-      ...(warStartTime ? [{ warStartTime }] : []),
-    ];
+    // War start time identifies the war; warId is only a fallback when start time is missing.
+    const syncIdentityWhere = warStartTime ? { warStartTime } : warId ? { warId } : {};
     const syncRow =
       guildId !== null
         ? await prisma.clanPointsSync.findFirst({
             where: {
               guildId,
               clanTag: normalizedTag,
-              ...(syncWhereOr.length > 0 ? { OR: syncWhereOr } : {}),
+              ...syncIdentityWhere,
             },
             orderBy: [
               { syncFetchedAt: "desc" },
@@ -1037,8 +1072,10 @@ export class PointsDirectFetchGateService {
             ],
           })
         : null;
+    const classificationResolved = isWarClassificationResolved({ currentWar, syncRow });
     const hasReusableWarSnapshot = Boolean(
-      syncRow &&
+      classificationResolved &&
+        syncRow &&
         syncRow.needsValidation === false &&
         Number.isFinite(syncRow.clanPoints) &&
         Number.isFinite(syncRow.opponentPoints) &&
@@ -1121,6 +1158,7 @@ export class PointsDirectFetchGateService {
       }),
       postedSyncAtMs,
       hasReusableWarSnapshot,
+      classificationResolved,
     };
   }
 

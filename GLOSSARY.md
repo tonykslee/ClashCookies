@@ -60,3 +60,18 @@ Entries one sponsor funds for each eligible member of a clan.
 
 **Clean nickname**:
 A member's current nickname without the clan suffix, for a limited time.
+
+# FWA points
+
+## Language
+
+**Points baseline**:
+A clan's FWA point balance read while its matchup was still being fought, so before that war's result.
+_Avoid_: trophies, catalog points
+
+**Inferred outcome**:
+The expected win or loss worked out from reconstructed balances. It is not the points site's word.
+_Avoid_: confirmed outcome
+
+**Confirmed outcome**:
+An outcome backed by current points-site evidence or a leader's confirmation. It replaces an **Inferred outcome**.

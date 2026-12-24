@@ -28,6 +28,7 @@ import {
   type WarEndTimestampDecision,
   type WarEndTimestampObservation,
 } from "./warEndTimestampResolver";
+import { resolveArchiveWarId } from "./warIdAllocator";
 
 /** Purpose: select the authoritative guild scope for participation persistence with explicit precedence. */
 export function resolveParticipationGuildId(input: {
@@ -1079,12 +1080,25 @@ export class WarEventHistoryService {
             "opponentName" = EXCLUDED."opponentName",
             "opponentTag" = EXCLUDED."opponentTag",
             "updatedAt" = NOW()`;
+      const currentWarIds = [
+        ...new Set(
+          currentRows
+            .map((current) => normalizedWarId(current.warId))
+            .filter((warId): warId is number => warId !== null),
+        ),
+      ];
+      const archiveWarId = await resolveArchiveWarId(tx, {
+        clanTag,
+        warStartTime,
+        opponentTag,
+        liveWarId: compatibleAttackWarId ?? (currentWarIds.length === 1 ? currentWarIds[0] : null),
+      });
       const row = await tx.$queryRaw<Array<{ warId: number; warEndTime: Date | null }>>(
         Prisma.sql`
           INSERT INTO "ClanWarHistory"
-            ("syncNumber","matchType","clanStars","clanDestruction","opponentStars","opponentDestruction","pointsAfterWar","expectedOutcome","actualOutcome","prepStartTime","warStartTime","warEndTime","clanName","clanTag","opponentName","opponentTag","updatedAt")
+            ("warId","syncNumber","matchType","clanStars","clanDestruction","opponentStars","opponentDestruction","pointsAfterWar","expectedOutcome","actualOutcome","prepStartTime","warStartTime","warEndTime","clanName","clanTag","opponentName","opponentTag","updatedAt")
           VALUES
-            (${payload.syncNumber}, CAST(${payload.matchType} AS "WarMatchType"), ${finalResult.clanStars}, ${finalResult.clanDestruction}, ${finalResult.opponentStars}, ${finalResult.opponentDestruction}, ${resolvedPointsAfterWar}, ${resolvedExpectedOutcome}, ${resolvedActualOutcome}, ${payload.prepStartTime}, ${warStartTime}, ${finalResult.warEndTime}, ${payload.clanName}, ${clanTag}, ${payload.opponentName}, ${opponentTag}, NOW())
+            (${archiveWarId}, ${payload.syncNumber}, CAST(${payload.matchType} AS "WarMatchType"), ${finalResult.clanStars}, ${finalResult.clanDestruction}, ${finalResult.opponentStars}, ${finalResult.opponentDestruction}, ${resolvedPointsAfterWar}, ${resolvedExpectedOutcome}, ${resolvedActualOutcome}, ${payload.prepStartTime}, ${warStartTime}, ${finalResult.warEndTime}, ${payload.clanName}, ${clanTag}, ${payload.opponentName}, ${opponentTag}, NOW())
           ${historyConflictClause}
           RETURNING "warId", "warEndTime"
         `,

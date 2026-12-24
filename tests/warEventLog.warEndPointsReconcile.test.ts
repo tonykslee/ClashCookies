@@ -1055,7 +1055,7 @@ describe("War-end expected points persistence via processSubscription", () => {
     });
   });
 
-  it("persists BL expected points as +3 / +2 / +1 with strict >60 threshold", async () => {
+  it("persists BL expected points as +3 / +2 / +1 with an inclusive 60% threshold", async () => {
     await runProcessSubscriptionCase({
       subOverrides: { matchType: "BL", warStartFwaPoints: 500, teamSize: 50 },
       finalResult: {
@@ -1086,6 +1086,18 @@ describe("War-end expected points persistence via processSubscription", () => {
         clanStars: 90,
         opponentStars: 100,
         clanDestruction: 60,
+        opponentDestruction: 70,
+        warEndTime: null,
+        resultLabel: "LOSE",
+      },
+      expectedWarEndFwaPoints: 502,
+    });
+    await runProcessSubscriptionCase({
+      subOverrides: { matchType: "BL", warStartFwaPoints: 500, teamSize: 50 },
+      finalResult: {
+        clanStars: 90,
+        opponentStars: 100,
+        clanDestruction: 59.99,
         opponentDestruction: 70,
         warEndTime: null,
         resultLabel: "LOSE",
@@ -1126,7 +1138,7 @@ describe("War-end expected points persistence via processSubscription", () => {
         warEndTime: null,
         resultLabel: "LOSE",
       },
-      expectedWarEndFwaPoints: 501,
+      expectedWarEndFwaPoints: 502,
     });
   });
 

@@ -14,6 +14,10 @@ const prismaMock = vi.hoisted(() => ({
   },
 }));
 
+// Allocation itself is covered on PostgreSQL; here the queued query result stands for the war's ID.
+const reserveWarIdMock = vi.hoisted(() => vi.fn());
+vi.mock("../src/services/war-events/warIdAllocator", () => ({ reserveWarId: reserveWarIdMock }));
+
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
@@ -55,6 +59,10 @@ function makeWarIdentity(params: {
 describe("Rocky Road war identity resolution", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    reserveWarIdMock.mockReset().mockImplementation(async () => {
+      const rows = await prismaMock.$queryRaw();
+      return Number(rows?.[0]?.warId) || null;
+    });
   });
 
   afterEach(() => {
@@ -138,6 +146,10 @@ describe("Rocky Road war identity resolution", () => {
 describe("Current-war lookup and allocation diagnostics", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    reserveWarIdMock.mockReset().mockImplementation(async () => {
+      const rows = await prismaMock.$queryRaw();
+      return Number(rows?.[0]?.warId) || null;
+    });
   });
 
   afterEach(() => {
@@ -167,28 +179,26 @@ describe("Current-war lookup and allocation diagnostics", () => {
     });
   });
 
-  it("allocates the same next war id for overlapping poll cycles that observe the same max snapshot", async () => {
-    prismaMock.currentWar.findFirst.mockResolvedValue(null);
-    prismaMock.$queryRaw.mockResolvedValue([{ warId: 1000610 }]);
+  it("asks for the reserved id of the war, not a new maximum, from overlapping poll cycles", async () => {
+    reserveWarIdMock.mockResolvedValue(1000610);
     const service = new WarEventLogService({} as any, {} as any);
+    const warStartTime = new Date("2026-07-12T15:22:26.000Z");
     const args = {
-      sub: {
-        clanTag: "#2RYGLU2UY",
-        warId: null,
-        startTime: null,
-      },
-      warStartTime: new Date("2026-07-12T15:22:26.000Z"),
+      sub: { clanTag: "#2RYGLU2UY", warId: null, startTime: null },
+      warStartTime,
       currentState: "preparation" as const,
     };
 
-    const [first, second] = await Promise.all([
+    const ids = await Promise.all([
       (service as any).ensureCurrentWarId(args),
       (service as any).ensureCurrentWarId(args),
     ]);
 
-    expect(first).toBe(1000610);
-    expect(second).toBe(1000610);
-    expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(ids).toEqual([1000610, 1000610]);
+    expect(reserveWarIdMock.mock.calls).toEqual([
+      [{ clanTag: "#2RYGLU2UY", warStartTime }],
+      [{ clanTag: "#2RYGLU2UY", warStartTime }],
+    ]);
   });
 
   it("leaves the next render with a stale or null current-war id when persistence fails after allocation", async () => {
@@ -387,6 +397,10 @@ describe("Current-war identity completion CAS", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    reserveWarIdMock.mockReset().mockImplementation(async () => {
+      const rows = await prismaMock.$queryRaw();
+      return Number(rows?.[0]?.warId) || null;
+    });
   });
 
   afterEach(() => {

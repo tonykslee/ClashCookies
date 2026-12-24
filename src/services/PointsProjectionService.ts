@@ -7,6 +7,7 @@ import {
   PointsDirectFetchGateService,
   type PointsDirectFetchCaller,
 } from "./PointsDirectFetchGateService";
+import { FwaPointsBaselineService } from "./FwaPointsBaselineService";
 
 const POINTS_BASE_URL = "https://points.fwafarm.com/clan?tag=";
 const TIEBREAK_ORDER = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -352,7 +353,8 @@ export class PointsProjectionService {
   /** Purpose: initialize service dependencies. */
   constructor(
     private readonly cocService: CoCService,
-    private readonly directFetchGate = new PointsDirectFetchGateService()
+    private readonly directFetchGate = new PointsDirectFetchGateService(),
+    private readonly baselines = new FwaPointsBaselineService()
   ) {}
 
   /** Purpose: fetch snapshot. */
@@ -487,6 +489,12 @@ export class PointsProjectionService {
     const effectiveSync =
       winnerBoxSync === null ? null : winnerBoxHasTag ? winnerBoxSync : winnerBoxSync + 1;
     const balance = extractPointBalance(html);
+    await this.baselines.recordFromPointsPage({
+      clanTag: normalizedTag,
+      balance,
+      header: matchupHeader,
+      observedAtMs: fetchedAtMs,
+    });
     await this.directFetchGate
       .recordObservedPointValue({
         clanTag: normalizedTag,
