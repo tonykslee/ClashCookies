@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed admission for exact PR validation evidence on a dev push."""
+"""Fail-closed admission of earlier exact-tree validation evidence on dev and main pushes."""
 
 from __future__ import annotations
 
@@ -9,10 +9,15 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import urllib.request
 from typing import Any
+
+try:
+    from scripts import ci_validation
+except ImportError:  # run as a script from the scripts directory
+    import ci_validation
 
 
 WORKFLOW_PATH = ".github/workflows/ci.yml"
@@ -20,6 +25,24 @@ TRUSTED_ACTOR = "tonykslee"
 EVIDENCE_PREFIX = "Record tested tree evidence "
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 EVIDENCE_RE = re.compile(r"^[0-9a-f]{64}$")
+REPOSITORY = "tonykslee/ClashCookies"
+# A promotion that changes any of these is validated in full: evidence produced
+# under one definition of the checks never satisfies another.
+POLICY_PATHS = (
+    WORKFLOW_PATH,
+    "scripts/ci_validation.py",
+    "scripts/ci_tested_tree_admission.py",
+    "scripts/ci-test-selection.cjs",
+    "scripts/verify-postgres-suites.sh",
+    "scripts/check-postgres-suite-results.cjs",
+    "vitest.config.ts",
+    "vitest.row-lock-control.config.ts",
+)
+# Matches the runtime artifact retention period's order of magnitude; older
+# evidence ran against runner images and dependencies too far from today's.
+MAX_EVIDENCE_AGE = timedelta(days=7)
+ADMISSION_STEP = "Check exact merged PR validation evidence"
+CORE_STEPS = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
 
 
 def _fail(reason: str) -> dict[str, Any]:
@@ -191,7 +214,8 @@ def admit_tested_tree(
             return _fail("PostgreSQL validation result is missing or unsuccessful")
         if integration_profile == "full" and not postgres_required:
             return _fail("full integration evidence skipped PostgreSQL scenarios")
-        return {"reuse": True, "reason": "trusted completed PR run proves exact dev tree and coverage", "runId": run["id"], "runAttempt": run["run_attempt"]}
+        return {"reuse": True, "reason": "trusted completed PR run proves exact dev tree and coverage", "runId": run["id"], "runAttempt": run["run_attempt"],
+                "postgresRan": postgres_required}
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         return _fail(f"malformed evidence: {error}")
 
@@ -261,19 +285,116 @@ def find_evidence(*, repository: str, actor: str, resulting_sha: str, resulting_
         return _fail(f"GitHub evidence unavailable: {type(error).__name__}")
 
 
+def _local_git(root: Path | None, *arguments: str) -> str:
+    return subprocess.run(["git", *arguments], cwd=root, check=True, capture_output=True, text=True, timeout=20).stdout.strip()
+
+
+def find_main_evidence(*, repository: str, actor: str, resulting_sha: str, resulting_tree: str, before_sha: str,
+                       token: str, root: Path | None = None, now: datetime | None = None) -> dict[str, Any]:
+    """Admit dev evidence for a main push only when the promoted tree is identical.
+
+    A reuse decision also says which checks the earlier evidence left out, so the
+    main run executes them: main never ends up with less coverage than a full run.
+    """
+    if repository != REPOSITORY or actor != TRUSTED_ACTOR:
+        return _fail("repository or push actor is not trusted")
+    if not all(_valid_sha(value, SHA_RE) for value in (resulting_sha, resulting_tree, before_sha)):
+        return _fail("resulting commit identity is malformed")
+    if not token:
+        return _fail("GitHub Actions read token is unavailable")
+    try:
+        parents = _local_git(root, "log", "-1", "--format=%P", resulting_sha).split()
+        if len(parents) != 2 or parents[0] != before_sha or not _valid_sha(parents[1], SHA_RE):
+            return _fail("main push is not a single promotion merge onto the previous main")
+        dev_sha = parents[1]
+        if _local_git(root, "rev-parse", f"{dev_sha}^{{tree}}") != resulting_tree:
+            return _fail("promoted main tree differs from the tested dev tree")
+        if _local_git(root, "diff", "--name-only", "--no-renames", before_sha, resulting_sha, "--", *POLICY_PATHS):
+            return _fail("this promotion changes the validation policy")
+
+        api = "https://api.github.com/repos/" + repository
+        listing = _request(f"{api}/actions/workflows/ci.yml/runs?branch=dev&event=push&head_sha={dev_sha}&per_page=100", token)
+        runs = listing["workflow_runs"]
+        if not isinstance(runs, list) or len(runs) != 1 or listing["total_count"] != 1:
+            return _fail("dev push workflow run is missing or ambiguous")
+        run = runs[0]
+        if (run.get("path") != WORKFLOW_PATH or run.get("event") != "push" or run.get("head_branch") != "dev"
+                or run.get("head_sha") != dev_sha):
+            return _fail("evidence is from another workflow, event, branch or revision")
+        if run.get("status") != "completed" or run.get("conclusion") != "success":
+            return _fail("dev push workflow run is incomplete or unsuccessful")
+        if run.get("run_attempt") != 1 or not isinstance(run.get("id"), int) or run["id"] <= 0:
+            return _fail("dev push workflow run was re-run or its identity is malformed")
+        if any(run.get(key, {}).get("login") != TRUSTED_ACTOR for key in ("actor", "triggering_actor")):
+            return _fail("workflow run actor is not trusted")
+        if any(run.get(key, {}).get("full_name") != repository for key in ("repository", "head_repository")):
+            return _fail("workflow run repository is not trusted")
+        age = (now or datetime.now(timezone.utc)) - datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+        if age > MAX_EVIDENCE_AGE:
+            return _fail("dev push evidence is stale")
+
+        payload = _request(f"{api}/actions/runs/{run['id']}/attempts/1/jobs?per_page=100", token)
+        jobs = payload["jobs"]
+        if not isinstance(jobs, list) or payload["total_count"] != len(jobs):
+            return _fail("attempt job metadata is malformed or incomplete")
+        by_name = {job["name"]: job for job in jobs}
+        if len(jobs) != 2 or set(by_name) != {"checks", "Real Docker lifecycle"}:
+            return _fail("required jobs are missing or unexpected")
+        for job in jobs:
+            if job.get("run_id") != run["id"] or job.get("run_attempt") != 1 or job.get("head_sha") != dev_sha:
+                return _fail("job result is from another run, attempt or revision")
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
+                return _fail("a required job did not succeed")
+        if _steps(by_name["Real Docker lifecycle"]).get("Run production wrapper lifecycle tests") != "success":
+            return _fail("Docker lifecycle tests did not succeed")
+
+        steps = _steps(by_name["checks"])
+        core = {steps.get(name) for name in CORE_STEPS}
+        if core == {"success"}:
+            postgres = steps.get("Run PostgreSQL scenarios")
+            if postgres not in {"success", "skipped"}:
+                return _fail("PostgreSQL validation result is missing or unsuccessful")
+            # The dev push Test step is the one main runs, readiness suite included.
+            run_postgres, run_readiness = postgres != "success", False
+        elif core == {"skipped"}:
+            if steps.get(ADMISSION_STEP) != "success":
+                return _fail("skipped dev checks lack a successful evidence admission")
+            profile, evidence_sha = ci_validation.dev_validation_inputs(root or Path.cwd(), before_sha, dev_sha)
+            earlier = find_evidence(repository=repository, actor=TRUSTED_ACTOR, resulting_sha=dev_sha,
+                                    resulting_tree=resulting_tree, evidence_sha=evidence_sha,
+                                    integration_profile=profile, token=token)
+            if earlier.get("reuse") is not True:
+                return _fail(f"pull request evidence was rejected: {earlier.get('reason')}")
+            run_postgres = earlier.get("postgresRan") is not True
+            run_readiness = profile != ci_validation.FULL_INTEGRATION_PROFILE
+        else:
+            return _fail("dev checks are partial, failed or missing")
+        return {"reuse": True, "reason": "completed dev evidence proves the identical promoted tree",
+                "devRunId": run["id"], "runPostgres": run_postgres, "runReadiness": run_readiness}
+    except Exception as error:  # any unreadable evidence requires the full checks
+        return _fail(f"promotion evidence unavailable: {type(error).__name__}")
+
+
 def main() -> int:
-    """Run the fail-closed dev-push admission check and print its decision."""
+    """Run the fail-closed push admission check and print its decision."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--actor", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--tree", required=True)
-    parser.add_argument("--evidence-sha", required=True)
-    parser.add_argument("--integration-profile", required=True)
+    parser.add_argument("--evidence-sha", default="")
+    parser.add_argument("--integration-profile", default="")
+    parser.add_argument("--ref-name", default="dev", choices=("dev", "main"))
+    parser.add_argument("--before", default="")
     args = parser.parse_args()
-    result = find_evidence(repository=args.repository, actor=args.actor, resulting_sha=args.sha, resulting_tree=args.tree,
-                           evidence_sha=args.evidence_sha, integration_profile=args.integration_profile,
-                           token=os.environ.get("GITHUB_TOKEN", ""))
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if args.ref_name == "main":
+        result = find_main_evidence(repository=args.repository, actor=args.actor, resulting_sha=args.sha,
+                                    resulting_tree=args.tree, before_sha=args.before, token=token)
+    else:
+        result = find_evidence(repository=args.repository, actor=args.actor, resulting_sha=args.sha,
+                               resulting_tree=args.tree, evidence_sha=args.evidence_sha,
+                               integration_profile=args.integration_profile, token=token)
     print(json.dumps(result, sort_keys=True))
     return 0
 

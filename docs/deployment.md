@@ -29,6 +29,13 @@ preparing the candidate, starting a backup, or dispatching activation. Use the
 owner-operated manual release path for database migrations; the receiver's
 routine authorization key cannot activate them.
 
+A `dev` → `main` promotion pull request that carries such a change is labelled
+`manual-release-required` by the `Migration Release Flag` workflow, which
+compares it with the revision of the last successful `Deploy Production` run.
+The label is routing only: it does not show that a migration is safe to
+activate, and its absence does not show that an automatic release will succeed.
+The launcher's comparison with the running incumbent remains authoritative.
+
 - the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
   run refuses instead of releasing newer code;
 - the signing key is the receiver's routine key (policy version 2);
@@ -121,6 +128,18 @@ these same probe helpers and emits per-attempt phase, elapsed time, and
 sanitized result; it marks recovered transient failures separately from
 exhaustion.
 
+A release that stops with an error prints one
+`[deploy-prod] failure reason_code=... incumbent=... receiver_mutation=...` line
+(also an annotation in GitHub Actions) before the `blocked:` message.
+`incumbent=stopped` means the receiver journal durably recorded the stop and no
+verified restore. `healthy` means the incumbent passed the read-only identity,
+singleton and health inspection at that moment. Anything else is `unknown`,
+including an unreadable receiver, a restore in progress, a dispatched activation
+that may still run, or a marker held by another release. `unknown` is not
+evidence that production is up. The line carries fixed codes only and the
+operation ID; the same result is retained as `failure-report.json` in the
+operation workspace. A declined confirmation or an interrupted run prints no line.
+
 Manual and automatic releases both create `.release-in-flight` under
 `receiver.activation_request_root` before the first receiver change and remove
 it only after verified success or a stop that changed nothing. While it exists,
@@ -182,7 +201,7 @@ candidate verifier requires exact, canonical allowlist bytes:
 2. The producer and signer revisions must be that exact promoted main SHA; the
    owner's promotion review covers the workflow files at that revision.
 3. The launcher rejects malformed, stale, conflicting, or noncanonical local
-   bytes before receiver contact. After the release confirmation, a missing
+   bytes before any receiver change. After the release confirmation, a missing
    exact revision is appended to both local and
    receiver allowlists only through the existing protected custody boundaries.
    The append is exact, preserves every historical entry, is re-read and
@@ -273,7 +292,16 @@ is that decision for ordinary releases when the owner enables it.
 
 - Exact-main Standard CI and the candidate workflow are polled every 30 seconds
   for at most 60 minutes. A failed or ambiguous run, a timeout, or three
-  consecutive unanswered GitHub reads stops before receiver contact.
+  consecutive unanswered GitHub reads stops before any receiver change.
+- While that wait and candidate verification run, the launcher reads the
+  receiver over SSH: incumbent health and drift, pending migration names, and,
+  for an automatic release, the host admission-only policy. These reads change nothing and refuse
+  nothing. A problem is printed to stderr as `early warning (...)`, and the
+  gate that owns it reads again and decides. An automatic release reuses a
+  successful early incumbent read no older than 120 seconds, and in every case
+  reads it again under the release marker,
+  stopping if it changed. A manual release always reads it again before the
+  confirmation. The `earlyPreflight` timing overlaps the CI wait.
 - `origin/main` must stay the selected SHA, the two selected exact-`main` runs
   must still be the single successful run and attempt, and `main` must be a
   merge commit whose promoted parent is a `dev` revision.
@@ -597,7 +625,7 @@ Artifacts, attestation bundles and candidate evidence are retained for 14 days a
 
 ### Development follow-up and validation boundary
 
-PR runs for the same workflow cancel only when superseded by a newer commit on that PR; each `dev` or `main` push has its own non-canceling concurrency key. `dev` and `main` pushes remain independent evidence. A `dev` push builds and attests its own non-production runtime artifact and runs the lifecycle, SSH and coordinator groups whenever the cumulative difference from `main` contains a high-risk or unknown change; when it holds only ordinary application and documentation changes, those groups are skipped. No PR artifact or runtime evidence is reused. After a reviewed green PR merge and independently verified tested-tree equivalence, the owner may begin the next feature immediately. A same-repository `dev` → `main` promotion pull request whose merge tree equals the `dev` head tree skips application CI. Promotion does not wait for `dev` push runs when the release's feature PRs meet the review, green-validation and tested-tree conditions in the [workflow details](ai-development-details.md); pending runs are not passed runs. Any unresolved dev, main, candidate, or deployment validation failure remains a release blocker until the check itself is proven or the existing manual path disposition is recorded. Main validation remains fresh and event-dependent checks are never treated as interchangeable. The classifier rules are in the [workflow details](ai-development-details.md).
+PR runs for the same workflow cancel only when superseded by a newer commit on that PR; each `dev` or `main` push has its own non-canceling concurrency key. `dev` and `main` pushes remain independent evidence. A `dev` push builds and attests its own non-production runtime artifact and runs the lifecycle, SSH and coordinator groups whenever the cumulative difference from `main` contains a high-risk or unknown change; when it holds only ordinary application and documentation changes, those groups are skipped. No PR artifact or runtime evidence is reused. After a reviewed green PR merge and independently verified tested-tree equivalence, the owner may begin the next feature immediately. A same-repository `dev` → `main` promotion pull request whose merge tree equals the `dev` head tree skips application CI. Promotion does not wait for `dev` push runs when the release's feature PRs meet the review, green-validation and tested-tree conditions in the [workflow details](ai-development-details.md); pending runs are not passed runs. Any unresolved dev, main, candidate, or deployment validation failure remains a release blocker until the check itself is proven or the existing manual path disposition is recorded. Main validation remains fresh except for the identical-tree `Lint`, `Test` and `Build` reuse described below, and event-dependent checks are never treated as interchangeable. The classifier rules are in the [workflow details](ai-development-details.md).
 
 ### FB-028B-3a production-candidate producer boundary
 
@@ -609,7 +637,7 @@ After byte-verified exact selection, the workflow emits a bounded candidate evid
 
 The candidate producer does not deploy. The existing `deploy-prod.yml` is now an explicit main-only `workflow_dispatch` orchestration boundary. Before invocation, an independently authorized consumer must select and verify this exact candidate and the exact successful main Standard CI run, deliver and prepare it through the existing receiver, and create the receiver-owned request binding the main SHA, exact producer run/attempt, Standard CI run/attempt, artifact and preparation digests, retained verification context, signed delivery/activation records, operation/retry identity and incumbent generation. The dispatch preflight verifies the installed wrapper, immutable adapter and preflight helper against exact reviewed hashes before execution. No public workflow input can carry a path, command, credential, private key, signed file or authorization. No genuine production delivery, promotion, activation or deployment is claimed by local validation; Docker/Linux/GitHub-native evidence remains an exact-head CI requirement.
 
-Main pushes, including docs-only main pushes, continue to execute the complete Standard CI and production-candidate contract. No development PR artifact or reused dev evidence is relabeled as a production candidate, and promotion/deployment serialization and receiver validation remain unchanged.
+Main pushes, including docs-only main pushes, continue to run the Standard CI jobs and the full production-candidate contract. A promotion whose tree is identical to the tested `dev` head may skip only `Lint`, `Test` and `Build`, under the [tested-tree evidence contract](diagnostics/ci-tested-tree-evidence-reuse.md#main-push-reuse-2026-12-24); everything else falls back to full CI. No development PR artifact is relabeled as a production candidate: the main artifact build, attestation and validation still run, and promotion/deployment serialization is unchanged. Release admission in `runtime_artifact_provenance.py` accepts the reuse shape, so the **receiver modules must be reinstalled once** from the approved `main` revision that carries this change before the next release; the parity check refuses a release until then.
 
 ### FB-028B-3b independently authorized candidate delivery boundary
 
