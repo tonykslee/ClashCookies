@@ -93,6 +93,19 @@ STANDARD_CI_REQUIRED_JOBS = {
         "Run production wrapper lifecycle tests",
     },
 }
+# A main push may skip Lint, Test and Build only in this exact shape: the CI
+# workflow admitted completed dev evidence for the identical tree and recorded
+# the marker step. Any other skipped or mixed result is refused.
+STANDARD_CI_REUSE_MARKER = "Reuse exact dev tree validation"
+STANDARD_CI_REUSE_CHECKS_STEPS = {
+    "Checkout code": "success",
+    "Classify changed files": "success",
+    "Check exact merged PR validation evidence": "success",
+    STANDARD_CI_REUSE_MARKER: "success",
+    "Lint": "skipped",
+    "Test": "skipped",
+    "Build": "skipped",
+}
 CANDIDATE_EVIDENCE_CONTRACT = "clashcookies.production-candidate-evidence"
 CANDIDATE_EVIDENCE_VERSION = 1
 CANDIDATE_EVIDENCE_AUTHORIZATION_CONTEXT = "production-candidate-selection-only"
@@ -2128,6 +2141,13 @@ def _validate_job_chronology(job: dict[str, Any], run_metadata: dict[str, Any]) 
     return completed
 
 
+def _standard_ci_step_contract(job_name: str, marker_conclusion: Any) -> dict[str, str]:
+    """Exact required step conclusions for one Standard CI job."""
+    if job_name == "checks" and marker_conclusion == "success":
+        return STANDARD_CI_REUSE_CHECKS_STEPS
+    return {step_name: "success" for step_name in STANDARD_CI_REQUIRED_JOBS[job_name]}
+
+
 def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run_metadata: dict[str, Any], jobs: list[dict[str, Any]], *, now: datetime | None = None) -> dict[str, Any]:
     """Independently prove the exact successful main Standard CI attempt."""
     require_sha(source_sha, "standard CI source SHA")
@@ -2166,10 +2186,11 @@ def validate_standard_ci_run(source_sha: str, run_id: int, run_attempt: int, run
             step_name = require_string(step.get("name"), "standard CI job.step.name")
             require(step_name not in step_by_name, f"standard CI job step is duplicated: {name}/{step_name}")
             step_by_name[step_name] = step
-        for step_name in STANDARD_CI_REQUIRED_JOBS[name]:
+        contract = _standard_ci_step_contract(name, step_by_name.get(STANDARD_CI_REUSE_MARKER, {}).get("conclusion"))
+        for step_name, conclusion in contract.items():
             step = step_by_name.get(step_name)
-            require(step is not None and step.get("status") == "completed" and step.get("conclusion") == "success", f"standard CI mandatory step did not succeed: {name}/{step_name}")
-        summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": "success"} for step_name in sorted(STANDARD_CI_REQUIRED_JOBS[name])]})
+            require(step is not None and step.get("status") == "completed" and step.get("conclusion") == conclusion, f"standard CI mandatory step did not succeed: {name}/{step_name}")
+        summaries.append({"id": job["id"], "runId": run_id, "runAttempt": run_attempt, "headSha": source_sha, "name": name, "status": "completed", "conclusion": "success", "startedAt": job["started_at"], "completedAt": job["completed_at"], "steps": [{"name": step_name, "status": "completed", "conclusion": contract[step_name]} for step_name in sorted(contract)]})
     require(seen == set(STANDARD_CI_REQUIRED_JOBS), "standard CI job set is incomplete")
     return {"workflow": STANDARD_CI_WORKFLOW, "runId": run_id, "runAttempt": run_attempt, "sourceSha": source_sha, "status": "completed", "conclusion": "success", "createdAt": run_metadata["created_at"], "startedAt": run_metadata["run_started_at"], "updatedAt": run_metadata["updated_at"], "jobs": sorted(summaries, key=lambda item: item["name"])}
 
@@ -2287,9 +2308,11 @@ def _validate_standard_ci_context(value: Any, identity: TrustedReleaseIdentity) 
         _parse_timestamp(job["startedAt"], "context.standardCi.job.startedAt")
         _parse_timestamp(job["completedAt"], "context.standardCi.job.completedAt")
         steps = job["steps"]
-        require(isinstance(steps, list) and {step.get("name") for step in steps if isinstance(step, dict)} == STANDARD_CI_REQUIRED_JOBS[job["name"]], "candidate verification context Standard CI mandatory steps are incomplete")
-        for step in steps:
-            require(isinstance(step, dict) and set(step) == {"name", "status", "conclusion"} and step["name"] in STANDARD_CI_REQUIRED_JOBS[job["name"]] and step["status"] == "completed" and step["conclusion"] == "success", "candidate verification context Standard CI step is contradictory")
+        require(isinstance(steps, list) and all(isinstance(step, dict) and set(step) == {"name", "status", "conclusion"} and isinstance(step["name"], str) for step in steps), "candidate verification context Standard CI step is contradictory")
+        conclusions = {step["name"]: step["conclusion"] for step in steps}
+        contract = _standard_ci_step_contract(job["name"], conclusions.get(STANDARD_CI_REUSE_MARKER))
+        require(len(conclusions) == len(steps) and set(conclusions) == set(contract), "candidate verification context Standard CI mandatory steps are incomplete")
+        require(all(step["status"] == "completed" and step["conclusion"] == contract[step["name"]] for step in steps), "candidate verification context Standard CI step is contradictory")
     require(names == set(STANDARD_CI_REQUIRED_JOBS), "candidate verification context Standard CI job set is incomplete")
 
 
