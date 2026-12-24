@@ -84,6 +84,11 @@ import {
 } from "../services/RosterWeightService";
 import { showRosterMutationApplyingState } from "../services/RosterInteractionStateService";
 import { syncRosterRoleAssignments } from "../services/RosterRoleSyncService";
+import { refreshSeasonIndexForRoster } from "../services/CwlSeasonIndex";
+import {
+  postRosterSignupMessage,
+  syncRosterRolesForRoster,
+} from "../services/RosterPostingService";
 import { rosterExportService } from "../services/RosterExportService";
 
 export {
@@ -776,12 +781,6 @@ function resolveRosterNameOption(interaction: ChatInputCommandInteraction): {
   };
 }
 
-async function syncRosterRolesForRoster(client: Client, rosterId: string): Promise<void> {
-  await syncRosterRoleAssignments(client, rosterId).catch((error) => {
-    console.error(`[roster] role_sync_failed rosterId=${rosterId} error=${formatError(error)}`);
-  });
-}
-
 async function runRosterMutationSideEffectTask(input: {
   flow: "add_user" | "remove_user" | "change_group" | "change_roster";
   sessionId: string;
@@ -870,6 +869,7 @@ async function refreshExistingRosterPost(
   cocService?: CoCService | null,
 ): Promise<boolean> {
   const rosterView = await rosterService.getRosterView(rosterId);
+  if (rosterView) void refreshSeasonIndexForRoster(interaction.client, rosterView.roster);
   if (!rosterView?.roster.postedChannelId || !rosterView.roster.postedMessageId) {
     return false;
   }
@@ -924,66 +924,6 @@ async function refreshExistingRosterPost(
   });
   await syncRosterRolesForRoster(interaction.client, rosterId);
   return true;
-}
-
-async function postRosterSignupMessage(
-  interaction: ChatInputCommandInteraction,
-  rosterId: string,
-  cocService?: CoCService | null,
-): Promise<
-  | { outcome: "posted"; postedMessageUrl: string | null }
-  | { outcome: "refreshed"; postedMessageUrl: string | null }
-  | { outcome: "no_payload"; postedMessageUrl: string | null }
-  | { outcome: "no_channel"; postedMessageUrl: string | null }
-  | { outcome: "failed"; postedMessageUrl: string | null }
-> {
-  const rosterView = await rosterService.getRosterView(rosterId);
-  if (!rosterView) {
-    return { outcome: "failed", postedMessageUrl: null };
-  }
-
-  const payload = await rosterService.buildRosterSignupPayload(rosterId, cocService ?? null, {
-    discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-    emojiClient: interaction.client,
-  });
-  if (!payload) {
-    return { outcome: "no_payload", postedMessageUrl: rosterView.roster.postedMessageUrl ?? null };
-  }
-
-  if (rosterView.roster.postedChannelId && rosterView.roster.postedMessageId) {
-    const refreshed = await refreshExistingRosterPost(interaction, rosterId, cocService);
-    if (refreshed) {
-      return { outcome: "refreshed", postedMessageUrl: rosterView.roster.postedMessageUrl ?? null };
-    }
-  }
-
-  const channel = interaction.channel;
-  if (!channel?.isTextBased() || !("send" in channel)) {
-    return { outcome: "no_channel", postedMessageUrl: rosterView.roster.postedMessageUrl ?? null };
-  }
-
-  const postedMessage = await channel
-    .send({
-      embeds: [payload.embed],
-      components: payload.components,
-    })
-    .catch((err) => {
-      console.error(`[roster] post_failed error=${formatError(err)}`);
-      return null;
-    });
-  if (!postedMessage) {
-    return { outcome: "failed", postedMessageUrl: rosterView.roster.postedMessageUrl ?? null };
-  }
-
-  await rosterService.recordRosterPostedMessage({
-    rosterId,
-    channelId: postedMessage.channelId,
-    messageId: postedMessage.id,
-    messageUrl: postedMessage.url,
-    postedByDiscordUserId: interaction.user.id,
-  });
-  await syncRosterRolesForRoster(interaction.client, rosterId);
-  return { outcome: "posted", postedMessageUrl: postedMessage.url };
 }
 
 async function deletePostedRosterMessage(
@@ -1481,6 +1421,7 @@ export async function handleRosterPostRefreshButtonInteraction(
     embeds: [payload.embed],
     components: payload.components,
   });
+  void refreshSeasonIndexForRoster(interaction.client, parsed.rosterId);
 }
 
 export async function handleRosterPostSettingsButtonInteraction(
@@ -3977,7 +3918,15 @@ async function handleRosterPostSubcommand(
     return;
   }
 
-  const result = await postRosterSignupMessage(interaction, roster.id, cocService);
+  const result = await postRosterSignupMessage({
+    client: interaction.client,
+    rosterId: roster.id,
+    channel: interaction.channel,
+    postedByDiscordUserId: interaction.user.id,
+    cocService,
+    discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
+    refreshExistingPost: () => refreshExistingRosterPost(interaction, roster.id, cocService),
+  });
   if (result.outcome === "no_channel") {
     await interaction.editReply("This command can only post to a text channel.");
     return;
@@ -4773,6 +4722,7 @@ async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInterac
     return;
   }
 
+  void refreshSeasonIndexForRoster(interaction.client, deleted.roster);
   await interaction.editReply(
     deleted.roster.postedMessageId
       ? `Deleted roster ${deleted.roster.title} after removing its posted Discord message and persisted signup data.`
