@@ -39,16 +39,29 @@ docker exec clashcookies-app node dist/scripts/duskTransfer.js release --step pa
 | The release with the `TransferPreference` and `TransferSwap` migrations is deployed under the usual backup gates | No tables, no feature |
 | Active production runtime (`POLLING_MODE=active`) | Mirror refuses swaps; payout also needs the production runtime |
 | Composition reference is `enabled` and eligible (`/compo advice` gives advice) | No offers without it |
+| Every clan in the CWL registry for the sync's month has a recorded CWL event | Otherwise every sync in that month has unknown CWL timing and cannot verify a swap or close the 14-day bonus |
 | Both clans are tracked, list exactly 50, every weight known without PlayerCurrent or WAR fallback | "Clans not ready for scoring" |
 | Both clan feeds are fresh | A stale feed is never used as proof |
 | Both accounts are verified with `/link verify`, not leader, co-leader, rep or filler accounts, no pending Home transfer | Not eligible |
-| Two ordinary syncs in the last 7 days found each account in its clan | A swap cannot be proposed before that |
+| The two latest sync captures of the last 7 days both found each account in its clan | A swap cannot be proposed before that |
 | A swap of the two accounts actually improves a clan and lowers neither | No offer. Press `Find offers` before recruiting volunteers |
 | Both members can receive the bot's direct message, or are told by hand | The notice is best effort |
 
 ## Configuration
 
-Set for the production process, then restart. `<start>` is an ISO time; swaps accepted before it are never paid.
+These settings live in the private production runtime file and are applied **only by activating a new release**. A
+restart does not apply them: a committed-runtime restart refuses an edited file and marks the restart
+`recovery-required`, and the launcher does not re-run a SHA that is already released.
+
+1. Decide all three values first. Changing one later needs another release.
+2. Promote a new `dev` to `main` revision. It carries everything else merged to `dev`.
+3. Before starting `scripts\deploy-prod.cmd`, edit the runtime file and keep a private recovery copy, as in
+   [How runtime configuration changes](dusk-api-https-ingress.md#how-runtime-configuration-changes-verified-and-its-limit)
+   and steps 2 to 4 of that runbook's [Activation](dusk-api-https-ingress.md#activation) (the file handling only, not
+   its API settings). Do not touch the file at any other time.
+
+`<start>` is an ISO time with a zone. Set it no earlier than the release: swaps accepted before it are never paid,
+and a start in the past would pay earlier accepted swaps.
 
 ```text
 DUSK_TRANSFER_GUILD_CLANS=<guildId>=#CLAN1,#CLAN2
@@ -75,10 +88,20 @@ Verification and payout run in the scheduled sync cycle, so they follow a sync b
 
 ## Stopping
 
-Removing the server from `DUSK_TRANSFER_ACCEPT_GUILDS` stops proposals, verification **and payout of already verified
-swaps**, and resumes return-home reminders for accounts in an accepted swap. Nothing is reversed: a Home already moved
-stays moved, and paid Duskits are corrected only by an admin adjustment. To stop only Duskits, remove
-`DUSK_TRANSFER_PAYOUT_GUILDS`.
+**There is no immediate off switch for transfers or payouts.** Removing the server from
+`DUSK_TRANSFER_ACCEPT_GUILDS` stops proposals, verification **and payout of already verified swaps**, and resumes
+return-home reminders for accounts in an accepted swap. To stop only Duskits, remove `DUSK_TRANSFER_PAYOUT_GUILDS`.
+Either change takes effect only with a new release, as under [Configuration](#configuration).
+
+Without a release:
+
+- Either member can withdraw an open proposal from `/dusk`.
+- `nativeHeatMapReference.js advice-activation --state disabled --confirm` stops new offers and acceptances at once,
+  but it also turns off `/compo` advice, place and fill for the whole alliance, and accepted swaps are still verified
+  and paid.
+
+Nothing is reversed: a Home already moved stays moved. Paid Duskits are corrected only by `/dusk-admin adjust`, which
+needs `DUSK_WALLET_MUTATIONS_ENABLED=true` in the same runtime file.
 
 ## Decisions needed
 
