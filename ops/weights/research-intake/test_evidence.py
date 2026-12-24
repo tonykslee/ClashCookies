@@ -15,6 +15,7 @@ from evidence import EvidenceError, EvidenceStore, sanitize_image
 
 RECEIPT = "A" * 32
 SECRET = b"synthetic-evidence-dedupe-secret-32-bytes"
+DELETE_TOKEN = "D" * 32
 NOW = datetime(2026, 12, 24, 20, 0, tzinfo=timezone.utc)
 
 
@@ -62,8 +63,13 @@ class EvidenceTests(unittest.TestCase):
             self.root / "private" / "evidence.sqlite3",
             self.objects,
             dedupe_secret=SECRET,
+            receipt_verifier=lambda receipt_id, token: bool(len(receipt_id) == 32 and token == DELETE_TOKEN),
+            measurement_lookup=lambda _receipt_id: 177000,
             web_roots=(self.web,),
         )
+
+    def submit(self, receipt_id, raw, now=NOW, delete_token=DELETE_TOKEN):
+        return self.store.submit(receipt_id, raw, delete_token=delete_token, now=now)
 
     def tearDown(self):
         """Remove temporary database and generated image objects."""
@@ -101,9 +107,9 @@ class EvidenceTests(unittest.TestCase):
                     self.assertNotIn("Comment", image.info)
 
     def test_store_is_private_deduplicated_and_pending_until_staff_accepts(self):
-        evidence_id = self.store.submit(RECEIPT, image_bytes(), now=NOW)
+        evidence_id = self.submit(RECEIPT, image_bytes(), now=NOW)
         with self.assertRaisesRegex(EvidenceError, "already submitted"):
-            self.store.submit("B" * 32, image_bytes(), now=NOW)
+            self.submit("B" * 32, image_bytes(), now=NOW)
         pending = self.store.pending()
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["evidenceId"], evidence_id)
@@ -113,7 +119,7 @@ class EvidenceTests(unittest.TestCase):
         file_path = next(self.objects.iterdir())
         self.assertEqual(file_path.stat().st_mode & 0o777, 0o600)
         self.assertTrue(self.store._row(evidence_id)["status"], "evidence is explicitly pending review")
-        self.store.review(evidence_id, accept=True, reason="visible_weight_and_context", now=NOW)
+        self.store.review(evidence_id, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
         with self.assertRaisesRegex(EvidenceError, "Pending screenshot was not found"):
             self.store.read_pending(evidence_id)
         with sqlite3.connect(self.root / "private" / "evidence.sqlite3") as db:
@@ -121,25 +127,51 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(status, "ACCEPTED")
         self.assertEqual(expires_at, "2027-03-24T20:00:00Z")
 
+    def test_receipt_delete_token_is_required_and_staff_weight_must_match_research_sample(self):
+        with self.assertRaisesRegex(EvidenceError, "matching delete token"):
+            self.submit(RECEIPT, image_bytes(), delete_token="X" * 32)
+        evidence_id = self.submit(RECEIPT, image_bytes("JPEG"))
+        with self.assertRaisesRegex(EvidenceError, "does not match"):
+            self.store.review(evidence_id, accept=True, reason="visible_weight_and_context", observed_weight=177001, now=NOW)
+        self.assertEqual(self.store._row(evidence_id)["status"], "PENDING_REVIEW")
+        self.store.review(evidence_id, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
+        self.assertEqual(self.store._row(evidence_id)["status"], "ACCEPTED")
+
+    def test_receipt_withdrawal_requires_matching_delete_token_and_removes_all_bound_evidence(self):
+        pending = self.submit(RECEIPT, image_bytes(), now=NOW)
+        accepted = self.submit(RECEIPT, image_bytes("JPEG"), now=NOW)
+        self.store.review(accepted, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
+        foreign = self.submit("B" * 32, image_bytes("WEBP"), now=NOW)
+        pending_path = self.objects / self.store._row(pending)["object_key"]
+        accepted_path = self.objects / self.store._row(accepted)["object_key"]
+        foreign_path = self.objects / self.store._row(foreign)["object_key"]
+        with self.assertRaisesRegex(EvidenceError, "matching delete token"):
+            self.store.withdraw_for_receipt(RECEIPT, "X" * 32)
+        self.assertEqual(self.store.withdraw_for_receipt(RECEIPT, DELETE_TOKEN), 2)
+        self.assertFalse(pending_path.exists())
+        self.assertFalse(accepted_path.exists())
+        self.assertEqual(self.store._row(pending)["status"], "WITHDRAWN")
+        self.assertTrue(foreign_path.exists(), "other receipts' evidence must remain untouched")
+
     def test_rejection_and_withdrawal_delete_private_bytes_immediately(self):
-        rejected = self.store.submit(RECEIPT, image_bytes(), now=NOW)
+        rejected = self.submit(RECEIPT, image_bytes(), now=NOW)
         rejected_path = next(self.objects.iterdir())
         with self.assertRaisesRegex(EvidenceError, "outcome and review reason"):
             self.store.review(rejected, accept=True, reason="wrong_context", now=NOW)
         self.store.review(rejected, accept=False, reason="wrong_context", now=NOW)
         self.assertFalse(rejected_path.exists())
         self.assertEqual(self.store._row(rejected)["status"], "REJECTED")
-        accepted = self.store.submit("C" * 32, image_bytes("JPEG"), now=NOW)
-        self.store.review(accepted, accept=True, reason="visible_weight_and_context", now=NOW)
+        accepted = self.submit("C" * 32, image_bytes("JPEG"), now=NOW)
+        self.store.review(accepted, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
         accepted_path = next(self.objects.iterdir())
         self.store.withdraw(accepted, now=NOW)
         self.assertFalse(accepted_path.exists())
         self.assertEqual(self.store._row(accepted)["status"], "WITHDRAWN")
 
     def test_pending_and_accepted_retention_expire_and_remove_objects(self):
-        pending = self.store.submit(RECEIPT, image_bytes(), now=NOW)
-        accepted = self.store.submit("D" * 32, image_bytes("WEBP"), now=NOW)
-        self.store.review(accepted, accept=True, reason="visible_weight_and_context", now=NOW)
+        pending = self.submit(RECEIPT, image_bytes(), now=NOW)
+        accepted = self.submit("D" * 32, image_bytes("WEBP"), now=NOW)
+        self.store.review(accepted, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
         self.assertEqual(self.store.purge_expired(NOW + timedelta(days=8)), 1)
         self.assertEqual(self.store._row(pending)["status"], "EXPIRED")
         self.assertEqual(self.store._row(accepted)["status"], "ACCEPTED")
@@ -167,7 +199,7 @@ class EvidenceTests(unittest.TestCase):
             reached_publish.set()
             self.assertTrue(allow_submit.wait(timeout=3))
         self.store._write_private_object = pause_after_durable_file
-        submitter = threading.Thread(target=lambda: submitted.append(self.store.submit(RECEIPT, image_bytes(), now=NOW)))
+        submitter = threading.Thread(target=lambda: submitted.append(self.submit(RECEIPT, image_bytes(), now=NOW)))
         submitter.start()
         self.assertTrue(reached_publish.wait(timeout=3))
         purged = []
@@ -187,18 +219,18 @@ class EvidenceTests(unittest.TestCase):
         import evidence
 
         with patch.object(evidence, "MAX_ACTIVE_EVIDENCE_RECORDS", 1):
-            self.store.submit(RECEIPT, image_bytes(), now=NOW)
+            self.submit(RECEIPT, image_bytes(), now=NOW)
             with self.assertRaisesRegex(EvidenceError, "capacity"):
-                self.store.submit("B" * 32, image_bytes("JPEG"), now=NOW)
+                self.submit("B" * 32, image_bytes("JPEG"), now=NOW)
 
         clean, _, _, _ = sanitize_image(image_bytes("JPEG"))
         with patch.object(evidence, "MAX_ACTIVE_EVIDENCE_BYTES", len(clean) - 1):
             with self.assertRaisesRegex(EvidenceError, "capacity"):
-                self.store.submit("C" * 32, image_bytes("JPEG"), now=NOW)
+                self.submit("C" * 32, image_bytes("JPEG"), now=NOW)
             self.assertEqual(len(list(self.objects.iterdir())), 1, "capacity rejection must not publish an additional object")
 
     def test_rejection_reports_failure_until_crash_safe_cleanup_retry_finishes(self):
-        evidence_id = self.store.submit(RECEIPT, image_bytes(), now=NOW)
+        evidence_id = self.submit(RECEIPT, image_bytes(), now=NOW)
         object_path = next(self.objects.iterdir())
         real_unlink = Path.unlink
         def fail_once(path, *args, **kwargs):
@@ -215,26 +247,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(self.store._row(evidence_id)["status"], "REJECTED")
 
     def test_expired_or_missing_objects_cannot_be_read_or_accepted(self):
-        expired = self.store.submit(RECEIPT, image_bytes(), now=NOW)
+        expired = self.submit(RECEIPT, image_bytes(), now=NOW)
         with sqlite3.connect(self.root / "private" / "evidence.sqlite3") as db:
             db.execute("UPDATE evidence SET expires_at = ? WHERE evidence_id = ?", ((NOW - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"), expired))
         with self.assertRaisesRegex(EvidenceError, "expired"):
             self.store.read_pending(expired)
         with self.assertRaisesRegex(EvidenceError, "expired"):
-            self.store.review(expired, accept=True, reason="visible_weight_and_context", now=NOW)
+            self.store.review(expired, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
         self.assertEqual(self.store._row(expired)["status"], "EXPIRED")
 
-        missing = self.store.submit("B" * 32, image_bytes("JPEG"), now=NOW)
+        missing = self.submit("B" * 32, image_bytes("JPEG"), now=NOW)
         missing_row = self.store._row(missing)
         (self.objects / missing_row["object_key"]).unlink()
         with self.assertRaisesRegex(EvidenceError, "unavailable"):
             self.store.read_pending(missing)
         with self.assertRaisesRegex(EvidenceError, "unavailable"):
-            self.store.review(missing, accept=True, reason="visible_weight_and_context", now=NOW)
+            self.store.review(missing, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=NOW)
 
     def test_invalid_receipt_bad_dimensions_and_web_root_are_rejected(self):
         with self.assertRaises(EvidenceError):
-            self.store.submit("claimed-tag-not-a-receipt", image_bytes(), now=NOW)
+            self.submit("claimed-tag-not-a-receipt", image_bytes(), now=NOW)
         oversized_dimensions = image_bytes(size=(8193, 1))
         with self.assertRaises(EvidenceError):
             sanitize_image(oversized_dimensions)

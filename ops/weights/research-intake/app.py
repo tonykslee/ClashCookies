@@ -308,6 +308,36 @@ class ResearchStore:
         finally:
             connection.close()
 
+    def verify_receipt(self, receipt_id: str, delete_token: str) -> bool:
+        """Verify the user-held delete token against one active durable receipt without returning record data."""
+        if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", receipt_id):
+            return False
+        if not isinstance(delete_token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", delete_token):
+            return False
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT delete_token_hash FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            supplied = hashlib.sha256(delete_token.encode("ascii")).hexdigest()
+            return bool(row and hmac.compare_digest(row[0], supplied))
+        finally:
+            connection.close()
+
+    def measurement_for_receipt(self, receipt_id: str) -> int | None:
+        """Return only the normalized visible measurement needed for private evidence review."""
+        if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", receipt_id):
+            return None
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT record_json, expires_at FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            if not row or row[1] <= iso(datetime.now(timezone.utc)):
+                return None
+            record = json.loads(row[0])
+            measure = record.get("measurement") if isinstance(record, dict) else None
+            visible_weight = measure.get("visibleWeight") if isinstance(measure, dict) else None
+            return visible_weight if type(visible_weight) is int and 1 <= visible_weight <= MAX_VISIBLE_WEIGHT else None
+        finally:
+            connection.close()
+
     def _ensure_ledger(self, connection: sqlite3.Connection) -> None:
         """Initialize only a genuinely empty store; fail closed if an existing ledger vanished."""
         initialized = connection.execute("SELECT value FROM intake_meta WHERE key = 'ledger_initialized'").fetchone()

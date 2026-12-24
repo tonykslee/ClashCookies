@@ -1,6 +1,6 @@
 # Private evidence review slice
 
-This module is a local storage and review primitive for screenshot-backed Weight Lab evidence. It has no HTTP route, public URL, intake callback, bot database access, identity linkage, or reward integration. It cannot yet prove that a receipt exists, bind upload/withdrawal to the receipt's delete token, or compare staff-confirmed screenshot weight with the measured research row. Those checks, a same-origin crop/redaction upload UI, and reviewed reward linkage are mandatory before public integration; none are enabled by this slice.
+This module is a local storage and review primitive for screenshot-backed Weight Lab evidence. It has no HTTP route, public URL, bot database access, identity linkage, or reward integration. The store requires an injected active-receipt verifier and delete token for upload and receipt-wide withdrawal; the CLI wires those callbacks to the separate anonymous research store. Staff acceptance requires a visible weight value and compares it to that active receipt's normalized measurement. A same-origin crop/redaction upload UI and reviewed reward linkage are still mandatory before public integration; neither is enabled by this slice.
 
 ## Image handling
 
@@ -24,7 +24,7 @@ python3 -m pip install -r requirements-evidence.txt
 WEIGHT_EVIDENCE_DEDUPE_SECRET='replace-with-a-random-secret-of-at-least-32-bytes' \
   python3 evidence.py list-pending
 WEIGHT_EVIDENCE_DEDUPE_SECRET='replace-with-the-same-secret' \
-  python3 evidence.py accept EVIDENCE_ID visible_weight_and_context
+  python3 evidence.py accept EVIDENCE_ID visible_weight_and_context --visible-weight 177000
 ```
 
 The CLI is not an HTTP authentication mechanism. Run it only as the authorized owner/operator on the isolated host after private deployment and access controls are reviewed. Its default database and object paths are under `/var/lib/weight-research-private/`, outside the static site root. `purge-expired` retries pending removals and cleans unreferenced files left by interrupted submissions. No evidence fixture in this repository is a real player screenshot.

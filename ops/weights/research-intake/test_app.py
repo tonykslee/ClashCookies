@@ -279,6 +279,18 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 0)
         self.assertEqual(self.create()[0], 400, "restored tombstones prevent replaying the deleted idempotency key")
 
+    def test_receipt_helpers_bind_delete_token_and_return_only_active_measurement(self):
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        store = self.service.store
+        self.assertTrue(store.verify_receipt(receipt["receiptId"], receipt["deleteToken"]))
+        self.assertFalse(store.verify_receipt(receipt["receiptId"], "x" * 32))
+        self.assertFalse(store.verify_receipt("B" * 32, receipt["deleteToken"]))
+        self.assertEqual(store.measurement_for_receipt(receipt["receiptId"]), 177000)
+        self.assertTrue(store.delete(receipt["receiptId"], hashlib.sha256(receipt["deleteToken"].encode("ascii")).hexdigest()))
+        self.assertFalse(store.verify_receipt(receipt["receiptId"], receipt["deleteToken"]))
+        self.assertIsNone(store.measurement_for_receipt(receipt["receiptId"]))
+
     def test_deleted_receipt_requires_the_bound_delete_token(self):
         _, _, created = self.create()
         receipt = json.loads(created)

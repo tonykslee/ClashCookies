@@ -14,7 +14,7 @@ import stat
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageFile, UnidentifiedImageError
 
@@ -92,10 +92,21 @@ def sanitize_image(raw: bytes) -> tuple[bytes, str, str, tuple[int, int]]:
 class EvidenceStore:
     """Store redacted screenshots outside web roots with staff-only state transitions."""
 
-    def __init__(self, database: Path, object_dir: Path, *, dedupe_secret: bytes, web_roots: tuple[Path, ...] = ()):
+    def __init__(
+        self,
+        database: Path,
+        object_dir: Path,
+        *,
+        dedupe_secret: bytes,
+        receipt_verifier: Callable[[str, str], bool] | None = None,
+        measurement_lookup: Callable[[str], int | None] | None = None,
+        web_roots: tuple[Path, ...] = (),
+    ):
         self.database = Path(database).resolve()
         self.object_dir = Path(object_dir).resolve()
         self.dedupe_secret = dedupe_secret
+        self.receipt_verifier = receipt_verifier
+        self.measurement_lookup = measurement_lookup
         if len(dedupe_secret) < 32:
             raise ValueError("Evidence dedupe secret must contain at least 32 bytes.")
         for web_root in web_roots:
@@ -133,10 +144,12 @@ class EvidenceStore:
         os.chmod(self.database, stat.S_IRUSR | stat.S_IWUSR)
         return connection
 
-    def submit(self, receipt_id: str, raw: bytes, now: datetime | None = None) -> str:
+    def submit(self, receipt_id: str, raw: bytes, *, delete_token: str, now: datetime | None = None) -> str:
         """Sanitize one screenshot and retain it as pending staff review."""
         if not isinstance(receipt_id, str) or not RECEIPT_RE.fullmatch(receipt_id):
             raise EvidenceError("A valid contribution receipt is required.")
+        if self.receipt_verifier is None or not self.receipt_verifier(receipt_id, delete_token):
+            raise EvidenceError("An active contribution receipt and its matching delete token are required.")
         clean, mime_type, suffix, dimensions = sanitize_image(raw)
         now = now or utc_now()
         if now.tzinfo is None:
@@ -233,7 +246,7 @@ class EvidenceStore:
             raise EvidenceError("Private screenshot object is unavailable.")
         return path.read_bytes()
 
-    def review(self, evidence_id: str, *, accept: bool, reason: str, now: datetime | None = None) -> None:
+    def review(self, evidence_id: str, *, accept: bool, reason: str, observed_weight: int | None = None, now: datetime | None = None) -> None:
         """Accept evidence or durably queue its bytes for rejection cleanup."""
         if reason not in REVIEW_REASON_CODES:
             raise EvidenceError("Choose one approved staff review reason code.")
@@ -242,20 +255,31 @@ class EvidenceStore:
         now = now or utc_now()
         if now.tzinfo is None:
             raise EvidenceError("Evidence timestamps must include a timezone.")
+        if accept:
+            if type(observed_weight) is not int or not 1 <= observed_weight <= 10_000_000:
+                raise EvidenceError("Staff must enter the visible weight they verified in the screenshot.")
+            if self.measurement_lookup is None:
+                raise EvidenceError("Research receipt measurement lookup is unavailable; evidence cannot be accepted.")
         connection = self._connect()
         delete_after_commit = False
+        expired_or_missing = False
         try:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute("SELECT object_key, status, expires_at, size_bytes FROM evidence WHERE evidence_id = ?", (evidence_id,)).fetchone()
             if not row or row[1] != "PENDING_REVIEW":
                 raise EvidenceError("Only pending evidence can be reviewed.")
             if row[2] <= iso(now) or not row[0]:
+                expired_or_missing = True
                 connection.execute(
                     "UPDATE evidence SET status = 'DELETE_PENDING', delete_final_status = 'EXPIRED', expires_at = ?, reviewed_at = ?, review_reason = 'expired' WHERE evidence_id = ?",
                     (iso(now), iso(now), evidence_id),
                 )
                 delete_after_commit = True
             elif accept:
+                receipt_id = connection.execute("SELECT receipt_id FROM evidence WHERE evidence_id = ?", (evidence_id,)).fetchone()[0]
+                expected_weight = self.measurement_lookup(receipt_id) if self.measurement_lookup else None
+                if expected_weight is None or observed_weight != expected_weight:
+                    raise EvidenceError("Screenshot weight does not match the active research measurement.")
                 object_path = self.object_dir / row[0]
                 if object_path.parent != self.object_dir or not object_path.is_file() or object_path.stat().st_size != row[3]:
                     raise EvidenceError("Private screenshot object is unavailable; evidence cannot be accepted.")
@@ -277,8 +301,8 @@ class EvidenceStore:
             connection.close()
         if delete_after_commit:
             self._finish_pending_deletion(evidence_id)
-            if accept:
-                raise EvidenceError("Pending screenshot has expired and cannot be reviewed.")
+            if accept or expired_or_missing:
+                raise EvidenceError("Pending screenshot has expired or is unavailable and cannot be reviewed.")
 
     def withdraw(self, evidence_id: str, now: datetime | None = None) -> None:
         """Withdraw evidence; return only after bytes are durably removed."""
@@ -302,6 +326,35 @@ class EvidenceStore:
         finally:
             connection.close()
         self._finish_pending_deletion(evidence_id)
+
+    def withdraw_for_receipt(self, receipt_id: str, delete_token: str) -> int:
+        """Remove every screenshot bound to one receipt only after its bearer delete token verifies."""
+        if self.receipt_verifier is None or not self.receipt_verifier(receipt_id, delete_token):
+            raise EvidenceError("An active contribution receipt and its matching delete token are required.")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT evidence_id FROM evidence WHERE receipt_id = ? AND status IN ('PENDING_REVIEW','ACCEPTED')",
+                (receipt_id,),
+            ).fetchall()
+            connection.executemany(
+                "UPDATE evidence SET status = 'DELETE_PENDING', delete_final_status = 'WITHDRAWN', expires_at = ?, reviewed_at = ?, review_reason = 'withdrawn' WHERE evidence_id = ?",
+                ((iso(utc_now()), iso(utc_now()), row[0]) for row in rows),
+            )
+            pending_ids = [row[0] for row in connection.execute(
+                "SELECT evidence_id FROM evidence WHERE receipt_id = ? AND status = 'DELETE_PENDING'",
+                (receipt_id,),
+            ).fetchall()]
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+        for evidence_id in pending_ids:
+            self._finish_pending_deletion(evidence_id)
+        return len(pending_ids)
 
     def purge_expired(self, now: datetime | None = None) -> int:
         """Queue expiry and securely finish every pending deletion, including crash retries."""
@@ -413,9 +466,14 @@ class EvidenceStore:
 
 def cli() -> None:
     """Run the local owner/operator review commands without creating an HTTP surface."""
+    from app import ResearchStore
+
     parser = argparse.ArgumentParser(description="Private Weight Lab evidence review. Run only as the authorized operator.")
     parser.add_argument("--db", type=Path, default=Path("/var/lib/weight-research-private/evidence.sqlite3"))
     parser.add_argument("--objects", type=Path, default=Path("/var/lib/weight-research-private/evidence"))
+    parser.add_argument("--research-db", type=Path, default=Path("/var/lib/weight-research/research.sqlite3"))
+    parser.add_argument("--research-tombstones", type=Path, default=Path("/var/lib/weight-research-tombstones/tombstones.log"))
+    parser.add_argument("--research-witness", type=Path, default=Path("/var/lib/weight-research-control/ledger.sha256"))
     parser.add_argument("--secret-env", default="WEIGHT_EVIDENCE_DEDUPE_SECRET")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list-pending")
@@ -423,7 +481,8 @@ def cli() -> None:
     read_parser.add_argument("evidence_id")
     accept = sub.add_parser("accept")
     accept.add_argument("evidence_id")
-    accept.add_argument("reason", choices=sorted(REVIEW_REASON_CODES))
+    accept.add_argument("reason", choices=("visible_weight_and_context",))
+    accept.add_argument("--visible-weight", type=int, required=True)
     reject = sub.add_parser("reject")
     reject.add_argument("evidence_id")
     reject.add_argument("reason", choices=sorted(REVIEW_REASON_CODES))
@@ -432,14 +491,15 @@ def cli() -> None:
     sub.add_parser("purge-expired")
     args = parser.parse_args()
     secret = os.environ.get(args.secret_env, "").encode("utf-8")
-    store = EvidenceStore(args.db, args.objects, dedupe_secret=secret)
+    research = ResearchStore(args.research_db, args.research_tombstones, tombstone_witness_path=args.research_witness)
+    store = EvidenceStore(args.db, args.objects, dedupe_secret=secret, receipt_verifier=research.verify_receipt, measurement_lookup=research.measurement_for_receipt)
     if args.command == "list-pending":
         for item in store.pending():
             print(f"{item['evidenceId']} {item['createdAt']} {item['width']}x{item['height']} {item['mimeType']}")
     elif args.command == "read-pending":
         sys.stdout.buffer.write(store.read_pending(args.evidence_id))
     elif args.command == "accept":
-        store.review(args.evidence_id, accept=True, reason=args.reason)
+        store.review(args.evidence_id, accept=True, reason=args.reason, observed_weight=args.visible_weight)
     elif args.command == "reject":
         store.review(args.evidence_id, accept=False, reason=args.reason)
     elif args.command == "withdraw":
