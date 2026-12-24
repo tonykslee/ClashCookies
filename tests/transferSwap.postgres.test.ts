@@ -703,6 +703,36 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     });
   });
 
+  describe("qualifying-pair check before activation", () => {
+    const survey = () => new TransferHubService(references, clock).surveyQualifyingPairs(GUILD, [CLAN_A, CLAN_B]);
+    const written = async () => [
+      await admin.transferPreference.count(),
+      await admin.transferSwap.count(),
+      await admin.duskIdentity.count(),
+      await admin.duskWallet.count(),
+      await admin.botSetting.count(),
+    ];
+
+    it("finds the real pair with nobody opted in and every setting unset, and writes nothing", async () => {
+      await admin.transferPreference.deleteMany();
+      vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "");
+      vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "");
+      const before = await written();
+
+      const result = await survey();
+
+      expect(result.status).toBe("ok");
+      expect(result.pairs.map((pair) => pair.moves.map((move) => move.playerTag).sort())).toEqual([[MINE, THEIRS].sort()]);
+      expect(await written()).toEqual(before);
+    });
+
+    it("reports why no pair qualifies", async () => {
+      await admin.playerLink.update({ where: { playerTag: THEIRS }, data: { verificationStatus: "UNVERIFIED" } });
+
+      expect(await survey()).toMatchObject({ pairs: [], excluded: { ownership_unverified: 1 } });
+    });
+  });
+
   it("is off by default", async () => {
     vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "");
     expect(await propose()).toEqual({ ok: false, reason: "disabled" });

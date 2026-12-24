@@ -16,6 +16,15 @@ describe("dusk-transfer operator arguments", () => {
     });
   });
 
+  it("reads a pair check", () => {
+    expect(parseDuskTransferArgs(["pair-check", "--guild", "g", "--clans", "#2PPP,#2QQQ"])).toEqual({
+      command: "pair-check",
+      guildId: "g",
+      clanTags: ["#2PPP", "#2QQQ"],
+    });
+    expect(() => parseDuskTransferArgs(["pair-check", "--guild", "g", "--clans", "#2PPP"])).toThrow();
+  });
+
   it.each([
     ["no confirmation", ["hold", "--step", "payout", ...change]],
     ["an unknown step", ["hold", "--step", "everything", ...change, "--confirm"]],

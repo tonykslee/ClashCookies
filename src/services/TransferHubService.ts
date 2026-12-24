@@ -90,6 +90,16 @@ export type TransferPreview = TransferPanel & {
   names: Record<string, string>;
 };
 
+export type TransferPairSurvey = {
+  status: "ok" | "reference_unavailable";
+  clans: TransferClanView[];
+  eligibleAccounts: number;
+  /** How many linked accounts each rule excludes; one account can count under several. */
+  excluded: Record<string, number>;
+  /** Up to five qualifying swaps; server membership is checked only when a swap is proposed. */
+  pairs: TransferOffer[];
+};
+
 /** One specific swap, rechecked from current evidence for an acceptance. */
 export type TransferSwapEvaluation = {
   offer: TransferOffer;
@@ -148,6 +158,51 @@ export class TransferHubService {
       limit: OFFER_LIMIT,
     });
     return { ...panel, status: "ok", offers, names };
+  }
+
+  /**
+   * Purpose: before activation (#2686), which real pairs would qualify today in these clans, counting every linked
+   * account as if it had opted in. Reads only: it stores nothing and messages nobody.
+   */
+  async surveyQualifyingPairs(guildId: string, clanTags: readonly string[]): Promise<TransferPairSurvey> {
+    const scope = [...new Set(clanTags.map((tag) => normalizeClanTag(tag)).filter(Boolean))];
+    if (scope.length < 2 || scope.length > MAX_SCOPE_CLANS) throw new Error("a pair check needs 2 to 12 clans");
+    const evidence = await this.loadEvidence(guildId, "", scope, "survey");
+    const excluded: Record<string, number> = {};
+    const eligible: TransferAccount[] = [];
+    for (const account of evidence.accounts.values()) {
+      const reasons: string[] = account.residenceProven ? account.blockers : [...account.blockers, "residence_unproven"];
+      for (const reason of reasons) excluded[reason] = (excluded[reason] ?? 0) + 1;
+      if (reasons.length || !account.clanTag) continue;
+      eligible.push({
+        playerTag: account.playerTag,
+        discordUserId: account.discordUserId,
+        clanTag: account.clanTag,
+        destinationClanTags: [],
+      });
+    }
+    const survey: TransferPairSurvey = {
+      status: "ok",
+      clans: this.toPanel("", evidence).clans,
+      eligibleAccounts: eligible.length,
+      excluded,
+      pairs: [],
+    };
+    const reference = await this.references.load();
+    if (reference.status !== "ELIGIBLE") return { ...survey, status: "reference_unavailable" };
+    const pairs = new Map<string, TransferOffer>();
+    for (const discordUserId of new Set(eligible.map((account) => account.discordUserId))) {
+      const offers = await findReciprocalOffers({
+        requesterDiscordUserId: discordUserId,
+        accounts: eligible,
+        clans: evidence.clans,
+        population: reference.population,
+        limit: OFFER_LIMIT,
+      });
+      for (const offer of offers) pairs.set(offer.moves.map((move) => move.playerTag).sort().join("|"), offer);
+      if (pairs.size >= OFFER_LIMIT) break;
+    }
+    return { ...survey, pairs: [...pairs.values()].slice(0, OFFER_LIMIT) };
   }
 
   /**
@@ -260,9 +315,9 @@ export class TransferHubService {
     guildId: string,
     discordUserId: string,
     scope: string[],
-    mode: "own" | "guild",
+    mode: "own" | "guild" | "survey",
   ): Promise<Evidence> {
-    const [context, preferences, ownLinks] = await Promise.all([
+    const [context, stored, ownLinks] = await Promise.all([
       loadCompoActualStateContext(guildId, scope),
       prisma.transferPreference.findMany({
         where: mode === "own" ? { guildId, discordUserId } : { guildId },
@@ -270,8 +325,22 @@ export class TransferHubService {
         take: MAX_GUILD_PREFERENCES,
         select: { playerTag: true, discordUserId: true, destinationClanTags: true },
       }),
-      getPlayerLinksForDiscordUserWithTrust({ discordUserId }),
+      mode === "survey" ? [] : getPlayerLinksForDiscordUserWithTrust({ discordUserId }),
     ]);
+    // A survey treats every linked account in the clans as opted in, without storing anything.
+    let preferences = stored;
+    if (mode === "survey") {
+      const playerTags = context.clans.flatMap((clan) => clan.members.map((member) => normalizePlayerTag(member.playerTag)));
+      const linked = await prisma.playerLink.findMany({
+        where: { playerTag: { in: playerTags }, discordUserId: { not: null } },
+        select: { playerTag: true, discordUserId: true },
+      });
+      preferences = linked.map((link) => ({
+        playerTag: link.playerTag,
+        discordUserId: link.discordUserId!,
+        destinationClanTags: [],
+      }));
+    }
 
     const clans: TransferClan[] = context.clans.map((clan) => {
       const completion = buildCompoActualCompletionInput(clan);

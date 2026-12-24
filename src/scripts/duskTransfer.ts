@@ -6,8 +6,10 @@ import {
   type TransferHoldStep,
 } from "../services/TransferHold";
 import { prisma } from "../prisma";
+import { transferHubService } from "../services/TransferHubService";
 
 const USAGE = [
+  "dusk-transfer pair-check --guild <server id> --clans <#TAG,#TAG>",
   "dusk-transfer hold-status",
   "dusk-transfer hold --step <offers|acceptance|payout|all> --actor <name> --reason <text> --confirm",
   "dusk-transfer release --step <offers|acceptance|payout|all> --actor <name> --reason <text> --confirm",
@@ -15,12 +17,21 @@ const USAGE = [
 
 export type DuskTransferArgs =
   | { command: "hold-status" }
+  | { command: "pair-check"; guildId: string; clanTags: string[] }
   | { command: "hold" | "release"; steps: TransferHoldStep[]; actor: string; reason: string };
 
 /** Purpose: accept only the exact flags, so a mistyped command changes nothing. */
 export function parseDuskTransferArgs(argv: readonly string[]): DuskTransferArgs {
   const [command = "", ...rest] = argv;
   if (command === "hold-status" && !rest.length) return { command };
+  if (command === "pair-check") {
+    const [guildFlag, guildId, clansFlag, clans, ...extra] = rest;
+    const clanTags = String(clans ?? "").split(",").map((tag) => tag.trim()).filter(Boolean);
+    if (guildFlag !== "--guild" || !guildId || clansFlag !== "--clans" || clanTags.length < 2 || extra.length) {
+      throw new Error(USAGE);
+    }
+    return { command, guildId, clanTags };
+  }
   if (command !== "hold" && command !== "release") throw new Error(USAGE);
   const values = new Map<string, string>();
   let confirmed = false;
@@ -47,6 +58,11 @@ export function parseDuskTransferArgs(argv: readonly string[]): DuskTransferArgs
 
 async function main(): Promise<void> {
   const args = parseDuskTransferArgs(process.argv.slice(2));
+  if (args.command === "pair-check") {
+    // Private operator output (player tags): do not post it to a public channel.
+    console.log(JSON.stringify(await transferHubService.surveyQualifyingPairs(args.guildId, args.clanTags), null, 2));
+    return;
+  }
   if (args.command !== "hold-status") {
     const change = args.command === "hold" ? setTransferHold : releaseTransferHold;
     for (const step of args.steps) await change(step, args);
