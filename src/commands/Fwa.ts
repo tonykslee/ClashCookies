@@ -20496,7 +20496,7 @@ export const Fwa: Command = {
             `Threshold: **${threshold}**`,
             `Leader channel: ${leaderChannel}`,
             `Lead role: ${leadRole}`,
-            `Routing readiness: **${status.routingReady ? "READY" : "NOT READY"}**${status.routingReady ? "" : " (leader channel and lead role are both required)"}`,
+            `Routing readiness: **${status.routingReady ? "READY" : "NOT READY"}**${status.routingReady ? "" : " (leader channel and clan rep role are both required)"}`,
             "Automatic delivery is evaluated after successful fresh Clans.json catalog syncs.",
           ].join("\n"),
         );
