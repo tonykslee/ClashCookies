@@ -27,3 +27,36 @@ _Avoid_: claim
 **Previous-cycle claim**:
 A **Claim** made on a **Battle Day dashboard** before a sync that has since passed. It is not availability for the next sync.
 _Avoid_: stale claim, expired claim
+
+# Clan transfers and Dusk shop
+
+## Language
+
+**Transfer swap**:
+Two members exchanging clans after both accept.
+
+**One-way move**:
+One member moving into a vacancy in another clan.
+
+**Rotation**:
+Members moving in a cycle across two or three clans, all or nothing.
+
+**Clan pause**:
+A clan leader's stop on new transfers touching their clan. Accepted swaps continue.
+
+**Account lock**:
+A leader's stop on new transfers of one player account.
+_Avoid_: opt-out (the member's own choice)
+
+**Operator hold**:
+The bot operator's emergency stop on transfer offers, acceptance or payout.
+_Avoid_: clan pause
+
+**Personal +1**:
+A member's own giveaway entry bought with Duskits.
+
+**Clan-wide +1**:
+Entries one sponsor funds for each eligible member of a clan.
+
+**Clean nickname**:
+A member's current nickname without the clan suffix, for a limited time.
