@@ -70,6 +70,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "roster:delete",
   "roster:report",
   "roster:refresh",
+  "roster:season",
   "autorole",
   "autorole:config",
   "autorole:rules",
@@ -191,6 +192,19 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/dusk-admin resolve user:@member request:clx-request action:apply reason:Funds are now available",
       "/dusk-admin reconcile user:@member reason:Delivery was not confirmed",
       "/dusk-admin consume-win user:@member win-message:<message-link> reason:Weekly giveaway",
+    ],
+  },
+  "transfer-control": {
+    summary: "Pause clan transfers or lock an account from new transfers.",
+    details: [
+      "A transfer clan's lead role controls that clan and the accounts currently in it; Discord Administrators control every transfer clan. This is checked when the command runs, whatever `/permission` allows.",
+      "A pause or lock stops new offers, proposals and acceptances until it is lifted. A swap both members already accepted still completes and pays.",
+      "Every reply is private and each change records who made it and why.",
+    ],
+    examples: [
+      "/transfer-control pause clan:Example reason:War week",
+      "/transfer-control lock player:#PYLQ reason:Needed here",
+      "/transfer-control status",
     ],
   },
   dusk: {
@@ -667,9 +681,10 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   roster: {
     summary: "Create, list, post, configure, and manage persisted rosters.",
     details: [
+      "`/roster season` opens the private monthly CWL season panel on a saved draft for the next month, or the current month until its signups close, with a button to switch. It loads the current CWL clan list with live names and war leagues, proposes retiring clans below Masters 3 (Keep or Skip overrides it), takes the new seed tags (one normal and four lazy expected; fewer or more only warns) with a Champions 1, 2 or 3 target, and previews each planned roster with league presets taken from last season's roster settings. The preview also counts distinct linked accounts on file that meet each seed threshold; these are not signups. Nothing is published, and no registry, roster or signup data changes. Admin-only by default (`roster:season`).",
       "`/roster create category:<CWL|FWA> clan:<trackedClanTag> [name:<text>] [title:<text>] [timezone:<ianaTz>] [start_time:YYYY-MM-DD HH:mm] [end_time:YYYY-MM-DD HH:mm] [visitor_signup_open_time:YYYY-MM-DD HH:mm] [max_members:<n>] [max_accounts_per_user:<n>] [min_townhall:<n>] [max_townhall:<n>] [minimum_weight:<n>] [maximum_weight:<n>] [required-role:<discordRole>] [no-role-signup-limit:<n>] [roster_role:<role>] [allow_multi_signup:<bool>] [sort_by:<signed_up_at|player_name|player_tag|discord_user|townhall>] [import_members:<bool>]` creates a roster object without posting it yet. Optional minimum and maximum account weights use the existing weight units (for example, `150000` is `150k`); maximum is inclusive. `end_time` is the self-service signup deadline and automatic roster closure time; it does not restrict authorized manager maintenance. `visitor_signup_open_time` is interpreted in the roster timezone, and delayed signup roles are managed with `/roster delayed-signup-role add|remove|list|clear`. `name` is the preferred field and `title` is a compatibility alias.",
       "`/roster list [name:<text>] [user:<discordId>] [player:<playerTagOrName>] [clan:<clanTag>]` shows roster title, type, clan scope, lifecycle state, and posted status for the guild; when `user` is provided, it shows that user's linked accounts signed up for current rosters grouped by roster and roster group.",
-      "`/roster list` and `/roster show` are public by default; `create`, `post`, `set`, `reset`, `manage`, `edit`, `clear-weight-bound`, `delete`, `report`, and `refresh` are admin-only by default unless you whitelist roles.",
+      "`/roster list` and `/roster show` are public by default; `create`, `post`, `set`, `reset`, `manage`, `edit`, `clear-weight-bound`, `delete`, `report`, `refresh`, and `season` are admin-only by default unless you whitelist roles.",
       "`/roster ping roster:<roster> [ping_option:<everyone|missing|unregistered>] [group:<groupKey>] [message:<text>]` previews and sends roster pings. Ping access uses `roster:ping`; with no ping-specific policy it inherits `roster:manage`, and additive grants preserve that inherited access. An existing legacy ping whitelist remains an explicit override. The roster report's `Ping roster` button and final confirmation use the same policy and recheck it before posting.",
       "`/roster show` displays the guild default roster board columns, the current source (`Server override` or `Built-in`), the built-in fallback layout, and the exact available column keys from the registry. Accepted keys are `th_level`, `townhall_icons`, `index`, `discord_name`, `discord_username`, `discord_user_id`, `player_name`, `player_tag`, `clan_name`, `trophies`, `weight`, `weight_source`, and `weight_age`.",
       "`/roster set columns:<keys>` saves the guild default roster board columns using comma-separated exact keys from the registry: `th_level`, `townhall_icons`, `index`, `discord_name`, `discord_username`, `discord_user_id`, `player_name`, `player_tag`, `clan_name`, `trophies`, `weight`, `weight_source`, and `weight_age`. `/roster reset` removes the guild override and restores the built-in layout without changing any per-roster customization.",
@@ -684,6 +699,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
     examples: [
       "/roster create category:CWL clan:#2QG2C08UP name:CWL Alpha Signup timezone:America/Los_Angeles visitor_signup_open_time:2026-07-01 12:00 required-role:@Leaders no-role-signup-limit:0 import_members:true",
+      "/roster season",
       "/roster list",
       "/roster show",
       "/roster set columns:townhall_icons,discord_username,player_name,player_tag",

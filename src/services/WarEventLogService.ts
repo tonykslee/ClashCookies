@@ -56,6 +56,7 @@ import {
   type MatchTypeResolution,
 } from "./MatchTypeResolutionService";
 import { WarEventHistoryService } from "./war-events/history";
+import { reserveWarId } from "./war-events/warIdAllocator";
 import { WarArchiveReconciliationService } from "./war-events/archiveReconciliation";
 import { WarStartPointsSyncService } from "./war-events/pointsSync";
 import {
@@ -4433,32 +4434,9 @@ export class WarEventLogService {
     currentWarSnapshotCycleContext?.outageStateByClanTag?.delete(key);
   }
 
-  private async allocateNextWarId(): Promise<number | null> {
-    const rows = await prisma.$queryRaw<Array<{ warId: bigint | number }>>(
-      Prisma.sql`
-        SELECT
-          GREATEST(
-            COALESCE(
-              (
-                SELECT MAX(
-                  CASE
-                    WHEN "warId" ~ '^[0-9]+$' THEN "warId"::bigint
-                    ELSE NULL
-                  END
-                )
-                FROM "WarLookup"
-              ),
-              0
-            ),
-            COALESCE((SELECT MAX("warId")::bigint FROM "CurrentWar"), 0),
-            COALESCE((SELECT MAX("warId")::bigint FROM "WarAttacks"), 0)
-          ) + 1 AS "warId"
-      `,
-    );
-    const raw = rows[0]?.warId;
-    if (raw === null || raw === undefined) return null;
-    const warId = typeof raw === "bigint" ? Number(raw) : Number(raw);
-    return Number.isFinite(warId) ? Math.trunc(warId) : null;
+  /** Purpose: the one ID of this live war, shared by every guild and kept at archive. */
+  private async allocateNextWarId(clanTag: string, warStartTime: Date): Promise<number> {
+    return reserveWarId({ clanTag, warStartTime });
   }
 
   /** Purpose: complete the live CurrentWar physical identity before sync assignment depends on it. */
@@ -4574,7 +4552,7 @@ export class WarEventLogService {
       };
     }
 
-    const allocatedWarId = await this.allocateNextWarId();
+    const allocatedWarId = await this.allocateNextWarId(dbClanTag, input.warStartTime);
     if (!allocatedWarId || allocatedWarId <= 0) {
       return {
         state: "conflict",
@@ -4747,20 +4725,7 @@ export class WarEventLogService {
       return params.sub.warId;
     }
 
-    const existing = await prisma.currentWar.findFirst({
-      where: {
-        clanTag: params.sub.clanTag,
-        startTime: params.warStartTime,
-        warId: { not: null },
-      },
-      orderBy: { updatedAt: "desc" },
-      select: { warId: true },
-    });
-    if (existing?.warId !== null && existing?.warId !== undefined) {
-      return Number(existing.warId);
-    }
-
-    return this.allocateNextWarId();
+    return this.allocateNextWarId(params.sub.clanTag, params.warStartTime);
   }
 
   /** Purpose: validate whether a persisted pending marker still belongs to the observed active war. */
