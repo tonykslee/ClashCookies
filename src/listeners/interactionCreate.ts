@@ -251,6 +251,7 @@ import {
   isRaidsHistoryButtonCustomId,
   isRaidsReviewButtonCustomId,
 } from "../commands/RaidsReview";
+import { handleCwlSeasonInteraction, isCwlSeasonCustomId } from "../commands/RosterSeason";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
   handleTicketClaimButton,
@@ -768,6 +769,11 @@ const handleSelectMenuInteraction = async (
   interaction: StringSelectMenuInteraction,
   cocService: CoCService
 ): Promise<void> => {
+  if (isCwlSeasonCustomId(interaction.customId)) {
+    await handleCwlSeasonInteraction(interaction, cocService);
+    return;
+  }
+
   if (isBaseContestCustomId(interaction.customId)) {
     await handleBaseContestComponent(interaction);
     return;
@@ -1112,6 +1118,11 @@ const handleButtonInteraction = async (
   cocService: CoCService
 ): Promise<void> => {
   if (!interaction.isButton()) return;
+
+  if (isCwlSeasonCustomId(interaction.customId)) {
+    await handleCwlSeasonInteraction(interaction, cocService);
+    return;
+  }
 
   if (isReleaseNoteButton(interaction.customId)) {
     await handleReleaseNoteButton(interaction);
@@ -2162,6 +2173,11 @@ const handleModalSubmit = async (
   interaction: ModalSubmitInteraction,
   _cocService: CoCService,
 ): Promise<void> => {
+  if (isCwlSeasonCustomId(interaction.customId)) {
+    await handleCwlSeasonInteraction(interaction, _cocService);
+    return;
+  }
+
   if (isReleaseNoteModal(interaction.customId)) {
     await handleReleaseNoteModal(interaction);
     return;
