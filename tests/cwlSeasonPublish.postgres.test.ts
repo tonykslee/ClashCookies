@@ -760,6 +760,48 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     return made;
   }
 
+  it("rehearses two seasons: five seeds, signups, readiness, then the next month's rollover", async () => {
+    const seeds = [NOVA, "#2QQ2", "#2QQ8", "#2QQ9", "#2QQC"];
+    for (const [index, tag] of seeds.entries()) live[tag] = { name: `Seed ${index + 1}`, leagueName: "Unranked" };
+    const march = await seedRoster(ALPHA, "Champions 3 | Alpha | 2030-03");
+    const { draftId } = await draft();
+    await set(draftId, { kind: "setNewSeeds", normal: seeds[0], lazy: seeds.slice(1).join(" ") });
+
+    expect((await publish({ draftId })).complete).toBe(true);
+
+    expect(await lifecycle(march.id)).toBe("CLOSED");
+    expect(await database.roster.count({ where: { title: { contains: "2030-04" } } })).toBe(7);
+    expect(discord.sent()).toHaveLength(7);
+    expect(discord.index()).toHaveLength(1);
+    const [first, second] = await Promise.all(seeds.slice(0, 2).map(rosterOf));
+    const tags = [...[..."0289PYLQGRJCUV"].map((c) => `#PPPP${c}0`), "#PPPP08"];
+    for (const tag of tags) await sign(first.id, tag, 186_000);
+    // The same account on a second seed must not be counted again.
+    await database.rosterSignup.create({ data: { rosterId: second.id, playerTag: tags[0], discordUserId: "800000000000000001" } });
+    await sign(second.id, "#PPPP22", null);
+    await redraw(second.id);
+    await vi.waitFor(() => expect(discord.indexText()).toContain("15/15 at 185,000+"));
+    expect(discord.indexText()).toContain("0/15 at 185,000+ · 1 unknown weight");
+
+    clock = new Date("2030-04-23T12:00:00Z");
+    // By the next publishing day the seeds have played a CWL and hold a war league.
+    for (const tag of seeds) live[tag] = { ...live[tag], leagueName: "Champion League II" };
+    const next = await (await service()).open({ guildId: GUILD, userId: ADMIN });
+    expect(next.season).toBe("2030-05");
+    expect(next.clans.map((clan) => clan.tag).sort()).toEqual([ALPHA, BRAVO, ...seeds].sort());
+    const result = await publish({ draftId: next.draftId });
+
+    expect(result.complete).toBe(true);
+    const april = await database.roster.findMany({ where: { title: { contains: "2030-04" } } });
+    expect(april.map((roster) => roster.lifecycleState)).toEqual(Array(7).fill("CLOSED"));
+    expect(await database.roster.count({ where: { title: { contains: "2030-05" }, lifecycleState: "OPEN" } })).toBe(7);
+    expect(await database.rosterSignup.count()).toBe(17);
+    expect(await registry("2030-04")).toHaveLength(7);
+    expect(discord.index()).toHaveLength(2);
+    expect((await publish({ draftId: next.draftId })).clans.map((clan) => clan.outcome)).toEqual(Array(7).fill("already"));
+    expect(discord.sent()).toHaveLength(14);
+  });
+
   it("posts one index linking every roster in league order, after the rosters", async () => {
     const { draftId } = await seeded();
 
