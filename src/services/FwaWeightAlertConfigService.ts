@@ -17,6 +17,8 @@ export type FwaWeightAlertConfigStatus = {
   } | null;
   leaderChannelId: string | null;
   leadRoleId: string | null;
+  repRoleId: string | null;
+  /** Legacy config completeness signal; it does not validate the role for a future send. */
   routingReady: boolean;
 };
 
@@ -60,6 +62,7 @@ export class FwaWeightAlertConfigService {
         name: true,
         leaderChannelId: true,
         leadRoleId: true,
+        repRoleId: true,
       },
     });
   }
@@ -85,7 +88,8 @@ export class FwaWeightAlertConfigService {
       config,
       leaderChannelId: trackedClan.leaderChannelId,
       leadRoleId: trackedClan.leadRoleId,
-      routingReady: Boolean(trackedClan.leaderChannelId && trackedClan.leadRoleId),
+      repRoleId: trackedClan.repRoleId,
+      routingReady: Boolean(trackedClan.leaderChannelId && trackedClan.repRoleId),
     };
   }
 

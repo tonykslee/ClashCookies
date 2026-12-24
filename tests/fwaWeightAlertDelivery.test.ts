@@ -14,6 +14,7 @@ function makeDb(input: {
     name: string | null;
     leaderChannelId: string | null;
     leadRoleId: string | null;
+    repRoleId?: string | null;
   }>;
   deliveries?: Array<{
     id: string;
@@ -131,12 +132,90 @@ describe("FwaWeightAlertDeliveryService", () => {
     expect(send).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith({
       content: expect.stringContaining("Alert threshold: **7 days**"),
-      allowedMentions: { parse: [], roles: ["role-1"] },
+      allowedMentions: { parse: [], roles: [] },
     });
     expect(rows[0].discordMessageId).toBe("message-1");
     expect(deliveryLog.mock.calls.some(([line]) =>
       String(line).includes("[fwa-weight-alert] delivery_sent clan=#ABC123 channel=channel-1 message_id=message-1"),
     )).toBe(true);
+  });
+
+  it("pings the validated clan rep role for each due weight alert, never the lead role", async () => {
+    const { db } = makeDb({
+      config: [
+        { clanTag: "#ABC123", thresholdDays: 7 },
+        { clanTag: "#XYZ789", thresholdDays: 7 },
+      ],
+      catalog: [
+        { clanTag: "#ABC123", name: "Alpha", weightSubmitDate: submittedAt },
+        { clanTag: "#XYZ789", name: "Beta", weightSubmitDate: submittedAt },
+      ],
+      tracked: [
+        { tag: "#ABC123", name: "Alpha", leaderChannelId: "channel-a", leadRoleId: "lead-a", repRoleId: "rep-a" },
+        { tag: "#XYZ789", name: "Beta", leaderChannelId: "channel-b", leadRoleId: "lead-b", repRoleId: "rep-b" },
+      ],
+    });
+    const sent: unknown[] = [];
+    const resolveRepRole = vi.fn(async (_client: unknown, input: { clanTag: string; repRoleId: string | null; guildId: string; channel: unknown }) =>
+      input.repRoleId ? { ok: true as const, roleId: input.repRoleId } : { ok: false as const, reason: "rep_role_not_configured" });
+    const client = {
+      channels: {
+        fetch: vi.fn(async (id: string) => ({
+          guildId: "guild-1",
+          isTextBased: () => true,
+          send: vi.fn(async (payload: unknown) => {
+            sent.push({ channelId: id, payload });
+            return { id: `message-${id}` };
+          }),
+        })),
+      },
+      guilds: { cache: new Map() },
+    } as any;
+    const service = new FwaWeightAlertDeliveryService({
+      db,
+      randomUUID: (() => { let count = 0; return () => `claim-${++count}`; })(),
+      resolveRepRole,
+    } as any);
+
+    const result = await service.evaluateAndDeliver({ client, now: exactThreshold });
+    const repeated = await service.evaluateAndDeliver({ client, now: exactThreshold });
+
+    expect(result.counts.sentCount).toBe(2);
+    expect(repeated.counts.alreadySentCount).toBe(2);
+    expect(sent).toEqual([
+      { channelId: "channel-a", payload: { content: expect.stringContaining("<@&rep-a>"), allowedMentions: { parse: [], roles: ["rep-a"] } } },
+      { channelId: "channel-b", payload: { content: expect.stringContaining("<@&rep-b>"), allowedMentions: { parse: [], roles: ["rep-b"] } } },
+    ]);
+    expect(JSON.stringify(sent)).not.toContain("lead-");
+    expect(resolveRepRole).toHaveBeenNthCalledWith(1, client, expect.objectContaining({ clanTag: "#ABC123", repRoleId: "rep-a", guildId: "guild-1" }));
+    expect(resolveRepRole).toHaveBeenNthCalledWith(2, client, expect.objectContaining({ clanTag: "#XYZ789", repRoleId: "rep-b", guildId: "guild-1" }));
+    expect(db.trackedClan.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ repRoleId: true }) }));
+  });
+
+  it("sends due alerts without any role mention when validation is missing, invalid, or throws", async () => {
+    for (const repRoleId of [null, "invalid-rep-role", "throw-validation"] as const) {
+      const { db } = makeDb({
+        config: [{ clanTag: "#ABC123", thresholdDays: 7 }],
+        catalog: [{ clanTag: "#ABC123", name: "Alpha", weightSubmitDate: submittedAt }],
+        tracked: [{ tag: "#ABC123", name: "Alpha", leaderChannelId: "channel-1", leadRoleId: "lead-1", repRoleId }],
+      });
+      const send = vi.fn(async () => ({ id: "message-1" }));
+      const service = new FwaWeightAlertDeliveryService({
+        db,
+        resolveRepRole: async () => {
+          if (repRoleId === "throw-validation") throw new Error("validation failed unexpectedly");
+          return { ok: false as const, reason: repRoleId ? "role_not_found" : "rep_role_not_configured" };
+        },
+      } as any);
+
+      const result = await service.evaluateAndDeliver({ client: makeClient(send), now: exactThreshold });
+
+      expect(result.counts.sentCount).toBe(1);
+      expect(send).toHaveBeenCalledWith({
+        content: expect.not.stringMatching(/<@&/),
+        allowedMentions: { parse: [], roles: [] },
+      });
+    }
   });
 
   it("records a failed send and retries the same episode", async () => {
@@ -245,13 +324,13 @@ describe("FwaWeightAlertDeliveryService", () => {
       now: exactThreshold,
     });
 
-    expect(result.counts.missingRoutingCount).toBe(3);
-    expect(send).not.toHaveBeenCalled();
-    expect(rows).toHaveLength(0);
-    expect(routingLog.mock.calls).toEqual(expect.arrayContaining([
-      ["[fwa-weight-alert] routing_missing clan=#ABC123 missing=leader_channel"],
-      ["[fwa-weight-alert] routing_missing clan=#DEF456 missing=lead_role"],
-      ["[fwa-weight-alert] routing_missing clan=#GHI789 missing=leader_channel,lead_role"],
+    expect(result.counts.missingRoutingCount).toBe(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(rows).toHaveLength(1);
+    expect(routingLog.mock.calls.map(([line]) => line)).toEqual(expect.arrayContaining([
+      "[fwa-weight-alert] routing_missing clan=#ABC123 missing=leader_channel",
+      "[fwa-weight-alert] rep_role_ping_skipped clan=#DEF456 roleId=none reason=rep_role_not_configured",
+      "[fwa-weight-alert] routing_missing clan=#GHI789 missing=leader_channel",
     ]));
   });
 
