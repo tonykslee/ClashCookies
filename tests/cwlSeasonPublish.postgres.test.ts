@@ -697,6 +697,18 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     expect(await registry("2030-04")).toEqual([ALPHA, BRAVO]);
   });
 
+  it("unlists a new seed removed once its CWL month has started", async () => {
+    const { draftId } = await draft();
+    await set(draftId, { kind: "setNewSeeds", normal: NOVA, lazy: "" });
+    await set(draftId, { kind: "setDecision", clanTag: NOVA, decision: "SKIP" });
+    await publish({ draftId });
+    clock = new Date("2030-04-01T00:00:00Z");
+
+    await set(draftId, { kind: "setNewSeeds", normal: "", lazy: "" });
+
+    expect(await registry("2030-04")).toEqual([ALPHA, BRAVO]);
+  });
+
   it("imports members on a retry in the CWL month when the roster was created before it", async () => {
     const { rosterService } = await import("../src/services/RosterService");
     const imports = vi.spyOn(rosterService, "importRosterMembers").mockResolvedValue({ importedCount: 0, skippedCount: 0 } as any);
@@ -857,6 +869,44 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     expect(second.complete).toBe(true);
     expect(discord.index()).toHaveLength(1);
     expect(await lifecycle(old.id)).toBe("CLOSED");
+  });
+
+  it("moves the index to a newly chosen channel when the old one can no longer be checked", async () => {
+    discord.channel("second");
+    const { draftId } = await draft();
+    discord.faults.send = (payload) => (payload.components ? null : "reject");
+    await publish({ draftId });
+    discord.faults.send = null;
+    const old = discord.channel(CHANNEL);
+    for (let i = 0; i < 1100; i += 1) {
+      old.messages.list.push({ id: `noise-${i}`, author: { id: "someone" }, createdTimestamp: clock.getTime() + i, components: [1], embeds: [] });
+    }
+    await set(draftId, { kind: "setSettings", values: { channelId: "second" } });
+
+    const result = await publish({ draftId });
+
+    expect(result.indexProblem ?? null).toBeNull();
+    expect(discord.index().map((message) => message.channelId)).toEqual(["second"]);
+  });
+
+  it("offers publishing again after an index redraw that stopped part way", async () => {
+    const { draftId, panel } = await draft();
+    await publish({ draftId });
+    await database.cwlSeasonDraft.update({
+      where: { id: draftId },
+      data: { indexLeaseToken: "died", indexLeaseExpiresAt: new Date("2030-03-01T00:00:00Z") },
+    });
+
+    expect((await panel.preview({ guildId: GUILD, draftId })).publication.indexPending).toBe(true);
+  });
+
+  it("leaves rosters that were never posted out of the index", async () => {
+    await seedRoster(DELTA, "Private draft | 2030-04");
+    const { draftId } = await draft();
+
+    await publish({ draftId });
+
+    expect(discord.indexText()).not.toContain("Private draft");
   });
 
   it("picks up a clan added afterwards in the same index message", async () => {

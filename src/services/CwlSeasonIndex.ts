@@ -30,7 +30,8 @@ const DESCRIPTION_LIMIT = 4096;
 const UNKNOWN_CHANNEL = 10003;
 const UNKNOWN_MESSAGE = 10008;
 const FAILED = "The signup index could not be updated. Publish again.";
-const UNREADABLE = "Discord could not be checked for the signup index, so nothing was sent. Publish again later.";
+const UNREADABLE =
+  "Discord could not be checked for the signup index, so nothing was sent. Publish again later, or choose another signup channel under Season settings.";
 
 type IndexRefs = {
   channelId: string;
@@ -68,6 +69,8 @@ async function renderBlocks(draft: Draft): Promise<string[]> {
       rosterCategory: "signup",
       lifecycleState: { not: "ARCHIVED" },
       title: { contains: draft.season },
+      // Rosters that were never posted are not public yet.
+      postedMessageUrl: { not: null },
     },
     select: {
       id: true,
@@ -97,25 +100,29 @@ async function renderBlocks(draft: Draft): Promise<string[]> {
     return row?.isNewSeed ? ((row.seedTarget as SeedTarget | null) ?? DEFAULT_SEED_TARGET) : null;
   };
   const seedRosters = rosters.filter((roster) => targetOf(roster.clanTag));
-  const tags = [...new Set(seedRosters.flatMap((roster) => roster.signups.map((signup) => signup.playerTag)))];
-  const weights =
-    tags.length > 0
-      ? await resolveRosterCurrentWeightRecords({ playerTags: tags, guildId: draft.guildId })
-      : new Map<string, { weight: number | null }>();
-  const seeds = [...new Set(seedRosters.map((roster) => roster.clanTag!))].map((clanTag) => ({
-    clanTag,
-    weight: settings.seedThresholds[targetOf(clanTag)!].weight,
-    signups: seedRosters
-      .filter((roster) => roster.clanTag === clanTag)
-      .flatMap((roster) => roster.signups)
-      .map(({ playerTag }) => ({ playerTag, weight: weights.get(playerTag)?.weight ?? null })),
-  }));
+  // Resolved per clan, as the roster boards do, so clan-scoped weights agree with them.
+  const seeds = await Promise.all(
+    [...new Set(seedRosters.map((roster) => roster.clanTag!))].map(async (clanTag) => {
+      const tags = seedRosters
+        .filter((roster) => roster.clanTag === clanTag)
+        .flatMap((roster) => roster.signups.map((signup) => signup.playerTag));
+      const weights =
+        tags.length > 0
+          ? await resolveRosterCurrentWeightRecords({ playerTags: tags, guildId: draft.guildId, clanTag })
+          : new Map<string, { weight: number | null }>();
+      return {
+        clanTag,
+        weight: settings.seedThresholds[targetOf(clanTag)!].weight,
+        signups: tags.map((playerTag) => ({ playerTag, weight: weights.get(playerTag)?.weight ?? null })),
+      };
+    }),
+  );
   const readiness = evaluateSeedReadiness({ accountsPerSeed: settings.accountsPerSeed, seeds });
 
   return rosters.map((roster) => {
     // Square brackets would end the link text early.
     const title = escapeMarkdown(roster.title).replace(/[[\]]/g, "\\$&");
-    const name = roster.postedMessageUrl ? `[${title}](${roster.postedMessageUrl})` : `${title} (not posted)`;
+    const name = `[${title}](${roster.postedMessageUrl})`;
     const count = roster.signups.length;
     const lines = [`${name} · ${count} signup${count === 1 ? "" : "s"}`];
     const target = targetOf(roster.clanTag);
@@ -182,14 +189,17 @@ async function canAbandon(client: Client, draftId: string, refs: IndexRefs): Pro
   try {
     const channel = await client.channels.fetch(refs.channelId);
     if (refs.messageIds.some(Boolean)) return false;
-    return !refs.pending || (await findPending(client, channel, draftId, refs.pending)) === null;
+    if (!refs.pending) return true;
+    // Unreadable history also lets go: a chosen channel must not stay blocked, and a stray index is harmless.
+    const found = await findPending(client, channel, draftId, refs.pending);
+    return found === null || found === "UNKNOWN";
   } catch (error) {
     return errorCode(error) === UNKNOWN_CHANNEL;
   }
 }
 
 /** Purpose: bring the stored messages up to date; returns why they are not, or null. */
-async function drawIndex(target: Target): Promise<string | null> {
+async function drawIndex(target: Target, token: string): Promise<string | null> {
   const { client, draftId } = target;
   const draft = await prisma.cwlSeasonDraft.findUniqueOrThrow({ where: { id: draftId }, include: { clans: true } });
   let refs = draft.indexRefs as IndexRefs | null;
@@ -198,8 +208,17 @@ async function drawIndex(target: Target): Promise<string | null> {
     refs = { channelId: target.channelId, messageIds: [], hashes: [], pending: null };
   }
   const current = refs;
-  const save = () =>
-    prisma.cwlSeasonDraft.update({ where: { id: draftId }, data: { indexRefs: current as unknown as Prisma.InputJsonValue } });
+  // Saving renews the lease; a writer that lost it stops instead of overwriting its successor.
+  const save = async () => {
+    const saved = await prisma.cwlSeasonDraft.updateMany({
+      where: { id: draftId, indexLeaseToken: token },
+      data: {
+        indexRefs: current as unknown as Prisma.InputJsonValue,
+        indexLeaseExpiresAt: new Date(target.now().getTime() + LEASE_MS),
+      },
+    });
+    if (saved.count === 0) throw new Error("index lease lost");
+  };
 
   const pages = await renderPages(draft);
   // Publishing checks every message; a redraw only touches pages whose content changed.
@@ -266,7 +285,7 @@ async function writeIndex(target: Target): Promise<string | null> {
     }
     let problem: string | null;
     try {
-      problem = await drawIndex(target);
+      problem = await drawIndex(target, token);
     } catch (error) {
       console.error(`[cwl-season] stage=index_failed draftId=${draftId} error=${formatError(error)}`);
       problem = FAILED;

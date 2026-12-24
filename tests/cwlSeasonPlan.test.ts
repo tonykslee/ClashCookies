@@ -96,4 +96,26 @@ describe("CWL season planning", () => {
 
     expect([...readiness.values()].map((seed) => seed.qualifying)).toEqual([1, 0]);
   });
+
+  it("fills every seed it can, moving an account another seed also accepts, and never shows more than needed", () => {
+    const readiness = evaluateSeedReadiness({
+      accountsPerSeed: 1,
+      seeds: [
+        { clanTag: "#A", weight: 185_000, signups: [account("#1", 190_000), account("#2", 190_000)] },
+        { clanTag: "#B", weight: 185_000, signups: [account("#1", 190_000)] },
+        { clanTag: "#C", weight: 185_000, signups: [account("#2", 190_000), account("#3", 190_000)] },
+      ],
+    });
+
+    expect([...readiness.values()].map((seed) => seed.qualifying)).toEqual([1, 1, 1]);
+  });
+
+  it("caps a seed at the number it needs", () => {
+    const readiness = evaluateSeedReadiness({
+      accountsPerSeed: 1,
+      seeds: [{ clanTag: "#A", weight: 185_000, signups: [account("#1", 190_000), account("#2", 190_000)] }],
+    });
+
+    expect(readiness.get("#A")!.qualifying).toBe(1);
+  });
 });

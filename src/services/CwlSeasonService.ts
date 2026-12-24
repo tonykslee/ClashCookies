@@ -296,7 +296,7 @@ export class CwlSeasonService {
     if (both.length > 0) notices.push(`Entered as both, kept as normal: ${both.join(", ")}`);
 
     const existing = new Map(draft.clans.map((row) => [row.clanTag, row]));
-    const listed = new Set((await loadSourceRegistry(this.now())).clans.map((row) => row.tag));
+    const listed = await listedBefore(draft.season);
     const live = new Map(
       await Promise.all(
         [...wanted.keys()].map(async (tag) => [tag, await this.readClan(tag)] as const),
@@ -385,6 +385,20 @@ async function loadSourceRegistry(now: Date) {
     season: latest.season,
     clans: rows.map((row) => ({ ...row, tag: normalizeClanTag(row.tag) || row.tag })),
   };
+}
+
+/**
+ * Purpose: the clans listed before a month. The month's own list is left out, as publishing writes new seeds to it.
+ */
+async function listedBefore(season: string): Promise<Set<string>> {
+  const latest = await prisma.cwlTrackedClan.findFirst({
+    where: { season: { lt: season } },
+    orderBy: { season: "desc" },
+    select: { season: true },
+  });
+  if (!latest) return new Set();
+  const rows = await prisma.cwlTrackedClan.findMany({ where: { season: latest.season }, select: { tag: true } });
+  return new Set(rows.map((row) => normalizeClanTag(row.tag) || row.tag));
 }
 
 /** Purpose: start a draft from the latest earlier one, or from last month's roster settings. */

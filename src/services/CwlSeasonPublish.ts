@@ -176,7 +176,9 @@ export async function describePublication(plan: PublishPlan, now: Date): Promise
     draft.state === "PUBLISHED" ? draft.clans.filter((row) => !readProgress(row.publishProgress).registered) : [];
   const pending = items.filter((item) => item.status === "pending").map((item) => item.roster);
 
-  const indexPending = draft.state === "PUBLISHED" && (!draft.indexRefs || draft.indexStale);
+  // An expired lease is a redraw that stopped part way.
+  const abandoned = draft.indexLeaseExpiresAt !== null && draft.indexLeaseExpiresAt <= now;
+  const indexPending = draft.state === "PUBLISHED" && (!draft.indexRefs || draft.indexStale || abandoned);
 
   let blocker: string | null = null;
   if (items.length === 0 && unlisted.length === 0 && !indexPending) blocker = "No rosters are planned.";

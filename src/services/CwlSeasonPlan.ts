@@ -374,29 +374,52 @@ export type SeedSignups = {
 export type SeedReadiness = { qualifying: number; unknown: number };
 
 /**
- * Purpose: the accounts that qualify each seed, counting every account once across all of them. An account that
- * could count for several goes to the one closest to complete that still needs it, so seeds listed first win ties.
- * Accounts with fewer choices are placed first. An unknown weight never qualifies.
+ * Purpose: the accounts that qualify each seed, up to the number it needs, counting every account once across all
+ * of them. As many places as possible are filled: a counted account moves to another seed it qualifies for when
+ * that makes room. Seeds closest to complete are filled first. An unknown weight never qualifies.
  */
 export function evaluateSeedReadiness(input: {
   accountsPerSeed: number;
   seeds: SeedSignups[];
 }): Map<string, SeedReadiness> {
-  const result = new Map<string, SeedReadiness>();
   const choices = new Map<string, string[]>();
+  const counted = new Map<string, string[]>(input.seeds.map((seed) => [seed.clanTag, []]));
   for (const seed of input.seeds) {
-    result.set(seed.clanTag, { qualifying: 0, unknown: seed.signups.filter((entry) => entry.weight === null).length });
     for (const { playerTag, weight } of seed.signups) {
       if (weight === null || weight < seed.weight) continue;
       choices.set(playerTag, [...(choices.get(playerTag) ?? []), seed.clanTag]);
     }
   }
+  const place = (playerTag: string, visited: Set<string>): boolean => {
+    const open = choices
+      .get(playerTag)!
+      .filter((clanTag) => !visited.has(clanTag))
+      .sort((a, b) => counted.get(b)!.length - counted.get(a)!.length);
+    const free = open.find((clanTag) => counted.get(clanTag)!.length < input.accountsPerSeed);
+    if (free) {
+      counted.get(free)!.push(playerTag);
+      return true;
+    }
+    for (const clanTag of open) {
+      visited.add(clanTag);
+      const held = counted.get(clanTag)!;
+      for (const [index, other] of held.entries()) {
+        if (!place(other, visited)) continue;
+        held[index] = playerTag;
+        return true;
+      }
+    }
+    return false;
+  };
   const ordered = [...choices].sort(([a, x], [b, y]) => x.length - y.length || a.localeCompare(b));
-  for (const [, clanTags] of ordered) {
-    const seeds = clanTags.map((tag) => result.get(tag)!);
-    const needing = seeds.filter((seed) => seed.qualifying < input.accountsPerSeed);
-    const chosen = needing.sort((a, b) => b.qualifying - a.qualifying)[0] ?? seeds[0];
-    chosen.qualifying += 1;
-  }
-  return result;
+  for (const [playerTag] of ordered) place(playerTag, new Set());
+  return new Map(
+    input.seeds.map((seed) => [
+      seed.clanTag,
+      {
+        qualifying: counted.get(seed.clanTag)!.length,
+        unknown: seed.signups.filter((entry) => entry.weight === null).length,
+      },
+    ]),
+  );
 }
