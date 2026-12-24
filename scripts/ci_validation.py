@@ -224,6 +224,23 @@ def classify_changes(
         return result
 
 
+def dev_validation_inputs(root: Path, base: str, head: str) -> tuple[str, str]:
+    """Recompute the profile and fingerprint a dev revision was validated under.
+
+    ``base`` is the main commit that was current then. Mirrors the dev push branch
+    of ``classify_changes``; anything unclassifiable raises.
+    """
+    if not _SHA.fullmatch(base) or not _SHA.fullmatch(head):
+        raise ValueError("base and head must be immutable commits")
+    tree = _git(root, "rev-parse", f"{head}^{{tree}}")
+    entries = _changed_entries(root, base, head)
+    if not entries:
+        raise ValueError("empty change range is ambiguous")
+    classification, _reason = _path_classification(entries)
+    profile = ORDINARY_INTEGRATION_PROFILE if classification in {"docs-only", "ordinary"} else FULL_INTEGRATION_PROFILE
+    return profile, _validation_evidence_sha(base, tree, entries, profile)
+
+
 # Markdown read by tests is an executable validation input.
 _DOCUMENTATION_INPUTS = {"docs/ticket-shortcuts-and-search.md"}
 # The CI/CD plan defines mandatory validation and release gates; changes to it
