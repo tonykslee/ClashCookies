@@ -149,6 +149,12 @@ describe("SyncRetrospectiveViewService", () => {
     expect(unknownValues.get("Missed attacks")).toBe("— · 0/9 complete");
     expect(unknownValues.get("FWA violations")).toBe("N/A · no FWA wars");
     expect(unknownValues.get("Average similar FWA lineups")).toBe("n/a · 0/9 captured");
+
+    const estimated = buildSyncRetrospectiveEmbeds(result({
+      readiness: { averageDeviation: 19, averageSimilarityPercent: 42.5, similarityCaptured: 2, averageSimilarityEstimated: true, deviationCoverage: { valid: 9, totalSnapshots: 9 } },
+    }))[0]!.toJSON().fields ?? [];
+    expect(new Map(estimated.map((field) => [field.name, field.value])).get("Average similar FWA lineups"))
+      .toBe("~42.5% · 2/9 captured (includes five-nearest-reference estimates)");
     expect(unknownValues.get("Fillers")).toBe("— · 0/9 captured");
   });
 

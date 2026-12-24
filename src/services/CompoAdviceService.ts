@@ -1,6 +1,7 @@
 import { Prisma } from "@prisma/client";
 import { summarizeCompoWeights, type CompoAdviceRoster, type CompoAdviceReference } from "../helper/compoAdviceRender";
 import { isCompoReferenceBandSupported } from "../helper/compoAdviceComparison";
+import { estimatePartialRosterWeights } from "../helper/compoPartialRosterEstimate";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import {
   compoTypicalBucketWeights,
@@ -147,41 +148,6 @@ type PartialRosterEstimate = {
   plausibleWeightRange: { min: number; max: number };
 };
 
-/** Match the known roster, in rank order, to the nearest reference weights and leave the unmatched slots as hypotheses. */
-function unmatchedReferenceWeights(known: readonly number[], reference: readonly number[]): { distance: number; unmatched: number[] } {
-  const rows = known.length;
-  const cols = reference.length;
-  const cost = Array.from({ length: rows + 1 }, () => new Float64Array(cols + 1).fill(Number.POSITIVE_INFINITY));
-  const matched = Array.from({ length: rows + 1 }, () => new Uint8Array(cols + 1));
-  cost[0]!.fill(0);
-  for (let row = 1; row <= rows; row += 1) {
-    for (let col = 1; col <= cols; col += 1) {
-      const skip = cost[row]![col - 1]!;
-      const take = cost[row - 1]![col - 1]! + Math.abs(known[row - 1]! - reference[col - 1]!);
-      if (take < skip) {
-        cost[row]![col] = take;
-        matched[row]![col] = 1;
-      } else {
-        cost[row]![col] = skip;
-      }
-    }
-  }
-  const selected = new Set<number>();
-  let row = rows;
-  let col = cols;
-  while (row > 0 && col > 0) {
-    if (matched[row]![col]) {
-      selected.add(col - 1);
-      row -= 1;
-    }
-    col -= 1;
-  }
-  return {
-    distance: cost[rows]![cols]! / Math.max(1, rows),
-    unmatched: reference.filter((_, index) => !selected.has(index)).sort((left, right) => right - left),
-  };
-}
-
 /** Build low/middle/high roster hypotheses from nearby reference rosters for a nearly complete ACTUAL roster. */
 function inferPartialRosterWeights(
   input: CompoCompletionInput,
@@ -203,36 +169,25 @@ function inferPartialRosterWeights(
       : fallbackByTag.get(normalizeFwaTag(member.playerTag)) ?? null;
     return evidence === null ? [] : [evidence];
   }).sort((left, right) => right - left);
-  const neighbors = otherRosters.map((roster) => ({
-    ...unmatchedReferenceWeights(known, [...roster.weights].sort((left, right) => right - left)),
-    clanTag: roster.clanTag,
-  })).filter((entry) => entry.unmatched.length === missing.length)
-    .sort((left, right) => left.distance - right.distance || left.clanTag.localeCompare(right.clanTag))
-    .slice(0, 5);
-  if (neighbors.length < 5) return null;
-  const quantile = (values: number[], p: number) => values[Math.floor((values.length - 1) * p)]!;
-  const bySlot = Array.from({ length: missing.length }, (_, index) => neighbors.map((entry) => entry.unmatched[index]!).sort((a, b) => a - b));
-  const estimates = (p: number) => Object.fromEntries(missing.map((member, index) => [member.playerTag, quantile(bySlot[index]!, p)]));
-  const lowWeights = missing.map((_, index) => quantile(bySlot[index]!, 0.1));
-  const highWeights = missing.map((_, index) => quantile(bySlot[index]!, 0.9));
+  const estimates = estimatePartialRosterWeights(known, missing.length, otherRosters);
+  if (!estimates) return null;
   const fallbackTotal = input.members.reduce((total, member) => total + (member.weight && member.weight > 0
     ? member.weight
     : fallbackByTag.get(normalizeFwaTag(member.playerTag)) ?? 0), 0);
-  const minTotal = fallbackTotal + lowWeights.reduce((total, weight) => total + weight, 0);
-  const maxTotal = fallbackTotal + highWeights.reduce((total, weight) => total + weight, 0);
+  const minTotal = fallbackTotal + estimates.low.reduce((total, weight) => total + weight, 0);
+  const maxTotal = fallbackTotal + estimates.high.reduce((total, weight) => total + weight, 0);
   const observedTotals = otherRosters.map((roster) => sumKnown(roster.weights));
   const supported = (total: number) => (population.bands ?? []).some((band) =>
     isCompoReferenceBandSupported(band) && total >= band.weightMinInclusive && total <= band.weightMaxInclusive,
   );
   if (observedTotals.length === 0 || minTotal < Math.min(...observedTotals) || maxTotal > Math.max(...observedTotals) ||
     !supported(minTotal) || !supported(maxTotal)) return null;
-  const allWeights = neighbors.flatMap((entry) => entry.unmatched);
   return {
-    low: estimates(0.1),
-    middle: estimates(0.5),
-    high: estimates(0.9),
+    low: Object.fromEntries(missing.map((member, index) => [member.playerTag, estimates.low[index]])),
+    middle: Object.fromEntries(missing.map((member, index) => [member.playerTag, estimates.middle[index]])),
+    high: Object.fromEntries(missing.map((member, index) => [member.playerTag, estimates.high[index]])),
     plausibleTotalRange: { min: minTotal, max: maxTotal },
-    plausibleWeightRange: { min: Math.min(...allWeights), max: Math.max(...allWeights) },
+    plausibleWeightRange: estimates.plausibleWeightRange,
   };
 }
 

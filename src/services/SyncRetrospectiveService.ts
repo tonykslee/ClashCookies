@@ -117,6 +117,7 @@ export type SyncRetrospectiveResult = {
     averageDeviation: number | null;
     averageSimilarityPercent?: number | null;
     similarityCaptured?: number;
+    averageSimilarityEstimated?: boolean;
     deviationCoverage: { valid: number; totalSnapshots: number };
   };
   fillers: {
@@ -795,6 +796,9 @@ function buildRetrospectiveResult(input: {
     .map((snapshot) => readCapturedFwaLineupSimilarity(snapshot.compositionCapture))
     .filter((score): score is FwaLineupSimilarity => score !== null)
     .map(fwaSimilarityPercent);
+  const similarityWasEstimated = input.snapshots.some((snapshot) =>
+    readCapturedFwaLineupSimilarity(snapshot.compositionCapture)?.estimated === true,
+  );
   const validDeviation = input.snapshots
     .filter((snapshot) => snapshot.projectionComplete && snapshot.deviationScore !== null && Number.isFinite(snapshot.deviationScore))
     .map((snapshot) => snapshot.deviationScore as number);
@@ -832,6 +836,7 @@ function buildRetrospectiveResult(input: {
         ? validSimilarities.reduce((sum, value) => sum + value, 0) / validSimilarities.length
         : null,
       similarityCaptured: validSimilarities.length,
+      averageSimilarityEstimated: validSimilarities.length > 0 && similarityWasEstimated,
       averageDeviation: validDeviation.length > 0
         ? validDeviation.reduce((sum, value) => sum + value, 0) / validDeviation.length
         : null,

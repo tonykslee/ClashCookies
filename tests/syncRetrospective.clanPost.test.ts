@@ -459,6 +459,24 @@ describe("at-sync composition", () => {
     expect(format(serializeSyncCompositionCapture(clan([150000]), 0))).toBe("Similar FWA lineups: n/a");
     expect(format("invalid")).toBe("Similar FWA lineups: n/a");
     expect(format(null)).toBe("Similar FWA lineups: n/a");
+    const estimated = serializeSyncCompositionCapture(clan([150000]), 9, {
+      algorithmVersion: "similar-core-v1-provisional", similarCount: 2, referenceCount: 10,
+      estimated: true, missingWeightCount: 1,
+      conditionalRange: { minSimilarCount: 1, maxSimilarCount: 4 },
+      generationId: "generation-1", fenceToken: "fence-1", capturedAt: syncTime.toISOString(),
+    });
+    const estimateRows = formatSyncCompositionRows({ compositionCapture: estimated, deviationScore: 9, projectionComplete: true });
+    expect(estimateRows).toContain("Similar FWA lineups: ~20% (2 of 10; range 1–4 of 10)");
+    expect(estimateRows).toContain("~ is a conditional estimate from five nearby reference rosters; no weight is assigned to a player.");
+    expect(format(JSON.stringify({ fwaLineupSimilarity: {
+      algorithmVersion: "similar-core-v1-provisional", similarCount: 2, referenceCount: 10,
+      estimated: true, missingWeightCount: 1, conditionalRange: { minSimilarCount: 1, maxSimilarCount: 4 },
+    } }))).toBe("Similar FWA lineups: n/a");
+    expect(format(JSON.stringify({ fwaLineupSimilarity: {
+      algorithmVersion: "similar-core-v1-provisional", similarCount: 0, referenceCount: 10,
+      estimated: true, missingWeightCount: 1, conditionalRange: { minSimilarCount: 1, maxSimilarCount: 4 },
+      generationId: "generation-1", fenceToken: "fence-1", capturedAt: syncTime.toISOString(),
+    } }))).toBe("Similar FWA lineups: n/a");
   });
 });
 

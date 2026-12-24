@@ -142,6 +142,8 @@ export type CompoRosterSimulation = Readonly<{
 
 export type CompoRosterScorer = Readonly<{
   evaluate(members: readonly CompoScoringMember[]): CompoRosterScore;
+  /** Scores an anonymous complete weight hypothesis without assigning identities to its positions. */
+  evaluateWeights(weights: readonly number[]): CompoRosterScore;
   /** Scores the current roster once, then each change against it. */
   forRoster(members: readonly CompoScoringMember[]): Readonly<{
     before: CompoRosterScore;
@@ -398,25 +400,15 @@ export function createCompoRosterScorer(
     return result;
   };
 
-  const evaluate = (members: readonly CompoScoringMember[]): CompoRosterScore => {
-    const count = members.length;
-    if (blocked) return unknown(blocked, count);
-    const players = members.map((member) => identityOf(member.playerTag));
-    if (players.some((player) => !player)) return unknown("invalid_player_identity", count);
-    if (new Set(players).size !== count) return unknown("duplicate_player", count);
-    if (count > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity", count);
-    if (count < COMPO_ROSTER_SIZE) return unknown("roster_incomplete", count);
-    if (members.some((member) => member.weight === null || member.weight <= 0)) return unknown("unknown_weight", count);
-    if (members.some((member) => classifyCompoWeight(scheme, member.weight) === null)) return unknown("unsupported_weight", count);
-
-    const weights = sortHeaviestFirst(members.map((member) => member.weight!));
+  const scoreValidWeights = (inputWeights: readonly number[]): CompoRosterScore => {
+    const weights = sortHeaviestFirst(inputWeights);
     const { closeness, similarCount } = compare(weights);
     const totalWeight = sum(weights);
     const topTenMeanWeight = topEndMean(weights);
     return {
       ...identityFields,
       status: "SCORED",
-      memberCount: count,
+      memberCount: weights.length,
       score: closeness / references.length,
       similarCount,
       similarShare: similarCount / references.length,
@@ -430,8 +422,33 @@ export function createCompoRosterScorer(
     };
   };
 
+  const evaluate = (members: readonly CompoScoringMember[]): CompoRosterScore => {
+    const count = members.length;
+    if (blocked) return unknown(blocked, count);
+    const players = members.map((member) => identityOf(member.playerTag));
+    if (players.some((player) => !player)) return unknown("invalid_player_identity", count);
+    if (new Set(players).size !== count) return unknown("duplicate_player", count);
+    if (count > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity", count);
+    if (count < COMPO_ROSTER_SIZE) return unknown("roster_incomplete", count);
+    if (members.some((member) => member.weight === null || member.weight <= 0)) return unknown("unknown_weight", count);
+    if (members.some((member) => classifyCompoWeight(scheme, member.weight) === null)) return unknown("unsupported_weight", count);
+
+    return scoreValidWeights(members.map((member) => member.weight!));
+  };
+
+  const evaluateWeights = (inputWeights: readonly number[]): CompoRosterScore => {
+    const count = inputWeights.length;
+    if (blocked) return unknown(blocked, count);
+    if (count > COMPO_ROSTER_SIZE) return unknown("roster_over_capacity", count);
+    if (count < COMPO_ROSTER_SIZE) return unknown("roster_incomplete", count);
+    if (inputWeights.some((weight) => !Number.isFinite(weight) || weight <= 0)) return unknown("unknown_weight", count);
+    if (inputWeights.some((weight) => classifyCompoWeight(scheme, weight) === null)) return unknown("unsupported_weight", count);
+    return scoreValidWeights(inputWeights);
+  };
+
   return {
     evaluate,
+    evaluateWeights,
     forRoster(members) {
       const current = [...members];
       const before = evaluate(current);
