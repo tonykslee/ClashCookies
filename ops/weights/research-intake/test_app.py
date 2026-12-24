@@ -33,7 +33,7 @@ def payload(now=None, **changes):
         "consent": True,
         "consentVersion": "weight-research-v1",
         "townHall": 19,
-        "source": {"schema": "coc-native-v1", "parser": "1.0.0", "catalog": "71ed75d6"},
+        "source": {"schema": "coc-native-v1", "parser": "1.0.0", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"},
         "defenses": [
             {"buildingId": 1000012, "level": 17, "count": 5, "upgrading": False},
             {"buildingId": 1000107, "level": 0, "count": 1, "upgrading": True},
@@ -205,8 +205,36 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(self.create(no_consent)[0], 400)
         bad_consent_version = payload(consentVersion="unreviewed-copy")
         self.assertEqual(self.request(bad_consent_version, key=KEY + "consent")[0], 400)
+        bad_catalog = payload(source={"schema": "coc-native-v1", "parser": "1.0.0", "catalog": "newer-unverified-catalog"})
+        self.assertEqual(self.request(bad_catalog, key=KEY + "catalog")[0], 400)
         private_field = payload(playerTag="#SYNTHETIC")
         self.assertEqual(self.request(private_field, key=KEY + "tag")[0], 400)
+
+    def test_rejects_known_impossible_levels_and_aggregate_defense_caps(self):
+        invalid_samples = [
+            payload(defenses=[
+                {"buildingId": 1000012, "level": 16, "count": 4, "upgrading": False},
+                {"buildingId": 1000012, "level": 16, "count": 2, "upgrading": True},
+            ]),
+            payload(defenses=[{"buildingId": 1000012, "level": 18, "count": 1, "upgrading": False}]),
+            payload(townHall=17, defenses=[{"buildingId": 1000012, "level": 17, "count": 1, "upgrading": False}]),
+            payload(defenses=[{"buildingId": 1000107, "level": 1, "count": 3, "upgrading": False}]),
+            payload(townHall=18, defenses=[{"buildingId": 1000107, "level": 0, "count": 1, "upgrading": True}]),
+            payload(defenses=[{"buildingId": 1000107, "level": 2, "count": 1, "upgrading": True}]),
+            payload(defenses=[{"buildingId": 1000009, "level": 20, "count": 1, "upgrading": False}]),
+        ]
+        for index, invalid in enumerate(invalid_samples):
+            self.assertEqual(self.request(invalid, key=KEY + f"invalid{index}")[0], 400)
+        self.assertFalse(self.db.exists(), "impossible samples do not create persisted research rows")
+
+    def test_only_bounded_max_level_merge_candidates_are_accepted(self):
+        candidates = payload(defenses=[
+            {"buildingId": 1000009, "level": 21, "count": 2, "upgrading": False},
+            {"buildingId": 1000067, "level": 7, "count": 2, "upgrading": False},
+        ])
+        self.assertEqual(self.create(candidates)[0], 201)
+        too_many = payload(defenses=[{"buildingId": 1000009, "level": 21, "count": 3, "upgrading": False}])
+        self.assertEqual(self.request(too_many, key=KEY + "too-many")[0], 400)
 
     def test_delete_is_token_gated_and_restored_old_backup_obeys_tombstones(self):
         _, _, created = self.create()

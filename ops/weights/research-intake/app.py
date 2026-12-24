@@ -31,10 +31,39 @@ RETENTION = timedelta(days=365)
 BACKUP_MAX_AGE_DAYS = 30
 MAX_CAPTURE_AGE = timedelta(hours=24)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
+WEIGHT_CATALOG_SNAPSHOT = "71ed75d6d186171c79a9d9061dbd32fdc4635bea"
 ALLOWED_BUILDING_IDS = frozenset({
     1000009, 1000012, 1000015, 1000019, 1000021, 1000067,
     1000079, 1000084, 1000085, 1000107, 1000108,
 })
+# Pinned supported levels and counts from the Weight Lab catalog snapshot.
+MAX_LEVEL_BY_TOWN_HALL = {
+    1000012: {17: 15, 18: 16, 19: 17},
+    1000019: {17: 16, 18: 17, 19: 18},
+    1000021: {17: 12, 18: 13, 19: 14},
+    1000084: {17: 3, 18: 4, 19: 5},
+    1000079: {17: 2, 18: 3, 19: 4},
+    1000085: {17: 3, 18: 4, 19: 5},
+    1000015: {17: 7, 18: 8, 19: 9},
+    1000107: {17: 0, 18: 0, 19: 2},
+    1000108: {17: 0, 18: 0, 19: 2},
+    # These two records are only eligible merge-candidate counts, not full village inventories.
+    1000009: {17: 0, 18: 0, 19: 21},
+    1000067: {17: 0, 18: 0, 19: 7},
+}
+COPY_LIMIT_BY_TOWN_HALL = {
+    1000012: {17: 4, 18: 4, 19: 5},
+    1000019: {17: 5, 18: 5, 19: 5},
+    1000021: {17: 4, 18: 4, 19: 4},
+    1000084: {17: 3, 18: 3, 19: 3},
+    1000079: {17: 1, 18: 1, 19: 1},
+    1000085: {17: 3, 18: 3, 19: 3},
+    1000015: {17: 5, 18: 5, 19: 5},
+    1000107: {17: 0, 18: 0, 19: 2},
+    1000108: {17: 0, 18: 0, 19: 2},
+    1000009: {17: 0, 18: 0, 19: 2},
+    1000067: {17: 0, 18: 0, 19: 2},
+}
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -387,11 +416,14 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     require_keys(source, {"schema", "parser", "catalog"}, "Source")
     if any(not isinstance(source[key], str) or not VERSION_RE.fullmatch(source[key]) for key in ("schema", "parser", "catalog")):
         raise ValidationError("Source versions must be short version identifiers.")
+    if source["schema"] != "coc-native-v1" or source["catalog"] != WEIGHT_CATALOG_SNAPSHOT:
+        raise ValidationError("Native export schema or catalog snapshot is not supported by this intake version.")
     defenses = value["defenses"]
     if not isinstance(defenses, list) or not 1 <= len(defenses) <= MAX_DEFENSE_ROWS:
         raise ValidationError("Defense list must contain 1 to 200 normalized records.")
     cleaned_defenses = []
     seen = set()
+    copies_by_id: dict[int, int] = {}
     total_count = 0
     for item in defenses:
         require_keys(item, {"buildingId", "level", "count", "upgrading"}, "Defense record")
@@ -404,6 +436,13 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
             raise ValidationError("Defense upgrade status must be boolean.")
         if level == 0 and not item["upgrading"]:
             raise ValidationError("Level zero requires an in-progress construction status.")
+        max_level = MAX_LEVEL_BY_TOWN_HALL[building_id][town_hall]
+        copy_limit = COPY_LIMIT_BY_TOWN_HALL[building_id][town_hall]
+        if copy_limit < 1 or level > max_level or (item["upgrading"] and level >= max_level):
+            raise ValidationError("Defense level or upgrade state is unavailable at this Town Hall in the pinned catalog.")
+        merge_candidate_level = {1000009: 21, 1000067: 7}.get(building_id)
+        if merge_candidate_level is not None and level != merge_candidate_level:
+            raise ValidationError("Merge inputs must be represented only at their verified candidate level.")
         row_key = (building_id, level, item["upgrading"])
         if row_key in seen:
             raise ValidationError("Duplicate defense records are not allowed.")
@@ -411,6 +450,9 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
         total_count += count
         if total_count > 10_000:
             raise ValidationError("Total defense count exceeds the bounded import range.")
+        copies_by_id[building_id] = copies_by_id.get(building_id, 0) + count
+        if copies_by_id[building_id] > copy_limit:
+            raise ValidationError("Defense records exceed the verified per-building Town Hall copy limit.")
         cleaned_defenses.append({"buildingId": building_id, "level": level, "count": count, "upgrading": item["upgrading"]})
 
     measure = value["measurement"]
