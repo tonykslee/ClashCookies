@@ -4,6 +4,10 @@ vi.mock("../src/prisma", () => ({ prisma: {} }));
 // The in-memory database hands out its own next ID, as the sequence does in production.
 vi.mock("../src/services/war-events/warIdAllocator", () => ({
   nextWarId: vi.fn(async () => undefined),
+  // The PostgreSQL suite covers every holder; here only the archive can hold an ID.
+  isHeldByAnotherWar: vi.fn(async (db: any, warId: number) =>
+    Boolean(await db.clanWarHistory.findUnique({ where: { warId } })),
+  ),
 }));
 
 import {

@@ -1,8 +1,17 @@
+import { RepWorkActivityType, SyncCycleResolutionSource } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { WarEventLogService } from "../src/services/WarEventLogService";
 import { nextWarId, reserveWarId, resolveArchiveWarId } from "../src/services/war-events/warIdAllocator";
 import { WarEventHistoryService } from "../src/services/war-events/history";
+import { HistoricalWarImportService, parseImportInput } from "../src/services/HistoricalWarImportService";
+import { encodeSkipSyncToken, recordSkipSync, undoSkipSync } from "../src/services/SkipSyncService";
+import {
+  parseRecoveryInput,
+  UnarchivedWarRecoveryService,
+  type RecoveryDb,
+} from "../src/services/UnarchivedWarRecoveryService";
+import { page, rawWar } from "./helpers/historicalWarPage";
 
 /**
  * Real PostgreSQL concurrency regression for war ID allocation. It drives the production
@@ -22,6 +31,12 @@ if (databaseUrl) {
   }
   process.env.DATABASE_URL = databaseUrl;
 }
+
+const WRITER_TABLES = [
+  "ScheduledSyncPost", "SyncCycle", "TrackedClan", "ClanPointsSync", "WarMailLifecycle",
+  "WarEvent", "FwaPoliceHandledViolation", "FwaTrackedClanWarRosterCurrent", "TodoPlayerSnapshot",
+  "ClanPostedMessage", "RepWorkActivityEvent", "BlacklistMatchSample",
+].map((table) => `"${table}"`).join(", ");
 
 const START = new Date("2026-05-20T12:00:00.000Z");
 const CLANS = ["#2QG2C08UP", "#PYLQ0289", "#GRJCUV89"];
@@ -95,7 +110,7 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
   beforeEach(async () => {
     vi.restoreAllMocks();
     await prisma.$executeRawUnsafe(
-      `TRUNCATE "CurrentWar", "WarAttacks", "WarLookup", "ClanWarHistory", "WarIdReservation", "ClanWarParticipation" RESTART IDENTITY CASCADE`,
+      `TRUNCATE ${WRITER_TABLES}, "CurrentWar", "WarAttacks", "WarLookup", "ClanWarHistory", "WarIdReservation", "ClanWarParticipation" RESTART IDENTITY CASCADE`,
     );
     // The history sequence is not owned by its column, so RESTART IDENTITY leaves it where it was.
     await prisma.$executeRawUnsafe(`ALTER SEQUENCE "ClanWarHistory_warId_seq" RESTART WITH 1`);
@@ -259,5 +274,189 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
     expect(await prisma.warLookup.findUnique({ where: { warId: String(live.warId) } })).toMatchObject({ clanTag: CLANS[1] });
     expect(await prisma.clanWarParticipation.findMany({ select: { warId: true } })).toEqual([{ warId: String(live.warId) }]);
     expect(await prisma.warAttacks.count()).toBe(0);
+  });
+
+  const HIGH = 700;
+  const occupant: Array<[string, () => Promise<unknown>]> = [
+    ["ClanWarHistory", () => prisma.clanWarHistory.create({ data: { warId: HIGH, clanTag: CLANS[1], opponentTag: OPPONENT, warStartTime: START, matchType: "FWA", syncNumber: 1 } })],
+    ["WarIdReservation", () => prisma.warIdReservation.create({ data: { warId: HIGH, clanTag: CLANS[1], warStartTime: START } })],
+    ["CurrentWar", () => prisma.currentWar.create({ data: { warId: HIGH, guildId: "guild-1", clanTag: CLANS[1], channelId: "chan" } })],
+    ["WarAttacks", () => prisma.warAttacks.create({ data: { warId: HIGH, clanTag: CLANS[1], warStartTime: START, playerTag: "#P", attackOrder: 0, attackNumber: 0, stars: 0, trueStars: 0, destruction: 0, attackSeenAt: START } as never })],
+    ["WarEvent", () => prisma.warEvent.create({ data: { warId: HIGH, clanTag: CLANS[1], eventType: "war_ended", payload: {} } })],
+    ["WarMailLifecycle", () => prisma.warMailLifecycle.create({ data: { warId: HIGH, guildId: "guild-1", clanTag: CLANS[1] } })],
+    ["FwaPoliceHandledViolation", () => prisma.fwaPoliceHandledViolation.create({ data: { warId: HIGH, clanTag: CLANS[1], playerTag: "#P", violationKey: "k" } })],
+    ["FwaTrackedClanWarRosterCurrent", () => prisma.fwaTrackedClanWarRosterCurrent.create({ data: { sourceWarId: HIGH, clanTag: CLANS[1], rosterSize: 1, observedAt: START } })],
+    ["TodoPlayerSnapshot", () => prisma.todoPlayerSnapshot.create({ data: { warOwnerWarId: HIGH, playerTag: "#P", playerName: "P" } })],
+    ["WarLookup", () => prisma.warLookup.create({ data: { warId: String(HIGH), clanTag: CLANS[1], startTime: START, payload: {} } })],
+    ["ClanWarParticipation", () => prisma.clanWarParticipation.create({ data: { warId: String(HIGH), guildId: "guild-1", clanTag: CLANS[1], playerTag: "#P", warStartTime: START, matchType: "FWA", attacksUsed: 0, attacksMissed: 2, missedBoth: true, starsEarned: 0, trueStars: 0 } as never })],
+    ["ClanPointsSync", () => prisma.clanPointsSync.create({ data: { warId: String(HIGH), guildId: "guild-1", clanTag: CLANS[1], warStartTime: START, syncNum: 1, opponentTag: OPPONENT, clanPoints: 1, opponentPoints: 1, isFwa: true } })],
+    ["ClanPostedMessage", () => prisma.clanPostedMessage.create({ data: { warId: String(HIGH), guildId: "guild-1", clanTag: CLANS[1], type: "mail", channelId: "c", messageId: "m", messageUrl: "u" } })],
+    ["RepWorkActivityEvent", () => prisma.repWorkActivityEvent.create({ data: { warId: String(HIGH), guildId: "guild-1", activityType: Object.values(RepWorkActivityType)[0], discordUserId: "u", clanTag: CLANS[1], sourceMessageId: "m", eventAt: START, dedupeKey: "d" } })],
+    ["BlacklistMatchSample", () => prisma.blacklistMatchSample.create({ data: { warId: String(HIGH), sourceClanTag: CLANS[1], opponentBlacklistTag: OPPONENT, warStartTime: START, rosterSize: 1, totalRosterWeight: 1, missingWeightCount: 0, th18Count: 0, th17Count: 0, th16Count: 0, th15Count: 0, th14Count: 0, th13Count: 0, th12Count: 0, th11PlusCount: 0, sampleQuality: "q", confidence: "c" } })],
+  ];
+
+  it.each(occupant)("starts above an ID held only by %s", async (_source, occupy) => {
+    await occupy();
+    expect(await nextWarId()).toBeGreaterThan(HIGH);
+  });
+
+  /** A live ID the old allocator wrote above the sequence. */
+  const seedOldAllocatorWar = (warId: number) =>
+    prisma.currentWar.create({
+      data: { guildId: "guild-1", clanTag: CLANS[1], channelId: "chan", warId, startTime: START },
+    });
+
+  async function seedSkipSync() {
+    const syncTime = new Date("2026-05-22T12:00:00.000Z");
+    await prisma.scheduledSyncPost.create({
+      data: { guildId: "guild-1", channelId: "chan", createdByUserId: "u", roleId: "r", syncTime, publishAt: syncTime } as never,
+    });
+    await prisma.syncCycle.create({
+      data: { guildId: "guild-1", syncNumber: 7, syncTime, resolvedAt: syncTime, resolutionSource: Object.values(SyncCycleResolutionSource)[0] },
+    });
+    await prisma.trackedClan.create({ data: { tag: CLANS[2], name: "Skipper" } });
+    await prisma.currentWar.create({ data: { guildId: "guild-1", clanTag: CLANS[2], channelId: "chan", state: "notInWar" } });
+    return {
+      guildId: "guild-1",
+      clanTag: CLANS[2],
+      clanName: "Skipper",
+      syncToken: encodeSkipSyncToken({ syncNumber: 7, syncTime }),
+      liveWar: { state: "notInWar" },
+      now: new Date(syncTime.getTime() + 3_600_000),
+    };
+  }
+  const skipRow = () => prisma.clanWarHistory.findFirstOrThrow({ where: { clanTag: CLANS[2], matchType: "SKIP" } });
+
+  it("gives a skipped sync an ID that no live war holds, and keeps it after Undo", async () => {
+    await seedOldAllocatorWar(900);
+    const skip = await seedSkipSync();
+
+    expect((await recordSkipSync(skip)).status).toBe("recorded");
+    const first = (await skipRow()).warId;
+    expect(first).toBeGreaterThan(900);
+
+    await undoSkipSync(skip);
+    expect((await recordSkipSync(skip)).status).toBe("recorded");
+    expect((await skipRow()).warId).toBe(first);
+  });
+
+  it("does not reuse a skipped sync's old ID once a live war holds it", async () => {
+    const skip = await seedSkipSync();
+    await recordSkipSync(skip);
+    const first = (await skipRow()).warId;
+    await undoSkipSync(skip);
+    // The old allocator could hand an undone ID to a live war.
+    await prisma.currentWar.create({ data: { guildId: "guild-1", clanTag: CLANS[1], channelId: "chan", warId: first } });
+
+    await recordSkipSync(skip);
+
+    expect((await skipRow()).warId).not.toBe(first);
+  });
+
+  it("imports a past war above every ID, leaving a live reservation alone", async () => {
+    await seedOldAllocatorWar(900);
+    const recordStart = new Date("2026-01-02T10:00:01.000Z");
+    await prisma.currentWar.create({ data: { guildId: "guild-1", clanTag: "#AAA", channelId: "chan" } });
+    await prisma.syncCycle.create({
+      data: { guildId: "guild-1", syncNumber: 10, syncTime: new Date("2026-01-01T09:00:00.000Z"), resolvedAt: recordStart, resolutionSource: Object.values(SyncCycleResolutionSource)[0] },
+    });
+    await prisma.clanPointsSync.create({
+      data: { guildId: "guild-1", clanTag: "#AAA", warStartTime: recordStart, opponentTag: "#BBB", syncNum: 10, clanPoints: 1, opponentPoints: 1, isFwa: true, confirmedByClanMail: true, lastKnownMatchType: "FWA", lastKnownOutcome: "WIN" },
+    });
+    const importer = new HistoricalWarImportService(prisma, () => new Date("2026-02-01T00:00:00.000Z"));
+    const input = (extra = {}) => parseImportInput({ guildId: "guild-1", wars: [rawWar(extra)] }, () => page());
+
+    const [plan] = await importer.run(input(), { apply: false });
+    const [applied] = await importer.run(input({ planFingerprint: plan.planFingerprint }), { apply: true });
+
+    expect([plan.status, applied.status, applied.reasons]).toEqual(["ready", "imported", []]);
+    const row = await prisma.clanWarHistory.findFirstOrThrow({ where: { clanTag: "#AAA" } });
+    expect(row.warId).toBeGreaterThan(900);
+    expect(await reserveWarId(war(CLANS[1]))).toBe(900);
+  });
+
+  it("archives under the reservation when another war holds the live ID", async () => {
+    const reserved = await reserveWarId(war(CLANS[1]));
+
+    expect(await archiveId(CLANS[1], 3)).toBe(reserved);
+  });
+
+  it("allocates on the first call when the sequence has never been used", async () => {
+    await seedOldAllocatorWar(900);
+    await prisma.$executeRawUnsafe(`SELECT setval('"ClanWarHistory_warId_seq"', 1, false)`);
+
+    expect(await nextWarId()).toBe(901);
+  });
+
+  it("lets two processes archive one war at once", async () => {
+    const live = await reserveWarId(war(CLANS[1]));
+    const archive = () =>
+      prisma.$transaction(async (tx) => {
+        const warId = await resolveArchiveWarId(tx, { ...war(CLANS[1]), opponentTag: OPPONENT, liveWarId: live });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await tx.$executeRaw`
+          INSERT INTO "ClanWarHistory" ("warId","clanTag","opponentTag","warStartTime","matchType","syncNumber","updatedAt")
+          VALUES (${warId},${CLANS[1]},${OPPONENT},${START},'FWA',1,NOW())
+          ON CONFLICT ("warStartTime","clanTag","opponentTag") DO UPDATE SET "updatedAt" = NOW()`;
+        return warId;
+      });
+
+    expect(await Promise.all([archive(), archive()])).toEqual([live, live]);
+  });
+
+  const STAGED_START = new Date("2026-01-02T10:00:00.000Z");
+  async function recoverStagedWar(stagedWarId: number) {
+    const warEndTime = new Date("2026-01-03T10:00:00.000Z");
+    const clanTag = CLANS[1];
+    const players = Array.from({ length: 5 }, (_, index) => `#P${index + 1}`);
+    const row = (playerTag: string, position: number, attack: number) => ({
+      warId: stagedWarId, clanTag, warStartTime: STAGED_START, warEndTime, warState: "warEnded",
+      clanName: "Alpha", opponentClanTag: OPPONENT, opponentClanName: "Bravo",
+      playerTag, playerName: playerTag, playerPosition: position,
+      attacksUsed: 1, attackOrder: attack ? position : 0, attackNumber: attack,
+      defenderPosition: attack ? position : null, defenderTag: attack ? `#D${position}` : null,
+      stars: attack ? 2 : 0, trueStars: attack ? 2 : 0, destruction: attack ? 60 : 0, attackSeenAt: STAGED_START,
+    });
+    await prisma.warAttacks.createMany({
+      data: players.flatMap((tag, index) => [row(tag, index + 1, 0), row(tag, index + 1, 1)]),
+    });
+    await prisma.currentWar.create({ data: { guildId: "guild-1", clanTag, channelId: "chan", state: "notInWar", startTime: new Date("2026-01-09T00:00:00.000Z") } });
+    await prisma.syncCycle.create({
+      data: { guildId: "guild-1", syncNumber: 10, syncTime: new Date("2026-01-01T11:00:00.000Z"), resolvedAt: STAGED_START, resolutionSource: Object.values(SyncCycleResolutionSource)[0] },
+    });
+    await prisma.clanPointsSync.create({
+      data: { guildId: "guild-1", clanTag, warStartTime: STAGED_START, opponentTag: OPPONENT, syncNum: 10, clanPoints: 1, opponentPoints: 1, isFwa: true, confirmedByClanMail: true, lastKnownMatchType: "FWA", lastKnownOutcome: "WIN" },
+    });
+    const recovery = new UnarchivedWarRecoveryService(
+      prisma as unknown as RecoveryDb,
+      undefined,
+      () => new Date("2026-02-01T00:00:00.000Z"),
+    );
+    const input = (planFingerprint?: string) =>
+      parseRecoveryInput({
+        guildId: "guild-1",
+        wars: [{
+          clanTag, opponentTag: OPPONENT, warStartTime: STAGED_START.toISOString(), syncNumber: 10,
+          matchType: "FWA", expectedOutcome: "WIN", planFingerprint,
+          warLog: {
+            endTime: "20260103T100000.000Z", teamSize: 5, result: "win",
+            clan: { stars: 10, destructionPercentage: 60, attacks: 5 },
+            opponent: { tag: OPPONENT, stars: 3, destructionPercentage: 30 },
+          },
+        }],
+      });
+    const [plan] = await recovery.run(input(), { apply: false });
+    const [applied] = await recovery.run(input(plan.planFingerprint), { apply: true });
+    expect([plan.status, plan.reasons, applied.status, applied.reasons]).toEqual(["ready", [], "recovered", []]);
+    return (await prisma.clanWarHistory.findFirstOrThrow({ where: { clanTag, warStartTime: STAGED_START } })).warId;
+  }
+
+  it("recovers a staged war under its live ID when that ID is free", async () => {
+    expect(await recoverStagedWar(400)).toBe(400);
+  });
+
+  it("recovers a staged war under a new ID when another clan archived its live ID", async () => {
+    expect(await recoverStagedWar(3)).toBeGreaterThan(5);
+    expect(await prisma.clanWarHistory.findUnique({ where: { warId: 3 } })).toMatchObject({ clanTag: CLANS[0] });
   });
 });

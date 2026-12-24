@@ -52,7 +52,11 @@ export async function nextWarId(db: WarIdDb = prisma): Promise<number> {
       CROSS JOIN LATERAL generate_series(
         1,
         LEAST(
-          GREATEST(occupied.floor - (SELECT last_value FROM "ClanWarHistory_warId_seq") + 1, 1),
+          GREATEST(
+            occupied.floor + 1 - (SELECT last_value + CASE WHEN is_called THEN 0 ELSE -1 END
+              FROM "ClanWarHistory_warId_seq"),
+            1
+          ),
           ${MAX_SEQUENCE_CATCH_UP}
         )
       )
@@ -66,7 +70,7 @@ export async function nextWarId(db: WarIdDb = prisma): Promise<number> {
 }
 
 /** Purpose: true when another war already owns this ID in the archive or holds its reservation. */
-async function isHeldByAnotherWar(
+export async function isHeldByAnotherWar(
   db: WarIdDb,
   warId: number,
   war: WarIdentity,
@@ -154,6 +158,9 @@ export async function resolveArchiveWarId(
   input: WarIdentity & { opponentTag: string; liveWarId: number | null },
 ): Promise<number> {
   const war = { clanTag: input.clanTag, warStartTime: input.warStartTime };
+  // Two processes archiving one war would insert the same explicit ID and collide on the primary
+  // key, so the second waits and then reads the first one's row.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`war-archive:${war.clanTag}:${war.warStartTime.toISOString()}`}, 0))`;
   const archived = await tx.clanWarHistory.findUnique({
     where: {
       warStartTime_clanTag_opponentTag: { ...war, opponentTag: input.opponentTag },
@@ -162,11 +169,13 @@ export async function resolveArchiveWarId(
   });
   if (archived) return archived.warId;
 
-  const live = input.liveWarId ?? (await findReservedWarId(tx, war));
-  if (live !== null) {
-    if (!(await isHeldByAnotherWar(tx, live, war))) return live;
+  // The reservation is tried too: another war may hold the live ID while this war's own is free.
+  const reserved = await findReservedWarId(tx, war);
+  for (const candidate of new Set([input.liveWarId, reserved])) {
+    if (candidate === null) continue;
+    if (!(await isHeldByAnotherWar(tx, candidate, war))) return candidate;
     console.warn(
-      `[war-id] event=live_id_not_preserved clan=${war.clanTag} war_start=${war.warStartTime.toISOString()} live_war_id=${live}`,
+      `[war-id] event=live_id_not_preserved clan=${war.clanTag} war_start=${war.warStartTime.toISOString()} live_war_id=${candidate}`,
     );
   }
   return nextWarId(tx);
