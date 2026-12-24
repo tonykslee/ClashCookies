@@ -34,6 +34,7 @@ import {
 } from "../services/DuskMarketService";
 import { readTransferScope, transferHubService } from "../services/TransferHubService";
 import { transferSwapService, type TransferSwapRefusal } from "../services/TransferSwapService";
+import { readTransferHold } from "../services/TransferHold";
 import { isTransferAcceptEnabled } from "../services/TransferSwapState";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
@@ -224,6 +225,7 @@ function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState): Act
 
 const SWAP_REFUSAL_TEXT: Record<TransferSwapRefusal, string> = {
   disabled: "Swaps are not open here.",
+  paused: "That step is paused for now. Nothing you already agreed to is cancelled.",
   not_available: "That proposal is no longer open.",
   not_eligible: "That swap no longer qualifies. Check both accounts and find offers again.",
   not_server_member: "The other member is no longer in this server.",
@@ -310,7 +312,11 @@ async function handleTransferComponent(
           prefix,
           await transferHubService.getPanel(guildId, discordUserId),
           swapsOpen
-            ? { discordUserId, swaps: await transferSwapService.listForMember(guildId, discordUserId) }
+            ? {
+                discordUserId,
+                swaps: await transferSwapService.listForMember(guildId, discordUserId),
+                rewardsPaused: (await readTransferHold()).payout,
+              }
             : undefined,
           notice,
         );

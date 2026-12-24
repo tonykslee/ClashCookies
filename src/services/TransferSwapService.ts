@@ -17,6 +17,7 @@ import { getConfiguredClanMembersCadenceMinutes, getHomeRosterCoverageMaxAgeMs }
 import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
 import { isMirrorPollingMode } from "./PollingModeService";
+import { readTransferHold, readTransferHoldLocked } from "./TransferHold";
 import { transferHubService, type TransferHubService } from "./TransferHubService";
 import {
   findTransferPayoutProgram,
@@ -39,6 +40,7 @@ const RECONCILE_LIMIT = 100;
 
 export type TransferSwapRefusal =
   | "disabled"
+  | "paused"
   | "not_available"
   | "not_eligible"
   | "not_server_member"
@@ -92,6 +94,7 @@ export class TransferSwapService {
   }): Promise<TransferSwapResult> {
     const { guildId, discordUserId } = input;
     return this.guard(guildId, async () => {
+      if ((await readTransferHold()).offers) throw new SwapRefused("paused");
       const playerTag = normalizePlayerTag(input.playerTag);
       const otherTag = normalizePlayerTag(input.counterpartPlayerTag);
       const evaluation = await this.hub.evaluateSwap(guildId, discordUserId, playerTag, otherTag);
@@ -102,6 +105,7 @@ export class TransferSwapService {
       const now = this.clock();
       const swap = await prisma.$transaction(async (tx) => {
         await lockGuild(tx, guildId);
+        if ((await readTransferHoldLocked(tx)).offers) throw new SwapRefused("paused");
         await this.assertFree(tx, guildId, now, [discordUserId, counterpart], evaluation.offer.moves);
         await assertTokenOwned(tx, [
           { playerTag, discordUserId },
@@ -146,6 +150,7 @@ export class TransferSwapService {
   }): Promise<TransferSwapResult> {
     const { guildId, discordUserId, swapId } = input;
     return this.guard(guildId, async () => {
+      if ((await readTransferHold()).acceptance) throw new SwapRefused("paused");
       const swap = await prisma.transferSwap.findFirst({
         where: { id: swapId, guildId, counterpartDiscordUserId: discordUserId },
         include: { legs: true },
@@ -181,6 +186,7 @@ export class TransferSwapService {
       const identityId = await duskLedgerService.ensureIdentity(discordUserId);
       await prisma.$transaction(async (tx) => {
         await lockGuild(tx, guildId);
+        if ((await readTransferHoldLocked(tx)).acceptance) throw new SwapRefused("paused");
         await this.assertFree(tx, guildId, now, [swap.proposerDiscordUserId, discordUserId], swap.legs);
         await assertTokenOwned(tx, swap.legs);
         const claimed = await tx.transferSwap.updateMany({
@@ -440,6 +446,8 @@ export class TransferSwapService {
     if (!swaps.length || !(await ensureTransferRewardPolicy())) return;
     for (const swap of swaps) {
       for (const leg of swap.legs) {
+        // Checked before each credit; a held reward stays pending and is paid once after release.
+        if ((await readTransferHold()).payout) return;
         try {
           const moveReward = leg.moveReward === "PENDING" ? await this.payMove(swap, leg, summary) : leg.moveReward;
           if (leg.retention === "PENDING") await this.settleRetention(swap, { ...leg, moveReward }, summary);
@@ -466,6 +474,7 @@ export class TransferSwapService {
         },
         // A rolling window: one move reward per member in any 30 days, checked inside the crediting transaction.
         {
+          ignoreIdempotencyKeys: await spacedMoveKeys(swap, leg),
           bucketPrefix: "dusk-transfer:move:",
           limit: TRANSFER_REWARD_POLICY.definition.moveReward,
           since: new Date(this.clock().getTime() - TRANSFER_COOLDOWN_MS),
@@ -597,6 +606,28 @@ function earning(swap: SwapWithLegs, leg: TransferSwapLeg, sourceEventType: stri
     beneficiaryIdentityId: leg.identityId,
     policyVersion: TRANSFER_REWARD_POLICY.version,
   };
+}
+
+/**
+ * Purpose: the move-reward keys of this member's swaps verified at least 30 days apart from this one. Their rewards
+ * may have been paid late, after a payout hold, and must not use up this swap's window.
+ */
+async function spacedMoveKeys(swap: SwapWithLegs, leg: TransferSwapLeg): Promise<string[]> {
+  const earlier = await prisma.transferSwap.findMany({
+    where: {
+      guildId: swap.guildId,
+      status: "VERIFIED",
+      OR: [
+        { verifiedAt: { lte: new Date(swap.verifiedAt!.getTime() - TRANSFER_COOLDOWN_MS) } },
+        { verifiedAt: { gte: new Date(swap.verifiedAt!.getTime() + TRANSFER_COOLDOWN_MS) } },
+      ],
+      legs: { some: { discordUserId: leg.discordUserId } },
+    },
+    orderBy: { verifiedAt: "desc" },
+    take: 100,
+    select: { id: true },
+  });
+  return earlier.map((row) => `dusk-transfer:move:${row.id}`);
 }
 
 /** Purpose: store the approved amounts once, and refuse to credit if the stored version says otherwise. */

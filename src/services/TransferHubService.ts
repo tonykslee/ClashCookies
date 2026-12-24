@@ -21,6 +21,7 @@ import {
   normalizePlayerTag,
 } from "./PlayerLinkService";
 import { isTransferAcceptEnabled, readTransferReservations } from "./TransferSwapState";
+import { readTransferHold } from "./TransferHold";
 
 export const TRANSFER_SCOPE_ENV = "DUSK_TRANSFER_GUILD_CLANS";
 const MAX_SCOPE_CLANS = 12;
@@ -81,7 +82,7 @@ export type TransferPanel = {
 };
 
 export type TransferPreview = TransferPanel & {
-  status: "ok" | "reference_unavailable";
+  status: "ok" | "reference_unavailable" | "paused";
   offers: TransferOffer[];
   names: Record<string, string>;
 };
@@ -121,6 +122,7 @@ export class TransferHubService {
     const names = Object.fromEntries(
       evidence.context.clans.flatMap((clan) => clan.members.map((member) => [normalizePlayerTag(member.playerTag), member.playerName])),
     );
+    if ((await readTransferHold()).offers) return { ...panel, status: "paused", offers: [], names };
     const eligible: TransferAccount[] = [...evidence.accounts.values()]
       .filter((account) => account.optedIn && account.blockers.length === 0 && account.clanTag)
       .map((account) => ({

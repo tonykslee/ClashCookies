@@ -179,6 +179,7 @@ Each domain concept must have exactly one authoritative owner.
 | Account ownership history and activity-time verified owner | PlayerLinkOwnershipEvent / PlayerLinkOwnershipEpoch (written by `PlayerLink` triggers); PlayerLinkOwnershipService (read) |
 | Guild-local transfer opt-in and destination preferences | TransferPreference (TransferHubService; a row counts only while PlayerLink still names the same member). Offers are computed, not stored, and read sync, Home and filler evidence of the asking guild only; not mirrored |
 | Guild-local transfer swaps, their two acceptances, verification and reward status | TransferSwap / TransferSwapLeg (TransferSwapService; state changes serialize per guild, verification changes Home through ClanHomeMembershipService in the same transaction, and credits use fixed per-wallet keys in DuskLedgerService). Off unless listed in `DUSK_TRANSFER_ACCEPT_GUILDS`; payout also needs `DUSK_TRANSFER_PAYOUT_GUILDS` and active production; mirror mode never writes; not mirrored |
+| Operator emergency hold on transfer offers, acceptance and payout | BotSetting `dusk_transfer_hold` (TransferHold, set from `dusk-transfer` on the host). Writers read it under a shared lock; unreadable holds every step; never cancels an accepted swap or stops verification |
 | Guild-scoped roster default columns | RosterGuildConfig |
 | Live war state | CurrentWar |
 | Ended-war canonical record | ClanWarHistory |

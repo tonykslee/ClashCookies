@@ -36,6 +36,7 @@ import { dozzleLog } from "../src/helper/dozzleLogger";
 import { prisma } from "../src/prisma";
 import { cwlAllianceActivityService } from "../src/services/CwlAllianceActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
+import { readTransferHold, releaseTransferHold, setTransferHold } from "../src/services/TransferHold";
 import { TransferHubService } from "../src/services/TransferHubService";
 import { TransferSwapService } from "../src/services/TransferSwapService";
 import { listSwapPausedPlayerTags } from "../src/services/TransferSwapState";
@@ -72,6 +73,7 @@ const TABLES = [
   "DuskIdentityErasure",
   "DuskIdentity",
   "DuskRewardPolicyVersion",
+  "BotSetting",
 ];
 
 const HOUR = 60 * 60 * 1000;
@@ -545,6 +547,112 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     expect(await balance(ME)).toBe(0);
     await service.reconcile({ ...ENV, DUSK_TRANSFER_PAYOUT_GUILDS: `${GUILD}=${at(1).toISOString()}` });
     expect(await balance(ME)).toBe(0);
+  });
+
+  describe("operator hold", () => {
+    const by = { actor: "operator", reason: "incident" };
+
+    it("stops offers and new proposals until released", async () => {
+      await setTransferHold("offers", by);
+
+      expect(await propose()).toEqual({ ok: false, reason: "paused" });
+      const hub = new TransferHubService(references, clock);
+      expect(await hub.getPreview(GUILD, ME)).toMatchObject({ status: "paused", offers: [] });
+
+      await releaseTransferHold("offers", by);
+      expect((await propose()).ok).toBe(true);
+    });
+
+    it("stops acceptance and keeps the proposal open", async () => {
+      const proposed = await propose();
+      if (!proposed.ok) throw new Error(proposed.reason);
+      await setTransferHold("acceptance", by);
+
+      expect(await accept(proposed.swapId)).toEqual({ ok: false, reason: "paused" });
+      expect(await swapStatus(proposed.swapId)).toBe("PROPOSED");
+
+      await releaseTransferHold("acceptance", by);
+      expect((await accept(proposed.swapId)).ok).toBe(true);
+    });
+
+    it("holds payout while verification continues, then pays each reward exactly once", async () => {
+      await setTransferHold("payout", by);
+      const id = await verifiedSwap();
+
+      expect(await activeHome(MINE)).toBe(CLAN_B);
+      expect([await balance(ME), await balance(THEM)]).toEqual([0, 0]);
+
+      await releaseTransferHold("payout", by);
+      await reconcileAt(26);
+      await reconcileAt(27);
+      expect(await swapStatus(id)).toBe("VERIFIED");
+      expect([await balance(ME), await balance(THEM)]).toEqual([20, 20]);
+    });
+
+    it("does not lose a reward to the 30-day limit when swaps 30 days apart are released together", async () => {
+      await setTransferHold("payout", by);
+      const id = await verifiedSwap();
+      const earlier = new Date(at(24).getTime() - 31 * DAY);
+      await admin.transferSwap.create({
+        data: {
+          id: "earlier-swap",
+          guildId: GUILD,
+          status: "VERIFIED",
+          proposerDiscordUserId: ME,
+          counterpartDiscordUserId: STRANGER,
+          referenceGenerationId: "g",
+          proposalExpiresAt: earlier,
+          acceptedAt: earlier,
+          verifiedAt: earlier,
+          verifiedSyncTime: earlier,
+          legs: {
+            create: {
+              playerTag: MINE,
+              discordUserId: ME,
+              identityId: (await admin.transferSwapLeg.findFirstOrThrow({ where: { swapId: id, playerTag: MINE } })).identityId,
+              fromClanTag: CLAN_B,
+              toClanTag: CLAN_A,
+              acceptedAt: earlier,
+              retention: "FAILED",
+            },
+          },
+        },
+      });
+
+      await releaseTransferHold("payout", by);
+      now = at(26);
+      await service.reconcile({ ...ENV, DUSK_TRANSFER_PAYOUT_GUILDS: `${GUILD}=${at(-90 * 24).toISOString()}` });
+
+      expect(await balance(ME)).toBe(40);
+    });
+
+    it("holds every step when the stored state cannot be read", async () => {
+      await admin.botSetting.create({ data: { key: "dusk_transfer_hold", value: "{not json" } });
+
+      expect(await readTransferHold()).toEqual({ offers: true, acceptance: true, payout: true });
+      expect(await propose()).toEqual({ ok: false, reason: "paused" });
+    });
+
+    it("does not report a hold as set while an acceptance that read the old state is still writing", async () => {
+      let finishWriter!: () => void;
+      const writing = new Promise<void>((resolve) => (finishWriter = resolve));
+      let held!: () => void;
+      const holding = new Promise<void>((resolve) => (held = resolve));
+      const writer = admin.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('dusk-transfer-hold'))`;
+        held();
+        await writing;
+      });
+      await holding;
+      let set = false;
+      const setting = setTransferHold("acceptance", by).then(() => (set = true));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+
+      expect(set).toBe(false);
+      finishWriter();
+      await Promise.all([writer, setting]);
+      expect(set).toBe(true);
+    });
   });
 
   it("is off by default", async () => {
