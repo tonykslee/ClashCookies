@@ -1947,6 +1947,16 @@ model WarAttacks {
   @@index([warId])
 }
 
+/// Purpose: the one war ID of a logical war, shared by every guild tracking the clan.
+model WarIdReservation {
+  clanTag      String
+  warStartTime DateTime
+  warId        Int      @unique
+  createdAt    DateTime @default(now())
+
+  @@id([clanTag, warStartTime])
+}
+
 model CurrentWar {
   guildId                 String
   clanTag                 String
@@ -2715,6 +2725,18 @@ model FwaClanWarLogCurrent {
   @@index([opponentTag])
   @@index([endTime])
   @@index([sourceSyncedAt])
+}
+
+model FwaClanPointsBaseline {
+  id          String   @id @default(cuid())
+  clanTag     String
+  opponentTag String
+  syncNumber  Int
+  balance     Int
+  observedAt  DateTime
+
+  @@unique([clanTag, syncNumber, opponentTag])
+  @@index([clanTag, observedAt])
 }
 
 model FwaClanMatchStatsCurrent {

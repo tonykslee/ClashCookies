@@ -29,6 +29,11 @@ const prismaMock = vi.hoisted(() => ({
   },
 }));
 
+// Which ID a war is archived under is covered on PostgreSQL in warIdAllocation.postgres.test.ts.
+vi.mock("../src/services/war-events/warIdAllocator", () => ({
+  resolveArchiveWarId: vi.fn(async () => 1000),
+}));
+
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
@@ -751,7 +756,7 @@ describe("WarEventHistoryService.persistWarEndHistory", () => {
     }))).resolves.toBe(99);
 
     const historyValues = tx.$queryRaw.mock.calls[0][0].values;
-    expect(historyValues.slice(2, 9)).toEqual([null, null, null, null, null, "WIN", "UNKNOWN"]);
+    expect(historyValues.slice(3, 10)).toEqual([null, null, null, null, null, "WIN", "UNKNOWN"]);
     const lookupValues = tx.$executeRaw.mock.calls[0][0].values;
     expect(lookupValues[5]).toBe("unknown");
     expect(JSON.parse(lookupValues[6])).toMatchObject({

@@ -16,6 +16,7 @@ import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
 import { knownBlacklistEvidenceService } from "./KnownBlacklistEvidenceService";
+import { fwaRegistryMembershipService } from "./FwaRegistryMembershipService";
 import {
   ActiveWarSyncResolutionService,
   type ActiveWarSyncAssignmentResult,
@@ -56,6 +57,7 @@ import {
   type MatchTypeResolution,
 } from "./MatchTypeResolutionService";
 import { WarEventHistoryService } from "./war-events/history";
+import { reserveWarId } from "./war-events/warIdAllocator";
 import { WarArchiveReconciliationService } from "./war-events/archiveReconciliation";
 import { WarStartPointsSyncService } from "./war-events/pointsSync";
 import {
@@ -4433,32 +4435,9 @@ export class WarEventLogService {
     currentWarSnapshotCycleContext?.outageStateByClanTag?.delete(key);
   }
 
-  private async allocateNextWarId(): Promise<number | null> {
-    const rows = await prisma.$queryRaw<Array<{ warId: bigint | number }>>(
-      Prisma.sql`
-        SELECT
-          GREATEST(
-            COALESCE(
-              (
-                SELECT MAX(
-                  CASE
-                    WHEN "warId" ~ '^[0-9]+$' THEN "warId"::bigint
-                    ELSE NULL
-                  END
-                )
-                FROM "WarLookup"
-              ),
-              0
-            ),
-            COALESCE((SELECT MAX("warId")::bigint FROM "CurrentWar"), 0),
-            COALESCE((SELECT MAX("warId")::bigint FROM "WarAttacks"), 0)
-          ) + 1 AS "warId"
-      `,
-    );
-    const raw = rows[0]?.warId;
-    if (raw === null || raw === undefined) return null;
-    const warId = typeof raw === "bigint" ? Number(raw) : Number(raw);
-    return Number.isFinite(warId) ? Math.trunc(warId) : null;
+  /** Purpose: the one ID of this live war, shared by every guild and kept at archive. */
+  private async allocateNextWarId(clanTag: string, warStartTime: Date): Promise<number> {
+    return reserveWarId({ clanTag, warStartTime });
   }
 
   /** Purpose: complete the live CurrentWar physical identity before sync assignment depends on it. */
@@ -4574,7 +4553,7 @@ export class WarEventLogService {
       };
     }
 
-    const allocatedWarId = await this.allocateNextWarId();
+    const allocatedWarId = await this.allocateNextWarId(dbClanTag, input.warStartTime);
     if (!allocatedWarId || allocatedWarId <= 0) {
       return {
         state: "conflict",
@@ -4747,20 +4726,7 @@ export class WarEventLogService {
       return params.sub.warId;
     }
 
-    const existing = await prisma.currentWar.findFirst({
-      where: {
-        clanTag: params.sub.clanTag,
-        startTime: params.warStartTime,
-        warId: { not: null },
-      },
-      orderBy: { updatedAt: "desc" },
-      select: { warId: true },
-    });
-    if (existing?.warId !== null && existing?.warId !== undefined) {
-      return Number(existing.warId);
-    }
-
-    return this.allocateNextWarId();
+    return this.allocateNextWarId(params.sub.clanTag, params.warStartTime);
   }
 
   /** Purpose: validate whether a persisted pending marker still belongs to the observed active war. */
@@ -5253,17 +5219,19 @@ export class WarEventLogService {
     });
     let liveOpponentResolution: MatchTypeResolution | null = null;
 
-    let nextFwaPoints = sub.fwaPoints;
-    let nextOpponentFwaPoints = sub.opponentFwaPoints;
-    let nextOutcome = sub.outcome;
+    // The previous war's balances and outcome must never be written onto a newly observed war.
+    const isNewActiveWar = effectiveWarIdentityChanged && currentState !== "notInWar";
+    let nextFwaPoints = isNewActiveWar ? null : sub.fwaPoints;
+    let nextOpponentFwaPoints = isNewActiveWar ? null : sub.opponentFwaPoints;
+    let nextOutcome = isNewActiveWar ? null : sub.outcome;
     let outcomeComputationInput: {
       clanTag: string;
       opponentTag: string;
       clanPoints: number | null;
       opponentPoints: number | null;
     } | null = null;
-    let nextWarStartFwaPoints = sub.warStartFwaPoints;
-    let nextWarEndFwaPoints = sub.warEndFwaPoints;
+    let nextWarStartFwaPoints = isNewActiveWar ? null : sub.warStartFwaPoints;
+    let nextWarEndFwaPoints = isNewActiveWar ? null : sub.warEndFwaPoints;
     let resolvedWarId: number | null = null;
     let pendingPointsSyncWrite: Parameters<
       PointsSyncService["upsertPointsSync"]
@@ -5316,7 +5284,29 @@ export class WarEventLogService {
         : new Map();
     const knownBlacklistSource =
       knownBlacklistEvidence.get(projectionOpponentTag) ?? null;
-    if (!gateDecision.allowed && knownBlacklistSource) {
+    const projectionReason = gateDecision.allowed
+      ? gateDecision.fetchReason ?? "war_event_projection"
+      : null;
+    // The points site is optional evidence: when it cannot be read, the rest of the poll still runs.
+    const projectionSnapshots = projectionReason && projectionOpponentTag
+      ? await Promise.all([
+          this.points.fetchSnapshot(projectionClanTag, {
+            reason: projectionReason,
+            caller: "poller",
+          }),
+          this.points.fetchSnapshot(projectionOpponentTag, {
+            reason: projectionReason,
+            caller: "poller",
+            fallbackTrackedClanTag: projectionClanTag,
+          }),
+        ]).catch((error) => {
+          console.warn(
+            `[war-events] event=points_projection result=unavailable guild=${sub.guildId} clan=${sub.clanTag} error=${formatError(error)}`,
+          );
+          return null;
+        })
+      : null;
+    if (!projectionSnapshots && knownBlacklistSource) {
       liveOpponentResolution = inferMatchTypeFromOpponentPoints({
         available: false,
         balance: null,
@@ -5328,20 +5318,8 @@ export class WarEventLogService {
         currentWarOpponentStars: nextOpponentStars,
       });
     }
-    if (gateDecision.allowed && projectionOpponentTag) {
-      const projectionReason =
-        gateDecision.fetchReason ?? "war_event_projection";
-      const [a, b] = await Promise.all([
-        this.points.fetchSnapshot(projectionClanTag, {
-          reason: projectionReason,
-          caller: "poller",
-        }),
-        this.points.fetchSnapshot(projectionOpponentTag, {
-          reason: projectionReason,
-          caller: "poller",
-          fallbackTrackedClanTag: projectionClanTag,
-        }),
-      ]);
+    if (projectionSnapshots && projectionReason) {
+      const [a, b] = projectionSnapshots;
       const siteCurrent = a.winnerBoxTags
         .map((t) => normalizeTag(t))
         .includes(projectionOpponentTag);
@@ -5366,12 +5344,15 @@ export class WarEventLogService {
       });
       nextFwaPoints = a.balance;
       nextOpponentFwaPoints = b.balance;
-      outcomeComputationInput = {
-        clanTag: projectionClanTag,
-        opponentTag: projectionOpponentTag,
-        clanPoints: a.balance,
-        opponentPoints: b.balance,
-      };
+      // Balances on a page about another matchup predate results, so they decide nothing here.
+      if (siteCurrent) {
+        outcomeComputationInput = {
+          clanTag: projectionClanTag,
+          opponentTag: projectionOpponentTag,
+          clanPoints: a.balance,
+          opponentPoints: b.balance,
+        };
+      }
       const observedSync =
         a.effectiveSync !== null && Number.isFinite(a.effectiveSync)
           ? Math.trunc(a.effectiveSync)
@@ -5426,12 +5407,32 @@ export class WarEventLogService {
         nextWarStartFwaPoints = a.balance;
       }
     }
-    const resolvedMatchType = chooseMatchTypeResolution({
+    let resolvedMatchType = chooseMatchTypeResolution({
       confirmedCurrent: currentWarResolution.confirmed,
       liveOpponent: liveOpponentResolution,
       storedSync: null,
       unconfirmedCurrent: currentWarResolution.unconfirmed,
     });
+    // Last resort for an observed war nothing else classifies: both clans are registered FWA clans.
+    if (
+      !resolvedMatchType &&
+      currentState !== "notInWar" &&
+      nextWarStartTime &&
+      projectionOpponentTag &&
+      !knownBlacklistSource &&
+      (effectiveWarIdentityChanged || pendingEventActive || !sub.matchType) &&
+      (await fwaRegistryMembershipService
+        .areAllListed([projectionClanTag, projectionOpponentTag])
+        .catch(() => false))
+    ) {
+      resolvedMatchType = {
+        matchType: "FWA",
+        source: "fwa_registry_both_clans",
+        inferred: true,
+        confirmed: false,
+        syncIsFwa: true,
+      };
+    }
     let nextMatchType =
       resolvedMatchType?.matchType ?? currentMatchTypeForResolution;
     let nextInferredMatchType =

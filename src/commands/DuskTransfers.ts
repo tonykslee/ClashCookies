@@ -31,7 +31,12 @@ export type TransferSwapView = Readonly<{
 }>;
 
 /** Present only where swaps are open; without it the views stay preview-only. */
-export type TransferSwapContext = Readonly<{ discordUserId: string; swaps: readonly TransferSwapView[] }>;
+export type TransferSwapContext = Readonly<{
+  discordUserId: string;
+  swaps: readonly TransferSwapView[];
+  /** An operator hold on payout: earned rewards wait for review. */
+  rewardsPaused?: boolean;
+}>;
 
 const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   ownership_unverified: "verify ownership with `/link verify`",
@@ -42,6 +47,8 @@ const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   recently_moved: "stay in this clan for two syncs first",
   unknown_weight: "current weight is unknown",
   clan_not_ready: "this clan needs 50 members with known weights",
+  clan_paused: "a leader paused transfers for this clan",
+  account_locked: "a leader locked this account",
   swap_in_progress: "a swap already involves this account or clan",
   recently_rewarded: "one rewarded swap per 30 days",
 };
@@ -101,8 +108,10 @@ function swapMoves(panel: TransferPanel, swap: TransferSwapView): string {
 }
 
 /** The viewer's own rewards for a verified swap; pending never promises that rewards are on. */
-function rewardText(swap: TransferSwapView, discordUserId: string): string {
+function rewardText(swap: TransferSwapView, discordUserId: string, paused: boolean): string {
   const leg = swap.legs.find((row) => row.discordUserId === discordUserId);
+  if (paused && leg?.moveReward === "PENDING") return "rewards are paused for review";
+  if (paused && leg?.moveReward === "PAID" && leg.retention === "PENDING") return "20 Duskits paid; bonus paused for review";
   if (leg?.moveReward === "SKIPPED") return "no Duskits: one rewarded swap per 30 days";
   if (leg?.moveReward !== "PAID") return "no Duskits paid yet";
   if (leg.retention === "PAID") return "30 Duskits paid";
@@ -110,9 +119,9 @@ function rewardText(swap: TransferSwapView, discordUserId: string): string {
   return "20 Duskits paid; 10 more after 14 days";
 }
 
-function swapLine(panel: TransferPanel, swap: TransferSwapView, discordUserId: string): string {
+function swapLine(panel: TransferPanel, swap: TransferSwapView, discordUserId: string, paused = false): string {
   if (swap.status === "VERIFIED") {
-    return `**Verified — Home moved** (${rewardText(swap, discordUserId)}): ${swapMoves(panel, swap)}`;
+    return `**Verified — Home moved** (${rewardText(swap, discordUserId, paused)}): ${swapMoves(panel, swap)}`;
   }
   if (swap.status === "EXPIRED" || swap.status === "FAILED") {
     const reason = CLOSED_REASON_TEXT[swap.closedReason ?? ""] ?? "closed";
@@ -177,7 +186,7 @@ export function buildTransferPanelView(
   if (context?.swaps.length) {
     // Open swaps first, so a long history can never truncate one that needs the member.
     const open = (swap: TransferSwapView) => Number(swap.status === "PROPOSED" || swap.status === "ACCEPTED");
-    const lines = [...context.swaps].sort((a, b) => open(b) - open(a)).map((swap) => swapLine(panel, swap, context.discordUserId)).join("\n");
+    const lines = [...context.swaps].sort((a, b) => open(b) - open(a)).map((swap) => swapLine(panel, swap, context.discordUserId, context.rewardsPaused)).join("\n");
     embed.addFields({ name: "Your swaps", value: truncate(lines, 1024) });
   }
   if (notice) embed.addFields({ name: "Result", value: truncate(notice, 1024) });
@@ -252,7 +261,9 @@ export function buildTransferOffersView(
 ): DuskTransferView {
   const notReady = preview.clans.filter((clan) => !clan.ready).map((clan) => safe(clan.clanName));
   const summary =
-    preview.status === "reference_unavailable"
+    preview.status === "paused"
+      ? "Transfer offers are paused for now. Nothing you already agreed to is cancelled."
+      : preview.status === "reference_unavailable"
       ? "Composition scoring is unavailable right now, so no offers can be judged."
       : preview.offers.length
         ? "Swaps that help without lowering either clan's composition score."

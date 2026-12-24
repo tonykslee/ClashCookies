@@ -286,7 +286,7 @@ describe("PointsEstimateResolverService", () => {
     ["FWA LOSE", { matchType: "FWA", actualOutcome: "LOSE" }, 1],
     ["MM", { matchType: "MM", actualOutcome: null }, 0],
     ["BL over 60 destruction", { matchType: "BL", actualOutcome: "LOSE", clanDestruction: 61, opponentDestruction: 70 }, 2],
-    ["BL ordinary", { matchType: "BL", actualOutcome: "LOSE", clanDestruction: 60, opponentDestruction: 70 }, 1],
+    ["BL non-win at exactly 60 destruction", { matchType: "BL", actualOutcome: "LOSE", clanDestruction: 60, opponentDestruction: 70 }, 2],
     ["BL perfect 50", { matchType: "BL", actualOutcome: "LOSE", clanStars: 150, opponentStars: 150, opponentDestruction: 61 }, 3],
   ])("uses the existing %s point rule", async (_label, row, delta) => {
     const db = makeDb(
@@ -1513,5 +1513,20 @@ describe("PointsEstimateResolverService", () => {
     });
     expect(historyWhere.OR).toBeUndefined();
     expect(db.warLookup.findMany.mock.calls[0][0].where).toEqual({ warId: { in: ["2"] } });
+  });
+});
+
+describe("PointsEstimateResolverService blacklist below 60%", () => {
+  it("never assumes +1 for a non-win below 60% destruction", async () => {
+    const db = makeDb(
+      [point()],
+      [history({ matchType: "BL", actualOutcome: "LOSE", clanDestruction: 59.99, opponentDestruction: 70, pointsAfterWar: null })],
+    );
+    const result = await new PointsEstimateResolverService(db).resolveForClan({
+      guildId: "guild-1",
+      clanTag: "#HOME",
+      activeWar: active(),
+    });
+    expect(result).toMatchObject({ balance: 100, appliedWarIds: [], projectionSafe: false });
   });
 });
