@@ -845,7 +845,7 @@ def _github_file_at(config: DeployConfig, revision: str, path: str, runner: Runn
 
 
 def _verify_ci_test_selection(config: DeployConfig, source_sha: str, target_sha: str, runner: Runner, cache: dict[tuple[str, str], bytes]) -> tuple[bool, str]:
-    """Verify the reviewed #2429 source-to-target test-selection change only."""
+    """Verify the reviewed retained Test selection: #2429, or one unchanged current workflow."""
     paths = (".github/workflows/ci.yml", "package.json", "vitest.config.ts")
     source_files = {path: _github_file_at(config, source_sha, path, runner, cache) for path in paths}
     target_files = {path: _github_file_at(config, target_sha, path, runner, cache) for path in paths}
@@ -857,12 +857,16 @@ def _verify_ci_test_selection(config: DeployConfig, source_sha: str, target_sha:
         return False, "CI workflow differs beyond the reviewed Docker-suite relocation"
     test_prefix = b"      - name: Test\n        if: steps.changes.outputs.run_full == 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')\n"
     test_commands = b"        run: |\n          set -euo pipefail\n          npm run test\n          python -m unittest tests.test_ci_validation\n          python -m unittest tests.test_deploy_prod\n"
-    source_selection_ok = test_prefix + test_commands in source_workflow or test_prefix + route_env + test_commands in source_workflow
-    target_selection_ok = test_prefix + test_commands in target_workflow or test_prefix + route_env + test_commands in target_workflow
-    if not source_selection_ok or not target_selection_ok:
-        return False, "general Test step does not match the reviewed retained-check selection"
-    if source_workflow != target_workflow and (test_prefix + test_commands not in source_workflow or test_prefix + route_env + test_commands not in target_workflow):
-        return False, "source-to-target CI test selection is not the reviewed Docker-only relocation"
+    # The tested-tree reuse condition is reviewed only for an unchanged workflow;
+    # it never extends the #2429 relocation across two workflow versions.
+    reuse_test_step = b"      - name: Test\n        if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && !(github.event_name == 'pull_request' && github.base_ref == 'dev')\n" + route_env + test_commands
+    if source_workflow != target_workflow or reuse_test_step not in target_workflow:
+        source_selection_ok = test_prefix + test_commands in source_workflow or test_prefix + route_env + test_commands in source_workflow
+        target_selection_ok = test_prefix + test_commands in target_workflow or test_prefix + route_env + test_commands in target_workflow
+        if not source_selection_ok or not target_selection_ok:
+            return False, "general Test step does not match the reviewed retained-check selection"
+        if source_workflow != target_workflow and (test_prefix + test_commands not in source_workflow or test_prefix + route_env + test_commands not in target_workflow):
+            return False, "source-to-target CI test selection is not the reviewed Docker-only relocation"
     try:
         package_value = json.loads(target_files["package.json"])
     except (UnicodeError, json.JSONDecodeError):
@@ -3085,14 +3089,19 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
         incumbent = incumbent_evidence["incumbent"]
         expectation = _migration_expectation(candidate, incumbent)
+        _require(
+            not (automatic and expectation["expected"]),
+            "automatic deployment cannot activate a database migration; use an owner-approved manual release",
+            EXIT_AUTHORIZATION,
+        )
         print(json.dumps(_inspect_schema_compatibility(config, expectation, runner), sort_keys=True))
         print(json.dumps({"check": "receiver-preflight", "devValidation": dev_validation, "incumbent": {"release": incumbent["release"], "checks": incumbent_evidence["checks"]}, "evidence": policy_evidence, "migrationExpectation": expectation, "enforcedLaterByReceiver": ["preparation headroom admission", "database identity and migration admission", "binding, replay, and pointer checks under lock"], "notVerified": ["recent recoverable backup", "staging gate or waiver", "host memory headroom"]}, sort_keys=True))
         manifest.update({"phase": "preflight-passed", "devValidation": dev_validation, "migrationExpectation": expectation})
         _write_manifest(workspace, manifest)
         if automatic:
             dev_validation = _await_dev_validation(config, candidate, incumbent["sourceSha"], dev_validation, runner)
-            # Code-only releases reuse the established freshness gate. A
-            # migration gets a new database-bound backup after receiver binding.
+            # Migration-bearing candidates were refused immediately above;
+            # automatic releases reuse the established code-only freshness gate.
             if not expectation["expected"]:
                 backup_evidence = _assert_backup_current(config, runner)
         else:

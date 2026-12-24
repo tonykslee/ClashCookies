@@ -824,6 +824,40 @@ describe("SyncTimeFwaClanListViewService", () => {
     expect(prismaMock.trackedMessage.updateMany).not.toHaveBeenCalled();
   });
 
+  it("keeps the status button on a Battle Day dashboard through a manual refresh and a failure", async () => {
+    const dashboard = {
+      id: "dashboard-1", guildId: "guild-1", channelId: "channel-1", messageId: "sync-message-1",
+      updatedAt: new Date("2026-06-10T12:00:00.000Z"),
+      featureType: "FWA_BATTLE_DAY_DASHBOARD", status: "ACTIVE", referenceId: "cycle-8",
+      metadata: {
+        readinessEnabled: true, createdAtIso: "2026-06-10T12:00:00.000Z",
+        openingCycleId: "cycle-8", openingSyncNumber: 8, openedAtIso: "2026-06-10T12:00:00.000Z",
+        clans: [{ clanTag: "#2QG2C08UP", emojiInline: "<:rr:111>", emojiId: "111", emojiName: "rr" }],
+      },
+    };
+    mockReadinessState();
+    vi.spyOn(FwaClanMembersSyncService.prototype, "syncAllTrackedClans")
+      .mockResolvedValue({ clanCount: 1, rowCount: 1, changedRowCount: 1, failedClans: [] });
+    vi.spyOn(FwaClanMembersSyncService.prototype, "refreshCurrentClanMembersForClanTags")
+      .mockResolvedValue({ clanCount: 1, rowCount: 1, changedRowCount: 1, failedClans: [] });
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(dashboard);
+    prismaMock.trackedMessage.updateMany.mockResolvedValue({ count: 1 });
+    const ids = (call: any) => call.components.flatMap((row: any) =>
+      row.toJSON().components.map((part: any) => part.custom_id));
+
+    const interaction = makeButtonInteraction();
+    await handleSyncTimeFwaClanListRefreshButton(interaction as any);
+    for (const [call] of interaction.message.edit.mock.calls) {
+      expect(ids(call)).toContain("fwa-dashboard-status");
+    }
+
+    const failing = makeButtonInteraction();
+    failing.message.edit.mockRejectedValueOnce(new Error("edit refused"));
+    await handleSyncTimeFwaClanListRefreshButton(failing as any);
+    expect(ids(failing.message.edit.mock.calls.at(-1)![0])).toContain("fwa-dashboard-status");
+    prismaMock.trackedMessage.findUnique.mockReset();
+  });
+
   it("keeps manual standalone readiness refreshable when no expiry is recorded", async () => {
     mockReadinessState();
 

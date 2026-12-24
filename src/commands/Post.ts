@@ -1,5 +1,11 @@
 import { prisma } from "../prisma";
-import { BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT, normalizeBattleClanTag, readActiveDashboardClaimStatus } from "../services/SyncClaimEpochService";
+import {
+  BATTLE_DAY_DASHBOARD_ARCHIVED_CONTENT,
+  DASHBOARD_UNAVAILABLE_EMOJI,
+  hasSyncPassedSinceDashboardOpened,
+  normalizeBattleClanTag,
+  readActiveDashboardClaimStatus,
+} from "../services/SyncClaimEpochService";
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -32,6 +38,7 @@ import {
 } from "../services/ClanLeadershipLookupService";
 import {
   CommandPermissionService,
+  getCommandTargetsFromInteraction,
   FWA_LEADER_ROLE_SETTING_KEY,
 } from "../services/CommandPermissionService";
 import { SettingsService } from "../services/SettingsService";
@@ -76,7 +83,6 @@ const TIMEZONE_INPUT_ID = "timezone";
 const ROLE_INPUT_ID = "role";
 const IANA_TIMEZONE_HELP_URL =
   "https://en.wikipedia.org/wiki/List_of_tz_database_time_zones";
-const SYNC_UNAVAILABLE_EMOJI = "\u{1F4A4}";
 const SYNC_TIME_POST_CHANNEL_TYPES = [
   ChannelType.GuildText,
   ChannelType.GuildAnnouncement,
@@ -110,11 +116,15 @@ type SyncClaimStatusSnapshot = {
   claimedClans: SyncClaimClanSnapshot[];
   unclaimedClans: SyncClaimClanSnapshot[];
   unavailableUserIds: string[];
+  unavailableIncomplete: boolean;
+  previousCycle: boolean;
   leaderRoleIds: string[];
 };
 
 const SYNC_CLAIM_LEADERS_CUSTOM_ID_PREFIX = "sync-claim-leaders";
 const SYNC_CLAIM_LEADERS_DESCRIPTION_LIMIT = 3900;
+const SYNC_CLAIM_PREVIOUS_CYCLE_WARNING =
+  "⚠️ **Previous cycle.** A sync has passed since this dashboard opened. These claims are not confirmed availability for the next spin.";
 
 /** Purpose: use one stable key for a claimed clan/user pair across raw badge and normalized DB tags. */
 function syncClaimLeadershipPairKey(clanTag: string, discordUserId: string): string {
@@ -691,6 +701,10 @@ function buildSyncClaimStatusEmbed(snapshot: SyncClaimStatusSnapshot): EmbedBuil
     return `- ${claim.badge.emojiInline} **${claim.badge.code}** (${claim.badge.label})${extra}`;
   });
   const unavailableUsers = snapshot.unavailableUserIds.map((userId) => `<@${userId}>`);
+  const unavailableCount = snapshot.unavailableIncomplete
+    ? unavailableUsers.length > 0 ? `${unavailableUsers.length}+` : "unknown"
+    : String(unavailableUsers.length);
+  const previous = snapshot.previousCycle;
 
   return new EmbedBuilder()
     .setTitle("Sync Claim Status")
@@ -703,11 +717,13 @@ function buildSyncClaimStatusEmbed(snapshot: SyncClaimStatusSnapshot): EmbedBuil
           ? `Sync time: <t:${snapshot.syncEpochSeconds}:F> (<t:${snapshot.syncEpochSeconds}:R>)`
           : "Sync time: not detected from message content",
         "",
-        `Claimed: **${claimedLines.length}/${snapshot.badges.length}**`,
-        `Unavailable (${SYNC_UNAVAILABLE_EMOJI}): **${unavailableUsers.length}**`,
-        ...(unavailableUsers.length > 0 ? [`${SYNC_UNAVAILABLE_EMOJI} ${unavailableUsers.join(", ")}`] : []),
+        ...(previous ? [SYNC_CLAIM_PREVIOUS_CYCLE_WARNING, ""] : []),
+        `${previous ? "Previous-cycle claims" : "Claimed"}: **${claimedLines.length}/${snapshot.badges.length}**`,
+        `${previous ? "Previous-cycle unavailable" : "Unavailable"} (${DASHBOARD_UNAVAILABLE_EMOJI}): **${unavailableCount}**`,
+        ...(snapshot.unavailableIncomplete ? ["Some reactions could not be read."] : []),
+        ...(unavailableUsers.length > 0 ? [`${DASHBOARD_UNAVAILABLE_EMOJI} ${unavailableUsers.join(", ")}`] : []),
         "",
-        "**Claimed Clans**",
+        previous ? "**Previous-Cycle Claimed Clans**" : "**Claimed Clans**",
         ...(claimedLines.length > 0 ? claimedLines : ["- None"]),
         "",
         "**Unclaimed Clans**",
@@ -738,7 +754,9 @@ export function buildSyncClaimLeadersPages(
   const entryByPair = new Map(
     lookup.entries.map((entry) => [syncClaimLeadershipPairKey(entry.clanTag, entry.discordUserId), entry]),
   );
-  const header = ["**Claimed Clans**"];
+  const header = snapshot.previousCycle
+    ? [SYNC_CLAIM_PREVIOUS_CYCLE_WARNING, "", "**Previous-Cycle Claimed Clans**"]
+    : ["**Claimed Clans**"];
   const headerText = header.join("\n");
   const blocks: { heading: string; lines: string[] }[] = [];
 
@@ -942,6 +960,88 @@ async function handleSyncClaimStatusSubcommand(
     await interaction.editReply("That Battle Day dashboard is archived. Run this command without a message ID for current claims.");
     return;
   }
+  await presentSyncClaimStatus(interaction, guild, settings, dashboard, message);
+}
+
+/** Purpose: open the /sync post status view from the button on the current Battle Day dashboard. */
+export async function handleDashboardStatusButton(interaction: ButtonInteraction): Promise<void> {
+  await interaction.deferReply({ ephemeral: true });
+  const guild = interaction.guild;
+  if (!guild) {
+    await interaction.editReply("This button can only be used in a server.");
+    return;
+  }
+  const settings = new SettingsService();
+  // Same targets as the slash command, so a grant on the parent `/sync` also covers the button.
+  const targets = getCommandTargetsFromInteraction({
+    commandName: "sync",
+    options: { getSubcommandGroup: () => "post", getSubcommand: () => "status" },
+  } as unknown as ChatInputCommandInteraction);
+  const allowed = await new CommandPermissionService(settings).canUseAnyTarget(targets, interaction);
+  if (!allowed) {
+    await interaction.editReply("You do not have permission to view sync claim status.");
+    return;
+  }
+  // Only the dashboard carrying the button: never fall back to the sync post, which shows its time.
+  const dashboard = await readActiveDashboardClaimStatus(guild.id, interaction.message.id);
+  if (!dashboard || dashboard.channelId !== interaction.channelId) {
+    await interaction.editReply(
+      "This dashboard is no longer current. Use the button on the newest Battle Day dashboard.",
+    );
+    return;
+  }
+  const message = dashboard.epoch.unavailableOnDashboard
+    ? null
+    : (await resolveStoredActiveSyncMessage(interaction, settings)).message;
+  await presentSyncClaimStatus(interaction, guild, settings, dashboard, message);
+}
+
+/** Purpose: list 💤 reactors, or null when Discord would not return them. */
+async function readUnavailableReactors(message: any): Promise<string[] | null> {
+  const reaction = [...message.reactions.cache.values()].find(
+    (row: any) => !row.emoji.id && row.emoji.name === DASHBOARD_UNAVAILABLE_EMOJI,
+  ) as any;
+  if (!reaction) return [];
+  const users = await reaction.users.fetch().catch(() => null);
+  return users ? [...users.values()].filter((user: any) => !user.bot).map((user: any) => user.id) : null;
+}
+
+/**
+ * Purpose: resolve who is unavailable. The active dashboard owns 💤; the sync post is the source only
+ * without a dashboard, or in addition to one opened before 💤 moved there.
+ */
+async function readSyncUnavailable(
+  guild: Guild,
+  dashboard: Awaited<ReturnType<typeof readActiveDashboardClaimStatus>>,
+  message: any | null,
+): Promise<{ userIds: string[]; incomplete: boolean }> {
+  const sources: any[] = [];
+  if (!dashboard) {
+    if (message) sources.push(message);
+  } else {
+    const channel: any = await guild.channels.fetch(dashboard.channelId).catch(() => null);
+    sources.push(await channel?.messages?.fetch({ message: dashboard.messageId, force: true }).catch(() => null) ?? null);
+    const syncEpochSeconds = message ? extractSyncEpochSeconds(message.content) : null;
+    if (!dashboard.epoch.unavailableOnDashboard && syncEpochSeconds &&
+        syncEpochSeconds * 1000 > Date.parse(dashboard.epoch.openedAtIso)) {
+      sources.push(message);
+    }
+  }
+  const reads = await Promise.all(sources.map((source) => source ? readUnavailableReactors(source) : null));
+  return {
+    userIds: [...new Set(reads.flatMap((ids) => ids ?? []))],
+    incomplete: reads.some((ids) => ids === null),
+  };
+}
+
+/** Purpose: render the claim status view shared by the slash command and the dashboard button. */
+async function presentSyncClaimStatus(
+  interaction: ChatInputCommandInteraction | ButtonInteraction,
+  guild: Guild,
+  settings: SettingsService,
+  dashboard: Awaited<ReturnType<typeof readActiveDashboardClaimStatus>>,
+  message: any | null,
+): Promise<void> {
   const timedTracked = !dashboard && message && isBotSyncTimeMessage(message.content)
     ? await prisma.trackedMessage.findUnique({
         where: { messageId: message.id }, select: { guildId: true, metadata: true },
@@ -973,7 +1073,6 @@ async function handleSyncClaimStatusSubcommand(
 
   const claimedClans: SyncClaimClanSnapshot[] = [];
   const unclaimedClans: SyncClaimClanSnapshot[] = [];
-  const unavailableUserIds: string[] = [];
 
   for (const badge of badges) {
     const reaction = dashboard || timedDashboardOnly || !message
@@ -1013,18 +1112,10 @@ async function handleSyncClaimStatusSubcommand(
     }
   }
 
-  const unavailableReaction = message ? [...message.reactions.cache.values()].find(
-    (reaction) => !reaction.emoji.id && reaction.emoji.name === SYNC_UNAVAILABLE_EMOJI
-  ) : undefined;
-  if (unavailableReaction) {
-    const users = await unavailableReaction.users.fetch().catch(() => null);
-    if (users) {
-      for (const user of users.values()) {
-        if (user.bot) continue;
-        unavailableUserIds.push(user.id);
-      }
-    }
-  }
+  const unavailable = await readSyncUnavailable(guild, dashboard, message);
+  const previousCycle = dashboard
+    ? await hasSyncPassedSinceDashboardOpened(guild.id, dashboard.epoch)
+    : false;
 
   const snapshot: SyncClaimStatusSnapshot = {
     guildId: guild.id,
@@ -1035,7 +1126,9 @@ async function handleSyncClaimStatusSubcommand(
     badges,
     claimedClans,
     unclaimedClans,
-    unavailableUserIds: [...new Set(unavailableUserIds)],
+    unavailableUserIds: unavailable.userIds,
+    unavailableIncomplete: unavailable.incomplete,
+    previousCycle,
     leaderRoleIds,
   };
   const statusEmbed = buildSyncClaimStatusEmbed(snapshot);

@@ -9,6 +9,9 @@ import {
 } from "../src/services/SyncTimePostPublisherService";
 
 const prismaMock = vi.hoisted(() => ({
+  trackedMessage: {
+    findFirst: vi.fn(),
+  },
   trackedClan: {
     findMany: vi.fn(),
   },
@@ -82,6 +85,32 @@ describe("SyncTimePostPublisherService", () => {
         emojis: { cache: new Map(), fetch: vi.fn().mockResolvedValue(undefined) },
       } as any),
     ).resolves.toEqual([]);
+  });
+
+  it("leaves 💤 to the dashboard while the guild has an active one", async () => {
+    prismaMock.trackedMessage.findFirst.mockResolvedValue({ id: "dashboard-1" });
+    const message = {
+      id: "message-9", channelId: "channel-1",
+      react: vi.fn(), delete: vi.fn(), unpin: vi.fn(),
+      pin: vi.fn().mockResolvedValue(undefined),
+    };
+    const result = await syncTimePostPublisherService.publishImmediateSyncTimePost({
+      guild: { id: "guild-1", client: { user: { id: "bot-1" } }, members: { me: { id: "bot-1" } } } as any,
+      channel: {
+        id: "channel-1", isTextBased: () => true,
+        permissionsFor: () => ({ has: () => true }),
+        messages: { fetch: vi.fn(), fetchPinned: vi.fn().mockResolvedValue(new Map()) },
+        send: vi.fn().mockResolvedValue(message),
+      } as any,
+      role: { id: "role-1", name: "War", mentionable: true },
+      syncTime: new Date("2026-06-16T01:30:00.000Z"),
+      createdByUserId: "user-1",
+      settings: new SettingsService(),
+      clientUserId: "bot-1",
+      now: new Date("2026-06-15T23:00:00.000Z"),
+    });
+    expect(message.react).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "success", unavailableReactionSucceeded: true });
   });
 
   it("publishes the immediate sync announcement and owns the active sync tracked row", async () => {

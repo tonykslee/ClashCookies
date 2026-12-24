@@ -1321,56 +1321,33 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual([item["mutationStarted"] for item in manifests()], [False])
                 self.assertEqual(self.slot, ["activate-held"] if case == "occupied" else [])
 
-    def test_automatic_migration_runs_bound_backup_before_activation_without_prompt(self) -> None:
-        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"):
+    def test_automatic_migration_is_refused_before_any_receiver_mutation(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(
+            deploy_prod,
+            "_run_migration_backup",
+            return_value={"backupId": "synthetic-backup", "backupSha256": "d" * 64, "databaseObservationSha256": "c" * 64},
+        ) as migration_backup:
             self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
             _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration", migration_required=True)
-
-            def backup(_config, *, target_sha, operation_id, database_observation_sha256, runner):
-                self.assertEqual(len(target_sha), 40)
-                self.assertTrue(operation_id.startswith("activate-"))
-                self.assertEqual(database_observation_sha256, "c" * 64)
-                effects.append("verified-migration-backup")
-                return {"backupId": "20261220T120000000Z-fixture", "backupSha256": "d" * 64, "databaseObservationSha256": "c" * 64}
-
-            with patch.object(deploy_prod, "_run_migration_backup", side_effect=backup):
-                code, failure, _stderr = run()
-            self.assertIsNone(failure)
-            self.assertEqual(code, deploy_prod.EXIT_OK)
-            self.assertEqual(prompts, [])
-            self.assertLess(effects.index("verified-migration-backup"), effects.index("request"))
-            self.assertLess(effects.index("verified-migration-backup"), effects.index("dispatch"))
-            self.assertEqual(manifests()[0]["releaseConfirmation"]["status"], "AUTOMATIC_MIGRATION_BACKUP_VERIFIED")
-            self.assertEqual(self.slot, [])
-
-    def test_automatic_candidate_migration_with_receiver_no_migration_fails_closed(self) -> None:
-        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_assert_backup_current") as existing_backup, patch.object(deploy_prod, "_run_migration_backup") as migration_backup:
-            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
-            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration-mismatch", binding_migration_required=False)
-            _code, failure, _stderr = run()
-            self.assertIsNotNone(failure)
-            self.assertIn("receiver binding says no migration is required", str(failure))
-            self.assertNotIn("dispatch", effects)
-            self.assertEqual(prompts, [])
-            existing_backup.assert_not_called()
-            migration_backup.assert_not_called()
-            self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
-
-    def test_automatic_migration_backup_failure_blocks_activation_and_is_not_retried(self) -> None:
-        refusal = deploy_prod.DeployProdError("fresh encrypted off-host migration backup could not be verified: stale_object", deploy_prod.EXIT_AUTHORIZATION)
-        with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"):
-            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
-            _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration-fail", migration_required=True)
-            with patch.object(deploy_prod, "_run_migration_backup", side_effect=refusal) as backup:
+            with patch.object(deploy_prod, "_probe_binding") as binding_probe, patch.object(
+                deploy_prod, "_write_local_allowlist_update"
+            ) as local_allowlist_update, patch.object(
+                deploy_prod, "_update_receiver_revision_allowlist"
+            ) as receiver_allowlist_update:
                 _code, failure, _stderr = run()
+                binding_probe.assert_not_called()
+                local_allowlist_update.assert_not_called()
+                receiver_allowlist_update.assert_not_called()
             self.assertIsNotNone(failure)
-            self.assertIn("activation was not authorized", str(failure))
-            backup.assert_called_once()
-            self.assertNotIn("request", effects)
-            self.assertNotIn("dispatch", effects)
+            self.assertEqual(failure.code, deploy_prod.EXIT_AUTHORIZATION)
+            self.assertIn("owner-approved manual release", str(failure))
             self.assertEqual(prompts, [])
-            self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
-            self.assertEqual(len(self.slot), 1)
+            self.assertEqual(effects, [])
+            self.assertEqual(self.claim_calls, [])
+            self.assertEqual(self.history, set())
+            self.assertEqual(self.slot, [])
+            self.assertEqual(manifests()[0]["mutationStarted"], False)
+            migration_backup.assert_not_called()
 
     def test_automatic_gates_fail_before_authorization_signing(self) -> None:
         refusal = deploy_prod.DeployProdError("synthetic under-marker automatic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
@@ -2715,6 +2692,63 @@ class DeployProdTests(unittest.TestCase):
                 (1001, 1): [matrix_failed], (1001, 2): [job(1001, 2, "Public lifecycle integration (migration-interruption)", "success", "Run mandatory public lifecycle integration", "success")],
             })
             self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in same_sha["supersededFailures"]))
+
+    def test_release_gate_covers_failed_dev_checks_under_the_current_ci_workflow(self) -> None:
+        older, dev_sha = "1" * 40, "d" * 40
+        green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
+        rerun = {"status": "completed", "conclusion": "success", "run_attempt": 2}
+        failed = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+        # The reviewed workflow itself: the blob pin test ties these bytes to the release gate.
+        current = (ROOT / ".github/workflows/ci.yml").read_bytes().replace(b"\r\n", b"\n")
+
+        def jobs(run_id, attempt, test):
+            # "reused" is a tested-tree reuse run: every core step is skipped.
+            core = ("Setup Node.js", "Install dependencies", "Lint", "Test", "Select PostgreSQL scenarios", "Build")
+            if test == "reused":
+                states = [(name, "skipped") for name in core] + [("Check exact merged PR validation evidence", "success")]
+            else:
+                states = [(name, test if name == "Test" else "success") for name in core]
+            checks = "failure" if test == "failure" else "success"
+            return [
+                {"id": run_id * 100 + attempt * 10 + 1, "run_id": run_id, "run_attempt": attempt, "name": "checks", "conclusion": checks, "steps": [{"name": name, "conclusion": state, "number": index} for index, (name, state) in enumerate(states, 1)]},
+                {"id": run_id * 100 + attempt * 10 + 2, "run_id": run_id, "run_attempt": attempt, "name": "Real Docker lifecycle", "conclusion": "success", "steps": [{"name": "Run production wrapper lifecycle tests", "conclusion": "success", "number": 1}]},
+            ]
+
+        def workflows(older_workflow, tip_workflow=current):
+            pinned = {(dev_sha, path): (ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in ("scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py")}
+            return {**pinned, (older, ".github/workflows/ci.yml"): older_workflow, (dev_sha, ".github/workflows/ci.yml"): tip_workflow}
+
+        def ci_failures(result):
+            return [item for item in result["supersededFailures"] if item["workflow"] == "ci.yml"]
+
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            same_sha = {"dev": {older: rerun, dev_sha: green}, "attempt_jobs": {(1, 1): jobs(1, 1, "failure"), (1, 2): jobs(1, 2, "success")}}
+            descendant = {"dev": {older: failed, dev_sha: green}, "attempt_jobs": {(1, 1): jobs(1, 1, "failure"), (13, 1): jobs(13, 1, "success")}}
+            for world in (same_sha, descendant):
+                with self.subTest(world=world):
+                    self.assertEqual(ci_failures(self._release_gate(config, contents=workflows(current), **world)), [])
+
+            reused = {"dev": {older: failed, dev_sha: green}, "attempt_jobs": {(1, 1): jobs(1, 1, "failure"), (13, 1): jobs(13, 1, "reused")}}
+            [item] = ci_failures(self._release_gate(config, contents=workflows(current), **reused))
+            self.assertIn("was not executed successfully", item["reason"])
+
+            condition = b"steps.reuse.outputs.run_reuse != 'true' && !(github.event_name"
+            command = b"          npm run test\n          python -m unittest tests.test_ci_validation\n"
+            for before, after in ((condition, b"steps.reuse.outputs.run_reuse == 'false' && !(github.event_name"), (command, b"          npm run test\n")):
+                altered = current.replace(before, after)
+                self.assertNotEqual(altered, current)
+                with self.subTest(altered=after):
+                    [item] = ci_failures(self._release_gate(config, contents=workflows(altered), **same_sha))
+                    self.assertIn("general Test step does not match", item["reason"])
+
+            # Coverage never crosses two workflow versions under the current condition.
+            route_env = b"        env:\n          CI_VITEST_EXCLUDE: tests/deploy-prod-docker.integration.test.ts\n"
+            for earlier in (current.replace(route_env, b"", 1), current.replace(condition, b"!(github.event_name"), current + b"# edit\n"):
+                self.assertNotEqual(earlier, current)
+                with self.subTest(earlier=len(earlier)):
+                    [item] = ci_failures(self._release_gate(config, contents=workflows(earlier), **descendant))
+                    self.assertRegex(item["reason"], "differs beyond|general Test step does not match")
 
     def test_release_gate_accepts_descendant_docker_check_and_rejects_weak_evidence(self) -> None:
         older, dev_sha = "1" * 40, "d" * 40

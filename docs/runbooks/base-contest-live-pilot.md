@@ -21,11 +21,10 @@ identifies before writing. Never give a test variable or that script a productio
 Tick each line before starting. The approvals are separate, and none is given by this runbook.
 
 - [ ] **Release.** The production commit includes [#2648](https://github.com/tonykslee/ClashCookies/issues/2648) (setup
-      checks, lifting the entrant role) and `0b7a5e8` (export warnings, `/base-contest feature`). As checked on
-      2026-12-23, production `89294c3b` has submissions, voting, judging and publishing but **neither of these two**.
-      Owner approval: `dev` → `main`, then activation ([deployment](../deployment.md)).
+      checks, lifting the entrant role) and `0b7a5e8` (export warnings, `/base-contest feature`). `ba05700e`, reported
+      deployed on 2026-12-23, contains both. Confirm the live commit on the host before the pilot.
 - [ ] **Migrations.** The three `base_contest` migrations are applied by that deployment.
-- [ ] **Settings.** The owner approved the two environment entries below, and the bot was restarted.
+- [ ] **Settings.** The owner approved the two environment entries below, and an activation applied them.
 - [ ] **Commands.** In the test server, `/base-contest` lists `feature` and `/permission` is offered.
 - [ ] **Server and accounts.** Forum, results channel, roles and four accounts are ready (see below).
 - [ ] **Files.** Six different TH11+ layout links that are yours to use, and six screenshots under 1 MB each, so the
@@ -35,7 +34,11 @@ Tick each line before starting. The approvals are separate, and none is given by
 ## Before the pilot
 
 1. The release and migration lines above are met. Merging to `dev` does neither.
-2. The owner approves two entries in the production runtime's environment file, applied by the normal restart:
+2. The owner approves two entries in the production runtime's environment file. **A restart does not apply them.** A
+   committed-runtime restart refuses an edited file; only the activation of a new `main` SHA applies it. Edit the file
+   before starting the launcher, keep a private recovery copy, and do not touch it otherwise (same rules as
+   [the API ingress activation](dusk-api-https-ingress.md#activation)). If the SHA you want is already live, the change
+   needs a new promotion.
 
    | Setting | Value |
    | --- | --- |
@@ -49,7 +52,10 @@ Tick each line before starting. The approvals are separate, and none is given by
 Pilot contests, entries, votes and the judge permission are **stored in the production database** and are included in
 backups. There is no delete command; do not remove rows by hand. Use a clearly synthetic contest name and layouts.
 
-**To stop:** remove the id from `BASE_CONTEST_TEST_GUILD_ID` and restart. Stored data and forum posts remain.
+**To stop quickly:** in that server, open Server Settings → Integrations → Dusk → `/base-contest` and deny everyone.
+This needs no deployment. It does not stop administrators or ballot menus already open; to close a ballot early, an
+administrator runs `voting` with a `closes` time a minute ahead. Removing the id from `BASE_CONTEST_TEST_GUILD_ID` takes
+effect only at the next activation. Do not edit the file and restart. Stored data and forum posts remain.
 
 ## Test server preparation
 
@@ -176,6 +182,44 @@ Capture from the pilot server only. Crop member names and anything outside the c
 | 9 | The feature reply at step 25 | The command, the slot note, "Nothing was changed" |
 
 Tick as captured: [ ] 1 [ ] 2 [ ] 3 [ ] 4 [ ] 5 [ ] 6 [ ] 7 [ ] 8 [ ] 9
+
+## Real contest (January 2027)
+
+The same code runs the real contest. Run the pilot first.
+
+**Server.** `BASE_CONTEST_TEST_GUILD_ID` is the only switch, despite its name. It takes up to five comma-separated ids.
+For the primary server, list `GUILD_ID` there; its commands are already registered, so it needs no
+`DISCORD_TEST_COMMAND_GUILD_IDS` entry. Listing the test and contest servers in one edit avoids a second promotion.
+Until an administrator runs `setup`, members are told there is no contest.
+
+**Owner decisions before `setup`:**
+
+- [ ] Server, contest name, forum, results channel, submission deadline and voting close.
+- [ ] Entrant role and voter role (or everyone), entries per member (default 3), votes per member (default 3).
+- [ ] Judges, with `/permission add command:base-contest:audit role:<judge role>`. Judges cannot audit their own entry,
+      so name at least two if any judge enters.
+- [ ] The written rules members see, and what counts as one error. Four or more errors disqualify.
+- [ ] Announced places (default 3, up to 10) and how an organizer breaks a tie that score and errors leave.
+- [ ] Prizes: whether there are any, what, for which places, who hands them out and by when. The bot awards nothing.
+      Announce them before submissions open.
+- [ ] How long to keep entry screenshots and forum posts, and who holds the export.
+
+**Forum:** members need View Channel and Send Messages in Posts. Deny them Create Posts so only entries appear.
+Entries are visible to members from the moment they are submitted.
+
+**Run order:** `setup`, `voting`, `/permission add`, announce by hand, submissions, then `results` right after the
+deadline (voting stays on hold while any entry is listed; use `resolve`), voting, `audit`, `tiebreak`, `publish`,
+`export`, prizes by hand. With more than one contest in the server, pass `contest:` after voting closes.
+
+## Data cleanup
+
+There is no delete command. Contest, entry, vote and audit rows stay in the production database and its backups; do not
+remove them by hand. A new contest name keeps pilot data apart from the real one.
+
+1. `export` every page and check the files (see below).
+2. Delete the pilot forum posts and, if wanted, the pilot results message. Neither is posted again.
+3. Remove the temporary roles and accounts, and `/permission remove command:base-contest:audit role:<judge role>`.
+4. Drop the pilot server's id from the environment file at the next activation.
 
 ## Screenshot retention
 

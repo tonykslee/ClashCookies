@@ -39,6 +39,8 @@ export function publicGuildCommandRevocationRequested(raw: string | undefined): 
 
 /** Interaction custom IDs owned by the audited commands (the four safe ones and the pilot-only `/permission`). */
 export function additionalSafeComponentCommand(customId: string): string | undefined {
+  // The dashboard status button follows `/sync`, so it stays unavailable wherever that command is.
+  if (customId === "fwa-dashboard-status") return "sync";
   if (customId.startsWith("dusk:")) return "dusk";
   if (customId.startsWith("base-contest:")) return "base-contest";
   if (customId === "permission-list-prev" || customId === "permission-list-next") return "permission";
