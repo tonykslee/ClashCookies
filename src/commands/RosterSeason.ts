@@ -144,9 +144,12 @@ export async function handleCwlSeasonInteraction(
       }
       case "preview":
       case "pprev":
-      case "pnext":
-        await interaction.editReply(renderPreview(await service.preview(scope), page));
+      case "pnext": {
+        // The account pool is on the first page only; a page past the end falls back to an earlier one.
+        const showsPool = (view: SeasonDraftView) => Math.min(page, previewPages(view) - 1) <= 0;
+        await interaction.editReply(renderPreview(await service.preview({ ...scope, showsPool }), page));
         return;
+      }
       case "month": {
         const view = await service.open({ guildId, userId: interaction.user.id, season: args[0] });
         await interaction.editReply(renderClanList(view, 0));
@@ -325,9 +328,14 @@ function describeRules(roster: PlannedRoster): string {
   return parts.length > 0 ? parts.join(" · ") : "No signup limits";
 }
 
+/** Purpose: how many preview pages the planned rosters fill. */
+function previewPages(view: SeasonDraftView): number {
+  return Math.max(1, Math.ceil(view.rosters.length / ROSTERS_PER_PAGE));
+}
+
 /** Purpose: one page of planned rosters, with the account pool and warnings on the first. */
 function renderPreview(preview: SeasonPreview, requestedPage: number) {
-  const pages = Math.max(1, Math.ceil(preview.rosters.length / ROSTERS_PER_PAGE));
+  const pages = previewPages(preview);
   const page = Math.min(Math.max(requestedPage, 0), pages - 1);
   const rosters = preview.rosters.slice(page * ROSTERS_PER_PAGE, (page + 1) * ROSTERS_PER_PAGE);
   const lines = rosters.map(

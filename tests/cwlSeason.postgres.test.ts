@@ -425,12 +425,39 @@ describe.skipIf(!databaseUrl)("/roster season panel on PostgreSQL", () => {
     const preview = await press(control(retargeted, "Preview").custom_id);
     expect(screen(preview)).toContain("Champions 3 [A] | Nova | 2030-04");
     expect(screen(preview)).toContain("Max 30 members");
-    expect(screen(preview)).toContain("Signup weight 180,000+");
+    // The carried clan keeps the league preset's signup minimum; the new seed gets none.
+    const rulesOf = (name: string) => screen(preview).split("**Champions").find((block) => block.includes(name));
+    expect(rulesOf("Alpha")).toContain("Signup weight 180,000+");
+    expect(rulesOf("Nova")).not.toContain("Signup weight");
     expect(JSON.stringify(preview.embeds)).toContain("accounts on file, not signups");
     expect(JSON.stringify(preview.embeds)).toContain("182,000+, provisional");
 
     const march = await press(control(await press(control(preview, "Back to clans").custom_id), "Draft 2030-03").custom_id);
     expect(march.embeds[0].title).toContain("2030-03");
+  });
+
+  it("reads the account pool only when the first preview page is shown", async () => {
+    for (let index = 0; index < 10; index += 1) {
+      const tag = `#PPPP0${"0289PYLQGRJCUV"[index]}`;
+      live[tag] = { name: `Clan ${index}`, leagueName: "Master League I" };
+      await database.cwlTrackedClan.create({ data: { season: "2030-03", tag } });
+    }
+    live[NEW_NORMAL] = { name: "Nova", leagueName: "Unranked" };
+    const opened = await openPanel();
+    const modal = await press(control(opened, "New seeds").custom_id);
+    const seeded = await press(modal.custom_id, { kind: "modal", fields: { normal: NEW_NORMAL, lazy: "" } });
+    const { prisma } = await import("../src/prisma");
+    const accountReads = vi.spyOn(prisma.playerLink, "findMany");
+
+    const first = await press(control(seeded, "Preview").custom_id);
+    expect(accountReads).toHaveBeenCalledTimes(1);
+    const second = await press(control(first, "Next").custom_id);
+    expect(second.embeds[0].footer.text).toContain("Page 2/2");
+    expect(accountReads).toHaveBeenCalledTimes(1);
+    const back = await press(control(second, "Previous").custom_id);
+    expect(JSON.stringify(back.embeds)).toContain("accounts on file, not signups");
+    expect(accountReads).toHaveBeenCalledTimes(2);
+    accountReads.mockRestore();
   });
 
   it("refuses someone without the permission and changes nothing", async () => {

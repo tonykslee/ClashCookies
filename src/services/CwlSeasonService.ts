@@ -128,9 +128,17 @@ export class CwlSeasonService {
     };
   }
 
-  /** Purpose: the planned rosters plus how many distinct linked accounts could qualify the seeds. */
-  async preview(input: { guildId: string; draftId: string }): Promise<SeasonPreview> {
+  /**
+   * Purpose: the planned rosters plus how many distinct linked accounts could qualify the seeds.
+   * `showsPool` lets a caller skip reading every linked account when the pool will not be shown.
+   */
+  async preview(input: {
+    guildId: string;
+    draftId: string;
+    showsPool?: (view: SeasonDraftView) => boolean;
+  }): Promise<SeasonPreview> {
     const view = await this.view(input);
+    if (input.showsPool && !input.showsPool(view)) return { ...view, pool: [] };
     const seedTargets = view.rosters.flatMap((roster) => (roster.isNewSeed ? [roster.league as SeedTarget] : []));
     const pool = evaluateSeedPool({
       settings: view.settings,

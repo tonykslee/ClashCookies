@@ -234,6 +234,8 @@ export function planRosters(input: {
       settings: {
         ...BLANK_PRESET,
         ...input.presets[presetKey(league, clan.clanType)],
+        // A preset's signup limits describe established rosters; a new seed starts without them.
+        ...(clan.isNewSeed ? { minimumWeight: null, maximumWeight: null } : {}),
         ...(clan.overrides ?? {}),
       },
       closesAt,
