@@ -1178,13 +1178,6 @@ export class MirrorSyncService {
     `);
     await tx.$executeRawUnsafe(`
       SELECT setval(
-        pg_get_serial_sequence('"ClanWarHistory"', 'warId'),
-        COALESCE((SELECT MAX("warId") FROM "ClanWarHistory"), 1),
-        COALESCE((SELECT MAX("warId") FROM "ClanWarHistory"), 0) > 0
-      );
-    `);
-    await tx.$executeRawUnsafe(`
-      SELECT setval(
         pg_get_serial_sequence('"CwlRotationPlanDay"', 'id'),
         COALESCE((SELECT MAX("id") FROM "CwlRotationPlanDay"), 1),
         COALESCE((SELECT MAX("id") FROM "CwlRotationPlanDay"), 0) > 0

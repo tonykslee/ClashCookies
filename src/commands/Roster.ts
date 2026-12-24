@@ -92,6 +92,7 @@ export {
   handleRosterSelectionMenuInteraction,
   handleRosterSelectionActionButtonInteraction,
 } from "./Cwl";
+import { runRosterSeasonCommand } from "./RosterSeason";
 
 const rosterPermissionService = new CommandPermissionService();
 const ROSTER_POST_CHANGE_GROUP_EXPIRED_MESSAGE = "This Change Group panel expired. Open Settings again.";
@@ -5143,6 +5144,11 @@ export const Roster: Command = {
   description: "Create, list, post, configure, and manage persisted rosters",
   options: [
     {
+      name: "season",
+      description: "Plan next month's CWL rosters in one panel",
+      type: ApplicationCommandOptionType.Subcommand,
+    },
+    {
       name: "create",
       description: "Create a CWL or FWA roster",
       type: ApplicationCommandOptionType.Subcommand,
@@ -5747,6 +5753,10 @@ export const Roster: Command = {
     try {
       const subcommand = interaction.options.getSubcommand(true);
       const subcommandGroup = interaction.options.getSubcommandGroup(false);
+      if (subcommand === "season") {
+        await runRosterSeasonCommand(interaction, cocService);
+        return;
+      }
       if (subcommand === "create") {
         await handleRosterCreateSubcommand(interaction, cocService);
         return;

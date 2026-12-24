@@ -81,6 +81,18 @@ CwlRotationPlan
 CwlRotationPlanDay
 CwlRotationPlanMember
 
+CWL season panel:
+
+CwlTrackedClan + Roster settings + PlayerLink weights (all read-only) + live clan leagues
+    ->
+CwlSeasonService
+    ->
+CwlSeasonDraft / CwlSeasonDraftClan
+    ->
+private `/roster season` panel
+
+The draft owns only planning state for one guild and month: settings, preset snapshot, clan types, seed targets and decisions. It writes no registry, roster or signup data, and its preset snapshot is never the settings authority for an existing roster.
+
 CWL alliance activity reporting:
 
 CwlEventInstance + CwlEventClan + persisted CWL round/history owners + CwlPlayerClanSeason
@@ -163,6 +175,7 @@ Each domain concept must have exactly one authoritative owner.
 | Current player state | PlayerCurrent |
 | Current FWA clan roster state | FwaClanMemberCurrent |
 | Seasonal CWL tracked clans | CwlTrackedClan |
+| Monthly CWL season plan (unpublished choices, settings and preset snapshot) | CwlSeasonDraft / CwlSeasonDraftClan |
 | Live battle-day CWL round identity and timing | CurrentCwlRound |
 | Live battle-day CWL round member summaries | CwlRoundMemberCurrent |
 | Live overlapping prep-day CWL snapshot | CurrentCwlPrepSnapshot |
@@ -179,6 +192,8 @@ Each domain concept must have exactly one authoritative owner.
 | Account ownership history and activity-time verified owner | PlayerLinkOwnershipEvent / PlayerLinkOwnershipEpoch (written by `PlayerLink` triggers); PlayerLinkOwnershipService (read) |
 | Guild-local transfer opt-in and destination preferences | TransferPreference (TransferHubService; a row counts only while PlayerLink still names the same member). Offers are computed, not stored, and read sync, Home and filler evidence of the asking guild only; not mirrored |
 | Guild-local transfer swaps, their two acceptances, verification and reward status | TransferSwap / TransferSwapLeg (TransferSwapService; state changes serialize per guild, verification changes Home through ClanHomeMembershipService in the same transaction, and credits use fixed per-wallet keys in DuskLedgerService). Off unless listed in `DUSK_TRANSFER_ACCEPT_GUILDS`; payout also needs `DUSK_TRANSFER_PAYOUT_GUILDS` and active production; mirror mode never writes; not mirrored |
+| Operator emergency hold on transfer offers, acceptance and payout | BotSetting `dusk_transfer_hold` (TransferHold, set from `dusk-transfer` on the host). Writers read it under a shared lock; unreadable holds every step; never cancels an accepted swap or stops verification |
+| Leader clan pause and account lock on new transfers | BotSetting `dusk_transfer_controls:<guildId>` (TransferControls, set by `/transfer-control`, serialized with swap state per guild). Blocks offers, proposals and acceptances; unreadable blocks all; never touches an accepted swap |
 | Guild-scoped roster default columns | RosterGuildConfig |
 | Live war state | CurrentWar |
 | Ended-war canonical record | ClanWarHistory |
@@ -321,6 +336,7 @@ Rules:
 - Do not treat `CurrentWar.syncNum` as the authoritative sync source.
 - Do not turn `CurrentWar` into a historical archive.
 - The war event poller alone changes the war identity or lifecycle state of an existing `CurrentWar` row, because it archives the previous war first. Commands and checklists may create a missing row and may project live war data for display, but must not move an existing row.
+- A war has one ID. `war-events/warIdAllocator.ts` is its only owner: every new ID is a `ClanWarHistory_warId_seq` value that no war-ID column already stores; ID order carries no meaning, and nothing relies on the counter being ahead; `WarIdReservation` holds one ID per clan and war start, shared by guilds; the archive keeps the live ID unless another war already owns it. Existing IDs are never rewritten. Rolling back to an image that allocates from `MAX(warId)+1` reintroduces collisions.
 - Only a fetched war payload is evidence about a war, including `state=notInWar`. A failed request, a queue deferral or an empty (404) response leaves the stored row and its freshness untouched, ends or freezes nothing, and counts the poll cycle as failed or skipped. The poll cycle context carries this per clan for every consumer; a `null` cache entry never means "not in war".
 - A command that saves match type, outcome or points must make the war identity (start time and opponent) part of the update itself, and must not change that identity. Buttons act only on the war their view was rendered for: they decline when the live war differs, run the poller for a lagging row, and without a live lookup require the stored row to match.
 

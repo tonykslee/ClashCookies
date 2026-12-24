@@ -13,9 +13,9 @@ const PUBLIC_ROOTS = new Set([
 ]);
 const HIDDEN_ROOTS = new Set([
   "ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list",
-  "permission", "reminders", "role-users", "sheet", "telemetry",
+  "permission", "reminders", "role-users", "sheet", "telemetry", "transfer-control",
 ]);
-const HIDDEN_COMMAND_REFERENCE = /(?:^|[^a-z0-9_-])\/(?:ban|bot|bot-logs|copy-channel|dump|dusk-admin|example|force|kick-list|permission|release-notes|reminders|role-users|sheet|telemetry)\b/i;
+const HIDDEN_COMMAND_REFERENCE = /(?:^|[^a-z0-9_-])\/(?:ban|bot|bot-logs|copy-channel|dump|dusk-admin|example|force|kick-list|permission|release-notes|reminders|role-users|sheet|telemetry|transfer-control)\b/i;
 const SENSITIVE_EXAMPLE = /(?:discord(?:app)?\.com\/api\/webhooks\/\d+\/|mfa\.[A-Za-z0-9_-]{20,})/i;
 const CAPABILITY_NOTES: Record<string, string> = {
   "base-contest": "Pilot only · enabled only for explicitly configured test servers; Administrator access does not bypass this gate.",

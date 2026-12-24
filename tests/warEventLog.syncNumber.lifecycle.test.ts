@@ -46,6 +46,17 @@ const originalPollingMode = process.env.POLLING_MODE;
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
+// Allocation has its own PostgreSQL suite; here a sibling row or the queued query supplies the ID.
+vi.mock("../src/services/war-events/warIdAllocator", () => ({
+  reserveWarId: vi.fn(async () => {
+    const sibling = await prismaMock.currentWar.findFirst();
+    if (sibling?.warId) return sibling.warId;
+    const rows = await prismaMock.$queryRaw();
+    return Number(rows[0]?.warId) || null;
+  }),
+  resolveArchiveWarId: vi.fn(async () => 5001),
+  nextWarId: vi.fn(async () => 5001),
+}));
 
 afterEach(() => {
   vi.restoreAllMocks();

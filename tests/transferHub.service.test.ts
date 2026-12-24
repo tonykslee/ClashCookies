@@ -19,6 +19,7 @@ const db = vi.hoisted(() => {
     queryRaw: vi.fn(),
     playerLink: { findMany: vi.fn() },
     trackedClanRep: { findMany: vi.fn() },
+    botSetting: { findUnique: vi.fn() },
     syncClanMemberSnapshot: { groupBy: vi.fn(), findMany: vi.fn() },
     $transaction: vi.fn(),
   };

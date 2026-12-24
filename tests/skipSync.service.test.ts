@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../src/prisma", () => ({ prisma: {} }));
+// The in-memory database hands out its own next ID, as the sequence does in production.
+vi.mock("../src/services/war-events/warIdAllocator", () => ({
+  nextWarId: vi.fn(async () => undefined),
+  // The PostgreSQL suite covers every holder; here only the archive can hold an ID.
+  isHeldByAnotherWar: vi.fn(async (db: any, warId: number) =>
+    Boolean(await db.clanWarHistory.findUnique({ where: { warId } })),
+  ),
+}));
 
 import {
   encodeSkipSyncToken,
@@ -80,7 +88,7 @@ function createDb() {
       findUnique: async ({ where }: Row) => (await many(state.history, where))[0] ?? null,
       create: async ({ data }: Row) => {
         await tick();
-        const row = { prepStartTime: null, warId: data.warId ?? state.nextWarId++, ...data };
+        const row = { prepStartTime: null, ...data, warId: data.warId ?? state.nextWarId++ };
         const duplicate = state.history.some(
           (other) =>
             other.warId === row.warId ||

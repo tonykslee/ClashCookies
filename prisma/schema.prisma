@@ -1945,6 +1945,16 @@ model WarAttacks {
   @@index([warId])
 }
 
+/// Purpose: the one war ID of a logical war, shared by every guild tracking the clan.
+model WarIdReservation {
+  clanTag      String
+  warStartTime DateTime
+  warId        Int      @unique
+  createdAt    DateTime @default(now())
+
+  @@id([clanTag, warStartTime])
+}
+
 model CurrentWar {
   guildId                 String
   clanTag                 String
@@ -4037,4 +4047,45 @@ model DuskContributionWeek {
 
   @@id([guildId, playerTag, clanTag, weekStart])
   @@index([guildId, weekStart])
+}
+
+/// One guild's monthly CWL season panel draft. Settings and presets are snapshots copied into the next draft.
+model CwlSeasonDraft {
+  id                     String               @id @default(cuid())
+  guildId                String
+  season                 String
+  state                  String               @default("DRAFT")
+  settings               Json
+  presets                Json
+  publishLeaseToken      String?
+  publishLeaseExpiresAt  DateTime?
+  indexRefs              Json?
+  createdByDiscordUserId String?
+  updatedByDiscordUserId String?
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+  clans                  CwlSeasonDraftClan[]
+
+  @@unique([guildId, season])
+}
+
+/// One clan in a season draft. `decision` is null until someone overrides the proposed one.
+model CwlSeasonDraftClan {
+  id              String         @id @default(cuid())
+  draftId         String
+  clanTag         String
+  name            String?
+  leagueName      String?
+  clanType        String         @default("LAZY")
+  isNewSeed       Boolean        @default(false)
+  seedTarget      String?
+  decision        String?
+  overrides       Json?
+  rosterId        String?
+  publishProgress Json?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  draft           CwlSeasonDraft @relation(fields: [draftId], references: [id], onDelete: Cascade)
+
+  @@unique([draftId, clanTag])
 }
