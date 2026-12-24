@@ -1,0 +1,237 @@
+import { simulateScenario, provisionalRange, defenses, source } from './model.mjs';
+
+const form = document.querySelector('#scenario-form');
+const list = document.querySelector('#actions');
+const results = document.querySelector('#results');
+const message = document.querySelector('#message');
+const townHallSelect = document.querySelector('#town-hall');
+const inventoryGrid = document.querySelector('#inventory-grid');
+const inventoryNote = document.querySelector('#inventory-note');
+let nextActionId = 0;
+
+/** Read the selected verified Town Hall. */
+function selectedTownHall() { return Number(townHallSelect.value); }
+/** Hide stale estimates after any scenario input changes. */
+function clearStaleResults() {
+  results.hidden = true;
+  message.textContent = '';
+  message.className = 'message';
+}
+/** Create a labeled count field for the declared defense inventory. */
+function countField(label, name, max) {
+  const wrap = document.createElement('label');
+  wrap.className = 'count-field';
+  const text = document.createElement('span');
+  text.textContent = label;
+  const input = document.createElement('input');
+  input.name = name;
+  input.type = 'number';
+  input.min = '0';
+  input.max = String(max);
+  input.step = '1';
+  input.value = '0';
+  input.inputMode = 'numeric';
+  input.setAttribute('aria-label', label);
+  wrap.append(text, input);
+  return wrap;
+}
+/** Render only the sourced levels and relevant merge candidates for the Town Hall. */
+function renderInventory() {
+  const th = selectedTownHall();
+  const sourceList = document.querySelector('#catalog-sources-list');
+  sourceList.replaceChildren();
+  inventoryGrid.replaceChildren();
+  for (const [key, spec] of Object.entries(defenses)) {
+    const cap = spec.villageLimitByTownHall[th];
+    if (!cap) continue;
+    const sourceRow = document.createElement('li');
+    const itemLink = document.createElement('a');
+    itemLink.href = spec.evidence.levelUrl.replace('th=19', `th=${th}`);
+    itemLink.textContent = `${spec.name} level availability`;
+    const countLink = document.createElement('a');
+    countLink.href = spec.evidence.countUrls[th];
+    countLink.textContent = `TH${th} copy count`;
+    sourceRow.append(itemLink, document.createTextNode(' · '), countLink, document.createTextNode(` · ClashKing static ${source.providerBlob.slice(0, 12)} captured ${source.capturedOn} · checked ${spec.evidence.verifiedOn}`));
+    sourceList.append(sourceRow);
+    for (const level of Object.keys(spec.staticWeight).map(Number).filter((n) => spec.requiredTownHall[n] <= th)) {
+      inventoryGrid.append(countField(`${spec.name} · level ${level}`, `inv-${key}-${level}`, cap));
+    }
+  }
+  if (th === 19) {
+    inventoryGrid.append(countField('Archer Tower · level 21 (merge candidates only)', 'archerTower21', 2));
+    inventoryGrid.append(countField('Scattershot · level 7 (merge candidates only)', 'scattershot7', 2));
+    inventoryNote.textContent = 'Only the shown tracked levels are supported; earlier starting levels are unavailable. Firecracker merges consume one of each declared candidate. These counts do not validate your full village.';
+  } else inventoryNote.textContent = 'Only the shown tracked levels are supported; earlier starting levels are unavailable. Counts are user-declared and are not a full village check.';
+  renderActions();
+}
+/** List feasible action choices supported by the selected Town Hall's source rows. */
+function actionOptions(th) {
+  const options = [];
+  if (th === 19) options.push(['build|spikyTower|1', 'Build · Spiky Tower 1']);
+  if (th === 19) options.push(['merge|firecrackerTower', 'Merge · Firecracker Tower']);
+  for (const [key, spec] of Object.entries(defenses)) {
+    for (const level of Object.keys(spec.staticWeight).map(Number)) {
+      if (spec.requiredTownHall[level] <= th && spec.requiredTownHall[level + 1] <= th && spec.staticWeight[level + 1] !== undefined) {
+        options.push([`upgrade|${key}|${level}`, `Upgrade · ${spec.name} ${level} → ${level + 1}`]);
+      }
+    }
+  }
+  options.push(['none', 'No change · baseline only']);
+  return options;
+}
+/** Add an accessible, removable action row with an evidence-derived copy maximum. */
+function addAction(initialValue) {
+  const id = nextActionId++;
+  const row = document.createElement('div');
+  row.className = 'action-row';
+  row.dataset.actionId = String(id);
+  const wrap = document.createElement('label');
+  wrap.className = 'action-control';
+  const caption = document.createElement('span');
+  caption.textContent = 'Scenario action';
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', `Scenario action ${id + 1}`);
+  const options = actionOptions(selectedTownHall());
+  options.forEach(([value, label]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    select.append(option);
+  });
+  if (initialValue && options.some(([value]) => value === initialValue)) select.value = initialValue;
+  wrap.append(caption, select);
+  const countWrap = document.createElement('label');
+  countWrap.className = 'action-control count-control';
+  const countLabel = document.createElement('span');
+  countLabel.textContent = 'Copies';
+  const count = document.createElement('input');
+  count.type = 'number';
+  count.min = '1';
+  count.max = '5';
+  count.step = '1';
+  count.value = '1';
+  count.inputMode = 'numeric';
+  count.setAttribute('aria-label', `Copies for action ${id + 1}`);
+  countWrap.append(countLabel, count);
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'remove-action';
+  remove.textContent = 'Remove';
+  remove.setAttribute('aria-label', `Remove action ${id + 1}`);
+  remove.addEventListener('click', () => { row.remove(); clearStaleResults(); });
+  row.append(wrap, countWrap, remove);
+  /** Keep the count control in sync with the selected action's copy cap. */
+  const syncCount = () => {
+    const [kind, defense] = select.value.split('|');
+    countWrap.hidden = kind === 'none';
+    count.max = String(kind === 'merge' ? 2 : defenses[defense]?.villageLimitByTownHall[selectedTownHall()] ?? 2);
+  };
+  syncCount();
+  select.addEventListener('change', () => { syncCount(); clearStaleResults(); });
+  count.addEventListener('input', () => clearStaleResults());
+  list.append(row);
+  return row;
+}
+/** Rebuild the action rows after a Town Hall change. */
+function renderActions() {
+  list.replaceChildren();
+  nextActionId = 0;
+  const options = actionOptions(selectedTownHall());
+  if (options.length) addAction(options[0][0]);
+}
+/** Parse an exact integer from a form field, rejecting empty and unsafe values. */
+function parseCount(raw, label, { min = 0, max = 5 } = {}) {
+  if (raw === null || String(raw).trim() === '') throw new Error(`${label} is required.`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${label} must be a whole number from ${min} to ${max.toLocaleString()}.`);
+  return value;
+}
+/** Read the form into a validated baseline, goal, inventory, and ordered actions. */
+function readScenario() {
+  const data = new FormData(form);
+  const th = selectedTownHall();
+  const baseline = parseCount(data.get('baseline'), 'Measured defensive war weight', { min: 1, max: 10_000_000 });
+  const goalRaw = data.get('goal');
+  const goal = goalRaw === '' ? null : parseCount(goalRaw, 'Optional goal', { min: 1, max: 10_000_000 });
+  const inventory = {};
+  for (const [key, spec] of Object.entries(defenses)) {
+    const cap = spec.villageLimitByTownHall[th];
+    if (!cap) continue;
+    const levels = {};
+    for (const level of Object.keys(spec.staticWeight).map(Number).filter((n) => spec.requiredTownHall[n] <= th)) levels[level] = parseCount(data.get(`inv-${key}-${level}`), `${spec.name} level ${level} count`, { max: cap });
+    inventory[key] = levels;
+  }
+  if (th === 19) {
+    inventory.archerTower21 = parseCount(data.get('archerTower21'), 'Archer Tower level 21 merge candidates', { max: 2 });
+    inventory.scattershot7 = parseCount(data.get('scattershot7'), 'Scattershot level 7 merge candidates', { max: 2 });
+  }
+  const actions = [...list.querySelectorAll('.action-row')].map((row, index) => {
+    const [kind, defense, levelText] = row.querySelector('select').value.split('|');
+    if (kind === 'none') return { kind: 'noChange' };
+    const spec = defenses[defense];
+    const max = kind === 'merge' ? 2 : spec?.villageLimitByTownHall[th] ?? 2;
+    const count = parseCount(row.querySelector('input').value, `Action ${index + 1} copies`, { min: 1, max });
+    if (kind === 'merge') return { kind: 'mergeFirecracker', count };
+    if (kind === 'build') return { kind: 'build', defense, level: 1, count };
+    const fromLevel = Number(levelText);
+    return { kind: 'upgrade', defense, fromLevel, toLevel: fromLevel + 1, count };
+  });
+  return { baseline, goal, scenario: { townHall: th, inventory, actions } };
+}
+/** Display a validation error and keep the prior estimate hidden. */
+function showError(error) {
+  results.hidden = true;
+  message.className = 'message error';
+  message.textContent = error.message;
+}
+
+form.addEventListener('input', (event) => { if (event.target.id !== 'town-hall') clearStaleResults(); });
+form.addEventListener('change', (event) => { if (event.target.id !== 'town-hall') clearStaleResults(); });
+townHallSelect.addEventListener('change', () => { clearStaleResults(); renderInventory(); });
+form.addEventListener('submit', (event) => {
+  event.preventDefault();
+  message.textContent = '';
+  message.className = 'message';
+  try {
+    const input = readScenario();
+    const result = simulateScenario(input.scenario);
+    const range = provisionalRange(input.baseline, result.staticDelta);
+    document.querySelector('#static-delta').textContent = `${result.staticDelta >= 0 ? '+' : '−'}${Math.abs(result.staticDelta).toLocaleString()}`;
+    document.querySelector('#estimate-range').textContent = `${range.low.toLocaleString()}–${range.high.toLocaleString()}`;
+    const gap = document.querySelector('#goal-gap');
+    if (input.goal === null) gap.hidden = true;
+    else {
+      gap.hidden = false;
+      const nearest = range.high < input.goal ? input.goal - range.high : range.low > input.goal ? range.low - input.goal : 0;
+      gap.textContent = nearest === 0 ? `Your goal (${input.goal.toLocaleString()}) falls inside this illustrative range.` : `${nearest.toLocaleString()} ${range.high < input.goal ? 'below' : 'above'} your goal (${input.goal.toLocaleString()}) at the nearest range edge.`;
+    }
+    const breakdown = document.querySelector('#breakdown-list');
+    breakdown.replaceChildren(...result.breakdown.map((line) => {
+      const item = document.createElement('li');
+      const name = document.createElement('span');
+      const delta = document.createElement('strong');
+      name.textContent = line.label;
+      delta.textContent = `${line.delta >= 0 ? '+' : '−'}${Math.abs(line.delta).toLocaleString()} static`;
+      item.append(name, delta);
+      return item;
+    }));
+    results.hidden = false;
+    results.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (error) { showError(error); }
+});
+document.querySelector('#add-action').addEventListener('click', () => {
+  const row = addAction();
+  row.querySelector('select').focus();
+  clearStaleResults();
+});
+form.addEventListener('reset', () => {
+  queueMicrotask(() => {
+    list.replaceChildren();
+    nextActionId = 0;
+    renderInventory();
+    results.hidden = true;
+    message.textContent = '';
+    message.className = 'message';
+  });
+});
+renderInventory();
