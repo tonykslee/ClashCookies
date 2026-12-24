@@ -405,7 +405,7 @@ class ResearchService:
 def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     """Allowlist and normalize a self-reported sample without accepting identity or raw exports."""
     require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "source", "defenses", "measurement"}, "Contribution")
-    if value["schemaVersion"] != 1 or isinstance(value["schemaVersion"], bool):
+    if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1:
         raise ValidationError("Unsupported contribution schema version.")
     if value["consent"] is not True:
         raise ValidationError("Explicit research consent is required.")
@@ -496,7 +496,7 @@ def valid_origin(value: str) -> bool:
         host = parsed.hostname
     except ValueError:
         return False
-    return parsed.scheme == "https" and bool(host) and (port is None or 1 <= port <= 65535) and not parsed.path and not parsed.query and not parsed.fragment and parsed.username is None and parsed.password is None
+    return parsed.scheme == "https" and bool(host) and (port is None or 1 <= port <= 65535) and not parsed.path and not parsed.query and not parsed.fragment and "?" not in value and "#" not in value and parsed.username is None and parsed.password is None
 
 
 def read_body(environ: dict[str, Any]) -> bytes | int:

@@ -199,6 +199,10 @@ class IntakeTests(unittest.TestCase):
     def test_enabled_service_rejects_a_non_origin_config(self):
         with self.assertRaisesRegex(ValueError, "exact HTTPS origin"):
             ResearchService(self.service.store, allowed_origin="https://weights.duskhq.xyz/path", token_secret=self.secret, enabled=True)
+        for invalid_origin in ("https://weights.duskhq.xyz?", "https://weights.duskhq.xyz#"):
+            with self.subTest(origin=invalid_origin):
+                with self.assertRaisesRegex(ValueError, "exact HTTPS origin"):
+                    ResearchService(self.service.store, allowed_origin=invalid_origin, token_secret=self.secret, enabled=True)
 
     def test_requires_explicit_consent_and_rejects_identity_or_unknown_fields(self):
         no_consent = payload(consent=False)
@@ -209,6 +213,10 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(self.request(bad_catalog, key=KEY + "catalog")[0], 400)
         private_field = payload(playerTag="#SYNTHETIC")
         self.assertEqual(self.request(private_field, key=KEY + "tag")[0], 400)
+        float_schema = payload(schemaVersion=1.0)
+        self.assertEqual(self.request(float_schema, key=KEY + "float-schema")[0], 400)
+        string_schema = payload(schemaVersion="1")
+        self.assertEqual(self.request(string_schema, key=KEY + "string-schema")[0], 400)
 
     def test_rejects_known_impossible_levels_and_aggregate_defense_caps(self):
         invalid_samples = [
