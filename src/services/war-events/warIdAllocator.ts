@@ -3,7 +3,8 @@ import { prisma } from "../../prisma";
 import { normalizeTag } from "./core";
 
 /**
- * War IDs come from one source: the `ClanWarHistory_warId_seq` sequence. A live war reserves its ID
+ * War IDs come from one source: the `ClanWarHistory_warId_seq` sequence, skipping values already
+ * stored. A live war reserves its ID
  * in `WarIdReservation` and keeps it when it is archived. Existing IDs are never rewritten.
  */
 
@@ -11,62 +12,62 @@ type WarIdDb = Prisma.TransactionClient | typeof prisma;
 
 export type WarIdentity = { clanTag: string; warStartTime: Date };
 
-/** Largest number of sequence values one allocation may skip to get above the occupied IDs. */
-const MAX_SEQUENCE_CATCH_UP = 100_000;
-
-/** Purpose: every column that stores a war ID; the sequence must issue above all of them. */
-const HIGHEST_OCCUPIED_WAR_ID = Prisma.sql`
-  SELECT GREATEST(
-    (SELECT MAX("warId")::bigint FROM "ClanWarHistory"),
-    (SELECT MAX("warId")::bigint FROM "WarIdReservation"),
-    (SELECT MAX("warId")::bigint FROM "CurrentWar"),
-    (SELECT MAX("warId")::bigint FROM "WarAttacks"),
-    (SELECT MAX("warId")::bigint FROM "WarEvent"),
-    (SELECT MAX("warId")::bigint FROM "WarMailLifecycle"),
-    (SELECT MAX("warId")::bigint FROM "WarPlanComplianceEvaluation"),
-    (SELECT MAX("warId")::bigint FROM "FwaPoliceHandledViolation"),
-    (SELECT MAX("sourceWarId")::bigint FROM "FwaTrackedClanWarRosterCurrent"),
-    (SELECT MAX("warOwnerWarId")::bigint FROM "TodoPlayerSnapshot"),
-    (SELECT MAX("warId"::bigint) FROM "WarLookup" WHERE "warId" ~ '^[0-9]{1,9}$'),
-    (SELECT MAX("warId"::bigint) FROM "ClanWarParticipation" WHERE "warId" ~ '^[0-9]{1,9}$'),
-    (SELECT MAX("warId"::bigint) FROM "ClanPointsSync" WHERE "warId" ~ '^[0-9]{1,9}$'),
-    (SELECT MAX("warId"::bigint) FROM "ClanPostedMessage" WHERE "warId" ~ '^[0-9]{1,9}$'),
-    (SELECT MAX("warId"::bigint) FROM "RepWorkActivityEvent" WHERE "warId" ~ '^[0-9]{1,9}$'),
-    (SELECT MAX("warId"::bigint) FROM "BlacklistMatchSample" WHERE "warId" ~ '^[0-9]{1,9}$'),
-    0
-  )
-`;
+/** Most candidates drawn per query, and most queries one allocation may make. */
+const MAX_CANDIDATES = 1_000;
+const MAX_ROUNDS = 200;
 
 /**
- * Purpose: take a new war ID above every occupied one.
- * Only `nextval` moves the sequence, so concurrent callers can never be handed the same value and
- * the counter can never move backwards. A counter left behind (older image, restore, mirror copy)
- * is caught up here.
+ * Purpose: draw `count` values and return the first one that no table stores as a war ID.
+ * Every column that can hold a war ID must be listed here.
+ */
+function firstFreeCandidate(count: number) {
+  return Prisma.sql`
+    WITH candidate AS MATERIALIZED (
+      SELECT nextval('"ClanWarHistory_warId_seq"'::regclass)::int AS id
+      FROM generate_series(1, ${count}::int)
+    ),
+    wanted AS MATERIALIZED (
+      SELECT array_agg(id) AS ids, array_agg(id::text) AS texts FROM candidate
+    ),
+    occupied AS (
+      SELECT "warId" AS id FROM "ClanWarHistory", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "WarIdReservation", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "CurrentWar", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "WarAttacks", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "WarEvent", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "WarMailLifecycle", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "WarPlanComplianceEvaluation", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "warId" FROM "FwaPoliceHandledViolation", wanted WHERE "warId" = ANY(ids)
+      UNION ALL SELECT "sourceWarId" FROM "FwaTrackedClanWarRosterCurrent", wanted WHERE "sourceWarId" = ANY(ids)
+      UNION ALL SELECT "warOwnerWarId" FROM "TodoPlayerSnapshot", wanted WHERE "warOwnerWarId" = ANY(ids)
+      UNION ALL SELECT "warId"::int FROM "WarLookup", wanted WHERE "warId" = ANY(texts)
+      UNION ALL SELECT "warId"::int FROM "ClanWarParticipation", wanted WHERE "warId" = ANY(texts)
+      UNION ALL SELECT "warId"::int FROM "ClanPointsSync", wanted WHERE "warId" = ANY(texts)
+      UNION ALL SELECT "warId"::int FROM "ClanPostedMessage", wanted WHERE "warId" = ANY(texts)
+      UNION ALL SELECT "warId"::int FROM "RepWorkActivityEvent", wanted WHERE "warId" = ANY(texts)
+      UNION ALL SELECT "warId"::int FROM "BlacklistMatchSample", wanted WHERE "warId" = ANY(texts)
+    )
+    SELECT MIN(id) AS "warId" FROM candidate
+    WHERE NOT EXISTS (SELECT 1 FROM occupied WHERE occupied.id = candidate.id)
+  `;
+}
+
+/**
+ * Purpose: take a new war ID that nothing stores yet. IDs are identifiers only: their order means
+ * nothing, so occupied ones are skipped wherever the counter happens to be, and no reconciliation
+ * or counter advance is ever needed. Only `nextval` hands out candidates, so concurrent callers
+ * never receive the same one.
  */
 export async function nextWarId(db: WarIdDb = prisma): Promise<number> {
-  const rows = await db.$queryRaw<Array<{ warId: bigint | number; floor: bigint | number }>>(
-    Prisma.sql`
-      WITH occupied AS MATERIALIZED (SELECT (${HIGHEST_OCCUPIED_WAR_ID}) AS floor)
-      SELECT MAX(nextval('"ClanWarHistory_warId_seq"'::regclass)) AS "warId", MAX(occupied.floor) AS floor
-      FROM occupied
-      CROSS JOIN LATERAL generate_series(
-        1,
-        LEAST(
-          GREATEST(
-            occupied.floor + 1 - (SELECT last_value + CASE WHEN is_called THEN 0 ELSE -1 END
-              FROM "ClanWarHistory_warId_seq"),
-            1
-          ),
-          ${MAX_SEQUENCE_CATCH_UP}
-        )
-      )
-    `,
-  );
-  const warId = Number(rows[0]?.warId ?? NaN);
-  if (!Number.isSafeInteger(warId) || warId <= Number(rows[0]?.floor ?? 0)) {
-    throw new Error("war_id_sequence_behind_occupied_ids");
+  let count = 1;
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    const rows = await db.$queryRaw<Array<{ warId: number | null }>>(firstFreeCandidate(count));
+    const warId = rows[0]?.warId;
+    if (warId != null) return Number(warId);
+    // A run of occupied values is crossed in growing batches.
+    count = Math.min(count * 10, MAX_CANDIDATES);
   }
-  return warId;
+  throw new Error("war_id_no_free_value");
 }
 
 /** Purpose: true when another war already owns this ID in the archive or holds its reservation. */

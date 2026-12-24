@@ -167,23 +167,27 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
     return Number(row.last_value);
   };
 
-  it("starts above every occupied ID when the sequence is behind, without rewriting any", async () => {
+  it("skips an occupied ID without waiting for the counter to pass it, rewriting nothing", async () => {
     await seedLiveWar(CLANS[1]);
     await prisma.currentWar.updateMany({ where: { clanTag: CLANS[1] }, data: { warId: 900 } });
 
-    expect(await nextWarId()).toBeGreaterThan(900);
+    // A distant occupied ID does not move the counter.
+    expect(await nextWarId()).toBe(6);
+    await counterNext(900);
+    expect(await nextWarId()).toBe(901);
     expect(await prisma.currentWar.findFirst({ where: { clanTag: CLANS[1] } })).toMatchObject({ warId: 900 });
     expect((await prisma.clanWarHistory.findMany({ orderBy: { warId: "asc" } })).map((r) => r.warId)).toEqual([1, 2, 3, 4, 5]);
   });
 
-  it("hands out distinct IDs to many concurrent callers catching up a sequence", async () => {
-    await seedLiveWar(CLANS[1]);
-    await prisma.currentWar.updateMany({ where: { clanTag: CLANS[1] }, data: { warId: 500 } });
+  it("hands out distinct free IDs to many concurrent callers inside a long occupied run", async () => {
+    await prisma.$executeRawUnsafe(`
+      INSERT INTO "WarEvent" ("warId","clanTag","eventType","payload")
+      SELECT id, '${CLANS[1]}', 'war_ended', '{}'::jsonb FROM generate_series(6, 2500) AS id WHERE id <> 1200`);
 
     const ids = await Promise.all(Array.from({ length: 12 }, () => nextWarId()));
 
     expect(new Set(ids).size).toBe(12);
-    expect(Math.min(...ids)).toBeGreaterThan(500);
+    expect(ids.filter((id) => id >= 6 && id <= 2500 && id !== 1200)).toEqual([]);
   });
 
   it("reserves one ID per war for concurrent callers", async () => {
@@ -277,6 +281,9 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
   });
 
   const HIGH = 700;
+  /** Makes `value` the next one the counter hands out. */
+  const counterNext = (value: number) =>
+    prisma.$executeRawUnsafe(`SELECT setval('"ClanWarHistory_warId_seq"', ${value}, false)`);
   const occupant: Array<[string, () => Promise<unknown>]> = [
     ["ClanWarHistory", () => prisma.clanWarHistory.create({ data: { warId: HIGH, clanTag: CLANS[1], opponentTag: OPPONENT, warStartTime: START, matchType: "FWA", syncNumber: 1 } })],
     ["WarIdReservation", () => prisma.warIdReservation.create({ data: { warId: HIGH, clanTag: CLANS[1], warStartTime: START } })],
@@ -295,9 +302,10 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
     ["BlacklistMatchSample", () => prisma.blacklistMatchSample.create({ data: { warId: String(HIGH), sourceClanTag: CLANS[1], opponentBlacklistTag: OPPONENT, warStartTime: START, rosterSize: 1, totalRosterWeight: 1, missingWeightCount: 0, th18Count: 0, th17Count: 0, th16Count: 0, th15Count: 0, th14Count: 0, th13Count: 0, th12Count: 0, th11PlusCount: 0, sampleQuality: "q", confidence: "c" } })],
   ];
 
-  it.each(occupant)("starts above an ID held only by %s", async (_source, occupy) => {
+  it.each(occupant)("skips an ID held only by %s", async (_source, occupy) => {
     await occupy();
-    expect(await nextWarId()).toBeGreaterThan(HIGH);
+    await counterNext(HIGH);
+    expect(await nextWarId()).toBe(HIGH + 1);
   });
 
   /** A live ID the old allocator wrote above the sequence. */
@@ -330,6 +338,7 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
   it("gives a skipped sync an ID that no live war holds, and keeps it after Undo", async () => {
     await seedOldAllocatorWar(900);
     const skip = await seedSkipSync();
+    await counterNext(900);
 
     expect((await recordSkipSync(skip)).status).toBe("recorded");
     const first = (await skipRow()).warId;
@@ -355,6 +364,7 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
 
   it("imports a past war above every ID, leaving a live reservation alone", async () => {
     await seedOldAllocatorWar(900);
+    await counterNext(900);
     const recordStart = new Date("2026-01-02T10:00:01.000Z");
     await prisma.currentWar.create({ data: { guildId: "guild-1", clanTag: "#AAA", channelId: "chan" } });
     await prisma.syncCycle.create({
@@ -381,11 +391,10 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
     expect(await archiveId(CLANS[1], 3)).toBe(reserved);
   });
 
-  it("allocates on the first call when the sequence has never been used", async () => {
-    await seedOldAllocatorWar(900);
+  it("skips occupied IDs when the sequence has never been used", async () => {
     await prisma.$executeRawUnsafe(`SELECT setval('"ClanWarHistory_warId_seq"', 1, false)`);
 
-    expect(await nextWarId()).toBe(901);
+    expect(await nextWarId()).toBe(6);
   });
 
   it("lets two processes archive one war at once", async () => {
