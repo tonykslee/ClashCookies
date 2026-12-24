@@ -1,0 +1,15 @@
+:root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #100e18; color: #f4f0ff; }
+body { margin: 0; padding: 24px; max-width: 960px; margin-inline: auto; }
+h1 { margin: 0 0 8px; font-size: clamp(1.6rem, 4vw, 2.4rem); }
+p { color: #c2bbd0; }
+.notice { border: 1px solid #8766b8; border-radius: 12px; padding: 14px; background: #20192e; }
+.tools { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0; align-items: center; }
+.tools button, .tools label, .tools a { border: 1px solid #66537c; border-radius: 9px; padding: 10px 14px; color: #fff; background: #211b2d; cursor: pointer; text-decoration: none; }
+.tools .selected { border-color: #d7a83b; background: #392b12; }
+.stage { position: relative; display: inline-block; max-width: 100%; line-height: 0; touch-action: none; }
+.stage img { display: block; max-width: 100%; max-height: 70vh; object-fit: contain; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+.preview { display: block; max-width: 100%; max-height: 70vh; margin-top: 16px; border: 1px solid #655774; }
+.status { min-height: 1.5em; color: #f4d181; }
+.small { font-size: .9rem; }
+button:focus-visible, input:focus-visible, a:focus-visible { outline: 3px solid #d7a83b; outline-offset: 2px; }

@@ -14,7 +14,7 @@ from shutil import copyfile
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from app import CREATE_PATH, QuietRequestHandler, ResearchService, ResearchStore, service_from_env
+from app import CREATE_PATH, QuietRequestHandler, ResearchService, ResearchStore, TombstoneLedger, service_from_env
 from wsgiref.simple_server import make_server
 
 
@@ -282,6 +282,18 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 0)
         self.assertEqual(self.create()[0], 400, "restored tombstones prevent replaying the deleted idempotency key")
 
+    def test_receipt_helpers_bind_delete_token_and_return_only_active_measurement(self):
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        store = self.service.store
+        self.assertTrue(store.verify_receipt(receipt["receiptId"], receipt["deleteToken"]))
+        self.assertFalse(store.verify_receipt(receipt["receiptId"], "x" * 32))
+        self.assertFalse(store.verify_receipt("B" * 32, receipt["deleteToken"]))
+        self.assertEqual(store.measurement_for_receipt(receipt["receiptId"]), 177000)
+        self.assertTrue(store.delete(receipt["receiptId"], hashlib.sha256(receipt["deleteToken"].encode("ascii")).hexdigest()))
+        self.assertFalse(store.verify_receipt(receipt["receiptId"], receipt["deleteToken"]))
+        self.assertIsNone(store.measurement_for_receipt(receipt["receiptId"]))
+
     def test_crash_after_durable_tombstone_before_sql_delete_is_replayed_after_stale_restore(self):
         _, _, created = self.create()
         receipt = json.loads(created)
@@ -332,6 +344,42 @@ class IntakeTests(unittest.TestCase):
             self.service.store.replay_tombstones()
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 1)
+
+    def test_tombstone_initialize_does_not_replace_an_existing_witness(self):
+        ledger_path = self.root / "missing-tombstones.log"
+        witness_path = self.root / "independent-witness.sha256"
+        witness_path.write_text("preserve-this-witness\n", encoding="ascii")
+        ledger = TombstoneLedger(ledger_path, witness_path)
+        with self.assertRaisesRegex(RuntimeError, "witness exists while ledger is missing"):
+            ledger.initialize()
+        self.assertFalse(ledger_path.exists())
+        self.assertEqual(witness_path.read_text(encoding="ascii"), "preserve-this-witness\n")
+
+    def test_empty_restored_database_fails_closed_when_only_the_witness_survives(self):
+        database = self.root / "restored-empty.sqlite3"
+        ledger_path = self.root / "missing-restored-ledger.log"
+        witness_path = self.root / "independent-restored-witness.sha256"
+        witness_path.write_text("do-not-reinitialize\n", encoding="ascii")
+        store = ResearchStore(database, ledger_path, tombstone_witness_path=witness_path)
+        connection = store._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(RuntimeError, "witness exists while ledger is missing"):
+                store._ensure_ledger(connection)
+            connection.rollback()
+        finally:
+            connection.close()
+        self.assertFalse(ledger_path.exists())
+        self.assertEqual(witness_path.read_text(encoding="ascii"), "do-not-reinitialize\n")
+
+    def test_research_paths_must_be_pairwise_distinct(self):
+        database = self.root / "same.sqlite3"
+        ledger = self.root / "ledger.log"
+        witness = self.root / "witness.sha256"
+        for tombstone_path, witness_path in ((database, witness), (ledger, database), (ledger, ledger)):
+            with self.subTest(tombstone=tombstone_path.name, witness=witness_path.name):
+                with self.assertRaisesRegex(ValueError, "distinct"):
+                    ResearchStore(database, tombstone_path, tombstone_witness_path=witness_path)
 
     def test_deleted_receipt_requires_the_bound_delete_token(self):
         _, _, created = self.create()
