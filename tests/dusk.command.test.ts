@@ -5,6 +5,7 @@ import { hasPermissionTargetForCommand } from "../src/services/CommandPermission
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
+import * as transferHold from "../src/services/TransferHold";
 import { transferHubService } from "../src/services/TransferHubService";
 import { transferSwapService } from "../src/services/TransferSwapService";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
@@ -561,6 +562,8 @@ describe("/dusk clan transfers", () => {
     vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
     vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "guild-1");
     vi.spyOn(transferHubService, "getPanel").mockResolvedValue(panel);
+    const hold = vi.spyOn(transferHold, "readTransferHold");
+    hold.mockResolvedValue({ offers: false, acceptance: false, payout: false });
     const swap = (id: string, status: string, closedReason: string | null, moveReward: string, retention: string) => ({
       id,
       status,

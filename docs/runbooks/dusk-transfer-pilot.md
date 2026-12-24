@@ -13,6 +13,25 @@ Sync captures exist only for a server with a scheduled sync (`/post`), which a p
 have. So the live pilot runs in the primary server, or waits for a decision on test-server capture (below). There is no
 member allowlist: once a server is listed, every member of it sees the transfer controls.
 
+## Before activation: qualifying pair, emergency hold and leader controls
+
+Run these on the production host. They need no transfer setting and no release once deployed. Output holds player tags, so
+do not post it to a public channel.
+
+```text
+docker exec clashcookies-app node dist/scripts/duskTransfer.js pair-check --guild <guildId> --clans '#CLAN1,#CLAN2'
+docker exec clashcookies-app node dist/scripts/duskTransfer.js hold-status
+docker exec clashcookies-app node dist/scripts/duskTransfer.js hold --step all --actor <name> --reason "<why>" --confirm
+docker exec clashcookies-app node dist/scripts/duskTransfer.js release --step payout --actor <name> --reason "<why>" --confirm
+```
+
+- **Activate only when `pair-check` returns at least one pair today.** It counts every linked account as opted in, writes
+  nothing and messages nobody. It cannot check that both members are still in the server.
+- **The hold is the immediate off switch.** `--step` is `offers` (find and propose), `acceptance`, `payout` or `all`. It
+  applies to the next attempt, leaves `/compo` advice alone and cancels nothing: accepted swaps keep verifying and Home
+  still moves. A payout hold keeps rewards pending; release pays each once. A credit already in progress may finish.
+- **Leaders** use `/transfer-control` to pause their clan or lock an account. That stops new transfers only.
+
 ## Preconditions
 
 | Check | Why it blocks |

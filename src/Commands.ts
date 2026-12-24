@@ -16,6 +16,7 @@ import { KickList } from "./commands/KickList";
 import { Recruitment } from "./commands/Recruitment";
 import { Accounts } from "./commands/Accounts";
 import { Fillers } from "./commands/Fillers";
+import { TransferControl } from "./commands/TransferControl";
 import { Notify } from "./commands/Notify";
 import { War } from "./commands/War";
 import { Force } from "./commands/Force";
@@ -96,6 +97,7 @@ export const Commands = [
   Raids,
   Dusk,
   DuskAdmin,
+  TransferControl,
   Ticket,
   CommandRole,
   Example,

@@ -293,6 +293,7 @@ const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
   "help",
   "dusk",
   "dusk-admin",
+  "transfer-control",
   "fwa",
   "layout",
   "compo",
