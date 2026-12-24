@@ -362,7 +362,7 @@ describe.skipIf(!databaseUrl)("war ID allocation on PostgreSQL", () => {
     expect((await skipRow()).warId).not.toBe(first);
   });
 
-  it("imports a past war above every ID, leaving a live reservation alone", async () => {
+  it("imports a past war without taking a live ID", async () => {
     await seedOldAllocatorWar(900);
     await counterNext(900);
     const recordStart = new Date("2026-01-02T10:00:01.000Z");

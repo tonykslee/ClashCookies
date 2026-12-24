@@ -26,26 +26,23 @@ function firstFreeCandidate(count: number) {
       SELECT nextval('"ClanWarHistory_warId_seq"'::regclass)::int AS id
       FROM generate_series(1, ${count}::int)
     ),
-    wanted AS MATERIALIZED (
-      SELECT array_agg(id) AS ids, array_agg(id::text) AS texts FROM candidate
-    ),
     occupied AS (
-      SELECT "warId" AS id FROM "ClanWarHistory", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "WarIdReservation", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "CurrentWar", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "WarAttacks", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "WarEvent", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "WarMailLifecycle", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "WarPlanComplianceEvaluation", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "warId" FROM "FwaPoliceHandledViolation", wanted WHERE "warId" = ANY(ids)
-      UNION ALL SELECT "sourceWarId" FROM "FwaTrackedClanWarRosterCurrent", wanted WHERE "sourceWarId" = ANY(ids)
-      UNION ALL SELECT "warOwnerWarId" FROM "TodoPlayerSnapshot", wanted WHERE "warOwnerWarId" = ANY(ids)
-      UNION ALL SELECT "warId"::int FROM "WarLookup", wanted WHERE "warId" = ANY(texts)
-      UNION ALL SELECT "warId"::int FROM "ClanWarParticipation", wanted WHERE "warId" = ANY(texts)
-      UNION ALL SELECT "warId"::int FROM "ClanPointsSync", wanted WHERE "warId" = ANY(texts)
-      UNION ALL SELECT "warId"::int FROM "ClanPostedMessage", wanted WHERE "warId" = ANY(texts)
-      UNION ALL SELECT "warId"::int FROM "RepWorkActivityEvent", wanted WHERE "warId" = ANY(texts)
-      UNION ALL SELECT "warId"::int FROM "BlacklistMatchSample", wanted WHERE "warId" = ANY(texts)
+      SELECT c.id FROM candidate c JOIN "ClanWarHistory" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "WarIdReservation" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "CurrentWar" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "WarAttacks" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "WarEvent" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "WarMailLifecycle" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "WarPlanComplianceEvaluation" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "FwaPoliceHandledViolation" t ON t."warId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "FwaTrackedClanWarRosterCurrent" t ON t."sourceWarId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "TodoPlayerSnapshot" t ON t."warOwnerWarId" = c.id
+      UNION ALL SELECT c.id FROM candidate c JOIN "WarLookup" t ON t."warId" = c.id::text
+      UNION ALL SELECT c.id FROM candidate c JOIN "ClanWarParticipation" t ON t."warId" = c.id::text
+      UNION ALL SELECT c.id FROM candidate c JOIN "ClanPointsSync" t ON t."warId" = c.id::text
+      UNION ALL SELECT c.id FROM candidate c JOIN "ClanPostedMessage" t ON t."warId" = c.id::text
+      UNION ALL SELECT c.id FROM candidate c JOIN "RepWorkActivityEvent" t ON t."warId" = c.id::text
+      UNION ALL SELECT c.id FROM candidate c JOIN "BlacklistMatchSample" t ON t."warId" = c.id::text
     )
     SELECT MIN(id) AS "warId" FROM candidate
     WHERE NOT EXISTS (SELECT 1 FROM occupied WHERE occupied.id = candidate.id)
