@@ -403,12 +403,13 @@ describe("/fwa persisted weight command output", () => {
     expect(content).toContain("\u2753");
   });
 
-  it("shows missing alert routing without making an external request", async () => {
+  it("distinguishes unavailable delivery from an unconfigured rep role", async () => {
     prismaMock.trackedClan.findFirst.mockResolvedValue({
       name: "Alpha",
       tag: "#ABC123",
       leaderChannelId: null,
       leadRoleId: "role-1",
+      repRoleId: "rep-1",
     });
     prismaMock.fwaWeightAlertConfig.findUnique.mockResolvedValue(null);
     const { interaction, editReply } = makeInteraction({
@@ -422,10 +423,50 @@ describe("/fwa persisted weight command output", () => {
     expect(content).toContain("not configured (disabled)");
     expect(content).toContain("Threshold: **not configured**");
     expect(content).toContain("Leader channel: not configured");
-    expect(content).toContain("Lead role: <@&role-1> (configured)");
-    expect(content).toContain("Routing readiness: **NOT READY**");
+    expect(content).toContain("Clan rep role: configured (not yet validated for this destination)");
+    expect(content).toContain("Delivery: unavailable — leader channel is not configured");
+    expect(content).not.toContain("Lead role:");
+    expect(content).not.toContain("Routing readiness:");
     expect(content).toContain("Automatic delivery is evaluated after successful fresh Clans.json catalog syncs.");
     expect(content).not.toContain("not enabled by this command yet");
+  });
+
+  it("shows a configured channel and unpinged delivery when no clan rep role is configured", async () => {
+    prismaMock.trackedClan.findFirst.mockResolvedValue({
+      name: "Alpha",
+      tag: "#ABC123",
+      leaderChannelId: "channel-1",
+      leadRoleId: "role-1",
+      repRoleId: null,
+    });
+    const { interaction, editReply } = makeInteraction({ subcommand: "weight-alert", tag: "#ABC123" });
+
+    await Fwa.run({} as any, interaction as any, {} as any);
+
+    const content = String(editReply.mock.calls[0]?.[0]?.content ?? "");
+    expect(content).toContain("Leader channel: <#channel-1> (configured)");
+    expect(content).toContain("Clan rep role: not configured");
+    expect(content).toContain("Delivery: channel configured; alerts send without a role ping");
+    expect(content).not.toContain("NOT READY");
+    expect(content).not.toContain("Lead role:");
+  });
+
+  it("labels a configured rep role unverified until the alert send-time check", async () => {
+    prismaMock.trackedClan.findFirst.mockResolvedValue({
+      name: "Alpha",
+      tag: "#ABC123",
+      leaderChannelId: "channel-1",
+      leadRoleId: "role-1",
+      repRoleId: "rep-1",
+    });
+    const { interaction, editReply } = makeInteraction({ subcommand: "weight-alert", tag: "#ABC123" });
+
+    await Fwa.run({} as any, interaction as any, {} as any);
+
+    const content = String(editReply.mock.calls[0]?.[0]?.content ?? "");
+    expect(content).toContain("Clan rep role: configured (not yet validated for this destination)");
+    expect(content).toContain("Delivery: channel configured; role ping depends on send-time validation");
+    expect(content).not.toContain("Lead role:");
   });
 
   it("sets a threshold and enables the alert by default", async () => {

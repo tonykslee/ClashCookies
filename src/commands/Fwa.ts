@@ -20486,17 +20486,22 @@ export const Fwa: Command = {
         const leaderChannel = status.leaderChannelId
           ? `<#${status.leaderChannelId}> (configured)`
           : "not configured";
-        const leadRole = status.leadRoleId
-          ? `<@&${status.leadRoleId}> (configured)`
+        const repRole = status.repRoleId
+          ? "configured (not yet validated for this destination)"
           : "not configured";
+        const deliveryStatus = !status.leaderChannelId
+          ? "unavailable — leader channel is not configured"
+          : status.repRoleId
+            ? "channel configured; role ping depends on send-time validation"
+            : "channel configured; alerts send without a role ping";
         await editReplySafe(
           [
             `FWA weight alert for **${sanitizeClanName(status.clanName) ?? status.clanTag}** (${status.clanTag})`,
             `State: **${configState}**`,
             `Threshold: **${threshold}**`,
             `Leader channel: ${leaderChannel}`,
-            `Lead role: ${leadRole}`,
-            `Routing readiness: **${status.routingReady ? "READY" : "NOT READY"}**${status.routingReady ? "" : " (leader channel and clan rep role are both required)"}`,
+            `Clan rep role: ${repRole}`,
+            `Delivery: ${deliveryStatus}`,
             "Automatic delivery is evaluated after successful fresh Clans.json catalog syncs.",
           ].join("\n"),
         );

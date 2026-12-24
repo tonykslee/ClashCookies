@@ -192,8 +192,8 @@ describe("FwaWeightAlertDeliveryService", () => {
     expect(db.trackedClan.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ repRoleId: true }) }));
   });
 
-  it("sends due alerts without any role mention when a rep role is missing or invalid", async () => {
-    for (const repRoleId of [null, "invalid-rep-role"]) {
+  it("sends due alerts without any role mention when validation is missing, invalid, or throws", async () => {
+    for (const repRoleId of [null, "invalid-rep-role", "throw-validation"] as const) {
       const { db } = makeDb({
         config: [{ clanTag: "#ABC123", thresholdDays: 7 }],
         catalog: [{ clanTag: "#ABC123", name: "Alpha", weightSubmitDate: submittedAt }],
@@ -202,7 +202,10 @@ describe("FwaWeightAlertDeliveryService", () => {
       const send = vi.fn(async () => ({ id: "message-1" }));
       const service = new FwaWeightAlertDeliveryService({
         db,
-        resolveRepRole: async () => ({ ok: false as const, reason: repRoleId ? "role_not_found" : "rep_role_not_configured" }),
+        resolveRepRole: async () => {
+          if (repRoleId === "throw-validation") throw new Error("validation failed unexpectedly");
+          return { ok: false as const, reason: repRoleId ? "role_not_found" : "rep_role_not_configured" };
+        },
       } as any);
 
       const result = await service.evaluateAndDeliver({ client: makeClient(send), now: exactThreshold });

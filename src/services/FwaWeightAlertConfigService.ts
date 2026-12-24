@@ -18,6 +18,7 @@ export type FwaWeightAlertConfigStatus = {
   leaderChannelId: string | null;
   leadRoleId: string | null;
   repRoleId: string | null;
+  /** Legacy config completeness signal; it does not validate the role for a future send. */
   routingReady: boolean;
 };
 
