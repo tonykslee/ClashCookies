@@ -38,6 +38,7 @@ import {
 } from "../services/ClanLeadershipLookupService";
 import {
   CommandPermissionService,
+  getCommandTargetsFromInteraction,
   FWA_LEADER_ROLE_SETTING_KEY,
 } from "../services/CommandPermissionService";
 import { SettingsService } from "../services/SettingsService";
@@ -971,8 +972,12 @@ export async function handleDashboardStatusButton(interaction: ButtonInteraction
     return;
   }
   const settings = new SettingsService();
-  const allowed = await new CommandPermissionService(settings)
-    .canUseAnyTarget(["sync:post:status"], interaction);
+  // Same targets as the slash command, so a grant on the parent `/sync` also covers the button.
+  const targets = getCommandTargetsFromInteraction({
+    commandName: "sync",
+    options: { getSubcommandGroup: () => "post", getSubcommand: () => "status" },
+  } as unknown as ChatInputCommandInteraction);
+  const allowed = await new CommandPermissionService(settings).canUseAnyTarget(targets, interaction);
   if (!allowed) {
     await interaction.editReply("You do not have permission to view sync claim status.");
     return;

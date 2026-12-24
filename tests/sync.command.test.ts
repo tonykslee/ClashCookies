@@ -3098,7 +3098,20 @@ describe("Battle Day dashboard availability and claims", () => {
     expect(description(button)).not.toContain("<t:");
     expect(description(button)).not.toContain("discord.com/channels");
     expect(CommandPermissionService.prototype.canUseAnyTarget)
-      .toHaveBeenCalledWith(["sync:post:status"], button);
+      .toHaveBeenCalledWith(["sync:post:status", "sync"], button);
+  });
+
+  it("lets a role granted on /sync use the button, as it can the command", async () => {
+    vi.mocked(CommandPermissionService.prototype.canUseAnyTarget).mockRestore();
+    vi.spyOn(SettingsService.prototype, "get").mockImplementation(async (key: string) =>
+      key.endsWith("command_roles_additions:sync") ? "333333333333333333" : null);
+    const interaction = {
+      ...setup({}),
+      memberPermissions: { has: () => false },
+      member: { roles: ["333333333333333333"] },
+    };
+    await handleDashboardStatusButton(interaction as any);
+    expect(description(interaction)).toContain("active Battle Day dashboard");
   });
 
   it("refuses the button without the /sync post status permission", async () => {
