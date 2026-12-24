@@ -324,7 +324,6 @@ Monitor and tune after the pilot. This approval does not activate earning, autho
 1. **Base-contest winners:** "May a featured winner replace a canonical `/fwa layout` slot, which is shared by every server? Until then the handoff only shows the command."
 2. **Shop items:** prices for the clean nickname and clan-wide +1 (500 is a proposal), and the trigger and author of custom responses. The rest is agreed in the [shop entitlement record](../diagnostics/dusk-shop-entitlements.md).
 3. **Examples contribution and social-follow rewards:** "Which actions earn Duskits, how much, what proves each one, and is each one-time or repeatable?"
-7. **Quest thresholds:** "Keep 500 net donated troop space and 20,000 contributed Capital Gold, or change them?"
 
 ### Earlier open items
 
