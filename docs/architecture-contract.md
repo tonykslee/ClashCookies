@@ -81,6 +81,18 @@ CwlRotationPlan
 CwlRotationPlanDay
 CwlRotationPlanMember
 
+CWL season panel:
+
+CwlTrackedClan + Roster settings + PlayerLink weights (all read-only) + live clan leagues
+    ->
+CwlSeasonService
+    ->
+CwlSeasonDraft / CwlSeasonDraftClan
+    ->
+private `/roster season` panel
+
+The draft owns only planning state for one guild and month: settings, preset snapshot, clan types, seed targets and decisions. It writes no registry, roster or signup data, and its preset snapshot is never the settings authority for an existing roster.
+
 CWL alliance activity reporting:
 
 CwlEventInstance + CwlEventClan + persisted CWL round/history owners + CwlPlayerClanSeason
@@ -163,6 +175,7 @@ Each domain concept must have exactly one authoritative owner.
 | Current player state | PlayerCurrent |
 | Current FWA clan roster state | FwaClanMemberCurrent |
 | Seasonal CWL tracked clans | CwlTrackedClan |
+| Monthly CWL season plan (unpublished choices, settings and preset snapshot) | CwlSeasonDraft / CwlSeasonDraftClan |
 | Live battle-day CWL round identity and timing | CurrentCwlRound |
 | Live battle-day CWL round member summaries | CwlRoundMemberCurrent |
 | Live overlapping prep-day CWL snapshot | CurrentCwlPrepSnapshot |

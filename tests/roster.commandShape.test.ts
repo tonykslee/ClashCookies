@@ -4,6 +4,9 @@ import { Roster } from "../src/commands/Roster";
 
 describe("/roster command shape", () => {
   it("registers create, list, show, set, reset, delayed-signup-role, post, ping, manage, edit, delete, report, and refresh without flat manager drift", () => {
+    expect(Roster.options?.find((option) => option.name === "season")?.type).toBe(
+      ApplicationCommandOptionType.Subcommand,
+    );
     const create = Roster.options?.find(
       (option) =>
         option.type === ApplicationCommandOptionType.Subcommand &&

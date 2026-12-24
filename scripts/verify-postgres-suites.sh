@@ -93,6 +93,7 @@ suites=(
   "tests/warCompliance.postgres.test.ts|WAR_COMPLIANCE_PG_TEST_URL|war_compliance_test"
   "tests/autorole.refreshEvidence.postgres.test.ts|AUTOROLE_EVIDENCE_PG_TEST_URL|autorole_evidence_test"
   "tests/ban.evidence.postgres.test.ts|BAN_EVIDENCE_PG_TEST_URL|ban_evidence_test"
+  "tests/cwlSeason.postgres.test.ts|CWL_SEASON_PG_TEST_URL|cwl_season_test"
 )
 files=()
 opt_ins=()
