@@ -19,7 +19,7 @@ if ! docker image inspect "$image" >/dev/null 2>&1; then
 fi
 sed "s/^weights.duskhq.xyz {/:$weights_port {/" "$weights_dir/weights-route.caddy.fragment" > "$weights_temp_dir/Caddyfile"
 mkdir -p "$weights_temp_dir/releases/test"
-cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
+cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/import.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
 ln -s releases/test "$weights_temp_dir/current"
 docker run --rm --network none \
   --mount "type=bind,source=$weights_temp_dir/Caddyfile,target=/etc/caddy/Caddyfile,readonly" \
@@ -61,7 +61,7 @@ assert_status() {
   fi
 }
 
-for path in / /index.html /app.mjs /model.mjs /weight-data.mjs /styles.css; do
+for path in / /index.html /app.mjs /import.mjs /model.mjs /weight-data.mjs /styles.css; do
   assert_status 200 GET "$path"
   assert_status 200 HEAD "$path"
 done

@@ -33,6 +33,20 @@
 <strong>Estimated impact, not a game prediction.</strong>
 <span>Exact static StrengthWeight changes are shown separately from a provisional estimate anchored to your measured defensive war weight. TH19’s relationship is not calibrated or validated.</span>
 </section>
+    <section id="local-import-preview" class="panel import-panel" aria-labelledby="import-title" hidden>
+      <div class="step-heading">
+        <span class="step">LOCAL</span>
+        <div><h2 id="import-title">Preview a village import</h2><p>This isolated local preview reads the file in this browser. Public import stays gated until a reviewed contribution flow can return a receipt.</p></div>
+      </div>
+      <p class="microcopy">In Clash of Clans, open Settings → More Settings → Export village data in JSON format → Copy. The native root <code>buildings</code> list defaults an omitted count to one and an omitted timer to idle. Unknown IDs and out-of-catalog levels are shown as unmodeled; no tag or unrelated fields are used.</p>
+      <label class="file-label" for="village-file">Choose a village JSON file</label>
+      <input id="village-file" type="file" accept=".json,application/json">
+      <label class="file-label" for="village-json">Or paste export JSON</label>
+      <textarea id="village-json" rows="5" spellcheck="false" autocomplete="off" placeholder="Paste the in-game village export"></textarea>
+      <div class="import-buttons"><button id="apply-import" class="add-button" type="button">Read local export</button><button id="clear-import" class="reset-button" type="button">Clear import text</button></div>
+      <p id="import-message" class="message" role="status" aria-live="polite"></p>
+      <p class="microcopy">Import sets Town Hall and supported defense counts only. Measured visible defensive war weight remains manual. <a href="https://youtu.be/N6uL0IsI2rs">Tony’s guide to measuring visible defensive war weight</a>.</p>
+    </section>
     <form id="scenario-form" novalidate>
       <section class="panel baseline-panel" aria-labelledby="baseline-title">
 <div class="step-heading">
