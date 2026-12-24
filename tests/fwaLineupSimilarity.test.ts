@@ -56,4 +56,32 @@ describe("FWA lineup similarity estimates", () => {
   it("keeps an unconfirmed roster unavailable", () => {
     expect(scoreFwaLineupSimilarity(clan({ base: { ...clan().base, rosterCoverage: "stale" } }), population as any, asOf)).toBeNull();
   });
+
+  it("counts vacant positions and unknown weights together", () => {
+    const partialMembers = (memberCount: number, unknownWeightCount: number) => Array.from({ length: memberCount }, (_, index) => ({
+      playerTag: `#P${index + 1}`,
+      clanTag: "#OWN",
+      playerName: `Player ${index + 1}`,
+      townHall: 15,
+      resolvedWeight: index < unknownWeightCount ? null : 150000,
+      resolvedBucket: index < unknownWeightCount ? null : bucket,
+      resolvedWeightSource: index < unknownWeightCount ? null : "member",
+    }));
+    const partialClan = (memberCount: number, unknownWeightCount: number) => ({
+      ...clan(),
+      base: {
+        ...clan().base,
+        memberCount,
+        bucketCounts: { [bucket]: memberCount - unknownWeightCount },
+        resolvedTotalWeight: (memberCount - unknownWeightCount) * 150000,
+        unresolvedWeightCount: unknownWeightCount,
+      },
+      members: partialMembers(memberCount, unknownWeightCount),
+    });
+
+    expect(scoreFwaLineupSimilarity(partialClan(49, 1), population as any, asOf)).toMatchObject({
+      estimated: true, missingWeightCount: 2,
+    });
+    expect(scoreFwaLineupSimilarity(partialClan(48, 2), population as any, asOf)).toBeNull();
+  });
 });

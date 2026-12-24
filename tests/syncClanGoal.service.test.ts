@@ -1,6 +1,8 @@
 import { isCompoActualStateProjectionComplete } from "../src/helper/compoActualStateView";
 import { CompoOperationalReferenceService } from "../src/services/CompoOperationalReferenceService";
 import * as similarity from "../src/helper/fwaLineupSimilarity";
+import { ACTIVE_COMPO_WEIGHT_SCHEME, computeCompoWeightSchemeFingerprint } from "../src/helper/compoWeightScheme";
+import { getCompoWarWeightBucket } from "../src/helper/compoWarWeightBuckets";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateSyncZeroDeviationGoal,
@@ -117,6 +119,57 @@ function makeService(
   clock: () => Date = () => new Date(NOW),
 ) {
   return new SyncClanGoalService(client, botLogChannels, clock);
+}
+
+const testWeightBucket = getCompoWarWeightBucket(150000)!;
+
+function makeScoringClan(clanTag: string, memberCount: number, unknownWeightCount = 0) {
+  const knownCount = memberCount - unknownWeightCount;
+  const tagAlphabet = "PYLQGRJCUV0289";
+  const playerTag = (value: number) => {
+    let encoded = "";
+    for (let remaining = value; remaining > 0; remaining = Math.floor((remaining - 1) / tagAlphabet.length)) {
+      encoded = tagAlphabet[(remaining - 1) % tagAlphabet.length] + encoded;
+    }
+    return `#P${encoded.padStart(4, "2")}`;
+  };
+  return {
+    clanTag,
+    clanName: clanTag,
+    shortName: clanTag,
+    base: {
+      resolvedTotalWeight: knownCount * 150000,
+      unresolvedWeightCount: unknownWeightCount,
+      deferredWeightCount: 0,
+      memberCount,
+      rosterCoverage: "complete",
+      bucketCounts: { [testWeightBucket]: knownCount },
+    },
+    members: Array.from({ length: memberCount }, (_, index) => ({
+      playerTag: playerTag(index + 1),
+      clanTag,
+      playerName: `Player ${index + 1}`,
+      townHall: 15,
+      resolvedWeight: index < unknownWeightCount ? null : 150000,
+      resolvedBucket: index < unknownWeightCount ? null : testWeightBucket,
+      resolvedWeightSource: index < unknownWeightCount ? null : "member",
+    })),
+  };
+}
+
+function makeReferencePopulation(rosterCount: number) {
+  return {
+    provenance: {
+      generationId: "generation-390", fenceToken: "fence-390", contentFingerprint: "fixture-390",
+      profileVersion: "fixture", generationPolicyVersion: "fixture",
+      evaluationAtIso: "2026-08-15T10:00:00.000Z", publishedAtIso: "2026-08-15T10:00:00.000Z", expired: false,
+    },
+    schemeFingerprint: computeCompoWeightSchemeFingerprint(ACTIVE_COMPO_WEIGHT_SCHEME),
+    rosters: Array.from({ length: rosterCount }, (_, index) => ({
+      clanTag: `#REF${String(index).padStart(4, "0")}`,
+      weights: Array(50).fill(150000),
+    })),
+  };
 }
 
 describe("SYNC_ZERO_DEVIATION", () => {
@@ -336,18 +389,16 @@ describe("SYNC_ZERO_DEVIATION", () => {
       else load.mockResolvedValue({ status: "UNAVAILABLE", reason: "disabled", ageDays: null });
 
       const clan = makeContext().clans[0];
-      const members = Array.from({ length: 50 }, (_, index) => ({
-        playerTag: `#P2${"289PYLQG"[Math.floor(index / 8)]}${"289PYLQG"[index % 8]}`, clanTag: "#CLAN", resolvedWeight: 1,
-      }));
+      const scoringClan = makeScoringClan("#CLAN", 50);
       loadContextMock.mockResolvedValue({
         ...makeContext(),
-        clans: [{ ...clan, members, base: { ...clan.base, rosterCoverage: "complete" } }],
+        clans: [{ ...clan, ...scoringClan, base: { ...clan.base, ...scoringClan.base } }],
       });
       prismaMock.scheduledSyncPost.findMany.mockResolvedValueOnce(["one", "two"].map((guildId) => ({
         id: guildId, guildId, syncTime: SYNC_TIME, status: "PUBLISHED",
       })));
       prismaMock.syncClanReadinessSnapshot.findMany.mockResolvedValue([]);
-      fillerTagsMock.mockResolvedValue(["#P222"]);
+      fillerTagsMock.mockResolvedValue([makeScoringClan("#CLAN", 50).members[0]!.playerTag]);
       const cycle = makeService({} as any, {} as any, () => now).runCycle(now);
       await vi.advanceTimersByTimeAsync(1_001);
       expect((await cycle).stale).toBe(0);
@@ -358,7 +409,7 @@ describe("SYNC_ZERO_DEVIATION", () => {
       for (const row of rows) {
         expect(row).toMatchObject({
           projectionComplete: true, deviationScore: 0, memberCount: 50,
-          fillerCaptureComplete: true, fillerPlayerTags: ["#P222"],
+          fillerCaptureComplete: true, fillerPlayerTags: [makeScoringClan("#CLAN", 50).members[0]!.playerTag],
         });
         expect(JSON.parse(row.compositionCapture)).toMatchObject({
           retrospectiveReadiness: { deviationScore: 7 },
@@ -369,6 +420,72 @@ describe("SYNC_ZERO_DEVIATION", () => {
       else expect(scorer).not.toHaveBeenCalled();
     },
   );
+
+  it("captures a 49-member estimate through the real scorer with reference provenance", async () => {
+    const population = makeReferencePopulation(390);
+    vi.spyOn(CompoOperationalReferenceService.prototype, "load").mockResolvedValue({
+      status: "ELIGIBLE", population: population as any, ageDays: 0,
+    });
+    loadContextMock.mockResolvedValue({
+      ...makeContext(),
+      clans: [makeScoringClan("#CLAN", 49)],
+    });
+    readinessProjectionMock.mockResolvedValue(new Map([["#CLAN", {
+      memberCount: 49, unresolvedWeightCount: 0, deviationScore: 7, selectedHeatMapRef: null,
+    }]]));
+    prismaMock.syncClanReadinessSnapshot.findMany.mockResolvedValue([]);
+
+    await makeService({} as any, {} as any).runCycle(NOW);
+
+    const rows = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0]![0].data;
+    const capture = JSON.parse(rows[0]!.compositionCapture).fwaLineupSimilarity;
+    expect(capture).toMatchObject({
+      algorithmVersion: "similar-core-v1-provisional",
+      estimated: true,
+      missingWeightCount: 1,
+      referenceCount: 390,
+      generationId: "generation-390",
+      fenceToken: "fence-390",
+      capturedAt: SYNC_TIME.toISOString(),
+    });
+    expect(capture.conditionalRange.minSimilarCount).toBeLessThanOrEqual(capture.similarCount);
+    expect(capture.similarCount).toBeLessThanOrEqual(capture.conditionalRange.maxSimilarCount);
+    expect(JSON.parse(rows[0]!.compositionCapture)).toMatchObject({
+      memberCount: 49,
+      retrospectiveReadiness: { deviationScore: 7 },
+    });
+  });
+
+  it("keeps eight-clan enrichment bounded with 390 references and preserves all core snapshots", async () => {
+    let simulatedElapsedMs = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => {
+      simulatedElapsedMs += 200;
+      return simulatedElapsedMs;
+    });
+    const population = makeReferencePopulation(390);
+    const load = vi.spyOn(CompoOperationalReferenceService.prototype, "load").mockResolvedValue({
+      status: "ELIGIBLE", population: population as any, ageDays: 0,
+    });
+    const clans = Array.from({ length: 8 }, (_, index) => makeScoringClan(`#CLAN${index}`, 49));
+    loadContextMock.mockResolvedValue({ ...makeContext(), clans });
+    readinessProjectionMock.mockResolvedValue(new Map(clans.map((clan) => [clan.clanTag, {
+      memberCount: 49, unresolvedWeightCount: 0, deviationScore: 7, selectedHeatMapRef: null,
+    }])));
+    prismaMock.syncClanReadinessSnapshot.findMany.mockResolvedValue([]);
+
+    await makeService({} as any, {} as any).runCycle(NOW);
+
+    expect(load).toHaveBeenCalledOnce();
+    const rows = prismaMock.syncClanReadinessSnapshot.createMany.mock.calls[0]![0].data;
+    expect(rows).toHaveLength(8);
+    const captured = rows.map((row: any) => JSON.parse(row.compositionCapture).fwaLineupSimilarity);
+    expect(captured.filter((score: any) => score?.estimated)).toHaveLength(2);
+    expect(captured.filter((score: any) => score === null)).toHaveLength(6);
+    expect(rows.every((row: any) => {
+      const capture = JSON.parse(row.compositionCapture);
+      return capture.memberCount === 49 && capture.retrospectiveReadiness.deviationScore === 7;
+    })).toBe(true);
+  });
 
   it("captures the exact sorted filler intersection from the ACTUAL roster", async () => {
     loadContextMock.mockResolvedValueOnce({

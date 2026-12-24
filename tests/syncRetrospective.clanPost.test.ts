@@ -472,6 +472,11 @@ describe("at-sync composition", () => {
       algorithmVersion: "similar-core-v1-provisional", similarCount: 2, referenceCount: 10,
       estimated: true, missingWeightCount: 1, conditionalRange: { minSimilarCount: 1, maxSimilarCount: 4 },
     } }))).toBe("Similar FWA lineups: n/a");
+    expect(format(JSON.stringify({ fwaLineupSimilarity: {
+      algorithmVersion: "similar-core-v1-provisional", similarCount: 0, referenceCount: 10,
+      estimated: true, missingWeightCount: 1, conditionalRange: { minSimilarCount: 1, maxSimilarCount: 4 },
+      generationId: "generation-1", fenceToken: "fence-1", capturedAt: syncTime.toISOString(),
+    } }))).toBe("Similar FWA lineups: n/a");
   });
 });
 
