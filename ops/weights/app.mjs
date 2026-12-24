@@ -9,6 +9,7 @@ const townHallSelect = document.querySelector('#town-hall');
 const inventoryGrid = document.querySelector('#inventory-grid');
 const inventoryNote = document.querySelector('#inventory-note');
 let nextActionId = 0;
+let importedPendingUpgrades = {};
 
 const localImportEnabled = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1';
 const importPanel = document.querySelector('#local-import-preview');
@@ -23,7 +24,7 @@ function clearStaleResults() {
   message.className = 'message';
 }
 /** Create a labeled count field for the declared defense inventory. */
-function countField(label, name, max) {
+function countField(label, name, max, pendingCount = 0) {
   const wrap = document.createElement('label');
   wrap.className = 'count-field';
   const text = document.createElement('span');
@@ -37,7 +38,12 @@ function countField(label, name, max) {
   input.value = '0';
   input.inputMode = 'numeric';
   input.setAttribute('aria-label', label);
-  wrap.append(text, input);
+  input.dataset.pendingCount = String(pendingCount);
+  const pending = document.createElement('small');
+  pending.className = 'pending-hint';
+  pending.hidden = pendingCount === 0;
+  pending.textContent = pendingCount ? `${pendingCount} currently upgrading. Counted at this level; only other idle copies can be used.` : '';
+  wrap.append(text, input, pending);
   return wrap;
 }
 /** Render only the sourced levels and relevant merge candidates for the Town Hall. */
@@ -59,7 +65,7 @@ function renderInventory() {
     sourceRow.append(itemLink, document.createTextNode(' · '), countLink, document.createTextNode(` · ClashKing static ${source.providerBlob.slice(0, 12)} captured ${source.capturedOn} · checked ${spec.evidence.verifiedOn}`));
     sourceList.append(sourceRow);
     for (const level of Object.keys(spec.staticWeight).map(Number).filter((n) => spec.requiredTownHall[n] <= th)) {
-      inventoryGrid.append(countField(`${spec.name} · level ${level}`, `inv-${key}-${level}`, cap));
+      inventoryGrid.append(countField(`${spec.name} · level ${level}`, `inv-${key}-${level}`, cap, importedPendingUpgrades[key]?.[level] ?? 0));
     }
   }
   if (th === 19) {
@@ -170,15 +176,39 @@ function readScenario() {
     inventory.archerTower21 = parseCount(data.get('archerTower21'), 'Archer Tower level 21 merge candidates', { max: 2 });
     inventory.scattershot7 = parseCount(data.get('scattershot7'), 'Scattershot level 7 merge candidates', { max: 2 });
   }
+  const ready = Object.fromEntries(Object.entries(inventory).map(([key, levels]) => [key,
+    Object.fromEntries(Object.entries(levels).map(([level, count]) => [
+      level,
+      Math.max(0, count - (importedPendingUpgrades[key]?.[level] ?? 0)),
+    ])),
+  ]));
+  ready.archerTower21 = inventory.archerTower21 ?? 0;
+  ready.scattershot7 = inventory.scattershot7 ?? 0;
   const actions = [...list.querySelectorAll('.action-row')].map((row, index) => {
     const [kind, defense, levelText] = row.querySelector('select').value.split('|');
     if (kind === 'none') return { kind: 'noChange' };
     const spec = defenses[defense];
     const max = kind === 'merge' ? 2 : spec?.villageLimitByTownHall[th] ?? 2;
     const count = parseCount(row.querySelector('input').value, `Action ${index + 1} copies`, { min: 1, max });
-    if (kind === 'merge') return { kind: 'mergeFirecracker', count };
-    if (kind === 'build') return { kind: 'build', defense, level: 1, count };
+    if (kind === 'merge') {
+      if (ready.archerTower21 < count || ready.scattershot7 < count) throw new Error(`Action ${index + 1} needs ${count} complete ready merge pair${count === 1 ? '' : 's'}; pending merge inputs are unavailable.`);
+      ready.archerTower21 -= count;
+      ready.scattershot7 -= count;
+      ready.firecrackerTower[1] += count;
+      return { kind: 'mergeFirecracker', count };
+    }
+    if (kind === 'build') {
+      ready[defense][1] += count;
+      return { kind: 'build', defense, level: 1, count };
+    }
     const fromLevel = Number(levelText);
+    const available = ready[defense]?.[fromLevel] ?? 0;
+    if (available < count) {
+      const pending = importedPendingUpgrades[defense]?.[fromLevel] ?? 0;
+      throw new Error(`Only ${available} ${spec.name} level ${fromLevel} copies are idle for this scenario; ${pending} are still upgrading${pending ? ` toward level ${fromLevel + 1}` : ''}.`);
+    }
+    ready[defense][fromLevel] -= count;
+    ready[defense][fromLevel + 1] = (ready[defense][fromLevel + 1] ?? 0) + count;
     return { kind: 'upgrade', defense, fromLevel, toLevel: fromLevel + 1, count };
   });
   return { baseline, goal, scenario: { townHall: th, inventory, actions } };
@@ -198,7 +228,7 @@ form.addEventListener('change', (event) => {
   if (event.target.id !== 'town-hall') clearStaleResults();
   if (localImportEnabled) { document.querySelector('#import-message').textContent = ''; document.querySelector('#import-message').className = 'message'; }
 });
-townHallSelect.addEventListener('change', () => { clearStaleResults(); renderInventory(); });
+townHallSelect.addEventListener('change', () => { importedPendingUpgrades = {}; clearStaleResults(); renderInventory(); });
 form.addEventListener('submit', (event) => {
   event.preventDefault();
   message.textContent = '';
@@ -249,6 +279,7 @@ if (localImportEnabled) {
     if (!text.trim()) { setImportStatus('error', 'Paste or choose a village export first. Manual entry remains available.'); return; }
     try {
       const imported = parseVillageExport(text);
+      importedPendingUpgrades = imported.pendingUpgrades;
       townHallSelect.value = String(imported.townHall);
       renderInventory();
       for (const [key, levels] of Object.entries(imported.inventory)) {
@@ -279,6 +310,7 @@ if (localImportEnabled) {
 }
 form.addEventListener('reset', () => {
   queueMicrotask(() => {
+    importedPendingUpgrades = {};
     list.replaceChildren();
     nextActionId = 0;
     renderInventory();

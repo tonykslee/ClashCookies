@@ -140,6 +140,7 @@ body {
 #village-file { display: block; width: 100%; color: var(--text-soft); font: inherit; }
 #village-json { display: block; width: 100%; min-height: 126px; resize: vertical; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: #10131c; color: var(--text); font: .82rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .import-buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.pending-hint { color: #efc978; font-size: .75rem; line-height: 1.35; }
 .message.success { border-color: rgba(113, 211, 160, .36); background: rgba(113, 211, 160, .08); color: #a8e8c5; }
 @media (max-width: 600px) { .import-buttons > button { flex: 1 1 100%; } }
 .step-heading {
