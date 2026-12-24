@@ -1,7 +1,7 @@
 # Dusk Economy & Alliance Mobility — Living Roadmap
 
-> **Status:** Verified earning, weekly quests, transfer swaps and the personal +1 purchase path are merged to `dev` behind default-off gates. None is known to be activated or verified in Discord. See [launch scope](#launch-scope-reconciled-2026-12-23).
-> **Last updated:** 2026-12-23
+> **Status:** Verified earning, weekly quests, transfer swaps and the personal +1 purchase path are merged to `dev` behind default-off gates. None is known to be activated or verified in Discord. See [launch scope](#launch-scope-reconciled-2026-12-23) and [current state](#current-state-and-stages-2026-12-24).
+> **Last updated:** 2026-12-24
 > **Product:** ClashCookies / Dusk · Rising Dawn alliance  
 > **Purpose:** Canonical, editable vision and decision log for the Duskits economy and voluntary alliance transfer pool.
 
@@ -20,6 +20,22 @@ Make Dusk more than an operations bot: a rewarding, welcoming part of alliance l
 4. **Accessible long-term rewards:** Aim for one personal +1 giveaway entry after roughly 1–2 months of dependable participation; create a special ~6-month path to sponsor a clan-wide +1.
 5. **No disruption to operations:** Economy and transfer faults must not block war tracking, mail, reminders, compliance, or other essential bot behavior.
 6. **Simple member UX:** Say “Duskits — alliance reward currency” on first exposure, with a welcoming “What the heck are Duskits?” explanation in the proposed `/dusk` hub.
+
+## Current state and stages (2026-12-24)
+
+Production runs `ba05700` ([deploy run](https://github.com/tonykslee/ClashCookies/actions/runs/51500657803) succeeded), so
+it holds everything in the launch table and the 2026-12-23 merges below. `dev` was `0d3dd01`, ahead by #2677, #2680,
+#2681, #2672 and #2682. No Duskit flag is known to be set. The statements below that name `89294c3` or call #2655
+undeployed are superseded.
+
+The transfer launch is a controlled pilot. Stages, each ticket with its acceptance criteria:
+
+| Stage | Tickets |
+| --- | --- |
+| 1. Before the pilot | #2684 operator emergency hold, #2685 clan pause and account lock, #2686 qualifying-pair check |
+| 2. After the pilot | #2687 one-way moves |
+| 3 | #2688 rotations |
+| 4. Shop, off sale | #2690 clean nickname, #2691 clan-wide +1 (parent #2689). Custom responses are parked |
 
 ## Launch scope (reconciled 2026-12-23)
 
@@ -96,8 +112,8 @@ Base-building contest rewards are manual: the contest awards no Duskits, roles o
 3. Real transfer pilot in the primary server, which needs its sync captures ([pilot runbook](../runbooks/dusk-transfer-pilot.md)).
 4. Personal +1: decide question 1 below, then measure how many members have complete evidence, run the [dry-run](../runbooks/dusk-market-test-guild-dry-run.md) and verify role permissions and giveaway counting before enabling purchases.
 5. Earning: compare real earnings with the 100-Duskit price using the [affordability report](../diagnostics/dusk-affordability-report.md) and tune quest thresholds.
-6. Transfers: leader exception controls, then one-way moves, then rotations (questions 2 to 4).
-7. Clan-wide +1, nickname and custom responses (question 6), then one-time and contribution rewards (question 7). None can be issued or sold before its answer.
+6. Transfers: the [stages above](#current-state-and-stages-2026-12-24).
+7. Clan-wide +1 and nickname (off sale until priced), then one-time and contribution rewards. None can be sold or issued before its open question is answered.
 
 ## Product vocabulary
 
@@ -224,22 +240,17 @@ The owner also wants a temporary clean nickname and custom Dusk responses (2026-
 - Verify actual clan membership through the owning roster state before completing a move or issuing Duskits; handle stale/unknown evidence without guessing.
 - Respect existing Home Clan periods, temporary Away status, return reminders and home-transfer review flow; mobility must not silently reassign Home.
 
-### Unsettled transfer rules (proposals, not agreed)
+### Transfer rules agreed 2026-12-24
 
-In dependency order. None is implemented.
-
-1. **Leader exception controls** (needed before widening past a pilot). Proposed: a leader of a listed clan can pause
-   transfers for that clan and lock one account from being offered. A pause or lock blocks new proposals and
-   acceptances; an already accepted swap still verifies and pays. No routine approval is added. **Question:** agree,
-   and may a lock also cancel an accepted swap?
-2. **One-way moves into a vacancy.** Today both clans must list exactly 50. Proposed: a clan with 49 or fewer may
-   receive one account if its score does not drop and the source keeps at least 49; same acceptance, verification, Home
-   change, cooldown and retention, for the one mover only. **Questions:** does a one-way mover earn the same +20 / +10?
-   How low may the source clan go? Must a leader of the source clan approve, since it loses a member without a
-   replacement?
-3. **Multi-clan rotations** (three or more members). Proposed: after leader controls and one-way moves; every member
-   accepts, all legs show at the same sync, and no reward or Home change if any leg is missing. **Questions:** how many
-   clans at most, and is all-or-nothing right when only one member fails to move?
+1. **Clan pause and account lock:** a clan's lead role or an Administrator, until undone, with no routine approval. They
+   block new offers, proposals and acceptances. They never cancel an accepted swap.
+2. **Operator emergency hold:** separate from `/compo` advice; stops offers, acceptance or payout. A payout hold keeps
+   accepted commitments recorded for review.
+3. **One-way moves:** one mover, same +20 / +10 and 30-day limit, only from a clan of 50 (kept at 49 or more), no
+   source-leader approval.
+4. **Rotations:** at most 3 clans. Rewards and Home changes are all or nothing, with recovery and reconciliation for
+   members who physically moved when another did not.
+5. **Pilot gate:** a genuine qualifying pair is verified before activation.
 
 ## Architecture fit and observability
 
@@ -310,12 +321,9 @@ finalized raid weekend; solo district in 2 hits or fewer; solo Capital Peak in 3
 and 20,000 Capital Gold contributed by one account. Each quest pays +8 once per member/guild/UTC week within existing caps.
 Monitor and tune after the pilot. This approval does not activate earning, authorize issuance, or allow backpay.
 
-1. **Leader transfer controls:** "May a leader pause transfers for their clan and lock one account from offers, with no routine approval added? May a lock also cancel an accepted swap?"
-2. **One-way moves:** "Does a one-way mover earn the same +20 / +10? How low may the source clan go? Must a source-clan leader approve?"
-3. **Rotations:** "How many clans at most, and is all-or-nothing right when only one member fails to move?"
-4. **Base-contest winners:** "May a featured winner replace a canonical `/fwa layout` slot, which is shared by every server? Until then the handoff only shows the command."
-5. **Shop items:** nickname, custom response and clan-wide +1 questions are in the shop entitlement record added by #2656. Price (500 is a proposal), eligibility and limits for the clan-wide +1 are also open.
-6. **Examples contribution and social-follow rewards:** "Which actions earn Duskits, how much, what proves each one, and is each one-time or repeatable?"
+1. **Base-contest winners:** "May a featured winner replace a canonical `/fwa layout` slot, which is shared by every server? Until then the handoff only shows the command."
+2. **Shop items:** prices for the clean nickname and clan-wide +1 (500 is a proposal), and the trigger and author of custom responses. The rest is agreed in the [shop entitlement record](../diagnostics/dusk-shop-entitlements.md).
+3. **Examples contribution and social-follow rewards:** "Which actions earn Duskits, how much, what proves each one, and is each one-time or repeatable?"
 
 ### Earlier open items
 
@@ -348,6 +356,7 @@ This is the **vision/roadmap source of truth**, not an implementation spec or au
 
 | Date | Decision / discussion | State |
 | --- | --- | --- |
+| 2026-12-24 | Owner agreed the transfer rules above, a pilot-first transfer launch, the clean nickname (current name without the clan suffix, 7 days) and the clan-wide +1 (kept until a win on its own role; sponsor included if eligible; one per recipient, stacking with the personal +1; unknown eligibility skipped). Prices stay unset and both items off sale; custom responses parked | **Agreed**; not built |
 | 2026-12-23 | Owner kept acceptance by both members for transfer swaps, with no mandatory leader approval (#2605) | **Agreed**; matches the merged flow |
 | 2026-12-22 | Owner approved earning rates: compliant FWA war +4, proactive base swap +8, completed and acknowledged reactive swap +2, verified rep action +2, weekly quest +8 once per week; routine cap 30, separate rep-work cap 20; checklist reactions and spin claims earn nothing (#2606). Supersedes the draft amounts in the reward design table for these actions; activation is not authorized | **Agreed rates**; implementation default-off |
 | 2026-12-22 | Owner agreed that the first successfully posted, complete leader `/fwa base-swap` announcement is proactive-swap evidence: an eligible roster account absent from its unswapped list has already swapped. Reactive rewards need evidence of the actual swap plus acknowledgement; no routine administrator verification (#2606) | **Agreed evidence**; proactive automatic and default-off, reactive disabled pending automatic evidence |
