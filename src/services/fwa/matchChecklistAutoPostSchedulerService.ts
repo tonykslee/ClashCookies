@@ -33,7 +33,8 @@ export const FWA_MATCH_CHECKLIST_AUTO_POST_SCHEDULER_JOB_KEY =
 export const FWA_MATCH_CHECKLIST_AUTO_POST_SCHEDULER_DISPLAY_NAME =
   "FWA match checklist auto-post scheduler";
 export const FWA_MATCH_CHECKLIST_AUTO_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
-export const FWA_MATCH_CHECKLIST_AUTO_REFRESH_SAFETY_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** Covers the whole war of the sync (about 23h preparation plus 24h battle day). */
+export const FWA_MATCH_CHECKLIST_AUTO_REFRESH_SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
 
 type ChecklistViewType = "Mail" | "Bases";
 export type FwaMatchChecklistAutoPostSchedulerStartResult =
@@ -364,6 +365,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
             nowMs: params.nowMs,
             safetyCutoffAtMs,
             intervalMs: FWA_MATCH_CHECKLIST_AUTO_REFRESH_INTERVAL_MS,
+            syncEpochMs: target.syncEpochSeconds * 1000,
           })
           .catch(() => null);
         if (!claim || !claim.claimed || !claim.claimToken || !claim.metadata) {
@@ -405,6 +407,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           rows: state.rows,
           expectedTrackedClanTags: state.expectedTrackedClanTags,
           viewType,
+          syncEpochMs: target.syncEpochSeconds * 1000,
         });
         const changed =
           !areFwaMatchChecklistRowsEqual(claim.metadata.rows, state.rows) ||
