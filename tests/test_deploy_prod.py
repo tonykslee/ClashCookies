@@ -18,6 +18,7 @@ import sys
 import tarfile
 from tempfile import TemporaryDirectory
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -1219,7 +1220,7 @@ class DeployProdTests(unittest.TestCase):
             with self.assertRaisesRegex(deploy_prod.DeployProdError, "conflicts with preserved dispatch"):
                 deploy_prod._dispatch_workflow(config, "activate-conflict", target, runner, allow_dispatch=False, preserved_dispatch=preserved)
 
-    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, binding_migration_required: bool | None = None, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None, automatic: bool = False):
+    def _flow(self, directory: str, nonce: str, *, answers=None, migration_required: bool = False, binding_migration_required: bool | None = None, dispatch_error: bool = False, verification_error: bool = False, expectation_error: Exception | None = None, automatic: bool = False, resolve=None):
         """Run the real orchestration with disposable receiver effects."""
         config, candidate, _ = self._fixture(Path(directory), nonce)
         identity = candidate["identity"]
@@ -1269,7 +1270,8 @@ class DeployProdTests(unittest.TestCase):
         def run():
             stderr = io.StringIO()
             code, failure = None, None
-            with patch.object(deploy_prod, "resolve_candidate", return_value=candidate), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value=dict(PASSING_POLICY)), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=expectation_error or effect("expectations", {"expected_identity": "/srv/e.json", "offline_expectation": "/srv/o.json"})), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", side_effect=effect("delivery", delivery)), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request", side_effect=effect("request", None)), patch.object(deploy_prod, "_dispatch_workflow", side_effect=dispatch), patch.object(deploy_prod, "_verify_final", side_effect=verify), contextlib.redirect_stderr(stderr):
+            resolved = lambda *_args, on_target=None: resolve(candidate, on_target) if resolve else candidate
+            with patch.object(deploy_prod, "resolve_candidate", side_effect=resolved), patch.object(deploy_prod, "_verify_receiver_revision_policy", return_value=dict(PASSING_POLICY)), patch.object(deploy_prod, "_prepare_receiver_expectations", side_effect=expectation_error or effect("expectations", {"expected_identity": "/srv/e.json", "offline_expectation": "/srv/o.json"})), patch.object(deploy_prod.sender, "deliver_exact_artifact_over_ssh", side_effect=effect("delivery", delivery)), patch.object(deploy_prod, "_probe_binding", side_effect=binding_probe), patch.object(deploy_prod, "_publish_request", side_effect=effect("request", None)), patch.object(deploy_prod, "_dispatch_workflow", side_effect=dispatch), patch.object(deploy_prod, "_verify_final", side_effect=verify), contextlib.redirect_stderr(stderr):
                 try:
                     sha = candidate["targetSha"]
                     with patch.object(deploy_prod, "_prepare_automatic_custody"), patch.object(deploy_prod, "_checkout_head_sha", return_value=sha), patch.object(deploy_prod, "_git_origin_main_sha", return_value=sha):
@@ -2385,6 +2387,93 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual((effects, prompts), ([], []))
             self.assertEqual(manifests()[0]["phase"], "declined")
 
+    def _early_flow(self, directory: str, *, automatic: bool, incumbents: list, during_wait=None):
+        """Run the real orchestration with resolve_candidate blocked on the early probes, as a pending CI wait."""
+        events: list[str] = []
+        probed = threading.Event()
+
+        def inspect(_config, probe, _runner):
+            events.append("incumbent:" + ("claimed" if self.claim_calls else "unclaimed"))
+            value = incumbents.pop(0) if len(incumbents) > 1 else incumbents[0]
+            probed.set()
+            if isinstance(value, Exception):
+                raise value
+            return {"status": "PASS", "checks": [], "incumbent": value}
+
+        def admission(*_args, **_kwargs):
+            events.append("capacity")
+
+        def resolve(candidate, on_target):
+            events.append("ci-wait-start")
+            on_target(candidate["targetSha"])
+            self.assertTrue(probed.wait(timeout=10), "read-only probes did not run while exact-main validation was pending")
+            while automatic and "capacity" not in events:
+                time.sleep(0.01)
+            events.append("ci-wait-end")
+            return candidate
+
+        config, run, effects, prompts, manifests = self._flow(directory, "early", automatic=automatic, answers=[] if automatic else ["y"], resolve=resolve)
+        config.receiver.update({"database_headroom_bytes": 1024, "host_headroom_bytes": 1024})
+
+        def execute():
+            with patch.object(deploy_prod, "_inspect_incumbent", side_effect=inspect), patch.object(deploy_prod, "_assert_host_admission", side_effect=admission), patch.object(deploy_prod, "_assert_backup_current", return_value={"startedAt": "synthetic-start", "finishedAt": "synthetic-finish"}), patch.object(deploy_prod, "_revalidate_backup_under_ownership"), patch.object(deploy_prod, "_gh_json", return_value=[{"type": "dir", "name": name} for name in during_wait or ["20260101000000_base"]]), patch.object(deploy_prod, "_inspect_schema_compatibility", return_value={"status": "NOT_APPLICABLE"}):
+                return run()
+
+        return execute, events, effects, prompts, manifests
+
+    def test_automatic_release_reuses_the_incumbent_read_taken_during_the_ci_wait(self) -> None:
+        with TemporaryDirectory() as directory:
+            execute, events, effects, _prompts, _manifests = self._early_flow(directory, automatic=True, incumbents=[self.incumbent])
+            code, failure, _stderr = execute()
+            self.assertIsNone(failure)
+            self.assertEqual(code, deploy_prod.EXIT_OK)
+            # One read while CI is pending, one under ownership, and none between them.
+            self.assertEqual(events, ["ci-wait-start", "incumbent:unclaimed", "capacity", "ci-wait-end", "incumbent:claimed", "capacity"])
+            self.assertEqual(effects, ["expectations", "delivery", "request", "dispatch"])
+
+    def test_an_old_early_read_is_not_reused(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(deploy_prod, "EARLY_READ_REUSE_SECONDS", -1):
+            moved = {**self.incumbent, "release": None, "sourceSha": "8" * 40}
+            execute, events, _effects, _prompts, _manifests = self._early_flow(directory, automatic=True, incumbents=[self.incumbent, moved])
+            code, failure, _stderr = execute()
+            self.assertIsNone(failure)
+            self.assertEqual(code, deploy_prod.EXIT_OK)
+            self.assertEqual([event for event in events if event.startswith("incumbent")], ["incumbent:unclaimed", "incumbent:unclaimed", "incumbent:claimed"])
+
+    def test_incumbent_changed_during_the_ci_wait_is_refused_under_ownership(self) -> None:
+        with TemporaryDirectory() as directory:
+            moved = {**self.incumbent, "release": "e" * 64}
+            execute, _events, effects, _prompts, _manifests = self._early_flow(directory, automatic=True, incumbents=[self.incumbent, moved])
+            _code, failure, _stderr = execute()
+            self.assertIn("incumbent changed", str(failure))
+            self.assertEqual((effects, self.slot, self.history), ([], [], set()))
+
+    def test_early_probe_failure_only_warns_and_the_release_reads_again(self) -> None:
+        with TemporaryDirectory() as directory:
+            blocked = deploy_prod.DeployProdError("receiver incumbent preflight is BLOCKED")
+            execute, events, _effects, _prompts, _manifests = self._early_flow(directory, automatic=True, incumbents=[blocked, self.incumbent])
+            code, failure, stderr = execute()
+            self.assertIsNone(failure)
+            self.assertEqual(code, deploy_prod.EXIT_OK)
+            self.assertIn("early warning (receiver): receiver incumbent preflight is BLOCKED", stderr)
+            self.assertEqual([event for event in events if event.startswith("incumbent")], ["incumbent:unclaimed", "incumbent:unclaimed", "incumbent:claimed"])
+
+    def test_manual_release_reads_the_incumbent_again_before_the_confirmation(self) -> None:
+        with TemporaryDirectory() as directory:
+            execute, events, _effects, prompts, _manifests = self._early_flow(directory, automatic=False, incumbents=[self.incumbent])
+            code, failure, _stderr = execute()
+            self.assertIsNone(failure)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(events.index("incumbent:claimed"), len(events) - 1)
+            self.assertNotIn("capacity", events)
+            self.assertEqual(events[events.index("ci-wait-end") + 1], "incumbent:unclaimed")
+
+    def test_pending_migration_is_reported_during_the_ci_wait(self) -> None:
+        with TemporaryDirectory() as directory:
+            execute, _events, _effects, _prompts, _manifests = self._early_flow(directory, automatic=True, incumbents=[self.incumbent], during_wait=["20260101000000_base", "20261201000000_added"])
+            _code, _failure, stderr = execute()
+            self.assertIn("pending database migrations: 20261201000000_added", stderr)
+
     def _ci_runner(self, config, sha: str, polls: list[dict[str, list[dict]]]):
         """Serve one listing per poll for each exact-main workflow."""
         seen: dict[str, int] = {}
@@ -3330,7 +3419,7 @@ builtins.__import__ = _hooked
         with TemporaryDirectory() as directory:
             config, candidate, _ = self._fixture(Path(directory), "decline-retry")
             calls = {"resolve": 0}
-            def resolve(_config, _workspace, _runner):
+            def resolve(_config, _workspace, _runner, **_kwargs):
                 calls["resolve"] += 1
                 return candidate
             with patch.object(deploy_prod, "resolve_candidate", side_effect=resolve), patch.object(deploy_prod, "_verify_receiver_revision_policy", side_effect=lambda *_args: dict(PASSING_POLICY)):

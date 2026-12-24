@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
 import uuid
 from typing import Any, Callable, Sequence
 import zipfile
@@ -59,6 +61,8 @@ MAX_OUTPUT = 4 * 1024 * 1024
 DEPLOYMENT_LOCK_CONTENTION_DIAGNOSTIC = "canonical deployment lock contention"
 CI_WAIT_TIMEOUT_SECONDS = 3600
 CI_POLL_INTERVAL_SECONDS = 30
+# An early incumbent read older than this is read again rather than reused.
+EARLY_READ_REUSE_SECONDS = 120
 MAX_CONSECUTIVE_POLL_ERRORS = 3
 MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".github/workflows/runtime-artifact.yml", "production candidate"))
 # This exact reviewed transition is the sole workflow shape that may omit the
@@ -714,7 +718,7 @@ def _await_main_validation(config: DeployConfig, target_sha: str, runner: Runner
             if errors >= MAX_CONSECUTIVE_POLL_ERRORS:
                 raise
         elapsed = clock() - started
-        _require(elapsed < CI_WAIT_TIMEOUT_SECONDS, f"exact-main validation did not complete within {CI_WAIT_TIMEOUT_SECONDS} seconds ({', '.join(pending)} not complete for {target_sha}); nothing was sent to the receiver")
+        _require(elapsed < CI_WAIT_TIMEOUT_SECONDS, f"exact-main validation did not complete within {CI_WAIT_TIMEOUT_SECONDS} seconds ({', '.join(pending)} not complete for {target_sha}); nothing on the receiver was changed")
         print(f"Waiting for exact-main validation of {target_sha}: {', '.join(pending)} not complete ({int(elapsed)}s of {CI_WAIT_TIMEOUT_SECONDS}s).", flush=True)
         sleep_fn(CI_POLL_INTERVAL_SECONDS)
 
@@ -1184,8 +1188,10 @@ def _selection_request(provenance: Any, config: DeployConfig, target_sha: str, c
     }
 
 
-def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _run) -> dict[str, Any]:
+def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _run, *, on_target: Callable[[str], None] | None = None) -> dict[str, Any]:
     target_sha = _git_origin_main_sha(config, runner)
+    if on_target is not None:
+        on_target(target_sha)
     wait_started = time.perf_counter()
     standard_run, candidate_run = _await_main_validation(config, target_sha, runner)
     ci_wait_seconds = time.perf_counter() - wait_started
@@ -1204,7 +1210,7 @@ def resolve_candidate(config: DeployConfig, workspace: Path, runner: Runner = _r
         "candidateRun": {"id": request.get("run_id"), "attempt": request.get("run_attempt")},
         "standardCiRun": {"id": request.get("standard_ci_run_id"), "attempt": request.get("standard_ci_run_attempt")},
     }, sort_keys=True))
-    _require(all(isinstance(request.get(field), str) and request[field] != "" for field in ("producer_revision", "signer_revision", "signer_workflow")), "proposed candidate revisions are incomplete; no receiver contact or signing is permitted", EXIT_AUTHORIZATION)
+    _require(all(isinstance(request.get(field), str) and request[field] != "" for field in ("producer_revision", "signer_revision", "signer_workflow")), "proposed candidate revisions are incomplete; no receiver change or signing is permitted", EXIT_AUTHORIZATION)
     _require(allowlist_path is not None, "local authorization allowlist path is required before candidate verification", EXIT_AUTHORIZATION)
     allowlist, revision_allowlist, allowlist_sha256, allowlist_bytes = _read_canonical_allowlist(allowlist_path)
     allowlist_plan = _allowlist_update_plan(allowlist, str(request["producer_revision"]), str(request["signer_revision"]))
@@ -3043,6 +3049,43 @@ def _receiver_policy_preflight(config: DeployConfig, candidate: dict[str, Any], 
     return policy_evidence
 
 
+def _early_preflight(config: DeployConfig, target_sha: str, runner: Runner, *, capacity: bool) -> dict[str, Any]:
+    """Read-only receiver, migration and capacity checks run while exact-main validation is pending.
+
+    Advisory only: nothing here refuses or authorizes a release. A problem is
+    reported early, and the gate that owns it reads again and decides. Capacity
+    is read only where such a gate exists (an automatic release).
+    """
+    started = time.perf_counter()
+
+    def attempt(check: str, action: Callable[[], Any]) -> Any:
+        try:
+            return action()
+        except Exception as error:
+            # DeployProdError text is sanitized at its source; anything else is not.
+            detail = str(error) if isinstance(error, DeployProdError) else type(error).__name__
+            print(f"[deploy-prod] early warning ({check}): {detail}", file=sys.stderr)
+            return None
+
+    def migration_notice(incumbent: dict[str, Any]) -> None:
+        listing = _gh_json(config, f"repos/{config.repository}/contents/prisma/migrations?ref={target_sha}", runner)
+        _require(isinstance(listing, list), "migration listing is malformed")
+        names = {item["name"] for item in listing if item.get("type") == "dir"}
+        pending = sorted(names - set(incumbent["migrationNames"]))
+        if pending:
+            print(f"[deploy-prod] early warning (migration): pending database migrations: {', '.join(pending)}. An automatic release will refuse them; a manual release will ask you to approve them.", file=sys.stderr)
+            _inspect_schema_compatibility(config, {"newMigrations": pending}, runner)
+
+    probe = {"targetSha": target_sha, "identity": SimpleNamespace(source_sha=target_sha)}
+    incumbent = attempt("receiver", lambda: _inspect_incumbent(config, probe, runner))
+    read_at = time.perf_counter()
+    if incumbent is not None:
+        attempt("migration", lambda: migration_notice(incumbent["incumbent"]))
+    if capacity:
+        attempt("capacity", lambda: _assert_host_admission(config, probe, runner))
+    return {"targetSha": target_sha, "incumbent": incumbent, "readAt": read_at, "seconds": time.perf_counter() - started}
+
+
 def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path, manifest: dict[str, Any], timings: _Timings, *, runner: Runner, input_fn: Callable[[str], str], promoted_sha: str | None = None) -> int:
     operation_id = manifest["operationId"]
     retry_key = manifest["retryKey"]
@@ -3060,12 +3103,22 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         if promoted_sha is not None:
             _assert_promoted_revision(config, promoted_sha, runner)
         resolve_started = time.perf_counter()
-        candidate = resolve_candidate(config, workspace, runner)
+        # Leaving the executor joins the probes, so none outlives this step or the
+        # shared SSH transport, including when candidate resolution fails.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            probes: list[Any] = []
+            candidate = resolve_candidate(config, workspace, runner, on_target=lambda sha: probes.append(executor.submit(_early_preflight, config, sha, runner, capacity=automatic)))
+            resolve_seconds = time.perf_counter() - resolve_started
+        join_seconds = time.perf_counter() - resolve_started - resolve_seconds
+        early = probes[0].result() if probes else None
+        if early is not None:
+            timings.add("earlyPreflight", early["seconds"])
+            timings.add("earlyPreflightJoin", join_seconds)
         _validate_local_delivery_inputs(candidate, config.repository_root)
         _require(promoted_sha is None or candidate["targetSha"] == promoted_sha, "this run was superseded: the selected release is not its GITHUB_SHA")
         ci_wait = float(candidate.get("ciWaitSeconds", 0.0))
         timings.add("ciWait", ci_wait)
-        timings.add("verification", time.perf_counter() - resolve_started - ci_wait)
+        timings.add("verification", resolve_seconds - ci_wait)
         _refuse_same_candidate_after_mutation(workspace_root, candidate)
     except (DeployProdError, OSError, ValueError, KeyError):
         _record_stop(workspace, manifest, uncertain=False, reason="candidate verification or same-candidate reuse was refused before receiver mutation")
@@ -3083,7 +3136,11 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
     _write_manifest(workspace, manifest)
     try:
         timings.start("preflight")
-        incumbent_evidence = _inspect_incumbent(config, candidate, runner)
+        # An unattended release reuses the read taken during the CI wait, since
+        # nothing is approved from it and ownership reads it again below. A
+        # manual release confirms facts to a person, so it always reads fresh.
+        reusable = early["incumbent"] if automatic and early is not None and early["targetSha"] == candidate["targetSha"] and time.perf_counter() - early["readAt"] <= EARLY_READ_REUSE_SECONDS else None
+        incumbent_evidence = reusable if reusable is not None else _inspect_incumbent(config, candidate, runner)
         dev_validation = _assert_release_current(config, candidate, incumbent_evidence["incumbent"]["sourceSha"], runner)
         policy_evidence = _receiver_policy_preflight(config, candidate, runner)
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
