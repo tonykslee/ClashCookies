@@ -33,7 +33,7 @@ def payload(now=None, **changes):
         "consent": True,
         "consentVersion": "weight-research-v1",
         "townHall": 19,
-        "source": {"schema": "coc-native-v1", "parser": "1.0.0", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"},
+        "source": {"schema": "coc-native-v1", "parser": "weight-lab-native-import-v1", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"},
         "defenses": [
             {"buildingId": 1000012, "level": 17, "count": 5, "upgrading": False},
             {"buildingId": 1000107, "level": 0, "count": 1, "upgrading": True},
@@ -154,6 +154,19 @@ class IntakeTests(unittest.TestCase):
         with sqlite3.connect(self.db) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 1)
 
+    def test_canonical_defense_order_and_parser_provenance_are_allowlisted(self):
+        original = payload(defenses=[
+            {"buildingId": 1000012, "level": 17, "count": 2, "upgrading": False},
+            {"buildingId": 1000019, "level": 18, "count": 1, "upgrading": False},
+        ])
+        reversed_order = payload(defenses=list(reversed(original["defenses"])))
+        self.assertEqual(self.create(original)[0], 201)
+        self.assertEqual(self.request(reversed_order, key=KEY + "reordered")[0], 409)
+        smuggled = payload(source={"schema": "coc-native-v1", "parser": "#PLAYER-TAG", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"})
+        self.assertEqual(self.request(smuggled, key=KEY + "parser-tag")[0], 400)
+        unknown = payload(source={"schema": "coc-native-v1", "parser": "unknown-v99", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"})
+        self.assertEqual(self.request(unknown, key=KEY + "parser-unknown")[0], 400)
+
     def test_canonical_duplicate_and_full_store_do_not_create_extra_rows(self):
         value = payload()
         self.assertEqual(self.create(value)[0], 201)
@@ -266,6 +279,67 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 0)
         self.assertEqual(self.create()[0], 400, "restored tombstones prevent replaying the deleted idempotency key")
 
+    def test_deleted_receipt_requires_the_bound_delete_token(self):
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        path = f"/api/research/v1/contributions/{receipt['receiptId']}/delete"
+        self.assertEqual(self.request({"deleteToken": receipt["deleteToken"]}, path=path)[0], 200)
+        second_value = payload(measurement={
+            "mode": "visible", "visibleWeight": 178000,
+            "captureAt": iso(datetime.now(timezone.utc) - timedelta(minutes=14)), "method": "battleDayWar",
+        })
+        _, _, second_created = self.create(second_value, key=KEY + "second-record")
+        second_receipt = json.loads(second_created)
+        second_path = f"/api/research/v1/contributions/{second_receipt['receiptId']}/delete"
+        self.assertEqual(self.request({"deleteToken": second_receipt["deleteToken"]}, path=second_path)[0], 200)
+        self.assertEqual(self.request({"deleteToken": second_receipt["deleteToken"]}, path=path)[0], 403)
+
+    def test_existing_store_fails_closed_if_independent_tombstone_ledger_is_missing(self):
+        self.assertEqual(self.create()[0], 201)
+        self.tombstones.unlink()
+        with self.assertRaisesRegex(RuntimeError, "Tombstone ledger is missing"):
+            self.service.store.replay_tombstones()
+
+    def test_tombstone_ledger_has_a_hard_size_limit_and_deletion_fails_closed(self):
+        import app
+
+        _, _, created = self.create()
+        receipt = json.loads(created)
+        path = f"/api/research/v1/contributions/{receipt['receiptId']}/delete"
+        with patch.object(app, "MAX_TOMBSTONE_BYTES", 8):
+            status, _, _ = self.request({"deleteToken": receipt["deleteToken"]}, path=path)
+        self.assertEqual(status, 500)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM contributions").fetchone()[0], 1)
+
+    def test_sqlite_uses_secure_delete_without_wal_files(self):
+        self.assertEqual(self.create()[0], 201)
+        db = self.service.store._connect()
+        try:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            self.assertEqual(db.execute("PRAGMA secure_delete").fetchone()[0], 1)
+        finally:
+            db.close()
+        self.assertFalse(Path(str(self.db) + "-wal").exists())
+        self.assertFalse(Path(str(self.db) + "-shm").exists())
+
+    def test_loopback_proxy_clients_do_not_share_the_per_address_bucket(self):
+        for index, forwarded in enumerate(("198.51.100.11", "198.51.100.12")):
+            body = json.dumps(payload(measurement={
+                "mode": "visible", "visibleWeight": 177000 + index,
+                "captureAt": iso(datetime.now(timezone.utc) - timedelta(minutes=15)), "method": "battleDayWar",
+            })).encode()
+            env = {
+                "REQUEST_METHOD": "POST", "PATH_INFO": CREATE_PATH, "QUERY_STRING": "",
+                "CONTENT_LENGTH": str(len(body)), "CONTENT_TYPE": "application/json", "HTTP_ORIGIN": ORIGIN,
+                "HTTP_IDEMPOTENCY_KEY": KEY + forwarded.replace(".", ""), "HTTP_X_FORWARDED_FOR": forwarded,
+                "REMOTE_ADDR": "127.0.0.1", "wsgi.input": io.BytesIO(body),
+            }
+            status = []
+            self.service(env, lambda result, _: status.append(result))
+            self.assertEqual(status[0][:3], "201")
+        self.assertEqual(self.service.limiter.events, {}, "the loopback proxy address must not act as each user's limiter key")
+
     def test_expired_records_are_purged_and_tombstoned(self):
         self.create()
         with sqlite3.connect(self.db) as db:
@@ -289,6 +363,7 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(self.create(key=KEY + "limited")[0], 429)
 
     def test_malformed_tombstone_ledger_fails_closed(self):
+        self.assertEqual(self.create()[0], 201)
         self.tombstones.write_text("not-a-tombstone\n", encoding="ascii")
         with self.assertRaisesRegex(RuntimeError, "Tombstone ledger is malformed"):
             self.service.store.replay_tombstones()

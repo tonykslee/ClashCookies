@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,7 @@ MAX_RECORD_BYTES = 32_768
 MAX_DEFENSE_ROWS = 200
 MAX_COUNT = 1_000
 MAX_ACTIVE_RECORDS = 10_000
+MAX_TOMBSTONE_BYTES = 64 * 1024 * 1024
 MAX_REQUESTS_PER_DAY = 1_000
 MAX_VISIBLE_WEIGHT = 10_000_000
 RETENTION = timedelta(days=365)
@@ -32,6 +34,7 @@ BACKUP_MAX_AGE_DAYS = 30
 MAX_CAPTURE_AGE = timedelta(hours=24)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 WEIGHT_CATALOG_SNAPSHOT = "71ed75d6d186171c79a9d9061dbd32fdc4635bea"
+SUPPORTED_PARSER_VERSIONS = frozenset({"weight-lab-native-import-v1"})
 ALLOWED_BUILDING_IDS = frozenset({
     1000009, 1000012, 1000015, 1000019, 1000021, 1000067,
     1000079, 1000084, 1000085, 1000107, 1000108,
@@ -89,15 +92,34 @@ class TombstoneLedger:
             if signature == self._signature:
                 return self._cached_entries
             lines = self.path.read_text(encoding="ascii").splitlines()
-        except FileNotFoundError:
+        except FileNotFoundError as error:
             self._signature = None
             self._cached_entries = set()
-            return set()
-        if any(not re.fullmatch(r"[rid] [0-9a-f]{64}", line) for line in lines):
+            raise RuntimeError("Tombstone ledger is missing; refusing intake or restore writes.") from error
+        if not lines or lines[0] != "v 1" or any(not re.fullmatch(r"(?:[rid] [0-9a-f]{64}|x [0-9a-f]{64} [0-9a-f]{64})", line) for line in lines[1:]):
             raise RuntimeError("Tombstone ledger is malformed; refusing to accept or restore writes.")
-        self._cached_entries = set(lines)
+        self._cached_entries = set(lines[1:])
         self._signature = signature
         return self._cached_entries
+
+    def initialize(self) -> None:
+        """Create the durable ledger marker before the first accepted row."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.path.parent, stat.S_IRWXU)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, b"v 1\n")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        directory_fd = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        self._signature = None
+        self._cached_entries = set()
+        self.entries()
 
     def add(self, receipt_id: str, idempotency_hash: str, delete_token_hash: str) -> None:
         """Durably append receipt, retry-key, and deletion-token hashes before removing data."""
@@ -108,12 +130,17 @@ class TombstoneLedger:
         entries = set(self.entries())
         additions = []
         for receipt_id, idempotency_hash, delete_token_hash in records:
-            for line in (f"r {hashlib.sha256(receipt_id.encode('ascii')).hexdigest()}", f"i {idempotency_hash}", f"d {delete_token_hash}"):
+            receipt_hash = hashlib.sha256(receipt_id.encode("ascii")).hexdigest()
+            for line in (f"r {receipt_hash}", f"i {idempotency_hash}", f"d {delete_token_hash}", f"x {receipt_hash} {delete_token_hash}"):
                 if line not in entries:
                     additions.append(line)
                     entries.add(line)
         if not additions:
             return
+        current_size = self.path.stat().st_size
+        addition_bytes = len(("\n".join(additions) + "\n").encode("ascii"))
+        if current_size + addition_bytes > MAX_TOMBSTONE_BYTES:
+            raise RuntimeError("Tombstone ledger is at its safe size limit; refusing deletion or retention purge.")
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.path.parent, stat.S_IRWXU)
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -154,8 +181,9 @@ class ResearchStore:
         connection = sqlite3.connect(self.database_path, timeout=5, isolation_level=None)
         connection.execute("PRAGMA busy_timeout=5000")
         connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA journal_mode=DELETE")
         connection.execute("PRAGMA synchronous=FULL")
+        connection.execute("PRAGMA secure_delete=ON")
         connection.execute("""
             CREATE TABLE IF NOT EXISTS contributions (
                 receipt_id TEXT PRIMARY KEY,
@@ -168,6 +196,7 @@ class ResearchStore:
                 UNIQUE(record_digest)
             )
         """)
+        connection.execute("CREATE TABLE IF NOT EXISTS intake_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         try:
             os.chmod(self.database_path, stat.S_IRUSR | stat.S_IWUSR)
         except FileNotFoundError:
@@ -176,13 +205,17 @@ class ResearchStore:
 
     def replay_tombstones(self) -> int:
         """Remove any rows resurrected by restoring a snapshot older than deletion."""
-        entries = self.tombstones.entries()
-        receipt_hashes = {line[2:] for line in entries if line.startswith("r ")}
-        if not receipt_hashes or not self.database_path.exists():
+        if not self.database_path.exists():
             return 0
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
+            entries = self.tombstones.entries()
+            receipt_hashes = {line[2:] for line in entries if line.startswith("r ")}
+            if not receipt_hashes:
+                connection.commit()
+                return 0
             rows = connection.execute("SELECT receipt_id FROM contributions").fetchall()
             expired = [row[0] for row in rows if hashlib.sha256(row[0].encode("ascii")).hexdigest() in receipt_hashes]
             connection.executemany("DELETE FROM contributions WHERE receipt_id = ?", ((receipt,) for receipt in expired))
@@ -200,6 +233,7 @@ class ResearchStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
             rows = connection.execute("SELECT receipt_id, idempotency_hash, delete_token_hash FROM contributions WHERE expires_at <= ?", (iso(now),)).fetchall()
             self.tombstones.add_many(rows)
             for receipt_id, idempotency_hash, delete_token_hash in rows:
@@ -219,11 +253,12 @@ class ResearchStore:
             raise ValidationError("Normalized contribution exceeds its storage limit.")
         if not re.fullmatch(r"[0-9a-f]{64}", record_digest):
             raise ValueError("Internal record digest is invalid.")
-        if f"i {idempotency_hash}" in self.tombstones.entries():
-            raise ValidationError("This idempotency key has already been deleted. Start a new contribution with a fresh key.")
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
+            if f"i {idempotency_hash}" in self.tombstones.entries():
+                raise ValidationError("This idempotency key has already been deleted. Start a new contribution with a fresh key.")
             existing = connection.execute("SELECT receipt_id, record_digest FROM contributions WHERE idempotency_hash = ?", (idempotency_hash,)).fetchone()
             if existing:
                 if not hmac.compare_digest(existing[1], record_digest):
@@ -238,6 +273,7 @@ class ResearchStore:
                 "INSERT INTO contributions VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (receipt_id, idempotency_hash, delete_token_hash, record_digest, encoded, iso(now), iso(now + RETENTION)),
             )
+            connection.execute("INSERT OR IGNORE INTO intake_meta (key, value) VALUES ('ledger_initialized', 'v1')")
             connection.commit()
             return receipt_id, True
         except Exception:
@@ -251,13 +287,14 @@ class ResearchStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            self._ensure_ledger(connection)
             row = connection.execute("SELECT delete_token_hash, idempotency_hash FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
             if not row:
                 # Opaque receipt IDs make retrying an already completed deletion harmless.
                 connection.commit()
                 entries = self.tombstones.entries()
                 receipt_hash = hashlib.sha256(receipt_id.encode("ascii")).hexdigest()
-                return f"r {receipt_hash}" in entries and f"d {delete_token_hash}" in entries
+                return f"x {receipt_hash} {delete_token_hash}" in entries
             if not hmac.compare_digest(row[0], delete_token_hash):
                 connection.rollback()
                 return False
@@ -270,6 +307,18 @@ class ResearchStore:
             raise
         finally:
             connection.close()
+
+    def _ensure_ledger(self, connection: sqlite3.Connection) -> None:
+        """Initialize only a genuinely empty store; fail closed if an existing ledger vanished."""
+        initialized = connection.execute("SELECT value FROM intake_meta WHERE key = 'ledger_initialized'").fetchone()
+        row_count = connection.execute("SELECT count(*) FROM contributions").fetchone()[0]
+        if self.tombstones.path.exists():
+            self.tombstones.entries()
+        elif initialized or row_count:
+            raise RuntimeError("Tombstone ledger is missing; refusing intake or restore writes.")
+        else:
+            self.tombstones.initialize()
+        connection.execute("INSERT OR IGNORE INTO intake_meta (key, value) VALUES ('ledger_initialized', 'v1')")
 
 
 class ConflictError(ValueError):
@@ -334,7 +383,8 @@ class ResearchService:
             return respond(start_response, 405, b"", (("Allow", "POST"),))
         if environ.get("HTTP_ORIGIN") != self.allowed_origin:
             return respond(start_response, 403, error_body("Exact same-origin request required."))
-        if not self.global_limiter.allow("service") or not self.limiter.allow(environ.get("REMOTE_ADDR", "")):
+        remote_addr = environ.get("REMOTE_ADDR", "")
+        if not self.global_limiter.allow("service") or (not is_loopback(remote_addr) and not self.limiter.allow(remote_addr)):
             return respond(start_response, 429, error_body("Request limit reached. Try again later."))
         if path == CREATE_PATH:
             return self._create(environ, start_response)
@@ -416,7 +466,7 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     require_keys(source, {"schema", "parser", "catalog"}, "Source")
     if any(not isinstance(source[key], str) or not VERSION_RE.fullmatch(source[key]) for key in ("schema", "parser", "catalog")):
         raise ValidationError("Source versions must be short version identifiers.")
-    if source["schema"] != "coc-native-v1" or source["catalog"] != WEIGHT_CATALOG_SNAPSHOT:
+    if source["schema"] != "coc-native-v1" or source["catalog"] != WEIGHT_CATALOG_SNAPSHOT or source["parser"] not in SUPPORTED_PARSER_VERSIONS:
         raise ValidationError("Native export schema or catalog snapshot is not supported by this intake version.")
     defenses = value["defenses"]
     if not isinstance(defenses, list) or not 1 <= len(defenses) <= MAX_DEFENSE_ROWS:
@@ -475,6 +525,7 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     else:
         storage_value = integer(measure["storageValue"], "War gold storage value", 1, MAX_VISIBLE_WEIGHT // 5)
         visible_weight = storage_value * 5
+    cleaned_defenses.sort(key=lambda row: (row["buildingId"], row["level"], row["upgrading"], row["count"]))
     return {
         "schemaVersion": 1,
         "consentVersion": value["consentVersion"],
@@ -497,6 +548,14 @@ def valid_origin(value: str) -> bool:
     except ValueError:
         return False
     return parsed.scheme == "https" and bool(host) and (port is None or 1 <= port <= 65535) and not parsed.path and not parsed.query and not parsed.fragment and "?" not in value and "#" not in value and parsed.username is None and parsed.password is None
+
+
+def is_loopback(value: str) -> bool:
+    """Avoid treating every visitor behind a loopback proxy as one rate-limit client."""
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
 
 
 def read_body(environ: dict[str, Any]) -> bytes | int:
