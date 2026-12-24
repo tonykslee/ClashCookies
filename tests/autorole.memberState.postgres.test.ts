@@ -97,10 +97,12 @@ function makeGuild() {
 
 const refresh = (guild: any, now: Date) => autoRoleRefreshService.refreshGuild({ guild, guildId: GUILD, now });
 
+/** Counts this database only: other suites run on the same server at the same time. */
 async function memberStateStatements(): Promise<{ calls: number; rows: number }> {
   const [stats] = await prisma.$queryRaw<Array<{ calls: bigint | null; rows: bigint | null }>>`
     SELECT sum(calls)::bigint AS calls, sum(rows)::bigint AS rows FROM pg_stat_statements
-    WHERE query LIKE '%"AutoRoleMemberState"%' AND query NOT LIKE '%pg_stat_statements%'`;
+    WHERE query LIKE '%"AutoRoleMemberState"%' AND query NOT LIKE '%pg_stat_statements%'
+      AND dbid = (SELECT oid FROM pg_database WHERE datname = current_database())`;
   return { calls: Number(stats?.calls ?? 0), rows: Number(stats?.rows ?? 0) };
 }
 
@@ -172,7 +174,8 @@ describe.skipIf(!databaseUrl)("autorole member-state persistence against real Po
     );
     const [pendingRemoval] = await prisma.$queryRaw<Array<{ calls: bigint | null }>>`
       SELECT sum(calls)::bigint AS calls FROM pg_stat_statements
-      WHERE query LIKE 'DELETE FROM %"AutoRolePendingRemoval"%'`;
+      WHERE query LIKE 'DELETE FROM %"AutoRolePendingRemoval"%'
+        AND dbid = (SELECT oid FROM pg_database WHERE datname = current_database())`;
     process.stdout.write(`[replay] pending_removal_delete_statements=${pendingRemoval?.calls ?? 0}\n`);
     expect(result).toMatchObject({
       evaluatedCount: TOTAL,

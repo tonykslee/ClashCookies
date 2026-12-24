@@ -2,13 +2,15 @@ import { prisma } from "../prisma";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 import { completeArchiveParticipantsForIdentity } from "./war-events/history";
 import type { DuskMarketEligibility, DuskMarketEligibilityProvider } from "./DuskMarketService";
 
 /**
  * Purchase eligibility from persisted evidence only. A recorded violation makes a member ineligible;
  * anything that cannot be proven is "unavailable", never a pass. Read-only and guild-scoped.
- * Not checked: base-swap prompts and flagged base errors, which have no timestamped evidence.
+ * A base-swap or base-error request naming the member withholds eligibility only while no reaction from them
+ * is stored. Being asked is not held against them, and nothing stored could show a swap or fix without one.
  */
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -31,6 +33,7 @@ const unavailable = (reason: string): DuskMarketEligibility => ({ status: "unava
 
 export const ELIGIBILITY_REASONS = {
   violation: "A war plan violation is recorded for your accounts in the last 30 days.",
+  swapUnacknowledged: "A base-swap request that named you in the last 30 days has no recorded acknowledgment.",
   noVerifiedAccount: "No linked account is currently token-verified as yours without a recent change of owner.",
   tenure: "Two months of continuous alliance membership cannot be confirmed yet.",
   compliancePending: "A recent war for your clan has not finished its compliance check.",
@@ -158,7 +161,62 @@ async function evaluateEvidence(
   );
   if (!tenured) return unavailable(ELIGIBILITY_REASONS.tenure);
 
+  const swap = await evaluateBaseSwapRequests({ guildId, discordUserId, since: complianceSince });
+  if (swap) return unavailable(swap);
+
   return evaluateWars({ guildId, accountTags, intervals, since: complianceSince, now });
+}
+
+/**
+ * A request is one account in one section of one war's posts, so a reaction on any of them answers it and a
+ * repost does not reopen it. A post without a war identity stands alone. Every stored post counts, whatever
+ * its status now, and one that cannot be read counts as unanswered.
+ */
+async function evaluateBaseSwapRequests(input: {
+  guildId: string;
+  discordUserId: string;
+  since: Date;
+}): Promise<string | null> {
+  const { guildId, discordUserId, since } = input;
+  const posts = await prisma.trackedMessage.findMany({
+    where: {
+      guildId,
+      featureType: "FWA_BASE_SWAP",
+      createdAt: { gte: since },
+      metadata: { path: ["entries"], array_contains: [{ discordUserId }] },
+    },
+    select: { messageId: true, referenceId: true, clanTag: true, metadata: true },
+  });
+  if (posts.length === 0) return null;
+
+  // The stored first reaction survives a failed Discord edit, which leaves the post's own flag unset.
+  const reactions = await prisma.fwaBaseSwapAcknowledgment.findMany({
+    where: { guildId, discordUserId, postKey: { in: posts.map((post) => post.referenceId ?? post.messageId) } },
+    select: { postKey: true, playerTag: true, section: true },
+  });
+  const reacted = new Set(reactions.map((row) => `${row.postKey}|${row.playerTag}|${row.section}`));
+
+  const answered = new Map<string, boolean>();
+  for (const post of posts) {
+    const metadata = parseFwaBaseSwapMetadata(post.metadata);
+    const named = metadata?.entries.filter((entry) => entry.discordUserId === discordUserId) ?? [];
+    // The parser drops entries it cannot read, so fewer than the post stores means one of theirs was lost.
+    const stored = (post.metadata as { entries: Array<{ discordUserId?: unknown } | null> }).entries.filter(
+      (entry) => entry?.discordUserId === discordUserId,
+    );
+    if (!metadata || named.length < stored.length) return ELIGIBILITY_REASONS.swapUnacknowledged;
+    const postKey = post.referenceId ?? post.messageId;
+    const war = metadata.warStartTimeIso && post.clanTag
+      ? `${metadata.clanKind}|${post.clanTag}|${metadata.warStartTimeIso}`
+      : postKey;
+    for (const entry of named) {
+      const playerTag = normalizeClashTagWithHash(entry.playerTag);
+      const request = `${war}|${playerTag}|${entry.section}`;
+      const acknowledged = entry.acknowledged || reacted.has(`${postKey}|${playerTag}|${entry.section}`);
+      answered.set(request, acknowledged || (answered.get(request) ?? false));
+    }
+  }
+  return [...answered.values()].every(Boolean) ? null : ELIGIBILITY_REASONS.swapUnacknowledged;
 }
 
 /**

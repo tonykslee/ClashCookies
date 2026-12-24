@@ -15,7 +15,7 @@ const otherSuitesRequire = (path: string) =>
   postgresScenariosRequired([path], roots.filter((root) => root !== LISTENER_SUITE)) as boolean;
 const UNRELATED_TO_OTHER_SUITES = [
   "src/commands/Accounts.ts",
-  "src/services/BanDisplayService.ts",
+  "src/commands/Ban.ts",
   "src/helper/compoAdviceEngine.ts",
 ];
 

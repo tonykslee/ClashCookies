@@ -8,6 +8,7 @@ import {
   ChannelType,
   ChatInputCommandInteraction,
   Client,
+  escapeMarkdown,
   PermissionFlagsBits,
 } from "discord.js";
 import { formatError } from "../helper/formatError";
@@ -22,11 +23,16 @@ import {
 } from "../services/BaseContestResultsService";
 import { formatScore } from "../services/BaseContestRanking";
 import { createDiscordBaseContestResultsGateway } from "../services/BaseContestDiscordGateway";
+import { FWA_LAYOUT_TYPES, FwaLayoutService, fwaLayoutService, normalizeLayoutType } from "../services/FwaLayoutService";
 
 export const BASE_CONTEST_PUBLISH_PREFIX = "base-contest:pub:";
 const NO_MENTIONS = { parse: [] as never[] };
 
-export type ResultsCommandService = Pick<BaseContestResultsService, "setTiebreak" | "preview" | "exportEntries" | "reconcile">;
+export type ResultsCommandService = Pick<
+  BaseContestResultsService,
+  "setTiebreak" | "preview" | "exportEntries" | "reconcile" | "featureHandoff"
+>;
+export type FeatureLayoutReader = Pick<FwaLayoutService, "findCanonical">;
 export type ResultsComponentService = Pick<BaseContestResultsService, "publish">;
 
 export function createResultsService(client: Client): BaseContestResultsService {
@@ -75,6 +81,19 @@ export function RESULTS_SUBCOMMAND_OPTIONS<T extends object>(option: T) {
       type: ApplicationCommandOptionType.Subcommand,
       options: [
         { name: "page", description: "Export page (default 1)", type: ApplicationCommandOptionType.Integer, required: false, min_value: 1 },
+        option,
+      ],
+    },
+    {
+      name: "feature",
+      description: "Get the command that features a published entry (administrators)",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        { name: "entry", description: "Entry number", type: ApplicationCommandOptionType.Integer, required: true, min_value: 1 },
+        {
+          name: "type", description: "FWA layout slot to feature it in", type: ApplicationCommandOptionType.String, required: true,
+          choices: FWA_LAYOUT_TYPES.map((type) => ({ name: type, value: type })),
+        },
         option,
       ],
     },
@@ -143,14 +162,24 @@ export function renderResultsPreview(preview: ResultsPreview) {
 export function renderExport(result: ContestExport) {
   const manifest = {
     contest: result.event.name,
+    takenAt: result.takenAt.toISOString(),
+    submissionsLocked: result.submissionsLocked,
     page: result.page,
     pages: result.pages,
+    publishedSequences: result.publishedSequences,
+    notExported: result.notExported,
+    outOfSync: result.outOfSync,
     entries: result.entries,
   };
   const problems = result.entries.filter((entry) => entry.screenshot !== "ok");
+  const list = (numbers: string[]) =>
+    `${numbers.slice(0, 20).join(", ")}${numbers.length > 20 ? ` and ${numbers.length - 20} more (see the manifest)` : ""}`;
   const content = [
     `Export page ${result.page}/${result.pages} · ${result.totalEntries} published ${result.totalEntries === 1 ? "entry" : "entries"}.`,
     "Download and keep these files; this private reply does not last.",
+    ...(result.submissionsLocked ? [] : ["⚠️ Submissions are still open, so this is not a final copy. Export again after they lock."]),
+    ...(result.notExported.length ? [`⚠️ Not included: ${list(result.notExported.map((e) => `#${e.sequence} (${e.reason})`))}.`] : []),
+    ...(result.outOfSync.length ? [`⚠️ Forum post out of date: ${list(result.outOfSync.map((n) => `#${n}`))}.`] : []),
     ...(problems.length ? [`⚠️ ${problems.map((e) => `#${e.sequence} screenshot ${e.screenshot}`).join(", ")}.`] : []),
     ...(result.page < result.pages ? [`Next: \`/base-contest export page:${result.page + 1}\`.`] : []),
   ].join("\n");
@@ -164,11 +193,38 @@ export function renderExport(result: ContestExport) {
   };
 }
 
-/** Purpose: serve tiebreak, publish preview and export; the caller has already gated and deferred privately. */
+/** Purpose: show the exact `/fwa layout` command and what it would replace; the organizer decides and runs it. */
+export function renderFeatureHandoff(
+  handoff: Awaited<ReturnType<BaseContestResultsService["featureHandoff"]>>,
+  type: (typeof FWA_LAYOUT_TYPES)[number],
+  current: Awaited<ReturnType<FeatureLayoutReader["findCanonical"]>>,
+) {
+  const { event, entry } = handoff;
+  // A backtick would leave the block, and a colon could be read as another option when pasted.
+  const title = entry.title.replace(/`/g, "").replace(/:/g, " -").replace(/\s+/g, " ").trim();
+  const slot = `TH${entry.townHall} ${type}`;
+  return {
+    content: [
+      `Entry #${entry.sequence} of **${escapeMarkdown(event.name)}** by <@${entry.ownerDiscordUserId}>${entry.threadId ? ` · <#${entry.threadId}>` : ""}`,
+      "Nothing was changed. To feature it, check with the entrant, then run this where `/fwa layout` is available:",
+      "```",
+      `/fwa layout link:${entry.layoutLink} type:${type}${title ? ` title:${title}` : ""}`,
+      "```",
+      current?.layoutRecord
+        ? `⚠️ This replaces the current ${slot} layout${current.layoutRecord.title ? ` (${escapeMarkdown(current.layoutRecord.title)})` : ""}. The layout list is shared by every server.`
+        : `${slot} is empty. The layout list is shared by every server.`,
+      "The screenshot is not copied: add a permanent image with `img-url` if you want one.",
+    ].join("\n"),
+    allowedMentions: NO_MENTIONS,
+  };
+}
+
+/** Purpose: serve tiebreak, publish preview, export and feature; the caller has already gated and deferred privately. */
 export async function runResultsSubcommand(
-  sub: "tiebreak" | "publish" | "reconcile" | "export",
+  sub: "tiebreak" | "publish" | "reconcile" | "export" | "feature",
   interaction: ChatInputCommandInteraction,
   service: ResultsCommandService,
+  layouts: FeatureLayoutReader = fwaLayoutService,
 ): Promise<void> {
   const guildId = interaction.guildId!;
   const contestName = interaction.options.getString("contest", false);
@@ -214,6 +270,17 @@ export async function runResultsSubcommand(
         ? "Discarded the unconfirmed attempt; it is kept in the history. Run `/base-contest publish` to preview and publish again."
         : `${result.outcome === "published" ? "Recorded as published" : "Already published"}: ${messageLink(result.event)}`;
     await interaction.editReply({ content, allowedMentions: NO_MENTIONS });
+    return;
+  }
+  if (sub === "feature") {
+    const handoff = await service.featureHandoff({
+      guildId,
+      contestName,
+      sequence: interaction.options.getInteger("entry", true),
+    });
+    const type = normalizeLayoutType(interaction.options.getString("type", true));
+    const current = await layouts.findCanonical({ townhall: handoff.entry.townHall, type });
+    await interaction.editReply(renderFeatureHandoff(handoff, type, current));
     return;
   }
   await interaction.editReply(renderExport(

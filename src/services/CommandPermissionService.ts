@@ -106,6 +106,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "base-contest:tiebreak",
   "base-contest:publish",
   "base-contest:export",
+  "base-contest:feature",
   "base-contest:audit",
   "base-contest:reconcile",
   "dump",
@@ -315,6 +316,7 @@ const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "base-contest:tiebreak",
   "base-contest:publish",
   "base-contest:export",
+  "base-contest:feature",
   "base-contest:audit",
   "base-contest:reconcile",
   "announce:local-time",
@@ -735,6 +737,10 @@ export function getCommandTargetsFromInteraction(
   if (command === "ticket") {
     const target = group ? `ticket:${group}:${sub}` : `ticket:${sub}`;
     if (TICKET_STAFF_TARGETS.includes(target)) return [target];
+  }
+  // Weight-bound clearing is a narrower roster edit and shares its existing staff policy.
+  if (command === "roster" && sub === "clear-weight-bound") {
+    raw.push("roster:edit");
   }
   if (command === "autorole" && sub === "refresh" && group === null) {
     const user = interaction.options.getUser("user", false);

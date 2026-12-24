@@ -4495,17 +4495,8 @@ async function handleRosterEditSubcommand(
   }
   const maximumWeightRaw = interaction.options.getInteger("maximum_weight", false);
   const maximumWeight = optionalRosterIntegerOption(maximumWeightRaw);
-  const clearWeightBound = interaction.options.getString("clear_weight_bound", false);
   if (maximumWeightRaw !== null && (maximumWeight === undefined || maximumWeight > 2_147_483_647)) {
     await interaction.editReply("Use a whole account weight from 1 to 2147483647 for maximum_weight.");
-    return;
-  }
-  if (
-    clearWeightBound &&
-    ((minimumWeight !== undefined && clearWeightBound === "minimum") ||
-      (maximumWeight !== undefined && clearWeightBound === "maximum"))
-  ) {
-    await interaction.editReply("Choose either a weight value or clear that same weight bound, not both.");
     return;
   }
   const allowMultiSignupRaw = interaction.options.getBoolean("allow_multi_signup", false);
@@ -4546,7 +4537,6 @@ async function handleRosterEditSubcommand(
     maxTownhall === undefined &&
     minimumWeight === undefined &&
     maximumWeight === undefined &&
-    !clearWeightBound &&
     allowMultiSignup === undefined &&
     sortBy === undefined &&
     importMembers === undefined
@@ -4679,8 +4669,8 @@ async function handleRosterEditSubcommand(
     maxAccountsPerUser,
     minTownhall,
     maxTownhall,
-    minimumWeight: clearWeightBound === "minimum" ? null : minimumWeight,
-    maximumWeight: clearWeightBound === "maximum" ? null : maximumWeight,
+    minimumWeight,
+    maximumWeight,
     requiredSignupRoleId: clearRequiredSignupRole ? null : requiredSignupRoleId ?? undefined,
     noRoleSignupLimit:
       noRoleSignupLimit !== null
@@ -4702,6 +4692,57 @@ async function handleRosterEditSubcommand(
   await syncRosterRolesForRoster(interaction.client, roster.id).catch(() => undefined);
   await refreshExistingRosterPost(interaction, roster.id, cocService).catch(() => undefined);
   await interaction.editReply(`Updated roster ${updated.title}.`);
+}
+
+async function handleRosterClearWeightBoundSubcommand(
+  interaction: ChatInputCommandInteraction,
+  cocService: CoCService,
+): Promise<void> {
+  if (!interaction.inGuild() || !interaction.guildId) {
+    await interaction.editReply("This command can only be used in a server.");
+    return;
+  }
+
+  const bound = interaction.options.getString("bound", true);
+  if (bound !== "minimum" && bound !== "maximum") {
+    await interaction.editReply("Choose minimum or maximum for the weight bound to clear.");
+    return;
+  }
+
+  const minimumWeightRaw = interaction.options.getInteger("minimum_weight", false);
+  const minimumWeight = optionalRosterIntegerOption(minimumWeightRaw);
+  if (minimumWeightRaw !== null && (minimumWeight === undefined || minimumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for minimum_weight.");
+    return;
+  }
+  const maximumWeightRaw = interaction.options.getInteger("maximum_weight", false);
+  const maximumWeight = optionalRosterIntegerOption(maximumWeightRaw);
+  if (maximumWeightRaw !== null && (maximumWeight === undefined || maximumWeight > 2_147_483_647)) {
+    await interaction.editReply("Use a whole account weight from 1 to 2147483647 for maximum_weight.");
+    return;
+  }
+  if ((bound === "minimum" && minimumWeightRaw !== null) || (bound === "maximum" && maximumWeightRaw !== null)) {
+    await interaction.editReply("Choose either a weight value or clear that same weight bound, not both.");
+    return;
+  }
+
+  const roster = await resolveRosterForGuild(interaction, interaction.options.getString("roster", true));
+  if (!roster) return;
+
+  const updated = await rosterService.updateRoster({
+    rosterId: roster.id,
+    minimumWeight: bound === "minimum" ? null : minimumWeight,
+    maximumWeight: bound === "maximum" ? null : maximumWeight,
+    updatedByDiscordUserId: interaction.user.id,
+  });
+  if (!updated) {
+    await interaction.editReply("That roster is no longer available.");
+    return;
+  }
+
+  await syncRosterRolesForRoster(interaction.client, roster.id).catch(() => undefined);
+  await refreshExistingRosterPost(interaction, roster.id, cocService).catch(() => undefined);
+  await interaction.editReply(`Cleared ${bound} weight limit for ${updated.title}.`);
 }
 
 async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -5558,16 +5599,6 @@ export const Roster: Command = {
           required: false,
         },
         {
-          name: "clear_weight_bound",
-          description: "Clear one weight limit without changing the other",
-          type: ApplicationCommandOptionType.String,
-          required: false,
-          choices: [
-            { name: "Minimum weight", value: "minimum" },
-            { name: "Maximum weight", value: "maximum" },
-          ],
-        },
-        {
           name: "required-role",
           description: "Discord role required for signup",
           type: ApplicationCommandOptionType.Role,
@@ -5628,6 +5659,42 @@ export const Roster: Command = {
           type: ApplicationCommandOptionType.String,
           required: false,
           autocomplete: true,
+        },
+      ],
+    },
+    {
+      name: "clear-weight-bound",
+      description: "Clear a roster minimum or maximum account weight",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        {
+          name: "roster",
+          description: "Roster to update",
+          type: ApplicationCommandOptionType.String,
+          required: true,
+          autocomplete: true,
+        },
+        {
+          name: "bound",
+          description: "Weight limit to clear",
+          type: ApplicationCommandOptionType.String,
+          required: true,
+          choices: [
+            { name: "Minimum weight", value: "minimum" },
+            { name: "Maximum weight", value: "maximum" },
+          ],
+        },
+        {
+          name: "minimum_weight",
+          description: "Set a minimum weight while clearing the maximum",
+          type: ApplicationCommandOptionType.Integer,
+          required: false,
+        },
+        {
+          name: "maximum_weight",
+          description: "Set a maximum weight while clearing the minimum",
+          type: ApplicationCommandOptionType.Integer,
+          required: false,
         },
       ],
     },
@@ -5718,6 +5785,10 @@ export const Roster: Command = {
       }
       if (subcommand === "edit") {
         await handleRosterEditSubcommand(interaction, cocService);
+        return;
+      }
+      if (subcommand === "clear-weight-bound") {
+        await handleRosterClearWeightBoundSubcommand(interaction, cocService);
         return;
       }
       if (subcommand === "delete") {

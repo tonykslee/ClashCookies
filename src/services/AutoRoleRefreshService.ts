@@ -4,6 +4,7 @@ import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { redactLogText } from "../helper/logRedaction";
 import { prisma } from "../prisma";
+import { PrismaAutoRoleEvidenceReader, type AutoRoleEvidenceReader } from "./AutoRoleEvidenceReader";
 import { CoCService } from "./CoCService";
 import {
   AUTOROLE_MEMBER_STATE_BATCH_SIZE,
@@ -858,7 +859,7 @@ function memberHasAnyManagedRole(member: AutoRoleGuildMemberLike, managedRoleIds
   return false;
 }
 
-async function loadLinkedAccountsForGuildMemberIds(input: {
+async function loadLinkedAccountsForGuildMemberIds(evidence: AutoRoleEvidenceReader, input: {
   guildMemberIds: string[];
 }): Promise<Map<string, PlayerLinkWithTrust[]>> {
   const normalizedMemberIds = normalizeMemberIds(input.guildMemberIds);
@@ -866,27 +867,7 @@ async function loadLinkedAccountsForGuildMemberIds(input: {
     return new Map();
   }
 
-  const rows = await prisma.playerLink.findMany({
-    where: {
-      discordUserId: { in: normalizedMemberIds },
-    },
-    select: {
-      playerTag: true,
-      discordUserId: true,
-      discordUsername: true,
-      playerName: true,
-      linkSource: true,
-      verificationStatus: true,
-      verificationMethod: true,
-      verifiedAt: true,
-      verifiedByDiscordUserId: true,
-      lastVerifiedAt: true,
-      verificationFailureReason: true,
-      importBatchKey: true,
-      createdAt: true,
-      updatedAt: true,
-    },
-  });
+  const rows = await evidence.listPlayerLinksByDiscordUserIds(normalizedMemberIds);
 
   const byUserId = new Map<string, PlayerLinkWithTrust[]>();
   for (const row of rows) {
@@ -914,7 +895,7 @@ async function loadLinkedAccountsForGuildMemberIds(input: {
   return byUserId;
 }
 
-async function loadLinkedAccountsForPlayerTags(input: {
+async function loadLinkedAccountsForPlayerTags(evidence: AutoRoleEvidenceReader, input: {
   playerTags: string[];
 }): Promise<Map<string, PlayerLinkWithTrust[]>> {
   const normalizedTags = normalizePlayerTags(input.playerTags);
@@ -922,27 +903,7 @@ async function loadLinkedAccountsForPlayerTags(input: {
     return new Map();
   }
 
-  const rows = await prisma.playerLink.findMany({
-    where: {
-      playerTag: { in: normalizedTags },
-    },
-    select: {
-      playerTag: true,
-      discordUserId: true,
-      discordUsername: true,
-      playerName: true,
-      linkSource: true,
-      verificationStatus: true,
-      verificationMethod: true,
-      verifiedAt: true,
-      verifiedByDiscordUserId: true,
-      lastVerifiedAt: true,
-      verificationFailureReason: true,
-      importBatchKey: true,
-      createdAt: true,
-      updatedAt: true,
-    },
-  });
+  const rows = await evidence.listPlayerLinksByPlayerTags(normalizedTags);
 
   const byUserId = new Map<string, PlayerLinkWithTrust[]>();
   for (const row of rows) {
@@ -1000,7 +961,7 @@ type CurrentCwlLiveRosterState = {
 };
 
 /** Purpose: fetch and validate every unique current-season CWL tracked-clan roster once. */
-async function loadCurrentSeasonCwlLiveRosterState(input: {
+async function loadCurrentSeasonCwlLiveRosterState(evidence: AutoRoleEvidenceReader, input: {
   scope: AutoRoleRefreshScope;
   guildId: string;
   cocService?: CoCService | null;
@@ -1012,10 +973,7 @@ async function loadCurrentSeasonCwlLiveRosterState(input: {
     throw new Error("CWL clan role refresh requires CoC clan data.");
   }
 
-  const rows = await prisma.cwlTrackedClan.findMany({
-    where: { season: input.season },
-    select: { tag: true },
-  });
+  const rows = await evidence.listCwlTrackedClanTags({ season: input.season });
   const cwlClanTags = [...new Set(rows.map((row) => normalizeClanTag(row.tag)).filter(Boolean))].sort();
   const invalidRowCount = rows.filter((row) => !normalizeClanTag(row.tag)).length;
   if (rows.length === 0 || invalidRowCount > 0) {
@@ -1108,7 +1066,7 @@ type CwlRoleRefreshState = {
 };
 
 /** Purpose: load live current-season CWL membership and the narrowly scoped Discord candidates. */
-async function loadCwlRoleRefreshState(input: {
+async function loadCwlRoleRefreshState(evidence: AutoRoleEvidenceReader, input: {
   scope: AutoRoleRefreshScope;
   guild: Guild;
   guildId: string;
@@ -1117,7 +1075,7 @@ async function loadCwlRoleRefreshState(input: {
   telemetry?: AutoRoleRefreshTelemetry | null;
 }): Promise<CwlRoleRefreshState> {
   const startedAtMs = Date.now();
-  const liveRoster = await loadCurrentSeasonCwlLiveRosterState(input);
+  const liveRoster = await loadCurrentSeasonCwlLiveRosterState(evidence, input);
   const { cwlClanTags, cwlMemberTags, cwlClanFetchCount } = liveRoster;
 
   const memberLoad = await loadCompleteGuildMembersForRoleRefresh({
@@ -1132,10 +1090,10 @@ async function loadCwlRoleRefreshState(input: {
     membersById,
     new Set([input.scope.kind === "role" ? input.scope.discordRoleId : ""]),
   );
-  const linkedRosterAccounts = await loadLinkedAccountsForPlayerTags({
+  const linkedRosterAccounts = await loadLinkedAccountsForPlayerTags(evidence, {
     playerTags: [...cwlMemberTags],
   });
-  const linkedHolderAccounts = await loadLinkedAccountsForGuildMemberIds({
+  const linkedHolderAccounts = await loadLinkedAccountsForGuildMemberIds(evidence, {
     guildMemberIds: [...currentHolderIds],
   });
   const linkedAccountsByUserId = mergeLinkedAccountsByUserId(
@@ -1177,16 +1135,8 @@ function collectLinkedPlayerTags(linkedAccountsByUserId: Map<string, PlayerLinkW
   return [...new Set(playerTags)];
 }
 
-async function loadDistinctLinkedDiscordUserIds(): Promise<Set<string>> {
-  const rows = await prisma.playerLink.findMany({
-    where: {
-      discordUserId: { not: null },
-    },
-    select: {
-      discordUserId: true,
-    },
-    distinct: ["discordUserId"],
-  });
+async function loadDistinctLinkedDiscordUserIds(evidence: AutoRoleEvidenceReader): Promise<Set<string>> {
+  const rows = await evidence.listLinkedDiscordUserIds();
 
   return new Set(
     rows
@@ -1195,13 +1145,8 @@ async function loadDistinctLinkedDiscordUserIds(): Promise<Set<string>> {
   );
 }
 
-async function loadAutoRoleEvaluatedDiscordUserIds(guildId: string): Promise<Set<string>> {
-  const rows = await prisma.autoRoleMemberState.findMany({
-    where: { guildId },
-    select: {
-      discordUserId: true,
-    },
-  });
+async function loadAutoRoleEvaluatedDiscordUserIds(evidence: AutoRoleEvidenceReader, guildId: string): Promise<Set<string>> {
+  const rows = await evidence.listEvaluatedDiscordUserIds(guildId);
 
   return new Set(
     rows
@@ -1210,7 +1155,7 @@ async function loadAutoRoleEvaluatedDiscordUserIds(guildId: string): Promise<Set
   );
 }
 
-async function collectGuildRefreshCandidateUserIds(input: {
+async function collectGuildRefreshCandidateUserIds(evidence: AutoRoleEvidenceReader, input: {
   guildId: string;
   managedRoleIds: Set<string>;
   cachedMembersById: Map<string, AutoRoleGuildMemberLike>;
@@ -1228,8 +1173,8 @@ async function collectGuildRefreshCandidateUserIds(input: {
   }
 
   const [linkedUserIds, evaluatedUserIds] = await Promise.all([
-    loadDistinctLinkedDiscordUserIds(),
-    loadAutoRoleEvaluatedDiscordUserIds(input.guildId),
+    loadDistinctLinkedDiscordUserIds(evidence),
+    loadAutoRoleEvaluatedDiscordUserIds(evidence, input.guildId),
   ]);
 
   const candidateUserIds = new Set<string>(input.cachedMembersById.keys());
@@ -1273,13 +1218,13 @@ async function loadLinkedAccountsForDiscordUser(input: {
   return linkedAccounts.length > 0 ? new Map([[input.discordUserId, linkedAccounts]]) : new Map();
 }
 
-async function collectMembershipScopedCandidateUsers(input: {
+async function collectMembershipScopedCandidateUsers(evidence: AutoRoleEvidenceReader, input: {
   membersById: Map<string, AutoRoleGuildMemberLike>;
   trackedMemberPlayerTags: string[];
   targetRoleId: string;
 }): Promise<Set<string>> {
   const candidateIds = collectCurrentRoleHolders(input.membersById, new Set([input.targetRoleId]));
-  const linkedAccountsByUserId = await loadLinkedAccountsForPlayerTags({
+  const linkedAccountsByUserId = await loadLinkedAccountsForPlayerTags(evidence, {
     playerTags: input.trackedMemberPlayerTags,
   });
 
@@ -1292,13 +1237,13 @@ async function collectMembershipScopedCandidateUsers(input: {
   return candidateIds;
 }
 
-async function collectGuildCandidateUsersForTrackedMembership(input: {
+async function collectGuildCandidateUsersForTrackedMembership(evidence: AutoRoleEvidenceReader, input: {
   membersById: Map<string, AutoRoleGuildMemberLike>;
   managedRoleIds: Set<string>;
   trackedMemberPlayerTags: string[];
 }): Promise<Set<string>> {
   const candidateIds = collectCurrentRoleHolders(input.membersById, input.managedRoleIds);
-  const linkedAccountsByUserId = await loadLinkedAccountsForPlayerTags({
+  const linkedAccountsByUserId = await loadLinkedAccountsForPlayerTags(evidence, {
     playerTags: input.trackedMemberPlayerTags,
   });
 
@@ -1485,16 +1430,8 @@ async function loadPlayerCurrentByLinkedAccountsForUserRefresh(input: {
 
 type AutoRoleTrackedClanLike = AutoRoleNicknameTrackedClanLike & AutoRoleTrackedClanLeadRole;
 
-async function loadTrackedClansForAutorole(): Promise<AutoRoleTrackedClanLike[]> {
-  const rows = await prisma.trackedClan.findMany({
-    select: {
-      tag: true,
-      name: true,
-      shortName: true,
-      clanRoleId: true,
-      leadRoleId: true,
-    },
-  });
+async function loadTrackedClansForAutorole(evidence: AutoRoleEvidenceReader): Promise<AutoRoleTrackedClanLike[]> {
+  const rows = await evidence.listTrackedClans();
 
   return rows
     .map((row) => ({
@@ -1632,20 +1569,12 @@ function buildMemberSourceSummary(input: {
   };
 }
 
-async function loadTrackedFwaClanRefreshState(input: {
+async function loadTrackedFwaClanRefreshState(evidence: AutoRoleEvidenceReader, input: {
   guildId?: string;
   cocService?: CoCService | null;
   telemetry?: AutoRoleRefreshTelemetry | null;
 }): Promise<TrackedFwaClanRefreshState> {
-  const rows = await prisma.trackedClan.findMany({
-    select: {
-      tag: true,
-      name: true,
-      shortName: true,
-      clanRoleId: true,
-      leadRoleId: true,
-    },
-  });
+  const rows = await evidence.listTrackedClans();
 
   const fwaClanTags = new Set<string>();
   const fwaMemberTags = new Set<string>();
@@ -1774,7 +1703,7 @@ async function loadTrackedFwaClanRefreshState(input: {
   };
 }
 
-async function loadTrackedLeadRoleRefreshState(input: {
+async function loadTrackedLeadRoleRefreshState(evidence: AutoRoleEvidenceReader, input: {
   guildId?: string;
   roleId: string;
   guild: Guild;
@@ -1786,16 +1715,7 @@ async function loadTrackedLeadRoleRefreshState(input: {
     return null;
   }
 
-  const rows = await prisma.trackedClan.findMany({
-    where: { leadRoleId: roleId },
-    select: {
-      tag: true,
-      name: true,
-      shortName: true,
-      clanRoleId: true,
-      leadRoleId: true,
-    },
-  });
+  const rows = await evidence.listTrackedClans({ leadRoleId: roleId });
   if (rows.length === 0) {
     return null;
   }
@@ -1935,7 +1855,7 @@ async function loadTrackedLeadRoleRefreshState(input: {
   }
 
   const currentHolderCount = currentHolderIds.size;
-  const leaderLinkedAccountsByUserId = await loadLinkedAccountsForPlayerTags({
+  const leaderLinkedAccountsByUserId = await loadLinkedAccountsForPlayerTags(evidence, {
     playerTags: [...leaderMemberTags],
   });
   const candidateUserIds = new Set<string>(currentHolderIds);
@@ -1949,7 +1869,7 @@ async function loadTrackedLeadRoleRefreshState(input: {
       loadedCandidateUserIds.add(userId);
     }
   }
-  const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds({
+  const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds(evidence, {
     guildMemberIds: [...loadedCandidateUserIds],
   });
 
@@ -1984,7 +1904,7 @@ async function loadTrackedLeadRoleRefreshState(input: {
   };
 }
 
-async function loadTrackedClanRoleRefreshState(input: {
+async function loadTrackedClanRoleRefreshState(evidence: AutoRoleEvidenceReader, input: {
   guildId?: string;
   roleId: string;
   guild: Guild;
@@ -1996,16 +1916,7 @@ async function loadTrackedClanRoleRefreshState(input: {
     return null;
   }
 
-  const rows = await prisma.trackedClan.findMany({
-    where: { clanRoleId: roleId },
-    select: {
-      tag: true,
-      name: true,
-      shortName: true,
-      clanRoleId: true,
-      leadRoleId: true,
-    },
-  });
+  const rows = await evidence.listTrackedClans({ clanRoleId: roleId });
   if (rows.length === 0) {
     return null;
   }
@@ -2141,7 +2052,7 @@ async function loadTrackedClanRoleRefreshState(input: {
     });
   }
 
-  const linkedAccountsByPlayerTag = await loadLinkedAccountsForPlayerTags({
+  const linkedAccountsByPlayerTag = await loadLinkedAccountsForPlayerTags(evidence, {
     playerTags: [...candidatePlayerTags],
   });
   const candidateUserIds = new Set<string>(currentHolderIds);
@@ -2166,7 +2077,7 @@ async function loadTrackedClanRoleRefreshState(input: {
     }
   }
 
-  const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds({
+  const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds(evidence, {
     guildMemberIds: [...loadedCandidateUserIds],
   });
 
@@ -2201,7 +2112,7 @@ async function loadTrackedClanRoleRefreshState(input: {
   };
 }
 
-async function loadTrackedClanMembershipScope(input: {
+async function loadTrackedClanMembershipScope(evidence: AutoRoleEvidenceReader, input: {
   season: string;
   cocService?: CoCService | null;
   guildId?: string;
@@ -2215,15 +2126,10 @@ async function loadTrackedClanMembershipScope(input: {
   cwlClanFetchCount: number;
 }> {
   const [fwaRows, cwlRows] = await Promise.all([
-    prisma.trackedClan.findMany({
-      select: { tag: true },
-    }),
+    evidence.listTrackedClanTags(),
     input.liveCwlRoster
       ? Promise.resolve(input.liveCwlRoster.cwlClanTags.map((tag) => ({ tag })))
-      : prisma.cwlTrackedClan.findMany({
-          where: { season: input.season },
-          select: { tag: true },
-        }),
+      : evidence.listCwlTrackedClanTags({ season: input.season }),
   ]);
 
   const fwaClanTags = normalizeClanTags(fwaRows.map((row) => row.tag));
@@ -2231,13 +2137,7 @@ async function loadTrackedClanMembershipScope(input: {
 
   const fwaMemberTags = new Set<string>();
   if (fwaClanTags.size > 0) {
-    const fwaMemberRows = await prisma.fwaClanMemberCurrent.findMany({
-      where: { clanTag: { in: [...fwaClanTags] } },
-      select: {
-        clanTag: true,
-        playerTag: true,
-      },
-    });
+    const fwaMemberRows = await evidence.listFwaClanMembers([...fwaClanTags]);
     for (const row of fwaMemberRows) {
       const playerTag = normalizePlayerTag(row.playerTag);
       if (!playerTag) continue;
@@ -2264,16 +2164,7 @@ async function loadTrackedClanMembershipScope(input: {
     : new Map();
   const cwlEventIds = [...new Set([...cwlCurrentEvents.values()].map((event) => event.id))];
   const cwlRoundRows = cwlEventIds.length > 0
-    ? await prisma.cwlRoundMemberCurrent.findMany({
-        where: {
-          eventInstanceId: { in: cwlEventIds },
-          clanTag: { in: [...cwlClanTags] },
-        },
-        select: {
-          clanTag: true,
-          playerTag: true,
-        },
-      })
+    ? await evidence.listCwlRoundMembers({ eventInstanceIds: cwlEventIds, clanTags: [...cwlClanTags] })
     : [];
   const cwlClanTagsSeen = new Set<string>();
   for (const row of cwlRoundRows) {
@@ -2322,7 +2213,7 @@ async function loadTrackedClanMembershipScope(input: {
   };
 }
 
-async function loadClanMembershipIndex(input: {
+async function loadClanMembershipIndex(evidence: AutoRoleEvidenceReader, input: {
   season: string;
   rules: AutoRoleRuleRecord[];
 }): Promise<AutoRoleClanMembershipIndex> {
@@ -2336,17 +2227,8 @@ async function loadClanMembershipIndex(input: {
   }
 
   const [fwaRows, cwlRows] = await Promise.all([
-    prisma.trackedClan.findMany({
-      where: { tag: { in: clanTags } },
-      select: { tag: true },
-    }),
-    prisma.cwlTrackedClan.findMany({
-      where: {
-        season: input.season,
-        tag: { in: clanTags },
-      },
-      select: { tag: true },
-    }),
+    evidence.listTrackedClanTags(clanTags),
+    evidence.listCwlTrackedClanTags({ season: input.season, clanTags }),
   ]);
 
   const fwaTagSet = new Set(fwaRows.map((row) => normalizeClanTag(row.tag)).filter(Boolean));
@@ -2358,10 +2240,7 @@ async function loadClanMembershipIndex(input: {
   const ambiguousTags = [...fwaTagSet].filter((tag) => cwlTagSet.has(tag));
 
   if (fwaClanTags.length > 0) {
-    const fwaMembershipRows = await prisma.fwaClanMemberCurrent.findMany({
-      where: { clanTag: { in: fwaClanTags } },
-      select: { clanTag: true, playerTag: true },
-    });
+    const fwaMembershipRows = await evidence.listFwaClanMembers(fwaClanTags);
     for (const clanTag of fwaClanTags) {
       index.set(clanTag, {
         source: "FWA",
@@ -2381,10 +2260,7 @@ async function loadClanMembershipIndex(input: {
     });
     const cwlEventIds = [...new Set([...currentCwlEvents.values()].map((event) => event.id))];
     const cwlMembershipRows = cwlEventIds.length > 0
-      ? await prisma.cwlPlayerClanSeason.findMany({
-          where: { eventInstanceId: { in: cwlEventIds }, cwlClanTag: { in: cwlClanTags } },
-          select: { cwlClanTag: true, playerTag: true },
-        })
+      ? await evidence.listCwlSeasonMembers({ eventInstanceIds: cwlEventIds, clanTags: cwlClanTags })
       : [];
     for (const clanTag of cwlClanTags) {
       index.set(clanTag, {
@@ -2405,15 +2281,9 @@ async function loadClanMembershipIndex(input: {
     });
     const cwlEventIds = [...new Set([...currentCwlEvents.values()].map((event) => event.id))];
     const [fwaMembershipRows, cwlMembershipRows] = await Promise.all([
-      prisma.fwaClanMemberCurrent.findMany({
-        where: { clanTag: { in: ambiguousTags } },
-        select: { clanTag: true, playerTag: true },
-      }),
+      evidence.listFwaClanMembers(ambiguousTags),
       cwlEventIds.length > 0
-        ? prisma.cwlPlayerClanSeason.findMany({
-            where: { eventInstanceId: { in: cwlEventIds }, cwlClanTag: { in: ambiguousTags } },
-            select: { cwlClanTag: true, playerTag: true },
-          })
+        ? evidence.listCwlSeasonMembers({ eventInstanceIds: cwlEventIds, clanTags: ambiguousTags })
         : Promise.resolve([] as Array<{ cwlClanTag: string; playerTag: string }>),
     ]);
     for (const clanTag of ambiguousTags) {
@@ -3281,7 +3151,10 @@ async function runRefreshPass(input: {
 
 /** Purpose: execute manual autorole refreshes for a guild, one member, or one managed role. */
 export class AutoRoleRefreshService {
-  constructor(private readonly autoRoleCrud = autoRoleService) {}
+  constructor(
+    private readonly autoRoleCrud = autoRoleService,
+    private readonly evidenceReader: AutoRoleEvidenceReader = new PrismaAutoRoleEvidenceReader(),
+  ) {}
 
   async refreshGuild(input: {
     guild: Guild;
@@ -3397,6 +3270,7 @@ export class AutoRoleRefreshService {
     );
 
     try {
+      const evidence = this.evidenceReader;
       if (isMirrorPollingMode(process.env)) {
         throw new Error("Autorole refresh is disabled while POLLING_MODE=mirror.");
       }
@@ -3425,7 +3299,7 @@ export class AutoRoleRefreshService {
         input.scope.discordRoleId === configuredCwlClanRoleId
       ) {
         const cwlSeason = resolveCurrentCwlSeasonKey();
-        const cwlRoleState = await loadCwlRoleRefreshState({
+        const cwlRoleState = await loadCwlRoleRefreshState(evidence, {
           scope: input.scope,
           guild: input.guild,
           guildId: input.guildId,
@@ -3518,7 +3392,7 @@ export class AutoRoleRefreshService {
         };
       }
 
-      const trackedClans = await loadTrackedClansForAutorole();
+      const trackedClans = await loadTrackedClansForAutorole(evidence);
       const managedRoleIds = buildManagedRoleIds(snapshot, trackedClans);
       let suppressRemovalRoleIds = buildLeadRoleRemovalSuppression({
         scope: input.scope,
@@ -3529,7 +3403,7 @@ export class AutoRoleRefreshService {
       }
 
       if (input.scope.kind === "role") {
-        const clanRoleState = await loadTrackedClanRoleRefreshState({
+        const clanRoleState = await loadTrackedClanRoleRefreshState(evidence, {
           guildId: input.guildId,
           roleId: input.scope.discordRoleId,
           guild: input.guild,
@@ -3621,7 +3495,7 @@ export class AutoRoleRefreshService {
           };
         }
 
-        const leadRoleState = await loadTrackedLeadRoleRefreshState({
+        const leadRoleState = await loadTrackedLeadRoleRefreshState(evidence, {
           guildId: input.guildId,
           roleId: input.scope.discordRoleId,
           guild: input.guild,
@@ -3716,7 +3590,7 @@ export class AutoRoleRefreshService {
       if (input.scope.kind === "guild") {
         const cwlSeason = resolveCurrentCwlSeasonKey();
         const liveCwlRoster = configuredCwlClanRoleId.length > 0
-          ? await loadCurrentSeasonCwlLiveRosterState({
+          ? await loadCurrentSeasonCwlLiveRosterState(evidence, {
               scope: input.scope,
               guildId: input.guildId,
               cocService: input.cocService ?? null,
@@ -3725,17 +3599,17 @@ export class AutoRoleRefreshService {
             })
           : null;
         const liveCwlLinkedAccounts = liveCwlRoster
-          ? await loadLinkedAccountsForPlayerTags({ playerTags: [...liveCwlRoster.cwlMemberTags] })
+          ? await loadLinkedAccountsForPlayerTags(evidence, { playerTags: [...liveCwlRoster.cwlMemberTags] })
           : new Map<string, PlayerLinkWithTrust[]>();
         const liveCwlCandidateUserIds = new Set(liveCwlLinkedAccounts.keys());
-        const trackedMembershipScope = await loadTrackedClanMembershipScope({
+        const trackedMembershipScope = await loadTrackedClanMembershipScope(evidence, {
           season: cwlSeason,
           cocService: input.cocService ?? null,
           guildId: input.guildId,
           telemetry: input.telemetry ?? null,
           liveCwlRoster,
         });
-        const trackedFwaRefresh = await loadTrackedFwaClanRefreshState({
+        const trackedFwaRefresh = await loadTrackedFwaClanRefreshState(evidence, {
           guildId: input.guildId,
           cocService: input.cocService ?? null,
           telemetry: input.telemetry ?? null,
@@ -3781,7 +3655,7 @@ export class AutoRoleRefreshService {
         const guildCandidateUserIds = cacheCoverageComplete
           ? new Set<string>(cachedMembersById.keys())
           : (
-              await collectGuildRefreshCandidateUserIds({
+              await collectGuildRefreshCandidateUserIds(evidence, {
                 guildId: input.guildId,
                 managedRoleIds,
                 cachedMembersById,
@@ -3823,7 +3697,7 @@ export class AutoRoleRefreshService {
             }
           }
         }
-        const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds({
+        const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds(evidence, {
           guildMemberIds: [...candidateUserIds],
         });
         const persistedPlayerCurrentByTag = await loadPersistedPlayerCurrentByLinkedAccounts({
@@ -3888,11 +3762,11 @@ export class AutoRoleRefreshService {
       }
 
       const cwlSeason = resolveCurrentCwlSeasonKey();
-      const trackedMembershipScope = await loadTrackedClanMembershipScope({
+      const trackedMembershipScope = await loadTrackedClanMembershipScope(evidence, {
         season: cwlSeason,
         cocService: input.cocService ?? null,
       });
-      const clanMembershipIndex = await loadClanMembershipIndex({
+      const clanMembershipIndex = await loadClanMembershipIndex(evidence, {
         season: cwlSeason,
         rules: snapshot.rules,
       });
@@ -4053,7 +3927,7 @@ export class AutoRoleRefreshService {
       const guildCandidateUserIds = cacheCoverageComplete
         ? new Set<string>(cachedMembersById.keys())
         : (
-            await collectGuildRefreshCandidateUserIds({
+            await collectGuildRefreshCandidateUserIds(evidence, {
               guildId: input.guildId,
               managedRoleIds,
               cachedMembersById,
@@ -4079,7 +3953,7 @@ export class AutoRoleRefreshService {
       const isCwlClanRoleScope = roleScope !== null && snapshot.config.cwlClanRoleId === roleScope.discordRoleId;
       const candidateUserIds =
         roleScope && (isFamilyRoleScope || isCwlClanRoleScope)
-          ? await collectMembershipScopedCandidateUsers({
+          ? await collectMembershipScopedCandidateUsers(evidence, {
               membersById,
               trackedMemberPlayerTags: isFamilyRoleScope
                 ? [...trackedMembershipScope.fwaMemberTags, ...trackedMembershipScope.cwlMemberTags]
@@ -4087,7 +3961,7 @@ export class AutoRoleRefreshService {
               targetRoleId: roleScope.discordRoleId,
             })
           : new Set<string>(membersById.keys());
-      const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds({
+      const linkedAccountsByUserId = await loadLinkedAccountsForGuildMemberIds(evidence, {
         guildMemberIds: [...candidateUserIds],
       });
       const persistedPlayerCurrentByTag = await loadPersistedPlayerCurrentByLinkedAccounts({

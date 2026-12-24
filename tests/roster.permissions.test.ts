@@ -35,6 +35,28 @@ describe("roster permission defaults", () => {
     expect(getCommandTargetsFromInteraction(interaction)).toEqual(["roster:ping"]);
   });
 
+  it("maps weight-bound clearing to the existing roster edit policy and its role grants", async () => {
+    const interaction = {
+      commandName: "roster",
+      options: {
+        getSubcommandGroup: vi.fn().mockReturnValue(null),
+        getSubcommand: vi.fn().mockReturnValue("clear-weight-bound"),
+      },
+    } as any;
+
+    expect(getCommandTargetsFromInteraction(interaction)).toEqual(["roster:edit"]);
+
+    const service = new CommandPermissionService({
+      get: vi.fn(async (key: string) => key === "command_roles:roster:edit" ? "111111111111111111" : null),
+    } as any);
+    await expect(
+      service.canUseAnyTarget(getCommandTargetsFromInteraction(interaction), buildInteraction({ roleIds: ["111111111111111111"] })),
+    ).resolves.toBe(true);
+    await expect(
+      service.canUseAnyTarget(getCommandTargetsFromInteraction(interaction), buildInteraction({ roleIds: ["222222222222222222"] })),
+    ).resolves.toBe(false);
+  });
+
   it("keeps roster list and show public while mutations and ping stay admin-only by default", async () => {
     const settings = {
       get: vi.fn(async () => null),

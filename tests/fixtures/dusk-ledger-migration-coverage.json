@@ -146,6 +146,10 @@
     {
       "path": "prisma/migrations/20261223020000_add_roster_maximum_weight/migration.sql",
       "sha256": "d4de84cbcefea795b2412ff618bab6cc4edb7da3e48d82980d57b204f4fddb5f"
+    },
+    {
+      "path": "prisma/migrations/20261223030000_add_dusk_follow_up_and_contribution_evidence/migration.sql",
+      "sha256": "a48d1b0f9a67b846d8155b8f9ad3ebec9eaa44149c85719ac54e96b8cc62f88f"
     }
   ]
 }
