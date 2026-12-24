@@ -13,6 +13,7 @@ export type MatchTypeResolutionSource =
   | "active_war_non_fwa_mismatch"
   | "known_blacklist_registry"
   | "known_blacklist_fwa_war_log"
+  | "fwa_registry_both_clans"
   | "live_points_active_fwa_yes"
   | "live_points_active_fwa_no";
 

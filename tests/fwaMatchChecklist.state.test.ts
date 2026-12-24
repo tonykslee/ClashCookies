@@ -3307,7 +3307,8 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
     );
   });
 
-  it("shows an inferred tiebreak outcome in Mail and Bases from war logs while the site is stale", async () => {
+  // `true` is what the poller persists when only registry membership classified the war.
+  it.each([false, true])("shows an inferred tiebreak outcome in Mail and Bases from war logs while the site is stale (inferred match type: %s)", async (inferredMatchType) => {
     const startTime = "2026-05-13T18:00:00.000Z";
     const cocService = configureSingleClanChecklistScenario({
       currentWar: makeCurrentWarRow({
@@ -3317,7 +3318,7 @@ describe("FwaMatchChecklistStateService checklist expiry", () => {
         prepStartTimeIso: "2026-05-12T18:00:00.000Z",
         opponentTag: "#OPP1",
         matchType: "FWA",
-        inferredMatchType: false,
+        inferredMatchType,
         outcome: null,
       }),
       liveWar: makeLiveWarSnapshot({ startTimeIso: startTime, opponentTag: "#OPP1", warId: 1001 }),

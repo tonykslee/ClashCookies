@@ -27,6 +27,12 @@ const store = vi.hoisted(() => {
       findMany: async ({ where }: any = {}) => rows.filter((row) => matches(row, where)).map(clone),
       findFirst: async ({ where }: any = {}) => clone(rows.find((row) => matches(row, where))) ?? null,
       findUnique: async ({ where }: any) => clone(rows.find((row) => matches(row, where))) ?? null,
+      upsert: async ({ where, create, update }: any) => {
+        const row = rows.find((candidate) => matches(candidate, where));
+        if (row) Object.assign(row, structuredClone(update));
+        else rows.push({ id: `row-${rows.length}`, createdAt: new Date(), ...structuredClone(create) });
+        return clone(row ?? rows.at(-1));
+      },
       update: async ({ where, data }: any) => {
         const row = rows.find((candidate) => matches(candidate, where));
         Object.assign(row, structuredClone(data));
@@ -44,17 +50,23 @@ const world = vi.hoisted(() => ({
   currentWar: null as any,
   liveWar: null as any,
   syncRows: [] as any[],
+  otherClanWar: null as any,
+  unreconciled: new Set<string>(),
 }));
 
 vi.mock("../src/prisma", () => ({
   prisma: {
     trackedMessage: store.trackedMessage,
     trackedClan: {
-      findMany: async () => [{ tag: "#PYPY", name: "Alpha", shortName: "A", clanBadge: null }],
+      findMany: async () => [
+        { tag: "#PYPY", name: "Alpha", shortName: "A", clanBadge: null },
+        ...(world.otherClanWar ? [{ tag: "#LYLY", name: "Beta", shortName: "B", clanBadge: null }] : []),
+      ],
     },
     currentWar: {
-      findMany: async () => (world.currentWar ? [world.currentWar] : []),
-      findUnique: async () => world.currentWar,
+      findMany: async () => [world.currentWar, world.otherClanWar].filter(Boolean),
+      findUnique: async ({ where }: any = {}) =>
+        where?.clanTag_guildId?.clanTag === "#LYLY" ? world.otherClanWar : world.currentWar,
       upsert: async () => world.currentWar,
       createMany: async () => ({ count: 0 }),
       updateMany: async () => ({ count: 0 }),
@@ -83,7 +95,12 @@ vi.mock("../src/services/PollingModeService", () => ({
   resolveRuntimeEnvironment: () => "test",
 }));
 vi.mock("../src/services/WarStartupReconciliationGate", () => ({
-  warStartupReconciliationGate: { capture: () => ({ isGuildWarReconciled: () => true }) },
+  warStartupReconciliationGate: {
+    capture: () => ({
+      isGuildWarReconciled: () => world.unreconciled.size === 0,
+      isWarReconciled: (clanTag: string) => !world.unreconciled.has(clanTag.replace("#", "")),
+    }),
+  },
 }));
 vi.mock("../src/services/fwa/matchChecklistAutoPostService", () => ({
   fwaMatchChecklistAutoPostService: {
@@ -95,6 +112,7 @@ vi.mock("../src/services/fwa/matchChecklistAutoPostService", () => ({
 import { FwaMatchChecklistAutoPostSchedulerService } from "../src/services/fwa/matchChecklistAutoPostSchedulerService";
 import { buildFwaMatchChecklistRenderStateForGuild } from "../src/services/FwaMatchChecklistStateService";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
+import { publishFwaMatchChecklistMessageToChannel } from "../src/services/FwaMatchChecklistService";
 import { CoCService } from "../src/services/CoCService";
 
 const HOUR = 60 * 60 * 1000;
@@ -105,7 +123,7 @@ const base = Date.parse("2026-05-01T12:00:00.000Z");
 
 const cocTime = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, "");
 
-const message = { id: "", reactions: { cache: { values: () => [][Symbol.iterator]() } }, edit: vi.fn() };
+const message = { id: "", react: vi.fn(), reactions: { cache: { values: () => [][Symbol.iterator]() } }, edit: vi.fn() };
 const client = {
   channels: { fetch: async () => ({ messages: { fetch: async () => message } }) },
 } as any;
@@ -209,6 +227,8 @@ describe("checklist reconciliation across consecutive syncs", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     store.rows.length = 0;
+    world.otherClanWar = null;
+    world.unreconciled.clear();
   });
   afterEach(() => vi.useRealTimers());
 
@@ -272,5 +292,82 @@ describe("checklist reconciliation across consecutive syncs", () => {
     observe(0, confirmed);
     await cycleAfterRestart(0, syncAt + 2 * HOUR);
     expect(row(0)).toMatchObject({ outcome: "WIN", matchStateInferred: false });
+  });
+
+  /** Publishes both posts the way the scheduler does, one and two minutes after the sync. */
+  async function publishBoth(index: number) {
+    const syncAt = publish(index);
+    store.rows.splice(store.rows.findIndex((entry) => entry.messageId === `mail-${index}`), 1);
+    for (const [viewType, id, offset] of [["Mail", "mail", 1], ["Bases", "bases", 2]] as const) {
+      const nowMs = syncAt + offset * MINUTE;
+      vi.setSystemTime(nowMs);
+      const state = await buildFwaMatchChecklistRenderStateForGuild({
+        cocService: new CoCService(),
+        guildId: "guild-1",
+        client,
+        viewType,
+        syncMessageId: `sync-${index}`,
+        fallbackExpiresAt: new Date(syncAt + 48 * HOUR),
+        nowMs,
+      });
+      await publishFwaMatchChecklistMessageToChannel({
+        viewType,
+        channel: { send: async () => ({ ...message, id: `${id}-${index}` }) },
+        guildId: "guild-1",
+        channelId: "checklist-channel",
+        rows: state.rows,
+        clanTag: null,
+        scopeKey: state.scopeKey,
+        checkedClanTags: state.checkedClanTags,
+        createdByUserId: "system",
+        referenceId: `sync-${index}`,
+        expiresAt: state.expiresAt,
+      });
+    }
+    return syncAt;
+  }
+
+  const published = (id: string) => store.rows.find((entry) => entry.messageId === id);
+
+  it("claims both published posts while the previous war is still ending", async () => {
+    // The previous war ends ten minutes after the sync: before the first 15-minute refresh.
+    const previous = war(0, confirmed);
+    const syncAt = base + SYNC_SPACING;
+    previous.currentWar.state = "inWar";
+    previous.currentWar.endTime = new Date(syncAt + 10 * MINUTE);
+    previous.currentWar.startTime = new Date(syncAt - 24 * HOUR + 10 * MINUTE);
+    previous.currentWar.prepStartTime = new Date(syncAt - 47 * HOUR + 10 * MINUTE);
+    previous.liveWar.state = "inWar";
+    previous.liveWar.startTime = cocTime(previous.currentWar.startTime.getTime());
+    Object.assign(world, previous, { syncRows: [] });
+    await publishBoth(1);
+
+    observe(1, confirmed);
+    await cycleAfterRestart(1, syncAt + 30 * MINUTE);
+    expect(published("mail-1").metadata.autoRefreshLastAttemptAtIso).toBeTruthy();
+    expect(published("bases-1").metadata.autoRefreshLastAttemptAtIso).toBeTruthy();
+    expect(published("mail-1").metadata.rows[0]).toMatchObject({ warId: "9001", outcome: "WIN" });
+  });
+
+  it("claims both posts while another clan is not reconciled, holding only its row", async () => {
+    observe(0, unresolved);
+    world.otherClanWar = { ...war(0, unresolved).currentWar, clanTag: "#LYLY", clanName: "Beta" };
+    const syncAt = await publishBoth(0);
+    const heldRow = published("mail-0").metadata.rows.find((entry: any) => entry.clanTag === "#LYLY");
+    expect(heldRow).toMatchObject({ warId: 9000, matchType: "UNKNOWN" });
+
+    // Beta's live war can never be read after a restart, so the guild as a whole stays unreconciled.
+    world.unreconciled.add("LYLY");
+    observe(0, confirmed);
+    world.otherClanWar = { ...world.otherClanWar, matchType: "FWA", inferredMatchType: false, outcome: "LOSE" };
+    await cycleAfterRestart(0, syncAt + 30 * MINUTE);
+
+    for (const id of ["mail-0", "bases-0"]) {
+      expect(published(id).metadata.autoRefreshLastAttemptAtIso).toBeTruthy();
+      expect(published(id).metadata.autoRefreshCompletedAtIso ?? null).toBeNull();
+    }
+    const rows = published("mail-0").metadata.rows;
+    expect(rows.find((entry: any) => entry.clanTag === "#PYPY")).toMatchObject({ outcome: "WIN" });
+    expect(rows.find((entry: any) => entry.clanTag === "#LYLY")).toMatchObject({ ...heldRow, warId: "9000" });
   });
 });

@@ -6,9 +6,15 @@ import {
 import { classifyOpponentInfo } from "./fwa-feeds/FwaClanMatchStatsCurrentSyncService";
 
 const HOUR_MS = 60 * 60 * 1000;
-/** A war day is exactly 24h; the tolerance absorbs source rounding. */
+const DAY_MS = 24 * HOUR_MS;
+/** A war day is exactly 24h; the tolerance absorbs small source differences. */
 const WAR_DAY_MS = 24 * HOUR_MS;
 const SAME_WAR_TOLERANCE_MS = HOUR_MS;
+/**
+ * FWAStats dates many war-log rows to the day only. The date is read as the truncated end date;
+ * a page read this close before it is still not trusted as pre-war, in case it was rounded up.
+ */
+const DATED_ROW_SAFETY_MS = 12 * HOUR_MS;
 
 /** A balance read while its matchup was still being fought, so before that war's result. */
 export type LedgerAnchor = {
@@ -44,7 +50,14 @@ export type LedgerResult =
   | { ok: true; balance: number; anchor: LedgerAnchor; appliedWars: number }
   | { ok: false; reason: string };
 
-type War = LedgerWarLogRow & { startMs: number };
+/** A logged war with the bounds its end time allows. */
+type War = LedgerWarLogRow & {
+  dated: boolean;
+  endMinMs: number;
+  endMaxMs: number;
+  /** A balance read before this is certainly from before the war's result. */
+  preResultBeforeMs: number;
+};
 
 const fail = (reason: string): LedgerResult => ({ ok: false, reason });
 
@@ -52,14 +65,36 @@ function near(left: number, right: number): boolean {
   return Math.abs(left - right) <= SAME_WAR_TOLERANCE_MS;
 }
 
+/** Purpose: keep the precision of a logged end time instead of treating a bare date as exact. */
+function toWar(row: LedgerWarLogRow): War {
+  const endMs = row.endTime.getTime();
+  const dated = endMs % DAY_MS === 0;
+  return {
+    ...row,
+    dated,
+    endMinMs: dated ? endMs : endMs - SAME_WAR_TOLERANCE_MS,
+    endMaxMs: dated ? endMs + DAY_MS : endMs + SAME_WAR_TOLERANCE_MS,
+    preResultBeforeMs: dated ? endMs - DATED_ROW_SAFETY_MS : endMs,
+  };
+}
+
+/** Purpose: whether a war that started at `startMs` can be this logged row. */
+function startedAt(war: War, startMs: number): boolean {
+  const endMs = startMs + WAR_DAY_MS;
+  return endMs >= war.endMinMs && endMs <= war.endMaxMs;
+}
+
 /** Purpose: collapse repeated observations of one war; disagreeing copies are contradictory. */
 function distinctWars(rows: LedgerWarLogRow[]): War[] | null {
   const wars: War[] = [];
-  const sorted = [...rows].sort((left, right) => left.endTime.getTime() - right.endTime.getTime());
-  for (const row of sorted) {
-    const war = { ...row, startMs: row.endTime.getTime() - WAR_DAY_MS };
+  const sorted = rows.map(toWar).sort((left, right) => left.endTime.getTime() - right.endTime.getTime());
+  for (const war of sorted) {
     const previous = wars[wars.length - 1];
-    if (!previous || !near(previous.startMs, war.startMs)) {
+    // One clan's wars end at least 47h apart, so rows whose possible end times overlap are one war.
+    const overlaps = previous && (previous.dated && war.dated
+      ? previous.endMinMs === war.endMinMs
+      : war.endMinMs <= previous.endMaxMs && previous.endMinMs <= war.endMaxMs);
+    if (!overlaps) {
       wars.push(war);
       continue;
     }
@@ -69,6 +104,8 @@ function distinctWars(rows: LedgerWarLogRow[]): War[] | null {
     ) {
       return null;
     }
+    // Keep the more precise copy.
+    if (previous.dated && !war.dated) wars[wars.length - 1] = war;
   }
   return wars;
 }
@@ -136,20 +173,28 @@ function warDelta(war: War, matchType: MatchType, balance: number): number | nul
 
 /** Purpose: the war-log type, overridden by this clan's own history where it exists. */
 function warMatchType(war: War, history: LedgerHistoryRow[]): MatchType {
-  const own = history.find(
+  const own = history.filter(
     (row) =>
       normalizeTag(row.opponentTag ?? "") === normalizeTag(war.opponentTag) &&
-      near(row.warStartTime.getTime(), war.startMs),
+      startedAt(war, row.warStartTime.getTime()),
   );
-  if (own?.matchType) return own.matchType;
+  const ownTypes = new Set(own.map((row) => row.matchType).filter(Boolean));
+  if (ownTypes.size > 1) return null;
+  if (ownTypes.size === 1) return [...ownTypes][0];
   const info = classifyOpponentInfo(war.opponentInfo);
   return info === "FWA" ? "FWA" : info === "BLACKLISTED" ? "BL" : null;
 }
 
-/** Purpose: whether a balance was read between a war's matchmaking and its end. */
-function observedDuringWar(anchor: LedgerAnchor, startMs: number): boolean {
+/** Purpose: whether a balance was read between a logged war's matchmaking and its end. */
+function observedDuringWar(anchor: LedgerAnchor, war: War): boolean {
   const observed = anchor.observedAt.getTime();
-  return observed >= startMs - WAR_DAY_MS && observed < startMs + WAR_DAY_MS;
+  // An exact start known from the anchor is better evidence than the row's end time.
+  if (anchor.warStartTime) {
+    const startMs = anchor.warStartTime.getTime();
+    return startedAt(war, startMs) &&
+      observed >= startMs - WAR_DAY_MS && observed < startMs + WAR_DAY_MS;
+  }
+  return observed >= war.endMinMs - 2 * WAR_DAY_MS && observed < war.preResultBeforeMs;
 }
 
 /**
@@ -172,19 +217,17 @@ export function reconstructFwaPoints(input: {
   const placed = input.anchors.flatMap((anchor) => {
     const opponentTag = normalizeTag(anchor.opponentTag);
     if (anchor.syncNumber === input.activeWar.syncNumber) {
+      const observed = anchor.observedAt.getTime();
       const current = opponentTag === activeOpponent &&
         (anchor.warStartTime === null || near(anchor.warStartTime.getTime(), activeStartMs)) &&
-        observedDuringWar(anchor, activeStartMs);
+        observed >= activeStartMs - WAR_DAY_MS && observed < activeStartMs + WAR_DAY_MS;
       return current ? [{ anchor, warIndex: wars.length }] : [];
     }
     if (anchor.syncNumber > input.activeWar.syncNumber) return [];
-    const warIndex = wars.findIndex(
-      (war) =>
-        normalizeTag(war.opponentTag) === opponentTag &&
-        (anchor.warStartTime === null || near(anchor.warStartTime.getTime(), war.startMs)) &&
-        observedDuringWar(anchor, war.startMs),
-    );
-    return warIndex < 0 ? [] : [{ anchor, warIndex }];
+    const matches = wars.flatMap((war, index) =>
+      normalizeTag(war.opponentTag) === opponentTag && observedDuringWar(anchor, war) ? [index] : []);
+    // A rematch that fits twice cannot say which war this balance preceded.
+    return matches.length === 1 ? [{ anchor, warIndex: matches[0] }] : [];
   });
   if (placed.length === 0) return fail("no_trustworthy_baseline");
 

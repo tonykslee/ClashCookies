@@ -30,6 +30,16 @@ const prismaMock = vi.hoisted(() => ({
     findUnique: vi.fn(),
     upsert: vi.fn(),
   },
+  fwaClanCatalog: {
+    findFirst: vi.fn(),
+    findMany: vi.fn(),
+  },
+  blacklistClan: {
+    findMany: vi.fn(),
+  },
+  fwaClanWarLogCurrent: {
+    findMany: vi.fn(),
+  },
 }));
 const originalPollingMode = process.env.POLLING_MODE;
 
@@ -57,6 +67,10 @@ beforeEach(() => {
   prismaMock.clanWarHistory.findFirst.mockResolvedValue(null);
   prismaMock.maintenanceWindowRuntimeState.findUnique.mockResolvedValue(null);
   prismaMock.maintenanceWindowRuntimeState.upsert.mockResolvedValue({});
+  prismaMock.fwaClanCatalog.findFirst.mockResolvedValue(null);
+  prismaMock.fwaClanCatalog.findMany.mockResolvedValue([]);
+  prismaMock.blacklistClan.findMany.mockResolvedValue([]);
+  prismaMock.fwaClanWarLogCurrent.findMany.mockResolvedValue([]);
 });
 
 const testGuildId = "guild-1";
@@ -2437,5 +2451,127 @@ describe("WarEventLogService startup reconciliation", () => {
     );
 
     expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(false);
+  });
+});
+
+describe("WarEventLogService classification while the points site lags", () => {
+  afterEach(() => warStartupReconciliationGate.reset());
+
+  const opponentTag = "#2PPPP";
+  const catalogRun = new Date("2026-03-20T00:00:00.000Z");
+
+  function catalog(rows: Array<[string, Date]>) {
+    prismaMock.fwaClanCatalog.findFirst.mockResolvedValue({ lastSeenAt: catalogRun });
+    prismaMock.fwaClanCatalog.findMany.mockResolvedValue(
+      rows.map(([clanTag, lastSeenAt]) => ({ clanTag, lastSeenAt })),
+    );
+  }
+  const bothRegistered = () => catalog([[testClanTag, catalogRun], [opponentTag, catalogRun]]);
+
+  async function poll(input: {
+    stored?: Partial<CurrentWarState>;
+    observedStart?: Date;
+    observedOpponent?: string;
+    fetchSnapshot?: (tag: string) => Promise<unknown>;
+  }) {
+    const currentWarStore = createCurrentWarStore({
+      opponentTag,
+      matchType: null,
+      inferredMatchType: true,
+      outcome: null,
+      fwaPoints: null,
+      opponentFwaPoints: null,
+      // An unclassified war has no sync number yet.
+      syncNumber: null,
+      syncNum: null,
+      ...input.stored,
+    });
+    prismaMock.$queryRaw.mockResolvedValueOnce([
+      makeSubscriptionRow({
+        ...currentWarStore.state,
+        pointsSyncNum: null,
+        pointsWarId: null,
+        pointsOpponentTag: null,
+        pointsWarStartTime: null,
+      }),
+    ]);
+    const service = makeService(
+      makeWarSnapshot({
+        state: "preparation",
+        startTime: input.observedStart ?? currentWarStore.state.startTime!,
+        opponentTag: input.observedOpponent ?? currentWarStore.state.opponentTag!,
+      }),
+      currentWarStore,
+    );
+    prismaMock.currentWar.findUnique.mockImplementation(async () => currentWarStore.snapshot());
+    (service as any).currentSyncs.getCurrentSyncForClan = vi.fn().mockResolvedValue(null);
+    if (input.fetchSnapshot) {
+      (service as any).pointsGate.evaluatePollerFetch = vi.fn().mockReturnValue({
+        allowed: true,
+        fetchReason: "post_war_reconciliation",
+      });
+      (service as any).points.fetchSnapshot = vi.fn(input.fetchSnapshot);
+    }
+    await (service as any).processSubscription(testGuildId, testClanTag, {
+      previousSync: 534,
+      activeSync: 534,
+      resolveActiveSyncNumber: makeResolveActiveSyncNumber(),
+    });
+    return currentWarStore.state;
+  }
+
+  it("infers FWA from registry membership when the points fetch is locked", async () => {
+    bothRegistered();
+    await expect(poll({})).resolves.toMatchObject({ matchType: "FWA", inferredMatchType: true, outcome: null });
+  });
+
+  it("still classifies and completes the poll when the points site is unreachable", async () => {
+    bothRegistered();
+    warStartupReconciliationGate.arm();
+    const state = await poll({ fetchSnapshot: () => Promise.reject(new Error("site down")) });
+    expect(state).toMatchObject({ matchType: "FWA", inferredMatchType: true, outcome: null });
+    expect(warStartupReconciliationGate.isWarReconciled(testClanTag, testGuildId)).toBe(true);
+  });
+
+  it("does not derive an outcome from a points page about another matchup", async () => {
+    const state = await poll({
+      fetchSnapshot: async (tag) => ({
+        balance: tag === testClanTag ? 9 : 3,
+        activeFwa: true,
+        notFound: false,
+        winnerBoxTags: ["#0LLL"],
+        winnerBoxText: "Marked as an FWA match",
+        fetchedAtMs: Date.now(),
+        effectiveSync: 533,
+      }),
+    });
+    expect(state).toMatchObject({ matchType: "FWA", inferredMatchType: true, outcome: null });
+  });
+
+  it("does not carry the previous war's outcome onto a new war", async () => {
+    bothRegistered();
+    const state = await poll({
+      stored: { matchType: "FWA", inferredMatchType: false, outcome: "WIN", fwaPoints: 9, opponentFwaPoints: 3 },
+      observedStart: newWarStartTime,
+      observedOpponent: "#2YYYY",
+      fetchSnapshot: () => Promise.reject(new Error("site down")),
+    });
+    expect(state).toMatchObject({ outcome: null, fwaPoints: null, opponentFwaPoints: null });
+  });
+
+  it.each([
+    ["the opponent is not registered", () => catalog([[testClanTag, catalogRun]])],
+    ["the opponent has dropped out of the registry", () =>
+      catalog([[testClanTag, catalogRun], [opponentTag, new Date("2026-02-01T00:00:00.000Z")]])],
+    ["our clan is not registered", () => catalog([[opponentTag, catalogRun]])],
+  ])("leaves the war unclassified when %s", async (_name, arrange) => {
+    arrange();
+    await expect(poll({})).resolves.toMatchObject({ matchType: null });
+  });
+
+  it("prefers blacklist evidence over registry membership", async () => {
+    bothRegistered();
+    prismaMock.blacklistClan.findMany.mockResolvedValue([{ clanTag: opponentTag, active: true }]);
+    await expect(poll({})).resolves.toMatchObject({ matchType: "BL", inferredMatchType: true });
   });
 });

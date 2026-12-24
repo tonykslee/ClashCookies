@@ -163,6 +163,80 @@ describe("stale points site: war-log reconstruction", () => {
   });
 });
 
+describe("war-log rows dated to the day, as FWAStats publishes them", () => {
+  /** Real shape: the war starts 05:45Z and its row says it ended at 00:00Z the next day. */
+  const active = new Date("2026-12-25T06:10:00.000Z");
+  const previous = new Date("2026-12-23T05:45:00.000Z");
+  const older = new Date("2026-12-21T06:20:00.000Z");
+  const day = (iso: string) => new Date(`${iso}T00:00:00.000Z`);
+  const dated = (syncsAgo: 1 | 2, overrides: Record<string, unknown> = {}) =>
+    war("#EXT", syncsAgo, { endTime: day(syncsAgo === 1 ? "2026-12-24" : "2026-12-22"), ...overrides });
+  const page = (syncsAgo: 1 | 2, balance: number, observedAt: Date) =>
+    baseline("#EXT", syncsAgo, balance, { observedAt });
+  const resolveDated = (database: PointsEstimateReadDb) =>
+    new PointsEstimateResolverService(database).resolveForClan({
+      guildId: "guild-1",
+      clanTag: "#EXT",
+      activeWar: { warStartTime: active, opponentTag: "#CLAN", syncNumber: ACTIVE_SYNC, matchType: "FWA" },
+    });
+  const duringOlder = new Date(older.getTime() + HOUR);
+  const meeting = (warStartTime: Date) => ({
+    clanTag: "#CLAN", opponentTag: "#EXT", warId: "1", warStartTime, syncNum: ACTIVE_SYNC - 1,
+    clanPoints: 5, opponentPoints: 10, needsValidation: true, lastKnownPoints: 5, lastKnownSyncNumber: ACTIVE_SYNC - 1,
+    syncFetchedAt: new Date(warStartTime.getTime() + HOUR),
+    lastSuccessfulPointsApiFetchAt: new Date(warStartTime.getTime() + HOUR),
+    isFwa: true, outcome: null, lastKnownMatchType: "FWA", lastKnownOutcome: null,
+  });
+
+  it("reconstructs through dated rows from a points page", async () => {
+    const database = db({ baselines: [page(2, 10, duringOlder)], wars: [dated(2), dated(1)] });
+    await expect(resolveDated(database)).resolves.toMatchObject({ balance: 8, projectionSafe: true });
+  });
+
+  it("matches an exact points-sync war start to its dated row", async () => {
+    const database = db({ points: [meeting(previous)], wars: [dated(1, { opponentTag: "#CLAN", result: "lose" })] });
+    await expect(resolveDated(database)).resolves.toMatchObject({ balance: 11, projectionSafe: true });
+  });
+
+  it("applies this clan's own history to a dated row", async () => {
+    const database = db({
+      baselines: [page(1, 10, new Date(previous.getTime() + HOUR))],
+      wars: [dated(1)],
+      histories: [{ clanTag: "#EXT", opponentTag: "#RVL1", warStartTime: previous, matchType: "MM" }],
+    });
+    await expect(resolveDated(database)).resolves.toMatchObject({ balance: 10, projectionSafe: true });
+  });
+
+  it("does not trust a page read when the dated war may already have ended", async () => {
+    const database = db({
+      baselines: [page(1, 10, new Date("2026-12-23T18:00:00.000Z"))],
+      wars: [dated(1)],
+    });
+    await expect(resolveDated(database)).resolves.toMatchObject({ projectionSafe: false });
+  });
+
+  it("refuses an exact war start on a different day from the dated row", async () => {
+    const database = db({
+      points: [meeting(new Date("2026-12-22T05:45:00.000Z"))],
+      wars: [dated(1, { opponentTag: "#CLAN", result: "lose" })],
+    });
+    await expect(resolveDated(database)).resolves.toMatchObject({ projectionSafe: false });
+  });
+
+  it("refuses two different wars dated the same day", async () => {
+    const database = db({
+      baselines: [page(2, 10, duringOlder)],
+      wars: [dated(2), dated(1), dated(1, { opponentTag: "#OTHER" })],
+    });
+    await expect(resolveDated(database)).resolves.toMatchObject({ projectionSafe: false });
+  });
+
+  it("does not cross a missing dated war", async () => {
+    const database = db({ baselines: [page(2, 10, duringOlder)], wars: [dated(2)] });
+    await expect(resolveDated(database)).resolves.toMatchObject({ projectionSafe: false });
+  });
+});
+
 describe("points page baseline retention", () => {
   const page = {
     clanTag: "#EXT",

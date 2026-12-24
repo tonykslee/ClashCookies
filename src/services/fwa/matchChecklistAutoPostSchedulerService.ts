@@ -357,7 +357,15 @@ export class FwaMatchChecklistAutoPostSchedulerService {
         !isValidFutureExpiry(target.expiresAt, params.nowMs)
       ) continue;
       const viewType = targetMetadata.kind === "bases_checklist" ? "Bases" : "Mail";
-      if (!params.startupFence.isGuildWarReconciled(guildId)) continue;
+      // Hold back only the rows whose war this process has not re-read yet. One unreadable clan
+      // must not stop every other row in the guild from refreshing.
+      const isHeld = (clanTag: string) => !params.startupFence.isWarReconciled(clanTag, guildId);
+      if (targetMetadata.rows.every((row) => isHeld(row.clanTag))) {
+        dozzleLog.debug(
+          `[fwa-checklist-auto-refresh] event=skipped guild=${guildId} sync_identity=${syncIdentity} view_type=${viewType.toLowerCase()} message_id=${target.messageId} reason=war_not_reconciled`,
+        );
+        continue;
+      }
 
         const claim = await trackedMessageService
           .claimFwaMatchChecklistAutoRefresh({
@@ -403,12 +411,27 @@ export class FwaMatchChecklistAutoPostSchedulerService {
           continue;
         }
 
-        const completion = assessFwaMatchChecklistCompletion({
+        const previousRows = new Map(claim.metadata.rows.map((row) => [row.clanTag, row]));
+        let heldRows = 0;
+        state = {
+          ...state,
+          rows: state.rows.flatMap((row) => {
+            if (!isHeld(row.clanTag)) return [row];
+            heldRows += 1;
+            const previous = previousRows.get(row.clanTag);
+            return previous ? [previous] : [];
+          }),
+        };
+
+        const assessed = assessFwaMatchChecklistCompletion({
           rows: state.rows,
           expectedTrackedClanTags: state.expectedTrackedClanTags,
           viewType,
           syncEpochMs: target.syncEpochSeconds * 1000,
         });
+        const completion = heldRows
+          ? { ...assessed, complete: false, reason: "war_not_reconciled" }
+          : assessed;
         const changed =
           !areFwaMatchChecklistRowsEqual(claim.metadata.rows, state.rows) ||
           (claim.metadata.scopeKey ?? null) !== state.scopeKey ||
