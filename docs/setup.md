@@ -124,7 +124,7 @@ Notes:
 ## FWA Stats Weight Health and Alerts
 - `/fwa weight-health` is the canonical read path for persisted `FwaClanCatalog.weightSubmitDate` populated by the active Clans.json feed owner.
 - Commands remain DB-backed and do not scrape or authenticate to FWAStats; mirror runtimes consume the mirrored catalog state.
-- `/fwa weight-alert` stores optional per-tracked-clan thresholds in `FwaWeightAlertConfig` and reuses `TrackedClan.leaderChannelId` / `TrackedClan.leadRoleId` for routing readiness. `FwaWeightAlertDelivery` stores one durable claim/outcome per clan and persisted `weightSubmitDate`; enabled policies are evaluated after fresh Clans.json syncs. No configuration row is created by deployment, and mirror/staging runtimes never send.
+- `/fwa weight-alert` stores optional per-tracked-clan thresholds in `FwaWeightAlertConfig`; `TrackedClan.leaderChannelId` owns the destination and `TrackedClan.repRoleId` is the only role ping target after send-time validation. The status response distinguishes a missing leader channel (delivery unavailable) from a missing rep role (delivery without a ping) and labels configured rep roles unverified until delivery. Missing or invalid rep roles send without a role ping, with no clan/lead fallback. `FwaWeightAlertDelivery` stores one durable claim/outcome per clan and persisted `weightSubmitDate`; enabled policies are evaluated after fresh Clans.json syncs. No configuration row is created by deployment, and mirror/staging runtimes never send.
 
 ## Google Sheets (OAuth)
 This project is currently set up to use OAuth refresh token auth.

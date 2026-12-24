@@ -19,6 +19,7 @@ describe("FwaWeightAlertConfigService", () => {
     name: "Alpha",
     leaderChannelId: "channel-1",
     leadRoleId: "role-1",
+    repRoleId: "rep-1",
   };
 
   beforeEach(() => {
@@ -35,7 +36,7 @@ describe("FwaWeightAlertConfigService", () => {
       config: null,
       routingReady: true,
       leaderChannelId: "channel-1",
-      leadRoleId: "role-1",
+      repRoleId: "rep-1",
     });
   });
 
