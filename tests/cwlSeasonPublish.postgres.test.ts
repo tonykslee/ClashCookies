@@ -669,6 +669,39 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     await expectPublishedOnce();
   });
 
+  it("unlists a new seed removed after publishing, and lists a retired clan entered again", async () => {
+    const { draftId } = await draft();
+    await set(draftId, { kind: "setNewSeeds", normal: NOVA, lazy: "" });
+    await set(draftId, { kind: "setDecision", clanTag: NOVA, decision: "SKIP" });
+    await set(draftId, { kind: "setDecision", clanTag: BRAVO, decision: "RETIRE" });
+    await publish({ draftId });
+    expect(await registry("2030-04")).toEqual([ALPHA, NOVA]);
+
+    await set(draftId, { kind: "setNewSeeds", normal: BRAVO, lazy: "" });
+    expect(await registry("2030-04")).toEqual([ALPHA]);
+    await set(draftId, { kind: "setSeedTarget", clanTag: BRAVO, target: "CH3" });
+    await publish({ draftId });
+
+    expect(await registry("2030-04")).toEqual([ALPHA, BRAVO]);
+  });
+
+  it("imports members on a retry in the CWL month when the roster was created before it", async () => {
+    const { rosterService } = await import("../src/services/RosterService");
+    const imports = vi.spyOn(rosterService, "importRosterMembers").mockResolvedValue({ importedCount: 0, skippedCount: 0 } as any);
+    const { draftId } = await draft();
+    await set(draftId, { kind: "setRules", scope: { kind: "clan", clanTag: ALPHA }, rules: { importMembers: true } });
+    discord.faults.send = () => "reject";
+    await publish({ draftId });
+    expect(imports).not.toHaveBeenCalled();
+    discord.faults.send = null;
+    clock = new Date("2030-04-01T00:00:00Z");
+
+    expect((await publish({ draftId })).complete).toBe(true);
+
+    expect(imports).toHaveBeenCalledTimes(1);
+    imports.mockRestore();
+  });
+
   it("does not turn a published preset role into a clan's own role next season", async () => {
     const { draftId } = await draft();
     const preset = (rosterRoleId: string) => ({
@@ -678,6 +711,8 @@ describe.skipIf(!databaseUrl)("CWL season publishing on PostgreSQL", () => {
     });
     await set(draftId, preset("700000000000000001"));
     await publish({ draftId });
+    const reopened = await (await service()).open({ guildId: GUILD, userId: ADMIN, season: "2030-04" });
+    expect(reopened.clans.find((clan) => clan.tag === ALPHA)!.clanRoles?.rosterRoleId).toBeUndefined();
     await set(draftId, preset("700000000000000002"));
     clock = new Date("2030-04-10T00:00:00Z");
 

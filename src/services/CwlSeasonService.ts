@@ -316,6 +316,10 @@ export class CwlSeasonService {
           await tx.cwlSeasonDraftClan.update({ where: { id: row.id }, data: { isNewSeed: false, seedTarget: null } });
         } else {
           await tx.cwlSeasonDraftClan.delete({ where: { id: row.id } });
+          // Publishing wrote this row and can no longer reach it once the draft row is gone.
+          if (readProgress(row.publishProgress).registered) {
+            await tx.cwlTrackedClan.deleteMany({ where: { season: draft.season, tag: row.clanTag } });
+          }
         }
       }
       for (const [clanTag, clanType] of wanted) {
@@ -335,7 +339,8 @@ export class CwlSeasonService {
         await tx.cwlSeasonDraftClan.upsert({
           where: { draftId_clanTag: { draftId: draft.id, clanTag } },
           create: { draftId: draft.id, clanTag, ...data },
-          update: data,
+          // Not published yet, so the clan list is written again on the next publish.
+          update: { ...data, publishProgress: Prisma.DbNull },
         });
       }
       await assertNoNewConflicts(tx, draft.id, before);
@@ -548,12 +553,15 @@ async function inheritClanRoles(draft: DraftWithClans): Promise<void> {
       clanTag: { in: missing.map((row) => row.clanTag) },
     },
     orderBy: [{ createdAt: "desc" }, { id: "asc" }],
-    select: { clanTag: true, createdAt: true, rosterRoleId: true, requiredSignupRoleId: true },
+    select: { clanTag: true, createdAt: true, rosterRoleId: true, requiredSignupRoleId: true, seasonPublishKey: true },
   });
+  // Rosters this season published carry its own roles, so reopening it must not read them back.
+  const ownKeys = new Set(draft.clans.map((row) => publishKey(draft.guildId, draft.season, row.clanTag)));
+  const earlierRosters = rosters.filter((entry) => !ownKeys.has(entry.seasonPublishKey ?? ""));
   for (const row of missing) {
     const earlierRow = earlier?.clans.find((entry) => entry.clanTag === row.clanTag);
     const clanRoles: ClanRoles = { ...(earlierRow?.clanRoles as ClanRoles | null) };
-    const roster = rosters.find((entry) => entry.clanTag === row.clanTag);
+    const roster = earlierRosters.find((entry) => entry.clanTag === row.clanTag);
     if (roster && (!earlierRow?.clanRoles || roster.createdAt > earlier!.createdAt)) {
       // A role the earlier draft already gave, by preset or choice, is not newly the clan's own. What publishing
       // recorded counts first, as the preset may have changed since.

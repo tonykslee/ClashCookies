@@ -430,8 +430,6 @@ function renderPreview(preview: SeasonPreview, requestedPage: number) {
 
   const embed = new EmbedBuilder()
     .setTitle(`CWL season ${preview.season} · preview`)
-    // Leaves room for the fields within Discord's limit on a whole embed.
-    .setDescription(`${(lines.join("\n\n") || "No rosters are planned.").slice(0, 2500)}${closes}`)
     .setFooter({ text: `Page ${page + 1}/${pages} · ${preview.rosters.length} roster(s)` });
   const publication = publicationSummary(preview);
   if (page === 0) {
@@ -453,6 +451,14 @@ function renderPreview(preview: SeasonPreview, requestedPage: number) {
       embed.addFields({ name: "Check", value: preview.warnings.join("\n").slice(0, 1024) });
     }
   }
+  // Discord rejects an embed whose text exceeds 6,000 characters in total, so the roster list takes what is left.
+  const data = embed.data;
+  const used =
+    (data.title?.length ?? 0) +
+    (data.footer?.text.length ?? 0) +
+    (data.fields ?? []).reduce((sum, field) => sum + field.name.length + field.value.length, 0);
+  const room = Math.max(1, Math.min(2500, 6000 - used - closes.length));
+  embed.setDescription(`${(lines.join("\n\n") || "No rosters are planned.").slice(0, room)}${closes}`);
   return {
     embeds: [embed],
     components: [

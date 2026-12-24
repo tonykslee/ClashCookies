@@ -339,7 +339,7 @@ async function ensureRoster(
   }
   const row = await prisma.cwlSeasonDraftClan.findUniqueOrThrow({ where: { id: rowId } });
   const progress = readProgress(row.publishProgress);
-  if (!imported && !progress.imported && canImport(plan.draft, now)) {
+  if (roster.settings.importMembers && !imported && !progress.imported && canImport(plan.draft, now)) {
     await rosterService.importRosterMembers({ rosterId: found.id });
   }
   const roles =
@@ -348,7 +348,9 @@ async function ensureRoster(
       where: { id: found.id },
       select: { rosterRoleId: true, requiredSignupRoleId: true },
     }));
-  await saveProgress(prisma, rowId, { imported: true, roles }, found.id);
+  // An import skipped because the month had not started stays owed to a later retry.
+  const imports = !roster.settings.importMembers || canImport(plan.draft, now);
+  await saveProgress(prisma, rowId, { imported: imports, roles }, found.id);
   return found.id;
 }
 
@@ -415,7 +417,7 @@ async function resolveChannel(
 }
 
 const POST_PROBLEMS: Partial<Record<RosterPublishResult["outcome"], string>> = {
-  history_unavailable: "Discord history could not be checked, so nothing was sent. Publish again later.",
+  history_unavailable: "Discord history could not be checked, so nothing was sent. Publish again, or check the channel and use /roster post.",
   failed: "Discord refused the signup message. Publish again.",
 };
 
