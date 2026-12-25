@@ -338,6 +338,39 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     expect(await admin.weightLabRewardLink.findUnique({ where: { receiptId }, select: { admittedClaim: true } })).toEqual({ admittedClaim: null });
   });
 
+  it("closes duplicate-evidence claims without a current observation or a repeated retry", async () => {
+    const playerTag = nextTag();
+    await verifiedPlayer(playerTag);
+    const earlierAt = new Date(Date.now() - 10 * 60_000);
+    const evidenceId = "evidence-duplicate-claim-001";
+    const prior = await submit({
+      playerTag, weight: 8500, at: earlierAt, capture: new Date(earlierAt.getTime() - 5_000),
+      receiptId: "receipt-duplicate-source-001", evidenceId,
+    });
+    expect(prior.outcome).toBe("GRANTED");
+    const receiptId = "receipt-duplicate-target-001";
+    const at = new Date();
+    const receipt: WeightLabStaffAcceptedReceipt = {
+      receiptId, evidenceId, captureMethod: "friendlyChallenge", playerTag,
+      capturedAt: new Date(at.getTime() - 5_000).toISOString(), submittedAt: at.toISOString(), staffAcceptedAt: at.toISOString(),
+      measuredWeight: 8500, researchConsent: true, rewardLinkConsent: true, evidenceStatus: "STAFF_ACCEPTED", correctionOfReceiptId: null,
+    };
+    const active = service({ at, admission: { admitForReward: async () => signedAdmissionFor(receipt) } });
+    const nonce = await active.issueNonce(OWNER);
+    expect(await active.confirmReceiptLink({
+      discordUserId: OWNER, receiptId, evidenceId, playerTag, nonce: nonce.nonce,
+    })).toBe("LINKED");
+
+    const processed = await active.processPendingClaims();
+    expect(processed).toMatchObject({ checked: 1, granted: 0, pending: 0, unavailable: 0 });
+    expect(await admin.duskLedgerEntry.count()).toBe(1);
+    expect(await admin.weightLabRewardObservation.count({ where: { receiptId } })).toBe(0);
+    expect(await admin.weightLabRewardLink.findUnique({ where: { receiptId }, select: { claimClosedAt: true, admittedClaim: true } })).toMatchObject({
+      claimClosedAt: expect.any(Date), admittedClaim: null,
+    });
+    expect(await active.processPendingClaims()).toMatchObject({ checked: 0, granted: 0, pending: 0, unavailable: 0 });
+  });
+
   it("closes unbound claims and advances past a full stale first batch", async () => {
     const playerTag = nextTag();
     await verifiedPlayer(playerTag);

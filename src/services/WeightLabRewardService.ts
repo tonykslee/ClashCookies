@@ -377,7 +377,7 @@ export class WeightLabRewardService {
             counts.granted += 1;
             if (onGranted) await onGranted(binding.discordUserId).catch(() => undefined);
           }
-          if (result.outcome === "REFUSED" || result.outcome === "DISABLED") {
+          if (result.outcome === "REFUSED" || result.outcome === "DISABLED" || result.outcome === "DUPLICATE") {
             await this.closePendingClaim(link.receiptId, this.now());
           }
         } catch {
