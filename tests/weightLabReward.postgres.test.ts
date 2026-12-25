@@ -725,7 +725,7 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     expect(await admin.duskLedgerEntry.count()).toBe(0);
   });
 
-  it("issues the single-use code through the actual Discord command with a private reply", async () => {
+  it("refuses missing required site-flow inputs privately without issuing a nonce", async () => {
     const variables = ["DUSK_WEIGHT_LAB_REWARD_ENABLED", "DUSK_WEIGHT_LAB_REWARD_GUILD_ID", "DUSK_WEIGHT_LAB_INTERNAL_SECRET", "DUSK_WEIGHT_LAB_PLAYER_REF_SECRET", "DUSK_EARNING_GUILDS", "GUILD_ID", "POLLING_MODE", "POLLING_ENV"] as const;
     const previous = new Map(variables.map((key) => [key, process.env[key]]));
     Object.assign(process.env, { ...env, POLLING_MODE: "active", POLLING_ENV: "prod" });
@@ -746,7 +746,7 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     }
     expect(replies).toHaveLength(1);
     expect(replies[0]?.ephemeral).toBe(true);
-    expect(replies[0]?.content).toContain("One-time private link code");
-    expect(await admin.weightLabRewardNonce.count()).toBe(1);
+    expect(replies[0]?.content).toContain("Provide receipt-id, evidence-id, and player-tag together.");
+    expect(await admin.weightLabRewardNonce.count()).toBe(0);
   });
 });
