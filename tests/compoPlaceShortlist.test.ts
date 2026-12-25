@@ -46,7 +46,7 @@ describe("the placement shortlist", () => {
     expect(fields[0]?.value).toContain("Vacant** · 1 open · compo +1");
   });
 
-  it("uses composition evidence for replacement recommendations and reports blacklist target as unavailable", () => {
+  it("uses composition evidence for replacement recommendations and keeps blacklist types informational", () => {
     const member: CompoReplacementCandidate = {
       clanTag: "Full", clanName: "Full", playerTag: "#P1", playerName: "Player One", resolvedWeight: 145000,
       resolvedBucket: "TH15", discordUserId: null, discordMention: null, inactiveLabel: null, lastSeenDays: null,
@@ -63,10 +63,62 @@ describe("the placement shortlist", () => {
     });
     expect(composition[0]?.value).toContain("compo -2");
     expect(composition[0]?.value).toContain("Player One");
-    expect(buildCompoPlacePreferenceFields({
+    const blacklist = buildCompoPlacePreferenceFields({
       view: "blacklist", clans: [clan], candidates: [member], incomingBucket: "TH15",
-      allowNames: true, labels: new Map(),
-    })[0]?.value).toContain("descriptive");
+      allowNames: true, labels: new Map(), blacklistProfiles: [],
+    });
+    expect(blacklist[4]?.value).toContain("types do not change placement ranking");
+    expect(JSON.stringify(blacklist)).not.toContain("Player One");
+    expect(JSON.stringify(blacklist)).not.toContain("#P1");
+  });
+
+  it("groups every clan by factual A/B/C or unconfigured profile and shows fit, vacancies and recruiting status", () => {
+    const fields = buildCompoPlacePreferenceFields({
+      view: "blacklist",
+      clans: [
+        vacancy("Type A", 3),
+        { ...vacancy("Type B", 3), basis: "conditional", availability: null, vacancyCount: null },
+        vacancy("Type C", 4),
+        vacancy("No profile", 3),
+        { ...vacancy("Ineligible", 3), verdict: "unknown", reason: "reference_unavailable" },
+      ],
+      candidates: [], incomingBucket: "TH15", allowNames: true, labels: new Map(),
+      blacklistProfiles: [
+        { clanTag: "Type A", blacklistType: "A", acceptingRecruits: true },
+        { clanTag: "Type B", blacklistType: "B", acceptingRecruits: false },
+        { clanTag: "Type C", blacklistType: "C", acceptingRecruits: null },
+        { clanTag: "Ineligible", blacklistType: null, acceptingRecruits: null },
+      ],
+      blacklistTypeText: {
+        A: "Swap to war base and attack seriously",
+        B: "Help when available, but don't sweat it",
+        C: "Prefer a relaxed experience",
+      },
+    });
+    expect(fields.map(({ name }) => name)).toEqual([
+      "Type A — Swap to war base and attack seriously",
+      "Type B — Help when available, but don't sweat it",
+      "Type C — Prefer a relaxed experience",
+      "Type not configured", "About this view",
+    ]);
+    expect(fields[0]?.value).toContain("Type A** · composition fits · 1 vacancy · accepting recruits");
+    expect(fields[1]?.value).toContain("Type B** · composition fits (conditional) · vacancies unknown · not accepting recruits");
+    expect(fields[2]?.value).toContain("Type C** · composition fits · 1 vacancy · recruiting not configured");
+    expect(fields[3]?.value).toContain("No profile** · composition fits · 1 vacancy · recruiting not configured");
+    expect(fields[3]?.value).toContain("Ineligible** · composition unknown · 1 vacancy");
+    expect(fields[4]?.value).toContain("do not change placement ranking");
+  });
+
+  it("marks profile data unavailable without claiming that unknown clans are unconfigured", () => {
+    const fields = buildCompoPlacePreferenceFields({
+      view: "blacklist", clans: [vacancy("Private Clan", 2)], candidates: [],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(), blacklistProfiles: null,
+    });
+
+    expect(fields[0]?.name).toBe("Profile data unavailable");
+    expect(fields[0]?.value).toContain("both are unknown");
+    expect(fields[1]?.value).toContain("**Private Clan** · composition fits · 1 vacancy");
+    expect(fields[1]?.value).not.toContain("not configured");
   });
 
   it("keeps equivalent composition replacements and ranks deficit vacancies with useful activity evidence", () => {

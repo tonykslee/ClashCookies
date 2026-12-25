@@ -63,7 +63,7 @@ import {
   normalizeAttackSections,
   parseRaidSeasonTimeMs,
   RAID_DASHBOARD_HISTORY_LIMIT,
-  resolveRaidDashboardOffensiveMedals,
+  resolveRaidDashboardOffensiveMedalsPerAttack,
   resolveRaidDashboardDefensiveMedals,
   selectLatestRaidDashboardSeason,
   selectRaidDashboardSeasonByStartTime,
@@ -1152,7 +1152,7 @@ describe("RaidDashboardService", () => {
     expect(overview).toContain("Est. Offense ~1452 | Defense 123 | Total ~1575");
   });
 
-  it("uses finalized offensiveReward as the authoritative historical medal value", async () => {
+  it("uses finalized offensiveReward as a per-attack rate and projects six attacks", async () => {
     prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
       {
         clanTag: "2QG2C08UP",
@@ -1184,7 +1184,7 @@ describe("RaidDashboardService", () => {
         },
       ],
       defenseLog: [],
-      offensiveReward: 1620,
+      offensiveReward: 269,
       defensiveReward: 340,
     };
     const cocService = {
@@ -1199,13 +1199,130 @@ describe("RaidDashboardService", () => {
     const overview = buildRaidDashboardOverviewDescription(rows);
     const drilldown = buildRaidDashboardSingleClanDescription(rows[0]!);
 
-    expect(rows[0]?.raidMedalEstimate?.offensiveMedalsForSixAttacks).toBe(1620);
+    expect(rows[0]?.raidMedalEstimate?.offensiveMedalsPerAttack).toBe(269);
+    expect(rows[0]?.raidMedalEstimate?.offensiveMedalsForSixAttacks).toBe(1614);
     expect(rows[0]?.raidMedalEstimate?.defensiveMedals).toBe(340);
-    expect(rows[0]?.raidMedalEstimate?.totalEstimatedMedals).toBe(1960);
+    expect(rows[0]?.raidMedalEstimate?.totalEstimatedMedals).toBe(1954);
     expect(rows[0]?.raidMedalEstimate?.source).toBe("finalized");
-    expect(overview).toContain("- 🏅 Offense 1620 | Defense 340 | Total 1960");
-    expect(drilldown).toContain("Medals: Offense 1620 | Defense 340 | Total 1960");
+    expect(overview).toContain("- 🏅 Offense 1614 | Defense 340 | Total 1954");
+    expect(drilldown).toContain("Medals: Offense 1614 | Defense 340 | Total 1954");
     expect(drilldown).not.toMatch(/raw|capped|→|~/);
+  });
+
+  it("converts finalized per-attack rewards to six attacks, matching and capping the active estimate", async () => {
+    const trackedClan = {
+      clanTag: "SYNTHETIC-CLAN",
+      name: "Synthetic Raid",
+      upgrades: null,
+      joinType: "open",
+      createdAt: new Date("2026-05-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+    };
+    const raidLog = [
+      {
+        attackCount: 2,
+        districtCount: 9,
+        districtsDestroyed: 1,
+        districts: [
+          {
+            name: "Synthetic District",
+            districtHallLevel: 4,
+            attackCount: 2,
+            destructionPercent: 100,
+            stars: 3,
+          },
+        ],
+      },
+    ];
+    const activeSeason = {
+      state: "ongoing",
+      startTime: "2026-05-08T00:00:00.000Z",
+      endTime: "2026-05-11T00:00:00.000Z",
+      members: [{ attacks: 2 }],
+      attackLog: raidLog,
+      defenseLog: [],
+      defensiveReward: 73,
+    };
+    const finalizedSeason = {
+      ...activeSeason,
+      state: "ended",
+      offensiveReward: 203,
+    };
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [activeSeason]),
+      getClan: vi.fn(),
+    };
+
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([trackedClan]);
+    const activeRows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    cocService.getClanCapitalRaidSeasons.mockResolvedValueOnce([finalizedSeason]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([trackedClan]);
+    const finalizedRows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+
+    expect(activeRows[0]?.raidMedalEstimate?.offensiveMedalsPerAttack).toBe(203);
+    expect(activeRows[0]?.raidMedalEstimate?.offensiveMedalsForSixAttacks).toBe(1218);
+    expect(finalizedRows[0]?.raidMedalEstimate?.offensiveMedalsPerAttack).toBe(203);
+    expect(finalizedRows[0]?.raidMedalEstimate?.offensiveMedalsForSixAttacks).toBe(1218);
+    expect(finalizedRows[0]?.raidMedalEstimate?.defensiveMedals).toBe(73);
+    expect(buildRaidDashboardOverviewDescription(finalizedRows)).toContain(
+      "Offense 1218 | Defense 73 | Total 1291",
+    );
+    expect(buildRaidDashboardSingleClanDescription(finalizedRows[0]!)).toContain(
+      "Medals: Offense 1218 | Defense 73 | Total 1291",
+    );
+    cocService.getClanCapitalRaidSeasons.mockResolvedValueOnce([
+      { ...finalizedSeason, offensiveReward: 271 },
+    ]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([trackedClan]);
+    const cappedRows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    expect(cappedRows[0]?.raidMedalEstimate?.offensiveMedalsPerAttack).toBe(270);
+    expect(cappedRows[0]?.raidMedalEstimate?.offensiveMedalsForSixAttacks).toBe(1620);
+    cocService.getClanCapitalRaidSeasons.mockResolvedValueOnce([
+      { ...finalizedSeason, offensiveReward: 0 },
+    ]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([trackedClan]);
+    const zeroRows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    expect(zeroRows[0]?.raidMedalEstimate?.offensiveMedalsPerAttack).toBe(0);
+    expect(zeroRows[0]?.raidMedalEstimate?.offensiveMedalsForSixAttacks).toBe(0);
+    expect(buildRaidDashboardOverviewDescription(zeroRows)).toContain(
+      "Offense 0 | Defense 73 | Total 73",
+    );
+    cocService.getClanCapitalRaidSeasons.mockResolvedValueOnce([
+      {
+        ...finalizedSeason,
+        offensiveReward: undefined,
+        attackLog: [
+          {
+            attackCount: 2,
+            districtCount: 9,
+            districtsDestroyed: 1,
+            districts: [{ name: "Synthetic District", destructionPercent: 100, stars: 3 }],
+          },
+        ],
+      },
+    ]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([trackedClan]);
+    const partialRows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    expect(partialRows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveMedalsForSixAttacks: null,
+      defensiveMedals: 73,
+      confidence: "insufficient_evidence",
+    });
+    expect(buildRaidDashboardOverviewDescription(partialRows)).toContain(
+      "Est. Offense — (district data unavailable) | Defense 73",
+    );
+    cocService.getClanCapitalRaidSeasons.mockResolvedValueOnce([
+      {
+        ...finalizedSeason,
+        members: [{ attacks: 0 }],
+        attackLog: [],
+        offensiveReward: 203,
+      },
+    ]);
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([trackedClan]);
+    const noAttackRows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    expect(noAttackRows[0]?.attacksCompleted).toBe(0);
+    expect(noAttackRows[0]?.raidMedalEstimate).toBeNull();
   });
 
   it.each([
@@ -1542,12 +1659,12 @@ describe("RaidDashboardService", () => {
 
   it("keeps finalized zero authoritative and reports missing finalized offense as unavailable", async () => {
     expect(
-      resolveRaidDashboardOffensiveMedals({ state: "ended", offensiveReward: 0 } as any),
+      resolveRaidDashboardOffensiveMedalsPerAttack({ state: "ended", offensiveReward: 0 } as any),
     ).toBe(0);
     expect(
-      resolveRaidDashboardOffensiveMedals({ state: "ongoing", offensiveReward: 0 } as any),
+      resolveRaidDashboardOffensiveMedalsPerAttack({ state: "ongoing", offensiveReward: 0 } as any),
     ).toBeNull();
-    expect(resolveRaidDashboardOffensiveMedals({ state: "ended" } as any)).toBeNull();
+    expect(resolveRaidDashboardOffensiveMedalsPerAttack({ state: "ended" } as any)).toBeNull();
   });
 
   it("uses finalized season rewards even for historical seasons", () => {
