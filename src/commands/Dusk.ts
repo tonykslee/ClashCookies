@@ -614,7 +614,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
           await component.followUp({ content: "Select 2 to 12 clans tracked in this guild. No setting was changed.", ephemeral: true });
           return;
         }
-        await save({ transfer: { clanTags: component.values, mode: "preview", paidEnabled: false, effectiveStartsAt: new Date().toISOString() } }, "Guild administrator selected transfer clans for preview");
+        await save({ transfer: { clanTags: component.values, mode: "preview", paidEnabled: false, effectiveStartsAt: state.config.transfer.effectiveStartsAt ?? new Date().toISOString() } }, "Guild administrator selected transfer clans for preview");
       } else if (action === "transfer-open") {
         if (state.config.transfer.mode === "on") {
           await save({ transfer: { mode: "off", paidEnabled: false } }, "Guild administrator held Transfer Hub");
@@ -648,7 +648,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
           await component.followUp({ content: survey.status !== "ok" ? "The approved composition reference is unavailable; Transfer Hub remains closed." : survey.pairs.length === 0 ? "No qualifying pair is ready now; Transfer Hub remains closed." : "A platform transfer hold is active. Transfer Hub remains closed.", ephemeral: true });
           return;
         }
-        await save({ transfer: { mode: "on", effectiveStartsAt: new Date().toISOString() } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
+        await save({ transfer: { mode: "on" } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
       } else if (action === "transfer-paid") {
         await save({ transfer: { paidEnabled: !state.config.transfer.paidEnabled } }, state.config.transfer.paidEnabled ? "Guild administrator held paid transfers" : "Guild administrator enabled paid transfers");
       } else if (action === "market-open") {

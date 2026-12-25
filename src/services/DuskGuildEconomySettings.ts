@@ -210,7 +210,8 @@ export async function getDuskGuildEconomyAuthority(
     const configRow = rows.find((row) => row.key === key);
     const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
     if (authorityRow && !parseAuthorityRecord(authorityRow.value)) return { source: "unavailable" };
-    if (!configRow && !authorityRow) return { source: "legacy" };
+    // Rows written by the one-time importer are inert until its single marker commits.
+    if (!authorityRow) return { source: "legacy" };
     if (!configRow) return { source: "database", config: defaultDuskGuildEconomyConfig(guildId) };
     const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
     return config ? { source: "database", config } : { source: "unavailable" };
@@ -233,7 +234,7 @@ export async function getDuskGuildEconomyAuthorityLocked(
   const configRow = rows.find((row) => row.key === key);
   const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
   if (authorityRow && !parseAuthorityRecord(authorityRow.value)) return { source: "unavailable" };
-  if (!configRow && !authorityRow) return { source: "legacy" };
+  if (!authorityRow) return { source: "legacy" };
   if (!configRow) return { source: "database", config: defaultDuskGuildEconomyConfig(guildId) };
   const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
   return config ? { source: "database", config } : { source: "unavailable" };
@@ -319,6 +320,9 @@ export async function updateDuskGuildEconomySettings(input: {
   if (!Number.isFinite(at.getTime())) throw new Error("a valid change time is required");
 
   return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${AUTHORITY_KEY}))`;
+    const authorityRows = await tx.$queryRaw<Array<{ value: string }>>`SELECT "value" FROM "BotSetting" WHERE "key" = ${AUTHORITY_KEY} FOR SHARE`;
+    if (!authorityRows.length || !parseAuthorityRecord(authorityRows[0]!.value)) throw new DuskGuildEconomySettingsUnavailableError();
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
     const rows = await tx.$queryRaw<Array<{ value: string }>>`SELECT "value" FROM "BotSetting" WHERE "key" = ${key} FOR UPDATE`;
     let current: DuskGuildEconomyConfig;
@@ -420,7 +424,7 @@ export async function assertDuskGuildEconomyMarketSnapshotForReservation(
   const configRow = rows.find((row) => row.key === key);
   const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
   if (authorityRow && !parseAuthorityRecord(authorityRow.value)) throw new DuskGuildEconomySettingsUnavailableError();
-  if (!configRow && !authorityRow) return "legacy";
+  if (!authorityRow) return "legacy";
   if (!configRow) throw new DuskGuildEconomyPurchaseConfigChangedError();
   const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
   if (!config) throw new DuskGuildEconomySettingsUnavailableError();

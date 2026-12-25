@@ -24,7 +24,6 @@ const LEGACY_GUILD_LISTS = [
   "DUSK_MARKET_RUNTIME_CONTROL_GUILD_IDS",
   "DUSK_MARKET_PURCHASE_GUILD_IDS",
   "DUSK_MARKET_TEST_GUILD_IDS",
-  "DUSK_PROACTIVE_SWAP_GUILDS",
   "DUSK_TRANSFER_ACCEPT_GUILDS",
 ] as const;
 
@@ -70,7 +69,11 @@ function legacyGuildIds(env: NodeJS.ProcessEnv): string[] {
   const rawEarning = String(env.DUSK_EARNING_GUILDS ?? "");
   if (rawEarning.split(",").some((part) => part.trim() && !resolveDuskEarningPrograms({ DUSK_EARNING_GUILDS: part }).length)) throw new Error("DUSK_EARNING_GUILDS contains malformed state; no rows were imported");
   const rawProactive = String(env.DUSK_PROACTIVE_SWAP_GUILDS ?? "");
-  if (rawProactive.split(",").some((part) => part.trim() && !resolveDuskEarningPrograms({ DUSK_PROACTIVE_SWAP_GUILDS: part }, "DUSK_PROACTIVE_SWAP_GUILDS").length)) throw new Error("DUSK_PROACTIVE_SWAP_GUILDS contains malformed state; no rows were imported");
+  for (const entry of rawProactive.split(",").map((part) => part.trim()).filter(Boolean)) {
+    const program = resolveDuskEarningPrograms({ DUSK_PROACTIVE_SWAP_GUILDS: entry }, "DUSK_PROACTIVE_SWAP_GUILDS")[0];
+    if (!program) throw new Error("DUSK_PROACTIVE_SWAP_GUILDS contains malformed state; no rows were imported");
+    add(program.guildId);
+  }
   for (const entry of String(env.DUSK_TRANSFER_GUILD_CLANS ?? "").split(";").map((part) => part.trim()).filter(Boolean)) {
     const [guildId, tags, ...extra] = entry.split("=");
     if (!guildId || !tags || extra.length || !validGuildId(guildId)) throw new Error("DUSK_TRANSFER_GUILD_CLANS contains malformed state; no rows were imported");
