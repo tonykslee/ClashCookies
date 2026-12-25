@@ -32,6 +32,7 @@ import {
   isDuskMarketPurchasingEnabled,
   resolveDuskMarketRoleId,
 } from "../services/DuskMarketService";
+import { getDuskMarketPurchaseControl, isDuskMarketPurchaseOpen } from "../services/DuskMarketPurchaseControl";
 import { readTransferScope, transferHubService } from "../services/TransferHubService";
 import { transferSwapService, type TransferSwapRefusal } from "../services/TransferSwapService";
 import { readTransferHold } from "../services/TransferHold";
@@ -128,7 +129,7 @@ function marketEligibilityText(preview: DuskMarketPreview): string {
   return eligibility.status === "ineligible" ? `Not eligible — ${reason}` : `Unavailable — ${reason}`;
 }
 
-type MarketPurchaseState = "closed" | "none" | "buy" | "confirm" | "pending" | "active";
+type MarketPurchaseState = "closed" | "held" | "none" | "buy" | "confirm" | "pending" | "active";
 
 function purchaseText(state: MarketPurchaseState): string {
   switch (state) {
@@ -136,6 +137,8 @@ function purchaseText(state: MarketPurchaseState): string {
       return "Not open yet. This preview cannot buy anything or change your balance.";
     case "active":
       return "You already hold this entry. You can buy it again after it has been used.";
+    case "held":
+      return "Purchases are temporarily paused by an operator. Existing entries and pending delivery checks remain available.";
     case "pending":
       return "Delivery is not confirmed yet. Your Duskits are held, not spent.";
     case "confirm":
@@ -331,6 +334,8 @@ async function resolvePurchaseState(
   if (!isDuskMarketPurchasingEnabled(scope.guildId)) return "closed";
   const open = await duskEntitlementService.findOpen(scope);
   if (open) return open.state === "ACTIVE" ? "active" : "pending";
+  const purchaseControl = await getDuskMarketPurchaseControl(scope.guildId);
+  if (purchaseControl === "closed" || purchaseControl === "held" || purchaseControl === "unavailable") return "held";
   return resolveDuskMarketRoleId(scope.guildId) &&
     preview.eligibility.status === "eligible" &&
     preview.balance.available >= preview.item.priceDuskits
@@ -503,6 +508,10 @@ export const Dusk: Command = {
               return;
             }
             if (button.customId === `${customIdPrefix}:buy`) {
+              if (!(await isDuskMarketPurchaseOpen(guildId))) {
+                await button.reply({ content: "Purchases are temporarily paused. Nothing was charged.", ephemeral: true });
+                return;
+              }
               const preview = await duskMarketService.getPreview({ guildId, discordUserId });
               await button.update({
                 embeds: [buildMarketEmbed(preview, "confirm")],

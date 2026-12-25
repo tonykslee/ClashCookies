@@ -33,6 +33,50 @@ disposable synthetic fixtures.
 7. Confirm policy provenance is compatible with `earning-v1` (rates +4 FWA war, +2 verified rep action, +8 proactive swap,
    +8 weekly quest; routine weekly cap 30 and rep-work cap 20). A policy-definition mismatch fails closed. This threshold
    approval does not activate a flag, authorize issuance, or permit backpay. Do not create or edit policy rows manually.
+8. For the live operator switch, include only the pre-authorized primary RD guild in both `GUILD_ID` and
+   `DUSK_EARNING_RUNTIME_CONTROL_GUILDS`; keep its `DUSK_EARNING_GUILDS` entry at the owner-approved explicit UTC boundary.
+   The durable control row is missing by default, so code deployment alone cannot enable a controlled guild. Do not add
+   another guild to either list without separate owner authorization. The separate proactive gate remains independent.
+
+## Runtime switch after code deployment
+
+This switch is available only after the operator-control code is deployed to the active production runtime. It changes
+the durable `BotSetting` for the pre-authorized primary guild; it does not change environment configuration, restart the
+bot, or write the ledger. A controlled guild with a missing or unreadable state stays disabled. Guilds not listed in
+`DUSK_EARNING_RUNTIME_CONTROL_GUILDS` retain the prior environment-only behavior.
+
+```sh
+docker exec clashcookies-app node dist/scripts/duskEarning.js status --guild <RD_GUILD_ID>
+docker exec clashcookies-app node dist/scripts/duskEarning.js activate --guild <RD_GUILD_ID> --actor <operator-name> --reason "owner-approved launch" --confirm
+```
+
+`activate` takes effect no earlier than both the configured UTC start and the command time. For a midnight Pacific launch
+on Dec 25, 2026, the configured boundary is `2026-12-25T08:00:00Z`; run `activate` at the approved launch moment after the
+release gates are met. Check `status` for `enabled: true` and the expected effective start. The CLI uses the production
+container's existing environment; it cannot override active-mode or production-runtime checks. Run it only through the
+production host's authorized operator access; `--actor` is an audit label, not authentication.
+
+To stop new earning and earning-evidence capture without a deployment or restart:
+
+```sh
+docker exec clashcookies-app node dist/scripts/duskEarning.js hold --guild <RD_GUILD_ID> --actor <operator-name> --reason "launch paused" --confirm
+docker exec clashcookies-app node dist/scripts/duskEarning.js status --guild <RD_GUILD_ID>
+```
+
+The hold waits for transactions that already passed the shared admission lock; those in-flight writes may finish before
+the hold returns. Later credit and capture attempts are rejected. This is not a maintenance database fence. Existing
+ledger rows remain. After review, `resume` starts a new effective boundary at the later of the configured UTC start and
+resume time; activity observed during the held interval, and eligible pre-hold activity still pending at resume, is
+intentionally withheld rather than replayed. The existing ledger remains untouched.
+
+```sh
+docker exec clashcookies-app node dist/scripts/duskEarning.js resume --guild <RD_GUILD_ID> --actor <operator-name> --reason "owner-approved resume" --confirm
+```
+
+Rollback is the `hold` command above. Removing the runtime-control allowlist is not a rollback for a controlled guild,
+because it restores the legacy environment-only path; keep that list in place and hold the durable row instead. To return
+to legacy mode, first hold and verify the control, then perform a separately reviewed release that removes the guild from
+the control list and leaves its earning environment entry off.
 
 ## Expected first credit timing
 
@@ -54,5 +98,6 @@ health from the normal runtime observability, then inspect only live evidence an
 access. Missing, stale, duplicate, cross-guild, or unverified-owner evidence should remain uncredited. Do not infer success from
 a synthetic fixture or dashboard alone.
 
-To stop new earning and capture, remove the affected guild from the earning gate and restart through the approved process.
-Existing ledger entries remain. A later restart needs a newly reviewed start instant to avoid crediting activity from a gap.
+For a runtime-controlled guild, use the operator `hold` command above. Legacy env-only guilds still require removing the
+affected guild from `DUSK_EARNING_GUILDS` and restarting through the approved process. Existing ledger entries remain. A
+later restart in legacy mode needs a newly reviewed start instant to avoid crediting activity from a gap.

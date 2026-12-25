@@ -350,6 +350,16 @@ export async function recordReleaseActivationSummary(input: {
   } });
 }
 
+function weeklyScheduleResult<T extends { status: ReleaseNoteStatus; deferredUntil: Date | null }>(draft: T, now: Date) {
+  if (draft.status === ReleaseNoteStatus.DEFERRED && draft.deferredUntil && draft.deferredUntil > now) {
+    return { status: "deferred" as const, draft };
+  }
+  if (draft.status === ReleaseNoteStatus.DRAFT || draft.status === ReleaseNoteStatus.DEFERRED) {
+    return { status: "existing" as const, draft };
+  }
+  return { status: "already-covered" as const };
+}
+
 /** One deterministic owner draft per configured weekly occurrence; source rows link once and survive restarts. */
 export async function prepareWeeklyReleaseDraft(input: { userId: string; scheduleKey: string; now: Date }) {
   requireOwner(input.userId);
@@ -358,14 +368,18 @@ export async function prepareWeeklyReleaseDraft(input: { userId: string; schedul
     ownerDiscordUserId: input.userId, weeklyScheduleKey: { not: null },
     status: { in: [ReleaseNoteStatus.DRAFT, ReleaseNoteStatus.DEFERRED] },
   }, orderBy: { createdAt: "asc" } });
-  if (active) {
-    if (active.status === ReleaseNoteStatus.DEFERRED && active.deferredUntil && active.deferredUntil > input.now) return { status: "deferred" as const, draft: active };
-    return { status: "existing" as const, draft: active };
-  }
+  if (active) return weeklyScheduleResult(active, input.now);
   const scheduled = await prisma.releaseNoteDraft.findUnique({ where: { weeklyScheduleKey: input.scheduleKey } });
-  if (scheduled) return { status: "already-covered" as const };
+  if (scheduled) return weeklyScheduleResult(scheduled, input.now);
   const sources = await prisma.releaseNoteActivationSummary.findMany({ where: { ownerDiscordUserId: input.userId, weeklyDraftId: null }, orderBy: [{ verifiedAt: "asc" }, { createdAt: "asc" }], take: 10 });
-  if (!sources.length) return { status: "empty" as const };
+  if (!sources.length) {
+    // A concurrent caller can create the weekly draft and link all summaries
+    // after our schedule lookup but before this query. Recover that draft
+    // instead of reporting an empty week to a caller racing the same check.
+    const concurrent = await prisma.releaseNoteDraft.findUnique({ where: { weeklyScheduleKey: input.scheduleKey } });
+    if (concurrent) return weeklyScheduleResult(concurrent, input.now);
+    return { status: "empty" as const };
+  }
   const selected: typeof sources = [];
   let summaryBody = "";
   for (const source of sources) {

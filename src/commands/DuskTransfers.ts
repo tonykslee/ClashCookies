@@ -39,7 +39,7 @@ export type TransferSwapContext = Readonly<{
 }>;
 
 const BLOCKER_TEXT: Record<TransferBlocker, string> = {
-  ownership_unverified: "verify ownership with `/link verify`",
+  ownership_unverified: "verify this player tag with `/link verify` and the API token from in-game settings",
   not_in_scope_clan: "not in a transfer clan right now",
   leadership_account: "leader and rep accounts are not moved",
   filler: "registered as a filler",
@@ -90,7 +90,7 @@ function accountLine(panel: TransferPanel, account: TransferAccountView): string
       ? "ready for offers"
       : "ready to preview; time in clan not yet proven";
   const home = account.homeClanTag ? ` · Home: ${clanName(panel, account.homeClanTag)}` : "";
-  return `${account.optedIn ? "✅" : "▫️"} **${safe(account.playerName)}** · ${clanName(panel, account.clanTag)}${home}\n└ ${state}`;
+  return `${account.optedIn ? "✅" : "▫️"} **${safe(account.playerName)}** (${safe(account.playerTag)}) · ${clanName(panel, account.clanTag)}${home}\n└ ${state}`;
 }
 
 function buttonRow(prefix: string, offersDisabled: boolean): ActionRowBuilder<ButtonBuilder> {
@@ -265,6 +265,8 @@ export function buildTransferOffersView(
       ? "Transfer offers are paused for now. Nothing you already agreed to is cancelled."
       : preview.status === "reference_unavailable"
       ? "Composition scoring is unavailable right now, so no offers can be judged."
+      : preview.status === "no_eligible_pair"
+        ? "No eligible opted-in pair is available right now. Check your account readiness above and try again later."
       : preview.offers.length
         ? "Swaps that help without lowering either clan's composition score."
         : "No beneficial swap right now. It needs your eligible opted-in account and another member's, in two full clans.";
