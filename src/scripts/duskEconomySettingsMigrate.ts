@@ -98,82 +98,89 @@ function legacyGuildIds(env: NodeJS.ProcessEnv): string[] {
 
 export async function runDuskEconomySettingsMigration(args: MigrationArgs, env: NodeJS.ProcessEnv = process.env): Promise<{ imported: number; preserved: number; paidSwapsBackfilled: number }> {
   if (!isDuskEarningRuntime(env)) throw new Error("The compatibility import may run only on the active production runtime after separate release approval.");
-  const authority = await prisma.botSetting.findUnique({ where: { key: "dusk_guild_economy_authority" }, select: { key: true } });
-  if (authority) throw new Error("Database authority is already recorded; the one-time compatibility import will not run again.");
   const guildIds = legacyGuildIds(env);
   if (!guildIds.length) throw new Error("No configured guilds were found; database authority was not enabled.");
   const at = new Date();
-  let imported = 0;
-  let preserved = 0;
-  let paidSwapsBackfilled = 0;
-  for (const guildId of guildIds) {
-    const snapshot = defaultDuskGuildEconomyConfig(guildId);
-    const earningProgram = findDuskEarningProgram(guildId, env);
-    const earningControl = await readDuskEarningControlStatus(guildId, env, at);
-    if (earningControl.reason === "state_unreadable") throw new Error(`earning control state for one configured guild is unreadable; no cutover was completed`);
-    const earningEnabled = Boolean(
-      earningProgram &&
-        (earningControl.reason === "legacy_env" || earningControl.reason === null || earningControl.reason === "before_effective_start"),
-    );
-    snapshot.earning = {
-      enabled: earningEnabled,
-      effectiveStartsAt: earningEnabled
-        ? (earningControl.effectiveStartsAt ?? earningProgram!.startsAt.toISOString())
-        : earningControl.effectiveStartsAt,
-    };
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"dusk_guild_economy_authority"}))`;
+    const authority = await tx.botSetting.findUnique({ where: { key: "dusk_guild_economy_authority" }, select: { key: true } });
+    if (authority) throw new Error("Database authority is already recorded; the one-time compatibility import will not run again.");
+    let imported = 0;
+    let preserved = 0;
+    let paidSwapsBackfilled = 0;
+    for (const guildId of guildIds) {
+      const snapshot = defaultDuskGuildEconomyConfig(guildId);
+      const earningProgram = findDuskEarningProgram(guildId, env);
+      const earningControl = await readDuskEarningControlStatus(guildId, env, at, tx);
+      if (earningControl.reason === "state_unreadable") throw new Error(`earning control state for one configured guild is unreadable; no cutover was completed`);
+      const earningEnabled = Boolean(
+        earningProgram &&
+          (earningControl.reason === "legacy_env" || earningControl.reason === null || earningControl.reason === "before_effective_start"),
+      );
+      snapshot.earning = {
+        enabled: earningEnabled,
+        effectiveStartsAt: earningEnabled
+          ? (earningControl.effectiveStartsAt ?? earningProgram!.startsAt.toISOString())
+          : earningControl.effectiveStartsAt,
+      };
 
-    const proactiveGate = findDuskProactiveSwapGate(guildId, env);
-    const proactiveEnabled = Boolean(earningEnabled && proactiveGate);
-    snapshot.proactiveSwap = {
-      enabled: proactiveEnabled,
-      effectiveStartsAt: proactiveEnabled
-        ? new Date(Math.max(earningProgram!.startsAt.getTime(), proactiveGate!.startsAt.getTime())).toISOString()
-        : null,
-    };
+      const proactiveGate = findDuskProactiveSwapGate(guildId, env);
+      const proactiveEnabled = Boolean(earningEnabled && proactiveGate);
+      snapshot.proactiveSwap = {
+        enabled: proactiveEnabled,
+        effectiveStartsAt: proactiveEnabled
+          ? new Date(Math.max(earningProgram!.startsAt.getTime(), proactiveGate!.startsAt.getTime())).toISOString()
+          : null,
+      };
 
-    const scope = readTransferScope(guildId, env.DUSK_TRANSFER_GUILD_CLANS);
-    const acceptanceEnabled = isTransferAcceptEnabled(guildId, env);
-    const payout = findTransferPayoutProgram(guildId, env);
-    snapshot.transfer = {
-      mode: scope ? (acceptanceEnabled ? "on" : "preview") : "off",
-      paidEnabled: Boolean(scope && acceptanceEnabled && payout),
-      clanTags: scope ?? [],
-      effectiveStartsAt: scope ? at.toISOString() : null,
-      paidEffectiveStartsAt: scope && acceptanceEnabled && payout ? payout.startsAt.toISOString() : null,
-    };
-    if (payout && acceptanceEnabled) {
-      const backfill = await prisma.transferSwap.updateMany({
-        where: {
-          guildId,
-          status: { in: ["ACCEPTED", "VERIFIED"] },
-          acceptedAt: { gte: payout.startsAt },
-          paidRewardAtAcceptance: false,
-          rewardPolicyVersion: null,
-        },
-        data: {
-          paidRewardAtAcceptance: true,
-          paidRewardStartsAt: payout.startsAt,
-          rewardPolicyVersion: TRANSFER_REWARD_POLICY.version,
-        },
-      });
-      paidSwapsBackfilled += backfill.count;
+      const scope = readTransferScope(guildId, env.DUSK_TRANSFER_GUILD_CLANS);
+      if (scope) {
+        const tracked = await tx.trackedClanGuildConfig.findMany({ where: { guildId, clanTag: { in: scope } }, select: { clanTag: true } });
+        if (tracked.length !== scope.length) throw new Error("a legacy transfer scope contains a clan that is not tracked in its guild; no import was committed");
+      }
+      const acceptanceEnabled = isTransferAcceptEnabled(guildId, env);
+      const payout = findTransferPayoutProgram(guildId, env);
+      snapshot.transfer = {
+        mode: scope ? (acceptanceEnabled ? "on" : "preview") : "off",
+        paidEnabled: Boolean(scope && acceptanceEnabled && payout),
+        clanTags: scope ?? [],
+        effectiveStartsAt: scope ? at.toISOString() : null,
+        paidEffectiveStartsAt: scope && acceptanceEnabled && payout ? payout.startsAt.toISOString() : null,
+      };
+      if (payout && acceptanceEnabled) {
+        const backfill = await tx.transferSwap.updateMany({
+          where: {
+            guildId,
+            status: { in: ["ACCEPTED", "VERIFIED"] },
+            acceptedAt: { gte: payout.startsAt },
+            paidRewardAtAcceptance: false,
+            rewardPolicyVersion: null,
+          },
+          data: {
+            paidRewardAtAcceptance: true,
+            paidRewardStartsAt: payout.startsAt,
+            rewardPolicyVersion: TRANSFER_REWARD_POLICY.version,
+          },
+        });
+        paidSwapsBackfilled += backfill.count;
+      }
+
+      const marketControl = await getDuskMarketPurchaseControl(guildId, tx, env);
+      const marketOpen = isDuskMarketPurchasingEnabled(guildId, env) && marketControl !== "closed" && marketControl !== "held" && marketControl !== "unavailable";
+      const roleId = resolveDuskMarketRoleId(guildId, env);
+      const marketPreview = (env.DUSK_MARKET_TEST_GUILD_IDS ?? "").split(",").some((id) => id.trim() === guildId);
+      snapshot.market = {
+        mode: marketOpen && roleId ? "open" : "closed",
+        personalPlusOne: { enabled: Boolean(marketOpen || marketPreview), priceDuskits: DUSK_MARKET_ITEM.priceDuskits, roleId },
+      };
+      const { revision: _revision, updatedAt: _updatedAt, updatedBy: _updatedBy, reason: _reason, audit: _audit, ...legacySnapshot } = snapshot;
+      const result = await seedDuskGuildEconomySettingsIfMissing({ guildId, snapshot: legacySnapshot, actor: args.actor, reason: `one-time legacy import: ${args.reason}`, at, tx });
+      if (result === "imported") imported += 1;
+      else preserved += 1;
     }
-
-    const marketControl = await getDuskMarketPurchaseControl(guildId, undefined, env);
-    const marketOpen = isDuskMarketPurchasingEnabled(guildId, env) && marketControl !== "closed" && marketControl !== "held" && marketControl !== "unavailable";
-    const roleId = resolveDuskMarketRoleId(guildId, env);
-    const marketPreview = (env.DUSK_MARKET_TEST_GUILD_IDS ?? "").split(",").some((id) => id.trim() === guildId);
-    snapshot.market = {
-      mode: marketOpen && roleId ? "open" : "closed",
-      personalPlusOne: { enabled: Boolean(marketOpen || marketPreview), priceDuskits: DUSK_MARKET_ITEM.priceDuskits, roleId },
-    };
-    const { revision: _revision, updatedAt: _updatedAt, updatedBy: _updatedBy, reason: _reason, audit: _audit, ...legacySnapshot } = snapshot;
-    const result = await seedDuskGuildEconomySettingsIfMissing({ guildId, snapshot: legacySnapshot, actor: args.actor, reason: `one-time legacy import: ${args.reason}`, at });
-    if (result === "imported") imported += 1;
-    else preserved += 1;
-  }
-  await enableDuskGuildEconomyDatabaseAuthority({ actor: args.actor, reason: `completed one-time legacy import: ${args.reason}`, expectedImportedGuilds: guildIds });
-  return { imported, preserved, paidSwapsBackfilled };
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: args.actor, reason: `completed one-time legacy import: ${args.reason}`, expectedImportedGuilds: guildIds, tx });
+    return { imported, preserved, paidSwapsBackfilled };
+  });
 }
 
 async function main(): Promise<void> {

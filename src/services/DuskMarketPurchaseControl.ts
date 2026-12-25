@@ -49,7 +49,7 @@ export async function getDuskMarketPurchaseControl(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskMarketPurchaseControl> {
   const envControlled = isDuskMarketRuntimeControlled(guildId, env);
-  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId);
+  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId, db);
   if (authority?.source === "unavailable") return "unavailable";
   if (!envControlled && authority?.source !== "database") return "uncontrolled";
   try {
@@ -117,6 +117,7 @@ export async function setDuskMarketPurchaseControl(
   };
   const value = JSON.stringify(entry);
   await db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${"dusk_guild_economy_authority"}))`;
     await tx.botSetting.upsert({
       where: { key: keyOf(guildId) },
       create: { key: keyOf(guildId), value },

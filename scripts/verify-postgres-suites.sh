@@ -110,7 +110,7 @@ for suite in "${suites[@]}"; do
       20261222000000_add_dusk_reservations_and_entitlements; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
-    if [[ "$database" == "dusk_market_control_test" ]]; then
+    if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" ]]; then
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \
         'CREATE TABLE "BotSetting" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL)'
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \

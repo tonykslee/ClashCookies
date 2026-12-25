@@ -539,6 +539,7 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
   });
 
   it("moves Home but pays nothing while payout is off, and never back-pays an earlier swap", async () => {
+    vi.stubEnv("DUSK_TRANSFER_PAYOUT_GUILDS", "");
     const id = await acceptedSwap();
     now = at(25);
     await capture(at(24), SWAPPED);
@@ -606,6 +607,9 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
           acceptedAt: earlier,
           verifiedAt: earlier,
           verifiedSyncTime: earlier,
+              paidRewardAtAcceptance: true,
+              paidRewardStartsAt: at(-90 * 24),
+              rewardPolicyVersion: "transfer-swap-reward-v1",
           legs: {
             create: {
               playerTag: MINE,

@@ -159,8 +159,9 @@ export async function readDuskEarningControlStatus(
   guildId: string,
   env: NodeJS.ProcessEnv = process.env,
   at = new Date(),
+  db: Pick<typeof prisma, "botSetting"> = prisma,
 ): Promise<DuskEarningControlStatus> {
-  return statusFromDb(guildId, env, at, prisma);
+  return statusFromDb(guildId, env, at, db);
 }
 
 /** Purpose: acquire the shared transaction fence and inspect state in the same transaction as a gated write. */
@@ -231,6 +232,7 @@ export async function changeDuskEarningControl(input: {
   if (!Number.isFinite(at.getTime())) throw new Error("earning control time must be valid");
   const requestedEnabled = input.action !== "hold";
   return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${"dusk_guild_economy_authority"}))`;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${`dusk_guild_economy:${input.guildId}`}))`;
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockOf(input.guildId)}))`;
     let current: DuskEarningControlState | null;

@@ -1,7 +1,9 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Dusk } from "../src/commands/Dusk";
+import { runDuskEconomySettingsMigration } from "../src/scripts/duskEconomySettingsMigrate";
 import { DuskEntitlementService } from "../src/services/DuskEntitlementService";
+import { findEffectiveDuskEarningProgram } from "../src/services/DuskEarningPolicy";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import {
   DuskGuildEconomyPurchaseConfigChangedError,
@@ -13,6 +15,7 @@ import {
   updateDuskGuildEconomySettings,
 } from "../src/services/DuskGuildEconomySettings";
 import { snapshotTransferRewardTerms } from "../src/services/TransferSwapState";
+import { transferHubService } from "../src/services/TransferHubService";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
 const databaseUrl = process.env.DUSK_GUILD_ECONOMY_PG_TEST_URL;
@@ -26,16 +29,30 @@ const GUILD_A = "200000000000000011";
 const GUILD_B = "200000000000000012";
 const ADMIN_ID = "200000000000000021";
 
-function makeGuild(isAdmin: boolean) {
+function makeGuild(isAdmin: boolean, roleGrantable = true) {
   return {
-    members: { fetch: vi.fn().mockResolvedValue({ permissions: { has: () => isAdmin } }) },
+    id: GUILD_A,
+    members: {
+      fetch: vi.fn().mockResolvedValue({ permissions: { has: () => isAdmin } }),
+      fetchMe: vi.fn().mockResolvedValue({
+        permissions: { has: () => roleGrantable },
+        roles: { highest: { comparePositionTo: () => roleGrantable ? 1 : -1 } },
+      }),
+    },
+    roles: {
+      fetch: vi.fn().mockResolvedValue({
+        id: "300000000000000004",
+        managed: false,
+        permissions: { any: () => false },
+      }),
+    },
   };
 }
 
-function setupInteraction(isAdmin: boolean) {
+function setupInteraction(isAdmin: boolean, roleGrantable = true) {
   const collector = { on: vi.fn() };
   const message = { createMessageComponentCollector: vi.fn(() => collector) };
-  const guild = makeGuild(isAdmin);
+  const guild = makeGuild(isAdmin, roleGrantable);
   return {
     collector,
     guild,
@@ -45,12 +62,23 @@ function setupInteraction(isAdmin: boolean) {
       guild,
       user: { id: ADMIN_ID },
       deferReply: vi.fn(),
-      reply: vi.fn(),
+      reply: vi.fn().mockResolvedValue(undefined),
       editReply: vi.fn(),
       fetchReply: vi.fn().mockResolvedValue(message),
       options: { getBoolean: vi.fn(() => true) },
     },
   };
+}
+
+async function trackGuildClans(guildId: string, tags: readonly string[]): Promise<void> {
+  for (const tag of tags) {
+    await admin.trackedClan.upsert({ where: { tag }, create: { tag, name: tag }, update: {} });
+    await admin.trackedClanGuildConfig.upsert({
+      where: { guildId_clanTag: { guildId, clanTag: tag } },
+      create: { guildId, clanTag: tag },
+      update: {},
+    });
+  }
 }
 
 describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreSQL", () => {
@@ -64,6 +92,8 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
       "DuskLedgerSourceEventClaim",
       "DuskLedgerSourceEvent",
       "DuskLedgerEntry",
+      "TransferSwapLeg",
+      "TransferSwap",
       "DuskWallet",
       "DuskIdentityBinding",
       "DuskIdentityErasure",
@@ -98,7 +128,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
       user: { id: ADMIN_ID },
       isButton: () => true,
       deferUpdate: vi.fn(),
-      followUp: vi.fn(),
+      followUp: vi.fn().mockResolvedValue(undefined),
     };
     const beforeClick = Date.now();
     await collect(click);
@@ -111,7 +141,175 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(authority.config.audit.at(-1)).toMatchObject({ actor: ADMIN_ID, reason: "Guild administrator enabled earning" });
   });
 
+  it("runs select, preview, fresh-hold confirm, scope edit, pause/resume and paid enable through the private setup collector", async () => {
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
+    for (const [tag, name] of [["#P0Y000", "Alpha"], ["#Q0Y000", "Delta"], ["#R0G000", "Gamma"]] as const) {
+      await admin.trackedClan.upsert({ where: { tag }, create: { tag, name }, update: { name } });
+      await admin.trackedClanGuildConfig.upsert({
+        where: { guildId_clanTag: { guildId: GUILD_A, clanTag: tag } },
+        create: { guildId: GUILD_A, clanTag: tag },
+        update: {},
+      });
+    }
+    vi.spyOn(transferHubService, "surveyQualifyingPairs").mockResolvedValue({
+      status: "ok",
+      clans: [],
+      eligibleAccounts: 2,
+      sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
+      referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
+      excluded: {},
+      pairs: [{ moves: [{ playerTag: "#V0J000", fromClanTag: "#P0Y000", toClanTag: "#Q0Y000" }] }],
+    } as never);
+    const opened = setupInteraction(true);
+    await Dusk.run({} as never, opened.value as never, {} as never);
+    const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    if (typeof collect !== "function") throw new Error("setup collector was not registered");
+    const click = (action: string, revision: number, values: string[] = []) => ({
+      customId: `dusk-setup:${opened.value.id}:rev:${revision}:${action}`,
+      guildId: GUILD_A,
+      guild: opened.guild,
+      user: { id: ADMIN_ID },
+      values,
+      isButton: () => action !== "clans" && action !== "role",
+      isStringSelectMenu: () => action === "clans",
+      isRoleSelectMenu: () => action === "role",
+      deferUpdate: vi.fn(),
+      reply: vi.fn().mockResolvedValue(undefined),
+      followUp: vi.fn().mockResolvedValue(undefined),
+    });
+    await collect(click("clans", 0, ["#P0Y000", "#Q0Y000"]));
+    let config = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(config).toMatchObject({ source: "database", config: { revision: 1, transfer: { mode: "preview", clanTags: ["#P0Y000", "#Q0Y000"] } } });
+    await collect(click("transfer-open", 1));
+    expect(transferHubService.surveyQualifyingPairs).toHaveBeenCalledWith(GUILD_A, ["#P0Y000", "#Q0Y000"]);
+    await collect(click("transfer-confirm", 1));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(config).toMatchObject({ source: "database", config: { revision: 2, transfer: { mode: "on", paidEnabled: false } } });
+    if (config.source !== "database") throw new Error("expected database config");
+    const firstStart = config.config.transfer.effectiveStartsAt;
+    await collect(click("clans", 2, ["#P0Y000", "#R0G000"]));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(config).toMatchObject({ source: "database", config: { transfer: { mode: "preview", clanTags: ["#P0Y000", "#R0G000"] } } });
+    if (config.source !== "database") throw new Error("expected database config");
+    expect(config.config.transfer.effectiveStartsAt).toBe(firstStart);
+    await collect(click("transfer-open", config.config.revision));
+    await admin.botSetting.upsert({
+      where: { key: "dusk_transfer_hold" },
+      create: { key: "dusk_transfer_hold", value: JSON.stringify({ acceptance: { actor: "operator", reason: "fresh platform hold", at: new Date().toISOString() } }) },
+      update: { value: JSON.stringify({ acceptance: { actor: "operator", reason: "fresh platform hold", at: new Date().toISOString() } }) },
+    });
+    const blocked = click("transfer-confirm", config.config.revision);
+    await collect(blocked);
+    expect(blocked.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("platform transfer hold") }));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    expect(config.config.transfer.mode).toBe("preview");
+    await admin.botSetting.delete({ where: { key: "dusk_transfer_hold" } });
+    await collect(click("transfer-open", config.config.revision));
+    await collect(click("transfer-confirm", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    const paidClickAt = Date.now();
+    await collect(click("transfer-paid", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    expect(config.config.transfer.paidEnabled).toBe(true);
+    expect(Date.parse(config.config.transfer.paidEffectiveStartsAt!)).toBeGreaterThanOrEqual(paidClickAt);
+    await collect(click("transfer-open", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(config).toMatchObject({ source: "database", config: { transfer: { mode: "off", paidEnabled: false } } });
+    if (config.source !== "database") throw new Error("expected database config");
+    await collect(click("clans", config.config.revision, ["#P0Y000", "#R0G000"]));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    await collect(click("transfer-open", config.config.revision));
+    await collect(click("transfer-confirm", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(config).toMatchObject({ source: "database", config: { transfer: { mode: "on", paidEnabled: false, clanTags: ["#P0Y000", "#R0G000"] } } });
+    if (config.source !== "database") throw new Error("expected database config");
+    await collect(click("earning", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    const firstEarningStart = config.config.earning.effectiveStartsAt;
+    await collect(click("earning", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    expect(config.config.earning.enabled).toBe(false);
+    const resumeAt = Date.now();
+    await collect(click("earning", config.config.revision));
+    config = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (config.source !== "database") throw new Error("expected database config");
+    expect(config.config.earning.enabled).toBe(true);
+    expect(Date.parse(config.config.earning.effectiveStartsAt!)).toBeGreaterThanOrEqual(resumeAt);
+    expect(config.config.earning.effectiveStartsAt).not.toBe(firstEarningStart);
+  });
+
+  it("rechecks administrator and role grantability before writes, and rejects a stale price modal revision", async () => {
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
+    const blocked = setupInteraction(true, false);
+    await Dusk.run({} as never, blocked.value as never, {} as never);
+    const blockedCollect = blocked.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    if (typeof blockedCollect !== "function") throw new Error("setup collector was not registered");
+    const blockedRole = {
+      customId: `dusk-setup:${blocked.value.id}:rev:0:role`, guildId: GUILD_A, guild: blocked.guild, user: { id: ADMIN_ID },
+      values: ["300000000000000004"], isButton: () => false, isStringSelectMenu: () => false, isRoleSelectMenu: () => true,
+      deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
+    };
+    await blockedCollect(blockedRole);
+    expect(blockedRole.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Manage Roles permission") }));
+    expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: 0, market: { personalPlusOne: { roleId: null } } } });
+
+    const opened = setupInteraction(true);
+    await Dusk.run({} as never, opened.value as never, {} as never);
+    const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    if (typeof collect !== "function") throw new Error("setup collector was not registered");
+    const deniedClick = {
+      customId: `dusk-setup:${opened.value.id}:rev:0:earning`, guildId: GUILD_A, guild: makeGuild(false), user: { id: ADMIN_ID },
+      isButton: () => true, isStringSelectMenu: () => false, isRoleSelectMenu: () => false,
+      deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
+    };
+    await collect(deniedClick);
+    expect(deniedClick.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Only the verified administrator") }));
+    const staleButton = {
+      customId: `dusk-setup:${opened.value.id}:rev:0:earning`, guildId: GUILD_A, guild: opened.guild, user: { id: ADMIN_ID },
+      isButton: () => true, isStringSelectMenu: () => false, isRoleSelectMenu: () => false,
+      deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
+    };
+    await updateDuskGuildEconomySettings({ guildId: GUILD_A, expectedRevision: 0, actor: ADMIN_ID, reason: "race the open panel", patch: { market: { personalPlusOne: { priceDuskits: 175 } } } });
+    await collect(staleButton);
+    expect(staleButton.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("changed while this panel was open") }));
+    const modalOpened = setupInteraction(true);
+    await Dusk.run({} as never, modalOpened.value as never, {} as never);
+    const modalCollect = modalOpened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    if (typeof modalCollect !== "function") throw new Error("setup collector was not registered");
+    const modalAuthority = await getDuskGuildEconomyAuthority(GUILD_A);
+    if (modalAuthority.source !== "database") throw new Error("expected database config");
+    const modalRevision = modalAuthority.config.revision;
+    const submitted = {
+      guildId: GUILD_A,
+      guild: modalOpened.guild,
+      user: { id: ADMIN_ID },
+      fields: { getTextInputValue: () => "200" },
+      reply: vi.fn(),
+    };
+    const staleModal = {
+      customId: `dusk-setup:${modalOpened.value.id}:rev:${modalRevision}:market-price`, guildId: GUILD_A, guild: modalOpened.guild, user: { id: ADMIN_ID },
+      isButton: () => true, isStringSelectMenu: () => false, isRoleSelectMenu: () => false,
+      showModal: vi.fn(), deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
+      awaitModalSubmit: vi.fn(async () => {
+        await updateDuskGuildEconomySettings({ guildId: GUILD_A, expectedRevision: modalRevision, actor: ADMIN_ID, reason: "race the open modal", patch: { market: { personalPlusOne: { priceDuskits: 180 } } } });
+        return submitted;
+      }),
+    };
+    await modalCollect(staleModal);
+    expect(staleModal.showModal).toHaveBeenCalledOnce();
+    expect(staleModal.awaitModalSubmit).toHaveBeenCalledOnce();
+    expect(submitted.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Settings changed while this form was open") }));
+    expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: modalRevision + 1, market: { personalPlusOne: { priceDuskits: 180 } } } });
+  });
+
   it("keeps settings guild-local and rejects stale edits and stale Market reservation snapshots", async () => {
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
     const a = await updateDuskGuildEconomySettings({
       guildId: GUILD_A,
       expectedRevision: 0,
@@ -154,7 +352,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
     const at = new Date(Date.now() + 60_000);
     const setup = defaultDuskGuildEconomyConfig(GUILD_A);
-    const seeded = await admin.botSetting.create({ key: `dusk_guild_economy:${GUILD_A}`, value: JSON.stringify({ ...setup, revision: 0 }) });
+    const seeded = await admin.botSetting.create({ data: { key: `dusk_guild_economy:${GUILD_A}`, value: JSON.stringify({ ...setup, revision: 0 }) } });
     expect(seeded.key).toBe(`dusk_guild_economy:${GUILD_A}`);
     const active = await updateDuskGuildEconomySettings({
       guildId: GUILD_A,
@@ -184,6 +382,164 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     const heldTerms = await admin.$transaction((tx) => snapshotTransferRewardTerms(GUILD_A, new Date(at.getTime() + 2), "policy-test", tx));
     expect(held.transfer.mode).toBe("off");
     expect(heldTerms.acceptanceEnabled).toBe(false);
+  });
+
+  it("imports every configured guild and accepted paid swap atomically, preserving exact legacy starts and operator holds", async () => {
+    const start = "2026-12-25T08:00:16.838Z";
+    const payoutStart = "2026-12-25T08:05:00.000Z";
+    const runtime = {
+      POLLING_MODE: "active",
+      POLLING_ENV: "prod",
+      GUILD_ID: GUILD_A,
+      DUSK_EARNING_GUILDS: `${GUILD_A}=${start}`,
+      DUSK_PROACTIVE_SWAP_GUILDS: `${GUILD_A}=2026-12-25T09:00:00.000Z`,
+      DUSK_TRANSFER_GUILD_CLANS: `${GUILD_A}=#P0Y000,#Q0Y000`,
+      DUSK_TRANSFER_ACCEPT_GUILDS: GUILD_A,
+      DUSK_TRANSFER_PAYOUT_GUILDS: `${GUILD_A}=${payoutStart}`,
+    } as NodeJS.ProcessEnv;
+    const acceptedAt = new Date("2026-12-25T08:06:00.000Z");
+    const earlierAcceptedAt = new Date("2026-12-25T08:04:59.999Z");
+    await trackGuildClans(GUILD_A, ["#P0Y000", "#Q0Y000"]);
+    for (const [id, accepted] of [["accepted-in-window", acceptedAt], ["accepted-before-window", earlierAcceptedAt]] as const) {
+      await admin.transferSwap.create({
+        data: {
+          id,
+          guildId: GUILD_A,
+          status: "ACCEPTED",
+          proposerDiscordUserId: "200000000000000031",
+          counterpartDiscordUserId: "200000000000000032",
+          referenceGenerationId: "approved-reference",
+          proposalExpiresAt: new Date("2026-12-27T00:00:00.000Z"),
+          acceptedAt: accepted,
+        },
+      });
+    }
+    await admin.botSetting.create({ data: { key: "dusk_transfer_hold", value: JSON.stringify({ offers: { actor: "operator", reason: "platform hold", at: start } }) } });
+    await admin.botSetting.create({ data: { key: `dusk_market_purchase_control:${GUILD_A}`, value: JSON.stringify({ mode: "held", actor: "operator", reason: "platform hold", at: start }) } });
+
+    await expect(runDuskEconomySettingsMigration({ actor: "test-operator", reason: "atomic import scenario" }, runtime))
+      .resolves.toMatchObject({ imported: 1, preserved: 0, paidSwapsBackfilled: 1 });
+    const imported = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(imported.source).toBe("database");
+    if (imported.source !== "database") throw new Error("expected imported database authority");
+    expect(imported.config.earning).toEqual({ enabled: true, effectiveStartsAt: start });
+    expect(imported.config.proactiveSwap).toEqual({ enabled: true, effectiveStartsAt: "2026-12-25T09:00:00.000Z" });
+    expect(imported.config.transfer).toMatchObject({ mode: "on", paidEnabled: true, paidEffectiveStartsAt: payoutStart, clanTags: ["#P0Y000", "#Q0Y000"] });
+    expect(imported.config.market).toMatchObject({ mode: "closed", personalPlusOne: { enabled: false, roleId: null, priceDuskits: 100 } });
+    expect(await admin.transferSwap.findUniqueOrThrow({ where: { id: "accepted-in-window" } })).toMatchObject({ paidRewardAtAcceptance: true, rewardPolicyVersion: "transfer-v1", paidRewardStartsAt: new Date(payoutStart) });
+    expect(await admin.transferSwap.findUniqueOrThrow({ where: { id: "accepted-before-window" } })).toMatchObject({ paidRewardAtAcceptance: false, rewardPolicyVersion: null, paidRewardStartsAt: null });
+    expect(await admin.botSetting.findUniqueOrThrow({ where: { key: "dusk_transfer_hold" } })).toMatchObject({ value: expect.stringContaining("platform hold") });
+    expect(await admin.botSetting.findUniqueOrThrow({ where: { key: `dusk_market_purchase_control:${GUILD_A}` } })).toMatchObject({ value: expect.stringContaining('"mode":"held"') });
+
+    const laterLegacy = { ...runtime, DUSK_EARNING_GUILDS: `${GUILD_B}=2026-12-25T08:00:16.838Z` };
+    const missingGuild = await getDuskGuildEconomyAuthority(GUILD_B, admin);
+    expect(missingGuild).toMatchObject({ source: "database", config: { earning: { enabled: false, effectiveStartsAt: null }, transfer: { mode: "off" } } });
+    expect(await getDuskGuildEconomyAuthority(GUILD_B, admin)).not.toMatchObject({ source: "legacy" });
+    await expect(runDuskEconomySettingsMigration({ actor: "test-operator", reason: "repeat" }, laterLegacy)).rejects.toThrow("already recorded");
+  });
+
+  it("imports the exact prior earning boundary while leaving previously off routes and prices closed", async () => {
+    const start = "2026-12-25T08:00:16.838Z";
+    const runtime = {
+      POLLING_MODE: "active",
+      POLLING_ENV: "prod",
+      GUILD_ID: GUILD_A,
+      DUSK_EARNING_GUILDS: `${GUILD_A}=${start}`,
+    } as NodeJS.ProcessEnv;
+    await runDuskEconomySettingsMigration({ actor: "test-operator", reason: "preserve verified boundary" }, runtime);
+    const authority = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(authority.source).toBe("database");
+    if (authority.source !== "database") throw new Error("expected imported database authority");
+    expect(authority.config.earning).toEqual({ enabled: true, effectiveStartsAt: start });
+    expect(authority.config.proactiveSwap).toEqual({ enabled: false, effectiveStartsAt: null });
+    expect(authority.config.transfer).toEqual({ mode: "off", paidEnabled: false, clanTags: [], effectiveStartsAt: null, paidEffectiveStartsAt: null });
+    expect(authority.config.market).toMatchObject({ mode: "closed", personalPlusOne: { enabled: false, roleId: null, priceDuskits: 100 } });
+  });
+
+  it("preserves a durable earning hold and its effective boundary during legacy cutover", async () => {
+    const heldStart = "2026-12-25T07:30:00.000Z";
+    const runtime = {
+      POLLING_MODE: "active",
+      POLLING_ENV: "prod",
+      GUILD_ID: GUILD_A,
+      DUSK_EARNING_GUILDS: `${GUILD_A}=2026-12-25T08:00:16.838Z`,
+      DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD_A,
+    } as NodeJS.ProcessEnv;
+    await admin.botSetting.create({ data: { key: `dusk_earning_runtime_control:${GUILD_A}`, value: JSON.stringify({
+      version: 1,
+      enabled: false,
+      effectiveStartsAt: heldStart,
+      updatedAt: heldStart,
+      actor: "operator",
+      reason: "preserve prior hold",
+      audit: [{ action: "held", actor: "operator", reason: "preserve prior hold", at: heldStart, effectiveStartsAt: heldStart }],
+    }) } });
+    await runDuskEconomySettingsMigration({ actor: "test-operator", reason: "preserve held earning state" }, runtime);
+    const authority = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(authority).toMatchObject({ source: "database", config: { earning: { enabled: false, effectiveStartsAt: heldStart } } });
+    expect(await admin.botSetting.findUniqueOrThrow({ where: { key: `dusk_earning_runtime_control:${GUILD_A}` } })).toMatchObject({ value: expect.stringContaining("preserve prior hold") });
+  });
+
+  it("keeps pre-marker rows inert and rolls back all earlier guild and swap writes on a later conflict", async () => {
+    const staged = { ...defaultDuskGuildEconomyConfig(GUILD_A), revision: 0 };
+    await admin.botSetting.create({ data: { key: `dusk_guild_economy:${GUILD_A}`, value: JSON.stringify(staged) } });
+    expect(await getDuskGuildEconomyAuthority(GUILD_A, admin)).toEqual({ source: "legacy" });
+    await admin.botSetting.delete({ where: { key: `dusk_guild_economy:${GUILD_A}` } });
+
+    const start = "2026-12-25T08:00:16.838Z";
+    const runtime = {
+      POLLING_MODE: "active",
+      POLLING_ENV: "prod",
+      GUILD_ID: GUILD_A,
+      DUSK_EARNING_GUILDS: `${GUILD_A}=${start},${GUILD_B}=${start}`,
+      DUSK_TRANSFER_GUILD_CLANS: `${GUILD_A}=#P0Y000,#Q0Y000`,
+      DUSK_TRANSFER_ACCEPT_GUILDS: GUILD_A,
+      DUSK_TRANSFER_PAYOUT_GUILDS: `${GUILD_A}=2026-12-25T08:00:00.000Z`,
+    } as NodeJS.ProcessEnv;
+    await trackGuildClans(GUILD_A, ["#P0Y000", "#Q0Y000"]);
+    await admin.transferSwap.create({
+      data: {
+        id: "rollback-accepted-swap",
+        guildId: GUILD_A,
+        status: "ACCEPTED",
+        proposerDiscordUserId: "200000000000000031",
+        counterpartDiscordUserId: "200000000000000032",
+        referenceGenerationId: "approved-reference",
+        proposalExpiresAt: new Date("2026-12-27T00:00:00.000Z"),
+        acceptedAt: new Date("2026-12-25T08:01:00.000Z"),
+      },
+    });
+    await admin.botSetting.create({ data: { key: `dusk_guild_economy:${GUILD_B}`, value: JSON.stringify({ ...defaultDuskGuildEconomyConfig(GUILD_B), revision: 1 }) } });
+
+    await expect(runDuskEconomySettingsMigration({ actor: "test-operator", reason: "force later-guild conflict" }, runtime)).rejects.toThrow("conflicts");
+    expect(await admin.botSetting.findUnique({ where: { key: `dusk_guild_economy:${GUILD_A}` } })).toBeNull();
+    expect(await admin.botSetting.findUnique({ where: { key: "dusk_guild_economy_authority" } })).toBeNull();
+    expect(await admin.transferSwap.findUniqueOrThrow({ where: { id: "rollback-accepted-swap" } })).toMatchObject({ paidRewardAtAcceptance: false, rewardPolicyVersion: null });
+  });
+
+  it("serializes competing imports, rejects malformed legacy lists without writes, and keeps post-cutover legacy enables inert", async () => {
+    const runtime = {
+      POLLING_MODE: "active",
+      POLLING_ENV: "prod",
+      GUILD_ID: GUILD_A,
+      DUSK_EARNING_GUILDS: `${GUILD_A}=2026-12-25T08:00:16.838Z`,
+    } as NodeJS.ProcessEnv;
+    const malformed = { ...runtime, DUSK_EARNING_GUILDS: `${GUILD_A}=not-a-date` };
+    await expect(runDuskEconomySettingsMigration({ actor: "test-operator", reason: "malformed list" }, malformed)).rejects.toThrow("malformed");
+    expect(await admin.botSetting.count()).toBe(0);
+
+    const results = await Promise.allSettled([
+      runDuskEconomySettingsMigration({ actor: "test-operator-a", reason: "concurrent import A" }, runtime),
+      runDuskEconomySettingsMigration({ actor: "test-operator-b", reason: "concurrent import B" }, runtime),
+    ]);
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
+    const withLegacyGuild = { ...runtime, DUSK_EARNING_GUILDS: `${GUILD_B}=2026-12-25T08:00:16.838Z` };
+    const authority = await getDuskGuildEconomyAuthority(GUILD_B, admin);
+    expect(authority).toMatchObject({ source: "database", config: { earning: { enabled: false, effectiveStartsAt: null } } });
+    expect(await admin.botSetting.findUnique({ where: { key: `dusk_guild_economy:${GUILD_B}` } })).toBeNull();
+    expect(await findEffectiveDuskEarningProgram(GUILD_B, withLegacyGuild)).toBeNull();
+    await expect(runDuskEconomySettingsMigration({ actor: "test-operator", reason: "repeat" }, withLegacyGuild)).rejects.toThrow("already recorded");
   });
 
   it("keeps a pending Market reservation's original price and role through later edits and a local hold", async () => {

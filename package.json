@@ -29,7 +29,7 @@
     "dusk-transfer": "ts-node src/scripts/duskTransfer.ts",
     "dusk-earning": "ts-node src/scripts/duskEarning.ts",
     "dusk-market-control": "ts-node src/scripts/duskMarketControl.ts",
-    "dusk-economy-settings": "ts-node src/scripts/duskEconomySettingsMigrate.ts",
+    "dusk-economy-settings": "node dist/scripts/duskEconomySettingsMigrate.js",
     "diagnose:fwa-war-observations": "ts-node src/scripts/diagnoseFwaWarMembersObservations.ts",
     "report:fwa-compo-diff": "ts-node src/scripts/reportFwaCompoDiff.ts",
     "report:fwa-matchup-coverage": "ts-node src/scripts/reportFwaMatchupCoverage.ts",

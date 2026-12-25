@@ -208,7 +208,7 @@ export class TransferHubService {
       clans: this.toPanel("", evidence).clans,
       eligibleAccounts: eligible.length,
       sourceSyncedAt: evidence.context.latestSourceSyncedAt,
-      referenceLastSuccessAt: evidence.context.referenceAvailability.lastSuccessAtIso,
+      referenceLastSuccessAt: evidence.context.referenceAvailability?.lastSuccessAtIso ?? null,
       excluded,
       pairs: [],
     };

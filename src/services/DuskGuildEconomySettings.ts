@@ -263,12 +263,13 @@ export async function enableDuskGuildEconomyDatabaseAuthority(input: {
   actor: string;
   reason: string;
   expectedImportedGuilds: readonly string[];
+  tx?: Prisma.TransactionClient;
 }): Promise<void> {
   const actor = input.actor.trim();
   const reason = input.reason.trim();
   if (!actor || !reason) throw new Error("an actor and reason are required");
   const guildIds = [...new Set(input.expectedImportedGuilds)];
-  await prisma.$transaction(async (tx) => {
+  const writeAuthority = async (tx: Prisma.TransactionClient): Promise<void> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${AUTHORITY_KEY}))`;
     const rows = await tx.$queryRaw<Array<{ value: string }>>`SELECT "value" FROM "BotSetting" WHERE "key" = ${AUTHORITY_KEY} FOR UPDATE`;
     if (rows.length && !parseAuthorityRecord(rows[0]!.value)) throw new DuskGuildEconomySettingsUnavailableError();
@@ -286,7 +287,9 @@ export async function enableDuskGuildEconomyDatabaseAuthority(input: {
     const key = AUTHORITY_KEY;
     const value = JSON.stringify(record);
     await tx.$executeRaw`INSERT INTO "BotSetting" ("key", "value", "createdAt", "updatedAt") VALUES (${key}, ${value}, NOW(), NOW())`;
-  });
+  };
+  if (input.tx) return writeAuthority(input.tx);
+  await prisma.$transaction(writeAuthority);
 }
 
 /** Read durable guild config. A missing key is a safe, default-off configuration. */
@@ -369,6 +372,7 @@ export async function seedDuskGuildEconomySettingsIfMissing(input: {
   actor: string;
   reason: string;
   at?: Date;
+  tx?: Prisma.TransactionClient;
 }): Promise<"imported" | "already_configured"> {
   const key = keyOf(input.guildId);
   const actor = input.actor.trim().slice(0, 64);
@@ -377,7 +381,7 @@ export async function seedDuskGuildEconomySettingsIfMissing(input: {
   if (!actor || !reason || !Number.isFinite(at.getTime())) throw new Error("a valid actor, reason and migration time are required");
   const candidate: DuskGuildEconomyConfig = { ...input.snapshot, revision: 0, updatedAt: null, updatedBy: null, reason: null, audit: [] };
   if (!parseDuskGuildEconomyConfig(input.guildId, JSON.stringify(candidate))) throw new Error("legacy snapshot is invalid; no row was imported");
-  return prisma.$transaction(async (tx) => {
+  const seed = async (tx: Prisma.TransactionClient): Promise<"imported" | "already_configured"> => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
     const rows = await tx.$queryRaw<Array<{ value: string }>>`SELECT "value" FROM "BotSetting" WHERE "key" = ${key} FOR UPDATE`;
     if (rows.length) {
@@ -407,7 +411,9 @@ export async function seedDuskGuildEconomySettingsIfMissing(input: {
       INSERT INTO "BotSetting" ("key", "value", "createdAt", "updatedAt") VALUES (${key}, ${JSON.stringify(state)}, NOW(), NOW())
     `;
     return "imported";
-  });
+  };
+  if (input.tx) return seed(input.tx);
+  return prisma.$transaction(seed);
 }
 
 /** Fence a Market reservation against a concurrent guild config edit. Legacy mode stays on its existing controls. */

@@ -563,7 +563,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
       if (action === "market-price" && component.isButton()) {
         const modalRevision = state.revision;
         const modal = new ModalBuilder().setCustomId(`${prefix}:price:${modalRevision}`).setTitle("Set personal +1 price");
-        const price = new TextInputBuilder().setCustomId("price").setLabel("Positive whole number of Duskits (max 1000000)").setStyle(TextInputStyle.Short).setValue(String(state.config.market.personalPlusOne.priceDuskits)).setRequired(true).setMaxLength(7);
+        const price = new TextInputBuilder().setCustomId("price").setLabel("Price in Duskits (whole, max 1000000)").setStyle(TextInputStyle.Short).setValue(String(state.config.market.personalPlusOne.priceDuskits)).setRequired(true).setMaxLength(7);
         modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(price));
         await component.showModal(modal);
         const submitted = await component.awaitModalSubmit({ time: 120_000, filter: (modalInteraction) => modalInteraction.customId === `${prefix}:price:${modalRevision}` && modalInteraction.user.id === interaction.user.id }).catch(() => null);
@@ -697,7 +697,7 @@ export const Dusk: Command = {
     interaction: ChatInputCommandInteraction,
     _cocService: CoCService,
   ) => {
-    if (interaction.options.getBoolean?.("setup") === true) {
+    if (interaction.options?.getBoolean?.("setup") === true) {
       await runDuskSetupPanel(interaction);
       return;
     }
