@@ -94,12 +94,12 @@ suite("release announcements on disposable PostgreSQL", () => {
       userId: "release-note-test-owner", activationId: `weekly-source-${suffix}`, productionSha: "b".repeat(40),
       verifiedAt: new Date("2026-12-22T14:00:00Z"), verificationEvidence: "synthetic owner-attested test receipt", summary: "Added a synthetic roster preview.",
     });
-    const outcomes = await Promise.all([
+    const concurrentCallCount = 16;
+    const outcomes = await Promise.all(Array.from({ length: concurrentCallCount }, () =>
       prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-22T15:01:00Z") }),
-      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-22T15:01:00Z") }),
-    ]);
+    ));
     const drafts = outcomes.flatMap((result) => "draft" in result ? [result.draft] : []);
-    expect(drafts).toHaveLength(2);
+    expect(drafts, `Concurrent results: ${outcomes.map((result) => result.status).join(", ")}`).toHaveLength(concurrentCallCount);
     expect(new Set(drafts.map((draft) => draft.id)).size).toBe(1);
     const weeklyDraft = drafts[0]!;
     expect(await db.releaseNoteDraft.count({ where: { weeklyScheduleKey: scheduleKey } })).toBe(1);
