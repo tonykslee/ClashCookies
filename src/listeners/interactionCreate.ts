@@ -726,6 +726,17 @@ export default (client: Client, cocService: CoCService): void => {
     return;
   }
 
+  if (
+    (interaction.isRoleSelectMenu?.() || interaction.isChannelSelectMenu?.()) &&
+    isCwlSeasonCustomId(interaction.customId)
+  ) {
+    await runWithInteractiveQueueContext(
+      `select:${interaction.customId.split(":")[0] ?? "unknown"}`,
+      () => handleCwlSeasonInteraction(interaction, cocService),
+    );
+    return;
+  }
+
   if (interaction.isUserSelectMenu()) {
     await runWithInteractiveQueueContext(
       `select:${interaction.customId.split(":")[0] ?? "unknown"}`,

@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseVillageExport } from './import.mjs';
+
+function nativeSample(overrides = {}) {
+  return {
+    tag: '#SYNTHETIC_PRIVATE_TAG',
+    timestamp: '2026-12-24T18:00:00Z',
+    buildings: [
+      { data: 1000001, lvl: 19 },
+      { data: 1000012, lvl: 16, cnt: 2 },
+      { data: 1000012, lvl: 16 },
+      { data: 1000012, lvl: 17, village: 'builderBase' },
+      { data: 1000019, lvl: 18, cnt: 2, timer: 0 },
+      { data: 1000084, lvl: 4, timer: 1251351 },
+      { data: 1000107, lvl: 1, cnt: 2 },
+      { data: 1000108, lvl: 1 },
+      { data: 1000009, lvl: 21 },
+      { data: 1000067, lvl: 7, timer: 0 },
+      { data: 1000097, types: [{ id: 1, modules: [{ data: 2, lvl: 3 }] }] },
+      { data: 8675309, lvl: 42 },
+    ],
+    traps: [{ data: 1000033, lvl: 8 }],
+    heroes: [{ data: 1000002, lvl: 100 }],
+    troops: [{ data: 1000030, lvl: 12 }],
+    ...overrides,
+  };
+}
+
+test('reads native root buildings with default count/timer, grouped and individual rows, and ignores unrelated fields', () => {
+  const result = parseVillageExport(JSON.stringify(nativeSample()));
+  assert.equal(result.townHall, 19);
+  assert.equal(result.inventory.airDefense[16], 3);
+  assert.equal(result.inventory.airDefense[17], 0, 'builder village row is excluded');
+  assert.equal(result.inventory.hiddenTesla[18], 2);
+  assert.equal(result.inventory.spikyTower[1], 2);
+  assert.equal(result.inventory.firecrackerTower[1], 1);
+  assert.equal(result.inventory.archerTower21, 1);
+  assert.equal(result.inventory.scattershot7, 1);
+  assert.equal(result.unmodeledRecords, 1, 'unknown building is called out, crafting station and builder row are not treated as home records');
+  assert.equal(result.inventory.multiArcherTower[4], 1, 'pending copy is counted at its current level');
+  assert.equal(result.pendingUpgrades.multiArcherTower[4], 1);
+  assert.equal(result.pendingDetails[0].name, 'Multi-Archer Tower');
+  assert.equal(result.pendingDetails[0].currentLevel, 4);
+  assert.equal(result.pendingDetails[0].pendingLevel, 5);
+  assert.equal(JSON.stringify(result).includes('SYNTHETIC_PRIVATE_TAG'), false);
+});
+
+test('preserves lower out-of-catalog copy counts and active status as explicitly unmodeled', () => {
+  const result = parseVillageExport(nativeSample({
+    buildings: [
+      { data: 1000001, lvl: 17 },
+      { data: 1000012, lvl: 13, cnt: 2, timer: 1251351 },
+      { data: 1000012, lvl: 14 },
+    ],
+  }));
+  assert.equal(result.inventory.airDefense[14], 1);
+  assert.deepEqual(result.unmodeledDefenses, [{ name: 'Air Defense', key: 'airDefense', level: 13, count: 2, upgrading: true, pendingLevel: 14 }]);
+  assert.match(result.summary, /Unmodeled supported-category levels: Air Defense level 13 × 2/);
+  assert.equal(result.pendingUpgrades.airDefense[14] ?? 0, 0, 'an unmodeled level is not added to a modeled level');
+});
+
+test('imports one ready merge pair, excludes pending merge inputs, and reserves existing Firecracker cap', () => {
+  const result = parseVillageExport(nativeSample({
+    buildings: [
+      { data: 1000001, lvl: 19 },
+      { data: 1000108, lvl: 1 },
+      { data: 1000009, lvl: 21, timer: 1200 },
+      { data: 1000009, lvl: 21 },
+      { data: 1000067, lvl: 7, cnt: 2 },
+    ],
+  }));
+  assert.equal(result.inventory.firecrackerTower[1], 1);
+  assert.equal(result.inventory.archerTower21, 1);
+  assert.equal(result.inventory.scattershot7, 1);
+  assert.match(result.summary, /1 complete Firecracker merge pair ready/);
+  assert.ok(result.pendingDetails.some((item) => item.name === 'Archer Tower' && item.currentLevel === 21));
+});
+
+test('rejects missing native schema, Town Hall, malformed relevant entries, and impossible duplicate Town Halls', () => {
+  assert.throws(() => parseVillageExport('{'), /valid JSON/);
+  assert.throws(() => parseVillageExport({ data: [{ data: 1000001, lvl: 19 }] }), /root `buildings` array/);
+  assert.throws(() => parseVillageExport({ timestamp: 123, buildings: [] }), /building list/);
+  assert.throws(() => parseVillageExport(nativeSample({ timestamp: undefined })), /timestamp/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000001, lvl: 19 },
+  ] })), /exactly one Home Village Town Hall/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 16, cnt: 1.5 },
+  ] })), /count is missing or invalid/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 16, timer: -1 },
+  ] })), /timer is missing or invalid/);
+});
+
+test('requires strict JSON integers and rejects coercible values for relevant fields', () => {
+  for (const value of ['16', [16], { level: 16 }, true]) {
+    assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+      { data: 1000001, lvl: 19 }, { data: 1000012, lvl: value },
+    ] })), /level is missing or invalid/);
+  }
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: '1000001', lvl: 19 }, { data: 1000012, lvl: 16 },
+  ] })), /ID is missing or invalid/);
+});
+
+test('rejects malformed input, oversized input, and over-cap known inventory atomically', () => {
+  assert.throws(() => parseVillageExport(' '.repeat(1_000_001)), /1 MB limit/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 16, cnt: 6 },
+  ] })), /above the verified TH19 limit/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 20 },
+  ] })), /outside the supported/);
+});
+
+test('reserves caps across modeled and unmodeled known defense levels', () => {
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000012, lvl: 13, cnt: 2 },
+    { data: 1000012, lvl: 14, cnt: 4 },
+  ] })), /above the verified TH19 limit/);
+  const result = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000108, lvl: 3, cnt: 2 },
+    { data: 1000009, lvl: 21 },
+    { data: 1000067, lvl: 7 },
+  ] }));
+  assert.equal(result.occupancy.firecrackerTower, 2);
+  assert.equal(result.mergeInputs.archerTower21, 0);
+  assert.equal(result.mergeInputs.scattershot7, 0);
+});
+
+test('accepts level zero only while constructing and reserves its copy against cap', () => {
+  const result = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000107, lvl: 0, cnt: 2, timer: 1200 },
+  ] }));
+  assert.equal(result.occupancy.spikyTower, 2);
+  assert.ok(result.unmodeledDefenses.some((item) => item.name === 'Spiky Tower' && item.level === 0 && item.constructing));
+  assert.match(result.summary, /2 unmodeled defense copies still occupy verified caps/);
+  assert.throws(() => parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000107, lvl: 0 },
+  ] })), /level 0 requires a positive construction timer/);
+});
+
+test('validates timestamp shape and warns that native exports are not fully modeled', () => {
+  for (const timestamp of ['yesterday', 'not a timestamp', 12, 999999999999999]) {
+    assert.throws(() => parseVillageExport(nativeSample({ timestamp })), /timestamp/);
+  }
+  assert.equal(parseVillageExport(nativeSample({ timestamp: 1798135200 })).timestampValid, true);
+  const result = parseVillageExport(nativeSample());
+  assert.match(result.coverageWarning, /partial coverage/);
+});

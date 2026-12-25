@@ -9,6 +9,7 @@ import {
 } from "./FwaWeightCatalogService";
 import { isMirrorPollingMode } from "./PollingModeService";
 import { normalizeTag } from "./war-events/core";
+import { resolveRepRoleNotificationTarget } from "./TrackedClanRepRoleSyncService";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_STALE_CLAIM_MS = 5 * 60 * 1000;
@@ -30,7 +31,7 @@ type WeightAlertTrackedClanRow = {
   tag: string;
   name: string | null;
   leaderChannelId: string | null;
-  leadRoleId: string | null;
+  repRoleId: string | null;
 };
 
 type WeightAlertDeliveryRow = {
@@ -61,6 +62,7 @@ type FwaWeightAlertDeliveryDb = {
 
 type SendableTextChannel = {
   isTextBased?: () => boolean;
+  guildId?: string | null;
   send?: (payload: {
     content: string;
     allowedMentions: { parse: []; roles: string[] };
@@ -96,6 +98,7 @@ type FwaWeightAlertDeliveryDependencies = {
   clock?: () => Date;
   randomUUID?: () => string;
   staleClaimMs?: number;
+  resolveRepRole?: typeof resolveRepRoleNotificationTarget;
 };
 
 type ClaimResult =
@@ -149,12 +152,12 @@ function buildAlertMessage(input: {
   weightSubmitDate: Date;
   thresholdDays: number;
   now: Date;
-  leadRoleId: string;
+  repRoleId: string | null;
 }): string {
   const age = deriveFwaCatalogWeightAge(input.clanTag, input.weightSubmitDate, input.now);
   const displayName = String(input.clanName ?? "").trim() || input.clanTag;
   const content = [
-    `<@&${input.leadRoleId}> ⚠️ **${displayName}** (\`${input.clanTag}\`) needs an FWA weight update.`,
+    `${input.repRoleId ? `<@&${input.repRoleId}> ` : ""}⚠️ **${displayName}** (\`${input.clanTag}\`) needs an FWA weight update.`,
     `Last submitted: **${age.ageText ?? "unknown"}**`,
     `Alert threshold: **${input.thresholdDays} days**`,
     buildFwaWeightPageUrl(input.clanTag),
@@ -168,6 +171,7 @@ export class FwaWeightAlertDeliveryService {
   private readonly clock: () => Date;
   private readonly randomUUID: () => string;
   private readonly staleClaimMs: number;
+  private readonly resolveRepRole: typeof resolveRepRoleNotificationTarget;
 
   constructor(dependencies: FwaWeightAlertDeliveryDependencies = {}) {
     this.db = dependencies.db ?? (prisma as unknown as FwaWeightAlertDeliveryDb);
@@ -177,6 +181,7 @@ export class FwaWeightAlertDeliveryService {
       1,
       dependencies.staleClaimMs ?? DEFAULT_STALE_CLAIM_MS,
     );
+    this.resolveRepRole = dependencies.resolveRepRole ?? resolveRepRoleNotificationTarget;
   }
 
   async evaluateAndDeliver(input: {
@@ -220,7 +225,7 @@ export class FwaWeightAlertDeliveryService {
       }),
       this.db.trackedClan.findMany({
         where: { tag: { in: tags.map((tag) => `#${tag}`) } },
-        select: { tag: true, name: true, leaderChannelId: true, leadRoleId: true },
+        select: { tag: true, name: true, leaderChannelId: true, repRoleId: true },
       }),
     ]);
     const catalogByTag = new Map(catalogRows.map((row) => [canonicalTag(row.clanTag), row]));
@@ -247,13 +252,10 @@ export class FwaWeightAlertDeliveryService {
         continue;
       }
       const tracked = trackedByTag.get(tag);
-      if (!tracked?.leaderChannelId || !tracked.leadRoleId) {
+      if (!tracked?.leaderChannelId) {
         counts.missingRoutingCount += 1;
-        const missing: string[] = [];
-        if (!tracked?.leaderChannelId) missing.push("leader_channel");
-        if (!tracked?.leadRoleId) missing.push("lead_role");
         dozzleLog.warn(
-          `[fwa-weight-alert] routing_missing clan=#${tag} missing=${missing.join(",")}`,
+          `[fwa-weight-alert] routing_missing clan=#${tag} missing=leader_channel`,
         );
         continue;
       }
@@ -283,7 +285,7 @@ export class FwaWeightAlertDeliveryService {
         clanTag: tracked.tag,
         clanName: tracked.name ?? catalog.name,
         channelId: tracked.leaderChannelId,
-        leadRoleId: tracked.leadRoleId,
+        repRoleId: tracked.repRoleId ?? null,
         weightSubmitDate: catalog.weightSubmitDate,
         thresholdDays,
         now,
@@ -371,7 +373,7 @@ export class FwaWeightAlertDeliveryService {
     clanTag: string;
     clanName: string | null;
     channelId: string;
-    leadRoleId: string;
+    repRoleId: string | null;
     weightSubmitDate: Date;
     thresholdDays: number;
     now: Date;
@@ -386,9 +388,29 @@ export class FwaWeightAlertDeliveryService {
           code: "INVALID_LEADER_CHANNEL",
         });
       }
+      let pingRoleId: string | null = null;
+      try {
+        const target = await this.resolveRepRole(input.client as unknown as Client, {
+          clanTag: input.clanTag,
+          repRoleId: input.repRoleId,
+          guildId: channel.guildId,
+          channel: channel as Parameters<typeof resolveRepRoleNotificationTarget>[1]["channel"],
+        });
+        if (target.ok) {
+          pingRoleId = target.roleId;
+        } else {
+          dozzleLog.warn(
+            `[fwa-weight-alert] rep_role_ping_skipped clan=#${canonicalTag(input.clanTag)} roleId=${input.repRoleId ?? "none"} reason=${target.reason}${target.detail ? ` detail=${target.detail}` : ""}`,
+          );
+        }
+      } catch (error) {
+        dozzleLog.warn(
+          `[fwa-weight-alert] rep_role_ping_skipped clan=#${canonicalTag(input.clanTag)} roleId=${input.repRoleId ?? "none"} reason=validation_failed error=${boundedFailureReason(error)}`,
+        );
+      }
       const message = await channel.send({
-        content: buildAlertMessage(input),
-        allowedMentions: { parse: [], roles: [input.leadRoleId] },
+        content: buildAlertMessage({ ...input, repRoleId: pingRoleId }),
+        allowedMentions: { parse: [], roles: pingRoleId ? [pingRoleId] : [] },
       });
       const markedSent = await this.db.fwaWeightAlertDelivery.updateMany({
         where: {

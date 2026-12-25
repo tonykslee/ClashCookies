@@ -1,5 +1,7 @@
 import {
   ButtonInteraction,
+  ChannelSelectMenuInteraction,
+  RoleSelectMenuInteraction,
   ChatInputCommandInteraction,
   ModalSubmitInteraction,
   PermissionFlagsBits,
@@ -308,7 +310,9 @@ type GuildInteraction =
   | ButtonInteraction
   | ChatInputCommandInteraction
   | ModalSubmitInteraction
-  | StringSelectMenuInteraction;
+  | StringSelectMenuInteraction
+  | RoleSelectMenuInteraction
+  | ChannelSelectMenuInteraction;
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
   "base-contest:setup",
