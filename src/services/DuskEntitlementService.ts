@@ -22,6 +22,7 @@ import {
   resolveDuskMarketRoleId,
 } from "./DuskMarketService";
 import { duskMarketEligibilityProvider } from "./DuskMarketEligibilityService";
+import { isDuskMarketPurchaseOpen } from "./DuskMarketPurchaseControl";
 
 /**
  * Role-backed Dusk Market entitlements. The price is held while the role is delivered, spent only after a
@@ -198,6 +199,9 @@ export class DuskEntitlementService {
 
     const open = await this.findOpen(input);
     if (open) return this.resume(open, input);
+
+    // A durable operator hold blocks only a new reservation. A reservation already recorded above may finish.
+    if (!(await isDuskMarketPurchaseOpen(input.guildId, prisma, this.options.env))) return { status: "disabled" };
 
     const eligibility = await this.eligibility.evaluate(input);
     if (eligibility.status !== "eligible") return { status: eligibility.status, reason: eligibility.reason };
