@@ -151,15 +151,49 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
         update: {},
       });
     }
-    vi.spyOn(transferHubService, "surveyQualifyingPairs").mockResolvedValue({
-      status: "ok",
-      clans: [],
-      eligibleAccounts: 2,
-      sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
-      referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
-      excluded: {},
-      pairs: [{ moves: [{ playerTag: "#V0J000", fromClanTag: "#P0Y000", toClanTag: "#Q0Y000" }] }],
-    } as never);
+    vi.spyOn(transferHubService, "surveyQualifyingPairs")
+      .mockResolvedValueOnce({
+        status: "ok",
+        clans: [],
+        eligibleAccounts: 1,
+        sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
+        referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
+        excluded: { ownership_unverified: 1 },
+        diagnostics: {
+          selectedClanCount: 2,
+          observedClanCount: 2,
+          linkedAccountCount: 2,
+          eligibleAccountCount: 1,
+          candidatePairCount: 0,
+          qualifyingPairCount: 0,
+          sameMemberPairCount: 0,
+          sameClanPairCount: 0,
+          clanReadiness: { confirmed: 2, completeRoster: 2, fullyWeighted: 2 },
+          pairRejections: { clan_not_ready: 0, composition_unscorable: 0, composition_regressed: 0, no_similar_roster_gain: 0 },
+        },
+        pairs: [],
+      })
+      .mockResolvedValue({
+        status: "ok",
+        clans: [],
+        eligibleAccounts: 2,
+        sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
+        referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
+        excluded: {},
+        diagnostics: {
+          selectedClanCount: 2,
+          observedClanCount: 2,
+          linkedAccountCount: 2,
+          eligibleAccountCount: 2,
+          candidatePairCount: 1,
+          qualifyingPairCount: 1,
+          sameMemberPairCount: 0,
+          sameClanPairCount: 0,
+          clanReadiness: { confirmed: 2, completeRoster: 2, fullyWeighted: 2 },
+          pairRejections: { clan_not_ready: 0, composition_unscorable: 0, composition_regressed: 0, no_similar_roster_gain: 0 },
+        },
+        pairs: [{ moves: [{ playerTag: "#V0J000", fromClanTag: "#P0Y000", toClanTag: "#Q0Y000" }] }],
+      });
     const opened = setupInteraction(true);
     await Dusk.run({} as never, opened.value as never, {} as never);
     const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
@@ -180,8 +214,13 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     await collect(click("clans", 0, ["#P0Y000", "#Q0Y000"]));
     let config = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(config).toMatchObject({ source: "database", config: { revision: 1, transfer: { mode: "preview", clanTags: ["#P0Y000", "#Q0Y000"] } } });
-    await collect(click("transfer-open", 1));
+    const noPair = click("transfer-open", 1);
+    await collect(noPair);
     expect(transferHubService.surveyQualifyingPairs).toHaveBeenCalledWith(GUILD_A, ["#P0Y000", "#Q0Y000"]);
+    expect(noPair.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("token ownership unverified 1") }));
+    expect(noPair.followUp.mock.calls[0][0].content).toContain("1/2 linked accounts pass eligibility");
+    expect(noPair.followUp.mock.calls[0][0].content).not.toContain("#V0J000");
+    await collect(click("transfer-open", 1));
     await collect(click("transfer-confirm", 1));
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(config).toMatchObject({ source: "database", config: { revision: 2, transfer: { mode: "on", paidEnabled: false } } });
