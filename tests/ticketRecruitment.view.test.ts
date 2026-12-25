@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   buildOpeningPayload,
   buildTicketControls,
+  openingEmbedsFitDiscord,
 } from "../src/services/tickets/ticketChannel";
+import { EmbedBuilder } from "discord.js";
 import {
   RECRUITMENT_PREFIX,
   buildDecisionRow,
@@ -21,10 +23,12 @@ describe("opening message", () => {
     expect(off.components).toHaveLength(1);
     const on = buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, []);
     expect(on.components).toHaveLength(2);
-    expect(on.embeds).toHaveLength(1);
-    expect(on.embeds[0]!.toJSON().fields).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: "FWA recruitment checklist", value: expect.stringContaining("Use Accounts") }),
-    ]));
+    expect(on.embeds).toHaveLength(2);
+    expect(on.embeds[0]!.toJSON().description).toBe("Hi");
+    expect(on.embeds[1]!.toJSON()).toMatchObject({
+      title: "FWA recruitment checklist",
+      description: expect.stringContaining("Select linked accounts"),
+    });
     const labels = on.components[1]!.toJSON().components.map((c: any) => c.label);
     expect(labels).toEqual(["Accounts", "Link Account", "Add Weight", "Preferences", "Done"]);
     for (const c of on.components[1]!.toJSON().components as any[]) {
@@ -36,6 +40,31 @@ describe("opening message", () => {
 
   it("leaves types that never set the option exactly as before", () => {
     expect(buildOpeningPayload(ticket as any, type as any, []).components).toHaveLength(1);
+  });
+
+  it("preserves custom intro embeds and blocks a recruitment intro that leaves no Discord embed capacity", () => {
+    const intro = Array.from({ length: 5 }, (_, index) => ({
+      id: `embed-${index}`, typeId: "type-1", position: index, title: `Intro ${index}`,
+      description: "x".repeat(1000), imageUrl: null, thumbnailUrl: null, colorHex: null,
+    }));
+    const on = buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, [], intro as any);
+    expect(on.embeds.slice(0, 5).map((embed) => embed.toJSON().description)).toEqual(intro.map((embed) => embed.description));
+    expect(on.embeds[5]!.toJSON().title).toBe("FWA recruitment checklist");
+
+    const tooLong = intro.map((embed) => ({ ...embed, description: "x".repeat(1200) }));
+    expect(() => buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, [], tooLong as any))
+      .toThrow(/intro.*shorten/i);
+  });
+
+  it("rejects an embed set that exceeds a Discord per-embed field or total-text limit", () => {
+    const rawEmbed = (data: Record<string, unknown>) => ({ toJSON: () => data }) as EmbedBuilder;
+    const tooManyFields = rawEmbed({ fields: Array.from({ length: 26 }, (_, index) => ({ name: `Field ${index}`, value: "x" })) });
+    const tooLongField = rawEmbed({ fields: [{ name: "Field", value: "x".repeat(1025) }] });
+    const tooMuchText = rawEmbed({ description: "x".repeat(4097) });
+    expect(openingEmbedsFitDiscord([tooManyFields])).toBe(false);
+    expect(openingEmbedsFitDiscord([tooLongField])).toBe(false);
+    expect(openingEmbedsFitDiscord([tooMuchText])).toBe(false);
+    expect(openingEmbedsFitDiscord([new EmbedBuilder().setDescription("x".repeat(4096))])).toBe(true);
   });
 });
 
@@ -148,27 +177,31 @@ describe("applicant checklist", () => {
       welcomes: [{ abbreviation: "RR" }],
     }).toJSON();
     expect(panel.title).toContain("FWA recruitment checklist");
-    expect(panel.description).toContain("submitted (pending review)");
-    expect(panel.description).toContain("approved");
-    expect(panel.description).toContain("needs correction");
-    expect(panel.description).toContain("BL preference: choose one");
-    expect(panel.description).toContain("Welcome sent for RR");
-    expect(panel.description).toContain("Use Preferences");
+    expect(panel.description).toContain("W⌛ B✓");
+    expect(panel.description).toContain("W✓ B!");
+    expect(panel.description).toContain("pending review");
+    expect(panel.description).toContain("BL: choose one");
+    expect(panel.description).toContain("Welcomes: RR");
+    expect(panel.description).toContain("Next: Use Add Weight");
     expect(panel.description).not.toMatch(/reviewer|reason|actor|timestamp/i);
   });
 
-  it("keeps the checklist actionable for the maximum ten selected accounts", async () => {
+  it("keeps every maximum-count account, evidence state, preference, welcome and next action visible", async () => {
     const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
     const panel = buildApplicantChecklist({
       ticket: { number: 10 },
       recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
       accounts: Array.from({ length: 10 }, (_, index) => ({
-        playerTag: `#${String(index).padStart(8, "0")}`, weightStatus: "PENDING", baseStatus: "APPROVED",
+        playerTag: `#${String(index).padStart(8, "0")}`, weightStatus: "PENDING", baseStatus: index === 9 ? "REJECTED" : "APPROVED",
       })),
-      welcomes: [],
+      welcomes: [{ abbreviation: "RR" }, { abbreviation: "AK" }],
     });
-    expect(panel.data.description!.length).toBeLessThanOrEqual(1024);
-    expect(panel.data.description).toContain("Use Preferences to choose a BL type or No preference.");
+    const description = panel.data.description!;
+    expect(description.length).toBeLessThanOrEqual(4096);
+    for (let index = 0; index < 10; index += 1) expect(description).toContain(`#${String(index).padStart(8, "0")}`);
+    expect(description).toContain("BL: choose one");
+    expect(description).toContain("Welcomes: AK, RR");
+    expect(description).toContain("Next: Use Add Weight to submit or correct base screenshot for #00000009");
   });
 });
 

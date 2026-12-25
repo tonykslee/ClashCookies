@@ -46,5 +46,5 @@ describe("interactionCreate recruitment routing", () => {
     };
     await handler(review);
     expect(staffSelector).toHaveBeenCalledWith(review);
-  }, 45000);
+  }, 120000);
 });

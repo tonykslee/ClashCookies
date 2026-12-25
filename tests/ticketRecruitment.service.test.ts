@@ -1047,6 +1047,17 @@ describe("applicant preferences", () => {
     await expect(h.recruitment.markReady(applicant)).resolves.toEqual({ firstTime: false });
     expect(JSON.stringify(h.db.tables.recruitmentAccount)).toBe(before);
   });
+
+  it("requires a recognized BL preference value for first-time readiness", async () => {
+    const h = await arrangeRecruitment();
+    const applicant = await h.prepare();
+    h.db.tables.recruitment[0].preferredType = "BROKEN";
+    await expect(h.recruitment.markReady(applicant)).rejects.toThrow(
+      "BL preference: choose type A, B or C, or choose No preference",
+    );
+    h.db.tables.recruitment[0].readyAt = new Date("2026-12-01T00:00:00.000Z");
+    await expect(h.recruitment.markReady(applicant)).resolves.toEqual({ firstTime: false });
+  });
 });
 
 describe("applicant checklist lifecycle", () => {
@@ -1065,12 +1076,60 @@ describe("applicant checklist lifecycle", () => {
     await h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: "evidence-1" });
     await h.recruitment.savePreferences(applicant, { preferredType: "NONE" });
     await h.recruitment.syncApplicantChecklist(h.guild, h.ticket.id);
-    const field = opening.embeds.at(-1)!.fields.find((item: any) => item.name === "FWA recruitment checklist");
-    expect(field.value).toContain("Evidence approved: 0/1 accounts fully approved.");
-    expect(field.value).toContain("submitted — awaiting staff review");
-    expect(field.value).toContain("BL: no preference");
+    const checklist = opening.embeds.find((embed: any) => embed.title === "FWA recruitment checklist");
+    expect(checklist.description).toContain("Evidence: weight submitted 1/1 · base submitted 1/1 · fully approved 0/1");
+    expect(checklist.description).toContain("W⌛ B⌛");
+    expect(checklist.description).toContain("BL: No preference");
     expect(opening.id).toBe(h.ticket.openingMessageId);
+    expect(opening.edit.mock.calls[0][0]).not.toHaveProperty("content");
+    expect(opening.edit.mock.calls[0][0]).not.toHaveProperty("components");
     expect(h.channel.send.mock.calls.filter(([payload]: any[]) => payload.embeds?.some((embed: any) => embed.footer?.text?.startsWith("Recruitment review")))).toHaveLength(0);
+  });
+
+  it("re-renders a stale concurrent checklist edit and never replaces newer opening controls", async () => {
+    const h = await arrangeRecruitment();
+    let stamp = Date.now();
+    h.deps.now = () => new Date(++stamp);
+    const applicant = await h.ctx();
+    await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
+    const opening = h.messages.find((message: any) => message.id === h.ticket.openingMessageId);
+    opening.embeds = [{
+      title: "FWA recruitment checklist", description: "old checklist",
+    }];
+    const originalControls = [{ toJSON: () => ({ type: 1, components: [{ custom_id: "old-controls" }] }) }];
+    const newerControls = [{ toJSON: () => ({ type: 1, components: [{ custom_id: "newer-claim-and-close-controls" }] }) }];
+    opening.components = originalControls;
+    let signalEditStarted!: () => void;
+    const editStarted = new Promise<void>((resolve) => { signalEditStarted = resolve; });
+    let releaseFirstEdit!: () => void;
+    const firstEditGate = new Promise<void>((resolve) => { releaseFirstEdit = resolve; });
+    let editCount = 0;
+    opening.edit = vi.fn(async (payload: any) => {
+      editCount += 1;
+      if (editCount === 1) {
+        signalEditStarted();
+        await firstEditGate;
+      }
+      opening.embeds = payload.embeds.map((embed: any) => embed.toJSON?.() ?? embed);
+      if (payload.components) opening.components = payload.components;
+      if (typeof payload.content === "string") opening.content = payload.content;
+      return opening;
+    });
+
+    const firstSync = h.recruitment.syncApplicantChecklist(h.guild, h.ticket.id);
+    await editStarted;
+    opening.components = newerControls;
+    await h.recruitment.submitWeight(applicant, ACCOUNT_A, "135k");
+    await h.recruitment.syncApplicantChecklist(h.guild, h.ticket.id);
+    releaseFirstEdit();
+    await firstSync;
+
+    const finalChecklist = opening.embeds.find((embed: any) => embed.title === "FWA recruitment checklist");
+    expect(finalChecklist.description).toContain("W⌛");
+    expect(opening.components).toBe(newerControls);
+    expect(opening.edit.mock.calls.every(([payload]: any[]) => !("components" in payload) && !("content" in payload))).toBe(true);
+    expect(h.db.tables.recruitment[0].checklistDirtyAt).toBeNull();
+    expect(editCount).toBeGreaterThanOrEqual(3);
   });
 
   it("records only successful opted-in ticket welcomes, idempotently by actual Discord message id", async () => {

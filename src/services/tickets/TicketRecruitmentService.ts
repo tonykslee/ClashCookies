@@ -44,6 +44,7 @@ import {
   reviewFooter,
 } from "./ticketRecruitmentView";
 import { TicketConfigError } from "./ticketValidation";
+import { openingEmbedsFitDiscord } from "./ticketChannel";
 
 export type RecruitmentDb = Pick<
   typeof prisma,
@@ -542,7 +543,9 @@ export class TicketRecruitmentService {
       const accounts = await tx.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
       if (accounts.length === 0) throw new TicketConfigError("Choose the accounts you are joining with first.");
       const incomplete: string[] = [];
-      if (!recruitment?.readyAt && recruitment?.preferredType == null) {
+      const preference = recruitment?.preferredType;
+      const hasValidBlacklistPreference = Boolean(parseBlacklistType(preference)) || preference === "NONE";
+      if (!recruitment?.readyAt && !hasValidBlacklistPreference) {
         incomplete.push("BL preference: choose type A, B or C, or choose No preference in Preferences");
       }
       for (const account of accounts) {
@@ -813,8 +816,49 @@ export class TicketRecruitmentService {
 
   // ---- the review panel -------------------------------------------------------------------------
 
-  /** Purpose: edit the applicant checklist on the existing opening message without adding a post or ping. */
+  /** Purpose: edit only the checklist embed on the opening message and re-render if state changed mid-edit. */
   async syncApplicantChecklist(guild: Guild, ticketId: string): Promise<void> {
+    for (let round = 0; round < 3; round += 1) {
+      const rendered = await this.renderApplicantChecklist(guild, ticketId);
+      if (!rendered) return;
+      const { ticket, channel, checklist, recruitment, fingerprint } = rendered;
+      let opening: Message;
+      try {
+        opening = await channel.messages.fetch(ticket.openingMessageId!);
+      } catch (error) {
+        if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return;
+        throw error;
+      }
+      if (opening.author?.id !== channel.client?.user?.id) return;
+      const embeds = opening.embeds.map((embed) =>
+        EmbedBuilder.from(typeof (embed as { toJSON?: unknown }).toJSON === "function" ? embed.toJSON() : (embed as any)),
+      );
+      const checklistIndex = embeds.findIndex((embed) => embed.toJSON().title === APPLICANT_CHECKLIST_FIELD);
+      if (checklistIndex >= 0) embeds[checklistIndex] = checklist;
+      else embeds.push(checklist);
+      // Remove the legacy field-based version introduced in the initial rollout without changing other intro fields.
+      for (const embed of embeds) {
+        const fields = embed.toJSON().fields ?? [];
+        if (fields.some((field) => field.name === APPLICANT_CHECKLIST_FIELD)) {
+          embed.setFields(fields.filter((field) => field.name !== APPLICANT_CHECKLIST_FIELD));
+        }
+      }
+      if (!openingEmbedsFitDiscord(embeds)) {
+        throw new TicketConfigError(
+          "This recruitment ticket's custom intro leaves too little room for its checklist. An administrator must shorten the intro embeds before applicants can open this type.",
+        );
+      }
+      await opening.edit({ embeds, allowedMentions: { parse: [] } });
+      await this.db.ticketRecruitment.updateMany({
+        where: { ticketId, checklistDirtyAt: recruitment?.checklistDirtyAt ?? null },
+        data: { checklistDirtyAt: null },
+      });
+      const after = await this.renderApplicantChecklist(guild, ticketId);
+      if (!after || after.fingerprint === fingerprint) return;
+    }
+  }
+
+  private async renderApplicantChecklist(guild: Guild, ticketId: string) {
     const ticket = await this.db.ticket.findFirst({ where: { id: ticketId, guildId: guild.id } });
     if (!ticket || ticket.status !== "OPEN" || !ticket.channelId || !ticket.openingMessageId) return;
     const { recruitment, accounts } = await this.getState(ticketId);
@@ -827,43 +871,13 @@ export class TicketRecruitmentService {
       : [];
     const channel = (await guild.channels.fetch(ticket.channelId).catch(() => null)) as TextChannel | null;
     if (!channel || channel.guildId !== guild.id) return;
-    let opening: Message;
-    try {
-      opening = await channel.messages.fetch(ticket.openingMessageId);
-    } catch (error) {
-      if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return;
-      throw error;
-    }
-    if (opening.author?.id !== channel.client?.user?.id || opening.embeds.length === 0) return;
     const checklist = buildApplicantChecklist({
       ticket: { number: ticket.number },
       recruitment: recruitment ?? { readyAt: null, preferredType: null, familyFriendlyRequired: null },
       accounts,
       welcomes,
     });
-    const embeds = opening.embeds.map((embed) =>
-      EmbedBuilder.from(typeof (embed as { toJSON?: unknown }).toJSON === "function" ? embed.toJSON() : (embed as any)),
-    );
-    const last = embeds[embeds.length - 1]!;
-    const currentFields = last.toJSON().fields ?? [];
-    const existingField = currentFields.find((field) => field.name === APPLICANT_CHECKLIST_FIELD);
-    if (!existingField && currentFields.length >= 25) {
-      throw new TicketConfigError("The ticket welcome embed has no room for the recruitment checklist.");
-    }
-    last.setFields([
-      ...currentFields.filter((field) => field.name !== APPLICANT_CHECKLIST_FIELD),
-      { name: APPLICANT_CHECKLIST_FIELD, value: (checklist.data.description ?? "No application progress yet.").slice(0, 1024) },
-    ]);
-    await opening.edit({
-      content: opening.content || undefined,
-      embeds,
-      components: opening.components,
-      allowedMentions: { parse: [] },
-    });
-    await this.db.ticketRecruitment.updateMany({
-      where: { ticketId, checklistDirtyAt: recruitment?.checklistDirtyAt ?? null },
-      data: { checklistDirtyAt: null },
-    });
+    return { ticket, channel, checklist, recruitment, fingerprint: JSON.stringify(checklist.toJSON()) };
   }
 
   /** Purpose: keep a display failure from undoing the already committed applicant or review change. */
