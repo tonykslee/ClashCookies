@@ -1120,6 +1120,15 @@ jobs:
           case "$LIFECYCLE_SCENARIO" in
             migration-activation)
               python -m unittest \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_timeout_inspects_and_removes_only_exact_owned_partial_container_then_retries \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_retry_exhaustion_stops_after_two_start_attempts \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_foreign_partial_container_is_never_removed_or_retried \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_fixture_safety_assertion_failure_is_not_retried \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_timeout_recovers_already_running_fixture_using_verified_full_id \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_inspect_full_id_must_match_listed_container_prefix \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_docker_readiness_reports_bounded_runner_resources \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_docker_readiness_failure_does_not_expose_raw_stderr -v
+              python -m unittest \
                 tests.test_durable_activation_transaction_integration.DurableActivationIntegrationTests.test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback \
                 -v
               trigger_database=artifact_migration_incumbent
