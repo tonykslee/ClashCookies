@@ -94,11 +94,30 @@ export const TransferControl: Command = {
     const clanName = (tag: string) => escapeMarkdown(clans.find((clan) => clan.tag === tag)?.name ?? tag);
     if (action === "status") {
       const state = await listTransferControls(guildId);
+      const administrator = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ?? false;
+      const visibleClans = administrator
+        ? Object.entries(state.clans)
+        : Object.entries(state.clans).filter(([tag]) => mine.some((clan) => clan.tag === tag));
+      const lockedTags = Object.keys(state.accounts);
+      const visibleAccountTags = administrator
+        ? new Set(lockedTags)
+        : new Set(
+            lockedTags.length
+              ? (
+                  await prisma.fwaClanMemberCurrent.findMany({
+                    where: { playerTag: { in: lockedTags }, clanTag: { in: mine.map((clan) => clan.tag) } },
+                    select: { playerTag: true },
+                  })
+                ).map((row) => row.playerTag)
+              : [],
+          );
       const lines = [
-        ...Object.entries(state.clans).map(([tag, entry]) => `Paused: ${clanName(tag)} by <@${entry.actor}> — ${escapeMarkdown(entry.reason)}`),
-        ...Object.entries(state.accounts).map(([tag, entry]) => `Locked: ${tag} by <@${entry.actor}> — ${escapeMarkdown(entry.reason)}`),
+        ...visibleClans.map(([tag, entry]) => `Paused: ${clanName(tag)} by <@${entry.actor}> — ${escapeMarkdown(entry.reason)}`),
+        ...Object.entries(state.accounts)
+          .filter(([tag]) => visibleAccountTags.has(tag))
+          .map(([tag, entry]) => `Locked: ${tag} by <@${entry.actor}> — ${escapeMarkdown(entry.reason)}`),
       ];
-      return void (await reply((lines.join("\n") || "No clan is paused and no account is locked.").slice(0, 2000)));
+      return void (await reply((lines.join("\n") || "No pause or lock applies to transfer clans you control.").slice(0, 2000)));
     }
     if (isMirrorPollingMode(process.env)) return void (await reply("Transfer controls cannot be changed here."));
 
