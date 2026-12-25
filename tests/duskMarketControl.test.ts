@@ -9,7 +9,12 @@ import { parseDuskMarketControlArgs } from "../src/scripts/duskMarketControl";
 function database(value: string | null) {
   const findUnique = vi.fn().mockResolvedValue(value === null ? null : { value });
   const upsert = vi.fn().mockResolvedValue(undefined);
-  return { db: { botSetting: { findUnique, upsert } } as any, findUnique, upsert };
+  const executeRaw = vi.fn().mockResolvedValue(1);
+  const transaction = vi.fn(async (work: (tx: any) => Promise<unknown>) => work({
+    $executeRaw: executeRaw,
+    botSetting: { findUnique, upsert },
+  }));
+  return { db: { botSetting: { findUnique, upsert }, $transaction: transaction } as any, findUnique, upsert, transaction, executeRaw };
 }
 
 describe("Dusk Market runtime purchase control", () => {
@@ -38,6 +43,8 @@ describe("Dusk Market runtime purchase control", () => {
       where: { key: "dusk_market_purchase_control:guild-1" },
       create: expect.objectContaining({ value: expect.stringContaining('"mode":"open"') }),
     }));
+    expect(controlled.transaction).toHaveBeenCalledOnce();
+    expect(controlled.executeRaw).toHaveBeenCalledOnce();
     await expect(setDuskMarketPurchaseControl("guild-2", "open", { actor: "operator", reason: "pilot" }, controlled.db, env)).rejects.toThrow();
   });
 

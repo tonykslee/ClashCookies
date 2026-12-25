@@ -2,6 +2,7 @@
  * Purpose: a durable, owner-operated hold on new personal +1 purchases. Existing entitlements and their
  * reconciliation are independent of this control; missing or unreadable state is closed for opted-in guilds.
  */
+import { Prisma } from "@prisma/client";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
@@ -10,8 +11,18 @@ export type DuskMarketPurchaseMode = "open" | "held";
 export type DuskMarketPurchaseControl = "uncontrolled" | "closed" | DuskMarketPurchaseMode | "unavailable";
 export type DuskMarketPurchaseControlEntry = { mode: DuskMarketPurchaseMode; actor: string; reason: string; at: string };
 type ControlReader = Pick<typeof prisma, "botSetting">;
+type ControlWriter = Pick<typeof prisma, "$transaction">;
 
 const keyOf = (guildId: string) => `dusk_market_purchase_control:${guildId}`;
+const lockKeyOf = (guildId: string) => `dusk-market-purchase:${guildId}`;
+
+/** Purpose: identify a closed transactional purchase gate without masking unrelated ledger failures. */
+export class DuskMarketPurchaseClosedError extends Error {
+  constructor() {
+    super("Dusk Market purchases are held for this guild.");
+    this.name = "DuskMarketPurchaseClosedError";
+  }
+}
 
 /** Purpose: only guilds explicitly listed for runtime control take the new durable state gate. */
 export function isDuskMarketRuntimeControlled(guildId: string, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -57,12 +68,23 @@ export async function isDuskMarketPurchaseOpen(
   return state === "uncontrolled" || state === "open";
 }
 
+/** Purpose: serialize a new purchase's final gate check with the operator hold through reservation commit. */
+export async function assertDuskMarketPurchaseOpenForReservation(
+  guildId: string,
+  tx: Prisma.TransactionClient,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  if (!isDuskMarketRuntimeControlled(guildId, env)) return;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${lockKeyOf(guildId)}, 0))`;
+  if (!(await isDuskMarketPurchaseOpen(guildId, tx, env))) throw new DuskMarketPurchaseClosedError();
+}
+
 /** Purpose: persist an auditable operator decision for one pre-authorized runtime-control guild. */
 export async function setDuskMarketPurchaseControl(
   guildId: string,
   mode: DuskMarketPurchaseMode,
   change: { actor: string; reason: string },
-  db: ControlReader = prisma,
+  db: ControlWriter = prisma,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (!isDuskMarketRuntimeControlled(guildId, env)) throw new Error("guild is not allowlisted for runtime purchase control");
@@ -76,10 +98,13 @@ export async function setDuskMarketPurchaseControl(
     at: new Date().toISOString(),
   };
   const value = JSON.stringify(entry);
-  await db.botSetting.upsert({
-    where: { key: keyOf(guildId) },
-    create: { key: keyOf(guildId), value },
-    update: { value },
+  await db.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKeyOf(guildId)}, 0))`;
+    await tx.botSetting.upsert({
+      where: { key: keyOf(guildId) },
+      create: { key: keyOf(guildId), value },
+      update: { value },
+    });
   });
   dozzleLog.info(`[dusk-market-control] event=${mode} guild=${guildId} actor=${JSON.stringify(entry.actor)} reason=${JSON.stringify(entry.reason)}`);
 }

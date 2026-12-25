@@ -52,6 +52,14 @@ async function showMarket() {
   return { collector, button, collect };
 }
 
+function barrier() {
+  let arrive!: () => void;
+  let release!: () => void;
+  const arrived = new Promise<void>((resolve) => (arrive = resolve));
+  const released = new Promise<void>((resolve) => (release = resolve));
+  return { arrived, release, async wait() { arrive(); await released; } };
+}
+
 describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable PostgreSQL", () => {
   beforeEach(async () => {
     vi.restoreAllMocks();
@@ -113,6 +121,36 @@ describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable Postg
       idempotencyKey: "funded-member",
       reason: "synthetic funding",
     });
+
+    const eligibilityWait = barrier();
+    vi.spyOn(duskMarketEligibilityProvider, "evaluate").mockImplementationOnce(async () => {
+      await eligibilityWait.wait();
+      return { status: "eligible" };
+    });
+    const raceRoles = {
+      grantProblem: vi.fn().mockResolvedValue(null),
+      read: vi.fn().mockResolvedValue("absent"),
+      grant: vi.fn().mockResolvedValue("unknown"),
+    };
+    const racingPurchase = duskEntitlementService.purchase({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      requestId: "hold-during-eligibility",
+      roles: raceRoles,
+    });
+    await eligibilityWait.arrived;
+    expect(await runDuskMarketControl(parseDuskMarketControlArgs([
+      "hold", "--guild", GUILD, "--actor", "operator", "--reason", "interleaving test", "--confirm",
+    ]))).toBe("held");
+    eligibilityWait.release();
+    await expect(racingPurchase).resolves.toEqual({ status: "disabled" });
+    expect(raceRoles.grant).not.toHaveBeenCalled();
+    expect(await duskLedgerService.getBalanceSummary(GUILD, MEMBER)).toMatchObject({ balance: 100, reserved: 0, available: 100 });
+    expect(await admin.duskEntitlement.count()).toBe(0);
+
+    expect(await runDuskMarketControl(parseDuskMarketControlArgs([
+      "open", "--guild", GUILD, "--actor", "operator", "--reason", "continue fixture", "--confirm",
+    ]))).toBe("open");
     let role: "present" | "absent" = "absent";
     const roles = {
       grantProblem: vi.fn().mockResolvedValue(null),

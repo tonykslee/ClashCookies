@@ -22,7 +22,11 @@ import {
   resolveDuskMarketRoleId,
 } from "./DuskMarketService";
 import { duskMarketEligibilityProvider } from "./DuskMarketEligibilityService";
-import { isDuskMarketPurchaseOpen } from "./DuskMarketPurchaseControl";
+import {
+  assertDuskMarketPurchaseOpenForReservation,
+  DuskMarketPurchaseClosedError,
+  isDuskMarketPurchaseOpen,
+} from "./DuskMarketPurchaseControl";
 
 /**
  * Role-backed Dusk Market entitlements. The price is held while the role is delivered, spent only after a
@@ -228,6 +232,7 @@ export class DuskEntitlementService {
           reason: `Dusk Market: ${item.name}`,
         },
         async (tx, reservation) => {
+          await assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env);
           entitlement = await tx.duskEntitlement.create({
             data: {
               guildId: input.guildId,
@@ -244,6 +249,7 @@ export class DuskEntitlementService {
       // A concurrent purchase may have taken the slot or the funds first.
       const concurrent = await this.findOpen(input);
       if (concurrent) return this.resume(concurrent, input);
+      if (error instanceof DuskMarketPurchaseClosedError) return { status: "disabled" };
       if (error instanceof DuskInsufficientBalanceError) return { status: "insufficient" };
       throw error;
     }
