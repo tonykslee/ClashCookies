@@ -1,7 +1,7 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { formatError } from "../helper/formatError";
-import { prisma } from "../prisma";
 import { findDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
+import { withDuskEarningCaptureAdmission } from "./DuskEarningRuntimeControl";
 
 /**
  * Purpose: append when each listed account was first acknowledged. The tracked post only holds a
@@ -19,18 +19,24 @@ export async function recordBaseSwapAcknowledgments(input: {
   try {
     if (input.clanKind !== "FWA" || !isDuskEarningRuntime() || !findDuskEarningProgram(tracked.guildId)) return;
     const acknowledgedAt = new Date();
-    await prisma.fwaBaseSwapAcknowledgment.createMany({
-      data: input.entries.map((entry) => ({
-        guildId: tracked.guildId,
-        clanTag: normalizeClashTagWithHash(tracked.clanTag ?? ""),
-        postKey: tracked.referenceId ?? tracked.messageId,
-        playerTag: normalizeClashTagWithHash(entry.playerTag),
-        section: entry.section,
-        discordUserId: input.discordUserId,
-        warStartTime: input.warStartTimeIso ? new Date(input.warStartTimeIso) : null,
-        acknowledgedAt,
-      })),
-      skipDuplicates: true,
+    await withDuskEarningCaptureAdmission({
+      guildId: tracked.guildId,
+      write: (db, status) => {
+        if (status.effectiveStartsAt && acknowledgedAt.getTime() < Date.parse(status.effectiveStartsAt)) return Promise.resolve({ count: 0 });
+        return db.fwaBaseSwapAcknowledgment.createMany({
+        data: input.entries.map((entry) => ({
+          guildId: tracked.guildId,
+          clanTag: normalizeClashTagWithHash(tracked.clanTag ?? ""),
+          postKey: tracked.referenceId ?? tracked.messageId,
+          playerTag: normalizeClashTagWithHash(entry.playerTag),
+          section: entry.section,
+          discordUserId: input.discordUserId,
+          warStartTime: input.warStartTimeIso ? new Date(input.warStartTimeIso) : null,
+          acknowledgedAt,
+        })),
+        skipDuplicates: true,
+        });
+      },
     });
   } catch (error) {
     console.error(`[dusk] base-swap acknowledgment capture failed guild=${tracked.guildId}: ${formatError(error)}`);

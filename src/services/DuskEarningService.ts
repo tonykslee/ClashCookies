@@ -32,6 +32,7 @@ import {
 } from "./DuskLedgerService";
 import { DUSK_REP_WORK_SOURCE_EVENT_TYPE } from "./DuskRewardReconciliationPreview";
 import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAssignmentService";
+import { DuskEarningControlClosedError, readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
 import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
 
@@ -57,7 +58,7 @@ export type DuskEarningReward = {
 };
 
 export type DuskEarningRun = {
-  status: "COMPLETED" | "DISABLED" | "NOT_ACTIVE_PRODUCTION_RUNTIME";
+  status: "COMPLETED" | "DISABLED" | "HELD" | "NOT_ACTIVE_PRODUCTION_RUNTIME";
   counts: Record<DuskEarningOutcome, number>;
 };
 
@@ -80,7 +81,10 @@ export async function ensureDuskEarningPolicy(): Promise<boolean> {
 }
 
 /** Purpose: the one write path for earnings; the ledger owns cap, idempotency and source claims. */
-export async function creditDuskReward(reward: DuskEarningReward): Promise<DuskEarningOutcome> {
+export async function creditDuskReward(
+  reward: DuskEarningReward,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DuskEarningOutcome> {
   const bucketPrefix = duskEarningBucketPrefix(reward.bucket, duskEarningWeekStart(reward.at));
   try {
     const result = await duskLedgerService.recordCappedEarning(
@@ -95,10 +99,12 @@ export async function creditDuskReward(reward: DuskEarningReward): Promise<DuskE
         policyVersion: DUSK_EARNING_POLICY.version,
       },
       { bucketPrefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps[reward.bucket] },
+      async (tx) => (await readDuskEarningControlLocked(tx, reward.guildId, env)).enabled,
     );
     return result.outcome === "applied" && !result.duplicate ? "CREDITED" : "ALREADY_CREDITED";
   } catch (error) {
     if (error instanceof DuskEarningCapReachedError) return "CAP_REACHED";
+    if (error instanceof DuskEarningControlClosedError) return "REFUSED";
     if (error instanceof DuskLedgerEventAlreadyClaimedError || error instanceof DuskLedgerIdempotencyConflictError) {
       return "ALREADY_CREDITED";
     }
@@ -325,15 +331,20 @@ export async function runDuskEarnings(input: {
   if (!program) return { status: "DISABLED", counts };
   if (!isDuskEarningRuntime(env)) return { status: "NOT_ACTIVE_PRODUCTION_RUNTIME", counts };
   const now = input.now ?? new Date();
+  const control = await readDuskEarningControlStatus(input.guildId, env, now);
+  if (control.controlled && !control.enabled) return { status: "HELD", counts };
+  const effectiveProgram = control.effectiveStartsAt
+    ? { ...program, startsAt: new Date(Math.max(program.startsAt.getTime(), Date.parse(control.effectiveStartsAt))) }
+    : program;
   if (now >= program.startsAt) {
-    await assignDuskWeeklyQuests({ guildId: program.guildId, weekStart: duskEarningWeekStart(now), env }).catch(
-      (error) => console.error(`[dusk] weekly quest assignment failed guild=${program.guildId}: ${formatError(error)}`),
+    await assignDuskWeeklyQuests({ guildId: effectiveProgram.guildId, weekStart: duskEarningWeekStart(now), env }).catch(
+      (error) => console.error(`[dusk] weekly quest assignment failed guild=${effectiveProgram.guildId}: ${formatError(error)}`),
     );
   }
-  const rewards = await collectDuskRewards(program, now, env);
+  const rewards = await collectDuskRewards(effectiveProgram, now, env);
   if (rewards.length === 0) return { status: "COMPLETED", counts };
   if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
-  for (const reward of rewards) counts[await creditDuskReward(reward)] += 1;
+  for (const reward of rewards) counts[await creditDuskReward(reward, env)] += 1;
   return { status: "COMPLETED", counts };
 }
 
@@ -347,6 +358,12 @@ export async function getDuskQuestProgress(input: {
   const program = findDuskEarningProgram(input.guildId, input.env ?? process.env);
   const now = input.now ?? new Date();
   if (!program || now < program.startsAt) return null;
+  const env = input.env ?? process.env;
+  const control = await readDuskEarningControlStatus(input.guildId, env, now);
+  if (control.controlled && !control.enabled) return null;
+  const effectiveProgram = control.effectiveStartsAt
+    ? { ...program, startsAt: new Date(Math.max(program.startsAt.getTime(), Date.parse(control.effectiveStartsAt))) }
+    : program;
   const links = await prisma.playerLink.findMany({
     where: { discordUserId: input.discordUserId, verificationMethod: "PLAYER_API_TOKEN", verificationStatus: "VERIFIED" },
     select: { playerTag: true },
@@ -354,7 +371,6 @@ export async function getDuskQuestProgress(input: {
   const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: input.discordUserId } });
   if (links.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   const weekStart = duskEarningWeekStart(now);
-  const env = input.env ?? process.env;
   const assignment = (
     await loadDuskQuestAssignments({
       guildId: input.guildId,
@@ -366,7 +382,7 @@ export async function getDuskQuestProgress(input: {
   ).get(binding.identityId);
   if (!assignment) return null;
   const { quest, threshold } = assignment;
-  const from = new Date(Math.max(weekStart.getTime(), program.startsAt.getTime()));
+  const from = new Date(Math.max(weekStart.getTime(), effectiveProgram.startsAt.getTime()));
   const playerTags = links.map((link) => link.playerTag);
   // Received troops count from every linked account, so contributions are read for all of them.
   const linkedPlayerTags = (

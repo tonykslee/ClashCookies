@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
 import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
+import { recordBaseSwapAcknowledgments } from "../src/services/DuskBaseSwapFollowUp";
 import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
 import { buildDuskAffordabilityReport } from "../src/services/DuskAffordabilityReport";
@@ -11,6 +12,11 @@ import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { recordContributionObservations } from "../src/services/DuskContributionEvidence";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
 import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "../src/services/DuskQuestAssignmentService";
+import {
+  readDuskEarningControlLocked,
+  readDuskEarningControlState,
+} from "../src/services/DuskEarningRuntimeControl";
+import { runDuskEarningCommand } from "../src/scripts/duskEarning";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
 const databaseUrl = process.env.DUSK_EARNING_PG_TEST_URL;
@@ -47,6 +53,7 @@ const TABLES = [
   "DuskIdentityErasure",
   "DuskIdentity",
   "DuskRewardPolicyVersion",
+  "BotSetting",
 ];
 
 const HOUR = 60 * 60 * 1000;
@@ -285,6 +292,7 @@ const swapEntries = () => admin.duskLedgerEntry.findMany({ where: { sourceEventT
 describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
   beforeEach(async () => {
     process.env.DUSK_PROACTIVE_SWAP_GUILDS = STARTED;
+    delete process.env.DUSK_EARNING_RUNTIME_CONTROL_GUILDS;
     // `db push` suites have no Prisma history; production gets this row from `migrate deploy`.
     await admin.$executeRawUnsafe(
       `CREATE TABLE IF NOT EXISTS "_prisma_migrations" ("migration_name" text, "finished_at" timestamptz, "rolled_back_at" timestamptz)`,
@@ -320,6 +328,200 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     await run(env(`${GUILD}=${at(100).toISOString()}`));
 
     expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("uses the operator CLI to activate the controlled guild no earlier than its configured boundary", async () => {
+    const configuredStart = new Date(Date.now() + 60_000);
+    const controlledEnv = {
+      ...env(`${GUILD}=${configuredStart.toISOString()}`),
+      DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD,
+    };
+    const activationAt = new Date();
+
+    expect((await runDuskEarningCommand(["status", "--guild", GUILD], controlledEnv, activationAt)).enabled).toBe(false);
+    expect((await runDuskEarnings({ guildId: GUILD, env: controlledEnv, now: activationAt })).status).toBe("HELD");
+    await expect(runDuskEarningCommand(
+      ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved launch", "--confirm"],
+      controlledEnv,
+      activationAt,
+    )).resolves.toMatchObject({ enabled: false, reason: "before_effective_start" });
+    const stored = await readDuskEarningControlState(GUILD);
+    expect(stored?.enabled).toBe(true);
+    expect(Date.parse(stored!.effectiveStartsAt)).toBe(configuredStart.getTime());
+    expect(stored?.audit.map((entry) => entry.action)).toEqual(["activated"]);
+    expect((await runDuskEarningCommand(["status", "--guild", GUILD], controlledEnv, activationAt)).effectiveStartsAt)
+      .toBe(configuredStart.toISOString());
+  });
+
+  it("holds new capture and credit, persists across reads, and resumes with a fresh no-backpay boundary", async () => {
+    await link("#PYLQ2", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+    const controlledEnv = {
+      ...env(),
+      DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD,
+    };
+    const old = new Date(WEEK.getTime() + 15 * HOUR);
+    const activate = ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved", "--confirm"];
+    const hold = ["hold", "--guild", GUILD, "--actor", "operator", "--reason", "pause", "--confirm"];
+    const resume = ["resume", "--guild", GUILD, "--actor", "operator", "--reason", "resume", "--confirm"];
+
+    await runDuskEarningCommand(activate, controlledEnv, old);
+    expect((await runDuskEarnings({ guildId: GUILD, env: controlledEnv })).counts.CREDITED).toBe(1);
+    await runDuskEarningCommand(hold, controlledEnv, new Date());
+    expect((await readDuskEarningControlState(GUILD))?.enabled).toBe(false);
+
+    const before = await admin.duskContributionWeek.count();
+    await recordContributionObservations({
+      guildId: GUILD,
+      observations: [{ playerTag: "#PYLQ8", clanTag: CLAN_A, donations: 20, donationsReceived: 0, observedAt: new Date() }],
+    });
+    expect(await admin.duskContributionWeek.count()).toBe(before);
+
+    const heldRun = await runDuskEarnings({ guildId: GUILD, env: controlledEnv });
+    expect(heldRun.status).toBe("HELD");
+    expect(await balance()).toBe(4);
+    await runDuskEarningCommand(resume, controlledEnv, new Date());
+    const resumed = await readDuskEarningControlState(GUILD);
+    expect(resumed?.enabled).toBe(true);
+    expect(Date.parse(resumed!.effectiveStartsAt)).toBeGreaterThan(old.getTime());
+    expect(resumed?.audit.map((entry) => entry.action)).toEqual(["activated", "held", "resumed"]);
+    expect((await runDuskEarnings({ guildId: GUILD, env: controlledEnv })).counts.CREDITED).toBe(0);
+    expect(await balance()).toBe(4);
+  });
+
+  it("fences every earning capture path after a hold", async () => {
+    const controlledEnv = { ...env(), DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD };
+    Object.assign(process.env, controlledEnv);
+    const activate = ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved", "--confirm"];
+    const hold = ["hold", "--guild", GUILD, "--actor", "operator", "--reason", "pause", "--confirm"];
+    await runDuskEarningCommand(activate, controlledEnv, new Date(Date.now() - 1000));
+    await recordContributionObservations({
+      guildId: GUILD,
+      observations: [{ playerTag: "#PYLQ8", clanTag: CLAN_A, donations: 20, donationsReceived: 0, capitalContributionsTotal: 100, observedAt: new Date() }],
+    });
+    await runDuskEarningCommand(hold, controlledEnv, new Date());
+
+    await recordContributionObservations({
+      guildId: GUILD,
+      observations: [{ playerTag: "#PYLQ8", clanTag: CLAN_A, donations: 20, donationsReceived: 0, observedAt: new Date() }],
+    });
+    await recordBaseSwapAcknowledgments({
+      tracked: { guildId: GUILD, clanTag: CLAN_A, messageId: "910000000000000001", referenceId: null },
+      clanKind: "FWA",
+      warStartTimeIso: new Date().toISOString(),
+      discordUserId: MEMBER,
+      entries: [{ playerTag: "#PYLQ8", section: "war_bases" }],
+    });
+    const publicationId = await beginBaseSwapPublication({
+      guildId: GUILD,
+      clanKind: "FWA",
+      clanTag: CLAN_A,
+      warStartTime: new Date(),
+      opponentTag: "#8CUVQ",
+      rosterEvidence: { complete: true, playerTags: ["#PYLQ8"] },
+      entries: [{ playerTag: "#PYLQ8", discordUserId: MEMBER, section: "war_bases" }],
+    });
+
+    expect(publicationId).toBeNull();
+    expect(await admin.duskContributionWeek.count()).toBe(1);
+    expect(await admin.fwaBaseSwapAcknowledgment.count()).toBe(0);
+    expect(await admin.fwaBaseSwapPublication.count()).toBe(0);
+
+    const resumedAt = new Date();
+    await runDuskEarningCommand(
+      ["resume", "--guild", GUILD, "--actor", "operator", "--reason", "resume", "--confirm"],
+      controlledEnv,
+      resumedAt,
+    );
+    await recordContributionObservations({
+      guildId: GUILD,
+      observations: [{
+        playerTag: "#PYLQ8",
+        clanTag: CLAN_A,
+        donations: 50,
+        donationsReceived: 0,
+        observedAt: new Date(resumedAt.getTime() - 1),
+      }],
+    });
+    expect(await admin.duskContributionWeek.count()).toBe(1);
+    await recordContributionObservations({
+      guildId: GUILD,
+      observations: [{
+        playerTag: "#PYLQ8",
+        clanTag: CLAN_A,
+        donations: 50,
+        donationsReceived: 0,
+        capitalContributionsTotal: 500,
+        observedAt: new Date(resumedAt.getTime() + 1),
+      }],
+    });
+    const resumedContribution = await admin.duskContributionWeek.findFirstOrThrow({ where: { guildId: GUILD } });
+    expect(resumedContribution.donated).toBe(0);
+    expect(resumedContribution.capitalContributed).toBe(0);
+  });
+
+  it("lets a transaction admitted before hold finish and blocks later admissions", async () => {
+    const controlledEnv = { ...env(), DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD };
+    const activate = ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved", "--confirm"];
+    const hold = ["hold", "--guild", GUILD, "--actor", "operator", "--reason", "pause", "--confirm"];
+    await runDuskEarningCommand(activate, controlledEnv, new Date(Date.now() - 1000));
+    let markAdmitted!: () => void;
+    let finishWrite!: () => void;
+    const admitted = new Promise<void>((resolve) => { markAdmitted = resolve; });
+    const finish = new Promise<void>((resolve) => { finishWrite = resolve; });
+    const writer = admin.$transaction(async (tx) => {
+      const state = await readDuskEarningControlLocked(tx, GUILD, controlledEnv);
+      expect(state.enabled).toBe(true);
+      markAdmitted();
+      await finish;
+      await tx.botSetting.upsert({
+        where: { key: "test_dusk_earning_admitted_write" },
+        create: { key: "test_dusk_earning_admitted_write", value: "finished" },
+        update: { value: "finished" },
+      });
+    });
+    await admitted;
+    let holdFinished = false;
+    const holding = runDuskEarningCommand(hold, controlledEnv, new Date()).then((result) => {
+      holdFinished = true;
+      return result;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(holdFinished).toBe(false);
+    finishWrite();
+    await writer;
+    expect((await holding).reason).toBe("held");
+    expect(await admin.botSetting.findUnique({ where: { key: "test_dusk_earning_admitted_write" } })).not.toBeNull();
+  });
+
+  it("keeps legacy env-only behavior and fails closed for wrong guilds and mirror runtime", async () => {
+    const legacy = env();
+    expect((await runDuskEarnings({ guildId: GUILD, env: legacy })).status).toBe("COMPLETED");
+
+    const controlledEnv = { ...legacy, DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD };
+    await expect(runDuskEarningCommand(
+      ["activate", "--guild", OTHER_GUILD, "--actor", "operator", "--reason", "wrong target", "--confirm"],
+      controlledEnv,
+      new Date(),
+    )).rejects.toThrow();
+    await expect(runDuskEarningCommand(
+      ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "wrong runtime", "--confirm"],
+      { ...controlledEnv, NODE_ENV: "development" },
+      new Date(),
+    )).rejects.toThrow();
+    expect((await runDuskEarnings({ guildId: GUILD, env: { ...controlledEnv, POLLING_MODE: "mirror" } })).status)
+      .toBe("NOT_ACTIVE_PRODUCTION_RUNTIME");
+    expect(await readDuskEarningControlState(GUILD)).toBeNull();
+  });
+
+  it("makes repeated operator actions idempotent and keeps one audit event per transition", async () => {
+    const controlledEnv = { ...env(), DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD };
+    const activate = ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved", "--confirm"];
+    const atNow = new Date(Date.now() - 1000);
+    await runDuskEarningCommand(activate, controlledEnv, atNow);
+    await runDuskEarningCommand(activate, controlledEnv, new Date());
+    const state = await readDuskEarningControlState(GUILD);
+    expect(state?.audit).toHaveLength(1);
   });
 
   it("credits a compliant war once across replays and concurrent runs", async () => {
