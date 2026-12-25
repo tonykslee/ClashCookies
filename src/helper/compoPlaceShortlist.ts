@@ -176,6 +176,7 @@ export function buildCompoPlacePreferenceFields(input: {
   incomingBucket: string | null;
   allowNames: boolean;
   blacklistProfiles?: readonly CompoPlaceBlacklistProfile[];
+  blacklistTypeText?: Readonly<Record<"A" | "B" | "C", string>>;
 }): CompoPlaceField[] {
   const bucket = nativePlacementBucket(input.incomingBucket);
   const label = (clan: CompoPlacementClan) => clean(input.labels.get(clan.clanTag) ?? clan.shortName ?? clan.clanName);
@@ -199,7 +200,10 @@ export function buildCompoPlacePreferenceFields(input: {
     };
     const fields: CompoPlaceField[] = (["A", "B", "C"] as const).map((type) => {
       const clans = input.clans.filter((clan) => profiles.get(clan.clanTag)?.blacklistType === type);
-      return { name: `Type ${type}`, value: clans.length ? clans.map(describe).join("\n") : "No clans configured for this type." };
+      return {
+        name: `Type ${type}${input.blacklistTypeText ? ` — ${input.blacklistTypeText[type]}` : ""}`,
+        value: clans.length ? clans.map(describe).join("\n") : "No clans configured for this type.",
+      };
     });
     const unconfigured = input.clans.filter((clan) => !profiles.get(clan.clanTag)?.blacklistType);
     fields.push({

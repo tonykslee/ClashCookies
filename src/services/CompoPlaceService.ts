@@ -12,7 +12,7 @@ import {
   type CompoWarDisplayBucket,
 } from "../helper/compoWarWeightBuckets";
 import { prisma } from "../prisma";
-import { clanRecruitmentProfileService } from "./ClanRecruitmentProfileService";
+import { BLACKLIST_TYPE_TEXT, clanRecruitmentProfileService } from "./ClanRecruitmentProfileService";
 import {
   loadCompoActualStateContext,
   type CompoActualStateClanContext,
@@ -232,6 +232,7 @@ export class CompoPlaceService {
         const fields = buildCompoPlacePreferenceFields({
           view: mode.view, clans: placement.clans, candidates: replacements.candidates,
           incomingBucket: placement.incomingBucket, allowNames, labels, blacklistProfiles,
+          blacklistTypeText: BLACKLIST_TYPE_TEXT,
         });
         const pages = buildBoundedCompoPlaceEmbeds(`${description} · ${mode.label} · 999999/999999`, fields);
         embeds.push(...pages);

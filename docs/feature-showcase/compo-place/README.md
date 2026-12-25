@@ -46,13 +46,13 @@ Caption: guild-configured clan types and recruiting status alongside existing pl
 ```text
 Blacklist
 
-Type A
+Type A — Swap to war base and attack seriously
 North Keep · composition fits · 1 vacancy · accepting recruits
 
-Type B
+Type B — Help when available, but don't sweat it
 Sunset Bridge · composition unknown · vacancies unknown · not accepting recruits
 
-Type C
+Type C — Prefer a relaxed experience
 No clans configured for this type.
 
 Type not configured

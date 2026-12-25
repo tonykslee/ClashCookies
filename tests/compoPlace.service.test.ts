@@ -526,6 +526,8 @@ describe("CompoPlaceService", () => {
     })));
     expect(field(result, "Type A")).toContain("**A** · composition does not fit");
     expect(field(result, "Type A")).toContain("accepting recruits");
+    expect(result.embeds.flatMap((embed) => embed.toJSON().fields ?? []).map(({ name }) => name))
+      .toContain("Type A — Swap to war base and attack seriously");
     expect(field(result, "Type B")).toContain("not accepting recruits");
     expect(field(result, "Type C")).toContain("No clans configured for this type.");
     expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).not.toContain("OUTSIDE");

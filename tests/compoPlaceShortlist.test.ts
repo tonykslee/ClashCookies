@@ -89,9 +89,17 @@ describe("the placement shortlist", () => {
         { clanTag: "Type C", blacklistType: "C", acceptingRecruits: null },
         { clanTag: "Ineligible", blacklistType: null, acceptingRecruits: null },
       ],
+      blacklistTypeText: {
+        A: "Swap to war base and attack seriously",
+        B: "Help when available, but don't sweat it",
+        C: "Prefer a relaxed experience",
+      },
     });
     expect(fields.map(({ name }) => name)).toEqual([
-      "Type A", "Type B", "Type C", "Type not configured", "About this view",
+      "Type A — Swap to war base and attack seriously",
+      "Type B — Help when available, but don't sweat it",
+      "Type C — Prefer a relaxed experience",
+      "Type not configured", "About this view",
     ]);
     expect(fields[0]?.value).toContain("Type A** · composition fits · 1 vacancy · accepting recruits");
     expect(fields[1]?.value).toContain("Type B** · composition fits (conditional) · vacancies unknown · not accepting recruits");
