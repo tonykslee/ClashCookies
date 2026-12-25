@@ -106,6 +106,15 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  "weight-lab-link": {
+    summary: "Privately link verified Weight Lab evidence to your Dusk identity after explicit reward consent.",
+    details: [
+      "Use `/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>` with all three values from the Weight Lab page. The command verifies current token ownership, then asks privately for separate reward-link consent. It stores only a keyed player reference and opaque receipt/evidence IDs in the bot database; research remains anonymous.",
+      "The bot retries pending staff review in bounded batches. It verifies the intake's signed weight and contribution time, then applies at most one eligible +1 Duskit through the existing weekly cap and durable earning hold. Pending, withdrawn, deleted, expired, or mismatched evidence does not grant a reward.",
+      "The bot creates and consumes a short-lived one-time nonce inside the private confirmation. The feature is unavailable unless the active production runtime, Rising Dawn earning program, separate Weight Lab reward gate and private adapter secrets are configured. It is disabled by default.",
+    ],
+    examples: ["/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>"],
+  },
   "release-notes": {
     summary: "Platform-owner-only private release draft and delivery recovery controls.",
     details: [

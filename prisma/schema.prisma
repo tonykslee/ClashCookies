@@ -3048,6 +3048,9 @@ model DuskIdentity {
   createdPolicies     DuskRewardPolicyVersion[]        @relation("DuskPolicyCreator")
   endedEntitlements   DuskEntitlement[]
   playerLinkOwnership PlayerLinkOwnershipEvent[]
+  weightLabNonces     WeightLabRewardNonce[]
+  weightLabLinks      WeightLabRewardLink[]
+  weightLabObservations WeightLabRewardObservation[]
 }
 
 /// The only live mapping from a Discord principal to its opaque Dusk identity.
@@ -3056,6 +3059,62 @@ model DuskIdentityBinding {
   identityId    String      @unique @db.Uuid
   createdAt     DateTime    @default(now())
   identity      DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+}
+
+/// Hashed, single-use Discord challenge for private Weight Lab reward linkage.
+model WeightLabRewardNonce {
+  nonceHash  String   @id @db.Char(64)
+  identityId String   @db.Uuid
+  createdAt  DateTime @default(now())
+  expiresAt  DateTime
+  consumedAt DateTime?
+  identity   DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+
+  @@index([identityId, expiresAt])
+}
+
+/// Private receipt-to-identity association. Player tags are never stored here.
+model WeightLabRewardLink {
+  receiptId String @id @db.VarChar(128)
+  evidenceId String @db.VarChar(128)
+  identityId String @db.Uuid
+  playerRef String @db.Char(64)
+  nonceHash String @unique @db.Char(64)
+  consentedAt DateTime
+  revokedAt DateTime?
+  lastAttemptAt DateTime?
+  claimClosedAt DateTime?
+  admittedClaim Json?
+  createdAt DateTime @default(now())
+  identity DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+  observations WeightLabRewardObservation[]
+
+  @@index([identityId, playerRef])
+}
+
+/// Staff-accepted observations and the one-time ledger result, kept outside anonymous research data.
+model WeightLabRewardObservation {
+  id String @id @default(cuid())
+  receiptId String @db.VarChar(128)
+  identityId String @db.Uuid
+  playerRef String @db.Char(64)
+  evidenceDigest String @db.Char(64)
+  capturedAt DateTime
+  measuredWeight Int
+  rewardWeek DateTime @db.Date
+  rewarded Boolean @default(false)
+  ledgerEntryId String? @unique
+  admissionClaimId String? @unique @db.VarChar(128)
+  createdAt DateTime @default(now())
+  link WeightLabRewardLink @relation(fields: [receiptId], references: [receiptId], onDelete: Restrict)
+  identity DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+  ledgerEntry DuskLedgerEntry? @relation(fields: [ledgerEntryId], references: [id], onDelete: Restrict)
+
+  @@unique([playerRef, evidenceDigest])
+  @@index([identityId, rewardWeek, rewarded, playerRef], map: "WeightLabReward_identity_week_reward_player_idx")
+  @@index([playerRef, capturedAt], map: "WeightLabReward_player_capture_idx")
+  @@index([playerRef, measuredWeight], map: "WeightLabReward_player_weight_idx")
+  @@index([playerRef, rewardWeek, rewarded], map: "WeightLabReward_player_week_reward_idx")
 }
 
 /// Append-only erasure replay projection. Real erasure/journal activation is a separate gated feature.
@@ -3116,6 +3175,7 @@ model DuskLedgerEntry {
   reversalRequests   DuskLedgerReversalRequest[]   @relation("DuskReversalRequestOriginal")
   reversalResolution DuskLedgerReversalResolution? @relation("DuskReversalResolutionEntry")
   settledReservation DuskWalletReservation?
+  weightLabObservation WeightLabRewardObservation?
 
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])

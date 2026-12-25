@@ -174,6 +174,10 @@
     {
       "path": "prisma/migrations/20261224040000_add_cwl_season_index/migration.sql",
       "sha256": "1c434be19690de3fb1cfc167e843229bc0a5f2b7812e48e93e5d8bd5932ad633"
+    },
+    {
+      "path": "prisma/migrations/20261225000000_weight_lab_reward_linkage/migration.sql",
+      "sha256": "ca41f2def2f2ada51935a5d551250d05fabc885711ccbb38b1f797d189322b8a"
     }
   ]
 }

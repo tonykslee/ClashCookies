@@ -45,6 +45,14 @@ export type DuskEarningCap = {
   since?: Date;
 };
 
+/** Transaction-local companion work for reward sources with a second, cross-wallet cap. */
+export type DuskEarningTransactionHook = {
+  /** Shared transaction admission fence for runtime controls such as the durable earning hold. */
+  admit?: (tx: Prisma.TransactionClient) => Promise<boolean>;
+  beforeApply?: (tx: Prisma.TransactionClient, wallet: { walletId: string; identityId: string }) => Promise<void>;
+  afterApply?: (tx: Prisma.TransactionClient, entry: DuskLedgerEntry, wallet: { walletId: string; identityId: string }) => Promise<void>;
+};
+
 export type DuskSpendInput = CommonLedgerInput & {
   amount: number;
 };
@@ -446,6 +454,7 @@ type NormalizedLedgerInput = CommonLedgerInput & {
   beneficiaryIdentityId?: string | null;
   reversalOfId?: string | null;
   cap?: DuskEarningCap;
+  earningHook?: DuskEarningTransactionHook;
 };
 
 type PreparedCommonLedgerInput = CommonLedgerInput & {
@@ -453,7 +462,9 @@ type PreparedCommonLedgerInput = CommonLedgerInput & {
   actorIdentityId: string | null;
 };
 
-type PreparedLedgerInput = NormalizedLedgerInput & Pick<PreparedCommonLedgerInput, "walletId" | "actorIdentityId">;
+type PreparedLedgerInput = NormalizedLedgerInput & Pick<PreparedCommonLedgerInput, "walletId" | "actorIdentityId"> & {
+  earningWalletIdentityId?: string;
+};
 
 type DuskLedgerTransaction = Prisma.TransactionClient;
 
@@ -670,7 +681,7 @@ export class DuskLedgerService {
   async recordCappedEarning(
     input: DuskEarningInput,
     cap: DuskEarningCap,
-    admission?: (tx: Prisma.TransactionClient) => Promise<boolean>,
+    earningHookOrAdmission?: DuskEarningTransactionHook | ((tx: Prisma.TransactionClient) => Promise<boolean>),
   ): Promise<DuskLedgerMutationResult> {
     const common = normalizeCommonInput(input);
     if (!cap.bucketPrefix || !common.idempotencyKey.startsWith(cap.bucketPrefix)) {
@@ -682,7 +693,8 @@ export class DuskLedgerService {
       transactionType: DuskLedgerTransactionType.EARNING,
       ...normalizeBeneficiary(input),
       cap,
-    }, admission);
+      ...(typeof earningHookOrAdmission === "function" ? {} : { earningHook: earningHookOrAdmission }),
+    }, typeof earningHookOrAdmission === "function" ? earningHookOrAdmission : undefined);
   }
 
   /** Purpose: append a negative spend entry while atomically enforcing sufficient balance. */
@@ -1610,10 +1622,17 @@ export class DuskLedgerService {
       throw new DuskLedgerValidationError("The acting principal could not be resolved.");
     }
     const prepared: PreparedLedgerInput = { ...input, walletId: wallet.walletId, actorIdentityId };
+    const walletIdentityId = input.earningHook
+      ? await prisma.duskWallet.findUnique({ where: { walletId: wallet.walletId }, select: { identityId: true } })
+      : null;
+    if (input.earningHook && !walletIdentityId) throw new DuskLedgerValidationError("The earning wallet identity could not be resolved.");
     try {
       return await this.runSerializable(async (tx) => {
         if (admission && !(await admission(tx))) throw new DuskEarningControlClosedError();
-        return this.appendInTransaction(tx, prepared);
+        return this.appendInTransaction(tx, {
+          ...prepared,
+          ...(walletIdentityId ? { earningWalletIdentityId: walletIdentityId.identityId } : {}),
+        });
       });
     } catch (error) {
       if (!isPrismaErrorCode(error, "P2002")) throw error;
@@ -1689,6 +1708,9 @@ export class DuskLedgerService {
     tx: DuskLedgerTransaction,
     input: PreparedLedgerInput,
   ): Promise<DuskLedgerMutationResult> {
+    if (input.earningHook?.admit && !(await input.earningHook.admit(tx))) {
+      throw new DuskLedgerValidationError("This earning is outside its active runtime admission window.");
+    }
     const existing = await tx.duskLedgerEntry.findUnique({
       where: { walletId_idempotencyKey: { walletId: input.walletId, idempotencyKey: input.idempotencyKey } },
     });
@@ -1717,6 +1739,10 @@ export class DuskLedgerService {
         throw new DuskEarningCapReachedError("The weekly earning cap has no room for this reward.");
       }
     }
+
+    const earningWallet = { walletId: input.walletId, identityId: input.earningWalletIdentityId ?? "" };
+    if (input.earningHook && !earningWallet.identityId) throw new DuskLedgerValidationError("The earning wallet identity could not be resolved.");
+    await input.earningHook?.beforeApply?.(tx, earningWallet);
 
     if (input.amount < 0) {
       // Held Duskits are never spendable. The reservedBalance match makes a concurrent new hold
@@ -1769,6 +1795,7 @@ export class DuskLedgerService {
         },
       });
     }
+    await input.earningHook?.afterApply?.(tx, entry, earningWallet);
     return this.buildMutationResult(tx, entry, false);
   }
 

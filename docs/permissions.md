@@ -13,6 +13,7 @@
 - `/unlinked` defaults to FWA leader-role + Administrator when no explicit whitelist is set.
 - `/autorole refresh` defaults to FWA leader-role + Administrator when no explicit whitelist is set.
 - `/link create` self-links are public; selecting another Discord user uses the same FWA leader-role + Administrator override policy when no explicit whitelist is set.
+- `/weight-lab-link` is a member command with a private reply. It remains unavailable unless the separate RD-only Weight Lab reward gate and trusted adapter secrets are configured; `/permission` grants cannot turn the gate on.
 - `/cwl members` and `/cwl rotations show` are public by default; `/cwl rotations create`, `/cwl rotations import`, and `/cwl rotations export` default to Administrator.
 - `/layout` is an Administrator-only creation/presentation mutation; its canonical post buttons remain public under their existing scope rules.
 - `/roster ping` has the independent `roster:ping` target. With no ping-specific policy, it inherits the existing `roster:manage` policy; additive grants preserve inherited manager access, while an existing legacy ping whitelist remains an explicit override. Administrators retain access, and the roster report button plus final confirmation use the same rechecked policy.
