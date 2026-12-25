@@ -29,10 +29,11 @@ def iso(at):
 def payload(now=None, **changes):
     now = now or datetime.now(timezone.utc)
     value = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "consent": True,
-        "consentVersion": "weight-research-v1",
+        "consentVersion": "weight-research-v2",
         "townHall": 19,
+        "exportCapturedAt": iso(now - timedelta(minutes=20)),
         "source": {"schema": "coc-native-v1", "parser": "weight-lab-native-import-v1", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"},
         "defenses": [
             {"buildingId": 1000012, "level": 17, "count": 5, "upgrading": False},
@@ -130,7 +131,7 @@ class IntakeTests(unittest.TestCase):
         self.assertNotIn("rawjson", serialized.lower())
         self.assertNotIn("ipaddress", serialized.lower())
         self.assertEqual(json.loads(serialized)["evidenceStatus"], "self-reported")
-        self.assertEqual(json.loads(serialized)["consentVersion"], "weight-research-v1")
+        self.assertEqual(json.loads(serialized)["consentVersion"], "weight-research-v2")
         self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.witness.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.witness.parent.stat().st_mode & 0o777, 0o700)
@@ -204,6 +205,14 @@ class IntakeTests(unittest.TestCase):
         })
         self.assertEqual(self.request(future, key=KEY + "future")[0], 400)
 
+    def test_native_export_timestamp_is_required_and_fresh(self):
+        stale = payload(exportCapturedAt=iso(datetime.now(timezone.utc) - timedelta(hours=25)))
+        self.assertEqual(self.request(stale, key=KEY + "old-export")[0], 400)
+        future = payload(exportCapturedAt=iso(datetime.now(timezone.utc) + timedelta(minutes=6)))
+        self.assertEqual(self.request(future, key=KEY + "future-export")[0], 400)
+        malformed = payload(exportCapturedAt="tag-like-value")
+        self.assertEqual(self.request(malformed, key=KEY + "bad-export")[0], 400)
+
     def test_origin_method_path_body_size_and_json_are_strict(self):
         self.assertEqual(self.request(payload(), origin="https://attacker.example")[0], 403)
         self.assertEqual(self.request(payload(), method="GET")[0], 405)
@@ -229,9 +238,9 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(self.request(bad_catalog, key=KEY + "catalog")[0], 400)
         private_field = payload(playerTag="#SYNTHETIC")
         self.assertEqual(self.request(private_field, key=KEY + "tag")[0], 400)
-        float_schema = payload(schemaVersion=1.0)
+        float_schema = payload(schemaVersion=2.0)
         self.assertEqual(self.request(float_schema, key=KEY + "float-schema")[0], 400)
-        string_schema = payload(schemaVersion="1")
+        string_schema = payload(schemaVersion="2")
         self.assertEqual(self.request(string_schema, key=KEY + "string-schema")[0], 400)
 
     def test_rejects_known_impossible_levels_and_aggregate_defense_caps(self):

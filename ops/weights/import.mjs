@@ -24,6 +24,37 @@ const buildingNames = Object.freeze({
   1000009: 'Archer Tower',
   1000067: 'Scattershot',
 });
+const buildingIdsByKey = Object.freeze(Object.fromEntries(Object.entries(ids).map(([id, key]) => [key, Number(id)])));
+
+/** Build an allowlisted current-inventory summary from a fully validated local import. */
+export function contributionDefenseRows(imported) {
+  if (!imported || !imported.inventory || ![17, 18, 19].includes(imported.townHall)) throw new Error('A validated village import is required.');
+  const rows = [];
+  for (const [key, levels] of Object.entries(imported.inventory)) {
+    const buildingId = key === 'archerTower21' ? 1000009 : key === 'scattershot7' ? 1000067 : buildingIdsByKey[key];
+    if (!buildingId) continue;
+    if (key === 'archerTower21' || key === 'scattershot7') {
+      const level = key === 'archerTower21' ? 21 : 7;
+      if (Number.isSafeInteger(levels) && levels > 0) rows.push({ buildingId, level, count: levels, upgrading: false });
+      continue;
+    }
+    for (const [rawLevel, rawCount] of Object.entries(levels)) {
+      const level = Number(rawLevel);
+      const count = rawCount;
+      if (!Number.isSafeInteger(level) || !Number.isSafeInteger(count) || count < 1) continue;
+      const upgrading = imported.pendingUpgrades?.[key]?.[rawLevel] ?? 0;
+      if (upgrading > count) throw new Error('Imported pending counts exceed their current defense count.');
+      if (count - upgrading > 0) rows.push({ buildingId, level, count: count - upgrading, upgrading: false });
+      if (upgrading > 0) rows.push({ buildingId, level, count: upgrading, upgrading: true });
+    }
+  }
+  for (const item of imported.unmodeledDefenses ?? []) {
+    const buildingId = item.key ? buildingIdsByKey[item.key] : null;
+    if (!buildingId || !Number.isSafeInteger(item.level) || !Number.isSafeInteger(item.count) || item.count < 1) continue;
+    rows.push({ buildingId, level: item.level, count: item.count, upgrading: Boolean(item.upgrading) });
+  }
+  return rows.sort((a, b) => a.buildingId - b.buildingId || a.level - b.level || Number(a.upgrading) - Number(b.upgrading));
+}
 const TOWN_HALL_ID = 1000001;
 const CRAFTING_STATION_ID = 1000097;
 const MAX_TEXT_BYTES = 1_000_000;
@@ -43,7 +74,8 @@ export function parseVillageExport(input) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Village export must be a JSON object.');
   if (!Array.isArray(raw.buildings)) throw new Error('Native village export must contain the root `buildings` array.');
   if (raw.buildings.length === 0 || raw.buildings.length > MAX_BUILDINGS) throw new Error('Native village export must contain a bounded, nonempty building list.');
-  if (!validTimestamp(raw.timestamp)) throw new Error('Native village export is missing its timestamp. Use a complete in-game export.');
+  const exportCapturedAt = parseExportTimestamp(raw.timestamp);
+  if (!exportCapturedAt) throw new Error('Native village export is missing or has an implausible timestamp. Use a complete in-game export.');
 
   const rows = [];
   for (const [index, row] of raw.buildings.entries()) {
@@ -155,6 +187,7 @@ export function parseVillageExport(input) {
   const unmodeledTextSummary = unmodeledText ? ` Unmodeled supported-category levels: ${unmodeledText}.` : '';
   return Object.freeze({
     townHall,
+    exportCapturedAt: exportCapturedAt.toISOString(),
     timestampValid: true,
     townHallUpgrading: townHallTimer > 0,
     inventory,
@@ -171,14 +204,19 @@ export function parseVillageExport(input) {
 }
 
 function validTimestamp(value) {
+  return parseExportTimestamp(value) !== null;
+}
+function parseExportTimestamp(value) {
   const minSeconds = 946684800; // 2000-01-01 UTC
   const maxSeconds = 4102444800; // 2100-01-01 UTC
   if (typeof value === 'number' && Number.isSafeInteger(value)) {
-    return (value >= minSeconds && value <= maxSeconds) || (value >= minSeconds * 1000 && value <= maxSeconds * 1000);
+    const milliseconds = value >= minSeconds && value <= maxSeconds ? value * 1000 : value;
+    const parsed = new Date(milliseconds);
+    return Number.isFinite(parsed.getTime()) && parsed.getTime() >= minSeconds * 1000 && parsed.getTime() <= maxSeconds * 1000 ? parsed : null;
   }
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return false;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
   const parsed = Date.parse(value);
-  return Number.isFinite(parsed) && parsed >= minSeconds * 1000 && parsed <= maxSeconds * 1000;
+  return Number.isFinite(parsed) && parsed >= minSeconds * 1000 && parsed <= maxSeconds * 1000 ? new Date(parsed) : null;
 }
 function strictInteger(value, label) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error(`${label} is missing or invalid; native export values must be JSON integers.`);

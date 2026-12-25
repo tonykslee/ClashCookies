@@ -1,5 +1,5 @@
 import { simulateScenario, provisionalRange, defenses, source } from './model.mjs';
-import { parseVillageExport } from './import.mjs';
+import { contributionDefenseRows, parseVillageExport } from './import.mjs';
 
 const form = document.querySelector('#scenario-form');
 const list = document.querySelector('#actions');
@@ -13,10 +13,16 @@ let importedPendingUpgrades = {};
 let importedOccupancy = {};
 let importedSummary = '';
 let importedStateActive = false;
+let pendingContributionImport = null;
+let privateDeletionReceipt = null;
+let receiptConfirmed = false;
 
 const localImportEnabled = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1';
+const contributionPreviewEnabled = localImportEnabled && new URLSearchParams(location.search).get('weight-research-preview') === '1';
 const importPanel = document.querySelector('#local-import-preview');
 if (localImportEnabled) importPanel.hidden = false;
+const contributionReviewPanel = document.querySelector('#contribution-review');
+if (contributionPreviewEnabled) contributionReviewPanel.hidden = false;
 
 /** Read the selected verified Town Hall. */
 function selectedTownHall() { return Number(townHallSelect.value); }
@@ -292,28 +298,98 @@ if (localImportEnabled) {
     importMessage.className = `message ${kind}`;
     importMessage.textContent = text;
   };
+  /** Apply parsed import data only after a local preview or durable receipt allows it. */
+  const applyImportedToScenario = (imported) => {
+    importedPendingUpgrades = imported.pendingUpgrades;
+    importedOccupancy = imported.occupancy;
+    importedSummary = `${imported.summary} ${imported.coverageWarning}`;
+    importedStateActive = true;
+    townHallSelect.value = String(imported.townHall);
+    renderInventory();
+    for (const [key, levels] of Object.entries(imported.inventory)) {
+      for (const [level, count] of Object.entries(levels)) {
+        const field = form.elements.namedItem(`inv-${key}-${level}`);
+        if (field) field.value = String(count);
+      }
+    }
+    for (const key of ['archerTower21', 'scattershot7']) {
+      const field = form.elements.namedItem(key);
+      if (field) field.value = String(imported.inventory[key]);
+    }
+  };
+  /** Construct exactly the versioned, allowlisted request shown to the visitor. */
+  const contributionPayload = () => {
+    if (!pendingContributionImport) throw new Error('Read a valid village export first.');
+    const valueText = document.querySelector('#research-measurement-value').value;
+    const mode = document.querySelector('#research-measurement-mode').value;
+    const maximum = mode === 'warStorage' ? 2_000_000 : 10_000_000;
+    const measuredValue = valueText === '' ? NaN : Number(valueText);
+    if (!Number.isSafeInteger(measuredValue) || measuredValue < 1 || measuredValue > maximum) {
+      throw new Error(`Enter a whole ${mode === 'warStorage' ? 'war storage' : 'visible weight'} value from 1 to ${maximum.toLocaleString()}.`);
+    }
+    const captureText = document.querySelector('#research-capture-at').value;
+    const captured = captureText ? new Date(captureText) : new Date(NaN);
+    if (!Number.isFinite(captured.getTime())) throw new Error('Enter the date and time you measured in game.');
+    const defensesForResearch = contributionDefenseRows(pendingContributionImport);
+    if (defensesForResearch.length < 1 || defensesForResearch.length > 200) throw new Error('The imported defense summary is outside the supported research range. Manual entry remains available.');
+    const measurement = {
+      mode,
+      captureAt: captured.toISOString(),
+      method: document.querySelector('#research-capture-method').value,
+      [mode === 'warStorage' ? 'storageValue' : 'visibleWeight']: measuredValue,
+    };
+    return {
+      schemaVersion: 2,
+      consent: document.querySelector('#research-consent').checked,
+      consentVersion: 'weight-research-v2',
+      townHall: pendingContributionImport.townHall,
+      exportCapturedAt: pendingContributionImport.exportCapturedAt,
+      source: { schema: 'coc-native-v1', parser: 'weight-lab-native-import-v1', catalog: '71ed75d6d186171c79a9d9061dbd32fdc4635bea' },
+      defenses: defensesForResearch,
+      measurement,
+    };
+  };
+  /** Refresh the sanitized data preview and consent button state. */
+  const refreshContributionPreview = () => {
+    if (!contributionPreviewEnabled) return;
+    const preview = document.querySelector('#contribution-payload-preview');
+    const button = document.querySelector('#submit-contribution');
+    if (receiptConfirmed) { button.disabled = true; return; }
+    if (!pendingContributionImport) {
+      preview.textContent = 'Read a valid village export to prepare an allowlisted summary.';
+      button.disabled = true;
+      return;
+    }
+    try {
+      const value = contributionPayload();
+      preview.textContent = JSON.stringify(value, null, 2);
+      button.disabled = !value.consent || receiptConfirmed;
+    } catch (error) {
+      preview.textContent = error.message;
+      button.disabled = true;
+    }
+  };
   jsonInput.addEventListener('input', () => { clearStaleResults(); importMessage.textContent = ''; importMessage.className = 'message'; });
   const applyVillage = (text) => {
     clearStaleResults();
     if (!text.trim()) { setImportStatus('error', 'Paste or choose a village export first. Manual entry remains available.'); return; }
     try {
       const imported = parseVillageExport(text);
+      if (contributionPreviewEnabled) {
+        pendingContributionImport = imported;
+        privateDeletionReceipt = null;
+        receiptConfirmed = false;
+        document.querySelector('#research-consent').checked = false;
+        document.querySelector('#download-delete-receipt').hidden = true;
+        refreshContributionPreview();
+        setImportStatus('success', `${imported.summary} Review the exact sanitized fields below. Imported values stay unapplied until the service returns a durable receipt.`);
+        document.querySelector('#contribution-status').textContent = 'Enter a fresh measured weight, date, and valid capture context before consent.';
+        return;
+      }
       importedPendingUpgrades = imported.pendingUpgrades;
       importedOccupancy = imported.occupancy;
       importedSummary = `${imported.summary} ${imported.coverageWarning}`;
-      importedStateActive = true;
-      townHallSelect.value = String(imported.townHall);
-      renderInventory();
-      for (const [key, levels] of Object.entries(imported.inventory)) {
-        for (const [level, count] of Object.entries(levels)) {
-          const field = form.elements.namedItem(`inv-${key}-${level}`);
-          if (field) field.value = String(count);
-        }
-      }
-      for (const key of ['archerTower21', 'scattershot7']) {
-        const field = form.elements.namedItem(key);
-        if (field) field.value = String(imported.inventory[key]);
-      }
+      applyImportedToScenario(imported);
       setImportStatus('success', `${importedSummary} Baseline unchanged. Review the counts, then calculate.`);
     } catch (error) {
       setImportStatus('error', `${error.message} Manual entry remains available; no import fields were changed.`);
@@ -323,12 +399,102 @@ if (localImportEnabled) {
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files?.[0];
     if (!file) return;
+    if (contributionPreviewEnabled) {
+      pendingContributionImport = null;
+      privateDeletionReceipt = null;
+      receiptConfirmed = false;
+      document.querySelector('#download-delete-receipt').hidden = true;
+      refreshContributionPreview();
+    }
     if (file.size > 1_000_000) { clearStaleResults(); setImportStatus('error', 'Export is over the 1 MB limit. Manual entry remains available.'); fileInput.value = ''; return; }
     try { jsonInput.value = await file.text(); applyVillage(jsonInput.value); }
     catch { clearStaleResults(); setImportStatus('error', 'Could not read that file. Manual entry remains available.'); }
     fileInput.value = '';
   });
-  document.querySelector('#clear-import').addEventListener('click', () => { jsonInput.value = ''; fileInput.value = ''; setImportStatus('', 'Import text cleared. Existing manual values were left as entered.'); });
+  document.querySelector('#clear-import').addEventListener('click', () => {
+    jsonInput.value = '';
+    fileInput.value = '';
+    pendingContributionImport = null;
+    privateDeletionReceipt = null;
+    receiptConfirmed = false;
+    document.querySelector('#research-consent').checked = false;
+    document.querySelector('#download-delete-receipt').hidden = true;
+    document.querySelector('#contribution-status').textContent = '';
+    document.querySelector('#contribution-status').className = 'message';
+    refreshContributionPreview();
+    setImportStatus('', 'Import text cleared. Existing manual values were left as entered.');
+  });
+  if (contributionPreviewEnabled) {
+    const reviewPanel = document.querySelector('#contribution-review');
+    for (const id of ['research-measurement-mode', 'research-measurement-value', 'research-capture-at', 'research-capture-method', 'research-consent']) {
+      const field = document.querySelector(`#${id}`);
+      /** Clear a stale error before refreshing the exact request preview. */
+      const refreshAfterEdit = () => {
+        const status = document.querySelector('#contribution-status');
+        status.textContent = '';
+        status.className = 'message';
+        refreshContributionPreview();
+      };
+      field.addEventListener('input', refreshAfterEdit);
+      field.addEventListener('change', refreshAfterEdit);
+    }
+    document.querySelector('#submit-contribution').addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      const status = document.querySelector('#contribution-status');
+      status.className = 'message';
+      try {
+        const payload = contributionPayload();
+        if (!payload.consent) throw new Error('Research consent is required. No imported values were applied.');
+        status.textContent = 'Sending only the reviewed sanitized summary to this site…';
+        const response = await fetch('/api/research/v1/contributions', {
+          method: 'POST',
+          mode: 'same-origin',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID(), ...(contributionPreviewEnabled ? { 'X-Weight-Lab-Preview': 'local-only' } : {}) },
+          body: JSON.stringify(payload),
+        });
+        const receipt = await response.json();
+        if (!response.ok || typeof receipt.receiptId !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.receiptId) || typeof receipt.deleteToken !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.deleteToken)) {
+          throw new Error(receipt.error || 'The service did not return a durable receipt. Imported values were not applied; manual entry remains available.');
+        }
+        const visibleWeight = payload.measurement.mode === 'warStorage' ? payload.measurement.storageValue * 5 : payload.measurement.visibleWeight;
+        clearStaleResults();
+        applyImportedToScenario(pendingContributionImport);
+        document.querySelector('#baseline').value = String(visibleWeight);
+        privateDeletionReceipt = { receiptId: receipt.receiptId, deleteToken: receipt.deleteToken, expiresAfterDays: 365 };
+        receiptConfirmed = true;
+        document.querySelector('#download-delete-receipt').hidden = false;
+        status.className = 'message success';
+        status.textContent = `Receipt ${receipt.receiptId} confirmed. Imported counts and measured weight are now applied in this tab. Download the private deletion receipt if you may want to remove the stored sample later.`;
+        setImportStatus('success', `${importedSummary} Server receipt confirmed; baseline set to ${visibleWeight.toLocaleString()}.`);
+      } catch (error) {
+        status.className = 'message error';
+        status.textContent = `${error.message} Manual entry remains available.`;
+      } finally {
+        refreshContributionPreview();
+      }
+    });
+    document.querySelector('#download-delete-receipt').addEventListener('click', () => {
+      if (!privateDeletionReceipt) return;
+      const blob = new Blob([JSON.stringify(privateDeletionReceipt, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'weight-lab-private-deletion-receipt.json';
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    });
+    jsonInput.addEventListener('input', () => {
+      pendingContributionImport = null;
+      privateDeletionReceipt = null;
+      receiptConfirmed = false;
+      document.querySelector('#download-delete-receipt').hidden = true;
+      reviewPanel.hidden = false;
+      refreshContributionPreview();
+    });
+  }
 }
 form.addEventListener('reset', () => {
   queueMicrotask(() => {

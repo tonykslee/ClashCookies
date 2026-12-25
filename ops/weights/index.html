@@ -46,6 +46,24 @@
       <div class="import-buttons"><button id="apply-import" class="add-button" type="button">Read local export</button><button id="clear-import" class="reset-button" type="button">Clear import text</button></div>
       <p id="import-message" class="message" role="status" aria-live="polite"></p>
       <p class="microcopy">Import sets Town Hall and supported defense counts only. Measured visible defensive war weight remains manual. <a href="https://youtu.be/N6uL0IsI2rs">Tony’s guide to measuring visible defensive war weight</a>.</p>
+      <section id="contribution-review" class="contribution-review" aria-labelledby="contribution-title" hidden>
+        <h3 id="contribution-title">Review a research contribution</h3>
+        <p>In this local preview, imported counts stay unapplied until the same-origin service returns a durable receipt. No screenshot is required. Manual entry remains available if you decline or the service is unavailable.</p>
+        <label class="field-label" for="research-measurement-mode">Measurement source</label>
+        <select id="research-measurement-mode"><option value="visible">Visible defensive war weight</option><option value="warStorage">War gold storage value ×5</option></select>
+        <label class="field-label" for="research-measurement-value">Value seen in game</label>
+        <input id="research-measurement-value" type="number" min="1" max="10000000" step="1" inputmode="numeric" placeholder="Enter the measured value">
+        <label class="field-label" for="research-capture-at">Measurement date and time</label>
+        <input id="research-capture-at" type="datetime-local">
+        <label class="field-label" for="research-capture-method">Where you measured</label>
+        <select id="research-capture-method"><option value="friendlyChallenge">Friendly challenge</option><option value="battleDayWar">Battle-day war</option></select>
+        <details><summary>Exact sanitized fields to send</summary><pre id="contribution-payload-preview" class="payload-preview"></pre></details>
+        <label class="consent-label"><input id="research-consent" type="checkbox"> I agree to contribute the sanitized defense summary, village export capture time, and measured weight for research.</label>
+        <p class="microcopy">This is research consent only. It does not link a Dusk identity or request a reward; any reward linkage needs a separate opt-in flow. Evidence review is separate from this self-reported contribution.</p>
+        <button id="submit-contribution" class="calculate-button" type="button" disabled>Submit sanitized contribution</button>
+        <button id="download-delete-receipt" class="reset-button" type="button" hidden>Download private deletion receipt</button>
+        <p id="contribution-status" class="message" role="status" aria-live="polite"></p>
+      </section>
     </section>
     <form id="scenario-form" novalidate>
       <section class="panel baseline-panel" aria-labelledby="baseline-title">

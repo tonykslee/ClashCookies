@@ -658,3 +658,9 @@ footer {
 }
 
 }
+.contribution-review { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line, #393145); }
+.contribution-review h3 { margin: 0 0 8px; }
+.contribution-review select, .contribution-review input[type="number"], .contribution-review input[type="datetime-local"] { width: 100%; min-height: 44px; margin: 6px 0 14px; padding: 10px 12px; border: 1px solid #51455f; border-radius: 9px; color: #f7f2ff; background: #17131f; }
+.contribution-review .consent-label { display: flex; align-items: flex-start; gap: 10px; margin: 16px 0; }
+.contribution-review .consent-label input { margin-top: 5px; accent-color: #d5aa50; }
+.payload-preview { overflow: auto; max-height: 320px; padding: 12px; border: 1px solid #51455f; border-radius: 9px; background: #100d16; color: #e7dff4; white-space: pre-wrap; overflow-wrap: anywhere; }
