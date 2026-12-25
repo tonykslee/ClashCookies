@@ -126,6 +126,8 @@ import {
   isNotifyWarRefreshButtonCustomId,
 } from "../services/WarEventLogService";
 import {
+  handleLinkStatusPageButton,
+  isLinkStatusPageButtonCustomId,
   handleLinkEmbedButtonInteraction,
   handleLinkEmbedModalSubmit,
   handleLinkListRefreshButton,
@@ -1344,6 +1346,21 @@ const handleButtonInteraction = async (
         await interaction.reply({
           ephemeral: true,
           content: "Failed to open replacement candidates.",
+        });
+      }
+    }
+    return;
+  }
+
+  if (isLinkStatusPageButtonCustomId(interaction.customId)) {
+    try {
+      await handleLinkStatusPageButton(interaction as any);
+    } catch (err) {
+      console.error(`Link status page button failed: ${formatError(err)}`);
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({
+          ephemeral: true,
+          content: "Failed to update link status.",
         });
       }
     }

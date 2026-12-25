@@ -94,6 +94,7 @@ import {
   handleLinkListRefreshButton,
   handleLinkListSelectMenu,
   handleLinkListSortButton,
+  handleLinkStatusPageButton,
   isLinkEmbedAccountButtonCustomId,
   isLinkEmbedModalCustomId,
   isReminderLinkButtonCustomId,
@@ -723,15 +724,161 @@ describe("/link run", () => {
 
     await Link.run({} as any, interaction as any, {} as any);
 
-    expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("Link trust state:"),
-    );
-    expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("verification: verified"),
-    );
-    expect(interaction.editReply).toHaveBeenCalledWith(
-      expect.stringContaining("trusted for autorole: yes"),
-    );
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(interaction.editReply).toHaveBeenCalledWith([
+      "Link trust state:",
+      "- #PYL0289 (Player One)",
+      "  source: self service",
+      "  verification: verified",
+      "  verification method: PLAYER_API_TOKEN",
+      "  trusted for autorole: yes",
+      "  verified for autorole: yes",
+      "  trust tier: Verified",
+      "  verified at: 2026-04-30 12:34 UTC",
+      "  last verified at: 2026-04-30 12:34 UTC",
+    ].join("\n"));
+  });
+
+  it("shows a private, bounded one-line-per-account paginated status list", async () => {
+    const links = Array.from({ length: 53 }, (_, index) => ({
+      playerTag: makeLongValidTag(index),
+      discordUserId: "111111111111111111",
+      discordUsername: "discord-user",
+      playerName: index === 0 ? "*".repeat(80) : `Account ${index + 1}`,
+      linkSource: index % 3 === 0 ? "LEGACY" : "SELF_SERVICE",
+      verificationStatus: index % 3 === 0 ? "UNVERIFIED" : "VERIFIED",
+      verificationMethod: index % 3 === 0 ? "LEGACY" : "PLAYER_API_TOKEN",
+      verifiedAt: null,
+      verifiedByDiscordUserId: null,
+      lastVerifiedAt: null,
+      verificationFailureReason: null,
+      importBatchKey: null,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
+      updatedAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
+    }));
+    prismaMock.playerLink.findMany.mockResolvedValue(links);
+    const interaction = makeInteraction({ subcommand: "status" });
+
+    await Link.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    const response = interaction.editReply.mock.calls[0][0] as string | {
+      content: string;
+      components: Array<{ toJSON: () => { components: Array<{ custom_id: string }> } }>;
+      allowedMentions: { parse: string[] };
+    };
+    const content = typeof response === "string" ? response : response.content;
+    expect(content.length).toBeLessThan(2000);
+    expect(typeof response).not.toBe("string");
+    const payload = response as Exclude<typeof response, string>;
+    expect(payload.content.split("\n")).toHaveLength(11);
+    expect(payload.content).toContain("Account 2");
+    expect(payload.content).toContain(`\`${links[0].playerTag}\``);
+    expect(payload.content).toContain("verified: true");
+    expect(payload.content).toContain("verified: false");
+    expect(payload.content).toContain("1–10 of 53");
+    expect(payload.allowedMentions.parse).toEqual([]);
+    expect(payload.components).toHaveLength(1);
+    expect(payload.components[0].toJSON().components.map((button) => button.custom_id)).toEqual([
+      "link-status-page:guild-1:111111111111111111:0",
+      "link-status-page:guild-1:111111111111111111:1",
+    ]);
+  });
+
+  it("renders empty and single-account summaries without unnecessary controls", async () => {
+    const emptyInteraction = makeInteraction({ subcommand: "status" });
+    prismaMock.playerLink.findMany.mockResolvedValueOnce([]);
+    await Link.run({} as any, emptyInteraction as any, {} as any);
+    expect(emptyInteraction.editReply).toHaveBeenCalledWith({
+      content: "No linked player tags found.",
+      components: [],
+      allowedMentions: { parse: [] },
+    });
+
+    prismaMock.playerLink.findMany.mockResolvedValueOnce([{
+      playerTag: "#PYL0289",
+      discordUserId: "111111111111111111",
+      discordUsername: "discord-user",
+      playerName: "O'Neil `@everyone`\n主",
+      linkSource: "SELF_SERVICE",
+      verificationStatus: "VERIFIED",
+      verificationMethod: "ADMIN_OVERRIDE",
+      verifiedAt: null,
+      verifiedByDiscordUserId: null,
+      lastVerifiedAt: null,
+      verificationFailureReason: null,
+      importBatchKey: null,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    }]);
+    const singleInteraction = makeInteraction({ subcommand: "status" });
+    await Link.run({} as any, singleInteraction as any, {} as any);
+    const payload = singleInteraction.editReply.mock.calls[0][0] as {
+      content: string;
+      components: unknown[];
+      allowedMentions: { parse: string[] };
+    };
+    expect(payload.content).toContain("verified: false");
+    expect(payload.content).toContain("`#PYL0289`");
+    expect(payload.content.split("\n")).toHaveLength(2);
+    expect(payload.content).not.toContain("@everyone");
+    expect(payload.components).toEqual([]);
+    expect(payload.allowedMentions.parse).toEqual([]);
+  });
+
+  it("allows only the invoking member in the originating guild to navigate status pages", async () => {
+    const links = Array.from({ length: 11 }, (_, index) => ({
+      playerTag: makeLongValidTag(index),
+      discordUserId: "111111111111111111",
+      discordUsername: "discord-user",
+      playerName: `Account ${index + 1}`,
+      linkSource: "SELF_SERVICE",
+      verificationStatus: "VERIFIED",
+      verificationMethod: "PLAYER_API_TOKEN",
+      verifiedAt: null,
+      verifiedByDiscordUserId: null,
+      lastVerifiedAt: null,
+      verificationFailureReason: null,
+      importBatchKey: null,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
+      updatedAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
+    }));
+    prismaMock.playerLink.findMany.mockResolvedValue(links);
+    const owner = {
+      customId: "link-status-page:guild-1:111111111111111111:1",
+      guildId: "guild-1",
+      user: { id: "111111111111111111" },
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
+      reply: vi.fn().mockResolvedValue(undefined),
+    };
+    await handleLinkStatusPageButton(owner as any);
+    expect(owner.deferUpdate).toHaveBeenCalledOnce();
+    expect(owner.editReply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("11–11 of 11"),
+    }));
+
+    const nonOwner = {
+      ...owner,
+      user: { id: "222222222222222222" },
+      deferUpdate: vi.fn(),
+      editReply: vi.fn(),
+      reply: vi.fn().mockResolvedValue(undefined),
+    };
+    await handleLinkStatusPageButton(nonOwner as any);
+    expect(nonOwner.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(nonOwner.deferUpdate).not.toHaveBeenCalled();
+
+    const wrongGuild = {
+      ...owner,
+      guildId: "guild-2",
+      deferUpdate: vi.fn(),
+      editReply: vi.fn(),
+      reply: vi.fn().mockResolvedValue(undefined),
+    };
+    await handleLinkStatusPageButton(wrongGuild as any);
+    expect(wrongGuild.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(wrongGuild.deferUpdate).not.toHaveBeenCalled();
   });
 
   it("rejects create-for-other when non-admin and non-FWA-leader permission is denied", async () => {
