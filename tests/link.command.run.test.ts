@@ -785,6 +785,91 @@ describe("/link run", () => {
     ]);
   });
 
+  it("keeps every rendered page under budget and preserves all tags across worst-case pages", async () => {
+    const links = Array.from({ length: 53 }, (_, index) => ({
+      playerTag: makeLongValidTag(index),
+      discordUserId: "111111111111111111",
+      discordUsername: "discord-user",
+      playerName: "~".repeat(80),
+      linkSource: "SELF_SERVICE",
+      verificationStatus: "VERIFIED",
+      verificationMethod: "PLAYER_API_TOKEN",
+      verifiedAt: null,
+      verifiedByDiscordUserId: null,
+      lastVerifiedAt: null,
+      verificationFailureReason: null,
+      importBatchKey: null,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
+      updatedAt: new Date(Date.UTC(2026, 0, 1, 0, index)),
+    }));
+    prismaMock.playerLink.findMany.mockResolvedValue(links);
+    const commandInteraction = makeInteraction({ subcommand: "status" });
+    await Link.run({} as any, commandInteraction as any, {} as any);
+
+    const pageContents: string[] = [];
+    let currentReply = commandInteraction.editReply.mock.calls[0][0] as {
+      content: string;
+      components: Array<{ toJSON: () => { components: Array<{ custom_id: string; disabled: boolean }> } }>;
+    };
+    while (currentReply.components.length > 0) {
+      expect(currentReply.content.length).toBeLessThan(1800);
+      pageContents.push(currentReply.content);
+      const buttons = currentReply.components[0]?.toJSON().components;
+      const nextButton = buttons?.[1];
+      if (!nextButton || nextButton.disabled) break;
+
+      const pageInteraction = {
+        customId: nextButton.custom_id,
+        guildId: "guild-1",
+        user: { id: "111111111111111111" },
+        deferUpdate: vi.fn().mockResolvedValue(undefined),
+        editReply: vi.fn().mockResolvedValue(undefined),
+        reply: vi.fn().mockResolvedValue(undefined),
+      };
+      await handleLinkStatusPageButton(pageInteraction as any);
+      currentReply = pageInteraction.editReply.mock.calls[0][0] as typeof currentReply;
+    }
+
+    expect(pageContents.length).toBeGreaterThanOrEqual(6);
+    const shownTags = pageContents.flatMap((content) =>
+      Array.from(content.matchAll(/`(#[PYLQGRJCUV0289]{4,15})`/g), (match) => match[1]),
+    );
+    expect(shownTags).toHaveLength(links.length);
+    expect(new Set(shownTags)).toEqual(new Set(links.map((link) => link.playerTag)));
+  });
+
+  it("preserves astral Unicode names and the longest valid tag without splitting surrogates", async () => {
+    const link = {
+      playerTag: makeLongValidTag(1),
+      discordUserId: "111111111111111111",
+      discordUsername: "discord-user",
+      playerName: `${"~".repeat(76)}😀${"*".repeat(10)}`,
+      linkSource: "SELF_SERVICE",
+      verificationStatus: "VERIFIED",
+      verificationMethod: "PLAYER_API_TOKEN",
+      verifiedAt: null,
+      verifiedByDiscordUserId: null,
+      lastVerifiedAt: null,
+      verificationFailureReason: null,
+      importBatchKey: null,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    };
+    prismaMock.playerLink.findMany.mockResolvedValue([link]);
+    const interaction = makeInteraction({ subcommand: "status" });
+
+    await Link.run({} as any, interaction as any, {} as any);
+
+    const payload = interaction.editReply.mock.calls[0][0] as { content: string };
+    expect(payload.content).toContain("😀");
+    expect(payload.content).toContain(`\`${link.playerTag}\``);
+    expect(payload.content.length).toBeLessThan(1800);
+    expect(Array.from(payload.content).some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint >= 0xd800 && codePoint <= 0xdfff;
+    })).toBe(false);
+  });
+
   it("renders empty and single-account summaries without unnecessary controls", async () => {
     const emptyInteraction = makeInteraction({ subcommand: "status" });
     prismaMock.playerLink.findMany.mockResolvedValueOnce([]);

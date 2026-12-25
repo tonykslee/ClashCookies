@@ -139,6 +139,8 @@ const LINK_EMBED_PLAYER_TAG_FIELD = "player_tag";
 const LINK_STATUS_PLAYER_TAG_FIELD = "player-tag";
 const LINK_STATUS_PAGE_PREFIX = "link-status-page";
 const LINK_STATUS_PAGE_SIZE = 10;
+const LINK_STATUS_PAGE_CONTENT_LIMIT = 1800;
+const LINK_STATUS_PLAYER_NAME_MAX_CODE_POINTS = 80;
 const LINK_VERIFY_TOKEN_FIELD = "token";
 const LINK_EMBED_SUPPORTED_CHANNEL_TYPES = [
   ChannelType.GuildText,
@@ -1160,6 +1162,48 @@ function parseLinkStatusPageCustomId(customId: string): LinkStatusPage | null {
     : null;
 }
 
+/** Purpose: clean and cap account names without splitting Unicode surrogate pairs. */
+function formatLinkStatusPlayerName(playerName: string | null): string {
+  const rawName = Array.from(String(playerName ?? "Unknown player"))
+    .filter((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint >= 32 && (codePoint < 127 || codePoint > 159);
+    })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  const codePoints = Array.from(rawName || "Unknown player");
+  const safeName = codePoints.length > LINK_STATUS_PLAYER_NAME_MAX_CODE_POINTS
+    ? `${codePoints.slice(0, LINK_STATUS_PLAYER_NAME_MAX_CODE_POINTS - 3).join("")}...`
+    : codePoints.join("");
+  return escapeMarkdown(safeName).replace(/@/g, "@\u200b");
+}
+
+/** Purpose: pack whole account lines under a conservative Discord content budget. */
+function buildLinkStatusPageContents(lines: readonly string[], accountCount: number): string[] {
+  const pages: string[] = [];
+  let startIndex = 0;
+  while (startIndex < lines.length) {
+    const pageLines: string[] = [];
+    while (startIndex + pageLines.length < lines.length && pageLines.length < LINK_STATUS_PAGE_SIZE) {
+      const candidateLines = [...pageLines, lines[startIndex + pageLines.length]];
+      const first = startIndex + 1;
+      const last = startIndex + candidateLines.length;
+      const candidate = `Linked accounts ${first}–${last} of ${accountCount}\n${candidateLines.join("\n")}`;
+      if (candidate.length > LINK_STATUS_PAGE_CONTENT_LIMIT) {
+        if (pageLines.length > 0) break;
+        throw new Error("link status account row exceeds the safe Discord content limit");
+      }
+      pageLines.push(lines[startIndex + pageLines.length]);
+    }
+    const first = startIndex + 1;
+    const last = startIndex + pageLines.length;
+    pages.push(`Linked accounts ${first}–${last} of ${accountCount}\n${pageLines.join("\n")}`);
+    startIndex += pageLines.length;
+  }
+  return pages;
+}
+
 /** Purpose: recognize only status pagination buttons in the interaction router. */
 export function isLinkStatusPageButtonCustomId(customId: string): boolean {
   return parseLinkStatusPageCustomId(customId) !== null;
@@ -1184,24 +1228,14 @@ function buildLinkStatusListPayload(input: {
     };
   }
 
-  const pageCount = Math.ceil(input.links.length / LINK_STATUS_PAGE_SIZE);
-  const page = Math.min(Math.max(input.page, 0), pageCount - 1);
-  const firstIndex = page * LINK_STATUS_PAGE_SIZE;
-  const visibleLinks = input.links.slice(firstIndex, firstIndex + LINK_STATUS_PAGE_SIZE);
-  const lines = visibleLinks.map((link) => {
-    const rawName = Array.from(String(link.playerName ?? "Unknown player"))
-      .filter((character) => {
-        const codePoint = character.codePointAt(0) ?? 0;
-        return codePoint >= 32 && (codePoint < 127 || codePoint > 159);
-      })
-      .join("")
-      .replace(/\s+/g, " ")
-      .trim();
-    const name = escapeMarkdown(truncateWithEllipsis(rawName || "Unknown player", 80))
-      .replace(/@/g, "@\u200b");
+  const lines = input.links.map((link) => {
+    const name = formatLinkStatusPlayerName(link.playerName);
     const tag = String(link.playerTag).replace(/`/g, "ˋ");
     return `• ${name} — \`${tag}\` — verified: ${isPlayerLinkVerifiedForAutorole(link) ? "true" : "false"}`;
   });
+  const pageContents = buildLinkStatusPageContents(lines, input.links.length);
+  const pageCount = pageContents.length;
+  const page = Math.min(Math.max(input.page, 0), pageCount - 1);
 
   const components: ActionRowBuilder<ButtonBuilder>[] = [];
   if (pageCount > 1) {
@@ -1230,7 +1264,7 @@ function buildLinkStatusListPayload(input: {
   }
 
   return {
-    content: `Linked accounts ${firstIndex + 1}–${firstIndex + visibleLinks.length} of ${input.links.length}\n${lines.join("\n")}`,
+    content: pageContents[page],
     components,
     allowedMentions: { parse: [] },
   };
