@@ -10,7 +10,7 @@ import {
   DuskLedgerValidationError,
   type DuskLedgerService,
 } from "./DuskLedgerService";
-import { DUSK_EARNING_POLICY, duskEarningBucketPrefix, duskEarningWeekStart, findDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
+import { DUSK_EARNING_POLICY, duskEarningBucketPrefix, duskEarningWeekStart, findEffectiveDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
 import { isTokenOwnershipProof, resolveVerifiedOwner, type VerifiedOwnerResult } from "./PlayerLinkOwnershipService";
 import { createWeightLabEvidenceAdmissionPort, verifyWeightLabEvidenceClaim } from "./WeightLabEvidenceAdmissionClient";
 import { readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
@@ -181,14 +181,14 @@ export class WeightLabRewardService {
         (this.env.DUSK_WEIGHT_LAB_INTERNAL_SECRET ?? "").length >= 32 &&
         (this.env.DUSK_WEIGHT_LAB_PLAYER_REF_SECRET ?? "").length >= 32 &&
         target && guildId === target && guildId === (this.env.GUILD_ID ?? "").trim() &&
-        findDuskEarningProgram(guildId, this.env) && this.runtimeAllowed(this.env),
+        this.runtimeAllowed(this.env),
     );
   }
 
   /** Checks the durable control and start boundary before issuing a new user challenge. */
   async isLinkageAvailable(guildId: string): Promise<boolean> {
     if (!this.isEnabled(guildId)) return false;
-    const program = findDuskEarningProgram(guildId, this.env);
+    const program = await findEffectiveDuskEarningProgram(guildId, this.env);
     if (!program || this.now().getTime() < program.startsAt.getTime()) return false;
     const control = await readDuskEarningControlStatus(guildId, this.env, this.now());
     return control.enabled;
@@ -520,7 +520,7 @@ export class WeightLabRewardService {
         { bucketPrefix: prefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps.routine },
         {
           admit: async (tx) => {
-            const program = findDuskEarningProgram(guildId, this.env);
+            const program = await findEffectiveDuskEarningProgram(guildId, this.env);
             const control = await readDuskEarningControlLocked(tx, guildId, this.env, transactionNow);
             const effectiveStart = Math.max(
               program?.startsAt.getTime() ?? Number.POSITIVE_INFINITY,

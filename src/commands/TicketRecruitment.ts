@@ -178,6 +178,7 @@ async function saveAccounts(interaction: StringSelectMenuInteraction, ticketId: 
     components: [],
   });
   await service.syncReviewPanelSafely(interaction.guild!, ticketId);
+  await service.syncApplicantChecklistSafely(interaction.guild!, ticketId);
 }
 
 /** Purpose: ask for a player tag; API ownership verification remains optional through /link verify. */
@@ -213,6 +214,7 @@ async function submitLink(interaction: ModalSubmitInteraction, _cocService: CoCS
     return;
   }
   await say(interaction, `${created.playerTag} is linked. Press **Accounts** to select it. Ownership verification is optional; run /link verify if you need to recover a conflicting link or verify this account.`);
+  await service.syncApplicantChecklistSafely(interaction.guild!, ticketId);
 }
 
 /** Purpose: choose which selected account a weight and screenshot are for. */
@@ -309,6 +311,7 @@ async function submitClaim(interaction: ModalSubmitInteraction, rest: string): P
   }
   await say(interaction, `${tag}: ${done.join(" and ")}. Press **Done** when every account is ready.`);
   await service.syncReviewPanelSafely(interaction.guild!, ticketId);
+  await service.syncApplicantChecklistSafely(interaction.guild!, ticketId);
 }
 
 /** Purpose: show the applicant's saved preferences with pickers to change them while the ticket is open. */
@@ -333,6 +336,7 @@ async function savePreference(interaction: StringSelectMenuInteraction, ticketId
     components: buildPreferenceComponents(ticketId, saved) as never[],
   });
   await service.syncReviewPanelSafely(interaction.guild!, ticketId);
+  await service.syncApplicantChecklistSafely(interaction.guild!, ticketId);
 }
 
 /** Purpose: the applicant marks the application ready; the review panel is posted or refreshed. */
@@ -341,6 +345,7 @@ async function markDone(interaction: ButtonInteraction, ticketId: string): Promi
   const ctx = await applicant(interaction, ticketId, true);
   const { firstTime } = await service.markReady(ctx);
   await service.syncReviewPanel(interaction.guild!, ticketId);
+  await service.syncApplicantChecklistSafely(interaction.guild!, ticketId);
   await say(
     interaction,
     firstTime
@@ -422,6 +427,7 @@ async function approve(interaction: ButtonInteraction, cocService: CoCService, r
     throw error;
   }
   await service.syncReviewPanelSafely(interaction.guild!, key.ticketId);
+  await service.syncApplicantChecklistSafely(interaction.guild!, key.ticketId);
 }
 
 /** Purpose: collect rejection reasons for the exact revision shown. */
@@ -475,4 +481,5 @@ async function submitReject(interaction: ModalSubmitInteraction, rest: string): 
   });
   await say(interaction, `Rejected ${key.component} for ${account.playerTag}. The applicant sees the reasons on the panel.`);
   await service.syncReviewPanelSafely(interaction.guild!, key.ticketId);
+  await service.syncApplicantChecklistSafely(interaction.guild!, key.ticketId);
 }

@@ -12,7 +12,7 @@ import { platformGuildAccess } from "../PlatformGuildAccess";
  */
 import axios from "axios";
 import type { Prisma, Ticket, TicketRecruitment, TicketRecruitmentAccount, TicketType } from "@prisma/client";
-import { PermissionFlagsBits, type Guild, type Message, type TextChannel } from "discord.js";
+import { EmbedBuilder, PermissionFlagsBits, type Guild, type Message, type TextChannel } from "discord.js";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { prisma } from "../../prisma";
 import type { CoCService } from "../CoCService";
@@ -33,8 +33,10 @@ import { parseBlacklistType, type BlacklistType } from "../ClanRecruitmentProfil
 import { isTicketOpeningEnabled } from "./ticketAvailability";
 import { describeTicketError } from "./ticketErrorLog";
 import {
+  APPLICANT_CHECKLIST_FIELD,
   MAX_RECRUITMENT_ACCOUNTS,
   PANEL_SETTLE_MS,
+  buildApplicantChecklist,
   buildReviewPanel,
   evidenceLabel,
   isEvidenceLabel,
@@ -42,14 +44,16 @@ import {
   reviewFooter,
 } from "./ticketRecruitmentView";
 import { TicketConfigError } from "./ticketValidation";
+import { openingEmbedsFitDiscord } from "./ticketChannel";
 
 export type RecruitmentDb = Pick<
   typeof prisma,
-  "ticket" | "ticketType" | "ticketRecruitment" | "ticketRecruitmentAccount" | "$transaction"
+  "ticket" | "ticketType" | "ticketRecruitment" | "ticketRecruitmentAccount" | "ticketRecruitmentWelcome" | "$transaction"
 >;
-type Tables = Pick<Prisma.TransactionClient, "ticket" | "ticketRecruitment" | "ticketRecruitmentAccount" | "playerLink">;
+type Tables = Pick<Prisma.TransactionClient, "ticket" | "ticketType" | "ticketRecruitment" | "ticketRecruitmentAccount" | "ticketRecruitmentWelcome" | "playerLink">;
 
 type LinkLite = { playerTag: string; playerName: string | null; verified: boolean; revoked: boolean };
+type ApplicantBlacklistPreference = BlacklistType | "NONE";
 
 export type RecruitmentDeps = {
   listLinks(discordUserId: string): Promise<LinkLite[]>;
@@ -237,10 +241,16 @@ export class TicketRecruitmentService {
 
   /** Purpose: mark the review panel as needing a refresh, in the same transaction as the change. */
   private async touchPanel(tx: Tables, ticketId: string): Promise<void> {
+    await this.touchApplicantChecklist(tx, ticketId);
     await tx.ticketRecruitment.updateMany({
       where: { ticketId, readyAt: { not: null } },
       data: { reviewDirtyAt: this.deps.now() },
     });
+  }
+
+  /** Purpose: mark the opening-message checklist stale in the same transaction as applicant or review changes. */
+  private async touchApplicantChecklist(tx: Tables, ticketId: string): Promise<void> {
+    await tx.ticketRecruitment.updateMany({ where: { ticketId }, data: { checklistDirtyAt: this.deps.now() } });
   }
 
   // ---- state ------------------------------------------------------------------------------------
@@ -360,11 +370,12 @@ export class TicketRecruitmentService {
   async savePreferences(
     ctx: RecruitmentContext,
     patch: { preferredType?: unknown; familyFriendlyRequired?: boolean },
-  ): Promise<{ preferredType: BlacklistType | null; familyFriendlyRequired: boolean | null }> {
-    const data: { preferredType?: BlacklistType; familyFriendlyRequired?: boolean } = {};
+  ): Promise<{ preferredType: ApplicantBlacklistPreference | null; familyFriendlyRequired: boolean | null }> {
+    const data: { preferredType?: ApplicantBlacklistPreference; familyFriendlyRequired?: boolean } = {};
     if (patch.preferredType !== undefined) {
-      const parsed = parseBlacklistType(patch.preferredType);
-      if (!parsed) throw new TicketConfigError("Choose type A, B or C.");
+      const value = String(patch.preferredType ?? "").trim().toUpperCase();
+      const parsed = value === "NONE" ? "NONE" : parseBlacklistType(value);
+      if (!parsed) throw new TicketConfigError("Choose type A, B, C or No preference.");
       data.preferredType = parsed;
     }
     if (patch.familyFriendlyRequired !== undefined) {
@@ -381,7 +392,7 @@ export class TicketRecruitmentService {
       });
       await this.touchPanel(tx, ctx.ticket.id);
       return {
-        preferredType: parseBlacklistType(row.preferredType),
+        preferredType: row.preferredType === "NONE" ? "NONE" : parseBlacklistType(row.preferredType),
         familyFriendlyRequired: row.familyFriendlyRequired ?? null,
       };
     });
@@ -528,9 +539,15 @@ export class TicketRecruitmentService {
    */
   async markReady(ctx: RecruitmentContext): Promise<{ firstTime: boolean }> {
     return this.withOpenTicket(ctx.ticket.id, async (tx) => {
+      const recruitment = await tx.ticketRecruitment.findUnique({ where: { ticketId: ctx.ticket.id } });
       const accounts = await tx.ticketRecruitmentAccount.findMany({ where: { ticketId: ctx.ticket.id } });
       if (accounts.length === 0) throw new TicketConfigError("Choose the accounts you are joining with first.");
       const incomplete: string[] = [];
+      const preference = recruitment?.preferredType;
+      const hasValidBlacklistPreference = Boolean(parseBlacklistType(preference)) || preference === "NONE";
+      if (!recruitment?.readyAt && !hasValidBlacklistPreference) {
+        incomplete.push("BL preference: choose type A, B or C, or choose No preference in Preferences");
+      }
       for (const account of accounts) {
         if (!(await this.deps.isLinked(tx, account.playerTag, ctx.ticket.openerUserId))) {
           incomplete.push(`${account.playerTag}: no longer linked to you`);
@@ -666,6 +683,64 @@ export class TicketRecruitmentService {
     return this.requireAccount(account.id);
   }
 
+  /** Purpose: record only a confirmed, authorized welcome send for an opted-in recruitment ticket. */
+  async recordWelcome(input: {
+    ticketId: string;
+    guildId: string;
+    channelId: string;
+    clanId: number;
+    clanTag: string;
+    abbreviation: string;
+    messageId: string;
+    actorId: string;
+    sentAt: Date;
+  }): Promise<boolean> {
+    if (!input.messageId || !input.clanTag || !input.abbreviation.trim()) return false;
+    // Ordinary ticket welcomes are not recruitment events and must not take the ticket write lock.
+    const initialTicket = await this.db.ticket.findFirst({
+      where: { id: input.ticketId, guildId: input.guildId, channelId: input.channelId, status: "OPEN" },
+      select: { typeId: true },
+    });
+    if (!initialTicket) return false;
+    if (await this.db.ticketRecruitmentWelcome.findUnique({ where: { messageId: input.messageId } })) return false;
+    const initialType = await this.db.ticketType.findFirst({ where: { id: initialTicket.typeId, guildId: input.guildId } });
+    if (!initialType?.recruitmentEnabled) return false;
+    return this.withOpenTicket(input.ticketId, async (tx) => {
+      const ticket = await tx.ticket.findFirst({
+        where: { id: input.ticketId, guildId: input.guildId },
+        select: { typeId: true, channelId: true },
+      });
+      if (!ticket || ticket.channelId !== input.channelId) return false;
+      const type = await tx.ticketType.findFirst({ where: { id: ticket.typeId, guildId: input.guildId } });
+      if (!type?.recruitmentEnabled) return false;
+      await tx.ticketRecruitment.upsert({
+        where: { ticketId: input.ticketId },
+        create: { ticketId: input.ticketId, guildId: input.guildId },
+        update: {},
+      });
+      if (await tx.ticketRecruitmentWelcome.findUnique({ where: { messageId: input.messageId } })) return false;
+      try {
+        await tx.ticketRecruitmentWelcome.create({
+          data: {
+            ticketId: input.ticketId,
+            guildId: input.guildId,
+            clanId: input.clanId,
+            clanTag: input.clanTag,
+            abbreviation: input.abbreviation.trim().toUpperCase(),
+            messageId: input.messageId,
+            actorDiscordUserId: input.actorId,
+            sentAt: input.sentAt,
+          },
+        });
+      } catch (error) {
+        if ((error as { code?: unknown } | null)?.code === "P2002") return false;
+        throw error;
+      }
+      await this.touchPanel(tx, input.ticketId);
+      return true;
+    });
+  }
+
   /** Purpose: approve a weight claim and write the weight as one unit (see `decide`). */
   private async approveWeight(
     input: Parameters<TicketRecruitmentService["decide"]>[0],
@@ -740,6 +815,101 @@ export class TicketRecruitmentService {
   }
 
   // ---- the review panel -------------------------------------------------------------------------
+
+  /** Purpose: edit only the checklist embed on the opening message and re-render if state changed mid-edit. */
+  async syncApplicantChecklist(guild: Guild, ticketId: string): Promise<void> {
+    for (let round = 0; round < 3; round += 1) {
+      const rendered = await this.renderApplicantChecklist(guild, ticketId);
+      if (!rendered) return;
+      const { ticket, channel, checklist, recruitment, fingerprint } = rendered;
+      let opening: Message;
+      try {
+        opening = await channel.messages.fetch(ticket.openingMessageId!);
+      } catch (error) {
+        if (discordErrorCode(error) === DISCORD_UNKNOWN_MESSAGE) return;
+        throw error;
+      }
+      if (opening.author?.id !== channel.client?.user?.id) return;
+      const embeds = opening.embeds.map((embed) =>
+        EmbedBuilder.from(typeof (embed as { toJSON?: unknown }).toJSON === "function" ? embed.toJSON() : (embed as any)),
+      );
+      const checklistIndex = embeds.findIndex((embed) => embed.toJSON().title === APPLICANT_CHECKLIST_FIELD);
+      if (checklistIndex >= 0) embeds[checklistIndex] = checklist;
+      else embeds.push(checklist);
+      // Remove the legacy field-based version introduced in the initial rollout without changing other intro fields.
+      for (const embed of embeds) {
+        const fields = embed.toJSON().fields ?? [];
+        if (fields.some((field) => field.name === APPLICANT_CHECKLIST_FIELD)) {
+          embed.setFields(fields.filter((field) => field.name !== APPLICANT_CHECKLIST_FIELD));
+        }
+      }
+      if (!openingEmbedsFitDiscord(embeds)) {
+        throw new TicketConfigError(
+          "This recruitment ticket's custom intro leaves too little room for its checklist. An administrator must shorten the intro embeds before applicants can open this type.",
+        );
+      }
+      try {
+        await opening.edit({ embeds, allowedMentions: { parse: [] } });
+      } catch (error) {
+        await this.db.ticketRecruitment.updateMany({ where: { ticketId }, data: { checklistDirtyAt: this.deps.now() } });
+        throw error;
+      }
+      await this.db.ticketRecruitment.updateMany({
+        where: { ticketId, checklistDirtyAt: recruitment?.checklistDirtyAt ?? null },
+        data: { checklistDirtyAt: null },
+      });
+      const after = await this.renderApplicantChecklist(guild, ticketId);
+      if (!after || after.fingerprint === fingerprint) return;
+      // A later concurrent renderer may have cleared the marker after reading the same stale view.
+      // Preserve a durable retry signal even when this bounded loop reaches its final round.
+      await this.db.ticketRecruitment.updateMany({ where: { ticketId }, data: { checklistDirtyAt: this.deps.now() } });
+    }
+  }
+
+  private async renderApplicantChecklist(guild: Guild, ticketId: string) {
+    const ticket = await this.db.ticket.findFirst({ where: { id: ticketId, guildId: guild.id } });
+    if (!ticket || ticket.status !== "OPEN" || !ticket.channelId || !ticket.openingMessageId) return;
+    const { recruitment, accounts } = await this.getState(ticketId);
+    const welcomes = recruitment
+      ? await this.db.ticketRecruitmentWelcome.findMany({
+          where: { ticketId, guildId: guild.id },
+          orderBy: [{ sentAt: "asc" }, { messageId: "asc" }],
+          select: { abbreviation: true },
+        })
+      : [];
+    const channel = (await guild.channels.fetch(ticket.channelId).catch(() => null)) as TextChannel | null;
+    if (!channel || channel.guildId !== guild.id) return;
+    const checklist = buildApplicantChecklist({
+      ticket: { number: ticket.number },
+      recruitment: recruitment ?? { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts,
+      welcomes,
+    });
+    return { ticket, channel, checklist, recruitment, fingerprint: JSON.stringify(checklist.toJSON()) };
+  }
+
+  /** Purpose: keep a display failure from undoing the already committed applicant or review change. */
+  async syncApplicantChecklistSafely(guild: Guild, ticketId: string): Promise<void> {
+    try {
+      await this.syncApplicantChecklist(guild, ticketId);
+    } catch (error) {
+      dozzleLog.warn(`[ticket-recruitment] event=checklist_sync_failed ticket=${ticketId} ${describeTicketError(error)}`);
+    }
+  }
+
+  /** Purpose: open tickets whose applicant checklist could not be refreshed before a restart. */
+  async checklistsNeedingSync(limit: number): Promise<Array<{ ticketId: string; guildId: string }>> {
+    const rows = await this.db.ticketRecruitment.findMany({
+      where: {
+        ...platformGuildAccess.guildFilter(),
+        checklistDirtyAt: { not: null },
+        settledAt: null,
+        ticket: { is: { status: "OPEN" } },
+      },
+      take: limit,
+    });
+    return rows.map((row) => ({ ticketId: row.ticketId, guildId: row.guildId }));
+  }
 
   /**
    * Purpose: keep the single review panel current. It is posted once, when the applicant first

@@ -178,6 +178,14 @@
     {
       "path": "prisma/migrations/20261225000000_weight_lab_reward_linkage/migration.sql",
       "sha256": "ca41f2def2f2ada51935a5d551250d05fabc885711ccbb38b1f797d189322b8a"
+    },
+    {
+      "path": "prisma/migrations/20261225010000_add_ticket_recruitment_checklist_welcomes/migration.sql",
+      "sha256": "f53862966d67ac5bfe6fdd5ae88d9b01d078c9d41213a581d32c3799ef177ada"
+    },
+    {
+      "path": "prisma/migrations/20261225120000_snapshot_transfer_reward_terms/migration.sql",
+      "sha256": "e1f1fa80b8c9b64e2bcf4cba850021d00d4c50182ae122d46a1b8eba4cee1f4f"
     }
   ]
 }

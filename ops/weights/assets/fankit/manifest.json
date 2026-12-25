@@ -1,0 +1,112 @@
+{
+  "source": "https://fankit.supercell.com/d/vkEdmkUCngKw/game-assets?asset-type97=Defences",
+  "retrieved": "2026-12-25",
+  "assets": [
+    {
+      "filename": "xBow-14.webp",
+      "level": 14,
+      "key": "xBow",
+      "asset_name": "X-Bow_lvl14",
+      "sha256": "6072dd6ce4280041a27aab43e8a49a4a9e1a6ba533f44f89c701dbcdd24efc0f",
+      "official_asset_id": 168208
+    },
+    {
+      "filename": "spikyTower-2.webp",
+      "level": 2,
+      "key": "spikyTower",
+      "asset_name": "Spiky_Tower_lvl2",
+      "sha256": "62e4109739343be73b2a98090df661e3323357e9208a5478139692a938cabd83",
+      "official_asset_id": 168087
+    },
+    {
+      "filename": "spikyTower-1.webp",
+      "level": 1,
+      "key": "spikyTower",
+      "asset_name": "Spiky_Tower_lvl1",
+      "sha256": "94f53cf19269d7750c185798f796bec284b826bbb0f46d486966a72bd2948e62",
+      "official_asset_id": 168086
+    },
+    {
+      "filename": "firecrackerTower-2.webp",
+      "level": 2,
+      "key": "firecrackerTower",
+      "asset_name": "Firecracker_Tower_lvl2",
+      "sha256": "785bd8d1857ff18f4442555d5e65fe410865f81cce00ba32b14c03c933240564",
+      "official_asset_id": 168084
+    },
+    {
+      "filename": "firecrackerTower-1.webp",
+      "level": 1,
+      "key": "firecrackerTower",
+      "asset_name": "Firecracker_Tower_lvl1",
+      "sha256": "bfd52f59081e4d39c13a9951822f8c4977272957eb3ed8969f8558b7a5150af7",
+      "official_asset_id": 168083
+    },
+    {
+      "filename": "xBow-13.webp",
+      "level": 13,
+      "key": "xBow",
+      "asset_name": "X-Bow_lvl13",
+      "sha256": "5e4e57916002a3a62e51f5cd3fe4f3c27875108334c1b3567a5c1ba6e975b967",
+      "official_asset_id": 150904
+    },
+    {
+      "filename": "scattershot-7.webp",
+      "level": 7,
+      "key": "scattershot",
+      "asset_name": "Scattershot_lvl7",
+      "sha256": "3ae5404a892a71d5881832b2a492f9bed198d219dd26c37ffd4cb24b96e9e552",
+      "official_asset_id": 150903
+    },
+    {
+      "filename": "scattershot-6.webp",
+      "level": 6,
+      "key": "scattershot",
+      "asset_name": "Scattershot_lvl6_2k",
+      "sha256": "d6422e590db287f30262819c87dd42ad5f938d5d13e724711b19a336af2d11d7",
+      "official_asset_id": 88432
+    },
+    {
+      "filename": "scattershot-5.webp",
+      "level": 5,
+      "key": "scattershot",
+      "asset_name": "Building_HV_Scattershot_level_5",
+      "sha256": "3797aaf754ee03dcfab5d3722d373e3287967695a5ef4f80dfb03d63ccb326f4",
+      "official_asset_id": 68289
+    },
+    {
+      "filename": "scattershot-4.webp",
+      "level": 4,
+      "key": "scattershot",
+      "asset_name": "Building_HV_Scattershot_level_4",
+      "sha256": "cb74a2477359941f6ff07a5e80c46b4c7804fe6334938eb79a07577a89e0c0cd",
+      "official_asset_id": 65157
+    },
+    {
+      "filename": "scattershot-3.webp",
+      "level": 3,
+      "key": "scattershot",
+      "asset_name": "Building_HV_Scattershot_level_3",
+      "sha256": "23a50fcc62fc5dfc348928a063fc43dd98a167c536ed0bc9eacd8f9955779a8e",
+      "official_asset_id": 65156
+    },
+    {
+      "filename": "scattershot-2.webp",
+      "level": 2,
+      "key": "scattershot",
+      "asset_name": "Building_HV_Scattershot_level_2",
+      "sha256": "ba40ce5b65b0666c5fca7f6f4d9331cc0fe3d5b44520eb4fec458db972d7a8e0",
+      "official_asset_id": 65155
+    },
+    {
+      "filename": "scattershot-1.webp",
+      "level": 1,
+      "key": "scattershot",
+      "asset_name": "Building_HV_Scattershot_level_1",
+      "sha256": "2a981a557c7adc0b59254756cb2a2e22b7a4ebc4dd7f1b27e7b7a6d19dcd1aea",
+      "official_asset_id": 65154
+    }
+  ],
+  "notice": "Unmodified official Fan Kit rendered image variants saved from visible page, not original high-resolution downloads.",
+  "policy": "https://supercell.com/en/fan-content-policy/"
+}

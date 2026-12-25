@@ -1,5 +1,5 @@
 /** Purpose: pure rendering of a ticket's private channel, access list and opening message. */
-import { buildRecruitmentRow } from "./ticketRecruitmentView";
+import { buildApplicantChecklist, buildRecruitmentRow } from "./ticketRecruitmentView";
 import type { Ticket, TicketEmbed, TicketType } from "@prisma/client";
 import {
   ActionRowBuilder,
@@ -14,7 +14,7 @@ import {
   type Role,
   type TextChannel,
 } from "discord.js";
-import { TICKET_LIMITS, resolveEmbedColor } from "./ticketValidation";
+import { TICKET_LIMITS, TicketConfigError, resolveEmbedColor } from "./ticketValidation";
 
 export const TICKET_CLAIM_BUTTON_PREFIX = "ticket:claim:";
 export const TICKET_CLOSE_BUTTON_PREFIX = "ticket:close:";
@@ -366,9 +366,25 @@ export function buildOpeningPayload(
     ...(type.mentionHere ? ["@here"] : []),
     ...mentionRoleIds.map((id) => `<@&${id}>`),
   ].join(" ");
+  const embeds = buildIntroEmbeds(ticket, type, introEmbeds, defaultColor);
+  if (type.recruitmentEnabled && embeds.length > 0) {
+    const checklist = buildApplicantChecklist({
+      ticket: { number: ticket.number },
+      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts: [],
+      welcomes: [],
+    });
+    const withChecklist = [...embeds, checklist];
+    if (!openingEmbedsFitDiscord(withChecklist)) {
+      throw new TicketConfigError(
+        "This recruitment ticket's custom intro leaves too little room for its checklist. An administrator must shorten the intro embeds before applicants can open this type.",
+      );
+    }
+    embeds.push(checklist);
+  }
   return {
     content: mentions || undefined,
-    embeds: buildIntroEmbeds(ticket, type, introEmbeds, defaultColor),
+    embeds,
     components: buildOpeningComponents(ticket.id, type, false),
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],
@@ -376,6 +392,26 @@ export function buildOpeningPayload(
       roles: mentionRoleIds,
     },
   };
+}
+
+/** Purpose: keep the complete opening embed set within Discord's per-embed and message text limits. */
+export function openingEmbedsFitDiscord(embeds: EmbedBuilder[]): boolean {
+  if (embeds.length > 10) return false;
+  let total = 0;
+  for (const embed of embeds) {
+    const data = embed.toJSON();
+    const fields = data.fields ?? [];
+    const author = data.author?.name ?? "";
+    const footer = data.footer?.text ?? "";
+    const textLength = (data.title?.length ?? 0) + (data.description?.length ?? 0) + author.length + footer.length +
+      fields.reduce((length, field) => length + field.name.length + field.value.length, 0);
+    if (
+      (data.title?.length ?? 0) > 256 || (data.description?.length ?? 0) > 4096 || fields.length > 25 ||
+      fields.some((field) => field.name.length > 256 || field.value.length > 1024) || author.length > 256 || footer.length > 2048
+    ) return false;
+    total += textLength;
+  }
+  return total <= TICKET_LIMITS.messageEmbedText;
 }
 
 /** Purpose: recognize the bot's own opening message when reconciling an unrecorded send. */

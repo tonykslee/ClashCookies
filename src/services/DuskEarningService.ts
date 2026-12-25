@@ -17,8 +17,8 @@ import {
   duskEarningBucketPrefix,
   duskEarningDigest,
   duskEarningWeekStart,
-  findDuskEarningProgram,
-  findDuskProactiveSwapGate,
+  findEffectiveDuskEarningProgram,
+  findEffectiveDuskProactiveSwapGate,
   isDuskEarningRuntime,
   type DuskEarningBucket,
   type DuskEarningProgram,
@@ -230,7 +230,7 @@ async function loadGatedProactiveSwaps(input: {
   to: Date;
 }): Promise<CompliantWarEvidence[]> {
   const { guildId } = input.program;
-  const gate = findDuskProactiveSwapGate(guildId, input.env);
+  const gate = await findEffectiveDuskProactiveSwapGate(guildId, input.env);
   if (!gate) return [];
   const startsAt = new Date(Math.max(gate.startsAt.getTime(), input.program.startsAt.getTime()));
   const from = new Date(Math.max(input.from.getTime(), startsAt.getTime()));
@@ -333,7 +333,7 @@ export async function runDuskEarnings(input: {
 }): Promise<DuskEarningRun> {
   const env = input.env ?? process.env;
   const counts: Record<DuskEarningOutcome, number> = { CREDITED: 0, ALREADY_CREDITED: 0, CAP_REACHED: 0, REFUSED: 0 };
-  const program = findDuskEarningProgram(input.guildId, env);
+  const program = await findEffectiveDuskEarningProgram(input.guildId, env);
   if (!program) return { status: "DISABLED", counts };
   if (!isDuskEarningRuntime(env)) return { status: "NOT_ACTIVE_PRODUCTION_RUNTIME", counts };
   const now = input.now ?? new Date();
@@ -361,7 +361,7 @@ export async function getDuskQuestProgress(input: {
   now?: Date;
   env?: NodeJS.ProcessEnv;
 }): Promise<DuskQuestProgress | { quest: null; reason: "UNVERIFIED_ACCOUNT" } | null> {
-  const program = findDuskEarningProgram(input.guildId, input.env ?? process.env);
+  const program = await findEffectiveDuskEarningProgram(input.guildId, input.env ?? process.env);
   const now = input.now ?? new Date();
   if (!program || now < program.startsAt) return null;
   const env = input.env ?? process.env;

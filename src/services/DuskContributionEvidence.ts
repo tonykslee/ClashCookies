@@ -6,7 +6,7 @@ import { prisma } from "../prisma";
 import {
   DUSK_EARNING_WEEK_MS,
   duskEarningWeekStart,
-  findDuskEarningProgram,
+  findEffectiveDuskEarningProgram,
   isDuskEarningRuntime,
 } from "./DuskEarningPolicy";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
@@ -57,7 +57,7 @@ export async function recordContributionObservations(input: {
 }): Promise<void> {
   const { guildId } = input;
   try {
-    if (!isDuskEarningRuntime() || !findDuskEarningProgram(guildId)) return;
+    if (!isDuskEarningRuntime() || !(await findEffectiveDuskEarningProgram(guildId))) return;
     // One statement cannot update a row twice, so only the latest read of an account and week is kept.
     await withDuskEarningCaptureAdmission({
       guildId,

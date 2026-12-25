@@ -18,8 +18,9 @@ import {
 import {
   DUSK_MARKET_ITEM,
   DuskMarketEligibilityProvider,
+  getDuskMarketGuildConfig,
+  isDuskMarketActiveRuntime,
   isDuskMarketPurchasingEnabled,
-  resolveDuskMarketRoleId,
 } from "./DuskMarketService";
 import { duskMarketEligibilityProvider } from "./DuskMarketEligibilityService";
 import {
@@ -27,6 +28,10 @@ import {
   DuskMarketPurchaseClosedError,
   isDuskMarketPurchaseOpen,
 } from "./DuskMarketPurchaseControl";
+import {
+  assertDuskGuildEconomyMarketSnapshotForReservation,
+  DuskGuildEconomyPurchaseConfigChangedError,
+} from "./DuskGuildEconomySettings";
 
 /**
  * Role-backed Dusk Market entitlements. The price is held while the role is delivered, spent only after a
@@ -181,7 +186,7 @@ export class DuskEntitlementService {
    * request ID: a member can never hold two open entitlements or be charged twice.
    */
   async purchase(
-    input: MemberScope & { requestId: string; roles: DuskRoleGateway },
+    input: MemberScope & { requestId: string; roles: DuskRoleGateway; expectedConfigRevision?: number | null },
   ): Promise<DuskPurchaseResult> {
     const result = await this.runPurchase(input);
     dozzleLog.info(`[dusk-market] purchase item=${item.key} status=${result.status}`);
@@ -189,9 +194,12 @@ export class DuskEntitlementService {
   }
 
   private async runPurchase(
-    input: MemberScope & { requestId: string; roles: DuskRoleGateway },
+    input: MemberScope & { requestId: string; roles: DuskRoleGateway; expectedConfigRevision?: number | null },
   ): Promise<DuskPurchaseResult> {
-    if (!isDuskMarketPurchasingEnabled(input.guildId, this.options.env)) return { status: "disabled" };
+    const guildConfig = await getDuskMarketGuildConfig(input.guildId, this.options.env);
+    if (!isDuskMarketActiveRuntime(this.options.env)) return { status: "disabled" };
+    if (guildConfig.source === "unavailable") return { status: "unavailable", reason: "Market settings are unavailable. Nothing was charged." };
+    if (guildConfig.source === "legacy" && !isDuskMarketPurchasingEnabled(input.guildId, this.options.env)) return { status: "disabled" };
 
     const replay = await prisma.duskEntitlement.findFirst({
       where: { ...ownedBy(input), requestId: input.requestId },
@@ -204,13 +212,18 @@ export class DuskEntitlementService {
     const open = await this.findOpen(input);
     if (open) return this.resume(open, input);
 
+    if (guildConfig.source === "database" && !guildConfig.enabled) return { status: "disabled" };
+    if (guildConfig.source === "database" && input.expectedConfigRevision !== undefined && input.expectedConfigRevision !== guildConfig.revision) {
+      return { status: "unavailable", reason: "Market settings changed while you confirmed. Refresh the preview and try again." };
+    }
+
     // A durable operator hold blocks only a new reservation. A reservation already recorded above may finish.
     if (!(await isDuskMarketPurchaseOpen(input.guildId, prisma, this.options.env))) return { status: "disabled" };
 
     const eligibility = await this.eligibility.evaluate(input);
     if (eligibility.status !== "eligible") return { status: eligibility.status, reason: eligibility.reason };
 
-    const roleId = resolveDuskMarketRoleId(input.guildId, this.options.env);
+    const roleId = guildConfig.roleId;
     if (!roleId) return { status: "unavailable", reason: "The giveaway role is not set up for this server." };
     const problem = await input.roles.grantProblem(roleId);
     if (problem) return { status: "unavailable", reason: problem };
@@ -225,7 +238,7 @@ export class DuskEntitlementService {
         {
           guildId: input.guildId,
           discordUserId: input.discordUserId,
-          amount: item.priceDuskits,
+          amount: guildConfig.item.priceDuskits,
           sourceEventType: "dusk-market",
           sourceEventId: input.requestId,
           idempotencyKey: `dusk-market:${input.requestId}`,
@@ -243,13 +256,19 @@ export class DuskEntitlementService {
             },
           });
         },
-        async (tx) => assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env),
+        async (tx) => {
+          if (guildConfig.source === "database") {
+            await assertDuskGuildEconomyMarketSnapshotForReservation(input.guildId, guildConfig.revision!, tx);
+          }
+          await assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env, guildConfig.source === "database");
+        },
       );
     } catch (error) {
       // A concurrent purchase may have taken the slot or the funds first.
       const concurrent = await this.findOpen(input);
       if (concurrent) return this.resume(concurrent, input);
       if (error instanceof DuskMarketPurchaseClosedError) return { status: "disabled" };
+      if (error instanceof DuskGuildEconomyPurchaseConfigChangedError) return { status: "unavailable", reason: "Market settings changed while you confirmed. Refresh the preview and try again." };
       if (error instanceof DuskInsufficientBalanceError) return { status: "insufficient" };
       throw error;
     }
@@ -382,9 +401,7 @@ export class DuskEntitlementService {
   ): Promise<{ status: "ineligible" | "unavailable"; reason: string } | null> {
     const eligibility = await this.eligibility.evaluate(input);
     if (eligibility.status !== "eligible") return eligibility;
-    if (resolveDuskMarketRoleId(input.guildId, this.options.env) !== entitlement.roleId) {
-      return { status: "unavailable", reason: "The giveaway role for this server has changed." };
-    }
+    // The entitlement snapshots its original role and reservation amount. Later catalog edits are prospective.
     const problem = await input.roles.grantProblem(entitlement.roleId);
     return problem ? { status: "unavailable", reason: problem } : null;
   }

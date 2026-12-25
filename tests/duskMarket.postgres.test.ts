@@ -747,7 +747,7 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
     expect(await admin.duskWalletReservation.count()).toBe(0);
   });
 
-  it("returns an unsent hold when the configured role changed before delivery", async () => {
+  it("delivers the accepted role snapshot when the configured role changes before delivery", async () => {
     const { entitlement } = await interrupted();
     const changed = new DuskEntitlementService({
       env: { ...ENABLED, DUSK_MARKET_ROLE_IDS: `${GUILD}:300000000000000009` },
@@ -760,9 +760,10 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       requestId: entitlement.requestId,
       roles,
     });
-    expect(result.status).toBe("unavailable");
-    expect(state.grants).toBe(0);
-    expect(await summary()).toEqual(RETURNED);
+    expect(result.status).toBe("delivered");
+    expect(state.grants).toBe(1);
+    expect((await admin.duskEntitlement.findUniqueOrThrow({ where: { id: entitlement.id } })).roleId).toBe(ROLE);
+    expect(await summary()).toEqual(CHARGED);
   });
 
   describe("command path with a fake Discord", () => {

@@ -12,6 +12,7 @@
    "ALTER TABLE \"DuskLedgerReversalResolution\" DROP CONSTRAINT \"DuskLedgerReversalResolution_request_guild_fkey\"",
    "ALTER TABLE \"DuskLedgerSourceEventClaim\" DROP CONSTRAINT \"DuskLedgerSourceEventClaim_beneficiary_wallet_guild_fkey\"",
    "ALTER TABLE \"DuskLedgerSourceEventClaim\" DROP CONSTRAINT \"DuskLedgerSourceEventClaim_entry_guild_fkey\"",
+   "DROP INDEX \"TransferSwap_paid_reward_lookup_idx\"",
    "ALTER TABLE \"NativeHeatMapReferenceHead\" DROP CONSTRAINT \"NativeHeatMapReferenceHead_generation_profile_policy_fkey\""
   ],
   "historical_discrepancy": [
