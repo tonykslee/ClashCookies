@@ -6,6 +6,8 @@ Desktop shows defenses, traps, and walls on the left and currently legal actions
 
 The optional goal reveals the compact `Biggest gains` / `Fastest found` toggle. Biggest gains is deterministic greedy lookahead. Fastest found runs a bounded beam search over verified actions and durations, active timers, dependencies, and the selected builder count. It reports the first completion event where cumulative projected static gain reaches the goal, so unrelated later active timers do not delay the estimate. Zero-duration actions still require an available builder slot. It reports estimates for one through the imported builder count and labels the result best-found because optimality is not proven. Resource availability and boosts are not modeled. The visible-weight sensitivity is provisional, not a calibrated prediction.
 
+The measured-weight field preserves the entered number. With verified per-TH maximum visible-weight evidence, values at or below one fifth of that maximum are interpreted as one storage amount and multiplied by five; larger values remain total visible weight. Current reviewed evidence supports this cutoff only for TH19 (190,000 total, 38,000 storage). TH1–18 cutoffs are unverified, so those values stay as entered and the UI says so. Goal inputs are always total visible weight and are never scaled. Builder count comes from counted Home Village Builder Huts plus one B.O.B. builder after the B.O.B. Hut has reached level 6; an active upgrade after level 6 does not remove the unlocked slot. The panel exposes this source in its accessible label and tooltip.
+
 ## Supported catalog and limits
 
 The selected catalog contains 93 Home Village and 72 shared or village-unspecified weighted item IDs: 165 IDs and 2,489 explicit non-null level weights. The 47 omitted Home Village IDs have only zero-weight seasonal or Super Troop rows; builder-base-only nonzero rows are excluded. Zero values that are explicitly present in the selected facts (such as Builder's Hut level 1 and Town Hall levels 1–18) remain known zeroes in inventory; null and absent weights remain unknown. The native parser accepts TH1–19. Defense, trap, and wall recommendations use selected level weights, TH requirements, durations, and copy caps derived from selected Town Hall unlock additions. Town Hall, Clan Castle, and other weighted inventory are informational. Unknown IDs and levels remain visibly unmodeled. No action is invented for Crafting Station or unsupported rows.
@@ -47,7 +49,7 @@ The recognized schema follows the documented in-game route Settings → More Set
 Run the fast model, parser, and preview HTTP contract tests locally:
 
 ```sh
-node --test ops/weights/weight-data.test.mjs ops/weights/model.test.mjs ops/weights/import.test.mjs ops/weights/recommend.test.mjs ops/weights/browser.test.mjs && python3 -m unittest ops/weights/test_preview.py
+node --test ops/weights/weight-data.test.mjs ops/weights/model.test.mjs ops/weights/import.test.mjs ops/weights/measurement.test.mjs ops/weights/recommend.test.mjs ops/weights/browser.test.mjs && python3 -m unittest ops/weights/test_preview.py
 ```
 
 Run the reusable real-browser check when Playwright and Chromium are available. `NODE_PATH` must point to a Node module directory containing Playwright; set `CHROMIUM_PATH` if Chromium is not at `/usr/bin/chromium`:
