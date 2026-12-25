@@ -30,6 +30,7 @@ export const REC_REJECT_MODAL = `${RECRUITMENT_PREFIX}rjm:`;
 
 export const REVIEW_FOOTER_PREFIX = "Recruitment review · Ticket #";
 export const EVIDENCE_PREFIX = "Dusk evidence";
+export const APPLICANT_CHECKLIST_FIELD = "FWA recruitment checklist";
 export const MAX_RECRUITMENT_ACCOUNTS = 10;
 /** How long an unconfirmed review-panel post is left alone before it is searched for again (as for ticket creation). */
 export const PANEL_SETTLE_MS = 5 * 60 * 1000;
@@ -44,7 +45,7 @@ export function reviewFooter(number: number): string {
 
 /** Purpose: the line of text marking the bot's temporary screenshot copy, used to find it again. */
 export function evidenceLabel(number: number, playerTag: string, revision: number): string {
-  return `${EVIDENCE_PREFIX} · ticket #${number} · ${playerTag} · base r${revision}`;
+  return `${EVIDENCE_PREFIX} · ticket #${number} · \`${playerTag}\` · base r${revision}`;
 }
 
 /** Purpose: recognize an evidence copy among a ticket's messages. */
@@ -71,7 +72,11 @@ type PreferenceFields = {
 /** Purpose: one line stating the applicant's saved preferences; unset values are labelled as such. */
 export function describePreferences(prefs: PreferenceFields): string {
   const type = parseBlacklistType(prefs.preferredType);
-  const typeText = type ? `Type ${type} — ${BLACKLIST_TYPE_TEXT[type]}` : "type not chosen";
+  const typeText = type
+    ? `Type ${type} — ${BLACKLIST_TYPE_TEXT[type]}`
+    : prefs.preferredType === "NONE"
+      ? "BL: no preference"
+      : "BL preference: choose one";
   const family =
     prefs.familyFriendlyRequired === true
       ? "family-friendly clan required"
@@ -88,12 +93,13 @@ export function buildPreferenceComponents(ticketId: string, prefs: PreferenceFie
     .setCustomId(`${REC_PREF_TYPE}${ticketId}`)
     .setPlaceholder("What kind of clan do you want?")
     .addOptions(
-      BLACKLIST_TYPES.map((type) => ({
+      ...BLACKLIST_TYPES.map((type) => ({
         label: `Type ${type}`,
         description: BLACKLIST_TYPE_TEXT[type],
         value: type,
         default: current === type,
       })),
+      { label: "No preference", description: "Any blacklist type is fine", value: "NONE", default: prefs.preferredType === "NONE" },
     );
   const familyMenu = new StringSelectMenuBuilder()
     .setCustomId(`${REC_PREF_FAMILY}${ticketId}`)
@@ -106,6 +112,61 @@ export function buildPreferenceComponents(ticketId: string, prefs: PreferenceFie
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(typeMenu),
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(familyMenu),
   ];
+}
+
+type ApplicantChecklistAccount = Pick<
+  TicketRecruitmentAccount,
+  "playerTag" | "weightStatus" | "baseStatus"
+>;
+
+type WelcomeSummary = { abbreviation: string };
+
+/** Purpose: render applicant-safe progress, evidence decisions and next actions on the opening message. */
+export function buildApplicantChecklist(input: {
+  ticket: { number: number };
+  recruitment: Pick<TicketRecruitment, "readyAt"> & PreferenceFields;
+  accounts: ApplicantChecklistAccount[];
+  welcomes: WelcomeSummary[];
+}): EmbedBuilder {
+  const total = input.accounts.length;
+  const approved = input.accounts.filter((account) => account.weightStatus === "APPROVED" && account.baseStatus === "APPROVED").length;
+  const componentStatus = (status: string): string => {
+    if (status === "APPROVED") return "approved";
+    if (status === "REJECTED") return "needs correction";
+    if (status === "PENDING") return "submitted (pending review)";
+    if (status === "COMMITTING") return "approval in progress";
+    return "not submitted";
+  };
+  const accountLines = input.accounts.map(
+    (account) => `\`${account.playerTag}\` · weight ${componentStatus(account.weightStatus)} · base ${componentStatus(account.baseStatus)}`,
+  );
+  const missing = input.accounts.flatMap((account) => [
+    ...(account.weightStatus === "NONE" || account.weightStatus === "REJECTED" ? [`${account.playerTag}: submit or correct weight`] : []),
+    ...(account.baseStatus === "NONE" || account.baseStatus === "REJECTED" ? [`${account.playerTag}: submit or correct base screenshot`] : []),
+  ]);
+  const preference = input.recruitment.preferredType;
+  const hasBlacklistPreference = Boolean(parseBlacklistType(preference)) || preference === "NONE";
+  const next = input.recruitment.readyAt
+    ? "Application sent to staff. Use the controls above to update accounts, evidence or preferences."
+    : [
+        ...(total === 0 ? ["Use Accounts to select linked accounts, or Link Account first."] : missing),
+        ...(!hasBlacklistPreference ? ["Use Preferences to choose a BL type or No preference."] : []),
+        ...(total > 0 && missing.length === 0 && hasBlacklistPreference ? ["Use Done to send this application to staff."] : []),
+      ].join(" ");
+  const welcomeNames = [...new Set(input.welcomes.map((welcome) => welcome.abbreviation.trim()).filter(Boolean))].sort();
+  const lines = [
+    total > 0 ? `Evidence approved: ${approved}/${total} accounts fully approved.` : "No accounts selected yet.",
+    ...accountLines,
+    describePreferences(input.recruitment),
+    welcomeNames.length > 0
+      ? `Welcome sent for ${welcomeNames.join(", ")}. This does not confirm a clan move.`
+      : "No recorded welcome (older tickets may have no record).",
+    `Next: ${next}`,
+  ];
+  return new EmbedBuilder()
+    .setTitle(APPLICANT_CHECKLIST_FIELD)
+    .setDescription(lines.join("\n").slice(0, 4000))
+    .setFooter({ text: `Recruitment checklist · Ticket #${input.ticket.number}` });
 }
 
 const STATUS_ICON: Record<string, string> = {

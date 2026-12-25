@@ -20,6 +20,7 @@ const evidence = (h: any) => h.messages.filter((m: any) => String(m.content).sta
 async function ready(overrides: any = {}, pages?: number) {
   const h = await arrangeRecruitment(overrides, pages);
   const applicant = await h.prepare();
+  await h.recruitment.savePreferences(applicant, { preferredType: "NONE" });
   await h.recruitment.markReady(applicant);
   const approve = (extra: Record<string, unknown> = {}) =>
     h.decide({ accountId: account(h).id, component: "weight", revision: 1, decision: "APPROVE", ...extra });
@@ -208,7 +209,7 @@ describe("evidence intake", () => {
     await h.prepare();
     expect(h.fetchImage).toHaveBeenCalledWith(h.attachment.url);
     const sent = h.channel.send.mock.calls.at(-1)![0];
-    expect(sent.content).toContain(`Dusk evidence · ticket #${h.ticket.number} · ${ACCOUNT_A}`);
+    expect(sent.content).toContain(`Dusk evidence · ticket #${h.ticket.number} · \`${ACCOUNT_A}\``);
     expect(sent.allowedMentions).toEqual({ parse: [] });
     expect(JSON.stringify(h.db.tables)).not.toMatch(/discordapp|png-bytes/);
     expect(account(h)).toMatchObject({ baseStatus: "PENDING", baseRevision: 1 });
@@ -282,6 +283,8 @@ describe("readiness", () => {
     await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
     await expect(h.recruitment.markReady(applicant)).rejects.toThrow(`${ACCOUNT_A}: needs weight and base screenshot`);
     await h.prepare();
+    await expect(h.recruitment.markReady(applicant)).rejects.toThrow("BL preference: choose type A, B or C, or choose No preference");
+    await h.recruitment.savePreferences(applicant, { preferredType: "NONE" });
     await expect(h.recruitment.markReady(applicant)).resolves.toEqual({ firstTime: true });
     await expect(h.recruitment.markReady(applicant)).resolves.toEqual({ firstTime: false });
   });
@@ -961,7 +964,7 @@ describe("applicant preferences", () => {
   it("rejects invalid values and empty changes without writing", async () => {
     const h = await arrangeRecruitment();
     const applicant = await h.ctx();
-    await expect(h.recruitment.savePreferences(applicant, { preferredType: "D" })).rejects.toThrow("A, B or C");
+    await expect(h.recruitment.savePreferences(applicant, { preferredType: "D" })).rejects.toThrow("A, B, C or No preference");
     await expect(h.recruitment.savePreferences(applicant, { familyFriendlyRequired: "yes" as any })).rejects.toThrow("Choose an option");
     await expect(h.recruitment.savePreferences(applicant, {})).rejects.toThrow("Choose an option");
     expect(h.db.tables.recruitment).toHaveLength(0);
@@ -1015,5 +1018,90 @@ describe("applicant preferences", () => {
     await h.recruitment.syncReviewPanel(h.guild, h.ticket.id);
     expect(panels(h)).toHaveLength(0);
     expect(stored(h).reviewDirtyAt).toBeNull();
+  });
+
+  it("keeps an explicit no-preference choice distinct from unset and accepts every valid BL choice", async () => {
+    const h = await arrangeRecruitment();
+    const applicant = await h.ctx();
+    await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
+    await h.recruitment.submitWeight(applicant, ACCOUNT_A, "135k");
+    const copy = await h.recruitment.relayEvidence(h.channel, h.attachment, {
+      number: h.ticket.number, playerTag: ACCOUNT_A, revision: 1, ticketId: h.ticket.id,
+    });
+    await h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: copy.id });
+    for (const choice of ["A", "B", "C", "NONE"]) {
+      await h.recruitment.savePreferences(applicant, { preferredType: choice });
+      await expect(h.recruitment.markReady(applicant)).resolves.toMatchObject({ firstTime: true });
+      h.db.tables.recruitment[0].readyAt = null;
+    }
+    h.db.tables.recruitment[0].preferredType = null;
+    await expect(h.recruitment.markReady(applicant)).rejects.toThrow("BL preference: choose type A, B or C, or choose No preference");
+  });
+
+  it("preserves an already-ready legacy ticket with an unset BL preference", async () => {
+    const h = await arrangeRecruitment();
+    const applicant = await h.prepare();
+    h.db.tables.recruitment[0].readyAt = new Date("2026-12-01T00:00:00.000Z");
+    h.db.tables.recruitment[0].preferredType = null;
+    const before = JSON.stringify(h.db.tables.recruitmentAccount);
+    await expect(h.recruitment.markReady(applicant)).resolves.toEqual({ firstTime: false });
+    expect(JSON.stringify(h.db.tables.recruitmentAccount)).toBe(before);
+  });
+});
+
+describe("applicant checklist lifecycle", () => {
+  it("edits the opening message with progress and approval status without posting a second panel", async () => {
+    const h = await arrangeRecruitment();
+    const opening = h.messages.find((message: any) => message.id === h.ticket.openingMessageId);
+    expect(opening).toBeTruthy();
+    opening.edit = vi.fn(async (payload: any) => {
+      opening.embeds = payload.embeds.map((embed: any) => embed.toJSON?.() ?? embed);
+      opening.components = payload.components;
+      return opening;
+    });
+    const applicant = await h.ctx();
+    await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
+    await h.recruitment.submitWeight(applicant, ACCOUNT_A, "135k");
+    await h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: "evidence-1" });
+    await h.recruitment.savePreferences(applicant, { preferredType: "NONE" });
+    await h.recruitment.syncApplicantChecklist(h.guild, h.ticket.id);
+    const field = opening.embeds.at(-1)!.fields.find((item: any) => item.name === "FWA recruitment checklist");
+    expect(field.value).toContain("Evidence approved: 0/1 accounts fully approved.");
+    expect(field.value).toContain("submitted — awaiting staff review");
+    expect(field.value).toContain("BL: no preference");
+    expect(opening.id).toBe(h.ticket.openingMessageId);
+    expect(h.channel.send.mock.calls.filter(([payload]: any[]) => payload.embeds?.some((embed: any) => embed.footer?.text?.startsWith("Recruitment review")))).toHaveLength(0);
+  });
+
+  it("records only successful opted-in ticket welcomes, idempotently by actual Discord message id", async () => {
+    const h = await arrangeRecruitment();
+    h.db.tables.type[0].recruitmentEnabled = true;
+    const event = {
+      ticketId: h.ticket.id, guildId: h.guild.id, channelId: h.channel.id, clanId: 5,
+      clanTag: "#2QG2C08UP", abbreviation: "RR", messageId: "welcome-1", actorId: STAFF,
+      sentAt: new Date("2026-12-25T10:00:00.000Z"),
+    };
+    await expect(h.recruitment.recordWelcome(event)).resolves.toBe(true);
+    await expect(h.recruitment.recordWelcome(event)).resolves.toBe(false);
+    await expect(h.recruitment.recordWelcome({ ...event, messageId: "welcome-2", clanId: 6, clanTag: "#AAAAAAA", abbreviation: "AK" })).resolves.toBe(true);
+    expect(h.db.tables.recruitmentWelcome).toHaveLength(2);
+    expect(h.db.tables.recruitmentWelcome).toEqual(expect.arrayContaining([
+      expect.objectContaining({ messageId: "welcome-1", clanTag: "#2QG2C08UP", abbreviation: "RR", actorDiscordUserId: STAFF, sentAt: event.sentAt }),
+      expect.objectContaining({ messageId: "welcome-2", clanTag: "#AAAAAAA", abbreviation: "AK" }),
+    ]));
+    await expect(h.recruitment.recordWelcome({ ...event, messageId: "cross-channel", channelId: "foreign" })).resolves.toBe(false);
+  });
+
+  it("does not change ordinary tickets or record a welcome outside recruitment onboarding", async () => {
+    const h = await arrangeRecruitment();
+    h.db.tables.type[0].recruitmentEnabled = false;
+    const before = h.ticket.updatedAt;
+    await expect(h.recruitment.recordWelcome({
+      ticketId: h.ticket.id, guildId: h.guild.id, channelId: h.channel.id, clanId: 5,
+      clanTag: "#2QG2C08UP", abbreviation: "RR", messageId: "ordinary-welcome", actorId: STAFF,
+      sentAt: new Date("2026-12-25T10:00:00.000Z"),
+    })).resolves.toBe(false);
+    expect(h.db.tables.recruitmentWelcome).toHaveLength(0);
+    expect(h.ticket.updatedAt).toBe(before);
   });
 });

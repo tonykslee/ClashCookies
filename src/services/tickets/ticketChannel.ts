@@ -1,5 +1,5 @@
 /** Purpose: pure rendering of a ticket's private channel, access list and opening message. */
-import { buildRecruitmentRow } from "./ticketRecruitmentView";
+import { APPLICANT_CHECKLIST_FIELD, buildApplicantChecklist, buildRecruitmentRow } from "./ticketRecruitmentView";
 import type { Ticket, TicketEmbed, TicketType } from "@prisma/client";
 import {
   ActionRowBuilder,
@@ -366,9 +366,19 @@ export function buildOpeningPayload(
     ...(type.mentionHere ? ["@here"] : []),
     ...mentionRoleIds.map((id) => `<@&${id}>`),
   ].join(" ");
+  const embeds = buildIntroEmbeds(ticket, type, introEmbeds, defaultColor);
+  if (type.recruitmentEnabled && embeds.length > 0) {
+    const checklist = buildApplicantChecklist({
+      ticket: { number: ticket.number },
+      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts: [],
+      welcomes: [],
+    });
+    embeds[embeds.length - 1]!.addFields({ name: APPLICANT_CHECKLIST_FIELD, value: checklist.data.description ?? "No accounts selected yet." });
+  }
   return {
     content: mentions || undefined,
-    embeds: buildIntroEmbeds(ticket, type, introEmbeds, defaultColor),
+    embeds,
     components: buildOpeningComponents(ticket.id, type, false),
     allowedMentions: {
       parse: type.mentionHere ? (["everyone"] as const).slice() : [],

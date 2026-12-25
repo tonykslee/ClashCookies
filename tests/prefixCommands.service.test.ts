@@ -18,7 +18,7 @@ const DEV = { POLLING_ENV: "dev", GUILD_ID } as NodeJS.ProcessEnv;
 const MAIL_CHANNEL = "600000000000000001";
 const ORDINARY_CHANNEL = "600000000000000002";
 const LINK_TH18 = "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3AAAAA";
-const RR = { tag: "#2QG2C08UP", name: "Rising Dawn", shortName: "RR", mailChannelId: MAIL_CHANNEL };
+const RR = { id: 5, tag: "#2QG2C08UP", name: "Rising Dawn", shortName: "RR", mailChannelId: MAIL_CHANNEL };
 const WELCOME =
   "{ticket.user}\n# :risingdawn: Welcome to [{clan name}]({clan link}) {ticket.user.name}!\n\nSee {RR mail channel}.";
 
@@ -68,6 +68,10 @@ async function setup(options: { clans?: Array<Record<string, any>>; env?: NodeJS
   );
   const events: any[] = [];
   const audit = { record: vi.fn(async (_guild: any, event: any) => void events.push(event)) };
+  const recruitment = {
+    recordWelcome: vi.fn(async () => true),
+    syncApplicantChecklistSafely: vi.fn(async () => undefined),
+  };
   const clans = fakeClans(options.clans ?? [RR]);
   const service = new PrefixCommandService(
     { trackedClan: clans, ticket: db.ticket } as any,
@@ -76,6 +80,7 @@ async function setup(options: { clans?: Array<Record<string, any>>; env?: NodeJS
     { findCanonical } as any,
     audit,
     options.env ?? DEV,
+    recruitment as any,
   );
   channel.send.mockReset();
   channel.send.mockImplementation(async () => ({ id: "1" }));
@@ -99,7 +104,7 @@ async function setup(options: { clans?: Array<Record<string, any>>; env?: NodeJS
   };
   const sent = (target: any = channel) => target.send.mock.calls.map(([payload]: any[]) => payload);
   const welcomeTemplate = () => tickets.save(guild, "welcome-template", { response: WELCOME });
-  return { ...base, tickets, permissions, findCanonical, events, audit, clans, service, ordinary, type, sent, welcomeTemplate };
+  return { ...base, tickets, permissions, findCanonical, events, audit, clans, recruitment, service, ordinary, type, sent, welcomeTemplate };
 }
 
 afterEach(() => vi.restoreAllMocks());
@@ -327,12 +332,44 @@ describe("!welcome", () => {
   });
 
   it("reports a failed delete without posting a second welcome", async () => {
-    const { type, channel, welcomeTemplate, events } = await setup();
+    const { type, channel, welcomeTemplate, events, recruitment } = await setup();
     await welcomeTemplate();
+    const sentAt = new Date("2026-12-25T10:20:00.000Z");
+    channel.send.mockResolvedValue({ id: "welcome-message", createdAt: sentAt });
     const message = await type("!welcomeRR", STAFF, { delete: vi.fn(async () => Promise.reject(Object.assign(new Error("no"), { code: 50013 }))) });
     expect(channel.send).toHaveBeenCalledTimes(1);
     expect(message.delete).toHaveBeenCalledTimes(1);
+    expect(recruitment.recordWelcome).toHaveBeenCalledWith(expect.objectContaining({
+      ticketId: expect.any(String), guildId: GUILD_ID, clanId: RR.id, clanTag: RR.tag,
+      abbreviation: "RR", messageId: "welcome-message", actorId: STAFF, sentAt,
+    }));
     expect(events.at(-1)).toMatchObject({ outcome: "partial", reason: "delete_failed" });
+  });
+
+  it("does not resend a sent welcome when durable recording fails", async () => {
+    const { type, channel, welcomeTemplate, recruitment } = await setup();
+    await welcomeTemplate();
+    channel.send.mockResolvedValue({ id: "welcome-message", createdAt: new Date("2026-12-25T10:20:00.000Z") });
+    recruitment.recordWelcome.mockRejectedValueOnce(new Error("database unavailable"));
+    const message = await type("!welcomeRR", STAFF);
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(message.delete).toHaveBeenCalledTimes(1);
+    expect(recruitment.recordWelcome).toHaveBeenCalledTimes(1);
+  });
+
+  it("records distinct successful clans with their canonical identity and actual sent message metadata", async () => {
+    const AK = { id: 6, tag: "#QGRJCUV0", name: "A Kind", shortName: "AK", mailChannelId: MAIL_CHANNEL };
+    const { type, channel, welcomeTemplate, recruitment } = await setup({ clans: [RR, AK] });
+    await welcomeTemplate();
+    const sentAt = new Date("2026-12-25T10:20:00.000Z");
+    channel.send.mockResolvedValueOnce({ id: "welcome-rr", createdAt: sentAt }).mockResolvedValueOnce({ id: "welcome-ak", createdAt: sentAt });
+    await type("!welcomeRR", STAFF);
+    await type("!welcomeAK", STAFF);
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    expect(recruitment.recordWelcome.mock.calls.map(([event]) => event)).toEqual([
+      expect.objectContaining({ clanId: RR.id, clanTag: RR.tag, abbreviation: "RR", messageId: "welcome-rr", actorId: STAFF, sentAt }),
+      expect.objectContaining({ clanId: AK.id, clanTag: AK.tag, abbreviation: "AK", messageId: "welcome-ak", actorId: STAFF, sentAt }),
+    ]);
   });
 
   it("lets administrators use it and never deletes ordinary or failed invocations", async () => {

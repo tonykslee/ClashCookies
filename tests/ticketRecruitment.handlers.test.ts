@@ -1,5 +1,5 @@
 import { Collection } from "discord.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   handleRecruitmentButton,
   handleRecruitmentModal,
@@ -19,6 +19,10 @@ vi.mock("../src/services/PlayerLinkService", async (importOriginal) => {
 });
 
 afterEach(() => vi.restoreAllMocks());
+
+beforeEach(() => {
+  vi.spyOn(service, "syncApplicantChecklistSafely").mockResolvedValue();
+});
 
 const ctx = { ticket: { id: "t1", number: 3, guildId: "g", openerUserId: "u" }, type: {} } as any;
 const base = (extra: Record<string, unknown> = {}) => ({
@@ -65,6 +69,7 @@ describe("applicant submission", () => {
     const relay = vi.spyOn(service, "relayEvidence").mockResolvedValue(copy as any);
     const record = vi.spyOn(service, "recordBase").mockResolvedValue({} as any);
     const sync = vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    const checklist = vi.spyOn(service, "syncApplicantChecklistSafely").mockResolvedValue();
     await handleRecruitmentModal(modal(file), {} as any);
     expect(relay).toHaveBeenCalledWith(
       expect.anything(),
@@ -75,6 +80,7 @@ describe("applicant submission", () => {
     expect(end).toHaveBeenCalledWith("t1", "tok");
     expect(copy.delete).not.toHaveBeenCalled();
     expect(sync).toHaveBeenCalled();
+    expect(checklist).toHaveBeenCalledWith(expect.anything(), "t1");
   });
 
   it("removes the copy again when recording it fails, leaving no image behind", async () => {
@@ -96,6 +102,23 @@ describe("applicant submission", () => {
     const interaction = modal(file);
     await handleRecruitmentModal(interaction, {} as any);
     expect(JSON.stringify(interaction.editReply.mock.calls)).not.toContain("secret");
+  });
+});
+
+describe("account selection", () => {
+  it("refreshes the opening checklist after saving the selected accounts", async () => {
+    vi.spyOn(service, "requireApplicant").mockResolvedValue(ctx);
+    vi.spyOn(service, "selectAccounts").mockResolvedValue({ selected: [{ playerTag: "#PYLQGRJC" }] } as any);
+    vi.spyOn(service, "syncReviewPanelSafely").mockResolvedValue();
+    const checklist = vi.spyOn(service, "syncApplicantChecklistSafely").mockResolvedValue();
+    const interaction = base({
+      customId: "ticket:rec:pick:t1",
+      values: ["#PYLQGRJC"],
+      editReply: vi.fn(),
+    });
+    await handleRecruitmentSelect(interaction);
+    expect(service.selectAccounts).toHaveBeenCalledWith(ctx, ["#PYLQGRJC"], expect.anything());
+    expect(checklist).toHaveBeenCalledWith(expect.anything(), "t1");
   });
 });
 
@@ -190,6 +213,7 @@ describe("routed claim-to-approval flow", () => {
     const ticketId = h.ticket.id;
     const applicant = await h.ctx(OPENER);
     await h.recruitment.selectAccounts(applicant, [ACCOUNT_A], h.guild);
+    await h.recruitment.savePreferences(applicant, { preferredType: "B" });
 
     // Exercise the same service behind the Discord handlers with the existing isolated DB and
     // shared weight-writer seam. No screenshot or attachment bytes are created in this scenario.

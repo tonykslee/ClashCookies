@@ -21,6 +21,10 @@ describe("opening message", () => {
     expect(off.components).toHaveLength(1);
     const on = buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, []);
     expect(on.components).toHaveLength(2);
+    expect(on.embeds).toHaveLength(1);
+    expect(on.embeds[0]!.toJSON().fields).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "FWA recruitment checklist", value: expect.stringContaining("Use Accounts") }),
+    ]));
     const labels = on.components[1]!.toJSON().components.map((c: any) => c.label);
     expect(labels).toEqual(["Accounts", "Link Account", "Add Weight", "Preferences", "Done"]);
     for (const c of on.components[1]!.toJSON().components as any[]) {
@@ -109,10 +113,11 @@ describe("decision keys", () => {
 describe("applicant preferences view", () => {
   it("describes saved and unset preferences and pre-selects the saved values", async () => {
     const { describePreferences, buildPreferenceComponents } = await import("../src/services/tickets/ticketRecruitmentView");
-    expect(describePreferences({})).toBe("Preferences: type not chosen · family-friendly not chosen");
+    expect(describePreferences({})).toBe("Preferences: BL preference: choose one · family-friendly not chosen");
     expect(describePreferences({ preferredType: "C", familyFriendlyRequired: false })).toBe(
       "Preferences: Type C — Prefer a relaxed experience · no family-friendly preference",
     );
+    expect(describePreferences({ preferredType: "NONE", familyFriendlyRequired: false })).toContain("BL: no preference");
     const rows = buildPreferenceComponents("t1", { preferredType: "B", familyFriendlyRequired: true }).map((row) => row.toJSON());
     expect(rows).toHaveLength(2);
     const [type, family] = rows.map((row: any) => row.components[0]);
@@ -120,6 +125,50 @@ describe("applicant preferences view", () => {
     expect(type.options.filter((o: any) => o.default).map((o: any) => o.value)).toEqual(["B"]);
     expect(family.custom_id).toBe(`${RECRUITMENT_PREFIX}pfam:t1`);
     expect(family.options.filter((o: any) => o.default).map((o: any) => o.value)).toEqual(["required"]);
+    expect(type.options.map((o: any) => o.value)).toEqual(["A", "B", "C", "NONE"]);
+  });
+});
+
+describe("applicant checklist", () => {
+  it("distinguishes evidence submitted from approved and renders only the next applicant actions", async () => {
+    const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
+    const account = (over: Record<string, unknown>) => ({
+      id: "a1", ticketId: "t1", playerTag: "#PYLQGRJC", playerName: "Alpha", claimedWeight: 135000,
+      weightRevision: 1, weightStatus: "PENDING", weightReasons: [], weightNote: null, weightDecidedByUserId: null,
+      baseRevision: 1, baseStatus: "APPROVED", baseReasons: [], baseNote: null, baseDecidedByUserId: null,
+      baseEvidenceChannelId: "c", baseEvidenceMessageId: "m", ...over,
+    });
+    const panel = buildApplicantChecklist({
+      ticket: { number: 9 },
+      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts: [
+        account({ playerTag: "#PYLQGRJC", weightStatus: "PENDING", baseStatus: "APPROVED" }),
+        account({ id: "a2", playerTag: "#QGRJCUV0", weightStatus: "APPROVED", baseStatus: "REJECTED" }),
+      ],
+      welcomes: [{ abbreviation: "RR" }],
+    }).toJSON();
+    expect(panel.title).toContain("FWA recruitment checklist");
+    expect(panel.description).toContain("submitted (pending review)");
+    expect(panel.description).toContain("approved");
+    expect(panel.description).toContain("needs correction");
+    expect(panel.description).toContain("BL preference: choose one");
+    expect(panel.description).toContain("Welcome sent for RR");
+    expect(panel.description).toContain("Use Preferences");
+    expect(panel.description).not.toMatch(/reviewer|reason|actor|timestamp/i);
+  });
+
+  it("keeps the checklist actionable for the maximum ten selected accounts", async () => {
+    const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
+    const panel = buildApplicantChecklist({
+      ticket: { number: 10 },
+      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts: Array.from({ length: 10 }, (_, index) => ({
+        playerTag: `#${String(index).padStart(8, "0")}`, weightStatus: "PENDING", baseStatus: "APPROVED",
+      })),
+      welcomes: [],
+    });
+    expect(panel.data.description!.length).toBeLessThanOrEqual(1024);
+    expect(panel.data.description).toContain("Use Preferences to choose a BL type or No preference.");
   });
 });
 
@@ -133,5 +182,14 @@ describe("decision row screenshot link", () => {
     expect(linked[2].url).toBe("https://discord.com/channels/1/2/3");
     expect(evidenceUrlFor("g", { baseEvidenceChannelId: "c", baseEvidenceMessageId: "m" })).toBe("https://discord.com/channels/g/c/m");
     expect(evidenceUrlFor("g", { baseEvidenceChannelId: null, baseEvidenceMessageId: null })).toBeNull();
+  });
+});
+
+describe("evidence labels", () => {
+  it("backticks the player tag and keeps legacy ticket-prefix discovery", async () => {
+    const { evidenceLabel, isEvidenceLabel } = await import("../src/services/tickets/ticketRecruitmentView");
+    expect(evidenceLabel(8, "#PYLQGRJC", 2)).toBe("Dusk evidence · ticket #8 · `#PYLQGRJC` · base r2");
+    expect(isEvidenceLabel("Dusk evidence · ticket #8 · #PYLQGRJC · base r1", 8)).toBe(true);
+    expect(isEvidenceLabel("Dusk evidence · ticket #80 · `#PYLQGRJC` · base r1", 8)).toBe(false);
   });
 });
