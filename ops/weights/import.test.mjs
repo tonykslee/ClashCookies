@@ -162,7 +162,11 @@ test('validates timestamp shape and warns that native exports are not fully mode
   for (const timestamp of ['yesterday', 'not a timestamp', 12, 999999999999999]) {
     assert.throws(() => parseVillageExport(nativeSample({ timestamp })), /timestamp/);
   }
-  assert.equal(parseVillageExport(nativeSample({ timestamp: 1798135200 })).timestampValid, true);
+  const unixSeconds = parseVillageExport(nativeSample({ timestamp: 1798135200 }));
+  assert.equal(unixSeconds.timestampValid, true);
+  assert.equal(unixSeconds.exportCapturedAt, new Date(1798135200 * 1000).toISOString());
+  const unixMilliseconds = parseVillageExport(nativeSample({ timestamp: 1798135200000 }));
+  assert.equal(unixMilliseconds.exportCapturedAt, new Date(1798135200000).toISOString());
   const result = parseVillageExport(nativeSample());
   assert.match(result.coverageWarning, /partial coverage/);
 });

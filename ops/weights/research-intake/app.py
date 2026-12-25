@@ -36,6 +36,7 @@ MAX_VISIBLE_WEIGHT = 10_000_000
 RETENTION = timedelta(days=365)
 BACKUP_MAX_AGE_DAYS = 30
 MAX_CAPTURE_AGE = timedelta(hours=24)
+MAX_EXPORT_AGE = timedelta(hours=24)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 WEIGHT_CATALOG_SNAPSHOT = "71ed75d6d186171c79a9d9061dbd32fdc4635bea"
 SUPPORTED_PARSER_VERSIONS = frozenset({"weight-lab-native-import-v1"})
@@ -540,14 +541,18 @@ class ResearchService:
 
 def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     """Allowlist and normalize a self-reported sample without accepting identity or raw exports."""
-    require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "source", "defenses", "measurement"}, "Contribution")
-    if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 1:
+    require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "exportCapturedAt", "source", "defenses", "measurement"}, "Contribution")
+    if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 2:
         raise ValidationError("Unsupported contribution schema version.")
     if value["consent"] is not True:
         raise ValidationError("Explicit research consent is required.")
-    if value["consentVersion"] != "weight-research-v1":
+    if value["consentVersion"] != "weight-research-v2":
         raise ValidationError("Unsupported research consent version.")
     town_hall = integer(value["townHall"], "Town Hall", 17, 19)
+    export_captured_at = parse_timestamp(value["exportCapturedAt"])
+    now = ensure_utc(now)
+    if export_captured_at < now - MAX_EXPORT_AGE or export_captured_at > now + MAX_FUTURE_SKEW:
+        raise ValidationError("Village export must be from the last 24 hours and cannot be in the future.")
     source = value["source"]
     require_keys(source, {"schema", "parser", "catalog"}, "Source")
     if any(not isinstance(source[key], str) or not VERSION_RE.fullmatch(source[key]) for key in ("schema", "parser", "catalog")):
@@ -613,9 +618,10 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
         visible_weight = storage_value * 5
     cleaned_defenses.sort(key=lambda row: (row["buildingId"], row["level"], row["upgrading"], row["count"]))
     return {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "consentVersion": value["consentVersion"],
         "townHall": town_hall,
+        "exportCapturedAt": iso(export_captured_at),
         "source": dict(source),
         "defenses": cleaned_defenses,
         "measurement": {"visibleWeight": visible_weight, "captureAt": iso(captured_at), "method": method, "sourceMode": mode},
