@@ -27,7 +27,9 @@
       <article class="panel weight-panel">
         <div class="eyebrow">YOUR MEASUREMENT</div><h2>Current war weight</h2>
         <label class="field-label" for="baseline">Measured defensive war weight</label>
-        <input id="baseline" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-note">
+        <input id="baseline" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-result measurement-note">
+        <div class="measurement-mode" role="group" aria-label="War weight interpretation"><span>Interpret as</span><div class="measurement-toggle"><button type="button" class="measurement-button selected" data-measurement-mode="auto" aria-pressed="true">Auto</button><button type="button" class="measurement-button" data-measurement-mode="total" aria-pressed="false">Total</button><button type="button" class="measurement-button" data-measurement-mode="storage" aria-pressed="false">Single storage</button></div></div>
+        <p id="measurement-result" class="measurement-result" role="status" aria-live="polite">Auto uses a verified Town Hall cutoff when available. Choose Total or Single storage to override.</p>
         <label class="field-label goal-label" for="goal">Optional goal</label>
         <input id="goal" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="Target visible weight">
         <p id="measurement-note" class="microcopy">Use the number shown in a war. <a href="https://youtube.com/shorts/dbYl893NCHs" target="_blank" rel="noopener noreferrer">How to measure it</a></p>
@@ -43,13 +45,16 @@
       <article class="panel recommendations-panel"><div class="panel-heading"><div><div class="eyebrow">NEXT STEPS</div><h2>Weight gains</h2></div><span id="recommendation-state" class="state-chip">Waiting</span></div>
         <div id="goal-strategy" class="strategy-wrap" hidden><div class="strategy-label">Goal strategy</div><div class="strategy-toggle" role="group" aria-label="Goal strategy"><button type="button" class="strategy-button selected" aria-pressed="true" data-mode="weight">Biggest gains</button><button type="button" class="strategy-button" aria-pressed="false" data-mode="fastest">Fastest found</button></div></div>
         <div id="recommendation-summary" class="recommendation-summary" role="status" aria-live="polite" hidden></div>
+        <section id="plan-section" class="plan-section" aria-labelledby="plan-title">
+          <div class="plan-section-heading"><h3 id="plan-title">Cumulative plan <span>up to 5 grouped steps</span></h3><details id="plan-help" class="plan-help"><summary aria-label="How to read the cumulative plan">i</summary><p>Simulated in order: each step starts from levels after the earlier steps. Step 1 is available now; later steps become legal after their prerequisites. Cumulative totals add each step’s net static gain.</p></details></div>
+          <div id="plan-list" class="cumulative-plan"><p class="empty-state">No plan yet.</p></div>
+        </section>
         <section id="builder-plans" class="builder-plans" hidden aria-label="Goal schedules by builder count">
           <div class="builder-plan-heading"><h3>Estimated time to goal</h3><label for="builder-count">Plan details</label><select id="builder-count" class="builder-select"></select></div>
           <div id="builder-results" class="builder-results"></div>
           <details id="fastest-plan" class="fastest-plan"><summary>Best-found sequence for selected builders</summary><div id="schedule-sequence"></div></details>
         </section>
-        <h3 class="list-title">Available now</h3><div id="available-list" class="action-list"><p class="empty-state">Recommendations appear after a valid export and measured weight.</p></div>
-        <h3 class="list-title lookahead-title">Next grouped steps <span>up to 5</span></h3><div id="plan-list" class="action-list"><p class="empty-state">No plan yet.</p></div>
+        <h3 class="list-title">Available now</h3><p class="available-explainer">Legal actions you can start now, ranked by gain per copy.</p><div id="available-list" class="action-list"><p class="empty-state">Recommendations appear after a valid export and measured weight.</p></div>
         <details class="estimate-note"><summary>About estimates</summary><p>Static deltas are exact for the selected rows. Visible gain uses a provisional 0.07–0.12× sensitivity range, not a calibrated predictor; goal search uses the 0.095× midpoint. Goal timing uses pinned durations and a bounded search; it assumes no boosts or resource shortages. Other category StrengthWeight is not included in the defensive visible-weight estimate.</p></details>
       </article>
     </section>

@@ -27,6 +27,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.equal(await page.locator('#apply-import, #research-consent, #submit-contribution, #reward-link').count(), 0);
   assert.equal(await page.locator('#baseline').getAttribute('type'), 'text');
   assert.equal(await page.locator('#baseline').getAttribute('inputmode'), 'numeric');
+  assert.equal(await page.locator('#measurement-result').getAttribute('role'), 'status');
+  assert.deepEqual(await page.locator('[data-measurement-mode]').evaluateAll((nodes) => nodes.map((node) => [node.dataset.measurementMode, node.getAttribute('aria-pressed')])), [['auto', 'true'], ['total', 'false'], ['storage', 'false']]);
 
   const village = JSON.stringify({ timestamp: new Date().toISOString(), buildings: [
     { data: 1000001, lvl: 19 },
@@ -67,8 +69,26 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   const dashboardTop = await page.locator('.dashboard').evaluate((node) => node.getBoundingClientRect().top);
   assert.ok(activeTop < dashboardTop);
 
+  await page.locator('#baseline').fill('38000');
+  assert.equal(await page.locator('#baseline').inputValue(), '38000', 'the raw entered storage value stays in the field');
+  assert.match(await page.locator('#measurement-result').innerText(), /38,000.*5.*190,000.*total/i);
+  await page.locator('#baseline').fill('38001');
+  assert.match(await page.locator('#measurement-result').innerText(), /38,001.*total visible/i, 'the value above the storage boundary is not multiplied');
   await page.locator('#baseline').fill('177000');
   assert.equal(await page.locator('#recommendation-summary').isVisible(), true);
+  const planOrder = await page.evaluate(() => ({ plan: document.querySelector('#plan-section').getBoundingClientRect().top, available: document.querySelector('#available-list').getBoundingClientRect().top, maxHeight: getComputedStyle(document.querySelector('#available-list')).maxHeight, overflowY: getComputedStyle(document.querySelector('#available-list')).overflowY }));
+  assert.ok(planOrder.plan < planOrder.available, 'cumulative plan appears before the immediate alternatives');
+  assert.equal(planOrder.maxHeight, 'none', 'the available-now list does not trap the plan below a nested scroll area');
+  assert.notEqual(planOrder.overflowY, 'auto');
+  assert.ok(await page.locator('#plan-list .plan-step').count() > 0);
+  assert.match(await page.locator('#plan-list').innerText(), /cumulative.*static/i);
+  const planHelp = page.locator('#plan-help');
+  await planHelp.locator('summary').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await planHelp.evaluate((node) => node.open), true, 'plan explanation opens from the keyboard');
+  assert.match(await planHelp.innerText(), /simulated in order/i);
+  await page.keyboard.press('Enter');
+  assert.equal(await planHelp.evaluate((node) => node.open), false, 'the compact help bubble can be dismissed');
   const availableText = await page.locator('#available-list').innerText();
   assert.match(availableText, /Spiky Tower · Lv 1 → 2/);
   assert.match(availableText, /\+1,000 per copy[\s\S]*×2 · \+2,000 total static/);
@@ -121,6 +141,53 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   await page.locator('#village-json').fill('{');
   assert.equal(await page.locator('#recommendation-summary').isVisible(), false);
   assert.match(await page.locator('#import-message').innerText(), /valid JSON/);
+  await page.locator('#baseline').fill('38000');
+  const th10 = JSON.stringify({ timestamp: new Date().toISOString(), buildings: [
+    { data: 1000001, lvl: 10 }, { data: 1000015, lvl: 1, cnt: 5 }, { data: 1000008, lvl: 10 },
+  ] });
+  await page.locator('#village-json').fill(th10);
+  assert.match(await page.locator('#town-hall-label').innerText(), /Town Hall 10 · 5 builders/);
+  assert.match(await page.locator('#town-hall-label').getAttribute('aria-label'), /5 builders.*5 Builder Huts/i);
+  assert.equal(await page.locator('#baseline').inputValue(), '38000', 'changing TH never rewrites the raw measurement');
+  assert.match(await page.locator('#measurement-result').innerText(), /TH10.*unverified.*38,000.*total visible/i);
+  await page.locator('#baseline').fill('87000');
+  assert.match(await page.locator('#measurement-result').innerText(), /TH10.*unverified.*87,000.*total visible/i);
+  await page.locator('#goal').fill('200000');
+  assert.equal(await page.locator('#goal').inputValue(), '200000', 'goals remain total visible weight and are never scaled');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /Goal 200,000/);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  assert.ok((await page.locator('#plan-list .plan-step').count()) > 0);
+  const desktopFallbackSlots = await page.locator('.level-art-placeholder').evaluateAll((nodes) => nodes.map((node) => ({ width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height })));
+  assert.ok(desktopFallbackSlots.length > 0 && desktopFallbackSlots.every(({ width, height }) => width === height), 'unmapped level art uses square placeholders');
+  if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
+    const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
+    await page.screenshot({ path: `${previewDir}/storage-th10-desktop.png`, fullPage: true });
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  const th10Mobile = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, page: document.documentElement.scrollWidth }));
+  assert.ok(th10Mobile.page <= th10Mobile.viewport, `TH10 mobile overflow: ${JSON.stringify(th10Mobile)}`);
+  const mobileFallbackSlots = await page.locator('.level-art-placeholder').evaluateAll((nodes) => nodes.map((node) => ({ width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height })).filter(({ width, height }) => width > 0 && height > 0));
+  assert.ok(mobileFallbackSlots.length > 0 && mobileFallbackSlots.every(({ width, height }) => Math.abs(width - height) < 0.1), `mobile fallback art remains square and undistorted: ${JSON.stringify(mobileFallbackSlots)}`);
+  if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
+    const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
+    await page.screenshot({ path: `${previewDir}/storage-th10-mobile.png`, fullPage: true });
+  }
+  await page.locator('#baseline').fill('17400');
+  await page.locator('[data-measurement-mode="storage"]').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#baseline').inputValue(), '17400', 'single-storage conversion preserves the raw TH10 entry');
+  assert.match(await page.locator('#measurement-result').innerText(), /TH10.*× 5 = 87,000 total visible weight/);
+  assert.match(await page.locator('#recommendation-summary').innerText(), /Goal 200,000/, 'the goal remains a total visible-weight value after conversion');
+  await page.locator('#village-json').fill(village);
+  assert.equal(await page.locator('#baseline').inputValue(), '17400', 'changing to TH19 never converts the stored raw input again');
+  assert.match(await page.locator('#measurement-result').innerText(), /× 5 = 87,000 total visible weight/);
+  await page.locator('[data-measurement-mode="total"]').click();
+  assert.match(await page.locator('#measurement-result').innerText(), /Total mode.*17,400 stays total visible weight/);
+  await page.locator('[data-measurement-mode="auto"]').click();
+  await page.locator('#baseline').fill('38000');
+  assert.match(await page.locator('#measurement-result').innerText(), /Auto detected one storage × 5 = 190,000 total visible weight/);
+  await page.locator('#baseline').fill('38001');
+  assert.match(await page.locator('#measurement-result').innerText(), /38,001.*total visible weight/);
   assert.ok(requests.every(({ url }) => new URL(url).origin === 'http://127.0.0.1:8766'));
   assert.ok(requests.every(({ method }) => method === 'GET'));
   assert.equal(requests.some(({ url }) => url.includes('/research-intake/') || url.includes('/api/')), false);
