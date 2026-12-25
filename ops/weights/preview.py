@@ -11,6 +11,8 @@ FILES = {
     "/index.html": "index.html",
     "/app.mjs": "app.mjs",
     "/import.mjs": "import.mjs",
+    "/import-core.mjs": "import-core.mjs",
+    "/recommend.mjs": "recommend.mjs",
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
     "/styles.css": "styles.css",

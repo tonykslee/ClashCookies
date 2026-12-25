@@ -41,7 +41,7 @@ class PreviewContractTest(unittest.TestCase):
         """Allowlisted GET returns the page and its restrictive policy headers."""
         status, body, headers = self.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn(b"Defense Weight Lab", body)
+        self.assertIn(b"Defense Weight", body)
         self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
 
@@ -54,6 +54,12 @@ class PreviewContractTest(unittest.TestCase):
         status, body, headers = self.request("GET", "/import.mjs")
         self.assertEqual(status, 200)
         self.assertIn(b"parseVillageExport", body)
+        status, body, headers = self.request("GET", "/import-core.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"parseVillageExport", body)
+        status, body, headers = self.request("GET", "/recommend.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"recommendUpgrades", body)
         self.assertEqual(self.request("GET", "/api")[0], 404)
         self.assertEqual(self.request("GET", "/missing.js")[0], 404)
 

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contributionDefenseRows, contributionResearchProfile, parseVillageExport } from './import.mjs';
+import { parseVillageExport } from './import.mjs';
+import { contributionDefenseRows, contributionResearchProfile, parseVillageExport as parseResearchVillage } from './research-import.mjs';
 
 function nativeSample(overrides = {}) {
   return {
@@ -43,11 +44,13 @@ test('reads native root buildings with default count/timer, grouped and individu
   assert.equal(result.pendingDetails[0].name, 'Multi-Archer Tower');
   assert.equal(result.pendingDetails[0].currentLevel, 4);
   assert.equal(result.pendingDetails[0].pendingLevel, 5);
+  assert.equal(result.pendingDetails[0].timerValue, 1251351);
+  assert.equal(result.exportCapturedAt, '2026-12-24T18:00:00.000Z');
   assert.equal(JSON.stringify(result).includes('SYNTHETIC_PRIVATE_TAG'), false);
 });
 
 test('creates an explicit allowlisted current-defense contribution summary with pending counts separated', () => {
-  const imported = parseVillageExport(JSON.stringify(nativeSample()));
+  const imported = parseResearchVillage(JSON.stringify(nativeSample()));
   assert.deepEqual(contributionDefenseRows(imported), [
     { buildingId: 1000009, level: 21, count: 1, upgrading: false },
     { buildingId: 1000012, level: 16, count: 3, upgrading: false },
@@ -61,7 +64,7 @@ test('creates an explicit allowlisted current-defense contribution summary with 
 });
 
 test('projects only catalog-verified village profile categories and preserves missing sections as unknown', () => {
-  const imported = parseVillageExport(JSON.stringify(nativeSample({
+  const imported = parseResearchVillage(JSON.stringify(nativeSample({
     buildings: [
       { data: 1000001, lvl: 19 },
       { data: 1000010, lvl: 20, cnt: 150 },
@@ -95,7 +98,7 @@ test('projects only catalog-verified village profile categories and preserves mi
 });
 
 test('keeps omitted and unrecognized profile rows unknown instead of synthesizing zeroes', () => {
-  const imported = parseVillageExport(JSON.stringify(nativeSample({
+  const imported = parseResearchVillage(JSON.stringify(nativeSample({
     buildings: [{ data: 1000001, lvl: 19 }, { data: 1000012, lvl: 17 }],
     traps: [{ data: 19999999, lvl: 14 }],
     heroes: undefined,
@@ -112,18 +115,18 @@ test('keeps omitted and unrecognized profile rows unknown instead of synthesizin
 });
 
 test('rejects over-cap wall and trap rows in the contribution projection', () => {
-  assert.throws(() => parseVillageExport(JSON.stringify(nativeSample({
+  assert.throws(() => parseResearchVillage(JSON.stringify(nativeSample({
     buildings: [{ data: 1000001, lvl: 19 }, { data: 1000010, lvl: 20, cnt: 351 }],
     traps: [{ data: 12000000, lvl: 14, cnt: 9 }],
   }))), /verified copy limit/);
-  assert.throws(() => parseVillageExport(JSON.stringify(nativeSample({
+  assert.throws(() => parseResearchVillage(JSON.stringify(nativeSample({
     buildings: [{ data: 1000001, lvl: 19 }, { data: 1000012, lvl: 17 }],
     traps: [{ data: 12000000, lvl: 14, cnt: 9 }],
   }))), /verified copy limit/);
 });
 
 test('rejects a malformed present profile section instead of recording it as missing', () => {
-  assert.throws(() => parseVillageExport(JSON.stringify(nativeSample({ traps: { data: 12000000, lvl: 14 } }))), /traps section must be a native export array/);
+  assert.throws(() => parseResearchVillage(JSON.stringify(nativeSample({ traps: { data: 12000000, lvl: 14 } }))), /traps section must be a native export array/);
 });
 
 test('preserves lower out-of-catalog copy counts and active status as explicitly unmodeled', () => {
@@ -191,7 +194,17 @@ test('rejects malformed input, oversized input, and over-cap known inventory ato
   ] })), /above the verified TH19 limit/);
   assert.throws(() => parseVillageExport(nativeSample({ buildings: [
     { data: 1000001, lvl: 20 },
-  ] })), /outside the supported/);
+  ] })), /outside this export parser/);
+});
+
+test('accepts valid lower Town Halls without fabricating unavailable catalog rows', () => {
+  const result = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 12 },
+    { data: 1000012, lvl: 12 },
+  ] }));
+  assert.equal(result.townHall, 12);
+  assert.equal(result.recognized, 0);
+  assert.equal(result.unmodeledDefenses[0].level, 12);
 });
 
 test('reserves caps across modeled and unmodeled known defense levels', () => {
@@ -234,5 +247,5 @@ test('validates timestamp shape and warns that native exports are not fully mode
   const unixMilliseconds = parseVillageExport(nativeSample({ timestamp: 1798135200000 }));
   assert.equal(unixMilliseconds.exportCapturedAt, new Date(1798135200000).toISOString());
   const result = parseVillageExport(nativeSample());
-  assert.match(result.coverageWarning, /partial coverage/);
+  assert.match(result.coverageWarning, /Partial sourced catalog/);
 });

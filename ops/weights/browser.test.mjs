@@ -2,174 +2,95 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { mkdirSync } from 'node:fs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
-test('gated village import preview and desktop/mobile calculator flow without network requests', async (t) => {
+test('V2 auto-parses locally, ranks grouped legal actions and renders bounded lookahead on desktop/mobile', async (t) => {
   const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore' });
   let browser;
-  t.after(async () => {
-    await browser?.close();
-    server.kill('SIGTERM');
-  });
+  t.after(async () => { await browser?.close(); server.kill('SIGTERM'); });
   for (let attempt = 0; attempt < 40; attempt += 1) {
     try { if ((await fetch('http://127.0.0.1:8766/')).ok) break; } catch {}
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const requestedOrigins = new Set();
-  page.on('request', (request) => requestedOrigins.add(new URL(request.url()).origin));
-  const manualPage = await browser.newPage();
-  await manualPage.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
-  assert.equal(await manualPage.locator('#local-import-preview').isVisible(), false, 'production-default UI remains gated');
-  await manualPage.close();
-  await page.goto('http://127.0.0.1:8766/?local-import-preview=1', { waitUntil: 'networkidle' });
-  assert.equal(await page.locator('#local-import-preview').isVisible(), true);
-  assert.equal(await page.locator('#town-hall').inputValue(), '19');
-  assert.equal(await page.locator('#actions input').first().getAttribute('max'), '2');
-  assert.equal(await page.locator('#catalog-sources-list li').count(), 9);
-  assert.match(await page.locator('#catalog-sources-list').textContent(), /ClashKing static 71ed75d6d186 captured 2026-11-23/);
-  await page.locator('#baseline').fill('177000');
-  await page.locator('#actions input').first().fill('2');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#static-delta').innerText(), '+48,000');
-  assert.equal(await page.locator('#results').isVisible(), true);
-  const action = page.locator('#actions select').first();
-  assert.equal(await action.locator('option').evaluateAll((items) => items.some((item) => item.textContent.includes('Build · Firecracker'))), false);
-  assert.equal(await action.locator('option').evaluateAll((items) => items.some((item) => item.textContent.includes('Merge · Firecracker'))), true);
-  assert.equal(await action.locator('option').evaluateAll((items) => items.some((item) => item.textContent.includes('Upgrade · Firecracker Tower 1 → 2'))), true);
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const requests = [];
+  page.on('request', (request) => requests.push({ method: request.method(), url: request.url() }));
+  await page.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
+  assert.equal(await page.locator('#recommendation-state').innerText(), 'Waiting');
+  assert.equal(await page.locator('#village-json').count(), 1, 'one native export paste box');
+  assert.equal(await page.locator('#apply-import').count(), 0, 'paste parsing has no separate import action');
+  assert.equal(await page.locator('#research-consent, #submit-contribution, #delete-contribution, #reward-link').count(), 0, 'research UI is absent');
+  assert.equal(await page.locator('#goal-strategy').isVisible(), false, 'strategy toggle is hidden without a goal');
 
-  const upgrade = await action.locator('option').evaluateAll((items) => items.find((item) => item.textContent.includes('Upgrade · Air Defense 16 → 17'))?.value);
-  await page.locator('[name="inv-airDefense-16"]').fill('1');
-  await action.selectOption(upgrade);
-  await page.locator('#actions input').first().fill('1');
-  assert.equal(await page.locator('#results').isVisible(), false, 'editing clears a previously calculated result');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#results').isVisible(), true);
-  assert.equal(await page.locator('#static-delta').innerText(), '+350');
-
-  const exported = JSON.stringify({ tag: '#IGNORED', timestamp: '2026-12-24T18:00:00Z', buildings: [
+  const timestamp = new Date().toISOString();
+  const village = JSON.stringify({ timestamp, buildings: [
     { data: 1000001, lvl: 19 },
-    { data: 1000012, lvl: 16, cnt: 3 },
-    { data: 1000019, lvl: 18, cnt: 2 },
+    { data: 1000012, lvl: 16, cnt: 2 },
+    { data: 1000015, lvl: 6, cnt: 5 },
+    { data: 1000107, lvl: 1, cnt: 2 },
     { data: 1000084, lvl: 4, timer: 1251351 },
-    { data: 1000084, lvl: 4 },
-    { data: 1000108, lvl: 1 },
-    { data: 1000107, lvl: 0, cnt: 2, timer: 1200 },
-    { data: 1000009, lvl: 21 },
-    { data: 1000067, lvl: 7 },
-    { data: 1000097, types: [{ id: 1 }] },
-    { data: 1000040, lvl: 10, village: 'builderBase' },
     { data: 9999999, lvl: 100 },
-  ], traps: [{ data: 1000033, lvl: 8 }], heroes: [{ data: 1000002, lvl: 100 }] });
+  ] });
+  await page.locator('#village-json').fill(village);
+  assert.match(await page.locator('#import-state').innerText(), /parsed/);
+  assert.match(await page.locator('#town-hall-label').innerText(), /Town Hall 19/);
+  assert.match(await page.locator('#import-message').innerText(), /1 unknown building ignored/);
+  assert.equal(await page.locator('#active-builds').isVisible(), true);
+  assert.match(await page.locator('#active-list').innerText(), /Multi-Archer Tower[\s\S]*Lv 4 → 5/);
+  const activeTop = await page.locator('#active-builds').evaluate((node) => node.getBoundingClientRect().top);
+  const dashboardTop = await page.locator('.dashboard').evaluate((node) => node.getBoundingClientRect().top);
+  assert.ok(activeTop < dashboardTop, 'active builds are above dashboard columns');
   await page.locator('#baseline').fill('177000');
-  await page.locator('#village-json').fill(exported);
-  await page.locator('#apply-import').click();
-  assert.equal(await page.locator('#town-hall').inputValue(), '19');
-  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3');
-  assert.equal(await page.locator('[name="inv-hiddenTesla-18"]').inputValue(), '2');
-  assert.equal(await page.locator('[name="inv-multiArcherTower-4"]').inputValue(), '2');
-  assert.equal(await page.locator('[name="inv-multiArcherTower-4"]').getAttribute('data-pending-count'), '1');
-  assert.match(await page.locator('.pending-hint').filter({ hasText: 'currently upgrading' }).first().innerText(), /counted at this level/i);
-  assert.equal(await page.locator('[name="inv-firecrackerTower-1"]').inputValue(), '1');
-  assert.equal(await page.locator('[name="archerTower21"]').inputValue(), '1');
-  assert.equal(await page.locator('#baseline').inputValue(), '177000', 'baseline remains manual');
-  assert.match(await page.locator('#import-message').innerText(), /1 unrelated building record left unmodeled/);
-  assert.match(await page.locator('#import-message').innerText(), /partial coverage/);
-  await page.locator('#actions select').first().selectOption('none');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#static-delta').innerText(), '+0');
-  await page.locator('#actions select').first().selectOption('build|spikyTower|1');
-  await page.locator('button[type="submit"]').click();
-  assert.match(await page.locator('#message').innerText(), /verified Spiky Tower village limit is 2/);
-  assert.equal(await page.locator('#results').isVisible(), false, 'constructing unmodeled copies reserve the build cap');
-  await page.locator('#actions select').first().selectOption('none');
-  await page.locator('button[type="submit"]').click();
-  await page.locator('#actions select').first().selectOption('upgrade|multiArcherTower|4');
-  await page.locator('#actions input').first().fill('1');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#results').isVisible(), true, 'idle copies remain usable during another copy’s upgrade');
-  await page.locator('#actions input').first().fill('2');
-  await page.locator('button[type="submit"]').click();
-  assert.match(await page.locator('#message').innerText(), /Only 1 Multi-Archer Tower level 4 copies are idle/);
-  assert.equal(await page.locator('#results').isVisible(), false);
+  assert.equal(await page.locator('#recommendation-summary').isVisible(), true, 'weight change updates recommendations immediately');
+  assert.match(await page.locator('#available-list').innerText(), /Builder's Hut · Lv 6 → 7/);
+  assert.match(await page.locator('#available-list').innerText(), /×5 available · \+500 per copy · \+2,500 total static/);
+  assert.match(await page.locator('#available-list').innerText(), /Covered static: [\d,]+ → [\d,]+ \(\+2,500\)/);
+  assert.match(await page.locator('#available-list').innerText(), /Estimated visible gain: ~175–300/);
+  assert.doesNotMatch(await page.locator('#available-list').innerText(), /Builder's Hut · Lv 7 → 8/, 'later level is not presented as immediately legal');
+  assert.match(await page.locator('#plan-list').innerText(), /Builder's Hut · Lv 7 → 8/);
+  assert.match(await page.locator('#plan-list').innerText(), /After step 1/);
+  const columns = await page.evaluate(() => ({ left: document.querySelector('.inventory-panel').getBoundingClientRect().left, right: document.querySelector('.recommendations-panel').getBoundingClientRect().left }));
+  assert.ok(columns.left < columns.right, 'desktop inventory is on the left and recommendations on the right');
 
-  const beforeInvalid = await page.locator('[name="inv-airDefense-16"]').inputValue();
-  await page.locator('#village-json').fill(JSON.stringify({ timestamp: '2026-12-24T18:00:00Z', buildings: [
-    { data: 1000001, lvl: 19 },
-    { data: 1000012, lvl: '16' },
-  ] }));
-  await page.locator('#apply-import').click();
-  assert.equal(await page.locator('#results').isVisible(), false, 'rejected changes clear stale results');
-  assert.match(await page.locator('#import-message').innerText(), /native export values must be JSON integers/);
-  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), beforeInvalid, 'invalid import leaves all manual fields untouched');
-  await page.locator('#village-file').setInputFiles({ name: 'synthetic-village.json', mimeType: 'application/json', buffer: Buffer.from(exported) });
-  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3', 'file picker uses the same parser');
-
-  await action.selectOption('none');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#static-delta').innerText(), '+0');
-  assert.equal(await page.locator('#estimate-range').innerText(), '177,000–177,000');
-  await page.locator('#baseline').fill('');
-  await page.locator('button[type="submit"]').click();
-  assert.match(await page.locator('#message').innerText(), /required/);
-  assert.equal(await page.locator('#results').isVisible(), false);
-  await page.locator('#town-hall').selectOption('17');
-  assert.ok((await page.locator('#inventory-grid').innerText()).includes('Multi-Gear Tower'));
-  assert.equal(await page.locator('#inventory-grid').locator('[name="inv-spikyTower-1"]').count(), 0);
-  assert.match(await page.locator('#catalog-sources-list').textContent(), /TH17 copy count/);
-  await page.locator('[name="inv-airDefense-14"]').fill('1');
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.locator('#baseline').fill('177000');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#results').isVisible(), true);
-  const dimensions = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, page: document.documentElement.scrollWidth }));
-  assert.ok(dimensions.page <= dimensions.viewport, `mobile page overflowed: ${JSON.stringify(dimensions)}`);
-  assert.deepEqual([...requestedOrigins], ['http://127.0.0.1:8766']);
-});
-
-test('static preview cannot issue a fake receipt and manual entry still works when intake is unavailable', async (t) => {
-  const port = 8767;
-  const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore', env: { ...process.env, WEIGHT_LAB_PREVIEW_PORT: String(port) } });
-  let browser;
-  t.after(async () => { await browser?.close(); server.kill('SIGTERM'); });
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    try { if ((await fetch(`http://127.0.0.1:${port}/`)).ok) break; } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  await page.locator('#goal').fill('180000');
+  assert.equal(await page.locator('#goal-strategy').isVisible(), true);
+  assert.match(await page.locator('#recommendation-summary').innerText(), /straddles the goal|reaches the goal|stays below the goal/);
+  if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
+    const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
+    mkdirSync(previewDir, { recursive: true });
+    await page.screenshot({ path: `${previewDir}/desktop.png`, fullPage: true });
   }
-  browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  const origins = new Set();
-  page.on('request', (request) => origins.add(new URL(request.url()).origin));
-  await page.goto(`http://127.0.0.1:${port}/?local-import-preview=1&weight-research-preview=1`, { waitUntil: 'networkidle' });
-  const exported = JSON.stringify({ tag: '#SYNTHETIC_PRIVATE_TAG', timestamp: '2026-12-24T18:00:00Z', buildings: [
-    { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 16, cnt: 3 },
-    { data: 1000084, lvl: 4, timer: 1251351 }, { data: 1000009, lvl: 21 }, { data: 1000067, lvl: 7 },
-    { data: 1000097, types: [{ id: 1 }] }, { data: 1000040, lvl: 10, village: 'builderBase' },
-  ], traps: [{ data: 1000033, lvl: 8 }] });
-  await page.locator('#village-json').fill(exported);
-  await page.locator('#apply-import').click();
-  assert.equal(await page.locator('#town-hall').inputValue(), '19');
-  assert.equal(await page.locator('#baseline').inputValue(), '');
-  assert.match(await page.locator('#import-message').innerText(), /stay unapplied until the service returns a durable receipt/);
-  const recentLocalTime = await page.evaluate(() => {
-    const date = new Date(Date.now() - 5 * 60 * 1000);
-    return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-  });
-  await page.locator('#research-measurement-value').fill('177000');
-  await page.locator('#research-capture-at').fill(recentLocalTime);
-  await page.locator('#research-capture-method').selectOption('battleDayWar');
-  await page.locator('#research-consent').check();
-  assert.equal(await page.locator('#submit-contribution').isEnabled(), true, await page.locator('#contribution-payload-preview').innerText());
-  await page.locator('#submit-contribution').click();
-  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Manual entry remains available'));
-  assert.equal(await page.locator('#baseline').inputValue(), '', 'failed receipt leaves import-derived baseline unapplied');
-  assert.equal(await page.locator('#download-delete-receipt').isVisible(), false);
-  await page.locator('#baseline').fill('177000');
-  await page.locator('button[type="submit"]').click();
-  assert.equal(await page.locator('#results').isVisible(), true, 'manual entry still works after a contribution service error');
-  assert.deepEqual([...origins], [`http://127.0.0.1:${port}`]);
+  await page.getByRole('button', { name: 'Fastest to goal' }).click();
+  assert.equal(await page.locator('#fastest-note').isVisible(), true);
+  assert.match(await page.locator('#fastest-note').innerText(), /no upgrade durations or prerequisite schedule/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const layout = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, page: document.documentElement.scrollWidth, inventory: document.querySelector('.inventory-panel').getBoundingClientRect().top, recommendations: document.querySelector('.recommendations-panel').getBoundingClientRect().top }));
+  assert.ok(layout.page <= layout.viewport, `mobile overflow: ${JSON.stringify(layout)}`);
+  assert.ok(layout.inventory < layout.recommendations, 'mobile panels stack inventory before recommendations');
+  if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
+    const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
+    mkdirSync(previewDir, { recursive: true });
+    await page.screenshot({ path: `${previewDir}/mobile.png`, fullPage: true });
+  }
+  await page.getByRole('button', { name: 'Biggest gains' }).click();
+  await page.locator('#goal').fill('177000');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /Current measured weight meets the goal/);
+  assert.match(await page.locator('#plan-list').innerText(), /Current measured weight already meets the goal/);
+  await page.locator('#baseline').fill('177300');
+  await page.locator('#goal').fill('178500');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /straddles the goal/);
+  await page.locator('#goal').fill('200000');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /stays below the goal/);
+
+  await page.locator('#village-json').fill('{');
+  assert.equal(await page.locator('#recommendation-summary').isVisible(), false, 'malformed paste clears stale results');
+  assert.match(await page.locator('#import-message').innerText(), /valid JSON/);
+  assert.equal(await page.locator('#recommendation-state').innerText(), 'Waiting');
+  assert.ok(requests.every(({ url }) => new URL(url).origin === 'http://127.0.0.1:8766'));
+  assert.ok(requests.every(({ method }) => method === 'GET'), `unexpected mutation request: ${JSON.stringify(requests)}`);
+  assert.equal(requests.some(({ url }) => url.includes('/research-intake/') || url.includes('/api/')), false, 'primary V2 flow does not load or call research assets or APIs');
 });

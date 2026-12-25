@@ -13,6 +13,16 @@ tombstone_volume="weight-research-tombstones-test-$$"
 control_volume="weight-research-control-test-$$"
 evidence_volume="weight-research-evidence-test-$$"
 work="$(mktemp -d)"
+research_site="$work/research-ui"
+mkdir -p "$research_site/research-intake"
+cp "$weights_dir/research-index.html" "$research_site/index.html"
+sed "s|'./research-import.mjs'|'./import.mjs'|" "$weights_dir/research-app.mjs" >"$research_site/app.mjs"
+cp "$weights_dir/research-import.mjs" "$research_site/import.mjs"
+cp "$weights_dir/import-core.mjs" "$research_site/import-core.mjs"
+cp "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/styles.css" "$research_site/"
+cp "$weights_dir/research-intake/research-catalog.json" "$weights_dir/research-intake/evidence-crop.html" \
+  "$weights_dir/research-intake/evidence-crop.css" "$weights_dir/research-intake/evidence-crop.mjs" \
+  "$weights_dir/research-intake/evidence-crop-ui.mjs" "$research_site/research-intake/"
 backend_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 edge_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 origin="https://127.0.0.1:$edge_port"
@@ -93,7 +103,7 @@ WEIGHT_RESEARCH_SITE="$origin" WEIGHT_RESEARCH_UPSTREAM="127.0.0.1:$backend_port
   --mount "type=bind,source=$work/Caddyfile,target=/etc/caddy/Caddyfile,readonly" \
   --mount "type=bind,source=$weights_dir/weight-research.caddy.fragment,target=/etc/caddy/weight-research.caddy.fragment,readonly" \
   --mount "type=bind,source=$intake_dir/edge.caddy.fragment,target=/etc/caddy/weight-research-edge.fragment,readonly" \
-  --mount "type=bind,source=$weights_dir,target=/srv/dusk-weights/current,readonly" \
+  --mount "type=bind,source=$research_site,target=/srv/dusk-weights/current,readonly" \
   "$image" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
 docker run --rm --name "$container" --network host \
@@ -101,7 +111,7 @@ docker run --rm --name "$container" --network host \
   --mount "type=bind,source=$work/Caddyfile,target=/etc/caddy/Caddyfile,readonly" \
   --mount "type=bind,source=$weights_dir/weight-research.caddy.fragment,target=/etc/caddy/weight-research.caddy.fragment,readonly" \
   --mount "type=bind,source=$intake_dir/edge.caddy.fragment,target=/etc/caddy/weight-research-edge.fragment,readonly" \
-  --mount "type=bind,source=$weights_dir,target=/srv/dusk-weights/current,readonly" \
+  --mount "type=bind,source=$research_site,target=/srv/dusk-weights/current,readonly" \
   -d "$image" caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
 
 ready=0

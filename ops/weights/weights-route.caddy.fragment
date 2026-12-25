@@ -6,7 +6,7 @@ weights.duskhq.xyz {
 		respond "Method Not Allowed" 405
 	}
 
-	@weights_static path / /index.html /app.mjs /import.mjs /model.mjs /weight-data.mjs /styles.css
+	@weights_static path / /index.html /app.mjs /import.mjs /import-core.mjs /recommend.mjs /model.mjs /weight-data.mjs /styles.css
 	handle @weights_static {
 		root * /srv/dusk-weights/current
 		rewrite / /index.html
