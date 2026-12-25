@@ -76,7 +76,8 @@ const RAID_INTEL_SUMMARY_DISTRICT_ABBREVIATIONS = new Map<string, string>([
   ["builders workshop", "BW"],
   ["builder's workshop", "BW"],
 ]);
-const RAID_MEDAL_OFFENSE_DISPLAY_CAP = 1620;
+const RAID_MEDAL_OFFENSE_PER_ATTACK_CAP = 270;
+const RAID_MEDAL_OFFENSE_DISPLAY_CAP = RAID_MEDAL_OFFENSE_PER_ATTACK_CAP * 6;
 const RAID_MEDAL_DEFENSE_DISPLAY_CAP = 350;
 const RAID_MEDAL_TOTAL_DISPLAY_CAP = 1970;
 export const RAID_DASHBOARD_HISTORY_LIMIT = 8;
@@ -810,12 +811,13 @@ export function resolveRaidDashboardDefensiveMedals(
   return predictRaidDefenseMedalsFromDefenseLog(season.defenseLog);
 }
 
-export function resolveRaidDashboardOffensiveMedals(
+export function resolveRaidDashboardOffensiveMedalsPerAttack(
   season: ClanCapitalRaidSeason | null | undefined,
 ): number | null {
   if (!isRaidSeasonFinalized(season)) {
     return null;
   }
+  // The CoC API reports the finalized medal rate per attack, not a six-attack member total.
   return normalizeNonNegativeInt(season?.offensiveReward);
 }
 
@@ -823,7 +825,7 @@ function buildRaidDashboardMedalEstimate(input: {
   attackSections: RaidDashboardAttackSection[];
   attackLog: ClanCapitalRaidSeason["attackLog"];
   attacksCompleted: number | null;
-  finalizedOffensiveMedals: number | null;
+  finalizedOffensiveMedalsPerAttack: number | null;
   isFinalized: boolean;
   defensiveMedals: number | null;
 }): RaidDashboardMedalEstimate | null {
@@ -831,26 +833,25 @@ function buildRaidDashboardMedalEstimate(input: {
     return null;
   }
 
-  if (input.isFinalized && input.finalizedOffensiveMedals !== null) {
+  if (input.isFinalized && input.finalizedOffensiveMedalsPerAttack !== null) {
+    const offensiveMedalsPerAttack = Math.min(
+      input.finalizedOffensiveMedalsPerAttack,
+      RAID_MEDAL_OFFENSE_PER_ATTACK_CAP,
+    );
+    const offensiveMedalsForSixAttacks = offensiveMedalsPerAttack * 6;
     return {
       offensiveBaseValue: 0,
-      offensiveMedalsPerAttack: null,
-      offensiveMedalsForSixAttacks: input.finalizedOffensiveMedals,
+      offensiveMedalsPerAttack,
+      offensiveMedalsForSixAttacks,
       defensiveMedals: input.defensiveMedals,
       totalEstimatedMedals:
-        input.finalizedOffensiveMedals === null || input.defensiveMedals === null
+        input.defensiveMedals === null
           ? null
-          : input.finalizedOffensiveMedals + input.defensiveMedals,
-      confidence:
-        input.finalizedOffensiveMedals === null
-          ? "insufficient_offense"
-          : input.defensiveMedals === null
-            ? "partial"
-            : "complete",
+          : offensiveMedalsForSixAttacks + input.defensiveMedals,
+      confidence: input.defensiveMedals === null ? "partial" : "complete",
       sourceNotes: [
-        input.finalizedOffensiveMedals === null
-          ? "offensive_medals_unavailable=finalized_reward_missing"
-          : "offensive_medals=provided_finalized_reward",
+        "offensive_medals_per_attack=provided_finalized_reward",
+        "offensive_medals_for_six_attacks=per_attack_reward*6_capped_at_270_per_attack",
         input.defensiveMedals === null
           ? "defensive_medals=unknown_not_guessed"
           : "defensive_medals=provided_source_value",
@@ -2156,7 +2157,7 @@ async function loadRaidDashboardRowsFromSourceRows(input: {
       attackSections: snapshot.attackSections,
       attackLog: snapshot.activeSeason?.attackLog,
       attacksCompleted: snapshot.counts.attacksCompleted,
-      finalizedOffensiveMedals: resolveRaidDashboardOffensiveMedals(snapshot.activeSeason),
+      finalizedOffensiveMedalsPerAttack: resolveRaidDashboardOffensiveMedalsPerAttack(snapshot.activeSeason),
       isFinalized: isRaidSeasonFinalized(snapshot.activeSeason),
       defensiveMedals: resolveRaidDashboardDefensiveMedals(snapshot.activeSeason),
     });

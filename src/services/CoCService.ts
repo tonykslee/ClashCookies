@@ -670,6 +670,7 @@ export type ClanCapitalRaidSeason = {
   totalAttacks?: number | null;
   enemyDistrictsDestroyed?: number | null;
   capitalTotalLoot?: number | null;
+  /** Finalized API reward is the medal rate per attack; six-attack totals are derived by the dashboard. */
   offensiveReward?: number | null;
   defensiveReward?: number | null;
 };
