@@ -20,11 +20,14 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+from admission import AdmissionClaimStore, AdmissionConflict
 from lifecycle import CrossProcessLock, lifecycle_locked
 
 
 CREATE_PATH = "/api/research/v1/contributions"
+INTERNAL_CLAIM_PATH = "/_internal/dusk/weight-lab/evidence-claims/v1"
 MAX_BODY_BYTES = 65_536
+MAX_ADMISSION_BODY_BYTES = 4_096
 MAX_EVIDENCE_BODY_BYTES = 5 * 1024 * 1024 + 32 * 1024
 MAX_RECORD_BYTES = 48 * 1024
 MAX_DEFENSE_ROWS = 200
@@ -77,6 +80,7 @@ COPY_LIMIT_BY_TOWN_HALL = {
     1000067: {17: 0, 18: 0, 19: 2},
 }
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
+NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{22,128}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 PROFILE_COVERAGE_KEYS = frozenset({"walls", "traps", "heroes", "troops", "siegeMachines", "spells", "pets", "equipment"})
 PROFILE_CATALOG_PATH = Path(__file__).with_name("research-catalog.json")
@@ -399,6 +403,32 @@ class ResearchStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
+    def admission_measurement(self, receipt_id: str, now: datetime) -> dict[str, str | int] | None:
+        """Return only active normalized measurement fields needed for evidence admission."""
+        if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", receipt_id):
+            return None
+        now = ensure_utc(now)
+        connection = self._connect()
+        try:
+            row = connection.execute("SELECT record_json, created_at, expires_at FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
+        finally:
+            connection.close()
+        if not row or row[2] <= iso(now):
+            return None
+        record = json.loads(row[0])
+        measurement = record.get("measurement") if isinstance(record, dict) else None
+        if not isinstance(measurement, dict):
+            return None
+        visible_weight = measurement.get("visibleWeight")
+        capture_at = measurement.get("captureAt")
+        method = measurement.get("method")
+        if type(visible_weight) is not int or not 1 <= visible_weight <= MAX_VISIBLE_WEIGHT:
+            return None
+        if not isinstance(capture_at, str) or method not in ("friendlyChallenge", "battleDayWar"):
+            return None
+        return {"visibleWeight": visible_weight, "captureAt": capture_at, "captureMethod": method, "submittedAt": row[1], "expiresAt": row[2]}
+
     def _ensure_ledger(self, connection: sqlite3.Connection) -> None:
         """Initialize only a genuinely empty store; fail closed if an existing ledger vanished."""
         initialized = connection.execute("SELECT value FROM intake_meta WHERE key = 'ledger_initialized'").fetchone()
@@ -450,13 +480,16 @@ class EphemeralRateLimiter:
 
 
 class ResearchService:
-    """Expose only exact same-origin contribution and deletion POSTs when explicitly enabled."""
+    """Expose exact same-origin public routes and a separately signed private claim route."""
 
-    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None, trusted_proxy_addr: str | None = None, evidence_store: Any | None = None):
+    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None, trusted_proxy_addr: str | None = None, evidence_store: Any | None = None, admission_enabled: bool = False, admission_secret: bytes = b"", admission_store: AdmissionClaimStore | None = None):
         """Configure an exact-origin service that stays unavailable unless enabled."""
         self.store = store
         self.lifecycle_lock = store.lifecycle_lock
         self.evidence_store = evidence_store
+        self.admission_enabled = admission_enabled
+        self.admission_secret = admission_secret
+        self.admission_store = admission_store
         self.allowed_origin = allowed_origin
         self.token_secret = token_secret
         self.enabled = enabled
@@ -469,16 +502,24 @@ class ResearchService:
                 raise ValueError("Trusted proxy address must be one exact IP address.") from error
         if evidence_store is not None and evidence_store.lifecycle_lock.path != store.lifecycle_lock.path:
             raise ValueError("Research and evidence stores must share one lifecycle lock path.")
+        if admission_store is not None and admission_store.lifecycle_lock.path != store.lifecycle_lock.path:
+            raise ValueError("Admission, research and evidence stores must share one lifecycle lock path.")
         self.limiter = EphemeralRateLimiter()
         self.global_limiter = EphemeralRateLimiter(limit=MAX_REQUESTS_PER_DAY, window_seconds=86_400, max_clients=1)
         if enabled and (not valid_origin(allowed_origin) or len(token_secret) < 32):
             raise ValueError("Enabled service requires an exact HTTPS origin and a 32-byte token secret.")
+        if admission_enabled and (len(admission_secret) < 32 or admission_store is None or evidence_store is None):
+            raise ValueError("Enabled evidence admission requires its own 32-byte secret, claim ledger, and evidence store.")
+        if admission_enabled and (hmac.compare_digest(admission_secret, token_secret) or hmac.compare_digest(admission_secret, evidence_store.dedupe_secret)):
+            raise ValueError("Evidence admission secret must be distinct from research and evidence secrets.")
 
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
-        """Dispatch only the two approved POST routes after origin and rate checks."""
+        """Dispatch exact public routes and the separately authenticated internal claim route."""
         if not self.enabled:
             return respond(start_response, 404, b"")
         path = environ.get("PATH_INFO", "")
+        if path == INTERNAL_CLAIM_PATH:
+            return self._claim_evidence(environ, start_response)
         method = environ.get("REQUEST_METHOD", "")
         if method != "POST":
             return respond(start_response, 405, b"", (("Allow", "POST"),))
@@ -504,6 +545,121 @@ class ResearchService:
         return respond(start_response, 404, b"")
 
     @lifecycle_locked
+    def _claim_evidence(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
+        """Admit one accepted evidence item for the authenticated Dusk worker only."""
+        if not self.admission_enabled or self.admission_store is None or self.evidence_store is None:
+            return respond(start_response, 404, b"")
+        if environ.get("REQUEST_METHOD") != "POST":
+            return respond(start_response, 405, b"", (("Allow", "POST"),))
+        if environ.get("QUERY_STRING", ""):
+            return respond(start_response, 404, b"")
+        if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
+            return respond(start_response, 415, error_body("Content-Type must be application/json."))
+        raw = read_body(environ, max_bytes=MAX_ADMISSION_BODY_BYTES)
+        if isinstance(raw, int):
+            return respond(start_response, raw, error_body("Private claim request is invalid or too large."))
+        if not valid_admission_auth(environ, self.admission_secret, self.clock(), raw):
+            return respond(start_response, 401, error_body("Authenticated Dusk service request required."))
+        try:
+            nonce = environ["HTTP_X_DUSK_NONCE"]
+            signed_at = int(environ["HTTP_X_DUSK_TIMESTAMP"])
+            try:
+                nonce_consumed = self.admission_store.consume_nonce(nonce, signed_at, ensure_utc(self.clock()))
+            except OverflowError:
+                return respond(start_response, 503, error_body("Private admission replay protection is at capacity."))
+            except Exception:
+                return respond(start_response, 503, error_body("Private admission replay protection is unavailable."))
+            if not nonce_consumed:
+                return respond(start_response, 409, error_body("Dusk request nonce has already been used."))
+            value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=no_duplicate_keys)
+            require_keys(value, {"receiptId", "evidenceId", "idempotencyKey"}, "Evidence claim")
+            receipt_id = value["receiptId"]
+            evidence_id = value["evidenceId"]
+            idempotency_key = value["idempotencyKey"]
+            if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", receipt_id):
+                raise ValidationError("Evidence claim identifiers are invalid.")
+            if not isinstance(evidence_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", evidence_id):
+                raise ValidationError("Evidence claim identifiers are invalid.")
+            if not isinstance(idempotency_key, str) or not TOKEN_RE.fullmatch(idempotency_key):
+                raise ValidationError("A Dusk-generated idempotency key is required.")
+            now = ensure_utc(self.clock())
+            self.admission_store.purge_expired(now)
+            idempotency_hash = self.admission_store.digest("idempotency", idempotency_key)
+            receipt_hash = self.admission_store.digest("receipt", receipt_id)
+            evidence_hash = self.admission_store.digest("evidence", evidence_id)
+            prior = self.admission_store.get(idempotency_hash, receipt_hash, evidence_hash)
+            if prior and prior["status"] == "PURGED":
+                return respond(start_response, 410, error_body("This admitted claim cannot be recovered after receipt deletion or expiry."))
+            measurement = self.store.admission_measurement(receipt_id, now)
+            evidence = self.evidence_store.admission_metadata(evidence_id)
+            if measurement is None:
+                if prior:
+                    self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 410, error_body("Active contribution receipt is unavailable."))
+            if evidence is None or evidence["receiptId"] != receipt_id:
+                if prior:
+                    self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 403, error_body("Evidence does not match the requested active receipt."))
+            if evidence["expiresAt"] <= iso(now):
+                if prior:
+                    self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 410, error_body("Accepted evidence has expired."))
+            if evidence["status"] == "PENDING_REVIEW" and prior is None:
+                return respond(start_response, 202, json_body({"status": "pending-review"}))
+            if evidence["status"] in ("WITHDRAWN", "DELETE_PENDING", "EXPIRED"):
+                if prior:
+                    self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 410, error_body("Evidence is withdrawn, expired, or unavailable."))
+            if evidence["status"] == "REJECTED":
+                return respond(start_response, 403, error_body("Evidence was rejected by staff."))
+            if prior and (evidence["status"] != "ACCEPTED" or evidence["reviewReason"] != "visible_weight_and_context"):
+                self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 410, error_body("Previously admitted evidence is no longer active."))
+            if prior is None:
+                if evidence["status"] != "ACCEPTED" or evidence["reviewReason"] != "visible_weight_and_context" or not evidence["reviewedAt"]:
+                    return respond(start_response, 403, error_body("Only staff-accepted evidence for an active receipt can be admitted."))
+                accepted_at = evidence["reviewedAt"]
+                claim_id = token(self.admission_secret, "claim:" + idempotency_hash)
+                self.admission_store.reserve(
+                    idempotency_hash=idempotency_hash,
+                    receipt_hash=receipt_hash,
+                    evidence_hash=evidence_hash,
+                    claim_id=claim_id,
+                    accepted_at=accepted_at,
+                    expires_at=min(measurement["expiresAt"], evidence["expiresAt"]),
+                )
+                prior = {"claimId": claim_id, "acceptedAt": accepted_at, "status": "ADMITTED"}
+            if not prior["acceptedAt"] or not re.fullmatch(r"[0-9a-f]{64}", evidence["contentDigest"]):
+                self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 410, error_body("Previously admitted evidence details are unavailable."))
+            fingerprint = self.admission_store.digest("fingerprint", evidence["contentDigest"])
+            unsigned = {
+                "protocol": "dusk-weight-lab-evidence-claim-v1",
+                "claimId": prior["claimId"],
+                "receiptId": receipt_id,
+                "evidenceId": evidence_id,
+                "visibleWeight": measurement["visibleWeight"],
+                "captureAt": measurement["captureAt"],
+                "captureMethod": measurement["captureMethod"],
+                "submittedAt": measurement["submittedAt"],
+                "acceptedAt": prior["acceptedAt"],
+                "evidenceFingerprint": fingerprint,
+            }
+            response = {**unsigned, "claimAttestation": self.admission_store.digest("attestation", canonical_json(unsigned))}
+            body = json_body(response)
+            if len(body) > MAX_ADMISSION_BODY_BYTES:
+                raise RuntimeError("Private admission response exceeded its fixed bound.")
+            return respond(start_response, 200, body)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as error:
+            return respond(start_response, 400, error_body(str(error)))
+        except AdmissionConflict as error:
+            return respond(start_response, 409, error_body(str(error)))
+        except OverflowError:
+            return respond(start_response, 503, error_body("Private evidence claim ledger is at capacity."))
+        except Exception:
+            return respond(start_response, 500, error_body("Private evidence claim could not be confirmed."))
+
+    @lifecycle_locked
     def _create(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         """Validate consented input and return only a receipt after SQLite commits."""
         if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -524,6 +680,8 @@ class ResearchService:
             if self.evidence_store is not None:
                 self.evidence_store.purge_expired(self.clock())
             self.store.purge_expired(self.clock())
+            if self.admission_store is not None:
+                self.admission_store.purge_expired(self.clock())
             saved_id, created = self.store.create(
                 idempotency_hash=idem_hash,
                 record_digest=digest,
@@ -560,6 +718,8 @@ class ResearchService:
                 delete_token_hash = hashlib.sha256(delete_token.encode("ascii")).hexdigest()
                 active_receipt = self.store.verify_receipt(receipt_id, delete_token)
                 if active_receipt and self.evidence_store is not None:
+                    if self.admission_store is not None:
+                        self.admission_store.purge_receipt(self.admission_store.digest("receipt", receipt_id))
                     self.evidence_store.withdraw_for_receipt(receipt_id, delete_token)
                 valid = self.store.delete(receipt_id, delete_token_hash)
             if not valid:
@@ -796,6 +956,29 @@ def read_body(environ: dict[str, Any], *, max_bytes: int = MAX_BODY_BYTES) -> by
     return body
 
 
+def valid_admission_auth(environ: dict[str, Any], secret: bytes, now: datetime, body: bytes) -> bool:
+    """Verify the short-lived Dusk HMAC over route, nonce, timestamp and exact body bytes."""
+    client = environ.get("HTTP_X_DUSK_CLIENT", "")
+    timestamp = environ.get("HTTP_X_DUSK_TIMESTAMP", "")
+    nonce = environ.get("HTTP_X_DUSK_NONCE", "")
+    supplied = environ.get("HTTP_X_DUSK_SIGNATURE", "")
+    if not isinstance(client, str) or not hmac.compare_digest(client.encode("utf-8"), b"weight-reward-worker"):
+        return False
+    if not isinstance(timestamp, str) or not re.fullmatch(r"[0-9]{10}", timestamp):
+        return False
+    if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+        return False
+    if not isinstance(supplied, str) or not re.fullmatch(r"[0-9a-f]{64}", supplied):
+        return False
+    now_epoch = int(ensure_utc(now).timestamp())
+    if abs(now_epoch - int(timestamp)) > 60:
+        return False
+    body_hash = hashlib.sha256(body).hexdigest()
+    canonical = "\n".join(("v1", "weight-reward-worker", "POST", INTERNAL_CLAIM_PATH, timestamp, nonce, body_hash))
+    expected = hmac.new(secret, canonical.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, supplied)
+
+
 def parse_evidence_multipart(content_type: str, raw: bytes) -> dict[str, Any]:
     """Parse exactly two bounded multipart fields without accepting extra uploads."""
     from email import policy
@@ -907,7 +1090,7 @@ def error_body(message: str) -> bytes:
 
 def respond(start_response: Callable[..., Any], status: int, body: bytes, extra_headers: tuple[tuple[str, str], ...] = ()) -> list[bytes]:
     """Send a no-store response with fixed security headers and known status text."""
-    phrases = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}
+    phrases = {200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 410: "Gone", 413: "Payload Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}
     headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")]
     if body:
         headers += [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(body)))]
@@ -929,10 +1112,14 @@ class QuietRequestHandler(WSGIRequestHandler):
 def service_from_env() -> ResearchService:
     """Build the endpoint from explicit environment configuration, disabled by default."""
     enabled = os.environ.get("WEIGHT_RESEARCH_ENABLED", "0") == "1"
+    admission_enabled = os.environ.get("WEIGHT_EVIDENCE_ADMISSION_ENABLED", "0") == "1"
     allowed_origin = os.environ.get("WEIGHT_RESEARCH_ALLOWED_ORIGIN", "")
     secret_text = os.environ.get("WEIGHT_RESEARCH_TOKEN_SECRET", "")
+    admission_secret = os.environ.get("WEIGHT_EVIDENCE_ADMISSION_SECRET", "").encode("utf-8")
     if enabled and len(secret_text.encode("utf-8")) < 32:
         raise RuntimeError("Enabled intake requires WEIGHT_RESEARCH_TOKEN_SECRET with at least 32 bytes.")
+    if admission_enabled and (not enabled or len(admission_secret) < 32):
+        raise RuntimeError("Evidence admission requires enabled intake and WEIGHT_EVIDENCE_ADMISSION_SECRET with at least 32 bytes.")
     database = Path(os.environ.get("WEIGHT_RESEARCH_DB", "/var/lib/weight-research/research.sqlite3"))
     tombstones = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONES", "/var/lib/weight-research-tombstones/tombstones.log"))
     witness = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONE_WITNESS", "/var/lib/weight-research-control/ledger.sha256"))
@@ -955,7 +1142,24 @@ def service_from_env() -> ResearchService:
             measurement_lookup=store.measurement_for_receipt,
             lifecycle_lock=lock,
         )
-    return ResearchService(store, allowed_origin=allowed_origin, token_secret=secret_text.encode("utf-8"), enabled=enabled, trusted_proxy_addr=os.environ.get("WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR") or None, evidence_store=evidence_store)
+    admission_store = None
+    if admission_enabled:
+        admission_store = AdmissionClaimStore(
+            Path(os.environ.get("WEIGHT_EVIDENCE_ADMISSION_DB", "/var/lib/weight-research-control/evidence-claims.sqlite3")),
+            secret=admission_secret,
+            lifecycle_lock=lock,
+        )
+    return ResearchService(
+        store,
+        allowed_origin=allowed_origin,
+        token_secret=secret_text.encode("utf-8"),
+        enabled=enabled,
+        trusted_proxy_addr=os.environ.get("WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR") or None,
+        evidence_store=evidence_store,
+        admission_enabled=admission_enabled,
+        admission_secret=admission_secret,
+        admission_store=admission_store,
+    )
 
 
 def main() -> None:
@@ -968,6 +1172,8 @@ def main() -> None:
         if service.evidence_store is not None:
             service.evidence_store.purge_expired()
         print(f"Purged {service.store.purge_expired()} expired sanitized records.")
+        if service.admission_store is not None:
+            service.admission_store.purge_expired()
         return
     service = service_from_env()
     if not service.enabled:
@@ -977,6 +1183,8 @@ def main() -> None:
         raise SystemExit("A private network bind requires 0.0.0.0 and one exact trusted Caddy proxy address.")
     service.store.replay_tombstones()
     service.store.purge_expired()
+    if service.admission_store is not None:
+        service.admission_store.purge_expired()
     with make_server(host, int(os.environ.get("WEIGHT_RESEARCH_PORT", "8767")), service, handler_class=QuietRequestHandler) as server:
         server.serve_forever()
 

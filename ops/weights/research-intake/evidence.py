@@ -477,6 +477,21 @@ class EvidenceStore:
             connection.close()
         return dict(zip(("evidence_id", "receipt_id", "object_key", "mime_type", "status", "expires_at", "size_bytes"), row)) if row else None
 
+    @lifecycle_locked
+    def admission_metadata(self, evidence_id: str) -> dict[str, str] | None:
+        """Expose only the private lifecycle fields needed by the admission service."""
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT receipt_id, content_digest, status, expires_at, reviewed_at, review_reason FROM evidence WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        if not row:
+            return None
+        return dict(zip(("receiptId", "contentDigest", "status", "expiresAt", "reviewedAt", "reviewReason"), row))
+
 
 def cli() -> None:
     """Run the local owner/operator review commands without creating an HTTP surface."""
