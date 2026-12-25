@@ -75,6 +75,7 @@ suites=(
   "tests/duskEarning.postgres.test.ts|DUSK_EARNING_PG_TEST_URL|dusk_earning_test"
   "tests/duskPilot.postgres.test.ts|DUSK_PILOT_PG_TEST_URL|dusk_pilot_test"
   "tests/duskMarket.postgres.test.ts|DUSK_MARKET_PG_TEST_URL|dusk_market_test"
+  "tests/duskMarketControl.postgres.test.ts|DUSK_MARKET_CONTROL_PG_TEST_URL|dusk_market_control_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/warIdAllocation.postgres.test.ts|WAR_ID_PG_TEST_URL|war_id_test"
@@ -100,13 +101,19 @@ files=()
 opt_ins=()
 for suite in "${suites[@]}"; do
   IFS='|' read -r file variable database <<<"$suite"
-  if [[ "$database" == "dusk_market_test" ]]; then
+  if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" ]]; then
     # Reservation safeguards are triggers, CHECKs and partial indexes, so this database is built from migration SQL.
     create_database "$database"
     for migration in 20261112120000_add_dusk_wallet_ledger_foundation 20261218210000_tb7_guild_local_wallets \
       20261222000000_add_dusk_reservations_and_entitlements; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
+    if [[ "$database" == "dusk_market_control_test" ]]; then
+      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \
+        'CREATE TABLE "BotSetting" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL)'
+      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \
+        'CREATE INDEX "BotSetting_updatedAt_idx" ON "BotSetting"("updatedAt")'
+    fi
     sql "COMMENT ON DATABASE $database IS '$marker'"
   elif [[ "$database" == "release_note_test" ]]; then
     create_database "$database"

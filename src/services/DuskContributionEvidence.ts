@@ -10,6 +10,7 @@ import {
   isDuskEarningRuntime,
 } from "./DuskEarningPolicy";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { withDuskEarningCaptureAdmission } from "./DuskEarningRuntimeControl";
 
 const MAX_CONTRIBUTION_ROWS = 20_000;
 /** A member is offered contribution quests after being observed in one of these weeks before the quest week. */
@@ -58,41 +59,54 @@ export async function recordContributionObservations(input: {
   try {
     if (!isDuskEarningRuntime() || !findDuskEarningProgram(guildId)) return;
     // One statement cannot update a row twice, so only the latest read of an account and week is kept.
-    const rows = new Map<string, Prisma.Sql>();
-    for (const observation of [...input.observations].sort((a, b) => a.observedAt.getTime() - b.observedAt.getTime())) {
-      const playerTag = normalizeClashTagWithHash(observation.playerTag);
-      const clanTag = normalizeClashTagWithHash(observation.clanTag);
-      if (!playerTag || !clanTag) continue;
-      const weekStart = duskEarningWeekStart(observation.observedAt);
-      rows.set(
-        `${playerTag}|${clanTag}|${weekStart.getTime()}`,
-        Prisma.sql`(${guildId}, ${playerTag}, ${clanTag}, ${timestamp(weekStart)},
-          ${counter(observation.donations)}::int, ${counter(observation.donationsReceived)}::int,
-          ${counter(observation.capitalContributionsTotal)}::int,
-          ${timestamp(observation.observedAt)}, ${timestamp(observation.observedAt)})`,
-      );
-    }
-    if (rows.size === 0) return;
-    await prisma.$executeRaw`
+    await withDuskEarningCaptureAdmission({
+      guildId,
+      write: async (db, status) => {
+        const cutoff = status.effectiveStartsAt ? Date.parse(status.effectiveStartsAt) : Number.NEGATIVE_INFINITY;
+        const cutoffSql = Number.isFinite(cutoff)
+          ? Prisma.sql`(${status.effectiveStartsAt!}::timestamptz AT TIME ZONE 'UTC')`
+          : Prisma.sql`NULL::timestamp`;
+        const rows = new Map<string, Prisma.Sql>();
+        for (const observation of [...input.observations].sort((a, b) => a.observedAt.getTime() - b.observedAt.getTime())) {
+          if (observation.observedAt.getTime() < cutoff) continue;
+          const playerTag = normalizeClashTagWithHash(observation.playerTag);
+          const clanTag = normalizeClashTagWithHash(observation.clanTag);
+          if (!playerTag || !clanTag) continue;
+          const weekStart = duskEarningWeekStart(observation.observedAt);
+          rows.set(
+            `${playerTag}|${clanTag}|${weekStart.getTime()}`,
+            Prisma.sql`(${guildId}, ${playerTag}, ${clanTag}, ${timestamp(weekStart)},
+              ${counter(observation.donations)}::int, ${counter(observation.donationsReceived)}::int,
+              ${counter(observation.capitalContributionsTotal)}::int,
+              ${timestamp(observation.observedAt)}, ${timestamp(observation.observedAt)})`,
+          );
+        }
+        if (rows.size === 0) return;
+        await db.$executeRaw`
       INSERT INTO "DuskContributionWeek" AS kept
         ("guildId", "playerTag", "clanTag", "weekStart", "lastDonated", "lastReceived", "lastCapitalTotal",
          "firstObservedAt", "lastObservedAt")
       VALUES ${Prisma.join([...rows.values()])}
       ON CONFLICT ("guildId", "playerTag", "clanTag", "weekStart") DO UPDATE SET
         "donated" = kept."donated" + CASE
-          WHEN EXCLUDED."lastDonated" >= kept."lastDonated" AND EXCLUDED."lastReceived" >= kept."lastReceived"
+          WHEN (${cutoffSql} IS NULL OR kept."lastObservedAt" >= ${cutoffSql})
+            AND EXCLUDED."lastDonated" >= kept."lastDonated" AND EXCLUDED."lastReceived" >= kept."lastReceived"
           THEN EXCLUDED."lastDonated" - kept."lastDonated" ELSE 0 END,
         "received" = kept."received" + CASE
-          WHEN EXCLUDED."lastDonated" >= kept."lastDonated" AND EXCLUDED."lastReceived" >= kept."lastReceived"
+          WHEN (${cutoffSql} IS NULL OR kept."lastObservedAt" >= ${cutoffSql})
+            AND EXCLUDED."lastDonated" >= kept."lastDonated" AND EXCLUDED."lastReceived" >= kept."lastReceived"
           THEN EXCLUDED."lastReceived" - kept."lastReceived" ELSE 0 END,
         "capitalContributed" = kept."capitalContributed" + CASE
-          WHEN EXCLUDED."lastCapitalTotal" >= kept."lastCapitalTotal"
+          WHEN (${cutoffSql} IS NULL OR kept."lastObservedAt" >= ${cutoffSql})
+            AND EXCLUDED."lastCapitalTotal" >= kept."lastCapitalTotal"
           THEN EXCLUDED."lastCapitalTotal" - kept."lastCapitalTotal" ELSE 0 END,
         "lastDonated" = EXCLUDED."lastDonated",
         "lastReceived" = EXCLUDED."lastReceived",
         "lastCapitalTotal" = EXCLUDED."lastCapitalTotal",
         "lastObservedAt" = EXCLUDED."lastObservedAt"
       WHERE EXCLUDED."lastObservedAt" > kept."lastObservedAt"`;
+      },
+    });
   } catch (error) {
     console.error(`[dusk] contribution capture failed guild=${guildId}: ${formatError(error)}`);
   }

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
   trackedClan: { findMany: vi.fn() },
-  fwaClanMemberCurrent: { findFirst: vi.fn() },
+  fwaClanMemberCurrent: { findFirst: vi.fn(), findMany: vi.fn() },
 }));
 const controls = vi.hoisted(() => ({ set: vi.fn(), list: vi.fn() }));
 vi.mock("../src/prisma", () => ({ prisma: db }));
@@ -55,7 +55,9 @@ describe("/transfer-control", () => {
       { tag: "#2QQQ", name: "Bravo", leadRoleId: "lead-b" },
     ]);
     db.fwaClanMemberCurrent.findFirst.mockReset().mockResolvedValue(null);
+    db.fwaClanMemberCurrent.findMany.mockReset().mockResolvedValue([]);
     controls.set.mockReset();
+    controls.list.mockReset();
   });
   afterEach(() => vi.unstubAllEnvs());
 
@@ -82,5 +84,36 @@ describe("/transfer-control", () => {
     await run({ action: "lock", admin: true, player: "#QGRJ" });
 
     expect(controls.set.mock.calls.map(([call]) => call.tag)).toEqual(["#PYLQ", "#QGRJ"]);
+  });
+
+  it("limits a leader's status to pauses and locked accounts in clans they lead", async () => {
+    controls.list.mockResolvedValue({
+      clans: {
+        "#2PPP": { actor: "leader-a", reason: "local pause", at: "now" },
+        "#2QQQ": { actor: "leader-b", reason: "private pause", at: "now" },
+      },
+      accounts: {
+        "#PYLQ": { actor: "leader-a", reason: "local lock", at: "now" },
+        "#QGRJ": { actor: "leader-b", reason: "private lock", at: "now" },
+      },
+    });
+    db.fwaClanMemberCurrent.findMany.mockResolvedValue([{ playerTag: "#PYLQ" }]);
+
+    const result = await run({ action: "status", roles: ["lead-a"] });
+
+    expect(result).toContain("Paused: Alpha");
+    expect(result).toContain("Locked: #PYLQ");
+    expect(result).not.toContain("Bravo");
+    expect(result).not.toContain("#QGRJ");
+  });
+
+  it("keeps the full transfer status visible to an Administrator", async () => {
+    controls.list.mockResolvedValue({
+      clans: { "#2PPP": { actor: "leader-a", reason: "local pause", at: "now" } },
+      accounts: { "#QGRJ": { actor: "leader-b", reason: "admin-only lock", at: "now" } },
+    });
+
+    expect(await run({ action: "status", admin: true })).toContain("Locked: #QGRJ");
+    expect(db.fwaClanMemberCurrent.findMany).not.toHaveBeenCalled();
   });
 });

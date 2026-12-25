@@ -12,6 +12,7 @@ import {
 
 import { prisma } from "../prisma";
 import { repWorkActivityService } from "./RepWorkActivityService";
+import { DuskEarningControlClosedError } from "./DuskEarningRuntimeControl";
 
 const MAX_DUSKIT_AMOUNT = 2_147_483_647;
 const SERIALIZABLE_RETRY_LIMIT = 6;
@@ -666,7 +667,11 @@ export class DuskLedgerService {
    * serializable transaction as the insert, so concurrent earnings cannot overshoot the limit.
    * A replay of an already recorded idempotency key returns that entry without rechecking the cap.
    */
-  async recordCappedEarning(input: DuskEarningInput, cap: DuskEarningCap): Promise<DuskLedgerMutationResult> {
+  async recordCappedEarning(
+    input: DuskEarningInput,
+    cap: DuskEarningCap,
+    admission?: (tx: Prisma.TransactionClient) => Promise<boolean>,
+  ): Promise<DuskLedgerMutationResult> {
     const common = normalizeCommonInput(input);
     if (!cap.bucketPrefix || !common.idempotencyKey.startsWith(cap.bucketPrefix)) {
       throw new DuskLedgerValidationError("A capped earning's idempotency key must belong to its cap bucket.");
@@ -677,7 +682,7 @@ export class DuskLedgerService {
       transactionType: DuskLedgerTransactionType.EARNING,
       ...normalizeBeneficiary(input),
       cap,
-    });
+    }, admission);
   }
 
   /** Purpose: append a negative spend entry while atomically enforcing sufficient balance. */
@@ -694,8 +699,13 @@ export class DuskLedgerService {
    * Purpose: hold available Duskits without spending them. No debit of any kind, including an
    * administrator correction, can take the held amount until the hold is settled or released.
    * Replaying the same request returns the existing hold, whatever its current state.
+   * `beforeReservation` runs inside the transaction only when a new hold is about to be created.
    */
-  async reserve(input: DuskReserveInput, onCreate?: DuskReservationHook): Promise<DuskReservationResult> {
+  async reserve(
+    input: DuskReserveInput,
+    onCreate?: DuskReservationHook,
+    beforeReservation?: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<DuskReservationResult> {
     const common = normalizeCommonInput({ ...input, actorDiscordUserId: null, policyVersion: null });
     const amount = normalizeAmount(input.amount, false);
     const wallet = await this.ensureWallet(common.guildId, common.discordUserId);
@@ -730,6 +740,7 @@ export class DuskLedgerService {
           `Source event ${common.sourceEventType}:${common.sourceEventId} already has a reservation.`,
         );
       }
+      await beforeReservation?.(tx);
       const current = await this.readBalanceSummary(tx, wallet.walletId);
       if (current.available < amount) {
         throw new DuskInsufficientBalanceError("The wallet does not have enough available Duskits to reserve.");
@@ -1587,7 +1598,10 @@ export class DuskLedgerService {
     };
   }
 
-  private async appendSignedEntry(input: NormalizedLedgerInput): Promise<DuskLedgerMutationResult> {
+  private async appendSignedEntry(
+    input: NormalizedLedgerInput,
+    admission?: (tx: Prisma.TransactionClient) => Promise<boolean>,
+  ): Promise<DuskLedgerMutationResult> {
     const wallet = await this.ensureWallet(input.guildId, input.discordUserId);
     const actorIdentityId = input.actorDiscordUserId
       ? await this.resolveIdentityId(input.actorDiscordUserId, true)
@@ -1597,7 +1611,10 @@ export class DuskLedgerService {
     }
     const prepared: PreparedLedgerInput = { ...input, walletId: wallet.walletId, actorIdentityId };
     try {
-      return await this.runSerializable((tx) => this.appendInTransaction(tx, prepared));
+      return await this.runSerializable(async (tx) => {
+        if (admission && !(await admission(tx))) throw new DuskEarningControlClosedError();
+        return this.appendInTransaction(tx, prepared);
+      });
     } catch (error) {
       if (!isPrismaErrorCode(error, "P2002")) throw error;
       const existing = await prisma.duskLedgerEntry.findUnique({
