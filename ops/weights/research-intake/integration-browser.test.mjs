@@ -116,6 +116,11 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   assert.equal(await page.locator('#reward-evidence-id').inputValue(), evidenceId);
   assert.equal(await page.locator('#reward-command').inputValue(), `/weight-lab-link receipt-id:${receipt.receiptId} evidence-id:${evidenceId} player-tag:<tag>`);
   assert.equal(await page.locator('#copy-reward-command').isEnabled(), true);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+  await page.locator('#copy-reward-command').click();
+  await page.waitForFunction(() => document.querySelector('#reward-link-status').textContent.startsWith('Private Discord instructions copied.'));
+  assert.equal(await page.locator('#reward-link-status').innerText(), 'Private Discord instructions copied. Paste them into the bot command privately; this page has not received a player tag or identity.');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `/weight-lab-link receipt-id:${receipt.receiptId} evidence-id:${evidenceId} player-tag:<tag>`);
   const backend = process.env.WEIGHT_LAB_BACKEND_CONTAINER;
   assert.ok(backend, 'integration-test.sh must provide the disposable intake container');
   execFileSync('docker', ['exec', backend, 'python', 'evidence.py', '--objects', '/var/lib/weight-research-private/objects', 'accept', evidenceId, 'visible_weight_and_context', '--visible-weight', '177000'], { stdio: 'pipe' });
@@ -156,16 +161,34 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   const retriedAdmission = await privateClaim();
   assert.deepEqual(retriedAdmission, admitted, 'lost response retry returns the same private admission claim');
 
-  const deletion = await page.evaluate(async ({ receiptId, deleteToken }) => {
-    const response = await fetch(`/api/research/v1/contributions/${receiptId}/delete`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deleteToken }),
-    });
-    return { status: response.status, body: await response.json() };
-  }, receipt);
-  assert.equal(deletion.status, 200);
-  assert.equal(deletion.body.activeStoreDeleted, true);
+  const deletionResponse = page.waitForResponse((response) => response.url().endsWith(`/api/research/v1/contributions/${receipt.receiptId}/delete`) && response.status() === 200);
+  await page.locator('#delete-contribution').click();
+  assert.equal((await deletionResponse).status(), 200);
+  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('were deleted'));
+  assert.equal(await page.locator('#reward-link').isVisible(), false);
+  assert.equal(await page.locator('#reward-receipt-id').inputValue(), '');
+  assert.equal(await page.locator('#reward-evidence-id').inputValue(), '');
+  assert.equal(await page.locator('#reward-command').inputValue(), '');
   const afterDelete = await privateClaim();
   assert.equal(afterDelete.status, 410, 'a deleted receipt cannot recover or mint an admission response');
   assert.equal(afterDelete.body.claimId, undefined);
+
+  await page.locator('#clear-import').click();
+  await page.locator('#village-json').fill(exported);
+  await page.locator('#apply-import').click();
+  await page.locator('#research-measurement-value').fill('177000');
+  await page.locator('#research-consent').check();
+  const nextReceiptResponse = page.waitForResponse((response) => response.url().endsWith('/api/research/v1/contributions') && response.status() === 201);
+  await page.locator('#submit-contribution').click();
+  const nextReceipt = await (await nextReceiptResponse).json();
+  assert.notEqual(nextReceipt.receiptId, receipt.receiptId);
+  assert.equal(await page.locator('#reward-link').isVisible(), true);
+  assert.equal(await page.locator('#reward-receipt-id').inputValue(), nextReceipt.receiptId);
+  assert.equal(await page.locator('#reward-evidence-id').inputValue(), '');
+  assert.equal(await page.locator('#evidence-status').innerText(), '');
+  assert.equal(await page.locator('#reward-link-status').innerText(), 'Upload a prepared screenshot for staff review before requesting a reward link.');
+  const nextDeletionResponse = page.waitForResponse((response) => response.url().endsWith(`/api/research/v1/contributions/${nextReceipt.receiptId}/delete`) && response.status() === 200);
+  await page.locator('#delete-contribution').click();
+  await nextDeletionResponse;
+  assert.equal(await page.locator('#reward-receipt-id').inputValue(), '');
 });

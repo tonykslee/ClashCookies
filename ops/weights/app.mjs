@@ -32,7 +32,10 @@ function resetRewardLink() {
   document.querySelector('#reward-evidence-id').value = '';
   document.querySelector('#reward-command').value = '';
   document.querySelector('#copy-reward-command').disabled = true;
+  document.querySelector('#reward-link-status').className = 'message';
   document.querySelector('#reward-link-status').textContent = 'Upload a prepared screenshot for staff review before requesting a reward link.';
+  document.querySelector('#evidence-status').className = 'message';
+  document.querySelector('#evidence-status').textContent = '';
 }
 
 /** Read the selected verified Town Hall. */
@@ -394,6 +397,7 @@ if (localImportEnabled) {
         receiptConfirmed = false;
         document.querySelector('#research-consent').checked = false;
         document.querySelector('#download-delete-receipt').hidden = true;
+        document.querySelector('#delete-contribution').hidden = true;
         document.querySelector('#research-evidence').hidden = true;
         resetRewardLink();
         document.querySelector('#research-evidence-file').value = '';
@@ -421,6 +425,7 @@ if (localImportEnabled) {
       privateDeletionReceipt = null;
       receiptConfirmed = false;
       document.querySelector('#download-delete-receipt').hidden = true;
+      document.querySelector('#delete-contribution').hidden = true;
       resetRewardLink();
       refreshContributionPreview();
     }
@@ -437,6 +442,7 @@ if (localImportEnabled) {
     receiptConfirmed = false;
     document.querySelector('#research-consent').checked = false;
     document.querySelector('#download-delete-receipt').hidden = true;
+    document.querySelector('#delete-contribution').hidden = true;
     document.querySelector('#research-evidence').hidden = true;
     resetRewardLink();
     document.querySelector('#research-evidence-file').value = '';
@@ -493,7 +499,11 @@ if (localImportEnabled) {
         pendingContributionRequest = null;
         receiptConfirmed = true;
         document.querySelector('#download-delete-receipt').hidden = false;
+        const deleteButton = document.querySelector('#delete-contribution');
+        deleteButton.hidden = false;
+        deleteButton.disabled = false;
         document.querySelector('#research-evidence').hidden = false;
+        resetRewardLink();
         const rewardLink = document.querySelector('#reward-link');
         rewardLink.hidden = false;
         document.querySelector('#reward-receipt-id').value = receipt.receiptId;
@@ -568,11 +578,51 @@ if (localImportEnabled) {
       anchor.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);
     });
+    document.querySelector('#delete-contribution').addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      if (!privateDeletionReceipt || button.disabled) return;
+      button.disabled = true;
+      const status = document.querySelector('#contribution-status');
+      status.className = 'message';
+      status.textContent = 'Deleting the saved contribution and linked private evidence…';
+      try {
+        const response = await fetch(`/api/research/v1/contributions/${privateDeletionReceipt.receiptId}/delete`, {
+          method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deleteToken: privateDeletionReceipt.deleteToken }),
+        });
+        const result = await response.json();
+        if (!response.ok || result.activeStoreDeleted !== true) {
+          throw new Error(result.error || 'The saved contribution could not be deleted.');
+        }
+        privateDeletionReceipt = null;
+        receiptConfirmed = false;
+        pendingContributionRequest = null;
+        document.querySelector('#download-delete-receipt').hidden = true;
+        document.querySelector('#research-evidence').hidden = true;
+        document.querySelector('#research-evidence-file').value = '';
+        document.querySelector('#submit-evidence').disabled = true;
+        document.querySelector('#evidence-status').textContent = '';
+        button.hidden = true;
+        resetRewardLink();
+        status.className = 'message success';
+        status.textContent = 'Saved contribution and linked private evidence were deleted. Opaque reward-link IDs were cleared from this page.';
+      } catch (error) {
+        status.className = 'message error';
+        status.textContent = `${error.message} The deletion receipt is still available if you want to retry.`;
+        button.disabled = false;
+      }
+    });
     jsonInput.addEventListener('input', () => {
       pendingContributionImport = null;
       privateDeletionReceipt = null;
       receiptConfirmed = false;
       document.querySelector('#download-delete-receipt').hidden = true;
+      document.querySelector('#delete-contribution').hidden = true;
+      document.querySelector('#research-evidence').hidden = true;
+      document.querySelector('#research-evidence-file').value = '';
+      document.querySelector('#submit-evidence').disabled = true;
+      resetRewardLink();
       reviewPanel.hidden = false;
       refreshContributionPreview();
     });

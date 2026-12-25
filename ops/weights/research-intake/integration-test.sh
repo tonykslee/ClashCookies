@@ -4,6 +4,7 @@ set -euo pipefail
 repo_root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 intake_dir="$repo_root/ops/weights/research-intake"
 weights_dir="$repo_root/ops/weights"
+(cd "$weights_dir" && sha256sum -c SHA256SUMS)
 image='docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0'
 container="weight-research-integration-$$"
 backend_container="weight-research-service-$$"
