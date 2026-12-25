@@ -80,7 +80,7 @@ describe("command coverage", () => {
   it("covers /weight-lab-link registration, permission, private help and command reference", () => {
     expect(Commands.some((command) => command.name === "weight-lab-link")).toBe(true);
     expect(hasPermissionTargetForCommand("weight-lab-link")).toBe(true);
-    expect(helpEmbedText("weight-lab-link")).toContain("one-time nonce in a private reply");
+    expect(helpEmbedText("weight-lab-link")).toContain("one-time nonce inside the private confirmation");
     expect(docsCommandNames()).toContain("weight-lab-link");
   });
 

@@ -283,12 +283,13 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
       evidenceId,
       playerRef: createHmac("sha256", REF_KEY).update(playerTag).digest("hex"),
     });
+    expect(attempts).toBe(0);
     expect(await admin.duskLedgerEntry.count()).toBe(0);
 
     staffAccepted = true;
     const processed = await active.processPendingClaims();
     expect(processed).toMatchObject({ checked: 1, granted: 1, pending: 0 });
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(1);
     expect(await admin.duskLedgerEntry.count()).toBe(1);
     expect((await admin.duskLedgerEntry.findFirst())?.amount).toBe(1);
     expect(await admin.weightLabRewardObservation.count({ where: { receiptId, rewarded: true } })).toBe(1);
@@ -335,6 +336,83 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     expect(await admin.duskLedgerEntry.count()).toBe(1);
     expect((await admin.duskLedgerEntry.findFirst())?.amount).toBe(1);
     expect(await admin.weightLabRewardLink.findUnique({ where: { receiptId }, select: { admittedClaim: true } })).toEqual({ admittedClaim: null });
+  });
+
+  it("closes unbound claims and advances past a full stale first batch", async () => {
+    const playerTag = nextTag();
+    await verifiedPlayer(playerTag);
+    const deadIdentities: string[] = [];
+    const ledger = new DuskLedgerService();
+    const at = new Date();
+    const staleReceipt: WeightLabStaffAcceptedReceipt = {
+      receiptId: "receipt-unbound-0", evidenceId: "evidence-unbound-0", captureMethod: "friendlyChallenge", playerTag,
+      capturedAt: new Date(at.getTime() - 5_000).toISOString(), submittedAt: at.toISOString(), staffAcceptedAt: at.toISOString(),
+      measuredWeight: 8400, researchConsent: true, rewardLinkConsent: true, evidenceStatus: "STAFF_ACCEPTED", correctionOfReceiptId: null,
+    };
+    for (let index = 0; index < 10; index += 1) {
+      const discordUserId = String(900_000_000_000_000_000n + BigInt(index));
+      const identityId = await ledger.ensureIdentity(discordUserId);
+      deadIdentities.push(identityId);
+      await admin.weightLabRewardLink.create({ data: {
+        receiptId: `receipt-unbound-${index}`, evidenceId: `evidence-unbound-${index}`, identityId,
+        playerRef: "a".repeat(64), nonceHash: createHash("sha256").update(`unbound-${index}`).digest("hex"),
+        consentedAt: at, createdAt: new Date(at.getTime() - 60_000 + index * 1000),
+        ...(index === 0 ? { admittedClaim: signedAdmissionFor(staleReceipt) as never } : {}),
+      } });
+    }
+    await admin.duskIdentityBinding.deleteMany({ where: { identityId: { in: deadIdentities } } });
+
+    const validReceiptId = "receipt-after-unbound-batch";
+    const admissionCalls = vi.fn(async () => "PENDING" as const);
+    const active = service({ admission: { admitForReward: admissionCalls } });
+    const nonce = await active.issueNonce(OWNER);
+    expect(await active.confirmReceiptLink({
+      discordUserId: OWNER, receiptId: validReceiptId, evidenceId: "evidence-after-unbound-batch", playerTag, nonce: nonce.nonce,
+    })).toBe("LINKED");
+
+    expect(await active.processPendingClaims(10)).toMatchObject({ checked: 10, pending: 0 });
+    const staleLinks = await admin.weightLabRewardLink.findMany({ where: { receiptId: { startsWith: "receipt-unbound-" } } });
+    expect(staleLinks).toHaveLength(10);
+    expect(staleLinks.every((link) => link.claimClosedAt !== null && link.lastAttemptAt !== null)).toBe(true);
+    expect(staleLinks.find((link) => link.receiptId === "receipt-unbound-0")?.admittedClaim).toBeNull();
+
+    const temporarilyUnknown = new WeightLabRewardService({
+      env,
+      runtimeAllowed: () => true,
+      admission: { admitForReward: admissionCalls },
+      resolveOwner: async () => ({ status: "UNKNOWN", reason: "HISTORY_UNAVAILABLE" }),
+    });
+    expect(await temporarilyUnknown.processPendingClaims(10)).toMatchObject({ checked: 1, pending: 0 });
+    expect(await admin.weightLabRewardLink.findUnique({ where: { receiptId: validReceiptId }, select: { lastAttemptAt: true, claimClosedAt: true } })).toMatchObject({
+      lastAttemptAt: expect.any(Date), claimClosedAt: null,
+    });
+    expect(await active.processPendingClaims(10)).toMatchObject({ checked: 1, pending: 1 });
+    expect(admissionCalls).toHaveBeenCalledTimes(1);
+    expect(await admin.weightLabRewardLink.findUnique({ where: { receiptId: validReceiptId }, select: { lastAttemptAt: true, claimClosedAt: true } })).toMatchObject({
+      lastAttemptAt: expect.any(Date), claimClosedAt: null,
+    });
+  });
+
+  it("clears a stored admission proof when reward-link consent is revoked", async () => {
+    const playerTag = nextTag();
+    await verifiedPlayer(playerTag);
+    const receiptId = "receipt-revoke-proof-001";
+    const evidenceId = "evidence-revoke-proof-001";
+    const at = new Date();
+    const active = service();
+    const nonce = await active.issueNonce(OWNER);
+    expect(await active.confirmReceiptLink({ discordUserId: OWNER, receiptId, evidenceId, playerTag, nonce: nonce.nonce })).toBe("LINKED");
+    const proofReceipt: WeightLabStaffAcceptedReceipt = {
+      receiptId, evidenceId, captureMethod: "friendlyChallenge", playerTag,
+      capturedAt: new Date(at.getTime() - 5_000).toISOString(), submittedAt: at.toISOString(), staffAcceptedAt: at.toISOString(),
+      measuredWeight: 8450, researchConsent: true, rewardLinkConsent: true, evidenceStatus: "STAFF_ACCEPTED", correctionOfReceiptId: null,
+    };
+    await admin.weightLabRewardLink.update({ where: { receiptId }, data: { admittedClaim: signedAdmissionFor(proofReceipt) as never } });
+
+    expect(await active.revokeConsent(receiptId, OWNER)).toBe(true);
+    expect(await admin.weightLabRewardLink.findUnique({ where: { receiptId }, select: { revokedAt: true, admittedClaim: true } })).toMatchObject({
+      revokedAt: expect.any(Date), admittedClaim: null,
+    });
   });
 
   it("returns the same result on a receipt replay without consuming a second reward", async () => {
