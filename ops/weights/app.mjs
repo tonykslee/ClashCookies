@@ -1,6 +1,6 @@
 import { parseVillageExport, remainingSeconds } from './import.mjs';
 import { coveredStaticWeight, planFastestToGoal, planLookahead, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
-import { resolveMeasuredWeight } from './measurement.mjs';
+import { resolveMeasuredWeight, verifiedStorageMultipliers } from './measurement.mjs';
 import { itemsById } from './weight-data.mjs';
 import { artworkFor } from './asset-map.mjs';
 
@@ -15,6 +15,7 @@ const availableList = $('#available-list');
 const planList = $('#plan-list');
 let imported = null;
 let selectedMode = 'weight';
+let measurementInputMode = 'auto';
 let scheduleCache = null;
 
 /** Format an integer for compact dashboard labels. */
@@ -66,11 +67,20 @@ function renderMeasurementResult(result, townHall) {
   } else if (result.status === 'invalid') {
     output.textContent = 'Enter a whole number from 1 to 10,000,000.';
   } else if (result.mode === 'storage') {
-    output.textContent = `Entered ${numberText(result.enteredValue)} · one storage × 5 = ${numberText(result.visibleWeight)} total visible weight (TH${townHall} maximum ${numberText(result.maximumVisibleWeight)}).`;
+    output.textContent = result.inputMode === 'auto'
+      ? `Entered ${numberText(result.enteredValue)} · Auto detected one storage × ${result.multiplier} = ${numberText(result.visibleWeight)} total visible weight (TH${townHall} max ${numberText(result.maximumVisibleWeight)}).`
+      : `TH${townHall} · entered ${numberText(result.enteredValue)} · one storage × ${result.multiplier} = ${numberText(result.visibleWeight)} total visible weight.`;
+  } else if (result.mode === 'unavailable') {
+    output.textContent = `TH${townHall ?? 'unknown'} single-storage conversion is unavailable · using ${numberText(result.enteredValue)} as total visible weight. For underlevel storages, add actual storage contents and Town Hall contents.`;
+  } else if (result.inputMode === 'total') {
+    output.textContent = `Total mode · ${numberText(result.enteredValue)} stays total visible weight.`;
   } else if (result.mode === 'visible') {
     output.textContent = `Entered ${numberText(result.enteredValue)} · treated as total visible weight (TH${townHall} storage cutoff ${numberText(result.maximumVisibleWeight / 5)}).`;
+  } else if (result.inputMode === 'storage') {
+    output.textContent = `TH${townHall ?? 'unknown'} single-storage conversion is unavailable · using ${numberText(result.enteredValue)} as total visible weight.`;
   } else if (Number.isSafeInteger(townHall)) {
-    output.textContent = `TH${townHall} storage maximum is unverified in the reviewed data · ${numberText(result.enteredValue)} is treated as total visible weight.`;
+    const storageHint = verifiedStorageMultipliers[townHall] ? 'Choose Single storage to use the documented TH factor.' : 'Single-storage conversion is unavailable for this Town Hall.';
+    output.textContent = `TH${townHall} Auto cutoff is unverified · ${numberText(result.enteredValue)} stays total visible weight. ${storageHint}`;
   } else {
     output.textContent = `No imported Town Hall · ${numberText(result.enteredValue)} is treated as total visible weight; storage auto-detection is unavailable.`;
   }
@@ -366,7 +376,7 @@ function renderBuilderPlans(data, measured, goal) {
 }
 /** Recompute immediate legal actions, five-step lookahead, goal status and schedules. */
 function renderRecommendations() {
-  const measurement = resolveMeasuredWeight($('#baseline').value, imported?.townHall ?? null);
+  const measurement = resolveMeasuredWeight($('#baseline').value, imported?.townHall ?? null, measurementInputMode);
   renderMeasurementResult(measurement, imported?.townHall ?? null);
   if (!imported) { clearResults(); return; }
   if (measurement.status !== 'valid') {
@@ -465,6 +475,16 @@ function parseCurrentPaste() {
 
 villageInput.addEventListener('input', parseCurrentPaste);
 $('#baseline').addEventListener('input', renderRecommendations);
+for (const button of document.querySelectorAll('[data-measurement-mode]')) {
+  button.addEventListener('click', () => {
+    measurementInputMode = button.dataset.measurementMode;
+    for (const choice of document.querySelectorAll('[data-measurement-mode]')) {
+      choice.classList.toggle('selected', choice === button);
+      choice.setAttribute('aria-pressed', String(choice === button));
+    }
+    renderRecommendations();
+  });
+}
 $('#goal').addEventListener('input', renderRecommendations);
 $('#builder-count').addEventListener('change', renderRecommendations);
 for (const button of document.querySelectorAll('.strategy-button')) {

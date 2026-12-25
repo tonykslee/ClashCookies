@@ -27,8 +27,9 @@
       <article class="panel weight-panel">
         <div class="eyebrow">YOUR MEASUREMENT</div><h2>Current war weight</h2>
         <label class="field-label" for="baseline">Measured defensive war weight</label>
-        <input id="baseline" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-note">
-        <p id="measurement-result" class="measurement-result" role="status" aria-live="polite">Enter the visible total or one war-storage amount. Storage auto-detection uses a verified Town Hall limit when available.</p>
+        <input id="baseline" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-result measurement-note">
+        <div class="measurement-mode" role="group" aria-label="War weight interpretation"><span>Interpret as</span><div class="measurement-toggle"><button type="button" class="measurement-button selected" data-measurement-mode="auto" aria-pressed="true">Auto</button><button type="button" class="measurement-button" data-measurement-mode="total" aria-pressed="false">Total</button><button type="button" class="measurement-button" data-measurement-mode="storage" aria-pressed="false">Single storage</button></div></div>
+        <p id="measurement-result" class="measurement-result" role="status" aria-live="polite">Auto uses a verified Town Hall cutoff when available. Choose Total or Single storage to override.</p>
         <label class="field-label goal-label" for="goal">Optional goal</label>
         <input id="goal" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="Target visible weight">
         <p id="measurement-note" class="microcopy">Use the number shown in a war. <a href="https://youtube.com/shorts/dbYl893NCHs" target="_blank" rel="noopener noreferrer">How to measure it</a></p>

@@ -28,6 +28,7 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.equal(await page.locator('#baseline').getAttribute('type'), 'text');
   assert.equal(await page.locator('#baseline').getAttribute('inputmode'), 'numeric');
   assert.equal(await page.locator('#measurement-result').getAttribute('role'), 'status');
+  assert.deepEqual(await page.locator('[data-measurement-mode]').evaluateAll((nodes) => nodes.map((node) => [node.dataset.measurementMode, node.getAttribute('aria-pressed')])), [['auto', 'true'], ['total', 'false'], ['storage', 'false']]);
 
   const village = JSON.stringify({ timestamp: new Date().toISOString(), buildings: [
     { data: 1000001, lvl: 19 },
@@ -171,6 +172,22 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
     const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
     await page.screenshot({ path: `${previewDir}/storage-th10-mobile.png`, fullPage: true });
   }
+  await page.locator('#baseline').fill('17400');
+  await page.locator('[data-measurement-mode="storage"]').focus();
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('#baseline').inputValue(), '17400', 'single-storage conversion preserves the raw TH10 entry');
+  assert.match(await page.locator('#measurement-result').innerText(), /TH10.*× 5 = 87,000 total visible weight/);
+  assert.match(await page.locator('#recommendation-summary').innerText(), /Goal 200,000/, 'the goal remains a total visible-weight value after conversion');
+  await page.locator('#village-json').fill(village);
+  assert.equal(await page.locator('#baseline').inputValue(), '17400', 'changing to TH19 never converts the stored raw input again');
+  assert.match(await page.locator('#measurement-result').innerText(), /× 5 = 87,000 total visible weight/);
+  await page.locator('[data-measurement-mode="total"]').click();
+  assert.match(await page.locator('#measurement-result').innerText(), /Total mode.*17,400 stays total visible weight/);
+  await page.locator('[data-measurement-mode="auto"]').click();
+  await page.locator('#baseline').fill('38000');
+  assert.match(await page.locator('#measurement-result').innerText(), /Auto detected one storage × 5 = 190,000 total visible weight/);
+  await page.locator('#baseline').fill('38001');
+  assert.match(await page.locator('#measurement-result').innerText(), /38,001.*total visible weight/);
   assert.ok(requests.every(({ url }) => new URL(url).origin === 'http://127.0.0.1:8766'));
   assert.ok(requests.every(({ method }) => method === 'GET'));
   assert.equal(requests.some(({ url }) => url.includes('/research-intake/') || url.includes('/api/')), false);
