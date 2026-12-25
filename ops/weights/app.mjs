@@ -15,8 +15,11 @@ let importedSummary = '';
 let importedStateActive = false;
 let pendingContributionImport = null;
 let privateDeletionReceipt = null;
+let deletionReceiptExported = false;
 let receiptConfirmed = false;
 let pendingContributionRequest = null;
+let activeResearchOperation = null;
+let researchOperationGeneration = 0;
 
 const localImportEnabled = (['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1') || location.hostname === 'weights.duskhq.xyz';
 const contributionPreviewEnabled = localImportEnabled && (location.hostname === 'weights.duskhq.xyz' || new URLSearchParams(location.search).get('weight-research-preview') === '1');
@@ -36,6 +39,51 @@ function resetRewardLink() {
   document.querySelector('#reward-link-status').textContent = 'Upload a prepared screenshot for staff review before requesting a reward link.';
   document.querySelector('#evidence-status').className = 'message';
   document.querySelector('#evidence-status').textContent = '';
+}
+const researchStateControlSelectors = [
+  '#village-file', '#village-json', '#apply-import', '#clear-import',
+  '#research-measurement-mode', '#research-measurement-value', '#research-capture-at',
+  '#research-capture-method', '#research-consent', '#submit-contribution',
+  '#research-evidence-file', '#submit-evidence', '#delete-contribution',
+];
+function beginResearchOperation(receipt = null) {
+  if (activeResearchOperation) return null;
+  const operation = {
+    generation: ++researchOperationGeneration,
+    receipt,
+    importText: document.querySelector('#village-json')?.value ?? '',
+  };
+  activeResearchOperation = operation;
+  researchStateControlSelectors.forEach((selector) => { document.querySelector(selector).disabled = true; });
+  return operation;
+}
+function researchOperationIsCurrent(operation) {
+  return activeResearchOperation?.generation === operation.generation && (!operation.receipt || privateDeletionReceipt === operation.receipt);
+}
+function refreshEvidenceButton() {
+  const button = document.querySelector('#submit-evidence');
+  const file = document.querySelector('#research-evidence-file').files?.[0];
+  button.disabled = Boolean(activeResearchOperation) || !privateDeletionReceipt || !file || file.size < 1 || file.size > 5 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type);
+}
+function finishResearchOperation(operation) {
+  if (activeResearchOperation?.generation !== operation.generation) return false;
+  activeResearchOperation = null;
+  researchStateControlSelectors.forEach((selector) => { document.querySelector(selector).disabled = false; });
+  refreshEvidenceButton();
+  document.querySelector('#delete-contribution').disabled = !privateDeletionReceipt;
+  return true;
+}
+function downloadDeletionReceipt(receipt) {
+  if (!receipt) return false;
+  const blob = new Blob([JSON.stringify(receipt, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = 'weight-lab-private-deletion-receipt.json';
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+  if (receipt === privateDeletionReceipt) deletionReceiptExported = true;
+  return true;
 }
 
 /** Read the selected verified Town Hall. */
@@ -370,7 +418,7 @@ if (localImportEnabled) {
     if (!contributionPreviewEnabled) return;
     const preview = document.querySelector('#contribution-payload-preview');
     const button = document.querySelector('#submit-contribution');
-    if (receiptConfirmed) { button.disabled = true; return; }
+    if (receiptConfirmed || activeResearchOperation || (privateDeletionReceipt && !deletionReceiptExported)) { button.disabled = true; return; }
     if (!pendingContributionImport) {
       preview.textContent = 'Read a valid village export to prepare an allowlisted summary.';
       button.disabled = true;
@@ -379,7 +427,7 @@ if (localImportEnabled) {
     try {
       const value = contributionPayload();
       preview.textContent = JSON.stringify(value, null, 2);
-      button.disabled = !value.consent || receiptConfirmed;
+      button.disabled = !value.consent || receiptConfirmed || Boolean(activeResearchOperation) || Boolean(privateDeletionReceipt && !deletionReceiptExported);
     } catch (error) {
       preview.textContent = error.message;
       button.disabled = true;
@@ -387,24 +435,26 @@ if (localImportEnabled) {
   };
   jsonInput.addEventListener('input', () => { clearStaleResults(); importMessage.textContent = ''; importMessage.className = 'message'; });
   const applyVillage = (text) => {
+    if (activeResearchOperation) return;
     clearStaleResults();
     if (!text.trim()) { setImportStatus('error', 'Paste or choose a village export first. Manual entry remains available.'); return; }
     try {
       const imported = parseVillageExport(text);
       if (contributionPreviewEnabled) {
         pendingContributionImport = imported;
-        privateDeletionReceipt = null;
         receiptConfirmed = false;
         document.querySelector('#research-consent').checked = false;
-        document.querySelector('#download-delete-receipt').hidden = true;
-        document.querySelector('#delete-contribution').hidden = true;
+        document.querySelector('#download-delete-receipt').hidden = !privateDeletionReceipt;
+        document.querySelector('#delete-contribution').hidden = !privateDeletionReceipt;
         document.querySelector('#research-evidence').hidden = true;
         resetRewardLink();
         document.querySelector('#research-evidence-file').value = '';
         document.querySelector('#submit-evidence').disabled = true;
         refreshContributionPreview();
         setImportStatus('success', `${imported.summary} Review the exact sanitized fields below. Imported values stay unapplied until the service returns a durable receipt.`);
-        document.querySelector('#contribution-status').textContent = 'Enter a fresh measured weight, date, and valid capture context before consent.';
+        document.querySelector('#contribution-status').textContent = privateDeletionReceipt
+          ? 'A previous contribution is still saved. Download its private deletion receipt or delete it before submitting a replacement.'
+          : 'Enter a fresh measured weight, date, and valid capture context before consent.';
         return;
       }
       importedPendingUpgrades = imported.pendingUpgrades;
@@ -418,14 +468,14 @@ if (localImportEnabled) {
   };
   document.querySelector('#apply-import').addEventListener('click', () => applyVillage(jsonInput.value));
   fileInput.addEventListener('change', async () => {
+    if (activeResearchOperation) return;
     const file = fileInput.files?.[0];
     if (!file) return;
     if (contributionPreviewEnabled) {
       pendingContributionImport = null;
-      privateDeletionReceipt = null;
       receiptConfirmed = false;
-      document.querySelector('#download-delete-receipt').hidden = true;
-      document.querySelector('#delete-contribution').hidden = true;
+      document.querySelector('#download-delete-receipt').hidden = !privateDeletionReceipt;
+      document.querySelector('#delete-contribution').hidden = !privateDeletionReceipt;
       resetRewardLink();
       refreshContributionPreview();
     }
@@ -435,19 +485,21 @@ if (localImportEnabled) {
     fileInput.value = '';
   });
   document.querySelector('#clear-import').addEventListener('click', () => {
+    if (activeResearchOperation) return;
     jsonInput.value = '';
     fileInput.value = '';
     pendingContributionImport = null;
-    privateDeletionReceipt = null;
     receiptConfirmed = false;
     document.querySelector('#research-consent').checked = false;
-    document.querySelector('#download-delete-receipt').hidden = true;
-    document.querySelector('#delete-contribution').hidden = true;
+    document.querySelector('#download-delete-receipt').hidden = !privateDeletionReceipt;
+    document.querySelector('#delete-contribution').hidden = !privateDeletionReceipt;
     document.querySelector('#research-evidence').hidden = true;
     resetRewardLink();
     document.querySelector('#research-evidence-file').value = '';
     document.querySelector('#submit-evidence').disabled = true;
-    document.querySelector('#contribution-status').textContent = '';
+    document.querySelector('#contribution-status').textContent = privateDeletionReceipt
+      ? 'The saved contribution remains active. Download its private deletion receipt or delete it before submitting a replacement.'
+      : '';
     document.querySelector('#contribution-status').className = 'message';
     refreshContributionPreview();
     setImportStatus('', 'Import text cleared. Existing manual values were left as entered.');
@@ -468,12 +520,21 @@ if (localImportEnabled) {
     }
     document.querySelector('#submit-contribution').addEventListener('click', async (event) => {
       const button = event.currentTarget;
+      if (activeResearchOperation) return;
       button.disabled = true;
       const status = document.querySelector('#contribution-status');
       status.className = 'message';
+      let operation = null;
       try {
         const payload = contributionPayload();
         if (!payload.consent) throw new Error('Research consent is required. No imported values were applied.');
+        if (privateDeletionReceipt && !deletionReceiptExported) {
+          throw new Error('A previous contribution is still saved. Download its private deletion receipt or delete it before submitting a replacement.');
+        }
+        const previousReceipt = privateDeletionReceipt;
+        const importSnapshot = pendingContributionImport;
+        operation = beginResearchOperation(previousReceipt);
+        if (!operation) return;
         status.textContent = 'Sending only the reviewed sanitized summary to this site…';
         const requestBody = JSON.stringify(payload);
         if (!pendingContributionRequest || pendingContributionRequest.body !== requestBody) {
@@ -491,11 +552,18 @@ if (localImportEnabled) {
         if (!response.ok || typeof receipt.receiptId !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.receiptId) || typeof receipt.deleteToken !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.deleteToken)) {
           throw new Error(receipt.error || 'The service did not return a durable receipt. Imported values were not applied; manual entry remains available.');
         }
+        if (!researchOperationIsCurrent(operation)) {
+          downloadDeletionReceipt({ receiptId: receipt.receiptId, deleteToken: receipt.deleteToken, expiresAfterDays: 365 });
+          status.className = 'message error';
+          status.textContent = 'The contribution completed after this page state changed. A private deletion receipt was downloaded so the accepted sample remains deletable.';
+          return;
+        }
         const visibleWeight = payload.measurement.mode === 'warStorage' ? payload.measurement.storageValue * 5 : payload.measurement.visibleWeight;
         clearStaleResults();
-        applyImportedToScenario(pendingContributionImport);
+        applyImportedToScenario(importSnapshot);
         document.querySelector('#baseline').value = String(visibleWeight);
         privateDeletionReceipt = { receiptId: receipt.receiptId, deleteToken: receipt.deleteToken, expiresAfterDays: 365 };
+        deletionReceiptExported = false;
         pendingContributionRequest = null;
         receiptConfirmed = true;
         document.querySelector('#download-delete-receipt').hidden = false;
@@ -514,88 +582,104 @@ if (localImportEnabled) {
         status.textContent = `Receipt ${receipt.receiptId} confirmed. Imported counts and measured weight are now applied in this tab. Download the private deletion receipt if you may want to remove the stored sample later.`;
         setImportStatus('success', `${importedSummary} Server receipt confirmed; baseline set to ${visibleWeight.toLocaleString()}.`);
       } catch (error) {
-        status.className = 'message error';
-        status.textContent = `${error.message} Manual entry remains available.`;
+        if (!operation || researchOperationIsCurrent(operation)) {
+          status.className = 'message error';
+          status.textContent = `${error.message} Manual entry remains available.`;
+        }
       } finally {
+        if (operation) finishResearchOperation(operation);
         refreshContributionPreview();
       }
     });
     const evidenceFile = document.querySelector('#research-evidence-file');
     const evidenceButton = document.querySelector('#submit-evidence');
     evidenceFile.addEventListener('change', () => {
+      if (activeResearchOperation) return;
+      refreshEvidenceButton();
       const file = evidenceFile.files?.[0];
-      evidenceButton.disabled = !privateDeletionReceipt || !file || file.size < 1 || file.size > 5 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type);
       document.querySelector('#evidence-status').textContent = evidenceButton.disabled && file ? 'Choose a PNG, JPEG, or WebP screenshot no larger than 5 MB.' : '';
     });
     evidenceButton.addEventListener('click', async () => {
       const file = evidenceFile.files?.[0];
-      if (!privateDeletionReceipt || !file || evidenceButton.disabled) return;
-      evidenceButton.disabled = true;
+      const receiptSnapshot = privateDeletionReceipt;
+      if (!receiptSnapshot || !file || evidenceButton.disabled || activeResearchOperation) return;
+      const operation = beginResearchOperation(receiptSnapshot);
+      if (!operation) return;
       const status = document.querySelector('#evidence-status');
       status.className = 'message';
       status.textContent = 'Sending the prepared image to private staff review…';
       try {
         const body = new FormData();
-        body.set('deleteToken', privateDeletionReceipt.deleteToken);
+        body.set('deleteToken', receiptSnapshot.deleteToken);
         body.set('image', file, 'redacted-screenshot.png');
-        const response = await fetch(`/api/research/v1/contributions/${privateDeletionReceipt.receiptId}/evidence`, {
+        const response = await fetch(`/api/research/v1/contributions/${receiptSnapshot.receiptId}/evidence`, {
           method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', body,
         });
         const result = await response.json();
         if (!response.ok || result.status !== 'pending-review' || typeof result.evidenceId !== 'string') {
           throw new Error(result.error || 'Evidence was not accepted for review.');
         }
+        if (!researchOperationIsCurrent(operation)) return;
         status.className = 'message success';
         status.textContent = 'Screenshot stored for private staff review. It is not verified evidence until staff accepts it.';
         document.querySelector('#reward-evidence-id').value = result.evidenceId;
-        document.querySelector('#reward-command').value = `/weight-lab-link receipt-id:${privateDeletionReceipt.receiptId} evidence-id:${result.evidenceId} player-tag:<tag>`;
+        document.querySelector('#reward-command').value = `/weight-lab-link receipt-id:${receiptSnapshot.receiptId} evidence-id:${result.evidenceId} player-tag:<tag>`;
         document.querySelector('#reward-link-status').textContent = 'Screenshot is pending staff review. The Discord command can be submitted privately; the bot must still confirm acceptance and obtain your separate reward-link consent. Rewards remain off unless the bot reward gate is enabled.';
         document.querySelector('#copy-reward-command').disabled = false;
         evidenceFile.value = '';
       } catch (error) {
-        status.className = 'message error';
-        status.textContent = `${error.message} Manual entry remains available.`;
-        evidenceButton.disabled = false;
+        if (researchOperationIsCurrent(operation)) {
+          status.className = 'message error';
+          status.textContent = `${error.message} Manual entry remains available.`;
+        }
+      } finally {
+        finishResearchOperation(operation);
+        refreshContributionPreview();
       }
     });
     document.querySelector('#copy-reward-command').addEventListener('click', async () => {
       const command = document.querySelector('#reward-command').value;
+      const receiptId = document.querySelector('#reward-receipt-id').value;
       if (!command) return;
       try {
         await navigator.clipboard.writeText(command);
-        document.querySelector('#reward-link-status').textContent = 'Private Discord instructions copied. Paste them into the bot command privately; this page has not received a player tag or identity.';
+        if (document.querySelector('#reward-command').value === command && document.querySelector('#reward-receipt-id').value === receiptId) {
+          document.querySelector('#reward-link-status').textContent = 'Private Discord instructions copied. Paste them into the bot command privately; this page has not received a player tag or identity.';
+        }
       } catch {
-        document.querySelector('#reward-link-status').textContent = 'Copy is unavailable here. Select the command and copy it into Discord privately; do not submit a player tag on this page.';
+        if (document.querySelector('#reward-command').value === command && document.querySelector('#reward-receipt-id').value === receiptId) {
+          document.querySelector('#reward-link-status').textContent = 'Copy is unavailable here. Select the command and copy it into Discord privately; do not submit a player tag on this page.';
+        }
       }
     });
     document.querySelector('#download-delete-receipt').addEventListener('click', () => {
-      if (!privateDeletionReceipt) return;
-      const blob = new Blob([JSON.stringify(privateDeletionReceipt, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = 'weight-lab-private-deletion-receipt.json';
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
+      if (downloadDeletionReceipt(privateDeletionReceipt)) {
+        document.querySelector('#contribution-status').textContent = 'Private deletion receipt downloaded. You can now submit a replacement contribution without losing deletion access to this one.';
+        refreshContributionPreview();
+      }
     });
     document.querySelector('#delete-contribution').addEventListener('click', async (event) => {
       const button = event.currentTarget;
-      if (!privateDeletionReceipt || button.disabled) return;
-      button.disabled = true;
+      const receiptSnapshot = privateDeletionReceipt;
+      if (!receiptSnapshot || button.disabled || activeResearchOperation) return;
+      const operation = beginResearchOperation(receiptSnapshot);
+      if (!operation) return;
       const status = document.querySelector('#contribution-status');
       status.className = 'message';
       status.textContent = 'Deleting the saved contribution and linked private evidence…';
       try {
-        const response = await fetch(`/api/research/v1/contributions/${privateDeletionReceipt.receiptId}/delete`, {
+        const response = await fetch(`/api/research/v1/contributions/${receiptSnapshot.receiptId}/delete`, {
           method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deleteToken: privateDeletionReceipt.deleteToken }),
+          body: JSON.stringify({ deleteToken: receiptSnapshot.deleteToken }),
         });
         const result = await response.json();
         if (!response.ok || result.activeStoreDeleted !== true) {
           throw new Error(result.error || 'The saved contribution could not be deleted.');
         }
+        if (!researchOperationIsCurrent(operation)) return;
         privateDeletionReceipt = null;
+        deletionReceiptExported = false;
         receiptConfirmed = false;
         pendingContributionRequest = null;
         document.querySelector('#download-delete-receipt').hidden = true;
@@ -608,22 +692,32 @@ if (localImportEnabled) {
         status.className = 'message success';
         status.textContent = 'Saved contribution and linked private evidence were deleted. Opaque reward-link IDs were cleared from this page.';
       } catch (error) {
-        status.className = 'message error';
-        status.textContent = `${error.message} The deletion receipt is still available if you want to retry.`;
-        button.disabled = false;
+        if (researchOperationIsCurrent(operation)) {
+          status.className = 'message error';
+          status.textContent = `${error.message} The deletion receipt is still available if you want to retry.`;
+        }
+      } finally {
+        finishResearchOperation(operation);
+        refreshContributionPreview();
       }
     });
     jsonInput.addEventListener('input', () => {
+      if (activeResearchOperation) {
+        jsonInput.value = activeResearchOperation.importText;
+        return;
+      }
       pendingContributionImport = null;
-      privateDeletionReceipt = null;
       receiptConfirmed = false;
-      document.querySelector('#download-delete-receipt').hidden = true;
-      document.querySelector('#delete-contribution').hidden = true;
+      document.querySelector('#download-delete-receipt').hidden = !privateDeletionReceipt;
+      document.querySelector('#delete-contribution').hidden = !privateDeletionReceipt;
       document.querySelector('#research-evidence').hidden = true;
       document.querySelector('#research-evidence-file').value = '';
       document.querySelector('#submit-evidence').disabled = true;
       resetRewardLink();
       reviewPanel.hidden = false;
+      document.querySelector('#contribution-status').textContent = privateDeletionReceipt
+        ? 'A previous contribution is still saved. Download its private deletion receipt or delete it before submitting a replacement.'
+        : '';
       refreshContributionPreview();
     });
   }

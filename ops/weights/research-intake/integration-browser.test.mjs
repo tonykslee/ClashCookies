@@ -21,12 +21,27 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   await page.addInitScript(() => {
     const realFetch = window.fetch.bind(window);
     let loseOneReceipt = true;
+    window.__holdContributionResponse = false;
+    window.__releaseContributionResponse = null;
+    window.__holdEvidenceResponse = false;
+    window.__releaseEvidenceResponse = null;
+    window.__holdDeleteResponse = false;
+    window.__releaseDeleteResponse = null;
     window.fetch = async (...args) => {
       const response = await realFetch(...args);
       const url = typeof args[0] === 'string' ? args[0] : args[0].url;
       if (loseOneReceipt && url.endsWith('/api/research/v1/contributions')) {
         loseOneReceipt = false;
         throw new TypeError('synthetic lost receipt response after durable server commit');
+      }
+      if (window.__holdContributionResponse && url.endsWith('/api/research/v1/contributions')) {
+        await new Promise((resolve) => { window.__releaseContributionResponse = resolve; });
+      }
+      if (window.__holdEvidenceResponse && url.endsWith('/evidence')) {
+        await new Promise((resolve) => { window.__releaseEvidenceResponse = resolve; });
+      }
+      if (window.__holdDeleteResponse && url.endsWith('/delete')) {
+        await new Promise((resolve) => { window.__releaseDeleteResponse = resolve; });
       }
       return response;
     };
@@ -79,8 +94,13 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   await page.locator('#submit-contribution').click();
   await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Manual entry remains available'));
   assert.equal(await page.locator('#baseline').inputValue(), '', 'a lost response does not apply imported values');
+  await page.evaluate(() => { window.__holdContributionResponse = true; });
   const receiptResponse = page.waitForResponse((response) => response.url().endsWith('/api/research/v1/contributions') && response.status() === 200);
   await page.locator('#submit-contribution').click();
+  await page.waitForFunction(() => typeof window.__releaseContributionResponse === 'function');
+  assert.equal(await page.locator('#clear-import').isDisabled(), true, 'a delayed contribution response must lock import/reset state transitions');
+  assert.equal(await page.locator('#research-measurement-value').isDisabled(), true);
+  await page.evaluate(() => { window.__holdContributionResponse = false; window.__releaseContributionResponse(); });
   receipt = await (await receiptResponse).json();
   await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Receipt'));
   assert.equal(await page.locator('#baseline').inputValue(), '177000');
@@ -108,8 +128,15 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   assert.ok(receipt?.receiptId && receipt?.deleteToken);
 
   await page.locator('#research-evidence-file').setInputFiles(process.env.WEIGHT_LAB_TEST_IMAGE);
+  await page.evaluate(() => { window.__holdEvidenceResponse = true; });
   const evidenceResponse = page.waitForResponse((response) => response.url().endsWith('/evidence') && response.status() === 201);
   await page.locator('#submit-evidence').click();
+  await page.waitForFunction(() => typeof window.__releaseEvidenceResponse === 'function');
+  assert.equal(await page.locator('#clear-import').isDisabled(), true, 'a delayed evidence response must lock import/reset state transitions');
+  assert.equal(await page.locator('#delete-contribution').isDisabled(), true, 'deletion cannot race an evidence upload');
+  assert.equal(await page.locator('#download-delete-receipt').isEnabled(), true, 'receipt export stays available during evidence upload');
+  await page.evaluate(() => { window.__holdEvidenceResponse = false; window.__releaseEvidenceResponse(); });
+  await evidenceResponse;
   await page.waitForFunction(() => document.querySelector('#evidence-status').textContent.includes('not verified evidence'));
   const { evidenceId, status: evidenceState } = await (await evidenceResponse).json();
   assert.equal(evidenceState, 'pending-review');
@@ -161,8 +188,14 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   const retriedAdmission = await privateClaim();
   assert.deepEqual(retriedAdmission, admitted, 'lost response retry returns the same private admission claim');
 
+  await page.evaluate(() => { window.__holdDeleteResponse = true; });
   const deletionResponse = page.waitForResponse((response) => response.url().endsWith(`/api/research/v1/contributions/${receipt.receiptId}/delete`) && response.status() === 200);
   await page.locator('#delete-contribution').click();
+  await page.waitForFunction(() => typeof window.__releaseDeleteResponse === 'function');
+  assert.equal(await page.locator('#clear-import').isDisabled(), true, 'a delayed delete response must lock receipt replacement');
+  assert.equal(await page.locator('#submit-contribution').isDisabled(), true);
+  assert.equal(await page.locator('#download-delete-receipt').isEnabled(), true, 'receipt export stays available during deletion');
+  await page.evaluate(() => { window.__holdDeleteResponse = false; window.__releaseDeleteResponse(); });
   assert.equal((await deletionResponse).status(), 200);
   await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('were deleted'));
   assert.equal(await page.locator('#reward-link').isVisible(), false);
@@ -187,8 +220,34 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   assert.equal(await page.locator('#reward-evidence-id').inputValue(), '');
   assert.equal(await page.locator('#evidence-status').innerText(), '');
   assert.equal(await page.locator('#reward-link-status').innerText(), 'Upload a prepared screenshot for staff review before requesting a reward link.');
+  await page.locator('#village-json').fill('');
+  assert.equal(await page.locator('#reward-link').isVisible(), false, 'editing import text clears stale handoff details');
+  assert.equal(await page.locator('#reward-receipt-id').inputValue(), '');
+  assert.equal(await page.locator('#download-delete-receipt').isVisible(), true, 'editing import text preserves the old deletion receipt');
+  assert.equal(await page.locator('#delete-contribution').isVisible(), true);
+  await page.locator('#clear-import').click();
+  assert.equal(await page.locator('#download-delete-receipt').isVisible(), true, 'reset preserves access to the confirmed receipt');
+  assert.equal(await page.locator('#delete-contribution').isVisible(), true);
+  assert.equal(await page.locator('#reward-receipt-id').inputValue(), '');
+  await page.locator('#village-json').fill(exported);
+  await page.locator('#apply-import').click();
+  await page.locator('#research-measurement-value').fill('177000');
+  await page.locator('#research-consent').check();
+  assert.equal(await page.locator('#submit-contribution').isDisabled(), true, 'a new receipt cannot replace an unexported deletion token');
+  const deletionReceiptDownload = page.waitForEvent('download');
+  await page.locator('#download-delete-receipt').click();
+  assert.equal((await deletionReceiptDownload).suggestedFilename(), 'weight-lab-private-deletion-receipt.json');
+  assert.equal(await page.locator('#submit-contribution').isEnabled(), true, 'explicit receipt export allows a replacement contribution');
   const nextDeletionResponse = page.waitForResponse((response) => response.url().endsWith(`/api/research/v1/contributions/${nextReceipt.receiptId}/delete`) && response.status() === 200);
   await page.locator('#delete-contribution').click();
   await nextDeletionResponse;
   assert.equal(await page.locator('#reward-receipt-id').inputValue(), '');
+  const finalReceiptResponse = page.waitForResponse((response) => response.url().endsWith('/api/research/v1/contributions') && response.status() === 201);
+  await page.locator('#submit-contribution').click();
+  const finalReceipt = await (await finalReceiptResponse).json();
+  assert.notEqual(finalReceipt.receiptId, nextReceipt.receiptId);
+  assert.equal(await page.locator('#reward-link-status').innerText(), 'Upload a prepared screenshot for staff review before requesting a reward link.');
+  const finalDeletionResponse = page.waitForResponse((response) => response.url().endsWith(`/api/research/v1/contributions/${finalReceipt.receiptId}/delete`) && response.status() === 200);
+  await page.locator('#delete-contribution').click();
+  await finalDeletionResponse;
 });
