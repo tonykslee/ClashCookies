@@ -143,7 +143,7 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
   inventory.archerTower21 = possibleMerges;
   inventory.scattershot7 = possibleMerges;
   const builderHuts = Object.values(inventory.buildersHut ?? {}).reduce((sum, count) => sum + count, 0);
-  const bobBuilder = bobHutRows.some((row) => row.level >= 6 && row.timer === 0 && row.count > 0) ? 1 : 0;
+  const bobBuilder = bobHutRows.some((row) => row.level >= 6 && row.count > 0) ? 1 : 0;
   const builderCount = builderHuts + bobBuilder;
   const unmodeledCopies = unmodeledDefenses.reduce((total, entry) => total + entry.count, 0);
   const summary = `${recognized} defense, trap, and wall level rows have selected static weights; ${weightedItems.size} grouped weighted inventory rows shown. ${activeBuilds.length} active build rows include non-defense buildings. ${possibleMerges} legal Firecracker merge pair${possibleMerges === 1 ? '' : 's'} are currently available.${unmodeledCopies ? ` ${unmodeledCopies} unsupported defense copies still reserve verified caps.` : ''}`;
@@ -152,7 +152,7 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
     inventory, occupancy, pendingUpgrades, pendingDetails, activeBuilds, unmodeledDefenses,
     weightedInventory: Object.freeze([...weightedItems.values()].sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name) || a.level - b.level)),
     unmodeledItems: Object.freeze([...unmodeledItems.values()]),
-    recognized, unmodeledRecords, builderCount, mergeInputs,
+    recognized, unmodeledRecords, builderCount, builderCountBreakdown: Object.freeze({ builderHuts, bobBuilder }), mergeInputs,
     coverageWarning: 'Selected catalog rows cover listed defenses, traps, walls, Town Hall, Clan Castle, and the supplied troop, spell, hero, pet, and equipment rows. Other known native items or unsupported levels remain unweighted.',
     summary,
   };

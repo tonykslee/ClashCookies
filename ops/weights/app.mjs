@@ -1,5 +1,6 @@
 import { parseVillageExport, remainingSeconds } from './import.mjs';
 import { coveredStaticWeight, planFastestToGoal, planLookahead, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
+import { resolveMeasuredWeight, verifiedStorageMultipliers } from './measurement.mjs';
 import { itemsById } from './weight-data.mjs';
 import { artworkFor } from './asset-map.mjs';
 
@@ -14,6 +15,7 @@ const availableList = $('#available-list');
 const planList = $('#plan-list');
 let imported = null;
 let selectedMode = 'weight';
+let measurementInputMode = 'auto';
 let scheduleCache = null;
 
 /** Format an integer for compact dashboard labels. */
@@ -57,6 +59,32 @@ function activeTimerText(build) {
   const seconds = remainingSeconds(build.timerValue, imported.exportCapturedAt);
   return seconds > 0 ? `${durationText(seconds)} remaining` : '0 · refresh export to confirm';
 }
+/** Explain whether the preserved raw measurement was treated as a storage value or total. */
+function renderMeasurementResult(result, townHall) {
+  const output = $('#measurement-result');
+  if (result.status === 'empty') {
+    output.textContent = 'Enter the visible total or one war-storage amount. Storage auto-detection uses a verified Town Hall limit when available.';
+  } else if (result.status === 'invalid') {
+    output.textContent = 'Enter a whole number from 1 to 10,000,000.';
+  } else if (result.mode === 'storage') {
+    output.textContent = result.inputMode === 'auto'
+      ? `Entered ${numberText(result.enteredValue)} · Auto detected one storage × ${result.multiplier} = ${numberText(result.visibleWeight)} total visible weight (TH${townHall} max ${numberText(result.maximumVisibleWeight)}).`
+      : `TH${townHall} · entered ${numberText(result.enteredValue)} · one storage × ${result.multiplier} = ${numberText(result.visibleWeight)} total visible weight.`;
+  } else if (result.mode === 'unavailable') {
+    output.textContent = `TH${townHall ?? 'unknown'} single-storage conversion is unavailable · using ${numberText(result.enteredValue)} as total visible weight. For underlevel storages, add actual storage contents and Town Hall contents.`;
+  } else if (result.inputMode === 'total') {
+    output.textContent = `Total mode · ${numberText(result.enteredValue)} stays total visible weight.`;
+  } else if (result.mode === 'visible') {
+    output.textContent = `Entered ${numberText(result.enteredValue)} · treated as total visible weight (TH${townHall} storage cutoff ${numberText(result.maximumVisibleWeight / 5)}).`;
+  } else if (result.inputMode === 'storage') {
+    output.textContent = `TH${townHall ?? 'unknown'} single-storage conversion is unavailable · using ${numberText(result.enteredValue)} as total visible weight.`;
+  } else if (Number.isSafeInteger(townHall)) {
+    const storageHint = verifiedStorageMultipliers[townHall] ? 'Choose Single storage to use the documented TH factor.' : 'Single-storage conversion is unavailable for this Town Hall.';
+    output.textContent = `TH${townHall} Auto cutoff is unverified · ${numberText(result.enteredValue)} stays total visible weight. ${storageHint}`;
+  } else {
+    output.textContent = `No imported Town Hall · ${numberText(result.enteredValue)} is treated as total visible weight; storage auto-detection is unavailable.`;
+  }
+}
 /** Build the key used by grouped village inventory sections. */
 function categoryLabel(category) {
   return ({ defense: 'Defenses', trap: 'Traps', wall: 'Walls', building: 'Buildings', troops: 'Troops', spells: 'Spells', heroes: 'Heroes', pets: 'Pets', equipment: 'Equipment' })[category] ?? 'Unmodeled';
@@ -68,11 +96,16 @@ function renderInventory() {
   if (!imported) {
     inventoryList.append(empty('Paste a valid village export to see inventory.'));
     $('#town-hall-label').textContent = '—';
+    $('#town-hall-label').removeAttribute('title');
+    $('#town-hall-label').removeAttribute('aria-label');
     $('#coverage-note').textContent = '';
     $('#active-builds').hidden = true;
     return;
   }
   $('#town-hall-label').textContent = `Town Hall ${imported.townHall} · ${imported.builderCount} builders`;
+  const builderSources = `${imported.builderCountBreakdown.builderHuts} Builder Huts${imported.builderCountBreakdown.bobBuilder ? ' + unlocked B.O.B. builder' : ''}`;
+  $('#town-hall-label').title = `Builder count derived from ${builderSources}. An active upgrade does not remove a builder already unlocked.`;
+  $('#town-hall-label').setAttribute('aria-label', `Town Hall ${imported.townHall}, ${imported.builderCount} builders. Counted from ${builderSources}.`);
   const grouped = new Map();
   for (const row of imported.weightedInventory) {
     const rows = grouped.get(row.category) ?? [];
@@ -147,7 +180,7 @@ function artworkNode(key, level, name) {
     return image;
   }
   const icon = document.createElement('span');
-  icon.className = 'defense-mark';
+  icon.className = 'defense-mark level-art-placeholder';
   icon.setAttribute('aria-hidden', 'true');
   icon.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
   return icon;
@@ -219,6 +252,33 @@ function actionCard(action, { step = null, cumulativeDelta = action.staticDelta,
     : `Projected ${estimateText(measured, cumulativeDelta)}`;
   card.append(top, gain, projection, cumulative);
   return card;
+}
+/** Render a compact simulated step with explicit cumulative change. */
+function planStepRow(item, measured) {
+  const row = document.createElement('article');
+  row.className = 'plan-step';
+  const number = document.createElement('span');
+  number.className = 'plan-step-number';
+  number.textContent = String(item.step);
+  const icon = artworkNode(item.defense, item.toLevel, item.name);
+  icon.classList.add('plan-art');
+  const content = document.createElement('div');
+  content.className = 'plan-step-content';
+  const title = document.createElement('strong');
+  const actionName = item.kind === 'build' ? `Build ${item.name}` : item.kind === 'merge' ? `Merge ${item.name}` : item.name;
+  title.textContent = `${actionName} · Lv ${item.fromLevel} → ${item.toLevel}`;
+  const prerequisite = document.createElement('span');
+  prerequisite.className = 'plan-step-prerequisite';
+  prerequisite.textContent = item.step === 1 ? 'Available now' : `After step ${item.step - 1}`;
+  const detail = document.createElement('span');
+  detail.className = 'plan-step-detail';
+  detail.textContent = `×${item.availableCopies} · ${signed(item.perCopyDelta)} per copy · ${signed(item.staticDelta)} this step · ${signed(item.totalAfter)} cumulative static`;
+  const projection = document.createElement('span');
+  projection.className = 'plan-step-projection';
+  projection.textContent = `Projected total ${estimateText(measured, item.totalAfter)}`;
+  content.append(title, prerequisite, detail, projection);
+  row.append(number, icon, content);
+  return row;
 }
 /** Render one builder-count result without claiming an unproven optimum. */
 function builderResultLine(entry, measured, goal) {
@@ -316,9 +376,16 @@ function renderBuilderPlans(data, measured, goal) {
 }
 /** Recompute immediate legal actions, five-step lookahead, goal status and schedules. */
 function renderRecommendations() {
+  const measurement = resolveMeasuredWeight($('#baseline').value, imported?.townHall ?? null, measurementInputMode);
+  renderMeasurementResult(measurement, imported?.townHall ?? null);
   if (!imported) { clearResults(); return; }
+  if (measurement.status !== 'valid') {
+    clearResults();
+    $('#recommendation-state').textContent = measurement.status === 'empty' ? 'Add weight' : 'Check weight';
+    return;
+  }
   try {
-    const measured = parseWeight($('#baseline'), true);
+    const measured = measurement.visibleWeight;
     const goal = parseWeight($('#goal'), false);
     const data = { townHall: imported.townHall, inventory: imported.inventory, pendingUpgrades: imported.pendingUpgrades, occupancy: imported.occupancy };
     const available = recommendUpgrades(data).actions;
@@ -331,12 +398,12 @@ function renderRecommendations() {
         if (reachingStep >= 0) plan = plan.slice(0, reachingStep + 1);
       }
     }
+    planList.replaceChildren();
+    if (!plan.length) planList.append(empty(goal !== null && measured >= goal ? 'Current measured weight already meets the goal.' : 'No sourced legal actions are available to plan.'));
+    else for (const item of plan) planList.append(planStepRow(item, measured));
     availableList.replaceChildren();
     if (!available.length) availableList.append(empty('No currently legal positive-gain actions exist in the verified defense, trap, and wall catalog.'));
     else for (const action of available) availableList.append(actionCard(action, { measured, staticBefore }));
-    planList.replaceChildren();
-    if (!plan.length) planList.append(empty(goal !== null && measured >= goal ? 'Current measured weight already meets the goal.' : 'No sourced legal actions are available to plan.'));
-    else for (const item of plan) planList.append(actionCard(item, { step: item.step, cumulativeDelta: item.totalAfter, staticBefore: staticBefore + item.staticBefore, measured }));
     $('#goal-strategy').hidden = goal === null;
     $('#recommendation-summary').hidden = false;
     $('#recommendation-state').textContent = `${available.length} grouped actions`;
@@ -384,7 +451,7 @@ function parseCurrentPaste() {
     importMessage.className = 'message';
     importMessage.textContent = 'Parsed here as you paste. Nothing is submitted or saved.';
     renderInventory();
-    clearResults();
+    renderRecommendations();
     return;
   }
   try {
@@ -402,12 +469,22 @@ function parseCurrentPaste() {
     importMessage.className = 'message error';
     importMessage.textContent = error.message;
     renderInventory();
-    clearResults();
+    renderRecommendations();
   }
 }
 
 villageInput.addEventListener('input', parseCurrentPaste);
 $('#baseline').addEventListener('input', renderRecommendations);
+for (const button of document.querySelectorAll('[data-measurement-mode]')) {
+  button.addEventListener('click', () => {
+    measurementInputMode = button.dataset.measurementMode;
+    for (const choice of document.querySelectorAll('[data-measurement-mode]')) {
+      choice.classList.toggle('selected', choice === button);
+      choice.setAttribute('aria-pressed', String(choice === button));
+    }
+    renderRecommendations();
+  });
+}
 $('#goal').addEventListener('input', renderRecommendations);
 $('#builder-count').addEventListener('change', renderRecommendations);
 for (const button of document.querySelectorAll('.strategy-button')) {

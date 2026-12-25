@@ -290,3 +290,19 @@ test('imports selected defense, trap, wall, Town Hall, Clan Castle and home weig
   assert.equal(result.activeBuilds.length, 2, 'unknown non-defense builds still occupy builder slots');
   assert.equal(result.activeBuilds.find((entry) => entry.id === 1000003).name, 'Unknown building #1000003');
 });
+
+test('active B.O.B. upgrades after level six keep the unlocked sixth builder counted', () => {
+  const result = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 19 },
+    { data: 1000015, lvl: 1, cnt: 5 },
+    { data: 1000064, lvl: 6, timer: 3600 },
+  ] }));
+  assert.equal(result.builderCount, 6);
+  assert.equal(result.activeBuilds[0].id, 1000064);
+  const notUnlocked = parseVillageExport(nativeSample({ buildings: [
+    { data: 1000001, lvl: 10 },
+    { data: 1000015, lvl: 1, cnt: 5 },
+    { data: 1000064, lvl: 5, timer: 3600 },
+  ] }));
+  assert.equal(notUnlocked.builderCount, 5, 'the extra builder starts only after B.O.B. Hut level 6 is reached');
+});
