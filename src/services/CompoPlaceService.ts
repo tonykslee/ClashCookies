@@ -1,6 +1,11 @@
 import { EmbedBuilder } from "discord.js";
-import { buildActionableCompoPlaceFields, buildCompoPlacePreferenceFields } from "../helper/compoPlaceShortlist";
+import {
+  buildActionableCompoPlaceFields,
+  buildCompoPlacePreferenceFields,
+  type CompoPlaceBlacklistProfile,
+} from "../helper/compoPlaceShortlist";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
+import { formatError } from "../helper/formatError";
 import {
   buildCompoPlaceFields,
   buildCompoPlaceVerdict,
@@ -201,11 +206,22 @@ export class CompoPlaceService {
 
     const description = `**${inputWeight.toLocaleString("en-US")}** · ${placement.incomingBucket ?? "Unknown weight band"}`;
     const labels = new Map(context.clans.map((clan) => [clan.clanTag, clanLabel(clan)]));
-    const blacklistProfiles = guildId && placement.reference?.status === "ELIGIBLE"
-      ? await clanRecruitmentProfileService.listPlacementSummariesForClans(guildId, placement.clans.map((clan) => ({
-        tag: clan.clanTag,
-      })))
-      : [];
+    let blacklistProfiles: readonly CompoPlaceBlacklistProfile[] | null = null;
+    if (guildId && placement.reference?.status === "ELIGIBLE") {
+      try {
+        blacklistProfiles = await clanRecruitmentProfileService.listPlacementSummariesForClans(
+          guildId,
+          placement.clans.map((clan) => ({ tag: clan.clanTag })),
+        );
+      } catch (error) {
+        const safeError = formatError(error)
+          .replaceAll("\n", " ")
+          .replaceAll("\r", " ")
+          .replaceAll("\t", " ")
+          .slice(0, 160);
+        console.warn(`[compo-place] event=blacklist_profile_read_failed error=${safeError}`);
+      }
+    }
     const actionable = placement.reference?.status === "ELIGIBLE" ? buildActionableCompoPlaceFields({
       clans: placement.clans,
       candidates: replacements.candidates,

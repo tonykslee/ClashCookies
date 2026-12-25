@@ -495,6 +495,7 @@ describe("CompoPlaceService", () => {
       "Recommended", "Composition", "Blacklist", "Inactivity + compo",
     ]);
     expect(field(result, "Type not configured")).toContain("**Bravo Clan**");
+    expect(field(result, "Type not configured")).toContain("recruiting not configured");
     expect(field(result, "About this view")).toContain("types do not change placement ranking");
   });
 
@@ -535,6 +536,26 @@ describe("CompoPlaceService", () => {
     expect(field(secondGuild, "Type A")).toContain("No clans configured for this type.");
     expect(field(secondGuild, "Type not configured")).toContain("**A**");
     expect(field(secondGuild, "Type not configured")).toContain("**B**");
+  });
+
+  it("keeps all placement pages available when the guild profile read fails", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      makeTrackedClan("#AAA111", "Alpha Clan", "A"),
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(ladderMembers("#AAA111", 1));
+    prismaMock.clanRecruitmentProfile.findMany.mockRejectedValue(new Error(`${"x".repeat(600)}\ntrailing`));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const result = await new CompoPlaceService().readPlace(155000, "TH16", "guild-1");
+
+    expect(result.pageLabels).toEqual(["Recommended", "Composition", "Blacklist", "Inactivity + compo"]);
+    expect(field(result, "Profile data unavailable")).toContain("both are unknown");
+    expect(field(result, "Placement facts")).toContain("**A** · composition");
+    expect(field(result, "Placement facts")).not.toContain("not configured");
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(warning.mock.calls[0]?.[0]).toMatch(/\[compo-place\] event=blacklist_profile_read_failed/);
+    expect(String(warning.mock.calls[0]?.[0]).length).toBeLessThan(300);
+    expect(String(warning.mock.calls[0]?.[0])).not.toMatch(/[\r\n]/);
   });
 
   it("lists a proven vacancy before tied eligible fillers with copyable tags", async () => {

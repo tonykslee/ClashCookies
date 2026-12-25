@@ -175,25 +175,43 @@ export function buildCompoPlacePreferenceFields(input: {
   labels: ReadonlyMap<string, string>;
   incomingBucket: string | null;
   allowNames: boolean;
-  blacklistProfiles?: readonly CompoPlaceBlacklistProfile[];
+  blacklistProfiles?: readonly CompoPlaceBlacklistProfile[] | null;
   blacklistTypeText?: Readonly<Record<"A" | "B" | "C", string>>;
 }): CompoPlaceField[] {
   const bucket = nativePlacementBucket(input.incomingBucket);
   const label = (clan: CompoPlacementClan) => clean(input.labels.get(clan.clanTag) ?? clan.shortName ?? clan.clanName);
   const signed = (n: number) => n > 0 ? `+${n}` : String(n);
   if (input.view === "blacklist") {
-    const profiles = new Map((input.blacklistProfiles ?? []).map((profile) => [profile.clanTag, profile]));
-    const recruitingStatus = (value: boolean | null | undefined) => value === true
-      ? "accepting recruits"
-      : value === false
-        ? "not accepting recruits"
-        : "recruiting not configured";
     const fitStatus = (clan: CompoPlacementClan) => clan.verdict === "unknown"
       ? "composition unknown"
       : `composition ${clan.verdict === "fits" ? "fits" : "does not fit"}${clan.basis === "conditional" ? " (conditional)" : ""}`;
     const vacancyStatus = (clan: CompoPlacementClan) => clan.vacancyCount === null
       ? "vacancies unknown"
       : `${clan.vacancyCount} ${clan.vacancyCount === 1 ? "vacancy" : "vacancies"}`;
+    if (input.blacklistProfiles == null) {
+      const placementFacts = input.clans.map((clan) =>
+        `**${label(clan)}** · ${fitStatus(clan)} · ${vacancyStatus(clan)}`);
+      return [
+        {
+          name: "Profile data unavailable",
+          value: "Guild-specific type and recruiting status could not be loaded; both are unknown.",
+        },
+        {
+          name: "Placement facts",
+          value: placementFacts.length ? placementFacts.join("\n") : "No clans are in this placement context.",
+        },
+        {
+          name: "About this view",
+          value: "This view reports profile and placement facts only. It does not change placement ranking or guarantee a match.",
+        },
+      ];
+    }
+    const profiles = new Map(input.blacklistProfiles.map((profile) => [profile.clanTag, profile]));
+    const recruitingStatus = (value: boolean | null | undefined) => value === true
+      ? "accepting recruits"
+      : value === false
+        ? "not accepting recruits"
+        : "recruiting not configured";
     const describe = (clan: CompoPlacementClan) => {
       const profile = profiles.get(clan.clanTag);
       return `**${label(clan)}** · ${fitStatus(clan)} · ${vacancyStatus(clan)} · ${recruitingStatus(profile?.acceptingRecruits)}`;

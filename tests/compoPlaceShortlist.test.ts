@@ -65,7 +65,7 @@ describe("the placement shortlist", () => {
     expect(composition[0]?.value).toContain("Player One");
     const blacklist = buildCompoPlacePreferenceFields({
       view: "blacklist", clans: [clan], candidates: [member], incomingBucket: "TH15",
-      allowNames: true, labels: new Map(),
+      allowNames: true, labels: new Map(), blacklistProfiles: [],
     });
     expect(blacklist[4]?.value).toContain("types do not change placement ranking");
     expect(JSON.stringify(blacklist)).not.toContain("Player One");
@@ -107,6 +107,18 @@ describe("the placement shortlist", () => {
     expect(fields[3]?.value).toContain("No profile** · composition fits · 1 vacancy · recruiting not configured");
     expect(fields[3]?.value).toContain("Ineligible** · composition unknown · 1 vacancy");
     expect(fields[4]?.value).toContain("do not change placement ranking");
+  });
+
+  it("marks profile data unavailable without claiming that unknown clans are unconfigured", () => {
+    const fields = buildCompoPlacePreferenceFields({
+      view: "blacklist", clans: [vacancy("Private Clan", 2)], candidates: [],
+      incomingBucket: "TH15", allowNames: true, labels: new Map(), blacklistProfiles: null,
+    });
+
+    expect(fields[0]?.name).toBe("Profile data unavailable");
+    expect(fields[0]?.value).toContain("both are unknown");
+    expect(fields[1]?.value).toContain("**Private Clan** · composition fits · 1 vacancy");
+    expect(fields[1]?.value).not.toContain("not configured");
   });
 
   it("keeps equivalent composition replacements and ranks deficit vacancies with useful activity evidence", () => {
