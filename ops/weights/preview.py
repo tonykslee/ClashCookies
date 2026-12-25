@@ -11,9 +11,27 @@ FILES = {
     "/index.html": "index.html",
     "/app.mjs": "app.mjs",
     "/import.mjs": "import.mjs",
+    "/import-core.mjs": "import-core.mjs",
+    "/recommend.mjs": "recommend.mjs",
+    "/asset-map.mjs": "asset-map.mjs",
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
+    "/inventory-weight-data.mjs": "inventory-weight-data.mjs",
     "/styles.css": "styles.css",
+    "/assets/fankit/manifest.json": "assets/fankit/manifest.json",
+    "/assets/fankit/firecrackerTower-1.webp": "assets/fankit/firecrackerTower-1.webp",
+    "/assets/fankit/firecrackerTower-2.webp": "assets/fankit/firecrackerTower-2.webp",
+    "/assets/fankit/scattershot-1.webp": "assets/fankit/scattershot-1.webp",
+    "/assets/fankit/scattershot-2.webp": "assets/fankit/scattershot-2.webp",
+    "/assets/fankit/scattershot-3.webp": "assets/fankit/scattershot-3.webp",
+    "/assets/fankit/scattershot-4.webp": "assets/fankit/scattershot-4.webp",
+    "/assets/fankit/scattershot-5.webp": "assets/fankit/scattershot-5.webp",
+    "/assets/fankit/scattershot-6.webp": "assets/fankit/scattershot-6.webp",
+    "/assets/fankit/scattershot-7.webp": "assets/fankit/scattershot-7.webp",
+    "/assets/fankit/spikyTower-1.webp": "assets/fankit/spikyTower-1.webp",
+    "/assets/fankit/spikyTower-2.webp": "assets/fankit/spikyTower-2.webp",
+    "/assets/fankit/xBow-13.webp": "assets/fankit/xBow-13.webp",
+    "/assets/fankit/xBow-14.webp": "assets/fankit/xBow-14.webp",
     "/research-intake/research-catalog.json": "research-intake/research-catalog.json",
     "/research-intake/evidence-crop.html": "research-intake/evidence-crop.html",
     "/research-intake/evidence-crop.css": "research-intake/evidence-crop.css",
@@ -32,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         payload = (ROOT / filename).read_bytes()
-        content_type = "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
+        content_type = "image/webp" if filename.endswith(".webp") else "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))

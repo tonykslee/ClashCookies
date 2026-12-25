@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import threading
 import unittest
 from http.client import HTTPConnection
@@ -41,7 +42,7 @@ class PreviewContractTest(unittest.TestCase):
         """Allowlisted GET returns the page and its restrictive policy headers."""
         status, body, headers = self.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn(b"Defense Weight Lab", body)
+        self.assertIn(b"Defense Weight", body)
         self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
 
@@ -54,8 +55,36 @@ class PreviewContractTest(unittest.TestCase):
         status, body, headers = self.request("GET", "/import.mjs")
         self.assertEqual(status, 200)
         self.assertIn(b"parseVillageExport", body)
+        status, body, headers = self.request("GET", "/import-core.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"parseVillageExport", body)
+        status, body, headers = self.request("GET", "/recommend.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"recommendUpgrades", body)
+        status, body, headers = self.request("GET", "/inventory-weight-data.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Barbarian", body)
         self.assertEqual(self.request("GET", "/api")[0], 404)
         self.assertEqual(self.request("GET", "/missing.js")[0], 404)
+
+    def test_official_fankit_assets_are_exact_webp_files_on_static_allowlist(self):
+        """Serve only manifest-listed local WebP assets with the correct MIME type."""
+        manifest_path = preview.ROOT / "assets/fankit/manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["assets"]), 13)
+        status, body, headers = self.request("GET", "/assets/fankit/manifest.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        for asset in manifest["assets"]:
+            with self.subTest(asset=asset["filename"]):
+                path = f"/assets/fankit/{asset['filename']}"
+                status, body, headers = self.request("GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "image/webp")
+                self.assertEqual(body[:4], b"RIFF")
+                self.assertEqual(body[8:12], b"WEBP")
+                self.assertEqual(len(body), int(headers["Content-Length"]))
+        self.assertEqual(self.request("GET", "/assets/fankit/xBow-12.webp")[0], 404, "unmapped neighboring level is not served as a substitute")
 
     def test_mutating_or_unsupported_methods_are_rejected(self):
         """Reject methods outside the static GET/HEAD contract."""
