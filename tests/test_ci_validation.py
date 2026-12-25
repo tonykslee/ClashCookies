@@ -1445,6 +1445,8 @@ LIFECYCLE_SCENARIOS = {
         FIXTURE_STARTUP_PREFIX + "test_retry_exhaustion_stops_after_two_start_attempts": "artifact_migration_incumbent",
         FIXTURE_STARTUP_PREFIX + "test_foreign_partial_container_is_never_removed_or_retried": "artifact_migration_incumbent",
         FIXTURE_STARTUP_PREFIX + "test_fixture_safety_assertion_failure_is_not_retried": "artifact_migration_incumbent",
+        FIXTURE_STARTUP_PREFIX + "test_timeout_recovers_already_running_fixture_using_verified_full_id": "artifact_migration_incumbent",
+        FIXTURE_STARTUP_PREFIX + "test_inspect_full_id_must_match_listed_container_prefix": "artifact_migration_incumbent",
         FIXTURE_STARTUP_PREFIX + "test_docker_readiness_reports_bounded_runner_resources": "artifact_migration_incumbent",
         FIXTURE_STARTUP_PREFIX + "test_docker_readiness_failure_does_not_expose_raw_stderr": "artifact_migration_incumbent",
         LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback": "artifact_migration_incumbent",

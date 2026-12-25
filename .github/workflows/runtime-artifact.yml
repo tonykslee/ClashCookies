@@ -1124,6 +1124,8 @@ jobs:
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_retry_exhaustion_stops_after_two_start_attempts \
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_foreign_partial_container_is_never_removed_or_retried \
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_fixture_safety_assertion_failure_is_not_retried \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_timeout_recovers_already_running_fixture_using_verified_full_id \
+                tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_inspect_full_id_must_match_listed_container_prefix \
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_docker_readiness_reports_bounded_runner_resources \
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_docker_readiness_failure_does_not_expose_raw_stderr -v
               python -m unittest \
