@@ -569,6 +569,46 @@ describe("interactionCreate /link list refresh button routing", () => {
   }, 30000);
 });
 
+describe("interactionCreate /link status page button routing", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("routes status pagination through the button dispatcher", async () => {
+    const LinkModule = await import("../src/commands/Link");
+    const statusPageSpy = vi
+      .spyOn(LinkModule, "handleLinkStatusPageButton")
+      .mockResolvedValue(undefined);
+    const { handler } = await loadInteractionHandler(vi.fn().mockResolvedValue(undefined));
+    const interaction = {
+      customId: "link-status-page:guild-1:111111111111111111:1",
+      isAutocomplete: () => false,
+      isButton: () => true,
+      isStringSelectMenu: () => false,
+      isUserSelectMenu: () => false,
+      isModalSubmit: () => false,
+      isChatInputCommand: () => false,
+      user: { id: "111111111111111111" },
+      guildId: "guild-1",
+      deferred: false,
+      replied: false,
+      reply: vi.fn().mockResolvedValue(undefined),
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
+      followUp: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await handler(interaction as any);
+
+    expect(statusPageSpy).toHaveBeenCalledWith(interaction);
+  }, 30000);
+});
+
 describe("interactionCreate /link list columns select menu routing", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
