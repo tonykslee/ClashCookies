@@ -77,6 +77,13 @@ describe("command coverage", () => {
     expect(docsCommandNames()).toContain("potion");
   });
 
+  it("covers /weight-lab-link registration, permission, private help and command reference", () => {
+    expect(Commands.some((command) => command.name === "weight-lab-link")).toBe(true);
+    expect(hasPermissionTargetForCommand("weight-lab-link")).toBe(true);
+    expect(helpEmbedText("weight-lab-link")).toContain("one-time nonce in a private reply");
+    expect(docsCommandNames()).toContain("weight-lab-link");
+  });
+
   it("keeps every registered root command description within Discord's slash-command limit", () => {
     const invalid = Commands
       .map((command) => ({ name: command.name, description: command.description ?? "" }))

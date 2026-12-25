@@ -106,6 +106,14 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  "weight-lab-link": {
+    summary: "Privately issue a one-time Weight Lab reward-link challenge when the RD pilot gate is enabled.",
+    details: [
+      "Use `/weight-lab-link` to get a short-lived one-time nonce in a private reply. Enter it only in the trusted Weight Lab reward-link flow; it identifies your Discord Dusk account but does not itself link a player or award Duskits.",
+      "The command is unavailable unless the active production runtime, Rising Dawn earning program, separate Weight Lab reward gate, private adapter secret and player-reference secret are all configured. It is disabled by default and does not change research consent.",
+    ],
+    examples: ["/weight-lab-link"],
+  },
   "release-notes": {
     summary: "Platform-owner-only private release draft and delivery recovery controls.",
     details: [

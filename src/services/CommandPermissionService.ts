@@ -38,6 +38,7 @@ export function formatPermissionTargetLabel(target: string): string {
 export const FWA_LEADER_ROLE_SETTING_KEY = "fwa_leader_role";
 
 export const COMMAND_PERMISSION_TARGETS = [
+  "weight-lab-link",
   "release-notes",
   "announce:local-time",
   "announce:template",

@@ -44,6 +44,12 @@ export type DuskEarningCap = {
   since?: Date;
 };
 
+/** Transaction-local companion work for reward sources with a second, cross-wallet cap. */
+export type DuskEarningTransactionHook = {
+  beforeApply?: (tx: Prisma.TransactionClient, wallet: { walletId: string; identityId: string }) => Promise<void>;
+  afterApply?: (tx: Prisma.TransactionClient, entry: DuskLedgerEntry, wallet: { walletId: string; identityId: string }) => Promise<void>;
+};
+
 export type DuskSpendInput = CommonLedgerInput & {
   amount: number;
 };
@@ -445,6 +451,7 @@ type NormalizedLedgerInput = CommonLedgerInput & {
   beneficiaryIdentityId?: string | null;
   reversalOfId?: string | null;
   cap?: DuskEarningCap;
+  earningHook?: DuskEarningTransactionHook;
 };
 
 type PreparedCommonLedgerInput = CommonLedgerInput & {
@@ -452,7 +459,9 @@ type PreparedCommonLedgerInput = CommonLedgerInput & {
   actorIdentityId: string | null;
 };
 
-type PreparedLedgerInput = NormalizedLedgerInput & Pick<PreparedCommonLedgerInput, "walletId" | "actorIdentityId">;
+type PreparedLedgerInput = NormalizedLedgerInput & Pick<PreparedCommonLedgerInput, "walletId" | "actorIdentityId"> & {
+  earningWalletIdentityId?: string;
+};
 
 type DuskLedgerTransaction = Prisma.TransactionClient;
 
@@ -666,7 +675,11 @@ export class DuskLedgerService {
    * serializable transaction as the insert, so concurrent earnings cannot overshoot the limit.
    * A replay of an already recorded idempotency key returns that entry without rechecking the cap.
    */
-  async recordCappedEarning(input: DuskEarningInput, cap: DuskEarningCap): Promise<DuskLedgerMutationResult> {
+  async recordCappedEarning(
+    input: DuskEarningInput,
+    cap: DuskEarningCap,
+    earningHook?: DuskEarningTransactionHook,
+  ): Promise<DuskLedgerMutationResult> {
     const common = normalizeCommonInput(input);
     if (!cap.bucketPrefix || !common.idempotencyKey.startsWith(cap.bucketPrefix)) {
       throw new DuskLedgerValidationError("A capped earning's idempotency key must belong to its cap bucket.");
@@ -677,6 +690,7 @@ export class DuskLedgerService {
       transactionType: DuskLedgerTransactionType.EARNING,
       ...normalizeBeneficiary(input),
       cap,
+      earningHook,
     });
   }
 
@@ -1596,8 +1610,15 @@ export class DuskLedgerService {
       throw new DuskLedgerValidationError("The acting principal could not be resolved.");
     }
     const prepared: PreparedLedgerInput = { ...input, walletId: wallet.walletId, actorIdentityId };
+    const walletIdentityId = input.earningHook
+      ? await prisma.duskWallet.findUnique({ where: { walletId: wallet.walletId }, select: { identityId: true } })
+      : null;
+    if (input.earningHook && !walletIdentityId) throw new DuskLedgerValidationError("The earning wallet identity could not be resolved.");
     try {
-      return await this.runSerializable((tx) => this.appendInTransaction(tx, prepared));
+      return await this.runSerializable((tx) => this.appendInTransaction(tx, {
+        ...prepared,
+        ...(walletIdentityId ? { earningWalletIdentityId: walletIdentityId.identityId } : {}),
+      }));
     } catch (error) {
       if (!isPrismaErrorCode(error, "P2002")) throw error;
       const existing = await prisma.duskLedgerEntry.findUnique({
@@ -1701,6 +1722,10 @@ export class DuskLedgerService {
       }
     }
 
+    const earningWallet = { walletId: input.walletId, identityId: input.earningWalletIdentityId ?? "" };
+    if (input.earningHook && !earningWallet.identityId) throw new DuskLedgerValidationError("The earning wallet identity could not be resolved.");
+    await input.earningHook?.beforeApply?.(tx, earningWallet);
+
     if (input.amount < 0) {
       // Held Duskits are never spendable. The reservedBalance match makes a concurrent new hold
       // miss rather than overdraw; the database CHECK is the final guard.
@@ -1752,6 +1777,7 @@ export class DuskLedgerService {
         },
       });
     }
+    await input.earningHook?.afterApply?.(tx, entry, earningWallet);
     return this.buildMutationResult(tx, entry, false);
   }
 
