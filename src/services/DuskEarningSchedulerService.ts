@@ -1,6 +1,6 @@
 import { runtimeLifecycle } from "./RuntimeLifecycle";
-import { resolveDuskEarningPrograms } from "./DuskEarningPolicy";
 import { isDuskEarningRuntime, runDuskEarnings } from "./DuskEarningService";
+import { listEffectiveDuskEarningPrograms } from "./DuskEarningPolicy";
 
 export const DUSK_EARNING_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -10,7 +10,7 @@ async function runOnce(env: NodeJS.ProcessEnv): Promise<void> {
   if (running) return;
   running = true;
   try {
-    for (const program of resolveDuskEarningPrograms(env)) {
+    for (const program of await listEffectiveDuskEarningPrograms(env)) {
       try {
         const run = await runDuskEarnings({ guildId: program.guildId, env });
         console.info(
@@ -30,7 +30,7 @@ async function runOnce(env: NodeJS.ProcessEnv): Promise<void> {
 
 /** Purpose: hourly crediting, started only when this runtime is production-active and a guild opted in. */
 export function startDuskEarningScheduler(env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!isDuskEarningRuntime(env) || resolveDuskEarningPrograms(env).length === 0) return false;
+  if (!isDuskEarningRuntime(env)) return false;
   runtimeLifecycle.setInterval(() => void runOnce(env), DUSK_EARNING_INTERVAL_MS);
   void runOnce(env);
   return true;

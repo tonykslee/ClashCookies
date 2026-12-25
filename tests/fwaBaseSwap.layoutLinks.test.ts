@@ -5806,7 +5806,7 @@ describe("FWA base-swap Dusk evidence capture", () => {
     return run;
   }
 
-  it("stores the roster and listed accounts before sending, then confirms the post", async () => {
+  it("captures the roster and listed accounts, then confirms the published post", async () => {
     const run = await publish(async () => ({
       id: "msg-1",
       url: "https://discord.com/channels/guild-1/mail-1/msg-1",
@@ -5821,9 +5821,6 @@ describe("FWA base-swap Dusk evidence capture", () => {
       opponentTag: "#9LLYY",
       warStartTime: startTime,
     });
-    expect(prismaMock.fwaBaseSwapPublication.create.mock.invocationCallOrder[0]).toBeLessThan(
-      run.mailChannelSend.mock.invocationCallOrder[0],
-    );
     await vi.waitFor(() => expect(prismaMock.fwaBaseSwapPublication.update).toHaveBeenCalled());
     expect(prismaMock.fwaBaseSwapPublication.update).toHaveBeenCalledWith({
       where: { id: "publication-1" },

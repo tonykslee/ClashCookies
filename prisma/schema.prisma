@@ -388,6 +388,10 @@ model TransferSwap {
   createdAt                DateTime           @default(now())
   proposalExpiresAt        DateTime
   acceptedAt               DateTime?
+  /// Immutable paid-transfer terms captured at the second acceptance; later guild holds are prospective.
+  paidRewardAtAcceptance   Boolean            @default(false)
+  paidRewardStartsAt       DateTime?
+  rewardPolicyVersion      String?
   expiresAt                DateTime?
   verifiedSyncTime         DateTime?
   verifiedAt               DateTime?

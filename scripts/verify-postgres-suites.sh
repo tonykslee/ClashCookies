@@ -76,6 +76,7 @@ suites=(
   "tests/duskPilot.postgres.test.ts|DUSK_PILOT_PG_TEST_URL|dusk_pilot_test"
   "tests/duskMarket.postgres.test.ts|DUSK_MARKET_PG_TEST_URL|dusk_market_test"
   "tests/duskMarketControl.postgres.test.ts|DUSK_MARKET_CONTROL_PG_TEST_URL|dusk_market_control_test"
+  "tests/duskGuildEconomySetup.postgres.test.ts|DUSK_GUILD_ECONOMY_PG_TEST_URL|dusk_guild_economy_setup_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/warIdAllocation.postgres.test.ts|WAR_ID_PG_TEST_URL|war_id_test"

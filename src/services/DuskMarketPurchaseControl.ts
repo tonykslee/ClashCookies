@@ -6,6 +6,7 @@ import type { Prisma } from "@prisma/client";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 export type DuskMarketPurchaseMode = "open" | "held";
 export type DuskMarketPurchaseControl = "uncontrolled" | "closed" | DuskMarketPurchaseMode | "unavailable";
@@ -47,10 +48,13 @@ export async function getDuskMarketPurchaseControl(
   db: ControlReader = prisma,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskMarketPurchaseControl> {
-  if (!isDuskMarketRuntimeControlled(guildId, env)) return "uncontrolled";
+  const envControlled = isDuskMarketRuntimeControlled(guildId, env);
+  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId);
+  if (authority?.source === "unavailable") return "unavailable";
+  if (!envControlled && authority?.source !== "database") return "uncontrolled";
   try {
     const row = await db.botSetting.findUnique({ where: { key: keyOf(guildId) } });
-    return row ? parse(row.value).mode : "closed";
+    return row ? parse(row.value).mode : envControlled ? "closed" : "uncontrolled";
   } catch (error) {
     dozzleLog.error(`[dusk-market-control] event=read_failed guild=${guildId} error=${formatError(error)}`);
     return "unavailable";
@@ -72,12 +76,15 @@ export async function assertDuskMarketPurchaseOpenForReservation(
   guildId: string,
   tx: Prisma.TransactionClient,
   env: NodeJS.ProcessEnv = process.env,
+  databaseConfigured = false,
 ): Promise<void> {
-  if (!isDuskMarketRuntimeControlled(guildId, env)) return;
+  const envControlled = isDuskMarketRuntimeControlled(guildId, env);
+  if (!envControlled && !databaseConfigured) return;
   try {
     const rows = await tx.$queryRaw<Array<{ value: string }>>`
       SELECT "value" FROM "BotSetting" WHERE "key" = ${keyOf(guildId)} FOR SHARE
     `;
+    if (rows.length === 0 && databaseConfigured && !envControlled) return;
     if (rows.length !== 1 || parse(rows[0]!.value).mode !== "open") throw new DuskMarketPurchaseClosedError();
   } catch (error) {
     if (error instanceof DuskMarketPurchaseClosedError) throw error;
@@ -94,7 +101,11 @@ export async function setDuskMarketPurchaseControl(
   db: ControlWriter = prisma,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  if (!isDuskMarketRuntimeControlled(guildId, env)) throw new Error("guild is not allowlisted for runtime purchase control");
+  const envControlled = isDuskMarketRuntimeControlled(guildId, env);
+  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId);
+  if (authority?.source === "unavailable" || (!envControlled && authority?.source !== "database")) {
+    throw new Error("guild is not available for runtime purchase control");
+  }
   const actor = change.actor.trim();
   const reason = change.reason.trim();
   if (!actor || !reason) throw new Error("an actor and reason are required");

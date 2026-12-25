@@ -1,13 +1,21 @@
 import {
+  ApplicationCommandOptionType,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
   ChatInputCommandInteraction,
   Client,
   EmbedBuilder,
+  ModalBuilder,
   MessageComponentInteraction,
+  PermissionFlagsBits,
+  RoleSelectMenuBuilder,
+  StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } from "discord.js";
 import { DuskLedgerEntry, DuskLedgerTransactionType } from "@prisma/client";
+import { prisma } from "../prisma";
 import { randomUUID } from "node:crypto";
 import { logDozzle } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
@@ -29,16 +37,23 @@ import {
   DUSK_MARKET_ITEM,
   DuskMarketPreview,
   duskMarketService,
-  isDuskMarketPurchasingEnabled,
-  resolveDuskMarketRoleId,
+  canStartDuskMarketPurchase,
+  getDuskMarketGuildConfig,
+  isDuskMarketActiveRuntime,
 } from "../services/DuskMarketService";
 import { getDuskMarketPurchaseControl, isDuskMarketPurchaseOpen } from "../services/DuskMarketPurchaseControl";
-import { readTransferScope, transferHubService } from "../services/TransferHubService";
+import { readEffectiveTransferScope, transferHubService } from "../services/TransferHubService";
 import { transferSwapService, type TransferSwapRefusal } from "../services/TransferSwapService";
 import { readTransferHold } from "../services/TransferHold";
-import { isTransferAcceptEnabled } from "../services/TransferSwapState";
+import { isTransferAcceptEnabledEffective } from "../services/TransferSwapState";
+import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeControl";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
+import {
+  DuskGuildEconomyStaleRevisionError,
+  getDuskGuildEconomyAuthority,
+  updateDuskGuildEconomySettings,
+} from "../services/DuskGuildEconomySettings";
 
 const RECENT_ENTRY_LIMIT = 5;
 const HISTORY_PAGE_SIZE = 8;
@@ -142,7 +157,7 @@ function purchaseText(state: MarketPurchaseState): string {
     case "pending":
       return "Delivery is not confirmed yet. Your Duskits are held, not spent.";
     case "confirm":
-      return `Confirm to buy for ${DUSK_MARKET_ITEM.priceDuskits} Duskits. Duskits are spent only after the role is verified. No voluntary refunds.`;
+      return "Duskits are spent only after the role is verified. No voluntary refunds.";
     case "buy":
       return "Open.";
     case "none":
@@ -175,14 +190,15 @@ function isDuskMarketEnabled(guildId: string): boolean {
     .some((allowedGuildId) => allowedGuildId.trim() === guildId);
 }
 
-function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuilder<ButtonBuilder> {
+async function buildWalletRow(customIdPrefix: string, guildId: string): Promise<ActionRowBuilder<ButtonBuilder>> {
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${customIdPrefix}:history`)
       .setLabel("View History")
       .setStyle(ButtonStyle.Primary),
   );
-  if (isDuskMarketEnabled(guildId)) {
+  const market = await getDuskMarketGuildConfig(guildId);
+  if (market.itemEnabled || (market.source === "legacy" && isDuskMarketEnabled(guildId))) {
     row.addComponents(
       new ButtonBuilder()
         .setCustomId(`${customIdPrefix}:market`)
@@ -190,7 +206,7 @@ function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuild
         .setStyle(ButtonStyle.Secondary),
     );
   }
-  if (readTransferScope(guildId)) {
+  if (await readEffectiveTransferScope(guildId)) {
     row.addComponents(
       new ButtonBuilder()
         .setCustomId(`${customIdPrefix}:transfers`)
@@ -201,20 +217,20 @@ function buildWalletRow(customIdPrefix: string, guildId: string): ActionRowBuild
   return row;
 }
 
-const PURCHASE_BUTTONS: Partial<Record<MarketPurchaseState, { action: string; label: string }>> = {
-  buy: { action: "buy", label: `Buy for ${DUSK_MARKET_ITEM.priceDuskits} Duskits` },
-  confirm: { action: "confirm", label: "Confirm purchase" },
-  pending: { action: "confirm", label: "Check delivery" },
-};
-
-function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState): ActionRowBuilder<ButtonBuilder> {
+function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, priceDuskits: number = DUSK_MARKET_ITEM.priceDuskits): ActionRowBuilder<ButtonBuilder> {
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${customIdPrefix}:wallet`)
       .setLabel("Wallet")
       .setStyle(ButtonStyle.Primary),
   );
-  const purchase = PURCHASE_BUTTONS[state];
+  const purchase = state === "buy"
+    ? { action: "buy", label: `Buy for ${priceDuskits} Duskits` }
+    : state === "confirm"
+      ? { action: "confirm", label: "Confirm purchase" }
+      : state === "pending"
+        ? { action: "confirm", label: "Check delivery" }
+        : undefined;
   if (purchase) {
     row.addComponents(
       new ButtonBuilder()
@@ -292,7 +308,7 @@ async function handleTransferComponent(
   guildId: string,
   discordUserId: string,
 ): Promise<void> {
-  if (component.guildId !== guildId || !readTransferScope(guildId)) {
+  if (component.guildId !== guildId || !(await readEffectiveTransferScope(guildId))) {
     await component.reply({ content: "Clan transfers are not enabled here.", ephemeral: true });
     return;
   }
@@ -308,7 +324,7 @@ async function handleTransferComponent(
       notice = await applySwapChoice(component, guildId, discordUserId, action, component.values[0] ?? "");
     }
   }
-  const swapsOpen = isTransferAcceptEnabled(guildId);
+  const swapsOpen = await isTransferAcceptEnabledEffective(guildId);
   const view =
     action === "xfer-offers"
       ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId), swapsOpen)
@@ -331,14 +347,16 @@ async function resolvePurchaseState(
   preview: DuskMarketPreview,
   scope: { guildId: string; discordUserId: string },
 ): Promise<MarketPurchaseState> {
-  if (!isDuskMarketPurchasingEnabled(scope.guildId)) return "closed";
+  if (!isDuskMarketActiveRuntime()) return "closed";
   const open = await duskEntitlementService.findOpen(scope);
   if (open) return open.state === "ACTIVE" ? "active" : "pending";
+  const guildConfig = await canStartDuskMarketPurchase(scope.guildId);
+  if (guildConfig.source === "unavailable" || !guildConfig.enabled) return "closed";
   const purchaseControl = await getDuskMarketPurchaseControl(scope.guildId);
   if (purchaseControl === "closed" || purchaseControl === "held" || purchaseControl === "unavailable") return "held";
-  return resolveDuskMarketRoleId(scope.guildId) &&
+  return guildConfig.roleId &&
     preview.eligibility.status === "eligible" &&
-    preview.balance.available >= preview.item.priceDuskits
+    preview.balance.available >= guildConfig.item.priceDuskits
     ? "buy"
     : "none";
 }
@@ -403,6 +421,260 @@ function buildHistoryState(page: DuskLedgerEntryPage, before: DuskLedgerEntryCur
   return { page, before };
 }
 
+type GuildSetupState = { config: import("../services/DuskGuildEconomySettings").DuskGuildEconomyConfig; revision: number };
+
+function buildDuskSetupView(input: {
+  state: GuildSetupState;
+  customId: string;
+  trackedClanOptions: Array<{ tag: string; name: string }>;
+  marketHold: string;
+  transferHold: Awaited<ReturnType<typeof readTransferHold>>;
+  transferConfirmationPending: boolean;
+  earningRuntimeReady: boolean;
+  marketRuntimeReady: boolean;
+  marketRoleStatus: string;
+}): { embeds: EmbedBuilder[]; components: ActionRowBuilder<any>[] } {
+  const { config } = input.state;
+  const componentId = (action: string) => `${input.customId}:rev:${config.revision}:${action}`;
+  const embed = new EmbedBuilder()
+    .setTitle("Dusk economy setup")
+    .setDescription(`Guild-only settings · revision ${config.revision} · changes are audited. Platform safety holds remain in force.`)
+    .addFields(
+      { name: "Earning", value: `${config.earning.enabled ? input.earningRuntimeReady ? "On" : "On · runtime blocked" : "Off"}${config.earning.effectiveStartsAt ? ` · from <t:${Math.floor(Date.parse(config.earning.effectiveStartsAt) / 1000)}:f>` : ""}`, inline: true },
+      { name: "Proactive +8", value: `${config.proactiveSwap.enabled ? input.earningRuntimeReady ? "On" : "On · runtime blocked" : "Off"}${config.proactiveSwap.effectiveStartsAt ? ` · from <t:${Math.floor(Date.parse(config.proactiveSwap.effectiveStartsAt) / 1000)}:f>` : ""}`, inline: true },
+      { name: "Transfer Hub", value: `${config.transfer.mode} · selected: ${config.transfer.clanTags.join(", ") || "none"} · paid ${config.transfer.paidEnabled ? `on from <t:${Math.floor(Date.parse(config.transfer.paidEffectiveStartsAt!) / 1000)}:f>` : "off"}\nOperator holds: offers ${input.transferHold.offers ? "held" : "clear"}, acceptance ${input.transferHold.acceptance ? "held" : "clear"}, payout ${input.transferHold.payout ? "held" : "clear"}`, inline: false },
+      { name: "Market · personal +1", value: `${config.market.mode} · item ${config.market.personalPlusOne.enabled ? "enabled" : "disabled"} · ${config.market.personalPlusOne.priceDuskits} Duskits · role ${config.market.personalPlusOne.roleId ? `<@&${config.market.personalPlusOne.roleId}>` : "not set"}\nPlatform purchase gate: ${input.marketHold}`, inline: false },
+      { name: "Market prerequisites", value: `Runtime: ${input.marketRuntimeReady ? "active production" : "blocked outside active production"} · award role: ${input.marketRoleStatus}. Opening the item confirms giveaway counting and delivery are ready; Dusk still checks eligibility and verifies the role before settling funds.` },
+    );
+
+  const rows: ActionRowBuilder<any>[] = [];
+  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(componentId("earning")).setLabel(config.earning.enabled ? "Hold earning" : "Enable earning").setStyle(config.earning.enabled ? ButtonStyle.Secondary : ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(componentId("proactive")).setLabel(config.proactiveSwap.enabled ? "Hold +8" : "Enable +8").setStyle(config.proactiveSwap.enabled ? ButtonStyle.Secondary : ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(componentId("transfer-clans")).setLabel("Choose transfer clans").setStyle(ButtonStyle.Secondary).setDisabled(input.trackedClanOptions.length < 2),
+  ));
+  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(componentId(config.transfer.mode === "on" ? "transfer-open" : input.transferConfirmationPending ? "transfer-confirm" : "transfer-open")).setLabel(config.transfer.mode === "on" ? "Hold transfers" : input.transferConfirmationPending ? "Confirm transfers" : "Preview transfer pair").setStyle(config.transfer.mode === "on" ? ButtonStyle.Secondary : ButtonStyle.Success).setDisabled(config.transfer.clanTags.length < 2),
+    new ButtonBuilder().setCustomId(componentId("transfer-paid")).setLabel(config.transfer.paidEnabled ? "Hold paid transfers" : "Allow paid transfers").setStyle(config.transfer.paidEnabled ? ButtonStyle.Secondary : ButtonStyle.Success).setDisabled(config.transfer.mode !== "on"),
+    new ButtonBuilder().setCustomId(componentId("market-role")).setLabel("Choose +1 award role").setStyle(ButtonStyle.Secondary),
+  ));
+  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(componentId("market-price")).setLabel("Set +1 price").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(componentId("market-open")).setLabel(config.market.mode === "open" ? "Hold Market" : "Open Market").setStyle(config.market.mode === "open" ? ButtonStyle.Secondary : ButtonStyle.Success),
+  ));
+  if (input.trackedClanOptions.length >= 2) {
+    const menu = new StringSelectMenuBuilder()
+      .setCustomId(componentId("clans"))
+      .setPlaceholder("Select 2 to 12 guild-tracked clans")
+      .setMinValues(2)
+      .setMaxValues(Math.min(12, input.trackedClanOptions.length))
+      .addOptions(input.trackedClanOptions.slice(0, 25).map(({ tag, name }) => ({ label: name.slice(0, 100), value: tag, description: tag, default: config.transfer.clanTags.includes(tag) })));
+    rows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu));
+  }
+  rows.push(new ActionRowBuilder<RoleSelectMenuBuilder>().addComponents(
+    new RoleSelectMenuBuilder().setCustomId(componentId("role")).setPlaceholder("Select a guild-local +1 award role").setMinValues(1).setMaxValues(1),
+  ));
+  return { embeds: [embed], components: rows };
+}
+
+async function freshlyVerifiedAdministrator(interaction: { guild: any; user: { id: string } }): Promise<boolean> {
+  if (!interaction.guild) return false;
+  const member = await interaction.guild.members.fetch({ user: interaction.user.id, force: true }).catch(() => null);
+  return Boolean(member?.permissions.has(PermissionFlagsBits.Administrator));
+}
+
+async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Promise<void> {
+  if (!interaction.guildId || !interaction.guild || !(await freshlyVerifiedAdministrator(interaction))) {
+    await interaction.reply({ content: "A freshly verified Discord Administrator in this guild is required.", ephemeral: true, allowedMentions: { parse: [] } });
+    return;
+  }
+  const guild = interaction.guild;
+  await interaction.deferReply({ ephemeral: true });
+  const guildId = interaction.guildId;
+  const prefix = `dusk-setup:${interaction.id}`;
+  const tracked = await prisma.trackedClanGuildConfig.findMany({
+    where: { guildId },
+    select: { clanTag: true, clan: { select: { name: true } } },
+    take: 25,
+    orderBy: { clanTag: "asc" },
+  });
+  const trackedClanOptions = tracked.map((row) => ({ tag: row.clanTag, name: row.clan.name ?? row.clanTag }));
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") {
+    await interaction.editReply({ content: "Guild economy settings are unavailable. No setting was changed.", embeds: [], components: [] });
+    return;
+  }
+  if (authority.source === "legacy") {
+    await interaction.editReply({ content: "Durable guild settings are not enabled yet. An operator must complete the reviewed one-time compatibility import before this panel can change economy settings.", embeds: [], components: [] });
+    return;
+  }
+  let state: GuildSetupState = {
+    config: authority.config,
+    revision: authority.config.revision,
+  };
+  let pendingTransferConfirmation: { revision: number; expiresAt: number } | null = null;
+  const render = async () => {
+    const marketControl = await getDuskMarketPurchaseControl(guildId);
+    const roleId = state.config.market.personalPlusOne.roleId;
+    const roleProblem = roleId ? await createDiscordRoleGateway(guild).grantProblem(roleId) : "not set";
+    const earningRuntimeReady = (await readDuskEarningControlStatus(guildId)).enabled;
+    const view = buildDuskSetupView({
+      state,
+      customId: prefix,
+      trackedClanOptions,
+      marketHold: marketControl,
+      transferHold: await readTransferHold(),
+      transferConfirmationPending: Boolean(pendingTransferConfirmation && pendingTransferConfirmation.revision === state.revision && pendingTransferConfirmation.expiresAt > Date.now()),
+      earningRuntimeReady,
+      marketRuntimeReady: isDuskMarketActiveRuntime(),
+      marketRoleStatus: roleProblem ?? "ready",
+    });
+    await interaction.editReply({ ...view, allowedMentions: { parse: [] } });
+  };
+  await render();
+  const message = await interaction.fetchReply();
+  if (!("createMessageComponentCollector" in message)) return;
+  const collector = message.createMessageComponentCollector({
+    time: HISTORY_TIMEOUT_MS,
+    filter: (component: MessageComponentInteraction) => component.customId.startsWith(`${prefix}:`),
+  });
+  collector.on("collect", async (component: MessageComponentInteraction) => {
+    try {
+      if (component.guildId !== guildId || component.user.id !== interaction.user.id || !(await freshlyVerifiedAdministrator(component))) {
+        await component.reply({ content: "Only the verified administrator who opened this private panel may change these settings.", ephemeral: true });
+        return;
+      }
+      const parsedAction = component.customId.slice(prefix.length + 1).match(/^rev:(\d+):([a-z-]+)$/);
+      if (!parsedAction) {
+        await component.reply({ content: "This setup control is invalid. Reopen the panel and try again.", ephemeral: true });
+        return;
+      }
+      const componentRevision = Number(parsedAction[1]);
+      const action = parsedAction[2]!;
+      if (componentRevision !== state.revision) {
+        await component.reply({ content: "Settings changed since this control was shown. Reopen the panel before making another change.", ephemeral: true });
+        return;
+      }
+      const save = async (patch: import("../services/DuskGuildEconomySettings").DuskGuildEconomyPatch, reason: string, expectedRevision = state.revision) => {
+        state.config = await updateDuskGuildEconomySettings({ guildId, expectedRevision, actor: component.user.id, reason, patch });
+        state.revision = state.config.revision;
+        pendingTransferConfirmation = null;
+      };
+      if (action === "market-price" && component.isButton()) {
+        const modalRevision = state.revision;
+        const modal = new ModalBuilder().setCustomId(`${prefix}:price:${modalRevision}`).setTitle("Set personal +1 price");
+        const price = new TextInputBuilder().setCustomId("price").setLabel("Positive whole number of Duskits (max 1000000)").setStyle(TextInputStyle.Short).setValue(String(state.config.market.personalPlusOne.priceDuskits)).setRequired(true).setMaxLength(7);
+        modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(price));
+        await component.showModal(modal);
+        const submitted = await component.awaitModalSubmit({ time: 120_000, filter: (modalInteraction) => modalInteraction.customId === `${prefix}:price:${modalRevision}` && modalInteraction.user.id === interaction.user.id }).catch(() => null);
+        if (!submitted) return;
+        if (submitted.guildId !== guildId || !(await freshlyVerifiedAdministrator(submitted))) {
+          await submitted.reply({ content: "Administrator permission could not be verified. No setting was changed.", ephemeral: true });
+          return;
+        }
+        const parsedPrice = Number(submitted.fields.getTextInputValue("price").trim());
+        if (!Number.isSafeInteger(parsedPrice) || parsedPrice < 1 || parsedPrice > 1_000_000) {
+          await submitted.reply({ content: "Enter a whole number from 1 to 1000000. No setting was changed.", ephemeral: true });
+          return;
+        }
+        try {
+          await save({ market: { personalPlusOne: { priceDuskits: parsedPrice } } }, "Guild administrator confirmed the personal +1 price", modalRevision);
+          await submitted.reply({ content: "Price saved. Existing reservations retain their original price.", ephemeral: true });
+          await render();
+        } catch (error) {
+          await submitted.reply({ content: error instanceof DuskGuildEconomyStaleRevisionError ? "Settings changed while this form was open. Refresh the panel and try again." : "Price could not be saved. No setting was changed.", ephemeral: true });
+        }
+        return;
+      }
+      await component.deferUpdate();
+      if (action === "earning") {
+        const enabled = !state.config.earning.enabled;
+        await save({ earning: { enabled, ...(enabled ? { effectiveStartsAt: new Date().toISOString() } : {}) } }, enabled ? "Guild administrator enabled earning" : "Guild administrator held earning");
+      } else if (action === "proactive") {
+        const enabled = !state.config.proactiveSwap.enabled;
+        await save({ proactiveSwap: { enabled, ...(enabled ? { effectiveStartsAt: new Date().toISOString() } : {}) } }, enabled ? "Guild administrator enabled proactive swap earning" : "Guild administrator held proactive swap earning");
+      } else if (action === "market-role" && component.isButton()) {
+        await component.followUp({ content: "Choose the guild-local +1 award role from the role selector at the bottom of this panel.", ephemeral: true });
+        return;
+      } else if (action === "role" && component.isRoleSelectMenu()) {
+        const roleId = component.values[0];
+        const problem = await createDiscordRoleGateway(guild).grantProblem(roleId);
+        if (problem) {
+          await component.followUp({ content: problem, ephemeral: true });
+          return;
+        }
+        await save({ market: { personalPlusOne: { roleId } } }, "Guild administrator selected the personal +1 award role");
+      } else if (action === "clans" && component.isStringSelectMenu()) {
+        const currentTracked = await prisma.trackedClanGuildConfig.findMany({
+          where: { guildId },
+          select: { clanTag: true },
+        });
+        const allowed = new Set(currentTracked.map((row) => row.clanTag));
+        if (component.values.some((tag) => !allowed.has(tag)) || component.values.length < 2 || component.values.length > 12) {
+          await component.followUp({ content: "Select 2 to 12 clans tracked in this guild. No setting was changed.", ephemeral: true });
+          return;
+        }
+        await save({ transfer: { clanTags: component.values, mode: "preview", paidEnabled: false, effectiveStartsAt: new Date().toISOString() } }, "Guild administrator selected transfer clans for preview");
+      } else if (action === "transfer-open") {
+        if (state.config.transfer.mode === "on") {
+          await save({ transfer: { mode: "off", paidEnabled: false } }, "Guild administrator held Transfer Hub");
+        } else {
+          const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
+          if (survey.status !== "ok" || survey.pairs.length === 0) {
+            await component.followUp({ content: survey.status === "reference_unavailable" ? "The approved composition reference is unavailable; Transfer Hub remains closed." : "No qualifying pair is ready in the selected clans; Transfer Hub remains closed.", ephemeral: true });
+            return;
+          }
+          const holds = await readTransferHold();
+          if (holds.offers || holds.acceptance) {
+            await component.followUp({ content: "A platform transfer hold is active. Transfer Hub remains closed.", ephemeral: true });
+            return;
+          }
+          pendingTransferConfirmation = { revision: state.revision, expiresAt: Date.now() + 120_000 };
+          const sample = survey.pairs[0]!.moves.map((move) => `${move.playerTag}: ${move.fromClanTag} → ${move.toClanTag}`).join("\n");
+          const capture = survey.sourceSyncedAt ? `<t:${Math.floor(survey.sourceSyncedAt.getTime() / 1000)}:R>` : "unknown / not available";
+          const reference = survey.referenceLastSuccessAt ? `<t:${Math.floor(Date.parse(survey.referenceLastSuccessAt) / 1000)}:R>` : "unknown / not available";
+          await component.followUp({ content: `Fresh transfer preview (${survey.pairs.length} qualifying pair(s)).\nRoster capture: ${capture} · approved reference: ${reference}\nSample pair:\n${sample}\nClick **Confirm transfers** within two minutes to enable new admissions. The pair and platform holds will be checked again.`, ephemeral: true, allowedMentions: { parse: [] } });
+        }
+      } else if (action === "transfer-confirm") {
+        if (!pendingTransferConfirmation || pendingTransferConfirmation.revision !== state.revision || pendingTransferConfirmation.expiresAt <= Date.now()) {
+          pendingTransferConfirmation = null;
+          await component.followUp({ content: "The transfer preview expired or settings changed. Preview the pair again before opening Transfer Hub.", ephemeral: true });
+          return;
+        }
+        const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
+        const holds = await readTransferHold();
+        if (survey.status !== "ok" || survey.pairs.length === 0 || holds.offers || holds.acceptance) {
+          pendingTransferConfirmation = null;
+          await component.followUp({ content: survey.status !== "ok" ? "The approved composition reference is unavailable; Transfer Hub remains closed." : survey.pairs.length === 0 ? "No qualifying pair is ready now; Transfer Hub remains closed." : "A platform transfer hold is active. Transfer Hub remains closed.", ephemeral: true });
+          return;
+        }
+        await save({ transfer: { mode: "on", effectiveStartsAt: new Date().toISOString() } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
+      } else if (action === "transfer-paid") {
+        await save({ transfer: { paidEnabled: !state.config.transfer.paidEnabled } }, state.config.transfer.paidEnabled ? "Guild administrator held paid transfers" : "Guild administrator enabled paid transfers");
+      } else if (action === "market-open") {
+        if (state.config.market.mode === "open") {
+          await save({ market: { mode: "held" } }, "Guild administrator held new Market purchases");
+        } else {
+          const market = await canStartDuskMarketPurchase(guildId);
+          if (market.source === "unavailable" || !market.roleId) {
+            await component.followUp({ content: "Choose and validate a guild-local award role first. Market remains closed.", ephemeral: true });
+            return;
+          }
+          await save({ market: { mode: "open", personalPlusOne: { enabled: true } } }, "Guild administrator confirmed +1 role delivery and giveaway counting are ready");
+        }
+      }
+      await render();
+    } catch (error) {
+      const messageText = error instanceof DuskGuildEconomyStaleRevisionError
+        ? "Settings changed while this panel was open. Refresh and try again."
+        : "The setting could not be saved. No change was confirmed.";
+      if (!component.replied && !component.deferred) await component.reply({ content: messageText, ephemeral: true }).catch(() => undefined);
+      else await component.followUp({ content: messageText, ephemeral: true }).catch(() => undefined);
+    }
+  });
+  collector.on("end", async () => interaction.editReply({ components: [] }).catch(() => undefined));
+}
+
 async function replyToUnauthorizedButton(button: MessageComponentInteraction): Promise<void> {
   await button.reply({
     content: "This wallet history belongs to another user.",
@@ -413,12 +685,22 @@ async function replyToUnauthorizedButton(button: MessageComponentInteraction): P
 export const Dusk: Command = {
   name: "dusk",
   description: "View your private Duskits wallet and transaction history",
+  options: [{
+    name: "setup",
+    description: "Open this guild's private Dusk economy setup panel (Administrator only)",
+    type: ApplicationCommandOptionType.Boolean,
+    required: false,
+  }],
   suppressVisibilityOption: true,
   run: async (
     _client: Client,
     interaction: ChatInputCommandInteraction,
     _cocService: CoCService,
   ) => {
+    if (interaction.options.getBoolean?.("setup") === true) {
+      await runDuskSetupPanel(interaction);
+      return;
+    }
     const discordUserId = interaction.user.id;
     const guildId = interaction.guildId;
     if (!guildId) {
@@ -438,7 +720,7 @@ export const Dusk: Command = {
       await interaction.editReply({
         embeds: [walletEmbed],
         components: [
-          buildWalletRow(customIdPrefix, guildId),
+          await buildWalletRow(customIdPrefix, guildId),
         ],
         allowedMentions: { parse: [] },
       });
@@ -453,6 +735,7 @@ export const Dusk: Command = {
       const historyPages: Array<ReturnType<typeof buildHistoryState>> = [];
       // One ID per rendered offer, so repeated clicks on it are the same purchase.
       let purchaseRequestId = randomUUID();
+      let purchaseConfigRevision: number | null = null;
 
       collector.on("collect", async (button: MessageComponentInteraction) => {
         try {
@@ -487,23 +770,26 @@ export const Dusk: Command = {
           }
 
           if (button.customId === `${customIdPrefix}:market`) {
-            if (button.guildId !== guildId || !isDuskMarketEnabled(guildId)) {
+            const marketConfig = await getDuskMarketGuildConfig(guildId);
+            if (button.guildId !== guildId || marketConfig.source === "unavailable" || !marketConfig.itemEnabled || (marketConfig.source === "legacy" && !isDuskMarketEnabled(guildId))) {
               await button.reply({ content: "Dusk Market preview is not enabled here.", ephemeral: true });
               return;
             }
             const preview = await duskMarketService.getPreview({ guildId, discordUserId });
             const state = await resolvePurchaseState(preview, { guildId, discordUserId });
             purchaseRequestId = randomUUID();
+            purchaseConfigRevision = preview.configRevision;
             await button.update({
               embeds: [buildMarketEmbed(preview, state)],
-              components: [buildMarketRow(customIdPrefix, state)],
+              components: [buildMarketRow(customIdPrefix, state, preview.item.priceDuskits)],
               allowedMentions: { parse: [] },
             });
             return;
           }
 
           if (button.customId === `${customIdPrefix}:buy` || button.customId === `${customIdPrefix}:confirm`) {
-            if (button.guildId !== guildId || !button.guild || !isDuskMarketPurchasingEnabled(guildId)) {
+            const purchaseConfig = await canStartDuskMarketPurchase(guildId);
+            if (button.guildId !== guildId || !button.guild || purchaseConfig.source === "unavailable" || !purchaseConfig.enabled) {
               await button.reply({ content: "Purchasing is not open here.", ephemeral: true });
               return;
             }
@@ -513,9 +799,10 @@ export const Dusk: Command = {
                 return;
               }
               const preview = await duskMarketService.getPreview({ guildId, discordUserId });
+              purchaseConfigRevision = preview.configRevision;
               await button.update({
                 embeds: [buildMarketEmbed(preview, "confirm")],
-                components: [buildMarketRow(customIdPrefix, "confirm")],
+                components: [buildMarketRow(customIdPrefix, "confirm", preview.item.priceDuskits)],
                 allowedMentions: { parse: [] },
               });
               return;
@@ -526,6 +813,7 @@ export const Dusk: Command = {
                 guildId,
                 discordUserId,
                 requestId: purchaseRequestId,
+                expectedConfigRevision: purchaseConfigRevision,
                 roles: createDiscordRoleGateway(button.guild),
               })
               .then(purchaseResultText)
@@ -536,7 +824,7 @@ export const Dusk: Command = {
             await button.editReply({
               content,
               embeds: [],
-              components: [buildMarketRow(customIdPrefix, "none")],
+              components: [buildMarketRow(customIdPrefix, "none", DUSK_MARKET_ITEM.priceDuskits)],
               allowedMentions: { parse: [] },
             });
             return;
@@ -549,7 +837,7 @@ export const Dusk: Command = {
               content: "",
               embeds: [await loadWalletEmbed(guildId, discordUserId)],
               components: [
-                buildWalletRow(customIdPrefix, guildId),
+                await buildWalletRow(customIdPrefix, guildId),
               ],
               allowedMentions: { parse: [] },
             });

@@ -20,9 +20,10 @@ import {
   normalizeClanTag,
   normalizePlayerTag,
 } from "./PlayerLinkService";
-import { isTransferAcceptEnabled, readTransferReservations } from "./TransferSwapState";
+import { isTransferAcceptEnabledEffective, readTransferReservations } from "./TransferSwapState";
 import { readTransferHold } from "./TransferHold";
 import { readTransferBlocks } from "./TransferControls";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 export const TRANSFER_SCOPE_ENV = "DUSK_TRANSFER_GUILD_CLANS";
 const MAX_SCOPE_CLANS = 12;
@@ -45,6 +46,25 @@ export function readTransferScope(guildId: string, raw = process.env[TRANSFER_SC
     return clans.length >= 2 && clans.length <= MAX_SCOPE_CLANS ? clans : null;
   }
   return null;
+}
+
+/** Database-backed guild selection; absent authority keeps the exact pre-migration env behavior. */
+export async function readEffectiveTransferScope(guildId: string): Promise<string[] | null> {
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return null;
+  if (authority.source === "database") {
+    if (authority.config.transfer.mode === "off") return null;
+    const configured = authority.config.transfer.clanTags;
+    if (configured.length < 2) return null;
+    const tracked = await prisma.trackedClanGuildConfig.findMany({
+      where: { guildId, clanTag: { in: configured } },
+      select: { clanTag: true },
+    }).catch(() => null);
+    if (!tracked || tracked.length !== configured.length) return null;
+    const trackedTags = new Set(tracked.map((row) => row.clanTag));
+    return configured.every((tag) => trackedTags.has(tag)) ? configured : null;
+  }
+  return readTransferScope(guildId);
 }
 
 export type TransferBlocker =
@@ -94,6 +114,8 @@ export type TransferPairSurvey = {
   status: "ok" | "reference_unavailable";
   clans: TransferClanView[];
   eligibleAccounts: number;
+  sourceSyncedAt: Date | null;
+  referenceLastSuccessAt: string | null;
   /** How many linked accounts each rule excludes; one account can count under several. */
   excluded: Record<string, number>;
   /** Up to five qualifying swaps; server membership is checked only when a swap is proposed. */
@@ -123,13 +145,13 @@ export class TransferHubService {
   ) {}
 
   async getPanel(guildId: string, discordUserId: string): Promise<TransferPanel> {
-    const scope = this.requireScope(guildId);
+    const scope = await this.requireScope(guildId);
     const evidence = await this.loadEvidence(guildId, discordUserId, scope, "own");
     return this.toPanel(discordUserId, evidence);
   }
 
   async getPreview(guildId: string, discordUserId: string): Promise<TransferPreview> {
-    const scope = this.requireScope(guildId);
+    const scope = await this.requireScope(guildId);
     const evidence = await this.loadEvidence(guildId, discordUserId, scope, "guild");
     const panel = this.toPanel(discordUserId, evidence);
     const names = Object.fromEntries(
@@ -185,6 +207,8 @@ export class TransferHubService {
       status: "ok",
       clans: this.toPanel("", evidence).clans,
       eligibleAccounts: eligible.length,
+      sourceSyncedAt: evidence.context.latestSourceSyncedAt,
+      referenceLastSuccessAt: evidence.context.referenceAvailability.lastSuccessAtIso,
       excluded,
       pairs: [],
     };
@@ -215,7 +239,7 @@ export class TransferHubService {
     playerTag: string,
     counterpartPlayerTag: string,
   ): Promise<TransferSwapEvaluation | null> {
-    const scope = this.requireScope(guildId);
+    const scope = await this.requireScope(guildId);
     const evidence = await this.loadEvidence(guildId, discordUserId, scope, "guild");
     const own = evidence.accounts.get(playerTag);
     const other = evidence.accounts.get(counterpartPlayerTag);
@@ -255,7 +279,7 @@ export class TransferHubService {
    * account, or waits until this write has committed.
    */
   async setOptedInAccounts(guildId: string, discordUserId: string, playerTags: readonly string[]): Promise<void> {
-    this.requireScope(guildId);
+    await this.requireScope(guildId);
     const requested = [...new Set(playerTags.map((tag) => normalizePlayerTag(tag)).filter(Boolean))];
     await prisma.$transaction(async (tx) => {
       const owned = requested.length
@@ -282,13 +306,13 @@ export class TransferHubService {
 
   /** Purpose: set the destinations the member accepts for every opted-in account; none selected means any. */
   async setDestinations(guildId: string, discordUserId: string, clanTags: readonly string[]): Promise<void> {
-    const scope = new Set(this.requireScope(guildId));
+    const scope = new Set(await this.requireScope(guildId));
     const destinationClanTags = [...new Set(clanTags.map((tag) => normalizeClanTag(tag)))].filter((tag) => scope.has(tag));
     await prisma.transferPreference.updateMany({ where: { guildId, discordUserId }, data: { destinationClanTags } });
   }
 
-  private requireScope(guildId: string): string[] {
-    const scope = readTransferScope(guildId);
+  private async requireScope(guildId: string): Promise<string[]> {
+    const scope = await readEffectiveTransferScope(guildId);
     if (!scope) throw new Error("transfer_hub_disabled");
     return scope;
   }
@@ -391,7 +415,7 @@ export class TransferHubService {
     ]);
     // Read only where swaps are open, so the preview alone behaves as before.
     const blocks = await readTransferBlocks(guildId);
-    const reservations = isTransferAcceptEnabled(guildId) ? await readTransferReservations(guildId, this.clock()) : null;
+    const reservations = (await isTransferAcceptEnabledEffective(guildId)) ? await readTransferReservations(guildId, this.clock()) : null;
     const enoughBoundaries = boundaries.length === RESIDENCE_BOUNDARIES;
     const stays = enoughBoundaries
       ? await prisma.syncClanMemberSnapshot.findMany({
