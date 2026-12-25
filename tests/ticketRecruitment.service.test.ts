@@ -1143,7 +1143,7 @@ describe("applicant checklist lifecycle", () => {
     opening.edit = vi.fn(async (payload: any) => {
       edits += 1;
       opening.embeds = payload.embeds.map((embed: any) => embed.toJSON?.() ?? embed);
-      await h.recruitment.savePreferences(applicant, { preferredType: edits % 2 ? "NONE" : "FWA" });
+      await h.recruitment.savePreferences(applicant, { preferredType: edits % 2 ? "NONE" : "A" });
       // Model a concurrent renderer that cleared the same marker after reading this stale render.
       h.db.tables.recruitment[0].checklistDirtyAt = null;
       return opening;
