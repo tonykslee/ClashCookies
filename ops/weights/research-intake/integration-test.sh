@@ -55,6 +55,7 @@ fi
 
 export WEIGHT_RESEARCH_TOKEN_SECRET='synthetic-integration-secret-32-bytes-minimum'
 export WEIGHT_EVIDENCE_DEDUPE_SECRET='synthetic-evidence-secret-32-bytes-minimum'
+export WEIGHT_EVIDENCE_ADMISSION_SECRET='synthetic-admission-secret-32-bytes-minimum'
 python3 - "$work/redacted.png" <<'PY'
 import sys
 from PIL import Image
@@ -74,6 +75,9 @@ docker run --name "$backend_container" --network host \
   -e WEIGHT_RESEARCH_TOMBSTONE_WITNESS=/var/lib/weight-research-control/ledger.sha256 \
   -e WEIGHT_RESEARCH_LIFECYCLE_LOCK=/var/lib/weight-research-control/lifecycle.lock \
   -e WEIGHT_EVIDENCE_DEDUPE_SECRET="$WEIGHT_EVIDENCE_DEDUPE_SECRET" \
+  -e WEIGHT_EVIDENCE_ADMISSION_ENABLED=1 \
+  -e WEIGHT_EVIDENCE_ADMISSION_SECRET="$WEIGHT_EVIDENCE_ADMISSION_SECRET" \
+  -e WEIGHT_EVIDENCE_ADMISSION_DB=/var/lib/weight-research-control/evidence-claims.sqlite3 \
   -e WEIGHT_EVIDENCE_DB=/var/lib/weight-research-private/evidence.sqlite3 \
   -e WEIGHT_EVIDENCE_OBJECTS=/var/lib/weight-research-private/objects \
   -v "$research_volume:/var/lib/weight-research" \
@@ -108,11 +112,13 @@ done
 [ "$ready" = 1 ] || { echo "Disposable Caddy did not become ready." >&2; docker logs "$container" >&2; exit 1; }
 
 WEIGHT_LAB_INTEGRATION_URL="$origin" WEIGHT_LAB_TEST_IMAGE="$work/redacted.png" WEIGHT_LAB_BACKEND_CONTAINER="$backend_container" \
+WEIGHT_LAB_BACKEND_URL="http://127.0.0.1:$backend_port" WEIGHT_EVIDENCE_ADMISSION_SECRET="$WEIGHT_EVIDENCE_ADMISSION_SECRET" \
 NODE_PATH=/opt/codex/runtimes/codex-primary-runtime/dependencies/node/node_modules \
   node --test "$intake_dir/integration-browser.test.mjs"
 
 docker run --rm -i --network none -v "$research_volume:/var/lib/weight-research:ro" \
-  -v "$evidence_volume:/var/lib/weight-research-private:ro" dusk-weight-research-intake:reviewed-candidate \
+  -v "$evidence_volume:/var/lib/weight-research-private:ro" \
+  -v "$control_volume:/var/lib/weight-research-control:ro" dusk-weight-research-intake:reviewed-candidate \
   python - <<'PY'
 import sqlite3
 with sqlite3.connect("/var/lib/weight-research/research.sqlite3") as db:
@@ -124,4 +130,8 @@ with sqlite3.connect("/var/lib/weight-research-private/evidence.sqlite3") as db:
 assert status == "WITHDRAWN", f"expected deleted evidence to be withdrawn, saw {status}"
 assert not list(__import__("pathlib").Path("/var/lib/weight-research-private/objects").glob("*")), "private screenshot bytes remain after receipt deletion"
 print("Disposable cross-store cleanup confirmed: evidence withdrawn and object removed")
+with sqlite3.connect("/var/lib/weight-research-control/evidence-claims.sqlite3") as db:
+    row = db.execute("SELECT status, accepted_at FROM claims").fetchone()
+assert row == ("PURGED", None), f"expected opaque claim tombstone after deletion, saw {row}"
+print("Disposable admission cleanup confirmed: opaque claim tombstone only")
 PY

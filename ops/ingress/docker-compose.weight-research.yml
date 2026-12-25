@@ -5,7 +5,7 @@ services:
     profiles: [weight-research]
     environment:
       WEIGHT_RESEARCH_SITE: ${WEIGHT_RESEARCH_SITE:-weights.duskhq.xyz}
-      WEIGHT_RESEARCH_UPSTREAM: weight-research-intake:8767
+      WEIGHT_RESEARCH_UPSTREAM: 172.30.89.3:8767
     networks:
       app: {}
       weight_research:
@@ -44,6 +44,9 @@ services:
       WEIGHT_RESEARCH_TOMBSTONE_WITNESS: /var/lib/weight-research-control/ledger.sha256
       WEIGHT_RESEARCH_LIFECYCLE_LOCK: /var/lib/weight-research-control/lifecycle.lock
       WEIGHT_EVIDENCE_DEDUPE_SECRET: ${WEIGHT_EVIDENCE_DEDUPE_SECRET:-}
+      WEIGHT_EVIDENCE_ADMISSION_ENABLED: ${WEIGHT_EVIDENCE_ADMISSION_ENABLED:-0}
+      WEIGHT_EVIDENCE_ADMISSION_SECRET: ${WEIGHT_EVIDENCE_ADMISSION_SECRET:-}
+      WEIGHT_EVIDENCE_ADMISSION_DB: /var/lib/weight-research-control/evidence-claims.sqlite3
       WEIGHT_EVIDENCE_DB: /var/lib/weight-research-private/evidence.sqlite3
       WEIGHT_EVIDENCE_OBJECTS: /var/lib/weight-research-private/objects
     volumes:
@@ -52,6 +55,7 @@ services:
       - research_control:/var/lib/weight-research-control
       - private_evidence:/var/lib/weight-research-private
     networks:
+      app: {}
       weight_research:
         ipv4_address: 172.30.89.3
 

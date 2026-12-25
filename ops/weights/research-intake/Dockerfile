@@ -10,8 +10,8 @@ RUN --mount=type=secret,id=proxy_ca,target=/tmp/proxy-ca,required=false \
     else pip install --no-cache-dir --requirement requirements-evidence.txt; fi \
     && mkdir -p /var/lib/weight-research /var/lib/weight-research-tombstones /var/lib/weight-research-control /var/lib/weight-research-private \
     && chown -R 10001:10001 /var/lib/weight-research /var/lib/weight-research-tombstones /var/lib/weight-research-control /var/lib/weight-research-private
-COPY ops/weights/research-intake/app.py ops/weights/research-intake/evidence.py ops/weights/research-intake/lifecycle.py ops/weights/research-intake/research-catalog.json ./
-RUN chmod 0644 /app/app.py /app/evidence.py /app/lifecycle.py /app/research-catalog.json /app/requirements-evidence.txt
+COPY ops/weights/research-intake/app.py ops/weights/research-intake/admission.py ops/weights/research-intake/evidence.py ops/weights/research-intake/lifecycle.py ops/weights/research-intake/research-catalog.json ./
+RUN chmod 0644 /app/app.py /app/admission.py /app/evidence.py /app/lifecycle.py /app/research-catalog.json /app/requirements-evidence.txt
 USER 10001:10001
 EXPOSE 8767
 CMD ["python", "app.py"]

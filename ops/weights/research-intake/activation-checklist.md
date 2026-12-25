@@ -41,7 +41,7 @@ Do not run the real contribution form against the live host as a canary. The rec
 
 ## Owner-approved activation
 
-This section runs only after a separate explicit activation approval. It assumes a private environment file outside the release tree, mode `0600`, containing the exact approved values for `WEIGHT_RESEARCH_ENABLED=1`, `WEIGHT_RESEARCH_ALLOWED_ORIGIN=https://weights.duskhq.xyz`, `WEIGHT_RESEARCH_SITE=weights.duskhq.xyz`, `DUSK_WEIGHTS_DIR=/opt/dusk-ingress/ops/weights`, `WEIGHT_RESEARCH_TOKEN_SECRET`, and `WEIGHT_EVIDENCE_DEDUPE_SECRET`. Both secrets must be unique random values of at least 32 bytes. Never print that file or pass secrets as command-line arguments.
+This section runs only after a separate explicit activation approval. It assumes a private environment file outside the release tree, mode `0600`, containing the exact approved values for `WEIGHT_RESEARCH_ENABLED=1`, `WEIGHT_RESEARCH_ALLOWED_ORIGIN=https://weights.duskhq.xyz`, `WEIGHT_RESEARCH_SITE=weights.duskhq.xyz`, `DUSK_WEIGHTS_DIR=/opt/dusk-ingress/ops/weights`, `WEIGHT_RESEARCH_TOKEN_SECRET`, and `WEIGHT_EVIDENCE_DEDUPE_SECRET`. These secrets must be unique random values of at least 32 bytes. Keep `WEIGHT_EVIDENCE_ADMISSION_ENABLED=0` and leave `WEIGHT_EVIDENCE_ADMISSION_SECRET` unset unless the separate bot adapter change is reviewed and approved with this intake version. If both sides are later approved, provision the same third distinct 32-byte-or-longer secret only to the intake and the Dusk worker; never provide it to Caddy or a browser. Never print the environment file or pass secrets as command-line arguments.
 
 ```bash
 set -euo pipefail

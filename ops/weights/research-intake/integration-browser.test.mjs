@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
@@ -37,6 +38,13 @@ test('real same-origin intake survives a lost receipt response, reviews private 
     }
   });
   await page.goto(`${origin}/?local-import-preview=1&weight-research-preview=1`, { waitUntil: 'networkidle' });
+  const privatePublicStatus = await page.evaluate(async () => {
+    const response = await fetch('/_internal/dusk/weight-lab/evidence-claims/v1', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    return response.status;
+  });
+  assert.equal(privatePublicStatus, 405, 'public Caddy must not proxy the private admission route');
   const cropPage = await browser.newPage({ ignoreHTTPSErrors: true });
   await cropPage.goto(`${origin}/research-intake/evidence-crop.html`, { waitUntil: 'networkidle' });
   assert.match(await cropPage.title(), /Prepare private evidence/);
@@ -104,6 +112,38 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   const accepted = execFileSync('docker', ['exec', backend, 'python', '-c', "import sqlite3; print(sqlite3.connect('/var/lib/weight-research-private/evidence.sqlite3').execute('SELECT status FROM evidence').fetchone()[0])"], { encoding: 'utf8' }).trim();
   assert.equal(accepted, 'ACCEPTED', 'private staff CLI accepted the matching observed weight');
 
+  const backendUrl = process.env.WEIGHT_LAB_BACKEND_URL;
+  const admissionSecret = process.env.WEIGHT_EVIDENCE_ADMISSION_SECRET;
+  assert.ok(backendUrl && admissionSecret, 'integration-test.sh must provide the private disposable backend and admission secret');
+  const claimRequest = {
+    receiptId: receipt.receiptId,
+    evidenceId,
+    idempotencyKey: `bot-${randomBytes(24).toString('base64url')}`,
+  };
+  const privateClaim = async () => {
+    const path = '/_internal/dusk/weight-lab/evidence-claims/v1';
+    const body = JSON.stringify(claimRequest);
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const nonce = randomBytes(24).toString('base64url');
+    const bodyHash = createHash('sha256').update(body).digest('hex');
+    const canonical = ['v1', 'weight-reward-worker', 'POST', path, timestamp, nonce, bodyHash].join('\n');
+    const signature = createHmac('sha256', admissionSecret).update(canonical).digest('hex');
+    const response = await fetch(`${backendUrl}${path}`, {
+      method: 'POST', headers: {
+        'Content-Type': 'application/json', 'X-Dusk-Client': 'weight-reward-worker',
+        'X-Dusk-Timestamp': timestamp, 'X-Dusk-Nonce': nonce, 'X-Dusk-Signature': signature,
+      }, body,
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const admitted = await privateClaim();
+  assert.equal(admitted.status, 200);
+  assert.equal(admitted.body.visibleWeight, 177000);
+  assert.equal(admitted.body.evidenceId, evidenceId);
+  assert.ok(admitted.body.claimId && admitted.body.claimAttestation);
+  const retriedAdmission = await privateClaim();
+  assert.deepEqual(retriedAdmission, admitted, 'lost response retry returns the same private admission claim');
+
   const deletion = await page.evaluate(async ({ receiptId, deleteToken }) => {
     const response = await fetch(`/api/research/v1/contributions/${receiptId}/delete`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -113,4 +153,7 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   }, receipt);
   assert.equal(deletion.status, 200);
   assert.equal(deletion.body.activeStoreDeleted, true);
+  const afterDelete = await privateClaim();
+  assert.equal(afterDelete.status, 410, 'a deleted receipt cannot recover or mint an admission response');
+  assert.equal(afterDelete.body.claimId, undefined);
 });
