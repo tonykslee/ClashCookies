@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseDuskTransferArgs } from "../src/scripts/duskTransfer";
+import { parseDuskEarningArgs } from "../src/scripts/duskEarning";
 
 const change = ["--actor", "tony", "--reason", "incident"];
 
@@ -32,5 +33,28 @@ describe("dusk-transfer operator arguments", () => {
     ["an unknown flag", ["hold", "--step", "payout", ...change, "--confirm", "--force"]],
   ])("refuses %s", (_name, argv) => {
     expect(() => parseDuskTransferArgs(argv)).toThrow();
+  });
+});
+
+describe("dusk-earning operator arguments", () => {
+  const change = ["--guild", "earning-guild-a", "--actor", "operator", "--reason", "approved launch", "--confirm"];
+
+  it("supports a private status read and confirmed activation, hold, and resume", () => {
+    expect(parseDuskEarningArgs(["status", "--guild", "earning-guild-a"])).toEqual({
+      command: "status",
+      guildId: "earning-guild-a",
+    });
+    expect(parseDuskEarningArgs(["activate", ...change])).toMatchObject({ command: "activate", guildId: "earning-guild-a" });
+    expect(parseDuskEarningArgs(["hold", ...change])).toMatchObject({ command: "hold", guildId: "earning-guild-a" });
+    expect(parseDuskEarningArgs(["resume", ...change])).toMatchObject({ command: "resume", guildId: "earning-guild-a" });
+  });
+
+  it.each([
+    ["missing confirmation", ["activate", ...change.slice(0, -1)]],
+    ["missing actor", ["hold", "--guild", "earning-guild-a", "--reason", "incident", "--confirm"]],
+    ["unknown action", ["release", ...change]],
+    ["extra flag", ["resume", ...change, "--force"]],
+  ])("refuses %s", (_name, args) => {
+    expect(() => parseDuskEarningArgs(args)).toThrow();
   });
 });
