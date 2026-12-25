@@ -24,7 +24,7 @@ function fakeGuild(hasRole) {
       fetch: async ({ user }) => ({
         id: user,
         displayName: "Synthetic member",
-        roles: { cache: new Set(hasRole ? [ROLE] : []) },
+        roles: { cache: new Set(hasRole && user === MEMBER ? [ROLE] : []) },
       }),
     },
   };
