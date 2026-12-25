@@ -26,7 +26,7 @@ export function recommendUpgrades({ townHall, inventory, pendingUpgrades = {}, o
       if (perCopyDelta <= 0) continue;
       actions.push(actionFor(spec, 'upgrade', fromLevel, toLevel, availableCopies, perCopyDelta));
     }
-    if (['upgrade-existing', 'build-level-1'].includes(spec.actionPolicy) && spec.key !== 'buildersHut' && (spec.staticWeight[1] ?? 0) > 0) {
+    if (spec.directBuildAllowed && townHall <= spec.buildMaxTownHall && spec.key !== 'buildersHut' && (spec.staticWeight[1] ?? 0) > 0) {
       const cap = spec.villageLimitByTownHall[townHall] ?? 0;
       const used = sum(counts) + (occupancy[spec.key] ?? 0);
       const availableCopies = Math.max(0, cap - used);
@@ -51,7 +51,8 @@ export function planLookahead({ townHall, inventory, pendingUpgrades = {}, occup
   const existingPending = structuredClone(pendingUpgrades);
   const plan = [];
   let totalStaticDelta = 0;
-  for (let index = 0; index < Math.min(40, Math.max(0, maxSteps)); index += 1) {
+  const maxGroups = Math.min(10, Math.max(0, maxSteps));
+  for (let index = 0; index < 200 && plan.length < maxGroups; index += 1) {
     const next = recommendUpgrades({ townHall, inventory: state, pendingUpgrades: existingPending, occupancy: occupied }).actions[0];
     if (!next) break;
     const oneCopy = { ...next, availableCopies: 1, staticDelta: next.perCopyDelta };
@@ -196,7 +197,7 @@ function seedSchedule({ townHall, inventory, pendingUpgrades, occupancy, active,
       for (let copy = 0; copy < rawCount - (pendingUpgrades[spec.key]?.[rawLevel] ?? 0); copy += 1) tokens.push({ id: nextId++, key: spec.key, level, readyAt: 0 });
     }
   }
-  const builderFree = active.map((entry) => entry.remaining).sort((a, b) => a - b);
+  const builderFree = active.flatMap((entry) => Array.from({ length: entry.count }, () => entry.remaining)).sort((a, b) => a - b);
   while (builderFree.length < builderCount) builderFree.push(0);
   return { tokens, builderFree, gain: initialGain, elapsed: Math.max(...builderFree, 0), steps: [], nextId, occupancy: scheduleOccupancy, initialInventory: structuredClone(inventory), townHall };
 }
@@ -226,7 +227,7 @@ function scheduleOptions(state, townHall, originalOccupancy) {
     }
   }
   for (const spec of Object.values(recommendationItems)) {
-    if (!['upgrade-existing', 'build-level-1'].includes(spec.actionPolicy) || spec.key === 'buildersHut' || (spec.staticWeight[1] ?? 0) <= 0) continue;
+    if (!spec.directBuildAllowed || townHall > spec.buildMaxTownHall || spec.key === 'buildersHut' || (spec.staticWeight[1] ?? 0) <= 0) continue;
     if (totals[spec.key] >= (spec.villageLimitByTownHall[townHall] ?? 0) || (spec.requiredTownHall[1] ?? 0) > townHall) continue;
     add({ kind: 'build', key: spec.key, fromLevel: 0, toLevel: 1, readyAt: 0, perCopyDelta: spec.staticWeight[1], durationSeconds: durationTo(spec, 1) });
   }
@@ -240,16 +241,14 @@ function scheduleAction(state, option) {
   let token = candidate.tokens.find((entry) => entry.id === option.tokenId);
   let other = option.otherId === undefined ? null : candidate.tokens.find((entry) => entry.id === option.otherId);
   const readyAt = Math.max(option.readyAt, token?.readyAt ?? 0, other?.readyAt ?? 0);
-  let lane = null;
+  let lane;
   let startSeconds = readyAt;
-  if (option.durationSeconds > 0) {
-    lane = candidate.builderFree.reduce((best, freeAt, index) => Math.max(freeAt, readyAt) < Math.max(candidate.builderFree[best], readyAt) ? index : best, 0);
-    startSeconds = Math.max(candidate.builderFree[lane], readyAt);
-  }
+  lane = candidate.builderFree.reduce((best, freeAt, index) => Math.max(freeAt, readyAt) < Math.max(candidate.builderFree[best], readyAt) ? index : best, 0);
+  startSeconds = Math.max(candidate.builderFree[lane], readyAt);
   const finishSeconds = startSeconds + option.durationSeconds;
-  if (lane !== null) candidate.builderFree[lane] = finishSeconds;
+  candidate.builderFree[lane] = finishSeconds;
   const spec = recommendationItems[option.key];
-  const step = { kind: option.kind, defense: option.key, name: spec.name, category: spec.category, fromLevel: option.fromLevel, toLevel: option.toLevel, perCopyDelta: option.perCopyDelta, staticDelta: option.perCopyDelta, durationSeconds: option.durationSeconds, startSeconds, finishSeconds, builder: lane === null ? null : lane + 1, tokenId: option.tokenId };
+  const step = { kind: option.kind, defense: option.key, name: spec.name, category: spec.category, fromLevel: option.fromLevel, toLevel: option.toLevel, perCopyDelta: option.perCopyDelta, staticDelta: option.perCopyDelta, durationSeconds: option.durationSeconds, startSeconds, finishSeconds, builder: lane + 1, tokenId: option.tokenId };
   candidate.steps.push(step);
   candidate.gain += option.perCopyDelta;
   candidate.elapsed = Math.max(...candidate.builderFree, finishSeconds, 0);

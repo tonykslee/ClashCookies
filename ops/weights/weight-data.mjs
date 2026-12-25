@@ -31,7 +31,8 @@ function caps(additions) {
   return Object.freeze(result);
 }
 /** Bind selected level rows and verified Town Hall copy additions to one item. */
-function item({ id, key, name, category, levels, copyUnlocks, actionPolicy = 'upgrade-existing', recommendations = true }) {
+const mergeRestrictedPlacements = new Set(['cannon', 'archerTower', 'wizardTower', 'scattershot', 'multiArcherTower', 'ricochetCannon', 'multiGearTower', 'superWizardTower']);
+function item({ id, key, name, category, levels, copyUnlocks, actionPolicy = 'upgrade-existing', directBuildAllowed = actionPolicy !== 'merge-only' && !mergeRestrictedPlacements.has(key), buildMaxTownHall = 19, recommendations = true }) {
   const staticWeight = Object.freeze(Object.fromEntries(levels.filter(([, weight]) => weight !== null).map(([level, weight]) => [level, weight])));
   const requiredTownHall = rowMap(levels.map(([level, , th]) => [level, th]));
   const durationSeconds = rowMap(levels.map(([level, , , seconds]) => [level, seconds]));
@@ -41,7 +42,7 @@ function item({ id, key, name, category, levels, copyUnlocks, actionPolicy = 'up
   return Object.freeze({
     id, key, name, category, levels: Object.freeze(levels.map((row) => Object.freeze(row))), staticWeight,
     requiredTownHall, durationSeconds, copyUnlocks: Object.freeze(copyUnlocks.map(([townHall, count]) => Object.freeze([townHall, count]))), villageLimitByTownHall: capByTownHall,
-    unlockTownHall: copyUnlocks[0]?.[0] ?? null, actionPolicy, recommendations,
+    unlockTownHall: copyUnlocks[0]?.[0] ?? null, actionPolicy, directBuildAllowed, buildMaxTownHall, recommendations,
     ...(legacyEvidence ? { evidence: legacyEvidence } : {}),
   });
 }
@@ -59,7 +60,7 @@ const records = [
   item({ id: 1000021, key: 'xBow', name: 'X-Bow', category: 'defense', copyUnlocks: [[9,2],[10,1],[11,1]], levels: [[1,3413,9,43200],[2,3819,9,86400],[3,4125,9,172800],[4,4725,10,216000],[5,5625,11,259200],[6,6450,12,280800],[7,7275,13,302400],[8,8100,13,324000],[9,8850,14,345600],[10,9450,15,388800],[11,10200,16,432000],[12,11000,17,604800],[13,11800,18,864000],[14,12600,19,1209600]] }),
   item({ id: 1000027, key: 'infernoTower', name: 'Inferno Tower', category: 'defense', copyUnlocks: [[10,2],[12,1]], levels: [[1,18900,10,43200],[2,20000,10,86400],[3,20813,10,172800],[4,23100,11,216000],[5,25500,11,259200],[6,27550,12,280800],[7,30150,13,302400],[8,32725,14,432000],[9,34650,15,475200],[10,37950,16,604800],[11,39500,17,626400],[12,40500,18,907200]] }),
   item({ id: 1000028, key: 'airSweeper', name: 'Air Sweeper', category: 'defense', copyUnlocks: [[6,1],[9,1]], levels: [[1,678,6,14400],[2,840,6,21600],[3,1003,7,28800],[4,1165,8,43200],[5,1328,9,86400],[6,1490,10,172800],[7,1653,11,259200]] }),
-  item({ id: 1000031, key: 'eagleArtillery', name: 'Eagle Artillery', category: 'defense', copyUnlocks: [[11,1]], levels: [[1,58800,11,345600],[2,60075,11,432000],[3,61500,12,518400],[4,62700,13,561600],[5,63900,14,604800],[6,65450,15,691200],[7,67000,16,777600]] }),
+  item({ id: 1000031, key: 'eagleArtillery', name: 'Eagle Artillery', category: 'defense', copyUnlocks: [[11,1]], levels: [[1,58800,11,345600],[2,60075,11,432000],[3,61500,12,518400],[4,62700,13,561600],[5,63900,14,604800],[6,65450,15,691200],[7,67000,16,777600]], directBuildAllowed: true, buildMaxTownHall: 16 }),
   item({ id: 1000032, key: 'bombTower', name: 'Bomb Tower', category: 'defense', copyUnlocks: [[8,1],[10,1]], levels: [[1,1610,8,43200],[2,1911,8,64800],[3,2233,9,86400],[4,2818,10,129600],[5,3416,11,151200],[6,4071,11,172800],[7,4784,12,216000],[8,5497,13,237600],[9,6509,14,302400],[10,7199,15,324000],[11,7889,16,345600],[12,8600,17,604800],[13,9200,18,777600]] }),
   item({ id: 1000067, key: 'scattershot', name: 'Scattershot', category: 'defense', copyUnlocks: [[13,2]], levels: [[1,15050,13,432000],[2,17850,13,604800],[3,20650,14,648000],[4,21875,15,691200],[5,22575,16,734400],[6,23200,17,777600],[7,23850,18,907200]] }),
   item({ id: 1000072, key: 'spellTower', name: 'Spell Tower', category: 'defense', copyUnlocks: [[15,2]], levels: [[1,6250,15,604800],[2,9800,15,648000],[3,13950,15,691200],[4,15000,17,864000]] }),

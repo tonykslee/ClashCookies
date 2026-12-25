@@ -70,13 +70,14 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   const columns = await page.evaluate(() => ({ left: document.querySelector('.inventory-panel').getBoundingClientRect().left, right: document.querySelector('.recommendations-panel').getBoundingClientRect().left }));
   assert.ok(columns.left < columns.right);
 
-  await page.locator('#goal').fill('180000');
+  await page.locator('#goal').fill('177010');
   assert.equal(await page.locator('#goal-strategy').isVisible(), true);
   await page.getByRole('button', { name: 'Fastest found' }).click();
   assert.equal(await page.locator('#builder-plans').isVisible(), true);
   const builderResults = await page.locator('#builder-results').innerText();
   assert.match(builderResults, /1 builder[\s\S]*2 builders[\s\S]*5 builders/);
   assert.match(builderResults, /14d 11h/, 'existing export timer anchors schedule estimates');
+  assert.doesNotMatch(await page.locator('#available-list').innerText(), /Build (?:Multi-Archer Tower|Ricochet Cannon|Multi-Gear Tower|Super Wizard Tower|Eagle Artillery)/);
   assert.match(await page.locator('#recommendation-summary').innerText(), /Fastest-found schedule · optimality not proven|No best-found schedule within this search bound/);
   if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
     const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
@@ -94,7 +95,7 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   }
 
   await page.getByRole('button', { name: 'Biggest gains' }).click();
-  await page.locator('#goal').fill('182000');
+  await page.locator('#goal').fill('181500');
   assert.match(await page.locator('#recommendation-summary').innerText(), /straddles the goal/);
   await page.locator('#goal').fill('177000');
   assert.match(await page.locator('#recommendation-summary').innerText(), /Current measured weight meets the goal/);

@@ -41,6 +41,39 @@ test('recommends a legal Spiky Tower level-one build but never a direct Firecrac
   assert.equal(actions.some((action) => action.defense === 'firecrackerTower'), false, 'Firecracker still requires a verified merge pair');
 });
 
+test('never invents direct level-one builds for merged structures or Eagle after TH16', () => {
+  const occupancy = noUnusedPlacementSlots(19);
+  for (const key of ['multiArcherTower', 'ricochetCannon', 'multiGearTower', 'superWizardTower', 'eagleArtillery']) occupancy[key] = 0;
+  const th19 = recommendUpgrades({ townHall: 19, inventory: inventory(), occupancy }).actions;
+  for (const key of ['multiArcherTower', 'ricochetCannon', 'multiGearTower', 'superWizardTower', 'eagleArtillery']) {
+    assert.equal(th19.some((action) => action.kind === 'build' && action.defense === key), false, `${key} must not be built directly`);
+  }
+  occupancy.eagleArtillery = 0;
+  const th16 = recommendUpgrades({ townHall: 16, inventory: inventory(), occupancy }).actions;
+  assert.equal(th16.some((action) => action.kind === 'build' && action.defense === 'eagleArtillery'), true);
+});
+
+test('permits sourced ordinary defense and trap placements within selected TH caps', () => {
+  const occupancy = noUnusedPlacementSlots(19);
+  occupancy.airDefense = 0;
+  occupancy.bomb = 0;
+  const actions = recommendUpgrades({ townHall: 19, inventory: inventory(), occupancy }).actions;
+  assert.ok(actions.some((action) => action.kind === 'build' && action.defense === 'airDefense' && action.toLevel === 1));
+  assert.ok(actions.some((action) => action.kind === 'build' && action.defense === 'bomb' && action.toLevel === 1));
+});
+
+test('does not recommend actions above a low Town Hall and preserves legal high-TH upgrades', () => {
+  const low = recommendUpgrades({ townHall: 1, inventory: inventory({ cannon: { 1: 1, 2: 0 }, buildersHut: { 1: 5 } }) }).actions;
+  assert.equal(low.length, 0);
+  const high = recommendUpgrades({
+    townHall: 18,
+    inventory: inventory({ cannon: { 19: 1, 20: 0, 21: 0 }, airDefense: { 15: 1, 16: 0, 17: 0 } }),
+    occupancy: noUnusedPlacementSlots(18),
+  }).actions;
+  assert.ok(high.some((action) => action.defense === 'cannon' && action.fromLevel === 19 && action.toLevel === 20));
+  assert.equal(high.some((action) => action.defense === 'airDefense' && action.fromLevel === 16), false, 'TH19-only level is not offered at TH18');
+});
+
 test('ranks by per-copy gain before grouped copy count and sorts ties deterministically', () => {
   const occupancy = noUnusedPlacementSlots();
   occupancy.buildersHut = 0;
@@ -81,6 +114,9 @@ test('fastest goal schedule uses concurrent builders, dependencies, active timer
   const dependent = two.steps.find((step) => step.fromLevel === 20);
   const predecessor = two.steps.find((step) => step.fromLevel === 19 && step.tokenId === dependent.tokenId);
   assert.ok(dependent.startSeconds >= predecessor.finishSeconds);
+  const builderResults = Array.from({ length: 5 }, (_, index) => planFastestToGoal({ ...args, builderCount: index + 1 }));
+  assert.ok(builderResults.every((result) => result.status === 'best-found'));
+  assert.ok(builderResults.every((result, index) => index === 0 || result.elapsedSeconds <= builderResults[index - 1].elapsedSeconds));
   const impossibleCount = planFastestToGoal({
     ...args, builderCount: 1, activeBuilds: [{ name: 'Unknown building', timerValue: 3600, count: 2, extra: false }],
     exportCapturedAt: '2026-12-24T18:00:00.000Z',
@@ -96,6 +132,22 @@ test('fastest goal schedule uses concurrent builders, dependencies, active timer
   assert.equal(activeConstruction.totalStaticDelta, 24000, 'ongoing level-one construction is credited only after its known timer');
 });
 
+test('a planned Firecracker merge consumes inputs and does not reopen their placements', () => {
+  const occupancy = noUnusedPlacementSlots(19);
+  occupancy.archerTower = 0;
+  occupancy.scattershot = 0;
+  occupancy.firecrackerTower = 0;
+  const result = planLookahead({
+    townHall: 19,
+    inventory: inventory({ archerTower: { 21: 1 }, scattershot: { 7: 1 } }),
+    occupancy,
+    maxSteps: 5,
+  });
+  assert.equal(result.steps[0].kind, 'merge');
+  assert.equal(result.steps[0].defense, 'firecrackerTower');
+  assert.equal(result.steps.some((step) => step.kind === 'build' && ['archerTower', 'scattershot'].includes(step.defense)), false);
+});
+
 test('lookahead re-ranks after one copy and groups only identical consecutive next actions', () => {
   const result = planLookahead({
     townHall: 19,
@@ -107,6 +159,48 @@ test('lookahead re-ranks after one copy and groups only identical consecutive ne
     { name: 'Inferno Tower', fromLevel: 3, toLevel: 4, availableCopies: 1, step: 2 },
   ]);
   assert.equal(recommendUpgrades({ townHall: 19, inventory: inventory({ infernoTower: { 2: 2, 3: 0, 4: 0, 5: 0 } }) }).actions.some(({ defense, fromLevel }) => defense === 'infernoTower' && fromLevel === 3), false);
+});
+
+test('five grouped lookahead steps show all identical huts then their newly eligible next level', () => {
+  const occupancy = noUnusedPlacementSlots(19);
+  occupancy.buildersHut = 0;
+  const result = planLookahead({
+    townHall: 19,
+    inventory: inventory({ buildersHut: { 1: 5, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0 } }),
+    occupancy,
+  });
+  assert.deepEqual(result.steps.slice(0, 2).map(({ defense, fromLevel, toLevel, availableCopies, step }) => ({ defense, fromLevel, toLevel, availableCopies, step })), [
+    { defense: 'buildersHut', fromLevel: 1, toLevel: 2, availableCopies: 5, step: 1 },
+    { defense: 'buildersHut', fromLevel: 2, toLevel: 3, availableCopies: 5, step: 2 },
+  ]);
+});
+
+test('zero-duration upgrades still wait for an available builder lane', () => {
+  const result = planFastestToGoal({
+    townHall: 19,
+    inventory: inventory({ wall: { 1: 1, 2: 0, 3: 0 } }),
+    occupancy: noUnusedPlacementSlots(19),
+    builderCount: 1,
+    requiredStaticDelta: 1,
+    activeBuilds: [{ name: 'Cannon', timerValue: 600, count: 1, extra: false }],
+    exportCapturedAt: '2026-12-24T18:00:00.000Z', now: Date.parse('2026-12-24T18:00:00.000Z'),
+  });
+  assert.equal(result.status, 'best-found');
+  assert.equal(result.elapsedSeconds, 600);
+  assert.equal(result.steps[0].startSeconds, 600);
+  assert.equal(result.steps[0].builder, 1);
+});
+
+test('active rows occupying multiple builders reserve one lane per copy', () => {
+  const result = planFastestToGoal({
+    townHall: 19, inventory: inventory({ wall: { 1: 1, 2: 0 } }), occupancy: noUnusedPlacementSlots(19),
+    builderCount: 2, requiredStaticDelta: 1,
+    activeBuilds: [{ name: 'Cannon', timerValue: 600, count: 2, extra: false }],
+    exportCapturedAt: '2026-12-24T18:00:00.000Z', now: Date.parse('2026-12-24T18:00:00.000Z'),
+  });
+  assert.equal(result.status, 'best-found');
+  assert.equal(result.elapsedSeconds, 600);
+  assert.equal(result.steps[0].startSeconds, 600);
 });
 
 test('lookahead keeps imported active copies unavailable while grouping idle copies', () => {

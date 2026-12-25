@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { items, recommendationItems, source } from './weight-data.mjs';
 import { weightedInventoryRows } from './inventory-weight-data.mjs';
+import { artworkCoverage, officialLevelArt } from './asset-map.mjs';
 
 test('all supplied home defense, trap, wall, Town Hall and Clan Castle levels retain exact facts', () => {
   assert.equal(items.cannon.staticWeight[21], 1665);
@@ -47,4 +48,24 @@ test('non-defense inventory is limited to the supplied pinned IDs and selected l
   assert.equal(weightedInventoryRows.heroes.find((row) => row.id === 28000000).weights.at(-1)[1], 30000);
   assert.equal(weightedInventoryRows.equipment.find((row) => row.id === 90000010).weights.at(-1)[1], 4700);
   assert.equal(weightedInventoryRows.troops.some((row) => row.id === 4000000 && row.weights.some(([level, weight]) => level === 15 && weight === 12000)), false);
+});
+
+test('asset manifest names every defense type and current level while preserving neutral fallback', () => {
+  assert.equal(artworkCoverage.mappedLevels, 0);
+  assert.ok(artworkCoverage.missingLevels > 0);
+  for (const item of Object.values(recommendationItems)) {
+    assert.deepEqual(Object.keys(officialLevelArt[item.key]).map(Number).sort((a, b) => a - b), Object.keys(item.staticWeight).map(Number).sort((a, b) => a - b));
+    assert.ok(Object.values(officialLevelArt[item.key]).every((path) => path === null));
+  }
+});
+
+test('selected numeric catalog has exactly 2,489 known level weights across 165 nonzero-weight IDs', () => {
+  const buildingRows = Object.values(items);
+  const allRows = [...buildingRows, ...Object.values(weightedInventoryRows).flat()];
+  const knownWeights = allRows.reduce((sum, row) => sum + (row.levels ? row.levels.filter(([, weight]) => weight !== null).length : row.weights.length), 0);
+  const weightedIds = allRows.filter((row) => row.levels ? row.levels.some(([, weight]) => weight !== null) : row.weights.length > 0);
+  assert.equal(knownWeights, 2489);
+  assert.equal(weightedIds.length, 165);
+  assert.equal(items.townHall.staticWeight[1], 0, 'explicit static zero stays known and separate from unsupported null');
+  assert.equal(items.craftingStation.staticWeight[1], undefined, 'explicit source null remains unknown');
 });
