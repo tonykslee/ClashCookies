@@ -124,6 +124,126 @@ def _sanitized_wrapper_diagnostic(stdout: str | None, stderr: str | None) -> str
     return " | ".join(messages[-4:]) or "no-sanitized-wrapper-diagnostic"
 
 
+_FIXTURE_CONTAINER_START_TIMEOUT_SECONDS = 120
+_FIXTURE_CONTAINER_START_ATTEMPTS = 2
+
+
+def _fixture_runner_resources() -> str:
+    """Summarize only bounded host capacity values useful after fixture startup failures."""
+    try:
+        memory_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
+    except (AttributeError, OSError, ValueError):
+        memory_mb = -1
+    try:
+        free_disk_mb = shutil.disk_usage(ROOT).free // (1024 * 1024)
+    except OSError:
+        free_disk_mb = -1
+    return f"runner_cpu_count={os.cpu_count() or -1} runner_memory_mb={memory_mb} workspace_free_disk_mb={free_disk_mb}"
+
+
+def _ensure_fixture_docker_ready() -> str:
+    """Require a responsive Docker daemon and return sanitized readiness/resource facts."""
+    try:
+        result = subprocess.run(
+            ["docker", "info", "--format", "{{.ServerVersion}}|{{.NCPU}}|{{.MemTotal}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        reason = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "unavailable"
+        raise AssertionError(f"Docker daemon readiness check {reason}; {_fixture_runner_resources()}") from None
+    if result.returncode != 0:
+        raise AssertionError(f"Docker daemon readiness check failed (exit={result.returncode}); {_fixture_runner_resources()}")
+    daemon = re.sub(r"[^A-Za-z0-9|._-]", "?", (result.stdout or "").strip())[:100] or "ready"
+    return f"docker_daemon={daemon} {_fixture_runner_resources()}"
+
+
+def _remove_timed_out_fixture_container(name: str, expected_labels: dict[str, str], image: str) -> bool:
+    """Inspect one exact fixture name, remove only a verified partial, and report if it is running."""
+    listed = subprocess.run(
+        ["docker", "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.ID}}|{{.Names}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if listed.returncode != 0:
+        raise AssertionError(f"could not safely inspect timed-out fixture container (exit={listed.returncode})")
+    lines = [line for line in (listed.stdout or "").splitlines() if line]
+    if any("|" not in line for line in lines):
+        raise AssertionError("timed-out fixture container listing was invalid; refusing cleanup and retry")
+    matches = [line.split("|", 1) for line in lines]
+    matches = [parts for parts in matches if len(parts) == 2 and parts[1] == name]
+    if not matches:
+        return False
+    if len(matches) != 1 or not matches[0][0]:
+        raise AssertionError("timed-out fixture container name is ambiguous; refusing cleanup and retry")
+    container_id = matches[0][0]
+    inspected = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .}}", container_id],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if inspected.returncode != 0:
+        raise AssertionError(f"could not verify timed-out fixture container ownership (exit={inspected.returncode})")
+    try:
+        details = json.loads(inspected.stdout)
+    except (TypeError, json.JSONDecodeError):
+        raise AssertionError("timed-out fixture container ownership data was invalid; refusing cleanup and retry") from None
+    if not isinstance(details, dict):
+        raise AssertionError("timed-out fixture container ownership data was invalid; refusing cleanup and retry")
+    actual_name = str(details.get("Name", "")).lstrip("/")
+    config = details.get("Config") if isinstance(details.get("Config"), dict) else {}
+    actual_labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
+    if actual_name != name or config.get("Image") != image or any(actual_labels.get(key) != value for key, value in expected_labels.items()):
+        raise AssertionError("timed-out container did not match this fixture's exact name, image, and ownership labels; refusing cleanup and retry")
+    state = details.get("State") if isinstance(details.get("State"), dict) else {}
+    if state.get("Running") is True:
+        return True
+    removed = subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, text=True, check=False, timeout=15)
+    if removed.returncode != 0:
+        raise AssertionError(f"could not remove exact timed-out fixture container (exit={removed.returncode}); refusing retry")
+    return False
+
+
+def _run_fixture_container_with_bounded_retry(name: str, expected_labels: dict[str, str], image: str, docker_readiness: str) -> subprocess.CompletedProcess[str]:
+    """Start only the disposable legacy-incumbent fixture with one bounded timeout retry."""
+    started_at = time.monotonic()
+    command = ["docker", "run", "--detach", "--name", name]
+    for key, value in expected_labels.items():
+        command.extend(("--label", f"{key}={value}"))
+    command.extend(("--entrypoint", "/bin/sh", image, "-c", "sleep 3600"))
+    for attempt in range(1, _FIXTURE_CONTAINER_START_ATTEMPTS + 1):
+        try:
+            return subprocess.run(command, capture_output=True, text=True, check=False, timeout=_FIXTURE_CONTAINER_START_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            try:
+                already_running = _remove_timed_out_fixture_container(name, expected_labels, image)
+            except (OSError, subprocess.TimeoutExpired, AssertionError) as inspection_error:
+                elapsed = time.monotonic() - started_at
+                raise AssertionError(
+                    f"fixture container startup timed out on attempt {attempt}; safe inspection/cleanup failed; "
+                    f"elapsed_seconds={elapsed:.1f} {docker_readiness}"
+                ) from inspection_error
+            if already_running:
+                details = subprocess.run(["docker", "inspect", "--format", "{{.Id}}", name], capture_output=True, text=True, check=False, timeout=15)
+                if details.returncode == 0 and details.stdout.strip():
+                    return subprocess.CompletedProcess(command, 0, details.stdout.strip() + "\n", "")
+                raise AssertionError("timed-out fixture container was running but its exact ID could not be recovered") from None
+            if attempt < _FIXTURE_CONTAINER_START_ATTEMPTS:
+                continue
+            elapsed = time.monotonic() - started_at
+            raise AssertionError(
+                f"fixture container startup timed out after {attempt} attempts; "
+                f"elapsed_seconds={elapsed:.1f} {docker_readiness}"
+            ) from error
+    raise AssertionError("fixture container startup attempts exhausted")
+
+
 def _make_application_ready_test_candidate(candidate: dict[str, object]) -> dict[str, object]:
     """Use the real health handler with test-only database and Discord dependencies."""
     identity = candidate["identity"]
@@ -436,6 +556,120 @@ class MigrationFixturePreparationTests(unittest.TestCase):
             self.assertTrue((migrations_root / "20261115120000_supported_baseline").is_dir())
 
 
+class LegacyFixtureContainerStartupTests(unittest.TestCase):
+    readiness = "docker_daemon=27.0.3|4|8589934592 runner_cpu_count=4 runner_memory_mb=8192 workspace_free_disk_mb=4096"
+
+    def test_timeout_inspects_and_removes_only_exact_owned_partial_container_then_retries(self) -> None:
+        """A matching stopped partial is removed before the single setup retry."""
+        name = "cc-legacy-incumbent-fixture-token"
+        container_id = "a" * 64
+        labels = {"com.clashcookies.runtime": "legacy", "com.clashcookies.release": "legacy-runtime-baseline"}
+        inspected = {"Id": container_id, "Name": f"/{name}", "Config": {"Image": "node:test", "Labels": labels}, "State": {"Status": "created"}}
+        timed_out = subprocess.TimeoutExpired(["docker", "run"], 120)
+        completed = subprocess.CompletedProcess(["docker", "run"], 0, container_id + "\n", "")
+
+        def run(command, **kwargs):
+            if command[:2] == ["docker", "run"]:
+                outcome = next(startup_results)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+            if command[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess(command, 0, container_id + "|" + name + "\n", "")
+            if command[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(inspected), "")
+            if command[:2] == ["docker", "rm"]:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            self.fail(f"unexpected Docker command: {command}")
+
+        startup_results = iter((timed_out, completed))
+        with patch.object(subprocess, "run", side_effect=run) as run_mock:
+            result = _run_fixture_container_with_bounded_retry(name, labels, "node:test", self.readiness)
+
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), container_id)
+        startup_calls = [call.args[0] for call in run_mock.call_args_list if call.args[0][:2] == ["docker", "run"]]
+        cleanup_calls = [call.args[0] for call in run_mock.call_args_list if call.args[0][:2] == ["docker", "rm"]]
+        self.assertEqual(len(startup_calls), 2)
+        self.assertEqual(cleanup_calls, [["docker", "rm", "-f", container_id]])
+
+    def test_retry_exhaustion_stops_after_two_start_attempts(self) -> None:
+        """Two startup timeouts exhaust the bounded setup retry."""
+        name = "cc-legacy-incumbent-fixture-token"
+        labels = {"com.clashcookies.runtime": "legacy", "com.clashcookies.release": "legacy-runtime-baseline"}
+        timed_out = subprocess.TimeoutExpired(["docker", "run"], 120)
+
+        def run(command, **kwargs):
+            if command[:2] == ["docker", "run"]:
+                raise timed_out
+            if command[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess(command, 0, "", "")
+            self.fail(f"unexpected Docker command: {command}")
+
+        with patch.object(subprocess, "run", side_effect=run) as run_mock:
+            with self.assertRaisesRegex(AssertionError, "timed out after 2 attempts") as failure:
+                _run_fixture_container_with_bounded_retry(name, labels, "node:test", self.readiness)
+
+        self.assertIn("docker_daemon=27.0.3", str(failure.exception))
+        self.assertEqual(sum(call.args[0][:2] == ["docker", "run"] for call in run_mock.call_args_list), 2)
+
+    def test_foreign_partial_container_is_never_removed_or_retried(self) -> None:
+        """A same-name container with different ownership labels blocks cleanup and retry."""
+        name = "cc-legacy-incumbent-fixture-token"
+        container_id = "b" * 64
+        labels = {"com.clashcookies.runtime": "legacy", "com.clashcookies.release": "legacy-runtime-baseline"}
+        foreign = {"Id": container_id, "Name": f"/{name}", "Config": {"Image": "node:test", "Labels": {**labels, "com.clashcookies.runtime": "unrelated"}}, "State": {"Status": "created"}}
+        timed_out = subprocess.TimeoutExpired(["docker", "run"], 120)
+
+        def run(command, **kwargs):
+            if command[:2] == ["docker", "run"]:
+                raise timed_out
+            if command[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess(command, 0, container_id + "|" + name + "\n", "")
+            if command[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(command, 0, json.dumps(foreign), "")
+            self.fail(f"unexpected Docker command: {command}")
+
+        with patch.object(subprocess, "run", side_effect=run) as run_mock:
+            with self.assertRaisesRegex(AssertionError, "safe inspection/cleanup failed"):
+                _run_fixture_container_with_bounded_retry(name, labels, "node:test", self.readiness)
+
+        self.assertEqual(sum(call.args[0][:2] == ["docker", "run"] for call in run_mock.call_args_list), 1)
+        self.assertFalse(any(call.args[0][:2] == ["docker", "rm"] for call in run_mock.call_args_list))
+
+    def test_fixture_safety_assertion_failure_is_not_retried(self) -> None:
+        """A nonzero result reaches the caller assertion without another Docker run."""
+        name = "cc-legacy-incumbent-fixture-token"
+        labels = {"com.clashcookies.runtime": "legacy", "com.clashcookies.release": "legacy-runtime-baseline"}
+        failure = subprocess.CompletedProcess(["docker", "run"], 1, "", "safety assertion fixture failure")
+        with patch.object(subprocess, "run", return_value=failure) as run_mock:
+            result = _run_fixture_container_with_bounded_retry(name, labels, "node:test", self.readiness)
+            with self.assertRaisesRegex(AssertionError, "incumbent setup must succeed"):
+                self.assertEqual(result.returncode, 0, "incumbent setup must succeed")
+
+        run_mock.assert_called_once()
+
+    def test_docker_readiness_reports_bounded_runner_resources(self) -> None:
+        """Successful daemon readiness includes bounded capacity facts."""
+        ready = subprocess.CompletedProcess(["docker", "info"], 0, "27.0.3|4|8589934592\n", "")
+        with patch.object(subprocess, "run", return_value=ready) as run_mock:
+            summary = _ensure_fixture_docker_ready()
+
+        self.assertIn("docker_daemon=27.0.3|4|8589934592", summary)
+        self.assertIn("runner_cpu_count=", summary)
+        self.assertIn("workspace_free_disk_mb=", summary)
+        run_mock.assert_called_once()
+
+    def test_docker_readiness_failure_does_not_expose_raw_stderr(self) -> None:
+        """Daemon errors report status without forwarding potentially sensitive stderr."""
+        failed = subprocess.CompletedProcess(["docker", "info"], 1, "", "private path /home/runner/private or credential detail")
+        with patch.object(subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(AssertionError, "Docker daemon readiness check failed") as error:
+                _ensure_fixture_docker_ready()
+
+        self.assertNotIn("private path", str(error.exception))
+
+
 class DurableActivationIntegrationTests(unittest.TestCase):
     """Real coordinator integration; Linux CI is authoritative.
 
@@ -571,14 +805,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             image_inspection = subprocess.run(["docker", "image", "inspect", "--format", "{{json .}}", identity.image], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(image_inspection.returncode, 0, image_inspection.stderr)
             image_observation = json.loads(image_inspection.stdout)
+            docker_readiness = _ensure_fixture_docker_ready()
             custody_name = f"cc-legacy-custody-{fixture_token}"
             incumbent_name = f"cc-legacy-incumbent-{fixture_token}"
             legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
             self.assertEqual(legacy_anchor.returncode, 0, legacy_anchor.stderr)
             custody_id = legacy_anchor.stdout.strip()
             self.addCleanup(subprocess.run, ["docker", "rm", "-f", custody_id], capture_output=True, check=False)
-            incumbent = subprocess.run(["docker", "run", "--detach", "--name", incumbent_name, "--label", "com.clashcookies.runtime=legacy", "--label", f"com.clashcookies.release={retention.LEGACY_BASELINE_ID}", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
-            self.assertEqual(incumbent.returncode, 0, incumbent.stderr)
+            incumbent_labels = {"com.clashcookies.runtime": "legacy", "com.clashcookies.release": retention.LEGACY_BASELINE_ID}
+            incumbent = _run_fixture_container_with_bounded_retry(incumbent_name, incumbent_labels, identity.image, docker_readiness)
+            self.assertEqual(incumbent.returncode, 0, f"{incumbent.stderr}; {docker_readiness}")
             incumbent_id = incumbent.stdout.strip()
             self.addCleanup(subprocess.run, ["docker", "rm", "-f", incumbent_id], capture_output=True, check=False)
             legacy_identity = {"source_sha": identity.source_sha, "image": identity.image, "image_digest": identity.image_digest, "platform": identity.platform, "image_observation": {"protected_image_ref": identity.image, "image_id": image_observation["Id"], "protected_container_id": custody_id, "protected_container_name": custody_name}, "container_observation": {"container_id": incumbent_id, "container_name": incumbent_name, "image_id": image_observation["Id"]}}
