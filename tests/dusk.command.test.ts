@@ -98,7 +98,7 @@ describe("/dusk", () => {
     expect(Commands.find((command) => command.name === "dusk")).toBe(Dusk);
     expect(hasPermissionTargetForCommand("dusk")).toBe(true);
     expect(Dusk.suppressVisibilityOption).toBe(true);
-    expect(Dusk.options).toBeUndefined();
+    expect(Dusk.options).toMatchObject([{ name: "setup", required: false }]);
   });
 
   it("shows zero for an uninitialized wallet without creating one", async () => {

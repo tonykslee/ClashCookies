@@ -3,195 +3,58 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="A transparent what-if calculator for verified Town Hall 17–19 defense weight changes.">
-  <title>Defense Weight Lab · Dusk</title>
+  <meta name="description" content="A private, import-driven defense weight upgrade recommender.">
+  <title>Defense Weight · Dusk</title>
   <link rel="stylesheet" href="/styles.css">
-  <script type="module" src="/app.mjs">
-</script>
+  <script type="module" src="/app.mjs"></script>
 </head>
 <body>
-  <header class="topbar">
-<a class="brand" href="https://duskhq.xyz/" aria-label="Dusk home">
-<span class="brand-mark">D</span>
-<span>DUSK</span>
-<span class="brand-sub">WEIGHT LAB</span>
-</a>
-<a class="back-link" href="https://www.youtube.com/@TiloHQ">TiloHQ <span aria-hidden="true">↗</span>
-</a>
-</header>
+  <header class="topbar"><a class="brand" href="https://duskhq.xyz/" aria-label="Dusk home"><span class="brand-mark">D</span><span>DUSK</span><span class="brand-sub">WEIGHT</span></a><span class="local-chip">LOCAL ONLY</span></header>
   <main class="shell">
-    <section class="hero" aria-labelledby="page-title">
-<div class="eyebrow">
-<span class="live-dot">
-</span> UNOFFICIAL FAN TOOL · DEFENSE WHAT-IF · TH17–19</div>
-<h1 id="page-title">Model a defense<br>
-<span>and see the weight change.</span>
-</h1>
-<p>Choose a Town Hall, declare the relevant copies you own, then try feasible upgrades, a Spiky Tower build, or a Firecracker Tower merge. Your scenario stays in this browser.</p>
-</section>
-    <section class="notice" aria-label="Important model limits">
-<strong>Estimated impact, not a game prediction.</strong>
-<span>Exact static StrengthWeight changes are shown separately from a provisional estimate anchored to your measured defensive war weight. TH19’s relationship is not calibrated or validated.</span>
-</section>
-    <section id="local-import-preview" class="panel import-panel" aria-labelledby="import-title" hidden>
-      <div class="step-heading">
-        <span class="step">LOCAL</span>
-        <div><h2 id="import-title">Preview a village import</h2><p>This isolated local preview reads the file in this browser. Public import stays gated until a reviewed contribution flow can return a receipt.</p></div>
-      </div>
-      <p class="microcopy">In Clash of Clans, open Settings → More Settings → Export village data in JSON format → Copy. The native root <code>buildings</code> list defaults an omitted count to one and an omitted timer to idle. Unknown IDs and out-of-catalog levels are shown as unmodeled; no tag or unrelated fields are used.</p>
-      <label class="file-label" for="village-file">Choose a village JSON file</label>
-      <input id="village-file" type="file" accept=".json,application/json">
-      <label class="file-label" for="village-json">Or paste export JSON</label>
-      <textarea id="village-json" rows="5" spellcheck="false" autocomplete="off" placeholder="Paste the in-game village export"></textarea>
-      <div class="import-buttons"><button id="apply-import" class="add-button" type="button">Read local export</button><button id="clear-import" class="reset-button" type="button">Clear import text</button></div>
-      <p id="import-message" class="message" role="status" aria-live="polite"></p>
-      <p class="microcopy">Import sets Town Hall and supported defense counts only. Measured visible defensive war weight remains manual. <a href="https://youtu.be/N6uL0IsI2rs">Tony’s guide to measuring visible defensive war weight</a>.</p>
-      <section id="contribution-review" class="contribution-review" aria-labelledby="contribution-title" hidden>
-        <h3 id="contribution-title">Review a research contribution</h3>
-        <p>Imported counts stay unapplied until the same-origin service returns a durable receipt. No screenshot is required. Manual entry remains available if you decline or the service is unavailable.</p>
-        <label class="field-label" for="research-measurement-mode">Measurement source</label>
-        <select id="research-measurement-mode"><option value="visible">Visible defensive war weight</option><option value="warStorage">War gold storage value ×5</option></select>
-        <label class="field-label" for="research-measurement-value">Value seen in game</label>
-        <input id="research-measurement-value" type="number" min="1" max="10000000" step="1" inputmode="numeric" placeholder="Enter the measured value">
-        <label class="field-label" for="research-capture-at">Measurement date and time</label>
-        <input id="research-capture-at" type="datetime-local">
-        <p class="microcopy">Enter the local time shown by your device; the request records it in UTC.</p>
-        <label class="field-label" for="research-capture-method">Where you measured</label>
-        <select id="research-capture-method"><option value="friendlyChallenge">Friendly challenge</option><option value="battleDayWar">Battle-day war</option></select>
-        <details><summary>Exact sanitized fields to send</summary><pre id="contribution-payload-preview" class="payload-preview"></pre></details>
-        <label class="consent-label"><input id="research-consent" type="checkbox"> I agree to contribute the sanitized supported village summary (defenses, traps and walls, heroes, troops, spells, pets, and equipment), export capture time, and measured weight for research.</label>
-        <p class="microcopy">Do not use prep-day war or home-village storage. This is research consent only; it does not link a Dusk identity or request a reward. Reward linkage needs a separate opt-in. Evidence review is separate from this self-reported contribution.</p>
-        <button id="submit-contribution" class="calculate-button" type="button" disabled>Submit sanitized contribution</button>
-        <button id="download-delete-receipt" class="reset-button" type="button" hidden>Download private deletion receipt</button>
-        <button id="delete-contribution" class="reset-button" type="button" hidden>Delete saved contribution</button>
-        <div id="research-evidence" hidden>
-          <p class="microcopy">Optional: prepare a cropped, redacted screenshot in the <a href="/research-intake/evidence-crop.html" target="_blank" rel="noopener">private evidence helper</a>, then submit the prepared copy for staff review. It is not proof until accepted.</p>
-          <label class="field-label" for="research-evidence-file">Prepared redacted screenshot (PNG, JPEG, or WebP; up to 5 MB)</label>
-          <input id="research-evidence-file" type="file" accept="image/png,image/jpeg,image/webp">
-          <button id="submit-evidence" class="reset-button" type="button" disabled>Submit screenshot for review</button>
-          <p id="evidence-status" class="message" role="status" aria-live="polite"></p>
-        </div>
-        <section id="reward-link" class="reward-link" aria-labelledby="reward-link-title" hidden>
-          <h4 id="reward-link-title">Optional reward link</h4>
-          <p class="microcopy">Rewards are off by default and require an accepted screenshot, separate consent, and verified account ownership in Discord. This page never sends your player tag or identity. If the Discord command is unavailable, no reward can be requested.</p>
-          <p id="reward-link-status" class="message" role="status" aria-live="polite">Upload a prepared screenshot for staff review before requesting a reward link.</p>
-          <label class="field-label" for="reward-receipt-id">Opaque receipt ID</label>
-          <input id="reward-receipt-id" type="text" readonly autocomplete="off">
-          <label class="field-label" for="reward-evidence-id">Opaque evidence ID</label>
-          <input id="reward-evidence-id" type="text" readonly autocomplete="off">
-          <label class="field-label" for="reward-command">Private Discord command</label>
-          <textarea id="reward-command" rows="3" readonly></textarea>
-          <button id="copy-reward-command" class="reset-button" type="button" disabled>Copy Discord instructions</button>
+    <section class="hero">
+      <div class="eyebrow"><span class="live-dot"></span> DEFENSE WEIGHT RECOMMENDER</div>
+      <h1>See what to<br><span>upgrade next.</span></h1>
+      <p>Paste your village export and enter measured defensive war weight. Your export stays in this browser.</p>
+    </section>
+    <section class="input-layout" aria-label="Village and weight inputs">
+      <article class="panel import-panel">
+        <div class="panel-heading"><div><div class="eyebrow">YOUR VILLAGE</div><h2>Import village</h2></div><span id="import-state" class="state-chip">Waiting for export</span></div>
+        <label class="field-label" for="village-json">Paste village JSON</label>
+        <textarea id="village-json" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste the in-game village export"></textarea>
+        <p id="import-message" class="message" role="status" aria-live="polite">Parsed here as you paste. Nothing is submitted or saved.</p>
+        <details class="howto"><summary>How to export your village</summary><p>In Clash of Clans, open Settings → More Settings → Export village data in JSON format → Copy, then paste it above.</p></details>
+      </article>
+      <article class="panel weight-panel">
+        <div class="eyebrow">YOUR MEASUREMENT</div><h2>Current war weight</h2>
+        <label class="field-label" for="baseline">Measured defensive war weight</label>
+        <input id="baseline" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-note">
+        <label class="field-label goal-label" for="goal">Optional goal</label>
+        <input id="goal" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="Target visible weight">
+        <p id="measurement-note" class="microcopy">Use the number shown in a war. <a href="https://youtube.com/shorts/dbYl893NCHs" target="_blank" rel="noopener noreferrer">How to measure it</a></p>
+      </article>
+    </section>
+    <section id="active-builds" class="panel active-panel" hidden aria-labelledby="active-title"><div class="panel-heading"><div><div class="eyebrow">IN PROGRESS</div><h2 id="active-title">Active builds</h2></div><span id="export-time" class="microcopy"></span></div><div id="active-list" class="active-list"></div><p class="microcopy">Timers count down from export time. At zero, refresh your export to confirm completion.</p></section>
+    <section class="dashboard" aria-label="Village inventory and upgrade recommendations">
+      <article class="panel inventory-panel"><div class="panel-heading"><div><div class="eyebrow">CURRENT INVENTORY</div><h2>Your village</h2></div><span id="town-hall-label" class="state-chip">—</span></div>
+        <div id="inventory-list" class="inventory-list"><p class="empty-state">Paste a valid village export to see inventory.</p></div>
+        <div id="weighted-list" class="weighted-list"></div>
+        <p id="coverage-note" class="microcopy"></p>
+      </article>
+      <article class="panel recommendations-panel"><div class="panel-heading"><div><div class="eyebrow">NEXT STEPS</div><h2>Weight gains</h2></div><span id="recommendation-state" class="state-chip">Waiting</span></div>
+        <div id="goal-strategy" class="strategy-wrap" hidden><div class="strategy-label">Goal strategy</div><div class="strategy-toggle" role="group" aria-label="Goal strategy"><button type="button" class="strategy-button selected" aria-pressed="true" data-mode="weight">Biggest gains</button><button type="button" class="strategy-button" aria-pressed="false" data-mode="fastest">Fastest found</button></div></div>
+        <div id="recommendation-summary" class="recommendation-summary" role="status" aria-live="polite" hidden></div>
+        <section id="builder-plans" class="builder-plans" hidden aria-label="Goal schedules by builder count">
+          <div class="builder-plan-heading"><h3>Estimated time to goal</h3><label for="builder-count">Plan details</label><select id="builder-count" class="builder-select"></select></div>
+          <div id="builder-results" class="builder-results"></div>
+          <details id="fastest-plan" class="fastest-plan"><summary>Best-found sequence for selected builders</summary><div id="schedule-sequence"></div></details>
         </section>
-        <p id="contribution-status" class="message" role="status" aria-live="polite"></p>
-      </section>
+        <h3 class="list-title">Available now</h3><div id="available-list" class="action-list"><p class="empty-state">Recommendations appear after a valid export and measured weight.</p></div>
+        <h3 class="list-title lookahead-title">Next grouped steps <span>up to 5</span></h3><div id="plan-list" class="action-list"><p class="empty-state">No plan yet.</p></div>
+        <details class="estimate-note"><summary>About estimates</summary><p>Static deltas are exact for the selected rows. Visible gain uses a provisional 0.07–0.12× sensitivity range, not a calibrated predictor; goal search uses the 0.095× midpoint. Goal timing uses pinned durations and a bounded search; it assumes no boosts or resource shortages. Other category StrengthWeight is not included in the defensive visible-weight estimate.</p></details>
+      </article>
     </section>
-    <form id="scenario-form" novalidate>
-      <section class="panel baseline-panel" aria-labelledby="baseline-title">
-<div class="step-heading">
-<span class="step">01</span>
-<div>
-<h2 id="baseline-title">Anchor your scenario</h2>
-<p>Use the current defensive war weight shown in game.</p>
-</div>
-</div>
-<label class="field-label" for="baseline">Measured defensive war weight <span>required</span>
-</label>
-<div class="input-wrap">
-<input id="baseline" name="baseline" type="number" min="1" max="10000000" step="1" inputmode="numeric" placeholder="e.g. 177000" required>
-<span>weight</span>
-</div>
-<label class="field-label goal-label" for="goal">Optional goal <span>your number</span>
-</label>
-<div class="input-wrap">
-<input id="goal" name="goal" type="number" min="1" max="10000000" step="1" inputmode="numeric" placeholder="Set a target to see the gap">
-<span>weight</span>
-</div>
-</section>
-      <section class="panel inventory-panel" aria-labelledby="inventory-title">
-<div class="step-heading">
-<span class="step">02</span>
-<div>
-<h2 id="inventory-title">Declare starting defenses</h2>
-<p>Only counts for the selected, modeled defenses are requested. These are your declarations, not account checks.</p>
-</div>
-</div>
-<label class="field-label" for="town-hall">Town Hall</label>
-<select id="town-hall" name="townHall"><option value="17">Town Hall 17</option><option value="18">Town Hall 18</option><option value="19" selected>Town Hall 19</option></select>
-<div id="inventory-grid" class="inventory-grid" aria-live="polite"></div>
-<p id="inventory-note" class="microcopy">Only the shown tracked levels are supported; earlier starting levels are unavailable. Counts are declared and are not a full village check.</p>
-<details class="catalog-sources">
-<summary>Per-defense source links and snapshot</summary>
-<ul id="catalog-sources-list"></ul>
-</details>
-</section>
-      <section class="panel actions-panel" aria-labelledby="actions-title">
-<div class="step-heading action-heading">
-<span class="step">03</span>
-<div>
-<h2 id="actions-title">Build your what-if</h2>
-<p>Actions apply in order and consume declared copies. Unsupported combinations are rejected.</p>
-</div>
-</div>
-<div id="actions" class="actions-list" aria-live="polite">
-</div>
-<button id="add-action" class="add-button" type="button">
-<span aria-hidden="true">＋</span> Add an action</button>
-<div class="action-help">Supported: level-by-level upgrades for seven defenses at TH17–19; build up to two Spiky Towers; merge up to two Firecracker Towers from max Archer Tower 21 + Scattershot 7. Firecracker cannot be built directly.</div>
-</section>
-      <div class="form-actions">
-<button class="calculate-button" type="submit">Calculate scenario <span aria-hidden="true">→</span>
-</button>
-<button class="reset-button" type="reset">Clear scenario</button>
-</div>
-    </form>
-    <div id="message" class="message" role="status" aria-live="polite">
-</div>
-    <section id="results" class="results" aria-live="polite" hidden>
-      <div class="result-top">
-<div>
-<div class="eyebrow">YOUR SCENARIO</div>
-<h2>Weight impact</h2>
-</div>
-<span class="conditional-tag">CONDITIONAL ON YOUR INPUTS</span>
-</div>
-      <div class="result-grid">
-<article class="result-card static-card">
-<span class="result-label">Exact static StrengthWeight change</span>
-<strong id="static-delta">—</strong>
-<p>For the listed actions only</p>
-</article>
-<article class="result-card estimate-card">
-<span class="result-label">Provisional visible-weight range</span>
-<strong id="estimate-range">—</strong>
-<p>Anchored to your measured starting weight · rounded to ~1,000</p>
-</article>
-</div>
-      <div id="goal-gap" class="goal-gap" hidden>
-</div>
-<div class="breakdown">
-<h3>Action breakdown</h3>
-<ul id="breakdown-list">
-</ul>
-</div>
-      <p class="estimate-note">The 0.07–0.12 sensitivity range is illustrative only. It is not a calibrated confidence interval, guarantee, or validated TH19 conversion. Actual game weight can differ and is displayed in rounded increments.</p>
-    </section>
-    <section class="source-panel" aria-labelledby="source-title">
-<div class="source-icon" aria-hidden="true">i</div>
-<div>
-<h2 id="source-title">Sources &amp; limits</h2>
-<p>Static values originate from this small fact extract, sourced from ClashKing’s processed static data (blob <code>71ed75d6d186171c79a9d9061dbd32fdc4635bea</code>) captured Nov 23, 2026. The full historical snapshot is not publicly accessible. Supercell’s <a href="https://supercell.com/en/games/clashofclans/blog/release-notes/the-clash-of-titans-update-is-rolling-out/">Nov 16, 2026 release notes</a> verify the TH19 max levels and Firecracker merge recipe. TH17–19 level caps are cross-checked against <a href="https://clashmasters.app/max-levels/th19/">ClashMasters</a>; TH19 copy limits against <a href="https://www.clashrecord.com/max-levels/th19">ClashRecord</a>. These static values are not independently verified from Supercell’s CDN.</p>
-<p class="fan-notice">Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p>
-</div>
-</section>
-    <footer>
-<span>Made for careful what-ifs.</span>
-<span>
-<a href="https://duskhq.xyz/">Dusk</a>
-<span aria-hidden="true"> · </span>
-<a href="https://www.youtube.com/@TiloHQ">TiloHQ</a>
-</span>
-</footer>
+    <section class="source-panel"><div class="source-icon" aria-hidden="true">i</div><div><h2>Data and artwork</h2><p>Defense, trap, wall, Town Hall, Clan Castle, and listed troop, spell, hero, pet, and equipment weights use selected rows from the pinned Nov. 23, 2026 source snapshot. Thirteen exact official Fan Kit level images are included for X-Bow 13–14, Spiky Tower 1–2, Firecracker Tower 1–2, and Scattershot 1–7. Other levels use neutral initials tiles. Unsupported rows remain unknown.</p><p class="fan-notice">Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p></div></section>
+    <footer><span>Village data stays on this device.</span><a href="https://duskhq.xyz/">Dusk</a></footer>
   </main>
 </body>
 </html>

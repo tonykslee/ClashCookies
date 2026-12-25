@@ -1,6 +1,6 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { formatError } from "../helper/formatError";
-import { findDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
+import { findEffectiveDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
 import { withDuskEarningCaptureAdmission } from "./DuskEarningRuntimeControl";
 
 /**
@@ -17,7 +17,7 @@ export async function recordBaseSwapAcknowledgments(input: {
 }): Promise<void> {
   const { tracked } = input;
   try {
-    if (input.clanKind !== "FWA" || !isDuskEarningRuntime() || !findDuskEarningProgram(tracked.guildId)) return;
+    if (input.clanKind !== "FWA" || !isDuskEarningRuntime() || !(await findEffectiveDuskEarningProgram(tracked.guildId))) return;
     const acknowledgedAt = new Date();
     await withDuskEarningCaptureAdmission({
       guildId: tracked.guildId,

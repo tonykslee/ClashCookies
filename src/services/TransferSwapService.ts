@@ -21,10 +21,10 @@ import { readTransferBlocks } from "./TransferControls";
 import { readTransferHold, readTransferHoldLocked } from "./TransferHold";
 import { transferHubService, type TransferHubService } from "./TransferHubService";
 import {
-  findTransferPayoutProgram,
-  isTransferAcceptEnabled,
+  isTransferAcceptEnabledEffective,
   listTransferAcceptGuilds,
   readTransferReservations,
+  snapshotTransferRewardTerms,
   TRANSFER_ACCEPT_TTL_MS,
   TRANSFER_COOLDOWN_MS,
   TRANSFER_PROPOSAL_TTL_MS,
@@ -189,6 +189,8 @@ export class TransferSwapService {
       await prisma.$transaction(async (tx) => {
         await lockGuild(tx, guildId);
         if ((await readTransferHoldLocked(tx)).acceptance) throw new SwapRefused("paused");
+        const rewardTerms = await snapshotTransferRewardTerms(guildId, now, TRANSFER_REWARD_POLICY.version, tx);
+        if (!rewardTerms.acceptanceEnabled) throw new SwapRefused("disabled");
         await this.assertFree(tx, guildId, now, [swap.proposerDiscordUserId, discordUserId], swap.legs);
         await assertTokenOwned(tx, swap.legs);
         const claimed = await tx.transferSwap.updateMany({
@@ -196,6 +198,9 @@ export class TransferSwapService {
           data: {
             status: "ACCEPTED",
             acceptedAt: now,
+            paidRewardAtAcceptance: rewardTerms.paidRewardAtAcceptance,
+            paidRewardStartsAt: rewardTerms.paidRewardStartsAt,
+            rewardPolicyVersion: rewardTerms.rewardPolicyVersion,
             expiresAt: new Date(now.getTime() + TRANSFER_ACCEPT_TTL_MS),
             referenceGenerationId: evaluation.referenceGenerationId,
           },
@@ -229,7 +234,7 @@ export class TransferSwapService {
 
   /** Purpose: either member withdraws a proposal; an accepted swap ends only by verification or expiry. */
   async decline(input: { guildId: string; discordUserId: string; swapId: string }): Promise<boolean> {
-    if (!isTransferAcceptEnabled(input.guildId) || isMirrorPollingMode(process.env)) return false;
+    if (isMirrorPollingMode(process.env)) return false;
     const result = await prisma.transferSwap.updateMany({
       where: {
         id: input.swapId,
@@ -245,7 +250,6 @@ export class TransferSwapService {
 
   /** Purpose: the member's open swaps, and those accepted in the last 30 days that verified or ended. */
   async listForMember(guildId: string, discordUserId: string): Promise<SwapWithLegs[]> {
-    if (!isTransferAcceptEnabled(guildId)) return [];
     const now = this.clock();
     return prisma.transferSwap.findMany({
       where: {
@@ -276,7 +280,18 @@ export class TransferSwapService {
    */
   async reconcile(env: NodeJS.ProcessEnv = process.env): Promise<TransferSwapSummary> {
     const summary: TransferSwapSummary = { verified: 0, expired: 0, failed: 0, moveCredits: 0, retentionCredits: 0 };
-    const guildIds = listTransferAcceptGuilds(env);
+    const obligations = await prisma.transferSwap.findMany({
+      where: {
+        OR: [
+          { status: "ACCEPTED" },
+          { status: "VERIFIED", legs: { some: { OR: [{ moveReward: "PENDING" }, { retention: "PENDING" }] } } },
+        ],
+      },
+      distinct: ["guildId"],
+      select: { guildId: true },
+      take: 500,
+    });
+    const guildIds = [...new Set([...listTransferAcceptGuilds(env), ...obligations.map((row) => row.guildId)])];
     if (!guildIds.length || isMirrorPollingMode(env)) return summary;
     for (const guildId of guildIds) {
       await this.reconcileAccepted(guildId, summary);
@@ -286,7 +301,7 @@ export class TransferSwapService {
   }
 
   private async guard(guildId: string, work: () => Promise<TransferSwapResult>): Promise<TransferSwapResult> {
-    if (!isTransferAcceptEnabled(guildId) || isMirrorPollingMode(process.env)) return { ok: false, reason: "disabled" };
+    if (!(await isTransferAcceptEnabledEffective(guildId)) || isMirrorPollingMode(process.env)) return { ok: false, reason: "disabled" };
     try {
       return await work();
     } catch (error) {
@@ -437,13 +452,12 @@ export class TransferSwapService {
   }
 
   private async payOwed(guildId: string, env: NodeJS.ProcessEnv, summary: TransferSwapSummary): Promise<void> {
-    const program = findTransferPayoutProgram(guildId, env);
-    if (!program || !isDuskEarningRuntime(env)) return;
+    if (!isDuskEarningRuntime(env)) return;
     const swaps = await prisma.transferSwap.findMany({
       where: {
         guildId,
         status: "VERIFIED",
-        acceptedAt: { gte: program.startsAt },
+        paidRewardAtAcceptance: true,
         legs: { some: { OR: [{ moveReward: "PENDING" }, { retention: "PENDING" }] } },
       },
       include: { legs: true },

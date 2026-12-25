@@ -150,7 +150,7 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `/weight-lab-link receipt-id:${receipt.receiptId} evidence-id:${evidenceId} player-tag:<tag>`);
   const backend = process.env.WEIGHT_LAB_BACKEND_CONTAINER;
   assert.ok(backend, 'integration-test.sh must provide the disposable intake container');
-  execFileSync('docker', ['exec', backend, 'python', 'evidence.py', '--objects', '/var/lib/weight-research-private/objects', 'accept', evidenceId, 'visible_weight_and_context', '--visible-weight', '177000'], { stdio: 'pipe' });
+  execFileSync('docker', ['exec', backend, 'python', 'evidence.py', '--objects', '/var/lib/weight-research-private/objects', 'accept', '--visible-weight', '177000', '--', evidenceId, 'visible_weight_and_context'], { stdio: 'pipe' });
   const accepted = execFileSync('docker', ['exec', backend, 'python', '-c', "import sqlite3; print(sqlite3.connect('/var/lib/weight-research-private/evidence.sqlite3').execute('SELECT status FROM evidence').fetchone()[0])"], { encoding: 'utf8' }).trim();
   assert.equal(accepted, 'ACCEPTED', 'private staff CLI accepted the matching observed weight');
 

@@ -30,6 +30,7 @@ export const REC_REJECT_MODAL = `${RECRUITMENT_PREFIX}rjm:`;
 
 export const REVIEW_FOOTER_PREFIX = "Recruitment review · Ticket #";
 export const EVIDENCE_PREFIX = "Dusk evidence";
+export const APPLICANT_CHECKLIST_FIELD = "FWA recruitment checklist";
 export const MAX_RECRUITMENT_ACCOUNTS = 10;
 /** How long an unconfirmed review-panel post is left alone before it is searched for again (as for ticket creation). */
 export const PANEL_SETTLE_MS = 5 * 60 * 1000;
@@ -44,7 +45,7 @@ export function reviewFooter(number: number): string {
 
 /** Purpose: the line of text marking the bot's temporary screenshot copy, used to find it again. */
 export function evidenceLabel(number: number, playerTag: string, revision: number): string {
-  return `${EVIDENCE_PREFIX} · ticket #${number} · ${playerTag} · base r${revision}`;
+  return `${EVIDENCE_PREFIX} · ticket #${number} · \`${playerTag}\` · base r${revision}`;
 }
 
 /** Purpose: recognize an evidence copy among a ticket's messages. */
@@ -71,7 +72,11 @@ type PreferenceFields = {
 /** Purpose: one line stating the applicant's saved preferences; unset values are labelled as such. */
 export function describePreferences(prefs: PreferenceFields): string {
   const type = parseBlacklistType(prefs.preferredType);
-  const typeText = type ? `Type ${type} — ${BLACKLIST_TYPE_TEXT[type]}` : "type not chosen";
+  const typeText = type
+    ? `Type ${type} — ${BLACKLIST_TYPE_TEXT[type]}`
+    : prefs.preferredType === "NONE"
+      ? "BL: no preference"
+      : "BL preference: choose one";
   const family =
     prefs.familyFriendlyRequired === true
       ? "family-friendly clan required"
@@ -88,12 +93,13 @@ export function buildPreferenceComponents(ticketId: string, prefs: PreferenceFie
     .setCustomId(`${REC_PREF_TYPE}${ticketId}`)
     .setPlaceholder("What kind of clan do you want?")
     .addOptions(
-      BLACKLIST_TYPES.map((type) => ({
+      ...BLACKLIST_TYPES.map((type) => ({
         label: `Type ${type}`,
         description: BLACKLIST_TYPE_TEXT[type],
         value: type,
         default: current === type,
       })),
+      { label: "No preference", description: "Any blacklist type is fine", value: "NONE", default: prefs.preferredType === "NONE" },
     );
   const familyMenu = new StringSelectMenuBuilder()
     .setCustomId(`${REC_PREF_FAMILY}${ticketId}`)
@@ -106,6 +112,77 @@ export function buildPreferenceComponents(ticketId: string, prefs: PreferenceFie
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(typeMenu),
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(familyMenu),
   ];
+}
+
+type ApplicantChecklistAccount = Pick<
+  TicketRecruitmentAccount,
+  "playerTag" | "weightStatus" | "baseStatus"
+>;
+
+type WelcomeSummary = { abbreviation: string };
+
+/** Purpose: render applicant-safe progress, evidence decisions and next actions on the opening message. */
+export function buildApplicantChecklist(input: {
+  ticket: { number: number };
+  recruitment: Pick<TicketRecruitment, "readyAt"> & PreferenceFields;
+  accounts: ApplicantChecklistAccount[];
+  welcomes: WelcomeSummary[];
+}): EmbedBuilder {
+  const total = input.accounts.length;
+  const approved = input.accounts.filter((account) => account.weightStatus === "APPROVED" && account.baseStatus === "APPROVED").length;
+  const submittedWeights = input.accounts.filter((account) => ["PENDING", "COMMITTING", "APPROVED"].includes(account.weightStatus)).length;
+  const submittedBases = input.accounts.filter((account) => ["PENDING", "COMMITTING", "APPROVED"].includes(account.baseStatus)).length;
+  const state = (status: string): string => {
+    if (status === "APPROVED") return "✓";
+    if (status === "PENDING" || status === "COMMITTING") return "⌛";
+    if (status === "REJECTED") return "!";
+    return "—";
+  };
+  const accountLines = input.accounts.map((account) => `\`${account.playerTag}\` W${state(account.weightStatus)} B${state(account.baseStatus)}`);
+  const missingEvidence = input.accounts.flatMap((account) => [
+    ...(account.weightStatus === "NONE" || account.weightStatus === "REJECTED" ? [{ tag: account.playerTag, item: "weight" }] : []),
+    ...(account.baseStatus === "NONE" || account.baseStatus === "REJECTED" ? [{ tag: account.playerTag, item: "base screenshot" }] : []),
+  ]);
+  const preference = input.recruitment.preferredType;
+  const selectedPreference = parseBlacklistType(preference) ?? (preference === "NONE" ? "No preference" : null);
+  const next = input.recruitment.readyAt
+    ? "Staff are reviewing. Use the controls above to update your application."
+    : [
+        ...(total === 0 ? ["Select linked accounts with Accounts, or link one with Link Account."] : []),
+        ...(missingEvidence.length > 0
+          ? [`Use Add Weight to submit or correct ${missingEvidence[0]!.item} for ${missingEvidence[0]!.tag}${missingEvidence.length > 1 ? ` (+${missingEvidence.length - 1} items)` : ""}.`]
+          : []),
+        ...(total > 0 && missingEvidence.length === 0 && !selectedPreference ? ["Choose a BL type or No preference in Preferences."] : []),
+        ...(total > 0 && missingEvidence.length === 0 && selectedPreference ? ["Use Done to send this application to staff."] : []),
+      ].join(" ");
+  const welcomeNames = [...new Set(input.welcomes.map((welcome) => welcome.abbreviation.trim()).filter(Boolean))].sort();
+  const allWelcomeNames = welcomeNames.join(", ");
+  const welcomeText = allWelcomeNames.length <= 2400
+    ? allWelcomeNames
+    : (() => {
+        let shown = "";
+        let count = 0;
+        for (const name of welcomeNames) {
+          const nextValue = shown ? `${shown}, ${name}` : name;
+          if (nextValue.length > 2200) break;
+          shown = nextValue;
+          count += 1;
+        }
+        return `${shown}${shown ? ", " : ""}+${welcomeNames.length - count} more`;
+      })();
+  const lines = [
+    total > 0
+      ? `Evidence: weight submitted ${submittedWeights}/${total} · base submitted ${submittedBases}/${total} · fully approved ${approved}/${total}`
+      : "No accounts selected yet.",
+    ...accountLines,
+    "W/B: ✓ approved · ⌛ submitted, pending review · ! correction needed · — not submitted",
+    `BL: ${selectedPreference ?? "choose one"} · Family: ${input.recruitment.familyFriendlyRequired === true ? "required" : input.recruitment.familyFriendlyRequired === false ? "no preference" : "choose"}`,
+    welcomeNames.length > 0 ? `Welcomes: ${welcomeText} (recorded sends; no move implied)` : "Welcomes: none recorded; older tickets may be unknown",
+    `Next: ${next || "Use Preferences to choose a BL option."}`,
+  ];
+  const description = lines.join("\n");
+  if (description.length > 4096) throw new Error("FWA recruitment checklist exceeds Discord's embed description limit.");
+  return new EmbedBuilder().setTitle(APPLICANT_CHECKLIST_FIELD).setDescription(description);
 }
 
 const STATUS_ICON: Record<string, string> = {

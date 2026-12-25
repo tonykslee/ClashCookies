@@ -17,6 +17,7 @@ import {
   StringSelectMenuInteraction,
   TextInputBuilder,
   TextInputStyle,
+  escapeMarkdown,
 } from "discord.js";
 import { Command } from "../Command";
 import { toPositiveCompoWeight } from "../helper/compoActualWeight";
@@ -136,6 +137,10 @@ const LINK_EMBED_IMAGE_URL_FIELD = "embed_image_url";
 const LINK_EMBED_THUMBNAIL_URL_FIELD = "embed_thumbnail_url";
 const LINK_EMBED_PLAYER_TAG_FIELD = "player_tag";
 const LINK_STATUS_PLAYER_TAG_FIELD = "player-tag";
+const LINK_STATUS_PAGE_PREFIX = "link-status-page";
+const LINK_STATUS_PAGE_SIZE = 10;
+const LINK_STATUS_PAGE_CONTENT_LIMIT = 1800;
+const LINK_STATUS_PLAYER_NAME_MAX_CODE_POINTS = 80;
 const LINK_VERIFY_TOKEN_FIELD = "token";
 const LINK_EMBED_SUPPORTED_CHANNEL_TYPES = [
   ChannelType.GuildText,
@@ -1138,6 +1143,159 @@ async function buildLinkStatusMessage(input: {
     "Link trust state:",
     ...filtered.flatMap((link) => buildPlayerLinkStatusLines(link)),
   ].join("\n");
+}
+
+type LinkStatusPage = { guildId: string; userId: string; page: number };
+
+/** Purpose: bind each private status control to its guild, owner and requested page. */
+function buildLinkStatusPageCustomId(input: LinkStatusPage): string {
+  return `${LINK_STATUS_PAGE_PREFIX}:${input.guildId}:${input.userId}:${input.page}`;
+}
+
+/** Purpose: parse status controls while rejecting malformed page identities. */
+function parseLinkStatusPageCustomId(customId: string): LinkStatusPage | null {
+  const match = /^link-status-page:([^:]+):([^:]+):(\d+)$/.exec(customId);
+  if (!match) return null;
+  const page = Number(match[3]);
+  return Number.isSafeInteger(page)
+    ? { guildId: match[1], userId: match[2], page }
+    : null;
+}
+
+/** Purpose: clean and cap account names without splitting Unicode surrogate pairs. */
+function formatLinkStatusPlayerName(playerName: string | null): string {
+  const rawName = Array.from(String(playerName ?? "Unknown player"))
+    .filter((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return codePoint >= 32 && (codePoint < 127 || codePoint > 159);
+    })
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  const codePoints = Array.from(rawName || "Unknown player");
+  const safeName = codePoints.length > LINK_STATUS_PLAYER_NAME_MAX_CODE_POINTS
+    ? `${codePoints.slice(0, LINK_STATUS_PLAYER_NAME_MAX_CODE_POINTS - 3).join("")}...`
+    : codePoints.join("");
+  return escapeMarkdown(safeName).replace(/@/g, "@\u200b");
+}
+
+/** Purpose: pack whole account lines under a conservative Discord content budget. */
+function buildLinkStatusPageContents(lines: readonly string[], accountCount: number): string[] {
+  const pages: string[] = [];
+  let startIndex = 0;
+  while (startIndex < lines.length) {
+    const pageLines: string[] = [];
+    while (startIndex + pageLines.length < lines.length && pageLines.length < LINK_STATUS_PAGE_SIZE) {
+      const candidateLines = [...pageLines, lines[startIndex + pageLines.length]];
+      const first = startIndex + 1;
+      const last = startIndex + candidateLines.length;
+      const candidate = `Linked accounts ${first}–${last} of ${accountCount}\n${candidateLines.join("\n")}`;
+      if (candidate.length > LINK_STATUS_PAGE_CONTENT_LIMIT) {
+        if (pageLines.length > 0) break;
+        throw new Error("link status account row exceeds the safe Discord content limit");
+      }
+      pageLines.push(lines[startIndex + pageLines.length]);
+    }
+    const first = startIndex + 1;
+    const last = startIndex + pageLines.length;
+    pages.push(`Linked accounts ${first}–${last} of ${accountCount}\n${pageLines.join("\n")}`);
+    startIndex += pageLines.length;
+  }
+  return pages;
+}
+
+/** Purpose: recognize only status pagination buttons in the interaction router. */
+export function isLinkStatusPageButtonCustomId(customId: string): boolean {
+  return parseLinkStatusPageCustomId(customId) !== null;
+}
+
+/** Purpose: render a bounded private summary page without changing detailed status output. */
+function buildLinkStatusListPayload(input: {
+  links: PlayerLinkWithTrust[];
+  guildId: string;
+  userId: string;
+  page: number;
+}): {
+  content: string;
+  components: ActionRowBuilder<ButtonBuilder>[];
+  allowedMentions: { parse: [] };
+} {
+  if (input.links.length === 0) {
+    return {
+      content: "No linked player tags found.",
+      components: [],
+      allowedMentions: { parse: [] },
+    };
+  }
+
+  const lines = input.links.map((link) => {
+    const name = formatLinkStatusPlayerName(link.playerName);
+    const tag = String(link.playerTag).replace(/`/g, "ˋ");
+    return `• ${name} — \`${tag}\` — verified: ${isPlayerLinkVerifiedForAutorole(link) ? "true" : "false"}`;
+  });
+  const pageContents = buildLinkStatusPageContents(lines, input.links.length);
+  const pageCount = pageContents.length;
+  const page = Math.min(Math.max(input.page, 0), pageCount - 1);
+
+  const components: ActionRowBuilder<ButtonBuilder>[] = [];
+  if (pageCount > 1) {
+    components.push(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(buildLinkStatusPageCustomId({
+            guildId: input.guildId,
+            userId: input.userId,
+            page: Math.max(page - 1, 0),
+          }))
+          .setLabel("Previous")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(page === 0),
+        new ButtonBuilder()
+          .setCustomId(buildLinkStatusPageCustomId({
+            guildId: input.guildId,
+            userId: input.userId,
+            page: Math.min(page + 1, pageCount - 1),
+          }))
+          .setLabel("Next")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(page === pageCount - 1),
+      ),
+    );
+  }
+
+  return {
+    content: pageContents[page],
+    components,
+    allowedMentions: { parse: [] },
+  };
+}
+
+/** Purpose: authorize status pagination against its original guild and Discord member. */
+export async function handleLinkStatusPageButton(
+  interaction: ButtonInteraction,
+): Promise<void> {
+  const parsed = parseLinkStatusPageCustomId(interaction.customId);
+  if (!parsed) return;
+  if (interaction.guildId !== parsed.guildId || interaction.user.id !== parsed.userId) {
+    await interaction.reply({
+      ephemeral: true,
+      content: "Only the command requester can use this status page.",
+    });
+    return;
+  }
+
+  await interaction.deferUpdate();
+  const links = await getPlayerLinksForDiscordUserWithTrust({
+    discordUserId: parsed.userId,
+  });
+  await interaction.editReply({
+    ...buildLinkStatusListPayload({
+      links,
+      guildId: parsed.guildId,
+      userId: parsed.userId,
+      page: parsed.page,
+    }),
+  });
 }
 
 async function updateDeferredLinkListInteraction(
@@ -2245,7 +2403,7 @@ export const Link: Command = {
     },
     {
       name: "status",
-      description: "Show link trust state for one of your linked player tags",
+      description: "Show your linked accounts or one account's detailed trust state",
       type: ApplicationCommandOptionType.Subcommand,
       options: [
         {
@@ -2392,7 +2550,7 @@ export const Link: Command = {
       return;
     }
 
-    await interaction.deferReply({ ephemeral: subcommand === "verify" });
+    await interaction.deferReply({ ephemeral: subcommand === "verify" || subcommand === "status" });
 
     if (subcommand === "create") {
       const rawTag = interaction.options.getString("player-tag", true);
@@ -2566,11 +2724,26 @@ export const Link: Command = {
 
     if (subcommand === "status") {
       const rawTag = interaction.options.getString(LINK_STATUS_PLAYER_TAG_FIELD, false);
-      const result = await buildLinkStatusMessage({
+      if (rawTag) {
+        const result = await buildLinkStatusMessage({
+          discordUserId: interaction.user.id,
+          playerTag: rawTag,
+        });
+        await interaction.editReply(result);
+        return;
+      }
+
+      const links = await getPlayerLinksForDiscordUserWithTrust({
         discordUserId: interaction.user.id,
-        playerTag: rawTag,
       });
-      await interaction.editReply(result);
+      await interaction.editReply({
+        ...buildLinkStatusListPayload({
+          links,
+          guildId: interaction.guildId,
+          userId: interaction.user.id,
+          page: 0,
+        }),
+      });
       return;
     }
 

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   buildOpeningPayload,
   buildTicketControls,
+  openingEmbedsFitDiscord,
 } from "../src/services/tickets/ticketChannel";
+import { EmbedBuilder } from "discord.js";
 import {
   RECRUITMENT_PREFIX,
   buildDecisionRow,
@@ -21,6 +23,12 @@ describe("opening message", () => {
     expect(off.components).toHaveLength(1);
     const on = buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, []);
     expect(on.components).toHaveLength(2);
+    expect(on.embeds).toHaveLength(2);
+    expect(on.embeds[0]!.toJSON().description).toBe("Hi");
+    expect(on.embeds[1]!.toJSON()).toMatchObject({
+      title: "FWA recruitment checklist",
+      description: expect.stringContaining("Select linked accounts"),
+    });
     const labels = on.components[1]!.toJSON().components.map((c: any) => c.label);
     expect(labels).toEqual(["Accounts", "Link Account", "Add Weight", "Preferences", "Done"]);
     for (const c of on.components[1]!.toJSON().components as any[]) {
@@ -32,6 +40,31 @@ describe("opening message", () => {
 
   it("leaves types that never set the option exactly as before", () => {
     expect(buildOpeningPayload(ticket as any, type as any, []).components).toHaveLength(1);
+  });
+
+  it("preserves custom intro embeds and blocks a recruitment intro that leaves no Discord embed capacity", () => {
+    const intro = Array.from({ length: 5 }, (_, index) => ({
+      id: `embed-${index}`, typeId: "type-1", position: index, title: `Intro ${index}`,
+      description: "x".repeat(1000), imageUrl: null, thumbnailUrl: null, colorHex: null,
+    }));
+    const on = buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, [], intro as any);
+    expect(on.embeds.slice(0, 5).map((embed) => embed.toJSON().description)).toEqual(intro.map((embed) => embed.description));
+    expect(on.embeds[5]!.toJSON().title).toBe("FWA recruitment checklist");
+
+    const tooLong = intro.map((embed) => ({ ...embed, description: "x".repeat(1200) }));
+    expect(() => buildOpeningPayload(ticket as any, { ...type, recruitmentEnabled: true } as any, [], tooLong as any))
+      .toThrow(/intro.*shorten/i);
+  });
+
+  it("rejects an embed set that exceeds a Discord per-embed field or total-text limit", () => {
+    const rawEmbed = (data: Record<string, unknown>) => ({ toJSON: () => data }) as EmbedBuilder;
+    const tooManyFields = rawEmbed({ fields: Array.from({ length: 26 }, (_, index) => ({ name: `Field ${index}`, value: "x" })) });
+    const tooLongField = rawEmbed({ fields: [{ name: "Field", value: "x".repeat(1025) }] });
+    const tooMuchText = rawEmbed({ description: "x".repeat(4097) });
+    expect(openingEmbedsFitDiscord([tooManyFields])).toBe(false);
+    expect(openingEmbedsFitDiscord([tooLongField])).toBe(false);
+    expect(openingEmbedsFitDiscord([tooMuchText])).toBe(false);
+    expect(openingEmbedsFitDiscord([new EmbedBuilder().setDescription("x".repeat(4096))])).toBe(true);
   });
 });
 
@@ -109,10 +142,11 @@ describe("decision keys", () => {
 describe("applicant preferences view", () => {
   it("describes saved and unset preferences and pre-selects the saved values", async () => {
     const { describePreferences, buildPreferenceComponents } = await import("../src/services/tickets/ticketRecruitmentView");
-    expect(describePreferences({})).toBe("Preferences: type not chosen · family-friendly not chosen");
+    expect(describePreferences({})).toBe("Preferences: BL preference: choose one · family-friendly not chosen");
     expect(describePreferences({ preferredType: "C", familyFriendlyRequired: false })).toBe(
       "Preferences: Type C — Prefer a relaxed experience · no family-friendly preference",
     );
+    expect(describePreferences({ preferredType: "NONE", familyFriendlyRequired: false })).toContain("BL: no preference");
     const rows = buildPreferenceComponents("t1", { preferredType: "B", familyFriendlyRequired: true }).map((row) => row.toJSON());
     expect(rows).toHaveLength(2);
     const [type, family] = rows.map((row: any) => row.components[0]);
@@ -120,6 +154,54 @@ describe("applicant preferences view", () => {
     expect(type.options.filter((o: any) => o.default).map((o: any) => o.value)).toEqual(["B"]);
     expect(family.custom_id).toBe(`${RECRUITMENT_PREFIX}pfam:t1`);
     expect(family.options.filter((o: any) => o.default).map((o: any) => o.value)).toEqual(["required"]);
+    expect(type.options.map((o: any) => o.value)).toEqual(["A", "B", "C", "NONE"]);
+  });
+});
+
+describe("applicant checklist", () => {
+  it("distinguishes evidence submitted from approved and renders only the next applicant actions", async () => {
+    const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
+    const account = (over: Record<string, unknown>) => ({
+      id: "a1", ticketId: "t1", playerTag: "#PYLQGRJC", playerName: "Alpha", claimedWeight: 135000,
+      weightRevision: 1, weightStatus: "PENDING", weightReasons: [], weightNote: null, weightDecidedByUserId: null,
+      baseRevision: 1, baseStatus: "APPROVED", baseReasons: [], baseNote: null, baseDecidedByUserId: null,
+      baseEvidenceChannelId: "c", baseEvidenceMessageId: "m", ...over,
+    });
+    const panel = buildApplicantChecklist({
+      ticket: { number: 9 },
+      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts: [
+        account({ playerTag: "#PYLQGRJC", weightStatus: "PENDING", baseStatus: "APPROVED" }),
+        account({ id: "a2", playerTag: "#QGRJCUV0", weightStatus: "APPROVED", baseStatus: "REJECTED" }),
+      ],
+      welcomes: [{ abbreviation: "RR" }],
+    }).toJSON();
+    expect(panel.title).toContain("FWA recruitment checklist");
+    expect(panel.description).toContain("W⌛ B✓");
+    expect(panel.description).toContain("W✓ B!");
+    expect(panel.description).toContain("pending review");
+    expect(panel.description).toContain("BL: choose one");
+    expect(panel.description).toContain("Welcomes: RR");
+    expect(panel.description).toContain("Next: Use Add Weight");
+    expect(panel.description).not.toMatch(/reviewer|reason|actor|timestamp/i);
+  });
+
+  it("keeps every maximum-count account, evidence state, preference, welcome and next action visible", async () => {
+    const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
+    const panel = buildApplicantChecklist({
+      ticket: { number: 10 },
+      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      accounts: Array.from({ length: 10 }, (_, index) => ({
+        playerTag: `#${String(index).padStart(8, "0")}`, weightStatus: "PENDING", baseStatus: index === 9 ? "REJECTED" : "APPROVED",
+      })),
+      welcomes: [{ abbreviation: "RR" }, { abbreviation: "AK" }],
+    });
+    const description = panel.data.description!;
+    expect(description.length).toBeLessThanOrEqual(4096);
+    for (let index = 0; index < 10; index += 1) expect(description).toContain(`#${String(index).padStart(8, "0")}`);
+    expect(description).toContain("BL: choose one");
+    expect(description).toContain("Welcomes: AK, RR");
+    expect(description).toContain("Next: Use Add Weight to submit or correct base screenshot for #00000009");
   });
 });
 
@@ -133,5 +215,14 @@ describe("decision row screenshot link", () => {
     expect(linked[2].url).toBe("https://discord.com/channels/1/2/3");
     expect(evidenceUrlFor("g", { baseEvidenceChannelId: "c", baseEvidenceMessageId: "m" })).toBe("https://discord.com/channels/g/c/m");
     expect(evidenceUrlFor("g", { baseEvidenceChannelId: null, baseEvidenceMessageId: null })).toBeNull();
+  });
+});
+
+describe("evidence labels", () => {
+  it("backticks the player tag and keeps legacy ticket-prefix discovery", async () => {
+    const { evidenceLabel, isEvidenceLabel } = await import("../src/services/tickets/ticketRecruitmentView");
+    expect(evidenceLabel(8, "#PYLQGRJC", 2)).toBe("Dusk evidence · ticket #8 · `#PYLQGRJC` · base r2");
+    expect(isEvidenceLabel("Dusk evidence · ticket #8 · #PYLQGRJC · base r1", 8)).toBe(true);
+    expect(isEvidenceLabel("Dusk evidence · ticket #80 · `#PYLQGRJC` · base r1", 8)).toBe(false);
   });
 });

@@ -15,7 +15,7 @@ import { prisma } from "../prisma";
 import { normalizeClanTag, normalizePlayerTag } from "../services/PlayerLinkService";
 import { isMirrorPollingMode } from "../services/PollingModeService";
 import { listTransferControls, setTransferControl } from "../services/TransferControls";
-import { readTransferScope } from "../services/TransferHubService";
+import { readEffectiveTransferScope } from "../services/TransferHubService";
 
 type ScopeClan = { tag: string; name: string; leadRoleId: string | null };
 
@@ -84,7 +84,7 @@ export const TransferControl: Command = {
     await interaction.deferReply({ ephemeral: true });
     const reply = (content: string) => interaction.editReply({ content, allowedMentions: { parse: [] } });
     const guildId = interaction.guildId;
-    const scope = guildId ? readTransferScope(guildId) : null;
+    const scope = guildId ? await readEffectiveTransferScope(guildId) : null;
     if (!guildId || !scope) return void (await reply("Clan transfers are not enabled here."));
     const clans = await readScopeClans(scope);
     const mine = controllable(interaction, clans);
@@ -147,7 +147,7 @@ export const TransferControl: Command = {
     await reply(on ? `${tag} is locked from new transfers. Accepted swaps still complete.` : `${tag} is unlocked.`);
   },
   autocomplete: async (interaction: AutocompleteInteraction) => {
-    const scope = interaction.guildId ? readTransferScope(interaction.guildId) : null;
+    const scope = interaction.guildId ? await readEffectiveTransferScope(interaction.guildId) : null;
     const typed = String(interaction.options.getFocused() ?? "").toLowerCase();
     const clans = scope ? controllable(interaction, await readScopeClans(scope)) : [];
     await interaction.respond(

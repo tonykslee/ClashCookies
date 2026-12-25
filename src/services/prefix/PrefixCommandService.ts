@@ -22,12 +22,13 @@ import {
   renderCommandResponse,
 } from "../tickets/ticketCommandTemplate";
 import { describeTicketError } from "../tickets/ticketErrorLog";
+import { ticketRecruitmentService, type TicketRecruitmentService } from "../tickets/TicketRecruitmentService";
 import { PrefixAuditService, prefixAuditService } from "./PrefixAuditService";
 import { isReservedAbbreviation, isUsableAbbreviation, parsePrefixCommand, type ParsedPrefixCommand } from "./prefixParser";
 import type { PrefixAuditEvent, PrefixFamily } from "./prefixTypes";
 
 export type PrefixDb = Pick<typeof prisma, "trackedClan" | "ticket">;
-type ClanRow = Pick<TrackedClan, "tag" | "name" | "shortName" | "mailChannelId">;
+type ClanRow = Pick<TrackedClan, "id" | "tag" | "name" | "shortName" | "mailChannelId">;
 type Sendable = { send: (payload: any) => Promise<unknown> };
 
 /** Purpose: evaluate a live guild member against one prefix family using the shared permission policy. */
@@ -58,6 +59,7 @@ export class PrefixCommandService {
     private readonly layouts: Pick<FwaLayoutService, "findCanonical"> = fwaLayoutService,
     private readonly auditService: Pick<PrefixAuditService, "record"> = prefixAuditService,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly recruitment: Pick<TicketRecruitmentService, "recordWelcome" | "syncApplicantChecklistSafely"> = ticketRecruitmentService,
   ) {}
 
   /**
@@ -182,7 +184,16 @@ export class PrefixCommandService {
     if (!mailChannelId) {
       return { ok: false, reason: "no_mail_channel", message: `\`${clanName}\` has no usable mail channel in this server. Set one with \`/clan configure\`.` };
     }
-    return { ok: true, template, clanName, clanLink, mailChannelId };
+    return {
+      ok: true,
+      template,
+      clanName,
+      clanLink,
+      mailChannelId,
+      clanId: clan.id,
+      clanTag: clan.tag,
+      abbreviation: clan.shortName?.trim() ?? "",
+    };
   }
 
   /** Purpose: `!welcomeRR`: post the guild's welcome template for one clan in an open ticket, then remove the typed command. */
@@ -215,7 +226,37 @@ export class PrefixCommandService {
     );
     try {
       // Only the opener can be pinged, whatever the template contains.
-      await this.channelOf(context).send({ content, allowedMentions: { parse: [], users: [ticket.openerUserId] } });
+      const sentMessage = await this.channelOf(context).send({ content, allowedMentions: { parse: [], users: [ticket.openerUserId] } });
+      const sent = sentMessage as {
+        id?: string;
+        createdAt?: Date;
+        createdTimestamp?: number;
+      } | null | undefined;
+      if (sent?.id && status.clanId > 0 && status.abbreviation) {
+        const sentAt = sent.createdAt instanceof Date
+          ? sent.createdAt
+          : typeof sent.createdTimestamp === "number"
+            ? new Date(sent.createdTimestamp)
+            : null;
+        if (sentAt) {
+          try {
+            await this.recruitment.recordWelcome({
+              ticketId: ticket.id,
+              guildId: guild.id,
+              channelId: message.channelId,
+              clanId: status.clanId,
+              clanTag: status.clanTag,
+              abbreviation: status.abbreviation,
+              messageId: sent.id,
+              actorId: message.author.id,
+              sentAt,
+            });
+          } catch (error) {
+            dozzleLog.warn(`[prefix] event=welcome_record_failed ticket=${ticket.id} message=${sent.id} ${describeTicketError(error)}`);
+          }
+        }
+        await this.recruitment.syncApplicantChecklistSafely(guild, ticket.id);
+      }
     } catch (error) {
       dozzleLog.warn(`[prefix] event=welcome_send_failed channel=${message.channelId} ${describeTicketError(error)}`);
       return this.record(context, "welcome", "failure", "send_failed"); // the typed command stays
@@ -358,7 +399,7 @@ export class PrefixCommandService {
     if (isReservedAbbreviation(abbreviation)) return [];
     const rows = await this.db.trackedClan.findMany({
       where: { shortName: { equals: abbreviation, mode: "insensitive" } },
-      select: { tag: true, name: true, shortName: true, mailChannelId: true },
+      select: { id: true, tag: true, name: true, shortName: true, mailChannelId: true },
     });
     return rows.filter((row) => isUsableAbbreviation(row.shortName));
   }
@@ -370,7 +411,7 @@ export class PrefixCommandService {
     for (let skip = 0; ; skip += batchSize) {
       const batch = await this.db.trackedClan.findMany({
         where: { shortName: { not: null } },
-        select: { tag: true, name: true, shortName: true, mailChannelId: true },
+        select: { id: true, tag: true, name: true, shortName: true, mailChannelId: true },
         orderBy: [{ shortName: "asc" }, { tag: "asc" }],
         take: batchSize,
         skip,
@@ -484,7 +525,16 @@ type ClanShortcut =
   | { status: "none" | "ambiguous" | "conflict" | "invalid_tag" };
 
 type WelcomeStatus =
-  | { ok: true; template: TicketCommand; clanName: string; clanLink: string; mailChannelId: string }
+  | {
+      ok: true;
+      template: TicketCommand;
+      clanName: string;
+      clanLink: string;
+      mailChannelId: string;
+      clanId: number;
+      clanTag: string;
+      abbreviation: string;
+    }
   | { ok: false; reason: string; message: string; denied?: boolean };
 
 /** Purpose: what an authorized invoker is told when a clan shortcut cannot run. */

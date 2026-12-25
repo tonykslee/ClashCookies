@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
+import { getDuskGuildEconomyAuthority, listDuskGuildEconomyConfiguredGuildIds } from "./DuskGuildEconomySettings";
 
 /**
  * Owner-approved earning rates (issue #2606). Changing any value needs a new `version`, because the
@@ -67,6 +68,50 @@ export function findDuskProactiveSwapGate(
   return (
     resolveDuskEarningPrograms(env, DUSK_PROACTIVE_SWAP_GUILDS_ENV).find((gate) => gate.guildId === guildId) ?? null
   );
+}
+
+export async function findEffectiveDuskEarningProgram(
+  guildId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DuskEarningProgram | null> {
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return null;
+  if (authority.source === "database") {
+    const earning = authority.config.earning;
+    if (!earning.enabled || !earning.effectiveStartsAt) return null;
+    return { guildId, startsAt: new Date(earning.effectiveStartsAt) };
+  }
+  return findDuskEarningProgram(guildId, env);
+}
+
+export async function findEffectiveDuskProactiveSwapGate(
+  guildId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DuskEarningProgram | null> {
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return null;
+  if (authority.source === "database") {
+    const { earning, proactiveSwap } = authority.config;
+    if (!earning.enabled || !earning.effectiveStartsAt || !proactiveSwap.enabled || !proactiveSwap.effectiveStartsAt) return null;
+    return { guildId, startsAt: new Date(Math.max(Date.parse(earning.effectiveStartsAt), Date.parse(proactiveSwap.effectiveStartsAt))) };
+  }
+  return findDuskProactiveSwapGate(guildId, env);
+}
+
+export async function listEffectiveDuskEarningPrograms(env: NodeJS.ProcessEnv = process.env): Promise<DuskEarningProgram[]> {
+  let configuredGuildIds: string[];
+  try {
+    configuredGuildIds = await listDuskGuildEconomyConfiguredGuildIds();
+  } catch {
+    // A database outage is fail-closed. Do not break process startup or fall back to legacy guild enables.
+    return [];
+  }
+  const guildIds = new Set([
+    ...resolveDuskEarningPrograms(env).map((program) => program.guildId),
+    ...configuredGuildIds,
+  ]);
+  const programs = await Promise.all([...guildIds].map((guildId) => findEffectiveDuskEarningProgram(guildId, env)));
+  return programs.filter((program): program is DuskEarningProgram => program !== null);
 }
 
 /** Purpose: only active production credits value or captures the evidence for it. */

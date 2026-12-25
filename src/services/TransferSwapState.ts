@@ -4,6 +4,9 @@
  */
 import { prisma } from "../prisma";
 import { resolveDuskEarningPrograms, type DuskEarningProgram } from "./DuskEarningPolicy";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
+import { getDuskGuildEconomyAuthorityLocked } from "./DuskGuildEconomySettings";
+import type { Prisma } from "@prisma/client";
 
 /** `guildId,guildId`: servers where swaps may be proposed, accepted and verified. */
 export const TRANSFER_ACCEPT_ENV = "DUSK_TRANSFER_ACCEPT_GUILDS";
@@ -44,6 +47,57 @@ export function findTransferPayoutProgram(
   env: NodeJS.ProcessEnv = process.env,
 ): DuskEarningProgram | null {
   return resolveDuskEarningPrograms(env, TRANSFER_PAYOUT_ENV).find((program) => program.guildId === guildId) ?? null;
+}
+
+export async function isTransferAcceptEnabledEffective(guildId: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return false;
+  return authority.source === "database" ? authority.config.transfer.mode === "on" : isTransferAcceptEnabled(guildId, env);
+}
+
+export async function findTransferPayoutProgramEffective(
+  guildId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DuskEarningProgram | null> {
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return null;
+  if (authority.source === "database") {
+    const transfer = authority.config.transfer;
+    if (transfer.mode !== "on" || !transfer.paidEnabled || !transfer.paidEffectiveStartsAt) return null;
+    return { guildId, startsAt: new Date(transfer.paidEffectiveStartsAt) };
+  }
+  return findTransferPayoutProgram(guildId, env);
+}
+
+export async function snapshotTransferRewardTerms(
+  guildId: string,
+  now: Date,
+  policyVersion: string,
+  tx: Prisma.TransactionClient,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ acceptanceEnabled: boolean; paidRewardAtAcceptance: boolean; paidRewardStartsAt: Date | null; rewardPolicyVersion: string | null }> {
+  const authority = await getDuskGuildEconomyAuthorityLocked(guildId, tx);
+  if (authority.source === "unavailable") return { acceptanceEnabled: false, paidRewardAtAcceptance: false, paidRewardStartsAt: null, rewardPolicyVersion: null };
+  if (authority.source === "database") {
+    const transfer = authority.config.transfer;
+    const startsAt = transfer.effectiveStartsAt ? new Date(transfer.effectiveStartsAt) : null;
+    const acceptanceEnabled = transfer.mode === "on" && Boolean(startsAt && now >= startsAt);
+    const paidStartsAt = transfer.paidEffectiveStartsAt ? new Date(transfer.paidEffectiveStartsAt) : null;
+    const paid = acceptanceEnabled && transfer.paidEnabled && Boolean(paidStartsAt && now >= paidStartsAt);
+    return {
+      acceptanceEnabled,
+      paidRewardAtAcceptance: paid,
+      paidRewardStartsAt: paid ? paidStartsAt : null,
+      rewardPolicyVersion: paid ? policyVersion : null,
+    };
+  }
+  const payout = findTransferPayoutProgram(guildId, env);
+  return {
+    acceptanceEnabled: isTransferAcceptEnabled(guildId, env),
+    paidRewardAtAcceptance: Boolean(payout && now >= payout.startsAt),
+    paidRewardStartsAt: payout && now >= payout.startsAt ? payout.startsAt : null,
+    rewardPolicyVersion: payout && now >= payout.startsAt ? policyVersion : null,
+  };
 }
 
 export type TransferReservations = {
@@ -99,6 +153,8 @@ export async function listSwapPausedPlayerTags(
   now: Date,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Set<string>> {
-  if (!isTransferAcceptEnabled(guildId, env)) return new Set();
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return new Set();
+  if (authority.source === "legacy" && !isTransferAcceptEnabled(guildId, env)) return new Set();
   return (await readTransferReservations(guildId, now)).playerTags;
 }

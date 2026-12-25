@@ -157,17 +157,27 @@ describe("closing reversibly", () => {
   it("keeps the ticket's players and recruitment data, and starts no archive or screenshot cleanup", async () => {
     const w = await setup();
     const cleanup = vi.fn(async () => 0);
+    const settle = vi.fn(async () => undefined);
+    const syncReviewPanelSafely = vi.fn(async () => undefined);
+    const syncApplicantChecklistSafely = vi.fn(async () => undefined);
     const lifecycle = new TicketLifecycleService(w.db, DEV, () => new Date(), {
       cleanupEvidence: cleanup,
-      settle: vi.fn(async () => undefined),
+      settle,
       unsettledTerminal: vi.fn(async () => []),
       panelsNeedingSync: vi.fn(async () => []),
-      syncReviewPanelSafely: vi.fn(async () => undefined),
+      syncReviewPanelSafely,
+      checklistsNeedingSync: vi.fn(async () => []),
+      syncApplicantChecklistSafely,
     } as any);
     w.db.tables.recruitment.push({ ticketId: w.ticket.id, guildId: w.guild.id, readyAt: new Date(), settledAt: null, reviewDirtyAt: null, reviewMessageId: "1" });
     await lifecycle.softClose(w.request(OPENER));
     await lifecycle.recoverPending(w.client);
     expect(cleanup).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(syncReviewPanelSafely).not.toHaveBeenCalled();
+    expect(syncApplicantChecklistSafely).not.toHaveBeenCalled();
+    expect(w.channel.delete).not.toHaveBeenCalled();
+    expect(w.log.send).not.toHaveBeenCalled();
     expect(w.db.tables.recruitment[0]).toMatchObject({ settledAt: null, readyAt: expect.any(Date) });
   });
 });

@@ -3,7 +3,7 @@ import type { FwaBaseSwapPublication } from "@prisma/client";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
-import { findDuskProactiveSwapGate } from "./DuskEarningPolicy";
+import { findEffectiveDuskProactiveSwapGate } from "./DuskEarningPolicy";
 import type { CompliantWarEvidence } from "./DuskEarningEvidence";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
@@ -32,9 +32,9 @@ type BaseSwapPublicationInput = {
 export type BaseSwapPublicationHandle = Promise<string | null> & { readonly guildId: string };
 
 /**
- * Purpose: store what an announcement is about to claim, issued before the send so that a failed or
- * partial send still records who was named. The command does not await it: capture adds no latency and
- * cannot fail the announcement.
+ * Purpose: start storing what an announcement is about to claim before the send so that a failed or partial
+ * send still records who was named when capture completes. The command does not await it: unavailable or
+ * delayed capture never blocks publication and withholds the reward evidence without failing the announcement.
  */
 export function beginBaseSwapPublication(input: BaseSwapPublicationInput): BaseSwapPublicationHandle {
   return Object.assign(createBaseSwapPublication(input, new Date()), { guildId: input.guildId });
@@ -42,7 +42,7 @@ export function beginBaseSwapPublication(input: BaseSwapPublicationInput): BaseS
 
 async function createBaseSwapPublication(input: BaseSwapPublicationInput, createdAt: Date): Promise<string | null> {
   try {
-    if (input.clanKind !== "FWA" || !findDuskProactiveSwapGate(input.guildId)) return null;
+    if (input.clanKind !== "FWA" || !(await findEffectiveDuskProactiveSwapGate(input.guildId))) return null;
     const opponentTag = normalizeClashTagWithHash(input.opponentTag ?? "");
     // Without a verified war identity the post stays unrecorded, which withholds that war.
     if (!input.warStartTime || !opponentTag) return null;

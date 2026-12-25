@@ -97,7 +97,7 @@ const NO_ARCHIVE = { transcriptMessageId: null, transcriptChannelId: null, trans
 
 export type TicketLifecycleDb = Pick<
   typeof prisma,
-  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "ticketRecruitment" | "ticketRecruitmentAccount" | "$transaction"
+  "ticket" | "ticketPanel" | "ticketType" | "ticketEmbed" | "ticketGuildConfig" | "ticketRecruitment" | "ticketRecruitmentAccount" | "ticketRecruitmentWelcome" | "$transaction"
 >;
 
 export type TicketOpenRequest = {
@@ -233,7 +233,16 @@ export class TicketLifecycleService {
     private readonly db: TicketLifecycleDb = prisma,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly now: () => Date = () => new Date(),
-    private readonly recruitment: Pick<TicketRecruitmentService, "cleanupEvidence" | "settle" | "unsettledTerminal" | "panelsNeedingSync" | "syncReviewPanelSafely"> = new TicketRecruitmentService(
+    private readonly recruitment: Pick<
+      TicketRecruitmentService,
+      | "cleanupEvidence"
+      | "settle"
+      | "unsettledTerminal"
+      | "panelsNeedingSync"
+      | "syncReviewPanelSafely"
+      | "checklistsNeedingSync"
+      | "syncApplicantChecklistSafely"
+    > = new TicketRecruitmentService(
       db,
       env,
     ),
@@ -1325,6 +1334,13 @@ export class TicketLifecycleService {
       for (const panel of await this.recruitment.panelsNeedingSync(RECOVERY_BATCH_SIZE)) {
         const guild = client.guilds.cache.get(panel.guildId);
         if (guild && platformGuildAccess.allows(panel.guildId)) await this.recruitment.syncReviewPanelSafely(guild, panel.ticketId);
+      }
+      // Applicant progress edits are persisted separately from the staff review panel.
+      for (const checklist of await this.recruitment.checklistsNeedingSync(RECOVERY_BATCH_SIZE)) {
+        const guild = client.guilds.cache.get(checklist.guildId);
+        if (guild && platformGuildAccess.allows(checklist.guildId)) {
+          await this.recruitment.syncApplicantChecklistSafely(guild, checklist.ticketId);
+        }
       }
     } finally {
       this.recovering = false;

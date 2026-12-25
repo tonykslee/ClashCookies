@@ -674,13 +674,13 @@ describe("/raids command", () => {
     const latest = {
       ...makeRaidWeekend("2026-05-08T00:00:00.000Z", 6),
       state: "ended",
-      offensiveReward: 1620,
+      offensiveReward: 269,
       defensiveReward: 340,
     };
     const older = {
       ...makeRaidWeekend("2026-05-01T00:00:00.000Z", 2),
       state: "ended",
-      offensiveReward: 900,
+      offensiveReward: 149,
       defensiveReward: 200,
     };
     const cocService = {
@@ -692,7 +692,7 @@ describe("/raids command", () => {
 
     const initialPayload = interaction.editReply.mock.calls.at(-1)?.[0] as any;
     const initialDescription = initialPayload.embeds[0].toJSON().description;
-    expect(initialDescription).toContain("- 🏅 Offense 1620 | Defense 340 | Total 1960");
+    expect(initialDescription).toContain("- 🏅 Offense 1614 | Defense 340 | Total 1954");
 
     const olderInteraction = makeButtonInteraction("raids:raids-itx-1:older");
     await handleRaidsButtonInteraction(olderInteraction as any, cocService as any);
@@ -705,15 +705,60 @@ describe("/raids command", () => {
     const returnedPayload = newerInteraction.editReply.mock.calls.at(-1)?.[0] as any;
     expect(returnedPayload.embeds[0].toJSON().title).toBe("Raid Overview — May 8–11, 2026");
     expect(returnedPayload.embeds[0].toJSON().description).toContain(
-      "- 🏅 Offense 1620 | Defense 340 | Total 1960",
+      "- 🏅 Offense 1614 | Defense 340 | Total 1954",
     );
 
     const refreshInteraction = makeButtonInteraction("raids:raids-itx-1:refresh");
     await handleRaidsButtonInteraction(refreshInteraction as any, cocService as any);
     expect(refreshInteraction.editReply.mock.calls.at(-1)?.[0].embeds[0].toJSON().description).toContain(
-      "- 🏅 Offense 1620 | Defense 340 | Total 1960",
+      "- 🏅 Offense 1614 | Defense 340 | Total 1954",
     );
     expect(initialDescription).toBe(returnedPayload.embeds[0].toJSON().description);
+  });
+
+  it("renders finalized per-attack offense as six-attack medals in overview and clan drilldown", async () => {
+    const finalizedSeason = {
+      ...makeRaidWeekend("2026-05-08T00:00:00.000Z", 2),
+      state: "ended",
+      attackLog: [
+        {
+          attackCount: 2,
+          districtCount: 9,
+          districtsDestroyed: 1,
+          districts: [
+            {
+              name: "Synthetic District",
+              districtHallLevel: 4,
+              attackCount: 2,
+              destructionPercent: 100,
+              stars: 3,
+            },
+          ],
+        },
+      ],
+      offensiveReward: 203,
+      defensiveReward: 73,
+    };
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [finalizedSeason]),
+      getClan: vi.fn(async () => ({ type: "open" })),
+    };
+    const overviewInteraction = makeChatInteraction();
+
+    await Raids.run({} as any, overviewInteraction as any, cocService as any);
+
+    const overviewPayload = overviewInteraction.editReply.mock.calls.at(-1)?.[0] as any;
+    expect(overviewPayload.embeds[0].toJSON().description).toContain(
+      "Offense 1218 | Defense 73 | Total 1291",
+    );
+
+    const drilldownInteraction = makeChatInteraction({ clan: makeTrackedClanRows()[0]!.clanTag });
+    await Raids.run({} as any, drilldownInteraction as any, cocService as any);
+
+    const drilldownPayload = drilldownInteraction.editReply.mock.calls.at(-1)?.[0] as any;
+    expect(drilldownPayload.embeds[0].toJSON().description).toContain(
+      "Medals: Offense 1218 | Defense 73 | Total 1291",
+    );
   });
 
   it("enforces latest controls and the eight-week history floor", async () => {

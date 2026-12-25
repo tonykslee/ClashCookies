@@ -190,6 +190,7 @@ export function fakeTicketDb() {
     catalog: [] as any[],
     recruitment: [] as any[],
     recruitmentAccount: [] as any[],
+    recruitmentWelcome: [] as any[],
   };
   tablesRef = tables;
   const playersOf = (ticket: any) => tables.player.filter((player) => player.ticketId === ticket.id);
@@ -284,6 +285,7 @@ export function fakeTicketDb() {
         reviewRequestedAt: null,
         reviewNotifiedAt: null,
         reviewDirtyAt: null,
+        checklistDirtyAt: null,
         settledAt: null,
         uploadToken: null,
         uploadStartedAt: null,
@@ -292,6 +294,11 @@ export function fakeTicketDb() {
         preferencesUpdatedAt: null,
       }),
       ["ticketId"],
+    ),
+    ticketRecruitmentWelcome: model(
+      tables.recruitmentWelcome,
+      () => ({ clanId: 1, clanTag: "#2QG2C08UP", abbreviation: "RR", messageId: "m1", actorDiscordUserId: "staff", sentAt: new Date() }),
+      ["messageId"],
     ),
     ticketRecruitmentAccount: model(
       tables.recruitmentAccount,
