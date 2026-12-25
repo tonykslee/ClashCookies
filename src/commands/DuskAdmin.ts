@@ -33,6 +33,7 @@ import {
   DuskBalanceSummary,
 } from "../services/DuskLedgerService";
 import { dozzleLog } from "../helper/dozzleLogger";
+import { formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
 import { runDuskAdminEntitlement } from "./duskAdminEntitlement";
 
 const AUDIT_PAGE_SIZE = 8;
@@ -109,9 +110,9 @@ function formatTimestamp(value: Date): string {
   return `<t:${timestamp}:f>`;
 }
 
-function formatEntryValue(entry: DuskAuditLedgerEntry): string {
+function formatEntryValue(entry: DuskAuditLedgerEntry, currencyEmoji: string | null): string {
   const lines = [
-    `Type: ${transactionLabel(entry.transactionType)} · Amount: ${formatAmount(entry.amount)}`,
+    `Type: ${transactionLabel(entry.transactionType)} · Amount: ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}`,
     `When: ${formatTimestamp(entry.createdAt)} · Reason: ${sanitize(entry.reason, 180)}`,
     `Actor identity: ${sanitize(entry.actorIdentityId, 80)} · Source: ${sanitize(entry.sourceEventType, 64)}:${sanitize(entry.sourceEventId, 120)}`,
     `Policy: ${sanitize(entry.policyVersion, 64)} · Original: ${sanitize(entry.reversalOfId, 80)}`,
@@ -184,7 +185,7 @@ function addBudgetedFields(embed: EmbedBuilder, fields: AuditEmbedField[]): void
   );
 }
 
-function addEntryFields(embed: EmbedBuilder, entries: DuskAuditLedgerEntry[]): void {
+function addEntryFields(embed: EmbedBuilder, entries: DuskAuditLedgerEntry[], currencyEmoji: string | null): void {
   if (entries.length === 0) {
     addBudgetedFields(embed, [{ name: "Transactions", value: "No transactions recorded." }]);
     return;
@@ -193,7 +194,7 @@ function addEntryFields(embed: EmbedBuilder, entries: DuskAuditLedgerEntry[]): v
     embed,
     entries.map((entry, index) => ({
       name: `${index + 1}. ${sanitize(entry.id, 100)}`,
-      value: formatEntryValue(entry),
+      value: formatEntryValue(entry, currencyEmoji),
       inline: false,
     })),
   );
@@ -205,23 +206,23 @@ function buildWalletEmbed(input: {
   lifetimeEarned: number;
   entries: DuskAuditLedgerEntry[];
   reversalCount: number;
-}): EmbedBuilder {
+}, currencyEmoji: string | null): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setTitle("Duskits administrator audit")
     .setDescription(`Target member: ${buildMemberLabel(input.member)}`);
   addBudgetedFields(embed, [
-      { name: "Available balance", value: `${input.balance.available} Duskits`, inline: true },
+      { name: "Available balance", value: formatDuskits(input.balance.available, currencyEmoji), inline: true },
       ...(input.balance.reserved > 0
-        ? [{ name: "Held for a purchase", value: `${input.balance.reserved} Duskits`, inline: true }]
+        ? [{ name: "Held for a purchase", value: formatDuskits(input.balance.reserved, currencyEmoji), inline: true }]
         : []),
-      { name: "Lifetime qualifying earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
+      { name: "Lifetime qualifying earned", value: formatDuskits(input.lifetimeEarned, currencyEmoji), inline: true },
       {
         name: "Reversal requests",
         value: `Showing ${input.reversalCount} latest request(s); bounded sample capped at 50.`,
         inline: true,
       },
   ]);
-  addEntryFields(embed, input.entries);
+  addEntryFields(embed, input.entries, currencyEmoji);
   return embed;
 }
 
@@ -229,24 +230,25 @@ function buildHistoryEmbed(
   member: AuditMember,
   page: DuskAuditEntryPage,
   pageNumber: number,
+  currencyEmoji: string | null,
 ): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setTitle("Duskits transaction audit")
     .setDescription(`Target member: ${buildMemberLabel(member)}`)
     .setFooter({ text: `History page ${pageNumber}/${MAX_HISTORY_PAGES}` });
-  addEntryFields(embed, page.entries);
+  addEntryFields(embed, page.entries, currencyEmoji);
   return embed;
 }
 
-function buildReversalValue(request: DuskAuditReversalRequest): string {
+function buildReversalValue(request: DuskAuditReversalRequest, currencyEmoji: string | null): string {
   const resolution = request.resolution;
   return truncate(
     [
       `Status: ${resolution ? resolution.resolutionType : "PENDING"}`,
-      `Requested: ${formatAmount(request.requestedAmount)} · Created: ${formatTimestamp(request.createdAt)}`,
+      `Requested: ${formatDuskits(formatAmount(request.requestedAmount), currencyEmoji)} · Created: ${formatTimestamp(request.createdAt)}`,
       `Reason: ${sanitize(request.reason, 180)}`,
       `Requesting actor identity: ${sanitize(request.actorIdentityId, 80)}`,
-      `Original: ${sanitize(request.originalEntryId, 80)} · Amount: ${formatAmount(request.originalEntry.amount)} · ${formatTimestamp(request.originalEntry.createdAt)}`,
+      `Original: ${sanitize(request.originalEntryId, 80)} · Amount: ${formatDuskits(formatAmount(request.originalEntry.amount), currencyEmoji)} · ${formatTimestamp(request.originalEntry.createdAt)}`,
       `Original reason: ${sanitize(request.originalEntry.reason, 150)} · Source: ${sanitize(request.sourceEventType, 64)}:${sanitize(request.sourceEventId, 120)}`,
       resolution
         ? `Reviewing actor identity: ${sanitize(resolution.actorIdentityId, 80)} · Reviewed: ${formatTimestamp(resolution.createdAt)} · Review reason: ${sanitize(resolution.reason, 150)}`
@@ -261,6 +263,7 @@ function buildReversalEmbed(
   member: AuditMember,
   requests: DuskAuditReversalRequest[],
   pageNumber: number,
+  currencyEmoji: string | null,
 ): EmbedBuilder {
   const embed = new EmbedBuilder()
     .setTitle("Duskits reversal review audit")
@@ -276,7 +279,7 @@ function buildReversalEmbed(
     embed,
     requests.map((request, index) => ({
       name: `${index + 1}. ${sanitize(request.id, 100)}`,
-      value: buildReversalValue(request),
+      value: buildReversalValue(request, currencyEmoji),
       inline: false,
     })),
   );
@@ -362,6 +365,7 @@ function buildHistoryControls(
   prefix: string,
   pageNumber: number,
   page: DuskAuditEntryPage,
+  currencyEmoji: string | null,
 ): Array<ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>> {
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
@@ -390,7 +394,7 @@ function buildHistoryControls(
       .setPlaceholder("Inspect source-event detail")
       .addOptions(
         page.entries.map((entry) => ({
-          label: truncate(`${transactionLabel(entry.transactionType)} ${formatAmount(entry.amount)}`, 100),
+          label: truncate(`${transactionLabel(entry.transactionType)} ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}`, 100),
           description: truncate(`${entry.id} · ${entry.sourceEventType}`, 100),
           value: entry.id,
         })),
@@ -670,12 +674,12 @@ function resolveOptionDefinitions() {
   ];
 }
 
-function buildMutationPreview(draft: DuskAdminMutationDraft): string {
+function buildMutationPreview(draft: DuskAdminMutationDraft, currencyEmoji: string | null): string {
   if (draft.kind === "adjust") {
     return [
       "**Confirm technical Duskits adjustment**",
       `Target: ${buildMemberLabel(draft.target)}`,
-      `Signed amount: ${formatAmount(draft.amount)} Duskits`,
+      `Signed amount: ${formatDuskits(formatAmount(draft.amount), currencyEmoji)}`,
       `Reason: ${sanitize(draft.reason, 300)}`,
       `Source: ${sanitize(draft.sourceEventType, 64)}:${sanitize(draft.sourceEventId, 128)}`,
       `Idempotency key: ${sanitize(draft.idempotencyKey, 128)}`,
@@ -697,7 +701,7 @@ function buildMutationPreview(draft: DuskAdminMutationDraft): string {
     `**Confirm pending reversal ${draft.resolutionType === DuskReversalResolutionType.APPLIED ? "application" : "decline"}**`,
     `Target: ${buildMemberLabel(draft.target)}`,
     `Request: ${sanitize(draft.reversalRequestId, 80)}`,
-    `Requested amount: ${formatAmount(draft.request.requestedAmount)} Duskits`,
+    `Requested amount: ${formatDuskits(formatAmount(draft.request.requestedAmount), currencyEmoji)}`,
     `Original transaction: ${sanitize(draft.request.originalEntryId, 80)}`,
     `Review reason: ${sanitize(draft.reason, 300)}`,
     `Original request key: ${sanitize(draft.request.idempotencyKey, 128)}`,
@@ -831,13 +835,14 @@ function formatMutationPreparationError(error: unknown): string {
 function formatMutationResult(
   result: DuskLedgerMutationResult | DuskPendingReversalResolutionResult,
   reference: DuskLedgerMutationReference,
+  currencyEmoji: string | null,
 ): string {
   if (result.outcome === "pending_review") {
     return [
       "**Pending reversal review recorded**",
       `Request: ${sanitize(result.reversalRequest.id, 80)}`,
-      `Requested amount: ${formatAmount(result.reversalRequest.requestedAmount)} Duskits`,
-      `Current balance: ${result.balance} Duskits`,
+      `Requested amount: ${formatDuskits(formatAmount(result.reversalRequest.requestedAmount), currencyEmoji)}`,
+      `Current balance: ${formatDuskits(result.balance, currencyEmoji)}`,
       `Reconcile: ${formatMutationReference(reference)}`,
       "No negative balance or reversal entry was created.",
     ].join("\n");
@@ -846,15 +851,15 @@ function formatMutationResult(
     return [
       `**Pending reversal ${result.resolution.resolutionType === DuskReversalResolutionType.APPLIED ? "applied" : "declined"}**`,
       `Resolution: ${sanitize(result.resolution.id, 80)}${result.duplicate ? " (idempotent replay)" : ""}`,
-      result.entry ? `Ledger entry: ${sanitize(result.entry.id, 80)} · Amount: ${formatAmount(result.entry.amount)} Duskits` : "Ledger entry: none",
-      `Balance: ${result.balance} Duskits`,
+      result.entry ? `Ledger entry: ${sanitize(result.entry.id, 80)} · Amount: ${formatDuskits(formatAmount(result.entry.amount), currencyEmoji)}` : "Ledger entry: none",
+      `Balance: ${formatDuskits(result.balance, currencyEmoji)}`,
       `Reconcile: ${formatMutationReference(reference)}`,
     ].join("\n");
   }
   return [
     `**Duskits ${result.entry.transactionType.toLowerCase()} applied**${result.duplicate ? " (idempotent replay)" : ""}`,
-    `Ledger entry: ${sanitize(result.entry.id, 80)} · Amount: ${formatAmount(result.entry.amount)} Duskits`,
-    `Balance: ${result.balance} Duskits`,
+    `Ledger entry: ${sanitize(result.entry.id, 80)} · Amount: ${formatDuskits(formatAmount(result.entry.amount), currencyEmoji)}`,
+    `Balance: ${formatDuskits(result.balance, currencyEmoji)}`,
     `Reconcile: ${formatMutationReference(reference)}`,
   ].join("\n");
 }
@@ -1024,7 +1029,7 @@ async function runDuskAdminMutation(
 
   const prefix = `dusk-admin:mutation:${interaction.id}`;
   await interaction.reply({
-    content: buildMutationPreview(draft),
+    content: buildMutationPreview(draft, getDuskitsEmoji(interaction.guild)),
     components: [buildMutationControls(prefix)],
     ephemeral: true,
     allowedMentions: { parse: [] },
@@ -1133,7 +1138,7 @@ async function runDuskAdminMutation(
 
       const content = mutationError
         ? formatMutationError(mutationError, reference)
-        : formatMutationResult(result!, addResultReference(result!, reference));
+        : formatMutationResult(result!, addResultReference(result!, reference), getDuskitsEmoji(component.guild));
       await deliverMutationOutcome(
         component,
         content,
@@ -1307,13 +1312,13 @@ export const DuskAdmin: Command = {
         view = "wallet";
         const payload = {
           embeds: [
-            buildWalletEmbed({
+              buildWalletEmbed({
               member: target,
               balance,
               lifetimeEarned,
               entries: recentPage.entries,
               reversalCount: reversalRequests.length,
-            }),
+              }, getDuskitsEmoji(interaction.guild)),
           ],
           components: [buildWalletRow(prefix)],
           allowedMentions: { parse: [] as never[] },
@@ -1329,8 +1334,8 @@ export const DuskAdmin: Command = {
         }
         const page = historyPages.at(-1)!;
         const payload = {
-          embeds: [buildHistoryEmbed(target, page, historyPages.length)],
-          components: buildHistoryControls(prefix, historyPages.length, page),
+          embeds: [buildHistoryEmbed(target, page, historyPages.length, getDuskitsEmoji(interaction.guild))],
+          components: buildHistoryControls(prefix, historyPages.length, page, getDuskitsEmoji(interaction.guild)),
           allowedMentions: { parse: [] as never[] },
         };
         if (component) await component.update(payload);
@@ -1343,7 +1348,7 @@ export const DuskAdmin: Command = {
         reversalPageNumber = Math.max(1, Math.min(reversalPageNumber, pageCount));
         const start = (reversalPageNumber - 1) * REVERSAL_PAGE_SIZE;
         const payload = {
-          embeds: [buildReversalEmbed(target, reversalRequests.slice(start, start + REVERSAL_PAGE_SIZE), reversalPageNumber)],
+          embeds: [buildReversalEmbed(target, reversalRequests.slice(start, start + REVERSAL_PAGE_SIZE), reversalPageNumber, getDuskitsEmoji(interaction.guild))],
           components: [buildReversalControls(prefix, reversalPageNumber, pageCount)],
           allowedMentions: { parse: [] as never[] },
         };
