@@ -18,6 +18,9 @@ const prismaMock = vi.hoisted(() => ({
   trackedClan: {
     findMany: vi.fn(),
   },
+  clanRecruitmentProfile: {
+    findMany: vi.fn(),
+  },
   fwaFeedSyncState: {
     findMany: vi.fn(),
   },
@@ -209,6 +212,7 @@ describe("CompoPlaceService", () => {
     vi.setSystemTime(new Date("2026-05-20T12:00:00.000Z"));
     vi.restoreAllMocks();
     prismaMock.trackedClan.findMany.mockReset();
+    prismaMock.clanRecruitmentProfile.findMany.mockReset().mockResolvedValue([]);
     prismaMock.fwaFeedSyncState.findMany.mockReset();
     prismaMock.fwaClanMemberCurrent.findMany.mockReset();
     prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockReset();
@@ -290,6 +294,7 @@ describe("CompoPlaceService", () => {
     expect(field(result, "Possible replacements")).toBe("");
     expect(result.content).toContain("**Not enough evidence**");
     expect(result.recommendedCount).toBe(0);
+    expect(prismaMock.clanRecruitmentProfile.findMany).not.toHaveBeenCalled();
   });
 
   it("does not turn an absent persisted roster into 50 factual vacancies", async () => {
@@ -489,7 +494,68 @@ describe("CompoPlaceService", () => {
     expect(result.embeds.map((embed) => embed.toJSON().description?.split(" · ").slice(-2, -1)[0])).toEqual([
       "Recommended", "Composition", "Blacklist", "Inactivity + compo",
     ]);
-    expect(field(result, "Blacklist preference unavailable")).toContain("descriptive");
+    expect(field(result, "Type not configured")).toContain("**Bravo Clan**");
+    expect(field(result, "Type not configured")).toContain("recruiting not configured");
+    expect(field(result, "About this view")).toContain("types do not change placement ranking");
+  });
+
+  it("renders only the invoking guild's profiles for clans in this placement context", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      makeTrackedClan("#AAA111", "Alpha Clan", "A"),
+      makeTrackedClan("#BBB222", "Bravo Clan", "B"),
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
+      ...ladderMembers("#AAA111", 1),
+      ...ladderMembers("#BBB222", 100),
+    ]);
+    prismaMock.clanRecruitmentProfile.findMany.mockImplementation(async (args: any) => {
+      if (args.where.guildId !== "guild-1") return [];
+      return [
+        { clanTag: "#AAA111", blacklistType: "A", acceptingRecruits: true, familyFriendly: null, updatedByDiscordUserId: null, updatedAt: new Date() },
+        { clanTag: "#BBB222", blacklistType: "B", acceptingRecruits: false, familyFriendly: null, updatedByDiscordUserId: null, updatedAt: new Date() },
+        { clanTag: "#OUTSIDE", blacklistType: "C", acceptingRecruits: true, familyFriendly: null, updatedByDiscordUserId: null, updatedAt: new Date() },
+      ];
+    });
+
+    const result = await new CompoPlaceService().readPlace(155000, "TH16", "guild-1");
+    const secondGuild = await new CompoPlaceService().readPlace(155000, "TH16", "guild-2");
+    const queries = prismaMock.clanRecruitmentProfile.findMany.mock.calls.map(([query]) => query as any);
+
+    expect(queries).toEqual(["guild-1", "guild-2"].map((guildId) => ({
+      where: { guildId, clanTag: { in: ["#AAA111", "#BBB222"] } },
+      select: { clanTag: true, blacklistType: true, acceptingRecruits: true },
+    })));
+    expect(field(result, "Type A")).toContain("**A** · composition does not fit");
+    expect(field(result, "Type A")).toContain("accepting recruits");
+    expect(result.embeds.flatMap((embed) => embed.toJSON().fields ?? []).map(({ name }) => name))
+      .toContain("Type A — Swap to war base and attack seriously");
+    expect(field(result, "Type B")).toContain("not accepting recruits");
+    expect(field(result, "Type C")).toContain("No clans configured for this type.");
+    expect(JSON.stringify(result.embeds.map((embed) => embed.toJSON()))).not.toContain("OUTSIDE");
+    expect(result.eligibleClanTags.sort()).toEqual(["#AAA111", "#BBB222"]);
+    expect(field(secondGuild, "Type A")).toContain("No clans configured for this type.");
+    expect(field(secondGuild, "Type not configured")).toContain("**A**");
+    expect(field(secondGuild, "Type not configured")).toContain("**B**");
+  });
+
+  it("keeps all placement pages available when the guild profile read fails", async () => {
+    prismaMock.trackedClan.findMany.mockResolvedValue([
+      makeTrackedClan("#AAA111", "Alpha Clan", "A"),
+    ]);
+    prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue(ladderMembers("#AAA111", 1));
+    prismaMock.clanRecruitmentProfile.findMany.mockRejectedValue(new Error(`${"x".repeat(600)}\ntrailing`));
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const result = await new CompoPlaceService().readPlace(155000, "TH16", "guild-1");
+
+    expect(result.pageLabels).toEqual(["Recommended", "Composition", "Blacklist", "Inactivity + compo"]);
+    expect(field(result, "Profile data unavailable")).toContain("both are unknown");
+    expect(field(result, "Placement facts")).toContain("**A** · composition");
+    expect(field(result, "Placement facts")).not.toContain("not configured");
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(warning.mock.calls[0]?.[0]).toMatch(/\[compo-place\] event=blacklist_profile_read_failed/);
+    expect(String(warning.mock.calls[0]?.[0]).length).toBeLessThan(300);
+    expect(String(warning.mock.calls[0]?.[0])).not.toMatch(/[\r\n]/);
   });
 
   it("lists a proven vacancy before tied eligible fillers with copyable tags", async () => {

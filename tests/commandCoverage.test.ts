@@ -357,6 +357,9 @@ describe("command coverage", () => {
     expect(raidsHelpText).toContain("type:custom");
     expect(raidsHelpText).not.toContain("type:custom tag:");
     expect(raidsHelpText).toContain("active-weekend medal estimates");
+    expect(raidsHelpText).toContain("offensive reward per attack");
+    expect(raidsHelpText).toContain("projected to six attacks");
+    expect(raidsHelpText).toContain("shown once");
     expect(raidsHelpText).toContain("cleared districts/capital peaks");
     expect(raidsHelpText).toContain("defensiveReward");
     expect(raidsHelpText).toContain("Older");

@@ -161,6 +161,12 @@ export function buildActionableCompoPlaceFields(input: {
 
 export type CompoPlacePreferenceView = "recommended" | "composition" | "blacklist" | "inactivity";
 
+export type CompoPlaceBlacklistProfile = Readonly<{
+  clanTag: string;
+  blacklistType: "A" | "B" | "C" | null;
+  acceptingRecruits: boolean | null;
+}>;
+
 /** Compact, evidence-backed page contents for the four placement carousel modes. */
 export function buildCompoPlacePreferenceFields(input: {
   view: CompoPlacePreferenceView;
@@ -169,12 +175,64 @@ export function buildCompoPlacePreferenceFields(input: {
   labels: ReadonlyMap<string, string>;
   incomingBucket: string | null;
   allowNames: boolean;
+  blacklistProfiles?: readonly CompoPlaceBlacklistProfile[] | null;
+  blacklistTypeText?: Readonly<Record<"A" | "B" | "C", string>>;
 }): CompoPlaceField[] {
   const bucket = nativePlacementBucket(input.incomingBucket);
   const label = (clan: CompoPlacementClan) => clean(input.labels.get(clan.clanTag) ?? clan.shortName ?? clan.clanName);
   const signed = (n: number) => n > 0 ? `+${n}` : String(n);
   if (input.view === "blacklist") {
-    return [{ name: "Blacklist preference unavailable", value: "The existing blacklist reference is descriptive, not a placement target. Offline/synthetic previews are not validated runtime targets." }];
+    const fitStatus = (clan: CompoPlacementClan) => clan.verdict === "unknown"
+      ? "composition unknown"
+      : `composition ${clan.verdict === "fits" ? "fits" : "does not fit"}${clan.basis === "conditional" ? " (conditional)" : ""}`;
+    const vacancyStatus = (clan: CompoPlacementClan) => clan.vacancyCount === null
+      ? "vacancies unknown"
+      : `${clan.vacancyCount} ${clan.vacancyCount === 1 ? "vacancy" : "vacancies"}`;
+    if (input.blacklistProfiles == null) {
+      const placementFacts = input.clans.map((clan) =>
+        `**${label(clan)}** · ${fitStatus(clan)} · ${vacancyStatus(clan)}`);
+      return [
+        {
+          name: "Profile data unavailable",
+          value: "Guild-specific type and recruiting status could not be loaded; both are unknown.",
+        },
+        {
+          name: "Placement facts",
+          value: placementFacts.length ? placementFacts.join("\n") : "No clans are in this placement context.",
+        },
+        {
+          name: "About this view",
+          value: "This view reports profile and placement facts only. It does not change placement ranking or guarantee a match.",
+        },
+      ];
+    }
+    const profiles = new Map(input.blacklistProfiles.map((profile) => [profile.clanTag, profile]));
+    const recruitingStatus = (value: boolean | null | undefined) => value === true
+      ? "accepting recruits"
+      : value === false
+        ? "not accepting recruits"
+        : "recruiting not configured";
+    const describe = (clan: CompoPlacementClan) => {
+      const profile = profiles.get(clan.clanTag);
+      return `**${label(clan)}** · ${fitStatus(clan)} · ${vacancyStatus(clan)} · ${recruitingStatus(profile?.acceptingRecruits)}`;
+    };
+    const fields: CompoPlaceField[] = (["A", "B", "C"] as const).map((type) => {
+      const clans = input.clans.filter((clan) => profiles.get(clan.clanTag)?.blacklistType === type);
+      return {
+        name: `Type ${type}${input.blacklistTypeText ? ` — ${input.blacklistTypeText[type]}` : ""}`,
+        value: clans.length ? clans.map(describe).join("\n") : "No clans configured for this type.",
+      };
+    });
+    const unconfigured = input.clans.filter((clan) => !profiles.get(clan.clanTag)?.blacklistType);
+    fields.push({
+      name: "Type not configured",
+      value: unconfigured.length ? unconfigured.map(describe).join("\n") : "All listed clans have a configured type.",
+    });
+    fields.push({
+      name: "About this view",
+      value: "Groups show this guild's configured clan types and current recruiting status. Composition and vacancies are factual placement evidence; types do not change placement ranking or guarantee a match.",
+    });
+    return fields;
   }
   if (input.view === "recommended") {
     const vacancyClans = input.clans.filter((clan) => clan.availability === "vacancy" && (clan.vacancyCount ?? 0) > 0);

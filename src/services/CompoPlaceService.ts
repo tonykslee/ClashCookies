@@ -1,6 +1,11 @@
 import { EmbedBuilder } from "discord.js";
-import { buildActionableCompoPlaceFields, buildCompoPlacePreferenceFields } from "../helper/compoPlaceShortlist";
+import {
+  buildActionableCompoPlaceFields,
+  buildCompoPlacePreferenceFields,
+  type CompoPlaceBlacklistProfile,
+} from "../helper/compoPlaceShortlist";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
+import { formatError } from "../helper/formatError";
 import {
   buildCompoPlaceFields,
   buildCompoPlaceVerdict,
@@ -12,6 +17,7 @@ import {
   type CompoWarDisplayBucket,
 } from "../helper/compoWarWeightBuckets";
 import { prisma } from "../prisma";
+import { BLACKLIST_TYPE_TEXT, clanRecruitmentProfileService } from "./ClanRecruitmentProfileService";
 import {
   loadCompoActualStateContext,
   type CompoActualStateClanContext,
@@ -200,6 +206,22 @@ export class CompoPlaceService {
 
     const description = `**${inputWeight.toLocaleString("en-US")}** · ${placement.incomingBucket ?? "Unknown weight band"}`;
     const labels = new Map(context.clans.map((clan) => [clan.clanTag, clanLabel(clan)]));
+    let blacklistProfiles: readonly CompoPlaceBlacklistProfile[] | null = null;
+    if (guildId && placement.reference?.status === "ELIGIBLE") {
+      try {
+        blacklistProfiles = await clanRecruitmentProfileService.listPlacementSummariesForClans(
+          guildId,
+          placement.clans.map((clan) => ({ tag: clan.clanTag })),
+        );
+      } catch (error) {
+        const safeError = formatError(error)
+          .replaceAll("\n", " ")
+          .replaceAll("\r", " ")
+          .replaceAll("\t", " ")
+          .slice(0, 160);
+        console.warn(`[compo-place] event=blacklist_profile_read_failed error=${safeError}`);
+      }
+    }
     const actionable = placement.reference?.status === "ELIGIBLE" ? buildActionableCompoPlaceFields({
       clans: placement.clans,
       candidates: replacements.candidates,
@@ -225,7 +247,8 @@ export class CompoPlaceService {
       for (const mode of preferencePages) {
         const fields = buildCompoPlacePreferenceFields({
           view: mode.view, clans: placement.clans, candidates: replacements.candidates,
-          incomingBucket: placement.incomingBucket, allowNames, labels,
+          incomingBucket: placement.incomingBucket, allowNames, labels, blacklistProfiles,
+          blacklistTypeText: BLACKLIST_TYPE_TEXT,
         });
         const pages = buildBoundedCompoPlaceEmbeds(`${description} · ${mode.label} · 999999/999999`, fields);
         embeds.push(...pages);
