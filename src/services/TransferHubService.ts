@@ -85,7 +85,7 @@ export type TransferPanel = {
 };
 
 export type TransferPreview = TransferPanel & {
-  status: "ok" | "reference_unavailable" | "paused";
+  status: "ok" | "no_eligible_pair" | "reference_unavailable" | "paused";
   offers: TransferOffer[];
   names: Record<string, string>;
 };
@@ -146,7 +146,7 @@ export class TransferHubService {
       }));
     const mine = eligible.some((account) => account.discordUserId === discordUserId);
     const theirs = eligible.some((account) => account.discordUserId !== discordUserId);
-    if (!mine || !theirs) return { ...panel, status: "ok", offers: [], names };
+    if (!mine || !theirs) return { ...panel, status: "no_eligible_pair", offers: [], names };
 
     const reference = await this.references.load();
     if (reference.status !== "ELIGIBLE") return { ...panel, status: "reference_unavailable", offers: [], names };

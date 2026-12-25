@@ -35,6 +35,10 @@
 	}
 }
 
+# The base image mounts an empty fragment at this path. The separate
+# docker-compose.weight-research.yml overlay replaces it with the opt-in site.
+import /etc/caddy/weight-research.caddy.fragment
+
 {$DUSK_API_SITE} {
 	# One bounded line per request: time, status, size, duration, request ID and, for matched routes,
 	# the fixed route name. The request itself (target, query, headers, caller address) is never

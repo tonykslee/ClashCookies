@@ -29,10 +29,11 @@ def iso(at):
 def payload(now=None, **changes):
     now = now or datetime.now(timezone.utc)
     value = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "consent": True,
-        "consentVersion": "weight-research-v1",
+        "consentVersion": "weight-research-v2",
         "townHall": 19,
+        "exportCapturedAt": iso(now - timedelta(minutes=20)),
         "source": {"schema": "coc-native-v1", "parser": "weight-lab-native-import-v1", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"},
         "defenses": [
             {"buildingId": 1000012, "level": 17, "count": 5, "upgrading": False},
@@ -45,6 +46,39 @@ def payload(now=None, **changes):
             "method": "battleDayWar",
         },
     }
+    value.update(changes)
+    return value
+
+
+def profile_payload(now=None, **changes):
+    value = payload(
+        now,
+        schemaVersion=3,
+        consentVersion="weight-research-v3",
+        source={"schema": "coc-native-v1", "parser": "weight-lab-native-import-v2", "catalog": "71ed75d6d186171c79a9d9061dbd32fdc4635bea"},
+        researchProfile={
+            "coverage": {
+                "walls": {"present": True, "unknownRows": 0},
+                "traps": {"present": True, "unknownRows": 0},
+                "heroes": {"present": True, "unknownRows": 0},
+                "troops": {"present": True, "unknownRows": 0},
+                "siegeMachines": {"present": True, "unknownRows": 0},
+                "spells": {"present": True, "unknownRows": 0},
+                "pets": {"present": True, "unknownRows": 0},
+                "equipment": {"present": True, "unknownRows": 0},
+            },
+            "rows": [
+                {"category": "wall", "id": 1000010, "level": 20, "count": 150, "upgrading": False},
+                {"category": "trap", "id": 12000000, "level": 14, "count": 2, "upgrading": False},
+                {"category": "hero", "id": 28000000, "level": 115, "count": 1, "upgrading": False},
+                {"category": "troop", "id": 4000000, "level": 14, "count": 1, "upgrading": False},
+                {"category": "siegeMachine", "id": 4000051, "level": 6, "count": 1, "upgrading": False},
+                {"category": "spell", "id": 26000000, "level": 14, "count": 1, "upgrading": False},
+                {"category": "pet", "id": 73000000, "level": 15, "count": 1, "upgrading": False},
+                {"category": "equipment", "id": 90000000, "level": 18, "count": 1, "upgrading": False},
+            ],
+        },
+    )
     value.update(changes)
     return value
 
@@ -130,7 +164,7 @@ class IntakeTests(unittest.TestCase):
         self.assertNotIn("rawjson", serialized.lower())
         self.assertNotIn("ipaddress", serialized.lower())
         self.assertEqual(json.loads(serialized)["evidenceStatus"], "self-reported")
-        self.assertEqual(json.loads(serialized)["consentVersion"], "weight-research-v1")
+        self.assertEqual(json.loads(serialized)["consentVersion"], "weight-research-v2")
         self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.witness.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.witness.parent.stat().st_mode & 0o777, 0o700)
@@ -141,6 +175,53 @@ class IntakeTests(unittest.TestCase):
         expires = datetime.fromisoformat(expiry[1].replace("Z", "+00:00"))
         self.assertEqual(expires - created, timedelta(days=365))
         self.assertNotIn("deleteToken", record)
+
+    def test_v3_accepts_catalog_verified_research_profile_and_persists_unknown_coverage(self):
+        value = profile_payload()
+        status, _, body = self.create(value)
+        self.assertEqual(status, 201)
+        receipt = json.loads(body)
+        with sqlite3.connect(self.db) as db:
+            record = json.loads(db.execute("SELECT record_json FROM contributions").fetchone()[0])
+        self.assertEqual(record["schemaVersion"], 3)
+        self.assertEqual(record["consentVersion"], "weight-research-v3")
+        self.assertEqual(record["researchProfile"]["coverage"]["siegeMachines"], {"present": True, "unknownRows": 0})
+        self.assertEqual(record["researchProfile"]["rows"][0], {"category": "equipment", "id": 90000000, "level": 18, "count": 1, "upgrading": False})
+        serialized = json.dumps(record, sort_keys=True)
+        for unsafe in ("tag", "clan", "playerName", "rawJson", "credential"):
+            self.assertNotIn(unsafe.lower(), serialized.lower())
+        self.assertTrue(receipt["receiptId"])
+
+    def test_v3_rejects_unsupported_profile_ids_shapes_and_unverified_counts(self):
+        invalid_profiles = []
+        for mutate in (
+            lambda profile: profile["rows"].append({"category": "troop", "id": 4999999, "level": 1, "count": 1, "upgrading": False}),
+            lambda profile: profile["rows"].append({"category": "hero", "id": 28000000, "level": 115, "count": 2, "upgrading": False}),
+            lambda profile: profile["rows"].append({"category": "equipment", "id": 90000000, "level": 18, "count": 1, "upgrading": False, "playerTag": "#PRIVATE"}),
+            lambda profile: profile["coverage"].update({"guardians": {"present": True, "unknownRows": 0}}),
+            lambda profile: profile["coverage"].update({"heroes": {"present": False, "unknownRows": 1}}),
+        ):
+            value = profile_payload()
+            mutate(value["researchProfile"])
+            invalid_profiles.append(value)
+        for index, value in enumerate(invalid_profiles):
+            with self.subTest(index=index):
+                self.assertEqual(self.create(value, key=KEY + f"profile-invalid-{index}")[0], 400)
+
+        over_wall_cap = profile_payload()
+        over_wall_cap["researchProfile"]["rows"][0]["count"] = 351
+        self.assertEqual(self.create(over_wall_cap, key=KEY + "profile-wall-cap")[0], 400)
+        over_trap_cap = profile_payload()
+        over_trap_cap["researchProfile"]["rows"][1]["count"] = 9
+        self.assertEqual(self.create(over_trap_cap, key=KEY + "profile-trap-cap")[0], 400)
+
+    def test_v2_receipt_contract_remains_supported_without_profile_fields(self):
+        status, _, body = self.create(payload())
+        self.assertEqual(status, 201)
+        with sqlite3.connect(self.db) as db:
+            record = json.loads(db.execute("SELECT record_json FROM contributions").fetchone()[0])
+        self.assertEqual(record["schemaVersion"], 2)
+        self.assertNotIn("researchProfile", record)
 
     def test_retries_are_idempotent_and_conflicting_replay_is_rejected(self):
         value = payload()
@@ -204,6 +285,14 @@ class IntakeTests(unittest.TestCase):
         })
         self.assertEqual(self.request(future, key=KEY + "future")[0], 400)
 
+    def test_native_export_timestamp_is_required_and_fresh(self):
+        stale = payload(exportCapturedAt=iso(datetime.now(timezone.utc) - timedelta(hours=25)))
+        self.assertEqual(self.request(stale, key=KEY + "old-export")[0], 400)
+        future = payload(exportCapturedAt=iso(datetime.now(timezone.utc) + timedelta(minutes=6)))
+        self.assertEqual(self.request(future, key=KEY + "future-export")[0], 400)
+        malformed = payload(exportCapturedAt="tag-like-value")
+        self.assertEqual(self.request(malformed, key=KEY + "bad-export")[0], 400)
+
     def test_origin_method_path_body_size_and_json_are_strict(self):
         self.assertEqual(self.request(payload(), origin="https://attacker.example")[0], 403)
         self.assertEqual(self.request(payload(), method="GET")[0], 405)
@@ -229,9 +318,9 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(self.request(bad_catalog, key=KEY + "catalog")[0], 400)
         private_field = payload(playerTag="#SYNTHETIC")
         self.assertEqual(self.request(private_field, key=KEY + "tag")[0], 400)
-        float_schema = payload(schemaVersion=1.0)
+        float_schema = payload(schemaVersion=2.0)
         self.assertEqual(self.request(float_schema, key=KEY + "float-schema")[0], 400)
-        string_schema = payload(schemaVersion="1")
+        string_schema = payload(schemaVersion="2")
         self.assertEqual(self.request(string_schema, key=KEY + "string-schema")[0], 400)
 
     def test_rejects_known_impossible_levels_and_aggregate_defense_caps(self):

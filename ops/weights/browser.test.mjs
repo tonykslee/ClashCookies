@@ -130,3 +130,46 @@ test('gated village import preview and desktop/mobile calculator flow without ne
   assert.ok(dimensions.page <= dimensions.viewport, `mobile page overflowed: ${JSON.stringify(dimensions)}`);
   assert.deepEqual([...requestedOrigins], ['http://127.0.0.1:8766']);
 });
+
+test('static preview cannot issue a fake receipt and manual entry still works when intake is unavailable', async (t) => {
+  const port = 8767;
+  const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore', env: { ...process.env, WEIGHT_LAB_PREVIEW_PORT: String(port) } });
+  let browser;
+  t.after(async () => { await browser?.close(); server.kill('SIGTERM'); });
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    try { if ((await fetch(`http://127.0.0.1:${port}/`)).ok) break; } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const origins = new Set();
+  page.on('request', (request) => origins.add(new URL(request.url()).origin));
+  await page.goto(`http://127.0.0.1:${port}/?local-import-preview=1&weight-research-preview=1`, { waitUntil: 'networkidle' });
+  const exported = JSON.stringify({ tag: '#SYNTHETIC_PRIVATE_TAG', timestamp: '2026-12-24T18:00:00Z', buildings: [
+    { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 16, cnt: 3 },
+    { data: 1000084, lvl: 4, timer: 1251351 }, { data: 1000009, lvl: 21 }, { data: 1000067, lvl: 7 },
+    { data: 1000097, types: [{ id: 1 }] }, { data: 1000040, lvl: 10, village: 'builderBase' },
+  ], traps: [{ data: 1000033, lvl: 8 }] });
+  await page.locator('#village-json').fill(exported);
+  await page.locator('#apply-import').click();
+  assert.equal(await page.locator('#town-hall').inputValue(), '19');
+  assert.equal(await page.locator('#baseline').inputValue(), '');
+  assert.match(await page.locator('#import-message').innerText(), /stay unapplied until the service returns a durable receipt/);
+  const recentLocalTime = await page.evaluate(() => {
+    const date = new Date(Date.now() - 5 * 60 * 1000);
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  });
+  await page.locator('#research-measurement-value').fill('177000');
+  await page.locator('#research-capture-at').fill(recentLocalTime);
+  await page.locator('#research-capture-method').selectOption('battleDayWar');
+  await page.locator('#research-consent').check();
+  assert.equal(await page.locator('#submit-contribution').isEnabled(), true, await page.locator('#contribution-payload-preview').innerText());
+  await page.locator('#submit-contribution').click();
+  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Manual entry remains available'));
+  assert.equal(await page.locator('#baseline').inputValue(), '', 'failed receipt leaves import-derived baseline unapplied');
+  assert.equal(await page.locator('#download-delete-receipt').isVisible(), false);
+  await page.locator('#baseline').fill('177000');
+  await page.locator('button[type="submit"]').click();
+  assert.equal(await page.locator('#results').isVisible(), true, 'manual entry still works after a contribution service error');
+  assert.deepEqual([...origins], [`http://127.0.0.1:${port}`]);
+});

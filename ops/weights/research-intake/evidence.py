@@ -18,6 +18,8 @@ from typing import Any, Callable
 
 from PIL import Image, ImageFile, UnidentifiedImageError
 
+from lifecycle import CrossProcessLock, lifecycle_locked
+
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_EDGE = 8192
 MAX_IMAGE_PIXELS = 40_000_000
@@ -101,12 +103,14 @@ class EvidenceStore:
         receipt_verifier: Callable[[str, str], bool] | None = None,
         measurement_lookup: Callable[[str], int | None] | None = None,
         web_roots: tuple[Path, ...] = (),
+        lifecycle_lock: CrossProcessLock | None = None,
     ):
         self.database = Path(database).resolve()
         self.object_dir = Path(object_dir).resolve()
         self.dedupe_secret = dedupe_secret
         self.receipt_verifier = receipt_verifier
         self.measurement_lookup = measurement_lookup
+        self.lifecycle_lock = lifecycle_lock or CrossProcessLock(self.object_dir.parent / "lifecycle.lock")
         if len(dedupe_secret) < 32:
             raise ValueError("Evidence dedupe secret must contain at least 32 bytes.")
         for web_root in web_roots:
@@ -144,6 +148,7 @@ class EvidenceStore:
         os.chmod(self.database, stat.S_IRUSR | stat.S_IWUSR)
         return connection
 
+    @lifecycle_locked
     def submit(self, receipt_id: str, raw: bytes, *, delete_token: str, now: datetime | None = None) -> str:
         """Sanitize one screenshot and retain it as pending staff review."""
         if not isinstance(receipt_id, str) or not RECEIPT_RE.fullmatch(receipt_id):
@@ -217,6 +222,7 @@ class EvidenceStore:
         finally:
             os.close(directory_fd)
 
+    @lifecycle_locked
     def pending(self, limit: int = 100, now: datetime | None = None) -> list[dict[str, Any]]:
         """List bounded pending review metadata without exposing object paths."""
         if not 1 <= limit <= 500:
@@ -234,6 +240,7 @@ class EvidenceStore:
             connection.close()
         return [dict(zip(("evidenceId", "receiptId", "mimeType", "width", "height", "createdAt"), row)) for row in rows]
 
+    @lifecycle_locked
     def read_pending(self, evidence_id: str) -> bytes:
         """Read one pending private object for an authorized local reviewer."""
         row = self._row(evidence_id)
@@ -246,6 +253,7 @@ class EvidenceStore:
             raise EvidenceError("Private screenshot object is unavailable.")
         return path.read_bytes()
 
+    @lifecycle_locked
     def review(self, evidence_id: str, *, accept: bool, reason: str, observed_weight: int | None = None, now: datetime | None = None) -> None:
         """Accept evidence or durably queue its bytes for rejection cleanup."""
         if reason not in REVIEW_REASON_CODES:
@@ -304,6 +312,7 @@ class EvidenceStore:
             if accept or expired_or_missing:
                 raise EvidenceError("Pending screenshot has expired or is unavailable and cannot be reviewed.")
 
+    @lifecycle_locked
     def withdraw(self, evidence_id: str, now: datetime | None = None) -> None:
         """Withdraw evidence; return only after bytes are durably removed."""
         now = now or utc_now()
@@ -327,6 +336,7 @@ class EvidenceStore:
             connection.close()
         self._finish_pending_deletion(evidence_id)
 
+    @lifecycle_locked
     def withdraw_for_receipt(self, receipt_id: str, delete_token: str) -> int:
         """Remove every screenshot bound to one receipt only after its bearer delete token verifies."""
         if self.receipt_verifier is None or not self.receipt_verifier(receipt_id, delete_token):
@@ -356,6 +366,7 @@ class EvidenceStore:
             self._finish_pending_deletion(evidence_id)
         return len(pending_ids)
 
+    @lifecycle_locked
     def purge_expired(self, now: datetime | None = None) -> int:
         """Queue expiry and securely finish every pending deletion, including crash retries."""
         now = now or utc_now()
@@ -383,6 +394,7 @@ class EvidenceStore:
             self._finish_pending_deletion(evidence_id)
         return len(rows)
 
+    @lifecycle_locked
     def _finish_pending_deletion(self, evidence_id: str) -> bool:
         """Unlink bytes durably before recording the final state; safe to retry after crashes."""
         connection = self._connect()
@@ -417,6 +429,7 @@ class EvidenceStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def purge_orphan_objects(self) -> int:
         """Retry pending deletions, then remove unrelated objects without racing submitters."""
         if not self.object_dir.exists():
@@ -442,6 +455,7 @@ class EvidenceStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def recover_pending_deletions(self) -> int:
         """Finish deletes left pending by interrupted rejection, withdrawal, or expiry."""
         connection = self._connect()
@@ -462,6 +476,21 @@ class EvidenceStore:
         finally:
             connection.close()
         return dict(zip(("evidence_id", "receipt_id", "object_key", "mime_type", "status", "expires_at", "size_bytes"), row)) if row else None
+
+    @lifecycle_locked
+    def admission_metadata(self, evidence_id: str) -> dict[str, str] | None:
+        """Expose only the private lifecycle fields needed by the admission service."""
+        connection = self._connect()
+        try:
+            row = connection.execute(
+                "SELECT receipt_id, content_digest, status, expires_at, reviewed_at, review_reason FROM evidence WHERE evidence_id = ?",
+                (evidence_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+        if not row:
+            return None
+        return dict(zip(("receiptId", "contentDigest", "status", "expiresAt", "reviewedAt", "reviewReason"), row))
 
 
 def cli() -> None:
@@ -491,8 +520,10 @@ def cli() -> None:
     sub.add_parser("purge-expired")
     args = parser.parse_args()
     secret = os.environ.get(args.secret_env, "").encode("utf-8")
-    research = ResearchStore(args.research_db, args.research_tombstones, tombstone_witness_path=args.research_witness)
-    store = EvidenceStore(args.db, args.objects, dedupe_secret=secret, receipt_verifier=research.verify_receipt, measurement_lookup=research.measurement_for_receipt)
+    lifecycle_path = Path(os.environ.get("WEIGHT_RESEARCH_LIFECYCLE_LOCK", "/var/lib/weight-research-control/lifecycle.lock"))
+    lifecycle_lock = CrossProcessLock(lifecycle_path)
+    research = ResearchStore(args.research_db, args.research_tombstones, tombstone_witness_path=args.research_witness, lifecycle_lock=lifecycle_lock)
+    store = EvidenceStore(args.db, args.objects, dedupe_secret=secret, receipt_verifier=research.verify_receipt, measurement_lookup=research.measurement_for_receipt, lifecycle_lock=lifecycle_lock)
     if args.command == "list-pending":
         for item in store.pending():
             print(f"{item['evidenceId']} {item['createdAt']} {item['width']}x{item['height']} {item['mimeType']}")

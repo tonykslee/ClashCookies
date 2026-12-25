@@ -7,6 +7,7 @@ import { findDuskProactiveSwapGate } from "./DuskEarningPolicy";
 import type { CompliantWarEvidence } from "./DuskEarningEvidence";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
+import { withDuskEarningCaptureAdmission } from "./DuskEarningRuntimeControl";
 
 const CAPTURE_MIGRATION = "20261222000000_add_fwa_base_swap_publication";
 const MAX_PUBLICATIONS = 2_000;
@@ -28,13 +29,15 @@ type BaseSwapPublicationInput = {
   entries: ReadonlyArray<{ playerTag: string; discordUserId: string | null; section: string }>;
 };
 
+export type BaseSwapPublicationHandle = Promise<string | null> & { readonly guildId: string };
+
 /**
  * Purpose: store what an announcement is about to claim, issued before the send so that a failed or
  * partial send still records who was named. The command does not await it: capture adds no latency and
  * cannot fail the announcement.
  */
-export function beginBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
-  return createBaseSwapPublication(input, new Date());
+export function beginBaseSwapPublication(input: BaseSwapPublicationInput): BaseSwapPublicationHandle {
+  return Object.assign(createBaseSwapPublication(input, new Date()), { guildId: input.guildId });
 }
 
 async function createBaseSwapPublication(input: BaseSwapPublicationInput, createdAt: Date): Promise<string | null> {
@@ -43,32 +46,39 @@ async function createBaseSwapPublication(input: BaseSwapPublicationInput, create
     const opponentTag = normalizeClashTagWithHash(input.opponentTag ?? "");
     // Without a verified war identity the post stays unrecorded, which withholds that war.
     if (!input.warStartTime || !opponentTag) return null;
+    const warStartTime = input.warStartTime;
     const rosterTags = [...new Set((input.rosterEvidence?.playerTags ?? []).map(normalizeClashTagWithHash))];
     const roster = new Set(rosterTags);
     const listed = input.entries.map((entry) => ({ ...entry, tag: normalizeClashTagWithHash(entry.playerTag) }));
     const inSection = (section: string) => [
       ...new Set(listed.filter((entry) => entry.section === section).map((entry) => entry.tag)),
     ];
-    const row = await prisma.fwaBaseSwapPublication.create({
-      data: {
-        createdAt,
-        guildId: input.guildId,
-        clanTag: normalizeClashTagWithHash(input.clanTag),
-        warStartTime: input.warStartTime,
-        opponentTag,
-        rosterComplete:
-          input.rosterEvidence?.complete === true &&
-          rosterTags.every(Boolean) &&
-          listed.every((entry) => roster.has(entry.tag)),
-        rosterTags,
-        warBaseTags: inSection("war_bases"),
-        fwaBaseTags: inSection("fwa_bases"),
-        baseErrorTags: inSection("base_errors"),
-        listedUserIds: [...new Set(listed.flatMap((entry) => (entry.discordUserId ? [entry.discordUserId] : [])))],
+    const admitted = await withDuskEarningCaptureAdmission({
+      guildId: input.guildId,
+      write: (db, status) => {
+        if (status.effectiveStartsAt && createdAt.getTime() < Date.parse(status.effectiveStartsAt)) return Promise.resolve(null);
+        return db.fwaBaseSwapPublication.create({
+          data: {
+            createdAt,
+            guildId: input.guildId,
+            clanTag: normalizeClashTagWithHash(input.clanTag),
+            warStartTime,
+            opponentTag,
+            rosterComplete:
+              input.rosterEvidence?.complete === true &&
+              rosterTags.every(Boolean) &&
+              listed.every((entry) => roster.has(entry.tag)),
+            rosterTags,
+            warBaseTags: inSection("war_bases"),
+            fwaBaseTags: inSection("fwa_bases"),
+            baseErrorTags: inSection("base_errors"),
+            listedUserIds: [...new Set(listed.flatMap((entry) => (entry.discordUserId ? [entry.discordUserId] : [])))],
+          },
+          select: { id: true },
+        });
       },
-      select: { id: true },
     });
-    return row.id;
+    return admitted.admitted ? admitted.value?.id ?? null : null;
   } catch (error) {
     console.error(`[dusk] base-swap evidence capture failed guild=${input.guildId}: ${formatError(error)}`);
     return null;
@@ -77,14 +87,20 @@ async function createBaseSwapPublication(input: BaseSwapPublicationInput, create
 
 /** Purpose: mark an attempt as fully posted, once its row exists. Never rejects. */
 export async function confirmBaseSwapPublication(
-  publication: Promise<string | null>,
+  publication: BaseSwapPublicationHandle,
   messageId: string,
 ): Promise<void> {
   const postedAt = new Date();
   const id = await publication;
   if (!id) return;
   try {
-    await prisma.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt } });
+    await withDuskEarningCaptureAdmission({
+      guildId: publication.guildId,
+      write: (db, status) => {
+        if (status.effectiveStartsAt && postedAt.getTime() < Date.parse(status.effectiveStartsAt)) return Promise.resolve(null);
+        return db.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt } });
+      },
+    });
   } catch (error) {
     console.error(`[dusk] base-swap evidence confirm failed publication=${id}: ${formatError(error)}`);
   }

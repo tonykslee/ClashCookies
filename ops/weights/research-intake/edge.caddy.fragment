@@ -1,7 +1,9 @@
 # Inert, private-only sample. Do not import this into the live public site.
-# The intake service must be reachable only from this fixed proxy address on a
-# dedicated internal network; configure the same address in
-# WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR. Caddy overwrites the custom throttle key
+# Browser intake routes use this fixed proxy address on the dedicated internal
+# network; configure the same address in WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR.
+# The backend separately joins the app network for HMAC-authenticated Dusk
+# service calls, but this Caddy fragment never proxies the private claim route.
+# Caddy overwrites the custom throttle key
 # from the socket peer, so incoming X-Weight-Lab-Client and X-Forwarded-For
 # values cannot choose the bucket.
 @weight_research path /api/research/v1/contributions /api/research/v1/contributions/*

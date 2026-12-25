@@ -112,6 +112,7 @@ import { RaidFinalCaptureService } from "../services/RaidFinalCaptureService";
 import { ReminderSchedulerService } from "../services/reminders/ReminderSchedulerService";
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
 import { startDuskEarningScheduler } from "../services/DuskEarningSchedulerService";
+import { startWeightLabRewardScheduler } from "../services/WeightLabRewardSchedulerService";
 import { startReleaseNoteWeeklyScheduler } from "../services/ReleaseNoteWeeklySchedulerService";
 import {
   botPollJobStatusService,
@@ -2266,6 +2267,7 @@ export default (client: Client, cocService: CoCService): void => {
       userActivityReminderScheduler.start();
       console.log("User activity reminder scheduler loop initialized.");
       if (startDuskEarningScheduler()) console.log("Dusk earning loop enabled (every 60 minute(s)).");
+      if (startWeightLabRewardScheduler(client)) console.log("Weight Lab reward retry loop enabled (every 60 second(s)).");
       if (startReleaseNoteWeeklyScheduler(client)) console.log("Owner-reviewed release note weekly check enabled by explicit day/time/timezone configuration.");
 
       if (runtimeEnvironment !== "staging") {

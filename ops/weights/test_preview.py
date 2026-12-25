@@ -42,7 +42,7 @@ class PreviewContractTest(unittest.TestCase):
         status, body, headers = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"Defense Weight Lab", body)
-        self.assertIn("connect-src 'none'", headers["Content-Security-Policy"])
+        self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
 
     def test_head_and_get_allowlist(self):
@@ -62,6 +62,18 @@ class PreviewContractTest(unittest.TestCase):
         for method in ("POST", "PUT", "DELETE", "OPTIONS"):
             with self.subTest(method=method):
                 self.assertEqual(self.request(method, "/")[0], 405)
+
+    def test_static_preview_has_no_contribution_route(self):
+        """Keep the static local preview incapable of returning a fake receipt."""
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=2)
+        connection.request("POST", "/api/research/v1/contributions", body="{}", headers={
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Content-Type": "application/json",
+        })
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        self.assertEqual(response.status, 405)
 
 
 if __name__ == "__main__":

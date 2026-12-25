@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local-only preview of the public weight calculator."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -13,6 +14,11 @@ FILES = {
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
     "/styles.css": "styles.css",
+    "/research-intake/research-catalog.json": "research-intake/research-catalog.json",
+    "/research-intake/evidence-crop.html": "research-intake/evidence-crop.html",
+    "/research-intake/evidence-crop.css": "research-intake/evidence-crop.css",
+    "/research-intake/evidence-crop.mjs": "research-intake/evidence-crop.mjs",
+    "/research-intake/evidence-crop-ui.mjs": "research-intake/evidence-crop-ui.mjs",
 }
 
 
@@ -26,11 +32,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         payload = (ROOT / filename).read_bytes()
-        content_type = "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
+        content_type = "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
@@ -46,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
         self._serve(False)
 
     def do_POST(self):
-        """Reject state-changing requests."""
+        """The static preview has no contribution route or synthetic receipt."""
         self.send_error(405, "Method Not Allowed")
 
     def do_PUT(self):
@@ -63,5 +69,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Local preview: http://127.0.0.1:8766/ (Ctrl-C to stop)")
-    ThreadingHTTPServer(("127.0.0.1", 8766), Handler).serve_forever()
+    port = int(os.environ.get("WEIGHT_LAB_PREVIEW_PORT", "8766"))
+    print(f"Local preview: http://127.0.0.1:{port}/ (Ctrl-C to stop)")
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

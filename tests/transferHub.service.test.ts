@@ -132,6 +132,14 @@ describe("transfer scope", () => {
 });
 
 describe("transfer preview", () => {
+  it("shows the member's unverified account and the exact ownership blocker in the private panel data", async () => {
+    db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)]);
+
+    const panel = await service().getPanel(GUILD, ME);
+
+    expect(panel.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: ["ownership_unverified"] })]);
+  });
+
   it("offers the swap and reads only the asking server's clans and evidence", async () => {
     const preview = await service().getPreview(GUILD, ME);
 
@@ -224,6 +232,23 @@ describe("transfer preview", () => {
     references.load.mockResolvedValue({ status: "UNAVAILABLE", reason: "not_activated", ageDays: null });
 
     expect(await service().getPreview(GUILD, ME)).toMatchObject({ status: "reference_unavailable", offers: [] });
+  });
+
+  it("distinguishes no eligible opted-in pair from a scored search with no beneficial swap", async () => {
+    db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)]);
+
+    expect(await service().getPreview(GUILD, ME)).toMatchObject({ status: "no_eligible_pair", offers: [] });
+    expect(references.load).not.toHaveBeenCalled();
+  });
+
+  it("marks an empty offer result as scored when an eligible pair and reference were checked", async () => {
+    db.transferPreference.findMany.mockResolvedValue([
+      { ...preference(MINE, ME), destinationClanTags: [CLAN_A] },
+      { ...preference(THEIRS, THEM), destinationClanTags: [CLAN_B] },
+    ]);
+
+    expect(await service().getPreview(GUILD, ME)).toMatchObject({ status: "ok", offers: [] });
+    expect(references.load).toHaveBeenCalledOnce();
   });
 
   it("refuses a server outside the scope before reading anything", async () => {
