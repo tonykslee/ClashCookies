@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-const { selectTests } = require("../scripts/related-tests.cjs");
+const { selectTests, exactChangedFiles } = require("../scripts/related-tests.cjs");
 const { databaseRequired } = require("../scripts/ci-test-selection.cjs");
 
 const roots: string[] = [];
@@ -109,6 +109,25 @@ describe("related test selection", () => {
       "vitest.config.ts": `const sharedSetup = ["tests/setup/isolateEnv.ts"]; export default { test: { setupFiles: sharedSetup } };`,
       "tests/setup/isolateEnv.ts": "export {};",
     })).toThrow("Vitest setupFiles must be a literal array");
+  });
+
+  it.each([
+    ["a spread", `export default { ...shared, test: { setupFiles: [] } };`],
+    ["a computed root property", `export default { [key]: true, test: { setupFiles: [] } };`],
+    ["duplicate test properties", `export default { test: { setupFiles: [] }, test: { setupFiles: [] } };`],
+    ["a computed test property", `export default { test: { [key]: true, setupFiles: [] } };`],
+    ["duplicate setup declarations", `export default { test: { setupFiles: [], setupFiles: [] } };`],
+  ])("fails closed for %s in Vitest config", (_name, config) => {
+    expect(() => select(["src/service.ts"], { "vitest.config.ts": config })).toThrow();
+  });
+
+  it("fails closed for uncertain imports in the global setup closure", () => {
+    const result = select(["src/service.ts"], {
+      "vitest.config.ts": `export default { test: { setupFiles: ["tests/setup/isolateEnv.ts"] } };`,
+      "tests/setup/isolateEnv.ts": 'const load = (name: string) => import(name);',
+    });
+    expect(result.full).toBe(true);
+    expect(result.reasons.join()).toContain("global setup dependency graph is uncertain");
   });
 
   it.each([
@@ -241,6 +260,12 @@ describe("related test selection", () => {
 });
 
 describe("command failures", () => {
+  const summary = (output: string, count: number) => {
+    const plain = output.split(String.fromCharCode(27))
+      .map((part, index) => index === 0 ? part : part.replace(/^\[[0-9;]*m/, ""))
+      .join("");
+    expect(plain).toMatch(new RegExp(`Test Files\\s+${count}\\s+passed`));
+  };
   it("runs everything, never a partial selection, when the git range is unknown", () => {
     const { execFileSync } = require("node:child_process");
     const output = execFileSync(process.execPath, ["scripts/related-tests.cjs", "--base", "no-such-ref"],
@@ -284,6 +309,13 @@ describe("command failures", () => {
     return { root, base, head, tree };
   }
 
+  it.each(["unstaged", "staged"])("rejects a dirty %s exact CI checkout", (mode) => {
+    const { root, base, head, tree } = ciRepo();
+    writeFileSync(join(root, "src/service.ts"), "export const value = 4;");
+    if (mode === "staged") require("node:child_process").execFileSync("git", ["add", "src/service.ts"], { cwd: root });
+    expect(() => exactChangedFiles({ base, head, tree, root })).toThrow("tracked working tree changes");
+  });
+
   it("runs the exact changed test consumers through the CI entry point", () => {
     const { root, base, head, tree } = ciRepo();
     const outputDirectory = mkdtempSync(join(tmpdir(), "related-tests-output-"));
@@ -291,11 +323,11 @@ describe("command failures", () => {
     const outputFile = join(outputDirectory, "github-output.txt");
     const { execFileSync } = require("node:child_process");
     const output = execFileSync(process.execPath, ["scripts/related-tests.cjs", "--ci", "--run", "--base", base,
-      "--head", head, "--tree", tree], { cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: outputFile } });
+      "--head", head, "--tree", tree], { cwd: root, encoding: "utf8", env: { ...process.env, FORCE_COLOR: "1", GITHUB_OUTPUT: outputFile } });
     expect(require("node:fs").readFileSync(outputFile, "utf8"), output).toContain("unit_test_scope=affected");
     expect(output).toContain("tests/service.test.ts");
     expect(output).not.toContain("tests/other.test.ts");
-    expect(output).toContain("Test Files  1 passed");
+    summary(output, 1);
   }, 60_000);
 
   it("runs the full Vitest suite through the CI entry point when its tree identity is wrong", () => {
@@ -305,23 +337,23 @@ describe("command failures", () => {
     const outputFile = join(outputDirectory, "github-output.txt");
     const { execFileSync } = require("node:child_process");
     const output = execFileSync(process.execPath, ["scripts/related-tests.cjs", "--ci", "--run", "--base", base,
-      "--head", head, "--tree", "0".repeat(40)], { cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: outputFile } });
+      "--head", head, "--tree", "0".repeat(40)], { cwd: root, encoding: "utf8", env: { ...process.env, FORCE_COLOR: "1", GITHUB_OUTPUT: outputFile } });
     expect(require("node:fs").readFileSync(outputFile, "utf8")).toContain("unit_test_scope=full");
     expect(output).toContain("tested tree does not match");
     expect(output).toContain("tests/service.test.ts");
     expect(output).toContain("tests/other.test.ts");
-    expect(output).toContain("Test Files  2 passed");
+    summary(output, 2);
   }, 60_000);
 
   it("runs the full Vitest suite when the CI output contract is unavailable", () => {
     const { root, base, head, tree } = ciRepo();
     const { execFileSync } = require("node:child_process");
     const output = execFileSync(process.execPath, ["scripts/related-tests.cjs", "--ci", "--base", base,
-      "--head", head, "--tree", tree], { cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "" } });
+      "--head", head, "--tree", tree], { cwd: root, encoding: "utf8", env: { ...process.env, FORCE_COLOR: "1", GITHUB_OUTPUT: "" } });
     expect(output).toContain("GitHub output path is unavailable");
     expect(output).toContain("tests/service.test.ts");
     expect(output).toContain("tests/other.test.ts");
-    expect(output).toContain("Test Files  2 passed");
+    summary(output, 2);
   }, 60_000);
 
   it("runs the full Vitest suite when the setup dependency graph is structural uncertainty", () => {
@@ -332,10 +364,10 @@ describe("command failures", () => {
     const outputFile = join(outputDirectory, "github-output.txt");
     const { execFileSync } = require("node:child_process");
     const output = execFileSync(process.execPath, ["scripts/related-tests.cjs", "--ci", "--base", base,
-      "--head", head, "--tree", tree], { cwd: root, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: outputFile } });
+      "--head", head, "--tree", tree], { cwd: root, encoding: "utf8", env: { ...process.env, FORCE_COLOR: "1", GITHUB_OUTPUT: outputFile } });
     expect(require("node:fs").readFileSync(outputFile, "utf8")).toContain("unit_test_scope=full");
     expect(output).toContain("selection failed: Vitest setupFiles must be a literal array");
-    expect(output).toContain("Test Files  2 passed");
+    summary(output, 2);
   }, 60_000);
 });
 

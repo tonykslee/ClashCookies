@@ -68,10 +68,10 @@ MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".git
 # This exact reviewed transition is the sole workflow shape that may omit the
 # Standard CI application steps after a same-tree dev PR merge.
 _LEGACY_FULL_CI_WORKFLOW_BLOB = "bc910748da3417b39707f8fc08b274bfd8c2887d"
-_TESTED_TREE_REUSE_WORKFLOW_BLOB = "e2d4ac257dfe25dc686013b3b41f2035346da2e6"
+_TESTED_TREE_REUSE_WORKFLOW_BLOB = "2cb09c2fde93f3da656f2a7b09287b568b5d18f1"
 _TESTED_TREE_REUSE_CLASSIFIER_BLOB = "e9979235e66c26b209e1039ebe13a1b5cae12937"
-_TESTED_TREE_REUSE_ADMISSION_BLOB = "deb543459b766f56bf35495a8acab26ef357cbe8"
-_TESTED_TREE_REUSE_SELECTOR_BLOB = "232473010d43ee0205a6647149738716111e5168"
+_TESTED_TREE_REUSE_ADMISSION_BLOB = "e6522cbdfcc01480c0b0470047c0301363157f4f"
+_TESTED_TREE_REUSE_SELECTOR_BLOB = "9dc600f68bc508f74f979917191bf9fc0392b05b"
 # Import closure of each canonical receiver entry point. A regression test keeps
 # these equal to the repository imports.
 _PREPARATION_MODULES = ("durable_artifact_retention.py", "immutable_runtime_preparation.py", "runtime_artifact_provenance.py", "validate-runtime-artifact.py")

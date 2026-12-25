@@ -102,41 +102,48 @@ function setupFiles(root, options) {
   if (!existsSync(config)) return [];
   const source = ts.createSourceFile(config, readFileSync(config, "utf8"), ts.ScriptTarget.Latest, true);
   if (source.parseDiagnostics.length) throw new Error("vitest.config.ts is unparseable");
-  const objects = [];
-  const findConfig = (node) => {
-    if (ts.isCallExpression(node)) {
-      const arg = node.arguments[0];
-      if (arg && ts.isObjectLiteralExpression(arg)) objects.push(arg);
-    } else if (ts.isObjectLiteralExpression(node)) objects.push(node);
-    ts.forEachChild(node, findConfig);
-  };
-  findConfig(source);
-  const values = [];
-  let foundTestConfig = false;
-  const propertyName = (property) => property.name &&
-    (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)) ? property.name.text : "";
-  for (const configObject of objects) {
-    const testProperty = configObject.properties.find((property) => propertyName(property) === "test");
-    if (!testProperty) continue;
-    foundTestConfig = true;
-    if (!ts.isPropertyAssignment(testProperty) || !ts.isObjectLiteralExpression(testProperty.initializer)) {
-      throw new Error("Vitest test configuration must be a literal object");
+  const defaults = source.statements.filter(ts.isExportAssignment);
+  if (defaults.length !== 1) throw new Error("Vitest default configuration could not be established");
+  let expression = defaults[0].expression;
+  if (ts.isCallExpression(expression)) expression = expression.arguments[0];
+  if (!expression || !ts.isObjectLiteralExpression(expression)) {
+    throw new Error("Vitest default configuration must be a literal object");
+  }
+  const properties = (object, label) => {
+    const result = new Map();
+    for (const property of object.properties) {
+      if (ts.isSpreadAssignment(property)) throw new Error(`Vitest ${label} configuration contains a spread`);
+      const name = property.name;
+      if (!name || ts.isComputedPropertyName(name) || !(ts.isIdentifier(name) || ts.isStringLiteralLike(name))) {
+        throw new Error(`Vitest ${label} configuration contains a computed property`);
+      }
+      if (result.has(name.text)) throw new Error(`Vitest ${label} configuration repeats ${name.text}`);
+      result.set(name.text, property);
     }
-    for (const property of testProperty.initializer.properties.filter((item) => propertyName(item) === "setupFiles")) {
-      if (!ts.isPropertyAssignment(property) || !ts.isArrayLiteralExpression(property.initializer)) {
-        throw new Error("Vitest setupFiles must be a literal array");
-      }
-      for (const item of property.initializer.elements) {
-        if (!ts.isStringLiteralLike(item)) throw new Error("Vitest setupFiles contains a computed path");
-        const repositoryPath = resolve(root, item.text);
-        const resolved = ts.resolveModuleName(item.text, config, options, ts.sys).resolvedModule;
-        const target = existsSync(repositoryPath) ? repositoryPath : resolved?.resolvedFileName;
-        if (!target || resolved?.isExternalLibraryImport) throw new Error(`Vitest setup file cannot be resolved: ${item.text}`);
-        values.push(resolve(target));
-      }
+    return result;
+  };
+  const rootProperties = properties(expression, "root");
+  const testProperty = rootProperties.get("test");
+  if (!testProperty) throw new Error("Vitest test configuration could not be established");
+  if (!ts.isPropertyAssignment(testProperty) || !ts.isObjectLiteralExpression(testProperty.initializer)) {
+    throw new Error("Vitest test configuration must be a literal object");
+  }
+  const testProperties = properties(testProperty.initializer, "test");
+  const values = [];
+  const setupProperty = testProperties.get("setupFiles");
+  if (setupProperty) {
+    if (!ts.isPropertyAssignment(setupProperty) || !ts.isArrayLiteralExpression(setupProperty.initializer)) {
+      throw new Error("Vitest setupFiles must be a literal array");
+    }
+    for (const item of setupProperty.initializer.elements) {
+      if (!ts.isStringLiteralLike(item)) throw new Error("Vitest setupFiles contains a computed path");
+      const repositoryPath = resolve(root, item.text);
+      const resolved = ts.resolveModuleName(item.text, config, options, ts.sys).resolvedModule;
+      const target = existsSync(repositoryPath) ? repositoryPath : resolved?.resolvedFileName;
+      if (!target || resolved?.isExternalLibraryImport) throw new Error(`Vitest setup file cannot be resolved: ${item.text}`);
+      values.push(resolve(target));
     }
   }
-  if (!foundTestConfig) throw new Error("Vitest test configuration could not be established");
   return [...new Set(values)];
 }
 
@@ -195,8 +202,10 @@ function selectTests({ changed, tests, root = process.cwd(), conservative = fals
   };
 
   const roots = [...GLOBAL_ROOTS.map((file) => resolve(root, file)).filter(existsSync), ...setupFiles(root, options)];
-  const globals = new Set(roots
-    .flatMap((file) => [...closureOf(file)]));
+  const globalClosure = new Set(roots.flatMap((file) => [...closureOf(file)]));
+  const globalProblem = [...globalClosure].map(info).find((entry) => entry.problem);
+  if (globalProblem) return full([`global setup dependency graph is uncertain: ${globalProblem.problem}`]);
+  const globals = globalClosure;
   const shared = paths.filter((file) => globals.has(file));
   if (shared.length) return full(shared.map((file) => `${local(file)} is loaded for every test file`));
 
@@ -221,8 +230,8 @@ function selectTests({ changed, tests, root = process.cwd(), conservative = fals
   return { full: false, reasons: [], total, consumers, unverifiable, uncheckedDocs, selected };
 }
 
-function gitPaths(args) {
-  return execFileSync("git", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).split("\0").filter(Boolean);
+function gitPaths(args, root = process.cwd()) {
+  return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).split("\0").filter(Boolean);
 }
 
 /** The same files as `include` in vitest.config.ts, with untracked ones. */
@@ -240,8 +249,8 @@ function changedFiles(base) {
 }
 
 /** Read one trimmed Git value for exact CI identity checks. */
-function gitText(args) {
-  return execFileSync("git", args, { encoding: "utf8" }).trim();
+function gitText(args, root = process.cwd()) {
+  return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 }
 
 /** Resolve the exact CI range, refusing to target a different checkout or an untracked tree. */
@@ -249,13 +258,15 @@ function exactChangedFiles({ base, head, tree, root = process.cwd() }) {
   if (![base, head, tree].every((sha) => /^[0-9a-f]{40}$/i.test(sha ?? ""))) {
     throw new Error("exact CI base, head, and tree SHAs are required");
   }
-  if (gitText(["rev-parse", "HEAD^{commit}"]) !== head) throw new Error("tested head does not match the checked-out commit");
-  if (gitText(["rev-parse", `${head}^{tree}`]) !== tree) throw new Error("tested tree does not match the checked-out commit");
+  if (gitText(["rev-parse", "HEAD^{commit}"], root) !== head) throw new Error("tested head does not match the checked-out commit");
+  if (gitText(["rev-parse", `${head}^{tree}`], root) !== tree) throw new Error("tested tree does not match the checked-out commit");
   const ancestry = spawnSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: root, stdio: "ignore" });
   if (ancestry.status !== 0) throw new Error("tested base is not an ancestor of the checked-out head");
-  const untracked = gitPaths(["ls-files", "-z", "--others", "--exclude-standard"]);
+  const dirty = gitPaths(["diff", "--name-only", "-z", "HEAD"], root);
+  if (dirty.length) throw new Error(`tracked working tree changes make the tested tree uncertain: ${dirty.join(", ")}`);
+  const untracked = gitPaths(["ls-files", "-z", "--others", "--exclude-standard"], root);
   if (untracked.length) throw new Error(`untracked files make the tested tree uncertain: ${untracked.join(", ")}`);
-  return gitPaths(["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head]);
+  return gitPaths(["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head], root);
 }
 
 /** Apply CI's literal exclusions without letting them erase affected coverage. */
@@ -318,6 +329,8 @@ function main(argv) {
     const output = process.env.GITHUB_OUTPUT;
     if (output) {
       try {
+        const previous = existsSync(output) ? readFileSync(output, "utf8") : "";
+        if (/^unit_test_scope=/m.test(previous)) throw new Error("unit_test_scope was already recorded");
         require("node:fs").appendFileSync(output, `unit_test_scope=${scope}\n`);
       } catch (error) {
         result = { full: true, reasons: [`GitHub output unavailable: ${error.message}`], selected: tests };

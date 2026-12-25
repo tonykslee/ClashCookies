@@ -235,10 +235,38 @@ jobs:
           build_pid=$!
           test_status=0
           if [[ "${EVENT_NAME:-}" == "pull_request" && "${PR_BASE_REF:-}" == "dev" && "${PROFILE:-}" == "ordinary-application" ]]; then
-            CI_VITEST_EXCLUDE="$excluded" node scripts/related-tests.cjs --ci --run --base "${PR_BASE_SHA:-}" --head "${GITHUB_SHA:-}" --tree "${TREE_SHA:-}" || test_status=$?
+            selector_status=0
+            CI_VITEST_EXCLUDE="$excluded" node scripts/related-tests.cjs --ci --run --base "${PR_BASE_SHA:-}" --head "${GITHUB_SHA:-}" --tree "${TREE_SHA:-}" || selector_status=$?
+            if (( selector_status != 0 )); then
+              test_status=$selector_status
+            elif [[ -z "${GITHUB_OUTPUT:-}" ]]; then
+              echo "GitHub output path is unavailable; refusing unit-test evidence" >&2
+              test_status=1
+            else
+              scope_lines=0
+              scope_value=""
+              if [[ -f "$GITHUB_OUTPUT" ]]; then
+                scope_lines="$(grep -c '^unit_test_scope=' "$GITHUB_OUTPUT" || true)"
+                scope_value="$(sed -n 's/^unit_test_scope=//p' "$GITHUB_OUTPUT")"
+              fi
+              if [[ "$scope_lines" != "1" || ! "$scope_value" =~ ^(full|affected)$ ]]; then
+                echo "Selector scope output is missing or invalid; running the full Vitest suite" >&2
+                CI_VITEST_EXCLUDE="$excluded" npm run test || test_status=$?
+                if (( test_status == 0 )); then
+                  scope_file="$RUNNER_TEMP/unit-test-scope"
+                  if [[ -f "$GITHUB_OUTPUT" ]]; then sed '/^unit_test_scope=/d' "$GITHUB_OUTPUT" > "$scope_file"
+                  else : > "$scope_file"; fi
+                  printf '%s\n' "unit_test_scope=full" >> "$scope_file"
+                  cat "$scope_file" > "$GITHUB_OUTPUT"
+                fi
+              fi
+            fi
           else
             CI_VITEST_EXCLUDE="$excluded" npm run test || test_status=$?
-            if (( test_status == 0 )); then echo "unit_test_scope=full" >> "$GITHUB_OUTPUT"; fi
+            if (( test_status == 0 )); then
+              if [[ -z "${GITHUB_OUTPUT:-}" ]]; then echo "GitHub output path is unavailable; refusing unit-test evidence" >&2; test_status=1
+              else echo "unit_test_scope=full" >> "$GITHUB_OUTPUT"; fi
+            fi
           fi
           if (( test_status == 0 )); then python -m unittest tests.test_ci_validation || test_status=$?; fi
           if (( test_status == 0 )); then python -m unittest tests.test_deploy_prod || test_status=$?; fi
@@ -255,9 +283,13 @@ jobs:
           echo "Exit status: test=$test_status lint=$lint_status build=$build_status"
           [[ "$test_status $lint_status $build_status" == "0 0 0" ]]
 
-      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }} unit_tests=${{ steps.parallel.outputs.unit_test_scope || 'full' }} ${{ steps.changes.outputs.tested_context }}
+      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }} unit_tests=${{ steps.parallel.outputs.unit_test_scope }} ${{ steps.changes.outputs.tested_context }}
         if: github.event_name == 'pull_request' && github.base_ref == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
-        run: test -n "${{ steps.changes.outputs.evidence_sha }}"
+        env:
+          UNIT_TEST_SCOPE: ${{ steps.parallel.outputs.unit_test_scope }}
+        run: |
+          test -n "${{ steps.changes.outputs.evidence_sha }}"
+          [[ "$UNIT_TEST_SCOPE" == "full" || "$UNIT_TEST_SCOPE" == "affected" ]]
 
   docker-lifecycle:
     name: Real Docker lifecycle
