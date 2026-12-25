@@ -2,8 +2,10 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { Dusk } from "../src/commands/Dusk";
+import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
+import { duskMarketEligibilityProvider } from "../src/services/DuskMarketEligibilityService";
 import { parseDuskMarketControlArgs, runDuskMarketControl } from "../src/scripts/duskMarketControl";
 
 /** Real PostgreSQL control-state scenarios through the operator CLI and actual private `/dusk` interactions. */
@@ -60,12 +62,28 @@ describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable Postg
     vi.stubEnv("DUSK_MARKET_ROLE_IDS", `${GUILD}:300000000000000001`);
     vi.stubEnv("POLLING_MODE", "active");
     vi.stubEnv("POLLING_ENV", "prod");
+    vi.stubEnv("DUSK_WALLET_MUTATIONS_ENABLED", "true");
+    vi.spyOn(duskMarketEligibilityProvider, "evaluate").mockResolvedValue({ status: "eligible" });
     vi.spyOn(duskMarketService, "getPreview").mockResolvedValue({
       item: DUSK_MARKET_ITEM,
       balance: { balance: 100, reserved: 0, available: 100 },
       eligibility: { status: "eligible" },
     });
-    await resetDisposableDatabase(admin, databaseUrl!, ["BotSetting"], BASE);
+    await resetDisposableDatabase(admin, databaseUrl!, [
+      "DuskEntitlement",
+      "DuskWalletReservation",
+      "DuskLedgerReversalResolution",
+      "DuskLedgerReversalRequest",
+      "DuskLedgerSourceEventClaim",
+      "DuskLedgerSourceEvent",
+      "DuskLedgerEntry",
+      "DuskWallet",
+      "DuskIdentityBinding",
+      "DuskIdentityErasure",
+      "DuskIdentity",
+      "DuskRewardPolicyVersion",
+      "BotSetting",
+    ], BASE);
   });
   afterAll(async () => {
     vi.unstubAllEnvs();
@@ -86,14 +104,28 @@ describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable Postg
     expect(openMarket.button.update.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components).map((button: any) => button.label))
       .toContain("Buy for 100 Duskits");
 
+    await duskLedgerService.recordEarning({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      amount: 100,
+      sourceEventType: "test-earning",
+      sourceEventId: "funded-member",
+      idempotencyKey: "funded-member",
+      reason: "synthetic funding",
+    });
+    let role: "present" | "absent" = "absent";
+    const roles = {
+      grantProblem: vi.fn().mockResolvedValue(null),
+      read: vi.fn(async () => role),
+      grant: vi.fn().mockResolvedValue("unknown"),
+    };
+    await expect(duskEntitlementService.purchase({ guildId: GUILD, discordUserId: MEMBER, requestId: "interrupted-before-hold", roles }))
+      .resolves.toEqual({ status: "pending" });
+    expect(roles.grant).toHaveBeenCalledTimes(1);
+
     expect(await runDuskMarketControl(parseDuskMarketControlArgs([
       "hold", "--guild", GUILD, "--actor", "operator", "--reason", "pilot pause", "--confirm",
     ]))).toBe("held");
-    const roles = { grantProblem: vi.fn(), read: vi.fn(), grant: vi.fn() } as any;
-    await expect(duskEntitlementService.purchase({ guildId: GUILD, discordUserId: MEMBER, requestId: "new-after-hold", roles }))
-      .resolves.toEqual({ status: "disabled" });
-    expect(roles.grant).not.toHaveBeenCalled();
-    expect(await admin.duskLedgerEntry.count()).toBe(0);
     const staleBuy = {
       customId: "dusk:market-control-interaction:buy",
       guildId: GUILD,
@@ -104,5 +136,38 @@ describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable Postg
     };
     await openMarket.collect(staleBuy);
     expect(staleBuy.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringContaining("paused") }));
+
+    const blockedRoles = { grantProblem: vi.fn(), read: vi.fn(), grant: vi.fn() } as any;
+    await expect(duskEntitlementService.purchase({
+      guildId: GUILD,
+      discordUserId: "200000000000000002",
+      requestId: "new-after-hold",
+      roles: blockedRoles,
+    })).resolves.toEqual({ status: "disabled" });
+    expect(blockedRoles.grant).not.toHaveBeenCalled();
+    expect(await admin.duskLedgerEntry.count({ where: { transactionType: "SPEND" } })).toBe(0);
+
+    role = "present";
+    const pending = await duskEntitlementService.findOpen({ guildId: GUILD, discordUserId: MEMBER });
+    expect(pending?.state).toBe("PENDING");
+    await expect(duskEntitlementService.reconcile({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      entitlementId: pending!.id,
+      reason: "role verified during purchase hold",
+      roles,
+    })).resolves.toBe("delivered");
+    role = "absent";
+    await expect(duskEntitlementService.end({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      entitlementId: pending!.id,
+      outcome: "CONSUMED",
+      actorDiscordUserId: "200000000000000009",
+      reason: "verified synthetic win during hold",
+      roles,
+    })).resolves.toBe("ended");
+    expect(await admin.duskLedgerEntry.count({ where: { transactionType: "SPEND" } })).toBe(1);
+    expect(await duskLedgerService.getBalanceSummary(GUILD, MEMBER)).toMatchObject({ balance: 0, reserved: 0, available: 0 });
   });
 });

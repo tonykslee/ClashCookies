@@ -101,13 +101,17 @@ files=()
 opt_ins=()
 for suite in "${suites[@]}"; do
   IFS='|' read -r file variable database <<<"$suite"
-  if [[ "$database" == "dusk_market_test" ]]; then
+  if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" ]]; then
     # Reservation safeguards are triggers, CHECKs and partial indexes, so this database is built from migration SQL.
     create_database "$database"
     for migration in 20261112120000_add_dusk_wallet_ledger_foundation 20261218210000_tb7_guild_local_wallets \
       20261222000000_add_dusk_reservations_and_entitlements; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
+    if [[ "$database" == "dusk_market_control_test" ]]; then
+      sql 'CREATE TABLE "BotSetting" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL)'
+      sql 'CREATE INDEX "BotSetting_updatedAt_idx" ON "BotSetting"("updatedAt")'
+    fi
     sql "COMMENT ON DATABASE $database IS '$marker'"
   elif [[ "$database" == "release_note_test" ]]; then
     create_database "$database"
