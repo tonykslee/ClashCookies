@@ -162,6 +162,18 @@
     {
       "path": "prisma/migrations/20261224010000_add_war_id_reservation/migration.sql",
       "sha256": "c966ddc5927844878fed43b5dbacccc107a6f2c04d8118be15a6387b887b438c"
+    },
+    {
+      "path": "prisma/migrations/20261224020000_add_cwl_season_clan_roles/migration.sql",
+      "sha256": "810ab4a0dfbb743dfc58582748bb06b068ba49731e6ec17804497f91ff6ee053"
+    },
+    {
+      "path": "prisma/migrations/20261224030000_add_cwl_season_publish/migration.sql",
+      "sha256": "17158635ed28e5e3b05ee83df9cfb1cb463f9ed54b46005462de3d654f34fdc3"
+    },
+    {
+      "path": "prisma/migrations/20261224040000_add_cwl_season_index/migration.sql",
+      "sha256": "1c434be19690de3fb1cfc167e843229bc0a5f2b7812e48e93e5d8bd5932ad633"
     }
   ]
 }
