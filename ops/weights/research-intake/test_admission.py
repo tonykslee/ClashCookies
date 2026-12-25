@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import admission as admission_module
 from admission import AdmissionClaimStore
-from app import CREATE_PATH, INTERNAL_CLAIM_PATH, ResearchService, ResearchStore
+from app import CREATE_PATH, INTERNAL_CLAIM_PATH, ResearchService, ResearchStore, canonical_json
 from evidence import EvidenceStore
 from lifecycle import CrossProcessLock
 from test_app import ORIGIN, payload
@@ -121,11 +121,45 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(first, retry)
         self.assertEqual(first["visibleWeight"], 177000)
         self.assertEqual(first["captureMethod"], "battleDayWar")
+        self.assertEqual(first["submittedAt"], self.now.isoformat().replace("+00:00", "Z"))
+        unsigned = {name: value for name, value in first.items() if name != "claimAttestation"}
+        self.assertEqual(first["claimAttestation"], self.claims.digest("attestation", canonical_json(unsigned)))
         self.assertRegex(first["claimId"], r"^[A-Za-z0-9_-]{32}$")
         self.assertEqual(self.claim_count(), 1)
         with sqlite3.connect(self.claims.database) as db:
             expires_at = db.execute("SELECT expires_at FROM claims").fetchone()[0]
         self.assertEqual(expires_at, self.evidence.admission_metadata(self.evidence_id)["expiresAt"])
+
+    def test_pending_is_retryable_after_staff_acceptance_without_reserving_a_claim(self):
+        connection = self.evidence._connect()
+        try:
+            connection.execute("UPDATE evidence SET status = 'PENDING_REVIEW', reviewed_at = NULL, review_reason = NULL WHERE evidence_id = ?", (self.evidence_id,))
+        finally:
+            connection.close()
+        key = secrets.token_urlsafe(24)
+        status, pending = self.request(key=key)
+        self.assertEqual(status, 202)
+        self.assertEqual(pending, {"status": "pending-review"})
+        self.assertEqual(self.claim_count(), 0)
+        self.evidence.review(self.evidence_id, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=self.now)
+        status, admitted = self.request(key=key)
+        self.assertEqual(status, 200)
+        self.assertEqual(admitted["visibleWeight"], 177000)
+        self.assertEqual(self.claim_count(), 1)
+
+    def test_fresh_at_submission_evidence_remains_admissible_after_delayed_staff_review(self):
+        payload_value = payload(self.now)
+        payload_value["measurement"]["captureAt"] = (self.now - timedelta(minutes=11)).isoformat().replace("+00:00", "Z")
+        created = self.public_request(payload_value)
+        receipt = created[2]
+        evidence_id = self.evidence.submit(receipt["receiptId"], image_bytes(size=(129, 128)), delete_token=receipt["deleteToken"], now=self.now)
+        submitted_at = self.now
+        self.now += timedelta(days=2)
+        self.evidence.review(evidence_id, accept=True, reason="visible_weight_and_context", observed_weight=177000, now=self.now)
+        status, claim = self.request(receipt["receiptId"], evidence_id, secrets.token_urlsafe(24))
+        self.assertEqual(status, 200)
+        self.assertEqual(claim["submittedAt"], submitted_at.isoformat().replace("+00:00", "Z"))
+        self.assertEqual(claim["captureAt"], payload_value["measurement"]["captureAt"])
 
     def test_replayed_signed_nonce_is_rejected_but_fresh_nonce_recovers_same_claim(self):
         key = secrets.token_urlsafe(24)
@@ -190,10 +224,11 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.claim_count(), 0)
 
-    def test_stale_measurement_rejected_even_when_evidence_remains_accepted(self):
+    def test_capture_age_is_not_rechecked_against_delayed_admission_time(self):
         self.now += timedelta(hours=25)
-        self.assertEqual(self.request()[0], 410)
-        self.assertEqual(self.claim_count(), 0)
+        status, claim = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(claim["submittedAt"], (self.now - timedelta(hours=25)).isoformat().replace("+00:00", "Z"))
 
     def test_rejection_expiry_and_withdrawal_block_new_claims(self):
         self.evidence.withdraw(self.evidence_id, now=self.now)

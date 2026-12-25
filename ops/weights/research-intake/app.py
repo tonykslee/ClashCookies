@@ -411,10 +411,10 @@ class ResearchStore:
         now = ensure_utc(now)
         connection = self._connect()
         try:
-            row = connection.execute("SELECT record_json, expires_at FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            row = connection.execute("SELECT record_json, created_at, expires_at FROM contributions WHERE receipt_id = ?", (receipt_id,)).fetchone()
         finally:
             connection.close()
-        if not row or row[1] <= iso(now):
+        if not row or row[2] <= iso(now):
             return None
         record = json.loads(row[0])
         measurement = record.get("measurement") if isinstance(record, dict) else None
@@ -427,7 +427,7 @@ class ResearchStore:
             return None
         if not isinstance(capture_at, str) or method not in ("friendlyChallenge", "battleDayWar"):
             return None
-        return {"visibleWeight": visible_weight, "captureAt": capture_at, "captureMethod": method, "expiresAt": row[1]}
+        return {"visibleWeight": visible_weight, "captureAt": capture_at, "captureMethod": method, "submittedAt": row[1], "expiresAt": row[2]}
 
     def _ensure_ledger(self, connection: sqlite3.Connection) -> None:
         """Initialize only a genuinely empty store; fail closed if an existing ledger vanished."""
@@ -604,15 +604,20 @@ class ResearchService:
                 if prior:
                     self.admission_store.purge_receipt(receipt_hash)
                 return respond(start_response, 410, error_body("Accepted evidence has expired."))
+            if evidence["status"] == "PENDING_REVIEW" and prior is None:
+                return respond(start_response, 202, json_body({"status": "pending-review"}))
+            if evidence["status"] in ("WITHDRAWN", "DELETE_PENDING", "EXPIRED"):
+                if prior:
+                    self.admission_store.purge_receipt(receipt_hash)
+                return respond(start_response, 410, error_body("Evidence is withdrawn, expired, or unavailable."))
+            if evidence["status"] == "REJECTED":
+                return respond(start_response, 403, error_body("Evidence was rejected by staff."))
             if prior and (evidence["status"] != "ACCEPTED" or evidence["reviewReason"] != "visible_weight_and_context"):
                 self.admission_store.purge_receipt(receipt_hash)
                 return respond(start_response, 410, error_body("Previously admitted evidence is no longer active."))
             if prior is None:
                 if evidence["status"] != "ACCEPTED" or evidence["reviewReason"] != "visible_weight_and_context" or not evidence["reviewedAt"]:
                     return respond(start_response, 403, error_body("Only staff-accepted evidence for an active receipt can be admitted."))
-                capture_at = parse_timestamp(measurement["captureAt"])
-                if capture_at < now - MAX_CAPTURE_AGE or capture_at > now + MAX_FUTURE_SKEW:
-                    return respond(start_response, 410, error_body("Evidence measurement is outside the 24-hour freshness window."))
                 accepted_at = evidence["reviewedAt"]
                 claim_id = token(self.admission_secret, "claim:" + idempotency_hash)
                 self.admission_store.reserve(
@@ -636,6 +641,7 @@ class ResearchService:
                 "visibleWeight": measurement["visibleWeight"],
                 "captureAt": measurement["captureAt"],
                 "captureMethod": measurement["captureMethod"],
+                "submittedAt": measurement["submittedAt"],
                 "acceptedAt": prior["acceptedAt"],
                 "evidenceFingerprint": fingerprint,
             }
@@ -1084,7 +1090,7 @@ def error_body(message: str) -> bytes:
 
 def respond(start_response: Callable[..., Any], status: int, body: bytes, extra_headers: tuple[tuple[str, str], ...] = ()) -> list[bytes]:
     """Send a no-store response with fixed security headers and known status text."""
-    phrases = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 410: "Gone", 413: "Payload Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}
+    phrases = {200: "OK", 201: "Created", 202: "Accepted", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 410: "Gone", 413: "Payload Too Large", 415: "Unsupported Media Type", 429: "Too Many Requests", 500: "Internal Server Error", 503: "Service Unavailable"}
     headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer")]
     if body:
         headers += [("Content-Type", "application/json; charset=utf-8"), ("Content-Length", str(len(body)))]

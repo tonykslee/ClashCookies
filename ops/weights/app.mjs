@@ -24,6 +24,16 @@ const importPanel = document.querySelector('#local-import-preview');
 if (localImportEnabled) importPanel.hidden = false;
 const contributionReviewPanel = document.querySelector('#contribution-review');
 if (contributionPreviewEnabled) contributionReviewPanel.hidden = false;
+function resetRewardLink() {
+  const section = document.querySelector('#reward-link');
+  if (!section) return;
+  section.hidden = true;
+  document.querySelector('#reward-receipt-id').value = '';
+  document.querySelector('#reward-evidence-id').value = '';
+  document.querySelector('#reward-command').value = '';
+  document.querySelector('#copy-reward-command').disabled = true;
+  document.querySelector('#reward-link-status').textContent = 'Upload a prepared screenshot for staff review before requesting a reward link.';
+}
 
 /** Read the selected verified Town Hall. */
 function selectedTownHall() { return Number(townHallSelect.value); }
@@ -385,6 +395,7 @@ if (localImportEnabled) {
         document.querySelector('#research-consent').checked = false;
         document.querySelector('#download-delete-receipt').hidden = true;
         document.querySelector('#research-evidence').hidden = true;
+        resetRewardLink();
         document.querySelector('#research-evidence-file').value = '';
         document.querySelector('#submit-evidence').disabled = true;
         refreshContributionPreview();
@@ -410,6 +421,7 @@ if (localImportEnabled) {
       privateDeletionReceipt = null;
       receiptConfirmed = false;
       document.querySelector('#download-delete-receipt').hidden = true;
+      resetRewardLink();
       refreshContributionPreview();
     }
     if (file.size > 1_000_000) { clearStaleResults(); setImportStatus('error', 'Export is over the 1 MB limit. Manual entry remains available.'); fileInput.value = ''; return; }
@@ -426,6 +438,7 @@ if (localImportEnabled) {
     document.querySelector('#research-consent').checked = false;
     document.querySelector('#download-delete-receipt').hidden = true;
     document.querySelector('#research-evidence').hidden = true;
+    resetRewardLink();
     document.querySelector('#research-evidence-file').value = '';
     document.querySelector('#submit-evidence').disabled = true;
     document.querySelector('#contribution-status').textContent = '';
@@ -481,6 +494,12 @@ if (localImportEnabled) {
         receiptConfirmed = true;
         document.querySelector('#download-delete-receipt').hidden = false;
         document.querySelector('#research-evidence').hidden = false;
+        const rewardLink = document.querySelector('#reward-link');
+        rewardLink.hidden = false;
+        document.querySelector('#reward-receipt-id').value = receipt.receiptId;
+        document.querySelector('#reward-evidence-id').value = '';
+        document.querySelector('#reward-command').value = '';
+        document.querySelector('#copy-reward-command').disabled = true;
         status.className = 'message success';
         status.textContent = `Receipt ${receipt.receiptId} confirmed. Imported counts and measured weight are now applied in this tab. Download the private deletion receipt if you may want to remove the stored sample later.`;
         setImportStatus('success', `${importedSummary} Server receipt confirmed; baseline set to ${visibleWeight.toLocaleString()}.`);
@@ -518,11 +537,25 @@ if (localImportEnabled) {
         }
         status.className = 'message success';
         status.textContent = 'Screenshot stored for private staff review. It is not verified evidence until staff accepts it.';
+        document.querySelector('#reward-evidence-id').value = result.evidenceId;
+        document.querySelector('#reward-command').value = `/weight-lab-link receipt-id:${privateDeletionReceipt.receiptId} evidence-id:${result.evidenceId} player-tag:<tag>`;
+        document.querySelector('#reward-link-status').textContent = 'Screenshot is pending staff review. The Discord command can be submitted privately; the bot must still confirm acceptance and obtain your separate reward-link consent. Rewards remain off unless the bot reward gate is enabled.';
+        document.querySelector('#copy-reward-command').disabled = false;
         evidenceFile.value = '';
       } catch (error) {
         status.className = 'message error';
         status.textContent = `${error.message} Manual entry remains available.`;
         evidenceButton.disabled = false;
+      }
+    });
+    document.querySelector('#copy-reward-command').addEventListener('click', async () => {
+      const command = document.querySelector('#reward-command').value;
+      if (!command) return;
+      try {
+        await navigator.clipboard.writeText(command);
+        document.querySelector('#reward-link-status').textContent = 'Private Discord instructions copied. Paste them into the bot command privately; this page has not received a player tag or identity.';
+      } catch {
+        document.querySelector('#reward-link-status').textContent = 'Copy is unavailable here. Select the command and copy it into Discord privately; do not submit a player tag on this page.';
       }
     });
     document.querySelector('#download-delete-receipt').addEventListener('click', () => {

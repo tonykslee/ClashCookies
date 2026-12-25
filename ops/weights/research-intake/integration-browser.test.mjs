@@ -15,6 +15,7 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: true });
   const origins = new Set();
   const idempotencyKeys = [];
+  const postBodies = [];
   let requestPayload;
   let receipt;
   await page.addInitScript(() => {
@@ -32,6 +33,7 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   });
   page.on('request', (request) => {
     origins.add(new URL(request.url()).origin);
+    if (request.method() === 'POST') postBodies.push(request.postData() || '');
     if (request.method() === 'POST' && request.url().endsWith('/api/research/v1/contributions')) {
       requestPayload = JSON.parse(request.postData());
       idempotencyKeys.push(request.headers()['idempotency-key']);
@@ -84,6 +86,9 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   assert.equal(await page.locator('#baseline').inputValue(), '177000');
   assert.equal(await page.locator('[name="inv-airDefense-17"]').inputValue(), '2');
   assert.equal(await page.locator('#download-delete-receipt').isVisible(), true);
+  assert.equal(await page.locator('#reward-link').isVisible(), true, 'reward handoff appears only after a durable receipt');
+  assert.equal(await page.locator('#reward-receipt-id').inputValue(), receipt.receiptId);
+  assert.equal(await page.locator('#reward-evidence-id').inputValue(), '', 'evidence is required before command instructions are available');
   assert.deepEqual(Object.keys(requestPayload).sort(), ['consent', 'consentVersion', 'defenses', 'exportCapturedAt', 'measurement', 'researchProfile', 'schemaVersion', 'source', 'townHall']);
   assert.equal(requestPayload.schemaVersion, 3);
   assert.equal(requestPayload.consentVersion, 'weight-research-v3');
@@ -97,6 +102,8 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'pet'));
   assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'equipment'));
   assert.equal(JSON.stringify(requestPayload).includes('DO_NOT_SEND'), false);
+  assert.equal(JSON.stringify(postBodies).includes('DO_NOT_SEND'), false, 'raw village export never reaches the network');
+  assert.equal(JSON.stringify(postBodies).includes('playerTag'), false, 'player identity is never sent to the website');
   assert.deepEqual([...origins], [origin]);
   assert.ok(receipt?.receiptId && receipt?.deleteToken);
 
@@ -106,6 +113,9 @@ test('real same-origin intake survives a lost receipt response, reviews private 
   await page.waitForFunction(() => document.querySelector('#evidence-status').textContent.includes('not verified evidence'));
   const { evidenceId, status: evidenceState } = await (await evidenceResponse).json();
   assert.equal(evidenceState, 'pending-review');
+  assert.equal(await page.locator('#reward-evidence-id').inputValue(), evidenceId);
+  assert.equal(await page.locator('#reward-command').inputValue(), `/weight-lab-link receipt-id:${receipt.receiptId} evidence-id:${evidenceId} player-tag:<tag>`);
+  assert.equal(await page.locator('#copy-reward-command').isEnabled(), true);
   const backend = process.env.WEIGHT_LAB_BACKEND_CONTAINER;
   assert.ok(backend, 'integration-test.sh must provide the disposable intake container');
   execFileSync('docker', ['exec', backend, 'python', 'evidence.py', '--objects', '/var/lib/weight-research-private/objects', 'accept', evidenceId, 'visible_weight_and_context', '--visible-weight', '177000'], { stdio: 'pipe' });

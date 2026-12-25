@@ -70,6 +70,18 @@
           <button id="submit-evidence" class="reset-button" type="button" disabled>Submit screenshot for review</button>
           <p id="evidence-status" class="message" role="status" aria-live="polite"></p>
         </div>
+        <section id="reward-link" class="reward-link" aria-labelledby="reward-link-title" hidden>
+          <h4 id="reward-link-title">Optional reward link</h4>
+          <p class="microcopy">Rewards are off by default and require an accepted screenshot, separate consent, and verified account ownership in Discord. This page never sends your player tag or identity. If the Discord command is unavailable, no reward can be requested.</p>
+          <p id="reward-link-status" class="message" role="status" aria-live="polite">Upload a prepared screenshot for staff review before requesting a reward link.</p>
+          <label class="field-label" for="reward-receipt-id">Opaque receipt ID</label>
+          <input id="reward-receipt-id" type="text" readonly autocomplete="off">
+          <label class="field-label" for="reward-evidence-id">Opaque evidence ID</label>
+          <input id="reward-evidence-id" type="text" readonly autocomplete="off">
+          <label class="field-label" for="reward-command">Private Discord command</label>
+          <textarea id="reward-command" rows="3" readonly></textarea>
+          <button id="copy-reward-command" class="reset-button" type="button" disabled>Copy Discord instructions</button>
+        </section>
         <p id="contribution-status" class="message" role="status" aria-live="polite"></p>
       </section>
     </section>
