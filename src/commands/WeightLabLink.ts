@@ -3,6 +3,7 @@ import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import { WeightLabRewardService, weightLabRewardService } from "../services/WeightLabRewardService";
 
+/** Builds the private challenge command around the configured reward service. */
 export function createWeightLabLinkCommand(rewards: WeightLabRewardService = weightLabRewardService): Command {
   return {
     name: "weight-lab-link",
