@@ -14,6 +14,7 @@ from lifecycle import CrossProcessLock, lifecycle_locked
 
 
 MAX_CLAIM_ROWS = 1_000_000
+MAX_NONCE_ROWS = 100_000
 
 
 class AdmissionConflict(Exception):
@@ -50,6 +51,12 @@ class AdmissionClaimStore:
                 UNIQUE (receipt_hash, evidence_hash)
             )
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS nonces (
+                nonce_hash TEXT PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            )
+        """)
         try:
             os.chmod(self.database, stat.S_IRUSR | stat.S_IWUSR)
         except FileNotFoundError:
@@ -59,6 +66,31 @@ class AdmissionClaimStore:
     def digest(self, purpose: str, value: str) -> str:
         """Create a domain-separated opaque lookup key without retaining bearer IDs."""
         return hmac.new(self.secret, (purpose + ":" + value).encode("utf-8"), hashlib.sha256).hexdigest()
+
+    @lifecycle_locked
+    def consume_nonce(self, nonce: str, signed_at: int, now: datetime) -> bool:
+        """Durably consume a signed nonce until its last possible valid second."""
+        nonce_hash = self.digest("nonce", nonce)
+        now_text = now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        expires_at = datetime.fromtimestamp(signed_at + 61, timezone.utc)
+        expires_text = expires_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM nonces WHERE expires_at <= ?", (now_text,))
+            if connection.execute("SELECT 1 FROM nonces WHERE nonce_hash = ?", (nonce_hash,)).fetchone():
+                connection.rollback()
+                return False
+            if connection.execute("SELECT count(*) FROM nonces").fetchone()[0] >= MAX_NONCE_ROWS:
+                raise OverflowError("Dusk admission nonce cache is at capacity.")
+            connection.execute("INSERT INTO nonces (nonce_hash, expires_at) VALUES (?, ?)", (nonce_hash, expires_text))
+            connection.commit()
+            return True
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     @lifecycle_locked
     def get(self, idempotency_hash: str, receipt_hash: str, evidence_hash: str) -> dict[str, str] | None:
@@ -136,6 +168,7 @@ class AdmissionClaimStore:
                 "UPDATE claims SET status = 'PURGED', accepted_at = NULL WHERE status = 'ADMITTED' AND expires_at <= ?",
                 (now_text,),
             )
+            connection.execute("DELETE FROM nonces WHERE expires_at <= ?", (now_text,))
             connection.commit()
             return cursor.rowcount
         except Exception:

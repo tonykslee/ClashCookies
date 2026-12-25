@@ -561,6 +561,16 @@ class ResearchService:
         if not valid_admission_auth(environ, self.admission_secret, self.clock(), raw):
             return respond(start_response, 401, error_body("Authenticated Dusk service request required."))
         try:
+            nonce = environ["HTTP_X_DUSK_NONCE"]
+            signed_at = int(environ["HTTP_X_DUSK_TIMESTAMP"])
+            try:
+                nonce_consumed = self.admission_store.consume_nonce(nonce, signed_at, ensure_utc(self.clock()))
+            except OverflowError:
+                return respond(start_response, 503, error_body("Private admission replay protection is at capacity."))
+            except Exception:
+                return respond(start_response, 503, error_body("Private admission replay protection is unavailable."))
+            if not nonce_consumed:
+                return respond(start_response, 409, error_body("Dusk request nonce has already been used."))
             value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=no_duplicate_keys)
             require_keys(value, {"receiptId", "evidenceId", "idempotencyKey"}, "Evidence claim")
             receipt_id = value["receiptId"]

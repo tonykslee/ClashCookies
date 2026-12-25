@@ -120,11 +120,9 @@ test('real same-origin intake survives a lost receipt response, reviews private 
     evidenceId,
     idempotencyKey: `bot-${randomBytes(24).toString('base64url')}`,
   };
-  const privateClaim = async () => {
+  const privateClaim = async ({ nonce = randomBytes(24).toString('base64url'), timestamp = String(Math.floor(Date.now() / 1000)) } = {}) => {
     const path = '/_internal/dusk/weight-lab/evidence-claims/v1';
     const body = JSON.stringify(claimRequest);
-    const timestamp = String(Math.floor(Date.now() / 1000));
-    const nonce = randomBytes(24).toString('base64url');
     const bodyHash = createHash('sha256').update(body).digest('hex');
     const canonical = ['v1', 'weight-reward-worker', 'POST', path, timestamp, nonce, bodyHash].join('\n');
     const signature = createHmac('sha256', admissionSecret).update(canonical).digest('hex');
@@ -136,11 +134,15 @@ test('real same-origin intake survives a lost receipt response, reviews private 
     });
     return { status: response.status, body: await response.json() };
   };
-  const admitted = await privateClaim();
+  const signedNonce = randomBytes(24).toString('base64url');
+  const signedTimestamp = String(Math.floor(Date.now() / 1000));
+  const admitted = await privateClaim({ nonce: signedNonce, timestamp: signedTimestamp });
   assert.equal(admitted.status, 200);
   assert.equal(admitted.body.visibleWeight, 177000);
   assert.equal(admitted.body.evidenceId, evidenceId);
   assert.ok(admitted.body.claimId && admitted.body.claimAttestation);
+  const replayedAdmission = await privateClaim({ nonce: signedNonce, timestamp: signedTimestamp });
+  assert.equal(replayedAdmission.status, 409, 'a copied authenticated request cannot reuse its signed nonce');
   const retriedAdmission = await privateClaim();
   assert.deepEqual(retriedAdmission, admitted, 'lost response retry returns the same private admission claim');
 

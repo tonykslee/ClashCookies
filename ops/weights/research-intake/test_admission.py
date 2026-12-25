@@ -12,7 +12,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
+import admission as admission_module
 from admission import AdmissionClaimStore
 from app import CREATE_PATH, INTERNAL_CLAIM_PATH, ResearchService, ResearchStore
 from evidence import EvidenceStore
@@ -75,12 +77,12 @@ class AdmissionTests(unittest.TestCase):
         body = b"".join(self.service(env, lambda status, headers: result.append(status)))
         return int(result[0].split(" ", 1)[0]), body, json.loads(body) if body else {}
 
-    def request(self, receipt_id=None, evidence_id=None, key=None, *, secret=AUTH_SECRET, sign=True, timestamp=None, extra=None):
+    def request(self, receipt_id=None, evidence_id=None, key=None, *, secret=AUTH_SECRET, sign=True, timestamp=None, nonce=None, extra=None):
         value = {"receiptId": receipt_id or self.receipt["receiptId"], "evidenceId": evidence_id or self.evidence_id, "idempotencyKey": key or secrets.token_urlsafe(24)}
         value.update(extra or {})
         body = json.dumps(value, separators=(",", ":")).encode()
         stamp = str(int((timestamp or self.now).timestamp()))
-        nonce = secrets.token_urlsafe(24)
+        nonce = nonce or secrets.token_urlsafe(24)
         canonical = "\n".join(("v1", "weight-reward-worker", "POST", INTERNAL_CLAIM_PATH, stamp, nonce, hashlib.sha256(body).hexdigest())).encode()
         signature = hmac.new(secret, canonical, hashlib.sha256).hexdigest() if sign else "0" * 64
         env = {
@@ -124,6 +126,61 @@ class AdmissionTests(unittest.TestCase):
         with sqlite3.connect(self.claims.database) as db:
             expires_at = db.execute("SELECT expires_at FROM claims").fetchone()[0]
         self.assertEqual(expires_at, self.evidence.admission_metadata(self.evidence_id)["expiresAt"])
+
+    def test_replayed_signed_nonce_is_rejected_but_fresh_nonce_recovers_same_claim(self):
+        key = secrets.token_urlsafe(24)
+        nonce = secrets.token_urlsafe(24)
+        first_status, first = self.request(key=key, nonce=nonce)
+        replay_status, _ = self.request(key=key, nonce=nonce)
+        retry_status, retry = self.request(key=key, nonce=secrets.token_urlsafe(24))
+        self.assertEqual(first_status, 200)
+        self.assertEqual(replay_status, 409)
+        self.assertEqual(retry_status, 200)
+        self.assertEqual(first, retry)
+        self.assertEqual(self.claim_count(), 1)
+
+    def test_concurrent_replay_of_one_signed_nonce_has_one_winner(self):
+        key = secrets.token_urlsafe(24)
+        nonce = secrets.token_urlsafe(24)
+        barrier = threading.Barrier(2)
+
+        def claim():
+            barrier.wait()
+            return self.request(key=key, nonce=nonce)[0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(claim) for _ in range(2)]
+            statuses = sorted(future.result(timeout=5) for future in futures)
+        self.assertEqual(statuses, [200, 409])
+        fresh_retry, _ = self.request(key=key, nonce=secrets.token_urlsafe(24))
+        self.assertEqual(fresh_retry, 200)
+        self.assertEqual(self.claim_count(), 1)
+
+    def test_nonce_cache_stores_only_hashes_and_expires_after_signed_window(self):
+        nonce = secrets.token_urlsafe(24)
+        self.assertEqual(self.request(nonce=nonce)[0], 200)
+        with sqlite3.connect(self.claims.database) as db:
+            row = db.execute("SELECT nonce_hash, expires_at FROM nonces").fetchone()
+        self.assertEqual(row[0], self.claims.digest("nonce", nonce))
+        self.assertNotIn(nonce, row[0])
+        self.assertEqual(row[1], (self.now + timedelta(seconds=61)).isoformat().replace("+00:00", "Z"))
+
+    def test_expired_nonce_rows_are_pruned_on_the_next_authenticated_request(self):
+        nonce = secrets.token_urlsafe(24)
+        key = secrets.token_urlsafe(24)
+        self.assertEqual(self.request(key=key, nonce=nonce)[0], 200)
+        old_hash = self.claims.digest("nonce", nonce)
+        self.now += timedelta(seconds=62)
+        self.assertEqual(self.request(key=key)[0], 200)
+        with sqlite3.connect(self.claims.database) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM nonces WHERE nonce_hash = ?", (old_hash,)).fetchone())
+
+    def test_nonce_capacity_and_storage_failure_fail_closed(self):
+        with patch.object(admission_module, "MAX_NONCE_ROWS", 0):
+            self.assertEqual(self.request()[0], 503)
+        with patch.object(self.claims, "consume_nonce", side_effect=OSError("synthetic unavailable")):
+            self.assertEqual(self.request()[0], 503)
+        self.assertEqual(self.claim_count(), 0)
 
     def test_mismatched_receipt_or_evidence_cannot_be_claimed(self):
         other = self.public_request(payload(self.now, measurement={"mode": "visible", "visibleWeight": 177001, "captureAt": (self.now - timedelta(minutes=14)).isoformat().replace("+00:00", "Z"), "method": "battleDayWar"}))[2]
