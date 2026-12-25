@@ -24,6 +24,37 @@ const buildingNames = Object.freeze({
   1000009: 'Archer Tower',
   1000067: 'Scattershot',
 });
+const buildingIdsByKey = Object.freeze(Object.fromEntries(Object.entries(ids).map(([id, key]) => [key, Number(id)])));
+
+/** Build an allowlisted current-inventory summary from a fully validated local import. */
+export function contributionDefenseRows(imported) {
+  if (!imported || !imported.inventory || ![17, 18, 19].includes(imported.townHall)) throw new Error('A validated village import is required.');
+  const rows = [];
+  for (const [key, levels] of Object.entries(imported.inventory)) {
+    const buildingId = key === 'archerTower21' ? 1000009 : key === 'scattershot7' ? 1000067 : buildingIdsByKey[key];
+    if (!buildingId) continue;
+    if (key === 'archerTower21' || key === 'scattershot7') {
+      const level = key === 'archerTower21' ? 21 : 7;
+      if (Number.isSafeInteger(levels) && levels > 0) rows.push({ buildingId, level, count: levels, upgrading: false });
+      continue;
+    }
+    for (const [rawLevel, rawCount] of Object.entries(levels)) {
+      const level = Number(rawLevel);
+      const count = rawCount;
+      if (!Number.isSafeInteger(level) || !Number.isSafeInteger(count) || count < 1) continue;
+      const upgrading = imported.pendingUpgrades?.[key]?.[rawLevel] ?? 0;
+      if (upgrading > count) throw new Error('Imported pending counts exceed their current defense count.');
+      if (count - upgrading > 0) rows.push({ buildingId, level, count: count - upgrading, upgrading: false });
+      if (upgrading > 0) rows.push({ buildingId, level, count: upgrading, upgrading: true });
+    }
+  }
+  for (const item of imported.unmodeledDefenses ?? []) {
+    const buildingId = item.key ? buildingIdsByKey[item.key] : null;
+    if (!buildingId || !Number.isSafeInteger(item.level) || !Number.isSafeInteger(item.count) || item.count < 1) continue;
+    rows.push({ buildingId, level: item.level, count: item.count, upgrading: Boolean(item.upgrading) });
+  }
+  return rows.sort((a, b) => a.buildingId - b.buildingId || a.level - b.level || Number(a.upgrading) - Number(b.upgrading));
+}
 const TOWN_HALL_ID = 1000001;
 const CRAFTING_STATION_ID = 1000097;
 const MAX_TEXT_BYTES = 1_000_000;

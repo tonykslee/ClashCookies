@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import threading
 import unittest
 from http.client import HTTPConnection
@@ -42,7 +43,7 @@ class PreviewContractTest(unittest.TestCase):
         status, body, headers = self.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn(b"Defense Weight Lab", body)
-        self.assertIn("connect-src 'none'", headers["Content-Security-Policy"])
+        self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
 
     def test_head_and_get_allowlist(self):
@@ -62,6 +63,32 @@ class PreviewContractTest(unittest.TestCase):
         for method in ("POST", "PUT", "DELETE", "OPTIONS"):
             with self.subTest(method=method):
                 self.assertEqual(self.request(method, "/")[0], 405)
+
+    def test_research_endpoint_is_only_a_synthetic_preview_route(self):
+        """Return no stored data and require local preview origin plus consent."""
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=2)
+        payload = json.dumps({"consent": True, "measurement": {"visibleWeight": 177000}})
+        connection.request("POST", "/api/research/v1/contributions", body=payload, headers={
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "X-Weight-Lab-Preview": "local-only",
+            "Content-Type": "application/json",
+        })
+        response = connection.getresponse()
+        body = json.loads(response.read())
+        connection.close()
+        self.assertEqual(response.status, 201)
+        self.assertEqual(body["receiptId"], "P" * 32)
+
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=2)
+        connection.request("POST", "/api/research/v1/contributions", body=payload, headers={
+            "Origin": f"http://127.0.0.1:{self.port}",
+            "Referer": f"http://127.0.0.1:{self.port}/?local-import-preview=1",
+            "Content-Type": "application/json",
+        })
+        response = connection.getresponse()
+        response.read()
+        connection.close()
+        self.assertEqual(response.status, 404)
 
 
 if __name__ == "__main__":
