@@ -38,6 +38,7 @@ services:
       - "443:443"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./weight-research.caddy.fragment:/etc/caddy/weight-research.caddy.fragment:ro
       # Interactive API documentation. The specification is the repository's single contract file,
       # mounted read-only, never copied; the page and pinned Swagger UI files are served as they are.
       - ./docs:/srv/docs:ro

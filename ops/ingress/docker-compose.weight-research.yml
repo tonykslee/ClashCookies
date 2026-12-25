@@ -1,0 +1,77 @@
+# Explicit opt-in overlay. It is never loaded by docker-compose.yml.
+# Even when selected, the intake process exits unless WEIGHT_RESEARCH_ENABLED=1.
+services:
+  caddy:
+    profiles: [weight-research]
+    environment:
+      WEIGHT_RESEARCH_SITE: ${WEIGHT_RESEARCH_SITE:-weights.duskhq.xyz}
+      WEIGHT_RESEARCH_UPSTREAM: weight-research-intake:8767
+    networks:
+      app: {}
+      weight_research:
+        ipv4_address: 172.30.89.2
+    volumes:
+      - ../weights/weight-research.caddy.fragment:/etc/caddy/weight-research.caddy.fragment:ro
+      - ../weights/research-intake/edge.caddy.fragment:/etc/caddy/weight-research-edge.fragment:ro
+      - ${DUSK_WEIGHTS_DIR:-../weights}:/srv/dusk-weights/current:ro
+
+  weight-research-intake:
+    profiles: [weight-research]
+    build:
+      context: ../..
+      dockerfile: ops/weights/research-intake/Dockerfile
+    image: dusk-weight-research-intake:reviewed-candidate
+    restart: "no"
+    read_only: true
+    user: "10001:10001"
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cpus: "0.5"
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 32
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m
+    environment:
+      WEIGHT_RESEARCH_ENABLED: ${WEIGHT_RESEARCH_ENABLED:-0}
+      WEIGHT_RESEARCH_ALLOWED_ORIGIN: ${WEIGHT_RESEARCH_ALLOWED_ORIGIN:-https://weights.duskhq.xyz}
+      WEIGHT_RESEARCH_TOKEN_SECRET: ${WEIGHT_RESEARCH_TOKEN_SECRET:-}
+      WEIGHT_RESEARCH_BIND: 0.0.0.0
+      WEIGHT_RESEARCH_PORT: "8767"
+      WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR: 172.30.89.2
+      WEIGHT_RESEARCH_DB: /var/lib/weight-research/research.sqlite3
+      WEIGHT_RESEARCH_TOMBSTONES: /var/lib/weight-research-tombstones/tombstones.log
+      WEIGHT_RESEARCH_TOMBSTONE_WITNESS: /var/lib/weight-research-control/ledger.sha256
+      WEIGHT_RESEARCH_LIFECYCLE_LOCK: /var/lib/weight-research-control/lifecycle.lock
+      WEIGHT_EVIDENCE_DEDUPE_SECRET: ${WEIGHT_EVIDENCE_DEDUPE_SECRET:-}
+      WEIGHT_EVIDENCE_DB: /var/lib/weight-research-private/evidence.sqlite3
+      WEIGHT_EVIDENCE_OBJECTS: /var/lib/weight-research-private/objects
+    volumes:
+      - research_data:/var/lib/weight-research
+      - research_tombstones:/var/lib/weight-research-tombstones
+      - research_control:/var/lib/weight-research-control
+      - private_evidence:/var/lib/weight-research-private
+    networks:
+      weight_research:
+        ipv4_address: 172.30.89.3
+
+networks:
+  app:
+    external: true
+    name: clashcookies-prod_default
+  weight_research:
+    name: dusk-weight-research-private
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.89.0/24
+
+volumes:
+  research_data:
+    name: dusk-weight-research-data
+  research_tombstones:
+    name: dusk-weight-research-tombstones
+  research_control:
+    name: dusk-weight-research-control
+  private_evidence:
+    name: dusk-weight-research-private-evidence

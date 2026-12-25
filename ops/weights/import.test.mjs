@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contributionDefenseRows, parseVillageExport } from './import.mjs';
+import { contributionDefenseRows, contributionResearchProfile, parseVillageExport } from './import.mjs';
 
 function nativeSample(overrides = {}) {
   return {
@@ -58,6 +58,72 @@ test('creates an explicit allowlisted current-defense contribution summary with 
     { buildingId: 1000108, level: 1, count: 1, upgrading: false },
   ]);
   assert.equal(JSON.stringify(contributionDefenseRows(imported)).includes('SYNTHETIC_PRIVATE_TAG'), false);
+});
+
+test('projects only catalog-verified village profile categories and preserves missing sections as unknown', () => {
+  const imported = parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [
+      { data: 1000001, lvl: 19 },
+      { data: 1000010, lvl: 20, cnt: 150 },
+      { data: 1000012, lvl: 17, cnt: 2 },
+      { data: 1000097, types: [{ id: 1 }] },
+      { data: 1000009, lvl: 21 },
+    ],
+    traps: [{ data: 12000000, lvl: 14, cnt: 2 }],
+    heroes: [{ data: 28000000, lvl: 115 }],
+    units: [{ data: 4000000, lvl: 14 }],
+    siege_machines: [{ data: 4000051, lvl: 6 }],
+    spells: [{ data: 26000000, lvl: 14 }],
+    pets: [{ data: 73000000, lvl: 15 }],
+    equipment: [{ data: 90000000, lvl: 18 }],
+  })));
+  const profile = contributionResearchProfile(imported);
+  assert.deepEqual(profile.coverage.traps, { present: true, unknownRows: 0 });
+  assert.deepEqual(profile.coverage.walls, { present: true, unknownRows: 0 });
+  assert.deepEqual(profile.coverage.siegeMachines, { present: true, unknownRows: 0 });
+  assert.deepEqual(profile.rows, [
+    { category: 'equipment', id: 90000000, level: 18, count: 1, upgrading: false },
+    { category: 'hero', id: 28000000, level: 115, count: 1, upgrading: false },
+    { category: 'pet', id: 73000000, level: 15, count: 1, upgrading: false },
+    { category: 'siegeMachine', id: 4000051, level: 6, count: 1, upgrading: false },
+    { category: 'spell', id: 26000000, level: 14, count: 1, upgrading: false },
+    { category: 'trap', id: 12000000, level: 14, count: 2, upgrading: false },
+    { category: 'troop', id: 4000000, level: 14, count: 1, upgrading: false },
+    { category: 'wall', id: 1000010, level: 20, count: 150, upgrading: false },
+  ]);
+  assert.equal(JSON.stringify(profile).includes('SYNTHETIC_PRIVATE_TAG'), false);
+});
+
+test('keeps omitted and unrecognized profile rows unknown instead of synthesizing zeroes', () => {
+  const imported = parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [{ data: 1000001, lvl: 19 }, { data: 1000012, lvl: 17 }],
+    traps: [{ data: 19999999, lvl: 14 }],
+    heroes: undefined,
+    units: undefined,
+    spells: undefined,
+    pets: undefined,
+    equipment: undefined,
+  })));
+  const profile = contributionResearchProfile(imported);
+  assert.deepEqual(profile.coverage.traps, { present: true, unknownRows: 1 });
+  assert.deepEqual(profile.coverage.heroes, { present: false, unknownRows: 0 });
+  assert.deepEqual(profile.coverage.troops, { present: false, unknownRows: 0 });
+  assert.deepEqual(profile.rows, []);
+});
+
+test('rejects over-cap wall and trap rows in the contribution projection', () => {
+  assert.throws(() => parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [{ data: 1000001, lvl: 19 }, { data: 1000010, lvl: 20, cnt: 351 }],
+    traps: [{ data: 12000000, lvl: 14, cnt: 9 }],
+  }))), /verified copy limit/);
+  assert.throws(() => parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [{ data: 1000001, lvl: 19 }, { data: 1000012, lvl: 17 }],
+    traps: [{ data: 12000000, lvl: 14, cnt: 9 }],
+  }))), /verified copy limit/);
+});
+
+test('rejects a malformed present profile section instead of recording it as missing', () => {
+  assert.throws(() => parseVillageExport(JSON.stringify(nativeSample({ traps: { data: 12000000, lvl: 14 } }))), /traps section must be a native export array/);
 });
 
 test('preserves lower out-of-catalog copy counts and active status as explicitly unmodeled', () => {
