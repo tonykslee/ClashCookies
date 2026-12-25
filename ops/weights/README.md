@@ -1,6 +1,6 @@
-# Dusk Defense Weight Lab — inactive static handoff
+# Dusk Defense Weight Lab — gated contribution candidate
 
-`ops/weights` is a browser-local what-if calculator for selected, user-declared defense copies at Town Hall 17–19. It does not call Dusk APIs, read player accounts, store inputs, or make external runtime requests. It has no login, ads, analytics, or game art.
+`ops/weights` is a browser-local what-if calculator for selected, user-declared defense copies at Town Hall 17–19. The optional native import/research flow sends only an allowlisted defense summary after explicit consent, and applies import-derived values only after a durable same-origin receipt. It has no login, ads, analytics, account lookup, or game art. Research intake and rewards remain separately gated; the live Caddy route is not changed by this candidate.
 
 ## Supported catalog and limits
 
@@ -42,11 +42,11 @@ python3 ops/weights/preview.py
 
 Open `http://127.0.0.1:8766/`; stop with Ctrl-C. The preview serves only the seven static allowlisted paths, GET and HEAD, with restrictive browser security headers.
 
-For the isolated import prototype only, open `http://127.0.0.1:8766/?local-import-preview=1`. This flag is accepted only on localhost loopback; it does not enable imports on `weights.duskhq.xyz`. The prototype reads a selected file or pasted JSON in the current page and does not send, store, or retain the raw export. It maps only the supported defense inventory and leaves measured visible weight manual. Public import is gated until the separately approved contribution flow can show consent and an accepted research receipt. This prototype is not an approved public activation by itself.
+For static calculator checks, open `http://127.0.0.1:8766/?local-import-preview=1`. The static preview cannot return a fake receipt. The contribution UI is visible on `weights.duskhq.xyz` and stays gated on loopback behind `&weight-research-preview=1`; it sends the sanitized payload to the same origin and leaves import-derived values unapplied if the service is unavailable. No raw export is sent or persisted. The default Caddy configuration imports an empty placeholder and the intake service is off; this candidate does not activate the public route.
 
-The recognized schema follows the documented in-game route Settings → More Settings → Export village data in JSON format → Copy. The native JSON has a root `buildings` list; each building row uses numeric `data` and `lvl`, with optional numeric `cnt` (default one) and `timer` (default idle). Export timestamps must be plausible Unix seconds/milliseconds or ISO 8601 values; contribution-side freshness checks remain a separate server responsibility. A positive timer means the listed current level is still installed while the next level is pending; level zero is accepted only with a positive construction timer. The public [Rush Helper export instructions](https://github.com/mateobaricevic/coc-rush-helper#use) and its [native parser](https://raw.githubusercontent.com/mateobaricevic/coc-rush-helper/main/dist/engine.js) document this shape. Building IDs are checked against the pinned [ClashKingAssets building catalog](https://github.com/ClashKingInc/ClashKingAssets/blob/6da8ce864afe2b4510d3342e1c7374e48d7f5a49/assets/static_data/buildings.json) (commit `6da8ce864afe2b4510d3342e1c7374e48d7f5a49`). Only synthetic fixtures are checked into tests. Unsupported levels remain explicitly unmodeled and have no invented static weight, but still reserve their known defense's village cap. This occupancy applies to manual edits after import, so new builds and Firecracker merges cannot use unknown or constructing copies to evade verified caps. The UI warns that the export is partial and does not represent a complete village profile. No player tag or unrelated field enters the calculator result.
+The recognized schema follows the documented in-game route Settings → More Settings → Export village data in JSON format → Copy. The native JSON has a root `buildings` list; each building row uses numeric `data` and `lvl`, with optional numeric `cnt` (default one) and `timer` (default idle). Export timestamps must be plausible Unix seconds/milliseconds or ISO 8601 values and server-fresh at contribution time. A positive timer means the listed current level is still installed while the next level is pending; level zero is accepted only with a positive construction timer. The public [Rush Helper export instructions](https://github.com/mateobaricevic/coc-rush-helper#use) and its [native parser](https://raw.githubusercontent.com/mateobaricevic/coc-rush-helper/main/dist/engine.js) document this shape. Building IDs are checked against the pinned [ClashKingAssets building catalog](https://github.com/ClashKingInc/ClashKingAssets/blob/6da8ce864afe2b4510d3342e1c7374e48d7f5a49/assets/static_data/buildings.json) (commit `6da8ce864afe2b4510d3342e1c7374e48d7f5a49`). Unsupported levels remain explicitly unmodeled and have no invented static weight, but still reserve their known defense's village cap. The UI warns that the export is partial and does not represent a complete village profile. No player tag or unrelated field enters the calculator result or server payload.
 
-Required before any proposed public activation, run the fast model and HTTP contract tests. They remain an explicit operator gate instead of expanding the general repository CI profile:
+Run the fast model, parser, and preview HTTP contract tests locally:
 
 ```sh
 node --test ops/weights/model.test.mjs ops/weights/import.test.mjs && python3 -m unittest ops/weights/test_preview.py
@@ -58,7 +58,7 @@ Run the reusable real-browser check when Playwright and Chromium are available. 
 NODE_PATH=/path/to/node_modules node --test ops/weights/browser.test.mjs
 ```
 
-This checks the production-default import gate, paste and file-picker imports, atomic rejection, a desktop scenario, seven-defense upgrade selection, merge-only UI, blank baseline rejection, stale-result clearing, TH17 inventory changes, mobile overflow, and absence of external requests. It is an explicit operator check and is not added to the repository CI profile.
+This checks the gated import flow, paste and file-picker imports, atomic rejection, desktop/mobile scenarios, merge-only UI, manual fallback, and absence of external requests. The real contribution path is separately checked by `ops/weights/research-intake/integration-test.sh` with disposable backend, Caddy, private SQLite/evidence stores, and browser.
 
 Validate the ingress fragment on a disposable local Caddy container:
 
@@ -68,17 +68,11 @@ bash ops/weights/check-caddy.sh
 
 This uses the ingress compose file’s pinned Caddy image digest, a temporary file tree and `--network none`; it checks config validation, each GET/HEAD allowlisted path, POST 405, unknown paths 404, and CSP. It does not change the live host.
 
-## Inactive domain handoff
+## Inactive domain and overlay
 
-[`weights-route.caddy.fragment`](weights-route.caddy.fragment) is not included in the live Caddy configuration. It allows only GET/HEAD for `/`, `/index.html`, `/app.mjs`, `/import.mjs`, `/model.mjs`, `/weight-data.mjs`, and `/styles.css`. Other methods return 405; other paths return 404. There is no API proxy or fallback. CSP disables connections and third-party resources.
+[`weights-route.caddy.fragment`](weights-route.caddy.fragment) remains an inactive static-only handoff. The candidate [`weight-research.caddy.fragment`](weight-research.caddy.fragment) adds the exact same-origin contribution, deletion, and optional evidence routes plus a closed static asset list. The base ingress imports only an empty placeholder. The candidate route is supplied by `ops/ingress/docker-compose.weight-research.yml` under the explicit `weight-research` profile and remains off unless that overlay is selected; the backend gate separately defaults to `0`.
 
-The existing ingress compose file currently mounts `/srv/docs` and `/srv/spec`, but **does not mount `/srv/dusk-weights`**. The fragment roots files at `/srv/dusk-weights/current`, so the route would not serve from the current Caddy container without a separately reviewed compose change. The required read-only mount line is:
-
-```yaml
-- /srv/dusk-weights:/srv/dusk-weights:ro
-```
-
-The host path must contain version directories and a `current` symlink, for example `/srv/dusk-weights/releases/<reviewed-commit>/` and `/srv/dusk-weights/current -> releases/<reviewed-commit>`. Do not add this line to a production compose file or recreate the container without the separate owner-approved ingress change. The disposable Caddy check mounts an isolated temp tree to the same container path and validates the exact route in that layout.
+The overlay mounts the host path in `DUSK_WEIGHTS_DIR` read-only at `/srv/dusk-weights/current`, joins Caddy and intake through a private internal network, and publishes no intake port. Set that variable to a reviewed release directory only during separately approved activation. The network defaults to `172.30.89.0/24`; operators must verify it does not conflict before use. The profile is absent from the base Compose invocation.
 
 The owner reported an A record `weights.duskhq.xyz → 192.99.70.6`, TTL 600. DNS was not checked or changed. Before activation, the operator must confirm the record, existing Caddy TLS behavior, destination availability, and source/policy release gate.
 
@@ -87,8 +81,8 @@ The owner reported an A record `weights.duskhq.xyz → 192.99.70.6`, TTL 600. DN
 1. Obtain owner approval for activation and complete the source redistribution/Fan Content Policy review.
 2. Review the exact PR head and required CI. Follow the repo’s ingress runbook on the production operator’s machine. Confirm the current compose/Caddy paths and that `/srv/dusk-weights` is unused; stop on ambiguity.
 3. Transfer the full package to an isolated staging directory such as `/srv/dusk-weight-staging/<reviewed-commit>/`. Verify it with `cd /srv/dusk-weight-staging/<reviewed-commit> && sha256sum -c SHA256SUMS`. Create `/srv/dusk-weights/releases/<reviewed-commit>/`; copy only `index.html`, `app.mjs`, `import.mjs`, `model.mjs`, `weight-data.mjs`, and `styles.css` there as root-owned mode `0644`. Create `/srv/dusk-weights/current.next -> releases/<reviewed-commit>` and atomically rename it to `/srv/dusk-weights/current` with `mv -Tf`. Keep the old release directory.
-4. In a separate reviewed ingress compose change, add the read-only mount shown above. Also add the Caddy fragment to the approved config. Do not route the domain through the API container. Build a temporary full config from the active config plus the fragment and run `caddy validate` with the pinned image before changing the live config.
-5. Review the complete Caddy config diff, recreate/reload only through the existing ingress procedure after approval, then verify HTTPS GET and HEAD for the seven allowlisted paths; POST 405; `/api`, `/anything`, and missing assets 404; CSP/security headers present; no external browser requests or credentials. Confirm neighboring ingress hosts remain healthy.
+4. Use the reviewed `weight-research` Compose profile only after separate activation approval, with the exact site, secrets, and non-conflicting private subnet configured. Validate the merged Caddy config with the pinned image before changing the live runtime.
+5. Review the complete config diff and follow the existing ingress runbook. Verify HTTPS GET/HEAD for the static allowlist, successful receipt-gated same-origin POSTs, blocked unsupported paths/methods, security headers, no external browser requests, and neighboring host health.
 
 ### Rollback
 
@@ -96,6 +90,6 @@ Remove only this host’s Caddy block, validate the restored full config, and re
 
 ## Review notes
 
-- Regenerate `SHA256SUMS` after the final changes using the tracked package files listed there, including `import.mjs`, `import.test.mjs`, and `browser.test.mjs`; verify the manifest before transfer.
+- Regenerate `SHA256SUMS` after the final changes using the tracked package files listed there; verify the manifest before transfer.
 - The preview and disposable Caddy checks do not prove production DNS, HTTPS, or host readiness.
-- No merge, deployment, route activation, DNS edit, compose mount edit, or live Caddy change is part of this handoff.
+- No merge, deployment, route activation, DNS edit, live Compose change, or live Caddy change is part of this handoff.

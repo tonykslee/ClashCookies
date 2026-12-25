@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local-only preview of the public weight calculator."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -47,37 +47,8 @@ class Handler(BaseHTTPRequestHandler):
         self._serve(False)
 
     def do_POST(self):
-        """Return a synthetic receipt only for the explicit loopback research-flow preview."""
-        if urlsplit(self.path).path != "/api/research/v1/contributions":
-            self.send_error(405, "Method Not Allowed")
-            return
-        allowed_origins = {f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"}
-        if self.headers.get("Origin") not in allowed_origins or self.headers.get("X-Weight-Lab-Preview") != "local-only":
-            self.send_error(404, "Not Found")
-            return
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-            if self.headers.get_content_type() != "application/json" or not 1 <= length <= 65_536:
-                raise ValueError("invalid content type or size")
-            payload = json.loads(self.rfile.read(length))
-            if not isinstance(payload, dict) or payload.get("consent") is not True:
-                raise ValueError("consent required")
-            measurement = payload.get("measurement")
-            if not isinstance(measurement, dict):
-                raise ValueError("measurement required")
-            if measurement.get("visibleWeight") == 1:
-                self.send_response(503)
-                body = json.dumps({"error": "Synthetic local preview failure; manual entry remains available."}).encode()
-            else:
-                self.send_response(201)
-                body = json.dumps({"receiptId": "P" * 32, "deleteToken": "D" * 32}).encode()
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        except (ValueError, TypeError, json.JSONDecodeError):
-            self.send_error(400, "Bad Request")
+        """The static preview has no contribution route or synthetic receipt."""
+        self.send_error(405, "Method Not Allowed")
 
     def do_PUT(self):
         """Reject state-changing requests."""
@@ -93,5 +64,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Local preview: http://127.0.0.1:8766/ (Ctrl-C to stop)")
-    ThreadingHTTPServer(("127.0.0.1", 8766), Handler).serve_forever()
+    port = int(os.environ.get("WEIGHT_LAB_PREVIEW_PORT", "8766"))
+    print(f"Local preview: http://127.0.0.1:{port}/ (Ctrl-C to stop)")
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

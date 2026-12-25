@@ -1,0 +1,38 @@
+# Private research intake route for the optional Compose overlay.
+# The base ingress imports an empty placeholder; this fragment replaces it only
+# when docker-compose.weight-research.yml is explicitly selected.
+{$WEIGHT_RESEARCH_SITE:weights.duskhq.xyz} {
+	log {
+		output discard
+	}
+	route {
+		request_body {
+			max_size 6MB
+		}
+		import /etc/caddy/weight-research-edge.fragment
+
+		@weights_nonread not method GET HEAD
+		handle @weights_nonread {
+			header Allow "GET, HEAD, POST"
+			respond "Method Not Allowed" 405
+		}
+
+		@weights_static path / /index.html /app.mjs /import.mjs /model.mjs /weight-data.mjs /styles.css /evidence-crop.html /evidence-crop.css /evidence-crop.mjs /evidence-crop-ui.mjs
+		handle @weights_static {
+			root * /srv/dusk-weights/current
+			rewrite / /index.html
+			header {
+				Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				X-Frame-Options DENY
+				Permissions-Policy "camera=(), microphone=(), geolocation=()"
+				Cache-Control "no-store"
+			}
+			file_server
+		}
+		handle {
+			respond "Not Found" 404
+		}
+	}
+}

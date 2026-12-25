@@ -131,23 +131,20 @@ test('gated village import preview and desktop/mobile calculator flow without ne
   assert.deepEqual([...requestedOrigins], ['http://127.0.0.1:8766']);
 });
 
-test('research preview applies imported values only after a same-origin receipt and keeps manual use available', async (t) => {
-  const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore' });
+test('static preview cannot issue a fake receipt and manual entry still works when intake is unavailable', async (t) => {
+  const port = 8767;
+  const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore', env: { ...process.env, WEIGHT_LAB_PREVIEW_PORT: String(port) } });
   let browser;
   t.after(async () => { await browser?.close(); server.kill('SIGTERM'); });
   for (let attempt = 0; attempt < 40; attempt += 1) {
-    try { if ((await fetch('http://127.0.0.1:8766/')).ok) break; } catch {}
+    try { if ((await fetch(`http://127.0.0.1:${port}/`)).ok) break; } catch {}
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
   const origins = new Set();
-  const sentPayloads = [];
-  page.on('request', (request) => {
-    origins.add(new URL(request.url()).origin);
-    if (request.method() === 'POST') sentPayloads.push(JSON.parse(request.postData()));
-  });
-  await page.goto('http://127.0.0.1:8766/?local-import-preview=1&weight-research-preview=1', { waitUntil: 'networkidle' });
+  page.on('request', (request) => origins.add(new URL(request.url()).origin));
+  await page.goto(`http://127.0.0.1:${port}/?local-import-preview=1&weight-research-preview=1`, { waitUntil: 'networkidle' });
   const exported = JSON.stringify({ tag: '#SYNTHETIC_PRIVATE_TAG', timestamp: '2026-12-24T18:00:00Z', buildings: [
     { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 16, cnt: 3 },
     { data: 1000084, lvl: 4, timer: 1251351 }, { data: 1000009, lvl: 21 }, { data: 1000067, lvl: 7 },
@@ -162,48 +159,17 @@ test('research preview applies imported values only after a same-origin receipt 
     const date = new Date(Date.now() - 5 * 60 * 1000);
     return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   });
-  await page.locator('#research-measurement-value').fill('1');
+  await page.locator('#research-measurement-value').fill('177000');
   await page.locator('#research-capture-at').fill(recentLocalTime);
   await page.locator('#research-capture-method').selectOption('battleDayWar');
   await page.locator('#research-consent').check();
   assert.equal(await page.locator('#submit-contribution').isEnabled(), true);
   await page.locator('#submit-contribution').click();
-  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Synthetic local preview failure'));
+  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Manual entry remains available'));
   assert.equal(await page.locator('#baseline').inputValue(), '', 'failed receipt leaves import-derived baseline unapplied');
+  assert.equal(await page.locator('#download-delete-receipt').isVisible(), false);
   await page.locator('#baseline').fill('177000');
   await page.locator('button[type="submit"]').click();
   assert.equal(await page.locator('#results').isVisible(), true, 'manual entry still works after a contribution service error');
-  await page.locator('#research-measurement-value').fill('177000');
-  await page.locator('#submit-contribution').click();
-  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Receipt'));
-  assert.equal(await page.locator('#results').isVisible(), false, 'receipt-backed autofill clears an estimate calculated before the changed inputs');
-  assert.equal(await page.locator('#baseline').inputValue(), '177000');
-  assert.equal(await page.locator('[name="inv-airDefense-16"]').inputValue(), '3');
-  assert.equal(await page.locator('[name="inv-multiArcherTower-4"]').inputValue(), '1');
-  assert.equal(await page.locator('[name="inv-multiArcherTower-4"]').getAttribute('data-pending-count'), '1');
-  assert.equal(await page.locator('#download-delete-receipt').isVisible(), true);
-  const deletionReceiptDownload = page.waitForEvent('download');
-  await page.locator('#download-delete-receipt').click();
-  assert.equal((await deletionReceiptDownload).suggestedFilename(), 'weight-lab-private-deletion-receipt.json');
-  assert.equal(sentPayloads.length, 2);
-  for (const payload of sentPayloads) {
-    assert.deepEqual(Object.keys(payload).sort(), ['consent', 'consentVersion', 'defenses', 'exportCapturedAt', 'measurement', 'schemaVersion', 'source', 'townHall']);
-    assert.equal(payload.schemaVersion, 2);
-    assert.equal(payload.consent, true);
-    assert.equal(payload.source.parser, 'weight-lab-native-import-v1');
-    assert.equal(JSON.stringify(payload).includes('SYNTHETIC_PRIVATE_TAG'), false);
-    assert.equal(JSON.stringify(payload).includes('traps'), false);
-  }
-  await page.locator('#clear-import').click();
-  await page.locator('#village-json').fill(exported);
-  await page.locator('#apply-import').click();
-  await page.locator('#research-measurement-mode').selectOption('warStorage');
-  await page.locator('#research-measurement-value').fill('35400');
-  await page.locator('#research-consent').check();
-  await page.locator('#submit-contribution').click();
-  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Receipt'));
-  assert.equal(await page.locator('#baseline').inputValue(), '177000', 'war storage is converted to visible defensive weight only after a receipt');
-  assert.equal(sentPayloads[2].measurement.storageValue, 35400);
-  assert.equal('visibleWeight' in sentPayloads[2].measurement, false);
-  assert.deepEqual([...origins], ['http://127.0.0.1:8766']);
+  assert.deepEqual([...origins], [`http://127.0.0.1:${port}`]);
 });

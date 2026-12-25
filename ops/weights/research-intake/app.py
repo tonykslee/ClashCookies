@@ -20,9 +20,12 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+from lifecycle import CrossProcessLock, lifecycle_locked
+
 
 CREATE_PATH = "/api/research/v1/contributions"
 MAX_BODY_BYTES = 65_536
+MAX_EVIDENCE_BODY_BYTES = 5 * 1024 * 1024 + 32 * 1024
 MAX_RECORD_BYTES = 32_768
 MAX_DEFENSE_ROWS = 200
 MAX_COUNT = 1_000
@@ -206,11 +209,12 @@ class TombstoneLedger:
 class ResearchStore:
     """Store only versioned sanitized research records and receipt metadata."""
 
-    def __init__(self, database_path: Path, tombstone_path: Path, max_records: int = MAX_ACTIVE_RECORDS, tombstone_witness_path: Path | None = None):
+    def __init__(self, database_path: Path, tombstone_path: Path, max_records: int = MAX_ACTIVE_RECORDS, tombstone_witness_path: Path | None = None, lifecycle_lock: CrossProcessLock | None = None):
         """Configure isolated SQLite and tombstone locations without opening them."""
         self.database_path = Path(database_path).resolve()
         self.tombstones = TombstoneLedger(Path(tombstone_path), Path(tombstone_witness_path) if tombstone_witness_path else None)
         self.max_records = max_records
+        self.lifecycle_lock = lifecycle_lock or CrossProcessLock(self.database_path.with_name("lifecycle.lock"))
         paths = {self.database_path, self.tombstones.path, self.tombstones.witness_path}
         if len(paths) != 3:
             raise ValueError("Research database, tombstone ledger, and witness paths must be distinct.")
@@ -244,6 +248,7 @@ class ResearchStore:
             pass
         return connection
 
+    @lifecycle_locked
     def replay_tombstones(self) -> int:
         """Remove any rows resurrected by restoring a snapshot older than deletion."""
         if not self.database_path.exists():
@@ -268,6 +273,7 @@ class ResearchStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def purge_expired(self, now: datetime | None = None) -> int:
         """Delete records at the retention deadline and preserve restore tombstones."""
         now = now or datetime.now(timezone.utc)
@@ -287,6 +293,7 @@ class ResearchStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def create(self, *, idempotency_hash: str, record_digest: str, receipt_id: str, delete_token_hash: str, record: dict[str, Any], now: datetime) -> tuple[str, bool]:
         """Commit one normalized sample or return the matching durable retry receipt."""
         encoded = canonical_json(record)
@@ -327,6 +334,7 @@ class ResearchStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def delete(self, receipt_id: str, delete_token_hash: str) -> bool:
         """Token-check and immediately delete one sample while recording restore protection."""
         connection = self._connect()
@@ -353,6 +361,7 @@ class ResearchStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def verify_receipt(self, receipt_id: str, delete_token: str) -> bool:
         """Verify the user-held delete token against one active durable receipt without returning record data."""
         if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", receipt_id):
@@ -367,6 +376,7 @@ class ResearchStore:
         finally:
             connection.close()
 
+    @lifecycle_locked
     def measurement_for_receipt(self, receipt_id: str) -> int | None:
         """Return only the normalized visible measurement needed for private evidence review."""
         if not isinstance(receipt_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", receipt_id):
@@ -436,9 +446,11 @@ class EphemeralRateLimiter:
 class ResearchService:
     """Expose only exact same-origin contribution and deletion POSTs when explicitly enabled."""
 
-    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None, trusted_proxy_addr: str | None = None):
+    def __init__(self, store: ResearchStore, *, allowed_origin: str, token_secret: bytes, enabled: bool = False, clock: Callable[[], datetime] | None = None, trusted_proxy_addr: str | None = None, evidence_store: Any | None = None):
         """Configure an exact-origin service that stays unavailable unless enabled."""
         self.store = store
+        self.lifecycle_lock = store.lifecycle_lock
+        self.evidence_store = evidence_store
         self.allowed_origin = allowed_origin
         self.token_secret = token_secret
         self.enabled = enabled
@@ -449,6 +461,8 @@ class ResearchService:
                 ipaddress.ip_address(trusted_proxy_addr)
             except ValueError as error:
                 raise ValueError("Trusted proxy address must be one exact IP address.") from error
+        if evidence_store is not None and evidence_store.lifecycle_lock.path != store.lifecycle_lock.path:
+            raise ValueError("Research and evidence stores must share one lifecycle lock path.")
         self.limiter = EphemeralRateLimiter()
         self.global_limiter = EphemeralRateLimiter(limit=MAX_REQUESTS_PER_DAY, window_seconds=86_400, max_clients=1)
         if enabled and (not valid_origin(allowed_origin) or len(token_secret) < 32):
@@ -478,8 +492,12 @@ class ResearchService:
         match = re.fullmatch(re.escape(CREATE_PATH) + r"/([A-Za-z0-9_-]{32})/delete", path)
         if match:
             return self._delete(environ, start_response, match.group(1))
+        match = re.fullmatch(re.escape(CREATE_PATH) + r"/([A-Za-z0-9_-]{32})/evidence", path)
+        if match:
+            return self._evidence(environ, start_response, match.group(1))
         return respond(start_response, 404, b"")
 
+    @lifecycle_locked
     def _create(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         """Validate consented input and return only a receipt after SQLite commits."""
         if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -497,6 +515,8 @@ class ResearchService:
             digest = hmac_hex(self.token_secret, "record:" + canonical_json(record))
             receipt_id = token(self.token_secret, "receipt:" + key)
             delete_token = token(self.token_secret, "delete:" + key)
+            if self.evidence_store is not None:
+                self.evidence_store.purge_expired(self.clock())
             self.store.purge_expired(self.clock())
             saved_id, created = self.store.create(
                 idempotency_hash=idem_hash,
@@ -516,6 +536,7 @@ class ResearchService:
         except Exception:
             return respond(start_response, 500, error_body("Contribution could not be saved. Manual entry remains available."))
 
+    @lifecycle_locked
     def _delete(self, environ: dict[str, Any], start_response: Callable[..., Any], receipt_id: str) -> list[bytes]:
         """Authenticate a deletion token and remove the linked research record."""
         if environ.get("CONTENT_TYPE", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -529,7 +550,12 @@ class ResearchService:
             delete_token = value["deleteToken"]
             if not isinstance(delete_token, str) or not TOKEN_RE.fullmatch(delete_token):
                 raise ValidationError("A valid deletion token is required.")
-            valid = self.store.delete(receipt_id, hashlib.sha256(delete_token.encode("ascii")).hexdigest())
+            with self.store.lifecycle_lock.hold():
+                delete_token_hash = hashlib.sha256(delete_token.encode("ascii")).hexdigest()
+                active_receipt = self.store.verify_receipt(receipt_id, delete_token)
+                if active_receipt and self.evidence_store is not None:
+                    self.evidence_store.withdraw_for_receipt(receipt_id, delete_token)
+                valid = self.store.delete(receipt_id, delete_token_hash)
             if not valid:
                 return respond(start_response, 403, error_body("Receipt or deletion token is invalid."))
             return respond(start_response, 200, json_body({"deleted": True, "activeStoreDeleted": True, "backupExpiryDays": BACKUP_MAX_AGE_DAYS}))
@@ -537,6 +563,30 @@ class ResearchService:
             return respond(start_response, 400, error_body(str(error)))
         except Exception:
             return respond(start_response, 500, error_body("Deletion could not be confirmed."))
+
+    @lifecycle_locked
+    def _evidence(self, environ: dict[str, Any], start_response: Callable[..., Any], receipt_id: str) -> list[bytes]:
+        """Accept only one redacted image and one receipt delete token for private review."""
+        if self.evidence_store is None:
+            return respond(start_response, 503, error_body("Private evidence intake is unavailable."))
+        content_type = environ.get("CONTENT_TYPE", "")
+        if not content_type.lower().startswith("multipart/form-data;"):
+            return respond(start_response, 415, error_body("Evidence must be submitted as multipart form data."))
+        raw = read_body(environ, max_bytes=MAX_EVIDENCE_BODY_BYTES)
+        if isinstance(raw, int):
+            return respond(start_response, raw, error_body("Evidence request body is invalid or too large."))
+        try:
+            fields = parse_evidence_multipart(content_type, raw)
+            require_keys(fields, {"deleteToken", "image"}, "Evidence request")
+            delete_token = fields["deleteToken"]
+            if not isinstance(delete_token, str) or not TOKEN_RE.fullmatch(delete_token):
+                raise ValidationError("A valid receipt deletion token is required.")
+            evidence_id = self.evidence_store.submit(receipt_id, fields["image"], delete_token=delete_token, now=self.clock())
+            return respond(start_response, 201, json_body({"evidenceId": evidence_id, "status": "pending-review"}))
+        except (ValidationError, ValueError) as error:
+            return respond(start_response, 400, error_body(str(error)))
+        except Exception:
+            return respond(start_response, 500, error_body("Screenshot could not be stored for private review."))
 
 
 def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
@@ -650,7 +700,7 @@ def is_loopback(value: str) -> bool:
         return False
 
 
-def read_body(environ: dict[str, Any]) -> bytes | int:
+def read_body(environ: dict[str, Any], *, max_bytes: int = MAX_BODY_BYTES) -> bytes | int:
     """Read a bounded fixed-length body and reject transfer encodings or truncation."""
     if environ.get("HTTP_TRANSFER_ENCODING"):
         return 400
@@ -660,12 +710,47 @@ def read_body(environ: dict[str, Any]) -> bytes | int:
         return 400
     if length < 0:
         return 400
-    if length > MAX_BODY_BYTES:
+    if length > max_bytes:
         return 413
     body = environ["wsgi.input"].read(length)
     if len(body) != length:
         return 400
     return body
+
+
+def parse_evidence_multipart(content_type: str, raw: bytes) -> dict[str, Any]:
+    """Parse exactly two bounded multipart fields without accepting extra uploads."""
+    from email import policy
+    from email.parser import BytesParser
+
+    header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("ascii", errors="strict")
+    message = BytesParser(policy=policy.default).parsebytes(header + raw)
+    if not message.is_multipart() or message.get_content_type() != "multipart/form-data":
+        raise ValidationError("Evidence multipart boundary is invalid.")
+    boundary = message.get_boundary()
+    if not boundary or len(boundary) > 70 or any(ord(char) < 33 or ord(char) > 126 for char in boundary):
+        raise ValidationError("Evidence multipart boundary is invalid.")
+    result: dict[str, Any] = {}
+    parts = list(message.iter_parts())
+    if len(parts) != 2:
+        raise ValidationError("Evidence request must contain one deletion token and one image.")
+    for part in parts:
+        if part.get_content_disposition() != "form-data":
+            raise ValidationError("Evidence multipart fields are invalid.")
+        name = part.get_param("name", header="content-disposition")
+        if name not in ("deleteToken", "image") or name in result:
+            raise ValidationError("Evidence request contains duplicate or unsupported fields.")
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes):
+            raise ValidationError("Evidence multipart field is invalid.")
+        if name == "deleteToken":
+            try:
+                result[name] = payload.decode("ascii", errors="strict")
+            except UnicodeDecodeError as error:
+                raise ValidationError("Receipt deletion token is invalid.") from error
+        else:
+            result[name] = payload
+    return result
 
 
 def no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -773,7 +858,26 @@ def service_from_env() -> ResearchService:
     database = Path(os.environ.get("WEIGHT_RESEARCH_DB", "/var/lib/weight-research/research.sqlite3"))
     tombstones = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONES", "/var/lib/weight-research-tombstones/tombstones.log"))
     witness = Path(os.environ.get("WEIGHT_RESEARCH_TOMBSTONE_WITNESS", "/var/lib/weight-research-control/ledger.sha256"))
-    return ResearchService(ResearchStore(database, tombstones, tombstone_witness_path=witness), allowed_origin=allowed_origin, token_secret=secret_text.encode("utf-8"), enabled=enabled, trusted_proxy_addr=os.environ.get("WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR") or None)
+    lifecycle_path = Path(os.environ.get("WEIGHT_RESEARCH_LIFECYCLE_LOCK", "/var/lib/weight-research-control/lifecycle.lock"))
+    lock = CrossProcessLock(lifecycle_path)
+    store = ResearchStore(database, tombstones, tombstone_witness_path=witness, lifecycle_lock=lock)
+    evidence_store = None
+    evidence_secret = os.environ.get("WEIGHT_EVIDENCE_DEDUPE_SECRET", "").encode("utf-8")
+    if enabled and len(evidence_secret) < 32:
+        raise RuntimeError("Enabled intake requires WEIGHT_EVIDENCE_DEDUPE_SECRET with at least 32 bytes.")
+    if evidence_secret:
+        if len(evidence_secret) < 32:
+            raise RuntimeError("WEIGHT_EVIDENCE_DEDUPE_SECRET must contain at least 32 bytes.")
+        from evidence import EvidenceStore
+        evidence_store = EvidenceStore(
+            Path(os.environ.get("WEIGHT_EVIDENCE_DB", "/var/lib/weight-research-private/evidence.sqlite3")),
+            Path(os.environ.get("WEIGHT_EVIDENCE_OBJECTS", "/var/lib/weight-research-private/objects")),
+            dedupe_secret=evidence_secret,
+            receipt_verifier=store.verify_receipt,
+            measurement_lookup=store.measurement_for_receipt,
+            lifecycle_lock=lock,
+        )
+    return ResearchService(store, allowed_origin=allowed_origin, token_secret=secret_text.encode("utf-8"), enabled=enabled, trusted_proxy_addr=os.environ.get("WEIGHT_RESEARCH_TRUSTED_PROXY_ADDR") or None, evidence_store=evidence_store)
 
 
 def main() -> None:
@@ -783,14 +887,16 @@ def main() -> None:
         if not service.store.database_path.exists():
             raise SystemExit("No research store exists; retention maintenance has nothing to do.")
         service.store.replay_tombstones()
+        if service.evidence_store is not None:
+            service.evidence_store.purge_expired()
         print(f"Purged {service.store.purge_expired()} expired sanitized records.")
         return
     service = service_from_env()
     if not service.enabled:
         raise SystemExit("Weight research intake is disabled. Set WEIGHT_RESEARCH_ENABLED=1 only in an approved isolated environment.")
     host = os.environ.get("WEIGHT_RESEARCH_BIND", "127.0.0.1")
-    if host not in ("127.0.0.1", "::1"):
-        raise SystemExit("This package only binds to loopback; network listener configuration requires a separately reviewed deployment change.")
+    if host not in ("127.0.0.1", "::1") and (host != "0.0.0.0" or not service.trusted_proxy_addr):
+        raise SystemExit("A private network bind requires 0.0.0.0 and one exact trusted Caddy proxy address.")
     service.store.replay_tombstones()
     service.store.purge_expired()
     with make_server(host, int(os.environ.get("WEIGHT_RESEARCH_PORT", "8767")), service, handler_class=QuietRequestHandler) as server:
