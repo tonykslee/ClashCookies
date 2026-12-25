@@ -2772,6 +2772,7 @@ class DeployProdTests(unittest.TestCase):
             (".github/workflows/ci.yml", deploy_prod._TESTED_TREE_REUSE_WORKFLOW_BLOB),
             ("scripts/ci_validation.py", deploy_prod._TESTED_TREE_REUSE_CLASSIFIER_BLOB),
             ("scripts/ci_tested_tree_admission.py", deploy_prod._TESTED_TREE_REUSE_ADMISSION_BLOB),
+            ("scripts/related-tests.cjs", deploy_prod._TESTED_TREE_REUSE_SELECTOR_BLOB),
         ):
             content = (ROOT / relative).read_bytes()
             actual = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
@@ -2801,7 +2802,7 @@ class DeployProdTests(unittest.TestCase):
 
     def test_release_gate_admits_only_the_reviewed_reuse_sources(self) -> None:
         dev_sha = "d" * 40
-        paths = (".github/workflows/ci.yml", "scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py")
+        paths = (".github/workflows/ci.yml", "scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py", "scripts/related-tests.cjs")
         reviewed = {(dev_sha, path): (ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in paths}
 
         def job(number, name, steps):
@@ -2816,7 +2817,8 @@ class DeployProdTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             config = self._config(Path(directory))
             self._release_gate(config, contents=reviewed, attempt_jobs={(13, 1): jobs})
-            for path, message in zip(paths, ("not an approved current dev validation shape", "differs from its exact reviewed blob", "differs from its exact reviewed blob")):
+            for path, message in zip(paths, ("not an approved current dev validation shape", "differs from its exact reviewed blob",
+                                             "differs from its exact reviewed blob", "differs from its exact reviewed blob")):
                 altered = {**reviewed, (dev_sha, path): reviewed[(dev_sha, path)] + b"\n# unreviewed edit\n"}
                 with self.subTest(path=path), self.assertRaisesRegex(deploy_prod.DeployProdError, message):
                     self._release_gate(config, contents=altered, attempt_jobs={(13, 1): jobs})
@@ -2911,7 +2913,8 @@ class DeployProdTests(unittest.TestCase):
             ]
 
         def workflows(older_workflow, tip_workflow=current):
-            pinned = {(dev_sha, path): (ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in ("scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py")}
+            pinned = {(dev_sha, path): (ROOT / path).read_bytes().replace(b"\r\n", b"\n") for path in (
+                "scripts/ci_validation.py", "scripts/ci_tested_tree_admission.py", "scripts/related-tests.cjs")}
             return {**pinned, (older, ".github/workflows/ci.yml"): older_workflow, (dev_sha, ".github/workflows/ci.yml"): tip_workflow}
 
         def ci_failures(result):
