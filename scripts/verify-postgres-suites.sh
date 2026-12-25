@@ -109,8 +109,10 @@ for suite in "${suites[@]}"; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
     if [[ "$database" == "dusk_market_control_test" ]]; then
-      sql 'CREATE TABLE "BotSetting" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL)'
-      sql 'CREATE INDEX "BotSetting_updatedAt_idx" ON "BotSetting"("updatedAt")'
+      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \
+        'CREATE TABLE "BotSetting" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL)'
+      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \
+        'CREATE INDEX "BotSetting_updatedAt_idx" ON "BotSetting"("updatedAt")'
     fi
     sql "COMMENT ON DATABASE $database IS '$marker'"
   elif [[ "$database" == "release_note_test" ]]; then
