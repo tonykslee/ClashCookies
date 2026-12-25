@@ -9,7 +9,7 @@ The project is designed as a maintainable application, not a one-off bot script:
 
 ## Product roadmaps
 
-- [Dusk Economy & Alliance Mobility](docs/roadmaps/dusk-economy.md) — living vision, decisions, phased implementation and open questions for Duskits, rewards, giveaways, and the voluntary transfer pool. The bot-side Weight Lab reward-link slice is implemented behind default-off gates and requires an unwired private lifecycle admission port; no intake integration or live reward activation is included.
+- [Dusk Economy & Alliance Mobility](docs/roadmaps/dusk-economy.md) — living vision, decisions, phased implementation and open questions for Duskits, rewards, giveaways, and the voluntary transfer pool. The bot-side Weight Lab reward-link slice uses a fixed authenticated private admission client matching the published intake contract; both sides remain default-off and no live reward activation is included.
 - [FB-028B-3c immutable runtime preparation](docs/diagnostics/fb-028b-3c-immutable-runtime-preparation.md) — exact retained-candidate custody and unauthenticated first-legacy rollback preservation (**preparation only; production NO-GO**).
 
 ## Highlights

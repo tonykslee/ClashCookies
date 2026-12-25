@@ -1,10 +1,11 @@
+import { createHash, createHmac } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { DuskLedgerService, type DuskEarningTransactionHook, type DuskLedgerService as DuskLedgerServiceType } from "../src/services/DuskLedgerService";
 import { duskEarningBucketPrefix, duskEarningWeekStart, DUSK_EARNING_POLICY } from "../src/services/DuskEarningPolicy";
 import { ensureDuskEarningPolicy } from "../src/services/DuskEarningService";
-import { WeightLabRewardService, signWeightLabAssociation, signWeightLabReceipt, type WeightLabEvidenceAdmissionPort } from "../src/services/WeightLabRewardService";
+import { WeightLabRewardService, signWeightLabAssociation, signWeightLabReceipt, type WeightLabEvidenceAdmissionPort, type WeightLabStaffAcceptedReceipt } from "../src/services/WeightLabRewardService";
 import { createWeightLabLinkCommand } from "../src/commands/WeightLabLink";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
@@ -51,14 +52,35 @@ function service(options: { at?: Date; identityId?: string; admission?: WeightLa
     env,
     runtimeAllowed: () => true,
     ...(options.ledger ? { ledger: options.ledger } : {}),
-    admission: options.admission === null ? undefined : options.admission ?? {
-      admitForReward: async ({ receiptId, evidenceId, idempotencyKey }) => ({
-        outcome: "ADMITTED", claimId: `claim-${receiptId}`, receiptId, evidenceId, idempotencyKey,
-      }),
-    },
+    admission: options.admission === null ? undefined : options.admission ?? { admitForReward: async () => "REFUSED" },
     ...(options.at ? { now: () => options.at! } : {}),
     ...(options.identityId ? { resolveOwner: async () => ({ status: "KNOWN" as const, identityId: options.identityId! }) } : {}),
   });
+}
+
+function admissionFor(
+  receipt: { receiptId: string; evidenceId: string; measuredWeight: number; capturedAt: string; staffAcceptedAt: string; captureMethod: "friendlyChallenge" | "battleDayWar" },
+  evidenceFingerprint = createHash("sha256").update(receipt.evidenceId).digest("hex"),
+): WeightLabEvidenceAdmissionPort {
+  return {
+    admitForReward: async () => ({
+      protocol: "dusk-weight-lab-evidence-claim-v1",
+      claimId: createHash("sha256").update(receipt.receiptId).digest("base64url"),
+      receiptId: receipt.receiptId,
+      evidenceId: receipt.evidenceId,
+      visibleWeight: receipt.measuredWeight,
+      captureAt: receipt.capturedAt,
+      captureMethod: receipt.captureMethod,
+      acceptedAt: receipt.staffAcceptedAt,
+      evidenceFingerprint,
+      claimAttestation: "b".repeat(64),
+    }),
+  };
+}
+
+function attestClaim(unsigned: Record<string, unknown>, secret: string) {
+  const canonical = JSON.stringify(Object.fromEntries(Object.entries(unsigned).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)));
+  return createHmac("sha256", secret).update(`attestation:${canonical}`).digest("hex");
 }
 
 async function verifiedPlayer(playerTag: string) {
@@ -89,26 +111,36 @@ async function setupOwnershipHistory() {
   });
 }
 
-async function submit(input: { playerTag: string; weight: number; capture?: Date; receiptId?: string; nonce?: string; at?: Date; identityId?: string; correctionOfReceiptId?: string; admission?: WeightLabEvidenceAdmissionPort | null; ledger?: Pick<DuskLedgerServiceType, "ensureIdentity" | "recordCappedEarning"> }) {
+async function submit(input: { playerTag: string; weight: number; capture?: Date; receiptId?: string; evidenceId?: string; nonce?: string; at?: Date; identityId?: string; correctionOfReceiptId?: string; captureMethod?: "friendlyChallenge" | "battleDayWar"; evidenceFingerprint?: string; admission?: WeightLabEvidenceAdmissionPort | null | ((receipt: WeightLabStaffAcceptedReceipt) => WeightLabEvidenceAdmissionPort); ledger?: Pick<DuskLedgerServiceType, "ensureIdentity" | "recordCappedEarning"> }) {
   const at = input.at ?? now();
-  const activeService = service({ at, ...(input.identityId ? { identityId: input.identityId } : {}), ...(input.admission !== undefined ? { admission: input.admission } : {}), ...(input.ledger ? { ledger: input.ledger } : {}) });
-  const nonce = input.nonce ?? (await activeService.issueNonce(OWNER)).nonce;
+  const nonce = input.nonce ?? (await service({ at, ...(input.identityId ? { identityId: input.identityId } : {}) }).issueNonce(OWNER)).nonce;
   const signedAt = at.toISOString();
+  const receiptId = input.receiptId ?? `receipt-${++sequence}`;
+  const evidenceId = input.evidenceId ?? `evidence-${sequence}`;
   const receipt = {
-    receiptId: input.receiptId ?? `receipt-${++sequence}`,
-    evidenceId: `evidence-${sequence}`,
+    receiptId,
+    evidenceId,
+    captureMethod: input.captureMethod ?? "friendlyChallenge" as const,
     nonce,
     playerTag: input.playerTag,
     capturedAt: (input.capture ?? new Date(Date.now() - 5_000)).toISOString(),
     submittedAt: at.toISOString(),
     staffAcceptedAt: at.toISOString(),
     measuredWeight: input.weight,
-    evidenceDigest: `${String(sequence).padStart(64, "0")}`,
     researchConsent: true,
     rewardLinkConsent: true,
     evidenceStatus: "STAFF_ACCEPTED" as const,
     correctionOfReceiptId: input.correctionOfReceiptId ?? null,
   };
+  const admission = typeof input.admission === "function"
+    ? input.admission(receipt)
+    : input.admission === null ? null : input.admission ?? admissionFor(receipt, input.evidenceFingerprint);
+  const activeService = service({
+    at,
+    ...(input.identityId ? { identityId: input.identityId } : {}),
+    ...(input.ledger ? { ledger: input.ledger } : {}),
+    admission,
+  });
   return activeService.acceptStaffAcceptedReceipt({ receipt, signedAt, signature: signWeightLabReceipt(KEY, signedAt, receipt) });
 }
 
@@ -170,11 +202,12 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     expect(await active.associateReceipt({ association, signedAt, signature: signWeightLabAssociation(KEY, signedAt, association) })).toBe("ASSOCIATED");
     expect(await active.associateReceipt({ association, signedAt, signature: signWeightLabAssociation(KEY, signedAt, association) })).toBe("DUPLICATE");
     const receipt = {
-      receiptId: association.receiptId, evidenceId: "evidence-associated-1", playerTag, capturedAt: association.capturedAt, submittedAt: at.toISOString(),
-      staffAcceptedAt: at.toISOString(), measuredWeight: 8000, evidenceDigest: "b".repeat(64),
+      receiptId: association.receiptId, evidenceId: "evidence-associated-1", captureMethod: "friendlyChallenge" as const, playerTag, capturedAt: association.capturedAt, submittedAt: at.toISOString(),
+      staffAcceptedAt: at.toISOString(), measuredWeight: 8000,
       researchConsent: true, rewardLinkConsent: true, evidenceStatus: "STAFF_ACCEPTED" as const, correctionOfReceiptId: null,
     };
-    expect((await active.acceptStaffAcceptedReceipt({ receipt, signedAt, signature: signWeightLabReceipt(KEY, signedAt, receipt) })).outcome).toBe("GRANTED");
+    const accepted = service({ admission: admissionFor(receipt) });
+    expect((await accepted.acceptStaffAcceptedReceipt({ receipt, signedAt, signature: signWeightLabReceipt(KEY, signedAt, receipt) })).outcome).toBe("GRANTED");
     expect(await admin.weightLabRewardNonce.count({ where: { consumedAt: { not: null } } })).toBe(1);
   });
 
@@ -182,17 +215,17 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     const playerTag = nextTag();
     await verifiedPlayer(playerTag);
     const base = Date.now() - 10 * 60_000;
-    expect((await submit({ playerTag, weight: 8000, capture: new Date(base) })).outcome).toBe("GRANTED");
+    const originalEvidenceFingerprint = "f".repeat(64);
+    expect((await submit({ playerTag, weight: 8000, capture: new Date(base), evidenceId: "evidence-original-0001", evidenceFingerprint: originalEvidenceFingerprint })).outcome).toBe("GRANTED");
     const duplicateNonce = (await service().issueNonce(OWNER)).nonce;
-    const originalDigest = `${String(sequence).padStart(64, "0")}`;
-    const duplicate = await service();
     const signedAt = now().toISOString();
     const replayedEvidence = {
-      receiptId: "receipt-evidence-replay", evidenceId: "evidence-replay-1", nonce: duplicateNonce, playerTag,
+      receiptId: "receipt-evidence-replay", evidenceId: "evidence-replay-1", captureMethod: "friendlyChallenge" as const, nonce: duplicateNonce, playerTag,
       capturedAt: new Date(base + 60_000).toISOString(), submittedAt: signedAt, staffAcceptedAt: signedAt,
-      measuredWeight: 8100, evidenceDigest: originalDigest, researchConsent: true, rewardLinkConsent: true,
+      measuredWeight: 8100, researchConsent: true, rewardLinkConsent: true,
       evidenceStatus: "STAFF_ACCEPTED" as const, correctionOfReceiptId: null,
     };
+    const duplicate = service({ admission: admissionFor(replayedEvidence, originalEvidenceFingerprint) });
     expect((await duplicate.acceptStaffAcceptedReceipt({ receipt: replayedEvidence, signedAt, signature: signWeightLabReceipt(KEY, signedAt, replayedEvidence) })).outcome).toBe("DUPLICATE");
     expect((await submit({ playerTag, weight: 8200, capture: new Date(base - 60_000) })).outcome).toBe("REFUSED");
     expect(await admin.duskLedgerEntry.count()).toBe(1);
@@ -219,11 +252,15 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
   it("refuses an admission attestation bound to another receipt, evidence, or ledger key", async () => {
     const playerTag = nextTag();
     await verifiedPlayer(playerTag);
-    const mismatchedAdmission: WeightLabEvidenceAdmissionPort = {
-      admitForReward: async ({ receiptId, evidenceId, idempotencyKey }) => ({
-        outcome: "ADMITTED", claimId: `claim-${receiptId}`, receiptId, evidenceId: `${evidenceId}-other`, idempotencyKey,
+    const mismatchedAdmission = (receipt: WeightLabStaffAcceptedReceipt): WeightLabEvidenceAdmissionPort => ({
+      admitForReward: async () => ({
+        protocol: "dusk-weight-lab-evidence-claim-v1",
+        claimId: createHash("sha256").update(receipt.receiptId).digest("base64url"),
+        receiptId: receipt.receiptId, evidenceId: receipt.evidenceId, visibleWeight: receipt.measuredWeight + 1,
+        captureAt: receipt.capturedAt, captureMethod: receipt.captureMethod, acceptedAt: receipt.staffAcceptedAt,
+        evidenceFingerprint: "a".repeat(64), claimAttestation: "b".repeat(64),
       }),
-    };
+    });
     expect((await submit({ playerTag, weight: 8000, admission: mismatchedAdmission })).outcome).toBe("REFUSED");
     expect(await admin.duskLedgerEntry.count()).toBe(0);
   });
@@ -250,13 +287,80 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     const nonce = (await service().issueNonce(OWNER)).nonce;
     const active = service({ at, admission: null });
     const receipt = {
-      receiptId: "receipt-no-adapter", evidenceId: "evidence-no-adapter", nonce, playerTag,
+      receiptId: "receipt-no-adapter", evidenceId: "evidence-no-adapter", captureMethod: "friendlyChallenge" as const, nonce, playerTag,
       capturedAt: new Date(at.getTime() - 5_000).toISOString(), submittedAt: at.toISOString(), staffAcceptedAt: at.toISOString(),
-      measuredWeight: 8000, evidenceDigest: "c".repeat(64), researchConsent: true, rewardLinkConsent: true,
+      measuredWeight: 8000, researchConsent: true, rewardLinkConsent: true,
       evidenceStatus: "STAFF_ACCEPTED" as const, correctionOfReceiptId: null,
     };
     expect((await active.acceptStaffAcceptedReceipt({ receipt, signedAt: at.toISOString(), signature: signWeightLabReceipt(KEY, at.toISOString(), receipt) })).outcome).toBe("DISABLED");
     expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("uses the fixed authenticated private transport and persists its claim with the ledger grant", async () => {
+    const playerTag = nextTag();
+    await verifiedPlayer(playerTag);
+    const at = now();
+    const admissionSecret = "weight-lab-private-admission-integration-secret-long";
+    const transportEnv = {
+      ...env,
+      DUSK_WEIGHT_LAB_ADMISSION_TRANSPORT: "private-network",
+      DUSK_WEIGHT_LAB_ADMISSION_SECRET: admissionSecret,
+    } as NodeJS.ProcessEnv;
+    const oldFetch = globalThis.fetch;
+    let requestBody: Record<string, unknown> | null = null;
+    vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(url)).toBe("http://weight-research-intake:8767/_internal/dusk/weight-lab/evidence-claims/v1");
+      expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("error");
+      expect(init?.signal).toBeDefined();
+      requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const headers = init?.headers as Record<string, string>;
+      const timestamp = headers["X-Dusk-Timestamp"];
+      const nonceHeader = headers["X-Dusk-Nonce"];
+      const bodyHash = createHash("sha256").update(String(init?.body)).digest("hex");
+      const canonical = ["v1", "weight-reward-worker", "POST", "/_internal/dusk/weight-lab/evidence-claims/v1", timestamp, nonceHeader, bodyHash].join("\n");
+      expect(headers["X-Dusk-Client"]).toBe("weight-reward-worker");
+      expect(timestamp).toMatch(/^\d{10}$/);
+      expect(nonceHeader).toMatch(/^[A-Za-z0-9_-]{22,128}$/);
+      expect(headers["X-Dusk-Signature"]).toBe(createHmac("sha256", admissionSecret).update(canonical).digest("hex"));
+      expect(Object.keys(requestBody!).sort()).toEqual(["evidenceId", "idempotencyKey", "receiptId"]);
+      expect(String(requestBody!.idempotencyKey)).toMatch(/^[A-Za-z0-9_-]{32,128}$/);
+      const claim = {
+        protocol: "dusk-weight-lab-evidence-claim-v1",
+        claimId: createHash("sha256").update(String(requestBody!.receiptId)).digest("base64url"),
+        receiptId: requestBody!.receiptId,
+        evidenceId: requestBody!.evidenceId,
+        visibleWeight: 8000,
+        captureAt: new Date(at.getTime() - 5_000).toISOString().replace(".000", ""),
+        captureMethod: "friendlyChallenge",
+        acceptedAt: at.toISOString().replace(".000", ""),
+        evidenceFingerprint: "d".repeat(64),
+      };
+      const responseBody = JSON.stringify({ ...claim, claimAttestation: attestClaim(claim, admissionSecret) });
+      return new Response(responseBody, { status: 200, headers: {
+        "Content-Type": "application/json; charset=utf-8",
+      } });
+    });
+    try {
+      const active = new WeightLabRewardService({ env: transportEnv, runtimeAllowed: () => true, now: () => at });
+      const nonce = (await active.issueNonce(OWNER)).nonce;
+      const receipt = {
+        receiptId: "r".repeat(32), evidenceId: "e".repeat(32), captureMethod: "friendlyChallenge" as const, nonce, playerTag,
+        capturedAt: new Date(at.getTime() - 5_000).toISOString(), submittedAt: at.toISOString(), staffAcceptedAt: at.toISOString(),
+        measuredWeight: 8000, researchConsent: true, rewardLinkConsent: true,
+        evidenceStatus: "STAFF_ACCEPTED" as const, correctionOfReceiptId: null,
+      };
+      const result = await active.acceptStaffAcceptedReceipt({
+        receipt, signedAt: at.toISOString(), signature: signWeightLabReceipt(KEY, at.toISOString(), receipt),
+      });
+      expect(result.outcome).toBe("GRANTED");
+      expect(requestBody).not.toHaveProperty("playerTag");
+      expect(await admin.weightLabRewardObservation.findFirst({ where: { receiptId: receipt.receiptId }, select: { admissionClaimId: true } })).toEqual({
+        admissionClaimId: createHash("sha256").update(receipt.receiptId).digest("base64url"),
+      });
+    } finally {
+      globalThis.fetch = oldFetch;
+    }
   });
 
   it("refuses a signed tag whose verified owner does not match the nonce identity", async () => {
@@ -336,8 +440,8 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     const challenge = await service().issueNonce(OWNER);
     const signedAt = now().toISOString();
     const receipt = {
-      receiptId: "bad-receipt", evidenceId: "bad-evidence-1", nonce: challenge.nonce, playerTag, capturedAt: signedAt, submittedAt: signedAt,
-      staffAcceptedAt: signedAt, measuredWeight: 7000, evidenceDigest: "a".repeat(64), researchConsent: true,
+      receiptId: "bad-receipt", evidenceId: "bad-evidence-1", captureMethod: "friendlyChallenge" as const, nonce: challenge.nonce, playerTag, capturedAt: signedAt, submittedAt: signedAt,
+      staffAcceptedAt: signedAt, measuredWeight: 7000, researchConsent: true,
       rewardLinkConsent: true, evidenceStatus: "STAFF_ACCEPTED" as const, correctionOfReceiptId: null,
     };
     await expect(service().acceptStaffAcceptedReceipt({ receipt, signedAt, signature: "0".repeat(64) })).resolves.toMatchObject({ outcome: "REFUSED" });
