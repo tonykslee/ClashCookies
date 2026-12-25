@@ -33,7 +33,7 @@ import {
   DuskBalanceSummary,
 } from "../services/DuskLedgerService";
 import { dozzleLog } from "../helper/dozzleLogger";
-import { formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
+import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
 import { runDuskAdminEntitlement } from "./duskAdminEntitlement";
 
 const AUDIT_PAGE_SIZE = 8;
@@ -361,7 +361,7 @@ function buildWalletRow(prefix: string): ActionRowBuilder<ButtonBuilder> {
   );
 }
 
-function buildHistoryControls(
+export function buildHistoryControls(
   prefix: string,
   pageNumber: number,
   page: DuskAuditEntryPage,
@@ -394,9 +394,10 @@ function buildHistoryControls(
       .setPlaceholder("Inspect source-event detail")
       .addOptions(
         page.entries.map((entry) => ({
-          label: truncate(`${transactionLabel(entry.transactionType)} ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}`, 100),
+          label: truncate(`${transactionLabel(entry.transactionType)} ${formatAmount(entry.amount)}${currencyEmoji ? "" : " Duskits"}`, 100),
           description: truncate(`${entry.id} · ${entry.sourceEventType}`, 100),
           value: entry.id,
+          emoji: currencyEmoji ? DUSKIT_EMOJI_COMPONENT : undefined,
         })),
       );
     rows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select));

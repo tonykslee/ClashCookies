@@ -48,7 +48,7 @@ import { readTransferHold } from "../services/TransferHold";
 import { isTransferAcceptEnabledEffective } from "../services/TransferSwapState";
 import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeControl";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
-import { formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
+import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import {
   DuskGuildEconomyStaleRevisionError,
@@ -255,7 +255,7 @@ async function buildWalletRow(customIdPrefix: string, guildId: string): Promise<
   return row;
 }
 
-function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, priceDuskits: number, currencyEmoji: string | null): ActionRowBuilder<ButtonBuilder> {
+export function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, priceDuskits: number, currencyEmoji: string | null): ActionRowBuilder<ButtonBuilder> {
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${customIdPrefix}:wallet`)
@@ -263,19 +263,19 @@ function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, pric
       .setStyle(ButtonStyle.Primary),
   );
   const purchase = state === "buy"
-    ? { action: "buy", label: `Buy for ${formatDuskits(priceDuskits, currencyEmoji)}` }
+    ? { action: "buy", label: `Buy for ${currencyEmoji ? priceDuskits : `${priceDuskits} Duskits`}` }
     : state === "confirm"
       ? { action: "confirm", label: "Confirm purchase" }
       : state === "pending"
         ? { action: "confirm", label: "Check delivery" }
         : undefined;
   if (purchase) {
-    row.addComponents(
-      new ButtonBuilder()
-        .setCustomId(`${customIdPrefix}:${purchase.action}`)
-        .setLabel(purchase.label)
-        .setStyle(ButtonStyle.Success),
-    );
+    const purchaseButton = new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:${purchase.action}`)
+      .setLabel(purchase.label)
+      .setStyle(ButtonStyle.Success);
+    if (currencyEmoji) purchaseButton.setEmoji(DUSKIT_EMOJI_COMPONENT);
+    row.addComponents(purchaseButton);
   }
   return row;
 }
@@ -366,7 +366,7 @@ async function handleTransferComponent(
   const currencyEmoji = getDuskitsEmoji(component.guild);
   const view =
     action === "xfer-offers"
-      ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId), swapsOpen, currencyEmoji)
+      ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId), swapsOpen)
       : buildTransferPanelView(
           prefix,
           await transferHubService.getPanel(guildId, discordUserId),

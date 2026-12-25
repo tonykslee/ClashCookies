@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Dusk } from "../src/commands/Dusk";
+import { buildMarketRow, Dusk } from "../src/commands/Dusk";
+import { buildTransferOffersView } from "../src/commands/DuskTransfers";
 import { Commands } from "../src/Commands";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
@@ -145,7 +146,7 @@ describe("/dusk", () => {
       reward: 5,
     });
     const { interaction } = makeInteraction("caller-only");
-    (interaction as any).guild = { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME }]]) } };
+    (interaction as any).guild = { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME, available: true }]]) } };
 
     await Dusk.run({} as any, interaction as any, {} as any);
 
@@ -162,6 +163,29 @@ describe("/dusk", () => {
         expect.objectContaining({ name: "Recent transactions", value: expect.stringContaining(`Earned +25 ${DUSKIT_EMOJI_MARKUP}`) }),
       ]),
     );
+  });
+
+  it("serializes the market price emoji as a component emoji, not label markup", () => {
+    const emoji = { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME };
+    const row = buildMarketRow("dusk:test", "buy", 100, DUSKIT_EMOJI_MARKUP);
+    const button = row.toJSON().components[1]!;
+
+    expect(button.label).toBe("Buy for 100");
+    expect(button.emoji).toEqual(emoji);
+    expect(JSON.stringify(button)).not.toContain(DUSKIT_EMOJI_MARKUP);
+
+    const fallback = buildMarketRow("dusk:test", "buy", 100, null).toJSON().components[1]!;
+    expect(fallback.label).toBe("Buy for 100 Duskits");
+    expect(fallback.emoji).toBeUndefined();
+  });
+
+  it("keeps transfer reward terms in the footer readable plain text", () => {
+    const view = buildTransferOffersView("dusk:test", { status: "ok", clans: [], offers: [] } as any, true);
+    const footer = view.embeds[0]!.toJSON().footer?.text ?? "";
+
+    expect(footer).toContain("20 Duskits");
+    expect(footer).toContain("10 Duskits");
+    expect(footer).not.toContain(DUSKIT_EMOJI_MARKUP);
   });
 
   it("keeps wallet reads and private replies scoped to each invoking guild", async () => {
@@ -202,7 +226,7 @@ describe("/dusk", () => {
     const historyButton = {
       customId: "dusk:interaction-1:history",
       user: { id: "caller-only" },
-      guild: { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME }]]) } },
+      guild: { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME, available: true }]]) } },
       reply: vi.fn(),
       update: vi.fn(),
       replied: false,
@@ -294,7 +318,7 @@ describe("/dusk", () => {
     const button = {
       customId: "dusk:interaction-1:market",
       guildId: "guild-1",
-      guild: { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME }]]) } },
+      guild: { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME, available: true }]]) } },
       user: { id: "caller-only" },
       reply: vi.fn(),
       update: vi.fn(),

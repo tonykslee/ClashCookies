@@ -62,8 +62,8 @@ const CLOSED_REASON_TEXT: Record<string, string> = {
 };
 
 /** Purpose: show the approved transfer reward amounts using the available guild currency marker. */
-function swapTerms(currencyEmoji: string | null): string {
-  return `A swap is a permanent Home move for both members. Both move within the next two syncs; each then gets ${formatDuskits(20, currencyEmoji)} where rewards are on, and ${formatDuskits(10, currencyEmoji)} more after staying 14 days.`;
+function swapTerms(): string {
+  return `A swap is a permanent Home move for both members. Both move within the next two syncs; each then gets 20 Duskits where rewards are on, and 10 Duskits more after staying 14 days.`;
 }
 
 const NO_COMMITMENT = "Preview only: nothing moves, nothing is reserved and no Duskits are awarded.";
@@ -184,7 +184,7 @@ export function buildTransferPanelView(
       name: "How it works",
       value:
         "Choose the accounts you are willing to move and, optionally, where to. Opting in never moves you or commits you to anything. " +
-        (context ? swapTerms(currencyEmoji) : NO_COMMITMENT),
+        (context ? swapTerms() : NO_COMMITMENT),
     });
   if (context?.swaps.length) {
     // Open swaps first, so a long history can never truncate one that needs the member.
@@ -261,7 +261,6 @@ export function buildTransferOffersView(
   prefix: string,
   preview: TransferPreview,
   canPropose = false,
-  currencyEmoji: string | null = null,
 ): DuskTransferView {
   const notReady = preview.clans.filter((clan) => !clan.ready).map((clan) => safe(clan.clanName));
   const summary =
@@ -279,7 +278,7 @@ export function buildTransferOffersView(
     .setDescription(summary)
     .addFields(preview.offers.map((_, index) => offerText(preview, index)))
     .setFooter({
-      text: truncate(canPropose ? swapTerms(currencyEmoji) : `${NO_COMMITMENT} A real swap would be a permanent Home move.`, 2048),
+      text: truncate(canPropose ? swapTerms() : `${NO_COMMITMENT} A real swap would be a permanent Home move.`, 2048),
     });
   if (notReady.length) {
     embed.addFields({ name: "Clans not ready for scoring", value: truncate(notReady.join(", "), 1024) });
