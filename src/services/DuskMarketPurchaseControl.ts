@@ -2,7 +2,7 @@
  * Purpose: a durable, owner-operated hold on new personal +1 purchases. Existing entitlements and their
  * reconciliation are independent of this control; missing or unreadable state is closed for opted-in guilds.
  */
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
@@ -14,7 +14,6 @@ type ControlReader = Pick<typeof prisma, "botSetting">;
 type ControlWriter = Pick<typeof prisma, "$transaction">;
 
 const keyOf = (guildId: string) => `dusk_market_purchase_control:${guildId}`;
-const lockKeyOf = (guildId: string) => `dusk-market-purchase:${guildId}`;
 
 /** Purpose: identify a closed transactional purchase gate without masking unrelated ledger failures. */
 export class DuskMarketPurchaseClosedError extends Error {
@@ -68,15 +67,23 @@ export async function isDuskMarketPurchaseOpen(
   return state === "uncontrolled" || state === "open";
 }
 
-/** Purpose: serialize a new purchase's final gate check with the operator hold through reservation commit. */
+/** Purpose: take a shared state-row lock and check mode through reservation commit. */
 export async function assertDuskMarketPurchaseOpenForReservation(
   guildId: string,
   tx: Prisma.TransactionClient,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (!isDuskMarketRuntimeControlled(guildId, env)) return;
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtextextended(${lockKeyOf(guildId)}, 0))`;
-  if (!(await isDuskMarketPurchaseOpen(guildId, tx, env))) throw new DuskMarketPurchaseClosedError();
+  try {
+    const rows = await tx.$queryRaw<Array<{ value: string }>>`
+      SELECT "value" FROM "BotSetting" WHERE "key" = ${keyOf(guildId)} FOR SHARE
+    `;
+    if (rows.length !== 1 || parse(rows[0]!.value).mode !== "open") throw new DuskMarketPurchaseClosedError();
+  } catch (error) {
+    if (error instanceof DuskMarketPurchaseClosedError) throw error;
+    dozzleLog.error(`[dusk-market-control] event=reservation_gate_read_failed guild=${guildId} error=${formatError(error)}`);
+    throw new DuskMarketPurchaseClosedError();
+  }
 }
 
 /** Purpose: persist an auditable operator decision for one pre-authorized runtime-control guild. */
@@ -99,7 +106,6 @@ export async function setDuskMarketPurchaseControl(
   };
   const value = JSON.stringify(entry);
   await db.$transaction(async (tx) => {
-    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKeyOf(guildId)}, 0))`;
     await tx.botSetting.upsert({
       where: { key: keyOf(guildId) },
       create: { key: keyOf(guildId), value },

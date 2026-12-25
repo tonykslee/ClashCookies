@@ -232,7 +232,6 @@ export class DuskEntitlementService {
           reason: `Dusk Market: ${item.name}`,
         },
         async (tx, reservation) => {
-          await assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env);
           entitlement = await tx.duskEntitlement.create({
             data: {
               guildId: input.guildId,
@@ -244,6 +243,7 @@ export class DuskEntitlementService {
             },
           });
         },
+        async (tx) => assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env),
       );
     } catch (error) {
       // A concurrent purchase may have taken the slot or the funds first.

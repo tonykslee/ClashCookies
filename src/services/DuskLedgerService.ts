@@ -694,8 +694,13 @@ export class DuskLedgerService {
    * Purpose: hold available Duskits without spending them. No debit of any kind, including an
    * administrator correction, can take the held amount until the hold is settled or released.
    * Replaying the same request returns the existing hold, whatever its current state.
+   * `beforeReservation` runs inside the transaction only when a new hold is about to be created.
    */
-  async reserve(input: DuskReserveInput, onCreate?: DuskReservationHook): Promise<DuskReservationResult> {
+  async reserve(
+    input: DuskReserveInput,
+    onCreate?: DuskReservationHook,
+    beforeReservation?: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<DuskReservationResult> {
     const common = normalizeCommonInput({ ...input, actorDiscordUserId: null, policyVersion: null });
     const amount = normalizeAmount(input.amount, false);
     const wallet = await this.ensureWallet(common.guildId, common.discordUserId);
@@ -730,6 +735,7 @@ export class DuskLedgerService {
           `Source event ${common.sourceEventType}:${common.sourceEventId} already has a reservation.`,
         );
       }
+      await beforeReservation?.(tx);
       const current = await this.readBalanceSummary(tx, wallet.walletId);
       if (current.available < amount) {
         throw new DuskInsufficientBalanceError("The wallet does not have enough available Duskits to reserve.");
