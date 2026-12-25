@@ -1,6 +1,7 @@
 import { parseVillageExport, remainingSeconds } from './import.mjs';
 import { coveredStaticWeight, planFastestToGoal, planLookahead, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
-import { items, recommendationItems } from './weight-data.mjs';
+import { itemsById } from './weight-data.mjs';
+import { artworkFor } from './asset-map.mjs';
 
 /** Look up one element in the static page. */
 const $ = (selector) => document.querySelector(selector);
@@ -85,7 +86,7 @@ function renderInventory() {
     if (section) inventoryList.append(section);
   }
   for (const entry of imported.unmodeledDefenses ?? []) {
-    inventoryList.append(inventoryRow(entry.name, `Lv ${entry.level} × ${entry.count} · weight unknown`, entry.category ?? 'defense'));
+    inventoryList.append(inventoryRow(entry.name, `Lv ${entry.level} × ${entry.count} · weight unknown`, entry.category ?? 'defense', entry.key, entry.level));
   }
   for (const category of otherCategories) {
     const section = inventorySection(category, grouped.get(category) ?? [], false);
@@ -114,19 +115,16 @@ function inventorySection(category, rows, open) {
   for (const row of rows) {
     const levelText = row.level === null ? 'level unknown' : `Lv ${row.level}`;
     const weightText = row.weight === null ? 'weight unknown' : `StrengthWeight ${numberText(row.weight)} × ${row.count} = ${numberText(row.weight * row.count)}`;
-    list.append(inventoryRow(row.name, `${levelText} × ${row.count} · ${weightText}`, category));
+    list.append(inventoryRow(row.name, `${levelText} × ${row.count} · ${weightText}`, category, itemsById[row.id]?.key, row.level));
   }
   section.append(list);
   return section;
 }
 /** Create an inventory line with a neutral category-colored mark. */
-function inventoryRow(name, details, category = 'defense') {
+function inventoryRow(name, details, category = 'defense', key = null, level = null) {
   const row = document.createElement('div');
   row.className = `inventory-row category-${category}`;
-  const icon = document.createElement('span');
-  icon.className = 'defense-mark';
-  icon.setAttribute('aria-hidden', 'true');
-  icon.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
+  const icon = artworkNode(key, level, name);
   const label = document.createElement('span');
   label.className = 'inventory-name';
   label.textContent = name;
@@ -135,6 +133,24 @@ function inventoryRow(name, details, category = 'defense') {
   value.textContent = details;
   row.append(icon, label, value);
   return row;
+}
+/** Use only an exact local Fan Kit item and level; otherwise show neutral initials. */
+function artworkNode(key, level, name) {
+  const art = artworkFor(key, level);
+  if (art) {
+    const image = document.createElement('img');
+    image.className = 'level-art';
+    image.src = art.path;
+    image.alt = '';
+    image.decoding = 'async';
+    image.setAttribute('aria-hidden', 'true');
+    return image;
+  }
+  const icon = document.createElement('span');
+  icon.className = 'defense-mark';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
+  return icon;
 }
 /** Render every active home build, including non-defense builder occupancy. */
 function renderActiveBuilds() {
@@ -147,7 +163,7 @@ function renderActiveBuilds() {
   list.replaceChildren();
   for (const build of active) {
     const detail = build.currentLevel === null ? `×${build.count} · ${activeTimerText(build)}` : `Lv ${build.currentLevel} → ${build.pendingLevel} · ×${build.count} · ${activeTimerText(build)}`;
-    list.append(inventoryRow(build.name, detail, build.category));
+    list.append(inventoryRow(build.name, detail, build.category, build.key, build.currentLevel === 0 ? build.pendingLevel : build.currentLevel));
   }
 }
 /** Hide estimates until an export and a valid measured weight are available. */
@@ -173,7 +189,12 @@ function actionCard(action, { step = null, cumulativeDelta = action.staticDelta,
   top.className = 'action-top';
   const title = document.createElement('h4');
   const actionLabel = action.kind === 'build' ? `Build ${action.name}` : action.kind === 'merge' ? `Merge ${action.name}` : action.name;
-  title.textContent = `${actionLabel} · Lv ${action.fromLevel} → ${action.toLevel}`;
+  title.className = 'action-title';
+  const icon = artworkNode(action.defense, action.toLevel, action.name);
+  icon.classList.add('action-art');
+  const titleText = document.createElement('span');
+  titleText.textContent = `${actionLabel} · Lv ${action.fromLevel} → ${action.toLevel}`;
+  title.append(icon, titleText);
   const badge = document.createElement('span');
   badge.className = `action-badge ${step ? 'planned' : 'now'}`;
   badge.textContent = step ? (step === 1 ? 'Available now' : `After step ${step - 1}`) : 'Available now';

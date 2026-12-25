@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { items, recommendationItems, source } from './weight-data.mjs';
 import { weightedInventoryRows } from './inventory-weight-data.mjs';
 import { artworkCoverage, officialLevelArt } from './asset-map.mjs';
@@ -50,12 +53,36 @@ test('non-defense inventory is limited to the supplied pinned IDs and selected l
   assert.equal(weightedInventoryRows.troops.some((row) => row.id === 4000000 && row.weights.some(([level, weight]) => level === 15 && weight === 12000)), false);
 });
 
-test('asset manifest names every defense type and current level while preserving neutral fallback', () => {
-  assert.equal(artworkCoverage.mappedLevels, 0);
+test('official Fan Kit manifest hashes exactly match the 13 exact item-level mappings', () => {
+  const manifestPath = fileURLToPath(new URL('./assets/fankit/manifest.json', import.meta.url));
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  assert.equal(artworkCoverage.mappedLevels, 13);
+  assert.equal(manifest.assets.length, 13);
+  assert.equal(artworkCoverage.missingLevels, Object.values(recommendationItems).reduce((total, item) => total + Object.keys(item.staticWeight).length, 0) - 13);
+  const seen = new Set();
+  for (const asset of manifest.assets) {
+    const key = `${asset.key}:${asset.level}`;
+    assert.equal(seen.has(key), false, `duplicate artwork map ${key}`);
+    seen.add(key);
+    const mapping = officialLevelArt[asset.key]?.[asset.level];
+    assert.ok(mapping, `missing exact artwork mapping ${key}`);
+    assert.equal(mapping.path, `/assets/fankit/${asset.filename}`);
+    assert.equal(mapping.officialAssetId, asset.official_asset_id);
+    assert.equal(mapping.sha256, asset.sha256);
+    const bytes = readFileSync(fileURLToPath(new URL(`./assets/fankit/${asset.filename}`, import.meta.url)));
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), asset.sha256, asset.filename);
+    assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF', `${asset.filename} is not a WebP RIFF file`);
+    assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WEBP', `${asset.filename} has no WebP signature`);
+  }
   assert.ok(artworkCoverage.missingLevels > 0);
+  assert.equal(officialLevelArt.xBow[12], null, 'nearby X-Bow level is not substituted');
+  assert.equal(officialLevelArt.xBow[13].officialAssetId, 150904);
+  assert.equal(officialLevelArt.xBow[14].officialAssetId, 168208);
   for (const item of Object.values(recommendationItems)) {
     assert.deepEqual(Object.keys(officialLevelArt[item.key]).map(Number).sort((a, b) => a - b), Object.keys(item.staticWeight).map(Number).sort((a, b) => a - b));
-    assert.ok(Object.values(officialLevelArt[item.key]).every((path) => path === null));
+    for (const [level, mapping] of Object.entries(officialLevelArt[item.key])) {
+      if (mapping) assert.ok(Object.hasOwn(item.staticWeight, level), `${item.name} artwork level ${level} has no selected weight row`);
+    }
   }
 });
 

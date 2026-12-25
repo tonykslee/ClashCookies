@@ -17,6 +17,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   }
   browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const pageErrors = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
   const requests = [];
   page.on('request', (request) => requests.push({ method: request.method(), url: request.url() }));
   await page.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
@@ -30,6 +32,7 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
     { data: 1000001, lvl: 19 },
     { data: 1000015, lvl: 6, cnt: 5 },
     { data: 1000107, lvl: 1, cnt: 2 },
+    { data: 1000021, lvl: 13 },
     { data: 1000009, lvl: 21 },
     { data: 1000067, lvl: 7 },
     { data: 1000010, lvl: 20, cnt: 3 },
@@ -37,7 +40,7 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
     { data: 9999999, lvl: 100 },
   ], traps: [{ data: 12000000, lvl: 14, cnt: 3 }], units: [{ data: 4000000, lvl: 14 }], spells: [{ data: 26000000, lvl: 14 }], heroes: [{ data: 28000000, lvl: 115 }], pets: [{ data: 73000000, lvl: 15 }], equipment: [{ data: 90000000, lvl: 18 }] });
   await page.locator('#village-json').fill(village);
-  assert.match(await page.locator('#import-state').innerText(), /parsed/);
+  assert.match(await page.locator('#import-state').innerText(), /parsed/, `page errors: ${pageErrors.join('; ')}`);
   assert.match(await page.locator('#town-hall-label').innerText(), /Town Hall 19/);
   assert.match(await page.locator('#import-message').innerText(), /local only/);
   assert.equal(await page.locator('#active-builds').isVisible(), true);
@@ -52,6 +55,12 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   await page.locator('#weighted-list details').filter({ hasText: 'Unmodeled' }).locator('summary').click();
   assert.match(await page.locator('#weighted-list').innerText(), /Unknown building #9999999/);
   assert.match(await page.locator('#coverage-note').innerText(), /not used in the defensive visible-weight estimate/);
+  await page.waitForFunction(() => [...document.querySelectorAll('img.level-art')].length >= 3 && [...document.querySelectorAll('img.level-art')].every((image) => image.complete && image.naturalWidth > 0));
+  const exactArt = await page.locator('img.level-art').evaluateAll((images) => images.map((image) => ({ src: new URL(image.src).pathname, alt: image.alt })));
+  assert.ok(exactArt.some((image) => image.src.endsWith('/spikyTower-1.webp')));
+  assert.ok(exactArt.some((image) => image.src.endsWith('/scattershot-7.webp')));
+  assert.ok(exactArt.some((image) => image.src.endsWith('/xBow-13.webp')));
+  assert.ok(exactArt.every((image) => image.alt === ''), 'adjacent text labels images as decorative');
   const activeTop = await page.locator('#active-builds').evaluate((node) => node.getBoundingClientRect().top);
   const dashboardTop = await page.locator('.dashboard').evaluate((node) => node.getBoundingClientRect().top);
   assert.ok(activeTop < dashboardTop);
@@ -62,6 +71,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.match(availableText, /Spiky Tower · Lv 1 → 2/);
   assert.match(availableText, /\+1,000 per copy[\s\S]*×2 · \+2,000 total static/);
   assert.match(availableText, /Builder's Hut · Lv 6 → 7/);
+  assert.ok((await page.locator('img.level-art').evaluateAll((images) => images.map((image) => new URL(image.src).pathname))).includes('/assets/fankit/firecrackerTower-1.webp'), 'merge recommendation uses exact Firecracker level-one image');
+  assert.ok((await page.locator('#available-list img.level-art').evaluateAll((images) => images.map((image) => new URL(image.src).pathname))).includes('/assets/fankit/xBow-14.webp'), 'level-13 X-Bow recommendation uses target level 14 art');
   assert.match(availableText, /\+500 per copy[\s\S]*×5 · \+2,500 total static/);
   assert.ok(availableText.indexOf('Spiky Tower') < availableText.indexOf("Builder's Hut"), 'per-copy delta ranks above group total');
   assert.equal((availableText.match(/Builder's Hut · Lv 6 → 7/g) ?? []).length, 1, 'identical copies are one grouped row');
