@@ -505,6 +505,53 @@ describe("/dusk clan transfers", () => {
     expect(ids(offers)).toEqual(["xfer-offers", "transfers", "wallet"]);
   });
 
+  it("guides an unverified account privately and distinguishes unavailable scoring from no eligible pair or no beneficial swap", async () => {
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
+    const unverified = {
+      ...panel,
+      accounts: [
+        {
+          ...panel.accounts[0],
+          optedIn: false,
+          blockers: ["ownership_unverified"],
+          residenceProven: false,
+        },
+      ],
+    };
+    vi.spyOn(transferHubService, "getPanel").mockResolvedValue(unverified as any);
+    vi.spyOn(transferHubService, "getPreview")
+      .mockResolvedValueOnce({ ...unverified, status: "no_eligible_pair", offers: [], names: {} } as any)
+      .mockResolvedValueOnce({ ...unverified, status: "reference_unavailable", offers: [], names: {} } as any)
+      .mockResolvedValueOnce({ ...unverified, status: "ok", offers: [], names: {} } as any);
+
+    const { interaction, collect } = await open();
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    const transfers = component("transfers");
+    await collect(transfers);
+    const panelText = JSON.stringify(transfers.editReply.mock.calls[0][0].embeds[0].toJSON());
+    expect(panelText).toContain("/link verify");
+    expect(panelText).toContain("#PG00");
+    expect(panelText).toContain("player tag");
+    expect(panelText).toContain("API token");
+
+    const noPair = component("xfer-offers");
+    await collect(noPair);
+    const noPairText = JSON.stringify(noPair.editReply.mock.calls[0][0].embeds[0].toJSON());
+    expect(noPairText).toContain("No eligible opted-in pair is available");
+    expect(noPairText).not.toContain("name-#YG00");
+
+    const unavailable = component("xfer-offers");
+    await collect(unavailable);
+    const unavailableText = JSON.stringify(unavailable.editReply.mock.calls[0][0].embeds[0].toJSON());
+    expect(unavailableText).toContain("Composition scoring is unavailable");
+    expect(unavailableText).not.toContain("No beneficial swap right now");
+
+    const noBeneficialSwap = component("xfer-offers");
+    await collect(noBeneficialSwap);
+    const noBeneficialSwapText = JSON.stringify(noBeneficialSwap.editReply.mock.calls[0][0].embeds[0].toJSON());
+    expect(noBeneficialSwapText).toContain("No beneficial swap right now");
+  });
+
   it("offers propose and accept controls only where swaps are open, and messages the other member", async () => {
     vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", "guild-1=#2PPP,#2QQQ");
     vi.stubEnv("DUSK_TRANSFER_ACCEPT_GUILDS", "guild-1");
