@@ -1733,6 +1733,8 @@ model Roster {
   postedAt               DateTime?
   createdByDiscordUserId String?
   updatedByDiscordUserId String?
+  /// Set only on rosters the season panel made: one per guild, season and clan.
+  seasonPublishKey       String?              @unique
   createdAt              DateTime             @default(now())
   updatedAt              DateTime             @updatedAt
   groups                 RosterGroup[]
@@ -4059,7 +4061,15 @@ model CwlSeasonDraft {
   presets                Json
   publishLeaseToken      String?
   publishLeaseExpiresAt  DateTime?
+  /// The channel the first publication used when the season settings name none.
+  publishChannelId       String?
+  /// Earlier rosters the organiser chose not to close when this season is published.
+  keepOpenRosterIds      String[]             @default([])
   indexRefs              Json?
+  indexLeaseToken        String?
+  indexLeaseExpiresAt    DateTime?
+  /// Something changed that the posted index may not show yet.
+  indexStale             Boolean              @default(false)
   createdByDiscordUserId String?
   updatedByDiscordUserId String?
   createdAt              DateTime             @default(now())
@@ -4081,6 +4091,8 @@ model CwlSeasonDraftClan {
   seedTarget      String?
   decision        String?
   overrides       Json?
+  /// The clan's own roster and signup roles. Unlike overrides, they carry to later seasons.
+  clanRoles       Json?
   rosterId        String?
   publishProgress Json?
   createdAt       DateTime       @default(now())
