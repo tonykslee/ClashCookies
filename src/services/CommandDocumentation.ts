@@ -107,12 +107,13 @@ type HelpOption = {
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
   "weight-lab-link": {
-    summary: "Privately issue a one-time Weight Lab reward-link challenge when the RD pilot gate is enabled.",
+    summary: "Privately link verified Weight Lab evidence to your Dusk identity after explicit reward consent.",
     details: [
-      "Use `/weight-lab-link` to get a short-lived one-time nonce in a private reply. Enter it only in the trusted Weight Lab reward-link flow; it identifies your Discord Dusk account but does not itself link a player or award Duskits.",
-      "The command is unavailable unless the active production runtime, Rising Dawn earning program, separate Weight Lab reward gate, private adapter secret and player-reference secret are all configured. It is disabled by default and does not change research consent.",
+      "Use `/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>` with all three values from the Weight Lab page. The command verifies current token ownership, then asks privately for separate reward-link consent. It stores only a keyed player reference and opaque receipt/evidence IDs in the bot database; research remains anonymous.",
+      "The bot retries pending staff review in bounded batches. It verifies the intake's signed weight and contribution time, then applies at most one eligible +1 Duskit through the existing weekly cap and durable earning hold. Pending, withdrawn, deleted, expired, or mismatched evidence does not grant a reward.",
+      "Leave all three options empty to create a short-lived one-time private challenge. The feature is unavailable unless the active production runtime, Rising Dawn earning program, separate Weight Lab reward gate and private adapter secrets are configured. It is disabled by default.",
     ],
-    examples: ["/weight-lab-link"],
+    examples: ["/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>", "/weight-lab-link"],
   },
   "release-notes": {
     summary: "Platform-owner-only private release draft and delivery recovery controls.",

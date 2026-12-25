@@ -12,11 +12,15 @@ CREATE INDEX "WeightLabRewardNonce_identityId_expiresAt_idx" ON "WeightLabReward
 
 CREATE TABLE "WeightLabRewardLink" (
   "receiptId" VARCHAR(128) NOT NULL,
+  "evidenceId" VARCHAR(128) NOT NULL,
   "identityId" UUID NOT NULL,
   "playerRef" CHAR(64) NOT NULL,
   "nonceHash" CHAR(64) NOT NULL,
   "consentedAt" TIMESTAMP(3) NOT NULL,
   "revokedAt" TIMESTAMP(3),
+  "lastAttemptAt" TIMESTAMP(3),
+  "claimClosedAt" TIMESTAMP(3),
+  "admittedClaim" JSONB,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "WeightLabRewardLink_pkey" PRIMARY KEY ("receiptId"),
   CONSTRAINT "WeightLabRewardLink_identityId_fkey" FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE,

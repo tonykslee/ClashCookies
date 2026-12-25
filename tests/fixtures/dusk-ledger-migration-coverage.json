@@ -177,7 +177,7 @@
     },
     {
       "path": "prisma/migrations/20261225000000_weight_lab_reward_linkage/migration.sql",
-      "sha256": "8aa8ace93764ff089443243030a3be084f81d94456c55927acfbc6102a3983e6"
+      "sha256": "ca41f2def2f2ada51935a5d551250d05fabc885711ccbb38b1f797d189322b8a"
     }
   ]
 }

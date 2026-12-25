@@ -22,6 +22,11 @@ import {
   resolveDuskMarketRoleId,
 } from "./DuskMarketService";
 import { duskMarketEligibilityProvider } from "./DuskMarketEligibilityService";
+import {
+  assertDuskMarketPurchaseOpenForReservation,
+  DuskMarketPurchaseClosedError,
+  isDuskMarketPurchaseOpen,
+} from "./DuskMarketPurchaseControl";
 
 /**
  * Role-backed Dusk Market entitlements. The price is held while the role is delivered, spent only after a
@@ -199,6 +204,9 @@ export class DuskEntitlementService {
     const open = await this.findOpen(input);
     if (open) return this.resume(open, input);
 
+    // A durable operator hold blocks only a new reservation. A reservation already recorded above may finish.
+    if (!(await isDuskMarketPurchaseOpen(input.guildId, prisma, this.options.env))) return { status: "disabled" };
+
     const eligibility = await this.eligibility.evaluate(input);
     if (eligibility.status !== "eligible") return { status: eligibility.status, reason: eligibility.reason };
 
@@ -235,11 +243,13 @@ export class DuskEntitlementService {
             },
           });
         },
+        async (tx) => assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env),
       );
     } catch (error) {
       // A concurrent purchase may have taken the slot or the funds first.
       const concurrent = await this.findOpen(input);
       if (concurrent) return this.resume(concurrent, input);
+      if (error instanceof DuskMarketPurchaseClosedError) return { status: "disabled" };
       if (error instanceof DuskInsufficientBalanceError) return { status: "insufficient" };
       throw error;
     }

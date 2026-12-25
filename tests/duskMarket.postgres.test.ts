@@ -1,4 +1,6 @@
 import { PrismaClient } from "@prisma/client";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { DiscordAPIError, PermissionFlagsBits, PermissionsBitField, REST } from "discord.js";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
@@ -24,6 +26,55 @@ if (databaseUrl) {
   assertDisposableDatabaseUrl(databaseUrl, BASE);
   process.env.DATABASE_URL = databaseUrl;
 }
+
+describe("Dusk Market process worker database guard", () => {
+  it("rejects a worker URL that differs from DATABASE_URL before loading the command path", () => {
+    const worker = resolve(__dirname, "helpers/duskMarketProcessWorker.cjs");
+    const result = spawnSync(
+      process.execPath,
+      ["--require", require.resolve("ts-node/register/transpile-only"), worker, "invalid-phase"],
+      {
+        cwd: resolve(__dirname, ".."),
+        env: {
+          ...process.env,
+          DATABASE_URL: "postgresql://localhost/dusk_market_test",
+          DUSK_MARKET_PG_TEST_URL: "postgresql://localhost/dusk_market_test_other",
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("DATABASE_URL must exactly match DUSK_MARKET_PG_TEST_URL");
+    expect(result.stderr).not.toContain("Unknown worker phase");
+  });
+
+  it("rejects a matching URL that is not a loopback disposable database", () => {
+    const worker = resolve(__dirname, "helpers/duskMarketProcessWorker.cjs");
+    const externalUrl = "postgresql://example.invalid/dusk_market_test";
+    const result = spawnSync(
+      process.execPath,
+      ["--require", require.resolve("ts-node/register/transpile-only"), worker, "invalid-phase"],
+      {
+        cwd: resolve(__dirname, ".."),
+        env: {
+          ...process.env,
+          DATABASE_URL: externalUrl,
+          DUSK_MARKET_PG_TEST_URL: externalUrl,
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("the host is not loopback");
+    expect(result.stderr).not.toContain("Unknown worker phase");
+  });
+});
 
 const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
 const TABLES = [
@@ -927,6 +978,53 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
       expect(await states()).toEqual(["ACTIVE"]);
       expect(await homeSummary()).toEqual(CHARGED);
     });
+
+    it("recovers a held purchase through a fresh command process after restart", async () => {
+      await fund(100, HOME);
+      const worker = resolve(__dirname, "helpers/duskMarketProcessWorker.cjs");
+      const env = {
+        ...process.env,
+        DATABASE_URL: databaseUrl!,
+        DUSK_MARKET_PG_TEST_URL: databaseUrl!,
+        GUILD_ID: HOME,
+        POLLING_MODE: "active",
+        POLLING_ENV: "prod",
+        NODE_ENV: "production",
+        DEPLOY_ENV: "",
+        APP_ENV: "",
+        ENVIRONMENT: "",
+        DUSK_WALLET_MUTATIONS_ENABLED: "true",
+        DUSK_MARKET_TEST_GUILD_IDS: HOME,
+        DUSK_MARKET_PURCHASE_GUILD_IDS: HOME,
+        DUSK_MARKET_ROLE_IDS: `${HOME}:${ROLE}`,
+      };
+      const first = spawnSync(
+        process.execPath,
+        ["--require", require.resolve("ts-node/register/transpile-only"), worker, "purchase"],
+        { cwd: resolve(__dirname, ".."), env, encoding: "utf8", timeout: 30_000 },
+      );
+      expect(first.error).toBeUndefined();
+      expect(first.status, first.stderr).toBe(0);
+      expect(first.stdout).toContain("PURCHASE_PROCESS_EXITED_PENDING");
+
+      const held = await admin.duskEntitlement.findFirstOrThrow({ where: { guildId: HOME, state: "PENDING" } });
+      expect(held.grantAttemptedAt).not.toBeNull();
+      expect(held.grantRejectedAt).toBeNull();
+      expect(await homeSummary()).toEqual(HELD);
+      expect(await spendEntries()).toBe(0);
+
+      const second = spawnSync(
+        process.execPath,
+        ["--require", require.resolve("ts-node/register/transpile-only"), worker, "reconcile"],
+        { cwd: resolve(__dirname, ".."), env: env, encoding: "utf8", timeout: 30_000 },
+      );
+      expect(second.error).toBeUndefined();
+      expect(second.status, second.stderr).toBe(0);
+      expect(second.stdout).toContain("RECOVERY_PROCESS_CONFIRMED_ROLE_AND_SETTLED");
+      expect(await admin.duskEntitlement.findUniqueOrThrow({ where: { id: held.id } })).toMatchObject({ state: "ACTIVE" });
+      expect(await homeSummary()).toEqual(CHARGED);
+      expect(await spendEntries()).toBe(1);
+    }, 65_000);
 
     it("returns the hold when Discord refuses the grant", async () => {
       await fund(100, HOME);

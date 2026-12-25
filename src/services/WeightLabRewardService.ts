@@ -12,13 +12,15 @@ import {
 } from "./DuskLedgerService";
 import { DUSK_EARNING_POLICY, duskEarningBucketPrefix, duskEarningWeekStart, findDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
 import { isTokenOwnershipProof, resolveVerifiedOwner, type VerifiedOwnerResult } from "./PlayerLinkOwnershipService";
-import { createWeightLabEvidenceAdmissionPort } from "./WeightLabEvidenceAdmissionClient";
+import { createWeightLabEvidenceAdmissionPort, verifyWeightLabEvidenceClaim } from "./WeightLabEvidenceAdmissionClient";
 import { readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
 
 const MAX_CAPTURE_AGE_MS = 24 * 60 * 60 * 1000;
 const NONCE_LIFETIME_MS = 10 * 60 * 1000;
 const SIGNATURE_MAX_AGE_MS = 5 * 60 * 1000;
+const CAPTURE_FUTURE_SKEW_MS = 5 * 60 * 1000;
 const SOURCE_EVENT_TYPE = "weight-lab-verified-reward";
+const PENDING_CLAIM_BATCH_SIZE = 10;
 
 export type WeightLabStaffAcceptedReceipt = {
   receiptId: string;
@@ -38,6 +40,7 @@ export type WeightLabStaffAcceptedReceipt = {
 
 export type WeightLabReceiptAssociation = {
   receiptId: string;
+  evidenceId: string;
   nonce: string;
   playerTag: string;
   capturedAt: string;
@@ -92,7 +95,7 @@ export function signWeightLabReceipt(
 /** Signs the exact allowlisted submission-association payload used by the private intake adapter. */
 export function signWeightLabAssociation(secret: string, signedAt: string, association: WeightLabReceiptAssociation): string {
   const canonical = JSON.stringify({
-    receiptId: association.receiptId, nonce: association.nonce, playerTag: association.playerTag,
+    receiptId: association.receiptId, evidenceId: association.evidenceId, nonce: association.nonce, playerTag: association.playerTag,
     capturedAt: association.capturedAt, submittedAt: association.submittedAt,
     researchConsent: association.researchConsent, rewardLinkConsent: association.rewardLinkConsent,
   });
@@ -156,6 +159,7 @@ export class WeightLabRewardService {
   private readonly runtimeAllowed: NonNullable<WeightLabRewardServiceOptions["runtimeAllowed"]>;
   private readonly admission?: WeightLabEvidenceAdmissionPort;
   private readonly now: () => Date;
+  private pendingClaimsRunning = false;
 
   constructor(options: WeightLabRewardServiceOptions = {}) {
     this.env = options.env ?? process.env;
@@ -201,11 +205,195 @@ export class WeightLabRewardService {
     return { nonce, expiresAt };
   }
 
+  /** Persists an explicit Discord-confirmed link; the only stored player value is its keyed reference. */
+  async confirmReceiptLink(input: {
+    discordUserId: string;
+    receiptId: string;
+    evidenceId: string;
+    playerTag: string;
+    nonce: string;
+  }): Promise<"LINKED" | "DUPLICATE" | "REFUSED" | "DISABLED"> {
+    const guildId = (this.env.DUSK_WEIGHT_LAB_REWARD_GUILD_ID ?? "").trim();
+    if (!(await this.isLinkageAvailable(guildId))) return "DISABLED";
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(input.receiptId) || !/^[A-Za-z0-9_-]{8,128}$/.test(input.evidenceId) ||
+      !/^[A-Za-z0-9_-]{32,128}$/.test(input.nonce)) return "REFUSED";
+    const secret = this.env.DUSK_WEIGHT_LAB_PLAYER_REF_SECRET ?? "";
+    if (secret.length < 32) return "DISABLED";
+    const playerTag = normalizeClashTagWithHash(input.playerTag);
+    if (!playerTag) return "REFUSED";
+    const now = this.now();
+    const nonceHash = hash(input.nonce);
+    const nonce = await prisma.weightLabRewardNonce.findUnique({ where: { nonceHash } });
+    if (!nonce || nonce.consumedAt || nonce.expiresAt <= now) return "REFUSED";
+    const owner = await this.owner({ playerTag, from: now, to: now });
+    if (owner.status !== "KNOWN" || owner.identityId !== nonce.identityId) return "REFUSED";
+    const playerRef = createHmac("sha256", secret).update(playerTag).digest("hex");
+    const current = await prisma.weightLabRewardLink.findUnique({ where: { receiptId: input.receiptId } });
+    if (current) return !current.revokedAt && current.identityId === owner.identityId &&
+      current.playerRef === playerRef && current.evidenceId === input.evidenceId ? "DUPLICATE" : "REFUSED";
+    try {
+      await prisma.$transaction(async (tx) => {
+        await this.assertCurrentOwner(tx, playerTag, owner.identityId);
+        const consumed = await tx.weightLabRewardNonce.updateMany({
+          where: { nonceHash, identityId: owner.identityId, consumedAt: null, expiresAt: { gt: now } },
+          data: { consumedAt: now },
+        });
+        if (consumed.count !== 1) throw new WeightLabRefusedError();
+        await tx.weightLabRewardLink.create({ data: {
+          receiptId: input.receiptId, evidenceId: input.evidenceId, identityId: owner.identityId,
+          playerRef, nonceHash, consentedAt: now,
+        } });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+      return "LINKED";
+    } catch (error) {
+      if (error instanceof WeightLabRefusedError || (error as { code?: string } | null)?.code === "P2002") return "REFUSED";
+      throw error;
+    }
+  }
+
+  /** Bounded default-off worker: retries linked opaque claims until staff accepts or the intake closes them. */
+  async processPendingClaims(
+    limit = PENDING_CLAIM_BATCH_SIZE,
+    onGranted?: (discordUserId: string) => Promise<void>,
+  ): Promise<{ checked: number; granted: number; pending: number; unavailable: number }> {
+    const guildId = (this.env.DUSK_WEIGHT_LAB_REWARD_GUILD_ID ?? "").trim();
+    const empty = { checked: 0, granted: 0, pending: 0, unavailable: 0 };
+    if (!this.isEnabled(guildId) || this.pendingClaimsRunning || !this.admission) return empty;
+    const control = await readDuskEarningControlStatus(guildId, this.env, this.now());
+    if (!control.enabled) return empty;
+    this.pendingClaimsRunning = true;
+    const counts = { ...empty };
+    try {
+      const links = await prisma.weightLabRewardLink.findMany({
+        where: { revokedAt: null, claimClosedAt: null, observations: { none: {} } },
+        orderBy: [{ lastAttemptAt: { sort: "asc", nulls: "first" } }, { createdAt: "asc" }],
+        take: Math.max(1, Math.min(PENDING_CLAIM_BATCH_SIZE, Math.trunc(limit))),
+      });
+      for (const link of links) {
+        counts.checked += 1;
+        try {
+          const binding = await prisma.duskIdentityBinding.findUnique({ where: { identityId: link.identityId }, select: { discordUserId: true } });
+          if (!binding) continue;
+          const candidates = await prisma.playerLink.findMany({
+            where: { discordUserId: binding.discordUserId, verificationStatus: "VERIFIED", verificationMethod: "PLAYER_API_TOKEN" },
+            select: { playerTag: true },
+          });
+          let playerTag: string | null = null;
+          const playerRefKey = this.env.DUSK_WEIGHT_LAB_PLAYER_REF_SECRET ?? "";
+          for (const candidate of candidates) {
+            const normalized = normalizeClashTagWithHash(candidate.playerTag);
+            if (!normalized) continue;
+            const candidateRef = createHmac("sha256", playerRefKey).update(normalized).digest("hex");
+            if (secureEqualHex(candidateRef, link.playerRef)) {
+              playerTag = normalized;
+              break;
+            }
+          }
+          if (!playerTag) {
+            await prisma.weightLabRewardLink.updateMany({ where: { receiptId: link.receiptId, claimClosedAt: null }, data: { claimClosedAt: this.now() } });
+            continue;
+          }
+          const owner = await this.owner({ playerTag, from: link.consentedAt, to: this.now() });
+          if (owner.status !== "KNOWN" || owner.identityId !== link.identityId) {
+            await prisma.weightLabRewardLink.updateMany({ where: { receiptId: link.receiptId, claimClosedAt: null }, data: { claimClosedAt: this.now() } });
+            continue;
+          }
+          const admissionRequest = {
+            receiptId: link.receiptId,
+            evidenceId: link.evidenceId,
+            idempotencyKey: createHash("sha256").update(`dusk-weight-lab-claim-v1\n${link.receiptId}\n${link.evidenceId}`).digest("base64url"),
+          };
+          const now = this.now();
+          await prisma.weightLabRewardLink.updateMany({ where: { receiptId: link.receiptId, claimClosedAt: null, revokedAt: null }, data: { lastAttemptAt: now } });
+          const admissionSecret = this.env.DUSK_WEIGHT_LAB_ADMISSION_SECRET ?? "";
+          let admission = link.admittedClaim
+            ? verifyWeightLabEvidenceClaim(link.admittedClaim, admissionRequest, admissionSecret) ?? "REFUSED"
+            : await this.admission.admitForReward(admissionRequest);
+          if (admission === "PENDING") {
+            counts.pending += 1;
+            continue;
+          }
+          if (admission === "UNAVAILABLE") {
+            counts.unavailable += 1;
+            continue;
+          }
+          if (admission === "REFUSED") {
+            await prisma.weightLabRewardLink.updateMany({ where: { receiptId: link.receiptId, claimClosedAt: null }, data: { claimClosedAt: this.now() } });
+            continue;
+          }
+          if (admission === "DISABLED") continue;
+          if (!link.admittedClaim) {
+            const stored = await prisma.weightLabRewardLink.updateMany({
+              where: { receiptId: link.receiptId, claimClosedAt: null, revokedAt: null, admittedClaim: { equals: Prisma.DbNull } },
+              data: { admittedClaim: admission as Prisma.InputJsonValue },
+            });
+            if (stored.count !== 1) {
+              const current = await prisma.weightLabRewardLink.findUnique({ where: { receiptId: link.receiptId }, select: { admittedClaim: true } });
+              const racedClaim = current?.admittedClaim
+                ? verifyWeightLabEvidenceClaim(current.admittedClaim, admissionRequest, admissionSecret)
+                : null;
+              if (!racedClaim || racedClaim.claimId !== admission.claimId) {
+                await prisma.weightLabRewardLink.updateMany({ where: { receiptId: link.receiptId, claimClosedAt: null }, data: { claimClosedAt: this.now() } });
+                continue;
+              }
+              admission = racedClaim;
+            }
+          }
+          const signedAt = this.now().toISOString();
+          const receipt: WeightLabStaffAcceptedReceipt = {
+            receiptId: link.receiptId,
+            evidenceId: link.evidenceId,
+            captureMethod: admission.captureMethod,
+            playerTag,
+            capturedAt: admission.captureAt,
+            submittedAt: admission.submittedAt,
+            staffAcceptedAt: admission.acceptedAt,
+            measuredWeight: admission.visibleWeight,
+            researchConsent: true,
+            rewardLinkConsent: true,
+            evidenceStatus: "STAFF_ACCEPTED",
+            correctionOfReceiptId: null,
+          };
+          const result = await this.acceptStaffAcceptedReceipt({
+            receipt,
+            signedAt,
+            signature: signWeightLabReceipt(this.env.DUSK_WEIGHT_LAB_INTERNAL_SECRET ?? "", signedAt, receipt),
+            admittedClaim: admission,
+          });
+          if (result.outcome === "GRANTED") {
+            counts.granted += 1;
+            if (onGranted) await onGranted(binding.discordUserId).catch(() => undefined);
+          }
+          if (result.outcome === "GRANTED" || result.outcome === "DUPLICATE" || result.outcome === "NOT_REWARDED") {
+            // The append-only observation now carries the unique intake claim ID; the
+            // richer private attestation is no longer needed for crash recovery.
+            await prisma.weightLabRewardLink.updateMany({
+              where: { receiptId: link.receiptId, admittedClaim: { not: Prisma.DbNull } },
+              data: { admittedClaim: Prisma.DbNull },
+            });
+          }
+          if (result.outcome === "REFUSED" || result.outcome === "DISABLED") {
+            await prisma.weightLabRewardLink.updateMany({
+              where: { receiptId: link.receiptId, claimClosedAt: null },
+              data: { claimClosedAt: this.now(), admittedClaim: Prisma.DbNull },
+            });
+          }
+        } catch {
+          counts.unavailable += 1;
+        }
+      }
+      return counts;
+    } finally {
+      this.pendingClaimsRunning = false;
+    }
+  }
+
   /** Verifies an authenticated staff-accepted receipt and atomically applies the eligible ledger reward. */
   async acceptStaffAcceptedReceipt(input: {
     receipt: WeightLabStaffAcceptedReceipt;
     signedAt: string;
     signature: string;
+    admittedClaim?: unknown;
   }): Promise<WeightLabRewardResult> {
     const guildId = (this.env.DUSK_WEIGHT_LAB_REWARD_GUILD_ID ?? "").trim();
     if (!this.isEnabled(guildId)) return { outcome: "DISABLED" };
@@ -225,7 +413,7 @@ export class WeightLabRewardService {
     if (
       !Number.isSafeInteger(receipt.measuredWeight) || receipt.measuredWeight <= 0 ||
       !capturedAt || !submittedAt || !staffAcceptedAt ||
-      capturedAt > submittedAt || submittedAt > staffAcceptedAt || staffAcceptedAt > now ||
+      capturedAt.getTime() > submittedAt.getTime() + CAPTURE_FUTURE_SKEW_MS || submittedAt > staffAcceptedAt || staffAcceptedAt > now ||
       submittedAt.getTime() - capturedAt.getTime() > MAX_CAPTURE_AGE_MS
     ) return { outcome: "REFUSED" };
 
@@ -233,8 +421,8 @@ export class WeightLabRewardService {
       where: { receiptId: receipt.receiptId }, select: { measuredWeight: true, capturedAt: true, playerRef: true, ledgerEntryId: true },
     });
     if (existing) {
-      const link = await prisma.weightLabRewardLink.findUnique({ where: { receiptId: receipt.receiptId }, select: { revokedAt: true } });
-      if (link?.revokedAt) return { outcome: "REFUSED" };
+      const link = await prisma.weightLabRewardLink.findUnique({ where: { receiptId: receipt.receiptId }, select: { revokedAt: true, evidenceId: true } });
+      if (!link || link.revokedAt || link.evidenceId !== receipt.evidenceId) return { outcome: "REFUSED" };
       return existing.playerRef === playerRef &&
         existing.measuredWeight === receipt.measuredWeight && existing.capturedAt.getTime() === capturedAt.getTime()
       ? { outcome: "DUPLICATE", ...(existing.ledgerEntryId ? { ledgerEntryId: existing.ledgerEntryId } : {}) }
@@ -246,7 +434,7 @@ export class WeightLabRewardService {
     const existingLink = await prisma.weightLabRewardLink.findUnique({ where: { receiptId: receipt.receiptId } });
     let nonceHash: string | null = null;
     if (existingLink) {
-      if (existingLink.revokedAt || existingLink.identityId !== owner.identityId || existingLink.playerRef !== playerRef) return { outcome: "REFUSED" };
+      if (existingLink.revokedAt || existingLink.identityId !== owner.identityId || existingLink.playerRef !== playerRef || existingLink.evidenceId !== receipt.evidenceId) return { outcome: "REFUSED" };
     } else {
       if (!receipt.nonce) return { outcome: "REFUSED" };
       nonceHash = hash(receipt.nonce);
@@ -277,11 +465,14 @@ export class WeightLabRewardService {
     const admissionIdempotencyKey = createHash("sha256")
       .update(`dusk-weight-lab-claim-v1\n${receipt.receiptId}\n${receipt.evidenceId}`)
       .digest("base64url");
-    const admission = await this.admission.admitForReward({
+    const admissionRequest = {
       receiptId: receipt.receiptId,
       evidenceId: receipt.evidenceId,
       idempotencyKey: admissionIdempotencyKey,
-    });
+    };
+    const admission = input.admittedClaim === undefined
+      ? await this.admission.admitForReward(admissionRequest)
+      : verifyWeightLabEvidenceClaim(input.admittedClaim, admissionRequest, this.env.DUSK_WEIGHT_LAB_ADMISSION_SECRET ?? "") ?? "REFUSED";
     if (admission === "REFUSED") return { outcome: "REFUSED" };
     if (admission === "DISABLED") return { outcome: "DISABLED" };
     if (admission === "PENDING") return { outcome: "PENDING" };
@@ -368,20 +559,21 @@ export class WeightLabRewardService {
     const now = this.now();
     const association = input.association;
     const signedAt = parseIsoInstant(input.signedAt);
-    if (!hasExactKeys(association, ["receiptId", "nonce", "playerTag", "capturedAt", "submittedAt", "researchConsent", "rewardLinkConsent"]) ||
-      typeof association.receiptId !== "string" || typeof association.nonce !== "string" || typeof association.playerTag !== "string" ||
+    if (!hasExactKeys(association, ["receiptId", "evidenceId", "nonce", "playerTag", "capturedAt", "submittedAt", "researchConsent", "rewardLinkConsent"]) ||
+      typeof association.receiptId !== "string" || typeof association.evidenceId !== "string" || typeof association.nonce !== "string" || typeof association.playerTag !== "string" ||
       typeof association.capturedAt !== "string" || typeof association.submittedAt !== "string" ||
       secret.length < 32 || playerRefKey.length < 32 || !signedAt ||
       Math.abs(now.getTime() - signedAt.getTime()) > SIGNATURE_MAX_AGE_MS ||
       !secureEqualHex(input.signature, signWeightLabAssociation(secret, input.signedAt, association)) ||
       !/^[a-zA-Z0-9_-]{8,128}$/.test(association.receiptId) ||
+      !/^[a-zA-Z0-9_-]{8,128}$/.test(association.evidenceId) ||
       association.researchConsent !== true || association.rewardLinkConsent !== true) return "REFUSED";
 
     const playerTag = normalizeClashTagWithHash(association.playerTag);
     const capturedAt = parseIsoInstant(association.capturedAt);
     const submittedAt = parseIsoInstant(association.submittedAt);
     if (!playerTag || !capturedAt || !submittedAt ||
-      capturedAt > submittedAt || submittedAt > signedAt || signedAt > now || submittedAt.getTime() - capturedAt.getTime() > MAX_CAPTURE_AGE_MS) return "REFUSED";
+      capturedAt.getTime() > submittedAt.getTime() + CAPTURE_FUTURE_SKEW_MS || submittedAt > signedAt || signedAt > now || submittedAt.getTime() - capturedAt.getTime() > MAX_CAPTURE_AGE_MS) return "REFUSED";
     const nonceHash = hash(association.nonce);
     const owner = await this.owner({ playerTag, from: capturedAt, to: now });
     if (owner.status !== "KNOWN") return "REFUSED";
@@ -398,7 +590,7 @@ export class WeightLabRewardService {
         });
         if (consumed.count !== 1) throw new WeightLabRefusedError();
         await tx.weightLabRewardLink.create({
-          data: { receiptId: association.receiptId, identityId: owner.identityId, playerRef, nonceHash, consentedAt: now },
+          data: { receiptId: association.receiptId, evidenceId: association.evidenceId, identityId: owner.identityId, playerRef, nonceHash, consentedAt: now },
         });
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
       return "ASSOCIATED";
@@ -487,7 +679,7 @@ export class WeightLabRewardService {
     });
     if (consumed.count !== 1) throw new WeightLabRefusedError();
     await tx.weightLabRewardLink.create({ data: {
-      receiptId: context.receipt.receiptId, identityId: context.ownerIdentityId, playerRef: context.playerRef,
+      receiptId: context.receipt.receiptId, evidenceId: context.receipt.evidenceId, identityId: context.ownerIdentityId, playerRef: context.playerRef,
       nonceHash: context.nonceHash, consentedAt: now,
     } });
   }

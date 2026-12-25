@@ -3076,11 +3076,15 @@ model WeightLabRewardNonce {
 /// Private receipt-to-identity association. Player tags are never stored here.
 model WeightLabRewardLink {
   receiptId String @id @db.VarChar(128)
+  evidenceId String @db.VarChar(128)
   identityId String @db.Uuid
   playerRef String @db.Char(64)
   nonceHash String @unique @db.Char(64)
   consentedAt DateTime
   revokedAt DateTime?
+  lastAttemptAt DateTime?
+  claimClosedAt DateTime?
+  admittedClaim Json?
   createdAt DateTime @default(now())
   identity DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
   observations WeightLabRewardObservation[]

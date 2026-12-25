@@ -23,6 +23,7 @@ export type DisposableDatabaseBase =
   | "dusk_earning_test"
   | "dusk_pilot_test"
   | "dusk_market_test"
+  | "dusk_market_control_test"
   | "transfer_pilot_test"
   | "transfer_swap_test"
   | "release_note_test"

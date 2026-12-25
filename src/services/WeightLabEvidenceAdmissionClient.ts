@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type {
+  WeightLabEvidenceClaim,
   WeightLabEvidenceAdmission,
   WeightLabEvidenceAdmissionPort,
   WeightLabEvidenceAdmissionResult,
@@ -124,6 +125,16 @@ function parseClaim(value: unknown, input: WeightLabEvidenceAdmission, secret: s
   const { claimAttestation, ...unsigned } = value as UnsignedEvidenceClaim & { claimAttestation: string };
   const expected = createHmac("sha256", secret).update(`attestation:${canonicalResponse(unsigned)}`).digest("hex");
   return secureEqualHex(claimAttestation, expected) ? value as WeightLabEvidenceAdmissionResult : "REFUSED";
+}
+
+/** Revalidates a previously admitted response before an already-admitted claim finishes after deletion. */
+export function verifyWeightLabEvidenceClaim(
+  value: unknown,
+  input: WeightLabEvidenceAdmission,
+  secret: string,
+): WeightLabEvidenceClaim | null {
+  const result = parseClaim(value, input, secret);
+  return result !== "REFUSED" && result !== "DISABLED" && result !== "PENDING" && result !== "UNAVAILABLE" ? result : null;
 }
 
 /** Creates a fail-closed HMAC client for the one fixed app-network route. */
