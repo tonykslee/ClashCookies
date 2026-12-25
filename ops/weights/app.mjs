@@ -1,5 +1,5 @@
 import { simulateScenario, provisionalRange, defenses, source } from './model.mjs';
-import { contributionDefenseRows, parseVillageExport } from './import.mjs';
+import { contributionDefenseRows, contributionResearchProfile, parseVillageExport } from './import.mjs';
 
 const form = document.querySelector('#scenario-form');
 const list = document.querySelector('#actions');
@@ -16,9 +16,10 @@ let importedStateActive = false;
 let pendingContributionImport = null;
 let privateDeletionReceipt = null;
 let receiptConfirmed = false;
+let pendingContributionRequest = null;
 
-const localImportEnabled = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1';
-const contributionPreviewEnabled = localImportEnabled && new URLSearchParams(location.search).get('weight-research-preview') === '1';
+const localImportEnabled = (['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1') || location.hostname === 'weights.duskhq.xyz';
+const contributionPreviewEnabled = localImportEnabled && (location.hostname === 'weights.duskhq.xyz' || new URLSearchParams(location.search).get('weight-research-preview') === '1');
 const importPanel = document.querySelector('#local-import-preview');
 if (localImportEnabled) importPanel.hidden = false;
 const contributionReviewPanel = document.querySelector('#contribution-review');
@@ -331,6 +332,7 @@ if (localImportEnabled) {
     const captured = captureText ? new Date(captureText) : new Date(NaN);
     if (!Number.isFinite(captured.getTime())) throw new Error('Enter the date and time you measured in game.');
     const defensesForResearch = contributionDefenseRows(pendingContributionImport);
+    const researchProfile = contributionResearchProfile(pendingContributionImport);
     if (defensesForResearch.length < 1 || defensesForResearch.length > 200) throw new Error('The imported defense summary is outside the supported research range. Manual entry remains available.');
     const measurement = {
       mode,
@@ -339,13 +341,14 @@ if (localImportEnabled) {
       [mode === 'warStorage' ? 'storageValue' : 'visibleWeight']: measuredValue,
     };
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       consent: document.querySelector('#research-consent').checked,
-      consentVersion: 'weight-research-v2',
+      consentVersion: 'weight-research-v3',
       townHall: pendingContributionImport.townHall,
       exportCapturedAt: pendingContributionImport.exportCapturedAt,
-      source: { schema: 'coc-native-v1', parser: 'weight-lab-native-import-v1', catalog: '71ed75d6d186171c79a9d9061dbd32fdc4635bea' },
+      source: { schema: 'coc-native-v1', parser: 'weight-lab-native-import-v2', catalog: '71ed75d6d186171c79a9d9061dbd32fdc4635bea' },
       defenses: defensesForResearch,
+      researchProfile,
       measurement,
     };
   };
@@ -381,6 +384,9 @@ if (localImportEnabled) {
         receiptConfirmed = false;
         document.querySelector('#research-consent').checked = false;
         document.querySelector('#download-delete-receipt').hidden = true;
+        document.querySelector('#research-evidence').hidden = true;
+        document.querySelector('#research-evidence-file').value = '';
+        document.querySelector('#submit-evidence').disabled = true;
         refreshContributionPreview();
         setImportStatus('success', `${imported.summary} Review the exact sanitized fields below. Imported values stay unapplied until the service returns a durable receipt.`);
         document.querySelector('#contribution-status').textContent = 'Enter a fresh measured weight, date, and valid capture context before consent.';
@@ -419,6 +425,9 @@ if (localImportEnabled) {
     receiptConfirmed = false;
     document.querySelector('#research-consent').checked = false;
     document.querySelector('#download-delete-receipt').hidden = true;
+    document.querySelector('#research-evidence').hidden = true;
+    document.querySelector('#research-evidence-file').value = '';
+    document.querySelector('#submit-evidence').disabled = true;
     document.querySelector('#contribution-status').textContent = '';
     document.querySelector('#contribution-status').className = 'message';
     refreshContributionPreview();
@@ -447,13 +456,17 @@ if (localImportEnabled) {
         const payload = contributionPayload();
         if (!payload.consent) throw new Error('Research consent is required. No imported values were applied.');
         status.textContent = 'Sending only the reviewed sanitized summary to this site…';
+        const requestBody = JSON.stringify(payload);
+        if (!pendingContributionRequest || pendingContributionRequest.body !== requestBody) {
+          pendingContributionRequest = { body: requestBody, idempotencyKey: crypto.randomUUID() };
+        }
         const response = await fetch('/api/research/v1/contributions', {
           method: 'POST',
           mode: 'same-origin',
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID(), ...(contributionPreviewEnabled ? { 'X-Weight-Lab-Preview': 'local-only' } : {}) },
-          body: JSON.stringify(payload),
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingContributionRequest.idempotencyKey },
+          body: requestBody,
         });
         const receipt = await response.json();
         if (!response.ok || typeof receipt.receiptId !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.receiptId) || typeof receipt.deleteToken !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.deleteToken)) {
@@ -464,8 +477,10 @@ if (localImportEnabled) {
         applyImportedToScenario(pendingContributionImport);
         document.querySelector('#baseline').value = String(visibleWeight);
         privateDeletionReceipt = { receiptId: receipt.receiptId, deleteToken: receipt.deleteToken, expiresAfterDays: 365 };
+        pendingContributionRequest = null;
         receiptConfirmed = true;
         document.querySelector('#download-delete-receipt').hidden = false;
+        document.querySelector('#research-evidence').hidden = false;
         status.className = 'message success';
         status.textContent = `Receipt ${receipt.receiptId} confirmed. Imported counts and measured weight are now applied in this tab. Download the private deletion receipt if you may want to remove the stored sample later.`;
         setImportStatus('success', `${importedSummary} Server receipt confirmed; baseline set to ${visibleWeight.toLocaleString()}.`);
@@ -474,6 +489,40 @@ if (localImportEnabled) {
         status.textContent = `${error.message} Manual entry remains available.`;
       } finally {
         refreshContributionPreview();
+      }
+    });
+    const evidenceFile = document.querySelector('#research-evidence-file');
+    const evidenceButton = document.querySelector('#submit-evidence');
+    evidenceFile.addEventListener('change', () => {
+      const file = evidenceFile.files?.[0];
+      evidenceButton.disabled = !privateDeletionReceipt || !file || file.size < 1 || file.size > 5 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type);
+      document.querySelector('#evidence-status').textContent = evidenceButton.disabled && file ? 'Choose a PNG, JPEG, or WebP screenshot no larger than 5 MB.' : '';
+    });
+    evidenceButton.addEventListener('click', async () => {
+      const file = evidenceFile.files?.[0];
+      if (!privateDeletionReceipt || !file || evidenceButton.disabled) return;
+      evidenceButton.disabled = true;
+      const status = document.querySelector('#evidence-status');
+      status.className = 'message';
+      status.textContent = 'Sending the prepared image to private staff review…';
+      try {
+        const body = new FormData();
+        body.set('deleteToken', privateDeletionReceipt.deleteToken);
+        body.set('image', file, 'redacted-screenshot.png');
+        const response = await fetch(`/api/research/v1/contributions/${privateDeletionReceipt.receiptId}/evidence`, {
+          method: 'POST', mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', body,
+        });
+        const result = await response.json();
+        if (!response.ok || result.status !== 'pending-review' || typeof result.evidenceId !== 'string') {
+          throw new Error(result.error || 'Evidence was not accepted for review.');
+        }
+        status.className = 'message success';
+        status.textContent = 'Screenshot stored for private staff review. It is not verified evidence until staff accepts it.';
+        evidenceFile.value = '';
+      } catch (error) {
+        status.className = 'message error';
+        status.textContent = `${error.message} Manual entry remains available.`;
+        evidenceButton.disabled = false;
       }
     });
     document.querySelector('#download-delete-receipt').addEventListener('click', () => {
