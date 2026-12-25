@@ -39,6 +39,12 @@ export type ClanRecruitmentProfileView = {
   updatedAt: Date | null;
 };
 
+export type ClanRecruitmentProfilePlacementSummary = Readonly<{
+  clanTag: string;
+  blacklistType: BlacklistType | null;
+  acceptingRecruits: boolean | null;
+}>;
+
 export type ProfileDb = Pick<typeof prisma, "trackedClan" | "clanRecruitmentProfile">;
 
 type ProfileRow = {
@@ -98,6 +104,27 @@ export class ClanRecruitmentProfileService {
     ]);
     const byTag = new Map(rows.map((row) => [row.clanTag, row]));
     return clans.map((clan) => toView(clan, byTag.get(clan.tag)));
+  }
+
+  /** Purpose: return one guild's profiles only for clans already in a caller's placement context. */
+  async listPlacementSummariesForClans(
+    guildId: string,
+    clans: readonly { tag: string }[],
+  ): Promise<ClanRecruitmentProfilePlacementSummary[]> {
+    if (clans.length === 0) return [];
+    const rows = await this.db.clanRecruitmentProfile.findMany({
+      where: { guildId, clanTag: { in: clans.map((clan) => clan.tag) } },
+      select: { clanTag: true, blacklistType: true, acceptingRecruits: true },
+    });
+    const byTag = new Map(rows.map((row) => [row.clanTag, row]));
+    return clans.map((clan) => {
+      const row = byTag.get(clan.tag);
+      return {
+        clanTag: clan.tag,
+        blacklistType: parseBlacklistType(row?.blacklistType),
+        acceptingRecruits: row?.acceptingRecruits ?? null,
+      };
+    });
   }
 
   /**

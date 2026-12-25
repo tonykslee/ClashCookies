@@ -39,6 +39,29 @@ Recommendations unavailable
 Composition recommendations have not been enabled by an operator.
 ```
 
+### 3. Blacklist profile groups
+
+Caption: guild-configured clan types and recruiting status alongside existing placement facts. This is not a recommendation or applicant preference.
+
+```text
+Blacklist
+
+Type A
+North Keep · composition fits · 1 vacancy · accepting recruits
+
+Type B
+Sunset Bridge · composition unknown · vacancies unknown · not accepting recruits
+
+Type C
+No clans configured for this type.
+
+Type not configured
+River Gate · composition does not fit · 0 vacancies · recruiting not configured
+```
+
+This state is covered by `tests/compoPlaceShortlist.test.ts` and
+`tests/compoPlace.service.test.ts`. Clan names are synthetic. No applicant identity is available to `/compo place`.
+
 ## Behaviour notes
 
 - A verified current opening leads the staff shortlist when the entrant takes the incoming weight bucket to no more
@@ -46,3 +69,6 @@ Composition recommendations have not been enabled by an operator.
   fit is lower. Potential CWL returns do not change today's shortlist or its supporting pages.
 - An opening whose current roster, weight, or target evidence is insufficient stays under `Other openings` with the
   known reason. A full clan's replacement shortlist still requires safe filler or positive score evidence.
+- The Blacklist page reads only the invoking guild's A/B/C and accepting-recruits profile fields for clans in the
+  current placement context. Missing type and recruiting status remain explicitly unconfigured. These facts do not
+  alter the existing placement ranking or authorize a join.

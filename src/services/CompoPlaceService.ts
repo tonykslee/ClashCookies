@@ -12,6 +12,7 @@ import {
   type CompoWarDisplayBucket,
 } from "../helper/compoWarWeightBuckets";
 import { prisma } from "../prisma";
+import { clanRecruitmentProfileService } from "./ClanRecruitmentProfileService";
 import {
   loadCompoActualStateContext,
   type CompoActualStateClanContext,
@@ -200,6 +201,11 @@ export class CompoPlaceService {
 
     const description = `**${inputWeight.toLocaleString("en-US")}** · ${placement.incomingBucket ?? "Unknown weight band"}`;
     const labels = new Map(context.clans.map((clan) => [clan.clanTag, clanLabel(clan)]));
+    const blacklistProfiles = guildId && placement.reference?.status === "ELIGIBLE"
+      ? await clanRecruitmentProfileService.listPlacementSummariesForClans(guildId, placement.clans.map((clan) => ({
+        tag: clan.clanTag,
+      })))
+      : [];
     const actionable = placement.reference?.status === "ELIGIBLE" ? buildActionableCompoPlaceFields({
       clans: placement.clans,
       candidates: replacements.candidates,
@@ -225,7 +231,7 @@ export class CompoPlaceService {
       for (const mode of preferencePages) {
         const fields = buildCompoPlacePreferenceFields({
           view: mode.view, clans: placement.clans, candidates: replacements.candidates,
-          incomingBucket: placement.incomingBucket, allowNames, labels,
+          incomingBucket: placement.incomingBucket, allowNames, labels, blacklistProfiles,
         });
         const pages = buildBoundedCompoPlaceEmbeds(`${description} · ${mode.label} · 999999/999999`, fields);
         embeds.push(...pages);
