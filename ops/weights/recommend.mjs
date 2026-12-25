@@ -89,13 +89,13 @@ export function planFastestToGoal({ townHall, inventory, pendingUpgrades = {}, o
   const occupied = active.reduce((total, entry) => total + entry.count, 0);
   if (occupied > builderCount) return { status: 'unavailable', reason: `${occupied} builders are active, more than the selected ${builderCount}.` };
   const seed = seedSchedule({ townHall, inventory, pendingUpgrades, occupancy, active, builderCount });
-  if (seed.gain >= requiredStaticDelta) return { status: 'best-found', elapsedSeconds: Math.max(...seed.builderFree, 0), totalStaticDelta: seed.gain, steps: [], explored: 1 };
+  if (requiredStaticDelta === 0) return { status: 'best-found', elapsedSeconds: 0, totalStaticDelta: 0, steps: [], explored: 1 };
 
   let beam = [seed];
   let explored = 1;
   let pruned = false;
-  let best = null;
-  for (let depth = 0; depth < maxDepth && beam.length && explored < maxExpansions; depth += 1) {
+  let best = seed.gain >= requiredStaticDelta ? reachingResult(seed, requiredStaticDelta) : null;
+  for (let depth = 0; depth < maxDepth && beam.length && explored < maxExpansions && best?.elapsedSeconds !== 0; depth += 1) {
     const nextStates = [];
     for (const state of beam) {
       const options = scheduleOptions(state, townHall, state.occupancy);
@@ -104,10 +104,16 @@ export function planFastestToGoal({ townHall, inventory, pendingUpgrades = {}, o
         const candidate = scheduleAction(state, option);
         explored += 1;
         if (candidate.gain >= requiredStaticDelta) {
-          if (!best || candidate.elapsed < best.elapsed || (candidate.elapsed === best.elapsed && candidate.steps.length < best.steps.length)) best = candidate;
+          const result = reachingResult(candidate, requiredStaticDelta);
+          if (!best || result.elapsedSeconds < best.elapsedSeconds || (result.elapsedSeconds === best.elapsedSeconds && result.steps.length < best.steps.length)) best = result;
+          // A reaching state can still be improved by another action that completes before
+          // the active-build event which currently makes the state reach the goal.
+          if (result.elapsedSeconds > 0 && candidate.steps.at(-1)?.finishSeconds < result.elapsedSeconds) nextStates.push(candidate);
         } else nextStates.push(candidate);
+        if (best?.elapsedSeconds === 0) break;
         if (explored >= maxExpansions) { pruned = true; break; }
       }
+      if (best?.elapsedSeconds === 0) break;
       if (explored >= maxExpansions) break;
     }
     const unique = new Map();
@@ -120,7 +126,7 @@ export function planFastestToGoal({ townHall, inventory, pendingUpgrades = {}, o
     if (unique.size > beamWidth) pruned = true;
   }
   if (beam.length && explored < maxExpansions) pruned = true;
-  if (best) return { status: 'best-found', elapsedSeconds: best.elapsed, totalStaticDelta: best.gain, steps: best.steps, explored, search: 'bounded beam; best found, not proven optimal' };
+  if (best) return { ...best, explored, search: 'bounded beam; best found, not proven optimal' };
   return { status: pruned ? 'bounded-unresolved' : 'unreachable', reason: pruned ? 'The bounded search did not find a reaching schedule; this is not proof of impossibility.' : 'No sequence from verified legal actions reaches the requested gain.', explored };
 }
 
@@ -165,13 +171,17 @@ function seedSchedule({ townHall, inventory, pendingUpgrades, occupancy, active,
   let nextId = 0;
   const tokens = [];
   let initialGain = 0;
+  const gainEvents = [];
   const scheduleOccupancy = structuredClone(occupancy);
   const activeByItemLevel = new Map();
   for (const entry of active) {
     if (entry.key && recommendationItems[entry.key] && entry.currentLevel === 0 && Number.isSafeInteger(entry.pendingLevel)) {
       const spec = recommendationItems[entry.key];
-      for (let copy = 0; copy < entry.count; copy += 1) tokens.push({ id: nextId++, key: entry.key, level: entry.pendingLevel, readyAt: entry.remaining });
-      initialGain += entry.count * (spec.staticWeight[entry.pendingLevel] ?? 0);
+      for (let copy = 0; copy < entry.count; copy += 1) {
+        tokens.push({ id: nextId++, key: entry.key, level: entry.pendingLevel, readyAt: entry.remaining });
+        const gain = spec.staticWeight[entry.pendingLevel] ?? 0;
+        if (gain > 0) { initialGain += gain; gainEvents.push({ at: entry.remaining, gain }); }
+      }
       scheduleOccupancy[entry.key] = Math.max(0, (scheduleOccupancy[entry.key] ?? 0) - entry.count);
       continue;
     }
@@ -191,7 +201,10 @@ function seedSchedule({ townHall, inventory, pendingUpgrades, occupancy, active,
         for (let copy = 0; copy < entry.count && remainingPending > 0; copy += 1, remainingPending -= 1) {
           const elapsed = entry.remaining;
           tokens.push({ id: nextId++, key: spec.key, level: entry.pendingLevel, readyAt: elapsed });
-          if (spec.staticWeight[entry.pendingLevel] !== undefined && spec.staticWeight[level] !== undefined) initialGain += spec.staticWeight[entry.pendingLevel] - spec.staticWeight[level];
+          if (spec.staticWeight[entry.pendingLevel] !== undefined && spec.staticWeight[level] !== undefined) {
+            const gain = spec.staticWeight[entry.pendingLevel] - spec.staticWeight[level];
+            if (gain > 0) { initialGain += gain; gainEvents.push({ at: elapsed, gain }); }
+          }
         }
       }
       for (let copy = 0; copy < rawCount - (pendingUpgrades[spec.key]?.[rawLevel] ?? 0); copy += 1) tokens.push({ id: nextId++, key: spec.key, level, readyAt: 0 });
@@ -199,7 +212,7 @@ function seedSchedule({ townHall, inventory, pendingUpgrades, occupancy, active,
   }
   const builderFree = active.flatMap((entry) => Array.from({ length: entry.count }, () => entry.remaining)).sort((a, b) => a - b);
   while (builderFree.length < builderCount) builderFree.push(0);
-  return { tokens, builderFree, gain: initialGain, elapsed: Math.max(...builderFree, 0), steps: [], nextId, occupancy: scheduleOccupancy, initialInventory: structuredClone(inventory), townHall };
+  return { tokens, builderFree, gain: initialGain, gainEvents, elapsed: Math.max(...builderFree, 0), steps: [], nextId, occupancy: scheduleOccupancy, initialInventory: structuredClone(inventory), townHall };
 }
 /** Create one representative candidate for every distinct legal transition from a state. */
 function scheduleOptions(state, townHall, originalOccupancy) {
@@ -237,7 +250,7 @@ function scheduleOptions(state, townHall, originalOccupancy) {
 function actionPriority(action) { return action.durationSeconds === 0 ? 0 : action.durationSeconds / action.perCopyDelta; }
 /** Assign one action to the earliest legal builder and move only its own copy. */
 function scheduleAction(state, option) {
-  const candidate = { ...state, tokens: state.tokens.map((token) => ({ ...token })), builderFree: [...state.builderFree], steps: [...state.steps] };
+  const candidate = { ...state, tokens: state.tokens.map((token) => ({ ...token })), builderFree: [...state.builderFree], gainEvents: [...state.gainEvents], steps: [...state.steps] };
   let token = candidate.tokens.find((entry) => entry.id === option.tokenId);
   let other = option.otherId === undefined ? null : candidate.tokens.find((entry) => entry.id === option.otherId);
   const readyAt = Math.max(option.readyAt, token?.readyAt ?? 0, other?.readyAt ?? 0);
@@ -251,6 +264,7 @@ function scheduleAction(state, option) {
   const step = { kind: option.kind, defense: option.key, name: spec.name, category: spec.category, fromLevel: option.fromLevel, toLevel: option.toLevel, perCopyDelta: option.perCopyDelta, staticDelta: option.perCopyDelta, durationSeconds: option.durationSeconds, startSeconds, finishSeconds, builder: lane + 1, tokenId: option.tokenId };
   candidate.steps.push(step);
   candidate.gain += option.perCopyDelta;
+  candidate.gainEvents.push({ at: finishSeconds, gain: option.perCopyDelta });
   candidate.elapsed = Math.max(...candidate.builderFree, finishSeconds, 0);
   if (option.kind === 'merge') {
     candidate.tokens = candidate.tokens.filter((entry) => entry.id !== option.tokenId && entry.id !== option.otherId);
@@ -262,7 +276,8 @@ function scheduleAction(state, option) {
 /** Avoid duplicate beam states that differ only by indistinguishable copy order. */
 function scheduleFingerprint(state) {
   const tokens = state.tokens.map(({ key, level, readyAt }) => `${key}:${level}:${readyAt}`).sort().join('|');
-  return `${tokens}#${[...state.builderFree].sort((a, b) => a - b).join(',')}#${state.gain}`;
+  const events = state.gainEvents.map(({ at, gain }) => `${at}:${gain}`).sort().join(',');
+  return `${tokens}#${[...state.builderFree].sort((a, b) => a - b).join(',')}#${events}`;
 }
 /** Rank beam states by elapsed time plus a deliberately optimistic residual bound. */
 function scheduleScore(state, required, builders) {
@@ -274,7 +289,21 @@ function scheduleScore(state, required, builders) {
     const seconds = durationTo(spec, next);
     return delta > 0 && seconds > 0 ? delta / seconds : 0;
   })), 0);
-  return state.elapsed + (efficiency ? remaining / (efficiency * Math.max(1, builders)) : remaining * 1_000_000);
+  const earliestLane = Math.min(...state.builderFree);
+  return earliestLane + (efficiency ? remaining / (efficiency * Math.max(1, builders)) : remaining * 1_000_000);
+}
+/** Return the earliest known completion time at which cumulative projected gain reaches the goal. */
+function thresholdTime(events, required) {
+  let gained = 0;
+  for (const event of [...events].sort((a, b) => a.at - b.at || b.gain - a.gain)) {
+    gained += event.gain;
+    if (gained >= required) return event.at;
+  }
+  return Infinity;
+}
+/** Convert a reached candidate to the first event that actually clears the requested threshold. */
+function reachingResult(state, required) {
+  return { status: 'best-found', elapsedSeconds: thresholdTime(state.gainEvents, required), totalStaticDelta: state.gain, steps: state.steps, explored: 1 };
 }
 /** Rebase seconds remaining at import time to the current scheduling instant. */
 function remainingFor(build, exportCapturedAt, now) {

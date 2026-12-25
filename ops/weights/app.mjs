@@ -41,7 +41,7 @@ function estimateText(measured, staticDelta) {
 }
 /** Format verified elapsed seconds as a readable duration. */
 function durationText(seconds) {
-  if (seconds === 0) return 'Instant · no builder time';
+  if (seconds === 0) return 'Instant · builder slot required';
   let remaining = Math.max(0, Math.floor(seconds));
   const parts = [];
   for (const [label, size] of [['d', 86400], ['h', 3600], ['m', 60]]) {

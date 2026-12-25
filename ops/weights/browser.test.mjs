@@ -60,6 +60,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.ok(exactArt.some((image) => image.src.endsWith('/spikyTower-1.webp')));
   assert.ok(exactArt.some((image) => image.src.endsWith('/scattershot-7.webp')));
   assert.ok(exactArt.some((image) => image.src.endsWith('/xBow-13.webp')));
+  const artDimensions = await page.locator('img.level-art').evaluateAll((images) => images.map((image) => ({ path: new URL(image.src).pathname, width: image.getBoundingClientRect().width, height: image.getBoundingClientRect().height })));
+  assert.ok(artDimensions.some((image) => image.path.endsWith('/xBow-13.webp') && image.width >= 40 && image.height >= 40), 'official current-level art is readable in the inventory');
   assert.ok(exactArt.every((image) => image.alt === ''), 'adjacent text labels images as decorative');
   const activeTop = await page.locator('#active-builds').evaluate((node) => node.getBoundingClientRect().top);
   const dashboardTop = await page.locator('.dashboard').evaluate((node) => node.getBoundingClientRect().top);
@@ -88,6 +90,9 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   const builderResults = await page.locator('#builder-results').innerText();
   assert.match(builderResults, /1 builder[\s\S]*2 builders[\s\S]*5 builders/);
   assert.match(builderResults, /14d 11h/, 'existing export timer anchors schedule estimates');
+  const perBuilderResults = await page.locator('.builder-result').allInnerTexts();
+  assert.match(perBuilderResults[0], /1 builder[\s\S]*14d 11h/, 'the only builder waits on the active multi-archer timer');
+  assert.match(perBuilderResults[1], /2 builders[\s\S]*Instant/, 'a legal zero-duration build can finish on the free builder before the unrelated active timer');
   assert.doesNotMatch(await page.locator('#available-list').innerText(), /Build (?:Multi-Archer Tower|Ricochet Cannon|Multi-Gear Tower|Super Wizard Tower|Eagle Artillery)/);
   assert.match(await page.locator('#recommendation-summary').innerText(), /Fastest-found schedule · optimality not proven|No best-found schedule within this search bound/);
   if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {

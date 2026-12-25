@@ -132,6 +132,55 @@ test('fastest goal schedule uses concurrent builders, dependencies, active timer
   assert.equal(activeConstruction.totalStaticDelta, 24000, 'ongoing level-one construction is credited only after its known timer');
 });
 
+test('fastest goal uses the first completion event that reaches the threshold, not unrelated builder timers', () => {
+  const occupancy = noUnusedPlacementSlots(19);
+  occupancy.wall = 1;
+  const inventoryWithActive = inventory({ wall: { 1: 1, 2: 0 }, multiArcherTower: { 4: 1, 5: 0 } });
+  const activeBuilds = [{ key: 'multiArcherTower', currentLevel: 4, pendingLevel: 5, timerValue: 1_253_151, count: 1, extra: false }];
+  const exportCapturedAt = '2026-12-24T18:00:00.000Z';
+  const now = Date.parse(exportCapturedAt);
+  const pendingUpgrades = { multiArcherTower: { 4: 1 } };
+  const oneBuilder = planFastestToGoal({ townHall: 19, inventory: inventoryWithActive, pendingUpgrades, occupancy, activeBuilds, exportCapturedAt, now, builderCount: 1, requiredStaticDelta: 1 });
+  const twoBuilders = planFastestToGoal({ townHall: 19, inventory: inventoryWithActive, pendingUpgrades, occupancy, activeBuilds, exportCapturedAt, now, builderCount: 2, requiredStaticDelta: 1 });
+  assert.equal(oneBuilder.elapsedSeconds, 1_253_151, 'the wall waits for the sole occupied builder');
+  assert.equal(twoBuilders.elapsedSeconds, 0, 'a free lane can complete the zero-time wall immediately');
+  assert.equal(twoBuilders.steps[0].defense, 'wall');
+});
+
+test('active-only goal uses the earliest sufficient subset and does not double-count pending gains', () => {
+  const inventoryWithActive = inventory({ multiArcherTower: { 4: 1, 5: 0 }, spikyTower: { 1: 1, 2: 0 } });
+  const activeBuilds = [
+    { key: 'multiArcherTower', currentLevel: 4, pendingLevel: 5, timerValue: 500, count: 1, extra: false },
+    { key: 'spikyTower', currentLevel: 1, pendingLevel: 2, timerValue: 900, count: 1, extra: false },
+    { name: 'Unknown unrelated build', timerValue: 50_000, count: 1, extra: false },
+  ];
+  const result = planFastestToGoal({
+    townHall: 19, inventory: inventoryWithActive, pendingUpgrades: { multiArcherTower: { 4: 1 }, spikyTower: { 1: 1 } }, occupancy: noUnusedPlacementSlots(19), activeBuilds,
+    exportCapturedAt: '2026-12-24T18:00:00.000Z', now: Date.parse('2026-12-24T18:00:00.000Z'),
+    builderCount: 3, requiredStaticDelta: 100,
+  });
+  assert.equal(result.status, 'best-found');
+  assert.equal(result.elapsedSeconds, 500, 'the first active completion already exceeds the threshold');
+  assert.equal(result.totalStaticDelta, 2_500, 'each active upgrade gain is counted once');
+  assert.deepEqual(result.steps, []);
+});
+
+test('active-only result remains a candidate while two faster concurrent upgrades are explored', () => {
+  const inventoryWithActive = inventory({ multiArcherTower: { 4: 1, 5: 0 }, xBow: { 13: 2, 14: 0 } });
+  const result = planFastestToGoal({
+    townHall: 19, inventory: inventoryWithActive, pendingUpgrades: { multiArcherTower: { 4: 1 } },
+    occupancy: noUnusedPlacementSlots(19), activeBuilds: [{ key: 'multiArcherTower', currentLevel: 4, pendingLevel: 5, timerValue: 1_728_000, count: 1, extra: false }],
+    exportCapturedAt: '2026-12-24T18:00:00.000Z', now: Date.parse('2026-12-24T18:00:00.000Z'),
+    builderCount: 3, requiredStaticDelta: 1_500,
+  });
+  assert.equal(result.status, 'best-found');
+  assert.equal(result.elapsedSeconds, 1_209_600, 'two X-Bow upgrades clear the goal at 14 days, before the active 20-day completion');
+  assert.deepEqual(result.steps.map(({ defense, fromLevel, toLevel }) => ({ defense, fromLevel, toLevel })), [
+    { defense: 'xBow', fromLevel: 13, toLevel: 14 },
+    { defense: 'xBow', fromLevel: 13, toLevel: 14 },
+  ]);
+});
+
 test('a planned Firecracker merge consumes inputs and does not reopen their placements', () => {
   const occupancy = noUnusedPlacementSlots(19);
   occupancy.archerTower = 0;
