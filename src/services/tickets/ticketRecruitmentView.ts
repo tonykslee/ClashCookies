@@ -131,16 +131,14 @@ export function buildApplicantChecklist(input: {
   const total = input.accounts.length;
   const submittedWeights = input.accounts.filter((account) => ["PENDING", "COMMITTING", "APPROVED"].includes(account.weightStatus)).length;
   const submittedBases = input.accounts.filter((account) => ["PENDING", "COMMITTING", "APPROVED"].includes(account.baseStatus)).length;
-  const evidenceState = (status: string): string => {
-    if (status === "APPROVED") return "☑ submitted — approved";
-    if (status === "PENDING") return "☑ submitted — pending review";
-    if (status === "COMMITTING") return "☑ submitted — approval in progress";
-    if (status === "REJECTED") return "☐ correction needed";
-    return "☐ not submitted";
+  const reviewState = (component: "Weight" | "Base", status: string): string => {
+    if (status === "APPROVED") return `☑ ${component} approved`;
+    if (status === "PENDING") return `☐ ${component} approved · Pending review`;
+    if (status === "COMMITTING") return `☐ ${component} approved · Approval in progress`;
+    if (status === "REJECTED") return `☐ ${component} approved · Correction needed`;
+    if (status === "NONE") return `☐ ${component} approved · Not submitted`;
+    return `☐ ${component} approved · Status unavailable`;
   };
-  const accountLines = input.accounts.map((account) =>
-    `\`${account.playerTag}\` · Weight: ${evidenceState(account.weightStatus)} · Base screenshot: ${evidenceState(account.baseStatus)}`,
-  );
   const missingEvidence = input.accounts.flatMap((account) => [
     ...(account.weightStatus === "NONE" || account.weightStatus === "REJECTED"
       ? [{ tag: account.playerTag, item: "Weight", correction: account.weightStatus === "REJECTED" }]
@@ -149,18 +147,18 @@ export function buildApplicantChecklist(input: {
       ? [{ tag: account.playerTag, item: "Base screenshot", correction: account.baseStatus === "REJECTED" }]
       : []),
   ]);
+  const nextEvidence = missingEvidence.find((item) => item.correction) ?? missingEvidence[0];
   const preference = input.recruitment.preferredType;
   const selectedPreference = parseBlacklistType(preference) ?? (preference === "NONE" ? "No preference" : null);
-  const next = input.recruitment.readyAt
-    ? "Staff are reviewing your application. You can still update it with the controls above."
-    : [
-        ...(total === 0 ? ["Select linked accounts with Accounts, or link one with Link Account."] : []),
-        ...(missingEvidence.length > 0
-          ? [`${missingEvidence[0]!.correction ? "Correct" : "Submit"} ${missingEvidence[0]!.item} for \`${missingEvidence[0]!.tag}\` with Add Weight.`]
-          : []),
-        ...(total > 0 && missingEvidence.length === 0 && !selectedPreference ? ["Choose a BL type or No preference in Preferences."] : []),
-        ...(total > 0 && missingEvidence.length === 0 && selectedPreference ? ["Press Done to send your application to staff."] : []),
-      ].join(" ");
+  const nextAction = total === 0
+    ? "Select linked accounts with Accounts, or link one with Link Account."
+    : nextEvidence
+      ? `${nextEvidence.correction ? "Correct" : "Submit"} ${nextEvidence.item} for \`${nextEvidence.tag}\` with Add Weight.`
+      : !selectedPreference
+        ? "Choose a BL type or No preference in Preferences."
+        : input.recruitment.readyAt
+          ? "Staff are reviewing your application. You can still update it with the controls below."
+          : "Press Done to send your application to staff.";
   const welcomeNames = [...new Set(input.welcomes.map((welcome) => welcome.abbreviation.trim()).filter(Boolean))].sort();
   const allWelcomeNames = welcomeNames.join(", ");
   const welcomeText = allWelcomeNames.length <= 160
@@ -180,28 +178,32 @@ export function buildApplicantChecklist(input: {
     ? `☑ BL preference: ${selectedPreference}`
     : "☐ BL preference: choose one";
   const familyLine = input.recruitment.familyFriendlyRequired === true
-    ? "☑ Family-friendly (optional): required"
+    ? ["Family-friendly preference (optional): Required"]
     : input.recruitment.familyFriendlyRequired === false
-      ? "☑ Family-friendly (optional): no preference"
-      : "☐ Family-friendly (optional): not chosen";
-  const nextAction = next || "Choose a BL type or No preference in Preferences.";
+      ? ["Family-friendly preference (optional): No preference"]
+      : [];
   const lines = [
     "**Next step**",
     nextAction,
     "",
-    "**Checklist**",
+    "**Your checklist**",
     total > 0 ? `☑ Accounts selected (${total})` : "☐ Accounts selected (0)",
-    total > 0
-      ? `${submittedWeights === total ? "☑" : "☐"} Weight submitted (${submittedWeights}/${total}) · ${submittedBases === total ? "☑" : "☐"} Base screenshots submitted (${submittedBases}/${total})`
-      : "☐ Weight submitted · ☐ Base screenshots submitted",
+    `${submittedWeights === total && total > 0 ? "☑" : "☐"} Weight submitted${total > 0 ? ` (${submittedWeights}/${total})` : ""}`,
+    `${submittedBases === total && total > 0 ? "☑" : "☐"} Base submitted${total > 0 ? ` (${submittedBases}/${total})` : ""}`,
     preferenceLine,
-    familyLine,
+    ...familyLine,
     input.recruitment.readyAt ? "☑ Done — application sent to staff" : "☐ Done — send application to staff",
     "",
-    "**Account evidence**",
-    ...accountLines,
+    "**Staff review**",
+    ...input.accounts.flatMap((account) => [
+      `\`${account.playerTag}\``,
+      reviewState("Weight", account.weightStatus),
+      reviewState("Base", account.baseStatus),
+    ]),
     "",
-    welcomeNames.length > 0 ? `**Clan welcomes**\nRecorded clan welcomes: ${welcomeText}` : "**Clan welcomes**\nNo recorded sends. Older tickets may be unknown.",
+    welcomeNames.length > 0
+      ? `**Clan welcomes**\nRecorded sends: ${welcomeText}. A welcome does not confirm a move.`
+      : "**Clan welcomes**\nNo recorded sends; older ticket history may be unknown. A welcome does not confirm a move.",
   ];
   const description = lines.join("\n");
   if (description.length > 4096) throw new Error("FWA recruitment checklist exceeds Discord's embed description limit.");
