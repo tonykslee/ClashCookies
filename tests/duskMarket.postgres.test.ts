@@ -27,6 +27,55 @@ if (databaseUrl) {
   process.env.DATABASE_URL = databaseUrl;
 }
 
+describe("Dusk Market process worker database guard", () => {
+  it("rejects a worker URL that differs from DATABASE_URL before loading the command path", () => {
+    const worker = resolve(__dirname, "helpers/duskMarketProcessWorker.cjs");
+    const result = spawnSync(
+      process.execPath,
+      ["--require", require.resolve("ts-node/register/transpile-only"), worker, "invalid-phase"],
+      {
+        cwd: resolve(__dirname, ".."),
+        env: {
+          ...process.env,
+          DATABASE_URL: "postgresql://localhost/dusk_market_test",
+          DUSK_MARKET_PG_TEST_URL: "postgresql://localhost/dusk_market_test_other",
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("DATABASE_URL must exactly match DUSK_MARKET_PG_TEST_URL");
+    expect(result.stderr).not.toContain("Unknown worker phase");
+  });
+
+  it("rejects a matching URL that is not a loopback disposable database", () => {
+    const worker = resolve(__dirname, "helpers/duskMarketProcessWorker.cjs");
+    const externalUrl = "postgresql://example.invalid/dusk_market_test";
+    const result = spawnSync(
+      process.execPath,
+      ["--require", require.resolve("ts-node/register/transpile-only"), worker, "invalid-phase"],
+      {
+        cwd: resolve(__dirname, ".."),
+        env: {
+          ...process.env,
+          DATABASE_URL: externalUrl,
+          DUSK_MARKET_PG_TEST_URL: externalUrl,
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("the host is not loopback");
+    expect(result.stderr).not.toContain("Unknown worker phase");
+  });
+});
+
 const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
 const TABLES = [
   "DuskEntitlement",

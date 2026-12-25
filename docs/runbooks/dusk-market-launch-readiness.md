@@ -14,9 +14,9 @@ separately approved live test.
 - Market purchase and wallet mutation gates default off. The preview has its
   separate `DUSK_MARKET_TEST_GUILD_IDS` gate. A preview-only test does not need
   a role mapping or wallet mutations.
-- The agreed production role identity is `1570682697649754142`, displayed as
-  `+1 [Giveaway Entry];`. Its live existence, guild association, giveaway
-  counting, permissionlessness, and bot hierarchy are not verified here.
+- The role mapping is private, owner-approved configuration. This public
+  checklist does not publish a role ID or make claims about a mapped role's
+  existence, guild association, permissions, hierarchy, or giveaway behavior.
 - The bot does not own or query giveaway-entry counting. It grants its mapped
   role and ends a Dusk entitlement only after an authorized Administrator
   confirms the role is absent and supplies a same-guild, post-purchase message
@@ -42,8 +42,12 @@ separately approved live test.
 5. Review that guild's giveaway counting and the authorized leader's manual
    win-removal process. Confirm who may use `/dusk-admin reconcile` and
    `/dusk-admin consume-win`, and what message evidence is accepted.
-6. Separately authorize each production-runtime setting change and restart
-   needed for a purchase test. The live purchase path requires an active
+6. Separately authorize each production-runtime setting change and release
+   activation needed for a purchase test. These settings are immutable within
+   a release: editing configuration and restarting the current release does
+   not apply the edits, and the restart procedure refuses changed settings.
+   A new release is required; removing settings also requires a new release.
+   The live purchase path requires an active
    production runtime and wallet mutations; a purchase necessarily spends
    100 Duskits and grants the mapped role. This task does not authorize those
    writes. Do not enable either gate until that later authorization exists.
@@ -62,9 +66,12 @@ wallet mutation, or role mutation.
    `DUSK_MARKET_TEST_GUILD_IDS`. Preserve existing values. Keep
    `DUSK_MARKET_PURCHASE_GUILD_IDS` and `DUSK_WALLET_MUTATIONS_ENABLED` unset.
    Do not add or alter a `DUSK_MARKET_ROLE_IDS` mapping for this preview-only
-   check. All sales stay closed.
-4. After the separately approved normal restart, have an approved test member
-   run `/dusk`, then open `Dusk Market`.
+   check. All sales stay closed. These edits require a new release; a restart
+   of the existing release will refuse changed settings and will not apply
+   them. Removing the temporary allowlist entries later also requires a new
+   release.
+4. After the separately approved new release is activated, have an approved
+   test member run `/dusk`, then open `Dusk Market`.
 5. Check the response is private, shows the 100-Duskit item and the member's
    guild-local balance/eligibility result, and has no `Buy` or confirmation
    control while purchasing is disabled. Do not press any purchase control.

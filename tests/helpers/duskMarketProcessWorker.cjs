@@ -1,3 +1,12 @@
+const { assertDisposableDatabaseUrl } = require("./disposableDatabase");
+
+const databaseUrl = process.env.DATABASE_URL;
+const testDatabaseUrl = process.env.DUSK_MARKET_PG_TEST_URL;
+if (!databaseUrl || !testDatabaseUrl || databaseUrl !== testDatabaseUrl) {
+  throw new Error("DATABASE_URL must exactly match DUSK_MARKET_PG_TEST_URL");
+}
+assertDisposableDatabaseUrl(testDatabaseUrl, "dusk_market_test");
+
 const { Dusk } = require("../../src/commands/Dusk");
 const { DuskAdmin } = require("../../src/commands/DuskAdmin");
 const { duskMarketEligibilityProvider } = require("../../src/services/DuskMarketEligibilityService");
@@ -118,9 +127,6 @@ async function reconcileAfterRestart() {
 }
 
 (async () => {
-  if (!process.env.DUSK_MARKET_PG_TEST_URL?.endsWith("/dusk_market_test")) {
-    throw new Error("DUSK_MARKET_PG_TEST_URL is not the named disposable market database");
-  }
   if (process.argv[2] === "purchase") await purchaseWithUncertainGrant();
   else if (process.argv[2] === "reconcile") await reconcileAfterRestart();
   else throw new Error("Unknown worker phase");
