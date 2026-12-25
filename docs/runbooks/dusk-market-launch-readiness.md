@@ -17,6 +17,11 @@ separately approved live test.
 - The agreed production role identity is `1570682697649754142`, displayed as
   `+1 [Giveaway Entry];`. Its live existence, guild association, giveaway
   counting, permissionlessness, and bot hierarchy are not verified here.
+- The bot does not own or query giveaway-entry counting. It grants its mapped
+  role and ends a Dusk entitlement only after an authorized Administrator
+  confirms the role is absent and supplies a same-guild, post-purchase message
+  that mentions the member. Actual giveaway counting and leader cleanup remain
+  external checks.
 - Clan-sponsor prices and clean-nickname sales remain unset. Custom responses
   remain parked. This checklist covers no other item.
 
@@ -84,6 +89,12 @@ PostgreSQL built from the reservation/entitlement migrations. The scenarios
 cover verified spend, atomic reservations and ledger settlement, same-request
 replay, concurrent purchase, role/guild authorization, role hierarchy and
 permission refusal, definite grant failure, uncertain grant and persisted-state
-reconciliation, and verified win consumption/rebuy. The suite does not launch a
-second bot process to prove recovery across a literal OS process restart. This
-evidence does not verify live Discord state or any member's live eligibility.
+reconciliation, and verified win consumption/rebuy. Its process-restart case
+exits a real Node process with a pending hold after an uncertain role grant,
+then starts a second process and runs `/dusk-admin reconcile` against the same
+disposable PostgreSQL database. The second process reads stable synthetic
+"role present" evidence, and the test checks one settled 100-Duskit spend and
+one ACTIVE entitlement. This does not verify live Discord state or any member's
+live eligibility. The suite also cannot establish whether the live giveaway
+counts the dedicated role or whether winner cleanup removes it; those checks
+remain owner-only before any sale.
