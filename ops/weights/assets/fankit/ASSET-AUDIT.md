@@ -41,11 +41,29 @@ The exact files cover only Firecracker Tower 1–2, Scattershot 1–7, Spiky Tow
 
 The recorded source is Supercell's official [Clash of Clans Fan Kit game-assets page](https://fankit.supercell.com/d/vkEdmkUCngKw/game-assets?asset-type97=Defences). The current [Supercell Fan Content Policy](https://supercell.com/en/fan-content-policy/) explicitly includes related Fan Kits, permits compliant non-commercial guide apps that display, identify, and discuss Supercell products, and says Supercell Assets must not be modified. The policy does not publish an open license for repackaging raw image files. These files are only justified as unchanged visual elements of the Weight Lab fan guide; this report does not claim a general-purpose redistribution license.
 
-The official page could not be independently inspected from this run: the cloud browser failed before rendering it, the environment's outbound proxy returned HTTP 403 for the Fan Kit host, and web search did not index its catalog. Therefore this audit cannot confirm additional exact level variants, higher-resolution alternatives, or exact identity for any absent art. It does not use game-client extraction or third-party image archives. The available native sizes range from 120×120 to 800×800 and include non-square art; all files remain byte-for-byte unchanged. The UI can use square `object-fit: contain` slots while retaining each source's natural aspect ratio.
+The official page was inspected from the authorized desktop through its public Buildings catalog and visible search UI. A search for `Cannon` showed the exact Home Village level entries below, with official asset IDs and listed PNG dimensions. Selecting **Download original** navigated to the Fan Kit download endpoint, where Chrome blocked the request with `ERR_BLOCKED_BY_CLIENT`. No new bytes were saved, so none of these listings are mapped or included in the checksums. The same direct download path was stopped there. This is evidence of catalog availability only; it does not verify downloaded content or establish identity for unlisted art. The audit does not use game-client extraction, third-party image archives, or external hotlinks. Existing mapped files remain byte-for-byte unchanged. The UI can use square `object-fit: contain` slots while retaining each source's natural aspect ratio.
+
+| Exact Fan Kit name | Level | Asset ID | Listed native PNG size |
+| --- | ---: | ---: | ---: |
+| `Building_HV_Cannon_level_2` | 2 | 64997 | 500×500 |
+| `Building_HV_Cannon_level_5` | 5 | 65000 | 500×500 |
+| `Building_HV_Cannon_level_6_2` | 6 | 65002 | 4096×4096 |
+| `Building_HV_Cannon_level_7` | 7 | 65004 | 500×500 |
+| `Building_HV_Cannon_level_8` | 8 | 65005 | 500×500 |
+| `Building_HV_Cannon_level_9` | 9 | 65006 | 500×500 |
+| `Building_HV_Cannon_level_11` | 11 | 65008 | 500×500 |
+| `Building_HV_Cannon_level_13` | 13 | 65010 | 500×500 |
+| `Building_HV_Cannon_level_14` | 14 | 65011 | 500×500 |
+| `Building_HV_Cannon_level_16` | 16 | 65013 | 206×180 |
+| `Building_HV_Cannon_level_17` | 17 | 65014 | 100×82 |
+| `Building_HV_Cannon_level_20` | 20 | 65017 | 100×82 |
+| `Building_HV_Cannon_level_21` | 21 | 65018 | 200×200 |
+
+Source page for these listings: https://fankit.supercell.com/d/vkEdmkUCngKw/game-assets?asset-type97=Buildings&q=Cannon. The listed dimensions vary; these rows are not checksum-backed local assets.
 
 ## Verified gaps
 
 - Among the 215 defense level rows available at TH19, 202 have no exact mapped art.
 - All 75 modeled trap rows and all 20 modeled wall rows at TH19 have no exact mapped art.
 - The recommendation item list does not model troops, but the pinned research catalog gives 100 troop IDs and 1,019 troop level rows through TH19. None has mapped art in the current exact-level map.
-- No lawful same-size replacement or other distributable source was verifiable from this run. Until the official Fan Kit catalog is available for review or Supercell documents broader terms, missing art remains missing instead of being synthesized, upscaled, or borrowed from an unlicensed set.
+- Exact official listings are available beyond the 13 local files, but no new source bytes could be retrieved through the permitted browser download action in this run. The Fan Content Policy does not publish a general open license for raw image repackaging. Missing art remains missing instead of being synthesized, upscaled, hotlinked, or borrowed from an unlicensed set.
