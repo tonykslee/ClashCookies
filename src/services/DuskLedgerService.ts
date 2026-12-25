@@ -46,6 +46,8 @@ export type DuskEarningCap = {
 
 /** Transaction-local companion work for reward sources with a second, cross-wallet cap. */
 export type DuskEarningTransactionHook = {
+  /** Shared transaction admission fence for runtime controls such as the durable earning hold. */
+  admit?: (tx: Prisma.TransactionClient) => Promise<boolean>;
   beforeApply?: (tx: Prisma.TransactionClient, wallet: { walletId: string; identityId: string }) => Promise<void>;
   afterApply?: (tx: Prisma.TransactionClient, entry: DuskLedgerEntry, wallet: { walletId: string; identityId: string }) => Promise<void>;
 };
@@ -1693,6 +1695,9 @@ export class DuskLedgerService {
     tx: DuskLedgerTransaction,
     input: PreparedLedgerInput,
   ): Promise<DuskLedgerMutationResult> {
+    if (input.earningHook?.admit && !(await input.earningHook.admit(tx))) {
+      throw new DuskLedgerValidationError("This earning is outside its active runtime admission window.");
+    }
     const existing = await tx.duskLedgerEntry.findUnique({
       where: { walletId_idempotencyKey: { walletId: input.walletId, idempotencyKey: input.idempotencyKey } },
     });

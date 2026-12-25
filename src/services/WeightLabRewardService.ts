@@ -13,6 +13,7 @@ import {
 import { DUSK_EARNING_POLICY, duskEarningBucketPrefix, duskEarningWeekStart, findDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
 import { isTokenOwnershipProof, resolveVerifiedOwner, type VerifiedOwnerResult } from "./PlayerLinkOwnershipService";
 import { createWeightLabEvidenceAdmissionPort } from "./WeightLabEvidenceAdmissionClient";
+import { readDuskEarningControlLocked } from "./DuskEarningRuntimeControl";
 
 const MAX_CAPTURE_AGE_MS = 24 * 60 * 60 * 1000;
 const NONCE_LIFETIME_MS = 10 * 60 * 1000;
@@ -303,6 +304,15 @@ export class WeightLabRewardService {
         },
         { bucketPrefix: prefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps.routine },
         {
+          admit: async (tx) => {
+            const program = findDuskEarningProgram(guildId, this.env);
+            const control = await readDuskEarningControlLocked(tx, guildId, this.env, transactionNow);
+            const effectiveStart = Math.max(
+              program?.startsAt.getTime() ?? Number.POSITIVE_INFINITY,
+              control.effectiveStartsAt ? Date.parse(control.effectiveStartsAt) : Number.NEGATIVE_INFINITY,
+            );
+            return control.enabled && Number.isFinite(effectiveStart) && capturedAt.getTime() >= effectiveStart;
+          },
           beforeApply: async (tx, wallet) => {
             if (wallet.identityId !== owner.identityId) throw new WeightLabRefusedError();
             await this.lockIdentityWeek(tx, owner.identityId, weekStart);
