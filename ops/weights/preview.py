@@ -14,6 +14,11 @@ FILES = {
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
     "/styles.css": "styles.css",
+    "/research-intake/research-catalog.json": "research-intake/research-catalog.json",
+    "/research-intake/evidence-crop.html": "research-intake/evidence-crop.html",
+    "/research-intake/evidence-crop.css": "research-intake/evidence-crop.css",
+    "/research-intake/evidence-crop.mjs": "research-intake/evidence-crop.mjs",
+    "/research-intake/evidence-crop-ui.mjs": "research-intake/evidence-crop-ui.mjs",
 }
 
 
@@ -27,7 +32,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         payload = (ROOT / filename).read_bytes()
-        content_type = "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
+        content_type = "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))

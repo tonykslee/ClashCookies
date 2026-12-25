@@ -18,8 +18,8 @@ services:
   weight-research-intake:
     profiles: [weight-research]
     build:
-      context: ../weights/research-intake
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: ops/weights/research-intake/Dockerfile
     image: dusk-weight-research-intake:reviewed-candidate
     restart: "no"
     read_only: true

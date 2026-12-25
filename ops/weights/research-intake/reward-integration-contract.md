@@ -9,6 +9,38 @@ This intake slice has no Discord identity, player-link, Dusk ledger, or reward w
 - Staff review may change evidence to `ACCEPTED` only after confirming shown visible weight/context against the active receipt. Research self-report status remains separate from screenshot review status.
 - Receipt deletion first withdraws pending/accepted evidence, removes the private image bytes, then tombstones/deletes the research row. A pending cleanup or failed unlink must prevent a successful delete response.
 
+## Exact worker adapter contract (specified, not implemented here)
+
+The reward worker must consume a narrow Dusk-owned adapter. It must not query the intake SQLite/evidence SQLite files, object directory, or bot database directly. The adapter is a required future endpoint/service boundary; this intake PR does not expose it.
+
+```ts
+type WeightLabReviewStatus =
+  | 'ACCEPTED' | 'PENDING_REVIEW' | 'REJECTED' | 'WITHDRAWN' | 'EXPIRED' | 'NOT_FOUND';
+
+type WeightLabEvidenceReview = {
+  receiptId: string;               // opaque receipt from the same-origin receipt response
+  evidenceId: string;              // opaque ID from the same-origin evidence response
+  receiptActive: boolean;
+  status: WeightLabReviewStatus;
+  visibleWeight: number | null;    // staff-confirmed normalized integer only for ACCEPTED
+  captureAt: string | null;        // sanitized contribution field, UTC ISO 8601
+  captureMethod: 'friendlyChallenge' | 'battleDayWar' | null;
+  acceptedAt: string | null;       // UTC ISO 8601, staff decision time
+  evidenceFingerprint: string | null; // server-keyed digest for exact-image replay suppression
+};
+
+interface WeightLabEvidenceReviewPort {
+  inspectForReward(input: {
+    receiptId: string;
+    evidenceId: string;
+  }): Promise<WeightLabEvidenceReview>;
+}
+```
+
+The port must authenticate the Dusk service caller, derive the receipt/evidence association from server state, and return only the typed fields above. It never accepts a Discord ID, player tag, caller-selected weight, screenshot, object path, or `deleteToken` from the reward worker. `ACCEPTED` is necessary but not sufficient: the worker compares the returned weight/capture time/context to the contribution it received, checks the 24-hour rule, and rejects all other status values or inactive receipts. `evidenceFingerprint` is service-internal anti-replay material and must never be sent to the browser or written to the anonymous research record.
+
+The contract is a read snapshot, not a transaction or reward authorization. The bot-side worker still owns nonce validation, `PlayerLinkOwnershipService.resolveVerifiedOwner`, separate reward-link consent, and the atomic global identity/week/player reward claim. If it cannot ensure that a deletion/review change between lookup and credit is handled safely, it must fail closed and request an owner-reviewed atomic claim/attestation extension before calling the Dusk ledger.
+
 ## Required bot-side boundary
 
 1. Obtain separate explicit reward-link consent. Resolve the Discord member from an authenticated one-time nonce; never trust a claimed Discord ID or player tag.

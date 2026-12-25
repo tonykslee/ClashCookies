@@ -4,14 +4,14 @@ FROM docker.io/library/python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4e
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 WORKDIR /app
-COPY requirements-evidence.txt ./requirements-evidence.txt
+COPY ops/weights/research-intake/requirements-evidence.txt ./requirements-evidence.txt
 RUN --mount=type=secret,id=proxy_ca,target=/tmp/proxy-ca,required=false \
     if [ -s /tmp/proxy-ca ]; then PIP_CERT=/tmp/proxy-ca pip install --no-cache-dir --requirement requirements-evidence.txt; \
     else pip install --no-cache-dir --requirement requirements-evidence.txt; fi \
     && mkdir -p /var/lib/weight-research /var/lib/weight-research-tombstones /var/lib/weight-research-control /var/lib/weight-research-private \
     && chown -R 10001:10001 /var/lib/weight-research /var/lib/weight-research-tombstones /var/lib/weight-research-control /var/lib/weight-research-private
-COPY app.py evidence.py lifecycle.py ./
-RUN chmod 0644 /app/app.py /app/evidence.py /app/lifecycle.py /app/requirements-evidence.txt
+COPY ops/weights/research-intake/app.py ops/weights/research-intake/evidence.py ops/weights/research-intake/lifecycle.py ops/weights/research-intake/research-catalog.json ./
+RUN chmod 0644 /app/app.py /app/evidence.py /app/lifecycle.py /app/research-catalog.json /app/requirements-evidence.txt
 USER 10001:10001
 EXPOSE 8767
 CMD ["python", "app.py"]

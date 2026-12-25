@@ -1,5 +1,5 @@
 import { simulateScenario, provisionalRange, defenses, source } from './model.mjs';
-import { contributionDefenseRows, parseVillageExport } from './import.mjs';
+import { contributionDefenseRows, contributionResearchProfile, parseVillageExport } from './import.mjs';
 
 const form = document.querySelector('#scenario-form');
 const list = document.querySelector('#actions');
@@ -16,6 +16,7 @@ let importedStateActive = false;
 let pendingContributionImport = null;
 let privateDeletionReceipt = null;
 let receiptConfirmed = false;
+let pendingContributionRequest = null;
 
 const localImportEnabled = (['localhost', '127.0.0.1', '[::1]'].includes(location.hostname) && new URLSearchParams(location.search).get('local-import-preview') === '1') || location.hostname === 'weights.duskhq.xyz';
 const contributionPreviewEnabled = localImportEnabled && (location.hostname === 'weights.duskhq.xyz' || new URLSearchParams(location.search).get('weight-research-preview') === '1');
@@ -331,6 +332,7 @@ if (localImportEnabled) {
     const captured = captureText ? new Date(captureText) : new Date(NaN);
     if (!Number.isFinite(captured.getTime())) throw new Error('Enter the date and time you measured in game.');
     const defensesForResearch = contributionDefenseRows(pendingContributionImport);
+    const researchProfile = contributionResearchProfile(pendingContributionImport);
     if (defensesForResearch.length < 1 || defensesForResearch.length > 200) throw new Error('The imported defense summary is outside the supported research range. Manual entry remains available.');
     const measurement = {
       mode,
@@ -339,13 +341,14 @@ if (localImportEnabled) {
       [mode === 'warStorage' ? 'storageValue' : 'visibleWeight']: measuredValue,
     };
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       consent: document.querySelector('#research-consent').checked,
-      consentVersion: 'weight-research-v2',
+      consentVersion: 'weight-research-v3',
       townHall: pendingContributionImport.townHall,
       exportCapturedAt: pendingContributionImport.exportCapturedAt,
-      source: { schema: 'coc-native-v1', parser: 'weight-lab-native-import-v1', catalog: '71ed75d6d186171c79a9d9061dbd32fdc4635bea' },
+      source: { schema: 'coc-native-v1', parser: 'weight-lab-native-import-v2', catalog: '71ed75d6d186171c79a9d9061dbd32fdc4635bea' },
       defenses: defensesForResearch,
+      researchProfile,
       measurement,
     };
   };
@@ -453,13 +456,17 @@ if (localImportEnabled) {
         const payload = contributionPayload();
         if (!payload.consent) throw new Error('Research consent is required. No imported values were applied.');
         status.textContent = 'Sending only the reviewed sanitized summary to this site…';
+        const requestBody = JSON.stringify(payload);
+        if (!pendingContributionRequest || pendingContributionRequest.body !== requestBody) {
+          pendingContributionRequest = { body: requestBody, idempotencyKey: crypto.randomUUID() };
+        }
         const response = await fetch('/api/research/v1/contributions', {
           method: 'POST',
           mode: 'same-origin',
           credentials: 'same-origin',
           cache: 'no-store',
-          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-          body: JSON.stringify(payload),
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': pendingContributionRequest.idempotencyKey },
+          body: requestBody,
         });
         const receipt = await response.json();
         if (!response.ok || typeof receipt.receiptId !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.receiptId) || typeof receipt.deleteToken !== 'string' || !/^[A-Za-z0-9_-]{32}$/.test(receipt.deleteToken)) {
@@ -470,6 +477,7 @@ if (localImportEnabled) {
         applyImportedToScenario(pendingContributionImport);
         document.querySelector('#baseline').value = String(visibleWeight);
         privateDeletionReceipt = { receiptId: receipt.receiptId, deleteToken: receipt.deleteToken, expiresAfterDays: 365 };
+        pendingContributionRequest = null;
         receiptConfirmed = true;
         document.querySelector('#download-delete-receipt').hidden = false;
         document.querySelector('#research-evidence').hidden = false;

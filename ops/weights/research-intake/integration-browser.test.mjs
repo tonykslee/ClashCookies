@@ -1,24 +1,51 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
-test('real same-origin intake receipt gates browser autofill and deletion removes the active sample', async (t) => {
+test('real same-origin intake survives a lost receipt response, reviews private evidence, and deletes both stores', async (t) => {
   const origin = process.env.WEIGHT_LAB_INTEGRATION_URL;
   assert.ok(origin, 'integration-test.sh must provide the disposable Caddy origin');
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, ignoreHTTPSErrors: true });
   const origins = new Set();
+  const idempotencyKeys = [];
   let requestPayload;
   let receipt;
+  await page.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    let loseOneReceipt = true;
+    window.fetch = async (...args) => {
+      const response = await realFetch(...args);
+      const url = typeof args[0] === 'string' ? args[0] : args[0].url;
+      if (loseOneReceipt && url.endsWith('/api/research/v1/contributions')) {
+        loseOneReceipt = false;
+        throw new TypeError('synthetic lost receipt response after durable server commit');
+      }
+      return response;
+    };
+  });
   page.on('request', (request) => {
     origins.add(new URL(request.url()).origin);
-    if (request.method() === 'POST' && request.url().endsWith('/api/research/v1/contributions')) requestPayload = JSON.parse(request.postData());
+    if (request.method() === 'POST' && request.url().endsWith('/api/research/v1/contributions')) {
+      requestPayload = JSON.parse(request.postData());
+      idempotencyKeys.push(request.headers()['idempotency-key']);
+    }
   });
   await page.goto(`${origin}/?local-import-preview=1&weight-research-preview=1`, { waitUntil: 'networkidle' });
+  const cropPage = await browser.newPage({ ignoreHTTPSErrors: true });
+  await cropPage.goto(`${origin}/research-intake/evidence-crop.html`, { waitUntil: 'networkidle' });
+  assert.match(await cropPage.title(), /Prepare private evidence/);
+  const cropResources = await cropPage.evaluate(() => performance.getEntriesByType('resource').map((entry) => new URL(entry.name).pathname));
+  assert.ok(cropResources.includes('/research-intake/evidence-crop.css'));
+  assert.ok(cropResources.includes('/research-intake/evidence-crop-ui.mjs'));
+  await cropPage.close();
+  const pageResources = await page.evaluate(() => performance.getEntriesByType('resource').map((entry) => new URL(entry.name).pathname));
+  assert.ok(pageResources.includes('/research-intake/research-catalog.json'));
   const now = new Date();
   const exportAt = new Date(now.getTime() - 5 * 60_000).toISOString();
   const captureLocal = await page.evaluate(() => {
@@ -26,9 +53,11 @@ test('real same-origin intake receipt gates browser autofill and deletion remove
     return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   });
   const exported = JSON.stringify({ tag: '#DO_NOT_SEND', timestamp: exportAt, buildings: [
-    { data: 1000001, lvl: 19 }, { data: 1000012, lvl: 17, cnt: 2 },
+    { data: 1000001, lvl: 19 }, { data: 1000010, lvl: 20, cnt: 150 }, { data: 1000012, lvl: 17, cnt: 2 },
     { data: 1000019, lvl: 18, cnt: 2 }, { data: 1000009, lvl: 21 }, { data: 1000067, lvl: 7 },
-  ] });
+  ], traps: [{ data: 12000000, lvl: 14, cnt: 2 }], heroes: [{ data: 28000000, lvl: 115 }],
+  units: [{ data: 4000000, lvl: 14 }], siege_machines: [{ data: 4000051, lvl: 6 }],
+  spells: [{ data: 26000000, lvl: 14 }], pets: [{ data: 73000000, lvl: 15 }], equipment: [{ data: 90000000, lvl: 18 }] });
   await page.locator('#village-json').fill(exported);
   await page.locator('#apply-import').click();
   assert.equal(await page.locator('#baseline').inputValue(), '', 'import does not apply before receipt');
@@ -36,21 +65,44 @@ test('real same-origin intake receipt gates browser autofill and deletion remove
   await page.locator('#research-capture-at').fill(captureLocal);
   await page.locator('#research-capture-method').selectOption('friendlyChallenge');
   await page.locator('#research-consent').check();
-  const receiptResponse = page.waitForResponse((response) => response.url().endsWith('/api/research/v1/contributions') && response.status() === 201);
+  assert.equal(await page.locator('#submit-contribution').isEnabled(), true, await page.locator('#contribution-payload-preview').textContent());
+  await page.locator('#submit-contribution').click();
+  await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Manual entry remains available'));
+  assert.equal(await page.locator('#baseline').inputValue(), '', 'a lost response does not apply imported values');
+  const receiptResponse = page.waitForResponse((response) => response.url().endsWith('/api/research/v1/contributions') && response.status() === 200);
   await page.locator('#submit-contribution').click();
   receipt = await (await receiptResponse).json();
   await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Receipt'));
   assert.equal(await page.locator('#baseline').inputValue(), '177000');
   assert.equal(await page.locator('[name="inv-airDefense-17"]').inputValue(), '2');
   assert.equal(await page.locator('#download-delete-receipt').isVisible(), true);
-  assert.deepEqual(Object.keys(requestPayload).sort(), ['consent', 'consentVersion', 'defenses', 'exportCapturedAt', 'measurement', 'schemaVersion', 'source', 'townHall']);
+  assert.deepEqual(Object.keys(requestPayload).sort(), ['consent', 'consentVersion', 'defenses', 'exportCapturedAt', 'measurement', 'researchProfile', 'schemaVersion', 'source', 'townHall']);
+  assert.equal(requestPayload.schemaVersion, 3);
+  assert.equal(requestPayload.consentVersion, 'weight-research-v3');
+  assert.deepEqual(idempotencyKeys, [idempotencyKeys[0], idempotencyKeys[0]], 'ambiguous network retries reuse the same idempotency token');
+  assert.equal(requestPayload.researchProfile.rows.some((row) => row.category === 'trap'), true);
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'wall'));
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'hero'));
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'troop'));
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'siegeMachine'));
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'spell'));
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'pet'));
+  assert.ok(requestPayload.researchProfile.rows.some((row) => row.category === 'equipment'));
   assert.equal(JSON.stringify(requestPayload).includes('DO_NOT_SEND'), false);
   assert.deepEqual([...origins], [origin]);
   assert.ok(receipt?.receiptId && receipt?.deleteToken);
 
   await page.locator('#research-evidence-file').setInputFiles(process.env.WEIGHT_LAB_TEST_IMAGE);
+  const evidenceResponse = page.waitForResponse((response) => response.url().endsWith('/evidence') && response.status() === 201);
   await page.locator('#submit-evidence').click();
   await page.waitForFunction(() => document.querySelector('#evidence-status').textContent.includes('not verified evidence'));
+  const { evidenceId, status: evidenceState } = await (await evidenceResponse).json();
+  assert.equal(evidenceState, 'pending-review');
+  const backend = process.env.WEIGHT_LAB_BACKEND_CONTAINER;
+  assert.ok(backend, 'integration-test.sh must provide the disposable intake container');
+  execFileSync('docker', ['exec', backend, 'python', 'evidence.py', '--objects', '/var/lib/weight-research-private/objects', 'accept', evidenceId, 'visible_weight_and_context', '--visible-weight', '177000'], { stdio: 'pipe' });
+  const accepted = execFileSync('docker', ['exec', backend, 'python', '-c', "import sqlite3; print(sqlite3.connect('/var/lib/weight-research-private/evidence.sqlite3').execute('SELECT status FROM evidence').fetchone()[0])"], { encoding: 'utf8' }).trim();
+  assert.equal(accepted, 'ACCEPTED', 'private staff CLI accepted the matching observed weight');
 
   const deletion = await page.evaluate(async ({ receiptId, deleteToken }) => {
     const response = await fetch(`/api/research/v1/contributions/${receiptId}/delete`, {

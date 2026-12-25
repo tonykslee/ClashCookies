@@ -1,6 +1,6 @@
 # Dusk Defense Weight Lab — gated contribution candidate
 
-`ops/weights` is a browser-local what-if calculator for selected, user-declared defense copies at Town Hall 17–19. The optional native import/research flow sends only an allowlisted defense summary after explicit consent, and applies import-derived values only after a durable same-origin receipt. It has no login, ads, analytics, account lookup, or game art. Research intake and rewards remain separately gated; the live Caddy route is not changed by this candidate.
+`ops/weights` is a browser-local what-if calculator for selected, user-declared defense copies at Town Hall 17–19. The optional native import/research flow shows an exact sanitized preview and sends versioned allowlisted defense and village-profile summaries only after explicit consent; import-derived values apply only after a durable same-origin receipt. It has no login, ads, analytics, account lookup, or game art. Research intake and rewards remain separately gated; the live Caddy route is not changed by this candidate.
 
 ## Supported catalog and limits
 
@@ -74,19 +74,7 @@ This uses the ingress compose file’s pinned Caddy image digest, a temporary fi
 
 The overlay mounts the host path in `DUSK_WEIGHTS_DIR` read-only at `/srv/dusk-weights/current`, joins Caddy and intake through a private internal network, and publishes no intake port. Set that variable to a reviewed release directory only during separately approved activation. The network defaults to `172.30.89.0/24`; operators must verify it does not conflict before use. The profile is absent from the base Compose invocation.
 
-The owner reported an A record `weights.duskhq.xyz → 192.99.70.6`, TTL 600. DNS was not checked or changed. Before activation, the operator must confirm the record, existing Caddy TLS behavior, destination availability, and source/policy release gate.
-
-### Prepared activation procedure (not performed)
-
-1. Obtain owner approval for activation and complete the source redistribution/Fan Content Policy review.
-2. Review the exact PR head and required CI. Follow the repo’s ingress runbook on the production operator’s machine. Confirm the current compose/Caddy paths and that `/srv/dusk-weights` is unused; stop on ambiguity.
-3. Transfer the full package to an isolated staging directory such as `/srv/dusk-weight-staging/<reviewed-commit>/`. Verify it with `cd /srv/dusk-weight-staging/<reviewed-commit> && sha256sum -c SHA256SUMS`. Create `/srv/dusk-weights/releases/<reviewed-commit>/`; copy only `index.html`, `app.mjs`, `import.mjs`, `model.mjs`, `weight-data.mjs`, and `styles.css` there as root-owned mode `0644`. Create `/srv/dusk-weights/current.next -> releases/<reviewed-commit>` and atomically rename it to `/srv/dusk-weights/current` with `mv -Tf`. Keep the old release directory.
-4. Use the reviewed `weight-research` Compose profile only after separate activation approval, with the exact site, secrets, and non-conflicting private subnet configured. Validate the merged Caddy config with the pinned image before changing the live runtime.
-5. Review the complete config diff and follow the existing ingress runbook. Verify HTTPS GET/HEAD for the static allowlist, successful receipt-gated same-origin POSTs, blocked unsupported paths/methods, security headers, no external browser requests, and neighboring host health.
-
-### Rollback
-
-Remove only this host’s Caddy block, validate the restored full config, and revert the separate compose mount change if it is no longer needed. Recreate/reload through the normal ingress procedure. Point `/srv/dusk-weights/current` back to the previous release with `ln -s releases/<previous-commit> /srv/dusk-weights/current.rollback && mv -Tf /srv/dusk-weights/current.rollback /srv/dusk-weights/current`. Keep DNS untouched. Verify the failed release is no longer served and neighboring hosts still respond. Do not stop shared Caddy, alter certificates/DNS, or change API routing/settings as a rollback shortcut.
+The owner previously reported an A record for `weights.duskhq.xyz`; DNS was not checked or changed here. Use the [exact existing-ingress activation and rollback checklist](research-intake/activation-checklist.md) after separate owner activation approval. It requires confirming current DNS/TLS and the private subnet, then uses the existing `dusk-ingress` Compose project without changing the bot runtime. The website package includes the crop/redaction helper and its pinned research catalog JSON. Do not publish until the existing source redistribution and Fan Content Policy release gate is reviewed.
 
 ## Review notes
 

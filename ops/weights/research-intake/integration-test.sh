@@ -22,6 +22,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+build_args=(--file "$intake_dir/Dockerfile" --tag dusk-weight-research-intake:reviewed-candidate)
+if [ -n "${CODEX_PROXY_CERT:-}" ]; then
+  build_args+=(--secret "id=proxy_ca,src=$CODEX_PROXY_CERT")
+fi
+docker build "${build_args[@]}" "$repo_root"
+
 cat >"$work/Caddyfile" <<'EOF'
 {
 	admin off
@@ -101,7 +107,7 @@ for attempt in $(seq 1 60); do
 done
 [ "$ready" = 1 ] || { echo "Disposable Caddy did not become ready." >&2; docker logs "$container" >&2; exit 1; }
 
-WEIGHT_LAB_INTEGRATION_URL="$origin" WEIGHT_LAB_TEST_IMAGE="$work/redacted.png" \
+WEIGHT_LAB_INTEGRATION_URL="$origin" WEIGHT_LAB_TEST_IMAGE="$work/redacted.png" WEIGHT_LAB_BACKEND_CONTAINER="$backend_container" \
 NODE_PATH=/opt/codex/runtimes/codex-primary-runtime/dependencies/node/node_modules \
   node --test "$intake_dir/integration-browser.test.mjs"
 

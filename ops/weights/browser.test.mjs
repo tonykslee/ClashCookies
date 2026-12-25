@@ -163,7 +163,7 @@ test('static preview cannot issue a fake receipt and manual entry still works wh
   await page.locator('#research-capture-at').fill(recentLocalTime);
   await page.locator('#research-capture-method').selectOption('battleDayWar');
   await page.locator('#research-consent').check();
-  assert.equal(await page.locator('#submit-contribution').isEnabled(), true);
+  assert.equal(await page.locator('#submit-contribution').isEnabled(), true, await page.locator('#contribution-payload-preview').innerText());
   await page.locator('#submit-contribution').click();
   await page.waitForFunction(() => document.querySelector('#contribution-status').textContent.includes('Manual entry remains available'));
   assert.equal(await page.locator('#baseline').inputValue(), '', 'failed receipt leaves import-derived baseline unapplied');

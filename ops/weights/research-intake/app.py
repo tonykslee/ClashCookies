@@ -26,8 +26,9 @@ from lifecycle import CrossProcessLock, lifecycle_locked
 CREATE_PATH = "/api/research/v1/contributions"
 MAX_BODY_BYTES = 65_536
 MAX_EVIDENCE_BODY_BYTES = 5 * 1024 * 1024 + 32 * 1024
-MAX_RECORD_BYTES = 32_768
+MAX_RECORD_BYTES = 48 * 1024
 MAX_DEFENSE_ROWS = 200
+MAX_PROFILE_ROWS = 250
 MAX_COUNT = 1_000
 MAX_ACTIVE_RECORDS = 10_000
 MAX_TOMBSTONE_BYTES = 64 * 1024 * 1024
@@ -42,7 +43,7 @@ MAX_CAPTURE_AGE = timedelta(hours=24)
 MAX_EXPORT_AGE = timedelta(hours=24)
 MAX_FUTURE_SKEW = timedelta(minutes=5)
 WEIGHT_CATALOG_SNAPSHOT = "71ed75d6d186171c79a9d9061dbd32fdc4635bea"
-SUPPORTED_PARSER_VERSIONS = frozenset({"weight-lab-native-import-v1"})
+SUPPORTED_PARSER_VERSIONS = frozenset({"weight-lab-native-import-v1", "weight-lab-native-import-v2"})
 ALLOWED_BUILDING_IDS = frozenset({
     1000009, 1000012, 1000015, 1000019, 1000021, 1000067,
     1000079, 1000084, 1000085, 1000107, 1000108,
@@ -77,6 +78,11 @@ COPY_LIMIT_BY_TOWN_HALL = {
 }
 TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+PROFILE_COVERAGE_KEYS = frozenset({"walls", "traps", "heroes", "troops", "siegeMachines", "spells", "pets", "equipment"})
+PROFILE_CATALOG_PATH = Path(__file__).with_name("research-catalog.json")
+PROFILE_CATALOG = json.loads(PROFILE_CATALOG_PATH.read_text(encoding="utf-8"))
+if PROFILE_CATALOG.get("version") != WEIGHT_CATALOG_SNAPSHOT:
+    raise RuntimeError("Research profile catalog version does not match the pinned intake catalog.")
 
 
 class ValidationError(ValueError):
@@ -591,12 +597,19 @@ class ResearchService:
 
 def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     """Allowlist and normalize a self-reported sample without accepting identity or raw exports."""
-    require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "exportCapturedAt", "source", "defenses", "measurement"}, "Contribution")
-    if type(value["schemaVersion"]) is not int or value["schemaVersion"] != 2:
+    schema_version = value.get("schemaVersion") if isinstance(value, dict) else None
+    if type(schema_version) is not int:
+        raise ValidationError("Unsupported contribution schema version.")
+    if schema_version == 2:
+        require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "exportCapturedAt", "source", "defenses", "measurement"}, "Contribution")
+    elif schema_version == 3:
+        require_keys(value, {"schemaVersion", "consent", "consentVersion", "townHall", "exportCapturedAt", "source", "defenses", "researchProfile", "measurement"}, "Contribution")
+    else:
         raise ValidationError("Unsupported contribution schema version.")
     if value["consent"] is not True:
         raise ValidationError("Explicit research consent is required.")
-    if value["consentVersion"] != "weight-research-v2":
+    expected_consent = "weight-research-v2" if schema_version == 2 else "weight-research-v3"
+    if value["consentVersion"] != expected_consent:
         raise ValidationError("Unsupported research consent version.")
     town_hall = integer(value["townHall"], "Town Hall", 17, 19)
     export_captured_at = parse_timestamp(value["exportCapturedAt"])
@@ -607,7 +620,8 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
     require_keys(source, {"schema", "parser", "catalog"}, "Source")
     if any(not isinstance(source[key], str) or not VERSION_RE.fullmatch(source[key]) for key in ("schema", "parser", "catalog")):
         raise ValidationError("Source versions must be short version identifiers.")
-    if source["schema"] != "coc-native-v1" or source["catalog"] != WEIGHT_CATALOG_SNAPSHOT or source["parser"] not in SUPPORTED_PARSER_VERSIONS:
+    expected_parser = "weight-lab-native-import-v1" if schema_version == 2 else "weight-lab-native-import-v2"
+    if source["schema"] != "coc-native-v1" or source["catalog"] != WEIGHT_CATALOG_SNAPSHOT or source["parser"] != expected_parser:
         raise ValidationError("Native export schema or catalog snapshot is not supported by this intake version.")
     defenses = value["defenses"]
     if not isinstance(defenses, list) or not 1 <= len(defenses) <= MAX_DEFENSE_ROWS:
@@ -667,8 +681,9 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
         storage_value = integer(measure["storageValue"], "War gold storage value", 1, MAX_VISIBLE_WEIGHT // 5)
         visible_weight = storage_value * 5
     cleaned_defenses.sort(key=lambda row: (row["buildingId"], row["level"], row["upgrading"], row["count"]))
-    return {
-        "schemaVersion": 2,
+    cleaned_profile = validate_research_profile(value["researchProfile"], town_hall) if schema_version == 3 else None
+    normalized = {
+        "schemaVersion": schema_version,
         "consentVersion": value["consentVersion"],
         "townHall": town_hall,
         "exportCapturedAt": iso(export_captured_at),
@@ -677,6 +692,69 @@ def validate_payload(value: Any, now: datetime) -> dict[str, Any]:
         "measurement": {"visibleWeight": visible_weight, "captureAt": iso(captured_at), "method": method, "sourceMode": mode},
         "evidenceStatus": "self-reported",
     }
+    if cleaned_profile is not None:
+        normalized["researchProfile"] = cleaned_profile
+    return normalized
+
+
+def validate_research_profile(value: Any, town_hall: int) -> dict[str, Any]:
+    """Validate additional export categories against the pinned item and TH catalog."""
+    require_keys(value, {"coverage", "rows"}, "Research profile")
+    coverage = value["coverage"]
+    if not isinstance(coverage, dict) or set(coverage) != PROFILE_COVERAGE_KEYS:
+        raise ValidationError("Research profile coverage must name every supported section.")
+    cleaned_coverage = {}
+    for section, status in coverage.items():
+        require_keys(status, {"present", "unknownRows"}, "Research profile coverage section")
+        if not isinstance(status["present"], bool):
+            raise ValidationError("Research profile section presence must be boolean.")
+        unknown_rows = integer(status["unknownRows"], "Unrecognized profile row count", 0, MAX_PROFILE_ROWS)
+        if not status["present"] and unknown_rows:
+            raise ValidationError("A missing research profile section cannot contain unrecognized rows.")
+        cleaned_coverage[section] = {"present": status["present"], "unknownRows": unknown_rows}
+    rows = value["rows"]
+    if not isinstance(rows, list) or len(rows) > MAX_PROFILE_ROWS:
+        raise ValidationError("Research profile must contain at most 250 normalized rows.")
+    cleaned_rows = []
+    seen = set()
+    totals: dict[tuple[str, int], int] = {}
+    for item in rows:
+        require_keys(item, {"category", "id", "level", "count", "upgrading"}, "Research profile row")
+        category = item["category"]
+        if not isinstance(category, str):
+            raise ValidationError("Research profile category is invalid.")
+        if category not in PROFILE_CATALOG["categories"]:
+            raise ValidationError("Research profile includes an unsupported category.")
+        item_id = integer(item["id"], "Research profile item ID", 1, 2_147_483_647)
+        catalog_item = PROFILE_CATALOG["categories"][category].get(str(item_id))
+        if catalog_item is None:
+            raise ValidationError("Research profile includes an unsupported item ID.")
+        level = integer(item["level"], "Research profile level", 0, 1_000)
+        count = integer(item["count"], "Research profile count", 1, MAX_COUNT)
+        upgrading = item["upgrading"]
+        if not isinstance(upgrading, bool):
+            raise ValidationError("Research profile upgrade status must be boolean.")
+        available_levels = [row[0] for row in catalog_item["levels"] if row[1] <= town_hall]
+        max_level = max(available_levels, default=0)
+        if level > max_level or (upgrading and level >= max_level):
+            raise ValidationError("Research profile level or upgrade state is unavailable at this Town Hall in the pinned catalog.")
+        if category not in ("wall", "trap") and count != 1:
+            raise ValidationError("Research profile singleton items must have a count of one.")
+        copy_limit = catalog_item.get("copyLimitByTownHall", {}).get(str(town_hall), 1)
+        key = (category, item_id, level, upgrading)
+        if key in seen:
+            raise ValidationError("Duplicate research profile rows are not allowed.")
+        seen.add(key)
+        total_key = (category, item_id)
+        totals[total_key] = totals.get(total_key, 0) + count
+        if totals[total_key] > copy_limit:
+            raise ValidationError("Research profile rows exceed the verified Town Hall copy limit.")
+        section = {"wall": "walls", "trap": "traps", "hero": "heroes", "troop": "troops", "siegeMachine": "siegeMachines", "spell": "spells", "pet": "pets", "equipment": "equipment"}[category]
+        if not cleaned_coverage[section]["present"]:
+            raise ValidationError("Research profile rows cannot belong to a missing section.")
+        cleaned_rows.append({"category": category, "id": item_id, "level": level, "count": count, "upgrading": upgrading})
+    cleaned_rows.sort(key=lambda row: (row["category"], row["id"], row["level"], row["upgrading"], row["count"]))
+    return {"coverage": cleaned_coverage, "rows": cleaned_rows}
 
 
 def valid_origin(value: str) -> bool:

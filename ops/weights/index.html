@@ -59,12 +59,12 @@
         <label class="field-label" for="research-capture-method">Where you measured</label>
         <select id="research-capture-method"><option value="friendlyChallenge">Friendly challenge</option><option value="battleDayWar">Battle-day war</option></select>
         <details><summary>Exact sanitized fields to send</summary><pre id="contribution-payload-preview" class="payload-preview"></pre></details>
-        <label class="consent-label"><input id="research-consent" type="checkbox"> I agree to contribute the sanitized defense summary, village export capture time, and measured weight for research.</label>
+        <label class="consent-label"><input id="research-consent" type="checkbox"> I agree to contribute the sanitized supported village summary (defenses, traps and walls, heroes, troops, spells, pets, and equipment), export capture time, and measured weight for research.</label>
         <p class="microcopy">Do not use prep-day war or home-village storage. This is research consent only; it does not link a Dusk identity or request a reward. Reward linkage needs a separate opt-in. Evidence review is separate from this self-reported contribution.</p>
         <button id="submit-contribution" class="calculate-button" type="button" disabled>Submit sanitized contribution</button>
         <button id="download-delete-receipt" class="reset-button" type="button" hidden>Download private deletion receipt</button>
         <div id="research-evidence" hidden>
-          <p class="microcopy">Optional: prepare a cropped, redacted screenshot in the <a href="/evidence-crop.html" target="_blank" rel="noopener">private evidence helper</a>, then submit the prepared copy for staff review. It is not proof until accepted.</p>
+          <p class="microcopy">Optional: prepare a cropped, redacted screenshot in the <a href="/research-intake/evidence-crop.html" target="_blank" rel="noopener">private evidence helper</a>, then submit the prepared copy for staff review. It is not proof until accepted.</p>
           <label class="field-label" for="research-evidence-file">Prepared redacted screenshot (PNG, JPEG, or WebP; up to 5 MB)</label>
           <input id="research-evidence-file" type="file" accept="image/png,image/jpeg,image/webp">
           <button id="submit-evidence" class="reset-button" type="button" disabled>Submit screenshot for review</button>
