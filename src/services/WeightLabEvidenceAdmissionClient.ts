@@ -36,6 +36,7 @@ type UnsignedEvidenceClaim = {
   evidenceId: string;
   visibleWeight: number;
   captureAt: string;
+  submittedAt: string;
   captureMethod: "friendlyChallenge" | "battleDayWar";
   acceptedAt: string;
   evidenceFingerprint: string;
@@ -109,12 +110,13 @@ function validRequest(input: WeightLabEvidenceAdmission): boolean {
 }
 
 function parseClaim(value: unknown, input: WeightLabEvidenceAdmission, secret: string): WeightLabEvidenceAdmissionResult {
-  const fields = ["protocol", "claimId", "receiptId", "evidenceId", "visibleWeight", "captureAt", "captureMethod", "acceptedAt", "evidenceFingerprint", "claimAttestation"] as const;
+  const fields = ["protocol", "claimId", "receiptId", "evidenceId", "visibleWeight", "captureAt", "submittedAt", "captureMethod", "acceptedAt", "evidenceFingerprint", "claimAttestation"] as const;
   if (!hasExactKeys(value, fields) || value.protocol !== EVIDENCE_CLAIM_PROTOCOL ||
     typeof value.claimId !== "string" || !/^[A-Za-z0-9_-]{32,128}$/.test(value.claimId) ||
     value.receiptId !== input.receiptId || value.evidenceId !== input.evidenceId ||
     typeof value.visibleWeight !== "number" || !Number.isSafeInteger(value.visibleWeight) || value.visibleWeight < 1 ||
     typeof value.captureAt !== "string" || parseUtc(value.captureAt) === null ||
+    typeof value.submittedAt !== "string" || parseUtc(value.submittedAt) === null ||
     (value.captureMethod !== "friendlyChallenge" && value.captureMethod !== "battleDayWar") ||
     typeof value.acceptedAt !== "string" || parseUtc(value.acceptedAt) === null ||
     typeof value.evidenceFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.evidenceFingerprint) ||
@@ -160,6 +162,18 @@ export function createWeightLabEvidenceAdmissionPort(
           },
           body,
         });
+        if (response.status === 202) {
+          if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return "REFUSED";
+          const pendingBody = await readBoundedBody(response);
+          if (pendingBody === null) return "REFUSED";
+          try {
+            const pending: unknown = JSON.parse(pendingBody);
+            return hasExactKeys(pending, ["status"]) && pending.status === "pending-review" ? "PENDING" : "REFUSED";
+          } catch {
+            return "REFUSED";
+          }
+        }
+        if (response.status === 500 || response.status === 503) return "UNAVAILABLE";
         if (response.status !== 200 || !/^application\/json(?:\s*;|$)/i.test(response.headers.get("content-type") ?? "")) return "REFUSED";
         const responseBody = await readBoundedBody(response);
         if (responseBody === null) return "REFUSED";
@@ -171,8 +185,8 @@ export function createWeightLabEvidenceAdmissionPort(
         }
         return parseClaim(value, input, secret);
       } catch {
-        // Timeouts, redirects, aborts, and decoding failures never become claims or log secrets.
-        return "REFUSED";
+        // Timeouts and service failures are retryable with the same idempotency key and a fresh request nonce.
+        return "UNAVAILABLE";
       }
     },
   };

@@ -13,7 +13,7 @@ import {
 import { DUSK_EARNING_POLICY, duskEarningBucketPrefix, duskEarningWeekStart, findDuskEarningProgram, isDuskEarningRuntime } from "./DuskEarningPolicy";
 import { isTokenOwnershipProof, resolveVerifiedOwner, type VerifiedOwnerResult } from "./PlayerLinkOwnershipService";
 import { createWeightLabEvidenceAdmissionPort } from "./WeightLabEvidenceAdmissionClient";
-import { readDuskEarningControlLocked } from "./DuskEarningRuntimeControl";
+import { readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
 
 const MAX_CAPTURE_AGE_MS = 24 * 60 * 60 * 1000;
 const NONCE_LIFETIME_MS = 10 * 60 * 1000;
@@ -59,15 +59,16 @@ export type WeightLabEvidenceClaim = {
   evidenceId: string;
   visibleWeight: number;
   captureAt: string;
+  submittedAt: string;
   captureMethod: "friendlyChallenge" | "battleDayWar";
   acceptedAt: string;
   evidenceFingerprint: string;
   claimAttestation: string;
 };
-export type WeightLabEvidenceAdmissionResult = "REFUSED" | "DISABLED" | WeightLabEvidenceClaim;
+export type WeightLabEvidenceAdmissionResult = "REFUSED" | "DISABLED" | "PENDING" | "UNAVAILABLE" | WeightLabEvidenceClaim;
 export type WeightLabEvidenceAdmissionPort = { admitForReward(input: WeightLabEvidenceAdmission): Promise<WeightLabEvidenceAdmissionResult> };
 
-export type WeightLabRewardOutcome = "GRANTED" | "DUPLICATE" | "NOT_REWARDED" | "REFUSED" | "DISABLED";
+export type WeightLabRewardOutcome = "GRANTED" | "DUPLICATE" | "NOT_REWARDED" | "PENDING" | "UNAVAILABLE" | "REFUSED" | "DISABLED";
 export type WeightLabRewardResult = { outcome: WeightLabRewardOutcome; ledgerEntryId?: string };
 
 export type WeightLabRewardServiceOptions = {
@@ -180,10 +181,19 @@ export class WeightLabRewardService {
     );
   }
 
+  /** Checks the durable control and start boundary before issuing a new user challenge. */
+  async isLinkageAvailable(guildId: string): Promise<boolean> {
+    if (!this.isEnabled(guildId)) return false;
+    const program = findDuskEarningProgram(guildId, this.env);
+    if (!program || this.now().getTime() < program.startsAt.getTime()) return false;
+    const control = await readDuskEarningControlStatus(guildId, this.env, this.now());
+    return control.enabled;
+  }
+
   /** Issues a private, one-use challenge. The database stores only its SHA-256 digest. */
   async issueNonce(discordUserId: string): Promise<{ nonce: string; expiresAt: Date }> {
     const guildId = (this.env.DUSK_WEIGHT_LAB_REWARD_GUILD_ID ?? "").trim();
-    if (!this.isEnabled(guildId)) throw new Error("Weight Lab reward linkage is disabled.");
+    if (!(await this.isLinkageAvailable(guildId))) throw new Error("Weight Lab reward linkage is disabled.");
     const nonce = randomBytes(32).toString("base64url");
     const expiresAt = new Date(this.now().getTime() + NONCE_LIFETIME_MS);
     const identityId = await this.ledger.ensureIdentity(discordUserId);
@@ -274,12 +284,15 @@ export class WeightLabRewardService {
     });
     if (admission === "REFUSED") return { outcome: "REFUSED" };
     if (admission === "DISABLED") return { outcome: "DISABLED" };
+    if (admission === "PENDING") return { outcome: "PENDING" };
+    if (admission === "UNAVAILABLE") return { outcome: "UNAVAILABLE" };
     const claimedCaptureAt = parseIsoInstant(admission.captureAt);
     const claimedAcceptedAt = parseIsoInstant(admission.acceptedAt);
     if (admission.protocol !== "dusk-weight-lab-evidence-claim-v1" || admission.receiptId !== receipt.receiptId ||
       admission.evidenceId !== receipt.evidenceId || admission.visibleWeight !== receipt.measuredWeight ||
       admission.captureMethod !== receipt.captureMethod || !claimedCaptureAt || !claimedAcceptedAt ||
       claimedCaptureAt.getTime() !== capturedAt.getTime() || claimedAcceptedAt.getTime() !== staffAcceptedAt.getTime() ||
+      admission.submittedAt !== receipt.submittedAt ||
       !/^[A-Za-z0-9_-]{32,128}$/.test(admission.claimId) || !/^[a-f0-9]{64}$/.test(admission.evidenceFingerprint) ||
       !/^[a-f0-9]{64}$/.test(admission.claimAttestation)) return { outcome: "REFUSED" };
     const privateEvidenceDigest = createHmac("sha256", playerRefKey).update(admission.evidenceFingerprint).digest("hex");
@@ -349,7 +362,7 @@ export class WeightLabRewardService {
     signature: string;
   }): Promise<"ASSOCIATED" | "DUPLICATE" | "REFUSED" | "DISABLED"> {
     const guildId = (this.env.DUSK_WEIGHT_LAB_REWARD_GUILD_ID ?? "").trim();
-    if (!this.isEnabled(guildId)) return "DISABLED";
+    if (!(await this.isLinkageAvailable(guildId))) return "DISABLED";
     const secret = this.env.DUSK_WEIGHT_LAB_INTERNAL_SECRET ?? "";
     const playerRefKey = this.env.DUSK_WEIGHT_LAB_PLAYER_REF_SECRET ?? "";
     const now = this.now();

@@ -9,7 +9,7 @@ export function createWeightLabLinkCommand(rewards: WeightLabRewardService = wei
     name: "weight-lab-link",
     description: "Privately create a one-time Weight Lab reward-link challenge",
     async run(_client: Client, interaction: ChatInputCommandInteraction, _coc: CoCService) {
-      if (!interaction.guildId || !rewards.isEnabled(interaction.guildId)) {
+      if (!interaction.guildId || !(await rewards.isLinkageAvailable(interaction.guildId))) {
         await interaction.reply({ content: "Weight Lab reward linkage is unavailable.", ephemeral: true, allowedMentions: { parse: [] } });
         return;
       }

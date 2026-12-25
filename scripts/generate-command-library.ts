@@ -9,7 +9,7 @@ const PUBLIC_ROOTS = new Set([
   "accounts", "announce", "autorole", "base-contest", "cc", "clan", "clan-health", "compo",
   "cwl", "defer", "dusk", "emoji", "fillers", "find-clan", "fwa", "help", "inactive",
   "lastseen", "layout", "link", "notify", "potion", "raids", "recruitment", "remaining", "remindme",
-  "repwork", "roster", "say", "sync", "ticket", "todo", "unlinked", "war", "warplan",
+  "repwork", "roster", "say", "sync", "ticket", "todo", "unlinked", "war", "warplan", "weight-lab-link",
 ]);
 const HIDDEN_ROOTS = new Set([
   "ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list",
@@ -29,6 +29,7 @@ const CAPABILITY_NOTES: Record<string, string> = {
   roster: "Staff workflow · roster operations require a configured roster and the command's role access.",
   sync: "FWA workflow · tracked-clan settings and FWA Leader access are required by default.",
   warplan: "Staff configuration · changes clan war-plan settings and is Administrator-only by default.",
+  "weight-lab-link": "Optional Weight Lab reward linkage · private Discord confirmation and verified player ownership required; reward processing is separately gated.",
 };
 
 function assertRootPolicy(registeredRoots: Set<string>): void {

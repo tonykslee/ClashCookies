@@ -20,6 +20,7 @@ vi.mock("../src/helper/dozzleLogger", () => ({
 
 const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
 const TABLES = [
+  "BotSetting",
   "WeightLabRewardObservation", "WeightLabRewardLink", "WeightLabRewardNonce", "DuskLedgerSourceEventClaim",
   "DuskLedgerSourceEvent", "DuskLedgerEntry", "DuskWallet", "DuskIdentityBinding", "DuskIdentityErasure",
   "PlayerLinkOwnershipEvent", "PlayerLinkOwnershipEpoch", "PlayerLink", "DuskIdentity", "DuskRewardPolicyVersion",
@@ -47,9 +48,9 @@ const env = {
   DUSK_WEIGHT_LAB_PLAYER_REF_SECRET: REF_KEY,
 } as NodeJS.ProcessEnv;
 
-function service(options: { at?: Date; identityId?: string; admission?: WeightLabEvidenceAdmissionPort | null; ledger?: Pick<DuskLedgerServiceType, "ensureIdentity" | "recordCappedEarning"> } = {}) {
+function service(options: { at?: Date; identityId?: string; env?: NodeJS.ProcessEnv; admission?: WeightLabEvidenceAdmissionPort | null; ledger?: Pick<DuskLedgerServiceType, "ensureIdentity" | "recordCappedEarning"> } = {}) {
   return new WeightLabRewardService({
-    env,
+    env: options.env ?? env,
     runtimeAllowed: () => true,
     ...(options.ledger ? { ledger: options.ledger } : {}),
     admission: options.admission === null ? undefined : options.admission ?? { admitForReward: async () => "REFUSED" },
@@ -70,6 +71,7 @@ function admissionFor(
       evidenceId: receipt.evidenceId,
       visibleWeight: receipt.measuredWeight,
       captureAt: receipt.capturedAt,
+      submittedAt: receipt.submittedAt,
       captureMethod: receipt.captureMethod,
       acceptedAt: receipt.staffAcceptedAt,
       evidenceFingerprint,
@@ -111,7 +113,7 @@ async function setupOwnershipHistory() {
   });
 }
 
-async function submit(input: { playerTag: string; weight: number; capture?: Date; receiptId?: string; evidenceId?: string; nonce?: string; at?: Date; identityId?: string; correctionOfReceiptId?: string; captureMethod?: "friendlyChallenge" | "battleDayWar"; evidenceFingerprint?: string; admission?: WeightLabEvidenceAdmissionPort | null | ((receipt: WeightLabStaffAcceptedReceipt) => WeightLabEvidenceAdmissionPort); ledger?: Pick<DuskLedgerServiceType, "ensureIdentity" | "recordCappedEarning"> }) {
+async function submit(input: { playerTag: string; weight: number; capture?: Date; receiptId?: string; evidenceId?: string; nonce?: string; at?: Date; identityId?: string; env?: NodeJS.ProcessEnv; correctionOfReceiptId?: string; captureMethod?: "friendlyChallenge" | "battleDayWar"; evidenceFingerprint?: string; admission?: WeightLabEvidenceAdmissionPort | null | ((receipt: WeightLabStaffAcceptedReceipt) => WeightLabEvidenceAdmissionPort); ledger?: Pick<DuskLedgerServiceType, "ensureIdentity" | "recordCappedEarning"> }) {
   const at = input.at ?? now();
   const nonce = input.nonce ?? (await service({ at, ...(input.identityId ? { identityId: input.identityId } : {}) }).issueNonce(OWNER)).nonce;
   const signedAt = at.toISOString();
@@ -137,6 +139,7 @@ async function submit(input: { playerTag: string; weight: number; capture?: Date
     : input.admission === null ? null : input.admission ?? admissionFor(receipt, input.evidenceFingerprint);
   const activeService = service({
     at,
+    ...(input.env ? { env: input.env } : {}),
     ...(input.identityId ? { identityId: input.identityId } : {}),
     ...(input.ledger ? { ledger: input.ledger } : {}),
     admission,
@@ -172,6 +175,47 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
     expect((await submit({ playerTag, weight: 9000, capture: new Date(firstAt.getTime() - 5 * 60_000), at: firstAt, identityId })).outcome).toBe("GRANTED");
     expect((await submit({ playerTag, weight: 9100, capture: new Date(nextWeekAt.getTime() - 5 * 60_000), at: nextWeekAt, identityId })).outcome).toBe("GRANTED");
     expect(await admin.duskLedgerEntry.count()).toBe(2);
+  });
+
+  it("refuses contribution captures before the configured program start", async () => {
+    const playerTag = nextTag();
+    await verifiedPlayer(playerTag);
+    const at = new Date("2026-12-25T12:00:00.000Z");
+    const futureStartEnv = { ...env, DUSK_EARNING_GUILDS: `${GUILD}=2027-01-01T00:00:00Z` } as NodeJS.ProcessEnv;
+    const result = await submit({ playerTag, weight: 8800, at, capture: new Date(at.getTime() - 5_000), env: futureStartEnv });
+    expect(result.outcome).toBe("REFUSED");
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("refuses a claim while the durable earning hold is closed", async () => {
+    const playerTag = nextTag();
+    await verifiedPlayer(playerTag);
+    const at = new Date();
+    const controlledEnv = {
+      ...env,
+      APP_ENV: "production",
+      POLLING_MODE: "active",
+      DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD,
+    } as NodeJS.ProcessEnv;
+    const effectiveStartsAt = new Date(at.getTime() - 60_000).toISOString();
+    await admin.botSetting.upsert({
+      where: { key: `dusk_earning_runtime_control:${GUILD}` },
+      create: {
+        key: `dusk_earning_runtime_control:${GUILD}`,
+        value: JSON.stringify({
+          version: 1, enabled: false, effectiveStartsAt, updatedAt: at.toISOString(), actor: "fixture", reason: "held test",
+          audit: [{ action: "held", actor: "fixture", reason: "held test", at: at.toISOString(), effectiveStartsAt }],
+        }),
+      },
+      update: { value: JSON.stringify({
+        version: 1, enabled: false, effectiveStartsAt, updatedAt: at.toISOString(), actor: "fixture", reason: "held test",
+        audit: [{ action: "held", actor: "fixture", reason: "held test", at: at.toISOString(), effectiveStartsAt }],
+      }) },
+    });
+    const result = await submit({ playerTag, weight: 8800, at, capture: new Date(at.getTime() - 5_000), env: controlledEnv });
+    expect(result.outcome).toBe("REFUSED");
+    expect(await admin.duskLedgerEntry.count()).toBe(0);
+    expect(await admin.weightLabRewardObservation.count()).toBe(0);
   });
 
   it("returns the same result on a receipt replay without consuming a second reward", async () => {
@@ -257,7 +301,7 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
         protocol: "dusk-weight-lab-evidence-claim-v1",
         claimId: createHash("sha256").update(receipt.receiptId).digest("base64url"),
         receiptId: receipt.receiptId, evidenceId: receipt.evidenceId, visibleWeight: receipt.measuredWeight + 1,
-        captureAt: receipt.capturedAt, captureMethod: receipt.captureMethod, acceptedAt: receipt.staffAcceptedAt,
+        captureAt: receipt.capturedAt, submittedAt: receipt.submittedAt, captureMethod: receipt.captureMethod, acceptedAt: receipt.staffAcceptedAt,
         evidenceFingerprint: "a".repeat(64), claimAttestation: "b".repeat(64),
       }),
     });
@@ -332,6 +376,7 @@ describe.skipIf(!databaseUrl)("Weight Lab reward path on disposable PostgreSQL",
         evidenceId: requestBody!.evidenceId,
         visibleWeight: 8000,
         captureAt: new Date(at.getTime() - 5_000).toISOString().replace(".000", ""),
+        submittedAt: at.toISOString().replace(".000", ""),
         captureMethod: "friendlyChallenge",
         acceptedAt: at.toISOString().replace(".000", ""),
         evidenceFingerprint: "d".repeat(64),

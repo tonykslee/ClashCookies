@@ -5875,6 +5875,32 @@
             "rep",
             "admin"
           ]
+        },
+        {
+          "name": "weight-lab-link",
+          "command": "weight-lab-link",
+          "subcommandGroup": null,
+          "subcommand": null,
+          "description": "Privately create a one-time Weight Lab reward-link challenge",
+          "usage": "/weight-lab-link",
+          "examples": [
+            "/weight-lab-link"
+          ],
+          "options": [],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "Use `/weight-lab-link` to get a short-lived one-time nonce in a private reply. Enter it only in the trusted Weight Lab reward-link flow; it identifies your Discord Dusk account but does not itself link a player or award Duskits.",
+            "The command is unavailable unless the active production runtime, Rising Dawn earning program, separate Weight Lab reward gate, private adapter secret and player-reference secret are all configured. It is disabled by default and does not change research consent."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Optional Weight Lab reward linkage · private Discord confirmation and verified player ownership required; reward processing is separately gated.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
         }
       ]
     },

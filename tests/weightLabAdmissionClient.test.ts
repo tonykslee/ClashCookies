@@ -26,6 +26,7 @@ const responseUnsigned = {
   evidenceId: input.evidenceId,
   visibleWeight: 8000,
   captureAt: "2026-12-25T02:10:00Z",
+  submittedAt: AT.toISOString().replace(".000", ""),
   captureMethod: "friendlyChallenge",
   acceptedAt: AT.toISOString().replace(".000", ""),
   evidenceFingerprint: "a".repeat(64),
@@ -106,6 +107,15 @@ describe("private Weight Lab evidence admission transport", () => {
     await expect(redirectPort!.admitForReward(input)).resolves.toBe("REFUSED");
 
     const failedPort = createWeightLabEvidenceAdmissionPort(ENV, vi.fn(async () => { throw new Error("synthetic timeout"); }) as typeof fetch, () => AT.getTime());
-    await expect(failedPort!.admitForReward(input)).resolves.toBe("REFUSED");
+    await expect(failedPort!.admitForReward(input)).resolves.toBe("UNAVAILABLE");
+  });
+
+  it("distinguishes pending review from a terminal evidence refusal", async () => {
+    const pending = new Response(JSON.stringify({ status: "pending-review" }), { status: 202, headers: { "Content-Type": "application/json" } });
+    const pendingPort = createWeightLabEvidenceAdmissionPort(ENV, vi.fn(async () => pending) as typeof fetch, () => AT.getTime());
+    await expect(pendingPort!.admitForReward(input)).resolves.toBe("PENDING");
+    const unavailable = new Response("", { status: 503 });
+    const unavailablePort = createWeightLabEvidenceAdmissionPort(ENV, vi.fn(async () => unavailable) as typeof fetch, () => AT.getTime());
+    await expect(unavailablePort!.admitForReward(input)).resolves.toBe("UNAVAILABLE");
   });
 });
