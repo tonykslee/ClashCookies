@@ -159,7 +159,7 @@ describe("applicant preferences view", () => {
 });
 
 describe("applicant checklist", () => {
-  it("distinguishes evidence submitted from approved and renders only the next applicant actions", async () => {
+  it("puts the next action first and separates submitted evidence from staff review status", async () => {
     const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
     const account = (over: Record<string, unknown>) => ({
       id: "a1", ticketId: "t1", playerTag: "#PYLQGRJC", playerName: "Alpha", claimedWeight: 135000,
@@ -177,31 +177,82 @@ describe("applicant checklist", () => {
       welcomes: [{ abbreviation: "RR" }],
     }).toJSON();
     expect(panel.title).toContain("FWA recruitment checklist");
-    expect(panel.description).toContain("W⌛ B✓");
-    expect(panel.description).toContain("W✓ B!");
-    expect(panel.description).toContain("pending review");
-    expect(panel.description).toContain("BL: choose one");
-    expect(panel.description).toContain("Welcomes: RR");
-    expect(panel.description).toContain("Next: Use Add Weight");
+    expect(panel.description?.startsWith("**Next step**\nCorrect Base screenshot for `#QGRJCUV0` with Add Weight.")).toBe(true);
+    expect(panel.description).toContain("☑ Accounts selected (2)");
+    expect(panel.description).toContain("☑ Weight submitted (2/2) · ☐ Base screenshots submitted (1/2)");
+    expect(panel.description).toContain("☐ BL preference: choose one");
+    expect(panel.description).toContain("☐ Done — send application to staff");
+    expect(panel.description).toContain("`#PYLQGRJC` · Weight: ☑ submitted — pending review · Base screenshot: ☑ submitted — approved");
+    expect(panel.description).toContain("`#QGRJCUV0` · Weight: ☑ submitted — approved · Base screenshot: ☐ correction needed");
+    expect(panel.description).toContain("Family-friendly (optional): not chosen");
+    expect(panel.description).toContain("Recorded clan welcomes: RR");
+    expect(panel.description).not.toMatch(/\bW\/B\b|\bW⌛|\bB✓|\bW✓|\bB!/);
     expect(panel.description).not.toMatch(/reviewer|reason|actor|timestamp/i);
   });
 
-  it("keeps every maximum-count account, evidence state, preference, welcome and next action visible", async () => {
+  it("keeps ten full account rows and all checklist sections within a mobile-sized embed", async () => {
     const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
     const panel = buildApplicantChecklist({
       ticket: { number: 10 },
-      recruitment: { readyAt: null, preferredType: null, familyFriendlyRequired: null },
+      recruitment: { readyAt: null, preferredType: "NONE", familyFriendlyRequired: false },
       accounts: Array.from({ length: 10 }, (_, index) => ({
-        playerTag: `#${String(index).padStart(8, "0")}`, weightStatus: "PENDING", baseStatus: index === 9 ? "REJECTED" : "APPROVED",
+        playerTag: `#${String(index).padStart(8, "0")}`, weightStatus: index === 0 ? "NONE" : "PENDING", baseStatus: index === 9 ? "REJECTED" : "APPROVED",
       })),
       welcomes: [{ abbreviation: "RR" }, { abbreviation: "AK" }],
     });
     const description = panel.data.description!;
-    expect(description.length).toBeLessThanOrEqual(4096);
-    for (let index = 0; index < 10; index += 1) expect(description).toContain(`#${String(index).padStart(8, "0")}`);
-    expect(description).toContain("BL: choose one");
-    expect(description).toContain("Welcomes: AK, RR");
-    expect(description).toContain("Next: Use Add Weight to submit or correct base screenshot for #00000009");
+    expect(description.length).toBeLessThanOrEqual(2000);
+    expect(description).toMatch(/^\*\*Next step\*\*\nSubmit Weight for `#00000000` with Add Weight\./);
+    expect(description).toContain("☑ Accounts selected (10)");
+    expect(description).toContain("☐ Weight submitted (9/10) · ☐ Base screenshots submitted (9/10)");
+    expect(description).toContain("☑ BL preference: No preference");
+    expect(description).toContain("☐ Done — send application to staff");
+    for (let index = 0; index < 10; index += 1) expect(description).toContain(`\`#${String(index).padStart(8, "0")}\``);
+    expect(description).toContain("Weight: ☐ not submitted");
+    expect(description).toContain("Base screenshot: ☐ correction needed");
+    expect(description).toContain("Family-friendly (optional): no preference");
+    expect(description).toContain("Recorded clan welcomes: AK, RR");
+  });
+
+  it("marks the application complete when Done was already pressed without waiting for staff approval", async () => {
+    const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
+    const panel = buildApplicantChecklist({
+      ticket: { number: 11 },
+      recruitment: { readyAt: new Date("2026-01-01T00:00:00.000Z"), preferredType: "A", familyFriendlyRequired: true },
+      accounts: [{ playerTag: "#PYLQGRJC", weightStatus: "PENDING", baseStatus: "PENDING" }],
+      welcomes: [],
+    });
+    expect(panel.data.description).toContain("**Next step**\nStaff are reviewing your application. You can still update it with the controls above.");
+    expect(panel.data.description).toContain("☑ Done — application sent to staff");
+    expect(panel.data.description).toContain("Weight: ☑ submitted — pending review");
+    expect(panel.data.description).toContain("Base screenshot: ☑ submitted — pending review");
+  });
+
+  it("renders the one-account pending example as a compact mobile checklist", async () => {
+    const { buildApplicantChecklist } = await import("../src/services/tickets/ticketRecruitmentView");
+    const panel = buildApplicantChecklist({
+      ticket: { number: 12 },
+      recruitment: { readyAt: null, preferredType: "NONE", familyFriendlyRequired: false },
+      accounts: [{ playerTag: "#PYLQGRJC", weightStatus: "PENDING", baseStatus: "APPROVED" }],
+      welcomes: [{ abbreviation: "RR" }],
+    });
+    expect(panel.data.description).toBe([
+      "**Next step**",
+      "Press Done to send your application to staff.",
+      "",
+      "**Checklist**",
+      "☑ Accounts selected (1)",
+      "☑ Weight submitted (1/1) · ☑ Base screenshots submitted (1/1)",
+      "☑ BL preference: No preference",
+      "☑ Family-friendly (optional): no preference",
+      "☐ Done — send application to staff",
+      "",
+      "**Account evidence**",
+      "`#PYLQGRJC` · Weight: ☑ submitted — pending review · Base screenshot: ☑ submitted — approved",
+      "",
+      "**Clan welcomes**",
+      "Recorded clan welcomes: RR",
+    ].join("\n"));
   });
 });
 

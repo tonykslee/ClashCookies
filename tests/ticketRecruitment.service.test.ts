@@ -1075,11 +1075,15 @@ describe("applicant checklist lifecycle", () => {
     await h.recruitment.submitWeight(applicant, ACCOUNT_A, "135k");
     await h.recruitment.recordBase(applicant, h.guild, ACCOUNT_A, { channelId: h.channel.id, messageId: "evidence-1" });
     await h.recruitment.savePreferences(applicant, { preferredType: "NONE" });
+    await h.recruitment.markReady(applicant);
     await h.recruitment.syncApplicantChecklist(h.guild, h.ticket.id);
     const checklist = opening.embeds.find((embed: any) => embed.title === "FWA recruitment checklist");
-    expect(checklist.description).toContain("Evidence: weight submitted 1/1 · base submitted 1/1 · fully approved 0/1");
-    expect(checklist.description).toContain("W⌛ B⌛");
-    expect(checklist.description).toContain("BL: No preference");
+    expect(checklist.description).toMatch(/^\*\*Next step\*\*\nStaff are reviewing your application\. You can still update it with the controls above\./);
+    expect(checklist.description).toContain("☑ Done — application sent to staff");
+    expect(checklist.description).toContain("Weight: ☑ submitted — pending review");
+    expect(checklist.description).toContain("Base screenshot: ☑ submitted — pending review");
+    expect(checklist.description).toContain("☑ BL preference: No preference");
+    expect(checklist.description).not.toMatch(/\bW\/B\b|\bW⌛|\bB⌛/);
     expect(opening.id).toBe(h.ticket.openingMessageId);
     expect(opening.edit.mock.calls[0][0]).not.toHaveProperty("content");
     expect(opening.edit.mock.calls[0][0]).not.toHaveProperty("components");
@@ -1125,7 +1129,8 @@ describe("applicant checklist lifecycle", () => {
     await firstSync;
 
     const finalChecklist = opening.embeds.find((embed: any) => embed.title === "FWA recruitment checklist");
-    expect(finalChecklist.description).toContain("W⌛");
+    expect(finalChecklist.description).toContain("Weight: ☑ submitted — pending review");
+    expect(finalChecklist.description).toContain("Base screenshot: ☐ not submitted");
     expect(opening.components).toBe(newerControls);
     expect(opening.edit.mock.calls.every(([payload]: any[]) => !("components" in payload) && !("content" in payload))).toBe(true);
     expect(h.db.tables.recruitment[0].checklistDirtyAt).toBeNull();

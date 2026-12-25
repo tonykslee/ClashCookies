@@ -255,6 +255,7 @@ describe("routed claim-to-approval flow", () => {
     });
     await handleRecruitmentButton(done, h.cocService);
     expect(h.db.tables.recruitment[0].readyAt).toBeInstanceOf(Date);
+    expect(service.syncApplicantChecklistSafely).toHaveBeenCalledWith(h.guild, ticketId);
     expect(h.deps.commitWeight).not.toHaveBeenCalled();
 
     const reviewId = `ticket:rec:ap:${ticketId}:${row.id}:w:1`;

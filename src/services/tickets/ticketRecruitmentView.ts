@@ -129,56 +129,79 @@ export function buildApplicantChecklist(input: {
   welcomes: WelcomeSummary[];
 }): EmbedBuilder {
   const total = input.accounts.length;
-  const approved = input.accounts.filter((account) => account.weightStatus === "APPROVED" && account.baseStatus === "APPROVED").length;
   const submittedWeights = input.accounts.filter((account) => ["PENDING", "COMMITTING", "APPROVED"].includes(account.weightStatus)).length;
   const submittedBases = input.accounts.filter((account) => ["PENDING", "COMMITTING", "APPROVED"].includes(account.baseStatus)).length;
-  const state = (status: string): string => {
-    if (status === "APPROVED") return "✓";
-    if (status === "PENDING" || status === "COMMITTING") return "⌛";
-    if (status === "REJECTED") return "!";
-    return "—";
+  const evidenceState = (status: string): string => {
+    if (status === "APPROVED") return "☑ submitted — approved";
+    if (status === "PENDING") return "☑ submitted — pending review";
+    if (status === "COMMITTING") return "☑ submitted — approval in progress";
+    if (status === "REJECTED") return "☐ correction needed";
+    return "☐ not submitted";
   };
-  const accountLines = input.accounts.map((account) => `\`${account.playerTag}\` W${state(account.weightStatus)} B${state(account.baseStatus)}`);
+  const accountLines = input.accounts.map((account) =>
+    `\`${account.playerTag}\` · Weight: ${evidenceState(account.weightStatus)} · Base screenshot: ${evidenceState(account.baseStatus)}`,
+  );
   const missingEvidence = input.accounts.flatMap((account) => [
-    ...(account.weightStatus === "NONE" || account.weightStatus === "REJECTED" ? [{ tag: account.playerTag, item: "weight" }] : []),
-    ...(account.baseStatus === "NONE" || account.baseStatus === "REJECTED" ? [{ tag: account.playerTag, item: "base screenshot" }] : []),
+    ...(account.weightStatus === "NONE" || account.weightStatus === "REJECTED"
+      ? [{ tag: account.playerTag, item: "Weight", correction: account.weightStatus === "REJECTED" }]
+      : []),
+    ...(account.baseStatus === "NONE" || account.baseStatus === "REJECTED"
+      ? [{ tag: account.playerTag, item: "Base screenshot", correction: account.baseStatus === "REJECTED" }]
+      : []),
   ]);
   const preference = input.recruitment.preferredType;
   const selectedPreference = parseBlacklistType(preference) ?? (preference === "NONE" ? "No preference" : null);
   const next = input.recruitment.readyAt
-    ? "Staff are reviewing. Use the controls above to update your application."
+    ? "Staff are reviewing your application. You can still update it with the controls above."
     : [
         ...(total === 0 ? ["Select linked accounts with Accounts, or link one with Link Account."] : []),
         ...(missingEvidence.length > 0
-          ? [`Use Add Weight to submit or correct ${missingEvidence[0]!.item} for ${missingEvidence[0]!.tag}${missingEvidence.length > 1 ? ` (+${missingEvidence.length - 1} items)` : ""}.`]
+          ? [`${missingEvidence[0]!.correction ? "Correct" : "Submit"} ${missingEvidence[0]!.item} for \`${missingEvidence[0]!.tag}\` with Add Weight.`]
           : []),
         ...(total > 0 && missingEvidence.length === 0 && !selectedPreference ? ["Choose a BL type or No preference in Preferences."] : []),
-        ...(total > 0 && missingEvidence.length === 0 && selectedPreference ? ["Use Done to send this application to staff."] : []),
+        ...(total > 0 && missingEvidence.length === 0 && selectedPreference ? ["Press Done to send your application to staff."] : []),
       ].join(" ");
   const welcomeNames = [...new Set(input.welcomes.map((welcome) => welcome.abbreviation.trim()).filter(Boolean))].sort();
   const allWelcomeNames = welcomeNames.join(", ");
-  const welcomeText = allWelcomeNames.length <= 2400
+  const welcomeText = allWelcomeNames.length <= 160
     ? allWelcomeNames
     : (() => {
         let shown = "";
         let count = 0;
         for (const name of welcomeNames) {
           const nextValue = shown ? `${shown}, ${name}` : name;
-          if (nextValue.length > 2200) break;
+          if (nextValue.length > 140) break;
           shown = nextValue;
           count += 1;
         }
         return `${shown}${shown ? ", " : ""}+${welcomeNames.length - count} more`;
       })();
+  const preferenceLine = selectedPreference
+    ? `☑ BL preference: ${selectedPreference}`
+    : "☐ BL preference: choose one";
+  const familyLine = input.recruitment.familyFriendlyRequired === true
+    ? "☑ Family-friendly (optional): required"
+    : input.recruitment.familyFriendlyRequired === false
+      ? "☑ Family-friendly (optional): no preference"
+      : "☐ Family-friendly (optional): not chosen";
+  const nextAction = next || "Choose a BL type or No preference in Preferences.";
   const lines = [
+    "**Next step**",
+    nextAction,
+    "",
+    "**Checklist**",
+    total > 0 ? `☑ Accounts selected (${total})` : "☐ Accounts selected (0)",
     total > 0
-      ? `Evidence: weight submitted ${submittedWeights}/${total} · base submitted ${submittedBases}/${total} · fully approved ${approved}/${total}`
-      : "No accounts selected yet.",
+      ? `${submittedWeights === total ? "☑" : "☐"} Weight submitted (${submittedWeights}/${total}) · ${submittedBases === total ? "☑" : "☐"} Base screenshots submitted (${submittedBases}/${total})`
+      : "☐ Weight submitted · ☐ Base screenshots submitted",
+    preferenceLine,
+    familyLine,
+    input.recruitment.readyAt ? "☑ Done — application sent to staff" : "☐ Done — send application to staff",
+    "",
+    "**Account evidence**",
     ...accountLines,
-    "W/B: ✓ approved · ⌛ submitted, pending review · ! correction needed · — not submitted",
-    `BL: ${selectedPreference ?? "choose one"} · Family: ${input.recruitment.familyFriendlyRequired === true ? "required" : input.recruitment.familyFriendlyRequired === false ? "no preference" : "choose"}`,
-    welcomeNames.length > 0 ? `Welcomes: ${welcomeText} (recorded sends; no move implied)` : "Welcomes: none recorded; older tickets may be unknown",
-    `Next: ${next || "Use Preferences to choose a BL option."}`,
+    "",
+    welcomeNames.length > 0 ? `**Clan welcomes**\nRecorded clan welcomes: ${welcomeText}` : "**Clan welcomes**\nNo recorded sends. Older tickets may be unknown.",
   ];
   const description = lines.join("\n");
   if (description.length > 4096) throw new Error("FWA recruitment checklist exceeds Discord's embed description limit.");
