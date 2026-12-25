@@ -101,7 +101,9 @@ def run_parallel_step(integration_profile, failing=""):
     with tempfile.TemporaryDirectory() as directory:
         stubs = f'''
 export INTEGRATION_PROFILE="{integration_profile}"
+export EVENT_NAME="push" PROFILE="full" PR_BASE_REF="" PR_BASE_SHA="" TREE_SHA="" GITHUB_SHA=""
 export RUNNER_TEMP="$(mktemp -d)"
+export GITHUB_OUTPUT="$RUNNER_TEMP/output"
 trap 'rm -rf "$RUNNER_TEMP"' EXIT
 record() {{ echo "RAN $1"; if [[ "{failing}" == "$1" ]]; then return 7; fi; }}
 npx() {{ record generate; }}
@@ -400,6 +402,7 @@ class ClassificationTests(unittest.TestCase):
             promotion = ci_validation.classify_changes(**context)
             self.assertEqual(promotion["classification"], "promotion")
             self.assertFalse(promotion["runFull"])
+            self.assertNotIn("evidenceSha", promotion)
             for override in (
                 {"pr_head_repository": "fork/repo"},
                 {"pr_head_repository": "", "repository": ""},
@@ -511,6 +514,15 @@ class TestedTreeAdmissionTests(unittest.TestCase):
     def test_evidence_marker_matches_dynamic_ci_workflow_step_name(self):
         expected = ci_tested_tree_admission.evidence_step_name("e" * 64, "full", 91, "a" * 40, "9" * 40, "d" * 40)
         self.assertEqual(rendered_marker("e" * 64, "full", f"pr=91 base={'a' * 40} head={'9' * 40} tree={'d' * 40}"), expected)
+
+    def test_affected_unit_test_marker_is_not_full_tree_evidence(self):
+        case = self.evidence()
+        case["jobs"][0]["steps"][-1]["name"] = ci_tested_tree_admission.evidence_step_name(
+            "e" * 64, "full", 91, "a" * 40, "9" * 40, "d" * 40, unit_test_scope="affected"
+        )
+        value = ci_tested_tree_admission.admit_tested_tree(**case)
+        self.assertFalse(value["reuse"], value)
+        self.assertIn("validation input marker", value["reason"])
 
     def test_differing_tree_falls_back_to_full(self):
         case = self.evidence()
@@ -748,6 +760,12 @@ class MainTreeReuseTests(unittest.TestCase):
         value = self.lookup(jobs=self.dev_jobs(reused=True), pull_request={"reuse": False, "reason": "marker missing"})
         self.assertFallback(value, "marker missing")
 
+    def test_affected_pull_request_tests_cannot_satisfy_dev_or_main_reuse(self):
+        value = self.lookup(jobs=self.dev_jobs(reused=True),
+                            pull_request={"reuse": False, "reason": "affected unit tests are not full-tree evidence"})
+        self.assertFallback(value, "affected unit tests")
+        self.assertEqual(self.pull_request_lookup.call_count, 1)
+
     def test_tree_drift_falls_back(self):
         self.git("checkout", "-q", "main")
         self.write("src/services/Other.ts", "hotfix on main\n")
@@ -832,6 +850,7 @@ def rendered_marker(evidence_sha, integration_profile, tested_context):
     for output, value in (("evidence_sha", evidence_sha), ("integration_profile", integration_profile),
                           ("tested_context", tested_context)):
         template = template.replace("${{ steps.changes.outputs." + output + " }}", value)
+    template = template.replace("${{ steps.parallel.outputs.unit_test_scope || 'full' }}", "full")
     return template
 
 
@@ -1118,6 +1137,22 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertIn("npm run test\n", steps["Test"])
         self.assertIn(f"CI_VITEST_EXCLUDE: {DOCKER_TEST}", steps["Test"])
         self.assertIn("process.env.CI_VITEST_EXCLUDE", (ROOT / "vitest.config.ts").read_text(encoding="utf-8"))
+
+    def test_affected_vitest_is_limited_to_ordinary_dev_prs_and_marks_coverage(self):
+        steps = ci_jobs()["checks"][1]
+        parallel = steps[PARALLEL_STEP]
+        self.assertIn("PROFILE: ${{ steps.changes.outputs.profile }}", parallel)
+        self.assertIn('"${PROFILE:-}" == "ordinary-application"', parallel)
+        self.assertIn('"${PR_BASE_REF:-}" == "dev"', parallel)
+        self.assertIn("--ci --run --base", parallel)
+        self.assertIn('--head "${GITHUB_SHA:-}" --tree "${TREE_SHA:-}"', parallel)
+        self.assertIn('echo "unit_test_scope=full"', parallel)
+        self.assertIn("CI_VITEST_EXCLUDE=\"$excluded\" node scripts/related-tests.cjs", parallel)
+        record = next((name for name in steps if name.startswith("Record tested tree evidence ")), "")
+        self.assertIn("unit_tests=${{ steps.parallel.outputs.unit_test_scope || 'full' }}", record)
+        self.assertGreater(list(steps).index(record), list(steps).index(PARALLEL_STEP))
+        self.assertIn("npm run test\n", steps["Test"])
+        self.assertNotIn("related-tests.cjs", steps["Test"])
 
     def test_docker_lifecycle_job_still_runs_the_excluded_docker_test(self):
         step = ci_jobs()["docker-lifecycle"][1]["Run production wrapper lifecycle tests"]

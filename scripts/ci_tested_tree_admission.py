@@ -33,6 +33,7 @@ POLICY_PATHS = (
     "scripts/ci_validation.py",
     "scripts/ci_tested_tree_admission.py",
     "scripts/ci-test-selection.cjs",
+    "scripts/related-tests.cjs",
     "scripts/verify-postgres-suites.sh",
     "scripts/check-postgres-suite-results.cjs",
     "vitest.config.ts",
@@ -56,13 +57,13 @@ def _valid_sha(value: Any, pattern: re.Pattern[str]) -> bool:
 
 
 def evidence_step_name(evidence_sha: str, integration_profile: str, pr_number: int,
-                       base_sha: str, head_sha: str, tree_sha: str) -> str:
+                       base_sha: str, head_sha: str, tree_sha: str, unit_test_scope: str = "full") -> str:
     """Return the marker a PR run must have recorded: its inputs and the checkout it tested.
 
     GitHub empties a run's `pull_requests` once the PR merges, so ci.yml writes
     the PR and its test-merge parents and tree into this step name.
     """
-    return (f"{EVIDENCE_PREFIX}{evidence_sha} profile={integration_profile}"
+    return (f"{EVIDENCE_PREFIX}{evidence_sha} profile={integration_profile} unit_tests={unit_test_scope}"
             f" pr={pr_number} base={base_sha} head={head_sha} tree={tree_sha}")
 
 

@@ -26,6 +26,7 @@ jobs:
     outputs:
       run_full: ${{ steps.changes.outputs.run_full }}
       integration_profile: ${{ steps.changes.outputs.integration_profile }}
+      profile: ${{ steps.changes.outputs.profile }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -60,6 +61,7 @@ jobs:
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
+          echo "profile=$(printf '%s' "$classification" | jq -r '.profile')" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
           echo "evidence_sha=$(printf '%s' "$classification" | jq -r '.evidenceSha // empty')" >> "$GITHUB_OUTPUT"
           echo "tree_sha=$(printf '%s' "$classification" | jq -r '.treeSha // empty')" >> "$GITHUB_OUTPUT"
@@ -76,10 +78,6 @@ jobs:
           fi
           echo "tested_context=$tested_context" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
-
-      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }} ${{ steps.changes.outputs.tested_context }}
-        if: github.event_name == 'pull_request' && github.base_ref == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
-        run: test -n "${{ steps.changes.outputs.evidence_sha }}"
 
       - name: Check exact merged PR validation evidence
         id: reuse
@@ -211,9 +209,15 @@ jobs:
         run: npm run build
 
       - name: Lint, test and build in parallel
+        id: parallel
         if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && github.event_name == 'pull_request' && github.base_ref == 'dev'
         env:
           INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          EVENT_NAME: ${{ github.event_name }}
+          PROFILE: ${{ steps.changes.outputs.profile }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TREE_SHA: ${{ steps.changes.outputs.tree_sha }}
         run: |
           set -euo pipefail
           # The Real Docker lifecycle job runs the Docker test.
@@ -230,11 +234,14 @@ jobs:
           CI_TSC_MAX_OLD_SPACE_MB=2048 node scripts/compile-typescript.js >"$RUNNER_TEMP/build.log" 2>&1 &
           build_pid=$!
           test_status=0
-          {
-            CI_VITEST_EXCLUDE="$excluded" npm run test &&
-              python -m unittest tests.test_ci_validation &&
-              python -m unittest tests.test_deploy_prod
-          } || test_status=$?
+          if [[ "${EVENT_NAME:-}" == "pull_request" && "${PR_BASE_REF:-}" == "dev" && "${PROFILE:-}" == "ordinary-application" ]]; then
+            CI_VITEST_EXCLUDE="$excluded" node scripts/related-tests.cjs --ci --run --base "${PR_BASE_SHA:-}" --head "${GITHUB_SHA:-}" --tree "${TREE_SHA:-}" || test_status=$?
+          else
+            CI_VITEST_EXCLUDE="$excluded" npm run test || test_status=$?
+            if (( test_status == 0 )); then echo "unit_test_scope=full" >> "$GITHUB_OUTPUT"; fi
+          fi
+          if (( test_status == 0 )); then python -m unittest tests.test_ci_validation || test_status=$?; fi
+          if (( test_status == 0 )); then python -m unittest tests.test_deploy_prod || test_status=$?; fi
           lint_status=0
           wait "$lint_pid" || lint_status=$?
           build_status=0
@@ -247,6 +254,10 @@ jobs:
           echo "::endgroup::"
           echo "Exit status: test=$test_status lint=$lint_status build=$build_status"
           [[ "$test_status $lint_status $build_status" == "0 0 0" ]]
+
+      - name: Record tested tree evidence ${{ steps.changes.outputs.evidence_sha }} profile=${{ steps.changes.outputs.integration_profile }} unit_tests=${{ steps.parallel.outputs.unit_test_scope || 'full' }} ${{ steps.changes.outputs.tested_context }}
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev' && steps.changes.outputs.run_full == 'true' && steps.changes.outputs.evidence_sha != ''
+        run: test -n "${{ steps.changes.outputs.evidence_sha }}"
 
   docker-lifecycle:
     name: Real Docker lifecycle

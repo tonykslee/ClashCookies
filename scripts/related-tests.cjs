@@ -1,4 +1,4 @@
-// Local helper: which test files consume the changed source files? Not a CI gate.
+// Conservative local and ordinary feature-PR unit-test selection.
 const { execFileSync, spawnSync } = require("node:child_process");
 const { existsSync, readFileSync, statSync } = require("node:fs");
 const { isBuiltin } = require("node:module");
@@ -6,7 +6,7 @@ const { dirname, relative, resolve } = require("node:path");
 const ts = require("typescript");
 const { compilerOptions, literalImports } = require("./ci-test-selection.cjs");
 
-const USAGE = `Usage: node scripts/related-tests.cjs [--run] [--conservative] [--base <ref>] [file...]
+const USAGE = `Usage: node scripts/related-tests.cjs [--run] [--conservative] [--ci --base <sha> --head <sha> --tree <sha>] [file...]
 
 Lists the test files that import the changed files, directly or transitively. Without files, the changes are
 those since the merge base with <ref> (default origin/dev), including uncommitted and untracked files.
@@ -14,11 +14,12 @@ Suites whose inputs imports cannot show are listed as not run; CI must verify th
 documentation changed along with source is listed as not checked instead of forcing a full run.
 --run           also runs the selection with Vitest
 --conservative  also selects those suites (can take many minutes)
+--ci            use exact tested base/head/tree inputs, include unknown suites, and emit unit_test_scope
 
 A targeted run does not replace CI.`;
 
 // Loaded by Vitest for every test file, so a change to anything they import can affect any test.
-const GLOBAL_ROOTS = ["vitest.config.ts", "tests/setup/databaseGuard.ts"];
+const GLOBAL_ROOTS = ["vitest.config.ts", "tests/setup/isolateEnv.ts", "tests/setup/databaseGuard.ts"];
 const CODE = /\.[cm]?[jt]sx?$/;
 const SOURCE = /^(?:src|tests)\/.+\.tsx?$/;
 /** Markdown at the repository root or under docs/. */
@@ -51,9 +52,10 @@ function inspectFile(file, root, options) {
           }
         }
       }
-      // Vitest loads these like imports, but TypeScript does not report them as such.
-      if (ts.isCallExpression(node) && /^vi\.(?:importActual|importMock)$/.test(node.expression.getText(source))) {
-        if (node.arguments.length && ts.isStringLiteralLike(node.arguments[0])) names.add(node.arguments[0].text);
+      // Vitest module mocks are graph edges too, but TypeScript does not report them as imports.
+      if (ts.isCallExpression(node) && isVitestModuleCall(node.expression)) {
+        const target = node.arguments[0];
+        if (target && ts.isStringLiteralLike(target)) names.add(target.text);
         else info.problem = "dynamic module reference";
       }
       ts.forEachChild(node, visit);
@@ -81,6 +83,61 @@ function inspectFile(file, root, options) {
     throw new Error(`${relative(root, file)}: ${error.message}`);
   }
   return info;
+}
+
+/** Identify literal Vitest module APIs whose targets act as dependency edges. */
+function isVitestModuleCall(expression) {
+  const methods = new Set(["mock", "doMock", "importActual", "importMock"]);
+  if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) {
+    return expression.expression.text === "vi" && methods.has(expression.name.text);
+  }
+  return ts.isElementAccessExpression(expression) && ts.isIdentifier(expression.expression) &&
+    expression.expression.text === "vi" && expression.argumentExpression &&
+    ts.isStringLiteralLike(expression.argumentExpression) && methods.has(expression.argumentExpression.text);
+}
+
+/** Parse setupFiles from the repository's Vitest config; dynamic declarations fail closed. */
+function setupFiles(root, options) {
+  const config = resolve(root, "vitest.config.ts");
+  if (!existsSync(config)) return [];
+  const source = ts.createSourceFile(config, readFileSync(config, "utf8"), ts.ScriptTarget.Latest, true);
+  if (source.parseDiagnostics.length) throw new Error("vitest.config.ts is unparseable");
+  const objects = [];
+  const findConfig = (node) => {
+    if (ts.isCallExpression(node)) {
+      const arg = node.arguments[0];
+      if (arg && ts.isObjectLiteralExpression(arg)) objects.push(arg);
+    } else if (ts.isObjectLiteralExpression(node)) objects.push(node);
+    ts.forEachChild(node, findConfig);
+  };
+  findConfig(source);
+  const values = [];
+  let foundTestConfig = false;
+  const propertyName = (property) => property.name &&
+    (ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name)) ? property.name.text : "";
+  for (const configObject of objects) {
+    const testProperty = configObject.properties.find((property) => propertyName(property) === "test");
+    if (!testProperty) continue;
+    foundTestConfig = true;
+    if (!ts.isPropertyAssignment(testProperty) || !ts.isObjectLiteralExpression(testProperty.initializer)) {
+      throw new Error("Vitest test configuration must be a literal object");
+    }
+    for (const property of testProperty.initializer.properties.filter((item) => propertyName(item) === "setupFiles")) {
+      if (!ts.isPropertyAssignment(property) || !ts.isArrayLiteralExpression(property.initializer)) {
+        throw new Error("Vitest setupFiles must be a literal array");
+      }
+      for (const item of property.initializer.elements) {
+        if (!ts.isStringLiteralLike(item)) throw new Error("Vitest setupFiles contains a computed path");
+        const repositoryPath = resolve(root, item.text);
+        const resolved = ts.resolveModuleName(item.text, config, options, ts.sys).resolvedModule;
+        const target = existsSync(repositoryPath) ? repositoryPath : resolved?.resolvedFileName;
+        if (!target || resolved?.isExternalLibraryImport) throw new Error(`Vitest setup file cannot be resolved: ${item.text}`);
+        values.push(resolve(target));
+      }
+    }
+  }
+  if (!foundTestConfig) throw new Error("Vitest test configuration could not be established");
+  return [...new Set(values)];
 }
 
 /** Why a test's inputs cannot be established from its imports, or null when they can. */
@@ -137,7 +194,8 @@ function selectTests({ changed, tests, root = process.cwd(), conservative = fals
     return seen;
   };
 
-  const globals = new Set(GLOBAL_ROOTS.map((file) => resolve(root, file)).filter(existsSync)
+  const roots = [...GLOBAL_ROOTS.map((file) => resolve(root, file)).filter(existsSync), ...setupFiles(root, options)];
+  const globals = new Set(roots
     .flatMap((file) => [...closureOf(file)]));
   const shared = paths.filter((file) => globals.has(file));
   if (shared.length) return full(shared.map((file) => `${local(file)} is loaded for every test file`));
@@ -181,16 +239,57 @@ function changedFiles(base) {
   ])];
 }
 
+/** Read one trimmed Git value for exact CI identity checks. */
+function gitText(args) {
+  return execFileSync("git", args, { encoding: "utf8" }).trim();
+}
+
+/** Resolve the exact CI range, refusing to target a different checkout or an untracked tree. */
+function exactChangedFiles({ base, head, tree, root = process.cwd() }) {
+  if (![base, head, tree].every((sha) => /^[0-9a-f]{40}$/i.test(sha ?? ""))) {
+    throw new Error("exact CI base, head, and tree SHAs are required");
+  }
+  if (gitText(["rev-parse", "HEAD^{commit}"]) !== head) throw new Error("tested head does not match the checked-out commit");
+  if (gitText(["rev-parse", `${head}^{tree}`]) !== tree) throw new Error("tested tree does not match the checked-out commit");
+  const ancestry = spawnSync("git", ["merge-base", "--is-ancestor", base, head], { cwd: root, stdio: "ignore" });
+  if (ancestry.status !== 0) throw new Error("tested base is not an ancestor of the checked-out head");
+  const untracked = gitPaths(["ls-files", "-z", "--others", "--exclude-standard"]);
+  if (untracked.length) throw new Error(`untracked files make the tested tree uncertain: ${untracked.join(", ")}`);
+  return gitPaths(["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", base, head]);
+}
+
+/** Apply CI's literal exclusions without letting them erase affected coverage. */
+function excludeTests(result, exclusions, tests) {
+  if (!exclusions.length) return result;
+  if (exclusions.some((pattern) => /[*?{}[\]]/.test(pattern))) {
+    return { full: true, reasons: ["CI_VITEST_EXCLUDE contains a non-literal pattern"], total: tests.length,
+      consumers: [], unverifiable: [], uncheckedDocs: [], selected: tests };
+  }
+  const excluded = new Set(exclusions);
+  const selected = result.selected.filter((test) => !excluded.has(test));
+  if (!result.full && selected.length === 0) {
+    return { full: true, reasons: ["all affected tests are covered by another CI entry point"], total: tests.length,
+      consumers: [], unverifiable: [], uncheckedDocs: [], selected: tests };
+  }
+  return result.full ? result : { ...result, selected };
+}
+
 function main(argv) {
   const files = [];
   let run = false;
   let conservative = false;
+  let ci = false;
   let base = "origin/dev";
+  let head = "";
+  let tree = "";
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--help") return console.log(USAGE), 0;
     if (argv[i] === "--run") run = true;
     else if (argv[i] === "--conservative") conservative = true;
-    else if (argv[i] === "--base" && argv[i + 1]) base = argv[++i];
+    else if (argv[i] === "--ci") { ci = true; conservative = true; }
+    else if (argv[i] === "--base" && i + 1 < argv.length) base = argv[++i];
+    else if (argv[i] === "--head" && i + 1 < argv.length) head = argv[++i];
+    else if (argv[i] === "--tree" && i + 1 < argv.length) tree = argv[++i];
     else if (argv[i].startsWith("-")) return console.error(USAGE), 2;
     else files.push(resolve(argv[i]));
   }
@@ -198,15 +297,35 @@ function main(argv) {
 
   const started = Date.now();
   let result;
+  let tests = [];
   try {
+    tests = testFiles();
+    if (ci && files.length) throw new Error("CI selection requires the exact commit range, not named paths");
+    const changed = files.length ? files : ci ? exactChangedFiles({ base, head, tree }) : changedFiles(base);
     result = selectTests({
-      changed: files.length ? files : changedFiles(base),
-      tests: testFiles(),
+      changed,
+      tests,
       conservative,
       allowDocs: !files.length,
     });
   } catch (error) {
-    result = { full: true, reasons: [`selection failed: ${error.message}`], selected: [] };
+    result = { full: true, reasons: [`selection failed: ${error.message}`], selected: tests };
+  }
+  if (ci) {
+    run = true;
+    result = excludeTests(result, (process.env.CI_VITEST_EXCLUDE ?? "").split(",").filter(Boolean), tests);
+    const scope = result.full ? "full" : "affected";
+    const output = process.env.GITHUB_OUTPUT;
+    if (output) {
+      try {
+        require("node:fs").appendFileSync(output, `unit_test_scope=${scope}\n`);
+      } catch (error) {
+        result = { full: true, reasons: [`GitHub output unavailable: ${error.message}`], selected: tests };
+      }
+    } else {
+      result = { full: true, reasons: ["GitHub output path is unavailable"], selected: tests };
+    }
+    console.log(`CI unit-test scope: ${result.full ? "full" : "affected"}`);
   }
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   if (result.full) {
@@ -244,4 +363,4 @@ function main(argv) {
 
 if (require.main === module) process.exitCode = main(process.argv.slice(2));
 
-module.exports = { selectTests };
+module.exports = { selectTests, exactChangedFiles, setupFiles, isVitestModuleCall };

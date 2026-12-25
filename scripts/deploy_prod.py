@@ -68,9 +68,10 @@ MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".git
 # This exact reviewed transition is the sole workflow shape that may omit the
 # Standard CI application steps after a same-tree dev PR merge.
 _LEGACY_FULL_CI_WORKFLOW_BLOB = "bc910748da3417b39707f8fc08b274bfd8c2887d"
-_TESTED_TREE_REUSE_WORKFLOW_BLOB = "725be4447bec5ea07b2ef3930bde7d36b732a48b"
+_TESTED_TREE_REUSE_WORKFLOW_BLOB = "e2d4ac257dfe25dc686013b3b41f2035346da2e6"
 _TESTED_TREE_REUSE_CLASSIFIER_BLOB = "e9979235e66c26b209e1039ebe13a1b5cae12937"
-_TESTED_TREE_REUSE_ADMISSION_BLOB = "df843c7a393ff04e1acb63b1b1100a74137be476"
+_TESTED_TREE_REUSE_ADMISSION_BLOB = "deb543459b766f56bf35495a8acab26ef357cbe8"
+_TESTED_TREE_REUSE_SELECTOR_BLOB = "232473010d43ee0205a6647149738716111e5168"
 # Import closure of each canonical receiver entry point. A regression test keeps
 # these equal to the repository imports.
 _PREPARATION_MODULES = ("durable_artifact_retention.py", "immutable_runtime_preparation.py", "runtime_artifact_provenance.py", "validate-runtime-artifact.py")
@@ -1035,7 +1036,9 @@ def _assert_release_current(config: DeployConfig, candidate: dict[str, Any], rel
                 target_workflow = _github_file_at(config, sha, workflow, runner, selection_cache)
                 blob = hashlib.sha1(b"blob " + str(len(target_workflow)).encode("ascii") + b"\0" + target_workflow).hexdigest()
                 if blob == _TESTED_TREE_REUSE_WORKFLOW_BLOB:
-                    for path, expected in (("scripts/ci_validation.py", _TESTED_TREE_REUSE_CLASSIFIER_BLOB), ("scripts/ci_tested_tree_admission.py", _TESTED_TREE_REUSE_ADMISSION_BLOB)):
+                    for path, expected in (("scripts/ci_validation.py", _TESTED_TREE_REUSE_CLASSIFIER_BLOB),
+                                           ("scripts/ci_tested_tree_admission.py", _TESTED_TREE_REUSE_ADMISSION_BLOB),
+                                           ("scripts/related-tests.cjs", _TESTED_TREE_REUSE_SELECTOR_BLOB)):
                         content = _github_file_at(config, sha, path, runner, selection_cache)
                         code_blob = hashlib.sha1(b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
                         _require(code_blob == expected, f"tested-tree reuse {path} differs from its exact reviewed blob")
