@@ -1,0 +1,50 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { items, recommendationItems, source } from './weight-data.mjs';
+import { weightedInventoryRows } from './inventory-weight-data.mjs';
+
+test('all supplied home defense, trap, wall, Town Hall and Clan Castle levels retain exact facts', () => {
+  assert.equal(items.cannon.staticWeight[21], 1665);
+  assert.equal(items.cannon.requiredTownHall[21], 15);
+  assert.equal(items.cannon.durationSeconds[21], 129600);
+  assert.equal(items.buildersHut.staticWeight[1], 0, 'explicit zero is kept');
+  assert.equal(items.firecrackerTower.requiredTownHall[1], null, 'source null is not guessed');
+  assert.equal(items.firecrackerTower.durationSeconds[1], 1252800);
+  assert.equal(items.firecrackerTower.villageLimitByTownHall[18], 0);
+  assert.equal(items.firecrackerTower.villageLimitByTownHall[19], 2);
+  assert.equal(items.spikyTower.villageLimitByTownHall[19], 2);
+  assert.equal(items.airDefense.villageLimitByTownHall[18], 4);
+  assert.equal(items.airDefense.villageLimitByTownHall[19], 5);
+  assert.equal(items.wall.villageLimitByTownHall[19], 350);
+  assert.equal(items.bomb.villageLimitByTownHall[19], 8);
+  assert.equal(items.townHall.staticWeight[19], 20000);
+  assert.equal(items.clanCastle.staticWeight[15], 9000);
+  assert.equal(Object.keys(recommendationItems).length, 32);
+  assert.equal(source.snapshotBlob, '89b0a0e7d3bc425deccf298eadca533cf5f3dd30');
+  assert.equal(source.providerBlob, '71ed75d6d186171c79a9d9061dbd32fdc4635bea');
+});
+
+test('catalog maps keep every supplied weight, Town Hall requirement, duration and copy cap aligned', () => {
+  for (const spec of Object.values(items)) {
+    for (const [level, weight, requiredTownHall, durationSeconds] of spec.levels) {
+      assert.equal(Object.hasOwn(spec.staticWeight, level), weight !== null, `${spec.name} level ${level} weight nullability`);
+      if (weight !== null) assert.equal(spec.staticWeight[level], weight, `${spec.name} level ${level} weight`);
+      assert.equal(spec.requiredTownHall[level], requiredTownHall, `${spec.name} level ${level} Town Hall requirement`);
+      assert.equal(spec.durationSeconds[level], durationSeconds, `${spec.name} level ${level} duration`);
+    }
+    let copies = 0;
+    for (let townHall = 1; townHall <= 19; townHall += 1) {
+      copies += spec.copyUnlocks.filter(([unlockAt]) => unlockAt === townHall).reduce((sum, [, count]) => sum + count, 0);
+      assert.equal(spec.villageLimitByTownHall[townHall], copies, `${spec.name} TH${townHall} verified copy cap`);
+    }
+  }
+});
+
+test('non-defense inventory is limited to the supplied pinned IDs and selected levels', () => {
+  assert.deepEqual(Object.fromEntries(Object.entries(weightedInventoryRows).map(([category, rows]) => [category, rows.length])), {
+    troops: 53, spells: 18, heroes: 6, pets: 12, equipment: 42,
+  });
+  assert.equal(weightedInventoryRows.heroes.find((row) => row.id === 28000000).weights.at(-1)[1], 30000);
+  assert.equal(weightedInventoryRows.equipment.find((row) => row.id === 90000010).weights.at(-1)[1], 4700);
+  assert.equal(weightedInventoryRows.troops.some((row) => row.id === 4000000 && row.weights.some(([level, weight]) => level === 15 && weight === 12000)), false);
+});

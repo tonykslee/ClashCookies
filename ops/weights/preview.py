@@ -15,6 +15,7 @@ FILES = {
     "/recommend.mjs": "recommend.mjs",
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
+    "/inventory-weight-data.mjs": "inventory-weight-data.mjs",
     "/styles.css": "styles.css",
     "/research-intake/research-catalog.json": "research-intake/research-catalog.json",
     "/research-intake/evidence-crop.html": "research-intake/evidence-crop.html",

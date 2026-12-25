@@ -60,6 +60,9 @@ class PreviewContractTest(unittest.TestCase):
         status, body, headers = self.request("GET", "/recommend.mjs")
         self.assertEqual(status, 200)
         self.assertIn(b"recommendUpgrades", body)
+        status, body, headers = self.request("GET", "/inventory-weight-data.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Barbarian", body)
         self.assertEqual(self.request("GET", "/api")[0], 404)
         self.assertEqual(self.request("GET", "/missing.js")[0], 404)
 

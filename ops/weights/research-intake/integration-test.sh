@@ -19,7 +19,7 @@ cp "$weights_dir/research-index.html" "$research_site/index.html"
 sed "s|'./research-import.mjs'|'./import.mjs'|" "$weights_dir/research-app.mjs" >"$research_site/app.mjs"
 cp "$weights_dir/research-import.mjs" "$research_site/import.mjs"
 cp "$weights_dir/import-core.mjs" "$research_site/import-core.mjs"
-cp "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/styles.css" "$research_site/"
+cp "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/styles.css" "$research_site/"
 cp "$weights_dir/research-intake/research-catalog.json" "$weights_dir/research-intake/evidence-crop.html" \
   "$weights_dir/research-intake/evidence-crop.css" "$weights_dir/research-intake/evidence-crop.mjs" \
   "$weights_dir/research-intake/evidence-crop-ui.mjs" "$research_site/research-intake/"

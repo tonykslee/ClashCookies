@@ -14,11 +14,11 @@
     <section class="hero">
       <div class="eyebrow"><span class="live-dot"></span> DEFENSE WEIGHT RECOMMENDER</div>
       <h1>See what to<br><span>upgrade next.</span></h1>
-      <p>Paste your in-game village export and enter your measured defensive war weight. Your export stays in this browser.</p>
+      <p>Paste your village export and enter measured defensive war weight. Your export stays in this browser.</p>
     </section>
     <section class="input-layout" aria-label="Village and weight inputs">
       <article class="panel import-panel">
-        <div class="panel-heading"><div><div class="eyebrow">YOUR VILLAGE</div><h2>Import defenses</h2></div><span id="import-state" class="state-chip">Waiting for export</span></div>
+        <div class="panel-heading"><div><div class="eyebrow">YOUR VILLAGE</div><h2>Import village</h2></div><span id="import-state" class="state-chip">Waiting for export</span></div>
         <label class="field-label" for="village-json">Paste village JSON</label>
         <textarea id="village-json" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste the in-game village export"></textarea>
         <p id="import-message" class="message" role="status" aria-live="polite">Parsed here as you paste. Nothing is submitted or saved.</p>
@@ -33,19 +33,27 @@
         <p id="measurement-note" class="microcopy">Use the number shown in a war. <a href="https://youtube.com/shorts/dbYl893NCHs" target="_blank" rel="noopener noreferrer">How to measure it</a></p>
       </article>
     </section>
-    <section id="active-builds" class="panel active-panel" hidden aria-labelledby="active-title"><div class="panel-heading"><div><div class="eyebrow">IN PROGRESS</div><h2 id="active-title">Active builds</h2></div><span id="export-time" class="microcopy"></span></div><div id="active-list" class="active-list"></div><p class="microcopy">Export timers are retained as active state. Their unit and countdown behavior are not verified in this catalog; export again for a fresh timer. Zero does not confirm completion.</p></section>
-    <section class="dashboard" aria-label="Defense inventory and upgrade recommendations">
-      <article class="panel inventory-panel"><div class="panel-heading"><div><div class="eyebrow">CURRENT DEFENSES</div><h2>Your inventory</h2></div><span id="town-hall-label" class="state-chip">—</span></div><div id="inventory-list" class="inventory-list"><p class="empty-state">Paste a valid village export to see defenses.</p></div><p id="coverage-note" class="microcopy"></p></article>
+    <section id="active-builds" class="panel active-panel" hidden aria-labelledby="active-title"><div class="panel-heading"><div><div class="eyebrow">IN PROGRESS</div><h2 id="active-title">Active builds</h2></div><span id="export-time" class="microcopy"></span></div><div id="active-list" class="active-list"></div><p class="microcopy">Timers count down from export time. At zero, refresh your export to confirm completion.</p></section>
+    <section class="dashboard" aria-label="Village inventory and upgrade recommendations">
+      <article class="panel inventory-panel"><div class="panel-heading"><div><div class="eyebrow">CURRENT INVENTORY</div><h2>Your village</h2></div><span id="town-hall-label" class="state-chip">—</span></div>
+        <div id="inventory-list" class="inventory-list"><p class="empty-state">Paste a valid village export to see inventory.</p></div>
+        <div id="weighted-list" class="weighted-list"></div>
+        <p id="coverage-note" class="microcopy"></p>
+      </article>
       <article class="panel recommendations-panel"><div class="panel-heading"><div><div class="eyebrow">NEXT STEPS</div><h2>Weight gains</h2></div><span id="recommendation-state" class="state-chip">Waiting</span></div>
-        <div id="goal-strategy" class="strategy-wrap" hidden><div class="strategy-label">Goal strategy</div><div class="strategy-toggle" role="group" aria-label="Goal strategy"><button type="button" class="strategy-button selected" aria-pressed="true" data-mode="weight">Biggest gains</button><button type="button" class="strategy-button" aria-pressed="false" data-mode="fastest">Fastest to goal</button></div></div>
-        <div id="fastest-note" class="fastest-note" hidden>Fastest-to-goal timing is unavailable: the verified catalog has no upgrade durations or prerequisite schedule. No builder-time estimate is shown.</div>
+        <div id="goal-strategy" class="strategy-wrap" hidden><div class="strategy-label">Goal strategy</div><div class="strategy-toggle" role="group" aria-label="Goal strategy"><button type="button" class="strategy-button selected" aria-pressed="true" data-mode="weight">Biggest gains</button><button type="button" class="strategy-button" aria-pressed="false" data-mode="fastest">Fastest found</button></div></div>
         <div id="recommendation-summary" class="recommendation-summary" role="status" aria-live="polite" hidden></div>
+        <section id="builder-plans" class="builder-plans" hidden aria-label="Goal schedules by builder count">
+          <div class="builder-plan-heading"><h3>Estimated time to goal</h3><label for="builder-count">Plan details</label><select id="builder-count" class="builder-select"></select></div>
+          <div id="builder-results" class="builder-results"></div>
+          <details id="fastest-plan" class="fastest-plan"><summary>Best-found sequence for selected builders</summary><div id="schedule-sequence"></div></details>
+        </section>
         <h3 class="list-title">Available now</h3><div id="available-list" class="action-list"><p class="empty-state">Recommendations appear after a valid export and measured weight.</p></div>
-        <h3 class="list-title lookahead-title">Planned after each step <span>up to 5</span></h3><div id="plan-list" class="action-list"><p class="empty-state">No plan yet.</p></div>
-        <p class="estimate-note">Static StrengthWeight deltas use the selected catalog rows. The visible-weight range is an illustrative 0.07–0.12× sensitivity, rounded to about 1,000, not a calibrated prediction or guarantee. Plans assume each previous action finishes; no build time or actual game result is guaranteed.</p>
+        <h3 class="list-title lookahead-title">Next grouped steps <span>up to 5</span></h3><div id="plan-list" class="action-list"><p class="empty-state">No plan yet.</p></div>
+        <details class="estimate-note"><summary>About estimates</summary><p>Static deltas are exact for the selected rows. Visible gain uses a provisional 0.07–0.12× sensitivity range, not a calibrated predictor; goal search uses the 0.095× midpoint. Goal timing uses pinned durations and a bounded search; it assumes no boosts or resource shortages. Other category StrengthWeight is not included in the defensive visible-weight estimate.</p></details>
       </article>
     </section>
-    <section class="source-panel"><div class="source-icon" aria-hidden="true">i</div><div><h2>Coverage &amp; limits</h2><p>Recommendations use the pinned selected rows from ClashKing processed static data, captured Nov 23, 2026. This extract covers only the listed defense levels and TH17–19 caps. Other Town Halls, levels, durations, and prerequisites remain unknown and are never filled in with estimates. New data and artwork require source and redistribution review before public activation.</p><p class="fan-notice">Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p></div></section>
+    <section class="source-panel"><div class="source-icon" aria-hidden="true">i</div><div><h2>Data and artwork</h2><p>Defense, trap, wall, Town Hall, Clan Castle, and listed troop, spell, hero, pet, and equipment weights use selected rows from the pinned Nov. 23, 2026 source snapshot. Unsupported rows remain unknown. No level-specific official Fan Kit artwork mapping has been verified; all rows use local initials tiles.</p><p class="fan-notice">Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p></div></section>
     <footer><span>Village data stays on this device.</span><a href="https://duskhq.xyz/">Dusk</a></footer>
   </main>
 </body>

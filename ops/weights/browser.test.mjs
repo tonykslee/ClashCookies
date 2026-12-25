@@ -7,7 +7,7 @@ import { mkdirSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 
-test('V2 auto-parses locally, ranks grouped legal actions and renders bounded lookahead on desktop/mobile', async (t) => {
+test('V2 locally parses selected inventory, legal grouped actions, schedules, and responsive layout', async (t) => {
   const server = spawn('python3', ['ops/weights/preview.py'], { cwd: process.cwd(), stdio: 'ignore' });
   let browser;
   t.after(async () => { await browser?.close(); server.kill('SIGTERM'); });
@@ -20,77 +20,91 @@ test('V2 auto-parses locally, ranks grouped legal actions and renders bounded lo
   const requests = [];
   page.on('request', (request) => requests.push({ method: request.method(), url: request.url() }));
   await page.goto('http://127.0.0.1:8766/', { waitUntil: 'networkidle' });
-  assert.equal(await page.locator('#recommendation-state').innerText(), 'Waiting');
-  assert.equal(await page.locator('#village-json').count(), 1, 'one native export paste box');
-  assert.equal(await page.locator('#apply-import').count(), 0, 'paste parsing has no separate import action');
-  assert.equal(await page.locator('#research-consent, #submit-contribution, #delete-contribution, #reward-link').count(), 0, 'research UI is absent');
-  assert.equal(await page.locator('#goal-strategy').isVisible(), false, 'strategy toggle is hidden without a goal');
+  assert.equal(await page.locator('#village-json').count(), 1);
+  assert.equal(await page.locator('#goal-strategy').isVisible(), false);
+  assert.equal(await page.locator('#apply-import, #research-consent, #submit-contribution, #reward-link').count(), 0);
+  assert.equal(await page.locator('#baseline').getAttribute('type'), 'text');
+  assert.equal(await page.locator('#baseline').getAttribute('inputmode'), 'numeric');
 
-  const timestamp = new Date().toISOString();
-  const village = JSON.stringify({ timestamp, buildings: [
+  const village = JSON.stringify({ timestamp: new Date().toISOString(), buildings: [
     { data: 1000001, lvl: 19 },
-    { data: 1000012, lvl: 16, cnt: 2 },
     { data: 1000015, lvl: 6, cnt: 5 },
     { data: 1000107, lvl: 1, cnt: 2 },
+    { data: 1000009, lvl: 21 },
+    { data: 1000067, lvl: 7 },
+    { data: 1000010, lvl: 20, cnt: 3 },
     { data: 1000084, lvl: 4, timer: 1251351 },
     { data: 9999999, lvl: 100 },
-  ] });
+  ], traps: [{ data: 12000000, lvl: 14, cnt: 3 }], units: [{ data: 4000000, lvl: 14 }], spells: [{ data: 26000000, lvl: 14 }], heroes: [{ data: 28000000, lvl: 115 }], pets: [{ data: 73000000, lvl: 15 }], equipment: [{ data: 90000000, lvl: 18 }] });
   await page.locator('#village-json').fill(village);
   assert.match(await page.locator('#import-state').innerText(), /parsed/);
   assert.match(await page.locator('#town-hall-label').innerText(), /Town Hall 19/);
-  assert.match(await page.locator('#import-message').innerText(), /1 unknown building ignored/);
+  assert.match(await page.locator('#import-message').innerText(), /local only/);
   assert.equal(await page.locator('#active-builds').isVisible(), true);
   assert.match(await page.locator('#active-list').innerText(), /Multi-Archer Tower[\s\S]*Lv 4 → 5/);
+  assert.match(await page.locator('#active-list').innerText(), /remaining/);
+  assert.match(await page.locator('#inventory-list').innerText(), /Traps[\s\S]*Bomb/);
+  assert.match(await page.locator('#inventory-list').innerText(), /Walls[\s\S]*Wall/);
+  await page.locator('#weighted-list details').filter({ hasText: 'Troops' }).locator('summary').click();
+  assert.match(await page.locator('#weighted-list').innerText(), /Troops[\s\S]*Barbarian/);
+  await page.locator('#weighted-list details').filter({ hasText: 'Heroes' }).locator('summary').click();
+  assert.match(await page.locator('#weighted-list').innerText(), /Heroes[\s\S]*Barbarian King/);
+  await page.locator('#weighted-list details').filter({ hasText: 'Unmodeled' }).locator('summary').click();
+  assert.match(await page.locator('#weighted-list').innerText(), /Unknown building #9999999/);
+  assert.match(await page.locator('#coverage-note').innerText(), /not used in the defensive visible-weight estimate/);
   const activeTop = await page.locator('#active-builds').evaluate((node) => node.getBoundingClientRect().top);
   const dashboardTop = await page.locator('.dashboard').evaluate((node) => node.getBoundingClientRect().top);
-  assert.ok(activeTop < dashboardTop, 'active builds are above dashboard columns');
+  assert.ok(activeTop < dashboardTop);
+
   await page.locator('#baseline').fill('177000');
-  assert.equal(await page.locator('#recommendation-summary').isVisible(), true, 'weight change updates recommendations immediately');
-  assert.match(await page.locator('#available-list').innerText(), /Builder's Hut · Lv 6 → 7/);
-  assert.match(await page.locator('#available-list').innerText(), /×5 available · \+500 per copy · \+2,500 total static/);
-  assert.match(await page.locator('#available-list').innerText(), /Covered static: [\d,]+ → [\d,]+ \(\+2,500\)/);
-  assert.match(await page.locator('#available-list').innerText(), /Estimated visible gain: ~175–300/);
-  assert.doesNotMatch(await page.locator('#available-list').innerText(), /Builder's Hut · Lv 7 → 8/, 'later level is not presented as immediately legal');
-  assert.match(await page.locator('#plan-list').innerText(), /Builder's Hut · Lv 7 → 8/);
-  assert.match(await page.locator('#plan-list').innerText(), /After step 1/);
+  assert.equal(await page.locator('#recommendation-summary').isVisible(), true);
+  const availableText = await page.locator('#available-list').innerText();
+  assert.match(availableText, /Spiky Tower · Lv 1 → 2/);
+  assert.match(availableText, /\+1,000 per copy[\s\S]*×2 · \+2,000 total static/);
+  assert.match(availableText, /Builder's Hut · Lv 6 → 7/);
+  assert.match(availableText, /\+500 per copy[\s\S]*×5 · \+2,500 total static/);
+  assert.ok(availableText.indexOf('Spiky Tower') < availableText.indexOf("Builder's Hut"), 'per-copy delta ranks above group total');
+  assert.equal((availableText.match(/Builder's Hut · Lv 6 → 7/g) ?? []).length, 1, 'identical copies are one grouped row');
+  assert.match(await page.locator('#plan-list').innerText(), /After step 1|After step 2/);
+  assert.doesNotMatch(await page.locator('#available-list').innerText(), /Spiky Tower · Lv 2 → 3/);
   const columns = await page.evaluate(() => ({ left: document.querySelector('.inventory-panel').getBoundingClientRect().left, right: document.querySelector('.recommendations-panel').getBoundingClientRect().left }));
-  assert.ok(columns.left < columns.right, 'desktop inventory is on the left and recommendations on the right');
+  assert.ok(columns.left < columns.right);
 
   await page.locator('#goal').fill('180000');
   assert.equal(await page.locator('#goal-strategy').isVisible(), true);
-  assert.match(await page.locator('#recommendation-summary').innerText(), /straddles the goal|reaches the goal|stays below the goal/);
+  await page.getByRole('button', { name: 'Fastest found' }).click();
+  assert.equal(await page.locator('#builder-plans').isVisible(), true);
+  const builderResults = await page.locator('#builder-results').innerText();
+  assert.match(builderResults, /1 builder[\s\S]*2 builders[\s\S]*5 builders/);
+  assert.match(builderResults, /14d 11h/, 'existing export timer anchors schedule estimates');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /Fastest-found schedule · optimality not proven|No best-found schedule within this search bound/);
   if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
     const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
     mkdirSync(previewDir, { recursive: true });
     await page.screenshot({ path: `${previewDir}/desktop.png`, fullPage: true });
   }
-  await page.getByRole('button', { name: 'Fastest to goal' }).click();
-  assert.equal(await page.locator('#fastest-note').isVisible(), true);
-  assert.match(await page.locator('#fastest-note').innerText(), /no upgrade durations or prerequisite schedule/);
   await page.setViewportSize({ width: 390, height: 844 });
   const layout = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, page: document.documentElement.scrollWidth, inventory: document.querySelector('.inventory-panel').getBoundingClientRect().top, recommendations: document.querySelector('.recommendations-panel').getBoundingClientRect().top }));
   assert.ok(layout.page <= layout.viewport, `mobile overflow: ${JSON.stringify(layout)}`);
-  assert.ok(layout.inventory < layout.recommendations, 'mobile panels stack inventory before recommendations');
+  assert.ok(layout.inventory < layout.recommendations);
   if (process.env.WEIGHT_LAB_CAPTURE_PREVIEWS === '1') {
     const previewDir = process.env.WEIGHT_LAB_PREVIEW_DIR || 'ops/weights/previews';
     mkdirSync(previewDir, { recursive: true });
     await page.screenshot({ path: `${previewDir}/mobile.png`, fullPage: true });
   }
+
   await page.getByRole('button', { name: 'Biggest gains' }).click();
+  await page.locator('#goal').fill('182000');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /straddles the goal/);
   await page.locator('#goal').fill('177000');
   assert.match(await page.locator('#recommendation-summary').innerText(), /Current measured weight meets the goal/);
-  assert.match(await page.locator('#plan-list').innerText(), /Current measured weight already meets the goal/);
-  await page.locator('#baseline').fill('177300');
-  await page.locator('#goal').fill('178500');
-  assert.match(await page.locator('#recommendation-summary').innerText(), /straddles the goal/);
-  await page.locator('#goal').fill('200000');
-  assert.match(await page.locator('#recommendation-summary').innerText(), /stays below the goal/);
+  await page.locator('#goal').fill('10000000');
+  assert.match(await page.locator('#recommendation-summary').innerText(), /stays below goal/);
 
   await page.locator('#village-json').fill('{');
-  assert.equal(await page.locator('#recommendation-summary').isVisible(), false, 'malformed paste clears stale results');
+  assert.equal(await page.locator('#recommendation-summary').isVisible(), false);
   assert.match(await page.locator('#import-message').innerText(), /valid JSON/);
-  assert.equal(await page.locator('#recommendation-state').innerText(), 'Waiting');
   assert.ok(requests.every(({ url }) => new URL(url).origin === 'http://127.0.0.1:8766'));
-  assert.ok(requests.every(({ method }) => method === 'GET'), `unexpected mutation request: ${JSON.stringify(requests)}`);
-  assert.equal(requests.some(({ url }) => url.includes('/research-intake/') || url.includes('/api/')), false, 'primary V2 flow does not load or call research assets or APIs');
+  assert.ok(requests.every(({ method }) => method === 'GET'));
+  assert.equal(requests.some(({ url }) => url.includes('/research-intake/') || url.includes('/api/')), false);
 });

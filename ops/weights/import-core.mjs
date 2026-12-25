@@ -1,187 +1,181 @@
-import { defenses } from './weight-data.mjs';
+import { items, itemsById, recommendationItems } from './weight-data.mjs';
+import { weightedInventoryRows } from './inventory-weight-data.mjs';
 
-// Public ClashKingAssets building IDs, pinned to the 2026-11-21 catalog.
-// Native exports use root `buildings`; each row uses numeric `data` and `lvl`.
+// Native JSON building IDs and sections are treated as local input only.
 export const exportSource = Object.freeze({
   guideUrl: 'https://github.com/mateobaricevic/coc-rush-helper#use',
-  parserReferenceUrl: 'https://raw.githubusercontent.com/mateobaricevic/coc-rush-helper/main/dist/engine.js',
+  parserReferenceUrl: 'https://github.com/mateobaricevic/coc-rush-helper/blob/b4fc8a956ce5c2b3c264e7111c91aac1d27eb30/dist/engine.js',
   catalogUrl: 'https://github.com/ClashKingInc/ClashKingAssets/blob/6da8ce864afe2b4510d3342e1c7374e48d7f5a49/assets/static_data/buildings.json',
   catalogCommit: '6da8ce864afe2b4510d3342e1c7374e48d7f5a49',
 });
-
-const ids = Object.freeze({
-  1000012: 'airDefense',
-  1000019: 'hiddenTesla',
-  1000021: 'xBow',
-  1000084: 'multiArcherTower',
-  1000079: 'multiGearTower',
-  1000085: 'ricochetCannon',
-  1000015: 'buildersHut',
-  1000107: 'spikyTower',
-  1000108: 'firecrackerTower',
-});
-const buildingNames = Object.freeze({
-  1000009: 'Archer Tower',
-  1000067: 'Scattershot',
-});
-
+const externalById = new Map(Object.values(weightedInventoryRows).flat().map((row) => [row.id, row]));
 const TOWN_HALL_ID = 1000001;
-const CRAFTING_STATION_ID = 1000097;
+const BOB_HUT_ID = 1000064;
 const MAX_TEXT_BYTES = 1_000_000;
 const MAX_BUILDINGS = 10_000;
 const MAX_COUNT = 1000;
+const MAX_PROFILE_ROWS = 2_000;
+const ROOT_SECTIONS = Object.freeze(['buildings', 'traps', 'units', 'siege_machines', 'heroes', 'spells', 'pets', 'equipment']);
 
-/** Parse the native village export without retaining player identity or unrelated fields. */
+/** Parse the native export and retain only selected item facts needed by the local dashboard. */
 export function parseVillageExport(input, { projectResearchProfile = null, supportedTownHalls = null } = {}) {
   let raw;
   if (typeof input === 'string') {
-    if (input.length > MAX_TEXT_BYTES || new TextEncoder().encode(input).byteLength > MAX_TEXT_BYTES) {
-      throw new Error('Export is over the 1 MB limit. Use manual entry or choose a smaller village export.');
-    }
+    if (input.length > MAX_TEXT_BYTES || new TextEncoder().encode(input).byteLength > MAX_TEXT_BYTES) throw new Error('Export is over the 1 MB limit. Paste a smaller in-game village export.');
     try { raw = JSON.parse(input.replace(/^\uFEFF/, '').trim()); }
     catch { throw new Error('That is not valid JSON. Paste the complete in-game village export.'); }
   } else raw = input;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Village export must be a JSON object.');
   if (!Array.isArray(raw.buildings)) throw new Error('Native village export must contain the root `buildings` array.');
-  if (raw.buildings.length === 0 || raw.buildings.length > MAX_BUILDINGS) throw new Error('Native village export must contain a bounded, nonempty building list.');
+  if (!raw.buildings.length || raw.buildings.length > MAX_BUILDINGS) throw new Error('Native village export must contain a bounded, nonempty building list.');
   const exportCapturedAt = parseExportTimestamp(raw.timestamp);
   if (!exportCapturedAt) throw new Error('Native village export is missing or has an implausible timestamp. Use a complete in-game export.');
 
-  const rows = [];
-  for (const [index, row] of raw.buildings.entries()) {
-    if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error(`Building record ${index + 1} is not an object.`);
-    // Builder Base and other explicitly non-home records never enter Home Village counts.
-    if (row.village && !['home', 'homeVillage'].includes(row.village)) continue;
-    const id = strictInteger(row.data, `Building record ${index + 1} ID`);
-    rows.push({ row, id });
+  const sections = [];
+  for (const field of ROOT_SECTIONS) {
+    if (field === 'buildings' && !Array.isArray(raw[field])) continue;
+    if (!Object.hasOwn(raw, field)) continue;
+    if (!Array.isArray(raw[field]) || raw[field].length > MAX_PROFILE_ROWS) throw new Error(`${field} section must be a bounded native export array.`);
+    sections.push([field, raw[field]]);
   }
-
-  const townHalls = rows.filter(({ id }) => id === TOWN_HALL_ID);
+  const rows = [];
+  for (const [field, list] of sections) {
+    for (const [index, row] of list.entries()) {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error(`${field} record ${index + 1} is not an object.`);
+      if (row.village && !['home', 'homeVillage'].includes(row.village)) continue;
+      rows.push({ field, row, id: strictInteger(row.data, `${field} record ${index + 1} ID`) });
+    }
+  }
+  const townHalls = rows.filter(({ field, id }) => field === 'buildings' && id === TOWN_HALL_ID);
   if (townHalls.length !== 1) throw new Error('Native export must contain exactly one Home Village Town Hall.');
   const townHallRow = townHalls[0].row;
   const townHall = strictInteger(townHallRow.lvl, 'Town Hall level');
-  if (townHall < 1 || townHall > 19 || (supportedTownHalls && !supportedTownHalls.includes(townHall))) {
-    throw new Error(`Town Hall ${townHall} is outside this export parser's supported range (1–19).`);
-  }
-  const townHallCount = optionalCount(townHallRow.cnt, 'Town Hall count');
-  if (townHallCount !== 1) throw new Error('Native export must contain one Town Hall.');
-  const townHallTimer = optionalTimer(townHallRow.timer, 'Town Hall timer');
+  if (townHall < 1 || townHall > 19 || (supportedTownHalls && !supportedTownHalls.includes(townHall))) throw new Error(`Town Hall ${townHall} is outside this export parser's supported range (1–19).`);
+  if (optionalCount(townHallRow.cnt, 'Town Hall count') !== 1) throw new Error('Native export must contain one Town Hall.');
 
-  const inventory = Object.fromEntries(Object.keys(defenses).map((key) => [
-    key,
-    Object.fromEntries(Object.keys(defenses[key].staticWeight).map((level) => [level, 0])),
-  ]));
-  const occupancy = Object.fromEntries(Object.keys(defenses).map((key) => [key, 0]));
-  inventory.archerTower21 = 0;
-  inventory.scattershot7 = 0;
-  const pendingUpgrades = Object.fromEntries(Object.keys(defenses).map((key) => [key, {}]));
+  const inventory = Object.fromEntries(Object.values(recommendationItems).map((spec) => [spec.key, Object.fromEntries(Object.keys(spec.staticWeight).map((level) => [level, 0]))]));
+  const occupancy = Object.fromEntries(Object.values(recommendationItems).map((spec) => [spec.key, 0]));
+  const pendingUpgrades = Object.fromEntries(Object.values(recommendationItems).map((spec) => [spec.key, {}]));
   const pendingDetails = [];
+  const activeBuilds = [];
   const unmodeledDefenses = [];
-  const totals = Object.fromEntries(Object.keys(defenses).map((key) => [key, 0]));
-  let readyArcher21 = 0;
-  let readyScattershot7 = 0;
-  let pendingArcher21 = 0;
-  let pendingScattershot7 = 0;
+  const unmodeledItems = new Map();
+  const totals = Object.fromEntries(Object.values(recommendationItems).map((spec) => [spec.key, 0]));
+  const weightedItems = new Map();
+  const bobHutRows = [];
   let recognized = 0;
   let unmodeledRecords = 0;
 
-  for (const { row, id } of rows) {
-    if (id === TOWN_HALL_ID) continue;
-    if (id === CRAFTING_STATION_ID && row.types !== undefined) continue;
-    const key = ids[id];
-    const mergeName = buildingNames[id];
-    if (!key && !mergeName) { unmodeledRecords += 1; continue; }
-
-    const name = key ? defenses[key].name : mergeName;
+  for (const { field, row, id } of rows) {
+    const spec = itemsById[id];
+    const external = externalById.get(id);
+    const name = spec?.name ?? external?.name ?? `Unknown building #${id}`;
     const count = optionalCount(row.cnt, `${name} count`);
     const timer = optionalTimer(row.timer, `${name} timer`);
     const upgrading = timer > 0;
-    const level = key ? defenseLevel(row.lvl, `${name} level`, upgrading) : strictInteger(row.lvl, `${name} level`);
+    const level = row.lvl === undefined && id === 1000097 ? null : defenseLevel(row.lvl, `${name} level`, upgrading);
     if (count === 0) continue;
-    const pendingLevel = upgrading ? level + 1 : null;
-
-    if (mergeName) {
-      if (id === 1000009 && level === 21) {
-        if (upgrading) pendingArcher21 = safeAdd(pendingArcher21, count, 'Archer Tower merge inputs');
-        else readyArcher21 = safeAdd(readyArcher21, count, 'Archer Tower merge inputs');
-      } else if (id === 1000067 && level === 7) {
-        if (upgrading) pendingScattershot7 = safeAdd(pendingScattershot7, count, 'Scattershot merge inputs');
-        else readyScattershot7 = safeAdd(readyScattershot7, count, 'Scattershot merge inputs');
-      } else {
-        unmodeledDefenses.push({ name, level, count, upgrading, pendingLevel });
-      }
-      if (upgrading) pendingDetails.push({ name, currentLevel: level, pendingLevel, count });
-      continue;
-    }
-
-    const spec = defenses[key];
-    totals[key] = safeAdd(totals[key], count, `${name} copy count`);
-    const cap = spec.villageLimitByTownHall[townHall];
-    if (Number.isSafeInteger(cap) && totals[key] > cap) throw new Error(`Export has ${totals[key]} ${name} copies, above the verified TH${townHall} limit of ${cap}. The import was not applied.`);
-    if (Object.hasOwn(spec.requiredTownHall, level) && spec.requiredTownHall[level] > townHall) {
-      throw new Error(`Export has ${name} level ${level}, which is unavailable at Town Hall ${townHall}. The import was not applied.`);
-    }
-    if (level === 0) {
-      occupancy[key] = safeAdd(occupancy[key], count, `${name} unmodeled occupancy`);
-      unmodeledDefenses.push({ name, key, level, count, upgrading, constructing: true, pendingLevel: 1 });
-      pendingDetails.push({ name, key, currentLevel: 0, pendingLevel: 1, count, constructing: true, timerValue: timer });
-      continue;
-    }
-    if (!Object.hasOwn(spec.staticWeight, level)) {
-      occupancy[key] = safeAdd(occupancy[key], count, `${name} unmodeled occupancy`);
-      unmodeledDefenses.push({ name, key, level, count, upgrading, pendingLevel });
-      if (upgrading) pendingDetails.push({ name, currentLevel: level, pendingLevel, count, timerValue: timer });
-      continue;
-    }
-
-    recognized += 1;
-    inventory[key][level] = safeAdd(inventory[key][level], count, `${name} level ${level} count`);
+    if (id === BOB_HUT_ID && field === 'buildings') bobHutRows.push({ level, timer, count });
     if (upgrading) {
-      pendingUpgrades[key][level] = safeAdd(pendingUpgrades[key][level] ?? 0, count, `${name} pending upgrade count`);
-      pendingDetails.push({ name, key, currentLevel: level, pendingLevel, count, timerValue: timer });
+      activeBuilds.push({ id, name, key: spec?.key ?? null, category: spec?.category ?? external?.category ?? 'unknown', field, currentLevel: level, pendingLevel: level === null ? null : level + 1, count, timerValue: timer, extra: [true, 1, '1'].includes(row.extra) });
+    }
+    if (id === TOWN_HALL_ID) {
+      if (upgrading) pendingDetails.push({ name, key: 'townHall', currentLevel: level, pendingLevel: level + 1, count, timerValue: timer });
+      const thWeight = items.townHall.staticWeight[level];
+      if (thWeight !== undefined) addWeightedItem(weightedItems, { id, name, category: 'building', level, count, weight: thWeight, upgrading, field });
+      continue;
+    }
+    if (id === BOB_HUT_ID || (!spec && !external)) {
+      if (!spec && !external) {
+        unmodeledRecords += 1;
+        const unmodeledKey = `${field}:${id}:${level ?? 'unknown'}`;
+        const previous = unmodeledItems.get(unmodeledKey);
+        if (previous) previous.count += count;
+        else unmodeledItems.set(unmodeledKey, { id, name, category: 'unmodeled', level, count, field, weight: null });
+      }
+      continue;
+    }
+    if (spec) {
+      if (!spec.recommendations) {
+        const weight = spec.staticWeight[level];
+        addWeightedItem(weightedItems, { id, name, category: spec.category, level, count, weight: weight ?? null, upgrading, field });
+        continue;
+      }
+      const expectedField = spec.category === 'trap' ? 'traps' : 'buildings';
+      if (field !== expectedField) { unmodeledRecords += 1; continue; }
+      totals[spec.key] = safeAdd(totals[spec.key] ?? 0, count, `${name} copy count`);
+      const cap = spec.villageLimitByTownHall[townHall];
+      if (Number.isSafeInteger(cap) && totals[spec.key] > cap) throw new Error(`Export has ${totals[spec.key]} ${name} copies, above the verified TH${townHall} limit of ${cap}. The import was not applied.`);
+      const required = spec.requiredTownHall[level];
+      if (Number.isSafeInteger(required) && required > townHall) throw new Error(`Export has ${name} level ${level}, which is unavailable at Town Hall ${townHall}. The import was not applied.`);
+      const weight = spec.staticWeight[level];
+      if (weight === undefined) {
+        occupancy[spec.key] = safeAdd(occupancy[spec.key], count, `${name} unmodeled occupancy`);
+        unmodeledDefenses.push({ name, key: spec.key, category: spec.category, level, count, upgrading, ...(level === 0 ? { constructing: true } : {}), pendingLevel: upgrading ? level + 1 : null });
+        continue;
+      }
+      recognized += 1;
+      inventory[spec.key][level] = safeAdd(inventory[spec.key][level] ?? 0, count, `${name} level ${level} count`);
+      if (upgrading) {
+        pendingUpgrades[spec.key][level] = safeAdd(pendingUpgrades[spec.key][level] ?? 0, count, `${name} pending upgrade count`);
+        pendingDetails.push({ name, key: spec.key, category: spec.category, currentLevel: level, pendingLevel: level + 1, count, timerValue: timer });
+      }
+      addWeightedItem(weightedItems, { id, name, category: spec.category, level, count, weight, upgrading, field });
+      continue;
+    }
+    if (external) {
+      const sourceFieldOkay = external.category === 'troops' ? ['units', 'siege_machines'].includes(field) : external.category === 'spells' ? field === 'spells' : field === external.category;
+      if (!sourceFieldOkay) { unmodeledRecords += 1; continue; }
+      const weights = Object.fromEntries(external.weights);
+      addWeightedItem(weightedItems, { id, name, category: external.category, level, count, weight: weights[level] ?? null, upgrading, field });
+      continue;
     }
   }
 
-  const firecrackers = totals.firecrackerTower;
-  const availableSlots = defenses.firecrackerTower.villageLimitByTownHall[townHall] - firecrackers;
-  const possibleMerges = Number.isSafeInteger(availableSlots) ? Math.max(0, Math.min(availableSlots, readyArcher21, readyScattershot7)) : 0;
+  const readyMergeInputs = {
+    archerTower21: Math.max(0, (inventory.archerTower?.[21] ?? 0) - (pendingUpgrades.archerTower?.[21] ?? 0)),
+    scattershot7: Math.max(0, (inventory.scattershot?.[7] ?? 0) - (pendingUpgrades.scattershot?.[7] ?? 0)),
+  };
+  const firecrackerCap = items.firecrackerTower.villageLimitByTownHall[townHall] ?? 0;
+  const existingFirecrackers = totals.firecrackerTower ?? 0;
+  const possibleMerges = Math.max(0, Math.min(readyMergeInputs.archerTower21, readyMergeInputs.scattershot7, firecrackerCap - existingFirecrackers));
+  const mergeInputs = { archerTower21: possibleMerges, scattershot7: possibleMerges };
   inventory.archerTower21 = possibleMerges;
   inventory.scattershot7 = possibleMerges;
-  if (townHallTimer > 0) pendingDetails.push({ name: 'Town Hall', currentLevel: townHall, pendingLevel: townHall + 1, count: 1, timerValue: townHallTimer });
-
-  const unmodeledText = unmodeledDefenses.map((item) => `${item.name} level ${item.level} × ${item.count}${item.upgrading ? ` (upgrading toward ${item.pendingLevel ?? 'an unknown level'})` : ''}`).join('; ');
-  const pendingText = pendingDetails.length
-    ? ` ${pendingDetails.length} grouped building record${pendingDetails.length === 1 ? '' : 's'} upgrading; each remains counted at its current level, and only idle copies can be selected for actions.`
-    : '';
-  const mergePendingText = pendingArcher21 || pendingScattershot7
-    ? ` ${pendingArcher21} Archer Tower and ${pendingScattershot7} Scattershot merge inputs are upgrading and unavailable for merge scenarios.`
-    : '';
-  const unmodeledTextSummary = unmodeledText ? ` Unmodeled supported-category levels: ${unmodeledText}.` : '';
-  return Object.freeze({
-    townHall,
-    exportCapturedAt: exportCapturedAt.toISOString(),
-    timestampValid: true,
-    townHallUpgrading: townHallTimer > 0,
-    inventory,
-    occupancy,
-    pendingUpgrades,
-    pendingDetails,
-    unmodeledDefenses,
-    recognized,
-    unmodeledRecords,
-    ...(projectResearchProfile ? { researchProfile: projectResearchProfile(raw, townHall) } : {}),
-    mergeInputs: { archerTower21: inventory.archerTower21, scattershot7: inventory.scattershot7 },
-    coverageWarning: 'Partial sourced catalog: imported defense levels without verified static rows remain unmodeled. Upgrade recommendations are available only where this pinned catalog has level weights and caps.',
-    summary: `${recognized} supported defense record${recognized === 1 ? '' : 's'} read at current TH${townHall}; ${unmodeledRecords} unrelated building record${unmodeledRecords === 1 ? '' : 's'} left unmodeled. ${possibleMerges} complete Firecracker merge pair${possibleMerges === 1 ? '' : 's'} ready within the two-tower cap.${pendingText}${mergePendingText}${unmodeledTextSummary}${Object.values(occupancy).reduce((sum, count) => sum + count, 0) ? ` ${Object.values(occupancy).reduce((sum, count) => sum + count, 0)} unmodeled defense copies still occupy verified caps.` : ''}`,
-  });
+  const builderHuts = Object.values(inventory.buildersHut ?? {}).reduce((sum, count) => sum + count, 0);
+  const bobBuilder = bobHutRows.some((row) => row.level >= 6 && row.timer === 0 && row.count > 0) ? 1 : 0;
+  const builderCount = builderHuts + bobBuilder;
+  const unmodeledCopies = unmodeledDefenses.reduce((total, entry) => total + entry.count, 0);
+  const summary = `${recognized} defense, trap, and wall level rows have selected static weights; ${weightedItems.size} grouped weighted inventory rows shown. ${activeBuilds.length} active build rows include non-defense buildings. ${possibleMerges} legal Firecracker merge pair${possibleMerges === 1 ? '' : 's'} are currently available.${unmodeledCopies ? ` ${unmodeledCopies} unsupported defense copies still reserve verified caps.` : ''}`;
+  const result = {
+    townHall, exportCapturedAt: exportCapturedAt.toISOString(), timestampValid: true,
+    inventory, occupancy, pendingUpgrades, pendingDetails, activeBuilds, unmodeledDefenses,
+    weightedInventory: Object.freeze([...weightedItems.values()].sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name) || a.level - b.level)),
+    unmodeledItems: Object.freeze([...unmodeledItems.values()]),
+    recognized, unmodeledRecords, builderCount, mergeInputs,
+    coverageWarning: 'Selected catalog rows cover listed defenses, traps, walls, Town Hall, Clan Castle, and the supplied troop, spell, hero, pet, and equipment rows. Other known native items or unsupported levels remain unweighted.',
+    summary,
+  };
+  if (projectResearchProfile) result.researchProfile = projectResearchProfile(raw, townHall);
+  return Object.freeze(result);
 }
 
-function validTimestamp(value) {
-  return parseExportTimestamp(value) !== null;
+/** Compute the live remaining countdown from its export-time anchor without completing a build. */
+export function remainingSeconds(timerValue, exportCapturedAt, now = Date.now()) {
+  if (!Number.isSafeInteger(timerValue) || timerValue < 0) throw new Error('Timer must be a nonnegative integer number of seconds.');
+  const captured = Date.parse(exportCapturedAt);
+  if (!Number.isFinite(captured) || !Number.isFinite(now)) throw new Error('Timer anchor must be a valid export timestamp.');
+  return Math.max(0, timerValue - Math.floor((now - captured) / 1000));
+}
+function addWeightedItem(itemsByKey, row) {
+  const key = `${row.category}:${row.id}:${row.level}:${row.upgrading}`;
+  const previous = itemsByKey.get(key);
+  if (previous) previous.count += row.count;
+  else itemsByKey.set(key, { ...row });
 }
 function parseExportTimestamp(value) {
-  const minSeconds = 946684800; // 2000-01-01 UTC
-  const maxSeconds = 4102444800; // 2100-01-01 UTC
+  const minSeconds = 946684800;
+  const maxSeconds = 4102444800;
   if (typeof value === 'number' && Number.isSafeInteger(value)) {
     const milliseconds = value >= minSeconds && value <= maxSeconds ? value * 1000 : value;
     const parsed = new Date(milliseconds);
@@ -197,9 +191,7 @@ function strictInteger(value, label) {
 }
 function defenseLevel(value, label, constructing) {
   if (value === 0 && constructing) return 0;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-    throw new Error(value === 0 ? `${label} level 0 requires a positive construction timer.` : `${label} is missing or invalid; native export values must be JSON integers.`);
-  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new Error(value === 0 ? `${label} level 0 requires a positive construction timer.` : `${label} is missing or invalid; native export values must be JSON integers.`);
   return value;
 }
 function optionalCount(value, label) {

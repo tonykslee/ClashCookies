@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planLookahead, recommendUpgrades } from './recommend.mjs';
+import { planFastestToGoal, planLookahead, recommendUpgrades } from './recommend.mjs';
+import { recommendationItems } from './weight-data.mjs';
 
 const inventory = (overrides = {}) => ({
   airDefense: { 14: 0, 15: 0, 16: 0, 17: 0 },
@@ -14,6 +15,7 @@ const inventory = (overrides = {}) => ({
   firecrackerTower: { 1: 0, 2: 0 },
   ...overrides,
 });
+const noUnusedPlacementSlots = (townHall = 19) => Object.fromEntries(Object.values(recommendationItems).map((spec) => [spec.key, spec.villageLimitByTownHall[townHall] ?? 0]));
 
 test('groups identical available upgrades and never recommends an empty next level', () => {
   const result = recommendUpgrades({
@@ -30,45 +32,93 @@ test('groups identical available upgrades and never recommends an empty next lev
   assert.equal(result.actions.some((action) => action.defense === 'buildersHut' && action.fromLevel === 7), false);
 });
 
-test('offers an independently available next upgrade and sorts deterministically by combined gain', () => {
+test('recommends a legal Spiky Tower level-one build but never a direct Firecracker placement', () => {
+  const occupancy = noUnusedPlacementSlots();
+  occupancy.spikyTower = 0;
+  occupancy.firecrackerTower = 0;
+  const actions = recommendUpgrades({ townHall: 19, inventory: inventory(), occupancy }).actions;
+  assert.equal(actions.some((action) => action.kind === 'build' && action.defense === 'spikyTower' && action.toLevel === 1), true);
+  assert.equal(actions.some((action) => action.defense === 'firecrackerTower'), false, 'Firecracker still requires a verified merge pair');
+});
+
+test('ranks by per-copy gain before grouped copy count and sorts ties deterministically', () => {
+  const occupancy = noUnusedPlacementSlots();
+  occupancy.buildersHut = 0;
+  occupancy.spikyTower = 0;
   const args = {
     townHall: 19,
-    inventory: inventory({ buildersHut: { 6: 5, 7: 1, 8: 0, 9: 0 } }),
+    inventory: inventory({ buildersHut: { 6: 5, 7: 1, 8: 0, 9: 0 }, spikyTower: { 1: 2, 2: 0 } }),
     pendingUpgrades: {},
-    occupancy: {},
+    occupancy,
   };
   const first = recommendUpgrades(args).actions;
   const second = recommendUpgrades(args).actions;
   assert.deepEqual(first, second);
+  assert.equal(first[0].defense, 'spikyTower', 'the 1,000 gain per copy outranks five 500 gain hut copies');
+  assert.equal(first[1].defense, 'buildersHut');
   assert.equal(first.some((action) => action.defense === 'buildersHut' && action.fromLevel === 7), true);
-  assert.ok(first.findIndex((action) => action.defense === 'buildersHut' && action.fromLevel === 6) < first.findIndex((action) => action.defense === 'buildersHut' && action.fromLevel === 7));
 });
 
-test('lookahead shows later legal levels only after earlier grouped copies finish', () => {
+test('fastest goal schedule uses concurrent builders, dependencies, active timers and verified durations', () => {
+  const occupancy = noUnusedPlacementSlots();
+  occupancy.cannon = 5;
+  occupancy.spikyTower = 1;
+  const args = {
+    townHall: 19,
+    inventory: inventory({ cannon: { 19: 2, 20: 0, 21: 0 }, spikyTower: { 1: 1, 2: 0 } }),
+    pendingUpgrades: {},
+    occupancy,
+    activeBuilds: [],
+    requiredStaticDelta: 250,
+  };
+  const one = planFastestToGoal({ ...args, builderCount: 1 });
+  const two = planFastestToGoal({ ...args, builderCount: 2 });
+  assert.equal(one.status, 'best-found');
+  assert.equal(two.status, 'best-found');
+  assert.ok(two.elapsedSeconds < one.elapsedSeconds);
+  assert.ok(two.steps.some((step) => step.fromLevel === 19 && step.toLevel === 20));
+  assert.ok(two.steps.some((step) => step.fromLevel === 20 && step.toLevel === 21));
+  const dependent = two.steps.find((step) => step.fromLevel === 20);
+  const predecessor = two.steps.find((step) => step.fromLevel === 19 && step.tokenId === dependent.tokenId);
+  assert.ok(dependent.startSeconds >= predecessor.finishSeconds);
+  const impossibleCount = planFastestToGoal({
+    ...args, builderCount: 1, activeBuilds: [{ name: 'Unknown building', timerValue: 3600, count: 2, extra: false }],
+    exportCapturedAt: '2026-12-24T18:00:00.000Z',
+  });
+  assert.equal(impossibleCount.status, 'unavailable', 'a hypothetical builder count below occupied active builders is unavailable');
+  const activeConstruction = planFastestToGoal({
+    townHall: 19, inventory: inventory(), occupancy: { spikyTower: 1 }, builderCount: 1, requiredStaticDelta: 24000,
+    activeBuilds: [{ key: 'spikyTower', currentLevel: 0, pendingLevel: 1, timerValue: 3600, count: 1, extra: false }],
+    exportCapturedAt: '2026-12-24T18:00:00.000Z', now: Date.parse('2026-12-24T18:00:00.000Z'),
+  });
+  assert.equal(activeConstruction.status, 'best-found');
+  assert.equal(activeConstruction.elapsedSeconds, 3600);
+  assert.equal(activeConstruction.totalStaticDelta, 24000, 'ongoing level-one construction is credited only after its known timer');
+});
+
+test('lookahead re-ranks after one copy and groups only identical consecutive next actions', () => {
   const result = planLookahead({
     townHall: 19,
-    inventory: inventory({ buildersHut: { 6: 5, 7: 0, 8: 0, 9: 0 }, spikyTower: { 1: 2, 2: 0 } }),
-    occupancy: {},
+    inventory: inventory({ infernoTower: { 2: 2, 3: 0, 4: 0, 5: 0 } }),
+    occupancy: noUnusedPlacementSlots(),
   });
-  assert.deepEqual(result.steps.slice(0, 3).map(({ name, fromLevel, toLevel, availableCopies, step }) => ({ name, fromLevel, toLevel, availableCopies, step })), [
-    { name: "Builder's Hut", fromLevel: 6, toLevel: 7, availableCopies: 5, step: 1 },
-    { name: "Builder's Hut", fromLevel: 7, toLevel: 8, availableCopies: 5, step: 2 },
-    { name: "Builder's Hut", fromLevel: 8, toLevel: 9, availableCopies: 5, step: 3 },
+  assert.deepEqual(result.steps.slice(0, 2).map(({ name, fromLevel, toLevel, availableCopies, step }) => ({ name, fromLevel, toLevel, availableCopies, step })), [
+    { name: 'Inferno Tower', fromLevel: 2, toLevel: 3, availableCopies: 1, step: 1 },
+    { name: 'Inferno Tower', fromLevel: 3, toLevel: 4, availableCopies: 1, step: 2 },
   ]);
-  assert.equal(result.steps.some(({ fromLevel }) => fromLevel === 7), true);
-  assert.equal(recommendUpgrades({ townHall: 19, inventory: inventory({ buildersHut: { 6: 5, 7: 0, 8: 0, 9: 0 }, spikyTower: { 1: 2, 2: 0 } }) }).actions.some(({ defense, fromLevel }) => defense === 'buildersHut' && fromLevel === 7), false);
+  assert.equal(recommendUpgrades({ townHall: 19, inventory: inventory({ infernoTower: { 2: 2, 3: 0, 4: 0, 5: 0 } }) }).actions.some(({ defense, fromLevel }) => defense === 'infernoTower' && fromLevel === 3), false);
 });
 
 test('lookahead keeps imported active copies unavailable while grouping idle copies', () => {
   const result = planLookahead({
     townHall: 19,
-    inventory: inventory({ buildersHut: { 6: 5, 7: 0, 8: 0, 9: 0 }, spikyTower: { 1: 0, 2: 2 } }),
-    pendingUpgrades: { buildersHut: { 6: 2 } },
-    occupancy: {},
+    inventory: inventory({ infernoTower: { 2: 3, 3: 0, 4: 0, 5: 0 } }),
+    pendingUpgrades: { infernoTower: { 2: 2 } },
+    occupancy: noUnusedPlacementSlots(),
   });
-  assert.equal(result.steps[0].defense, 'buildersHut');
-  assert.equal(result.steps[0].fromLevel, 6);
-  assert.equal(result.steps[0].availableCopies, 3);
-  assert.equal(result.steps[1].fromLevel, 7);
-  assert.equal(result.steps[1].availableCopies, 3);
+  assert.equal(result.steps[0].defense, 'infernoTower');
+  assert.equal(result.steps[0].fromLevel, 2);
+  assert.equal(result.steps[0].availableCopies, 1);
+  assert.equal(result.steps[1].fromLevel, 3);
+  assert.equal(result.steps[1].availableCopies, 1);
 });
