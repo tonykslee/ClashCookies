@@ -99,7 +99,13 @@ export async function creditDuskReward(
         policyVersion: DUSK_EARNING_POLICY.version,
       },
       { bucketPrefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps[reward.bucket] },
-      async (tx) => (await readDuskEarningControlLocked(tx, reward.guildId, env)).enabled,
+      async (tx) => {
+        const control = await readDuskEarningControlLocked(tx, reward.guildId, env);
+        if (!control.enabled) return false;
+        // A scheduler may finish collecting evidence after resume; admission must still enforce the
+        // event's own time so pending pre-hold and paused-period rewards cannot become backpay.
+        return !control.controlled || !control.effectiveStartsAt || reward.at.getTime() >= Date.parse(control.effectiveStartsAt);
+      },
     );
     return result.outcome === "applied" && !result.duplicate ? "CREDITED" : "ALREADY_CREDITED";
   } catch (error) {

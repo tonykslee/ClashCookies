@@ -5,7 +5,7 @@ import { prisma } from "../src/prisma";
 import { beginBaseSwapPublication, confirmBaseSwapPublication } from "../src/services/DuskBaseSwapEvidence";
 import { recordBaseSwapAcknowledgments } from "../src/services/DuskBaseSwapFollowUp";
 import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
-import { getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
+import { creditDuskReward, ensureDuskEarningPolicy, getDuskQuestProgress, runDuskEarnings } from "../src/services/DuskEarningService";
 import { buildDuskAffordabilityReport } from "../src/services/DuskAffordabilityReport";
 import { repWorkActivityService } from "../src/services/RepWorkActivityService";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
@@ -395,11 +395,25 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     const activate = ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved", "--confirm"];
     const hold = ["hold", "--guild", GUILD, "--actor", "operator", "--reason", "pause", "--confirm"];
     await runDuskEarningCommand(activate, controlledEnv, new Date(Date.now() - 1000));
+    const pendingPublication = beginBaseSwapPublication({
+      guildId: GUILD,
+      clanKind: "FWA",
+      clanTag: CLAN_A,
+      warStartTime: new Date(),
+      opponentTag: "#8CUVQ",
+      rosterEvidence: { complete: true, playerTags: ["#PYLQ8"] },
+      entries: [{ playerTag: "#PYLQ8", discordUserId: MEMBER, section: "war_bases" }],
+    });
+    const pendingPublicationId = await pendingPublication;
+    expect(pendingPublicationId).not.toBeNull();
     await recordContributionObservations({
       guildId: GUILD,
       observations: [{ playerTag: "#PYLQ8", clanTag: CLAN_A, donations: 20, donationsReceived: 0, capitalContributionsTotal: 100, observedAt: new Date() }],
     });
     await runDuskEarningCommand(hold, controlledEnv, new Date());
+    await confirmBaseSwapPublication(pendingPublication, "910000000000000002");
+    expect(await admin.fwaBaseSwapPublication.findUniqueOrThrow({ where: { id: pendingPublicationId! } }))
+      .toMatchObject({ messageId: null, postedAt: null });
 
     await recordContributionObservations({
       guildId: GUILD,
@@ -425,7 +439,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(publicationId).toBeNull();
     expect(await admin.duskContributionWeek.count()).toBe(1);
     expect(await admin.fwaBaseSwapAcknowledgment.count()).toBe(0);
-    expect(await admin.fwaBaseSwapPublication.count()).toBe(0);
+    expect(await admin.fwaBaseSwapPublication.count()).toBe(1);
 
     const resumedAt = new Date();
     await runDuskEarningCommand(
@@ -458,6 +472,56 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     const resumedContribution = await admin.duskContributionWeek.findFirstOrThrow({ where: { guildId: GUILD } });
     expect(resumedContribution.donated).toBe(0);
     expect(resumedContribution.capitalContributed).toBe(0);
+  });
+
+  it("checks a controlled reward's activity time at the ledger boundary after resume", async () => {
+    await link("#PYLQ2", MEMBER);
+    expect(await ensureDuskEarningPolicy()).toBe(true);
+    const controlledEnv = { ...env(), DUSK_EARNING_RUNTIME_CONTROL_GUILDS: GUILD };
+    const now = Date.now();
+    const activateAt = new Date(now - 15 * 60_000);
+    const holdAt = new Date(now - 10 * 60_000);
+    const resumeAt = new Date(now - 5 * 60_000);
+    const activate = ["activate", "--guild", GUILD, "--actor", "operator", "--reason", "approved", "--confirm"];
+    const hold = ["hold", "--guild", GUILD, "--actor", "operator", "--reason", "pause", "--confirm"];
+    const resume = ["resume", "--guild", GUILD, "--actor", "operator", "--reason", "resume", "--confirm"];
+    const reward = (sourceEventId: string, eventAt: Date) => ({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      bucket: "routine",
+      amount: 4,
+      at: eventAt,
+      sourceEventType: "runtime-control-regression",
+      sourceEventId,
+      keySuffix: sourceEventId,
+      reason: "Synthetic runtime-control regression",
+    });
+    // These represent evidence collected before the hold but still waiting for ledger admission.
+    const pendingPreHoldReward = reward("pre-hold-pending", new Date(now - 12 * 60_000));
+    const pausedPeriodReward = reward("paused-activity", new Date(now - 7 * 60_000));
+
+    await runDuskEarningCommand(activate, controlledEnv, activateAt);
+    await runDuskEarningCommand(hold, controlledEnv, holdAt);
+    await runDuskEarningCommand(resume, controlledEnv, resumeAt);
+
+    expect(await creditDuskReward(pendingPreHoldReward, controlledEnv)).toBe("REFUSED");
+    expect(await creditDuskReward(pausedPeriodReward, controlledEnv)).toBe("REFUSED");
+    expect(await creditDuskReward(reward("post-resume", new Date(now - 2 * 60_000)), controlledEnv)).toBe("CREDITED");
+
+    const legacyReward = await creditDuskReward({
+      guildId: GUILD,
+      discordUserId: MEMBER,
+      bucket: "routine",
+      amount: 4,
+      at: new Date(now - 3 * 60_000),
+      sourceEventType: "runtime-control-regression",
+      sourceEventId: "legacy-env",
+      keySuffix: "legacy-env",
+      reason: "Synthetic legacy compatibility regression",
+    }, env());
+    expect(legacyReward).toBe("CREDITED");
+    expect(await balance()).toBe(8);
+    expect(await admin.duskLedgerEntry.count({ where: { sourceEventType: "runtime-control-regression" } })).toBe(2);
   });
 
   it("lets a transaction admitted before hold finish and blocks later admissions", async () => {

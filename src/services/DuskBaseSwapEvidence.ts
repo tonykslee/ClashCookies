@@ -29,13 +29,15 @@ type BaseSwapPublicationInput = {
   entries: ReadonlyArray<{ playerTag: string; discordUserId: string | null; section: string }>;
 };
 
+export type BaseSwapPublicationHandle = Promise<string | null> & { readonly guildId: string };
+
 /**
  * Purpose: store what an announcement is about to claim, issued before the send so that a failed or
  * partial send still records who was named. The command does not await it: capture adds no latency and
  * cannot fail the announcement.
  */
-export function beginBaseSwapPublication(input: BaseSwapPublicationInput): Promise<string | null> {
-  return createBaseSwapPublication(input, new Date());
+export function beginBaseSwapPublication(input: BaseSwapPublicationInput): BaseSwapPublicationHandle {
+  return Object.assign(createBaseSwapPublication(input, new Date()), { guildId: input.guildId });
 }
 
 async function createBaseSwapPublication(input: BaseSwapPublicationInput, createdAt: Date): Promise<string | null> {
@@ -85,17 +87,15 @@ async function createBaseSwapPublication(input: BaseSwapPublicationInput, create
 
 /** Purpose: mark an attempt as fully posted, once its row exists. Never rejects. */
 export async function confirmBaseSwapPublication(
-  publication: Promise<string | null>,
+  publication: BaseSwapPublicationHandle,
   messageId: string,
 ): Promise<void> {
   const postedAt = new Date();
   const id = await publication;
   if (!id) return;
   try {
-    const publicationRow = await prisma.fwaBaseSwapPublication.findUnique({ where: { id }, select: { guildId: true } });
-    if (!publicationRow) return;
     await withDuskEarningCaptureAdmission({
-      guildId: publicationRow.guildId,
+      guildId: publication.guildId,
       write: (db, status) => {
         if (status.effectiveStartsAt && postedAt.getTime() < Date.parse(status.effectiveStartsAt)) return Promise.resolve(null);
         return db.fwaBaseSwapPublication.update({ where: { id }, data: { messageId, postedAt } });
