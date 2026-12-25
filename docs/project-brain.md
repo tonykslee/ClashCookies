@@ -276,6 +276,10 @@ Important expectations:
 - tests required when behavior changes
 - documentation updated for user-facing, architectural, runtime, or platform changes
 
+## Recruitment ticket checklist (#2765)
+
+`TicketRecruitmentService` owns account onboarding, submitted evidence/revisions, the single staff review panel, the applicant checklist's dirty marker, and ticket-local successful welcome events. The applicant checklist edits the original opening message in place and contains applicant-safe evidence states plus the next action. BL preference is null until an explicit A/B/C or `NONE` choice; `NONE` means a genuine no preference and is required for first-time Done. Family-friendly preference semantics do not change. Already-ready tickets retain readiness and prior decisions. Welcome events record a successful authorized message by its Discord id, timestamp, canonical clan tag/id and staff actor; no historical event is inferred or backfilled.
+
 ---
 
 # FB-002 P2 reference-model transition

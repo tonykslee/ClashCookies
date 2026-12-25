@@ -3747,6 +3747,8 @@ model TicketRecruitment {
   reviewNotifiedAt  DateTime?
   /// Set by every change the panel should show and cleared once a render of it was delivered.
   reviewDirtyAt     DateTime?
+  /// Set by every applicant-facing checklist change and cleared after editing the opening message.
+  checklistDirtyAt  DateTime?
   /// Set when the ticket reached a terminal state; recovery ignores it from then on.
   settledAt         DateTime?
   /// Durable in-flight fence for a screenshot upload: held from before the copy is downloaded and
@@ -3762,6 +3764,26 @@ model TicketRecruitment {
   updatedAt         DateTime                   @updatedAt
   ticket            Ticket                     @relation(fields: [ticketId], references: [id], onDelete: Cascade)
   accounts          TicketRecruitmentAccount[]
+  welcomes          TicketRecruitmentWelcome[]
+}
+
+/// One successfully sent, authorized FWA recruitment welcome in a ticket. Message ids make the
+/// event idempotent across retries; no message body or applicant assignment is retained.
+model TicketRecruitmentWelcome {
+  id                    String            @id @default(cuid())
+  ticketId              String
+  guildId               String
+  clanId                Int
+  clanTag               String            @db.VarChar(16)
+  abbreviation          String            @db.VarChar(15)
+  messageId             String            @unique
+  actorDiscordUserId    String
+  sentAt                DateTime
+  createdAt             DateTime          @default(now())
+  recruitment           TicketRecruitment @relation(fields: [ticketId], references: [ticketId], onDelete: Cascade)
+
+  @@index([ticketId, sentAt])
+  @@index([guildId, clanTag])
 }
 
 /// Leadership-configured recruitment suitability of one managed clan in one guild. Sole writer:
