@@ -1,5 +1,5 @@
 import { parseVillageExport, remainingSeconds } from './import.mjs';
-import { planFastestToGoal, planLookahead, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
+import { planFastestToGoal, planLookahead, planRows, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
 import { resolveMeasuredWeight } from './measurement.mjs';
 import { itemsById, recommendationItems } from './weight-data.mjs';
 import { activeBuildLevels } from './active-build-format.mjs';
@@ -35,7 +35,12 @@ function renderLineup(items, { idle = false } = {}) {
   fill($('#lineup'), ...items.map((a, i) => {
     const m = Math.max(0.36, Math.sqrt(a.perCopyDelta / top));
     const cap = el('div', 'cap');
-    if (!idle) cap.append(el('b', '', gain(a.perCopyDelta * a.availableCopies)), `${items.length > 1 ? `${i + 1}. ` : ''}${verb(a)}`, el('span', '', [a.availableCopies > 1 ? `${a.availableCopies} copies` : '', a.when ?? duration(a.durationSeconds)].filter(Boolean).join(', ')));
+    if (!idle) {
+      const many = a.availableCopies > 1, time = a.when ?? `${duration(a.durationSeconds)}${many && a.durationSeconds ? ' each' : ''}`;
+      cap.append(el('b', '', gain(a.perCopyDelta)), `${items.length > 1 ? `${i + 1}. ` : ''}${verb(a)}`);
+      if (many) cap.append(el('span', '', gain(a.perCopyDelta * a.availableCopies), a.availableCopies === 2 ? ' for both' : ` for all ${num(a.availableCopies)}`));
+      cap.append(el('span', '', time));
+    }
     const li = el('li', i ? '' : 'sun-behind', artNode(a.defense, a.toLevel, a.name, { fit: 'mass', live: true }), cap);
     li.style.setProperty('--m', m.toFixed(3)); li.style.setProperty('--n', String(cap.querySelector('b')?.textContent.length ?? 1)); return li;
   }));
@@ -137,7 +142,7 @@ function renderFastest(data, measured, goal, fallback) {
   if (r?.status === 'best-found' && r.steps.length) {
     const groups = new Map();
     for (const s of r.steps) { const k = `${s.defense}:${s.toLevel}:${s.kind}`; const g = groups.get(k); if (g) { g.availableCopies += 1; g.finish = Math.max(g.finish, s.finishSeconds); } else groups.set(k, { ...s, availableCopies: 1, finish: s.finishSeconds }); }
-    const items = [...groups.values()].sort((a, b) => a.startSeconds - b.startSeconds || b.perCopyDelta - a.perCopyDelta).map((g) => ({ ...g, when: `done in ${duration(g.finish)}` }));
+    const items = [...groups.values()].sort((a, b) => a.startSeconds - b.startSeconds || b.perCopyDelta - a.perCopyDelta).map((g) => ({ ...g, when: g.finish ? `done in ${duration(g.finish)}` : 'Instant' }));
     $('#headline').textContent = `Reach ${num(goal)} in about ${spoken(r.elapsedSeconds)}`;
     $('#subline').textContent = `Fastest schedule found for ${count(builders, 'builder')}. ${items.length > 5 ? `Showing the first 5 of ${items.length} steps.` : 'Upgrades already running count too.'}`;
     renderLineup(items.slice(0, 5));
@@ -224,7 +229,7 @@ function render() {
   if (!ready) { run += 1; schedules = null; renderIdle(); return; }
   const measured = m.visibleWeight;
   const data = { townHall: village.townHall, inventory: village.inventory, pendingUpgrades: village.pendingUpgrades, occupancy: village.occupancy };
-  const actions = recommendUpgrades(data).actions; let plan = planLookahead(data).steps;
+  const actions = recommendUpgrades(data).actions; const plan = planRows({ steps: planLookahead({ ...data, maxSteps: 200 }).steps, actions });
   renderAvailable(actions);
   if (!actions.length) { $('#headline').textContent = 'Nothing left to upgrade'; $('#subline').textContent = 'Every defense, trap and wall is at its limit for this Town Hall.'; fill($('#lineup')); renderTrack(measured, goal, [], ''); return; }
   if (goal !== null && mode === 'fastest') { renderFastest(data, measured, goal, plan); return; }

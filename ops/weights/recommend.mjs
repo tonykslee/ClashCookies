@@ -51,7 +51,7 @@ export function planLookahead({ townHall, inventory, pendingUpgrades = {}, occup
   const existingPending = structuredClone(pendingUpgrades);
   const plan = [];
   let totalStaticDelta = 0;
-  const maxGroups = Math.min(10, Math.max(0, maxSteps));
+  const maxGroups = Math.max(0, maxSteps);
   for (let index = 0; index < 200 && plan.length < maxGroups; index += 1) {
     const next = recommendUpgrades({ townHall, inventory: state, pendingUpgrades: existingPending, occupancy: occupied }).actions[0];
     if (!next) break;
@@ -79,6 +79,30 @@ export function planLookahead({ townHall, inventory, pendingUpgrades = {}, occup
     }
   }
   return { steps: plan, totalStaticDelta };
+}
+
+/**
+ * List each planned upgrade once. Equal gains make the plan alternate between items, so its steps can repeat.
+ * A row counts every copy ready today. Copies the plan must first bring to that level get their own later row.
+ */
+export function planRows({ steps, actions, maxRows = 5 }) {
+  const keyOf = (action) => `${action.kind}:${action.defense}:${action.fromLevel}`;
+  const ready = new Map(actions.map((action) => [keyOf(action), action.availableCopies]));
+  const planned = new Map();
+  const rows = new Map();
+  for (const step of steps) {
+    const key = keyOf(step), readyCopies = ready.get(key) ?? 0;
+    const total = (planned.get(key) ?? 0) + step.availableCopies;
+    planned.set(key, total);
+    if (readyCopies) rows.set(`${key}:ready`, { ...step, availableCopies: readyCopies });
+    if (total > readyCopies) rows.set(`${key}:later`, { ...step, availableCopies: total - readyCopies });
+  }
+  let totalAfter = 0;
+  return [...rows.values()].slice(0, maxRows).map((row, index) => {
+    const staticDelta = row.perCopyDelta * row.availableCopies;
+    totalAfter += staticDelta;
+    return { ...row, step: index + 1, staticDelta, staticBefore: totalAfter - staticDelta, totalAfter };
+  });
 }
 
 /** Find a bounded best-found earliest schedule to a requested static-gain threshold. */
