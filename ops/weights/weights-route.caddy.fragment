@@ -6,7 +6,7 @@ weights.duskhq.xyz {
 		respond "Method Not Allowed" 405
 	}
 
-	@weights_static path / /index.html /app.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp
+	@weights_static path / /index.html /app.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /local-assets/public-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp
 	handle @weights_static {
 		root * /srv/dusk-weights/current
 		rewrite / /index.html

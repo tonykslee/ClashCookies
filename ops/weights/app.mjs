@@ -4,6 +4,7 @@ import { resolveMeasuredWeight, verifiedStorageMultipliers } from './measurement
 import { itemsById } from './weight-data.mjs';
 import { artworkFor } from './asset-map.mjs';
 import { loadPrivatePreviewManifest, selectPrivateArtSource } from './local-assets/private-art.mjs';
+import { loadPublicAssetManifest } from './local-assets/public-art.mjs';
 import { activeBuildDetail } from './active-build-format.mjs';
 
 /** Look up one element in the static page. */
@@ -39,7 +40,11 @@ document.addEventListener('visibilitychange', () => {
   for (const state of privateArtFrames.values()) applyPrivateArt(state);
 });
 
-void loadPrivatePreviewManifest(new URL(window.location.href)).then((assets) => {
+void Promise.all([
+  loadPublicAssetManifest(new URL(window.location.href)),
+  loadPrivatePreviewManifest(new URL(window.location.href)),
+]).then(([publicAssets, privateAssets]) => {
+  const assets = new Map([...publicAssets, ...privateAssets]);
   if (!assets.size) return;
   privateLevelAssets = assets;
   if (imported) {

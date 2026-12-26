@@ -36,9 +36,9 @@ class PreviewContractTest(unittest.TestCase):
 
         preview_routes = {route for route, filename in preview.FILES.items() if route != "/" and filename.endswith(".mjs")}
         caddy_script = (preview.ROOT / "check-caddy.sh").read_text(encoding="utf-8")
-        for fragment in ("weights-route.caddy.fragment", "weight-research.caddy.fragment"):
+        for fragment in ("weights-route.caddy.fragment", "weight-research.caddy.fragment", "weight-site.caddy.fragment"):
             text = (preview.ROOT / fragment).read_text(encoding="utf-8")
-            match = re.search(r"@weights_static\s+path\s+([^\r\n]+)", text)
+            match = re.search(r"@[A-Za-z0-9_]+_static\s+path\s+([^\r\n]+)", text)
             self.assertIsNotNone(match, f"missing static allowlist in {fragment}")
             routes = set(match.group(1).split())
             for module in modules:
@@ -54,6 +54,28 @@ class PreviewContractTest(unittest.TestCase):
                     status, body, _ = self.request("GET", route)
                     self.assertEqual(status, 200)
                     self.assertEqual(body, (preview.ROOT / module).read_bytes())
+
+    def test_website_only_caddy_route_is_exact_and_does_not_replace_api_or_start_intake(self):
+        """Keep canonical/redirect routing, the content hash boundary, and API service separate."""
+        route = (preview.ROOT / "weight-site.caddy.fragment").read_text(encoding="utf-8")
+        overlay = (preview.ROOT.parent / "ingress" / "docker-compose.weight-lab-site.yml").read_text(encoding="utf-8")
+        self.assertIn("weightlab.duskhq.xyz {", route)
+        self.assertIn("weights.duskhq.xyz {", route)
+        self.assertIn("@weights_root path /", route)
+        self.assertIn("redir https://weightlab.duskhq.xyz/ 302", route)
+        self.assertNotIn("{uri}", route)
+        self.assertIn("/assets/weight-lab/manifest.json", route)
+        self.assertRegex(route, r"path_regexp \^/assets/weight-lab/\[a-f0-9\]\{64\}\\\.\(avif\|png\|webp\)\$")
+        self.assertNotIn("/local-assets/manifest.json", route)
+        self.assertNotIn("/local-assets/file/", route)
+        self.assertNotIn("/assets/weight-lab/*", route)
+        self.assertIn("../weights/weight-site.caddy.fragment", overlay)
+        self.assertIn("/srv/dusk-weights/current:ro", overlay)
+        self.assertNotIn("weight-research-intake", overlay)
+        self.assertEqual(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", overlay), ["caddy"])
+        base_caddy = (preview.ROOT.parent / "ingress" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn("import /etc/caddy/weight-research.caddy.fragment", base_caddy)
+        self.assertIn("{$DUSK_API_SITE} {", base_caddy)
 
     @classmethod
     def setUpClass(cls):
@@ -204,6 +226,51 @@ class PreviewContractTest(unittest.TestCase):
             finally:
                 private_server.shutdown()
                 private_server.server_close()
+                thread.join()
+
+    def test_public_asset_package_preview_serves_only_sanitized_hash_named_routes(self):
+        """Serve an external synthetic package by its exact map and preserve byte hashes."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "release"
+            asset_directory = package / "assets" / "weight-lab"
+            asset_directory.mkdir(parents=True)
+            image = b"synthetic-original-webp"
+            digest = hashlib.sha256(image).hexdigest()
+            asset_url = f"/assets/weight-lab/{digest}.webp"
+            (asset_directory / f"{digest}.webp").write_bytes(image)
+            (asset_directory / ("b" * 64 + ".webp")).write_bytes(b"not referenced")
+            public_manifest = {
+                "schema": "weight-lab-public-assets/v1",
+                "assets": [{"key": "cannon", "level": 1, "animation": {
+                    "url": asset_url, "mediaType": "image/webp", "sha256": digest,
+                    "bytes": len(image), "animated": True,
+                }, "still": None}],
+            }
+            (asset_directory / "manifest.json").write_text(json.dumps(public_manifest), encoding="utf-8")
+            handler = preview.create_handler(public_package_path=package)
+            public_server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=public_server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                status, body, headers = self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/manifest.json")
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertNotIn("sourceUrl", body.decode())
+                self.assertNotIn(str(directory), body.decode())
+                status, body, headers = self.request_to(public_server.server_address[1], "GET", asset_url)
+                self.assertEqual((status, body, headers["Content-Type"]), (200, image, "image/webp"))
+                self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/" + "b" * 64 + ".webp")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/not-a-hash.webp")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/" + digest + ".gif")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/../manifest.json")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/local-assets/manifest.json")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/local-assets/file/" + digest)[0], 404)
+            finally:
+                public_server.shutdown()
+                public_server.server_close()
                 thread.join()
 
     def request_to(self, port, method, path):

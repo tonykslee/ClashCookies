@@ -15,6 +15,7 @@ FILES = {
     "/app.mjs": "app.mjs",
     "/active-build-format.mjs": "active-build-format.mjs",
     "/local-assets/private-art.mjs": "local-assets/private-art.mjs",
+    "/local-assets/public-art.mjs": "local-assets/public-art.mjs",
     "/measurement.mjs": "measurement.mjs",
     "/import.mjs": "import.mjs",
     "/import-core.mjs": "import-core.mjs",
@@ -46,8 +47,8 @@ FILES = {
 }
 
 
-def create_handler(private_manifest_path=None):
-    """Build the local-only allowlist, optionally adding opaque private asset routes."""
+def create_handler(private_manifest_path=None, public_package_path=None):
+    """Build the local-only allowlist with optional exact private and public package routes."""
     private_payload = None
     private_files = {}
     if private_manifest_path:
@@ -96,6 +97,46 @@ def create_handler(private_manifest_path=None):
             assets.append(safe_record)
         private_payload = json.dumps({"schema": "weight-lab-private-preview/v1", "assets": assets}, separators=(",", ":")).encode()
 
+    public_payload = None
+    public_files = {}
+    if public_package_path:
+        package_root = Path(public_package_path).resolve(strict=True)
+        if package_root.is_relative_to(ROOT):
+            raise ValueError("public test package must be outside the public repository tree")
+        manifest_path = package_root / "assets" / "weight-lab" / "manifest.json"
+        public_payload = manifest_path.read_bytes()
+        manifest = json.loads(public_payload)
+        if manifest.get("schema") != "weight-lab-public-assets/v1" or not isinstance(manifest.get("assets"), list):
+            raise ValueError("unsupported public asset package schema")
+        seen_pairs = set()
+        media_extensions = {".avif": "image/avif", ".png": "image/png", ".webp": "image/webp"}
+        for record in manifest["assets"]:
+            pair = (record.get("key"), record.get("level"))
+            if pair in seen_pairs:
+                raise ValueError("duplicate public item-level mapping")
+            seen_pairs.add(pair)
+            for kind in ("animation", "still"):
+                descriptor = record.get(kind)
+                if descriptor is None:
+                    continue
+                url = descriptor.get("url", "")
+                match = re.fullmatch(r"/assets/weight-lab/([a-f0-9]{64})\.(avif|png|webp)", url)
+                if not match or descriptor.get("sha256") != match.group(1):
+                    raise ValueError("invalid hash-named public asset path")
+                media_type = media_extensions[f".{match.group(2)}"]
+                if descriptor.get("mediaType") != media_type or descriptor.get("animated") != (kind == "animation"):
+                    raise ValueError("public asset media metadata mismatch")
+                size = descriptor.get("bytes")
+                if not isinstance(size, int) or size < 1:
+                    raise ValueError("invalid public asset byte count")
+                asset_path = (package_root / url.lstrip("/")).resolve(strict=True)
+                if not asset_path.is_relative_to(package_root) or not asset_path.is_file():
+                    raise ValueError("public asset path escaped its package")
+                payload = asset_path.read_bytes()
+                if len(payload) != size or hashlib.sha256(payload).hexdigest() != match.group(1):
+                    raise ValueError("public asset integrity mismatch")
+                public_files[url] = (asset_path, media_type, size, match.group(1))
+
     class Handler(BaseHTTPRequestHandler):
         """Serve only explicit public files and exact opaque opt-in private asset IDs."""
         def _serve(self, send_body):
@@ -105,12 +146,21 @@ def create_handler(private_manifest_path=None):
             if request_path == "/local-assets/manifest.json" and private_payload is not None:
                 payload = private_payload
                 content_type = "application/json; charset=utf-8"
+            elif request_path == "/assets/weight-lab/manifest.json" and public_payload is not None:
+                payload = public_payload
+                content_type = "application/json; charset=utf-8"
             else:
                 match = re.fullmatch(r"/local-assets/file/([a-f0-9]{64})", request_path)
                 if match and match.group(1) in private_files:
                     asset_path, content_type, expected_size = private_files[match.group(1)]
                     payload = asset_path.read_bytes()
                     if len(payload) != expected_size or hashlib.sha256(payload).hexdigest() != match.group(1):
+                        self.send_error(404)
+                        return
+                elif request_path in public_files:
+                    asset_path, content_type, expected_size, digest = public_files[request_path]
+                    payload = asset_path.read_bytes()
+                    if len(payload) != expected_size or hashlib.sha256(payload).hexdigest() != digest:
                         self.send_error(404)
                         return
                 else:
@@ -128,6 +178,10 @@ def create_handler(private_manifest_path=None):
             self.send_header("Referrer-Policy", "no-referrer")
             if request_path.startswith("/local-assets/"):
                 self.send_header("Cache-Control", "private, no-store")
+            elif request_path == "/assets/weight-lab/manifest.json":
+                self.send_header("Cache-Control", "no-store")
+            elif request_path in public_files:
+                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
             self.end_headers()
             if send_body:
                 self.wfile.write(payload)
@@ -159,8 +213,11 @@ Handler = create_handler()
 if __name__ == "__main__":
     port = int(os.environ.get("WEIGHT_LAB_PREVIEW_PORT", "8766"))
     manifest = os.environ.get("WEIGHT_LAB_PRIVATE_ASSET_MANIFEST")
-    Handler = create_handler(manifest) if manifest else Handler
+    public_package = os.environ.get("WEIGHT_LAB_PUBLIC_PACKAGE_DIR")
+    Handler = create_handler(manifest, public_package) if manifest or public_package else Handler
     print(f"Local preview: http://127.0.0.1:{port}/ (Ctrl-C to stop)")
     if manifest:
         print("Private local asset preview is enabled; only the explicit staged asset map is served.")
+    if public_package:
+        print("Public asset package preview is enabled on loopback only; only sanitized manifest routes are served.")
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

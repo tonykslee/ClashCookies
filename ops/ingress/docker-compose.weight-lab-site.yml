@@ -1,0 +1,6 @@
+# Explicit website-only overlay. It mounts the static site and never starts the research intake.
+services:
+  caddy:
+    volumes:
+      - ../weights/weight-site.caddy.fragment:/etc/caddy/weight-research.caddy.fragment:ro
+      - ${DUSK_WEIGHTS_DIR:?Set DUSK_WEIGHTS_DIR to the immutable Weight Lab site release root}:/srv/dusk-weights/current:ro
