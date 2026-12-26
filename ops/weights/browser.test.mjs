@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
+import { recommendationItems } from './weight-data.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
@@ -125,6 +126,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.equal((availableText.match(/Builder's Hut\s+Level 6 to 7/g) ?? []).length, 1, 'identical copies are one grouped row');
   assert.match(await text('#lineup'), /1\. [\s\S]*2\. /, 'the plan keeps its step order');
   assert.doesNotMatch(availableText, /Spiky Tower\s+Level 2 to 3/);
+  const planNames = await page.locator('#lineup .cap').evaluateAll((nodes) => nodes.map((node) => node.innerText.match(/\d+\. (.+)/)[1]));
+  assert.equal(new Set(planNames).size, planNames.length, 'the plan lists each upgrade once');
   const steps = await page.locator('#lineup li').evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().left));
   assert.deepEqual(steps, [...steps].sort((a, b) => a - b), 'steps stand left to right in rank order');
   for (const width of [1440, 1024, 700, 390]) {
@@ -227,6 +230,23 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.match(await text('#now-num'), /38,001/);
   await page.setViewportSize({ width: 320, height: 640 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'no sideways scrolling on the narrowest phones');
+
+  // Several copies of equally valuable upgrades make the plan alternate between them.
+  const left = { ricochetCannon: 4, spikyTower: 1, firecrackerTower: 1 };
+  const maxed = Object.values(recommendationItems).filter((spec) => spec.villageLimitByTownHall[19]).map((spec) => ({ data: spec.id, cnt: spec.villageLimitByTownHall[19], lvl: left[spec.key] ?? Math.max(...Object.keys(spec.staticWeight).map(Number).filter((level) => (spec.requiredTownHall[level] ?? 0) <= 19)), trap: spec.category === 'trap' }));
+  await replaceVillage(JSON.stringify({ timestamp: new Date().toISOString(), buildings: [{ data: 1000001, lvl: 19 }, ...maxed.filter(({ trap }) => !trap)], traps: maxed.filter(({ trap }) => trap) }));
+  const rows = await page.locator('#lineup .cap').evaluateAll((nodes) => nodes.map((node) => node.innerText.replace(/\s+/g, ' ').trim()));
+  assert.deepEqual(rows, [
+    '+70–120 1. Ricochet Cannon to level 5 +210–360 for all 3 14d each',
+    '+70–120 2. Firecracker Tower to level 2 +140–240 for both 15d each',
+    '+70–120 3. Spiky Tower to level 2 +140–240 for both 15d 12h each',
+  ], 'each upgrade is one row that leads with one copy');
+  for (const width of [1440, 1024, 820]) {
+    await page.setViewportSize({ width, height: 1000 });
+    assert.ok(await page.locator('#lineup li').evaluateAll((nodes) => nodes.every((node) => node.querySelector('.cap').lastElementChild.getBoundingClientRect().bottom <= node.getBoundingClientRect().bottom)), `the copies line stays inside the plan at ${width}px`);
+  }
+  await page.setViewportSize({ width: 320, height: 640 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'the copies line fits the narrowest phones');
   assert.deepEqual(pageErrors, []);
   assert.ok(requests.every(({ url }) => new URL(url).origin === 'http://127.0.0.1:8766'));
   assert.ok(requests.every(({ method }) => method === 'GET'));

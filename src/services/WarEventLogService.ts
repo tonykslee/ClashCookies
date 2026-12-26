@@ -5782,7 +5782,7 @@ export class WarEventLogService {
             warId: currentWarBeforeRollover.warId,
             state: currentWarBeforeRollover.state,
             startTime: currentWarBeforeRollover.startTime,
-            opponentTag: normalizeTag(currentWarBeforeRollover.opponentTag ?? null),
+            opponentTag: currentWarBeforeRollover.opponentTag,
             syncNumber: currentWarBeforeRollover.syncNumber,
           },
           data: {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planFastestToGoal, planLookahead, recommendUpgrades } from './recommend.mjs';
+import { planFastestToGoal, planLookahead, planRows, recommendUpgrades } from './recommend.mjs';
 import { recommendationItems } from './weight-data.mjs';
 
 const inventory = (overrides = {}) => ({
@@ -277,4 +277,32 @@ test('lookahead keeps imported active copies unavailable while grouping idle cop
   assert.equal(result.steps[0].availableCopies, 1);
   assert.equal(result.steps[1].fromLevel, 3);
   assert.equal(result.steps[1].availableCopies, 1);
+});
+
+/** Rows the page shows for one village. */
+function rowsFor(village) {
+  return planRows({ steps: planLookahead({ ...village, maxSteps: 200 }).steps, actions: recommendUpgrades(village).actions });
+}
+
+test('equal gains that alternate in the plan are listed once with every ready copy', () => {
+  const village = { townHall: 19, inventory: inventory({ ricochetCannon: { 4: 3 }, spikyTower: { 1: 2 }, firecrackerTower: { 1: 1 } }), occupancy: noUnusedPlacementSlots(19) };
+  const upgrade = ({ defense, toLevel }) => `${defense}:${toLevel}`;
+  const steps = planLookahead(village).steps.map(upgrade);
+  assert.ok(new Set(steps).size < steps.length, 'the plan itself still alternates between equal gains');
+  const rows = rowsFor(village);
+  assert.equal(new Set(rows.map(upgrade)).size, rows.length, 'no upgrade is listed twice');
+  assert.deepEqual(rows.slice(0, 3).map((row) => [upgrade(row), row.availableCopies, row.staticDelta]), [
+    ['ricochetCannon:5', 3, 3000], ['spikyTower:2', 2, 2000], ['firecrackerTower:2', 1, 1000],
+  ]);
+  assert.deepEqual(rows.slice(0, 3).map(({ step, staticBefore, totalAfter }) => [step, staticBefore, totalAfter]), [[1, 0, 3000], [2, 3000, 5000], [3, 5000, 6000]]);
+});
+
+test('copies that must reach a level first stay in a later row than that level', () => {
+  const rows = rowsFor({ townHall: 19, inventory: inventory({ buildersHut: { 1: 5 } }), occupancy: { ...noUnusedPlacementSlots(19), buildersHut: 0 } });
+  assert.deepEqual(rows.slice(0, 2).map(({ fromLevel, toLevel, availableCopies }) => [fromLevel, toLevel, availableCopies]), [[1, 2, 5], [2, 3, 5]]);
+  const mixed = rowsFor({ townHall: 19, inventory: inventory({ ricochetCannon: { 3: 1, 4: 2 } }), occupancy: noUnusedPlacementSlots(19) })
+    .filter(({ defense }) => defense === 'ricochetCannon').map(({ toLevel, availableCopies }) => [toLevel, availableCopies]);
+  const next = mixed.findIndex(([level]) => level === 4);
+  assert.deepEqual(mixed[0], [5, 2], 'only the two level 4 copies are ready today');
+  assert.ok(next > 0 && mixed.slice(next).some(([level, copies]) => level === 5 && copies === 1), 'the third copy follows its own level 4 upgrade');
 });

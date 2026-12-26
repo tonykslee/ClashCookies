@@ -44,7 +44,7 @@ body:not(.is-empty) #village-json:not(.open),body:not(.is-empty) #village-json:n
 .verdict h2{font-size:clamp(2.7rem,6.4vw,5.6rem)}
 .verdict p{font-size:1.2rem;margin-top:.5rem;max-width:62rem;color:var(--on-air-soft)}
 .verdict #subline{flex-basis:100%}
-.lineup-band{--ground-h:9.6rem;margin-top:.6rem;background:linear-gradient(#0000 calc(100% - var(--ground-h) - 3px),var(--edge) 0,var(--edge) calc(100% - var(--ground-h)),var(--ground) 0);overflow-x:clip}
+.lineup-band{--ground-h:11.2rem;margin-top:.6rem;background:linear-gradient(#0000 calc(100% - var(--ground-h) - 3px),var(--edge) 0,var(--edge) calc(100% - var(--ground-h)),var(--ground) 0);overflow-x:clip}
 .lineup{position:relative;display:flex;gap:1.2rem;align-items:flex-end;justify-content:space-between}
 .lineup li{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:1fr var(--ground-h);justify-items:center;text-align:center;flex:1 1 0}
 .lineup li:first-child{flex-grow:1.6}
@@ -52,7 +52,7 @@ body:not(.is-empty) .lineup li:not(:first-child) .art{--s:min(var(--m)*var(--uni
 .lineup .art{--s:calc(var(--m)*var(--unit));margin-bottom:-1.3rem;z-index:1}
 .lineup{--unit:min(15.5rem,24vw)}
 .lineup .art-none{background:var(--tile-2)}
-.lineup .cap{width:100%;container-type:inline-size;padding-top:1.75rem;font-weight:600;line-height:1.3;color:var(--on-ground)}
+.lineup .cap{width:100%;container-type:inline-size;padding-top:1.75rem;font-weight:600;line-height:1.3;text-wrap:balance;color:var(--on-ground)}
 .lineup .cap b{display:block;font:900 min(1.35rem + var(--m)*1.1rem,100cqw/(var(--n)*.74))/1 var(--display);font-stretch:calc(65% + var(--m)*55%);margin-bottom:.3rem;white-space:nowrap;color:var(--num)}
 .lineup .cap>span{display:block;font-weight:500;color:var(--on-ground-soft)}
 .is-empty .lineup-band{--ground-h:5.5rem;margin-top:0;background:linear-gradient(#0000 calc(100% - var(--ground-h) - 3px),var(--edge) 0,var(--edge) calc(100% - var(--ground-h)),var(--ground) 0)}
@@ -128,7 +128,7 @@ progress::-moz-progress-bar{background:var(--ink)}
 .plain{padding-bottom:1rem}
 .notes{border-top:1px solid var(--rule);padding:1.5rem 0 3rem;color:var(--ink-soft);font-size:.95rem}
 .notes p{margin:.4rem 0}
-.sky-wrap{--gh:9.6rem;background:var(--air) 0 0/100% calc(100% - var(--gh)) no-repeat var(--ground)}
+.sky-wrap{--gh:11.2rem;background:var(--air) 0 0/100% calc(100% - var(--gh)) no-repeat var(--ground)}
 .is-empty .sky-wrap{--gh:5.5rem}
 .field summary{color:var(--on-air)}
 .field a{color:inherit}
