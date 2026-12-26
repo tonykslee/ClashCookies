@@ -3,7 +3,7 @@
 </div>
 
 # ClashCookies
-ClashCookies is a TypeScript-based Discord bot and operations tooling platform for Clash of Clans clan management. It combines command-driven workflows, persistent data models, and automation loops to support day-to-day war operations, player activity tracking, and alliance reporting.
+ClashCookies is the TypeScript code behind Dusk, a Discord bot and operations tooling platform for Clash of Clans clan management. It tracks player activity, to-dos, rosters, CWL, raids and linked accounts, with FWA war operations as one part of the bot.
 
 The project is designed as a maintainable application, not a one-off bot script: it has clear service boundaries, Prisma-backed persistence, operational scripts, and a broad automated test suite. The intent is reliable ongoing iteration for real clan operations.
 
@@ -14,8 +14,8 @@ The project is designed as a maintainable application, not a one-off bot script:
 
 ## Highlights
 - TypeScript + Node.js application with a command-first Discord UX
-- Workflow automation for war lifecycle, mail refresh, and sync flows
 - Reporting and operational visibility for leaders and staff
+- FWA workflow automation for war lifecycle, mail refresh, and sync flows
 - Prisma-backed data ownership with explicit lifecycle/state modeling
 - Active production runtime plus mirror-mode staging support
 - Built-in health endpoints, telemetry reports, and external observability support
@@ -31,26 +31,6 @@ The project is designed as a maintainable application, not a one-off bot script:
 - Self-hosted observability on the droplet via Uptime Kuma, Dozzle, and Netdata
 
 ## What It Does
-### Command-driven workflows
-- Runs a large slash-command surface for war operations, roster tasks, compliance checks, and admin tooling.
-- Supports interactive command flows (buttons/modals/selects) for in-channel operational actions.
-- Keeps command behavior deterministic with DB-first command rendering where possible.
-
-### Reporting and visibility
-- Produces matchup, sync, activity, and compliance views for tracked clans.
-- Supports leadership-focused summaries such as inactivity and clan-health snapshots, including tracked-clan full reports with Home Roster, Inactive, Unlinked, Compo, Violations, War History, and Trends drilldowns. Home Roster is a read-only account/playerTag-level view: active Home periods reserve slots even while Away, Present/Away is derived only from fresh persisted current-roster coverage, and stale or unavailable coverage remains Unknown. View Transfers is an authorized, ephemeral review panel with Keep Home and Confirm Transfer actions; every decision is revalidated transactionally against guild and Home-clan scope. Keep Home leaves the current Home unchanged and requires three fresh qualifying syncs before another candidate, while Confirm Transfer preserves the old Home history and creates the successor Home period. Mirror mode remains read-only. Current unassigned occupants do not silently become Home, and pending transfers are otherwise annotated read-only. Omitted history uses the latest 30 sync numbers; explicit windows use days. War History reads persisted ended wars from the selected historical window, while Trends reads captured sync-boundary readiness history; external active FWA clan snapshots remain persisted-data views.
-- Includes telemetry reporting and scheduled report delivery in Discord.
-
-### Operational automation
-- Polls and reconciles war-related state with explicit lifecycle ownership.
-- Refreshes tracked war-mail posts and applies guarded reconciliation rules for missing/stale targets.
-- Uses bounded feed-sync/watch loops for external data ingestion and update timing.
-- Established Home accounts can receive a randomized, persisted pre-sync return DM when authoritative Home state is AWAY; UNKNOWN is suppressed, linked accounts for one user are grouped, exact sync timing is deliberately hidden, and normal replay is restart-safe/idempotent.
-- Supports mirror-mode staging via guarded prod-to-staging runtime snapshot sync.
-- Includes `npm run diagnose:membership-history-backfill`, a one-time strictly read-only historical evidence audit that executes the compiled `dist/scripts/auditMembershipHistoryBackfill.js` artifact. Production deploys build `dist` normally; for a local/manual checkout, run the normal build (`npm run build` or `yarn build`) first so the diagnostic does not run against a missing or stale artifact. It classifies recoverable guild/sync boundaries from persisted canonical owners, reports ambiguity and missing mappings, and prints diagnostic-only player streak and potential Home-tenure impact without writing data or consulting current-state tables as historical evidence.
-- Includes `npm run backfill:membership-history-participation`, an explicit-sync, dry-run-by-default, append-only repair for missing `ClanWarParticipation` rows. It uses existing `SyncCycle` plus conservative canonical `ClanPointsSync`/`ClanWarHistory` ownership and persisted `WarLookup` evidence; use `--apply` only after reviewing the bounded plan. It never creates SyncCycles or writes snapshots, Home rows, counters, or external data.
-- Exposes `/livez` and `/healthz` for liveness/readiness checks.
-
 ### Clan management tooling
 - Manages tracked clan configuration, mail channels/roles, and war plans.
 - Supports TH19+ canonical FWA layout lookup, posting and relocation, player-linking, TH19/future-level autorole rules, unknown-league removal safeguards, autorole role/nickname sync, roster-related utilities, and operational helper commands, including guild-scoped default roster display columns via `/roster show`, `/roster set`, and `/roster reset`.
@@ -71,6 +51,26 @@ The project is designed as a maintainable application, not a one-off bot script:
 - Includes force/repair commands for operational recovery without bypassing core state rules.
 - Includes tracked-message lifecycle handling, telemetry rollups, and reminder schedulers as first-class runtime concerns.
 - Maintains contributor documentation, setup guides, and script-based workflows.
+
+### Command-driven workflows
+- Runs a large slash-command surface for war operations, roster tasks, compliance checks, and admin tooling.
+- Supports interactive command flows (buttons/modals/selects) for in-channel operational actions.
+- Keeps command behavior deterministic with DB-first command rendering where possible.
+
+### Reporting and visibility
+- Produces matchup, sync, activity, and compliance views for tracked clans.
+- Supports leadership-focused summaries such as inactivity and clan-health snapshots, including tracked-clan full reports with Home Roster, Inactive, Unlinked, Compo, Violations, War History, and Trends drilldowns. Home Roster is a read-only account/playerTag-level view: active Home periods reserve slots even while Away, Present/Away is derived only from fresh persisted current-roster coverage, and stale or unavailable coverage remains Unknown. View Transfers is an authorized, ephemeral review panel with Keep Home and Confirm Transfer actions; every decision is revalidated transactionally against guild and Home-clan scope. Keep Home leaves the current Home unchanged and requires three fresh qualifying syncs before another candidate, while Confirm Transfer preserves the old Home history and creates the successor Home period. Mirror mode remains read-only. Current unassigned occupants do not silently become Home, and pending transfers are otherwise annotated read-only. Omitted history uses the latest 30 sync numbers; explicit windows use days. War History reads persisted ended wars from the selected historical window, while Trends reads captured sync-boundary readiness history; external active FWA clan snapshots remain persisted-data views.
+- Includes telemetry reporting and scheduled report delivery in Discord.
+
+### Operational automation
+- Polls and reconciles war-related state with explicit lifecycle ownership.
+- Refreshes tracked war-mail posts and applies guarded reconciliation rules for missing/stale targets.
+- Uses bounded feed-sync/watch loops for external data ingestion and update timing.
+- Established Home accounts can receive a randomized, persisted pre-sync return DM when authoritative Home state is AWAY; UNKNOWN is suppressed, linked accounts for one user are grouped, exact sync timing is deliberately hidden, and normal replay is restart-safe/idempotent.
+- Supports mirror-mode staging via guarded prod-to-staging runtime snapshot sync.
+- Includes `npm run diagnose:membership-history-backfill`, a one-time strictly read-only historical evidence audit that executes the compiled `dist/scripts/auditMembershipHistoryBackfill.js` artifact. Production deploys build `dist` normally; for a local/manual checkout, run the normal build (`npm run build` or `yarn build`) first so the diagnostic does not run against a missing or stale artifact. It classifies recoverable guild/sync boundaries from persisted canonical owners, reports ambiguity and missing mappings, and prints diagnostic-only player streak and potential Home-tenure impact without writing data or consulting current-state tables as historical evidence.
+- Includes `npm run backfill:membership-history-participation`, an explicit-sync, dry-run-by-default, append-only repair for missing `ClanWarParticipation` rows. It uses existing `SyncCycle` plus conservative canonical `ClanPointsSync`/`ClanWarHistory` ownership and persisted `WarLookup` evidence; use `--apply` only after reviewing the bounded plan. It never creates SyncCycles or writes snapshots, Home rows, counters, or external data.
+- Exposes `/livez` and `/healthz` for liveness/readiness checks.
 
 ## Detailed Capability Notes
 - `/layout post link:<link> [title] [description] [image] [img-url]` is the generic tracked-layout poster; the old `/layout link:<link> ...` root syntax is now `/layout post`. `/layout update message-id:<Discord message ID or URL> link:<replacement link>` replaces an expired link in the existing bot-authored post without creating another post or changing its title, description, or image. A successful replacement preserves the stable `LayoutRecord` and resets freshness to the replacement submission; an identical layout ID is a no-op. `/fwa layout` remains the exclusive FWA `(Townhall, Type)` catalog management/view surface: rows show canonical `[View Post]` links or `Not posted`, and verification freshness is graded 🟢 under 15 elapsed days, 🟡 at 15-27 days, 🔴 at 27+ days, or ⚪ when unknown—not as a claim that the Clash link has expired. New FWA assignments default titles to `TH{n} - R`, `TH{n} - BASIC`, or `TH{n} - ICE` unless customized; `/fwa layout-retitle [type]` repairs existing bot-authored canonical titles in place without creating posts or changing freshness/provenance. Administrator-only `/fwa layout-move type:<RISINGDAWN|BASIC|ICE> [target-channel:<text channel|public forum post>] [min-th:8-18] [max-th:8-18] [order:<ascending|descending>]` sequentially relocates existing canonical FWA posts without recreating records or resetting freshness; omitted order is descending, and omitting the destination uses the invoking public forum post. It reports moved/skipped/failed Town Halls and leaves old posts as redirects after a durable provenance rebind.
