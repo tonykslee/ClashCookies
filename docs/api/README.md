@@ -33,6 +33,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | --- | --- |
 | `GET /api/v1/commands` | Slash command directory from the bot's registry and `/help` metadata |
 | `GET /api/v1/fwa/layouts?townhall=&type=&limit=` | Canonical FWA layouts with semantic freshness |
+| `GET /api/v1/changelog` | Public fields from immutable published release notes |
 | `GET /api/v1/fwa/blacklist-clans` | Complete, bounded, single-read active and inactive blacklist registry snapshot |
 | `GET /api/v1/fwa/wars?clanTag=&limit=&cursor=` | Private paged completed FWA history (not exposed by the current public ingress) |
 | `GET /api/v1/fwa/wars/{warId}/roster` | Private own-clan archived roster and evidence status |
@@ -43,7 +44,7 @@ Keep credentials in server-side secrets. Authentication failures return `401`. T
 | `GET /api/v1/rosters`, `GET /api/v1/rosters/{id}` | Member-restricted published roster index and detail |
 | `GET /api/v1/cwl/clans/{tag}/rotation\|round\|participants` | Member-restricted CWL plan, observed round and season roster ([details](cwl.md)) |
 
-Every request requires a scoped bearer key. Member context and the member-restricted roster and CWL routes additionally require a signed `Dusk-Identity` header. The blacklist registry route accepts only its dedicated bearer; it does not accept general or member credentials.
+Every request except the public changelog requires a scoped bearer key. The changelog allows browser reads only from `https://duskhq.xyz`; drafts and publication evidence are never returned. Member context and the member-restricted roster and CWL routes additionally require a signed `Dusk-Identity` header. The blacklist registry route accepts only its dedicated bearer; it does not accept general or member credentials.
 
 ## Frontend integration
 
