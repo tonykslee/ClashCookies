@@ -1752,7 +1752,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 after_apply = tx.store.load()
                 applied = after_apply["activation_operations"][operation_id]
                 fixture.update({"incumbent_release": applied["incumbent_release"], "previous_known_good_release": applied["previous_known_good_release"]})
-                incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-first-recovery", after_apply["pointer_generation"], applied["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan)
+                incompatible, _ = self._activation_authorization(fixture, operation_id, "integration-migration-first-recovery", after_apply["pointer_generation"], applied["rollback_target"], "post-activation", "activation-recovery", execution_mode="operational", migration=migration_plan, automatic_migration_backup=applied["automatic_migration_backup"])
                 self._assert_refused_without_change(fixture, "applied migration", "rollback target is not compatible with the actual migrated database state", mode="rollback", operation_id=operation_id, retry_key="integration-migration-first-recovery", port=port, envelope=incompatible)
                 untouched = tx.store.load()["activation_operations"][operation_id]
                 self.assertEqual(untouched["phase"], "successful-activation")
