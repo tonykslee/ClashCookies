@@ -143,6 +143,22 @@ site_status() {
   fi
 }
 
+redirect_status() {
+  expected="$1"
+  method="$2"
+  path="$3"
+  if [ "$method" = HEAD ]; then
+    actual="$(curl -sS --head --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$redirect_port$path")"
+  else
+    actual="$(curl --path-as-is -sS --max-time 3 -o /dev/null -w '%{http_code}' -X "$method" "http://127.0.0.1:$redirect_port$path")"
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "$method $path on reserved weights host returned $actual; expected $expected." >&2
+    docker logs "$container"
+    exit 1
+  fi
+}
+
 for path in / /index.html /app.mjs /local-assets/public-art.mjs /assets/weight-lab/manifest.json; do
   site_status 200 GET "$path"
   site_status 200 HEAD "$path"
@@ -168,11 +184,13 @@ site_status 404 GET /local-assets/manifest.json
 site_status 404 GET "/local-assets/file/$fixture_hash"
 site_status 405 POST /
 site_status 405 POST /guide
-site_status 302 GET /
-site_status 302 HEAD /
-site_status 404 GET /guide
-site_status 404 HEAD /guide
-site_status 404 GET /index.html
+redirect_status 302 GET /
+redirect_status 302 HEAD /
+redirect_status 404 GET /guide
+redirect_status 404 HEAD /guide
+redirect_status 404 GET /index.html
+redirect_status 405 POST /
+redirect_status 405 POST /guide
 site_headers="$weights_temp_dir/redirect-headers.txt"
 curl -sS --max-time 3 -D "$site_headers" -o /dev/null "http://127.0.0.1:$redirect_port/"
 if ! grep -Eiq '^HTTP/[^ ]+ 302' "$site_headers" || ! grep -Eiq '^Location: https://weightlab.duskhq.xyz/$' "$site_headers"; then
