@@ -14,15 +14,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! docker image inspect "$image" >/dev/null 2>&1; then
-  docker pull "$image"
-fi
+for fragment in weights-route.caddy.fragment weight-research.caddy.fragment; do
+  if ! grep -Fq '/local-assets/private-art.mjs' "$weights_dir/$fragment"; then
+    echo "$fragment does not allow the app's local-assets module import." >&2
+    exit 1
+  fi
+  if grep -Eq '/local-assets/(manifest\.json|file/)' "$weights_dir/$fragment"; then
+    echo "$fragment unexpectedly allows private asset routes." >&2
+    exit 1
+  fi
+done
+
 sed "s/^weights.duskhq.xyz {/:$weights_port {/" "$weights_dir/weights-route.caddy.fragment" > "$weights_temp_dir/Caddyfile"
 mkdir -p "$weights_temp_dir/releases/test"
-cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/measurement.mjs" "$weights_dir/import.mjs" "$weights_dir/import-core.mjs" "$weights_dir/recommend.mjs" "$weights_dir/asset-map.mjs" "$weights_dir/local-assets/private-art.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
+mkdir -p "$weights_temp_dir/releases/test/local-assets"
+cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/measurement.mjs" "$weights_dir/import.mjs" "$weights_dir/import-core.mjs" "$weights_dir/recommend.mjs" "$weights_dir/asset-map.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
+cp "$weights_dir/local-assets/private-art.mjs" "$weights_temp_dir/releases/test/local-assets/private-art.mjs"
 mkdir -p "$weights_temp_dir/releases/test/assets/fankit"
 cp "$weights_dir/assets/fankit/manifest.json" "$weights_dir"/assets/fankit/*.webp "$weights_temp_dir/releases/test/assets/fankit/"
 ln -s releases/test "$weights_temp_dir/current"
+test -s "$weights_temp_dir/releases/test/local-assets/private-art.mjs"
+if [ -e "$weights_temp_dir/releases/test/local-assets/manifest.json" ] || [ -d "$weights_temp_dir/releases/test/local-assets/file" ]; then
+  echo "Private asset routes must not be included in the public candidate package." >&2
+  exit 1
+fi
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  docker pull "$image"
+fi
 docker run --rm --network none \
   --mount "type=bind,source=$weights_temp_dir/Caddyfile,target=/etc/caddy/Caddyfile,readonly" \
   "$image" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile

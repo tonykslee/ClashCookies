@@ -80,7 +80,7 @@ Validate the ingress fragment on a disposable local Caddy container:
 bash ops/weights/check-caddy.sh
 ```
 
-This uses the ingress compose file’s pinned Caddy image digest, a temporary file tree and `--network none`; it checks config validation, each GET/HEAD allowlisted path, POST 405, unknown paths 404, and CSP. It does not change the live host.
+This uses the ingress compose file's pinned Caddy image digest and a temporary file tree. It verifies the nested local-art module is packaged at the path imported by `app.mjs`, checks both static candidate fragments allow that module but no private manifest/file route, and verifies Caddy returns 200 for the module and 404 for private paths. It also checks config validation, GET/HEAD allowlists, POST 405, unknown paths 404, and CSP. Runtime Artifact Round Trip runs this check automatically when `ops/weights/` changes. The check does not change the live host.
 
 ## Inactive domain and overlay
 

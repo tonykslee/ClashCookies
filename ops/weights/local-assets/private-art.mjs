@@ -49,8 +49,9 @@ export function parsePrivatePreviewManifest(payload) {
 }
 
 /** Keep AVIF unloaded outside view and choose a still for reduced motion or a failed animation. */
-export function selectPrivateArtSource({ local, visible, reducedMotion, animationFailed = false, fallbackUrl = null }) {
-  if (visible && (reducedMotion || animationFailed) && local.stillUrl) return local.stillUrl;
+export function selectPrivateArtSource({ local, visible, reducedMotion, animationFailed = false, stillFailed = false, fallbackUrl = null }) {
+  if (!visible) return fallbackUrl;
+  if ((reducedMotion || animationFailed || !local.animationUrl) && local.stillUrl && !stillFailed) return local.stillUrl;
   if (visible && !reducedMotion && !animationFailed && local.animationUrl) return local.animationUrl;
   return fallbackUrl;
 }

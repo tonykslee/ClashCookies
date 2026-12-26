@@ -48,3 +48,19 @@ test('selects animation only while visible and still art for reduced motion or a
   assert.equal(selectPrivateArtSource({ local, visible: true, reducedMotion: false, animationFailed: true, fallbackUrl: '/assets/fallback.webp' }), local.stillUrl);
   assert.equal(selectPrivateArtSource({ local: { animationUrl: local.animationUrl, stillUrl: null }, visible: true, reducedMotion: true, fallbackUrl: null }), null);
 });
+
+test('shows a visible same-level still when no animation exists and falls back after source failures', () => {
+  const stillOnly = { animationUrl: null, stillUrl: '/local-assets/file/' + 'c'.repeat(64) };
+  assert.equal(selectPrivateArtSource({ local: stillOnly, visible: true, reducedMotion: false, fallbackUrl: '/assets/fallback.webp' }), stillOnly.stillUrl);
+  assert.equal(selectPrivateArtSource({ local: stillOnly, visible: false, reducedMotion: false, fallbackUrl: '/assets/fallback.webp' }), '/assets/fallback.webp');
+
+  const animated = {
+    animationUrl: '/local-assets/file/' + 'a'.repeat(64),
+    stillUrl: '/local-assets/file/' + 'b'.repeat(64),
+  };
+  assert.equal(selectPrivateArtSource({ local: animated, visible: true, reducedMotion: false, animationFailed: true, fallbackUrl: '/assets/fallback.webp' }), animated.stillUrl);
+  assert.equal(selectPrivateArtSource({ local: animated, visible: true, reducedMotion: false, animationFailed: true, stillFailed: true, fallbackUrl: '/assets/fallback.webp' }), '/assets/fallback.webp');
+  assert.equal(selectPrivateArtSource({ local: stillOnly, visible: true, reducedMotion: false, animationFailed: true, fallbackUrl: '/assets/fallback.webp' }), stillOnly.stillUrl);
+  assert.equal(selectPrivateArtSource({ local: stillOnly, visible: true, reducedMotion: false, stillFailed: true, fallbackUrl: '/assets/fallback.webp' }), '/assets/fallback.webp');
+  assert.equal(selectPrivateArtSource({ local: { animationUrl: null, stillUrl: null }, visible: true, reducedMotion: false, animationFailed: true, fallbackUrl: '/assets/fallback.webp' }), '/assets/fallback.webp');
+});
