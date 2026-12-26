@@ -628,8 +628,10 @@ export const Accounts: Command = {
     const isPublic = visibility === "public";
     await interaction.deferReply({ ephemeral: !isPublic });
 
-    const rawTag = interaction.options.getString("tag", false)?.trim() ?? "";
-    const selectedDiscordUser = interaction.options.getUser("discord-id", false);
+    // Links are shared by every server, so another server only ever shows a member their own.
+    const selfOnly = Boolean(process.env.GUILD_ID && guildId !== process.env.GUILD_ID);
+    const rawTag = selfOnly ? "" : (interaction.options.getString("tag", false)?.trim() ?? "");
+    const selectedDiscordUser = selfOnly ? null : interaction.options.getUser("discord-id", false);
     if (rawTag && selectedDiscordUser) {
       await interaction.editReply("Use only one of `tag` or `discord-id`.");
       return;
@@ -702,8 +704,8 @@ export const Accounts: Command = {
     };
     const prefix = `accounts:${interaction.id}`;
     // Only authorized members are offered Add Weight; every use re-checks.
-    const showAddWeight = await canAddWeight(interaction);
-    const showTodo = !rawTag && targetDiscordUserId === interaction.user.id;
+    const showAddWeight = !selfOnly && (await canAddWeight(interaction));
+    const showTodo = !selfOnly && !rawTag && targetDiscordUserId === interaction.user.id;
     let page = 0;
     let refreshing = false;
     let view: AccountsView = "overview";
