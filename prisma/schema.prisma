@@ -4217,6 +4217,14 @@ model GuildClan {
   @@index([clanTag])
 }
 
+/// A server's own war reward amounts. No row means the recommended defaults; 0 turns that part off.
+model GuildWarReward {
+  guildId       String   @id
+  participation Int
+  sixPackBonus  Int
+  updatedAt     DateTime @updatedAt
+}
+
 /// Regular wars of competitive server clans, one copy per clan however many servers list it. Never used by FWA tracking.
 /// `state` stays `inWar` when the end was not observed; consumers must treat that war as incomplete.
 model GuildClanWar {

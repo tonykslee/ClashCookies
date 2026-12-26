@@ -4,6 +4,7 @@ import { formatError } from "../helper/formatError";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { CoCService } from "../services/CoCService";
 import { GUILD_CLAN_COMMAND_DEFINITION } from "../services/guildClanCommandDefinition";
+import { getGuildWarReward, GUILD_WAR_REWARD_MAX, setGuildWarReward } from "../services/GuildWarRewardService";
 import { GUILD_CLAN_LIMIT, GuildClanService, GuildClanType } from "../services/GuildClanService";
 
 const guildClans = new GuildClanService();
@@ -28,6 +29,30 @@ export const GuildClanCommand: Command = {
     }
 
     const subcommand = interaction.options.getSubcommand(true);
+    if (subcommand === "rewards") {
+      const participation = interaction.options.getInteger("participation");
+      const sixPackBonus = interaction.options.getInteger("six_pack_bonus");
+      const changes = {
+        ...(participation === null ? {} : { participation }),
+        ...(sixPackBonus === null ? {} : { sixPackBonus }),
+      };
+      const changed = Object.keys(changes).length > 0;
+      let amounts;
+      try {
+        amounts = changed ? await setGuildWarReward(guildId, changes) : await getGuildWarReward(guildId);
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        return reply(`Amounts must be whole numbers from 0 to ${GUILD_WAR_REWARD_MAX}.`);
+      }
+      return reply(
+        [
+          `War Duskits for competitive clans${changed ? " updated" : ""}:`,
+          `- Using every attack: ${amounts.participation}`,
+          `- Two 3-star attacks, extra: ${amounts.sixPackBonus}`,
+          `Paid about a day after a war ends, to enrolled members with linked accounts, once Duskits earning is on (\`/dusk setup\`). Weekly cap: ${GUILD_WAR_REWARD_MAX}.`,
+        ].join("\n"),
+      );
+    }
     if (subcommand === "list") {
       const clans = await guildClans.list(guildId);
       if (clans.length === 0) return reply("No clans yet. Add one with `/clan add`.");
