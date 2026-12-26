@@ -58,6 +58,8 @@ test('selects one exact Level 1 neutral representative per supported name and re
   assert.equal(manifest.records.find(({ id }) => id === 4000000).still.relativePath, 'home/barbarian/walk.webp');
   assert.equal(manifest.records.find(({ id }) => id === 4000062).still.relativePath, 'siege/stone-slammer/parked.webp');
   assert.deepEqual(manifest.unmappedBuildingNames, ['Unmapped Hut']);
+  assert.equal(manifest.records.some(({ id }) => id === 1000070), false, 'Level 11 Blacksmith art is not mislabeled as Level 1');
+  assert.equal(manifest.missing.some(({ id }) => id === 1000070), true);
   assert.equal(manifest.records.filter(({ id }) => id === 1000106).length, 1, 'duplicate manifest rows map to one record');
   assert.equal(manifest.missing.some(({ id }) => id === 1000106 || id === 4000053), false);
   assert.equal(JSON.stringify(manifest).includes('source.invalid'), false);
