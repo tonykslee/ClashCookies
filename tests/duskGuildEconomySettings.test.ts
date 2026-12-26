@@ -17,6 +17,18 @@ describe("guild Dusk economy settings", () => {
       mode: "closed",
       personalPlusOne: { enabled: false, priceDuskits: DUSK_MARKET_PERSONAL_PLUS_ONE_DEFAULT_PRICE, roleId: null },
     });
+    expect(config.accountEligibility).toEqual({ requireVerifiedAccounts: false });
+  });
+
+  it("reads older saved rows as ordinary linked-account policy and rejects malformed strict policy", () => {
+    const legacy = defaultDuskGuildEconomyConfig(GUILD);
+    const { accountEligibility: _ignored, ...beforePolicy } = legacy;
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify(beforePolicy))?.accountEligibility)
+      .toEqual({ requireVerifiedAccounts: false });
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+      ...legacy,
+      accountEligibility: { requireVerifiedAccounts: "yes" },
+    }))).toBeNull();
   });
 
   it("fails closed for malformed, wrong-guild, unknown-version and invalid-price database values", () => {

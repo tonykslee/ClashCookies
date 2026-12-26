@@ -3,13 +3,18 @@ import { prisma } from "../prisma";
 import { loadContributionEligibleIdentities } from "./DuskContributionEvidence";
 import { loadRaidEligibleIdentities } from "./DuskRaidQuestEvidence";
 import { DUSK_QUESTS, resolveDuskQuestThresholds, selectDuskQuest, type DuskQuest } from "./DuskQuestService";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
+import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
 
 export type DuskQuestAssignment = { quest: DuskQuest; threshold: number };
 
 const ACTIVITY_LOOKBACK_MS = 31 * 24 * 60 * 60 * 1000;
 
-/** Token-verified accounts per identity, for members who can hold a quest. */
-async function verifiedTags(identityIds: readonly string[]): Promise<Map<string, string[]>> {
+/** Currently linked accounts per identity, subject to this guild's trust policy. */
+async function eligibleTags(guildId: string, identityIds: readonly string[]): Promise<Map<string, string[]>> {
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return new Map();
+  const strict = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
   const bindings = await prisma.duskIdentityBinding.findMany({
     where: { identityId: { in: [...identityIds] } },
     select: { identityId: true, discordUserId: true },
@@ -17,15 +22,15 @@ async function verifiedTags(identityIds: readonly string[]): Promise<Map<string,
   const links = await prisma.playerLink.findMany({
     where: {
       discordUserId: { in: bindings.map((binding) => binding.discordUserId) },
-      verificationMethod: "PLAYER_API_TOKEN",
-      verificationStatus: "VERIFIED",
+      verificationStatus: { not: "REVOKED" },
     },
-    select: { discordUserId: true, playerTag: true },
+    select: { discordUserId: true, playerTag: true, verificationMethod: true, verificationStatus: true, verifiedAt: true, verifiedByDiscordUserId: true },
   });
+  const eligible = links.filter((link) => !strict || isTokenOwnershipProof(link));
   return new Map(
     bindings.map((binding) => [
       binding.identityId,
-      links.filter((link) => link.discordUserId === binding.discordUserId).map((link) => link.playerTag),
+      eligible.filter((link) => link.discordUserId === binding.discordUserId).map((link) => link.playerTag),
     ]),
   );
 }
@@ -50,7 +55,7 @@ export async function loadDuskQuestAssignments(input: {
 
   const missing = identityIds.filter((identityId) => !stored.some((row) => row.identityId === identityId));
   if (missing.length > 0) {
-    const tags = await verifiedTags(missing);
+    const tags = await eligibleTags(guildId, missing);
     const raidEligible = await loadRaidEligibleIdentities({
       guildId,
       weekStart,
@@ -93,7 +98,7 @@ export async function loadDuskQuestAssignments(input: {
 }
 
 /**
- * Purpose: assign this week's quests to verified members recently seen in a war, raid or clan, so the pick is
+ * Purpose: assign this week's quests to policy-eligible members recently seen in a war, raid or clan, so the pick is
  * fixed early in the week and not when their first evidence lands.
  */
 export async function assignDuskWeeklyQuests(input: {
@@ -119,19 +124,22 @@ export async function assignDuskWeeklyQuests(input: {
       distinct: ["playerTag"],
     }),
   ]);
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return;
+  const strict = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
   const links = await prisma.playerLink.findMany({
     where: {
       playerTag: {
         in: [...new Set([...wars, ...raids, ...contributions].map((row) => normalizeClashTagWithHash(row.playerTag)))],
       },
-      verificationMethod: "PLAYER_API_TOKEN",
-      verificationStatus: "VERIFIED",
+      verificationStatus: { not: "REVOKED" },
       discordUserId: { not: null },
     },
-    select: { discordUserId: true },
+    select: { discordUserId: true, verificationMethod: true, verificationStatus: true, verifiedAt: true, verifiedByDiscordUserId: true },
   });
+  const eligibleLinks = links.filter((link) => !strict || isTokenOwnershipProof(link));
   const bindings = await prisma.duskIdentityBinding.findMany({
-    where: { discordUserId: { in: links.flatMap((link) => (link.discordUserId ? [link.discordUserId] : [])) } },
+    where: { discordUserId: { in: eligibleLinks.flatMap((link) => (link.discordUserId ? [link.discordUserId] : [])) } },
     select: { identityId: true },
   });
   await loadDuskQuestAssignments({

@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
+import { filterDuskEarningCandidates, findDuskEnrollment, hasEligibleDuskAccount } from "./DuskGuildEnrollmentService";
 import { findBaseSwapCaptureDeployedAt, loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
 import { loadContributionQuestEvidence } from "./DuskContributionEvidence";
 import {
@@ -35,12 +36,33 @@ import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAss
 import { DuskEarningControlClosedError, readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
 import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
+import { getDuskGuildEconomyAuthority, getDuskGuildEconomyAuthorityLocked, type DuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
+import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
 
 export { isDuskEarningRuntime };
 
 export const DUSK_WAR_SOURCE_EVENT_TYPE = "dusk-fwa-war";
 export const DUSK_SWAP_SOURCE_EVENT_TYPE = "dusk-base-swap";
 export const DUSK_QUEST_SOURCE_EVENT_TYPE = "dusk-weekly-quest";
+
+export type DuskAccountPolicySnapshot = {
+  source: DuskGuildEconomyAuthority["source"];
+  revision: number | null;
+  requireVerifiedAccounts: boolean | null;
+};
+
+function accountPolicySnapshot(authority: DuskGuildEconomyAuthority): DuskAccountPolicySnapshot {
+  return {
+    source: authority.source,
+    revision: authority.source === "database" ? authority.config.revision : null,
+    requireVerifiedAccounts: authority.source === "unavailable" ? null : authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts,
+  };
+}
+
+function matchesAccountPolicySnapshot(snapshot: DuskAccountPolicySnapshot, authority: DuskGuildEconomyAuthority): boolean {
+  const current = accountPolicySnapshot(authority);
+  return snapshot.source === current.source && snapshot.revision === current.revision && snapshot.requireVerifiedAccounts === current.requireVerifiedAccounts;
+}
 
 export type DuskEarningOutcome = "CREDITED" | "ALREADY_CREDITED" | "CAP_REACHED" | "REFUSED";
 
@@ -55,6 +77,12 @@ export type DuskEarningReward = {
   sourceEventId: string;
   keySuffix: string;
   reason: string;
+  /** Current linked account tags that established account based evidence. */
+  playerTags?: string[];
+  /** Start of the underlying activity interval, if the evidence is an interval. */
+  activityStartAt?: Date;
+  /** Account policy fingerprint captured before evidence collection. */
+  accountPolicy?: DuskAccountPolicySnapshot;
 };
 
 export type DuskEarningRun = {
@@ -104,7 +132,29 @@ export async function creditDuskReward(
         if (!control.enabled) return false;
         // A scheduler may finish collecting evidence after resume; admission must still enforce the
         // event's own time so pending pre-hold and paused-period rewards cannot become backpay.
-        return !control.controlled || !control.effectiveStartsAt || reward.at.getTime() >= Date.parse(control.effectiveStartsAt);
+        if (control.controlled && control.effectiveStartsAt && reward.at.getTime() < Date.parse(control.effectiveStartsAt)) return false;
+        const authority = await getDuskGuildEconomyAuthorityLocked(reward.guildId, tx);
+        if (authority.source === "unavailable") return false;
+        if (reward.accountPolicy && !matchesAccountPolicySnapshot(reward.accountPolicy, authority)) return false;
+        const binding = await tx.duskIdentityBinding.findUnique({ where: { discordUserId: reward.discordUserId }, select: { identityId: true } });
+        if (!binding) return false;
+        const enrollment = await tx.duskGuildEnrollment.findUnique({ where: { guildId_identityId: { guildId: reward.guildId, identityId: binding.identityId } }, select: { enrolledAt: true } });
+        if (!enrollment || reward.at < enrollment.enrolledAt || (reward.activityStartAt && reward.activityStartAt < enrollment.enrolledAt)) return false;
+        if (reward.bucket !== "routine") return true;
+        const strict = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
+        // Hold the current link rows through ledger commit so a concurrent unlink/revoke cannot race admission.
+        await tx.$queryRaw`SELECT "playerTag" FROM "PlayerLink" WHERE "discordUserId" = ${reward.discordUserId} FOR SHARE`;
+        const links = await tx.playerLink.findMany({
+          where: { discordUserId: reward.discordUserId, verificationStatus: { not: "REVOKED" } },
+          select: { playerTag: true, verificationMethod: true, verificationStatus: true, verifiedAt: true, verifiedByDiscordUserId: true },
+        });
+        const eligible = links.filter((link) => !strict || isTokenOwnershipProof({ ...link, discordUserId: reward.discordUserId }));
+        if (eligible.length === 0) return false;
+        if (reward.playerTags?.length) {
+          const available = new Set(eligible.map((link) => link.playerTag));
+          if (reward.playerTags.some((tag) => !available.has(tag))) return false;
+        }
+        return true;
       },
     );
     return result.outcome === "applied" && !result.duplicate ? "CREDITED" : "ALREADY_CREDITED";
@@ -129,12 +179,14 @@ async function bindingsFor(identityIds: readonly string[]): Promise<Map<string, 
 }
 
 function groupWarsByMemberWeek(wars: readonly CompliantWarEvidence[]) {
-  const groups = new Map<string, { identityId: string; weekStart: Date; times: Date[] }>();
+  const groups = new Map<string, { identityId: string; weekStart: Date; times: Date[]; activityStartAt: Date; playerTags: Set<string> }>();
   for (const war of wars) {
     const weekStart = duskEarningWeekStart(war.at);
     const key = `${war.identityId}|${weekStart.toISOString()}`;
-    const group = groups.get(key) ?? { identityId: war.identityId, weekStart, times: [] };
+    const group = groups.get(key) ?? { identityId: war.identityId, weekStart, times: [], activityStartAt: war.activityStartAt, playerTags: new Set<string>() };
     group.times.push(war.at);
+    if (war.activityStartAt < group.activityStartAt) group.activityStartAt = war.activityStartAt;
+    war.playerTags.forEach((tag) => group.playerTags.add(tag));
     groups.set(key, group);
   }
   return [...groups.values()];
@@ -151,30 +203,50 @@ async function collectQuestRewards(input: {
   from: Date;
   now: Date;
   wars: readonly CompliantWarEvidence[];
+  accountPolicy: DuskAccountPolicySnapshot;
 }): Promise<DuskEarningReward[]> {
   const { guildId } = input.program;
-  const raids = input.now > input.from ? await loadRaidQuestEvidence({ guildId, from: input.from, to: input.now, env: input.env }) : [];
+  const enrollmentRows = await prisma.duskGuildEnrollment.findMany({ where: { guildId }, select: { identityId: true, enrolledAt: true } });
+  const enrolledAtByIdentity = new Map(enrollmentRows.map((row) => [row.identityId, row.enrolledAt]));
+  const raids = input.now > input.from ? await loadRaidQuestEvidence({ guildId, from: input.from, to: input.now, env: input.env, enrolledAtByIdentity }) : [];
   const members = new Map<string, { identityId: string; weekStart: Date; evidence: DuskQuestEvidence }>();
+  const tagsByMemberWeek = new Map<string, Set<string>>();
+  const activityStartByMemberWeek = new Map<string, Date>();
+  const addAdmissionEvidence = (identityId: string, weekStart: Date, tags: readonly string[], activityStartAt: Date) => {
+    const key = `${identityId}|${weekStart.toISOString()}`;
+    const tagSet = tagsByMemberWeek.get(key) ?? new Set<string>();
+    tags.forEach((tag) => tagSet.add(tag));
+    tagsByMemberWeek.set(key, tagSet);
+    const prior = activityStartByMemberWeek.get(key);
+    if (!prior || activityStartAt < prior) activityStartByMemberWeek.set(key, activityStartAt);
+  };
   const add = (identityId: string, weekStart: Date, evidence: Partial<DuskQuestEvidence>) => {
     const key = `${identityId}|${weekStart.toISOString()}`;
     const current = members.get(key)?.evidence ?? EMPTY_DUSK_QUEST_EVIDENCE;
     members.set(key, { identityId, weekStart, evidence: { ...current, ...evidence } });
   };
-  for (const group of groupWarsByMemberWeek(input.wars)) {
+  const enrolledWars = input.wars.filter((war) => {
+    const enrolledAt = enrolledAtByIdentity.get(war.identityId);
+    return Boolean(enrolledAt && war.activityStartAt >= enrolledAt);
+  });
+  for (const group of groupWarsByMemberWeek(enrolledWars)) {
     add(group.identityId, group.weekStart, { compliantWarTimes: group.times });
+    addAdmissionEvidence(group.identityId, group.weekStart, [...group.playerTags], group.activityStartAt);
   }
   for (const raid of raids) {
     add(raid.identityId, raid.weekStart, { capitalGold: raid.capitalGold, soloDistricts: raid.soloDistricts });
+    addAdmissionEvidence(raid.identityId, raid.weekStart, raid.playerTags, raid.activityStartAt);
   }
 
   const contributions =
-    input.now > input.from ? await loadContributionQuestEvidence({ guildId, from: input.from, to: input.now }) : [];
+    input.now > input.from ? await loadContributionQuestEvidence({ guildId, from: input.from, to: input.now, enrolledAtByIdentity }) : [];
   for (const entry of contributions) {
     const weekOver = entry.weekStart.getTime() + DUSK_EARNING_WEEK_MS <= input.now.getTime();
     add(entry.identityId, entry.weekStart, {
       netDonations: weekOver && entry.netDonations ? [entry.netDonations] : [],
       capitalContributed: entry.capitalContributed,
     });
+    addAdmissionEvidence(entry.identityId, entry.weekStart, entry.playerTags, entry.netDonations?.at ?? entry.capitalContributed[0]?.at ?? entry.weekStart);
   }
 
   const userByIdentity = await bindingsFor([...members.values()].map((member) => member.identityId));
@@ -207,6 +279,9 @@ async function collectQuestRewards(input: {
         sourceEventId: `week-${week}:${duskEarningDigest(guildId, member.identityId)}`,
         keySuffix: "quest",
         reason: `Weekly quest completed: ${assignment.quest.title(assignment.threshold)}`,
+        playerTags: [...(tagsByMemberWeek.get(`${member.identityId}|${weekStart.toISOString()}`) ?? [])],
+        activityStartAt: activityStartByMemberWeek.get(`${member.identityId}|${weekStart.toISOString()}`),
+        accountPolicy: input.accountPolicy,
       });
     }
   }
@@ -258,6 +333,9 @@ export async function collectDuskRewards(
 ): Promise<DuskEarningReward[]> {
   const { guildId } = program;
   const { rates } = DUSK_EARNING_POLICY.definition;
+  // All account-based candidates carry this policy fingerprint to ledger admission. A settings revision
+  // change during evidence collection rejects the candidate; the next run collects against the new policy.
+  const accountPolicy = accountPolicySnapshot(await getDuskGuildEconomyAuthority(guildId));
   const from = earningWindowStart(program, now);
   const warsTo = new Date(now.getTime() - DUSK_EARNING_SETTLE_MS);
   const [wars, swaps, repActions] = await Promise.all([
@@ -281,6 +359,9 @@ export async function collectDuskRewards(
       sourceEventId: `sync-${war.syncNumber}:${duskEarningDigest(guildId, war.identityId)}`,
       keySuffix: `war:${war.syncNumber}`,
       reason: `Compliant FWA war (sync ${war.syncNumber})`,
+      playerTags: war.playerTags,
+      activityStartAt: war.activityStartAt,
+      accountPolicy,
     });
   }
 
@@ -298,12 +379,15 @@ export async function collectDuskRewards(
       sourceEventId: `sync-${swap.syncNumber}:${duskEarningDigest(guildId, swap.identityId)}`,
       keySuffix: `swap:${swap.syncNumber}`,
       reason: `Proactive base swap (sync ${swap.syncNumber})`,
+      playerTags: swap.playerTags,
+      activityStartAt: swap.activityStartAt,
+      accountPolicy,
     });
   }
 
   // A quest that cannot be evaluated withholds the quest alone; other earnings carry on and it is retried.
   try {
-    rewards.push(...(await collectQuestRewards({ program, env, from, now, wars })));
+    rewards.push(...(await collectQuestRewards({ program, env, from, now, wars, accountPolicy })));
   } catch (error) {
     console.error(`[dusk] weekly quest evaluation failed guild=${guildId}: ${formatError(error)}`);
   }
@@ -347,7 +431,8 @@ export async function runDuskEarnings(input: {
       (error) => console.error(`[dusk] weekly quest assignment failed guild=${effectiveProgram.guildId}: ${formatError(error)}`),
     );
   }
-  const rewards = await collectDuskRewards(effectiveProgram, now, env);
+  const collected = await collectDuskRewards(effectiveProgram, now, env);
+  const rewards = await filterDuskEarningCandidates(input.guildId, collected);
   if (rewards.length === 0) return { status: "COMPLETED", counts };
   if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
   for (const reward of rewards) counts[await creditDuskReward(reward, env)] += 1;
@@ -360,7 +445,7 @@ export async function getDuskQuestProgress(input: {
   discordUserId: string;
   now?: Date;
   env?: NodeJS.ProcessEnv;
-}): Promise<DuskQuestProgress | { quest: null; reason: "UNVERIFIED_ACCOUNT" } | null> {
+}): Promise<DuskQuestProgress | { quest: null; reason: "UNVERIFIED_ACCOUNT" | "NOT_ENROLLED" } | null> {
   const program = await findEffectiveDuskEarningProgram(input.guildId, input.env ?? process.env);
   const now = input.now ?? new Date();
   if (!program || now < program.startsAt) return null;
@@ -370,12 +455,19 @@ export async function getDuskQuestProgress(input: {
   const effectiveProgram = control.effectiveStartsAt
     ? { ...program, startsAt: new Date(Math.max(program.startsAt.getTime(), Date.parse(control.effectiveStartsAt))) }
     : program;
+  const enrollment = await findDuskEnrollment(input.guildId, input.discordUserId);
+  if (!enrollment || enrollment.enrolledAt.getTime() > now.getTime()) return { quest: null, reason: "NOT_ENROLLED" };
+  if (!(await hasEligibleDuskAccount(input.guildId, input.discordUserId))) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   const links = await prisma.playerLink.findMany({
-    where: { discordUserId: input.discordUserId, verificationMethod: "PLAYER_API_TOKEN", verificationStatus: "VERIFIED" },
-    select: { playerTag: true },
+    where: { discordUserId: input.discordUserId, verificationStatus: { not: "REVOKED" } },
+    select: { playerTag: true, verificationMethod: true, verificationStatus: true, verifiedByDiscordUserId: true, verifiedAt: true, discordUserId: true },
   });
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
+  const strict = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
+  const eligibleLinks = links.filter((link) => !strict || isTokenOwnershipProof(link));
   const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: input.discordUserId } });
-  if (links.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
+  if (eligibleLinks.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   const weekStart = duskEarningWeekStart(now);
   const assignment = (
     await loadDuskQuestAssignments({
@@ -388,14 +480,15 @@ export async function getDuskQuestProgress(input: {
   ).get(binding.identityId);
   if (!assignment) return null;
   const { quest, threshold } = assignment;
-  const from = new Date(Math.max(weekStart.getTime(), effectiveProgram.startsAt.getTime()));
-  const playerTags = links.map((link) => link.playerTag);
+  const from = new Date(Math.max(weekStart.getTime(), effectiveProgram.startsAt.getTime(), enrollment.enrolledAt.getTime()));
+  const playerTags = eligibleLinks.map((link) => link.playerTag);
   // Received troops count from every linked account, so contributions are read for all of them.
   const linkedPlayerTags = (
-    await prisma.playerLink.findMany({ where: { discordUserId: input.discordUserId }, select: { playerTag: true } })
+    await prisma.playerLink.findMany({ where: { discordUserId: input.discordUserId, verificationStatus: { not: "REVOKED" } }, select: { playerTag: true } })
   ).map((link) => link.playerTag);
   const wars = await loadCompliantWarEvidence({ guildId: input.guildId, from, to: now, playerTags });
-  const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags, env })).find(
+  const enrolledAtByIdentity = new Map([[binding.identityId, enrollment.enrolledAt]]);
+  const raid = (await loadRaidQuestEvidence({ guildId: input.guildId, from, to: now, playerTags, env, enrolledAtByIdentity })).find(
     (candidate) => candidate.identityId === binding.identityId,
   );
   const contributions = await loadContributionQuestEvidence({
@@ -403,11 +496,12 @@ export async function getDuskQuestProgress(input: {
     from,
     to: now,
     playerTags: linkedPlayerTags,
+    enrolledAtByIdentity,
   });
   const contribution = contributions.find((candidate) => candidate.identityId === binding.identityId);
   const { completed, target } = quest.evaluate(
     {
-      compliantWarTimes: wars.filter((war) => war.identityId === binding.identityId).map((war) => war.at),
+      compliantWarTimes: wars.filter((war) => war.identityId === binding.identityId && war.activityStartAt >= enrollment.enrolledAt).map((war) => war.at),
       capitalGold: raid?.capitalGold ?? [],
       soloDistricts: raid?.soloDistricts ?? [],
       netDonations: contribution?.netDonations ? [contribution.netDonations] : [],

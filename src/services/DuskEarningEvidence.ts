@@ -4,17 +4,22 @@ import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { prisma } from "../prisma";
 import { selectPayableRepActions } from "./duskHistoricalEarningsSimulation";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 const MAX_PARTICIPATION_ROWS = 20_000;
 const MAX_REP_EVENTS = 10_000;
 /** How far before the window a rep action's first occurrence is looked up, to reject later repeats. */
 const REP_REPEAT_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** One member's proven participation in one sync where every proven account was compliant. */
+/** One member's policy-eligible participation in one sync where every eligible account was compliant. */
 export type CompliantWarEvidence = {
   identityId: string;
   syncNumber: number;
   at: Date;
+  /** Start of the underlying war, used to keep interval activity before enrollment out of quests. */
+  activityStartAt: Date;
+  /** Current tags that proved the member's grouped evidence, rechecked at ledger admission. */
+  playerTags: string[];
 };
 
 export type RepActionEvidence = {
@@ -48,11 +53,21 @@ export async function loadCompliantWarEvidence(input: {
   if (rows.length > MAX_PARTICIPATION_ROWS) throw new Error("Dusk war evidence exceeds its bounded row limit.");
   if (rows.length === 0) return [];
 
-  // Only accounts that were ever token-proven can resolve to an owner, so others are not looked up.
+  const accountAuthority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (accountAuthority.source === "unavailable") return [];
+  const ownershipMode = accountAuthority.source === "database" && accountAuthority.config.accountEligibility.requireVerifiedAccounts
+    ? "verified"
+    : "linked";
+
+  // Look up only linked ownership history; strict guild mode additionally requires a token-proven history row.
   const proven = new Set(
     (
       await prisma.playerLinkOwnershipEvent.findMany({
-        where: { playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] }, ownerProven: true },
+        where: {
+          playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] },
+          ownerIdentityId: { not: null },
+          ...(ownershipMode === "verified" ? { ownerProven: true } : {}),
+        },
         select: { playerTag: true },
         distinct: ["playerTag"],
       })
@@ -75,14 +90,14 @@ export async function loadCompliantWarEvidence(input: {
   const warById = new Map(wars.map((war) => [String(war.warId), war]));
   const evaluationById = new Map(evaluations.map((evaluation) => [String(evaluation.warId), evaluation]));
 
-  // One member and sync at a time: a bad or unfinished war on any proven account withholds that sync,
+  // One member and sync at a time: a bad or unfinished war on any eligible account withholds that sync,
   // so extra accounts can add neither a second reward nor a way around a violation.
   const bySync = new Map<string, CompliantWarEvidence & { clean: boolean }>();
   for (const row of candidates) {
     const war = warById.get(row.warId);
     if (!war?.warEndTime || war.syncNumber === null || war.matchType !== "FWA") continue;
     if (normalizeClashTagWithHash(war.clanTag) !== normalizeClashTagWithHash(row.clanTag)) continue;
-    const owner = await resolveVerifiedOwner({ playerTag: row.playerTag, from: war.warStartTime, to: war.warEndTime });
+    const owner = await resolveVerifiedOwner({ playerTag: row.playerTag, from: war.warStartTime, to: war.warEndTime, ownershipMode });
     if (owner.status !== "KNOWN") continue;
     const evaluation = evaluationById.get(row.warId);
     const tag = normalizeClashTagWithHash(row.playerTag);
@@ -95,15 +110,17 @@ export async function loadCompliantWarEvidence(input: {
     const key = `${owner.identityId}|${war.syncNumber}`;
     const current = bySync.get(key);
     if (!current) {
-      bySync.set(key, { identityId: owner.identityId, syncNumber: war.syncNumber, at: war.warEndTime, clean });
+      bySync.set(key, { identityId: owner.identityId, syncNumber: war.syncNumber, at: war.warEndTime, activityStartAt: war.warStartTime, playerTags: [tag], clean });
     } else {
       current.clean &&= clean;
+      current.playerTags.push(tag);
       if (war.warEndTime < current.at) current.at = war.warEndTime;
+      if (war.warStartTime < current.activityStartAt) current.activityStartAt = war.warStartTime;
     }
   }
   return [...bySync.values()]
     .filter((value) => value.clean)
-    .map(({ identityId, syncNumber, at }) => ({ identityId, syncNumber, at }))
+    .map(({ identityId, syncNumber, at, activityStartAt, playerTags }) => ({ identityId, syncNumber, at, activityStartAt, playerTags }))
     .sort((a, b) => a.at.getTime() - b.at.getTime() || a.identityId.localeCompare(b.identityId));
 }
 

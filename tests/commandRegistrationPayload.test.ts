@@ -57,4 +57,13 @@ describe("slash command registration payload", () => {
       expect(String(option.description).length).toBeLessThanOrEqual(100);
     }
   });
+
+  it("registers the public /duskit portal, admin /dusk setup and standalone /transfer-hub", () => {
+    const names = new Set(Commands.map((command) => command.name));
+    expect(names.has("duskit")).toBe(true);
+    expect(names.has("transfer-hub")).toBe(true);
+    expect(names.has("dusk")).toBe(true);
+    const dusk = Commands.find((command) => command.name === "dusk")!;
+    expect(dusk.options?.some((option) => option.name === "setup")).toBe(true);
+  });
 });

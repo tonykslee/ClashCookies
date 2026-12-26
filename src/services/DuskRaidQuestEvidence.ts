@@ -4,6 +4,7 @@ import { duskEarningWeekStart } from "./DuskEarningPolicy";
 import type { DuskQuestEvidence } from "./DuskQuestService";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { authorizedRaidGuilds } from "./RaidClanAuthorization";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 const MAX_RAID_ROWS = 20_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -17,6 +18,8 @@ export type RaidQuestEvidence = {
   weekStart: Date;
   capitalGold: Array<DuskQuestEvidence["capitalGold"][number]>;
   soloDistricts: Array<DuskQuestEvidence["soloDistricts"][number]>;
+  playerTags: string[];
+  activityStartAt: Date;
 };
 
 type MemberWeekend = {
@@ -77,34 +80,39 @@ function bareTag(tag: string): string {
   return normalizeClashTagWithHash(tag).slice(1);
 }
 
-/** Verified owner of the account for the whole weekend, or null. */
-async function weekendOwner(row: MemberWeekend): Promise<string | null> {
+/** Eligible owner of the account for the whole weekend under this guild's account policy, or null. */
+async function weekendOwner(row: MemberWeekend, ownershipMode: "verified" | "linked"): Promise<string | null> {
   if (!row.raidSeasonEndTime) return null;
   const owner = await resolveVerifiedOwner({
     playerTag: normalizeClashTagWithHash(row.playerTag),
     from: row.raidSeasonStartTime,
     to: row.raidSeasonEndTime,
+    ownershipMode,
   });
   return owner.status === "KNOWN" ? owner.identityId : null;
 }
 
 /** Only accounts that were ever token-proven can resolve to an owner, so others are not looked up. */
-async function provenOnly(rows: MemberWeekend[]): Promise<MemberWeekend[]> {
+async function eligibleLinkedRows(rows: MemberWeekend[], ownershipMode: "verified" | "linked"): Promise<MemberWeekend[]> {
   if (rows.length === 0) return [];
+  const active = new Set((await prisma.playerLink.findMany({
+    where: { playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] }, verificationStatus: { not: "REVOKED" }, discordUserId: { not: null } },
+    select: { playerTag: true },
+  })).map((link) => link.playerTag));
   const proven = new Set(
     (
       await prisma.playerLinkOwnershipEvent.findMany({
-        where: { playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] }, ownerProven: true },
+        where: { playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] }, ...(ownershipMode === "verified" ? { ownerProven: true } : {}) },
         select: { playerTag: true },
         distinct: ["playerTag"],
       })
     ).map((event) => event.playerTag),
   );
-  return rows.filter((row) => proven.has(normalizeClashTagWithHash(row.playerTag)));
+  return rows.filter((row) => active.has(normalizeClashTagWithHash(row.playerTag)) && proven.has(normalizeClashTagWithHash(row.playerTag)));
 }
 
 /**
- * Purpose: members who raided, with verified ownership, in a settled weekend before `weekStart`. It reads
+ * Purpose: members who raided, with ownership allowed by guild policy, in a settled weekend before `weekStart`. It reads
  * only weekends that can no longer change, so the answer does not depend on when in the week it is asked.
  */
 export async function loadRaidEligibleIdentities(input: {
@@ -114,21 +122,22 @@ export async function loadRaidEligibleIdentities(input: {
   playerTags: readonly string[];
   env?: NodeJS.ProcessEnv;
 }): Promise<Set<string>> {
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return new Set();
+  const ownershipMode = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked";
   const wanted = new Set(input.identityIds);
   const eligible = new Set<string>();
-  const rows = await provenOnly(
-    await loadFinalMemberWeekends({
+  const rows = await eligibleLinkedRows(await loadFinalMemberWeekends({
       guildId: input.guildId,
       from: new Date(input.weekStart.getTime() - HISTORY_FROM_MS),
       to: new Date(input.weekStart.getTime() - HISTORY_TO_MS),
       playerTags: input.playerTags,
       env: input.env,
-    }),
-  );
+    }), ownershipMode);
   for (const row of rows) {
     if (eligible.size === wanted.size) break;
     if (!((row.attacksUsed ?? 0) > 0)) continue;
-    const identityId = await weekendOwner(row);
+    const identityId = await weekendOwner(row, ownershipMode);
     if (identityId && wanted.has(identityId)) eligible.add(identityId);
   }
   return eligible;
@@ -144,8 +153,12 @@ export async function loadRaidQuestEvidence(input: {
   to: Date;
   playerTags?: readonly string[];
   env?: NodeJS.ProcessEnv;
+  enrolledAtByIdentity?: ReadonlyMap<string, Date>;
 }): Promise<RaidQuestEvidence[]> {
-  const rows = await provenOnly(await loadFinalMemberWeekends(input));
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return [];
+  const ownershipMode = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked";
+  const rows = await eligibleLinkedRows(await loadFinalMemberWeekends(input), ownershipMode);
   if (rows.length === 0) return [];
 
   const hits = await prisma.raidDistrictHitHistory.findMany({
@@ -176,13 +189,17 @@ export async function loadRaidQuestEvidence(input: {
 
   const byMemberWeek = new Map<string, RaidQuestEvidence>();
   for (const row of rows) {
-    const identityId = await weekendOwner(row);
+    const identityId = await weekendOwner(row, ownershipMode);
     if (!identityId) continue;
+    const enrolledAt = input.enrolledAtByIdentity?.get(identityId);
+    if (enrolledAt && row.raidSeasonStartTime < enrolledAt) continue;
     const at = row.raidSeasonStartTime;
     const weekStart = duskEarningWeekStart(at);
     const key = `${identityId}|${weekStart.toISOString()}`;
-    const evidence = byMemberWeek.get(key) ?? { identityId, weekStart, capitalGold: [], soloDistricts: [] };
+    const evidence = byMemberWeek.get(key) ?? { identityId, weekStart, capitalGold: [], soloDistricts: [], playerTags: [], activityStartAt: at };
     byMemberWeek.set(key, evidence);
+    evidence.playerTags.push(normalizeClashTagWithHash(row.playerTag));
+    if (at < evidence.activityStartAt) evidence.activityStartAt = at;
     if (row.capitalResourcesLooted !== null) evidence.capitalGold.push({ at, looted: row.capitalResourcesLooted });
     for (const group of solos) {
       const [hit] = group;

@@ -28,7 +28,7 @@ vi.mock("../src/services/CompoOperationalReferenceService", () => ({
   },
 }));
 
-import { Dusk } from "../src/commands/Dusk";
+import { Dusk, Duskit } from "../src/commands/Dusk";
 import { prisma } from "../src/prisma";
 import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import { runDuskEarnings } from "../src/services/DuskEarningService";
@@ -71,6 +71,7 @@ const TABLES = [
   "DuskLedgerEntry",
   "DuskWallet",
   "DuskIdentityBinding",
+  "DuskGuildEnrollment",
   "DuskIdentityErasure",
   "DuskIdentity",
   "DuskRewardPolicyVersion",
@@ -212,12 +213,13 @@ async function capture(onDay: number, swapped: boolean, guildId = GUILD) {
 const directMessages = vi.fn();
 let interactions = 0;
 
-/** One `/dusk` run by a member, and a way to use the controls of its private reply. */
-async function openDusk(userId: string, guildId = GUILD) {
+/** One `/duskit` run by a member, and a way to use the controls of its private reply. */
+async function openDusk(userId: string, guildId = GUILD, commandName = "duskit") {
   const id = `pilot-${(interactions += 1)}`;
   const collector = { on: vi.fn() };
   const interaction = {
     id,
+    commandName,
     guildId,
     user: { id: userId },
     reply: vi.fn(),
@@ -225,7 +227,7 @@ async function openDusk(userId: string, guildId = GUILD) {
     editReply: vi.fn().mockResolvedValue(undefined),
     fetchReply: vi.fn().mockResolvedValue({ createMessageComponentCollector: () => collector }),
   };
-  await Dusk.run({} as never, interaction as never, {} as never);
+  await (commandName === "duskit" ? Duskit : Dusk).run({} as never, interaction as never, {} as never);
   const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1] as (c: unknown) => Promise<void>;
   const first = interaction.editReply.mock.calls[0]![0];
   async function use(action: string, values?: string[]) {
@@ -303,7 +305,7 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
     for (const flag of FLAGS) vi.stubEnv(flag, "");
     await compliantWar(1, 1, MINE, CLAN_A);
 
-    const wallet = await openDusk(ME);
+    const wallet = await openDusk(ME, GUILD, "dusk");
     expect(actions(wallet.first)).toEqual(["history"]);
     expect(field(wallet.first, "Available balance")).toBe("0 Duskits");
     expect(field(wallet.first, "Weekly quest")).toBeUndefined();
@@ -327,13 +329,16 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
   });
 
   it("takes a member from an empty wallet through earning, a swap and the retention bonus", async () => {
+    setDay(0);
+    const early = await openDusk(ME);
+    await openDusk(THEM);
+    expect(field(early.first, "Lifetime earned")).toBe("0 Duskits");
+    expect(field(early.first, "Weekly quest")).toContain("**0/3** · +8 Duskits");
     for (const [sync, endDay] of [[1, 1], [2, 2], [3, 3]]) await compliantWar(sync!, endDay!, MINE, CLAN_A);
     await compliantWar(1, 1, THEIRS, CLAN_B);
+    setDay(5);
 
-    // Earning, the weekly quest and replays. Opened before the run, refreshed after it.
-    const early = await openDusk(ME);
-    expect(field(early.first, "Lifetime earned")).toBe("0 Duskits");
-    expect(field(early.first, "Weekly quest")).toContain("**3/3** · +8 Duskits");
+    // Earning, the weekly quest and replays. Enrolled before these activities, then refreshed after settlement.
     expect((await earn()).counts.CREDITED).toBe(5);
     expect((await earn()).counts.CREDITED).toBe(0);
     expect(await balances()).toEqual([20, 4]);
@@ -415,10 +420,13 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
   });
 
   it("keeps another server's wallet, quest and transfers separate and off", async () => {
+    setDay(0);
+    await openDusk(ME);
     await compliantWar(1, 1, MINE, CLAN_A);
+    setDay(5);
     await earn();
 
-    const elsewhere = await openDusk(ME, OTHER_GUILD);
+    const elsewhere = await openDusk(ME, OTHER_GUILD, "dusk");
     expect(field(elsewhere.first, "Available balance")).toBe("0 Duskits");
     expect(field(elsewhere.first, "Lifetime earned")).toBe("0 Duskits");
     expect(field(elsewhere.first, "Weekly quest")).toBeUndefined();

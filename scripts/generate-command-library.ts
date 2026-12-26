@@ -7,9 +7,9 @@ import { buildCommandsResponse } from "../src/services/api/commandsResource";
 const outputPath = resolve(__dirname, "../ops/commands/catalog.json");
 const PUBLIC_ROOTS = new Set([
   "accounts", "announce", "autorole", "base-contest", "cc", "clan", "clan-health", "compo",
-  "cwl", "defer", "dusk", "emoji", "fillers", "find-clan", "fwa", "help", "inactive",
+  "cwl", "defer", "dusk", "duskit", "emoji", "fillers", "find-clan", "fwa", "help", "inactive",
   "lastseen", "layout", "link", "notify", "potion", "raids", "recruitment", "remaining", "remindme",
-  "repwork", "roster", "say", "sync", "ticket", "todo", "unlinked", "war", "warplan", "weight-lab-link",
+  "repwork", "roster", "say", "sync", "ticket", "todo", "transfer-hub", "unlinked", "war", "warplan", "weight-lab-link",
 ]);
 const HIDDEN_ROOTS = new Set([
   "ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list",
@@ -20,6 +20,8 @@ const SENSITIVE_EXAMPLE = /(?:discord(?:app)?\.com\/api\/webhooks\/\d+\/|mfa\.[A
 const CAPABILITY_NOTES: Record<string, string> = {
   "base-contest": "Pilot only · enabled only for explicitly configured test servers; Administrator access does not bypass this gate.",
   dusk: "Feature gated · wallet view is private; earning, market purchases, and clan transfers depend on separate runtime gates and server setup.",
+  duskit: "Member economy portal · enrolls on deliberate use in an enabled guild; earning and purchases keep their own gates.",
+  "transfer-hub": "Voluntary member workflow · requires economy enrollment and the separate Transfer Hub activation gate.",
   fwa: "FWA workflow · requires applicable tracked-clan configuration and FWA Leader or Administrator access by default.",
   ticket: "Pilot only · native ticket opening requires operator enablement; setup commands remain available while opening is off.",
   autorole: "Server configuration · requires Administrator or FWA Leader access and the bot's Discord role permissions.",

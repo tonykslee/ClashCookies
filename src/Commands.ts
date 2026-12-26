@@ -43,7 +43,7 @@ import { Cwl } from "./commands/Cwl";
 import { CopyChannel } from "./commands/CopyChannel";
 import { Autorole } from "./commands/Autorole";
 import { Raids } from "./commands/Raids";
-import { Dusk } from "./commands/Dusk";
+import { Dusk, Duskit, TransferHub } from "./commands/Dusk";
 import { DuskAdmin } from "./commands/DuskAdmin";
 import { Ticket } from "./commands/Ticket";
 import { Example } from "./commands/Example";
@@ -97,6 +97,8 @@ export const Commands = [
   CopyChannel,
   Raids,
   Dusk,
+  Duskit,
+  TransferHub,
   DuskAdmin,
   TransferControl,
   Ticket,

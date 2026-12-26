@@ -41,6 +41,7 @@ import { TransferHubService } from "../src/services/TransferHubService";
 import { listTransferControls, setTransferControl } from "../src/services/TransferControls";
 import { TransferSwapService } from "../src/services/TransferSwapService";
 import { listSwapPausedPlayerTags } from "../src/services/TransferSwapState";
+import { enableDuskGuildEconomyDatabaseAuthority, updateDuskGuildEconomySettings } from "../src/services/DuskGuildEconomySettings";
 
 const databaseUrl = process.env.TRANSFER_SWAP_PG_TEST_URL;
 const BASE = "transfer_swap_test" as const;
@@ -71,6 +72,7 @@ const TABLES = [
   "DuskLedgerEntry",
   "DuskWallet",
   "DuskIdentityBinding",
+  "DuskGuildEnrollment",
   "DuskIdentityErasure",
   "DuskIdentity",
   "DuskRewardPolicyVersion",
@@ -79,8 +81,8 @@ const TABLES = [
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
-const GUILD = "swap-guild-a";
-const OTHER_GUILD = "swap-guild-b";
+const GUILD = "720000000000000001";
+const OTHER_GUILD = "720000000000000002";
 const ME = "111111111111111111";
 const THEM = "222222222222222222";
 const STRANGER = "333333333333333333";
@@ -268,6 +270,10 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     );
     await own(MINE, ME);
     await own(THEIRS, THEM);
+    const bindings = await admin.duskIdentityBinding.findMany({ where: { discordUserId: { in: [ME, THEM] } } });
+    await admin.duskGuildEnrollment.createMany({
+      data: bindings.map((binding) => ({ guildId: GUILD, identityId: binding.identityId })),
+    });
     await admin.transferPreference.createMany({
       data: [
         { guildId: GUILD, playerTag: MINE, discordUserId: ME },
@@ -316,6 +322,34 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     expect([await activeHome(MINE), await activeHome(THEIRS)]).toEqual([CLAN_B, CLAN_A]);
     expect(await admin.clanHomeMembershipPeriod.count({ where: { endReason: "TRANSFERRED" } })).toBe(2);
     expect(await paused()).toEqual(new Set());
+  });
+
+  it("accepts ordinary linked accounts and preserves that accepted ownership mode when policy changes", async () => {
+    await admin.playerLink.updateMany({
+      where: { playerTag: { in: [MINE, THEIRS] } },
+      data: { verificationStatus: "UNVERIFIED", verificationMethod: null, verifiedByDiscordUserId: null, verifiedAt: null },
+    });
+    await admin.playerLinkOwnershipEvent.updateMany({
+      where: { playerTag: { in: [MINE, THEIRS] } },
+      data: { ownerProven: false },
+    });
+    const id = await acceptedSwap();
+    expect((await admin.transferSwap.findUniqueOrThrow({ where: { id } })).requireVerifiedOwnership).toBe(false);
+
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: ME, reason: "strict policy after accepted obligation", expectedImportedGuilds: [] });
+    await updateDuskGuildEconomySettings({
+      guildId: GUILD,
+      expectedRevision: 0,
+      actor: ME,
+      reason: "strict policy applies to new account admissions",
+      patch: { accountEligibility: { requireVerifiedAccounts: true } },
+    });
+    await capture(at(24), SWAPPED);
+    await reconcileAt(25);
+
+    expect(await swapStatus(id)).toBe("VERIFIED");
+    expect(await balance(ME)).toBe(20);
+    expect(await balance(THEM)).toBe(20);
   });
 
   it("logs each swap outcome without naming members or accounts", async () => {
@@ -499,6 +533,8 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
   it("lets only one of several concurrent acceptances claim the clans", async () => {
     const otherMine = transferTag("P", SWAP_INDEX_A - 1);
     await own(otherMine, STRANGER);
+    const strangerBinding = await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId: STRANGER } });
+    await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId: strangerBinding.identityId } });
     await admin.transferPreference.create({ data: { guildId: GUILD, playerTag: otherMine, discordUserId: STRANGER } });
     await admin.syncClanMemberSnapshot.createMany({ data: [], skipDuplicates: true });
     const first = await propose();
@@ -731,9 +767,10 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     });
 
     it("reports why no pair qualifies", async () => {
-      await admin.playerLink.update({ where: { playerTag: THEIRS }, data: { verificationStatus: "UNVERIFIED" } });
+      await admin.playerLink.update({ where: { playerTag: THEIRS }, data: { verificationStatus: "REVOKED" } });
 
-      expect(await survey()).toMatchObject({ pairs: [], excluded: { ownership_unverified: 1 } });
+      // A revoked default-mode link is unavailable; token proof is only named when strict policy requires it.
+      expect(await survey()).toMatchObject({ pairs: [], excluded: { account_link_unavailable: 1 } });
     });
   });
 

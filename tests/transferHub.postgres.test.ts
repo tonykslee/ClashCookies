@@ -50,7 +50,14 @@ describe.skipIf(!databaseUrl)("transfer opt-in against real PostgreSQL", () => {
   beforeEach(async () => {
     vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", `${GUILD}=#2QQQ,#2LLL`);
     await prisma.transferPreference.deleteMany({ where: { guildId: GUILD } });
+    await prisma.duskGuildEnrollment.deleteMany({ where: { guildId: GUILD } });
     await prisma.playerLink.deleteMany({ where: { playerTag: TAG } });
+    let owner = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: OLD_OWNER } });
+    if (!owner) {
+      const identity = await prisma.duskIdentity.create({ data: {} });
+      owner = await prisma.duskIdentityBinding.create({ data: { discordUserId: OLD_OWNER, identityId: identity.id } });
+    }
+    await prisma.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId: owner.identityId } });
     await prisma.playerLink.create({ data: { playerTag: TAG, discordUserId: OLD_OWNER } });
   });
 
