@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import threading
+import tempfile
 import unittest
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
@@ -59,6 +60,11 @@ class PreviewContractTest(unittest.TestCase):
         status, body, headers = self.request("GET", "/import.mjs")
         self.assertEqual(status, 200)
         self.assertIn(b"parseVillageExport", body)
+        status, body, headers = self.request("GET", "/local-assets/private-art.mjs")
+        self.assertEqual(status, 200)
+        self.assertIn(b"loadPrivatePreviewManifest", body)
+        self.assertEqual(self.request("GET", "/local-assets/manifest.json")[0], 404)
+        self.assertEqual(self.request("GET", "/local-assets/file/" + "a" * 64)[0], 404)
         status, body, headers = self.request("GET", "/import-core.mjs")
         self.assertEqual(status, 200)
         self.assertIn(b"parseVillageExport", body)
@@ -107,6 +113,66 @@ class PreviewContractTest(unittest.TestCase):
         response.read()
         connection.close()
         self.assertEqual(response.status, 405)
+
+    def test_private_asset_preview_exposes_only_exact_opaque_local_routes(self):
+        """The opt-in preview hides source URLs and disk paths and rejects guessed assets."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            asset = root / "Cannon" / "level-1.avif"
+            asset.parent.mkdir()
+            image = bytes([0, 0, 0, 16, 102, 116, 121, 112, 97, 118, 105, 115]) + b"fixture"
+            asset.write_bytes(image)
+            digest = hashlib.sha256(image).hexdigest()
+            manifest_path = root / "private-manifest.json"
+            manifest_path.write_text(json.dumps({
+                "schema": "weight-lab-private-assets/v1",
+                "assetRoot": str(root),
+                "records": [{
+                    "key": "cannon",
+                    "level": 1,
+                    "animation": {
+                        "relativePath": "Cannon/level-1.avif",
+                        "sourceUrl": "https://assets.invalid/private/source",
+                        "sha256": digest,
+                        "bytes": len(image),
+                        "mediaType": "image/avif",
+                    },
+                    "still": None,
+                }],
+            }), encoding="utf-8")
+            private_server = ThreadingHTTPServer(("127.0.0.1", 0), preview.create_handler(manifest_path))
+            thread = threading.Thread(target=private_server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                status, body, headers = self.request_to(private_server.server_address[1], "GET", "/local-assets/manifest.json")
+                payload = json.loads(body)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["schema"], "weight-lab-private-preview/v1")
+                self.assertEqual(payload["assets"][0]["key"], "cannon")
+                self.assertEqual(payload["assets"][0]["level"], 1)
+                self.assertEqual(payload["assets"][0]["animation"]["url"], "/local-assets/file/" + digest)
+                self.assertNotIn(str(root), body.decode())
+                self.assertNotIn("sourceUrl", body.decode())
+                self.assertNotIn("assets.invalid", body.decode())
+                status, body, headers = self.request_to(private_server.server_address[1], "GET", "/local-assets/file/" + digest)
+                self.assertEqual((status, body, headers["Content-Type"]), (200, image, "image/avif"))
+                self.assertEqual(self.request_to(private_server.server_address[1], "GET", "/local-assets/file/" + "0" * 64)[0], 404)
+                self.assertEqual(self.request_to(private_server.server_address[1], "GET", "/local-assets/file/%2e%2e%2fprivate-manifest.json")[0], 404)
+            finally:
+                private_server.shutdown()
+                private_server.server_close()
+                thread.join()
+
+    def request_to(self, port, method, path):
+        connection = HTTPConnection("127.0.0.1", port)
+        connection.request(method, path)
+        response = connection.getresponse()
+        payload = response.read()
+        headers = dict(response.getheaders())
+        connection.close()
+        return response.status, payload, headers
 
 
 if __name__ == "__main__":

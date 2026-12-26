@@ -3,6 +3,7 @@ import { coveredStaticWeight, planFastestToGoal, planLookahead, recommendUpgrade
 import { resolveMeasuredWeight, verifiedStorageMultipliers } from './measurement.mjs';
 import { itemsById } from './weight-data.mjs';
 import { artworkFor } from './asset-map.mjs';
+import { loadPrivatePreviewManifest, selectPrivateArtSource } from './local-assets/private-art.mjs';
 
 /** Look up one element in the static page. */
 const $ = (selector) => document.querySelector(selector);
@@ -17,6 +18,30 @@ let imported = null;
 let selectedMode = 'weight';
 let measurementInputMode = 'auto';
 let scheduleCache = null;
+let privateLevelAssets = new Map();
+const privateArtFrames = new Map();
+const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+const privateArtObserver = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    const state = privateArtFrames.get(entry.target);
+    if (!state) continue;
+    state.visible = entry.isIntersecting;
+    applyPrivateArt(state);
+  }
+}, { rootMargin: '48px' }) : null;
+
+motionPreference?.addEventListener?.('change', () => {
+  for (const state of privateArtFrames.values()) applyPrivateArt(state);
+});
+document.addEventListener('visibilitychange', () => {
+  for (const state of privateArtFrames.values()) applyPrivateArt(state);
+});
+
+void loadPrivatePreviewManifest(new URL(window.location.href)).then((assets) => {
+  if (!assets.size) return;
+  privateLevelAssets = assets;
+  if (imported) renderInventory();
+});
 
 /** Format an integer for compact dashboard labels. */
 function numberText(value) { return new Intl.NumberFormat('en-US').format(value); }
@@ -91,6 +116,8 @@ function categoryLabel(category) {
 }
 /** Render visible category sections with static totals and exact zero/unknown distinction. */
 function renderInventory() {
+  for (const frame of privateArtFrames.keys()) privateArtObserver?.unobserve(frame);
+  privateArtFrames.clear();
   inventoryList.replaceChildren();
   weightedList.replaceChildren();
   if (!imported) {
@@ -167,9 +194,41 @@ function inventoryRow(name, details, category = 'defense', key = null, level = n
   row.append(icon, label, value);
   return row;
 }
-/** Use only an exact local Fan Kit item and level; otherwise show neutral initials. */
+/** Use exact verified or private preview art for this item-level; otherwise show neutral initials. */
 function artworkNode(key, level, name) {
   const art = artworkFor(key, level);
+  const local = privateLevelAssets.get(String(key) + ':' + level);
+  if (local) {
+    const frame = document.createElement('span');
+    frame.className = 'level-art-frame';
+    frame.setAttribute('aria-hidden', 'true');
+    const fallback = document.createElement('span');
+    fallback.className = 'defense-mark level-art-placeholder';
+    fallback.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
+    const image = document.createElement('img');
+    image.className = 'level-art';
+    image.alt = '';
+    image.decoding = 'async';
+    if (art) image.src = art.path;
+    else image.hidden = true;
+    image.addEventListener('load', () => { fallback.hidden = true; });
+    image.addEventListener('error', () => {
+      fallback.hidden = false;
+      const state = privateArtFrames.get(frame);
+      if (state && image.getAttribute('src') === state.local.animationUrl) {
+        state.animationFailed = true;
+        applyPrivateArt(state);
+      } else if (state && image.getAttribute('src') === state.local.stillUrl) {
+        image.removeAttribute('src');
+        image.hidden = true;
+      }
+    });
+    frame.append(fallback, image);
+    const state = { frame, image, fallback, local, fallbackUrl: art?.path ?? null, visible: false, animationFailed: false };
+    privateArtFrames.set(frame, state);
+    if (privateArtObserver) privateArtObserver.observe(frame);
+    return frame;
+  }
   if (art) {
     const image = document.createElement('img');
     image.className = 'level-art';
@@ -184,6 +243,29 @@ function artworkNode(key, level, name) {
   icon.setAttribute('aria-hidden', 'true');
   icon.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
   return icon;
+}
+
+/** Select one still/animation source for an exact local level and release offscreen motion. */
+function applyPrivateArt(state) {
+  const reduced = motionPreference?.matches === true;
+  const source = selectPrivateArtSource({
+    local: state.local,
+    visible: state.visible && !document.hidden,
+    reducedMotion: reduced,
+    animationFailed: state.animationFailed,
+    fallbackUrl: state.fallbackUrl,
+  });
+  if (source) {
+    state.image.hidden = false;
+    if (state.image.getAttribute('src') !== source) {
+      state.fallback.hidden = true;
+      state.image.src = source;
+    }
+  } else {
+    state.image.removeAttribute('src');
+    state.image.hidden = true;
+    state.fallback.hidden = false;
+  }
 }
 /** Render every active home build, including non-defense builder occupancy. */
 function renderActiveBuilds() {

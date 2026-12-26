@@ -32,6 +32,20 @@ The exact output is the net change in covered static defense, trap, and wall `St
 
 ## Local preview and verification
 
+### Private moving-art preview
+
+The optional animation adapter runs only on the loopback preview and only when opened with the private-assets=1 query parameter. It is off by default. The public static Caddy allowlists serve the adapter module, but do not serve a private manifest or private image routes. The normal page keeps its exact verified Fan Kit art and initials fallback.
+
+Build a private manifest from an owner-supplied folder and write it outside the repository. The manifest contains absolute local root information, original filenames, source URLs, and SHA-256 values, so keep it private:
+
+    node ops/weights/local-assets/manifest.mjs --root "<private source folder>" --out "<private staging folder>\manifest.private.json"
+    $env:WEIGHT_LAB_PRIVATE_ASSET_MANIFEST = "<private staging folder>\manifest.private.json"
+    python ops/weights/preview.py
+
+Open http://127.0.0.1:8766/?private-assets=1 and paste a local sample export. The loopback preview returns a scrubbed exact item/level map with opaque hash URLs and serves only those staged files. Images load only for visible inventory cards; AVIF and animated WebP playback pauses when cards leave view and when reduced motion is enabled. A same-level still is used in reduced-motion mode when present; otherwise the current verified image or initials remain as fallback. The private preview server loads image bytes only when a mapped route is requested. Stop it with Ctrl-C and clear the environment variable with Remove-Item Env:WEIGHT_LAB_PRIVATE_ASSET_MANIFEST.
+
+The manifest builder does not copy or convert source media. Its deterministic manifest keeps only modeled exact levels, prefers idle AVIF or animated WebP sequences, then supported static source files, and preserves source URLs and hashes only in the private output. Do not add that output or source images to the repository or a release.
+
 From the repository root:
 
 ```sh
@@ -46,10 +60,10 @@ Reviewed synthetic desktop and mobile captures are in [`previews/`](previews/). 
 
 The recognized schema follows the documented in-game route Settings → More Settings → Export village data in JSON format → Copy. The native JSON has root sections for `buildings`, `traps`, `units`, `siege_machines`, `heroes`, `spells`, `pets`, and `equipment`; selected home-village IDs and levels are grouped locally. Rows use numeric `data` and `lvl`, optional numeric `cnt` (default one), and `timer` (default idle). The export timestamp anchors timers in seconds. The pinned [Rush Helper native parser](https://github.com/mateobaricevic/coc-rush-helper/blob/b4fc8a956ce5c2b3c264e7111c91aac1d27eb30/dist/engine.js) stores the native timer as seconds, treats positive values as active, and plans the next level; its `formatDuration(seconds)` converts those values directly. At zero the dashboard requests a new export. Level zero is accepted only with a positive construction timer. Unsupported levels remain unknown. No player tag or unrelated field enters recommendation state, and nothing is submitted.
 
-Run the fast model, parser, and preview HTTP contract tests locally:
+Run the fast model, parser, local asset adapter, and preview HTTP contract tests locally:
 
 ```sh
-node --test ops/weights/weight-data.test.mjs ops/weights/model.test.mjs ops/weights/import.test.mjs ops/weights/measurement.test.mjs ops/weights/recommend.test.mjs ops/weights/browser.test.mjs && python3 -m unittest ops/weights/test_preview.py
+node --test ops/weights/weight-data.test.mjs ops/weights/model.test.mjs ops/weights/import.test.mjs ops/weights/measurement.test.mjs ops/weights/recommend.test.mjs ops/weights/local-assets/manifest.test.mjs ops/weights/local-assets/private-art.test.mjs && python3 -m unittest ops/weights/test_preview.py
 ```
 
 Run the reusable real-browser check when Playwright and Chromium are available. `NODE_PATH` must point to a Node module directory containing Playwright; set `CHROMIUM_PATH` if Chromium is not at `/usr/bin/chromium`:
