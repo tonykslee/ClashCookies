@@ -1692,7 +1692,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
 
             missing_receipt_id = "integration-migration-missing-receipt"
             missing_receipt_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, missing_receipt_id, migration_plan)
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, missing_receipt_id, f"{missing_receipt_id}-forward", missing_receipt_proof, receipt_path, receipt_bytes=None, expected="protected backup receipt is unavailable")
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, missing_receipt_id, f"{missing_receipt_id}-forward", missing_receipt_proof, receipt_path, receipt_bytes=None, expected="protected backup receipt cannot be opened")
 
             stale_proof, stale_path = self._automatic_migration_receipt_fixture(fixture, "integration-migration-stale", migration_plan, age=timedelta(days=2))
             self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-stale", "integration-migration-stale-forward", stale_proof, stale_path, receipt_bytes=stale_path.read_bytes(), expected="stale or from the future")
