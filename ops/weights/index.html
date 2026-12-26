@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="/dusk.css">
 <link rel="stylesheet" href="/lab.css">
 </head>
-<body class="is-empty">
+<body class="is-empty art-pending">
 <a class="skip" href="#answer">Skip to recommendations</a>
 <main>
 <div class="sky-wrap">
@@ -24,6 +24,7 @@
         <label for="village-json" id="village-label">Village export</label>
         <div id="village-summary" class="summary" hidden><strong id="town-hall-label"></strong><button type="button" id="replace">Replace</button></div>
         <textarea id="village-json" rows="3" spellcheck="false" autocomplete="off" placeholder="Paste the JSON from the game" aria-describedby="import-message"></textarea>
+        <button type="button" class="button" id="paste" hidden>Paste from clipboard</button>
         <p id="import-message" role="status" aria-live="polite">Read on this device. Nothing is sent or saved.</p>
         <details><summary>Where do I find it?</summary><p>In Clash of Clans, open Settings, then More Settings. Choose Export village data in JSON format, copy it, and paste it here.</p></details>
       </div>
