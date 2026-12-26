@@ -1,4 +1,4 @@
-> **Current release path:** An owner-approved `dev` → `main` merge authorizes an ordinary code-only release when `AUTO_DEPLOY_ENABLED=true`; GitHub Actions runs the automatic deployment workflow and its fail-closed readiness gates. Database migrations require the owner-operated manual release path. The separate owner-dispatched `Deploy Production` workflow remains available for approved recovery and exceptional releases. A successful candidate build alone does not deploy. Keep the exact run, receiver-owned request and production health evidence with the release record.
+> **Release contract:** An owner-approved `dev` → `main` merge authorizes ordinary reviewed code and additive migration releases when `AUTO_DEPLOY_ENABLED=true`. Automatic migration activation requires the exact verified artifact, independently observed migration binding, and a fresh protected backup receipt bound to the same database identity. Destructive or data-rewriting migration evidence, unsafe recovery, or changed trust/custody still requires an exceptional owner decision. This PR does not enable the workflow or change production receiver state.
 
 # Deployment and Install Links
 
@@ -16,25 +16,9 @@ Production and staging *when provisioned* use droplet-hosted containers with hea
 
 `Automatic Production Deployment` (`.github/workflows/auto-deploy-prod.yml`)
 runs on a push to `main`, only when the repository variable
-`AUTO_DEPLOY_ENABLED` is exactly `true`. It is configured `true` in the current
-GitHub repository. When enabled, the owner-approved `dev` → `main` merge is the authorization for that
-ordinary code-only release, including the standing waiver of the decommissioned
-staging gate. It runs `deploy_prod.py --automatic`, which is the Windows
-launcher with the confirmation replaced by gates that fail closed. Code-only
-releases retain the existing timer/object freshness gate. If the verified
-candidate's migration inventory or schema differs from the running incumbent,
-the automatic launcher refuses before claiming the release slot or writing
-release history, changing allowlists, publishing expectations, delivering or
-preparing the candidate, starting a backup, or dispatching activation. Use the
-owner-operated manual release path for database migrations; the receiver's
-routine authorization key cannot activate them.
+`AUTO_DEPLOY_ENABLED` is exactly `true` for this workflow to run. The implementation contract in this PR leaves that variable unchanged; the owner reported it off for this task. When enabled, an approved `dev` → `main` merge authorizes ordinary reviewed code and additive migrations, including the standing waiver of the decommissioned staging gate. It runs `deploy_prod.py --automatic` on the Linux runner. Code-only releases retain the existing timer/object freshness gate. A migration release verifies the exact candidate and migration plan, binds the candidate to the receiver-observed database, starts the existing fixed backup service once, verifies a fresh protected receipt for that same database, and binds the receipt to the signed activation request. Missing, stale, duplicate, mismatched, or ambiguous evidence blocks activation. Destructive/data-rewriting migrations and unsafe or incomplete recovery stay exceptional and fail closed.
 
-A `dev` → `main` promotion pull request that carries such a change is labelled
-`manual-release-required` by the `Migration Release Flag` workflow, which
-compares it with the revision of the last successful `Deploy Production` run.
-The label is routing only: it does not show that a migration is safe to
-activate, and its absence does not show that an automatic release will succeed.
-The launcher's comparison with the running incumbent remains authoritative.
+The `Migration Release Flag` workflow marks migration-bearing promotions `migration-release-review` to draw attention to the migration inventory. Migration presence alone does not mean manual release is required. The label is informational: it does not authorize activation or establish safety. The launcher compares the exact artifact with the running incumbent and blocks unsupported or destructive evidence.
 
 - the run's `GITHUB_SHA` equals its checkout and current `main`; a superseded
   run refuses instead of releasing newer code;
@@ -59,9 +43,7 @@ The launcher's comparison with the running incumbent remains authoritative.
   remain unresolved; same-SHA complete retries remain eligible. Unresolved
   failures stay blocking in automatic releases with their missing evidence
   named;
-- the routine authorization key can activate code-only candidates only. The
-  owner-operated manual path retains its separate owner-authorized migration
-  confirmation and migration admission checks;
+- the routine authorization key can activate only the exact approved main candidate. Migration activation additionally requires the exact signed backup proof and receiver-observed migration/database binding; recovery, rollback custody and host transition remain out of scope;
 - `receiver.database_headroom_bytes` and `receiver.host_headroom_bytes` set, so
   preparation enforces disk headroom;
 - the installed wrapper's own host resource admission;
@@ -83,17 +65,14 @@ The owner-operated Windows launcher retains its existing SSH behavior. The
 main-only read-only hosted diagnostic uses the same Linux runner transport and
 remains guarded by `AUTO_DEPLOY_ENABLED == 'false'`.
 
-The receiver limits the routine key to forward delivery and forward activation
-for the exact approved main candidate when no database migration is required.
-It cannot authorize database migration, recovery, rollback custody, or host
-transition. A failed activation can still leave the bot down until manual
-recovery (#2270).
+The receiver limits the routine key to forward delivery and activation for the exact approved main candidate. For a migration, it requires signed exact inventory/schema digests and fresh backup receipt evidence matching the receiver-observed database identity. It cannot authorize recovery, rollback custody, or host transition. A failed activation can still leave the bot down until manual recovery (#2270).
 
 ### Receiver release marker
 
 The automatic code-only path performs the read-only backup timer/service
 inspection and exact-run B2 freshness check before claiming the receiver
-marker. After claiming it, the path re-reads the same receiver snapshot before
+marker. A migration path performs those ordinary gates and then records the
+fresh fixed-service receipt in the signed binding and receiver-owned request. After claiming it, the path re-reads the same receiver snapshot before
 the first receiver mutation. A migration release binds and prepares the exact
 candidate first, then starts only the fixed backup unit through the narrow
 sudoers command described in [`ops/backup/README.md`](../ops/backup/README.md).
@@ -159,18 +138,18 @@ scripts\deploy-prod.cmd --clear-in-flight <operation-id> --resolution-evidence <
    `routine_public_key_path`, `routine_key_id` and `routine_key_fingerprint`
    (SHA-256 of the DER public key). Set both headroom values in the
    receiver configuration.
-3. Create the `production-deploy` environment, restricted to the `main` branch,
+3. After separately reviewing this PR, install the receiver modules from its approved main promotion through the existing controlled receiver maintenance path. Verify receiver parity and rehearse the signed migration/backup binding on disposable infrastructure. This implementation does not change production receiver files, keys, config, or policy.
+4. Create the `production-deploy` environment, restricted to the `main` branch,
    with secrets `SSH_HOST`, `SSH_USER`, `SSH_PORT`, `SSH_PRIVATE_KEY`,
    `SSH_HOST_FINGERPRINT`, `SSH_KNOWN_HOSTS`, `DEPLOY_ROUTINE_PRIVATE_KEY`,
    `DEPLOY_ROUTINE_KEY_ID` and `DEPLOY_RECEIVER_CONFIG` (the `receiver` object
    of `deploy-main.json` as JSON). Then delete the repository-wide `SSH_*`
    secrets. The backup monitor's list-only B2 secrets stay repository-wide
    because its schedule runs from `dev`.
-4. Release this change once with the manual launcher.
 5. Confirm that `clashcookies-backup.service` on the production host backs up
    the production database and that a restore from it has been verified. The
    automatic gate checks freshness only.
-6. Set `AUTO_DEPLOY_ENABLED=true`. Unsetting it stops later automatic releases.
+6. Only after receiver parity, backup recovery, and disposable migration rehearsal are verified, separately enable `AUTO_DEPLOY_ENABLED=true`. This PR leaves the value unchanged/off.
 
 ## Owner-operated Windows entry point (#2235)
 
@@ -282,11 +261,7 @@ named operation, then
 to record the completed reconciliation; a later release needs a new promoted
 SHA. The same applies to any other unresolved receiver mutation.
 
-Removing the backup question for ordinary releases is future work that depends
-on #2151; migrations will keep one confirmation. The staging gate or waiver is
-currently part of that question, so a zero-prompt release also needs an explicit
-standing staging decision from the owner. [Automatic deployment](#automatic-production-deployment-2373)
-is that decision for ordinary releases when the owner enables it.
+The approved main merge is the ordinary release authorization, including reviewed migrations and the standing staging waiver. Exact CI, artifact, lineage, receiver, backup, concurrency, health, and recovery gates remain mandatory. No second migration confirmation is shown in the automatic path.
 
 ### Waiting, preflight, and refusals
 

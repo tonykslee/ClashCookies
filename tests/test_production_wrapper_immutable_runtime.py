@@ -180,7 +180,7 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
         candidate = [{"name": wrapper.migrations.HISTORICAL_RAID, "path": "prisma/migrations/raid/migration.sql", "sha256": wrapper.migrations.RAID_CANDIDATE_CHECKSUM}]
         incumbent = [{"name": wrapper.migrations.HISTORICAL_RAID, "path": "prisma/migrations/raid/migration.sql", "sha256": wrapper.migrations.RAID_INCUMBENT_CHECKSUM}]
         catalog = {"contract": wrapper.migrations.RAID_CATALOG_COMPATIBILITY, "version": 1, "migration_name": wrapper.migrations.HISTORICAL_RAID, "table": wrapper.migrations.RAID_TABLE, "table_exists": True, "columns": wrapper.migrations.RAID_TABLE_COLUMNS, "indexes": wrapper.migrations.RAID_INDEX_LAYOUTS["candidate"]}
-        observed = SimpleNamespace(identity_sha256="e" * 64, applied=({"name": wrapper.migrations.HISTORICAL_RAID, "checksum": wrapper.migrations.RAID_CANDIDATE_CHECKSUM},), compatibility={"raid_catalog": catalog}, unfinished_history=False)
+        observed = SimpleNamespace(identity_sha256="e" * 64, server={"database": "fixture", "schema": "public", "server_address": "127.0.0.1", "server_port": 5432, "server_version": "PostgreSQL 18 fixture"}, applied=({"name": wrapper.migrations.HISTORICAL_RAID, "checksum": wrapper.migrations.RAID_CANDIDATE_CHECKSUM},), compatibility={"raid_catalog": catalog}, unfinished_history=False)
         transaction = SimpleNamespace(
             verify_prepared_candidate=lambda _identity, _metadata: SimpleNamespace(preparation_path=Path("C:/prepared/candidate/preparation.json")),
             store=SimpleNamespace(load=lambda: {"active_release": None}, legacy_baseline_status=lambda: {"status": "preserved-verified", "runtime_path": "C:/legacy-runtime"}),
@@ -196,6 +196,8 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
         self.assertFalse(plan["required"])
         self.assertEqual(plan["compatibility"]["database_checksum"], wrapper.migrations.RAID_CANDIDATE_CHECKSUM)
         self.assertFalse(plan["compatibility"]["database_migration_required"])
+        self.assertEqual(plan["database_identity_sha256"], "e" * 64)
+        self.assertEqual(plan["database_observation_sha256"], wrapper.migrations.database_observation_identity(observed.server))
 
     def test_transaction_binds_retained_delivery_envelope_and_expectation_workflow(self) -> None:
         retained_envelope = {"record": {"authorization_id": "delivery"}, "signature": "signed"}
@@ -405,6 +407,7 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 "candidate": {"identitySha256": identity_sha256, "verificationContextSha256": "9" * 64, "artifactServiceZipSha256": identity["artifact_service_zip_sha256"], "archiveSha256": identity["archive_sha256"]},
                 "preparation": {"metadataSha256": "5" * 64},
                 "operation": {"id": "operation-1", "retryKey": "retry-1", "incumbentPointerGeneration": 0, "deliveryAuthorizationRecordSha256": "6" * 64, "activationAuthorizationRecordSha256": wrapper.activation.authorization_record_digest(activation_envelope)},
+                "automaticMigrationBackup": None,
                 "activationAuthorizationFile": "activation-authorization.json",
                 "runtime": {
                     "publicationRoot": str(runtime / "publication"),
@@ -543,6 +546,61 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
             finally:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
+
+    @unittest.skipUnless(os.name == "posix", "Linux inherited wrapper lock fixture")
+    def test_wrapper_transaction_adopts_real_inherited_deployment_lock(self) -> None:
+        import fcntl
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout, publication, prepared = root / "checkout", root / "publication", root / "prepared"
+            for path in (checkout, publication, prepared):
+                path.mkdir(mode=0o700)
+            trusted_root = root / "trusted-root.jsonl"
+            trusted_root.write_text("test trust root\n", encoding="utf-8")
+            trusted_root.chmod(0o600)
+            public_key_path = root / "public.pem"
+            public_key_path.write_bytes(b"fixture public key\n")
+            public_key_path.chmod(0o600)
+            trust = wrapper.provenance.AuthorizationTrustConfig(public_key_path, "integration-key", "a" * 64, checkout)
+            allowlist = wrapper.provenance.AuthorizationRevisionAllowlist(
+                wrapper.provenance.RELEASE_PRODUCER_WORKFLOW, ("2" * 40,),
+                wrapper.provenance.RELEASE_SIGNER_WORKFLOW, ("3" * 40,),
+            )
+            allowlist_path = root / "allowlist.json"
+            allowlist_path.write_text("{}\n", encoding="utf-8")
+            store = wrapper.retention.RetentionStore(publication, repository_root=checkout, require_durable=True)
+            delivery_journal_path = root / "delivery-journal"
+            activation_journal_path = root / "activation-journal"
+            delivery_journal_path.mkdir(mode=0o700)
+            activation_journal_path.mkdir(mode=0o700)
+            deployment_lock = root / "deploy.lock.flock"
+            lock_descriptor = os.open(deployment_lock, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            stack = None
+            try:
+                fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(lock_descriptor, True)
+                with patch.dict(os.environ, {
+                    "DEPLOY_LOCK_FILE": str(deployment_lock),
+                    "DEPLOY_LOCK_FD": str(lock_descriptor),
+                    wrapper.TRUSTED_ROOT_ENV: str(trusted_root),
+                }, clear=True), patch.object(wrapper, "_identity_and_paths", return_value=(
+                    store, self._production_identity(), publication / "release-fixture", {}, {"name": "test"},
+                    trust, allowlist, allowlist_path, delivery_journal_path, activation_journal_path, prepared, "a" * 16,
+                )):
+                    transaction, _, stack, _, _, _ = wrapper._transaction("activate")
+                    with wrapper.preparation._operation_lock(transaction.deployment_lock_file):
+                        pass
+                    competing_descriptor = os.open(deployment_lock, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(competing_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(competing_descriptor)
+            finally:
+                if stack is not None:
+                    stack.close()
+                fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+                os.close(lock_descriptor)
 
 
 if __name__ == "__main__":

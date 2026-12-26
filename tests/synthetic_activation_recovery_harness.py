@@ -17,7 +17,7 @@ expiring after it is bound, and a candidate that exits after its migration.
 """
 from __future__ import annotations
 
-import dataclasses, hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
+import copy, dataclasses, hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -192,7 +192,13 @@ class World:
                 journal.assert_reserved(envelope, typed, self.allow, self.trust, operation="forward-release", now=now)
             return found
         tx._verify_delivery_reservation = delivery
-        tx._activation_admission = lambda d, m, **k: SimpleNamespace(identity_sha256=d, preparation_metadata_sha256=m)
+        def activation_admission(d, m, **_kwargs):
+            preparation_path = self.root / "prepared" / f"candidate-{d}" / "preparation.json"
+            preparation_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            preparation_path.write_bytes(b"meta" + d.encode("ascii"))
+            preparation_path.chmod(0o600)
+            return SimpleNamespace(identity_sha256=d, preparation_metadata_sha256=m, preparation_path=preparation_path)
+        tx._activation_admission = activation_admission
         return tx
 
     def lc(self, candidate):
@@ -241,10 +247,10 @@ class World:
         return LC(tx, config, docker=self.docker)
 
     def observed(self):
-        return SimpleNamespace(identity_sha256=H("db"), applied=list(self.db_applied), compatibility=None, unfinished_history=False)
+        return SimpleNamespace(identity_sha256=H("db"), applied=list(self.db_applied), destination={}, server={}, history_exists=True, application_object_count=1, compatibility=None, unfinished_history=False)
 
     # --- signed authority -----------------------------------------------
-    def envelope(self, scope, candidate, op, *, kid="owner-key", issued=None, ttl=timedelta(hours=23), tweak=None):
+    def envelope(self, scope, candidate, op, *, kid="owner-key", issued=None, ttl=timedelta(hours=23), tweak=None, automatic_migration_backup=None):
         state = self.store().load()
         operation = state["activation_operations"].get(op)
         issued = issued or NOW() - timedelta(minutes=1)
@@ -260,7 +266,7 @@ class World:
             binding = activation.activation_binding(operation_id=op, retry_key=auth, candidate_release=candidate, preparation_metadata_sha256=H("meta" + candidate),
                                                     incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"],
                                                     rollback_target=state["active_release"] or retention.LEGACY_BASELINE_ID, expected_pointer_generation=state["pointer_generation"],
-                                                    destination=str(self.root / "prepared"), execution_mode="operational", migration=self.plan(candidate, state))
+                                                    destination=str(self.root / "prepared"), execution_mode="operational", migration=self.plan(candidate, state), automatic_migration_backup=automatic_migration_backup)
         if tweak:
             binding.update(tweak)
         record = provenance.prepare_owner_authorization_record(self.identities[candidate], authorization_id=auth, issued_at=stamp(issued), expires_at=stamp(issued + ttl),
@@ -273,13 +279,13 @@ class World:
         inv = self.inventories.get(candidate, [])
         base = self.inventories.get(incumbent, inv)
         plan = retention._default_migration_state()
-        plan.update(required=inv != base, database_identity_sha256=H("db"), candidate_inventory_sha256=migrations.inventory_digest(inv), incumbent_inventory_sha256=migrations.inventory_digest(base),
+        plan.update(required=inv != base, database_identity_sha256=H("db"), database_observation_sha256=H("server tuple"), candidate_inventory_sha256=migrations.inventory_digest(inv), incumbent_inventory_sha256=migrations.inventory_digest(base),
                     candidate_schema_sha256=H(json.dumps(inv)), incumbent_schema_sha256=H(json.dumps(base)), incumbent_runtime_integrity_sha256=H("rt"), rollback_compatibility_sha256=H("rb"))
         return plan
 
-    def activate(self, name, op, *, kid="owner-key"):
+    def activate(self, name, op, *, kid="owner-key", automatic_migration_backup=None):
         candidate = self.ids[name]
-        envelope = self.envelope("activation-forward", candidate, op, kid=kid)
+        envelope = self.envelope("activation-forward", candidate, op, kid=kid, automatic_migration_backup=automatic_migration_backup)
         lc = self.lc(candidate)
         tx = lc.transaction
         typed = self.identities[candidate]
@@ -287,7 +293,8 @@ class World:
         state = tx.store.load()
         tx.journal.reserve(envelope, typed, self.allow, self.trust, operation="activation-forward")
         tx.begin(operation_id=op, retry_key=auth, identity_sha256=candidate, preparation_metadata_sha256=H("meta" + candidate), envelope=envelope,
-                 rollback_target=state["active_release"] or retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=self.plan(candidate, state))
+                 rollback_target=state["active_release"] or retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=self.plan(candidate, state), automatic_migration_backup=automatic_migration_backup,
+                 database_observation_sha256=self.plan(candidate, state).get("database_observation_sha256"))
         return lc.activate(op, activation_envelope=envelope)
 
     def resume(self, name, op):
@@ -336,6 +343,9 @@ class Scenarios(unittest.TestCase):
     def setUp(self):
         self.w = w = World()
         self.addCleanup(w.close)
+        self.old_backup_receipt_path = activation.AUTOMATIC_BACKUP_RECEIPT_PATH
+        activation.AUTOMATIC_BACKUP_RECEIPT_PATH = w.root / "backup-receipts" / "deploy-success.json"
+        self.addCleanup(setattr, activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", self.old_backup_receipt_path)
         base = [{"path": "prisma/migrations/1_base/migration.sql", "name": "1_base", "sha256": H("m1")}]
         w.inventories = {w.ids[n]: list(base) for n in "ICD"}
         w.db_applied = [{"name": "1_base", "checksum": H("m1")}]
@@ -510,14 +520,93 @@ class BeforeMigration(Scenarios):
         w.rollback("C", "op-C", self.recovery())
         self.assert_restored()
 
-    def test_13_routine_key_migration_is_refused_before_any_disruption(self):
+    def backup_proof(self, candidate, plan, *, operation_id="op-C", created=None):
+        w = self.w
+        preparation_path = w.root / "prepared" / f"candidate-{candidate}" / "preparation.json"
+        preparation_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        preparation_path.write_bytes(b"meta" + candidate.encode("ascii"))
+        preparation_path.chmod(0o600)
+        created = created or max(NOW(), datetime.fromtimestamp(preparation_path.stat().st_mtime, timezone.utc) + timedelta(seconds=3))
+        created = created.replace(microsecond=(created.microsecond // 1000) * 1000)
+        completed = created + timedelta(seconds=20)
+        verified = completed + timedelta(seconds=1)
+        backup_id = created.strftime("%Y%m%dT%H%M%S") + f"{created.microsecond // 1000:03d}Z-fixture"
+        proof = {"contract": "clashcookies.automatic-migration-backup-proof", "version": 1,
+                "target_sha": w.identities[candidate].source_sha,
+                "operation_id": operation_id, "preparation_metadata_sha256": H("meta" + candidate),
+                "candidate_inventory_sha256": plan["candidate_inventory_sha256"],
+                "candidate_schema_sha256": plan["candidate_schema_sha256"],
+                "database_identity_sha256": plan["database_identity_sha256"],
+                "database_observation_sha256": plan["database_observation_sha256"],
+                "receipt_id": "a" * 32, "backup_id": backup_id, "invocation_id": "b" * 32, "backup_sha256": H("backup"), "bytes": 13,
+                "created_at": stamp(created), "completed_at": stamp(completed), "verified_at": stamp(verified),
+                "daily_object_key": f"clashcookies-prod/daily/{created:%Y/%m/%d}/clashcookies-prod-{backup_id}.dump.age"}
+        receipt = {"contract": "clashcookies.backup-success-receipt", "version": 1, "receiptId": proof["receipt_id"], "invocationId": proof["invocation_id"], "completedAt": proof["completed_at"], "backupId": backup_id, "createdAt": proof["created_at"], "bytes": 13, "sha256": proof["backup_sha256"], "databaseIdentitySha256": proof["database_observation_sha256"], "objects": [{"key": proof["daily_object_key"], "retentionClass": "daily", "bytes": 13, "sha256": proof["backup_sha256"]}]}
+        path = activation.AUTOMATIC_BACKUP_RECEIPT_PATH
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode())
+        path.chmod(0o640)
+        return proof
+
+    def test_13_routine_key_migration_requires_exact_backup_proof_and_activates(self):
         w = self.w
         w.inventories[self.C] = w.inventories[self.C] + [{"path": "prisma/migrations/2_new/migration.sql", "name": "2_new", "sha256": H("m2")}]
         mark = len(w.docker.log)
-        result = attempt(lambda: w.activate("C", "op-C", kid="routine-key"))
+        state = w.store().load()
+        candidate = w.ids["C"]
+        plan = w.plan(candidate, state)
+        missing = attempt(lambda: w.activate("C", "op-missing-proof", kid="routine-key"))
+        self.assertIn("routine authorization key cannot activate a database migration without exact backup evidence", missing)
+        self.assertEqual((len(w.docker.log), w.docker.running(), "op-missing-proof" in w.store().load()["activation_operations"]), (mark, [w.ids["I"]], False))
+
+        proof = self.backup_proof(candidate, plan)
+        for label, mutate in (("wrong inventory", lambda item: item.update(candidate_inventory_sha256=H("wrong"))),
+                              ("wrong database", lambda item: item.update(database_identity_sha256=H("wrong"))),
+                              ("missing receipt", lambda item: item.update(receipt_id="bad")),
+                              ("stale backup", lambda item: item.update(created_at=stamp(NOW() - timedelta(days=2)), completed_at=stamp(NOW() - timedelta(days=2) + timedelta(seconds=20)), verified_at=stamp(NOW() - timedelta(days=2) + timedelta(seconds=21))))):
+            invalid = copy.deepcopy(proof)
+            mutate(invalid)
+            invalid["operation_id"] = f"op-{label.replace(' ', '-')}"
+            with self.subTest(label=label):
+                refused = attempt(lambda: w.activate("C", invalid["operation_id"], kid="routine-key", automatic_migration_backup=invalid))
+                self.assertTrue(any(phrase in refused for phrase in ("does not match", "malformed", "stale")), refused)
+                self.assertEqual(w.docker.running(), [w.ids["I"]])
+
+        changed = copy.deepcopy(proof)
+        changed["operation_id"] = "op-changed-binding"
+        changed["backup_sha256"] = H("changed-after-signing")
+        signed_proof = {**proof, "operation_id": "op-changed-binding"}
+        envelope = w.envelope("activation-forward", candidate, "op-changed-binding", kid="routine-key", automatic_migration_backup=signed_proof)
+        tx = w.tx(candidate)
+        with self.assertRaisesRegex(activation.ActivationError, "does not match the fixed receiver-owned receipt|stale or contradictory"):
+            tx.begin(operation_id="op-changed-binding", retry_key=tx._authorization_retry_key(envelope), identity_sha256=candidate,
+                     preparation_metadata_sha256=H("meta" + candidate), envelope=envelope,
+                     rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=plan,
+                     automatic_migration_backup=changed, database_observation_sha256=plan["database_observation_sha256"])
+        self.assertEqual(w.docker.running(), [w.ids["I"]])
+
+        original_validate_history = migrations.validate_exact_history
+        original_historical_prefix = migrations._historical_prefix
+        original_supported_prefix = migrations._supported_baseline_prefix
+        original_execute_migrations = migrations.execute_migrations
+        migrations.validate_exact_history = lambda *_args, **_kwargs: None
+        migrations._historical_prefix = lambda inventory: inventory
+        migrations._supported_baseline_prefix = lambda inventory: inventory
+        migrations.execute_migrations = lambda *_args, **_kwargs: {"status": "applied", "tool": "synthetic-boundary"}
+        w.db_applied = [{"name": item["name"], "checksum": item["sha256"]} for item in w.inventories[candidate]]
+        self.addCleanup(setattr, migrations, "validate_exact_history", original_validate_history)
+        self.addCleanup(setattr, migrations, "_historical_prefix", original_historical_prefix)
+        self.addCleanup(setattr, migrations, "_supported_baseline_prefix", original_supported_prefix)
+        self.addCleanup(setattr, migrations, "execute_migrations", original_execute_migrations)
+        original_safe = migrations.assert_automatic_migration_sql_safe
+        migrations.assert_automatic_migration_sql_safe = lambda *_args: None
+        self.addCleanup(setattr, migrations, "assert_automatic_migration_sql_safe", original_safe)
+        result = attempt(lambda: w.activate("C", "op-C", kid="routine-key", automatic_migration_backup=proof))
         self.note("activate C", result)
-        self.assertIn("routine authorization key cannot activate a database migration", result)
-        self.assertEqual((len(w.docker.log), w.docker.running(), "op-C" in w.store().load()["activation_operations"]), (mark, [w.ids["I"]], False))
+        self.assertEqual(result, "ok")
+        self.assertEqual(w.op("op-C")["automatic_migration_backup"], proof)
+        self.assertEqual(w.pointers()[0], "C")
+        self.assertEqual(len(w.docker.running()), 1)
 
     def test_14_crash_at_every_forward_docker_step_resumes_without_new_authority(self):
         for point in ("stop-before", "stop-after", "rm-before", "run-before", "run-after"):  # rm-after: test_16

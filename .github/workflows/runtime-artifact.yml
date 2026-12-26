@@ -872,9 +872,10 @@ jobs:
           interruption_db="artifact_migration_interruption"
           code_only_db="artifact_code_only"
           raid_noop_db="artifact_raid_noop"
+          automatic_migration_db="artifact_automatic_migration"
           partial_repair_db="artifact_partial_repair"
           partial_roster_db="artifact_partial_roster"
-          for database in "$baseline_db" "$incumbent_db" "$interruption_db" "$code_only_db" "$raid_noop_db" "$partial_repair_db" "$partial_roster_db"; do
+          for database in "$baseline_db" "$incumbent_db" "$interruption_db" "$code_only_db" "$raid_noop_db" "$automatic_migration_db" "$partial_repair_db" "$partial_roster_db"; do
             docker exec -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" createdb -h 127.0.0.1 -U postgres "$database"
           done
           echo "CC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${baseline_db}?schema=public" >> "$GITHUB_ENV"
@@ -882,6 +883,7 @@ jobs:
           echo "CC_INTERRUPTION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${interruption_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PUBLIC_LIFECYCLE_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${code_only_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_RAID_NOOP_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${raid_noop_db}?schema=public" >> "$GITHUB_ENV"
+          echo "CC_AUTOMATIC_MIGRATION_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${automatic_migration_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PARTIAL_REPAIR_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${partial_repair_db}?schema=public" >> "$GITHUB_ENV"
           echo "CC_PARTIAL_ROSTER_DATABASE_URL=postgresql://postgres:artifact-test-password@${CC_RUNTIME_ARTIFACT_POSTGRES}:5432/${partial_roster_db}?schema=public" >> "$GITHUB_ENV"
 
@@ -955,6 +957,39 @@ jobs:
             # Restore SQL-only Dusk foundation objects omitted by db push: checks, partial indexes, and all six immutable triggers.
             docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < tests/fixtures/dusk-pre-tb7-catalog.sql
           done
+          if [ "$LIFECYCLE_SCENARIO" = migration-activation ]; then
+            # Seed a second disposable database at the full candidate history
+            # minus its final allowlisted additive migration. Use the exact
+            # predecessor Prisma schema; the real wrapper applies the candidate
+            # SQL through its routine authorization path.
+            automatic_schema="$RUNNER_TEMP/automatic-migration-baseline.prisma"
+            git show 23f25646^:prisma/schema.prisma > "$automatic_schema"
+            test -s "$automatic_schema"
+            automatic_url="$CC_AUTOMATIC_MIGRATION_DATABASE_URL"
+            docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$automatic_url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$automatic_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate
+            history_seed="$RUNNER_TEMP/automatic-migration-history.sql"
+            python - "$CC_MIGRATION_RUNTIME_ROOT" "$history_seed" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+          output = Path(sys.argv[2])
+          target = "20261225130000_add_dusk_guild_enrollment"
+          inventory = [item for item in migrations.migration_inventory(Path(sys.argv[1])) if item["name"] < target]
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(inventory, 1):
+              checksum = item["sha256"]
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+            docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_automatic_migration -v ON_ERROR_STOP=1 < "$history_seed"
+          fi
           if [ "${#partial_databases[@]}" -gt 0 ]; then
           # The complete incumbent that preceded the #2216 sequence, applied out
           # of name order as in production (#2270).
@@ -1122,6 +1157,7 @@ jobs:
           export CC_REAL_RUNTIME_LIFECYCLE=1
           case "$LIFECYCLE_SCENARIO" in
             migration-activation)
+              export CC_PREPARED_CANDIDATE_DATABASE_URL="$CC_AUTOMATIC_MIGRATION_DATABASE_URL"
               python -m unittest \
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_timeout_inspects_and_removes_only_exact_owned_partial_container_then_retries \
                 tests.test_durable_activation_transaction_integration.LegacyFixtureContainerStartupTests.test_retry_exhaustion_stops_after_two_start_attempts \
