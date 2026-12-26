@@ -53,7 +53,10 @@ describe("ingress configuration contract", () => {
 
   it("forwards exactly the allowlisted read-only routes and answers everything else itself", () => {
     expect(caddyfile).toContain(
-      "@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|fwa/weight-health|fwa/blacklist-clans|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$",
+      "@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|changelog)$",
+    );
+    expect(caddyfile).toContain(
+      "@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|changelog|fwa/weight-health|fwa/blacklist-clans|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$",
     );
     expect(caddyfile).toContain("@blacklistRegistry path /api/v1/fwa/blacklist-clans");
     expect(caddyfile).toContain("vars @blacklistRegistry route_label blacklist_clans");
@@ -122,8 +125,8 @@ describe("interactive API documentation contract", () => {
     expect(caddyfile).toContain("@docsNotGet not method GET");
     expect(caddyfile.match(/file_server/g)).toHaveLength(3);
     expect(caddyfile).not.toMatch(/browse|file_server\s+\{|root \* \/(?!srv)/);
-    // The API route allow-list and its single upstream are untouched by the documentation routes.
-    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters)$");
+    // The API route allow-list, including the separately approved public changelog, is untouched by documentation routes.
+    expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|changelog)$");
     expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
   });
 
@@ -411,6 +414,7 @@ describe("real API with hostile stored data, checked through the external script
     rows?: ReturnType<typeof hostileRows>;
     memberContext?: DuskApiDependencies["memberContext"];
     blacklistRegistryKey?: string;
+    publicChangelogReader?: DuskApiDependencies["publicChangelogReader"];
   } = {}) {
     const rows = options.rows ?? hostileRows();
     type Where = { Townhall?: number; Type?: string };
@@ -426,6 +430,7 @@ describe("real API with hostile stored data, checked through the external script
       keys: [KEY], commands: Commands, layoutsReader: service, memberContext: options.memberContext,
       blacklistRegistryKey: options.blacklistRegistryKey,
       blacklistRegistryReader: { listSnapshotRows: async () => [] },
+      publicChangelogReader: options.publicChangelogReader,
       now: () => NOW, recordRequest: () => { upstreamHits += 1; },
     });
     (options.persistent ? persistent : servers).push(server);
@@ -590,10 +595,10 @@ describe("real API with hostile stored data, checked through the external script
     }
 
     /** Purpose: one raw request to the ingress. */
-    function ingress(path: string, options: { method?: string; key?: string | null; body?: string } = {}) {
+    function ingress(path: string, options: { method?: string; key?: string | null; body?: string; origin?: string } = {}) {
       return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
         const req = http.request(
-          { host: "127.0.0.1", port: front, path, method: options.method ?? "GET", agent: false, headers: { ...(options.key === null ? {} : { Authorization: `Bearer ${options.key ?? KEY}` }), ...(options.body ? { "Content-Length": String(Buffer.byteLength(options.body)) } : {}) } },
+          { host: "127.0.0.1", port: front, path, method: options.method ?? "GET", agent: false, headers: { ...(options.key === null ? {} : { Authorization: `Bearer ${options.key ?? KEY}` }), ...(options.origin ? { Origin: options.origin } : {}), ...(options.body ? { "Content-Length": String(Buffer.byteLength(options.body)) } : {}) } },
           (res) => {
             let text = "";
             res.on("data", (c) => (text += c));
@@ -610,6 +615,13 @@ describe("real API with hostile stored data, checked through the external script
       apiPort = await serveApi({
         persistent: true,
         blacklistRegistryKey: BLACKLIST_KEY,
+        publicChangelogReader: async () => [{
+          id: "public-note-1",
+          title: "Published update",
+          body: "Public release note body",
+          productionSha: "a".repeat(40),
+          publishedAt: NOW,
+        }],
         memberContext: {
           config: memberConfig,
           readers: {
@@ -643,6 +655,7 @@ describe("real API with hostile stored data, checked through the external script
       expect((await ingress("/api/v1/commands", { key: "x".repeat(40) })).status).toBe(401);
       expect((await ingress("/api/v1/fwa/blacklist-clans")).status).toBe(401);
       expect((await ingress("/api/v1/fwa/blacklist-clans", { key: KEY })).status).toBe(401);
+      await new Promise((resolve) => setTimeout(resolve, 300));
       log.length = 0;
       const registry = await ingress("/api/v1/fwa/blacklist-clans", { key: BLACKLIST_KEY });
       expect(registry.status).toBe(200);
@@ -663,7 +676,56 @@ describe("real API with hostile stored data, checked through the external script
       expect(upstreamHits).toBe(before + 1);
     });
 
+    it("forwards only the exact public changelog GET path and preserves its CORS and preflight behavior", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      log.length = 0;
+      const before = upstreamHits;
+      const publicReply = await ingress("/api/v1/changelog", { key: null, origin: "https://duskhq.xyz" });
+      expect(publicReply.status).toBe(200);
+      expect(publicReply.headers["access-control-allow-origin"]).toBe("https://duskhq.xyz");
+      expect(publicReply.headers.vary).toContain("Origin");
+      expect(JSON.parse(publicReply.text)).toEqual({ updates: [{
+        id: "public-note-1",
+        title: "Published update",
+        body: "Public release note body",
+        productionSha: "a".repeat(40),
+        publishedAt: NOW.toISOString(),
+      }] });
+      expect(publicReply.text).not.toMatch(/draft|activationId|verificationEvidence/i);
+
+      const otherOrigin = await ingress("/api/v1/changelog", { key: null, origin: "https://example.com" });
+      expect(otherOrigin.status).toBe(200);
+      expect(otherOrigin.headers["access-control-allow-origin"]).toBeUndefined();
+      expect((await ingress("/api/v1/changelog?draft=true", { key: null })).status).toBe(400);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const routeLabels = log.join("").split("\n").flatMap((line) => {
+        try {
+          const record = JSON.parse(line) as { msg?: string; route?: string };
+          return record.msg === "handled request" ? [record.route ?? null] : [];
+        } catch {
+          return [];
+        }
+      });
+      expect(routeLabels).toEqual(["changelog", "changelog", "changelog"]);
+      for (const method of ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"]) {
+        const rejected = await ingress("/api/v1/changelog", { method, key: null });
+        expect(rejected.status, method).toBe(405);
+        expect(rejected.headers.allow, method).toBe("GET");
+      }
+
+      const forwarded = upstreamHits;
+      // Caddy answers non-GET methods itself without forwarding them to the API.
+      expect(forwarded).toBe(before + 3);
+      for (const path of ["/api/v1/changelog/", "/api/v1/Changelog", "/api/v1/changelogx", "/api/v1/updates"]) {
+        const reply = await ingress(path, { key: null });
+        expect(reply.status, path).toBe(404);
+        expect(JSON.parse(reply.text).error.code).toBe("not_found");
+      }
+      expect(upstreamHits).toBe(forwarded);
+    });
+
     it("forwards the clan and roster routes and logs fixed route names, never a tag or roster ID", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
       log.length = 0;
       const before = upstreamHits;
       // Each request stops before any database read: a bad filter, or no member credential.

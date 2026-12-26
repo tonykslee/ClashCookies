@@ -71,7 +71,7 @@ import /etc/caddy/weight-research.caddy.fragment
 	}
 
 	# Case-sensitive exact match: no prefixes, no trailing slash, no case variants.
-	@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters)$
+	@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|changelog)$
 	@clanMembers path_regexp ^/api/v1/clans/[A-Za-z0-9]+/members$
 	@rosterDetail path_regexp ^/api/v1/rosters/[A-Za-z0-9_-]+$
 	@weightHealth path /api/v1/fwa/weight-health
@@ -84,7 +84,7 @@ import /etc/caddy/weight-research.caddy.fragment
 	vars @weightHealth route_label fwa_weight_health
 	vars @blacklistRegistry route_label blacklist_clans
 
-	@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|fwa/weight-health|fwa/blacklist-clans|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$
+	@api path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|changelog|fwa/weight-health|fwa/blacklist-clans|clans/[A-Za-z0-9]+/members|rosters/[A-Za-z0-9_-]+|cwl/clans/[A-Za-z0-9]+/(rotation|round|participants))$
 	handle @api {
 		@notGet not method GET
 		handle @notGet {
