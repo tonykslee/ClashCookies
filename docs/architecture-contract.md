@@ -166,6 +166,7 @@ Each domain concept must have exactly one authoritative owner.
 | Tracked FWA clans | TrackedClan |
 | Which clans each server runs (not FWA enrollment; starts no FWA polling) | GuildClan, written only by GuildClanService |
 | Regular war results of competitive server clans (production-active runtime, 15-minute bounded poll; an unobserved end stays incomplete) | GuildClanWar, GuildClanWarMember and GuildClanWarAttack, written only by GuildClanWarEvidenceService |
+| A server's war reward amounts for competitive clans (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | Generic Clash layout link lifecycle, freshness, and post provenance | LayoutRecord |
 | Per-layout expiration-alert policy | LayoutAlertConfig |
 | Durable per-layout/freshness-episode/target expiration-alert delivery claims and outcomes | LayoutAlertDelivery |

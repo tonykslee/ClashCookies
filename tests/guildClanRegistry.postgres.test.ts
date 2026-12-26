@@ -201,3 +201,63 @@ describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
     expect((await prisma.guildClanWar.findMany()).map((row) => row.clanTag)).toEqual(["#B"]);
   });
 });
+
+describe.skipIf(!databaseUrl)("guild war rewards", () => {
+  const GUILD = "300000000000000003";
+  const USER = "400000000000000004";
+  const start = new Date("2026-12-20T10:00:00Z");
+  const end = new Date("2026-12-21T10:00:00Z");
+  const env = {
+    DUSK_EARNING_GUILDS: `${GUILD}=2026-12-01T00:00:00Z`,
+    POLLING_MODE: "active",
+    DEPLOY_ENV: "prod",
+  } as NodeJS.ProcessEnv;
+  const now = new Date("2026-12-23T00:00:00Z");
+
+  beforeAll(async () => {
+    await prisma.guildClan.deleteMany();
+    await prisma.guildClanWar.deleteMany();
+    await prisma.guildClanWarMember.deleteMany();
+    await prisma.guildClanWarAttack.deleteMany();
+    await prisma.guildWarReward.deleteMany();
+    await prisma.playerLink.deleteMany({ where: { playerTag: "#PY2" } });
+  });
+
+  it("uses recommended amounts until a server changes them, and rejects out-of-range amounts", async () => {
+    const rewards = await import("../src/services/GuildWarRewardService");
+    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 4 });
+    expect(await rewards.setGuildWarReward(GUILD, { sixPackBonus: 6 })).toEqual({ participation: 4, sixPackBonus: 6 });
+    await expect(rewards.setGuildWarReward(GUILD, { participation: 31 })).rejects.toThrow(RangeError);
+    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 6 });
+  });
+
+  it("credits an enrolled member once for a war, only for clans listed before it started", async () => {
+    const { runDuskEarnings } = await import("../src/services/DuskEarningService");
+    await prisma.guildClan.createMany({
+      data: [
+        { guildId: GUILD, clanTag: "#W", createdAt: new Date("2026-12-10T00:00:00Z") },
+        { guildId: GUILD, clanTag: "#LATE", createdAt: new Date("2026-12-22T00:00:00Z") },
+      ],
+    });
+    for (const clanTag of ["#W", "#LATE"]) {
+      await prisma.guildClanWar.create({
+        data: { clanTag, warStartTime: start, warEndTime: end, state: "warEnded", teamSize: 5, attacksPerMember: 2 },
+      });
+      await prisma.guildClanWarAttack.createMany({
+        data: [1, 2].map((attackOrder) => ({ clanTag, warStartTime: start, playerTag: "#PY2", attackOrder, stars: 3, destruction: 100 })),
+      });
+    }
+    await prisma.playerLink.create({ data: { playerTag: "#PY2", discordUserId: USER } });
+    const identity = await prisma.duskIdentity.create({ data: {} });
+    await prisma.duskIdentityBinding.create({ data: { discordUserId: USER, identityId: identity.id } });
+    await prisma.duskGuildEnrollment.create({
+      data: { guildId: GUILD, identityId: identity.id, enrolledAt: new Date("2026-12-01T00:00:00Z") },
+    });
+
+    expect((await runDuskEarnings({ guildId: GUILD, now, env })).counts.CREDITED).toBe(1);
+    expect((await runDuskEarnings({ guildId: GUILD, now, env })).counts.CREDITED).toBe(0);
+    expect(
+      await prisma.duskLedgerEntry.findMany({ where: { guildId: GUILD }, select: { amount: true, policyVersion: true } }),
+    ).toEqual([{ amount: 10, policyVersion: "guild-war-v1-4-6" }]);
+  });
+});

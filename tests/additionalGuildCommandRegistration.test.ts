@@ -248,7 +248,7 @@ describe("additional guild slash commands", () => {
         publicRolloutEnabled: true, commands: [...commands, fwaClan], config, logger: {},
       });
       const registered = pilot.commands.create.mock.calls.map(([command]) => command).find(({ name }) => name === "clan") as any;
-      expect(registered.options.map((option: { name: string }) => option.name)).toEqual(["add", "remove", "list"]);
+      expect(registered.options.map((option: { name: string }) => option.name)).toEqual(["add", "remove", "rewards", "list"]);
       expect(publicGuild.commands.create.mock.calls.map(([command]) => command.name)).not.toContain("clan");
       // A leftover copy is removed from a server that is not a pilot.
       expect(publicGuild.registered.find(({ name }) => name === "clan")?.delete).toHaveBeenCalled();
