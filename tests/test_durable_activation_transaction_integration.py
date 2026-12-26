@@ -937,7 +937,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         verified = provenance.verify_signed_authorization_record(envelope, fixture["trust"], identity, fixture["allowlist"], now=now)
         return envelope, verified
 
-    def _install_fixture_routine_key(self, fixture: dict[str, object]) -> None:
+    @staticmethod
+    def _install_fixture_routine_key(fixture: dict[str, object]) -> None:
         """Add a disposable routine key to this isolated receiver fixture only."""
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
@@ -946,6 +947,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _envelope, routine_trust = _sign_record(fixture["custody"], record, "integration-routine-key", repository_root=fixture["checkout"])
         policy_path = Path(fixture["policy_path"])
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        # The receiver admits routine-key fields only in policy version 2.
+        policy["version"] = 2
         policy.update({"routine_public_key_path": str(routine_trust.public_key_path), "routine_key_id": "integration-routine-key", "routine_key_fingerprint": routine_trust.expected_public_key_sha256})
         policy_path.write_bytes(provenance._canonical_json(policy) + b"\n")
         policy_path.chmod(0o600)
@@ -2784,6 +2787,73 @@ SELECT json_build_object(
                     state_path.write_bytes(retention._canonical(state) + b"\n")
                     with self.assertRaises(retention.RetentionError):
                         retention.RetentionStore(fixture["publication"], repository_root=fixture["checkout"], require_durable=True).load()
+
+class RoutineAuthorizationPolicyFixtureTests(unittest.TestCase):
+    def test_installed_routine_key_fixture_loads_through_receiver_policy_loader(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout, publication, prepared, custody = (root / name for name in ("checkout", "publication", "prepared", "custody"))
+            for path in (checkout, publication, prepared, custody):
+                path.mkdir(mode=0o700)
+            journal_path = root / "activation-journal"
+            journal_path.mkdir(mode=0o700)
+            trusted_root = custody / "trusted-root.jsonl"
+            trusted_root.write_text("test trust root\n", encoding="utf-8")
+            trusted_root.chmod(0o600)
+            public_key_path = custody / "owner-public.pem"
+            public_key_path.write_bytes(b"fixture public key\n")
+            public_key_path.chmod(0o600)
+            routine_public_key_path = custody / "routine-public.pem"
+            routine_public_key_path.write_bytes(b"fixture routine public key\n")
+            routine_public_key_path.chmod(0o600)
+            allowlist_path = custody / "revision-allowlist.json"
+            allowlist = provenance.AuthorizationRevisionAllowlist(
+                provenance.RELEASE_PRODUCER_WORKFLOW, ("2" * 40,),
+                provenance.RELEASE_SIGNER_WORKFLOW, ("3" * 40,),
+            )
+            _write_test_authorization_allowlist(allowlist_path, allowlist)
+            policy_path = custody / "receiver-authorization-policy.json"
+            base_trust = provenance.AuthorizationTrustConfig(public_key_path, "integration-key", "a" * 64, checkout)
+            policy_path.write_bytes(provenance._canonical_json({
+                "contract": "clashcookies.receiver-authorization-policy", "version": 1,
+                "repository": provenance.RELEASE_REPOSITORY, "destination": str(publication),
+                "artifact_class": provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+                "authorization_context": provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+                "public_key_path": str(public_key_path), "key_id": base_trust.expected_key_id,
+                "key_fingerprint": base_trust.expected_public_key_sha256,
+                "allowlist_path": str(allowlist_path), "journal_path": str(journal_path),
+            }) + b"\n")
+            policy_path.chmod(0o600)
+            identity = provenance.TrustedReleaseIdentity(
+                repository=provenance.RELEASE_REPOSITORY,
+                repository_id=provenance.RELEASE_REPOSITORY_ID,
+                repository_owner_id=provenance.RELEASE_REPOSITORY_OWNER_ID,
+                source_ref=provenance.RELEASE_SOURCE_REF, source_sha="1" * 40,
+                event=provenance.RELEASE_EVENT,
+                producer_workflow=provenance.RELEASE_PRODUCER_WORKFLOW, producer_revision="2" * 40,
+                signer_workflow=provenance.RELEASE_SIGNER_WORKFLOW, signer_revision="3" * 40,
+                run_id=123, run_attempt=1, artifact_id=456,
+                artifact_name=provenance.expected_artifact_name(123, 1),
+                artifact_class=provenance.PRODUCTION_CANDIDATE_ARTIFACT_CLASS,
+                artifact_service_zip_sha256="4" * 64, artifact_service_zip_bytes=123,
+                archive_name=f"clashcookies-runtime-{'1' * 40}.tar.gz",
+                archive_sha256="5" * 64, archive_bytes=456,
+                platform=provenance.RELEASE_PLATFORM, image=provenance.RELEASE_IMAGE,
+                image_digest=provenance.RELEASE_IMAGE.split("@", 1)[1],
+                authorization_context=provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+            )
+            routine_trust = provenance.AuthorizationTrustConfig(routine_public_key_path, "integration-routine-key", "b" * 64, checkout)
+            fixture = {"identity": identity, "custody": custody, "checkout": checkout, "policy_path": policy_path, "trust": base_trust}
+            with patch.object(sys.modules[__name__], "_sign_record", return_value=({}, routine_trust)):
+                DurableActivationIntegrationTests._install_fixture_routine_key(fixture)
+            with patch.dict(os.environ, {preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(policy_path)}):
+                loaded_trust, loaded_allowlist, _, loaded_journal_path = preparation._load_policy(
+                    policy_path, checkout, publication, prepared, trusted_root,
+                )
+            self.assertEqual(loaded_trust.routine_key_id, "integration-routine-key")
+            self.assertEqual(loaded_trust.routine_public_key_path, routine_public_key_path)
+            self.assertEqual(loaded_allowlist, allowlist)
+            self.assertEqual(loaded_journal_path, journal_path)
 
 
 if __name__ == "__main__":
