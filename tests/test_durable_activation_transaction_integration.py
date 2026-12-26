@@ -758,7 +758,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         if shutil.which("openssl") is None:
             raise unittest.SkipTest("OpenSSL Ed25519 is required")
 
-    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False, standard_ci: bool = False, partial_incumbent: bool = False) -> dict[str, object]:
+    def _fixture(self, root: Path, *, candidate_nonce: str = "default", legacy_baseline: dict[str, object] | None = None, historical_legacy: bool = False, historical_raid_incumbent: bool = False, standard_ci: bool = False, partial_incumbent: bool = False, automatic_migration_baseline: bool = False) -> dict[str, object]:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         checkout = root / "checkout"
         publication = root / "publication"
@@ -866,6 +866,21 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 (legacy_runtime / "prisma" / "schema.prisma").write_text(historical_schema, encoding="utf-8")
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
+            if automatic_migration_baseline:
+                # The disposable database is seeded to the candidate's exact
+                # history minus one known allowlisted additive migration. This
+                # keeps the real receiver-path rehearsal focused on ordinary
+                # automatic migration eligibility, without broadening SQL policy.
+                target_migration = "20261225120000_snapshot_transfer_reward_terms"
+                migrations_root = legacy_runtime / "prisma" / "migrations"
+                self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
+                shutil.rmtree(migrations_root / target_migration)
+                schema_path = legacy_runtime / "prisma" / "schema.prisma"
+                schema = schema_path.read_text(encoding="utf-8")
+                for field in ("  paidRewardAtAcceptance   Boolean            @default(false)\n", "  paidRewardStartsAt       DateTime?\n", "  rewardPolicyVersion      String?\n"):
+                    self.assertEqual(schema.count(field), 1)
+                    schema = schema.replace(field, "", 1)
+                schema_path.write_text(schema, encoding="utf-8")
             if partial_incumbent:
                 (legacy_runtime / "prisma" / "schema.prisma").write_bytes(subprocess.check_output(["git", "show", f"{PARTIAL_INCUMBENT_SCHEMA}:prisma/schema.prisma"], cwd=ROOT, timeout=30))
                 _prune_historical_migration_directories(legacy_runtime / "prisma" / "migrations", NORMALIZE)
@@ -914,15 +929,78 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _write_test_verifier_wrapper(gh_wrapper, [fixture])
         return fixture
 
-    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None, age: timedelta = timedelta(0)) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
+    def _activation_authorization(self, fixture: dict[str, object], operation_id: str, retry_key: str, generation: int, rollback_target: str | None, recovery_kind: str | None, scope: str, execution_mode: str = "isolated-test", migration: dict[str, object] | None = None, automatic_migration_backup: dict[str, object] | None = None, signing_key_id: str = "integration-key", age: timedelta = timedelta(0)) -> tuple[dict[str, object], provenance.IndependentReleaseAuthorization]:
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
-        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode, migration=migration)
+        binding = activation.activation_binding(operation_id=operation_id, retry_key=fixture.get("forward_retry_key", retry_key) if recovery_kind else retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=fixture.get("incumbent_release"), previous_known_good_release=fixture.get("previous_known_good_release", retention.LEGACY_BASELINE_ID), rollback_target=rollback_target, expected_pointer_generation=generation, destination=str(fixture["prepared"]), recovery_kind=recovery_kind, authorization_retry_key=retry_key, execution_mode=execution_mode, migration=migration, automatic_migration_backup=automatic_migration_backup)
         now = datetime.now(timezone.utc).replace(microsecond=0) - age
-        record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-key", scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
-        envelope, _ = _sign_record(fixture["custody"], record, "integration-key", repository_root=fixture["checkout"])
+        record = provenance.prepare_owner_authorization_record(identity, authorization_id=retry_key, issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id=signing_key_id, scope=scope, recovery_context=("integration-recovery" if recovery_kind else None), verification_context_sha256=activation.activation_binding_digest(binding))
+        envelope, _ = _sign_record(fixture["custody"], record, signing_key_id, repository_root=fixture["checkout"])
         verified = provenance.verify_signed_authorization_record(envelope, fixture["trust"], identity, fixture["allowlist"], now=now)
         return envelope, verified
+
+    def _install_fixture_routine_key(self, fixture: dict[str, object]) -> None:
+        """Add a disposable routine key to this isolated receiver fixture only."""
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        record = provenance.prepare_owner_authorization_record(identity, authorization_id="routine-fixture-bootstrap", issued_at=_stamp(datetime.now(timezone.utc) - timedelta(minutes=1)), expires_at=_stamp(datetime.now(timezone.utc) + timedelta(hours=1)), signing_key_id="integration-routine-key", scope="activation-forward", verification_context_sha256="f" * 64)
+        _envelope, routine_trust = _sign_record(fixture["custody"], record, "integration-routine-key", repository_root=fixture["checkout"])
+        policy_path = Path(fixture["policy_path"])
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        policy.update({"routine_public_key_path": str(routine_trust.public_key_path), "routine_key_id": "integration-routine-key", "routine_key_fingerprint": routine_trust.expected_public_key_sha256})
+        policy_path.write_bytes(provenance._canonical_json(policy) + b"\n")
+        policy_path.chmod(0o600)
+        fixture["trust"] = replace(fixture["trust"], routine_public_key_path=routine_trust.public_key_path, routine_key_id="integration-routine-key", routine_public_key_sha256=routine_trust.expected_public_key_sha256)
+
+    def _automatic_migration_receipt_fixture(self, fixture: dict[str, object], operation_id: str, migration_plan: dict[str, object], *, age: timedelta = timedelta(0)) -> tuple[dict[str, object], Path]:
+        """Create a protected-file receipt fixture at the receiver's fixed-path seam."""
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        created = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=2) - age
+        completed = created + timedelta(seconds=1)
+        verified = completed + timedelta(seconds=1)
+        backup_id = created.strftime("%Y%m%dT%H%M%S") + "000Z-integration"
+        receipt_id = hashlib.sha256(f"receipt:{operation_id}".encode()).hexdigest()[:32]
+        invocation_id = hashlib.sha256(f"invocation:{operation_id}".encode()).hexdigest()[:32]
+        backup_sha256 = hashlib.sha256(f"backup:{operation_id}".encode()).hexdigest()
+        object_key = f"clashcookies-prod/daily/{created:%Y/%m/%d}/clashcookies-prod-{backup_id}.dump.age"
+        proof = {"contract": "clashcookies.automatic-migration-backup-proof", "version": 1, "target_sha": identity.source_sha, "operation_id": operation_id, "preparation_metadata_sha256": fixture["metadata_digest"], "candidate_inventory_sha256": migration_plan["candidate_inventory_sha256"], "candidate_schema_sha256": migration_plan["candidate_schema_sha256"], "database_identity_sha256": migration_plan["database_identity_sha256"], "database_observation_sha256": migration_plan["database_observation_sha256"], "receipt_id": receipt_id, "backup_id": backup_id, "invocation_id": invocation_id, "backup_sha256": backup_sha256, "bytes": 12345, "created_at": _stamp(created), "completed_at": _stamp(completed), "verified_at": _stamp(verified), "daily_object_key": object_key}
+        receipt = {"contract": "clashcookies.backup-success-receipt", "version": 1, "receiptId": receipt_id, "completedAt": _stamp(completed), "backupId": backup_id, "createdAt": _stamp(created), "bytes": 12345, "sha256": backup_sha256, "databaseIdentitySha256": migration_plan["database_observation_sha256"], "invocationId": invocation_id, "objects": [{"key": object_key, "retentionClass": "daily", "bytes": 12345, "sha256": backup_sha256}]}
+        receipt_path = Path(fixture["root"]) / "protected-backup-receipts" / "deploy-success.json"
+        receipt_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        receipt_path.write_bytes(provenance._canonical_json(receipt) + b"\n")
+        receipt_path.chmod(0o640)
+        return proof, receipt_path
+
+    def _assert_routine_migration_begin_refused(self, fixture: dict[str, object], migration_plan: dict[str, object], operation_id: str, retry_key: str, proof_to_pass: dict[str, object] | None, receipt_path: Path, *, proof_to_sign: dict[str, object] | None = None, receipt_bytes: bytes | None = None, expected: str) -> None:
+        tx = self._transaction(fixture)
+        state = tx.store.load()
+        signed_proof = proof_to_sign if proof_to_sign is not None else proof_to_pass
+        envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan, automatic_migration_backup=signed_proof, signing_key_id="integration-routine-key")
+        tx.journal.reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+        if receipt_bytes is None:
+            receipt_path.unlink(missing_ok=True)
+        else:
+            receipt_path.write_bytes(receipt_bytes)
+            receipt_path.chmod(0o640)
+        with patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path), self.assertRaisesRegex(activation.ActivationError, expected):
+            tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=str(fixture["identity_digest"]), preparation_metadata_sha256=str(fixture["metadata_digest"]), envelope=envelope, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration_plan, automatic_migration_backup=proof_to_pass, database_observation_sha256=str(migration_plan["database_observation_sha256"]))
+        self.assertNotIn(operation_id, tx.store.load()["activation_operations"])
+
+    def _receiver_request_config(self, fixture: dict[str, object], *, port: int, request_root: Path) -> deploy_prod.DeployConfig:
+        return deploy_prod.DeployConfig({"contract": deploy_prod.CONFIG_CONTRACT, "version": 1, "receiver": {"adapter_script": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "receiver_python_executable": sys.executable, "activation_request_root": str(request_root), "publication_root": str(fixture["publication"]), "prepared_root": str(fixture["prepared"]), "repository_root": str(fixture["checkout"]), "trusted_root": str(fixture["trusted_root"]), "trusted_root_version": hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16], "activation_journal": str(fixture["activation_journal"].root), "authorization_policy": str(fixture["policy_path"]), "legacy_source": str(fixture["legacy_runtime"]), "deployment_lock_file": str(fixture["deployment_lock"]), "runtime_env_file": str(fixture["runtime_env"]), "container_name": str(fixture["lifecycle_container_name"]), "network": str(fixture["lifecycle_network"]), "host_port": port, "health_path": "/healthz"}}, Path(fixture["root"]) / "unused-config.json", ROOT)
+
+    def _run_automatic_wrapper_in_process(self, fixture: dict[str, object], *, operation_id: str, retry_key: str, port: int, binding: dict[str, object], envelope: dict[str, object], receipt_path: Path) -> int:
+        """Run the real immutable receiver entrypoint with isolated fixed-receipt custody."""
+        identity = fixture["identity"]
+        assert isinstance(identity, provenance.TrustedReleaseIdentity)
+        request_root = Path(fixture["root"]) / "automatic-receiver-requests"
+        config = self._receiver_request_config(fixture, port=port, request_root=request_root)
+        _write_receiver_activation_request(config, identity=identity, identity_digest=str(fixture["identity_digest"]), metadata_digest=str(fixture["metadata_digest"]), operation_id=operation_id, retry_key=retry_key, binding=binding, delivery_envelope=fixture["delivery_envelope"], activation_envelope=envelope)
+        app_dir = Path(fixture["root"]) / "automatic-wrapper-app"
+        request_env = {"APP_DIR": str(app_dir), "DEPLOY_LOCK_FILE": str(fixture["deployment_lock"]), "DEPLOY_RUNTIME_ENV_FILE": str(fixture["runtime_env"]), "CC_IMMUTABLE_RUNTIME_ADAPTER": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "CC_RECEIVER_AUTHORIZATION_POLICY": str(fixture["policy_path"]), "CC_IMMUTABLE_RUNTIME_MODE": "activate", "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": str(fixture["identity_digest"]), "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": str(fixture["metadata_digest"]), "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id, "CC_IMMUTABLE_RUNTIME_RETRY_KEY": retry_key, "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root), "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": str(fixture["publication"]), "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": str(fixture["prepared"]), "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": str(fixture["checkout"]), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": str(fixture["trusted_root"]), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16], "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": str(fixture["lifecycle_container_name"]), "CC_IMMUTABLE_RUNTIME_NETWORK": str(fixture["lifecycle_network"]), "CC_IMMUTABLE_RUNTIME_HOST_PORT": str(port), "CC_IMMUTABLE_RUNTIME_REQUEST_ID": operation_id, "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": str(request_root), "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": identity.source_sha, "CC_RECEIVER_TRUSTED_ROOT": str(fixture["trusted_root"]), "CC_RECEIVER_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root)}
+        with patch.dict(os.environ, request_env), patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path):
+            return production_wrapper.run("activate")
 
     def _transaction(self, fixture: dict[str, object]) -> activation.ActivationTransaction:
         os.environ["GH_ATTESTATION_CLI"] = str(fixture["gh_wrapper"])
@@ -1570,9 +1648,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
     def test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback(self) -> None:
         """Exercise the wrapper across a real migrated database and recovery path."""
         with TemporaryDirectory() as directory_name:
-            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", historical_legacy=True, standard_ci=True)
+            fixture = self._fixture(Path(directory_name) / "migration-first", candidate_nonce="migration-first", standard_ci=True, automatic_migration_baseline=True)
+            self._install_fixture_routine_key(fixture)
             legacy_root = Path(fixture["legacy_runtime"])
-            self.assertFalse((legacy_root / "prisma" / "migrations" / migrations.SUPPORTED_BASELINE_FIRST_DELTA).exists())
             self.assertNotEqual(migrations.schema_digest(legacy_root), migrations.schema_digest(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime"))
             self._prepare_fixture_database(fixture, Path(fixture["legacy_runtime"]))
             tx = self._transaction(fixture)
@@ -1584,13 +1662,40 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             config = lifecycle.LifecycleConfig(container_name=str(fixture["lifecycle_container_name"]), network=str(fixture["lifecycle_network"]), host_port=18081, env_file=Path(fixture["runtime_env"]), health_provenance="application")
             migration_plan = production_wrapper._migration_plan(tx, fixture["identity_digest"], fixture["metadata_digest"], env_file=Path(fixture["runtime_env"]), docker=docker, network=config.network)
             self.assertTrue(migration_plan["required"])
-            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan)
+            self.assertEqual(
+                len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
+                len(migrations.migration_inventory(legacy_root)) + 1,
+            )
+            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261225120000_snapshot_transfer_reward_terms").exists())
+            self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
+            proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, operation_id, migration_plan)
+            valid_receipt_bytes = receipt_path.read_bytes()
+
+            wrong_candidate = dict(proof, target_sha="f" * 40)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-wrong-candidate", "integration-migration-wrong-candidate-forward", wrong_candidate, receipt_path, receipt_bytes=valid_receipt_bytes, expected="different candidate, operation, or preparation")
+            wrong_database = dict(proof, database_identity_sha256="f" * 64)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-wrong-database", "integration-migration-wrong-database-forward", wrong_database, receipt_path, receipt_bytes=valid_receipt_bytes, expected="database_identity_sha256 does not match")
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-missing-receipt", "integration-migration-missing-receipt-forward", proof, receipt_path, receipt_bytes=None, expected="protected backup receipt is unavailable")
+            stale_proof, stale_path = self._automatic_migration_receipt_fixture(fixture, "integration-migration-stale", migration_plan, age=timedelta(days=2))
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-stale", "integration-migration-stale-forward", stale_proof, stale_path, receipt_bytes=stale_path.read_bytes(), expected="stale or from the future")
+            changed_receipt = json.loads(valid_receipt_bytes)
+            changed_receipt["databaseIdentitySha256"] = "f" * 64
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-receipt-identity", "integration-migration-receipt-identity-forward", proof, receipt_path, receipt_bytes=provenance._canonical_json(changed_receipt) + b"\n", expected="does not match the fixed receiver-owned receipt")
+            changed_proof = dict(proof, backup_sha256="f" * 64)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-changed-binding", "integration-migration-changed-binding-forward", changed_proof, receipt_path, proof_to_sign=proof, receipt_bytes=valid_receipt_bytes, expected="does not match the fixed receiver-owned receipt")
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-replay", "integration-migration-replay-forward", proof, receipt_path, receipt_bytes=valid_receipt_bytes, expected="different candidate, operation, or preparation")
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-no-proof", "integration-migration-no-proof-forward", None, receipt_path, receipt_bytes=valid_receipt_bytes, expected="cannot activate a database migration without exact backup evidence")
+
+            receipt_path.write_bytes(valid_receipt_bytes)
+            receipt_path.chmod(0o640)
+            binding = activation.activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"], rollback_target=retention.LEGACY_BASELINE_ID, expected_pointer_generation=state["pointer_generation"], destination=str(fixture["prepared"]), execution_mode="operational", migration=migration_plan, automatic_migration_backup=proof)
+            forward, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan, automatic_migration_backup=proof, signing_key_id="integration-routine-key")
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = int(probe.getsockname()[1])
             try:
-                result = self._run_production_wrapper(fixture, mode="activate", operation_id=operation_id, retry_key=retry_key, port=port, envelope=forward)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                result = self._run_automatic_wrapper_in_process(fixture, operation_id=operation_id, retry_key=retry_key, port=port, binding=binding, envelope=forward, receipt_path=receipt_path)
+                self.assertEqual(result, 0)
                 committed = tx.store.load()
                 self.assertEqual(committed["activation_operations"][operation_id]["phase"], "successful-activation")
                 self.assertEqual(committed["activation_operations"][operation_id]["migration"]["outcome"], "applied")
