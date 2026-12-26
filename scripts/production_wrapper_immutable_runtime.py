@@ -425,8 +425,9 @@ def _migration_plan(transaction: activation.ActivationTransaction, identity_sha2
             except migrations.MigrationCompatibilityError as error:
                 _fail(f"candidate migration inventory is not a valid incumbent extension: {error}")
     database_digest = observed.identity_sha256 if observed is not None else None
+    database_observation_sha256 = migrations.database_observation_identity(observed.server) if observed is not None else None
     rollback_digest = migrations.compatibility_digest(inventory=incumbent_inventory, schema_sha256=incumbent_schema, runtime_integrity=incumbent_integrity)
-    return {"required": not same_schema_and_inventory and historical_compatibility is None, "candidate_inventory_sha256": candidate_digest, "incumbent_inventory_sha256": incumbent_digest, "candidate_schema_sha256": candidate_schema, "incumbent_schema_sha256": incumbent_schema, "incumbent_runtime_integrity_sha256": incumbent_integrity_digest, "database_identity_sha256": database_digest, "rollback_compatibility_sha256": rollback_digest if observed is not None else None, "compatibility": historical_compatibility, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
+    return {"required": not same_schema_and_inventory and historical_compatibility is None, "candidate_inventory_sha256": candidate_digest, "incumbent_inventory_sha256": incumbent_digest, "candidate_schema_sha256": candidate_schema, "incumbent_schema_sha256": incumbent_schema, "incumbent_runtime_integrity_sha256": incumbent_integrity_digest, "database_identity_sha256": database_digest, "database_observation_sha256": database_observation_sha256, "rollback_compatibility_sha256": rollback_digest if observed is not None else None, "compatibility": historical_compatibility, "phase": "not-required", "outcome": None, "evidence_sha256": None, "observed_at": None}
 
 
 def _ensure_replay_reservation(transaction: activation.ActivationTransaction, envelope: dict[str, Any], identity: dict[str, Any], *, operation: str) -> None:
@@ -484,7 +485,7 @@ def run(mode: str) -> int:
             rollback_target = state.get("active_release") or retention.LEGACY_BASELINE_ID
             with transaction.lifecycle_lock():
                 _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-forward")
-            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational", migration=migration_plan, automatic_migration_backup=receiver_request.get("automaticMigrationBackup") if receiver_request is not None else None)
+            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational", migration=migration_plan, automatic_migration_backup=receiver_request.get("automaticMigrationBackup") if receiver_request is not None else None, database_observation_sha256=migration_plan.get("database_observation_sha256") if isinstance(migration_plan, dict) else None)
             _result(coordinator.activate(operation_id, activation_envelope=activation_envelope))
             return 0
         operation = store.load()["activation_operations"].get(operation_id)

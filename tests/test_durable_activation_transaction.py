@@ -3,10 +3,15 @@ from __future__ import annotations
 import importlib.util
 import copy
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 
@@ -74,7 +79,7 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         tx.journal = Mock()
         tx.trust = Mock()
         tx.revision_allowlist = Mock()
-        tx._activation_admission = Mock(return_value=SimpleNamespace(identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64))
+        tx._activation_admission = Mock(return_value=SimpleNamespace(identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, preparation_path=Path("C:/prepared/preparation.json")))
         integer_identity_fields = {"repository_id", "repository_owner_id", "run_id", "run_attempt", "artifact_id", "artifact_service_zip_bytes", "archive_bytes"}
         identity = {name: (1 if name in integer_identity_fields else "x") for name in retention.provenance.TrustedReleaseIdentity.__dataclass_fields__}
         tx._candidate = Mock(return_value=(identity, None, None))
@@ -104,11 +109,15 @@ class DurableActivationBoundaryTests(unittest.TestCase):
             "contract": "clashcookies.automatic-migration-backup-proof",
             "version": 1,
             "target_sha": "x",
+            "operation_id": "operation",
+            "preparation_metadata_sha256": "b" * 64,
             "candidate_inventory_sha256": "d" * 64,
             "candidate_schema_sha256": "f" * 64,
             "database_identity_sha256": "2" * 64,
+            "database_observation_sha256": "4" * 64,
             "receipt_id": "a" * 32,
             "backup_id": "20261226T100000000Z-fixture",
+            "invocation_id": "5" * 32,
             "backup_sha256": "3" * 64,
             "bytes": 13,
             "created_at": "2026-12-26T10:00:00Z",
@@ -121,7 +130,8 @@ class DurableActivationBoundaryTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "routine authorization key cannot activate a database migration"):
                 tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope=activation_envelope, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration)
         tx.delivery_envelope = {"signature": {"key_id": "routine-key"}}
-        result = tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope={}, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration, automatic_migration_backup=backup)
+        with patch.object(activation, "_validate_automatic_migration_backup"), patch.object(activation.migrations, "assert_automatic_migration_sql_safe"):
+            result = tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope={}, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration, automatic_migration_backup=backup, database_observation_sha256="4" * 64)
         self.assertEqual(result["phase"], "validated-intent")
         self.assertEqual(captured["binding"]["automaticMigrationBackup"], backup)
         self.assertEqual(tx.store.begin_activation.call_args.kwargs["automatic_migration_backup"], backup)
@@ -132,6 +142,42 @@ class DurableActivationBoundaryTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(Exception):
                 tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope={}, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration, automatic_migration_backup=invalid)
         tx.store.begin_activation.assert_not_called()
+
+    def test_receiver_matches_signed_proof_to_fixed_protected_receipt_file(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt_path = root / "backup-receipts" / "deploy-success.json"
+            receipt_path.parent.mkdir(mode=0o700)
+            now = datetime.now(timezone.utc).replace(microsecond=(datetime.now(timezone.utc).microsecond // 1000) * 1000)
+            created = now - timedelta(seconds=20)
+            completed = now - timedelta(seconds=5)
+            backup_id = created.strftime("%Y%m%dT%H%M%S") + f"{created.microsecond // 1000:03d}Z-fixture"
+            daily = f"clashcookies-prod/daily/{created:%Y/%m/%d}/clashcookies-prod-{backup_id}.dump.age"
+            receipt = {"contract": "clashcookies.backup-success-receipt", "version": 1, "receiptId": "a" * 32, "invocationId": "6" * 32, "backupId": backup_id,
+                       "createdAt": created.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                       "completedAt": completed.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                       "bytes": 13, "sha256": "3" * 64, "databaseIdentitySha256": "4" * 64,
+                       "objects": [{"key": daily, "retentionClass": "daily", "bytes": 13, "sha256": "3" * 64}]}
+            receipt_path.write_text(json.dumps(receipt, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+            receipt_path.chmod(0o640)
+            preparation_path = root / "preparation.json"
+            preparation_path.write_bytes(b"{}"); preparation_path.chmod(0o600)
+            os.utime(preparation_path, (created.timestamp() - 2, created.timestamp() - 2))
+            proof = {"contract": "clashcookies.automatic-migration-backup-proof", "version": 1, "target_sha": "e" * 40,
+                     "operation_id": "operation", "preparation_metadata_sha256": hashlib.sha256(b"{}").hexdigest(),
+                     "candidate_inventory_sha256": "1" * 64, "candidate_schema_sha256": "2" * 64,
+                     "database_identity_sha256": "5" * 64, "database_observation_sha256": "4" * 64,
+                     "invocation_id": "6" * 32,
+                     "receipt_id": "a" * 32, "backup_id": backup_id, "backup_sha256": "3" * 64, "bytes": 13,
+                     "created_at": receipt["createdAt"], "completed_at": receipt["completedAt"],
+                     "verified_at": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"), "daily_object_key": daily}
+            migration = {"required": True, "candidate_inventory_sha256": "1" * 64, "candidate_schema_sha256": "2" * 64, "database_identity_sha256": "5" * 64}
+            identity = {"source_sha": "e" * 40}
+            with patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path):
+                activation._validate_automatic_migration_backup(proof, migration, identity, operation_id="operation", preparation_metadata_sha256=proof["preparation_metadata_sha256"], database_observation_sha256="4" * 64, preparation_path=preparation_path, now=now)
+                receipt_path.unlink()
+                with self.assertRaisesRegex(activation.ActivationError, "cannot be opened"):
+                    activation._validate_automatic_migration_backup(proof, migration, identity, operation_id="operation", preparation_metadata_sha256=proof["preparation_metadata_sha256"], database_observation_sha256="4" * 64, preparation_path=preparation_path, now=now)
 
     def test_advance_validates_forward_authority_before_delivery_consumption(self) -> None:
         tx = object.__new__(activation.ActivationTransaction)

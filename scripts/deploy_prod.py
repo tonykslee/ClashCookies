@@ -1845,16 +1845,13 @@ def _candidate_migration_summary(candidate: dict[str, Any]) -> dict[str, Any]:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(archive.extractfile(member).read())
             inventory = migrations.migration_inventory(root)
-            # Routine main authorization covers reviewed additive migrations.
-            # Statements with destructive or data-rewriting semantics need an
-            # exceptional decision; matching destructive statements fail closed.
-            destructive = re.compile(r"(?im)^\s*(?:DROP\s+(?:TABLE|COLUMN|SCHEMA|DATABASE|INDEX|TYPE)|TRUNCATE\b|DELETE\s+FROM\b|UPDATE\s+\w+\s+SET\b|ALTER\s+TABLE\b.*\b(?:DROP|RENAME|TYPE)\b|CREATE\s+OR\s+REPLACE\b|.*\bCASCADE\b)")
-            unsafe = []
+            unsupported = []
             for item in inventory:
                 sql = (root / "prisma" / "migrations" / item["name"] / "migration.sql").read_text(encoding="utf-8")
-                if destructive.search(sql):
-                    unsafe.append(item["name"])
-            return {"inventorySha256": migrations.inventory_digest(inventory), "schemaSha256": migrations.schema_digest(root), "migrationNames": [item["name"] for item in inventory], "destructiveMigrations": unsafe}
+                eligible, _reason = migrations.automatic_migration_sql_eligible(sql)
+                if not eligible:
+                    unsupported.append(item["name"])
+            return {"inventorySha256": migrations.inventory_digest(inventory), "schemaSha256": migrations.schema_digest(root), "migrationNames": [item["name"] for item in inventory], "unsupportedAutomaticMigrations": unsupported}
     except (OSError, KeyError, ValueError, tarfile.TarError, zipfile.BadZipFile, migrations.MigrationCompatibilityError) as error:
         _fail(f"candidate migration inputs could not be read from the verified artifact: {type(error).__name__}")
 
@@ -1863,9 +1860,8 @@ def _migration_expectation(candidate: dict[str, Any], incumbent: dict[str, Any])
     summary = _candidate_migration_summary(candidate)
     required = summary["inventorySha256"] != incumbent["inventorySha256"] or summary["schemaSha256"] != incumbent["schemaSha256"]
     new = sorted(set(summary["migrationNames"]) - set(incumbent["migrationNames"]))
-    unsafe = sorted(set(summary.get("destructiveMigrations", [])) & set(new))
-    _require(not unsafe, "automatic release blocked: destructive or data-rewriting migration requires an exceptional owner decision: " + ", ".join(unsafe), EXIT_AUTHORIZATION)
-    return {"expected": required, "candidateInventorySha256": summary["inventorySha256"], "incumbentInventorySha256": incumbent["inventorySha256"], "candidateSchemaSha256": summary["schemaSha256"], "incumbentSchemaSha256": incumbent["schemaSha256"], "newMigrations": new}
+    unsupported = sorted(set(summary.get("unsupportedAutomaticMigrations", [])) & set(new))
+    return {"expected": required, "candidateInventorySha256": summary["inventorySha256"], "incumbentInventorySha256": incumbent["inventorySha256"], "candidateSchemaSha256": summary["schemaSha256"], "incumbentSchemaSha256": incumbent["schemaSha256"], "newMigrations": new, "unsupportedAutomaticMigrations": unsupported}
 
 
 def _inspect_schema_compatibility(config: DeployConfig, expectation: dict[str, Any], runner: Runner, *, database_observation_sha256: str | None = None) -> dict[str, Any]:
@@ -1919,6 +1915,8 @@ def _release_confirmation_prompt(target_sha: str, expectation: dict[str, Any], v
     if expectation["expected"]:
         names = ", ".join(expectation["newMigrations"]) or "schema or migration content changed without a new migration name"
         lines.append(f"  - you approve this release's DATABASE MIGRATION: {names}.")
+        if expectation.get("unsupportedAutomaticMigrations"):
+            lines.append("  - the migration SQL is outside the automatic allowlisted additive grammar; this is an exceptional owner-operated migration decision.")
     else:
         lines.append("No database migration is expected.")
     lines.append("Proceed with this release? [y/N] ")
@@ -2065,7 +2063,7 @@ try:
     active = state.get("active_release")
     rollback = active or retention.LEGACY_BASELINE_ID
     binding = activation.activation_binding(operation_id=os.environ["CC_IMMUTABLE_RUNTIME_OPERATION_ID"], retry_key=os.environ["CC_IMMUTABLE_RUNTIME_RETRY_KEY"], candidate_release=identity_sha, preparation_metadata_sha256=metadata_sha, incumbent_release=active, previous_known_good_release=state.get("previous_known_good_release"), rollback_target=rollback, expected_pointer_generation=state["pointer_generation"], destination=str(tx.prepared_root), execution_mode="operational", migration=plan)
-    print(json.dumps({"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseObservationSha256": database_observation_sha256, "state": {"pointerGeneration": state["pointer_generation"], "activeRelease": active, "previousKnownGoodRelease": state.get("previous_known_good_release"), "rollbackTarget": rollback}}, sort_keys=True))
+    print(json.dumps({"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseIdentitySha256": observed_database.identity_sha256, "databaseObservationSha256": database_observation_sha256, "state": {"pointerGeneration": state["pointer_generation"], "activeRelease": active, "previousKnownGoodRelease": state.get("previous_known_good_release"), "rollbackTarget": rollback}}, sort_keys=True))
 finally:
     stack.close()
 '''
@@ -2100,7 +2098,7 @@ def _probe_binding(config: DeployConfig, candidate: dict[str, Any], operation_id
         value = json.loads(result.stdout)
     except json.JSONDecodeError:
         _fail("receiver binding inspection returned malformed evidence", EXIT_RECONCILIATION)
-    _require(isinstance(value, dict) and isinstance(value.get("binding"), dict) and isinstance(value.get("bindingDigest"), str) and SHA256_RE.fullmatch(str(value.get("databaseObservationSha256", ""))) is not None, "receiver binding inspection is incomplete", EXIT_RECONCILIATION)
+    _require(isinstance(value, dict) and isinstance(value.get("binding"), dict) and isinstance(value.get("bindingDigest"), str) and SHA256_RE.fullmatch(str(value.get("databaseIdentitySha256", ""))) is not None and SHA256_RE.fullmatch(str(value.get("databaseObservationSha256", ""))) is not None, "receiver binding inspection is incomplete", EXIT_RECONCILIATION)
     _require(activation.activation_binding_digest(value["binding"]) == value["bindingDigest"], "receiver binding digest failed local canonical revalidation", EXIT_RECONCILIATION)
     return value
 
@@ -2887,6 +2885,7 @@ def _run_migration_backup(config: DeployConfig, *, target_sha: str, operation_id
     _require(result.returncode == 0, _safe_ssh_failure("fixed migration backup unit start", result), EXIT_AUTHORIZATION)
     receipt = _read_backup_success_receipt(config, runner, allow_missing=True, max_age_seconds=BACKUP_SUCCESS_RECEIPT_MAX_AGE_SECONDS)
     _require(receipt is not None, "receiver backup success receipt is missing after the fixed backup start", EXIT_AUTHORIZATION)
+    _require(isinstance(receipt.get("invocationId"), str) and re.fullmatch(r"[a-f0-9]{32}", receipt["invocationId"]) is not None, "fixed backup unit receipt lacks its exact systemd invocation ID", EXIT_AUTHORIZATION)
     if previous_receipt is not None:
         _require(receipt["receiptId"] != previous_receipt["receiptId"] and receipt["backupId"] != previous_receipt["backupId"], "migration backup success receipt was not refreshed by a new run", EXIT_AUTHORIZATION)
         _require(receipt["_createdAtUtc"] >= previous_receipt["_completedAtUtc"] and receipt["_completedAtUtc"] > previous_receipt["_completedAtUtc"], "migration backup receipt timestamps did not advance from the previous successful run", EXIT_AUTHORIZATION)
@@ -2898,7 +2897,7 @@ def _run_migration_backup(config: DeployConfig, *, target_sha: str, operation_id
     match = re.search(r"success date=[0-9-]+ backupId=([A-Za-z0-9._-]+) bytes=([0-9]+) sha256=([a-f0-9]{64}) databaseIdentitySha256=([a-f0-9]{64}) objects=([0-9]+)", verified.stdout)
     _require(match is not None and match[1] == receipt["backupId"] and int(match[2]) == receipt["bytes"] and match[3] == receipt["sha256"] and match[4] == database_observation_sha256 and int(match[5]) == 1, "off-host migration backup evidence is incomplete or mismatched", EXIT_AUTHORIZATION)
     daily = next(item for item in receipt["objects"] if item["retentionClass"] == "daily")
-    return {"startedAt": receipt["createdAt"], "finishedAt": receipt["completedAt"], "verifiedAt": _now_stamp(), "receiptId": receipt["receiptId"], "backupId": receipt["backupId"], "backupSha256": receipt["sha256"], "databaseObservationSha256": receipt["databaseIdentitySha256"], "bytes": str(receipt["bytes"]), "dailyObjectKey": daily["key"], "targetSha": target_sha, "operationId": operation_id}
+    return {"startedAt": receipt["createdAt"], "finishedAt": receipt["completedAt"], "verifiedAt": _now_stamp(), "receiptId": receipt["receiptId"], "backupId": receipt["backupId"], "invocationId": receipt["invocationId"], "backupSha256": receipt["sha256"], "databaseObservationSha256": receipt["databaseIdentitySha256"], "bytes": str(receipt["bytes"]), "dailyObjectKey": daily["key"], "targetSha": target_sha, "operationId": operation_id}
 
 
 def _assert_backup_current(config: DeployConfig, runner: Runner, *, now: datetime | None = None) -> dict[str, str]:
@@ -3289,6 +3288,7 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         policy_evidence["exactRevisionUpdatePlan"] = {"producerRevision": identity.producer_revision, "signerRevision": identity.signer_revision, "missing": policy_evidence.get("missing", []), "local": allowlist_plan, "receiver": {"policySha256": policy_evidence.get("policySha256"), "allowlistSha256": policy_evidence.get("allowlistSha256")}}
         incumbent = incumbent_evidence["incumbent"]
         expectation = _migration_expectation(candidate, incumbent)
+        _require(not automatic or not expectation["unsupportedAutomaticMigrations"], "automatic release blocked: migration SQL is outside the allowlisted additive grammar; use the owner-operated exceptional migration path for review: " + ", ".join(expectation["unsupportedAutomaticMigrations"]), EXIT_AUTHORIZATION)
         print(json.dumps(_inspect_schema_compatibility(config, expectation, runner), sort_keys=True))
         print(json.dumps({"check": "receiver-preflight", "devValidation": dev_validation, "incumbent": {"release": incumbent["release"], "checks": incumbent_evidence["checks"]}, "evidence": policy_evidence, "migrationExpectation": expectation, "enforcedLaterByReceiver": ["preparation headroom admission", "database identity and migration admission", "binding, replay, and pointer checks under lock"], "notVerified": ["recent recoverable backup", "staging gate or waiver", "host memory headroom"]}, sort_keys=True))
         manifest.update({"phase": "preflight-passed", "devValidation": dev_validation, "migrationExpectation": expectation})
@@ -3442,14 +3442,18 @@ def _release_locked(config: DeployConfig, workspace_root: Path, workspace: Path,
         except (DeployProdError, OSError, ValueError, KeyError) as error:
             _mark_reconciliation(workspace, manifest, "migration backup was not verified; activation remains unauthorized")
             _fail(f"migration backup was not verified; activation was not authorized: {error}", EXIT_RECONCILIATION, "migration-backup-unverified")
-        _require(migration.get("database_identity_sha256") == binding_result["databaseObservationSha256"], "migration binding database identity changed before backup authorization", EXIT_RECONCILIATION)
+        _require(migration.get("database_identity_sha256") == binding_result["databaseIdentitySha256"], "migration binding database identity changed before backup authorization", EXIT_RECONCILIATION)
         automatic_backup_proof = {
             "contract": "clashcookies.automatic-migration-backup-proof",
             "version": 1,
             "target_sha": candidate["targetSha"],
+            "operation_id": operation_id,
+            "preparation_metadata_sha256": candidate["preparationMetadataSha256"],
             "candidate_inventory_sha256": migration.get("candidate_inventory_sha256"),
             "candidate_schema_sha256": migration.get("candidate_schema_sha256"),
-            "database_identity_sha256": binding_result["databaseObservationSha256"],
+            "database_identity_sha256": binding_result["databaseIdentitySha256"],
+            "database_observation_sha256": binding_result["databaseObservationSha256"],
+            "invocation_id": migration_backup["invocationId"],
             "receipt_id": migration_backup["receiptId"],
             "backup_id": migration_backup["backupId"],
             "backup_sha256": migration_backup["backupSha256"],

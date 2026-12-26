@@ -16,13 +16,16 @@ from copy import deepcopy
 from datetime import datetime, timedelta
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import threading
 from typing import Any
 
 import durable_artifact_retention as retention
 import immutable_runtime_preparation as preparation
+import migration_compatibility as migrations
 import runtime_artifact_provenance as provenance
 
 
@@ -30,6 +33,9 @@ ACTIVATION_CONTRACT = "clashcookies.durable-activation-transaction"
 ACTIVATION_VERSION = 1
 ACTIVATION_AUTHORIZATION_FORWARD = "activation-forward"
 ACTIVATION_AUTHORIZATION_RECOVERY = "activation-recovery"
+AUTOMATIC_BACKUP_RECEIPT_PATH = Path("/var/lib/clashcookies-backup-receipts/deploy-success.json")
+AUTOMATIC_BACKUP_RECEIPT_MAX_BYTES = 4096
+AUTOMATIC_BACKUP_RECEIPT_MAX_AGE_SECONDS = 26 * 60 * 60
 
 _DURABLE_INTENT_BINDING_FIELDS = (
     "operation_id", "phase", "retry_key", "candidate_release",
@@ -83,7 +89,7 @@ def activation_binding(*, operation_id: str, retry_key: str, candidate_release: 
         value["execution_mode"] = "operational"
     if migration is not None:
         base_fields = {"required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256", "phase", "outcome", "evidence_sha256", "observed_at"}
-        _require(isinstance(migration, dict) and (set(migration) == base_fields or set(migration) == base_fields | {"compatibility"}), "migration authorization binding is malformed")
+        _require(isinstance(migration, dict) and (set(migration) == base_fields or set(migration) == base_fields | {"compatibility"} or set(migration) == base_fields | {"database_observation_sha256"} or set(migration) == base_fields | {"compatibility", "database_observation_sha256"}), "migration authorization binding is malformed")
         retention.validate_migration_compatibility(migration.get("compatibility"))
         value["migration"] = {key: migration[key] for key in ("required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256")}
         if "compatibility" in migration:
@@ -100,27 +106,116 @@ def activation_binding_digest(binding: dict[str, Any]) -> str:
 
 
 _AUTOMATIC_MIGRATION_BACKUP_FIELDS = frozenset({
-    "contract", "version", "target_sha", "candidate_inventory_sha256",
-    "candidate_schema_sha256", "database_identity_sha256", "receipt_id",
-    "backup_id", "backup_sha256", "bytes", "created_at", "completed_at",
+    "contract", "version", "target_sha", "operation_id",
+    "preparation_metadata_sha256", "candidate_inventory_sha256",
+    "candidate_schema_sha256", "database_identity_sha256",
+    "database_observation_sha256", "receipt_id", "backup_id",
+    "invocation_id", "backup_sha256", "bytes", "created_at", "completed_at",
     "verified_at", "daily_object_key",
 })
 
 
-def _validate_automatic_migration_backup(evidence: Any, migration: dict[str, Any] | None, identity: dict[str, Any], *, now: datetime | None = None) -> None:
-    """Validate the signed receipt proof against the receiver's exact plan."""
+def _read_protected_backup_receipt(*, now: datetime | None = None) -> dict[str, Any]:
+    """Read only the fixed backup-service receipt, rejecting path and file substitution."""
+    path = AUTOMATIC_BACKUP_RECEIPT_PATH
+    for parent in reversed(path.parents):
+        try:
+            info = os.lstat(parent)
+        except OSError as error:
+            _fail(f"protected backup receipt parent is unavailable: {type(error).__name__}")
+        _require(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode), "protected backup receipt parent is unsafe")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        _fail(f"protected backup receipt cannot be opened: {type(error).__name__}")
+    try:
+        before = os.fstat(descriptor)
+        _require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and 0 < before.st_size <= AUTOMATIC_BACKUP_RECEIPT_MAX_BYTES, "protected backup receipt file identity or size is unsafe")
+        _require(stat.S_IMODE(before.st_mode) & 0o022 == 0, "protected backup receipt is group or world writable")
+        chunks: list[bytes] = []
+        remaining = AUTOMATIC_BACKUP_RECEIPT_MAX_BYTES + 1
+        while remaining:
+            chunk = os.read(descriptor, min(remaining, 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(descriptor)
+        _require((after.st_dev, after.st_ino, after.st_size) == (before.st_dev, before.st_ino, before.st_size) and len(raw) == before.st_size, "protected backup receipt changed during read")
+    finally:
+        os.close(descriptor)
+
+    class DuplicateField(ValueError):
+        pass
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise DuplicateField(key)
+            value[key] = item
+        return value
+
+    try:
+        receipt = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError, TypeError):
+        _fail("protected backup receipt is malformed or ambiguous")
+    required = {"contract", "version", "receiptId", "completedAt", "backupId", "createdAt", "bytes", "sha256", "databaseIdentitySha256", "objects"}
+    _require(isinstance(receipt, dict) and required <= set(receipt) and set(receipt) <= required | {"invocationId"}, "protected backup receipt schema is unsupported")
+    _require(receipt.get("contract") == "clashcookies.backup-success-receipt" and receipt.get("version") == 1, "protected backup receipt contract is unsupported")
+    receipt_id = receipt.get("receiptId")
+    invocation_id = receipt.get("invocationId")
+    _require(isinstance(receipt_id, str) and re.fullmatch(r"[a-f0-9]{32}", receipt_id) is not None and (invocation_id is None or isinstance(invocation_id, str) and re.fullmatch(r"[a-f0-9]{32}", invocation_id) is not None), "protected backup receipt identity is malformed")
+    backup_id = receipt.get("backupId")
+    _require(isinstance(backup_id, str) and re.fullmatch(r"[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+", backup_id) is not None, "protected backup ID is malformed")
+    _require(type(receipt.get("bytes")) is int and receipt["bytes"] > 0 and provenance.SHA256_RE.fullmatch(str(receipt.get("sha256", ""))) is not None and provenance.SHA256_RE.fullmatch(str(receipt.get("databaseIdentitySha256", ""))) is not None, "protected backup receipt digest evidence is malformed")
+    timestamps: dict[str, datetime] = {}
+    for field in ("createdAt", "completedAt"):
+        value = receipt.get(field)
+        _require(isinstance(value, str) and value.endswith("Z"), "protected backup receipt timestamp is malformed")
+        try:
+            timestamps[field] = datetime.fromisoformat(value[:-1] + "+00:00")
+        except ValueError:
+            _fail("protected backup receipt timestamp is malformed")
+    created, completed = timestamps["createdAt"], timestamps["completedAt"]
+    try:
+        captured = datetime.strptime(backup_id[:18], "%Y%m%dT%H%M%S%f").replace(tzinfo=created.tzinfo)
+    except ValueError:
+        _fail("protected backup ID timestamp is malformed")
+    current = now or datetime.now(timezone.utc)
+    age = (current - completed).total_seconds()
+    # The service's object ID carries millisecond precision while its JSON
+    # receipt timestamps are second precision. Accept only the same second.
+    _require(abs((created - captured).total_seconds()) < 1 and created <= completed and 0 <= (completed - created).total_seconds() <= 16 * 60 and -300 <= age <= AUTOMATIC_BACKUP_RECEIPT_MAX_AGE_SECONDS, "protected backup receipt is stale or contradictory")
+    objects = receipt.get("objects")
+    _require(isinstance(objects, list) and 1 <= len(objects) <= 3, "protected backup receipt object evidence is malformed")
+    classes: set[str] = set()
+    daily_key: str | None = None
+    capture_date = f"{backup_id[:4]}/{backup_id[4:6]}/{backup_id[6:8]}"
+    for item in objects:
+        _require(isinstance(item, dict) and set(item) == {"key", "retentionClass", "bytes", "sha256"}, "protected backup receipt object schema is unsupported")
+        retention_class, key = item.get("retentionClass"), item.get("key")
+        _require(retention_class in {"daily", "weekly", "monthly"} and retention_class not in classes and isinstance(key, str) and key == f"clashcookies-prod/{retention_class}/{capture_date}/clashcookies-prod-{backup_id}.dump.age", "protected backup receipt object identity is malformed")
+        _require(type(item.get("bytes")) is int and item["bytes"] == receipt["bytes"] and item.get("sha256") == receipt["sha256"], "protected backup receipt object digest is contradictory")
+        classes.add(retention_class)
+        if retention_class == "daily":
+            daily_key = key
+    _require(daily_key is not None, "protected backup receipt has no daily object")
+    return {"receipt_id": receipt_id, "backup_id": backup_id, "invocation_id": invocation_id, "backup_sha256": receipt["sha256"], "bytes": receipt["bytes"], "database_observation_sha256": receipt["databaseIdentitySha256"], "created_at": receipt["createdAt"], "completed_at": receipt["completedAt"], "daily_object_key": daily_key}
+
+
+def _validate_automatic_migration_backup(evidence: Any, migration: dict[str, Any] | None, identity: dict[str, Any], *, operation_id: str, preparation_metadata_sha256: str, database_observation_sha256: str | None, preparation_path: Path, now: datetime | None = None, receipt: dict[str, Any] | None = None) -> None:
+    """Validate the signed proof against the plan and receiver-owned receipt."""
     _require(isinstance(migration, dict) and migration.get("required") is True, "automatic migration backup evidence has no required migration")
     _require(isinstance(evidence, dict) and set(evidence) == _AUTOMATIC_MIGRATION_BACKUP_FIELDS, "automatic migration backup evidence is incomplete or ambiguous")
     _require(evidence.get("contract") == "clashcookies.automatic-migration-backup-proof" and evidence.get("version") == 1, "automatic migration backup evidence contract is unsupported")
-    _require(evidence.get("target_sha") == identity.get("source_sha"), "automatic migration backup evidence names a different main candidate")
+    _require(evidence.get("target_sha") == identity.get("source_sha") and evidence.get("operation_id") == operation_id and evidence.get("preparation_metadata_sha256") == preparation_metadata_sha256, "automatic migration backup evidence names a different candidate, operation, or preparation")
     for evidence_field, migration_field in (("candidate_inventory_sha256", "candidate_inventory_sha256"), ("candidate_schema_sha256", "candidate_schema_sha256"), ("database_identity_sha256", "database_identity_sha256")):
         _require(evidence.get(evidence_field) == migration.get(migration_field) and provenance.SHA256_RE.fullmatch(str(evidence.get(evidence_field, ""))) is not None, f"automatic migration backup {evidence_field} does not match the receiver migration plan")
-    _require(re.fullmatch(r"[a-f0-9]{32}", str(evidence.get("receipt_id", ""))) is not None, "automatic migration backup receipt identity is malformed")
-    backup_id = evidence.get("backup_id")
-    _require(isinstance(backup_id, str) and re.fullmatch(r"[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+", backup_id) is not None, "automatic migration backup identity is malformed")
-    _require(provenance.SHA256_RE.fullmatch(str(evidence.get("backup_sha256", ""))) is not None and type(evidence.get("bytes")) is int and evidence["bytes"] > 0, "automatic migration backup digest evidence is malformed")
-    expected_key = f"clashcookies-prod/daily/{backup_id[:4]}/{backup_id[4:6]}/{backup_id[6:8]}/clashcookies-prod-{backup_id}.dump.age"
-    _require(evidence.get("daily_object_key") == expected_key, "automatic migration backup does not name its exact protected daily object")
+    _require(provenance.SHA256_RE.fullmatch(str(database_observation_sha256 or "")) is not None and evidence.get("database_observation_sha256") == database_observation_sha256, "automatic migration backup database observation does not match the receiver server identity")
+    _require(isinstance(evidence.get("invocation_id"), str) and re.fullmatch(r"[a-f0-9]{32}", evidence["invocation_id"]) is not None, "automatic migration backup is not bound to a systemd invocation")
     parsed: dict[str, datetime] = {}
     for field in ("created_at", "completed_at", "verified_at"):
         value = evidence.get(field)
@@ -133,6 +228,18 @@ def _validate_automatic_migration_backup(evidence: Any, migration: dict[str, Any
     current = now or datetime.now(parsed["verified_at"].tzinfo)
     age = (current - parsed["completed_at"]).total_seconds()
     _require(-300 <= age <= 26 * 60 * 60 and parsed["verified_at"] <= current + timedelta(minutes=5), "automatic migration backup evidence is stale or from the future")
+    actual = receipt if receipt is not None else _read_protected_backup_receipt(now=current)
+    expected_receipt = {"receipt_id": evidence.get("receipt_id"), "backup_id": evidence.get("backup_id"), "invocation_id": evidence.get("invocation_id"), "backup_sha256": evidence.get("backup_sha256"), "bytes": evidence.get("bytes"), "database_observation_sha256": evidence.get("database_observation_sha256"), "created_at": evidence.get("created_at"), "completed_at": evidence.get("completed_at"), "daily_object_key": evidence.get("daily_object_key")}
+    _require(actual == expected_receipt, "automatic migration backup proof does not match the fixed receiver-owned receipt")
+    try:
+        preparation_info = os.lstat(preparation_path)
+        _require(stat.S_ISREG(preparation_info.st_mode) and not stat.S_ISLNK(preparation_info.st_mode), "exact candidate preparation metadata is unsafe")
+        preparation_bytes, _size = preparation._stable_file(preparation_path, preparation.MAX_SOURCE_METADATA_BYTES, "automatic migration preparation metadata")
+        _require(hashlib.sha256(preparation_bytes).hexdigest() == preparation_metadata_sha256, "exact candidate preparation metadata changed before backup validation")
+        preparation_mtime = preparation_info.st_mtime
+    except OSError as error:
+        _fail(f"exact candidate preparation timestamp is unavailable: {type(error).__name__}")
+    _require(parsed["created_at"].timestamp() >= preparation_mtime - 2.0, "automatic migration backup receipt predates exact candidate preparation")
 
 
 def authorization_record_digest(envelope: dict[str, Any]) -> str:
@@ -461,7 +568,7 @@ class ActivationTransaction:
         with self._locked():
             return apply()
 
-    def begin(self, *, operation_id: str, retry_key: str, identity_sha256: str, preparation_metadata_sha256: str, envelope: dict[str, Any], rollback_target: str | None, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, automatic_migration_backup: dict[str, Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
+    def begin(self, *, operation_id: str, retry_key: str, identity_sha256: str, preparation_metadata_sha256: str, envelope: dict[str, Any], rollback_target: str | None, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, automatic_migration_backup: dict[str, Any] | None = None, database_observation_sha256: str | None = None, now: datetime | None = None) -> dict[str, Any]:
         with self._locked():
             evidence = self._activation_admission(identity_sha256, preparation_metadata_sha256, now=now, assume_locked=True)
             identity, _, _ = self._candidate(identity_sha256)
@@ -470,13 +577,31 @@ class ActivationTransaction:
             state = self.store.load()
             signed_migration = migration if isinstance(migration, dict) and (migration.get("required") or migration.get("database_identity_sha256")) else None
             if automatic_migration_backup is not None:
-                _validate_automatic_migration_backup(automatic_migration_backup, signed_migration, identity, now=now)
+                prior = state.get("activation_operations", {}).get(operation_id)
+                already_verified = isinstance(prior, dict) and prior.get("automatic_migration_backup") == automatic_migration_backup
+                expected_receipt = {"receipt_id": automatic_migration_backup.get("receipt_id"), "backup_id": automatic_migration_backup.get("backup_id"), "invocation_id": automatic_migration_backup.get("invocation_id"), "backup_sha256": automatic_migration_backup.get("backup_sha256"), "bytes": automatic_migration_backup.get("bytes"), "database_observation_sha256": automatic_migration_backup.get("database_observation_sha256"), "created_at": automatic_migration_backup.get("created_at"), "completed_at": automatic_migration_backup.get("completed_at"), "daily_object_key": automatic_migration_backup.get("daily_object_key")}
+                _validate_automatic_migration_backup(automatic_migration_backup, signed_migration, identity, operation_id=operation_id, preparation_metadata_sha256=preparation_metadata_sha256, database_observation_sha256=database_observation_sha256, preparation_path=evidence.preparation_path, now=now, receipt=expected_receipt if already_verified else None)
+                if any(provenance.routine_key_signed(item, self.trust) for item in (envelope, self.delivery_envelope)):
+                    candidate_root = evidence.preparation_path.parent / "runtime"
+                    active = state.get("active_release")
+                    if active in {None, retention.LEGACY_BASELINE_ID}:
+                        baseline = self.store.legacy_baseline_status()
+                        incumbent_root = Path(str(baseline.get("runtime_path", "")))
+                    else:
+                        active_operations = [*state.get("activation_operations", {}).values(), *state.get("retired_activation_history", {}).values()]
+                        matches = [item for item in active_operations if item.get("candidate_release") == active and item.get("phase") == "successful-activation"]
+                        _require(bool(matches), "automatic migration incumbent runtime evidence is unavailable")
+                        incumbent_root = self.prepared_root / f"candidate-{active}" / "runtime"
+                    migrations.assert_automatic_migration_sql_safe(candidate_root, incumbent_root)
             binding = activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"], rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], destination=str(self.prepared_root), execution_mode=execution_mode, migration=signed_migration, automatic_migration_backup=automatic_migration_backup)
             authorization = self._verify_activation_authorization(envelope, identity, operation=ACTIVATION_AUTHORIZATION_FORWARD, binding=binding, now=now)
             routine = any(provenance.routine_key_signed(item, self.trust) for item in (envelope, self.delivery_envelope))
             _require(not (routine and isinstance(migration, dict) and migration.get("required") and automatic_migration_backup is None), "routine authorization key cannot activate a database migration without exact backup evidence")
             authority = self.store._authority_from_journal(operation_id=operation_id, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, pointer_generation=state["pointer_generation"], journal=self.journal, operation=ACTIVATION_AUTHORIZATION_FORWARD, envelope=envelope, identity=provenance.TrustedReleaseIdentity(**identity), revision_allowlist=self.revision_allowlist, trust=self.trust, record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, retry_key=authorization.retry_key, scope=authorization.scope, state="reserved", now=now, assume_locked=True)
-            return self.store.begin_activation(operation_id=operation_id, retry_key=retry_key, candidate_release=evidence.identity_sha256, preparation_metadata_sha256=evidence.preparation_metadata_sha256, authorization_record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, authorization_scope=authorization.scope, rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], authority=authority, execution_mode=execution_mode, migration=migration, automatic_migration_backup=automatic_migration_backup, assume_locked=True)
+            persisted_migration = migration
+            if isinstance(migration, dict) and "database_observation_sha256" in migration:
+                persisted_migration = {key: value for key, value in migration.items() if key != "database_observation_sha256"}
+            return self.store.begin_activation(operation_id=operation_id, retry_key=retry_key, candidate_release=evidence.identity_sha256, preparation_metadata_sha256=evidence.preparation_metadata_sha256, authorization_record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, authorization_scope=authorization.scope, rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], authority=authority, execution_mode=execution_mode, migration=persisted_migration, automatic_migration_backup=automatic_migration_backup, assume_locked=True)
 
     def consume(self, operation_id: str, envelope: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
         state = self.store.load()

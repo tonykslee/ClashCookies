@@ -192,7 +192,13 @@ class World:
                 journal.assert_reserved(envelope, typed, self.allow, self.trust, operation="forward-release", now=now)
             return found
         tx._verify_delivery_reservation = delivery
-        tx._activation_admission = lambda d, m, **k: SimpleNamespace(identity_sha256=d, preparation_metadata_sha256=m)
+        def activation_admission(d, m, **_kwargs):
+            preparation_path = self.root / "prepared" / f"candidate-{d}" / "preparation.json"
+            preparation_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            preparation_path.write_bytes(b"meta" + d.encode("ascii"))
+            preparation_path.chmod(0o600)
+            return SimpleNamespace(identity_sha256=d, preparation_metadata_sha256=m, preparation_path=preparation_path)
+        tx._activation_admission = activation_admission
         return tx
 
     def lc(self, candidate):
@@ -273,7 +279,7 @@ class World:
         inv = self.inventories.get(candidate, [])
         base = self.inventories.get(incumbent, inv)
         plan = retention._default_migration_state()
-        plan.update(required=inv != base, database_identity_sha256=H("db"), candidate_inventory_sha256=migrations.inventory_digest(inv), incumbent_inventory_sha256=migrations.inventory_digest(base),
+        plan.update(required=inv != base, database_identity_sha256=H("db"), database_observation_sha256=H("server tuple"), candidate_inventory_sha256=migrations.inventory_digest(inv), incumbent_inventory_sha256=migrations.inventory_digest(base),
                     candidate_schema_sha256=H(json.dumps(inv)), incumbent_schema_sha256=H(json.dumps(base)), incumbent_runtime_integrity_sha256=H("rt"), rollback_compatibility_sha256=H("rb"))
         return plan
 
@@ -287,7 +293,8 @@ class World:
         state = tx.store.load()
         tx.journal.reserve(envelope, typed, self.allow, self.trust, operation="activation-forward")
         tx.begin(operation_id=op, retry_key=auth, identity_sha256=candidate, preparation_metadata_sha256=H("meta" + candidate), envelope=envelope,
-                 rollback_target=state["active_release"] or retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=self.plan(candidate, state), automatic_migration_backup=automatic_migration_backup)
+                 rollback_target=state["active_release"] or retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=self.plan(candidate, state), automatic_migration_backup=automatic_migration_backup,
+                 database_observation_sha256=self.plan(candidate, state).get("database_observation_sha256"))
         return lc.activate(op, activation_envelope=envelope)
 
     def resume(self, name, op):
@@ -336,6 +343,9 @@ class Scenarios(unittest.TestCase):
     def setUp(self):
         self.w = w = World()
         self.addCleanup(w.close)
+        self.old_backup_receipt_path = activation.AUTOMATIC_BACKUP_RECEIPT_PATH
+        activation.AUTOMATIC_BACKUP_RECEIPT_PATH = w.root / "backup-receipts" / "deploy-success.json"
+        self.addCleanup(setattr, activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", self.old_backup_receipt_path)
         base = [{"path": "prisma/migrations/1_base/migration.sql", "name": "1_base", "sha256": H("m1")}]
         w.inventories = {w.ids[n]: list(base) for n in "ICD"}
         w.db_applied = [{"name": "1_base", "checksum": H("m1")}]
@@ -510,20 +520,33 @@ class BeforeMigration(Scenarios):
         w.rollback("C", "op-C", self.recovery())
         self.assert_restored()
 
-    def backup_proof(self, candidate, plan, *, created=None):
+    def backup_proof(self, candidate, plan, *, operation_id="op-C", created=None):
         w = self.w
-        created = created or NOW() - timedelta(minutes=2)
+        preparation_path = w.root / "prepared" / f"candidate-{candidate}" / "preparation.json"
+        preparation_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        preparation_path.write_bytes(b"meta" + candidate.encode("ascii"))
+        preparation_path.chmod(0o600)
+        created = created or max(NOW(), datetime.fromtimestamp(preparation_path.stat().st_mtime, timezone.utc) + timedelta(seconds=3))
+        created = created.replace(microsecond=(created.microsecond // 1000) * 1000)
         completed = created + timedelta(seconds=20)
         verified = completed + timedelta(seconds=1)
         backup_id = created.strftime("%Y%m%dT%H%M%S") + f"{created.microsecond // 1000:03d}Z-fixture"
-        return {"contract": "clashcookies.automatic-migration-backup-proof", "version": 1,
+        proof = {"contract": "clashcookies.automatic-migration-backup-proof", "version": 1,
                 "target_sha": w.identities[candidate].source_sha,
+                "operation_id": operation_id, "preparation_metadata_sha256": H("meta" + candidate),
                 "candidate_inventory_sha256": plan["candidate_inventory_sha256"],
                 "candidate_schema_sha256": plan["candidate_schema_sha256"],
                 "database_identity_sha256": plan["database_identity_sha256"],
-                "receipt_id": "a" * 32, "backup_id": backup_id, "backup_sha256": H("backup"), "bytes": 13,
+                "database_observation_sha256": plan["database_observation_sha256"],
+                "receipt_id": "a" * 32, "backup_id": backup_id, "invocation_id": "b" * 32, "backup_sha256": H("backup"), "bytes": 13,
                 "created_at": stamp(created), "completed_at": stamp(completed), "verified_at": stamp(verified),
                 "daily_object_key": f"clashcookies-prod/daily/{created:%Y/%m/%d}/clashcookies-prod-{backup_id}.dump.age"}
+        receipt = {"contract": "clashcookies.backup-success-receipt", "version": 1, "receiptId": proof["receipt_id"], "invocationId": proof["invocation_id"], "completedAt": proof["completed_at"], "backupId": backup_id, "createdAt": proof["created_at"], "bytes": 13, "sha256": proof["backup_sha256"], "databaseIdentitySha256": proof["database_observation_sha256"], "objects": [{"key": proof["daily_object_key"], "retentionClass": "daily", "bytes": 13, "sha256": proof["backup_sha256"]}]}
+        path = activation.AUTOMATIC_BACKUP_RECEIPT_PATH
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode())
+        path.chmod(0o640)
+        return proof
 
     def test_13_routine_key_migration_requires_exact_backup_proof_and_activates(self):
         w = self.w
@@ -543,20 +566,23 @@ class BeforeMigration(Scenarios):
                               ("stale backup", lambda item: item.update(created_at=stamp(NOW() - timedelta(days=2)), completed_at=stamp(NOW() - timedelta(days=2) + timedelta(seconds=20)), verified_at=stamp(NOW() - timedelta(days=2) + timedelta(seconds=21))))):
             invalid = copy.deepcopy(proof)
             mutate(invalid)
+            invalid["operation_id"] = f"op-{label.replace(' ', '-')}"
             with self.subTest(label=label):
-                refused = attempt(lambda: w.activate("C", f"op-{label.replace(' ', '-')}", kid="routine-key", automatic_migration_backup=invalid))
+                refused = attempt(lambda: w.activate("C", invalid["operation_id"], kid="routine-key", automatic_migration_backup=invalid))
                 self.assertTrue(any(phrase in refused for phrase in ("does not match", "malformed", "stale")), refused)
                 self.assertEqual(w.docker.running(), [w.ids["I"]])
 
         changed = copy.deepcopy(proof)
+        changed["operation_id"] = "op-changed-binding"
         changed["backup_sha256"] = H("changed-after-signing")
-        envelope = w.envelope("activation-forward", candidate, "op-changed-binding", kid="routine-key", automatic_migration_backup=proof)
+        signed_proof = {**proof, "operation_id": "op-changed-binding"}
+        envelope = w.envelope("activation-forward", candidate, "op-changed-binding", kid="routine-key", automatic_migration_backup=signed_proof)
         tx = w.tx(candidate)
-        with self.assertRaisesRegex(activation.ActivationError, "not bound to the exact operation"):
+        with self.assertRaisesRegex(activation.ActivationError, "does not match the fixed receiver-owned receipt|stale or contradictory"):
             tx.begin(operation_id="op-changed-binding", retry_key=tx._authorization_retry_key(envelope), identity_sha256=candidate,
                      preparation_metadata_sha256=H("meta" + candidate), envelope=envelope,
                      rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=plan,
-                     automatic_migration_backup=changed)
+                     automatic_migration_backup=changed, database_observation_sha256=plan["database_observation_sha256"])
         self.assertEqual(w.docker.running(), [w.ids["I"]])
 
         original_validate_history = migrations.validate_exact_history
@@ -572,6 +598,9 @@ class BeforeMigration(Scenarios):
         self.addCleanup(setattr, migrations, "_historical_prefix", original_historical_prefix)
         self.addCleanup(setattr, migrations, "_supported_baseline_prefix", original_supported_prefix)
         self.addCleanup(setattr, migrations, "execute_migrations", original_execute_migrations)
+        original_safe = migrations.assert_automatic_migration_sql_safe
+        migrations.assert_automatic_migration_sql_safe = lambda *_args: None
+        self.addCleanup(setattr, migrations, "assert_automatic_migration_sql_safe", original_safe)
         result = attempt(lambda: w.activate("C", "op-C", kid="routine-key", automatic_migration_backup=proof))
         self.note("activate C", result)
         self.assertEqual(result, "ok")

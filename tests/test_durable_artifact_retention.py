@@ -134,6 +134,19 @@ class DurableRetentionTests(unittest.TestCase):
         legacy["activation_operations"][operation["operation_id"]]["migration"].pop("compatibility")
         self.store._save(legacy)
         self.assertNotIn("compatibility", self.store.load()["activation_operations"][operation["operation_id"]]["migration"])
+        pre_backup_proof = self.store.load()
+        pre_backup_proof["activation_operations"][operation["operation_id"]].pop("automatic_migration_backup")
+        self.store._save(pre_backup_proof)
+        reloaded_pre_backup_proof = self.store.load()["activation_operations"][operation["operation_id"]]
+        self.assertIsNone(reloaded_pre_backup_proof["automatic_migration_backup"])
+        oldest = self.store.load()
+        old_operation = oldest["activation_operations"][operation["operation_id"]]
+        for field in ("execution_mode", "observation_history", "restart", "rollback_progress", "migration", "delivery_authorization", "automatic_migration_backup"):
+            old_operation.pop(field, None)
+        self.store._save(oldest)
+        normalized = self.store.load()["activation_operations"][operation["operation_id"]]
+        self.assertEqual(normalized["migration"]["required"], False)
+        self.assertIsNone(normalized["automatic_migration_backup"])
 
     def test_activation_history_retirement_preserves_evidence_beyond_eight_operations(self) -> None:
         state = {

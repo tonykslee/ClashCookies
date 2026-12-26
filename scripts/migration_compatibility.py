@@ -70,10 +70,173 @@ HISTORICAL_CHECKSUMS = {
 HISTORICAL_PREFIX_REQUIRED = (HISTORICAL_PREDECESSOR, HISTORICAL_RENAME)
 MAX_OUTPUT_BYTES = 256 * 1024
 MAX_MIGRATION_ENTRIES = 4096
+AUTOMATIC_SQL_SAFE_WORDS = frozenset({
+    "TABLE", "IF", "NOT", "EXISTS", "CREATE", "TYPE", "AS", "ENUM",
+    "INDEX", "UNIQUE", "CONCURRENTLY", "ON", "SEQUENCE", "ALTER",
+    "ADD", "COLUMN", "CONSTRAINT", "PRIMARY", "KEY", "FOREIGN",
+    "REFERENCES", "NO", "ACTION", "RESTRICT", "CASCADE", "SET",
+    "DEFAULT", "NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP",
+    "INTEGER", "INT", "BIGINT", "SMALLINT", "BOOLEAN", "TEXT",
+    "VARCHAR", "CHAR", "DECIMAL", "NUMERIC", "REAL", "DOUBLE",
+    "PRECISION", "TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIME", "JSON",
+    "JSONB", "UUID", "BYTEA", "SERIAL", "BIGSERIAL", "ASC", "DESC",
+})
+AUTOMATIC_SQL_FORBIDDEN_WORDS = frozenset({
+    "DROP", "TRUNCATE", "DELETE", "UPDATE", "INSERT", "MERGE", "DO",
+    "EXECUTE", "CALL", "PERFORM", "COPY", "GRANT", "REVOKE",
+    "FUNCTION", "PROCEDURE", "TRIGGER", "CASCADE", "RENAME", "REPLACE",
+    "SELECT", "WITH", "LOCK", "BEGIN", "COMMIT", "ROLLBACK", "VACUUM",
+})
 
 
 class MigrationCompatibilityError(RuntimeError):
     """Raised when migration state is missing, conflicting, or unsafe."""
+
+
+def _automatic_sql_statements(source: str) -> list[list[str]]:
+    """Lex a deliberately small PostgreSQL subset; unknown syntax is refused."""
+    tokens: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char.isspace():
+            index += 1
+            continue
+        if source.startswith("--", index):
+            newline = source.find("\n", index + 2)
+            index = length if newline < 0 else newline + 1
+            continue
+        if source.startswith("/*", index):
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if depth:
+                raise ValueError("unterminated block comment")
+            continue
+        if char == "$":
+            raise ValueError("dollar-quoted or parameter syntax is unsupported")
+        if char == "'":
+            index += 1
+            while index < length:
+                if source[index] == "'":
+                    if index + 1 < length and source[index + 1] == "'":
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                if source[index] == "\\" and index + 1 < length:
+                    index += 2
+                else:
+                    index += 1
+            else:
+                raise ValueError("unterminated string literal")
+            tokens.append("STRING")
+            continue
+        if char == '"':
+            index += 1
+            while index < length:
+                if source[index] == '"':
+                    if index + 1 < length and source[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            else:
+                raise ValueError("unterminated quoted identifier")
+            tokens.append("IDENT")
+            continue
+        word = re.match(r"[A-Za-z_][A-Za-z0-9_$]*", source[index:])
+        if word:
+            tokens.append(word.group(0).upper())
+            index += len(word.group(0))
+            continue
+        number = re.match(r"[0-9]+(?:\.[0-9]+)?", source[index:])
+        if number:
+            tokens.append("NUMBER")
+            index += len(number.group(0))
+            continue
+        if char in "(),;.":
+            tokens.append(char)
+            index += 1
+            continue
+        raise ValueError("operator or SQL token is outside the automatic subset")
+    statements: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token == ";":
+            if current:
+                statements.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        statements.append(current)
+    return statements
+
+
+def _automatic_sql_statement_safe(tokens: list[str]) -> bool:
+    if not tokens or any(token in AUTOMATIC_SQL_FORBIDDEN_WORDS for token in tokens):
+        return False
+    safe_words = AUTOMATIC_SQL_SAFE_WORDS | {"NOT", "CONSTRAINT"}
+    if any(token.isalpha() and token not in safe_words and token not in {"IDENT", "STRING", "NUMBER"} for token in tokens):
+        return False
+    if tokens[0:2] == ["CREATE", "TYPE"]:
+        return len(tokens) >= 7 and tokens[3:5] == ["AS", "ENUM"] and tokens[2] in {"IDENT"} and tokens[5] == "(" and tokens[-1] == ")" and all(token in {"IDENT", "STRING", ",", "(" , ")"} for token in tokens[5:])
+    if tokens[0:2] == ["CREATE", "SEQUENCE"]:
+        return len(tokens) == 3 and tokens[2] == "IDENT" or len(tokens) == 6 and tokens[2:5] == ["IF", "NOT", "EXISTS"] and tokens[5] == "IDENT"
+    if tokens[0] == "CREATE" and (tokens[1:2] == ["INDEX"] or tokens[1:3] == ["UNIQUE", "INDEX"]):
+        try:
+            on_index = tokens.index("ON")
+        except ValueError:
+            return False
+        return on_index >= 3 and tokens[on_index + 1] in {"IDENT"} and tokens[on_index + 2] == "(" and tokens[-1] == ")" and all(token in {"IDENT", ",", "(", ")", "ASC", "DESC"} for token in tokens[on_index + 3:])
+    if tokens[0:2] == ["CREATE", "TABLE"] or tokens[0:4] == ["CREATE", "TABLE", "IF", "NOT"]:
+        return "(" in tokens and tokens[-1] == ")" and all(token in safe_words or token in {"IDENT", "STRING", "NUMBER", "(", ")", ",", "."} for token in tokens)
+    if tokens[0:2] == ["ALTER", "TABLE"] and "ADD" in tokens:
+        add_at = tokens.index("ADD")
+        tail = tokens[add_at + 1:]
+        return (tail[:1] == ["COLUMN"] or tail[:1] == ["CONSTRAINT"]) and all(token in safe_words or token in {"IDENT", "STRING", "NUMBER", "(", ")", ",", "."} for token in tokens)
+    return False
+
+
+def automatic_migration_sql_eligible(source: str | bytes) -> tuple[bool, str]:
+    """Return fail-closed eligibility for routine migration release grammar."""
+    try:
+        text = source.decode("utf-8") if isinstance(source, bytes) else source
+        statements = _automatic_sql_statements(text)
+    except (UnicodeDecodeError, ValueError):
+        return False, "migration SQL is malformed or uses unsupported syntax"
+    if not statements:
+        return False, "migration SQL contains no supported statements"
+    for tokens in statements:
+        if not _automatic_sql_statement_safe(tokens):
+            return False, "migration SQL is outside the allowlisted additive grammar"
+    return True, "allowlisted additive migration SQL"
+
+
+def assert_automatic_migration_sql_safe(candidate_root: Path, incumbent_root: Path) -> None:
+    """Receiver policy check over exact prepared SQL, independent of the launcher."""
+    candidate_inventory = migration_inventory(candidate_root)
+    incumbent_inventory = migration_inventory(incumbent_root)
+    validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
+    incumbent_names = {item["name"] for item in incumbent_inventory}
+    for item in candidate_inventory:
+        if item["name"] in incumbent_names:
+            continue
+        path = candidate_root / "prisma" / "migrations" / item["name"] / "migration.sql"
+        _require(path.is_file() and not path.is_symlink(), f"automatic migration SQL path is unsafe: {item['name']}")
+        eligible, reason = automatic_migration_sql_eligible(_migration_bytes(path))
+        _require(eligible, f"automatic migration is blocked for exceptional owner review ({item['name']}): {reason}")
 
 
 def _fail(message: str) -> None:
@@ -880,7 +1043,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
 __all__ = [
     "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "HISTORICAL_RAID", "RAID_CANDIDATE_CHECKSUM", "RAID_CATALOG_COMPATIBILITY", "RAID_INCUMBENT_CHECKSUM", "RAID_INDEX_LAYOUTS", "RAID_TABLE", "RAID_TABLE_COLUMNS", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
-    "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "database_observation_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
+    "assert_automatic_migration_sql_safe", "automatic_migration_sql_eligible", "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "database_observation_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
     "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history", "validate_interrupted_history", "validate_raid_inventory_transition", "validate_raid_inventory_transition_static",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",
 ]

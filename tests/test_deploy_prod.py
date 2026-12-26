@@ -315,6 +315,21 @@ class DeployProdTests(unittest.TestCase):
             config.receiver.update(receiver_values)
             config.local["ssh_executable"] = sys.executable
 
+            # Model the next approved-main workflow carrying exact pins for
+            # the receiver adapter shipped by this fixture.
+            workflow_path = checkout / ".github" / "workflows" / "deploy-prod.yml"
+            workflow_text = workflow_path.read_text(encoding="utf-8")
+            parity_files = {
+                "WRAPPER": ROOT / "ops" / "deploy" / "deploy-prod.sh",
+                "ADAPTER": ROOT / "scripts" / "production_wrapper_immutable_runtime.py",
+                "DISPATCH": ROOT / "scripts" / "production_workflow_dispatch.py",
+            }
+            for parity_name, parity_path in parity_files.items():
+                marker = f"CC_IMMUTABLE_RUNTIME_APPROVED_{parity_name}_SHA256"
+                workflow_text, replacements = re.subn(rf"({marker}[ =])[0-9a-f]{{64}}", rf"\g<1>{hashlib.sha256(parity_path.read_bytes()).hexdigest()}", workflow_text)
+                self.assertEqual(replacements, 1, marker)
+            workflow_path.write_text(workflow_text, encoding="utf-8")
+
             fixed_identity = Path(receiver_values["expected_identity"])
             fixed_offline = Path(receiver_values["offline_expectation"])
             fixed_identity.write_bytes(b"{}")
@@ -878,7 +893,7 @@ class DeployProdTests(unittest.TestCase):
                 return {"expected_identity": "/srv/expectations/expected.json", "offline_expectation": "/srv/expectations/offline.json"}
             def binding_probe(_config, _candidate, generated_operation_id, _retry_key, _runner):
                 binding, digest = self._binding(candidate, generated_operation_id)
-                return {"binding": binding, "bindingDigest": digest, "databaseObservationSha256": "c" * 64}
+                return {"binding": binding, "bindingDigest": digest, "databaseIdentitySha256": "c" * 64, "databaseObservationSha256": "d" * 64}
             def final_verification(_config, _candidate, generated_operation_id, _dispatch, _runner):
                 self.assertEqual(generated_operation_id, observed["operation_id"])
                 return {"status": "PASS", "operationId": generated_operation_id, "candidateRelease": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "pointerGeneration": 5, "expectedPointerGeneration": 4, "migration": {"required": False, "phase": "not-required", "outcome": None}, "runtime": {"identitySha256": candidate["identityDigest"], "preparationMetadataSha256": "d" * 64, "operationId": generated_operation_id, "buildSha": candidate["targetSha"]}, "singleton": {"count": 1, "containerId": "synthetic-container"}, "authorization": {"pointerGeneration": 4}, "preparation": {"metadataSha256": "d" * 64}, "rollback": {"name": "legacy-runtime-baseline"}}
@@ -1257,7 +1272,7 @@ class DeployProdTests(unittest.TestCase):
                 binding["migration"] = {**binding["migration"], "required": True, "phase": "pending", "candidate_inventory_sha256": self.candidate_migrations["inventorySha256"], "candidate_schema_sha256": self.candidate_migrations["schemaSha256"], "database_identity_sha256": "c" * 64}
             elif binding_migration_required is False:
                 binding["migration"] = {**binding["migration"], "required": False, "phase": "not-required", "candidate_inventory_sha256": self.candidate_migrations["inventorySha256"], "candidate_schema_sha256": self.candidate_migrations["schemaSha256"]}
-            return {"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseObservationSha256": "c" * 64}
+            return {"binding": binding, "bindingDigest": activation.activation_binding_digest(binding), "databaseIdentitySha256": "c" * 64, "databaseObservationSha256": "d" * 64}
 
         def dispatch(*_args, **_kwargs):
             effects.append("dispatch")
@@ -1309,10 +1324,10 @@ class DeployProdTests(unittest.TestCase):
     def test_automatic_gate_failures_change_nothing_on_the_receiver(self) -> None:
         refusal = deploy_prod.DeployProdError("synthetic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
         added = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
-        for case in ("headroom", "admission", "backup", "dev-validation", "superseded-failure", "occupied"):
+        for case in ("headroom", "admission", "backup", "dev-validation", "superseded-failure", "occupied", "unsupported-migration"):
             with self.subTest(case=case), TemporaryDirectory() as directory:
                 self.slot[:] = ["activate-held"] if case == "occupied" else []
-                self.candidate_migrations = added if case == "migration" else {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
+                self.candidate_migrations = ({**added, "unsupportedAutomaticMigrations": ["20261201000000_added"]} if case == "unsupported-migration" else added) if case in {"migration", "unsupported-migration"} else {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
                 validation = {**VALIDATION, "devPushRuns": {"Standard CI": "not-observed" if case == "dev-validation" else "success"}}
                 if case == "superseded-failure":
                     validation["supersededFailures"] = [{"workflow": "ci.yml", "runId": 7, "sha": "e" * 40}]
@@ -1332,7 +1347,7 @@ class DeployProdTests(unittest.TestCase):
         completed = now - timedelta(seconds=10)
         stamp = lambda value: value.isoformat().replace("+00:00", "Z")
         backup_id = created.strftime("%Y%m%dT%H%M%S") + f"{created.microsecond // 1000:03d}Z-fixture"
-        backup = {"startedAt": stamp(created), "finishedAt": stamp(completed), "verifiedAt": stamp(now), "receiptId": "a" * 32, "backupId": backup_id, "backupSha256": "d" * 64, "databaseObservationSha256": "c" * 64, "bytes": "13", "dailyObjectKey": f"clashcookies-prod/daily/{created:%Y/%m/%d}/clashcookies-prod-{backup_id}.dump.age", "targetSha": "e" * 40, "operationId": "activate-fixture"}
+        backup = {"startedAt": stamp(created), "finishedAt": stamp(completed), "verifiedAt": stamp(now), "receiptId": "a" * 32, "backupId": backup_id, "invocationId": "b" * 32, "backupSha256": "d" * 64, "databaseObservationSha256": "d" * 64, "bytes": "13", "dailyObjectKey": f"clashcookies-prod/daily/{created:%Y/%m/%d}/clashcookies-prod-{backup_id}.dump.age", "targetSha": "e" * 40, "operationId": "activate-fixture"}
         with TemporaryDirectory() as directory, patch.object(deploy_prod, "_assert_host_admission"), patch.object(deploy_prod, "_run_migration_backup", return_value=backup) as migration_backup:
             self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_added"]}
             _config, run, effects, prompts, manifests = self._automatic_flow(directory, "auto-migration", migration_required=True)
@@ -1343,18 +1358,33 @@ class DeployProdTests(unittest.TestCase):
             self.assertEqual(effects, ["expectations", "delivery", "request", "dispatch"])
             migration_backup.assert_called_once()
             args = migration_backup.call_args.kwargs
-            self.assertEqual(args["database_observation_sha256"], "c" * 64)
+            self.assertEqual(args["database_observation_sha256"], "d" * 64)
             self.assertEqual(manifests()[0]["releaseConfirmation"]["status"], "AUTOMATIC_MIGRATION_BACKUP_VERIFIED")
             binding = json.loads(next(Path(directory).glob("workspace/activate-*/activation-binding.json")).read_text(encoding="utf-8"))
             self.assertEqual(binding["automaticMigrationBackup"]["receipt_id"], "a" * 32)
             self.assertEqual(binding["automaticMigrationBackup"]["candidate_inventory_sha256"], "c" * 64)
+            self.assertEqual(binding["automaticMigrationBackup"]["database_identity_sha256"], "c" * 64)
+            self.assertEqual(binding["automaticMigrationBackup"]["database_observation_sha256"], "d" * 64)
+            self.assertEqual(binding["automaticMigrationBackup"]["invocation_id"], "b" * 32)
 
-    def test_destructive_migration_evidence_blocks_automatic_expectation(self) -> None:
+    def test_destructive_migration_evidence_remains_manual_exception(self) -> None:
         incumbent = {"inventorySha256": "b" * 64, "schemaSha256": "b" * 64, "migrationNames": ["20260101000000_base"]}
-        summary = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_remove"], "destructiveMigrations": ["20261201000000_remove"]}
+        summary = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_remove"], "unsupportedAutomaticMigrations": ["20261201000000_remove"]}
         with patch.object(deploy_prod, "_candidate_migration_summary", return_value=summary):
-            with self.assertRaisesRegex(deploy_prod.DeployProdError, "destructive or data-rewriting migration requires an exceptional owner decision"):
-                deploy_prod._migration_expectation({"fixture": True}, incumbent)
+            expectation = deploy_prod._migration_expectation({"fixture": True}, incumbent)
+        self.assertEqual(expectation["unsupportedAutomaticMigrations"], ["20261201000000_remove"])
+
+    def test_manual_release_can_confirm_unsupported_exceptional_migration(self) -> None:
+        with TemporaryDirectory() as directory:
+            self.candidate_migrations = {"inventorySha256": "c" * 64, "schemaSha256": "c" * 64, "migrationNames": ["20260101000000_base", "20261201000000_remove"], "unsupportedAutomaticMigrations": ["20261201000000_remove"]}
+            _config, run, effects, prompts, manifests = self._flow(directory, "manual-exception", migration_required=True)
+            code, failure, _stderr = run()
+            self.assertIsNone(failure)
+            self.assertEqual(code, deploy_prod.EXIT_OK)
+            self.assertEqual(len(prompts), 1)
+            self.assertIn("DATABASE MIGRATION: 20261201000000_remove", prompts[0])
+            self.assertIn("exceptional owner-operated migration decision", prompts[0])
+            self.assertIn("dispatch", effects)
 
     def test_automatic_gates_fail_before_authorization_signing(self) -> None:
         refusal = deploy_prod.DeployProdError("synthetic under-marker automatic gate refusal", deploy_prod.EXIT_AUTHORIZATION)
@@ -2436,7 +2466,7 @@ class DeployProdTests(unittest.TestCase):
                 self.assertEqual(len(prompts), prompted)
                 self.assertNotIn("request", effects)
                 self.assertNotIn("dispatch", effects)
-                self.assertEqual(calls, [None, None, "c" * 64][:refused_call])
+                self.assertEqual(calls, [None, None, "d" * 64][:refused_call])
                 self.assertEqual(manifests()[0]["mutationStarted"], reconcile)
                 if reconcile:
                     self.assertEqual(manifests()[0]["phase"], "reconciliation-required")
