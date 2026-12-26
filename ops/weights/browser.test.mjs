@@ -106,7 +106,7 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.notEqual(order.overflowY, 'auto');
   assert.equal(await page.locator('#lineup li').count(), 5);
   assert.match(await text('#after'), /After steps 1 to 5: about [\d,]+$/, 'the track shows one cumulative estimate');
-  assert.match(await text('#track .accuracy'), /estimates.*25% higher or lower/);
+  assert.match(await text('#track .accuracy'), /Ranked with exact game data.*estimates, give or take 25%/);
   assert.doesNotMatch(await text('body'), /\d–\d/, 'gains are single numbers, not ranges');
   const help = page.locator('.notes details').first();
   await help.locator('summary').focus();

@@ -30,7 +30,7 @@ The pinned [ClashKingAssets catalog commit](https://github.com/ClashKingInc/Clas
 
 ## Weight estimate
 
-The exact output is the net change in covered static defense, trap, and wall `StrengthWeight` rows. It is not visible war weight and does not represent the whole village. The page adds one estimate, `0.095 × covered static delta`, to the measured visible defensive war weight. That is the middle of the exploratory `0.07–0.12` sensitivity, so the page says the real number can be about 25% higher or lower. The rate is not validated or calibrated, the 25% is not a confidence interval or guarantee, and any positive change shows as at least 1. Fastest-found goal search uses the same rate, and the outcome line says whether the estimate reaches the goal. The baseline and goal accept integers from 1 to 10,000,000.
+The exact output is the net change in covered static defense, trap, and wall `StrengthWeight` rows. It is not visible war weight and does not represent the whole village. The page adds one estimate, `0.095 × covered static delta`, to the measured visible defensive war weight. That is the middle of the exploratory `0.07–0.12` sensitivity, so the page says the ranking uses exact game data and the weight numbers are estimates, give or take 25%. The rate is not validated or calibrated, the 25% is not a confidence interval or guarantee, and any positive change shows as at least 1. Fastest-found goal search uses the same rate, and the outcome line says whether the estimate reaches the goal. The baseline and goal accept integers from 1 to 10,000,000.
 
 ## Local preview and verification
 
