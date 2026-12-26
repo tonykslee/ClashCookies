@@ -999,15 +999,24 @@ class DurableActivationIntegrationTests(unittest.TestCase):
 
     def _run_automatic_wrapper_in_process(self, fixture: dict[str, object], *, operation_id: str, retry_key: str, port: int, binding: dict[str, object], envelope: dict[str, object], receipt_path: Path) -> int:
         """Run the real immutable receiver entrypoint with isolated fixed-receipt custody."""
+        import fcntl
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
         request_root = Path(fixture["root"]) / "automatic-receiver-requests"
         config = self._receiver_request_config(fixture, port=port, request_root=request_root)
         _write_receiver_activation_request(config, identity=identity, identity_digest=str(fixture["identity_digest"]), metadata_digest=str(fixture["metadata_digest"]), operation_id=operation_id, retry_key=retry_key, binding=binding, delivery_envelope=fixture["delivery_envelope"], activation_envelope=envelope)
         app_dir = Path(fixture["root"]) / "automatic-wrapper-app"
-        request_env = {"APP_DIR": str(app_dir), "DEPLOY_LOCK_FILE": str(fixture["deployment_lock"]), "DEPLOY_RUNTIME_ENV_FILE": str(fixture["runtime_env"]), "CC_IMMUTABLE_RUNTIME_ADAPTER": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "CC_RECEIVER_AUTHORIZATION_POLICY": str(fixture["policy_path"]), "CC_IMMUTABLE_RUNTIME_MODE": "activate", "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": str(fixture["identity_digest"]), "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": str(fixture["metadata_digest"]), "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id, "CC_IMMUTABLE_RUNTIME_RETRY_KEY": retry_key, "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root), "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": str(fixture["publication"]), "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": str(fixture["prepared"]), "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": str(fixture["checkout"]), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": str(fixture["trusted_root"]), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16], "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": str(fixture["lifecycle_container_name"]), "CC_IMMUTABLE_RUNTIME_NETWORK": str(fixture["lifecycle_network"]), "CC_IMMUTABLE_RUNTIME_HOST_PORT": str(port), "CC_IMMUTABLE_RUNTIME_REQUEST_ID": operation_id, "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": str(request_root), "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": identity.source_sha, "CC_RECEIVER_TRUSTED_ROOT": str(fixture["trusted_root"]), "CC_RECEIVER_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root)}
-        with patch.dict(os.environ, request_env), patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path):
-            return production_wrapper.run("activate")
+        lock_path = Path(fixture["deployment_lock"])
+        lock_descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.set_inheritable(lock_descriptor, True)
+            request_env = {"APP_DIR": str(app_dir), "DEPLOY_LOCK_FILE": str(lock_path), "DEPLOY_LOCK_FD": str(lock_descriptor), "DEPLOY_RUNTIME_ENV_FILE": str(fixture["runtime_env"]), "CC_IMMUTABLE_RUNTIME_ADAPTER": str(ROOT / "scripts" / "production_wrapper_immutable_runtime.py"), "CC_RECEIVER_AUTHORIZATION_POLICY": str(fixture["policy_path"]), "CC_IMMUTABLE_RUNTIME_MODE": "activate", "CC_IMMUTABLE_RUNTIME_IDENTITY_SHA256": str(fixture["identity_digest"]), "CC_IMMUTABLE_RUNTIME_PREPARATION_METADATA_SHA256": str(fixture["metadata_digest"]), "CC_IMMUTABLE_RUNTIME_OPERATION_ID": operation_id, "CC_IMMUTABLE_RUNTIME_RETRY_KEY": retry_key, "CC_IMMUTABLE_RUNTIME_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root), "CC_IMMUTABLE_RUNTIME_PUBLICATION_ROOT": str(fixture["publication"]), "CC_IMMUTABLE_RUNTIME_PREPARED_ROOT": str(fixture["prepared"]), "CC_IMMUTABLE_RUNTIME_REPOSITORY_ROOT": str(fixture["checkout"]), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT": str(fixture["trusted_root"]), "CC_IMMUTABLE_RUNTIME_TRUSTED_ROOT_VERSION": hashlib.sha256(Path(fixture["trusted_root"]).read_bytes()).hexdigest()[:16], "CC_IMMUTABLE_RUNTIME_CONTAINER_NAME": str(fixture["lifecycle_container_name"]), "CC_IMMUTABLE_RUNTIME_NETWORK": str(fixture["lifecycle_network"]), "CC_IMMUTABLE_RUNTIME_HOST_PORT": str(port), "CC_IMMUTABLE_RUNTIME_REQUEST_ID": operation_id, "CC_IMMUTABLE_RUNTIME_REQUEST_ROOT": str(request_root), "CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA": identity.source_sha, "CC_RECEIVER_TRUSTED_ROOT": str(fixture["trusted_root"]), "CC_RECEIVER_ACTIVATION_JOURNAL": str(fixture["activation_journal"].root)}
+            with patch.dict(os.environ, request_env), patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path):
+                return production_wrapper.run("activate")
+        finally:
+            fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+            os.close(lock_descriptor)
 
     def _transaction(self, fixture: dict[str, object]) -> activation.ActivationTransaction:
         os.environ["GH_ATTESTATION_CLI"] = str(fixture["gh_wrapper"])

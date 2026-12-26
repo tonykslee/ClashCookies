@@ -547,6 +547,61 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
 
+    @unittest.skipUnless(os.name == "posix", "Linux inherited wrapper lock fixture")
+    def test_wrapper_transaction_adopts_real_inherited_deployment_lock(self) -> None:
+        import fcntl
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout, publication, prepared = root / "checkout", root / "publication", root / "prepared"
+            for path in (checkout, publication, prepared):
+                path.mkdir(mode=0o700)
+            trusted_root = root / "trusted-root.jsonl"
+            trusted_root.write_text("test trust root\n", encoding="utf-8")
+            trusted_root.chmod(0o600)
+            public_key_path = root / "public.pem"
+            public_key_path.write_bytes(b"fixture public key\n")
+            public_key_path.chmod(0o600)
+            trust = wrapper.provenance.AuthorizationTrustConfig(public_key_path, "integration-key", "a" * 64, checkout)
+            allowlist = wrapper.provenance.AuthorizationRevisionAllowlist(
+                wrapper.provenance.RELEASE_PRODUCER_WORKFLOW, ("2" * 40,),
+                wrapper.provenance.RELEASE_SIGNER_WORKFLOW, ("3" * 40,),
+            )
+            allowlist_path = root / "allowlist.json"
+            allowlist_path.write_text("{}\n", encoding="utf-8")
+            store = wrapper.retention.RetentionStore(publication, repository_root=checkout, require_durable=True)
+            delivery_journal_path = root / "delivery-journal"
+            activation_journal_path = root / "activation-journal"
+            delivery_journal_path.mkdir(mode=0o700)
+            activation_journal_path.mkdir(mode=0o700)
+            deployment_lock = root / "deploy.lock.flock"
+            lock_descriptor = os.open(deployment_lock, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            stack = None
+            try:
+                fcntl.flock(lock_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.set_inheritable(lock_descriptor, True)
+                with patch.dict(os.environ, {
+                    "DEPLOY_LOCK_FILE": str(deployment_lock),
+                    "DEPLOY_LOCK_FD": str(lock_descriptor),
+                    wrapper.TRUSTED_ROOT_ENV: str(trusted_root),
+                }, clear=True), patch.object(wrapper, "_identity_and_paths", return_value=(
+                    store, self._production_identity(), publication / "release-fixture", {}, {"name": "test"},
+                    trust, allowlist, allowlist_path, delivery_journal_path, activation_journal_path, prepared, "a" * 16,
+                )):
+                    transaction, _, stack, _, _, _ = wrapper._transaction("activate")
+                    with wrapper.preparation._operation_lock(transaction.deployment_lock_file):
+                        pass
+                    competing_descriptor = os.open(deployment_lock, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(competing_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(competing_descriptor)
+            finally:
+                if stack is not None:
+                    stack.close()
+                fcntl.flock(lock_descriptor, fcntl.LOCK_UN)
+                os.close(lock_descriptor)
+
 
 if __name__ == "__main__":
     unittest.main()
