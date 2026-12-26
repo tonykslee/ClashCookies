@@ -70,10 +70,340 @@ HISTORICAL_CHECKSUMS = {
 HISTORICAL_PREFIX_REQUIRED = (HISTORICAL_PREDECESSOR, HISTORICAL_RENAME)
 MAX_OUTPUT_BYTES = 256 * 1024
 MAX_MIGRATION_ENTRIES = 4096
-
-
 class MigrationCompatibilityError(RuntimeError):
     """Raised when migration state is missing, conflicting, or unsafe."""
+
+
+def _automatic_sql_statements(source: str) -> list[list[str]]:
+    """Lex a deliberately small PostgreSQL subset; unknown syntax is refused."""
+    tokens: list[str] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char.isspace():
+            index += 1
+            continue
+        if source.startswith("--", index):
+            newline = source.find("\n", index + 2)
+            index = length if newline < 0 else newline + 1
+            continue
+        if source.startswith("/*", index):
+            depth = 1
+            index += 2
+            while index < length and depth:
+                if source.startswith("/*", index):
+                    depth += 1
+                    index += 2
+                elif source.startswith("*/", index):
+                    depth -= 1
+                    index += 2
+                else:
+                    index += 1
+            if depth:
+                raise ValueError("unterminated block comment")
+            continue
+        if char == "$":
+            raise ValueError("dollar-quoted or parameter syntax is unsupported")
+        if char == "'":
+            index += 1
+            while index < length:
+                if source[index] == "'":
+                    if index + 1 < length and source[index + 1] == "'":
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                if source[index] == "\\":
+                    raise ValueError("backslash in ordinary string literal is ambiguous")
+                index += 1
+            else:
+                raise ValueError("unterminated string literal")
+            tokens.append("STRING")
+            continue
+        if char == '"':
+            index += 1
+            while index < length:
+                if source[index] == '"':
+                    if index + 1 < length and source[index + 1] == '"':
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            else:
+                raise ValueError("unterminated quoted identifier")
+            tokens.append("IDENT")
+            continue
+        word = re.match(r"[A-Za-z_][A-Za-z0-9_$]*", source[index:])
+        if word:
+            tokens.append(word.group(0).upper())
+            index += len(word.group(0))
+            continue
+        number = re.match(r"[0-9]+(?:\.[0-9]+)?", source[index:])
+        if number:
+            tokens.append("NUMBER")
+            index += len(number.group(0))
+            continue
+        if char in "(),;.":
+            tokens.append(char)
+            index += 1
+            continue
+        raise ValueError("operator or SQL token is outside the automatic subset")
+    statements: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token == ";":
+            if current:
+                statements.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        statements.append(current)
+    return statements
+
+
+_AUTOMATIC_SQL_SCALAR_TYPES = frozenset({
+    "TEXT", "UUID", "BOOLEAN", "INTEGER", "INT", "BIGINT", "SMALLINT",
+    "SERIAL", "BIGSERIAL", "JSON", "JSONB", "BYTEA", "DATE", "TIMESTAMP",
+    "TIMESTAMPTZ", "TIME", "VARCHAR", "CHAR", "NUMERIC", "DECIMAL",
+})
+_AUTOMATIC_SQL_LITERAL_TOKENS = frozenset({"TRUE", "FALSE", "NULL", "CURRENT_TIMESTAMP", "STRING", "NUMBER"})
+
+
+def _sql_type_end(tokens: list[str], index: int) -> int | None:
+    """Return the end of a single supported type spelling, without expressions."""
+    if index >= len(tokens):
+        return None
+    name = tokens[index]
+    if name == "IDENT":  # quoted, already-existing enum or domain name
+        return index + 1
+    if name not in _AUTOMATIC_SQL_SCALAR_TYPES:
+        return None
+    index += 1
+    if name in {"VARCHAR", "CHAR", "NUMERIC", "DECIMAL", "TIMESTAMP", "TIMESTAMPTZ", "TIME"} and index < len(tokens) and tokens[index] == "(":
+        index += 1
+        if index >= len(tokens) or tokens[index] != "NUMBER":
+            return None
+        index += 1
+        if index < len(tokens) and tokens[index] == ",":
+            index += 1
+            if index >= len(tokens) or tokens[index] != "NUMBER":
+                return None
+            index += 1
+        if index >= len(tokens) or tokens[index] != ")":
+            return None
+        index += 1
+    return index
+
+
+def _column_definition_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 2 or tokens[0] != "IDENT":
+        return False
+    index = _sql_type_end(tokens, 1)
+    if index is None:
+        return False
+    if tokens[index:index + 2] == ["NOT", "NULL"]:
+        index += 2
+    if index < len(tokens) and tokens[index] == "DEFAULT":
+        index += 1
+        if index >= len(tokens) or tokens[index] not in _AUTOMATIC_SQL_LITERAL_TOKENS:
+            return False
+        index += 1
+    return index == len(tokens)
+
+
+def _split_top_level(tokens: list[str]) -> list[list[str]] | None:
+    parts: list[list[str]] = []
+    start = 0
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif token == "," and depth == 0:
+            parts.append(tokens[start:index])
+            start = index + 1
+    if depth != 0:
+        return None
+    parts.append(tokens[start:])
+    return parts
+
+
+def _identifier_list_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 3 or tokens[0] != "(" or tokens[-1] != ")":
+        return False
+    parts = _split_top_level(tokens[1:-1])
+    return bool(parts) and all(len(part) == 1 and part[0] == "IDENT" for part in parts)
+
+
+def _create_table_safe(tokens: list[str]) -> bool:
+    index = 2
+    if tokens[1:4] == ["TABLE", "IF", "NOT"]:
+        if tokens[4:5] != ["EXISTS"]:
+            return False
+        index = 5
+    if index >= len(tokens) or tokens[index] != "IDENT":
+        return False
+    index += 1
+    if index + 1 >= len(tokens) or tokens[index] != "(":
+        return False
+    if tokens[-1] != ")":
+        return False
+    parts = _split_top_level(tokens[index + 1:-1])
+    if not parts:
+        return False
+    for part in parts:
+        if part[:3] == ["CONSTRAINT", "IDENT", "PRIMARY"] and len(part) >= 7 and part[3] == "KEY":
+            if not _identifier_list_safe(part[4:]):
+                return False
+        elif not _column_definition_safe(part):
+            return False
+    return True
+
+
+def _create_index_safe(tokens: list[str]) -> bool:
+    index = 1
+    if tokens[index:index + 1] == ["UNIQUE"]:
+        index += 1
+    if tokens[index:index + 1] != ["INDEX"]:
+        return False
+    index += 1
+    if tokens[index:index + 3] == ["IF", "NOT", "EXISTS"]:
+        index += 3
+    if index >= len(tokens) or tokens[index] != "IDENT":
+        return False
+    index += 1
+    if tokens[index:index + 2] != ["ON", "IDENT"]:
+        return False
+    index += 2
+    return _identifier_list_safe(tokens[index:])
+
+
+def _alter_add_column_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 5 or tokens[:3] != ["ALTER", "TABLE", "IDENT"] or tokens[3] != "ADD":
+        return False
+    index = 4
+    if tokens[index:index + 1] == ["COLUMN"]:
+        index += 1
+    return _column_definition_safe(tokens[index:])
+
+
+def _alter_add_foreign_key_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 13 or tokens[:4] != ["ALTER", "TABLE", "IDENT", "ADD"]:
+        return False
+    if tokens[4:7] != ["CONSTRAINT", "IDENT", "FOREIGN"] or tokens[7:9] != ["KEY", "("]:
+        return False
+    index = 7
+    close = index + 2
+    depth = 1
+    while close < len(tokens) and depth:
+        if tokens[close] == "(":
+            depth += 1
+        elif tokens[close] == ")":
+            depth -= 1
+        close += 1
+    if depth or not _identifier_list_safe(tokens[index + 1:close]):
+        return False
+    local_columns = _split_top_level(tokens[index + 2:close - 1])
+    index = close
+    if tokens[index:index + 2] != ["REFERENCES", "IDENT"]:
+        return False
+    index += 2
+    close = index
+    if close >= len(tokens) or tokens[close] != "(":
+        return False
+    depth = 1
+    close += 1
+    while close < len(tokens) and depth:
+        if tokens[close] == "(":
+            depth += 1
+        elif tokens[close] == ")":
+            depth -= 1
+        close += 1
+    if depth or not _identifier_list_safe(tokens[index:close]):
+        return False
+    referenced_columns = _split_top_level(tokens[index + 1:close - 1])
+    if local_columns is None or referenced_columns is None or len(local_columns) != len(referenced_columns):
+        return False
+    index = close
+    seen_actions: set[str] = set()
+    while index < len(tokens):
+        if tokens[index:index + 2] != ["ON", "DELETE"]:
+            if tokens[index:index + 2] != ["ON", "UPDATE"] or tokens[index + 2:index + 3] != ["CASCADE"]:
+                return False
+            if "UPDATE" in seen_actions:
+                return False
+            seen_actions.add("UPDATE")
+            index += 3
+        else:
+            if tokens[index + 2:index + 3] == ["RESTRICT"]:
+                if "DELETE" in seen_actions:
+                    return False
+                seen_actions.add("DELETE")
+                index += 3
+            elif tokens[index + 2:index + 4] == ["NO", "ACTION"]:
+                if "DELETE" in seen_actions:
+                    return False
+                seen_actions.add("DELETE")
+                index += 4
+            else:
+                return False
+    return True
+
+
+def _automatic_sql_statement_safe(tokens: list[str]) -> bool:
+    """Recognize complete supported statement shapes, rejecting every leftover token."""
+    if not tokens:
+        return False
+    if tokens[:2] == ["CREATE", "TYPE"]:
+        values = tokens[6:-1]
+        return len(tokens) >= 7 and tokens[2] == "IDENT" and tokens[3:5] == ["AS", "ENUM"] and tokens[5] == "(" and tokens[-1] == ")" and bool(values) and len(values) % 2 == 1 and all(token == "STRING" if index % 2 == 0 else token == "," for index, token in enumerate(values))
+    if tokens[:2] == ["CREATE", "SEQUENCE"]:
+        return (len(tokens) == 3 and tokens[2] == "IDENT") or (tokens[2:5] == ["IF", "NOT", "EXISTS"] and len(tokens) == 6 and tokens[5] == "IDENT")
+    if tokens[:2] == ["CREATE", "INDEX"] or tokens[:3] == ["CREATE", "UNIQUE", "INDEX"]:
+        return _create_index_safe(tokens)
+    if tokens[:2] == ["CREATE", "TABLE"]:
+        return _create_table_safe(tokens)
+    if tokens[:4] == ["CREATE", "TABLE", "IF", "NOT"]:
+        return _create_table_safe(tokens)
+    if tokens[:4] == ["ALTER", "TABLE", "IDENT", "ADD"]:
+        return _alter_add_column_safe(tokens) or _alter_add_foreign_key_safe(tokens)
+    return False
+
+
+def automatic_migration_sql_eligible(source: str | bytes) -> tuple[bool, str]:
+    """Return fail-closed eligibility for routine migration release grammar."""
+    try:
+        text = source.decode("utf-8") if isinstance(source, bytes) else source
+        statements = _automatic_sql_statements(text)
+    except (UnicodeDecodeError, ValueError):
+        return False, "migration SQL is malformed or uses unsupported syntax"
+    if not statements:
+        return False, "migration SQL contains no supported statements"
+    for tokens in statements:
+        if not _automatic_sql_statement_safe(tokens):
+            return False, "migration SQL is outside the allowlisted additive grammar"
+    return True, "allowlisted additive migration SQL"
+
+
+def assert_automatic_migration_sql_safe(candidate_root: Path, incumbent_root: Path) -> None:
+    """Receiver policy check over exact prepared SQL, independent of the launcher."""
+    candidate_inventory = migration_inventory(candidate_root)
+    incumbent_inventory = migration_inventory(incumbent_root)
+    validate_candidate_extends_incumbent(incumbent_inventory, candidate_inventory)
+    incumbent_names = {item["name"] for item in incumbent_inventory}
+    for item in candidate_inventory:
+        if item["name"] in incumbent_names:
+            continue
+        path = candidate_root / "prisma" / "migrations" / item["name"] / "migration.sql"
+        _require(path.is_file() and not path.is_symlink(), f"automatic migration SQL path is unsafe: {item['name']}")
+        eligible, reason = automatic_migration_sql_eligible(_migration_bytes(path))
+        _require(eligible, f"automatic migration is blocked for exceptional owner review ({item['name']}): {reason}")
 
 
 def _fail(message: str) -> None:
@@ -880,7 +1210,7 @@ def docker_command_runner(*, docker_run: Callable[..., subprocess.CompletedProce
 
 __all__ = [
     "CWL_BASELINE_AUTHENTICATED_CHECKSUM", "CWL_BASELINE_COMPATIBILITY", "DatabaseMigrationState", "HISTORICAL_CWL_BASELINE", "HISTORICAL_CWL_BASELINE_CHECKSUM", "HISTORICAL_PK_REPAIR", "HISTORICAL_RAID", "RAID_CANDIDATE_CHECKSUM", "RAID_CATALOG_COMPATIBILITY", "RAID_INCUMBENT_CHECKSUM", "RAID_INDEX_LAYOUTS", "RAID_TABLE", "RAID_TABLE_COLUMNS", "MigrationCompatibilityError", "SUPPORTED_BASELINE_FIRST_DELTA",
-    "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "database_observation_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
+    "assert_automatic_migration_sql_safe", "automatic_migration_sql_eligible", "compatibility_digest", "compatibility_sql", "database_destination", "database_identity", "database_observation_identity", "docker_command_runner", "execute_migrations", "inventory_digest",
     "load_environment", "migration_inventory", "validate_applied_history", "validate_candidate_history", "validate_interrupted_history", "validate_raid_inventory_transition", "validate_raid_inventory_transition_static",
     "inspect_database", "reconcile_migration_state", "schema_digest", "validate_candidate_extends_incumbent",
 ]
