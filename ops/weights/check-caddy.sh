@@ -193,8 +193,10 @@ redirect_status 405 POST /
 redirect_status 405 POST /guide
 site_headers="$weights_temp_dir/redirect-headers.txt"
 curl -sS --max-time 3 -D "$site_headers" -o /dev/null "http://127.0.0.1:$redirect_port/"
-if ! grep -Eiq '^HTTP/[^ ]+ 302' "$site_headers" || ! grep -Eiq '^Location: https://weightlab.duskhq.xyz/$' "$site_headers"; then
+site_location="$(grep -i '^Location:' "$site_headers" | sed -E 's/^[^:]*:[[:space:]]*//; s/\r$//')"
+if ! grep -Eiq '^HTTP/[^ ]+ 302' "$site_headers" || [ "$site_location" != 'https://weightlab.duskhq.xyz/' ]; then
   echo "Old weights hostname must redirect only its root with an explicit temporary redirect." >&2
+  cat "$site_headers" >&2
   docker logs "$container"
   exit 1
 fi
