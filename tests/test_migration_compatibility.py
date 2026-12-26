@@ -35,6 +35,17 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         '''
         eligible, reason = compatibility.automatic_migration_sql_eligible(safe)
         self.assertTrue(eligible, reason)
+        safe_update_cascade = '''
+            CREATE TABLE "Child" ("parentId" UUID NOT NULL);
+            ALTER TABLE "Child" ADD CONSTRAINT "Child_parent_fkey"
+              FOREIGN KEY ("parentId") REFERENCES "Parent"("id")
+              ON DELETE RESTRICT ON UPDATE CASCADE;
+        '''
+        eligible, reason = compatibility.automatic_migration_sql_eligible(safe_update_cascade)
+        self.assertTrue(eligible, reason)
+        enrolled_schema_migration = ROOT / "prisma" / "migrations" / "20261225130000_add_dusk_guild_enrollment" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(enrolled_schema_migration.read_bytes())
+        self.assertTrue(eligible, reason)
 
     def test_automatic_sql_allowlist_rejects_obfuscated_destructive_and_unknown_sql(self) -> None:
         unsafe = (
@@ -47,6 +58,8 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             '"UPDATE" "Widget" SET "x" = 1;',
             'ALTER TABLE "Widget" RENAME COLUMN "x" TO "y";',
             'CREATE TABLE "x" ("a" TEXT DEFAULT pg_sleep(1));',
+            'ALTER TABLE "Child" ADD CONSTRAINT "Child_parent_fkey" FOREIGN KEY ("parentId") REFERENCES "Parent"("id") ON DELETE CASCADE;',
+            'CREATE TABLE "x" ("a" TEXT); CASCADE;',
         )
         for sql in unsafe:
             with self.subTest(sql=sql):

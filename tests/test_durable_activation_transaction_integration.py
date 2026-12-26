@@ -871,16 +871,14 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 # history minus one known allowlisted additive migration. This
                 # keeps the real receiver-path rehearsal focused on ordinary
                 # automatic migration eligibility, without broadening SQL policy.
-                target_migration = "20261225120000_snapshot_transfer_reward_terms"
+                target_migration = "20261225130000_add_dusk_guild_enrollment"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
-                schema = schema_path.read_text(encoding="utf-8")
-                for field in ("  paidRewardAtAcceptance   Boolean            @default(false)\n", "  paidRewardStartsAt       DateTime?\n", "  rewardPolicyVersion      String?\n"):
-                    self.assertEqual(schema.count(field), 1)
-                    schema = schema.replace(field, "", 1)
-                schema_path.write_text(schema, encoding="utf-8")
+                previous_schema = subprocess.run(["git", "show", "23f25646^:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
+                self.assertTrue(previous_schema)
+                schema_path.write_text(previous_schema, encoding="utf-8")
             if partial_incumbent:
                 (legacy_runtime / "prisma" / "schema.prisma").write_bytes(subprocess.check_output(["git", "show", f"{PARTIAL_INCUMBENT_SCHEMA}:prisma/schema.prisma"], cwd=ROOT, timeout=30))
                 _prune_historical_migration_directories(legacy_runtime / "prisma" / "migrations", NORMALIZE)
@@ -1675,7 +1673,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
                 len(migrations.migration_inventory(legacy_root)) + 1,
             )
-            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261225120000_snapshot_transfer_reward_terms").exists())
+            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261225130000_add_dusk_guild_enrollment").exists())
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, operation_id, migration_plan)
             valid_receipt_bytes = receipt_path.read_bytes()

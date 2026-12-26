@@ -84,7 +84,7 @@ AUTOMATIC_SQL_SAFE_WORDS = frozenset({
 AUTOMATIC_SQL_FORBIDDEN_WORDS = frozenset({
     "DROP", "TRUNCATE", "DELETE", "UPDATE", "INSERT", "MERGE", "DO",
     "EXECUTE", "CALL", "PERFORM", "COPY", "GRANT", "REVOKE",
-    "FUNCTION", "PROCEDURE", "TRIGGER", "CASCADE", "RENAME", "REPLACE",
+    "FUNCTION", "PROCEDURE", "TRIGGER", "RENAME", "REPLACE",
     "SELECT", "WITH", "LOCK", "BEGIN", "COMMIT", "ROLLBACK", "VACUUM",
 })
 
@@ -185,10 +185,44 @@ def _automatic_sql_statements(source: str) -> list[list[str]]:
 
 
 def _automatic_sql_statement_safe(tokens: list[str]) -> bool:
-    if not tokens or any(token in AUTOMATIC_SQL_FORBIDDEN_WORDS for token in tokens):
+    if not tokens:
+        return False
+    delete_positions = [index for index, token in enumerate(tokens) if token == "DELETE"]
+    if delete_positions:
+        index = delete_positions[0]
+        safe_delete_action = (
+            len(delete_positions) == 1
+            and index >= 1
+            and tokens[index - 1] == "ON"
+            and (tokens[index + 1:index + 2] == ["RESTRICT"] or tokens[index + 1:index + 3] == ["NO", "ACTION"])
+            and "FOREIGN" in tokens
+            and "KEY" in tokens
+            and "REFERENCES" in tokens
+        )
+        if not safe_delete_action:
+            return False
+    update_positions = [index for index, token in enumerate(tokens) if token == "UPDATE"]
+    if update_positions:
+        index = update_positions[0]
+        safe_update_action = (
+            len(update_positions) == 1
+            and index >= 1
+            and tokens[index - 1] == "ON"
+            and tokens[index + 1:index + 2] == ["CASCADE"]
+            and "FOREIGN" in tokens
+            and "KEY" in tokens
+            and "REFERENCES" in tokens
+        )
+        if not safe_update_action:
+            return False
+    allowed_reference_actions = {"DELETE", "UPDATE"}
+    if any(token in AUTOMATIC_SQL_FORBIDDEN_WORDS for token in tokens if token not in allowed_reference_actions):
+        return False
+    cascades = [index for index, token in enumerate(tokens) if token == "CASCADE"]
+    if cascades and (len(cascades) != 1 or cascades[0] < 2 or tokens[cascades[0] - 2:cascades[0] + 1] != ["ON", "UPDATE", "CASCADE"] or "FOREIGN" not in tokens or "KEY" not in tokens or "REFERENCES" not in tokens):
         return False
     safe_words = AUTOMATIC_SQL_SAFE_WORDS | {"NOT", "CONSTRAINT"}
-    if any(token.isalpha() and token not in safe_words and token not in {"IDENT", "STRING", "NUMBER"} for token in tokens):
+    if any(token.isalpha() and token not in safe_words and token not in {"IDENT", "STRING", "NUMBER"} and token not in allowed_reference_actions for token in tokens):
         return False
     if tokens[0:2] == ["CREATE", "TYPE"]:
         return len(tokens) >= 7 and tokens[3:5] == ["AS", "ENUM"] and tokens[2] in {"IDENT"} and tokens[5] == "(" and tokens[-1] == ")" and all(token in {"IDENT", "STRING", ",", "(" , ")"} for token in tokens[5:])
@@ -205,7 +239,7 @@ def _automatic_sql_statement_safe(tokens: list[str]) -> bool:
     if tokens[0:2] == ["ALTER", "TABLE"] and "ADD" in tokens:
         add_at = tokens.index("ADD")
         tail = tokens[add_at + 1:]
-        return (tail[:1] == ["COLUMN"] or tail[:1] == ["CONSTRAINT"]) and all(token in safe_words or token in {"IDENT", "STRING", "NUMBER", "(", ")", ",", "."} for token in tokens)
+        return (tail[:1] == ["COLUMN"] or tail[:1] == ["CONSTRAINT"]) and all(token in safe_words or token in {"IDENT", "STRING", "NUMBER", "(", ")", ",", "."} or token in allowed_reference_actions for token in tokens)
     return False
 
 
