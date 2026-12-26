@@ -38,7 +38,7 @@ import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestSe
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
 import { getDuskGuildEconomyAuthority, getDuskGuildEconomyAuthorityLocked, type DuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
-import { loadGuildWarRewards } from "./GuildWarRewardService";
+import { loadGuildRewards } from "./GuildWarRewardService";
 
 export { isDuskEarningRuntime };
 
@@ -391,13 +391,13 @@ export async function collectDuskRewards(
   }
 
   if (warsTo > from) {
-    const guildWars = await loadGuildWarRewards({
+    const guildRewards = await loadGuildRewards({
       guildId,
       from,
       to: warsTo,
       requireVerifiedAccounts: accountPolicy.requireVerifiedAccounts === true,
     });
-    rewards.push(...guildWars.map((reward) => ({ ...reward, accountPolicy })));
+    rewards.push(...guildRewards.map((reward) => ({ ...reward, accountPolicy })));
   }
 
   // A quest that cannot be evaluated withholds the quest alone; other earnings carry on and it is retried.

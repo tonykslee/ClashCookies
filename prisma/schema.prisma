@@ -4219,12 +4219,30 @@ model GuildClan {
 
 /// A server's own war reward amounts. No row means the recommended defaults; 0 turns that part off.
 model GuildWarReward {
-  guildId       String   @id
-  participation Int
-  sixPackBonus  Int
-  /// For using every attack within 12 hours of battle day starting.
-  speedBonus    Int      @default(2)
-  updatedAt     DateTime @updatedAt
+  guildId        String   @id
+  participation  Int
+  sixPackBonus   Int
+  speedBonus     Int      @default(2)
+  cwlAttack      Int      @default(2)
+  cwlThreeStar   Int      @default(2)
+  raidAllAttacks Int      @default(4)
+  donationWeek   Int      @default(2)
+  activeWeek     Int      @default(2)
+  clanGames      Int      @default(4)
+  updatedAt      DateTime @updatedAt
+}
+
+/// A member's observed donations and active days (bit per day from Monday) in one week.
+model GuildClanMemberWeek {
+  clanTag           String
+  weekStart         DateTime
+  playerTag         String
+  donations         Int
+  lastDonationCount Int
+  lastSignature     String
+  activeDays        Int
+
+  @@id([clanTag, weekStart, playerTag])
 }
 
 /// Regular wars of competitive server clans, one copy per clan however many servers list it. Never used by FWA tracking.

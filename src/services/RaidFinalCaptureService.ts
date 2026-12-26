@@ -8,8 +8,9 @@ import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeSer
 import { normalizeAttackSections, parseRaidSeasonTimeMs } from "./RaidDashboardService";
 import { persistRaidDistrictHitHistoryFromAttackSections } from "./RaidDistrictHitHistoryService";
 import { persistRaidMemberWeekendRecords } from "./RaidMemberWeekendRecordService";
+import { prisma } from "../prisma";
 import { resolveRaidEvidenceFinality, isRaidSeasonFinalized } from "./RaidSeasonFinality";
-import { listRaidTrackedClansForDisplay } from "./RaidTrackedClanService";
+import { listRaidTrackedClansForDisplay, normalizeRaidTrackedClanTag } from "./RaidTrackedClanService";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { SettingsService } from "./SettingsService";
 
@@ -102,10 +103,22 @@ export class RaidFinalCaptureService {
 
       const weekendStart = new Date(weekend.startMs).toISOString();
       const state = parseState(await this.settings.get(RAID_FINAL_CAPTURE_STATE_KEY), weekendStart);
-      for (const { clanTag } of await listRaidTrackedClansForDisplay()) {
+      // Clans servers list for themselves, captured for those servers only.
+      const listed = new Map<string, Set<string>>();
+      for (const row of await prisma.guildClan.findMany({ select: { guildId: true, clanTag: true } })) {
+        const tag = normalizeRaidTrackedClanTag(row.clanTag);
+        if (tag) listed.set(tag, (listed.get(tag) ?? new Set()).add(row.guildId));
+      }
+      const tracked = (await listRaidTrackedClansForDisplay()).map((row) => row.clanTag);
+      const trackedTags = new Set(tracked.map((tag) => normalizeRaidTrackedClanTag(tag)));
+      for (const clanTag of [...tracked, ...[...listed.keys()].filter((tag) => !trackedTags.has(tag))]) {
+        const listedBy = listed.get(normalizeRaidTrackedClanTag(clanTag) ?? "") ?? new Set<string>();
+        const registered = trackedTags.has(normalizeRaidTrackedClanTag(clanTag));
         const clan = state.clans[clanTag] ?? { attempts: 0, nextAttemptAt: new Date(0).toISOString(), guildIds: [] };
         const pending = guildIds.filter(
-          (guildId) => !clan.guildIds.includes(guildId) && isRaidClanAuthorized(guildId, clanTag, this.env),
+          (guildId) =>
+            !clan.guildIds.includes(guildId) &&
+            (listedBy.has(guildId) || (registered && isRaidClanAuthorized(guildId, clanTag, this.env))),
         );
         if (pending.length === 0 || clan.attempts >= RAID_FINAL_CAPTURE_MAX_ATTEMPTS) continue;
         if (nowMs < Date.parse(clan.nextAttemptAt)) continue;
@@ -120,7 +133,7 @@ export class RaidFinalCaptureService {
         try {
           counts.fetched += 1;
           const season = await this.fetchEndedSeason(clanTag, weekend.startMs, nowMs);
-          const done = season ? await this.persist(clanTag, season, pending, new Date(nowMs)) : [];
+          const done = season ? await this.persist(clanTag, season, pending, new Date(nowMs), listedBy) : [];
           clan.guildIds.push(...done);
           if (done.length === pending.length) {
             counts.captured += 1;
@@ -181,6 +194,7 @@ export class RaidFinalCaptureService {
     season: ClanCapitalRaidSeason,
     guildIds: string[],
     observedAt: Date,
+    listedBy: Set<string>,
   ): Promise<string[]> {
     const attackSections = normalizeAttackSections(season);
     const final = resolveRaidEvidenceFinality(season, attackSections);
@@ -191,7 +205,13 @@ export class RaidFinalCaptureService {
       const input = { guildId, sourceClanTag: clanTag, raidSeasonStartTime, observedAt };
       try {
         await persistRaidDistrictHitHistoryFromAttackSections({ ...input, attackSections, final: final.hits });
-        await persistRaidMemberWeekendRecords({ ...input, raidSeasonEndTime, season, final: final.members });
+        await persistRaidMemberWeekendRecords({
+          ...input,
+          raidSeasonEndTime,
+          season,
+          final: final.members,
+          serverListed: listedBy.has(guildId),
+        });
         if (final.hits && final.members) done.push(guildId);
       } catch (error) {
         // One guild's write failure must not lose the payload for the others.

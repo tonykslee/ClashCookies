@@ -871,7 +871,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 # history minus one known allowlisted additive migration. This
                 # keeps the real receiver-path rehearsal focused on ordinary
                 # automatic migration eligibility, without broadening SQL policy.
-                target_migration = "20261227020000_add_guild_war_speed_bonus"
+                target_migration = "20261227020000_add_guild_reward_sources"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
@@ -1690,7 +1690,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
                 len(migrations.migration_inventory(legacy_root)) + 1,
             )
-            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261227020000_add_guild_war_speed_bonus").exists())
+            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261227020000_add_guild_reward_sources").exists())
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"
             wrong_candidate_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, wrong_candidate_id, migration_plan)

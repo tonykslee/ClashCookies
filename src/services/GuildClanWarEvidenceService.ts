@@ -1,12 +1,16 @@
 import { prisma } from "../prisma";
 import type { ClanWar } from "../generated/coc-api";
 import { isDuskEarningRuntime } from "./DuskEarningPolicy";
+import type { CoCService } from "./CoCService";
+import { cwlStateService } from "./CwlStateService";
+import { GuildClanSource, recordGuildClanMembers } from "./GuildClanActivityEvidenceService";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { parseCocTime } from "./war-events/core";
 
 export const GUILD_CLAN_WAR_INTERVAL_MS = 15 * 60 * 1000;
 /** Upper bound on clans polled per pass, one Clash API call each. */
 export const GUILD_CLAN_WAR_POLL_LIMIT = 100;
+export const GUILD_CLAN_CWL_LAST_DAY = 12;
 
 type CurrentWarSource = { getCurrentWar(tag: string): Promise<ClanWar | null> };
 
@@ -76,28 +80,48 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
   return true;
 }
 
-/** Purpose: one bounded pass over competitive server clans; a failing clan never stops the others. */
-export async function collectGuildClanWars(coc: CurrentWarSource): Promise<{ polled: number; recorded: number; failed: number }> {
-  const clans = await prisma.guildClan.findMany({
-    where: { type: "COMPETITIVE" },
-    distinct: ["clanTag"],
-    select: { clanTag: true },
+/**
+ * Purpose: one bounded pass over the listed server clans. Regular wars are read for competitive clans only; CWL and
+ * members for every listed clan. CWL reuses the existing CWL history; raid weekends and Clan Games come from the
+ * existing raid capture and linked-player snapshots. A failing source never stops the others.
+ */
+export async function collectGuildClanEvidence(
+  coc: CurrentWarSource & GuildClanSource,
+  now = new Date(),
+): Promise<{ polled: number; failed: number }> {
+  const rows = await prisma.guildClan.findMany({
+    select: { clanTag: true, type: true },
     orderBy: { clanTag: "asc" },
-    take: GUILD_CLAN_WAR_POLL_LIMIT + 1,
   });
-  if (clans.length > GUILD_CLAN_WAR_POLL_LIMIT) {
-    console.warn(`[guild-clan-war] event=poll_limit_reached limit=${GUILD_CLAN_WAR_POLL_LIMIT}`);
+  const competitive = new Set(rows.filter((row) => row.type === "COMPETITIVE").map((row) => row.clanTag));
+  const clanTags = [...new Set(rows.map((row) => row.clanTag))];
+  if (clanTags.length > GUILD_CLAN_WAR_POLL_LIMIT) {
+    console.warn(`[guild-clan] event=poll_limit_reached limit=${GUILD_CLAN_WAR_POLL_LIMIT}`);
   }
-  const counts = { polled: 0, recorded: 0, failed: 0 };
-  for (const { clanTag } of clans.slice(0, GUILD_CLAN_WAR_POLL_LIMIT)) {
+  const counts = { polled: 0, failed: 0 };
+  for (const clanTag of clanTags.slice(0, GUILD_CLAN_WAR_POLL_LIMIT)) {
     counts.polled += 1;
-    try {
-      if (await recordGuildClanWar(clanTag, await coc.getCurrentWar(clanTag))) counts.recorded += 1;
-    } catch (error) {
-      // A private war log or API failure leaves the war unknown rather than recording a guess.
-      counts.failed += 1;
-      console.warn(`[guild-clan-war] event=clan_failed clan=${clanTag} error=${String(error)}`);
+    const attempt = async (source: string, work: () => Promise<unknown>) => {
+      try {
+        await work();
+      } catch (error) {
+        // A private war log or API failure leaves the evidence unknown rather than recording a guess.
+        counts.failed += 1;
+        console.warn(`[guild-clan] event=source_failed source=${source} clan=${clanTag} error=${String(error)}`);
+      }
+    };
+    if (competitive.has(clanTag)) {
+      await attempt("war", async () => recordGuildClanWar(clanTag, await coc.getCurrentWar(clanTag), now));
     }
+    // CWL sign-up, preparation and battle days all fall inside the first days of a month (UTC).
+    if (now.getUTCDate() <= GUILD_CLAN_CWL_LAST_DAY) {
+      await attempt("cwl", () =>
+        cwlStateService.refreshTrackedCwlStateForClan({ cocService: coc as unknown as CoCService, clanTag, nowMs: now.getTime() }),
+      );
+    }
+    await attempt("members", async () => {
+      await recordGuildClanMembers(clanTag, (await coc.getClan(clanTag)).memberList ?? [], now);
+    });
   }
   return counts;
 }
@@ -105,18 +129,19 @@ export async function collectGuildClanWars(coc: CurrentWarSource): Promise<{ pol
 let running = false;
 
 /** Purpose: poll every 15 minutes, only on the production-active runtime. */
-export function startGuildClanWarScheduler(coc: CurrentWarSource, env: NodeJS.ProcessEnv = process.env): boolean {
+export function startGuildClanWarScheduler(
+  coc: CurrentWarSource & GuildClanSource,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
   if (!isDuskEarningRuntime(env)) return false;
   const runOnce = async () => {
     if (running) return;
     running = true;
     try {
-      const counts = await collectGuildClanWars(coc);
-      if (counts.polled) {
-        console.info(`[guild-clan-war] event=run polled=${counts.polled} recorded=${counts.recorded} failed=${counts.failed}`);
-      }
+      const counts = await collectGuildClanEvidence(coc);
+      if (counts.polled) console.info(`[guild-clan] event=run polled=${counts.polled} failed=${counts.failed}`);
     } catch (error) {
-      console.error(`[guild-clan-war] event=run_failed error=${String(error)}`);
+      console.error(`[guild-clan] event=run_failed error=${String(error)}`);
     } finally {
       running = false;
     }

@@ -1,3 +1,4 @@
+import { GUILD_REWARD_FIELDS } from "./guildRewardFields";
 import { ApplicationCommandOptionType } from "discord.js";
 
 /**
@@ -30,13 +31,16 @@ export const GUILD_CLAN_COMMAND_DEFINITION = {
     { name: "remove", description: "Remove a clan from this server", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
     {
       name: "rewards",
-      description: "See or change the Duskits paid for wars of competitive clans",
+      description: "See or change the Duskits this server pays for clan activity",
       type: ApplicationCommandOptionType.Subcommand,
-      options: [
-        { name: "participation", description: "For using every attack (0 turns it off)", type: ApplicationCommandOptionType.Integer, required: false, min_value: 0, max_value: 30 },
-        { name: "six_pack_bonus", description: "Extra for two 3-star attacks (0 turns it off)", type: ApplicationCommandOptionType.Integer, required: false, min_value: 0, max_value: 30 },
-        { name: "speed_bonus", description: "Extra for attacking within 12 hours (0 turns it off)", type: ApplicationCommandOptionType.Integer, required: false, min_value: 0, max_value: 30 },
-      ],
+      options: GUILD_REWARD_FIELDS.map((field) => ({
+        name: field.option,
+        description: `${field.label} (recommended ${field.recommended}, 0 is off)`,
+        type: ApplicationCommandOptionType.Integer,
+        required: false,
+        min_value: 0,
+        max_value: 30,
+      })),
     },
     { name: "list", description: "List this server's clans", type: ApplicationCommandOptionType.Subcommand },
   ],

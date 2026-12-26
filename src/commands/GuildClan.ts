@@ -4,7 +4,8 @@ import { formatError } from "../helper/formatError";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { CoCService } from "../services/CoCService";
 import { GUILD_CLAN_COMMAND_DEFINITION } from "../services/guildClanCommandDefinition";
-import { getGuildWarReward, GUILD_WAR_REWARD_MAX, setGuildWarReward } from "../services/GuildWarRewardService";
+import { GUILD_REWARD_FIELDS, GuildRewardAmounts } from "../services/guildRewardFields";
+import { getGuildRewards, GUILD_REWARD_MAX, setGuildRewards } from "../services/GuildWarRewardService";
 import { GUILD_CLAN_LIMIT, GuildClanService, GuildClanType } from "../services/GuildClanService";
 
 const guildClans = new GuildClanService();
@@ -30,29 +31,24 @@ export const GuildClanCommand: Command = {
 
     const subcommand = interaction.options.getSubcommand(true);
     if (subcommand === "rewards") {
-      const participation = interaction.options.getInteger("participation");
-      const sixPackBonus = interaction.options.getInteger("six_pack_bonus");
-      const speedBonus = interaction.options.getInteger("speed_bonus");
-      const changes = {
-        ...(speedBonus === null ? {} : { speedBonus }),
-        ...(participation === null ? {} : { participation }),
-        ...(sixPackBonus === null ? {} : { sixPackBonus }),
-      };
+      const changes: Partial<GuildRewardAmounts> = {};
+      for (const field of GUILD_REWARD_FIELDS) {
+        const amount = interaction.options.getInteger(field.option);
+        if (amount !== null) changes[field.key] = amount;
+      }
       const changed = Object.keys(changes).length > 0;
-      let amounts;
+      let amounts: GuildRewardAmounts;
       try {
-        amounts = changed ? await setGuildWarReward(guildId, changes) : await getGuildWarReward(guildId);
+        amounts = changed ? await setGuildRewards(guildId, changes) : await getGuildRewards(guildId);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
-        return reply(`Amounts must be whole numbers from 0 to ${GUILD_WAR_REWARD_MAX}.`);
+        return reply(`Amounts must be whole numbers from 0 to ${GUILD_REWARD_MAX}.`);
       }
       return reply(
         [
-          `War Duskits for competitive clans${changed ? " updated" : ""}:`,
-          `- Using every attack: ${amounts.participation}`,
-          `- Two 3-star attacks, extra: ${amounts.sixPackBonus}`,
-          `- Every attack within 12 hours of battle day, extra: ${amounts.speedBonus}`,
-          `Paid about a day after a war ends, to enrolled members with linked accounts, once Duskits earning is on (\`/dusk setup\`). Weekly cap: ${GUILD_WAR_REWARD_MAX}.`,
+          `Duskit rewards for this server${changed ? " updated" : ""}:`,
+          ...GUILD_REWARD_FIELDS.map((field) => `- ${field.label}: ${amounts[field.key]}`),
+          `Regular wars pay for competitive clans only. Paid to enrolled members with linked accounts once Duskits earning is on (\`/dusk setup\`), up to ${GUILD_REWARD_MAX} a week.`,
         ].join("\n"),
       );
     }

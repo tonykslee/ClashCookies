@@ -1,1 +1,0 @@
-ALTER TABLE "GuildWarReward" ADD COLUMN "speedBonus" INTEGER NOT NULL DEFAULT 2;

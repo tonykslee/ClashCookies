@@ -974,7 +974,7 @@ jobs:
           sys.path.insert(0, "scripts")
           import migration_compatibility as migrations
           output = Path(sys.argv[2])
-          target = "20261227020000_add_guild_war_speed_bonus"
+          target = "20261227020000_add_guild_reward_sources"
           inventory = [item for item in migrations.migration_inventory(Path(sys.argv[1])) if item["name"] < target]
           def sql(value):
               return "'" + value.replace("'", "''") + "'"
