@@ -230,6 +230,24 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
     examples: ["/duskit", "/transfer-hub", "/dusk setup:true"],
   },
+  duskit: {
+    summary: "Open the permanent member-facing Duskits economy portal.",
+    details: [
+      "The first deliberate use in an economy-enabled guild enrolls your Discord identity and opens your private wallet. Later uses open the portal without changing enrollment or creating duplicate awards.",
+      "The portal links wallet, earning quests, shop, history, and the Transfer Hub when that separate feature is enabled. Enrollment is guild scoped and does not backdate rewards; existing balances and ledger history are preserved.",
+      "Account-based eligibility still needs a legitimately linked game account. Ordinary linked accounts are the default; an administrator can require verified accounts in `/dusk setup`. Verification remains optional profile flair otherwise.",
+    ],
+    examples: ["/duskit"],
+  },
+  "transfer-hub": {
+    summary: "Open the voluntary Clan Transfer Hub for enrolled members.",
+    details: [
+      "Use the Transfer Hub to opt specific linked accounts into possible clan swaps, select acceptable destinations, and preview offers. It moves no account and grants no Duskits.",
+      "You must first open `/duskit` in this guild. The Hub also keeps its separate activation gate and guild scope; if it is not enabled, this command cannot open it.",
+      "Account ownership and activity evidence are checked under this guild's account policy. Accepted transfer obligations keep their admitted terms if an administrator changes the policy later.",
+    ],
+    examples: ["/transfer-hub"],
+  },
   help: {
     summary: "Browse command docs and examples.",
     details: [
