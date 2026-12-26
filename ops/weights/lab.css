@@ -65,11 +65,11 @@ body:not(.is-empty) .lineup li:not(:first-child) .art{--s:min(var(--m)*var(--uni
 .ends p{display:flex;align-items:baseline;gap:.5rem}
 .num{font:900 clamp(1.7rem,3.4vw,2.7rem)/1 var(--display);font-stretch:85%;color:#fff}
 #after{color:var(--num);font-weight:600}
+.accuracy{margin-top:.4rem;font-size:.95rem;color:var(--on-night-soft)}
 .bar{position:relative;height:3.1rem;margin:1rem 0 .9rem;background:var(--night-chip);border-radius:4px}
 .bar i{position:absolute;inset-block:0;background:var(--fill);border-right:3px solid var(--night)}
 .bar i:first-child{border-radius:4px 0 0 4px}
 .bar i:nth-child(even){background:var(--fill-2)}
-.bar i.maybe{border:0;background:repeating-linear-gradient(115deg,var(--maybe) 0 4px,#0000 4px 10px)}
 .bar .flag{position:absolute;inset-block:-.55rem;width:4px;margin-left:-2px;background:#fff}
 .bar .n{position:absolute;inset:0 .2rem;display:grid;place-items:center;color:#1a1622;font-weight:700;font-style:normal}
 .schedule{padding:.6rem 0 3rem}

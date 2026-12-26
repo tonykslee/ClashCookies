@@ -105,7 +105,9 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.equal(order.maxHeight, 'none', 'the available-now list does not trap the plan below a nested scroll area');
   assert.notEqual(order.overflowY, 'auto');
   assert.equal(await page.locator('#lineup li').count(), 5);
-  assert.match(await text('#after'), /After steps 1 to 5: [\d,]+–[\d,]+/, 'the track shows the cumulative range');
+  assert.match(await text('#after'), /After steps 1 to 5: about [\d,]+$/, 'the track shows one cumulative estimate');
+  assert.match(await text('#track .accuracy'), /Ranked with exact game data.*estimates, give or take 25%/);
+  assert.doesNotMatch(await text('body'), /\d–\d/, 'gains are single numbers, not ranges');
   const help = page.locator('.notes details').first();
   await help.locator('summary').focus();
   await page.keyboard.press('Enter');
@@ -172,7 +174,7 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.ok(layout.recommendations < layout.inventory);
   await capture('mobile');
 
-  assert.match(await text('#outcome'), /could reach your goal/);
+  assert.match(await text('#outcome'), /should reach your goal/);
   await page.locator('#goal').fill('177000');
   assert.match(await text('#outcome'), /already at your goal/);
   await page.locator('#goal').fill('10000000');
@@ -237,9 +239,9 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   await replaceVillage(JSON.stringify({ timestamp: new Date().toISOString(), buildings: [{ data: 1000001, lvl: 19 }, ...maxed.filter(({ trap }) => !trap)], traps: maxed.filter(({ trap }) => trap) }));
   const rows = await page.locator('#lineup .cap').evaluateAll((nodes) => nodes.map((node) => node.innerText.replace(/\s+/g, ' ').trim()));
   assert.deepEqual(rows, [
-    '+70–120 1. Ricochet Cannon to level 5 +210–360 for all 3 14d each',
-    '+70–120 2. Firecracker Tower to level 2 +140–240 for both 15d each',
-    '+70–120 3. Spiky Tower to level 2 +140–240 for both 15d 12h each',
+    '+95 1. Ricochet Cannon to level 5 +285 for all 3 14d each',
+    '+95 2. Firecracker Tower to level 2 +190 for both 15d each',
+    '+95 3. Spiky Tower to level 2 +190 for both 15d 12h each',
   ], 'each upgrade is one row that leads with one copy');
   for (const width of [1440, 1024, 820]) {
     await page.setViewportSize({ width, height: 1000 });
