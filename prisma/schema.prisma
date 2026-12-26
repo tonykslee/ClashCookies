@@ -4216,3 +4216,45 @@ model GuildClan {
   @@id([guildId, clanTag])
   @@index([clanTag])
 }
+
+/// Regular wars of competitive server clans, one copy per clan however many servers list it. Never used by FWA tracking.
+/// `state` stays `inWar` when the end was not observed; consumers must treat that war as incomplete.
+model GuildClanWar {
+  clanTag          String
+  warStartTime     DateTime
+  warEndTime       DateTime
+  state            String
+  teamSize         Int
+  attacksPerMember Int
+  opponentTag      String?
+  updatedAt        DateTime @updatedAt
+
+  @@id([clanTag, warStartTime])
+}
+
+model GuildClanWarMember {
+  clanTag      String
+  warStartTime DateTime
+  playerTag    String
+  playerName   String?
+  mapPosition  Int?
+  townHall     Int?
+
+  @@id([clanTag, warStartTime, playerTag])
+}
+
+model GuildClanWarAttack {
+  clanTag          String
+  warStartTime     DateTime
+  playerTag        String
+  attackOrder      Int
+  defenderTag      String?
+  defenderPosition Int?
+  defenderTownHall Int?
+  stars            Int
+  destruction      Int
+  /// When a poll first saw the attack; null when first seen after the war ended.
+  firstSeenAt      DateTime?
+
+  @@id([clanTag, warStartTime, playerTag, attackOrder])
+}

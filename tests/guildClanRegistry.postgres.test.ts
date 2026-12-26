@@ -129,3 +129,75 @@ describe.skipIf(!databaseUrl)("guild clan registry", () => {
     expect(await prisma.guildClan.count()).toBe(0);
   });
 });
+
+describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
+  const war = (state: string, attacks: number) => ({
+    state: state as any,
+    startTime: "20261220T100000.000Z",
+    endTime: "20261221T100000.000Z",
+    teamSize: 5,
+    attacksPerMember: 2,
+    opponent: { tag: "#OPP", members: [{ tag: "#D1", mapPosition: 3, townhallLevel: 16 }] },
+    clan: {
+      members: [
+        {
+          tag: "#P1",
+          name: "One",
+          mapPosition: 1,
+          townhallLevel: 15,
+          attacks: [1, 2].slice(0, attacks).map((order) => ({ order, defenderTag: "#D1", stars: 3, destructionPercentage: 100 })),
+        },
+        { tag: "#P2", name: "Two", mapPosition: 2, townhallLevel: 14 },
+      ],
+    },
+  });
+
+  beforeEach(async () => {
+    await prisma.guildClan.deleteMany();
+    await prisma.guildClanWar.deleteMany();
+    await prisma.guildClanWarMember.deleteMany();
+    await prisma.guildClanWarAttack.deleteMany();
+  });
+
+  it("keeps the first sighting of each attack and never reopens an ended war", async () => {
+    const { recordGuildClanWar } = await import("../src/services/GuildClanWarEvidenceService");
+    const first = new Date("2026-12-20T12:00:00Z");
+    expect(await recordGuildClanWar("#C", war("preparation", 0))).toBe(false);
+    await recordGuildClanWar("#C", war("inWar", 1), first);
+    await recordGuildClanWar("#C", war("inWar", 1), new Date("2026-12-20T13:00:00Z"));
+    await recordGuildClanWar("#C", war("warEnded", 2));
+    await recordGuildClanWar("#C", war("inWar", 2), new Date("2026-12-21T12:00:00Z"));
+
+    expect((await prisma.guildClanWar.findMany()).map((row) => row.state)).toEqual(["warEnded"]);
+    expect(await prisma.guildClanWarMember.count()).toBe(2);
+    expect(
+      await prisma.guildClanWarAttack.findMany({
+        orderBy: { attackOrder: "asc" },
+        select: { playerTag: true, stars: true, defenderPosition: true, defenderTownHall: true, firstSeenAt: true },
+      }),
+    ).toEqual([
+      { playerTag: "#P1", stars: 3, defenderPosition: 3, defenderTownHall: 16, firstSeenAt: first },
+      { playerTag: "#P1", stars: 3, defenderPosition: 3, defenderTownHall: 16, firstSeenAt: null },
+    ]);
+  });
+
+  it("polls each competitive clan once, skips FWA clans and survives a failing clan", async () => {
+    const { collectGuildClanWars } = await import("../src/services/GuildClanWarEvidenceService");
+    await prisma.guildClan.createMany({
+      data: [
+        { guildId: "1", clanTag: "#A" },
+        { guildId: "2", clanTag: "#A" },
+        { guildId: "1", clanTag: "#B" },
+        { guildId: "1", clanTag: "#F", type: "FWA" },
+      ],
+    });
+    const getCurrentWar = vi.fn(async (tag: string) => {
+      if (tag === "#A") throw new Error("CoC API error 403");
+      return war("inWar", 1);
+    });
+
+    expect(await collectGuildClanWars({ getCurrentWar })).toEqual({ polled: 2, recorded: 1, failed: 1 });
+    expect(getCurrentWar.mock.calls.map(([tag]) => tag)).toEqual(["#A", "#B"]);
+    expect((await prisma.guildClanWar.findMany()).map((row) => row.clanTag)).toEqual(["#B"]);
+  });
+});

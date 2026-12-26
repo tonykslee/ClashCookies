@@ -198,6 +198,10 @@
     {
       "path": "prisma/migrations/20261226220000_add_guild_clan_type/migration.sql",
       "sha256": "ead123f488fe29ac0d8749e297ebcad2e6fce673e08b2e31df286386dd28e995"
+    },
+    {
+      "path": "prisma/migrations/20261226240000_add_guild_clan_war_evidence/migration.sql",
+      "sha256": "7e2c223a70039b1e9ec344e5c360164a8b5b6d53e783ec090ae0da981f697d0e"
     }
   ]
 }
