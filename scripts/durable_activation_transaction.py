@@ -13,10 +13,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -61,7 +62,7 @@ def _canonical(value: Any) -> bytes:
         _fail(f"activation binding is not canonical JSON: {error}")
 
 
-def activation_binding(*, operation_id: str, retry_key: str, candidate_release: str, preparation_metadata_sha256: str, incumbent_release: str | None, previous_known_good_release: str | None, rollback_target: str | None, expected_pointer_generation: int, destination: str, recovery_kind: str | None = None, authorization_retry_key: str | None = None, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None) -> dict[str, Any]:
+def activation_binding(*, operation_id: str, retry_key: str, candidate_release: str, preparation_metadata_sha256: str, incumbent_release: str | None, previous_known_good_release: str | None, rollback_target: str | None, expected_pointer_generation: int, destination: str, recovery_kind: str | None = None, authorization_retry_key: str | None = None, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, automatic_migration_backup: dict[str, Any] | None = None) -> dict[str, Any]:
     """Build the exact signed context that makes activation authority operation-specific."""
     value = {
         "contract": ACTIVATION_CONTRACT,
@@ -87,12 +88,51 @@ def activation_binding(*, operation_id: str, retry_key: str, candidate_release: 
         value["migration"] = {key: migration[key] for key in ("required", "candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256")}
         if "compatibility" in migration:
             value["migration"]["compatibility"] = migration["compatibility"]
+    if automatic_migration_backup is not None:
+        _require(migration is not None and migration.get("required") is True, "automatic migration backup cannot bind a code-only activation")
+        value["automaticMigrationBackup"] = automatic_migration_backup
     _require(len(_canonical(value)) <= 64 * 1024, "activation binding exceeds its size limit")
     return value
 
 
 def activation_binding_digest(binding: dict[str, Any]) -> str:
     return hashlib.sha256(_canonical(binding)).hexdigest()
+
+
+_AUTOMATIC_MIGRATION_BACKUP_FIELDS = frozenset({
+    "contract", "version", "target_sha", "candidate_inventory_sha256",
+    "candidate_schema_sha256", "database_identity_sha256", "receipt_id",
+    "backup_id", "backup_sha256", "bytes", "created_at", "completed_at",
+    "verified_at", "daily_object_key",
+})
+
+
+def _validate_automatic_migration_backup(evidence: Any, migration: dict[str, Any] | None, identity: dict[str, Any], *, now: datetime | None = None) -> None:
+    """Validate the signed receipt proof against the receiver's exact plan."""
+    _require(isinstance(migration, dict) and migration.get("required") is True, "automatic migration backup evidence has no required migration")
+    _require(isinstance(evidence, dict) and set(evidence) == _AUTOMATIC_MIGRATION_BACKUP_FIELDS, "automatic migration backup evidence is incomplete or ambiguous")
+    _require(evidence.get("contract") == "clashcookies.automatic-migration-backup-proof" and evidence.get("version") == 1, "automatic migration backup evidence contract is unsupported")
+    _require(evidence.get("target_sha") == identity.get("source_sha"), "automatic migration backup evidence names a different main candidate")
+    for evidence_field, migration_field in (("candidate_inventory_sha256", "candidate_inventory_sha256"), ("candidate_schema_sha256", "candidate_schema_sha256"), ("database_identity_sha256", "database_identity_sha256")):
+        _require(evidence.get(evidence_field) == migration.get(migration_field) and provenance.SHA256_RE.fullmatch(str(evidence.get(evidence_field, ""))) is not None, f"automatic migration backup {evidence_field} does not match the receiver migration plan")
+    _require(re.fullmatch(r"[a-f0-9]{32}", str(evidence.get("receipt_id", ""))) is not None, "automatic migration backup receipt identity is malformed")
+    backup_id = evidence.get("backup_id")
+    _require(isinstance(backup_id, str) and re.fullmatch(r"[0-9]{8}T[0-9]{9}Z-[A-Za-z0-9._-]+", backup_id) is not None, "automatic migration backup identity is malformed")
+    _require(provenance.SHA256_RE.fullmatch(str(evidence.get("backup_sha256", ""))) is not None and type(evidence.get("bytes")) is int and evidence["bytes"] > 0, "automatic migration backup digest evidence is malformed")
+    expected_key = f"clashcookies-prod/daily/{backup_id[:4]}/{backup_id[4:6]}/{backup_id[6:8]}/clashcookies-prod-{backup_id}.dump.age"
+    _require(evidence.get("daily_object_key") == expected_key, "automatic migration backup does not name its exact protected daily object")
+    parsed: dict[str, datetime] = {}
+    for field in ("created_at", "completed_at", "verified_at"):
+        value = evidence.get(field)
+        _require(isinstance(value, str) and value.endswith("Z"), f"automatic migration backup {field} is malformed")
+        try:
+            parsed[field] = datetime.fromisoformat(value[:-1] + "+00:00")
+        except ValueError:
+            _fail(f"automatic migration backup {field} is malformed")
+    _require(parsed["created_at"] <= parsed["completed_at"] <= parsed["verified_at"], "automatic migration backup timestamps are contradictory")
+    current = now or datetime.now(parsed["verified_at"].tzinfo)
+    age = (current - parsed["completed_at"]).total_seconds()
+    _require(-300 <= age <= 26 * 60 * 60 and parsed["verified_at"] <= current + timedelta(minutes=5), "automatic migration backup evidence is stale or from the future")
 
 
 def authorization_record_digest(envelope: dict[str, Any]) -> str:
@@ -309,7 +349,7 @@ class ActivationTransaction:
 
     def _operation_binding(self, operation: dict[str, Any], *, generation: int | None = None, recovery_kind: str | None = None, authorization_retry_key: str | None = None) -> dict[str, Any]:
         migration = operation.get("migration")
-        return activation_binding(operation_id=operation["operation_id"], retry_key=operation["retry_key"], candidate_release=operation["candidate_release"], preparation_metadata_sha256=operation["preparation_metadata_sha256"], incumbent_release=operation["incumbent_release"], previous_known_good_release=operation["previous_known_good_release"], rollback_target=operation["rollback_target"], expected_pointer_generation=operation["expected_pointer_generation"] if generation is None else generation, destination=str(self.prepared_root), recovery_kind=recovery_kind, authorization_retry_key=authorization_retry_key, execution_mode=operation.get("execution_mode", "isolated-test"), migration=migration if isinstance(migration, dict) and (migration.get("required") or migration.get("database_identity_sha256")) else None)
+        return activation_binding(operation_id=operation["operation_id"], retry_key=operation["retry_key"], candidate_release=operation["candidate_release"], preparation_metadata_sha256=operation["preparation_metadata_sha256"], incumbent_release=operation["incumbent_release"], previous_known_good_release=operation["previous_known_good_release"], rollback_target=operation["rollback_target"], expected_pointer_generation=operation["expected_pointer_generation"] if generation is None else generation, destination=str(self.prepared_root), recovery_kind=recovery_kind, authorization_retry_key=authorization_retry_key, execution_mode=operation.get("execution_mode", "isolated-test"), migration=migration if isinstance(migration, dict) and (migration.get("required") or migration.get("database_identity_sha256")) else None, automatic_migration_backup=operation.get("automatic_migration_backup"))
 
     def _issue_runtime_observation_ticket(self, operation_id: str, phase: str, evidence: dict[str, Any], outcome: str) -> _RuntimeObservationTicket:
         self._require_lock_owner()
@@ -421,7 +461,7 @@ class ActivationTransaction:
         with self._locked():
             return apply()
 
-    def begin(self, *, operation_id: str, retry_key: str, identity_sha256: str, preparation_metadata_sha256: str, envelope: dict[str, Any], rollback_target: str | None, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
+    def begin(self, *, operation_id: str, retry_key: str, identity_sha256: str, preparation_metadata_sha256: str, envelope: dict[str, Any], rollback_target: str | None, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, automatic_migration_backup: dict[str, Any] | None = None, now: datetime | None = None) -> dict[str, Any]:
         with self._locked():
             evidence = self._activation_admission(identity_sha256, preparation_metadata_sha256, now=now, assume_locked=True)
             identity, _, _ = self._candidate(identity_sha256)
@@ -429,12 +469,14 @@ class ActivationTransaction:
             self._verify_delivery_reservation(identity, retained_path, self.delivery_envelope, self.delivery_journal, now=now)
             state = self.store.load()
             signed_migration = migration if isinstance(migration, dict) and (migration.get("required") or migration.get("database_identity_sha256")) else None
-            binding = activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"], rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], destination=str(self.prepared_root), execution_mode=execution_mode, migration=signed_migration)
+            if automatic_migration_backup is not None:
+                _validate_automatic_migration_backup(automatic_migration_backup, signed_migration, identity, now=now)
+            binding = activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"], rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], destination=str(self.prepared_root), execution_mode=execution_mode, migration=signed_migration, automatic_migration_backup=automatic_migration_backup)
             authorization = self._verify_activation_authorization(envelope, identity, operation=ACTIVATION_AUTHORIZATION_FORWARD, binding=binding, now=now)
             routine = any(provenance.routine_key_signed(item, self.trust) for item in (envelope, self.delivery_envelope))
-            _require(not (routine and isinstance(migration, dict) and migration.get("required")), "routine authorization key cannot activate a database migration")
+            _require(not (routine and isinstance(migration, dict) and migration.get("required") and automatic_migration_backup is None), "routine authorization key cannot activate a database migration without exact backup evidence")
             authority = self.store._authority_from_journal(operation_id=operation_id, candidate_release=identity_sha256, preparation_metadata_sha256=preparation_metadata_sha256, pointer_generation=state["pointer_generation"], journal=self.journal, operation=ACTIVATION_AUTHORIZATION_FORWARD, envelope=envelope, identity=provenance.TrustedReleaseIdentity(**identity), revision_allowlist=self.revision_allowlist, trust=self.trust, record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, retry_key=authorization.retry_key, scope=authorization.scope, state="reserved", now=now, assume_locked=True)
-            return self.store.begin_activation(operation_id=operation_id, retry_key=retry_key, candidate_release=evidence.identity_sha256, preparation_metadata_sha256=evidence.preparation_metadata_sha256, authorization_record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, authorization_scope=authorization.scope, rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], authority=authority, execution_mode=execution_mode, migration=migration, assume_locked=True)
+            return self.store.begin_activation(operation_id=operation_id, retry_key=retry_key, candidate_release=evidence.identity_sha256, preparation_metadata_sha256=evidence.preparation_metadata_sha256, authorization_record_sha256=authorization.verification.record_sha256, authorization_id=authorization.authorization_id, authorization_scope=authorization.scope, rollback_target=rollback_target, expected_pointer_generation=state["pointer_generation"], authority=authority, execution_mode=execution_mode, migration=migration, automatic_migration_backup=automatic_migration_backup, assume_locked=True)
 
     def consume(self, operation_id: str, envelope: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
         state = self.store.load()

@@ -405,6 +405,7 @@ class ProductionWrapperAdapterContractTests(unittest.TestCase):
                 "candidate": {"identitySha256": identity_sha256, "verificationContextSha256": "9" * 64, "artifactServiceZipSha256": identity["artifact_service_zip_sha256"], "archiveSha256": identity["archive_sha256"]},
                 "preparation": {"metadataSha256": "5" * 64},
                 "operation": {"id": "operation-1", "retryKey": "retry-1", "incumbentPointerGeneration": 0, "deliveryAuthorizationRecordSha256": "6" * 64, "activationAuthorizationRecordSha256": wrapper.activation.authorization_record_digest(activation_envelope)},
+                "automaticMigrationBackup": None,
                 "activationAuthorizationFile": "activation-authorization.json",
                 "runtime": {
                     "publicationRoot": str(runtime / "publication"),

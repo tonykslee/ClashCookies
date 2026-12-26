@@ -96,13 +96,41 @@ class DurableActivationBoundaryTests(unittest.TestCase):
         persisted = tx.store.begin_activation.call_args.kwargs["migration"]
         self.assertIn("compatibility", persisted)
 
-        # The machine key can never carry a migration into the database.
+        # The routine key may carry an ordinary migration only with the exact
+        # automatic backup proof bound into the receiver's activation context.
         tx.trust = SimpleNamespace(routine_key_id="routine-key")
         tx.store.begin_activation.reset_mock()
+        backup = {
+            "contract": "clashcookies.automatic-migration-backup-proof",
+            "version": 1,
+            "target_sha": "x",
+            "candidate_inventory_sha256": "d" * 64,
+            "candidate_schema_sha256": "f" * 64,
+            "database_identity_sha256": "2" * 64,
+            "receipt_id": "a" * 32,
+            "backup_id": "20261226T100000000Z-fixture",
+            "backup_sha256": "3" * 64,
+            "bytes": 13,
+            "created_at": "2026-12-26T10:00:00Z",
+            "completed_at": "2026-12-26T10:00:20Z",
+            "verified_at": "2026-12-26T10:00:21Z",
+            "daily_object_key": "clashcookies-prod/daily/2026/12/26/clashcookies-prod-20261226T100000000Z-fixture.dump.age",
+        }
         for delivery, activation_envelope in (({"signature": {"key_id": "routine-key"}}, {}), ({}, {"signature": {"key_id": "routine-key"}})):
             tx.delivery_envelope = delivery
             with self.assertRaisesRegex(Exception, "routine authorization key cannot activate a database migration"):
                 tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope=activation_envelope, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration)
+        tx.delivery_envelope = {"signature": {"key_id": "routine-key"}}
+        result = tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope={}, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration, automatic_migration_backup=backup)
+        self.assertEqual(result["phase"], "validated-intent")
+        self.assertEqual(captured["binding"]["automaticMigrationBackup"], backup)
+        self.assertEqual(tx.store.begin_activation.call_args.kwargs["automatic_migration_backup"], backup)
+
+        tx.store.begin_activation.reset_mock()
+        for field, changed in (("candidate_inventory_sha256", "9" * 64), ("database_identity_sha256", "8" * 64), ("receipt_id", "bad")):
+            invalid = {**backup, field: changed}
+            with self.subTest(field=field), self.assertRaises(Exception):
+                tx.begin(operation_id="operation", retry_key="retry", identity_sha256="a" * 64, preparation_metadata_sha256="b" * 64, envelope={}, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration, automatic_migration_backup=invalid)
         tx.store.begin_activation.assert_not_called()
 
     def test_advance_validates_forward_authority_before_delivery_consumption(self) -> None:

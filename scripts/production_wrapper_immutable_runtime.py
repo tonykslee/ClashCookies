@@ -171,7 +171,7 @@ def _load_receiver_request(mode: str) -> dict[str, Any] | None:
     preparation._private_file(request_path, "receiver-owned activation request")
     request = preparation._read_json(request_path, REQUEST_MAX_BYTES, "receiver-owned activation request", newline=True)
     _require(isinstance(request, dict), "receiver-owned activation request is not an object")
-    _require(set(request) == {"contract", "version", "requestId", "mode", "approvedMain", "candidate", "preparation", "operation", "activationAuthorizationFile", "runtime"}, "receiver-owned activation request schema is incomplete or ambiguous")
+    _require(set(request) == {"contract", "version", "requestId", "mode", "approvedMain", "candidate", "preparation", "operation", "automaticMigrationBackup", "activationAuthorizationFile", "runtime"}, "receiver-owned activation request schema is incomplete or ambiguous")
     _require(request.get("contract") == "clashcookies.production-activation-request" and request.get("version") == 1, "receiver-owned activation request contract is unsupported")
     _require(request.get("requestId") == request_id and request.get("mode") == mode, "receiver-owned activation request identity conflicts with dispatch")
 
@@ -484,7 +484,7 @@ def run(mode: str) -> int:
             rollback_target = state.get("active_release") or retention.LEGACY_BASELINE_ID
             with transaction.lifecycle_lock():
                 _ensure_replay_reservation(transaction, activation_envelope, identity, operation="activation-forward")
-            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational", migration=migration_plan)
+            transaction.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=identity_sha256, preparation_metadata_sha256=metadata_sha256, envelope=activation_envelope, rollback_target=rollback_target, execution_mode="operational", migration=migration_plan, automatic_migration_backup=receiver_request.get("automaticMigrationBackup") if receiver_request is not None else None)
             _result(coordinator.activate(operation_id, activation_envelope=activation_envelope))
             return 0
         operation = store.load()["activation_operations"].get(operation_id)

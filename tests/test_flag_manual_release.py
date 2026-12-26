@@ -1,4 +1,4 @@
-"""A dev -> main promotion PR is flagged when releasing it would need a database migration."""
+"""A dev -> main promotion PR gets informational migration evidence."""
 
 from __future__ import annotations
 
@@ -38,10 +38,11 @@ class FakeGitHub:
         if method == "POST" and path == f"{BASE}/issues/{PR}/labels":
             self.labels.update(body["labels"])
             return 200, []
-        if method == "DELETE" and path == f"{BASE}/issues/{PR}/labels/{flag.LABEL}":
-            if flag.LABEL not in self.labels:
+        if method == "DELETE" and path.startswith(f"{BASE}/issues/{PR}/labels/"):
+            label = path.rsplit("/", 1)[1]
+            if label not in self.labels:
                 return 404, {}
-            self.labels.remove(flag.LABEL)
+            self.labels.remove(label)
             return 200, []
         if method == "POST" and path == f"{BASE}/issues/{PR}/comments":
             self.comments.append({"id": len(self.comments) + 1, "body": body["body"], "user": {"login": "github-actions[bot]"}})
@@ -86,11 +87,12 @@ class FlagManualReleaseTests(unittest.TestCase):
 
         self.assertEqual(self.run_flag(github), 0)
 
-        self.assertEqual(github.labels, {"manual-release-required"})
+        self.assertEqual(github.labels, {flag.LABEL})
         body = github.comments[0]["body"]
         self.assertIn(ADDED, body)
         self.assertIn(self.released, body)
-        self.assertIn("does not show that the migration is safe to activate", body)
+        self.assertIn("does not claim that activation is safe", body)
+        self.assertIn("ordinary automatic release path", body)
         self.assertIn("no live-schema check", body)
 
     def test_migration_merged_to_main_but_never_released_is_still_flagged(self) -> None:
@@ -142,7 +144,7 @@ class FlagManualReleaseTests(unittest.TestCase):
         head = self.commit()
         github = FakeGitHub(self.released)
         self.run_flag(github)
-        github.released_sha = head  # the manual release has now activated it
+        github.released_sha = head  # the release has now activated it
 
         self.assertEqual(self.run_flag(github), 0)
 
@@ -150,6 +152,17 @@ class FlagManualReleaseTests(unittest.TestCase):
         self.assertEqual(len(github.comments), 1)
         self.assertIn("No pending database migration was detected", github.comments[0]["body"])
         self.assertIn("does not show that an automatic release will succeed", github.comments[0]["body"])
+
+    def test_legacy_manual_label_is_removed_when_migration_is_routed(self) -> None:
+        self.write(f"prisma/migrations/{ADDED}/migration.sql", "SELECT 2;\n")
+        self.commit()
+        github = FakeGitHub(self.released)
+        github.labels.add(flag.LEGACY_LABEL)
+
+        self.run_flag(github)
+
+        self.assertEqual(github.labels, {flag.LABEL})
+        self.assertIn(f"DELETE {BASE}/issues/{PR}/labels/{flag.LEGACY_LABEL}", github.writes)
 
     def test_a_person_quoting_the_marker_is_not_overwritten(self) -> None:
         self.write("prisma/schema.prisma", "model B {}\n")
