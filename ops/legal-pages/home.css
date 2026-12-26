@@ -28,7 +28,7 @@
 .lineup .art:nth-child(5){--m:11.5;--drop:0.2}
 .lineup .art:nth-child(6){--m:16.5;--drop:-1.5}
 .lineup .art:nth-child(7){--m:14;--drop:-0.4}
-.war{background:var(--ground);padding:3.5rem 0 5rem;color:var(--on-ground)}
+.war{background:var(--ground);border-top:4px solid var(--ground-rule);padding:4rem 0 5rem;color:var(--on-ground)}
 .war h2,.asks h2{font-size:clamp(2.4rem,5vw,4.2rem)}
 .lede{max-width:38rem;margin-top:.8rem;font-size:1.08rem;font-weight:500;color:var(--on-ground-soft)}
 .js .phases{display:grid;grid-template-columns:repeat(5,1fr);margin-top:2.6rem;border-top:4px solid var(--ground-rule)}
@@ -60,11 +60,11 @@
 .chat .embed strong{color:#f2f3f5}
 .chat .btns{display:flex;flex-wrap:wrap;gap:.5rem}
 .chat .btns span{background:#4e5058;color:#fff;border-radius:4px;padding:.4rem .8rem;font-size:.9rem;font-weight:500}
-.asks{padding:5rem 0 5.5rem}
+.asks{background:var(--ground);color:var(--on-ground);padding:3.5rem 0 4.5rem}
 .asks dl{display:grid;grid-template-columns:1fr 1fr;gap:0 4rem;margin-top:2rem}
-.asks dl div{padding:1.5rem 0;border-top:1px solid var(--rule)}
+.asks dl div{padding:1.5rem 0;border-top:1px solid var(--ground-rule)}
 .asks dt{font:800 clamp(1.35rem,2.2vw,1.8rem)/1.1 var(--display);font-stretch:85%}
-.asks dd{margin-top:.6rem;max-width:34rem;color:var(--ink-soft);line-height:1.6}
+.asks dd{margin-top:.6rem;max-width:34rem;color:var(--on-ground-soft);line-height:1.6}
 .asks dd code{margin-right:.35rem}
 .lab{background:var(--air) 0 0/100% calc(100% - 9.4rem) no-repeat var(--ground);padding-top:5rem;overflow:hidden;color:var(--on-air)}
 .lab-copy{display:grid;grid-template-columns:1.25fr 1fr;gap:1.5rem 4rem;align-items:end}
@@ -97,7 +97,7 @@ footer nav a{color:#fff;padding-block:.4rem}
 footer p{max-width:44rem}
 .pitch .actions{color:var(--on-air)}
 .cmds code{background:var(--ground-rule);color:#fff}
-.asks code{background:var(--code);color:var(--ink)}
+.asks code{background:var(--ground-rule);color:#fff}
 .chat .btns .blue{background:#5865f2}
 .chat .embed b{font-weight:600}
 .chat u{text-decoration:none;color:#8ab4ff}
