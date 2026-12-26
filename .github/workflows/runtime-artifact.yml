@@ -992,7 +992,7 @@ jobs:
               'TRUNCATE TABLE "_prisma_migrations";',
           ]
           for index, item in enumerate(inventory, 1):
-              checksum = migrations.HISTORICAL_CWL_BASELINE_CHECKSUM if item["name"] == migrations.HISTORICAL_CWL_BASELINE else item["sha256"]
+              checksum = item["sha256"]
               identifier = f"{index:032x}"
               lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
           output.write_text("\n".join(lines) + "\n", encoding="utf-8")
