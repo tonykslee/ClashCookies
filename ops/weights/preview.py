@@ -13,6 +13,7 @@ FILES = {
     "/": "index.html",
     "/index.html": "index.html",
     "/app.mjs": "app.mjs",
+    "/active-build-art.mjs": "active-build-art.mjs",
     "/active-build-format.mjs": "active-build-format.mjs",
     "/local-assets/private-art.mjs": "local-assets/private-art.mjs",
     "/local-assets/public-art.mjs": "local-assets/public-art.mjs",
@@ -110,10 +111,12 @@ def create_handler(private_manifest_path=None, public_package_path=None):
             raise ValueError("unsupported public asset package schema")
         seen_pairs = set()
         media_extensions = {".avif": "image/avif", ".png": "image/png", ".webp": "image/webp"}
-        for record in manifest["assets"]:
-            pair = (record.get("key"), record.get("level"))
+        if not isinstance(manifest.get("representatives", []), list):
+            raise ValueError("public representative mappings must be a list")
+        for record in [*manifest["assets"], *manifest.get("representatives", [])]:
+            pair = ("representative", record.get("category"), record.get("id")) if "id" in record else ("exact", record.get("key"), record.get("level"))
             if pair in seen_pairs:
-                raise ValueError("duplicate public item-level mapping")
+                raise ValueError("duplicate public item mapping")
             seen_pairs.add(pair)
             for kind in ("animation", "still"):
                 descriptor = record.get(kind)
