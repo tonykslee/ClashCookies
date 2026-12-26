@@ -38,5 +38,15 @@ weightlab.duskhq.xyz {
 }
 
 weights.duskhq.xyz {
-	redir https://weightlab.duskhq.xyz{uri} permanent
+	@weights_nonread not method GET HEAD
+	handle @weights_nonread {
+		respond "Method Not Allowed" 405
+	}
+	@weights_root path /
+	handle @weights_root {
+		redir https://weightlab.duskhq.xyz/ 302
+	}
+	handle {
+		respond "Not Found" 404
+	}
 }

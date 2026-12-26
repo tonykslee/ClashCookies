@@ -160,14 +160,23 @@ if ! curl -fsSI "http://127.0.0.1:$weightlab_port/assets/weight-lab/manifest.jso
   exit 1
 fi
 site_status 404 GET "/assets/weight-lab/$(printf b%.0s $(seq 1 64)).webp"
+site_status 404 GET /assets/weight-lab/not-a-hash.webp
+site_status 404 GET "/assets/weight-lab/$fixture_hash.gif"
 site_status 404 GET /assets/weight-lab/
 site_status 404 GET /assets/weight-lab/%2e%2e%2fmanifest.json
 site_status 404 GET /local-assets/manifest.json
+site_status 404 GET "/local-assets/file/$fixture_hash"
 site_status 405 POST /
+site_status 405 POST /guide
+site_status 302 GET /
+site_status 302 HEAD /
+site_status 404 GET /guide
+site_status 404 HEAD /guide
+site_status 404 GET /index.html
 site_headers="$weights_temp_dir/redirect-headers.txt"
-curl -sS --max-time 3 -D "$site_headers" -o /dev/null "http://127.0.0.1:$redirect_port/guide?q=1"
-if ! grep -Eiq '^HTTP/[^ ]+ 301' "$site_headers" || ! grep -Fqi 'Location: https://weightlab.duskhq.xyz/guide?q=1' "$site_headers"; then
-  echo "Old weights hostname did not preserve the path and query in its permanent redirect." >&2
+curl -sS --max-time 3 -D "$site_headers" -o /dev/null "http://127.0.0.1:$redirect_port/"
+if ! grep -Eiq '^HTTP/[^ ]+ 302' "$site_headers" || ! grep -Eiq '^Location: https://weightlab.duskhq.xyz/$' "$site_headers"; then
+  echo "Old weights hostname must redirect only its root with an explicit temporary redirect." >&2
   docker logs "$container"
   exit 1
 fi

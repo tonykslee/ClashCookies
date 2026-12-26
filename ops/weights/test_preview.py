@@ -61,7 +61,9 @@ class PreviewContractTest(unittest.TestCase):
         overlay = (preview.ROOT.parent / "ingress" / "docker-compose.weight-lab-site.yml").read_text(encoding="utf-8")
         self.assertIn("weightlab.duskhq.xyz {", route)
         self.assertIn("weights.duskhq.xyz {", route)
-        self.assertIn("redir https://weightlab.duskhq.xyz{uri} permanent", route)
+        self.assertIn("@weights_root path /", route)
+        self.assertIn("redir https://weightlab.duskhq.xyz/ 302", route)
+        self.assertNotIn("{uri}", route)
         self.assertIn("/assets/weight-lab/manifest.json", route)
         self.assertRegex(route, r"path_regexp \^/assets/weight-lab/\[a-f0-9\]\{64\}\\\.\(avif\|png\|webp\)\$")
         self.assertNotIn("/local-assets/manifest.json", route)
@@ -70,6 +72,10 @@ class PreviewContractTest(unittest.TestCase):
         self.assertIn("../weights/weight-site.caddy.fragment", overlay)
         self.assertIn("/srv/dusk-weights/current:ro", overlay)
         self.assertNotIn("weight-research-intake", overlay)
+        self.assertEqual(re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", overlay), ["caddy"])
+        base_caddy = (preview.ROOT.parent / "ingress" / "Caddyfile").read_text(encoding="utf-8")
+        self.assertIn("import /etc/caddy/weight-research.caddy.fragment", base_caddy)
+        self.assertIn("{$DUSK_API_SITE} {", base_caddy)
 
     @classmethod
     def setUpClass(cls):
@@ -257,8 +263,11 @@ class PreviewContractTest(unittest.TestCase):
                 self.assertEqual((status, body, headers["Content-Type"]), (200, image, "image/webp"))
                 self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
                 self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/" + "b" * 64 + ".webp")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/not-a-hash.webp")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/" + digest + ".gif")[0], 404)
                 self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/../manifest.json")[0], 404)
                 self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/local-assets/manifest.json")[0], 404)
+                self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/local-assets/file/" + digest)[0], 404)
             finally:
                 public_server.shutdown()
                 public_server.server_close()
