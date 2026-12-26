@@ -48,6 +48,13 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.equal(await page.locator('#active-builds').isVisible(), true);
   assert.match(await page.locator('#active-list').innerText(), /Multi-Archer Tower[\s\S]*Lv 4 → 5/);
   assert.match(await page.locator('#active-list').innerText(), /remaining/);
+  const activeDetailsInitial = await page.locator('#active-list .inventory-levels').first().innerText();
+  assert.match(activeDetailsInitial, /Lv 4 \u2192 5 \u00b7 \u00d73 \u00b7/);
+  assert.doesNotMatch(activeDetailsInitial, /[\uFFFD\u0000-\u001F\u007F]/);
+  await page.waitForTimeout(1100);
+  const activeDetailsTick = await page.locator('#active-list .inventory-levels').first().innerText();
+  assert.match(activeDetailsTick, /Lv 4 \u2192 5 \u00b7 \u00d73 \u00b7/);
+  assert.doesNotMatch(activeDetailsTick, /[\uFFFD\u0000-\u001F\u007F]/);
   assert.match(await page.locator('#inventory-list').innerText(), /Traps[\s\S]*Bomb/);
   assert.match(await page.locator('#inventory-list').innerText(), /Walls[\s\S]*Wall/);
   await page.locator('#weighted-list details').filter({ hasText: 'Troops' }).locator('summary').click();

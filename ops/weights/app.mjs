@@ -4,6 +4,7 @@ import { resolveMeasuredWeight, verifiedStorageMultipliers } from './measurement
 import { itemsById } from './weight-data.mjs';
 import { artworkFor } from './asset-map.mjs';
 import { loadPrivatePreviewManifest, selectPrivateArtSource } from './local-assets/private-art.mjs';
+import { activeBuildDetail } from './active-build-format.mjs';
 
 /** Look up one element in the static page. */
 const $ = (selector) => document.querySelector(selector);
@@ -299,7 +300,7 @@ function renderActiveBuilds() {
   });
   if (signature === activeBuildSignature) {
     for (const [index, build] of active.entries()) {
-      const detail = build.currentLevel === null ? `x${build.count} � ${activeTimerText(build)}` : `Lv ${build.currentLevel}  ${build.pendingLevel} � x${build.count} � ${activeTimerText(build)}`;
+      const detail = activeBuildDetail(build, activeTimerText(build));
       list.children[index]?.querySelector('.inventory-levels')?.replaceChildren(document.createTextNode(detail));
     }
     return;
@@ -310,7 +311,7 @@ function renderActiveBuilds() {
   if (!active.length) return;
   $('#export-time').textContent = `Export ${new Date(imported.exportCapturedAt).toLocaleString()}`;
   for (const build of active) {
-    const detail = build.currentLevel === null ? `×${build.count} · ${activeTimerText(build)}` : `Lv ${build.currentLevel} → ${build.pendingLevel} · ×${build.count} · ${activeTimerText(build)}`;
+    const detail = activeBuildDetail(build, activeTimerText(build));
     list.append(inventoryRow(build.name, detail, build.category, build.key, build.currentLevel === 0 ? build.pendingLevel : build.currentLevel));
   }
 }
