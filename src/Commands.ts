@@ -1,3 +1,4 @@
+import { GuildShopCommand } from "./commands/GuildShop";
 import { Help } from "./commands/Help";
 import { Emoji } from "./commands/Emoji";
 import { LastSeen } from "./commands/LastSeen";
@@ -63,6 +64,7 @@ export const Commands = [
   FindClan,
   CC,
   Accounts,
+  GuildShopCommand,
   Todo,
   RemindMe,
   Reminders,

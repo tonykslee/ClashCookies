@@ -15,7 +15,7 @@ export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk"
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
 // separately approved for public servers. Never add a name to both sets.
 // `/clan`, `/link` and `/accounts` here are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "link", "accounts"]);
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "link", "accounts", "shop"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
