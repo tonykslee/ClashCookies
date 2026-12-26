@@ -574,9 +574,6 @@ async function handleSyncSpinStatusSubcommand(
   }
 
   const embed = buildSyncSpinStatusEmbed({
-    guildId: guild.id,
-    sourceChannelId: aggregation.root.channelId,
-    sourceMessageId: aggregation.root.messageId,
     metadata: aggregation.metadata,
     claimedClanTags: aggregation.claimedClanTags,
     title: "Sync Spin Status",
