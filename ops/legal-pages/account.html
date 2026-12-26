@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="theme-color" content="#241f22">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <title>Your accounts: Dusk</title>
+  <link rel="stylesheet" href="/dusk.css">
+  <link rel="stylesheet" href="/account.css">
+</head>
+<body>
+<header class="bar"><div class="wrap">
+  <a class="wordmark" href="/">Dusk</a>
+  <button type="button" class="button quiet" id="sign-out" hidden>Sign out</button>
+</div></header>
+<main class="wrap account">
+  <h1 class="display">Your Clash accounts</h1>
+  <p id="status" role="status" aria-live="polite">Loading…</p>
+
+  <section id="signed-out" hidden>
+    <p>Sign in with Discord to link your player tags. Dusk only asks Discord who you are.</p>
+    <p><a class="button" href="/auth/discord/login">Sign in with Discord</a></p>
+  </section>
+
+  <section id="signed-in" hidden>
+    <ul id="accounts"></ul>
+    <form id="link-form">
+      <h2 class="display">Link a player tag</h2>
+      <label for="player-tag">Player tag</label>
+      <input id="player-tag" name="playerTag" required maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="#ABC123">
+      <label for="token">API token (optional)</label>
+      <input id="token" name="token" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="token-help">
+      <p id="token-help">Adding it marks the account verified, and takes the tag back if someone else linked it. Find it in the game under Settings, More Settings, API Token.</p>
+      <button type="submit" class="button">Link account</button>
+    </form>
+  </section>
+  <p class="legal"><a href="/privacy">Privacy Policy</a></p>
+</main>
+<script src="/account.js" defer></script>
+</body>
+</html>

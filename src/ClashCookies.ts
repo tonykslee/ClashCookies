@@ -25,6 +25,7 @@ import { isDiscordGatewayReady, startHealthcheckServer } from "./services/Health
 import { installShutdownSignalHandlers, runtimeLifecycle } from "./services/RuntimeLifecycle";
 import { TelemetryIngestService } from "./services/telemetry/ingest";
 import { startDuskApiServer } from "./services/api/DuskApiServer";
+import { startDuskWebAccountServer } from "./services/web/DuskWebAccountServer";
 import { Commands } from "./Commands";
 import { prisma } from "./prisma";
 import "dotenv/config";
@@ -107,6 +108,8 @@ installShutdownSignalHandlers({
 
 // Read-only REST API on its own listener. Does nothing unless DUSK_API_ENABLED is set.
 startDuskApiServer(process.env, Commands, client);
+// Website sign-in and player linking. Does nothing unless DUSK_WEB_ENABLED is set.
+startDuskWebAccountServer(process.env, cocService);
 
 // Register listeners once before login attempts.
 interactionCreate(client, cocService);
