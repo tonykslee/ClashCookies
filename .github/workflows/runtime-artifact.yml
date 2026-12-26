@@ -965,38 +965,38 @@ jobs:
             # candidate SQL through its routine authorization path.
             automatic_schema="$RUNNER_TEMP/automatic-migration-baseline.prisma"
             python - "$CC_MIGRATION_RUNTIME_ROOT/prisma/schema.prisma" "$automatic_schema" <<'PY'
-            import sys
-            from pathlib import Path
-            source = Path(sys.argv[1]).read_text(encoding="utf-8")
-            for field in ("  paidRewardAtAcceptance   Boolean            @default(false)\n", "  paidRewardStartsAt       DateTime?\n", "  rewardPolicyVersion      String?\n"):
-                if source.count(field) != 1:
-                    raise SystemExit(f"expected exactly one automatic-migration baseline field: {field.strip()}")
-                source = source.replace(field, "", 1)
-            Path(sys.argv[2]).write_text(source, encoding="utf-8")
-            PY
+          import sys
+          from pathlib import Path
+          source = Path(sys.argv[1]).read_text(encoding="utf-8")
+          for field in ("  paidRewardAtAcceptance   Boolean            @default(false)\n", "  paidRewardStartsAt       DateTime?\n", "  rewardPolicyVersion      String?\n"):
+              if source.count(field) != 1:
+                  raise SystemExit(f"expected exactly one automatic-migration baseline field: {field.strip()}")
+              source = source.replace(field, "", 1)
+          Path(sys.argv[2]).write_text(source, encoding="utf-8")
+          PY
             automatic_url="$CC_AUTOMATIC_MIGRATION_DATABASE_URL"
             docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$automatic_url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$automatic_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate
             history_seed="$RUNNER_TEMP/automatic-migration-history.sql"
             python - "$CC_MIGRATION_RUNTIME_ROOT" "$history_seed" <<'PY'
-            import sys
-            from pathlib import Path
-            sys.path.insert(0, "scripts")
-            import migration_compatibility as migrations
-            output = Path(sys.argv[2])
-            target = "20261225120000_snapshot_transfer_reward_terms"
-            inventory = [item for item in migrations.migration_inventory(Path(sys.argv[1])) if item["name"] < target]
-            def sql(value):
-                return "'" + value.replace("'", "''") + "'"
-            lines = [
-                'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
-                'TRUNCATE TABLE "_prisma_migrations";',
-            ]
-            for index, item in enumerate(inventory, 1):
-                checksum = migrations.HISTORICAL_CWL_BASELINE_CHECKSUM if item["name"] == migrations.HISTORICAL_CWL_BASELINE else item["sha256"]
-                identifier = f"{index:032x}"
-                lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
-            output.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            PY
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import migration_compatibility as migrations
+          output = Path(sys.argv[2])
+          target = "20261225120000_snapshot_transfer_reward_terms"
+          inventory = [item for item in migrations.migration_inventory(Path(sys.argv[1])) if item["name"] < target]
+          def sql(value):
+              return "'" + value.replace("'", "''") + "'"
+          lines = [
+              'CREATE TABLE IF NOT EXISTS "_prisma_migrations" (id VARCHAR(36) PRIMARY KEY NOT NULL, checksum VARCHAR(64) NOT NULL, finished_at TIMESTAMP(3), migration_name VARCHAR(255) NOT NULL, logs TEXT, rolled_back_at TIMESTAMP(3), started_at TIMESTAMP(3) NOT NULL, applied_steps_count INTEGER NOT NULL DEFAULT 0);',
+              'TRUNCATE TABLE "_prisma_migrations";',
+          ]
+          for index, item in enumerate(inventory, 1):
+              checksum = migrations.HISTORICAL_CWL_BASELINE_CHECKSUM if item["name"] == migrations.HISTORICAL_CWL_BASELINE else item["sha256"]
+              identifier = f"{index:032x}"
+              lines.append(f'INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, logs, rolled_back_at, started_at, applied_steps_count) VALUES ({sql(identifier)}, {sql(checksum)}, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', {sql(item["name"])}, NULL, NULL, TIMESTAMP \'2026-11-29 00:00:00\' + INTERVAL \'{index} seconds\', 1);')
+          output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
             docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d artifact_automatic_migration -v ON_ERROR_STOP=1 < "$history_seed"
           fi
           if [ "${#partial_databases[@]}" -gt 0 ]; then
