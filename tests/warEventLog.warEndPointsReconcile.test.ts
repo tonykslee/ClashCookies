@@ -671,18 +671,38 @@ function createCurrentWarStore(overrides?: Partial<CurrentWarState>) {
       }
     }
     if (where?.opponentTag !== undefined) {
-      if (where.opponentTag === null) {
-        if (state.opponentTag !== null) return false;
-      } else if (
-        typeof where.opponentTag === "object" &&
-        where.opponentTag !== null
+      const opponentFilter = where.opponentTag;
+      const equals =
+        typeof opponentFilter === "object" && opponentFilter !== null
+          ? opponentFilter.equals
+          : opponentFilter;
+      const hasEquals =
+        typeof opponentFilter !== "object" ||
+        opponentFilter === null ||
+        Object.prototype.hasOwnProperty.call(opponentFilter, "equals");
+      const insensitive =
+        typeof opponentFilter === "object" &&
+        opponentFilter !== null &&
+        opponentFilter.mode === "insensitive";
+      const matchesExact = (expected: unknown) =>
+        insensitive && typeof expected === "string" && typeof state.opponentTag === "string"
+          ? expected.toUpperCase() === state.opponentTag.toUpperCase()
+          : expected === state.opponentTag;
+      if (hasEquals && !matchesExact(equals)) return false;
+      if (
+        typeof opponentFilter === "object" &&
+        opponentFilter !== null &&
+        Array.isArray(opponentFilter.in) &&
+        !opponentFilter.in.some(matchesExact)
       ) {
-        if (where.opponentTag.equals !== undefined && where.opponentTag.equals !== null) {
-          const expected = normalizeTagForMock(where.opponentTag.equals);
-          const actual = normalizeTagForMock(state.opponentTag);
-          if (expected !== actual) return false;
-        }
-      } else if (normalizeTagForMock(where.opponentTag) !== normalizeTagForMock(state.opponentTag)) {
+        return false;
+      }
+      if (
+        typeof opponentFilter === "object" &&
+        opponentFilter !== null &&
+        Object.prototype.hasOwnProperty.call(opponentFilter, "not") &&
+        matchesExact(opponentFilter.not)
+      ) {
         return false;
       }
     }
@@ -1950,6 +1970,8 @@ describe("Match-type confirmation rollover via processSubscription", () => {
 
     expect(prisma.currentWar.update).not.toHaveBeenCalled();
     const finalState = currentWarStore.snapshot();
+    expect(finalState.matchType).toBe(input.expectedMatchType);
+    expect(finalState.inferredMatchType).toBe(input.expectedInferredMatchType);
     return {
       matchType: finalState.matchType,
       inferredMatchType: finalState.inferredMatchType,
@@ -1966,8 +1988,8 @@ describe("Match-type confirmation rollover via processSubscription", () => {
       expectedMatchType: null,
       expectedInferredMatchType: true,
     });
-    expect(result.matchType).toBe("BL");
-    expect(result.inferredMatchType).toBe(false);
+    expect(result.matchType).toBe(null);
+    expect(result.inferredMatchType).toBe(true);
   });
 
   it("keeps same-war confirmed match-type state when identity is unchanged", async () => {

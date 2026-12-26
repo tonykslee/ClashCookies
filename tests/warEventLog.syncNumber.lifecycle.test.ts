@@ -340,25 +340,38 @@ function createCurrentWarStore(overrides?: Partial<CurrentWarState>) {
       }
     }
     if (where?.opponentTag !== undefined) {
-      if (where.opponentTag === null) {
-        if (state.opponentTag !== null) return false;
-      } else if (
-        typeof where.opponentTag === "object" &&
-        where.opponentTag !== null
+      const opponentFilter = where.opponentTag;
+      const equals =
+        typeof opponentFilter === "object" && opponentFilter !== null
+          ? opponentFilter.equals
+          : opponentFilter;
+      const hasEquals =
+        typeof opponentFilter !== "object" ||
+        opponentFilter === null ||
+        Object.prototype.hasOwnProperty.call(opponentFilter, "equals");
+      const insensitive =
+        typeof opponentFilter === "object" &&
+        opponentFilter !== null &&
+        opponentFilter.mode === "insensitive";
+      const matchesExact = (expected: unknown) =>
+        insensitive && typeof expected === "string" && typeof state.opponentTag === "string"
+          ? expected.toUpperCase() === state.opponentTag.toUpperCase()
+          : expected === state.opponentTag;
+      if (hasEquals && !matchesExact(equals)) return false;
+      if (
+        typeof opponentFilter === "object" &&
+        opponentFilter !== null &&
+        Array.isArray(opponentFilter.in) &&
+        !opponentFilter.in.some(matchesExact)
       ) {
-        if (where.opponentTag.equals !== undefined && where.opponentTag.equals !== null) {
-          const expected = String(where.opponentTag.equals).toUpperCase();
-          const actual = String(state.opponentTag ?? "").toUpperCase();
-          if (expected !== actual) return false;
-        }
-      } else if (typeof where.opponentTag === "string") {
-        if (
-          normalizeTagForMock(where.opponentTag) !==
-          normalizeTagForMock(state.opponentTag)
-        ) {
-          return false;
-        }
-      } else if (where.opponentTag !== state.opponentTag) {
+        return false;
+      }
+      if (
+        typeof opponentFilter === "object" &&
+        opponentFilter !== null &&
+        Object.prototype.hasOwnProperty.call(opponentFilter, "not") &&
+        matchesExact(opponentFilter.not)
+      ) {
         return false;
       }
     }
@@ -943,7 +956,7 @@ describe("WarEventLogService sync-number lifecycle", () => {
     const opponentTag = "#2AAAA";
     const currentWarStore = createCurrentWarStore({
       clanTag,
-      opponentTag,
+      opponentTag: null,
       warId: 5001,
       syncNumber: 534,
       syncNum: 534,
@@ -964,7 +977,7 @@ describe("WarEventLogService sync-number lifecycle", () => {
     prismaMock.$queryRaw.mockResolvedValueOnce([
       makeSubscriptionRow({
         clanTag,
-        opponentTag,
+        opponentTag: null,
         warId: 5001,
         syncNumber: 534,
         syncNum: 534,

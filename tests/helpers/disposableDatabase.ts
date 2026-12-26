@@ -12,6 +12,7 @@ export type DisposableDatabaseBase =
   | "autorole_replay"
   | "platform_guild_test"
   | "war_archive_reconcile_test"
+  | "war_rollover_test"
   | "player_link_ownership_test"
   | "player_link_import_test"
   | "base_swap_tracking_test"
