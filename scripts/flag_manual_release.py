@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Flag a dev -> main promotion PR whose release would need a database migration.
+"""Flag a dev -> main promotion PR with migration evidence for release review.
 
-The label routes the release to the owner-operated manual path. It authorizes nothing and is not a gate: the
-automatic launcher still refuses migration-bearing candidates against the receiver's actual incumbent.
+The label and comment are informational. Ordinary reviewed migration releases
+use the automatic main-promotion path and its exact backup/receiver gates;
+edited or removed applied migrations and unknown baselines remain exceptional.
 
 "Pending" uses the launcher's rule (migration inventory or schema.prisma differs), measured from the revision of the
 last successful `Deploy Production` run rather than from the PR base, because a promotion whose release was refused
@@ -29,8 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import migration_compatibility as migrations  # noqa: E402
 from scripts import migration_schema_preflight as schema_preflight  # noqa: E402
 
-LABEL = "manual-release-required"
-MARKER = "<!-- manual-release-flag -->"
+LABEL = "migration-release-review"
+LEGACY_LABEL = "manual-release-required"
+MARKER = "<!-- migration-release-review -->"
 BOT = "github-actions[bot]"
 RELEASE_WORKFLOW = "deploy-prod.yml"
 MAX_COMMENT_PAGES = 10
@@ -91,9 +93,11 @@ def _names(names: list[str]) -> str:
 
 
 def _pending_comment(result: dict[str, Any], released: str, candidate: str) -> str:
-    lines = [MARKER, "### This promotion needs a manual release", "",
-             "Automatic production deployment will refuse it. Use the owner-operated manual release path "
-             "([deployment guide](../blob/dev/docs/deployment.md)).", ""]
+    lines = [MARKER, "### This promotion includes database migration changes", "",
+             "An approved merge to `main` authorizes the ordinary automatic release path. The deploy runner still requires "
+             "exact CI and artifact evidence, receiver migration admission, a fresh protected backup bound to the observed "
+             "database identity, and terminal health verification. This label is informational and does not claim that "
+             "activation is safe.", ""]
     if result["new"]:
         lines.append(f"- New migrations: {_names(result['new'])}")
         unchecked = [name for name in result["new"] if name not in schema_preflight.GUARDED]
@@ -103,12 +107,13 @@ def _pending_comment(result: dict[str, Any], released: str, candidate: str) -> s
         lines.append(f"- Released migrations edited: {_names(result['edited'])}")
     if result["removed"]:
         lines.append(f"- Released migrations removed: {_names(result['removed'])}")
+    if result["edited"] or result["removed"]:
+        lines.append("- Editing or removing migrations already in the released inventory is outside the ordinary forward-extension path and needs exceptional review.")
     if result["schema"]:
         lines.append("- `prisma/schema.prisma` changed")
     lines += ["", f"Compared `{candidate}` with `{released}`, the revision of the last successful Deploy Production run.", "",
-              "This label is routing only. It does not show that the migration is safe to activate: the schema preflight, "
-              "backup evidence and your confirmation in the manual release still apply, and the receiver's running release "
-              "remains the authority on what is pending."]
+              "This label is informational only. The receiver's running release remains authoritative about pending migrations; "
+              "the automatic runner refuses when its exact candidate, schema, backup, or recovery evidence is missing or unsafe."]
     return "\n".join(lines)
 
 
@@ -119,9 +124,9 @@ def _clear_comment(released: str, candidate: str) -> str:
 
 
 def _unknown_comment(reason: str) -> str:
-    return "\n".join([MARKER, "### Treat this promotion as a manual release", "",
+    return "\n".join([MARKER, "### Migration release status is unknown", "",
                       f"Whether a database migration is pending could not be determined: {reason}.", "",
-                      "Check the migrations since the running release before relying on an automatic deployment."])
+                      "The automatic runner will fail closed on an unknown baseline or inventory. Resolve the evidence before relying on this promotion; this comment does not authorize a manual or exceptional release."])
 
 
 def _existing_comment(request: Request, repository: str, number: int) -> int | None:
@@ -140,10 +145,11 @@ def _publish(request: Request, repository: str, number: int, *, flagged: bool, b
     existing = _existing_comment(request, repository, number)
     if flagged:
         # 422: the label already exists.
-        _call(request, "POST", f"{base}/labels", {"name": LABEL, "color": "d93f0b", "description": "Release needs the owner-operated manual path"}, accept=(422,))
+        _call(request, "POST", f"{base}/labels", {"name": LABEL, "color": "d93f0b", "description": "Migration evidence is present or unresolved; automatic gates remain authoritative"}, accept=(422,))
         _call(request, "POST", f"{base}/issues/{number}/labels", {"labels": [LABEL]})
     else:
         _call(request, "DELETE", f"{base}/issues/{number}/labels/{LABEL}", accept=(404,))
+    _call(request, "DELETE", f"{base}/issues/{number}/labels/{LEGACY_LABEL}", accept=(404,))
     if existing is not None:
         _call(request, "PATCH", f"{base}/issues/comments/{existing}", {"body": body})
     elif flagged:

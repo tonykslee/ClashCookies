@@ -1499,15 +1499,15 @@ BASELINE_PREFIX = "tests.test_migration_compatibility.MigrationCompatibilityCont
 # Scenario -> {unittest target: database it runs against}.
 LIFECYCLE_SCENARIOS = {
     "migration-activation": {
-        FIXTURE_STARTUP_PREFIX + "test_timeout_inspects_and_removes_only_exact_owned_partial_container_then_retries": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_retry_exhaustion_stops_after_two_start_attempts": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_foreign_partial_container_is_never_removed_or_retried": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_fixture_safety_assertion_failure_is_not_retried": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_timeout_recovers_already_running_fixture_using_verified_full_id": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_inspect_full_id_must_match_listed_container_prefix": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_docker_readiness_reports_bounded_runner_resources": "artifact_migration_incumbent",
-        FIXTURE_STARTUP_PREFIX + "test_docker_readiness_failure_does_not_expose_raw_stderr": "artifact_migration_incumbent",
-        LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback": "artifact_migration_incumbent",
+        FIXTURE_STARTUP_PREFIX + "test_timeout_inspects_and_removes_only_exact_owned_partial_container_then_retries": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_retry_exhaustion_stops_after_two_start_attempts": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_foreign_partial_container_is_never_removed_or_retried": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_fixture_safety_assertion_failure_is_not_retried": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_timeout_recovers_already_running_fixture_using_verified_full_id": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_inspect_full_id_must_match_listed_container_prefix": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_docker_readiness_reports_bounded_runner_resources": "artifact_automatic_migration",
+        FIXTURE_STARTUP_PREFIX + "test_docker_readiness_failure_does_not_expose_raw_stderr": "artifact_automatic_migration",
+        LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_activation_restart_code_only_and_rollback": "artifact_automatic_migration",
     },
     "migration-interruption": {
         BASELINE_PREFIX + "test_real_existing_schema_baseline_and_repeated_deployment": "artifact_migration_incumbent",
@@ -1522,7 +1522,7 @@ LIFECYCLE_SCENARIOS = {
     "interrupted-recovery": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_interrupted_activation_recovery": "artifact_code_only"},
 }
 LIFECYCLE_DATABASES = {
-    "migration-activation": {"artifact_migration_incumbent"},
+    "migration-activation": {"artifact_migration_incumbent", "artifact_automatic_migration"},
     # The baseline rehearsal reads its own database through CC_MIGRATION_ENV_FILE.
     "migration-interruption": {"artifact_migration_baseline", "artifact_migration_interruption", "artifact_partial_repair", "artifact_partial_roster"},
     "signed-activation": {"artifact_code_only"},
@@ -1567,7 +1567,9 @@ git() { echo schema; }
 docker() { echo "DOCKER ${*//$'\n'/ }"; }
 python() {
   if [ "$1" = - ]; then cat >/dev/null; : > "$3"; return 0; fi
-  echo "UNITTEST $CC_PREPARED_CANDIDATE_DATABASE_URL $*"
+  database="${CC_PREPARED_CANDIDATE_DATABASE_URL##*/}"
+  database="${database%%\?*}"
+  echo "UNITTEST $database $*"
 }
 """
     environment = {
@@ -1581,6 +1583,7 @@ python() {
         "CC_RUNTIME_ARTIFACT_POSTGRES": "postgres",
         "CC_RUNTIME_ARTIFACT_DOCKER_NETWORK": "network",
         "CC_MIGRATION_RUNTIME_ROOT": "runtime",
+        "CC_AUTOMATIC_MIGRATION_DATABASE_URL": "postgresql://postgres:artifact-test-password@postgres:5432/artifact_automatic_migration?schema=public",
         "CC_PREPARED_CANDIDATE_DATABASE_URL": "artifact_migration_incumbent",
         "CC_INTERRUPTION_DATABASE_URL": "artifact_migration_interruption",
         "CC_PUBLIC_LIFECYCLE_DATABASE_URL": "artifact_code_only",

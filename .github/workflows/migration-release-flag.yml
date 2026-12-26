@@ -1,8 +1,7 @@
 name: Migration Release Flag
 
-# Labels a dev -> main promotion PR whose release would need a database
-# migration. Informational only: not a required check and not release
-# authorization. See scripts/flag_manual_release.py.
+# Adds informational migration evidence to dev -> main promotion PRs. It does
+# not require a manual release or authorize activation. See the script.
 on:
   pull_request:
     branches: [main]
@@ -20,7 +19,7 @@ concurrency:
 
 jobs:
   flag:
-    name: Flag pending migrations
+    name: Review migration evidence
     if: github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10

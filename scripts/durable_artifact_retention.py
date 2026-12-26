@@ -38,6 +38,12 @@ RETENTION_VERSION = 2
 LEGACY_RETENTION_VERSION = 1
 STATE_FILENAME = "retention-state.json"
 LOCK_FILENAME = ".artifact-retention.lock"
+AUTOMATIC_MIGRATION_BACKUP_FIELDS = frozenset({
+    "contract", "version", "target_sha", "operation_id", "preparation_metadata_sha256",
+    "candidate_inventory_sha256", "candidate_schema_sha256", "database_identity_sha256",
+    "database_observation_sha256", "receipt_id", "backup_id", "invocation_id",
+    "backup_sha256", "bytes", "created_at", "completed_at", "verified_at", "daily_object_key",
+})
 LEGACY_BASELINE_ID = "legacy-runtime-baseline"
 LEGACY_BASELINE_METADATA_FILENAME = "legacy-runtime-baseline.json"
 MAX_STATE_BYTES = 1024 * 1024
@@ -565,8 +571,8 @@ def _validate_state(state: Any) -> dict[str, Any]:
     unresolved_activation_count = 0
     for operation_id, operation in state["activation_operations"].items():
         _require(isinstance(operation_id, str) and 0 < len(operation_id) <= 128, "activation operation identity is malformed")
-        required = {"contract", "version", "operation_id", "retry_key", "candidate_release", "preparation_metadata_sha256", "authorization_record_sha256", "authorization_id", "authorization_scope", "incumbent_release", "previous_known_good_release", "rollback_target", "rollback_kind", "rollback_authorization_record_sha256", "rollback_authorization_id", "rollback_retry_key", "expected_pointer_generation", "rollback_expected_pointer_generation", "forward_consumption", "rollback_consumption", "delivery_consumption", "delivery_authorization", "runtime_identity_sha256", "execution_mode", "phase", "intent", "observations", "observation_history", "restart", "rollback_progress", "migration", "started_at", "updated_at"}
-        legacy_required = required - {"execution_mode", "observation_history", "restart", "rollback_progress", "migration", "delivery_authorization"}
+        required = {"contract", "version", "operation_id", "retry_key", "candidate_release", "preparation_metadata_sha256", "authorization_record_sha256", "authorization_id", "authorization_scope", "incumbent_release", "previous_known_good_release", "rollback_target", "rollback_kind", "rollback_authorization_record_sha256", "rollback_authorization_id", "rollback_retry_key", "expected_pointer_generation", "rollback_expected_pointer_generation", "forward_consumption", "rollback_consumption", "delivery_consumption", "delivery_authorization", "runtime_identity_sha256", "execution_mode", "phase", "intent", "observations", "observation_history", "restart", "rollback_progress", "migration", "automatic_migration_backup", "started_at", "updated_at"}
+        legacy_required = required - {"execution_mode", "observation_history", "restart", "rollback_progress", "migration", "delivery_authorization", "automatic_migration_backup"}
         if isinstance(operation, dict) and set(operation) == legacy_required:
             operation["execution_mode"] = "isolated-test"
             operation["observation_history"] = {}
@@ -574,11 +580,14 @@ def _validate_state(state: Any) -> dict[str, Any]:
             operation["rollback_progress"] = None
             operation["migration"] = _default_migration_state()
             operation["delivery_authorization"] = None
+            operation["automatic_migration_backup"] = None
         elif isinstance(operation, dict):
             if "migration" not in operation:
                 operation["migration"] = _default_migration_state()
             if "delivery_authorization" not in operation:
                 operation["delivery_authorization"] = None
+            if "automatic_migration_backup" not in operation:
+                operation["automatic_migration_backup"] = None
         _require(isinstance(operation, dict) and set(operation) == required, "activation operation has missing or unexpected fields")
         _require(operation["contract"] == "clashcookies.durable-activation-transaction" and operation["version"] == 1, "activation operation contract version is unsupported")
         _require(operation["operation_id"] == operation_id and isinstance(operation["retry_key"], str) and 0 < len(operation["retry_key"]) <= 128, "activation operation identity is inconsistent")
@@ -626,6 +635,9 @@ def _validate_state(state: Any) -> dict[str, Any]:
         current_migration_fields = set(_default_migration_state())
         _require(isinstance(migration, dict) and set(migration) in (legacy_migration_fields, current_migration_fields), "activation migration contract is malformed")
         validate_migration_compatibility(migration.get("compatibility"))
+        automatic_backup = operation["automatic_migration_backup"]
+        _require(automatic_backup is None or (isinstance(automatic_backup, dict) and set(automatic_backup) == AUTOMATIC_MIGRATION_BACKUP_FIELDS and automatic_backup.get("contract") == "clashcookies.automatic-migration-backup-proof" and automatic_backup.get("version") == 1), "automatic migration backup evidence is malformed")
+        _require(automatic_backup is None or migration.get("required") is True, "code-only activation cannot retain automatic migration backup evidence")
         _require(type(migration["required"]) is bool, "activation migration required flag is malformed")
         for field in ("candidate_inventory_sha256", "incumbent_inventory_sha256", "candidate_schema_sha256", "incumbent_schema_sha256", "incumbent_runtime_integrity_sha256", "database_identity_sha256", "rollback_compatibility_sha256"):
             _require(migration[field] is None or provenance.SHA256_RE.fullmatch(str(migration[field])) is not None, f"activation migration {field} is malformed")
@@ -1503,7 +1515,7 @@ class RetentionStore:
         with activity_lock(self.root):
             return apply()
 
-    def begin_activation(self, *, operation_id: str, retry_key: str, candidate_release: str, preparation_metadata_sha256: str, authorization_record_sha256: str, authorization_id: str, authorization_scope: str, rollback_target: str | None, expected_pointer_generation: int, authority: _ActivationAuthority, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, assume_locked: bool = False) -> dict[str, Any]:
+    def begin_activation(self, *, operation_id: str, retry_key: str, candidate_release: str, preparation_metadata_sha256: str, authorization_record_sha256: str, authorization_id: str, authorization_scope: str, rollback_target: str | None, expected_pointer_generation: int, authority: _ActivationAuthority, execution_mode: str = "isolated-test", migration: dict[str, Any] | None = None, automatic_migration_backup: dict[str, Any] | None = None, assume_locked: bool = False) -> dict[str, Any]:
         """Persist one exact activation intent and protect all referenced material.
 
         This is the retention-owned activation transaction boundary.  It does
@@ -1534,6 +1546,7 @@ class RetentionStore:
                     "rollback_target": rollback_target,
                     "expected_pointer_generation": expected_pointer_generation,
                     "execution_mode": execution_mode,
+                    "automatic_migration_backup": automatic_migration_backup,
                 }
                 for field, value in expected.items():
                     _require(existing.get(field) == value, "activation retry has conflicting ownership")
@@ -1574,7 +1587,7 @@ class RetentionStore:
                 "forward_consumption": None, "rollback_consumption": None, "delivery_consumption": None, "delivery_authorization": None, "runtime_identity_sha256": candidate_release, "execution_mode": execution_mode,
                 "phase": "validated-intent",
                 "intent": {"contract": "clashcookies.durable-activation-intent", "version": 1, "operation_id": operation_id, "retry_key": retry_key, "candidate_release": candidate_release, "preparation_metadata_sha256": preparation_metadata_sha256, "authorization_record_sha256": authorization_record_sha256, "incumbent_release": state["active_release"], "previous_known_good_release": state["previous_known_good_release"], "rollback_target": rollback_target, "expected_pointer_generation": expected_pointer_generation, "execution_mode": execution_mode},
-                "observations": {}, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": migration_state, "started_at": now, "updated_at": now,
+                "observations": {}, "observation_history": {}, "restart": None, "rollback_progress": None, "migration": migration_state, "automatic_migration_backup": copy.deepcopy(automatic_migration_backup), "started_at": now, "updated_at": now,
             }
             state["activation_operations"][operation_id] = operation
             for release_id in (candidate_release, rollback_target):

@@ -73,6 +73,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             "candidate": {"identitySha256": "4" * 64, "verificationContextSha256": "5" * 64, "artifactServiceZipSha256": "2" * 64, "archiveSha256": "3" * 64},
             "preparation": {"metadataSha256": "6" * 64},
             "operation": {"id": "operation-0", "retryKey": "retry-0", "incumbentPointerGeneration": 0, "deliveryAuthorizationRecordSha256": "7" * 64, "activationAuthorizationRecordSha256": "8" * 64},
+            "automaticMigrationBackup": None,
             "activationAuthorizationFile": "activation-authorization.json",
             "runtime": {
                 "publicationRoot": str(runtime / "publication"),
