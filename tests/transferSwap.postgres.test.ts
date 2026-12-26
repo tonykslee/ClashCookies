@@ -769,7 +769,8 @@ describe.skipIf(!databaseUrl)("transfer swaps against real PostgreSQL", () => {
     it("reports why no pair qualifies", async () => {
       await admin.playerLink.update({ where: { playerTag: THEIRS }, data: { verificationStatus: "REVOKED" } });
 
-      expect(await survey()).toMatchObject({ pairs: [], excluded: { ownership_unverified: 1 } });
+      // A revoked default-mode link is unavailable; token proof is only named when strict policy requires it.
+      expect(await survey()).toMatchObject({ pairs: [], excluded: { account_link_unavailable: 1 } });
     });
   });
 

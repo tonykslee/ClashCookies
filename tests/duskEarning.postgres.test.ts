@@ -1329,7 +1329,10 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
       await link("#PYLQ8", MEMBER, true, false);
       await observe(1, { tag: "#PYLQ8", gold: 0 });
       await observe(90, { tag: "#PYLQ8", gold: 50_000 });
-      await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId, enrolledAt: at(80) } });
+      await admin.duskGuildEnrollment.update({
+        where: { guildId_identityId: { guildId: GUILD, identityId } },
+        data: { enrolledAt: at(80) },
+      });
 
       await run();
 
@@ -1520,7 +1523,8 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
       await run();
 
       expect(await questEntries()).toEqual([]);
-      expect(await getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(150) })).toMatchObject({ completed: 2 });
+      // The war ending at 90 started at 66, before enrollment at 80, so only the war at 120 counts.
+      expect(await getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(150) })).toMatchObject({ completed: 1 });
     });
 
     it.each([
