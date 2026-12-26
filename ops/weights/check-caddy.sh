@@ -210,5 +210,6 @@ assert_status 404 GET /favicon.ico
 assert_status 404 GET /assets/fankit/xBow-12.webp
 assert_status 404 GET /local-assets/manifest.json
 assert_status 404 GET /local-assets/file/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-curl -fsSI "http://127.0.0.1:$weights_port/" | grep -F "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" >/dev/null
+curl -fsSI "http://127.0.0.1:$weights_port/" | grep -F "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" >/dev/null
+curl -fsSI "http://127.0.0.1:$weightlab_port/" | grep -F "font-src 'self'" >/dev/null
 echo "Disposable Caddy config and route checks passed (GET/HEAD allowlist, POST 405, invalid paths 404, CSP present)."
