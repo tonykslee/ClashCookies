@@ -165,8 +165,8 @@ Each domain concept must have exactly one authoritative owner.
 | CWL war-tag-to-event mapping | CwlEventWarTag |
 | Tracked FWA clans | TrackedClan |
 | Which clans each server runs (not FWA enrollment; starts no FWA polling) | GuildClan, written only by GuildClanService |
-| Regular war results of competitive server clans (production-active runtime, 15-minute bounded poll; an unobserved end stays incomplete) | GuildClanWar, GuildClanWarMember and GuildClanWarAttack, written only by GuildClanWarEvidenceService |
-| A server's war reward amounts for competitive clans (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
+| Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
+| A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | Generic Clash layout link lifecycle, freshness, and post provenance | LayoutRecord |
 | Per-layout expiration-alert policy | LayoutAlertConfig |
 | Durable per-layout/freshness-episode/target expiration-alert delivery claims and outcomes | LayoutAlertDelivery |

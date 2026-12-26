@@ -38,6 +38,8 @@ const prismaMock = vi.hoisted(() => {
         store.hits = store.hits.filter((row) => !same(row, args.where) || row.evidenceFinal);
       }),
     },
+    // No server lists its own clans in these cases.
+    guildClan: { findMany: vi.fn(async () => []) },
     raidMemberWeekendRecord: {
       findMany: vi.fn(async (args: any) => store.members.filter((row) => same(row, args.where))),
       upsert: vi.fn(async (args: any) => {
@@ -182,6 +184,14 @@ describe("RaidFinalCaptureService", () => {
 
     expect(fetched()).toEqual([CLAN]);
     expect(stored()).toEqual([`guild-a|${CLAN}`, `guild-b|${CLAN}`]);
+  });
+
+  it("captures a clan a server lists itself, for that server only", async () => {
+    prismaMock.guildClan.findMany.mockResolvedValueOnce([{ guildId: "guild-b", clanTag: `#${OTHER_CLAN}` }]);
+    await service(["guild-a", "guild-b"]).runCycle(AFTER);
+
+    expect(fetched()).toEqual([CLAN, OTHER_CLAN]);
+    expect(stored()).toEqual([`guild-a|${CLAN}`, `guild-b|${OTHER_CLAN}`]);
   });
 
   it("spends no fetch or attempt on a clan no reachable server may see", async () => {

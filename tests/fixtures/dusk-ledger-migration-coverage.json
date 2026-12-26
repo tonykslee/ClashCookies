@@ -206,6 +206,10 @@
     {
       "path": "prisma/migrations/20261227000000_add_guild_war_reward/migration.sql",
       "sha256": "9a0ac6a6b48ed43d94dea42823e2c3668ba740070366900ec7ba84dcfbfcabc4"
+    },
+    {
+      "path": "prisma/migrations/20261227020000_add_guild_reward_sources/migration.sql",
+      "sha256": "76b368f8efdba2580992578cc6775798e0dfa29f74decd7e1d66714800327596"
     }
   ]
 }

@@ -181,8 +181,8 @@ describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
     ]);
   });
 
-  it("polls each competitive clan once, skips FWA clans and survives a failing clan", async () => {
-    const { collectGuildClanWars } = await import("../src/services/GuildClanWarEvidenceService");
+  it("reads regular wars for competitive clans only and survives a failing source", async () => {
+    const { collectGuildClanEvidence } = await import("../src/services/GuildClanWarEvidenceService");
     await prisma.guildClan.createMany({
       data: [
         { guildId: "1", clanTag: "#A" },
@@ -196,8 +196,21 @@ describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
       return war("inWar", 1);
     });
 
-    expect(await collectGuildClanWars({ getCurrentWar })).toEqual({ polled: 2, recorded: 1, failed: 1 });
-    expect(getCurrentWar.mock.calls.map(([tag]) => tag)).toEqual(["#A", "#B"]);
+    const source = {
+      getCurrentWar,
+      getClan: vi.fn(async () => ({ memberList: [] })),
+      getPlayerRaw: vi.fn(async () => null),
+    };
+    const { cwlStateService } = await import("../src/services/CwlStateService");
+    const cwl = vi.spyOn(cwlStateService, "refreshTrackedCwlStateForClan").mockResolvedValue({} as never);
+    // After the CWL days of the month, no CWL calls.
+    expect(await collectGuildClanEvidence(source, new Date("2026-12-23T00:00:00Z"))).toEqual({ polled: 3, failed: 1 });
+    expect(source.getClan.mock.calls.length).toBe(3);
+    expect(cwl).not.toHaveBeenCalled();
+    await collectGuildClanEvidence(source, new Date("2026-12-03T00:00:00Z"));
+    expect(cwl.mock.calls.map(([input]) => input.clanTag)).toEqual(["#A", "#B", "#F"]);
+    cwl.mockRestore();
+    expect(getCurrentWar.mock.calls.map(([tag]) => tag)).toEqual(["#A", "#B", "#A", "#B"]);
     expect((await prisma.guildClanWar.findMany()).map((row) => row.clanTag)).toEqual(["#B"]);
   });
 });
@@ -220,15 +233,19 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
     await prisma.guildClanWarMember.deleteMany();
     await prisma.guildClanWarAttack.deleteMany();
     await prisma.guildWarReward.deleteMany();
-    await prisma.playerLink.deleteMany({ where: { playerTag: "#PY2" } });
+    await prisma.raidMemberWeekendRecord.deleteMany();
+    await prisma.cwlEventInstance.deleteMany();
+    await prisma.todoPlayerSnapshot.deleteMany();
+    await prisma.guildClanMemberWeek.deleteMany();
+    await prisma.playerLink.deleteMany({ where: { playerTag: "#PY2QGLV" } });
   });
 
   it("uses recommended amounts until a server changes them, and rejects out-of-range amounts", async () => {
     const rewards = await import("../src/services/GuildWarRewardService");
-    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 4 });
-    expect(await rewards.setGuildWarReward(GUILD, { sixPackBonus: 6 })).toEqual({ participation: 4, sixPackBonus: 6 });
-    await expect(rewards.setGuildWarReward(GUILD, { participation: 31 })).rejects.toThrow(RangeError);
-    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 6 });
+    expect(await rewards.getGuildRewards(GUILD)).toEqual(rewards.GUILD_REWARD_DEFAULTS);
+    expect(await rewards.setGuildRewards(GUILD, { sixPackBonus: 6 })).toEqual({ ...rewards.GUILD_REWARD_DEFAULTS, sixPackBonus: 6 });
+    await expect(rewards.setGuildRewards(GUILD, { participation: 31 })).rejects.toThrow(RangeError);
+    expect(await rewards.getGuildRewards(GUILD)).toEqual({ ...rewards.GUILD_REWARD_DEFAULTS, sixPackBonus: 6 });
   });
 
   it("credits an enrolled member once for a war, only for clans listed before it started", async () => {
@@ -244,10 +261,10 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
         data: { clanTag, warStartTime: start, warEndTime: end, state: "warEnded", teamSize: 5, attacksPerMember: 2 },
       });
       await prisma.guildClanWarAttack.createMany({
-        data: [1, 2].map((attackOrder) => ({ clanTag, warStartTime: start, playerTag: "#PY2", attackOrder, stars: 3, destruction: 100 })),
+        data: [1, 2].map((attackOrder) => ({ clanTag, warStartTime: start, playerTag: "#PY2QGLV", attackOrder, stars: 3, destruction: 100, firstSeenAt: new Date("2026-12-20T12:00:00Z") })),
       });
     }
-    await prisma.playerLink.create({ data: { playerTag: "#PY2", discordUserId: USER } });
+    await prisma.playerLink.create({ data: { playerTag: "#PY2QGLV", discordUserId: USER } });
     const identity = await prisma.duskIdentity.create({ data: {} });
     await prisma.duskIdentityBinding.create({ data: { discordUserId: USER, identityId: identity.id } });
     await prisma.duskGuildEnrollment.create({
@@ -258,6 +275,78 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
     expect((await runDuskEarnings({ guildId: GUILD, now, env })).counts.CREDITED).toBe(0);
     expect(
       await prisma.duskLedgerEntry.findMany({ where: { guildId: GUILD }, select: { amount: true, policyVersion: true } }),
-    ).toEqual([{ amount: 10, policyVersion: "guild-war-v1-4-6" }]);
+    ).toEqual([{ amount: 12, policyVersion: expect.stringMatching(/^guild-v3-[0-9a-f]{32}$/) }]);
+  });
+  it("withholds the speed bonus when an attack was late or its time is unknown", async () => {
+    const { loadGuildRewards } = await import("../src/services/GuildWarRewardService");
+    const amounts = async () =>
+      (await loadGuildRewards({ guildId: GUILD, from: new Date("2026-12-01T00:00:00Z"), to: now, requireVerifiedAccounts: false }))
+        .map((reward) => reward.amount);
+    const second = { where: { clanTag: "#W", attackOrder: 2 } };
+    expect(await amounts()).toEqual([12]);
+    await prisma.guildClanWarAttack.updateMany({ ...second, data: { firstSeenAt: new Date("2026-12-20T23:00:00Z") } });
+    expect(await amounts()).toEqual([10]);
+    await prisma.guildClanWarAttack.updateMany({ ...second, data: { firstSeenAt: null } });
+    expect(await amounts()).toEqual([10]);
+  });
+  it("pays CWL, raids, donations, activity and Clan Games from the stored evidence, once each", async () => {
+    const evidence = await import("../src/services/GuildClanActivityEvidenceService");
+    const { persistRaidMemberWeekendRecords } = await import("../src/services/RaidMemberWeekendRecordService");
+    const { loadGuildRewards } = await import("../src/services/GuildWarRewardService");
+    await prisma.guildClan.create({
+      data: { guildId: GUILD, clanTag: "#2QG2C08UP", type: "FWA", createdAt: new Date("2026-11-01T00:00:00Z") },
+    });
+    const clanTag = "#2QG2C08UP";
+
+    // The existing CWL history.
+    await prisma.cwlEventInstance.create({ data: { id: "cwl-test", season: "2026-12", anchorWarTag: "#WAR1", firstObservedAt: now, lastObservedAt: now } });
+    await prisma.cwlRoundHistory.create({
+      data: {
+        eventInstanceId: "cwl-test", season: "2026-12", clanTag, roundDay: 1, roundState: "warEnded",
+        startTime: new Date("2026-12-03T10:00:00Z"), endTime: new Date("2026-12-04T10:00:00Z"), sourceUpdatedAt: now,
+        members: { create: [{ season: "2026-12", playerTag: "#PY2QGLV", playerName: "One", attacksUsed: 1, stars: 3 }] },
+      },
+    });
+
+    // The existing raid records; a clan the server lists itself is stored for that server.
+    const raid = {
+      guildId: GUILD,
+      sourceClanTag: clanTag,
+      raidSeasonStartTime: new Date("2026-12-11T07:00:00Z"),
+      raidSeasonEndTime: new Date("2026-12-14T07:00:00Z"),
+      season: { members: [{ tag: "#PY2QGLV", attacks: 6, attackLimit: 5, bonusAttackLimit: 1 }] },
+      final: true,
+    };
+    expect((await persistRaidMemberWeekendRecords(raid)).upsertedCount).toBe(0);
+    expect(await persistRaidMemberWeekendRecords({ ...raid, serverListed: true })).toMatchObject({ upsertedCount: 1 });
+
+    // Week of 7 December: a season reset lowers the counter between the third and fourth sighting.
+    const counts = [100, 400, 500, 50, 90, 130, 200];
+    for (const [day, donations] of counts.entries()) {
+      await evidence.recordGuildClanMembers(clanTag, [{ tag: "#PY2QGLV", donations }], new Date(Date.UTC(2026, 11, 7 + day, 12)));
+    }
+
+    // The existing linked-player snapshot.
+    await prisma.todoPlayerSnapshot.create({
+      data: {
+        playerTag: "#PY2QGLV", playerName: "One", clanTag, gamesPoints: 4000, lastUpdatedAt: now,
+        gamesCycleKey: String(Date.UTC(2026, 10, 22, 8)),
+      } as never,
+    });
+
+    const paid = await loadGuildRewards({
+      guildId: GUILD,
+      from: new Date("2026-11-01T00:00:00Z"),
+      to: new Date("2026-12-19T00:00:00Z"),
+      requireVerifiedAccounts: false,
+    });
+    expect(paid.map((reward) => [reward.sourceEventType, reward.amount]).sort()).toEqual([
+      ["dusk-guild-activity", 2],
+      ["dusk-guild-cwl", 4],
+      ["dusk-guild-donations", 2],
+      ["dusk-guild-games", 4],
+      ["dusk-guild-raid", 4],
+    ]);
+    expect((await prisma.guildClanMemberWeek.findFirstOrThrow()).donations).toBe(600);
   });
 });
