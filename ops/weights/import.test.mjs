@@ -60,6 +60,15 @@ test('keeps owner-confirmed Squad Barracks and Yeti names in active upgrades wit
   ]);
 });
 
+test('keeps a non-defense building with no verified ID mapping explicitly unknown', () => {
+  const result = parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [{ data: 1000001, lvl: 19 }, { data: 909090, lvl: 1, timer: 120 }],
+  })));
+  assert.equal(result.activeBuilds[0].name, 'Unknown building #909090');
+  assert.equal(result.activeBuilds[0].category, 'unknown');
+  assert.equal(result.activeBuilds[0].id, 909090);
+});
+
 test('creates an explicit allowlisted current-defense contribution summary with pending counts separated', () => {
   const imported = parseResearchVillage(JSON.stringify(nativeSample()));
   assert.deepEqual(contributionDefenseRows(imported), [

@@ -7,6 +7,7 @@ import { activeBuildArtCatalog } from '../active-build-art.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const allowedTypes = new Map([['.avif', 'image/avif'], ['.webp', 'image/webp'], ['.png', 'image/png']]);
+const neutralTroopActions = ['idle', 'idle1', 'idle2', 'parked', 'parked-2', 'walk', 'walk1'];
 const keyByName = new Map();
 for (const item of activeBuildArtCatalog) {
   const key = normalize(item.name);
@@ -40,30 +41,36 @@ function inspectImage(bytes, filePath) {
   throw new Error(`unsupported or mislabeled representative image: ${filePath}`);
 }
 
-/** Select one deterministic original Level 1 idle image for each supported non-defense Active Builds item. */
+/** Select one deterministic original Level 1 neutral representative for each supported non-defense Active Builds item. */
 export async function buildPrivateRepresentativeManifest({ buildingRoot, troopRoot }) {
   const roots = { building: await realpath(buildingRoot), troops: await realpath(troopRoot) };
   Object.values(roots).forEach(outsideProject);
   const candidates = [];
+  const supplementalBuildingRows = parseCsv(await readFile(path.join(roots.building, 'Remaining Buildings Manifest.csv'), 'utf8'));
   const buildingRows = [
     ...parseCsv(await readFile(path.join(roots.building, 'Asset manifest.csv'), 'utf8')),
-    ...parseCsv(await readFile(path.join(roots.building, 'Remaining Buildings Manifest.csv'), 'utf8')),
+    ...supplementalBuildingRows,
   ];
   for (const row of buildingRows) {
     const matches = keyByName.get(normalize(row.Name)) ?? [];
     const level = Number(row.Level);
     for (const item of matches.filter(({ category }) => category === 'building')) {
       if (level === 1 && String(row.Action || 'idle').toLowerCase() === 'idle') {
-        candidates.push({ item, root: roots.building, relativePath: path.join(row.Name, row.FileName) });
+        candidates.push({ item, root: roots.building, relativePath: path.join(row.Name, row.FileName), actionPriority: 0 });
       }
     }
   }
+  const unmappedBuildingNames = [...new Set(supplementalBuildingRows
+    .filter((row) => Number(row.Level) === 1 && String(row.Action || 'idle').toLowerCase() === 'idle')
+    .filter((row) => !(keyByName.get(normalize(row.Name)) ?? []).some(({ category }) => category === 'building'))
+    .map((row) => row.Name))].sort((a, b) => a.localeCompare(b, 'en'));
   const troopRows = parseCsv(await readFile(path.join(roots.troops, 'troop-manifest.csv'), 'utf8'));
   for (const row of troopRows) {
-    if (Number(row.Level) !== 1 || String(row.Action).toLowerCase() !== 'idle') continue;
+    const actionPriority = neutralTroopActions.indexOf(String(row.Action).toLowerCase());
+    if (Number(row.Level) !== 1 || actionPriority < 0) continue;
     const matches = keyByName.get(normalize(row.Name)) ?? [];
     for (const item of matches.filter(({ category }) => category !== 'building' && !['defense', 'trap', 'wall'].includes(category))) {
-      candidates.push({ item, root: roots.troops, relativePath: row.RelPath });
+      candidates.push({ item, root: roots.troops, relativePath: row.RelPath, actionPriority });
     }
   }
 
@@ -86,6 +93,7 @@ export async function buildPrivateRepresentativeManifest({ buildingRoot, troopRo
     selected.push({ item: candidate.item, root, descriptor });
   }
   selected.sort((a, b) => `${a.item.category}:${a.item.id}`.localeCompare(`${b.item.category}:${b.item.id}`, 'en')
+    || a.actionPriority - b.actionPriority
     || Number(b.descriptor.animated) - Number(a.descriptor.animated)
     || a.descriptor.relativePath.localeCompare(b.descriptor.relativePath, 'en'));
   const records = new Map();
@@ -99,6 +107,7 @@ export async function buildPrivateRepresentativeManifest({ buildingRoot, troopRo
   return {
     schema: 'weight-lab-private-representatives/v1',
     records: [...records.values()].sort((a, b) => a.category.localeCompare(b.category, 'en') || a.id - b.id),
+    unmappedBuildingNames,
     missing: activeBuildArtCatalog.filter((item) => !['defense', 'trap', 'wall'].includes(item.category)
       && !records.has(`${item.category}:${item.id}`)).map(({ id, name, category }) => ({ id, name, category }))
       .filter((item, index, all) => all.findIndex((entry) => entry.id === item.id && entry.category === item.category) === index),
