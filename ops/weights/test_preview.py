@@ -1,5 +1,7 @@
 import importlib.util
 import json
+import posixpath
+import re
 import threading
 import tempfile
 import unittest
@@ -14,6 +16,45 @@ spec.loader.exec_module(preview)
 
 
 class PreviewContractTest(unittest.TestCase):
+    def test_static_module_import_closure_is_explicitly_packaged_and_served(self):
+        """Every app-relative import exists in the package and all public allowlists."""
+        imports = re.compile(r"(?:import|export)\s+(?:[^'\"]*?\s+from\s*)?['\"](\.{1,2}/[^'\"]+)['\"]")
+        pending = [Path("app.mjs")]
+        modules = set()
+        while pending:
+            module = pending.pop()
+            relative = module.as_posix()
+            if relative in modules:
+                continue
+            modules.add(relative)
+            source = preview.ROOT / module
+            self.assertTrue(source.is_file(), f"missing imported module: {relative}")
+            for imported in imports.findall(source.read_text(encoding="utf-8")):
+                dependency = posixpath.normpath(posixpath.join(module.parent.as_posix(), imported))
+                self.assertFalse(".." in Path(dependency).parts, f"import escapes package: {dependency}")
+                pending.append(Path(dependency))
+
+        preview_routes = {route for route, filename in preview.FILES.items() if route != "/" and filename.endswith(".mjs")}
+        caddy_script = (preview.ROOT / "check-caddy.sh").read_text(encoding="utf-8")
+        for fragment in ("weights-route.caddy.fragment", "weight-research.caddy.fragment"):
+            text = (preview.ROOT / fragment).read_text(encoding="utf-8")
+            match = re.search(r"@weights_static\s+path\s+([^\r\n]+)", text)
+            self.assertIsNotNone(match, f"missing static allowlist in {fragment}")
+            routes = set(match.group(1).split())
+            for module in modules:
+                route = f"/{module}"
+                with self.subTest(fragment=fragment, module=module):
+                    self.assertIn(route, preview.FILES)
+                    self.assertEqual(preview.FILES[route], module)
+                    self.assertIn(route, preview_routes)
+                    self.assertIn(route, routes)
+                    self.assertIn(f'"$weights_dir/{module}"', caddy_script)
+                    target = f'"$weights_temp_dir/releases/test/{module}"' if "/" in module else '"$weights_temp_dir/releases/test/"'
+                    self.assertIn(target, caddy_script)
+                    status, body, _ = self.request("GET", route)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(body, (preview.ROOT / module).read_bytes())
+
     @classmethod
     def setUpClass(cls):
         """Start an isolated loopback server on an ephemeral port."""

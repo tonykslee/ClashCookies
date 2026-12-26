@@ -28,7 +28,7 @@ done
 sed "s/^weights.duskhq.xyz {/:$weights_port {/" "$weights_dir/weights-route.caddy.fragment" > "$weights_temp_dir/Caddyfile"
 mkdir -p "$weights_temp_dir/releases/test"
 mkdir -p "$weights_temp_dir/releases/test/local-assets"
-cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/measurement.mjs" "$weights_dir/import.mjs" "$weights_dir/import-core.mjs" "$weights_dir/recommend.mjs" "$weights_dir/asset-map.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
+cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/active-build-format.mjs" "$weights_dir/measurement.mjs" "$weights_dir/import.mjs" "$weights_dir/import-core.mjs" "$weights_dir/recommend.mjs" "$weights_dir/asset-map.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
 cp "$weights_dir/local-assets/private-art.mjs" "$weights_temp_dir/releases/test/local-assets/private-art.mjs"
 mkdir -p "$weights_temp_dir/releases/test/assets/fankit"
 cp "$weights_dir/assets/fankit/manifest.json" "$weights_dir"/assets/fankit/*.webp "$weights_temp_dir/releases/test/assets/fankit/"
@@ -81,7 +81,7 @@ assert_status() {
   fi
 }
 
-for path in / /index.html /app.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp; do
+for path in / /index.html /app.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp; do
   assert_status 200 GET "$path"
   assert_status 200 HEAD "$path"
 done

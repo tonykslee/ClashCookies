@@ -13,6 +13,7 @@ FILES = {
     "/": "index.html",
     "/index.html": "index.html",
     "/app.mjs": "app.mjs",
+    "/active-build-format.mjs": "active-build-format.mjs",
     "/local-assets/private-art.mjs": "local-assets/private-art.mjs",
     "/measurement.mjs": "measurement.mjs",
     "/import.mjs": "import.mjs",
