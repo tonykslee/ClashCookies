@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#241f22">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Dusk: run your Clash alliance from Discord</title>
-<meta name="description" content="Dusk is a Discord bot for Clash of Clans leaders. See which clans are ready, who's looking after each one, how the match should go, and who followed the plan.">
+<meta name="description" content="Dusk is a Discord bot for Clash of Clans leaders. See who still has attacks left, who has gone quiet, who's in CWL and whose account is whose. FWA war tools are built in.">
 <link rel="stylesheet" href="/dusk.css">
 <link rel="stylesheet" href="/home.css">
 <script src="/site-config.js"></script>
@@ -30,10 +30,10 @@
   <div class="wrap pitch">
     <h1 id="hero-title" class="display">Run your Clash alliance from Discord</h1>
     <div>
-      <p>Dusk is a Discord bot for Clash of Clans leaders. See which clans are ready, who's looking after each one, how the match should go, and who followed the plan.</p>
+      <p>Dusk is a Discord bot for Clash of Clans leaders. See who still has attacks left, who has gone quiet, who's in CWL and whose account is whose. FWA war tools are built in.</p>
       <p class="actions">
         <a class="button" id="invite-link" hidden>Add Dusk to Discord</a>
-        <a class="button" href="#war" id="tour-link">Follow one war</a>
+        <a class="button" href="#ask" id="tour-link">See what it answers</a>
         <a class="button quiet" href="https://weightlab.duskhq.xyz/">Open Weight Lab</a>
         <a class="button quiet" id="follow-link" hidden>Follow Updates</a>
       </p>
@@ -47,10 +47,24 @@
   </div>
 </section>
 
+<section class="asks" id="ask" aria-labelledby="asks-title">
+  <div class="wrap">
+    <h2 id="asks-title" class="display">Ask Dusk from any channel</h2>
+    <dl>
+      <div><dt>What do I still have to do?</dt><dd><code>/todo</code> Your unfinished war, CWL, raid and Clan Games attacks across every linked account.</dd></div>
+      <div><dt>Who has gone quiet?</dt><dd><code>/inactive</code> Members with no activity for a number of days, or who skipped both attacks in recent wars.</dd></div>
+      <div><dt>Is this clan healthy?</dt><dd><code>/clan-health</code> Composition, inactivity, unlinked accounts and war history for one clan.</dd></div>
+      <div><dt>Who's playing CWL this month?</dt><dd><code>/roster</code> Signups, Town Hall and weight limits, and pings for whoever hasn't answered.</dd></div>
+      <div><dt>Whose account is that?</dt><dd><code>/accounts</code> Every linked account for a Discord member, grouped by the clan it's in now.</dd></div>
+      <div><dt>How did raid weekend go?</dt><dd><code>/raids</code> Capital progress, medal estimates and hit history for each clan.</dd></div>
+    </dl>
+  </div>
+</section>
+
 <section class="war" id="war" aria-labelledby="war-title">
   <div class="wrap">
-    <h2 id="war-title" class="display">One war, start to finish</h2>
-    <p class="lede">What leaders see in Discord as an FWA war comes together. These examples use made-up clans and players.</p>
+    <h2 id="war-title" class="display">Running FWA? Follow one war</h2>
+    <p class="lede">Dusk also handles FWA: what leaders see in Discord as a war comes together. These examples use made-up clans and players.</p>
     <div class="phases" role="tablist" aria-label="Stages of a war" id="phases">
       <button type="button" role="tab" id="tab-0" aria-controls="panel-0"><span>Readiness</span><small>Before the next war</small></button>
       <button type="button" role="tab" id="tab-1" aria-controls="panel-1"><span>Claims</span><small>Reps pick clans</small></button>
@@ -75,20 +89,6 @@
         <div class="chat"><div class="who"><img src="/dusk.svg" width="40" height="40" alt="">Dusk <b>APP</b></div>
           <div class="msg"><div class="embed plan"><strong>Ember Company</strong><span>⚔️ Attacks Logged: 97</span><span>❌ Missed Both Attacks: 1</span><span>⚠️ Didn't Follow Plan: 1</span><span><strong>#12 Kestrel</strong><br>→ #31 ★ ★ ★ ⚠️</span></div></div></div></div>
     </div>
-  </div>
-</section>
-
-<section class="asks" aria-labelledby="asks-title">
-  <div class="wrap">
-    <h2 id="asks-title" class="display">Ask Dusk from any channel</h2>
-    <dl>
-      <div><dt>What do I still have to do?</dt><dd><code>/todo</code> Your unfinished war, CWL, raid and Clan Games attacks across every linked account.</dd></div>
-      <div><dt>Who has gone quiet?</dt><dd><code>/inactive</code> Members with no activity for a number of days, or who skipped both attacks in recent wars.</dd></div>
-      <div><dt>Is this clan healthy?</dt><dd><code>/clan-health</code> Composition, inactivity, unlinked accounts and war history for one clan.</dd></div>
-      <div><dt>Who's playing CWL this month?</dt><dd><code>/roster</code> Signups, Town Hall and weight limits, and pings for whoever hasn't answered.</dd></div>
-      <div><dt>Whose account is that?</dt><dd><code>/accounts</code> Every linked account for a Discord member, grouped by the clan it's in now.</dd></div>
-      <div><dt>How did raid weekend go?</dt><dd><code>/raids</code> Capital progress, medal estimates and hit history for each clan.</dd></div>
-    </dl>
   </div>
 </section>
 
