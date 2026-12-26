@@ -32,7 +32,9 @@ export const GuildClanCommand: Command = {
     if (subcommand === "rewards") {
       const participation = interaction.options.getInteger("participation");
       const sixPackBonus = interaction.options.getInteger("six_pack_bonus");
+      const speedBonus = interaction.options.getInteger("speed_bonus");
       const changes = {
+        ...(speedBonus === null ? {} : { speedBonus }),
         ...(participation === null ? {} : { participation }),
         ...(sixPackBonus === null ? {} : { sixPackBonus }),
       };
@@ -49,6 +51,7 @@ export const GuildClanCommand: Command = {
           `War Duskits for competitive clans${changed ? " updated" : ""}:`,
           `- Using every attack: ${amounts.participation}`,
           `- Two 3-star attacks, extra: ${amounts.sixPackBonus}`,
+          `- Every attack within 12 hours of battle day, extra: ${amounts.speedBonus}`,
           `Paid about a day after a war ends, to enrolled members with linked accounts, once Duskits earning is on (\`/dusk setup\`). Weekly cap: ${GUILD_WAR_REWARD_MAX}.`,
         ].join("\n"),
       );

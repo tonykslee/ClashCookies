@@ -225,10 +225,10 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
 
   it("uses recommended amounts until a server changes them, and rejects out-of-range amounts", async () => {
     const rewards = await import("../src/services/GuildWarRewardService");
-    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 4 });
-    expect(await rewards.setGuildWarReward(GUILD, { sixPackBonus: 6 })).toEqual({ participation: 4, sixPackBonus: 6 });
+    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 4, speedBonus: 2 });
+    expect(await rewards.setGuildWarReward(GUILD, { sixPackBonus: 6 })).toEqual({ participation: 4, sixPackBonus: 6, speedBonus: 2 });
     await expect(rewards.setGuildWarReward(GUILD, { participation: 31 })).rejects.toThrow(RangeError);
-    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 6 });
+    expect(await rewards.getGuildWarReward(GUILD)).toEqual({ participation: 4, sixPackBonus: 6, speedBonus: 2 });
   });
 
   it("credits an enrolled member once for a war, only for clans listed before it started", async () => {
@@ -244,7 +244,7 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
         data: { clanTag, warStartTime: start, warEndTime: end, state: "warEnded", teamSize: 5, attacksPerMember: 2 },
       });
       await prisma.guildClanWarAttack.createMany({
-        data: [1, 2].map((attackOrder) => ({ clanTag, warStartTime: start, playerTag: "#PY2", attackOrder, stars: 3, destruction: 100 })),
+        data: [1, 2].map((attackOrder) => ({ clanTag, warStartTime: start, playerTag: "#PY2", attackOrder, stars: 3, destruction: 100, firstSeenAt: new Date("2026-12-20T12:00:00Z") })),
       });
     }
     await prisma.playerLink.create({ data: { playerTag: "#PY2", discordUserId: USER } });
@@ -258,6 +258,18 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
     expect((await runDuskEarnings({ guildId: GUILD, now, env })).counts.CREDITED).toBe(0);
     expect(
       await prisma.duskLedgerEntry.findMany({ where: { guildId: GUILD }, select: { amount: true, policyVersion: true } }),
-    ).toEqual([{ amount: 10, policyVersion: "guild-war-v1-4-6" }]);
+    ).toEqual([{ amount: 12, policyVersion: "guild-war-v2-4-6-2" }]);
+  });
+  it("withholds the speed bonus when an attack was late or its time is unknown", async () => {
+    const { loadGuildWarRewards } = await import("../src/services/GuildWarRewardService");
+    const amounts = async () =>
+      (await loadGuildWarRewards({ guildId: GUILD, from: new Date("2026-12-01T00:00:00Z"), to: now, requireVerifiedAccounts: false }))
+        .map((reward) => reward.amount);
+    const second = { where: { clanTag: "#W", attackOrder: 2 } };
+    expect(await amounts()).toEqual([12]);
+    await prisma.guildClanWarAttack.updateMany({ ...second, data: { firstSeenAt: new Date("2026-12-20T23:00:00Z") } });
+    expect(await amounts()).toEqual([10]);
+    await prisma.guildClanWarAttack.updateMany({ ...second, data: { firstSeenAt: null } });
+    expect(await amounts()).toEqual([10]);
   });
 });

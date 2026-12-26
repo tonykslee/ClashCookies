@@ -4222,6 +4222,8 @@ model GuildWarReward {
   guildId       String   @id
   participation Int
   sixPackBonus  Int
+  /// For using every attack within 12 hours of battle day starting.
+  speedBonus    Int      @default(2)
   updatedAt     DateTime @updatedAt
 }
 
