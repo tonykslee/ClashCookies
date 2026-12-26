@@ -2,7 +2,7 @@
 
 These static files are candidates for future `https://duskhq.xyz/`, `/changelog`, `/terms`, and `/privacy` routes. The Terms and Privacy pages are explicitly drafts. None is included by active Caddy or application configuration; normal application deployment must not make them active.
 
-The homepage and `/changelog` page read only the public API endpoint `https://api.duskhq.xyz/api/v1/changelog`. That endpoint selects published `PublicReleaseNote` rows and returns no draft, delivery, or owner verification fields. The API allows browser CORS only from `https://duskhq.xyz`; the endpoint and site routes still require a separately reviewed production routing/configuration change. The checked-in `site-config.js` leaves the Discord invite and official Announcement channel link empty, so the two CTAs stay hidden until an operator supplies verified HTTPS URLs. Do not infer or fill an application invite from a client ID.
+The homepage and `/changelog` page read only the public API endpoint `https://api.duskhq.xyz/api/v1/changelog`. That endpoint selects published `PublicReleaseNote` rows and returns no draft, delivery, or owner verification fields. The API allows browser CORS only from `https://duskhq.xyz`; the endpoint and site routes still require a separately reviewed production routing/configuration change. The checked-in `site-config.js` carries the production server-install link, which requests the permissions Dusk's features use and not Administrator; it shows once the site files are published. The official Announcement channel link is empty, so that CTA stays hidden until an operator supplies a verified HTTPS URL.
 
 The preview serves `/`, `/changelog`, `/terms`, and `/privacy`. `/commands` is a separate static library supplied by PR #2625; the homepage link remains hidden while `commandsRouteEnabled` is false. The exact future Caddy matcher is in `commands-route.caddy.fragment`, outside the active configuration. This PR does not copy or serve the command-library assets.
 
@@ -31,6 +31,19 @@ Serving it needs a second matcher for `/assets/weight-lab/manifest.json` and has
 
 Check the page files with `python3 -m unittest ops/legal-pages/test_preview.py`.
 
+## Website sign-in and player linking
+
+`/account` lets a visitor sign in with Discord and link player tags. The page calls `/auth/*` and `/account/api/*` on its own origin; the bot answers those on a separate listener that is off by default and never starts in mirror mode. Links are written through the same service as `/link create` and `/link verify`. A tag someone else holds moves only when its in-game API token is supplied.
+
+To turn it on, an operator needs to:
+
+1. In the Discord Developer Portal, add the redirect URL `https://duskhq.xyz/auth/discord/callback` to the production application and copy its client secret. Confirm the application is a Public Bot so others can use the invite.
+2. Set in the private runtime configuration: `DUSK_WEB_ENABLED=true`, `DUSK_WEB_ORIGIN=https://duskhq.xyz`, `DUSK_WEB_HOST=0.0.0.0` (port 8082, reachable only on the private Docker network), `DUSK_WEB_SESSION_SECRET` (32 or more random characters; changing it signs everyone out), `DISCORD_OAUTH_CLIENT_ID` and `DISCORD_OAUTH_CLIENT_SECRET`.
+3. Publish the account files and add `account-route.caddy.fragment` to the reviewed `duskhq.xyz` site block.
+4. Set `accountRouteEnabled: true` in `site-config.js` to show the Sign in link.
+
+Each step is a production change that needs the owner's approval. The privacy policy must be approved first.
+
 ## Future activation gate
 
 Do not add these routes to an active Caddy file or deployment artifact until the owner has reviewed and approved both policies, filled the owner-review checklist below, and separately authorized a routing change. No deployment or live configuration change is part of this PR.
@@ -38,13 +51,14 @@ Do not add these routes to an active Caddy file or deployment artifact until the
 If approved later, an operator can place the files in a dedicated read-only document root and add an opt-in Caddy fragment to the reviewed `duskhq.xyz` site block:
 
 ```caddy
-@dusk_legal path / /changelog /terms /privacy /site.js /site-config.js /home.js /dusk.css /home.css /dusk.svg /favicon.svg /fonts/anybody.woff2 /fonts/instrument.woff2
+@dusk_legal path / /changelog /terms /privacy /site.js /site-config.js /home.js /dusk.css /home.css /dusk.svg /favicon.svg /account /account.js /account.css /fonts/anybody.woff2 /fonts/instrument.woff2
 handle @dusk_legal {
 	root * /srv/dusk-legal-pages
 	rewrite / /index.html
 	rewrite /changelog /changelog.html
 	rewrite /terms /terms.html
 	rewrite /privacy /privacy.html
+	rewrite /account /account.html
 	header X-Robots-Tag "noindex, nofollow"
 	file_server
 }
