@@ -1,4 +1,5 @@
 import { recommendationItems } from '../weight-data.mjs';
+import { representativeItem } from '../active-build-art.mjs';
 
 const publicAssetRoute = /^\/assets\/weight-lab\/([a-f0-9]{64})\.(avif|png|webp)$/;
 const typeByExtension = { avif: 'image/avif', png: 'image/png', webp: 'image/webp' };
@@ -46,6 +47,39 @@ export function parsePublicAssetManifest(payload) {
       stillType: still?.mediaType ?? null,
     });
   }
+  const representatives = new Map();
+  if (payload.representatives !== undefined && !Array.isArray(payload.representatives)) {
+    throw new Error('invalid public representative mappings');
+  }
+  for (const asset of payload.representatives ?? []) {
+    if (!Number.isSafeInteger(asset.id) || asset.level !== 1 || typeof asset.category !== 'string'
+      || ['defense', 'trap', 'wall'].includes(asset.category)
+      || !representativeItem(asset.id, asset.category)) {
+      throw new Error('invalid public Level 1 representative mapping');
+    }
+    const id = `${asset.category}:${asset.id}`;
+    if (representatives.has(id)) throw new Error(`duplicate public representative mapping: ${id}`);
+    const validate = (descriptor, animated) => {
+      if (descriptor === null || descriptor === undefined) return null;
+      const match = typeof descriptor.url === 'string' && publicAssetRoute.exec(descriptor.url);
+      if (!match || descriptor.sha256 !== match[1] || descriptor.mediaType !== typeByExtension[match[2]]
+        || !Number.isSafeInteger(descriptor.bytes) || descriptor.bytes < 1 || descriptor.animated !== animated) {
+        throw new Error('public art must use a verified hash-named asset route');
+      }
+      if (animated && descriptor.mediaType === 'image/png') throw new Error('PNG cannot be used as animation art');
+      return descriptor;
+    };
+    const animation = validate(asset.animation, true);
+    const still = validate(asset.still, false);
+    if (!animation && !still) throw new Error('public representative mapping has no art: ' + id);
+    representatives.set(id, {
+      animationUrl: animation?.url ?? null,
+      animationType: animation?.mediaType ?? null,
+      stillUrl: still?.url ?? null,
+      stillType: still?.mediaType ?? null,
+    });
+  }
+  map.representatives = representatives;
   return map;
 }
 

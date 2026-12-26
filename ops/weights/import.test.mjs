@@ -49,6 +49,17 @@ test('reads native root buildings with default count/timer, grouped and individu
   assert.equal(JSON.stringify(result).includes('SYNTHETIC_PRIVATE_TAG'), false);
 });
 
+test('keeps owner-confirmed Squad Barracks and Yeti names in active upgrades without changing their levels', () => {
+  const result = parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [{ data: 1000001, lvl: 19 }, { data: 1000106, lvl: 1, timer: 120 }],
+    units: [{ data: 4000053, lvl: 8, timer: 240 }],
+  })));
+  assert.deepEqual(result.activeBuilds.map(({ id, name, category, currentLevel, pendingLevel }) => ({ id, name, category, currentLevel, pendingLevel })), [
+    { id: 1000106, name: 'Squad Barracks', category: 'building', currentLevel: 1, pendingLevel: 2 },
+    { id: 4000053, name: 'Yeti', category: 'troops', currentLevel: 8, pendingLevel: 9 },
+  ]);
+});
+
 test('creates an explicit allowlisted current-defense contribution summary with pending counts separated', () => {
   const imported = parseResearchVillage(JSON.stringify(nativeSample()));
   assert.deepEqual(contributionDefenseRows(imported), [

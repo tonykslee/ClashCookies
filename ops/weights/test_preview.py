@@ -239,13 +239,21 @@ class PreviewContractTest(unittest.TestCase):
             image = b"synthetic-original-webp"
             digest = hashlib.sha256(image).hexdigest()
             asset_url = f"/assets/weight-lab/{digest}.webp"
+            representative = b"synthetic-representative-avif"
+            representative_digest = hashlib.sha256(representative).hexdigest()
+            representative_url = f"/assets/weight-lab/{representative_digest}.avif"
             (asset_directory / f"{digest}.webp").write_bytes(image)
+            (asset_directory / f"{representative_digest}.avif").write_bytes(representative)
             (asset_directory / ("b" * 64 + ".webp")).write_bytes(b"not referenced")
             public_manifest = {
                 "schema": "weight-lab-public-assets/v1",
                 "assets": [{"key": "cannon", "level": 1, "animation": {
                     "url": asset_url, "mediaType": "image/webp", "sha256": digest,
                     "bytes": len(image), "animated": True,
+                }, "still": None}],
+                "representatives": [{"id": 1000106, "category": "building", "level": 1, "animation": {
+                    "url": representative_url, "mediaType": "image/avif", "sha256": representative_digest,
+                    "bytes": len(representative), "animated": True,
                 }, "still": None}],
             }
             (asset_directory / "manifest.json").write_text(json.dumps(public_manifest), encoding="utf-8")
@@ -262,6 +270,8 @@ class PreviewContractTest(unittest.TestCase):
                 status, body, headers = self.request_to(public_server.server_address[1], "GET", asset_url)
                 self.assertEqual((status, body, headers["Content-Type"]), (200, image, "image/webp"))
                 self.assertEqual(headers["Cache-Control"], "public, max-age=31536000, immutable")
+                status, body, headers = self.request_to(public_server.server_address[1], "GET", representative_url)
+                self.assertEqual((status, body, headers["Content-Type"]), (200, representative, "image/avif"))
                 self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/" + "b" * 64 + ".webp")[0], 404)
                 self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/not-a-hash.webp")[0], 404)
                 self.assertEqual(self.request_to(public_server.server_address[1], "GET", "/assets/weight-lab/" + digest + ".gif")[0], 404)

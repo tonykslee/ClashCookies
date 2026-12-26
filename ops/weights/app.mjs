@@ -6,6 +6,7 @@ import { artworkFor } from './asset-map.mjs';
 import { loadPrivatePreviewManifest, selectPrivateArtSource } from './local-assets/private-art.mjs';
 import { loadPublicAssetManifest } from './local-assets/public-art.mjs';
 import { activeBuildDetail } from './active-build-format.mjs';
+import { representativeArtForBuild } from './active-build-art.mjs';
 
 /** Look up one element in the static page. */
 const $ = (selector) => document.querySelector(selector);
@@ -21,6 +22,7 @@ let selectedMode = 'weight';
 let measurementInputMode = 'auto';
 let scheduleCache = null;
 let privateLevelAssets = new Map();
+let publicRepresentativeAssets = new Map();
 const privateArtFrames = new Map();
 let activeBuildSignature = null;
 const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -44,8 +46,8 @@ void Promise.all([
   loadPublicAssetManifest(new URL(window.location.href)),
   loadPrivatePreviewManifest(new URL(window.location.href)),
 ]).then(([publicAssets, privateAssets]) => {
+  publicRepresentativeAssets = publicAssets.representatives ?? new Map();
   const assets = new Map([...publicAssets, ...privateAssets]);
-  if (!assets.size) return;
   privateLevelAssets = assets;
   if (imported) {
     renderInventory();
@@ -191,10 +193,10 @@ function inventorySection(category, rows, open) {
   return section;
 }
 /** Create an inventory line with a neutral category-colored mark. */
-function inventoryRow(name, details, category = 'defense', key = null, level = null) {
+function inventoryRow(name, details, category = 'defense', key = null, level = null, representative = null) {
   const row = document.createElement('div');
   row.className = `inventory-row category-${category}`;
-  const icon = artworkNode(key, level, name);
+  const icon = artworkNode(key, level, name, representative);
   const label = document.createElement('span');
   label.className = 'inventory-name';
   label.textContent = name;
@@ -205,13 +207,17 @@ function inventoryRow(name, details, category = 'defense', key = null, level = n
   return row;
 }
 /** Use exact verified or private preview art for this item-level; otherwise show neutral initials. */
-function artworkNode(key, level, name) {
+function artworkNode(key, level, name, representative = null) {
   const art = artworkFor(key, level);
-  const local = privateLevelAssets.get(String(key) + ':' + level);
+  const local = representative ?? privateLevelAssets.get(String(key) + ':' + level);
   if (local) {
     const frame = document.createElement('span');
     frame.className = 'level-art-frame';
     frame.setAttribute('aria-hidden', 'true');
+    if (representative) {
+      frame.classList.add('representative-art');
+      frame.title = `Representative Level 1 artwork; current level is ${level ?? 'unknown'}`;
+    }
     const fallback = document.createElement('span');
     fallback.className = 'defense-mark level-art-placeholder';
     fallback.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
@@ -297,10 +303,11 @@ function renderActiveBuilds() {
   const list = $('#active-list');
   const signature = JSON.stringify({
     exportCapturedAt: imported?.exportCapturedAt,
-    active: active.map(({ name, category, key, count, currentLevel, pendingLevel }) => {
+    active: active.map(({ id, name, category, key, count, currentLevel, pendingLevel }) => {
       const artLevel = currentLevel === 0 ? pendingLevel : currentLevel;
       const privateArt = privateLevelAssets.get(`${key}:${artLevel}`);
-      return [name, category, key, count, currentLevel, pendingLevel, privateArt?.animationUrl ?? null, privateArt?.stillUrl ?? null];
+      const representative = representativeArtForBuild({ id, category }, publicRepresentativeAssets);
+      return [name, category, key, count, currentLevel, pendingLevel, privateArt?.animationUrl ?? null, privateArt?.stillUrl ?? null, representative?.animationUrl ?? null, representative?.stillUrl ?? null];
     }),
   });
   if (signature === activeBuildSignature) {
@@ -317,7 +324,9 @@ function renderActiveBuilds() {
   $('#export-time').textContent = `Export ${new Date(imported.exportCapturedAt).toLocaleString()}`;
   for (const build of active) {
     const detail = activeBuildDetail(build, activeTimerText(build));
-    list.append(inventoryRow(build.name, detail, build.category, build.key, build.currentLevel === 0 ? build.pendingLevel : build.currentLevel));
+    const displayLevel = build.currentLevel === 0 ? build.pendingLevel : build.currentLevel;
+    const representative = representativeArtForBuild(build, publicRepresentativeAssets);
+    list.append(inventoryRow(build.name, detail, build.category, build.key, displayLevel, representative));
   }
 }
 /** Hide estimates until an export and a valid measured weight are available. */

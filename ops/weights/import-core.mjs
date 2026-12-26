@@ -1,5 +1,6 @@
 import { items, itemsById, recommendationItems } from './weight-data.mjs';
 import { weightedInventoryRows } from './inventory-weight-data.mjs';
+import { representativeItem } from './active-build-art.mjs';
 
 // Native JSON building IDs and sections are treated as local input only.
 export const exportSource = Object.freeze({
@@ -69,7 +70,9 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
   for (const { field, row, id } of rows) {
     const spec = itemsById[id];
     const external = externalById.get(id);
-    const name = spec?.name ?? external?.name ?? `Unknown building #${id}`;
+    const confirmedBuilding = representativeItem(id, 'building');
+    const name = spec?.name ?? external?.name ?? confirmedBuilding?.name ?? `Unknown building #${id}`;
+    const category = spec?.category ?? external?.category ?? confirmedBuilding?.category ?? 'unknown';
     const count = optionalCount(row.cnt, `${name} count`);
     const timer = optionalTimer(row.timer, `${name} timer`);
     const upgrading = timer > 0;
@@ -77,7 +80,7 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
     if (count === 0) continue;
     if (id === BOB_HUT_ID && field === 'buildings') bobHutRows.push({ level, timer, count });
     if (upgrading) {
-      activeBuilds.push({ id, name, key: spec?.key ?? null, category: spec?.category ?? external?.category ?? 'unknown', field, currentLevel: level, pendingLevel: level === null ? null : level + 1, count, timerValue: timer, extra: [true, 1, '1'].includes(row.extra) });
+      activeBuilds.push({ id, name, key: spec?.key ?? null, category, field, currentLevel: level, pendingLevel: level === null ? null : level + 1, count, timerValue: timer, extra: [true, 1, '1'].includes(row.extra) });
     }
     if (id === TOWN_HALL_ID) {
       if (upgrading) pendingDetails.push({ name, key: 'townHall', currentLevel: level, pendingLevel: level + 1, count, timerValue: timer });
