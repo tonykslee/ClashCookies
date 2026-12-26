@@ -281,14 +281,16 @@ export async function loadProactiveSwapEvidence(input: {
       const key = `${owner.identityId}|${war.syncNumber}`;
       const current = bySync.get(key);
       if (!current) {
-        bySync.set(key, { identityId: owner.identityId, syncNumber: war.syncNumber, at: endedAt, blocked });
+        bySync.set(key, { identityId: owner.identityId, syncNumber: war.syncNumber, at: endedAt, activityStartAt: war.warStartTime, playerTags: [tag], blocked });
       } else {
         current.blocked ||= blocked;
+        current.playerTags.push(tag);
         if (endedAt < current.at) current.at = endedAt;
+        if (war.warStartTime < current.activityStartAt) current.activityStartAt = war.warStartTime;
       }
     }
   }
   return [...bySync.values()]
     .filter((value) => !value.blocked)
-    .map(({ identityId, syncNumber, at }) => ({ identityId, syncNumber, at }));
+    .map(({ identityId, syncNumber, at, activityStartAt, playerTags }) => ({ identityId, syncNumber, at, activityStartAt, playerTags }));
 }

@@ -663,6 +663,35 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(await balance(SECOND)).toBe(0);
   });
 
+  it("rechecks strict policy at ledger admission but preserves an already admitted reward", async () => {
+    await link("#PYLQ8", SECOND, false);
+    expect(await ensureDuskEarningPolicy()).toBe(true);
+    const makeReward = (sourceEventId: string) => ({
+      guildId: GUILD,
+      discordUserId: SECOND,
+      bucket: "routine" as const,
+      amount: 4,
+      at: at(150),
+      sourceEventType: "policy-admission-regression",
+      sourceEventId,
+      keySuffix: sourceEventId,
+      reason: "Synthetic policy admission regression",
+      playerTags: ["#PYLQ8"],
+    });
+    expect(await creditDuskReward(makeReward("admitted-before-flip"), env())).toBe("CREDITED");
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "strict admission test", expectedImportedGuilds: [] });
+    await updateDuskGuildEconomySettings({
+      guildId: GUILD,
+      expectedRevision: 0,
+      actor: MEMBER,
+      reason: "strict admission policy",
+      patch: { accountEligibility: { requireVerifiedAccounts: true } },
+    });
+
+    expect(await creditDuskReward(makeReward("admitted-before-flip"), env())).toBe("ALREADY_CREDITED");
+    expect(await creditDuskReward(makeReward("after-flip"), env())).toBe("REFUSED");
+  });
+
   it("pays one war reward per member per sync and lets no extra account hide a violation", async () => {
     await link("#PYLQ2", MEMBER);
     await link("#PYLQ9", MEMBER);
@@ -1206,12 +1235,45 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
       expect(await questEntries()).toEqual([]);
     });
 
-    it("withholds contribution value from an account without proven ownership", async () => {
+    it("pays contribution quests from ordinary linked accounts", async () => {
       const identityId = await member();
       await assign(identityId, "capital-gold-contributed", 1_000);
       await link("#PYLQ8", MEMBER, false);
       await observe(1, { tag: "#PYLQ8", gold: 0 });
       await observe(30, { tag: "#PYLQ8", gold: 50_000 });
+
+      await run();
+
+      expect(await questEntries()).toHaveLength(1);
+    });
+
+    it("withholds contribution quest evidence when this guild requires verification", async () => {
+      const identityId = await member();
+      await assign(identityId, "capital-gold-contributed", 1_000);
+      await link("#PYLQ8", MEMBER, false);
+      await observe(1, { tag: "#PYLQ8", gold: 0 });
+      await observe(30, { tag: "#PYLQ8", gold: 50_000 });
+      await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "strict contribution evidence test", expectedImportedGuilds: [] });
+      await updateDuskGuildEconomySettings({
+        guildId: GUILD,
+        expectedRevision: 0,
+        actor: MEMBER,
+        reason: "test strict contribution evidence",
+        patch: { accountEligibility: { requireVerifiedAccounts: true } },
+      });
+
+      await run();
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("does not count aggregate contribution intervals that overlap enrollment", async () => {
+      const identityId = await member();
+      await assign(identityId, "capital-gold-contributed", 1_000);
+      await link("#PYLQ8", MEMBER, true, false);
+      await observe(1, { tag: "#PYLQ8", gold: 0 });
+      await observe(90, { tag: "#PYLQ8", gold: 50_000 });
+      await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId, enrolledAt: at(80) } });
 
       await run();
 
@@ -1359,6 +1421,50 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
       const stored = await admin.duskQuestAssignment.findMany({ where: { identityId: identity } });
       expect(stored).toMatchObject([{ questId: "three-compliant-wars", threshold: 3 }]);
+    });
+
+    it("pays a finalized raid quest from an ordinary linked account", async () => {
+      await link("#PYLQ8", MEMBER, false);
+      const identityId = (await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId: MEMBER } })).identityId;
+      await assign(identityId, "capital-gold-looted", 100);
+      await weekend({ tag: "#PYLQ8", looted: 150 });
+
+      await run();
+
+      expect(await questEntries()).toHaveLength(1);
+    });
+
+    it("keeps raid quest evidence behind strict guild verification", async () => {
+      await link("#PYLQ8", MEMBER, false);
+      const identityId = (await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId: MEMBER } })).identityId;
+      await assign(identityId, "capital-gold-looted", 100);
+      await weekend({ tag: "#PYLQ8", looted: 150 });
+      await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "strict raid evidence test", expectedImportedGuilds: [] });
+      await updateDuskGuildEconomySettings({
+        guildId: GUILD,
+        expectedRevision: 0,
+        actor: MEMBER,
+        reason: "test strict raid evidence",
+        patch: { accountEligibility: { requireVerifiedAccounts: true } },
+      });
+
+      await run();
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("does not use pre-enrollment quest progress after later activity reaches the threshold", async () => {
+      const identityId = await raider("#PYLQ2", MEMBER);
+      await assign(identityId, "three-compliant-wars", 3);
+      await war({ sync: 71, endHours: 30 });
+      await war({ sync: 72, endHours: 90 });
+      await war({ sync: 73, endHours: 120 });
+      await admin.duskGuildEnrollment.update({ where: { guildId_identityId: { guildId: GUILD, identityId } }, data: { enrolledAt: at(80) } });
+
+      await run();
+
+      expect(await questEntries()).toEqual([]);
+      expect(await getDuskQuestProgress({ guildId: GUILD, discordUserId: MEMBER, env: env(), now: at(150) })).toMatchObject({ completed: 2 });
     });
 
     it.each([

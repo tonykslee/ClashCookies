@@ -239,7 +239,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
         eligibleAccounts: 1,
         sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
         referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
-        excluded: { ownership_unverified: 1 },
+        excluded: { account_link_unavailable: 1 },
         diagnostics: {
           selectedClanCount: 2,
           observedClanCount: 2,
@@ -298,7 +298,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     const noPair = click("transfer-open", 1);
     await collect(noPair);
     expect(transferHubService.surveyQualifyingPairs).toHaveBeenCalledWith(GUILD_A, ["#P0Y000", "#Q0Y000"]);
-    expect(noPair.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("token ownership unverified 1") }));
+    expect(noPair.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("account link unavailable 1") }));
     expect(noPair.followUp.mock.calls[0][0].content).toContain("1/2 linked accounts pass eligibility");
     expect(noPair.followUp.mock.calls[0][0].content).not.toContain("#V0J000");
     await collect(click("transfer-open", 1));

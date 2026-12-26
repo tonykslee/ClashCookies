@@ -11,6 +11,7 @@ import {
 } from "./DuskEarningPolicy";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { withDuskEarningCaptureAdmission } from "./DuskEarningRuntimeControl";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 const MAX_CONTRIBUTION_ROWS = 20_000;
 /** A member is offered contribution quests after being observed in one of these weeks before the quest week. */
@@ -31,10 +32,11 @@ export type ContributionObservation = {
 export type ContributionQuestEvidence = {
   identityId: string;
   weekStart: Date;
-  /** Troop space donated by verified accounts minus that received by any linked account. */
+  /** Troop space donated by policy-eligible accounts minus that received by any active linked account. */
   netDonations: { at: Date; net: number } | null;
-  /** Capital Gold each verified account contributed; accounts are never added together. */
+  /** Capital Gold each policy-eligible account contributed; accounts are never added together. */
   capitalContributed: Array<{ at: Date; contributed: number }>;
+  playerTags: string[];
 };
 
 type ContributionRow = Awaited<ReturnType<typeof prisma.duskContributionWeek.findMany>>[number];
@@ -122,13 +124,17 @@ async function loadRows(where: Prisma.DuskContributionWeekWhereInput): Promise<C
   return rows;
 }
 
-/** Rows whose account had one proven owner for the whole observed span. */
-async function ownedRows(rows: ContributionRow[]): Promise<Array<{ row: ContributionRow; identityId: string }>> {
+/** Rows whose account had one owner allowed by guild policy for the whole observed span. */
+async function ownedRows(rows: ContributionRow[], ownershipMode: "verified" | "linked"): Promise<Array<{ row: ContributionRow; identityId: string }>> {
   if (rows.length === 0) return [];
+  const activeTags = new Set((await prisma.playerLink.findMany({
+    where: { playerTag: { in: [...new Set(rows.map((row) => row.playerTag))] }, verificationStatus: { not: "REVOKED" }, discordUserId: { not: null } },
+    select: { playerTag: true },
+  })).map((link) => link.playerTag));
   const proven = new Set(
     (
       await prisma.playerLinkOwnershipEvent.findMany({
-        where: { playerTag: { in: [...new Set(rows.map((row) => row.playerTag))] }, ownerProven: true },
+        where: { playerTag: { in: [...new Set(rows.map((row) => row.playerTag))] }, ...(ownershipMode === "verified" ? { ownerProven: true } : {}) },
         select: { playerTag: true },
         distinct: ["playerTag"],
       })
@@ -136,11 +142,12 @@ async function ownedRows(rows: ContributionRow[]): Promise<Array<{ row: Contribu
   );
   const owned: Array<{ row: ContributionRow; identityId: string }> = [];
   for (const row of rows) {
-    if (!proven.has(row.playerTag)) continue;
+    if (!activeTags.has(row.playerTag) || !proven.has(row.playerTag)) continue;
     const owner = await resolveVerifiedOwner({
       playerTag: row.playerTag,
       from: row.firstObservedAt,
       to: row.lastObservedAt,
+      ownershipMode,
     });
     if (owner.status === "KNOWN") owned.push({ row, identityId: owner.identityId });
   }
@@ -154,7 +161,7 @@ async function linkedTags(identityIds: readonly string[]): Promise<Map<string, S
     select: { identityId: true, discordUserId: true },
   });
   const links = await prisma.playerLink.findMany({
-    where: { discordUserId: { in: bindings.map((binding) => binding.discordUserId) } },
+    where: { discordUserId: { in: bindings.map((binding) => binding.discordUserId) }, verificationStatus: { not: "REVOKED" } },
     select: { discordUserId: true, playerTag: true },
   });
   return new Map(
@@ -165,18 +172,21 @@ async function linkedTags(identityIds: readonly string[]): Promise<Map<string, S
   );
 }
 
-/** Purpose: members with verified accounts observed in the weeks before `weekStart`, which no longer change. */
+/** Purpose: members with policy-eligible accounts observed in the weeks before `weekStart`, which no longer change. */
 export async function loadContributionEligibleIdentities(input: {
   guildId: string;
   weekStart: Date;
   playerTags: readonly string[];
 }): Promise<Set<string>> {
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return new Set();
+  const ownershipMode = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked";
   const owned = await ownedRows(
     await loadRows({
       guildId: input.guildId,
       weekStart: { gte: new Date(input.weekStart.getTime() - HISTORY_MS), lt: input.weekStart },
       playerTag: { in: input.playerTags.map(normalizeClashTagWithHash) },
-    }),
+    }), ownershipMode,
   );
   return new Set(owned.map((entry) => entry.identityId));
 }
@@ -187,6 +197,8 @@ export async function loadContributionQuestEvidence(input: {
   from: Date;
   to: Date;
   playerTags?: readonly string[];
+  enrolledAtByIdentity?: ReadonlyMap<string, Date>;
+  ownershipMode?: "verified" | "linked";
 }): Promise<ContributionQuestEvidence[]> {
   const rows = await loadRows({
     guildId: input.guildId,
@@ -195,14 +207,22 @@ export async function loadContributionQuestEvidence(input: {
   });
   // Rows first observed before `from` may hold growth from before the program started, so they earn nothing.
   // Troops they received still count against the member.
-  const owned = await ownedRows(
-    rows.filter((row) => row.firstObservedAt >= input.from && (row.donated > 0 || row.capitalContributed > 0)),
-  );
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return [];
+  const ownershipMode = input.ownershipMode ?? (authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked");
+  const owned = await ownedRows(rows.filter((row) => row.firstObservedAt >= input.from), ownershipMode);
   if (owned.length === 0) return [];
   const linked = await linkedTags([...new Set(owned.map((entry) => entry.identityId))]);
 
+  const eligibleRows = owned.filter(({ row, identityId }) => {
+    const enrolledAt = input.enrolledAtByIdentity?.get(identityId);
+    // Aggregate contribution weeks cannot be split. Exclude the whole interval if it began before enrollment.
+    return (!enrolledAt || row.firstObservedAt >= enrolledAt) && (row.donated > 0 || row.capitalContributed > 0);
+  });
+  if (eligibleRows.length === 0) return [];
+
   const members = new Map<string, { identityId: string; weekStart: Date; rows: ContributionRow[] }>();
-  for (const { row, identityId } of owned) {
+  for (const { row, identityId } of eligibleRows) {
     const key = `${identityId}|${row.weekStart.toISOString()}`;
     const member = members.get(key) ?? { identityId, weekStart: row.weekStart, rows: [] };
     member.rows.push(row);
@@ -211,8 +231,9 @@ export async function loadContributionQuestEvidence(input: {
 
   return [...members.values()].map(({ identityId, weekStart, rows: verified }) => {
     const tags = linked.get(identityId) ?? new Set<string>();
+    const enrolledAt = input.enrolledAtByIdentity?.get(identityId);
     const received = rows
-      .filter((row) => row.weekStart.getTime() === weekStart.getTime() && tags.has(row.playerTag))
+      .filter((row) => row.weekStart.getTime() === weekStart.getTime() && tags.has(row.playerTag) && row.firstObservedAt >= input.from && (!enrolledAt || row.firstObservedAt >= enrolledAt))
       .reduce((total, row) => total + row.received, 0);
     const at = new Date(Math.max(...verified.map((row) => row.lastObservedAt.getTime())));
     const contributed = new Map<string, { at: Date; contributed: number }>();
@@ -228,6 +249,7 @@ export async function loadContributionQuestEvidence(input: {
       weekStart,
       netDonations: { at, net: verified.reduce((total, row) => total + row.donated, 0) - received },
       capitalContributed: [...contributed.values()],
+      playerTags: [...new Set(verified.map((row) => row.playerTag))],
     };
   });
 }

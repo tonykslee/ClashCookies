@@ -71,6 +71,7 @@ function formatAmount(amount: number): string {
 function transferSurveyDiagnosticsText(survey: Awaited<ReturnType<typeof transferHubService.surveyQualifyingPairs>>): string {
   const reasonLabels: Record<string, string> = {
     ownership_unverified: "token ownership unverified",
+    account_link_unavailable: "account link unavailable",
     not_in_scope_clan: "not in a selected clan",
     leadership_account: "leadership or rep account",
     filler: "registered filler",

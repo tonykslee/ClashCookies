@@ -77,6 +77,7 @@ export async function readEffectiveTransferScope(guildId: string): Promise<strin
 
 export type TransferBlocker =
   | "ownership_unverified"
+  | "account_link_unavailable"
   | "not_enrolled"
   | "not_in_scope_clan"
   | "leadership_account"
@@ -551,7 +552,8 @@ export class TransferHubService {
         ? boundaries.map((row) => clansAtBoundary.get(`${playerTag}|${row.syncTime.getTime()}`) ?? new Set<string>())
         : [];
       const residenceProven = enoughBoundaries && sightings.every((clanTags) => clanTags.size <= 1);
-      if (accountAuthority.source === "unavailable" || link.verificationStatus === "REVOKED" || (requireVerified && !isTokenOwnershipProof(link))) blockers.push("ownership_unverified");
+      if (accountAuthority.source === "unavailable" || link.verificationStatus === "REVOKED") blockers.push("account_link_unavailable");
+      else if (requireVerified && !isTokenOwnershipProof(link)) blockers.push("ownership_unverified");
       if (!current || !clan) blockers.push("not_in_scope_clan");
       else {
         if (repTags.has(playerTag) || !isStaffPlacementCandidateRole(current.member.role)) blockers.push("leadership_account");

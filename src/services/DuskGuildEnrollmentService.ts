@@ -73,6 +73,7 @@ export async function isDuskMemberEnrolledAt(guildId: string, discordUserId: str
 export async function filterDuskEarningCandidates<T extends {
   discordUserId: string;
   at: Date;
+  activityStartAt?: Date;
   bucket: "routine" | "repWork";
 }>(guildId: string, candidates: readonly T[]): Promise<T[]> {
   if (candidates.length === 0) return [];
@@ -98,7 +99,7 @@ export async function filterDuskEarningCandidates<T extends {
   const linkedUsers = new Set(links.filter((link) => !strict || isTokenOwnershipProof(link)).map((link) => link.discordUserId!));
   return candidates.filter((candidate) => {
     const enrolledAt = enrollmentByUser.get(candidate.discordUserId);
-    if (!enrolledAt || candidate.at.getTime() < enrolledAt.getTime()) return false;
+    if (!enrolledAt || candidate.at.getTime() < enrolledAt.getTime() || (candidate.activityStartAt && candidate.activityStartAt.getTime() < enrolledAt.getTime())) return false;
     return candidate.bucket !== "routine" || linkedUsers.has(candidate.discordUserId);
   });
 }
