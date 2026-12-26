@@ -44,6 +44,15 @@ export function parseCsv(text) {
   return rows.slice(1).map((values) => Object.fromEntries(headers.map((header, index) => [header, values[index]?.trim() ?? ''])));
 }
 
+async function readOptionalCsv(root, filename) {
+  try {
+    return parseCsv(await readFile(path.join(root, filename), 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
 function safeRelativePath(root, relativePath) {
   if (!relativePath || path.isAbsolute(relativePath) || relativePath.split(/[\\/]/).some((part) => part === '..' || part === '.')) {
     throw new Error(`unsafe asset path: ${relativePath}`);
@@ -117,12 +126,13 @@ export async function buildPrivateManifest({ assetRoot }) {
     throw new Error('private source root must be outside the public repository tree');
   }
   const mainRows = parseCsv(await readFile(path.join(root, 'Asset manifest.csv'), 'utf8'));
+  const remainingRows = await readOptionalCsv(root, 'Remaining Buildings Manifest.csv');
   const wallRows = parseCsv(await readFile(path.join(root, 'Wall', 'Wall stills manifest.csv'), 'utf8'));
   const animations = new Map();
   const stills = new Map();
   const candidates = [];
 
-  for (const row of mainRows) {
+  for (const row of [...mainRows, ...remainingRows]) {
     const item = itemByName.get(normalize(row.Name));
     if (!item) continue;
     const candidate = candidateFromRow(root, row, item);
@@ -134,9 +144,17 @@ export async function buildPrivateManifest({ assetRoot }) {
     if (candidate && candidate.angle === 0) candidates.push(candidate);
   }
 
-  for (const candidate of candidates) {
+  let deduplicatedCandidates = 0;
+  const seenCandidates = new Set();
+  for (const candidate of candidates.sort(compareCandidate)) {
     const key = `${candidate.item.key}:${candidate.level}`;
     const descriptor = await enrichCandidate(candidate, root);
+    const candidateIdentity = `${key}:${descriptor.relativePath}:${descriptor.sha256}`;
+    if (seenCandidates.has(candidateIdentity)) {
+      deduplicatedCandidates += 1;
+      continue;
+    }
+    seenCandidates.add(candidateIdentity);
     if (descriptor.animated) {
       const list = animations.get(key) ?? [];
       list.push({ candidate, descriptor });
@@ -164,7 +182,7 @@ export async function buildPrivateManifest({ assetRoot }) {
     coverage[item.category].still += itemRecords.filter((record) => record.still).length;
     coverage[item.category].total += Object.keys(item.staticWeight).length;
   }
-  return { schema: 'weight-lab-private-assets/v1', assetRoot: root, records, coverage };
+  return { schema: 'weight-lab-private-assets/v1', assetRoot: root, records, coverage, deduplicatedCandidates };
 }
 
 async function main(argv) {

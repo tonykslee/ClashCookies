@@ -22,6 +22,7 @@ async function fixture() {
   await mkdir(path.join(root, 'Wall'));
   await writeFile(path.join(root, 'Cannon', 'Cannon idle.avif'), avifSequence);
   await writeFile(path.join(root, 'Cannon', 'Cannon active.avif'), Buffer.concat([avifSequence, Buffer.from('active')]));
+  await writeFile(path.join(root, 'Cannon', 'Cannon level 2.avif'), avifSequence);
   await writeFile(path.join(root, 'Bomb', 'Bomb triggered.webp'), webpSequence);
   await writeFile(path.join(root, 'Wall', 'Wall Level 1 angle 0.png'), pngStill);
   await writeFile(path.join(root, 'Asset manifest.csv'), [
@@ -62,6 +63,22 @@ test('builds a deterministic exact-level manifest with preferred idle animation 
   const wall = first.records.find(({ key }) => key === 'wall');
   assert.equal(wall.animation, null);
   assert.equal(wall.still.relativePath, 'Wall/Wall Level 1 angle 0.png');
+});
+
+test('includes supplemental-only exact levels and deduplicates repeated path and hash candidates', async (t) => {
+  const root = await fixture();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(path.join(root, 'Remaining Buildings Manifest.csv'), [
+    'Name,Level,Look,Action,FileName,URL',
+    'Cannon,1,lv-1,idle,Cannon idle.avif,https://assets.invalid/cannon/repeated-source',
+    'Cannon,2,lv-2,idle,Cannon level 2.avif,https://assets.invalid/cannon/level-2',
+  ].join('\n'));
+  const manifest = await buildPrivateManifest({ assetRoot: root });
+  assert.equal(manifest.records.filter(({ key }) => key === 'cannon').length, 2);
+  assert.equal(manifest.coverage.defense.animated, 2);
+  assert.equal(manifest.deduplicatedCandidates, 1);
+  assert.equal(manifest.records.find(({ key, level }) => key === 'cannon' && level === 2).animation.relativePath, 'Cannon/Cannon level 2.avif');
+  assert.equal(manifest.records.find(({ key, level }) => key === 'cannon' && level === 1).animation.sourceUrl, 'https://assets.invalid/cannon/idle');
 });
 
 test('rejects unsafe paths instead of guessing a level asset', async (t) => {

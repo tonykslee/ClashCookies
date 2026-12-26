@@ -36,7 +36,7 @@ The exact output is the net change in covered static defense, trap, and wall `St
 
 The optional animation adapter runs only on the loopback preview and only when opened with the private-assets=1 query parameter. It is off by default. The public static Caddy allowlists serve the adapter module, but do not serve a private manifest or private image routes. The normal page keeps its exact verified Fan Kit art and initials fallback.
 
-Build a private manifest from an owner-supplied folder and write it outside the repository. The manifest contains absolute local root information, original filenames, source URLs, and SHA-256 values, so keep it private:
+  Build a private manifest from an owner-supplied folder and write it outside the repository. The builder reads `Asset manifest.csv`, an optional `Remaining Buildings Manifest.csv`, and `Wall/Wall stills manifest.csv`. It accepts only exact known catalog names and levels. The manifest contains absolute local root information, original filenames, source URLs, and SHA-256 values, so keep it private:
 
     node ops/weights/local-assets/manifest.mjs --root "<private source folder>" --out "<private staging folder>\manifest.private.json"
     $env:WEIGHT_LAB_PRIVATE_ASSET_MANIFEST = "<private staging folder>\manifest.private.json"
