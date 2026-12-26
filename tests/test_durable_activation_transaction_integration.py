@@ -1018,7 +1018,15 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         _runner, inspector = migrations.docker_command_runner(docker_run=docker.run, image=identity.image, network=str(fixture["lifecycle_network"]), runtime_root=root, env_file=Path(fixture["runtime_env"]), operation_id=f"fixture-db-{fixture['identity_digest'][:12]}")
         observed = migrations.inspect_database(root, Path(fixture["runtime_env"]), inspector=inspector)
         expected = migrations.migration_inventory(root)
-        migrations.validate_exact_history(list(observed.applied), expected, compatibility=observed.compatibility)
+        try:
+            migrations.validate_exact_history(list(observed.applied), expected, compatibility=observed.compatibility)
+        except migrations.MigrationCompatibilityError as error:
+            expected_by_name = {item["name"]: item["sha256"] for item in expected}
+            observed_by_name = {item["name"]: item["checksum"] for item in observed.applied}
+            missing = sorted(set(expected_by_name) - set(observed_by_name))[:5]
+            unexpected = sorted(set(observed_by_name) - set(expected_by_name))[:5]
+            mismatched = sorted(name for name in set(expected_by_name) & set(observed_by_name) if expected_by_name[name] != observed_by_name[name])[:5]
+            self.fail(f"disposable database history differs from exact incumbent inventory (expected={len(expected)} observed={len(observed.applied)} missing={missing} unexpected={unexpected} checksum_mismatch={mismatched}): {error}")
         fixture["database_migration_result"] = {"status": "existing-schema-baseline", "observed_history_count": len(observed.applied), "database_identity_sha256": observed.identity_sha256}
         return fixture
 
