@@ -18,11 +18,11 @@ weightlab.duskhq.xyz {
 		file_server
 	}
 
-	@weightlab_static path / /index.html /app.mjs /active-build-art.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /local-assets/public-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp /assets/weight-lab/manifest.json
+	@weightlab_static path / /index.html /app.mjs /active-build-art.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /local-assets/public-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /level-art.mjs /dusk.css /lab.css /favicon.svg /fonts/anybody.woff2 /fonts/instrument.woff2 /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp /assets/weight-lab/manifest.json
 	handle @weightlab_static {
 		root * /srv/dusk-weights/current
 		header {
-			Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+			Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 			X-Content-Type-Options nosniff
 			Referrer-Policy no-referrer
 			X-Frame-Options DENY

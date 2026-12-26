@@ -40,9 +40,11 @@ sed "s/^weights.duskhq.xyz {/:$weights_port {/" "$weights_dir/weights-route.cadd
 sed -e "s/^weightlab.duskhq.xyz {/:$weightlab_port {/" -e "s/^weights.duskhq.xyz {/:$redirect_port {/" "$weights_dir/weight-site.caddy.fragment" >> "$weights_temp_dir/Caddyfile"
 mkdir -p "$weights_temp_dir/releases/test"
 mkdir -p "$weights_temp_dir/releases/test/local-assets"
-cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/active-build-art.mjs" "$weights_dir/active-build-format.mjs" "$weights_dir/measurement.mjs" "$weights_dir/import.mjs" "$weights_dir/import-core.mjs" "$weights_dir/recommend.mjs" "$weights_dir/asset-map.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
+cp "$weights_dir/index.html" "$weights_dir/app.mjs" "$weights_dir/active-build-art.mjs" "$weights_dir/active-build-format.mjs" "$weights_dir/measurement.mjs" "$weights_dir/import.mjs" "$weights_dir/import-core.mjs" "$weights_dir/recommend.mjs" "$weights_dir/asset-map.mjs" "$weights_dir/model.mjs" "$weights_dir/weight-data.mjs" "$weights_dir/inventory-weight-data.mjs" "$weights_dir/level-art.mjs" "$weights_dir/dusk.css" "$weights_dir/lab.css" "$weights_dir/favicon.svg" "$weights_dir/styles.css" "$weights_temp_dir/releases/test/"
 cp "$weights_dir/local-assets/private-art.mjs" "$weights_temp_dir/releases/test/local-assets/private-art.mjs"
 cp "$weights_dir/local-assets/public-art.mjs" "$weights_temp_dir/releases/test/local-assets/public-art.mjs"
+mkdir -p "$weights_temp_dir/releases/test/fonts"
+cp "$weights_dir"/fonts/*.woff2 "$weights_temp_dir/releases/test/fonts/"
 mkdir -p "$weights_temp_dir/releases/test/assets/fankit"
 cp "$weights_dir/assets/fankit/manifest.json" "$weights_dir"/assets/fankit/*.webp "$weights_temp_dir/releases/test/assets/fankit/"
 mkdir -p "$weights_temp_dir/releases/test/assets/weight-lab"
@@ -122,7 +124,7 @@ assert_status() {
   fi
 }
 
-for path in / /index.html /app.mjs /active-build-art.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /local-assets/public-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp; do
+for path in / /index.html /app.mjs /active-build-art.mjs /active-build-format.mjs /measurement.mjs /import.mjs /import-core.mjs /recommend.mjs /asset-map.mjs /local-assets/private-art.mjs /local-assets/public-art.mjs /model.mjs /weight-data.mjs /inventory-weight-data.mjs /level-art.mjs /dusk.css /lab.css /favicon.svg /fonts/anybody.woff2 /fonts/instrument.woff2 /styles.css /assets/fankit/manifest.json /assets/fankit/firecrackerTower-1.webp /assets/fankit/firecrackerTower-2.webp /assets/fankit/scattershot-1.webp /assets/fankit/scattershot-2.webp /assets/fankit/scattershot-3.webp /assets/fankit/scattershot-4.webp /assets/fankit/scattershot-5.webp /assets/fankit/scattershot-6.webp /assets/fankit/scattershot-7.webp /assets/fankit/spikyTower-1.webp /assets/fankit/spikyTower-2.webp /assets/fankit/xBow-13.webp /assets/fankit/xBow-14.webp; do
   assert_status 200 GET "$path"
   assert_status 200 HEAD "$path"
 done
@@ -159,7 +161,7 @@ redirect_status() {
   fi
 }
 
-for path in / /index.html /app.mjs /local-assets/public-art.mjs /assets/weight-lab/manifest.json; do
+for path in / /index.html /app.mjs /level-art.mjs /dusk.css /lab.css /favicon.svg /fonts/anybody.woff2 /fonts/instrument.woff2 /local-assets/public-art.mjs /assets/weight-lab/manifest.json; do
   site_status 200 GET "$path"
   site_status 200 HEAD "$path"
 done
@@ -208,5 +210,6 @@ assert_status 404 GET /favicon.ico
 assert_status 404 GET /assets/fankit/xBow-12.webp
 assert_status 404 GET /local-assets/manifest.json
 assert_status 404 GET /local-assets/file/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-curl -fsSI "http://127.0.0.1:$weights_port/" | grep -F "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" >/dev/null
+curl -fsSI "http://127.0.0.1:$weights_port/" | grep -F "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" >/dev/null
+curl -fsSI "http://127.0.0.1:$weightlab_port/" | grep -F "font-src 'self'" >/dev/null
 echo "Disposable Caddy config and route checks passed (GET/HEAD allowlist, POST 405, invalid paths 404, CSP present)."
