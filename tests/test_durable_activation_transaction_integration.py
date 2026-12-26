@@ -971,12 +971,17 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         receipt_path.chmod(0o640)
         return proof, receipt_path
 
-    def _assert_routine_migration_begin_refused(self, fixture: dict[str, object], migration_plan: dict[str, object], operation_id: str, retry_key: str, proof_to_pass: dict[str, object] | None, receipt_path: Path, *, proof_to_sign: dict[str, object] | None = None, receipt_bytes: bytes | None = None, expected: str) -> None:
+    def _assert_routine_migration_begin_refused(self, fixture: dict[str, object], migration_plan: dict[str, object], operation_id: str, retry_key: str, proof_to_pass: dict[str, object] | None, receipt_path: Path, *, proof_to_sign: dict[str, object] | None = None, receipt_bytes: bytes | None = None, consume_authorization: bool = False, expected: str) -> None:
         tx = self._transaction(fixture)
         state = tx.store.load()
         signed_proof = proof_to_sign if proof_to_sign is not None else proof_to_pass
+        if proof_to_pass is not None:
+            self.assertEqual(proof_to_pass.get("operation_id"), operation_id)
+            self.assertEqual(proof_to_pass.get("preparation_metadata_sha256"), fixture["metadata_digest"])
         envelope, _ = self._activation_authorization(fixture, operation_id, retry_key, state["pointer_generation"], retention.LEGACY_BASELINE_ID, None, "activation-forward", execution_mode="operational", migration=migration_plan, automatic_migration_backup=signed_proof, signing_key_id="integration-routine-key")
         tx.journal.reserve(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
+        if consume_authorization:
+            tx.journal.consume(envelope, fixture["identity"], fixture["allowlist"], fixture["trust"], operation="activation-forward")
         if receipt_bytes is None:
             receipt_path.unlink(missing_ok=True)
         else:
@@ -1675,24 +1680,47 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             )
             self.assertFalse((legacy_root / "prisma" / "migrations" / "20261225130000_add_dusk_guild_enrollment").exists())
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
-            proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, operation_id, migration_plan)
-            valid_receipt_bytes = receipt_path.read_bytes()
+            wrong_candidate_id = "integration-migration-wrong-candidate"
+            wrong_candidate_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, wrong_candidate_id, migration_plan)
+            wrong_candidate = dict(wrong_candidate_proof, target_sha="f" * 40)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, wrong_candidate_id, f"{wrong_candidate_id}-forward", wrong_candidate, receipt_path, receipt_bytes=receipt_path.read_bytes(), expected="different candidate, operation, or preparation")
 
-            wrong_candidate = dict(proof, target_sha="f" * 40)
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-wrong-candidate", "integration-migration-wrong-candidate-forward", wrong_candidate, receipt_path, receipt_bytes=valid_receipt_bytes, expected="different candidate, operation, or preparation")
-            wrong_database = dict(proof, database_identity_sha256="f" * 64)
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-wrong-database", "integration-migration-wrong-database-forward", wrong_database, receipt_path, receipt_bytes=valid_receipt_bytes, expected="database_identity_sha256 does not match")
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-missing-receipt", "integration-migration-missing-receipt-forward", proof, receipt_path, receipt_bytes=None, expected="protected backup receipt is unavailable")
+            wrong_database_id = "integration-migration-wrong-database"
+            wrong_database_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, wrong_database_id, migration_plan)
+            wrong_database = dict(wrong_database_proof, database_identity_sha256="f" * 64)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, wrong_database_id, f"{wrong_database_id}-forward", wrong_database, receipt_path, receipt_bytes=receipt_path.read_bytes(), expected="database_identity_sha256 does not match")
+
+            missing_receipt_id = "integration-migration-missing-receipt"
+            missing_receipt_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, missing_receipt_id, migration_plan)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, missing_receipt_id, f"{missing_receipt_id}-forward", missing_receipt_proof, receipt_path, receipt_bytes=None, expected="protected backup receipt is unavailable")
+
             stale_proof, stale_path = self._automatic_migration_receipt_fixture(fixture, "integration-migration-stale", migration_plan, age=timedelta(days=2))
             self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-stale", "integration-migration-stale-forward", stale_proof, stale_path, receipt_bytes=stale_path.read_bytes(), expected="stale or from the future")
-            changed_receipt = json.loads(valid_receipt_bytes)
-            changed_receipt["databaseIdentitySha256"] = "f" * 64
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-receipt-identity", "integration-migration-receipt-identity-forward", proof, receipt_path, receipt_bytes=provenance._canonical_json(changed_receipt) + b"\n", expected="does not match the fixed receiver-owned receipt")
-            changed_proof = dict(proof, backup_sha256="f" * 64)
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-changed-binding", "integration-migration-changed-binding-forward", changed_proof, receipt_path, proof_to_sign=proof, receipt_bytes=valid_receipt_bytes, expected="does not match the fixed receiver-owned receipt")
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-replay", "integration-migration-replay-forward", proof, receipt_path, receipt_bytes=valid_receipt_bytes, expected="different candidate, operation, or preparation")
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, "integration-migration-no-proof", "integration-migration-no-proof-forward", None, receipt_path, receipt_bytes=valid_receipt_bytes, expected="cannot activate a database migration without exact backup evidence")
 
+            receipt_identity_id = "integration-migration-receipt-identity"
+            receipt_identity_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, receipt_identity_id, migration_plan)
+            changed_receipt = json.loads(receipt_path.read_bytes())
+            changed_receipt["databaseIdentitySha256"] = "f" * 64
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, receipt_identity_id, f"{receipt_identity_id}-forward", receipt_identity_proof, receipt_path, receipt_bytes=provenance._canonical_json(changed_receipt) + b"\n", expected="does not match the fixed receiver-owned receipt")
+
+            changed_binding_id = "integration-migration-changed-binding"
+            changed_binding_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, changed_binding_id, migration_plan)
+            verified_at = datetime.fromisoformat(str(changed_binding_proof["verified_at"]).replace("Z", "+00:00"))
+            changed_proof = dict(changed_binding_proof, verified_at=_stamp(verified_at + timedelta(seconds=1)))
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, changed_binding_id, f"{changed_binding_id}-forward", changed_proof, receipt_path, proof_to_sign=changed_binding_proof, receipt_bytes=receipt_path.read_bytes(), expected="not bound to the exact operation")
+
+            replay_id = "integration-migration-replay"
+            replay_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, replay_id, migration_plan)
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, replay_id, f"{replay_id}-forward", replay_proof, receipt_path, receipt_bytes=receipt_path.read_bytes(), consume_authorization=True, expected="authorization replay entry has an invalid state")
+
+            no_proof_id = "integration-migration-no-proof"
+            _no_proof_receipt, receipt_path = self._automatic_migration_receipt_fixture(fixture, no_proof_id, migration_plan)
+            no_proof_receipt_bytes = receipt_path.read_bytes()
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, no_proof_id, f"{no_proof_id}-forward", None, receipt_path, receipt_bytes=no_proof_receipt_bytes, expected="cannot activate a database migration without exact backup evidence")
+
+            # The successful operation gets its own exact candidate/operation/proof and receipt.
+            proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, operation_id, migration_plan)
+            valid_receipt_bytes = receipt_path.read_bytes()
             receipt_path.write_bytes(valid_receipt_bytes)
             receipt_path.chmod(0o640)
             binding = activation.activation_binding(operation_id=operation_id, retry_key=retry_key, candidate_release=fixture["identity_digest"], preparation_metadata_sha256=fixture["metadata_digest"], incumbent_release=state["active_release"], previous_known_good_release=state["previous_known_good_release"], rollback_target=retention.LEGACY_BASELINE_ID, expected_pointer_generation=state["pointer_generation"], destination=str(fixture["prepared"]), execution_mode="operational", migration=migration_plan, automatic_migration_backup=proof)
