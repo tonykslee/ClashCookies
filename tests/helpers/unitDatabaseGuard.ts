@@ -38,6 +38,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/transferSwap.postgres.test.ts": "TRANSFER_SWAP_PG_TEST_URL",
   "tests/warArchiveReconciliation.postgres.integration.test.ts": "WAR_ARCHIVE_TEST_DATABASE_URL",
   "tests/warEventLog.endedWarRollover.postgres.integration.test.ts": "WAR_ROLLOVER_TEST_DATABASE_URL",
+  "tests/fwaMatchChecklistExpiredRoot.postgres.test.ts": "FWA_CHECKLIST_CATCHUP_PG_TEST_URL",
   "tests/releaseAnnouncement.postgres.integration.test.ts": "RELEASE_NOTE_PG_TEST_URL",
   "tests/warPlanViolationHistory.postgres.test.ts": "VIOLATION_HISTORY_PG_TEST_URL",
   "tests/warCompliance.postgres.test.ts": "WAR_COMPLIANCE_PG_TEST_URL",

@@ -91,6 +91,7 @@ suites=(
   "tests/transferSwap.postgres.test.ts|TRANSFER_SWAP_PG_TEST_URL|transfer_swap_test"
   "tests/warArchiveReconciliation.postgres.integration.test.ts|WAR_ARCHIVE_TEST_DATABASE_URL|war_archive_reconcile_test"
   "tests/warEventLog.endedWarRollover.postgres.integration.test.ts|WAR_ROLLOVER_TEST_DATABASE_URL|war_rollover_test"
+  "tests/fwaMatchChecklistExpiredRoot.postgres.test.ts|FWA_CHECKLIST_CATCHUP_PG_TEST_URL|fwa_checklist_catchup_test"
   "tests/releaseAnnouncement.postgres.integration.test.ts|RELEASE_NOTE_PG_TEST_URL|release_note_test"
   "tests/warPlanViolationHistory.postgres.test.ts|VIOLATION_HISTORY_PG_TEST_URL|violation_history_test"
   "tests/warCompliance.postgres.test.ts|WAR_COMPLIANCE_PG_TEST_URL|war_compliance_test"
