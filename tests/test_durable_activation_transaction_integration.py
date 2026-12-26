@@ -943,7 +943,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         """Add a disposable routine key to this isolated receiver fixture only."""
         identity = fixture["identity"]
         assert isinstance(identity, provenance.TrustedReleaseIdentity)
-        record = provenance.prepare_owner_authorization_record(identity, authorization_id="routine-fixture-bootstrap", issued_at=_stamp(datetime.now(timezone.utc) - timedelta(minutes=1)), expires_at=_stamp(datetime.now(timezone.utc) + timedelta(hours=1)), signing_key_id="integration-routine-key", scope="activation-forward", verification_context_sha256="f" * 64)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        record = provenance.prepare_owner_authorization_record(identity, authorization_id="routine-fixture-bootstrap", issued_at=_stamp(now - timedelta(minutes=1)), expires_at=_stamp(now + timedelta(hours=23, minutes=59)), signing_key_id="integration-routine-key", scope="activation-forward", verification_context_sha256="f" * 64)
         _envelope, routine_trust = _sign_record(fixture["custody"], record, "integration-routine-key", repository_root=fixture["checkout"])
         policy_path = Path(fixture["policy_path"])
         policy = json.loads(policy_path.read_text(encoding="utf-8"))
