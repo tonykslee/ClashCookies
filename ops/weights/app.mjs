@@ -3,6 +3,8 @@ import { coveredStaticWeight, planFastestToGoal, planLookahead, recommendUpgrade
 import { resolveMeasuredWeight, verifiedStorageMultipliers } from './measurement.mjs';
 import { itemsById } from './weight-data.mjs';
 import { artworkFor } from './asset-map.mjs';
+import { loadPrivatePreviewManifest, selectPrivateArtSource } from './local-assets/private-art.mjs';
+import { activeBuildDetail } from './active-build-format.mjs';
 
 /** Look up one element in the static page. */
 const $ = (selector) => document.querySelector(selector);
@@ -17,6 +19,34 @@ let imported = null;
 let selectedMode = 'weight';
 let measurementInputMode = 'auto';
 let scheduleCache = null;
+let privateLevelAssets = new Map();
+const privateArtFrames = new Map();
+let activeBuildSignature = null;
+const motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+const privateArtObserver = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    const state = privateArtFrames.get(entry.target);
+    if (!state) continue;
+    state.visible = entry.isIntersecting;
+    applyPrivateArt(state);
+  }
+}, { rootMargin: '48px' }) : null;
+
+motionPreference?.addEventListener?.('change', () => {
+  for (const state of privateArtFrames.values()) applyPrivateArt(state);
+});
+document.addEventListener('visibilitychange', () => {
+  for (const state of privateArtFrames.values()) applyPrivateArt(state);
+});
+
+void loadPrivatePreviewManifest(new URL(window.location.href)).then((assets) => {
+  if (!assets.size) return;
+  privateLevelAssets = assets;
+  if (imported) {
+    renderInventory();
+    renderRecommendations();
+  }
+});
 
 /** Format an integer for compact dashboard labels. */
 function numberText(value) { return new Intl.NumberFormat('en-US').format(value); }
@@ -91,6 +121,7 @@ function categoryLabel(category) {
 }
 /** Render visible category sections with static totals and exact zero/unknown distinction. */
 function renderInventory() {
+  disposePrivateArtFramesWithin(inventoryList, weightedList);
   inventoryList.replaceChildren();
   weightedList.replaceChildren();
   if (!imported) {
@@ -100,6 +131,7 @@ function renderInventory() {
     $('#town-hall-label').removeAttribute('aria-label');
     $('#coverage-note').textContent = '';
     $('#active-builds').hidden = true;
+    renderActiveBuilds();
     return;
   }
   $('#town-hall-label').textContent = `Town Hall ${imported.townHall} · ${imported.builderCount} builders`;
@@ -167,9 +199,41 @@ function inventoryRow(name, details, category = 'defense', key = null, level = n
   row.append(icon, label, value);
   return row;
 }
-/** Use only an exact local Fan Kit item and level; otherwise show neutral initials. */
+/** Use exact verified or private preview art for this item-level; otherwise show neutral initials. */
 function artworkNode(key, level, name) {
   const art = artworkFor(key, level);
+  const local = privateLevelAssets.get(String(key) + ':' + level);
+  if (local) {
+    const frame = document.createElement('span');
+    frame.className = 'level-art-frame';
+    frame.setAttribute('aria-hidden', 'true');
+    const fallback = document.createElement('span');
+    fallback.className = 'defense-mark level-art-placeholder';
+    fallback.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
+    const image = document.createElement('img');
+    image.className = 'level-art';
+    image.alt = '';
+    image.decoding = 'async';
+    if (art) image.src = art.path;
+    else image.hidden = true;
+    image.addEventListener('load', () => { fallback.hidden = true; });
+    image.addEventListener('error', () => {
+      fallback.hidden = false;
+      const state = privateArtFrames.get(frame);
+      if (state && image.getAttribute('src') === state.local.animationUrl) {
+        state.animationFailed = true;
+        applyPrivateArt(state);
+      } else if (state && image.getAttribute('src') === state.local.stillUrl) {
+        state.stillFailed = true;
+        applyPrivateArt(state);
+      }
+    });
+    frame.append(fallback, image);
+    const state = { frame, image, fallback, local, fallbackUrl: art?.path ?? null, visible: false, animationFailed: false, stillFailed: false };
+    privateArtFrames.set(frame, state);
+    if (privateArtObserver) privateArtObserver.observe(frame);
+    return frame;
+  }
   if (art) {
     const image = document.createElement('img');
     image.className = 'level-art';
@@ -185,17 +249,69 @@ function artworkNode(key, level, name) {
   icon.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
   return icon;
 }
+
+/** Select one still/animation source for an exact local level and release offscreen motion. */
+function applyPrivateArt(state) {
+  const reduced = motionPreference?.matches === true;
+  const source = selectPrivateArtSource({
+    local: state.local,
+    visible: state.visible && !document.hidden,
+    reducedMotion: reduced,
+    animationFailed: state.animationFailed,
+    stillFailed: state.stillFailed,
+    fallbackUrl: state.fallbackUrl,
+  });
+  if (source) {
+    state.image.hidden = false;
+    if (state.image.getAttribute('src') !== source) {
+      state.fallback.hidden = true;
+      state.image.src = source;
+    }
+  } else {
+    state.image.removeAttribute('src');
+    state.image.hidden = true;
+    state.fallback.hidden = false;
+  }
+}
+/** Stop animations and release observer state before replacing rendered art nodes. */
+function disposePrivateArtFramesWithin(...containers) {
+  for (const [frame, state] of privateArtFrames) {
+    if (!containers.some((container) => container?.contains(frame))) continue;
+    privateArtObserver?.unobserve(frame);
+    state.image.removeAttribute('src');
+    state.image.hidden = true;
+    state.fallback.hidden = false;
+    privateArtFrames.delete(frame);
+  }
+}
 /** Render every active home build, including non-defense builder occupancy. */
 function renderActiveBuilds() {
   const panel = $('#active-builds');
   const active = imported?.activeBuilds ?? [];
   panel.hidden = active.length === 0;
+  const list = $('#active-list');
+  const signature = JSON.stringify({
+    exportCapturedAt: imported?.exportCapturedAt,
+    active: active.map(({ name, category, key, count, currentLevel, pendingLevel }) => {
+      const artLevel = currentLevel === 0 ? pendingLevel : currentLevel;
+      const privateArt = privateLevelAssets.get(`${key}:${artLevel}`);
+      return [name, category, key, count, currentLevel, pendingLevel, privateArt?.animationUrl ?? null, privateArt?.stillUrl ?? null];
+    }),
+  });
+  if (signature === activeBuildSignature) {
+    for (const [index, build] of active.entries()) {
+      const detail = activeBuildDetail(build, activeTimerText(build));
+      list.children[index]?.querySelector('.inventory-levels')?.replaceChildren(document.createTextNode(detail));
+    }
+    return;
+  }
+  activeBuildSignature = signature;
+  disposePrivateArtFramesWithin(list);
+  list.replaceChildren();
   if (!active.length) return;
   $('#export-time').textContent = `Export ${new Date(imported.exportCapturedAt).toLocaleString()}`;
-  const list = $('#active-list');
-  list.replaceChildren();
   for (const build of active) {
-    const detail = build.currentLevel === null ? `×${build.count} · ${activeTimerText(build)}` : `Lv ${build.currentLevel} → ${build.pendingLevel} · ×${build.count} · ${activeTimerText(build)}`;
+    const detail = activeBuildDetail(build, activeTimerText(build));
     list.append(inventoryRow(build.name, detail, build.category, build.key, build.currentLevel === 0 ? build.pendingLevel : build.currentLevel));
   }
 }
@@ -203,6 +319,7 @@ function renderActiveBuilds() {
 function clearResults() {
   $('#recommendation-summary').hidden = true;
   $('#builder-plans').hidden = true;
+  disposePrivateArtFramesWithin(availableList, planList, $('#builder-results'), $('#schedule-sequence'));
   availableList.replaceChildren(empty('Recommendations appear after a valid export and measured weight.'));
   planList.replaceChildren(empty('No plan yet.'));
   $('#recommendation-state').textContent = imported ? 'Add weight' : 'Waiting';
@@ -316,6 +433,7 @@ function groupedSchedule(steps) {
 /** Render best-found steps for the selected builder count. */
 function renderScheduleSequence(entry) {
   const list = $('#schedule-sequence');
+  disposePrivateArtFramesWithin(list);
   list.replaceChildren();
   if (!entry || entry.result.status !== 'best-found' || !entry.result.steps.length) {
     list.append(empty('No scheduled action sequence is available for this builder count.'));
@@ -398,6 +516,7 @@ function renderRecommendations() {
         if (reachingStep >= 0) plan = plan.slice(0, reachingStep + 1);
       }
     }
+    disposePrivateArtFramesWithin(planList, availableList);
     planList.replaceChildren();
     if (!plan.length) planList.append(empty(goal !== null && measured >= goal ? 'Current measured weight already meets the goal.' : 'No sourced legal actions are available to plan.'));
     else for (const item of plan) planList.append(planStepRow(item, measured));
@@ -435,6 +554,7 @@ function renderRecommendations() {
     $('#recommendation-summary').hidden = true;
     $('#builder-plans').hidden = true;
     $('#recommendation-state').textContent = error.message;
+    disposePrivateArtFramesWithin(availableList, planList, $('#builder-results'), $('#schedule-sequence'));
     availableList.replaceChildren(empty(error.message));
     planList.replaceChildren(empty('Enter valid weight values to calculate projections.'));
   }

@@ -94,6 +94,9 @@ jobs:
             --image "$RUNTIME_ARTIFACT_IMAGE" \
             --platform "$RUNTIME_ARTIFACT_PLATFORM" \
             --expected-sha "$GITHUB_SHA"
+          if jq -e '.changedFiles | any(startswith("ops/weights/"))' <<<"$classification" >/dev/null; then
+            bash ops/weights/check-caddy.sh
+          fi
           jq -e --arg expected_class "$RUNTIME_ARTIFACT_ARTIFACT_CLASS" '.artifact.nonProductionEvidence == true and .artifact.artifactClass == $expected_class and .identity.deployableRelease == false and .build.baseImageDigest' \
             "$RUNNER_TEMP/runtime-artifact"/*.manifest.json
           manifest="$RUNNER_TEMP/runtime-artifact/$(basename "$(find "$RUNNER_TEMP/runtime-artifact" -maxdepth 1 -name '*.manifest.json' -print -quit)")"
