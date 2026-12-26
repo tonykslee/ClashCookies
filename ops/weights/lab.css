@@ -181,7 +181,7 @@ progress::-moz-progress-bar{background:var(--ink)}
   body:not(.is-empty) .sky-wrap{--gh:var(--below,60%)}
   body:not(.is-empty) .lineup-band{background:none}
   body:not(.is-empty) .lineup li.sun-behind::before{--d:15.5rem;bottom:auto;top:calc(var(--top,11rem) - 3px - var(--d)*.7)}
-  body:not(.is-empty) .lineup li.sun-behind{grid-template-rows:minmax(12rem,auto) auto}
+  body:not(.is-empty) .lineup li.sun-behind{grid-template-rows:minmax(12.4rem,auto) auto}
   .is-empty .lineup li.sun-behind{grid-template-rows:minmax(11rem,1fr) var(--ground-h)}
   .is-empty .lineup li.sun-behind::before{--d:15rem}
 }
