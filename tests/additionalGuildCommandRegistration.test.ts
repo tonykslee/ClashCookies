@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { GuildClanCommand } from "../src/commands/GuildClan";
+import { TrackedClan } from "../src/commands/TrackedClan";
+import { resolveSlashCommand } from "../src/listeners/interactionCreate";
+import { getPermissionTargetsForGuild } from "../src/services/CommandPermissionService";
 import {
   additionalCommandGuildIds,
   additionalSafeComponentCommand,
@@ -231,6 +235,37 @@ describe("additional guild slash commands", () => {
       });
       expect(publicGuild.registered.find(({ name }) => name === "permission")?.delete).toHaveBeenCalledOnce();
       expect(pilot.registered.find(({ name }) => name === "permission")?.delete).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("/clan outside the primary server", () => {
+    const fwaClan = { name: "clan", description: "FWA", options: [{ name: "configure" }, { name: "cwl-tags" }] };
+
+    it("registers only the server clan list in pilot guilds, never the FWA options", async () => {
+      const primary = guild(primaryId), pilot = guild(testId), publicGuild = guild(otherId, ["clan"]);
+      await registerAdditionalGuildCommands({
+        client: clientFor(primary, pilot, publicGuild).client as never, rawGuildIds: testId, primaryId,
+        publicRolloutEnabled: true, commands: [...commands, fwaClan], config, logger: {},
+      });
+      const registered = pilot.commands.create.mock.calls.map(([command]) => command).find(({ name }) => name === "clan") as any;
+      expect(registered.options.map((option: { name: string }) => option.name)).toEqual(["add", "remove", "list"]);
+      expect(publicGuild.commands.create.mock.calls.map(([command]) => command.name)).not.toContain("clan");
+      // A leftover copy is removed from a server that is not a pilot.
+      expect(publicGuild.registered.find(({ name }) => name === "clan")?.delete).toHaveBeenCalled();
+    });
+
+    it("offers no role targets for the FWA command of the same name", () => {
+      vi.stubEnv("GUILD_ID", primaryId);
+      expect(getPermissionTargetsForGuild(testId).filter((target) => target.startsWith("clan"))).toEqual([]);
+      expect(getPermissionTargetsForGuild(primaryId)).toContain("clan:configure");
+      vi.unstubAllEnvs();
+    });
+
+    it("routes /clan to the server clan list everywhere but the primary server", () => {
+      vi.stubEnv("GUILD_ID", primaryId);
+      expect(resolveSlashCommand("clan", testId)).toBe(GuildClanCommand);
+      expect(resolveSlashCommand("clan", primaryId)).toBe(TrackedClan);
+      vi.unstubAllEnvs();
     });
   });
 });

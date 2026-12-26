@@ -305,7 +305,9 @@ export function getPermissionTargetsForGuild(
   return COMMAND_PERMISSION_TARGETS.filter(
     (target) =>
       !isPrefixPermissionTarget(target) &&
-      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]),
+      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]) &&
+      // Outside `GUILD_ID`, `/clan` is Administrator-only and has no role policy; these targets name the FWA command.
+      target.split(":")[0] !== "clan",
   );
 }
 
