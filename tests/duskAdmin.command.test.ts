@@ -1,8 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { DuskAdmin, hasDuskAdministratorPermission, isDuskMutationRuntimeAllowed } from "../src/commands/DuskAdmin";
+import { buildHistoryControls, DuskAdmin, hasDuskAdministratorPermission, isDuskMutationRuntimeAllowed } from "../src/commands/DuskAdmin";
 import { Commands } from "../src/Commands";
 import { DuskLedgerAmbiguousOutcomeError, duskLedgerService } from "../src/services/DuskLedgerService";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
+import { DUSKIT_EMOJI_ID, DUSKIT_EMOJI_NAME, DUSKIT_EMOJI_MARKUP } from "../src/helper/duskitsDisplay";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -236,6 +237,20 @@ describe("/dusk-admin audit", () => {
       "reconcile",
       "consume-win",
     ]);
+  });
+
+  it("serializes administrator history option emoji separately from its readable label", () => {
+    const page = { entries: [makeEntry()], hasMore: false, nextCursor: null } as any;
+    const controls = buildHistoryControls("dusk-admin:test", 1, page, DUSKIT_EMOJI_MARKUP);
+    const option = controls[1]!.toJSON().components[0]!.options![0]!;
+
+    expect(option.label).toBe("EARNING +10");
+    expect(option.emoji).toEqual({ id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME });
+    expect(JSON.stringify(option)).not.toContain(DUSKIT_EMOJI_MARKUP);
+
+    const fallback = buildHistoryControls("dusk-admin:test", 1, page, null)[1]!.toJSON().components[0]!.options![0]!;
+    expect(fallback.label).toBe("EARNING +10 Duskits");
+    expect(fallback.emoji).toBeUndefined();
   });
 
   it("fails closed for a clan leader or missing permission evidence", async () => {

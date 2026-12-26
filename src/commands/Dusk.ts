@@ -48,6 +48,7 @@ import { readTransferHold } from "../services/TransferHold";
 import { isTransferAcceptEnabledEffective } from "../services/TransferSwapState";
 import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeControl";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
+import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import {
   DuskGuildEconomyStaleRevisionError,
@@ -62,6 +63,42 @@ const HISTORY_TIMEOUT_MS = 10 * 60 * 1000;
 
 function formatAmount(amount: number): string {
   return amount > 0 ? `+${amount}` : String(amount);
+}
+
+/** Purpose: explain a closed setup survey with aggregate reasons and no player identities. */
+function transferSurveyDiagnosticsText(survey: Awaited<ReturnType<typeof transferHubService.surveyQualifyingPairs>>): string {
+  const reasonLabels: Record<string, string> = {
+    ownership_unverified: "token ownership unverified",
+    not_in_scope_clan: "not in a selected clan",
+    leadership_account: "leadership or rep account",
+    filler: "registered filler",
+    home_transfer_pending: "Home transfer pending",
+    recently_moved: "not resident for two boundaries",
+    residence_unproven: "two recent unambiguous residence boundaries unavailable",
+    unknown_weight: "account weight unknown",
+    clan_not_ready: "clan not confirmed/full/weighted",
+    swap_in_progress: "swap already in progress",
+    recently_rewarded: "30-day reward cooldown",
+    clan_paused: "clan paused",
+    account_locked: "account locked",
+    composition_unscorable: "composition could not be scored",
+    composition_regressed: "score or similar-roster count would fall",
+    no_similar_roster_gain: "no similar-roster count would rise",
+  };
+  const reasons = Object.entries(survey.excluded)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([reason, count]) => `${reasonLabels[reason] ?? reason.replaceAll("_", " ")} ${count}`);
+  const pairReasons = Object.entries(survey.diagnostics.pairRejections)
+    .filter(([, count]) => count > 0)
+    .map(([reason, count]) => `${reasonLabels[reason] ?? reason.replaceAll("_", " ")} ${count}`);
+  const pairShape = survey.diagnostics.candidatePairCount > 0
+    ? `${survey.diagnostics.candidatePairCount} cross-member, cross-clan pair(s) scored; ${survey.diagnostics.qualifyingPairCount} qualify${pairReasons.length ? ` (${pairReasons.join(", ")})` : ""}.`
+    : `No cross-member, cross-clan pair to score (${survey.diagnostics.sameMemberPairCount} same-member and ${survey.diagnostics.sameClanPairCount} same-clan combinations).`;
+  const freshness = survey.sourceSyncedAt ? ` Latest roster capture: <t:${Math.floor(survey.sourceSyncedAt.getTime() / 1000)}:R>.` : " Latest roster capture: unavailable.";
+  const reference = survey.referenceLastSuccessAt
+    ? ` Approved reference last succeeded <t:${Math.floor(Date.parse(survey.referenceLastSuccessAt) / 1000)}:R>.`
+    : " Approved reference timestamp: unavailable.";
+  return `Setup survey: ${survey.diagnostics.eligibleAccountCount}/${survey.diagnostics.linkedAccountCount} linked accounts pass eligibility across ${survey.diagnostics.selectedClanCount} selected clans; evidence covers ${survey.diagnostics.observedClanCount}. Clan readiness: ${survey.diagnostics.clanReadiness.confirmed} confirmed, ${survey.diagnostics.clanReadiness.completeRoster} full rosters, ${survey.diagnostics.clanReadiness.fullyWeighted} fully weighted (full means 50 members). ${pairShape}${reasons.length ? ` Account exclusions can overlap: ${reasons.join(", ")}.` : ""} This setup survey treats linked accounts as hypothetical volunteers; saved opt-ins do not gate it. Residence proof needs two unambiguous sync boundaries in the last seven days.${freshness}${reference}`;
 }
 
 function transactionLabel(transactionType: DuskLedgerTransactionType): string {
@@ -83,18 +120,18 @@ function truncate(value: string, maxLength: number): string {
   return value.length <= maxLength ? value : `${value.slice(0, maxLength - 1)}…`;
 }
 
-function formatEntry(entry: DuskLedgerEntry): string {
+function formatEntry(entry: DuskLedgerEntry, currencyEmoji: string | null): string {
   const timestamp = Math.floor(entry.createdAt.getTime() / 1000);
   const reason = truncate(entry.reason.replaceAll(/\s+/g, " ").trim(), 90);
-  return `<t:${timestamp}:d> · **${transactionLabel(entry.transactionType)} ${formatAmount(entry.amount)}** · ${reason}`;
+  return `<t:${timestamp}:d> · **${transactionLabel(entry.transactionType)} ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}** · ${reason}`;
 }
 
-function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>): string {
+function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>, currencyEmoji: string | null): string {
   if (!progress.quest) return "Verify an account with `/link verify` to take part.";
   const { quest, completed, reward } = progress;
   // Raid results are only known once the weekend closes, so there is no running count to show.
   const status = quest.source === "raid" ? "checked after the raid weekend" : `**${completed}/${quest.target}**`;
-  return `${quest.title} — ${status} · +${reward} Duskits`;
+  return `${quest.title} — ${status} · ${formatDuskits(`+${reward}`, currencyEmoji)}`;
 }
 
 function buildWalletEmbed(input: {
@@ -102,27 +139,28 @@ function buildWalletEmbed(input: {
   lifetimeEarned: number;
   recentEntries: DuskLedgerEntry[];
   quest: Awaited<ReturnType<typeof getDuskQuestProgress>>;
+  currencyEmoji: string | null;
 }): EmbedBuilder {
   const recentTransactions = input.recentEntries.length
-    ? input.recentEntries.map(formatEntry).join("\n")
+    ? input.recentEntries.map((entry) => formatEntry(entry, input.currencyEmoji)).join("\n")
     : "No transactions yet.";
   const embed = new EmbedBuilder()
     .setTitle("Duskits Wallet")
     .setDescription("Duskits — alliance reward currency.")
     .addFields(
-      { name: "Available balance", value: `${input.balance.available} Duskits`, inline: true },
+      { name: "Available balance", value: formatDuskits(input.balance.available, input.currencyEmoji), inline: true },
       ...(input.balance.reserved > 0
-        ? [{ name: "Held for a purchase", value: `${input.balance.reserved} Duskits`, inline: true }]
+        ? [{ name: "Held for a purchase", value: formatDuskits(input.balance.reserved, input.currencyEmoji), inline: true }]
         : []),
-      { name: "Lifetime earned", value: `${input.lifetimeEarned} Duskits`, inline: true },
+      { name: "Lifetime earned", value: formatDuskits(input.lifetimeEarned, input.currencyEmoji), inline: true },
       { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
     );
-  if (input.quest) embed.addFields({ name: "Weekly quest", value: questText(input.quest) });
+  if (input.quest) embed.addFields({ name: "Weekly quest", value: questText(input.quest, input.currencyEmoji) });
   return embed;
 }
 
 /** Purpose: the whole wallet view read together, so a refresh never mixes new balances with old totals. */
-async function loadWalletEmbed(guildId: string, discordUserId: string): Promise<EmbedBuilder> {
+async function loadWalletEmbed(guildId: string, discordUserId: string, currencyEmoji: string | null): Promise<EmbedBuilder> {
   const [balance, lifetimeEarned, recentEntries, quest] = await Promise.all([
     duskLedgerService.getBalanceSummary(guildId, discordUserId),
     duskLedgerService.getLifetimeEarned(guildId, discordUserId),
@@ -130,7 +168,7 @@ async function loadWalletEmbed(guildId: string, discordUserId: string): Promise<
     // The quest line is extra; its failure must not hide the wallet.
     getDuskQuestProgress({ guildId, discordUserId }).catch(() => null),
   ]);
-  return buildWalletEmbed({ balance, lifetimeEarned, recentEntries, quest });
+  return buildWalletEmbed({ balance, lifetimeEarned, recentEntries, quest, currencyEmoji });
 }
 
 function safeReason(reason: string): string {
@@ -165,7 +203,7 @@ function purchaseText(state: MarketPurchaseState): string {
   }
 }
 
-function buildMarketEmbed(preview: DuskMarketPreview, state: MarketPurchaseState): EmbedBuilder {
+function buildMarketEmbed(preview: DuskMarketPreview, state: MarketPurchaseState, currencyEmoji: string | null): EmbedBuilder {
   const { item } = preview;
   const embed = new EmbedBuilder()
     .setTitle("Dusk Market — preview")
@@ -174,10 +212,10 @@ function buildMarketEmbed(preview: DuskMarketPreview, state: MarketPurchaseState
       {
         name: item.name,
         value:
-          `**${item.priceDuskits} Duskits** · a dedicated +1 giveaway role. ` +
+          `**${formatDuskits(item.priceDuskits, currencyEmoji)}** · a dedicated +1 giveaway role. ` +
           "One at a time per member; it stacks with your other +1 roles.",
       },
-      { name: "Your available balance", value: `${preview.balance.available} Duskits`, inline: true },
+      { name: "Your available balance", value: formatDuskits(preview.balance.available, currencyEmoji), inline: true },
       { name: "Eligibility", value: truncate(marketEligibilityText(preview), 1024), inline: true },
       { name: "Purchasing", value: purchaseText(state) },
     );
@@ -217,7 +255,7 @@ async function buildWalletRow(customIdPrefix: string, guildId: string): Promise<
   return row;
 }
 
-function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, priceDuskits: number = DUSK_MARKET_ITEM.priceDuskits): ActionRowBuilder<ButtonBuilder> {
+export function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, priceDuskits: number, currencyEmoji: string | null): ActionRowBuilder<ButtonBuilder> {
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId(`${customIdPrefix}:wallet`)
@@ -225,19 +263,19 @@ function buildMarketRow(customIdPrefix: string, state: MarketPurchaseState, pric
       .setStyle(ButtonStyle.Primary),
   );
   const purchase = state === "buy"
-    ? { action: "buy", label: `Buy for ${priceDuskits} Duskits` }
+    ? { action: "buy", label: `Buy for ${currencyEmoji ? priceDuskits : `${priceDuskits} Duskits`}` }
     : state === "confirm"
       ? { action: "confirm", label: "Confirm purchase" }
       : state === "pending"
         ? { action: "confirm", label: "Check delivery" }
         : undefined;
   if (purchase) {
-    row.addComponents(
-      new ButtonBuilder()
-        .setCustomId(`${customIdPrefix}:${purchase.action}`)
-        .setLabel(purchase.label)
-        .setStyle(ButtonStyle.Success),
-    );
+    const purchaseButton = new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:${purchase.action}`)
+      .setLabel(purchase.label)
+      .setStyle(ButtonStyle.Success);
+    if (currencyEmoji) purchaseButton.setEmoji(DUSKIT_EMOJI_COMPONENT);
+    row.addComponents(purchaseButton);
   }
   return row;
 }
@@ -325,6 +363,7 @@ async function handleTransferComponent(
     }
   }
   const swapsOpen = await isTransferAcceptEnabledEffective(guildId);
+  const currencyEmoji = getDuskitsEmoji(component.guild);
   const view =
     action === "xfer-offers"
       ? buildTransferOffersView(prefix, await transferHubService.getPreview(guildId, discordUserId), swapsOpen)
@@ -339,6 +378,7 @@ async function handleTransferComponent(
               }
             : undefined,
           notice,
+          currencyEmoji,
         );
   await component.editReply({ ...view, allowedMentions: { parse: [] } });
 }
@@ -383,12 +423,12 @@ function purchaseResultText(result: DuskPurchaseResult): string {
   }
 }
 
-function buildHistoryEmbed(page: DuskLedgerEntryPage, pageNumber: number): EmbedBuilder {
+function buildHistoryEmbed(page: DuskLedgerEntryPage, pageNumber: number, currencyEmoji: string | null): EmbedBuilder {
   return new EmbedBuilder()
     .setTitle("Duskits history")
     .setDescription(
       page.entries.length
-        ? page.entries.map(formatEntry).join("\n")
+        ? page.entries.map((entry) => formatEntry(entry, currencyEmoji)).join("\n")
         : "No transactions yet.",
     )
     .setFooter({ text: `Page ${pageNumber}` });
@@ -433,6 +473,7 @@ function buildDuskSetupView(input: {
   earningRuntimeReady: boolean;
   marketRuntimeReady: boolean;
   marketRoleStatus: string;
+  currencyEmoji: string | null;
 }): { embeds: EmbedBuilder[]; components: ActionRowBuilder<any>[] } {
   const { config } = input.state;
   const componentId = (action: string) => `${input.customId}:rev:${config.revision}:${action}`;
@@ -443,7 +484,7 @@ function buildDuskSetupView(input: {
       { name: "Earning", value: `${config.earning.enabled ? input.earningRuntimeReady ? "On" : "On · runtime blocked" : "Off"}${config.earning.effectiveStartsAt ? ` · from <t:${Math.floor(Date.parse(config.earning.effectiveStartsAt) / 1000)}:f>` : ""}`, inline: true },
       { name: "Proactive +8", value: `${config.proactiveSwap.enabled ? input.earningRuntimeReady ? "On" : "On · runtime blocked" : "Off"}${config.proactiveSwap.effectiveStartsAt ? ` · from <t:${Math.floor(Date.parse(config.proactiveSwap.effectiveStartsAt) / 1000)}:f>` : ""}`, inline: true },
       { name: "Transfer Hub", value: `${config.transfer.mode} · selected: ${config.transfer.clanTags.join(", ") || "none"} · paid ${config.transfer.paidEnabled ? `on from <t:${Math.floor(Date.parse(config.transfer.paidEffectiveStartsAt!) / 1000)}:f>` : "off"}\nOperator holds: offers ${input.transferHold.offers ? "held" : "clear"}, acceptance ${input.transferHold.acceptance ? "held" : "clear"}, payout ${input.transferHold.payout ? "held" : "clear"}`, inline: false },
-      { name: "Market · personal +1", value: `${config.market.mode} · item ${config.market.personalPlusOne.enabled ? "enabled" : "disabled"} · ${config.market.personalPlusOne.priceDuskits} Duskits · role ${config.market.personalPlusOne.roleId ? `<@&${config.market.personalPlusOne.roleId}>` : "not set"}\nPlatform purchase gate: ${input.marketHold}`, inline: false },
+      { name: "Market · personal +1", value: `${config.market.mode} · item ${config.market.personalPlusOne.enabled ? "enabled" : "disabled"} · ${formatDuskits(config.market.personalPlusOne.priceDuskits, input.currencyEmoji)} · role ${config.market.personalPlusOne.roleId ? `<@&${config.market.personalPlusOne.roleId}>` : "not set"}\nPlatform purchase gate: ${input.marketHold}`, inline: false },
       { name: "Market prerequisites", value: `Runtime: ${input.marketRuntimeReady ? "active production" : "blocked outside active production"} · award role: ${input.marketRoleStatus}. Opening the item confirms giveaway counting and delivery are ready; Dusk still checks eligibility and verifies the role before settling funds.` },
     );
 
@@ -528,6 +569,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
       earningRuntimeReady,
       marketRuntimeReady: isDuskMarketActiveRuntime(),
       marketRoleStatus: roleProblem ?? "ready",
+      currencyEmoji: getDuskitsEmoji(guild),
     });
     await interaction.editReply({ ...view, allowedMentions: { parse: [] } });
   };
@@ -621,7 +663,10 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
         } else {
           const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
           if (survey.status !== "ok" || survey.pairs.length === 0) {
-            await component.followUp({ content: survey.status === "reference_unavailable" ? "The approved composition reference is unavailable; Transfer Hub remains closed." : "No qualifying pair is ready in the selected clans; Transfer Hub remains closed.", ephemeral: true });
+            const message = survey.status === "reference_unavailable"
+              ? "The approved composition reference is unavailable; Transfer Hub remains closed."
+              : `No qualifying pair is ready in the selected clans; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`;
+            await component.followUp({ content: message, ephemeral: true });
             return;
           }
           const holds = await readTransferHold();
@@ -645,7 +690,12 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
         const holds = await readTransferHold();
         if (survey.status !== "ok" || survey.pairs.length === 0 || holds.offers || holds.acceptance) {
           pendingTransferConfirmation = null;
-          await component.followUp({ content: survey.status !== "ok" ? "The approved composition reference is unavailable; Transfer Hub remains closed." : survey.pairs.length === 0 ? "No qualifying pair is ready now; Transfer Hub remains closed." : "A platform transfer hold is active. Transfer Hub remains closed.", ephemeral: true });
+          const message = survey.status !== "ok"
+            ? "The approved composition reference is unavailable; Transfer Hub remains closed."
+            : survey.pairs.length === 0
+              ? `No qualifying pair is ready now; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`
+              : "A platform transfer hold is active. Transfer Hub remains closed.";
+          await component.followUp({ content: message, ephemeral: true });
           return;
         }
         await save({ transfer: { mode: "on" } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
@@ -714,7 +764,8 @@ export const Dusk: Command = {
     await interaction.deferReply({ ephemeral: true });
 
     try {
-      const walletEmbed = await loadWalletEmbed(guildId, discordUserId);
+      const currencyEmoji = getDuskitsEmoji(interaction.guild);
+      const walletEmbed = await loadWalletEmbed(guildId, discordUserId, currencyEmoji);
       const customIdPrefix = `dusk:${interaction.id}`;
 
       await interaction.editReply({
@@ -762,7 +813,7 @@ export const Dusk: Command = {
             );
             historyPages.splice(0, historyPages.length, buildHistoryState(page, null));
             await button.update({
-              embeds: [buildHistoryEmbed(page, 1)],
+              embeds: [buildHistoryEmbed(page, 1, getDuskitsEmoji(button.guild))],
               components: [buildHistoryRow(customIdPrefix, 1, page)],
               allowedMentions: { parse: [] },
             });
@@ -780,8 +831,8 @@ export const Dusk: Command = {
             purchaseRequestId = randomUUID();
             purchaseConfigRevision = preview.configRevision;
             await button.update({
-              embeds: [buildMarketEmbed(preview, state)],
-              components: [buildMarketRow(customIdPrefix, state, preview.item.priceDuskits)],
+              embeds: [buildMarketEmbed(preview, state, getDuskitsEmoji(button.guild))],
+              components: [buildMarketRow(customIdPrefix, state, preview.item.priceDuskits, getDuskitsEmoji(button.guild))],
               allowedMentions: { parse: [] },
             });
             return;
@@ -801,8 +852,8 @@ export const Dusk: Command = {
               const preview = await duskMarketService.getPreview({ guildId, discordUserId });
               purchaseConfigRevision = preview.configRevision;
               await button.update({
-                embeds: [buildMarketEmbed(preview, "confirm")],
-                components: [buildMarketRow(customIdPrefix, "confirm", preview.item.priceDuskits)],
+                embeds: [buildMarketEmbed(preview, "confirm", getDuskitsEmoji(button.guild))],
+                components: [buildMarketRow(customIdPrefix, "confirm", preview.item.priceDuskits, getDuskitsEmoji(button.guild))],
                 allowedMentions: { parse: [] },
               });
               return;
@@ -824,7 +875,7 @@ export const Dusk: Command = {
             await button.editReply({
               content,
               embeds: [],
-              components: [buildMarketRow(customIdPrefix, "none", DUSK_MARKET_ITEM.priceDuskits)],
+              components: [buildMarketRow(customIdPrefix, "none", DUSK_MARKET_ITEM.priceDuskits, getDuskitsEmoji(button.guild))],
               allowedMentions: { parse: [] },
             });
             return;
@@ -835,7 +886,7 @@ export const Dusk: Command = {
             await button.deferUpdate();
             await button.editReply({
               content: "",
-              embeds: [await loadWalletEmbed(guildId, discordUserId)],
+              embeds: [await loadWalletEmbed(guildId, discordUserId, getDuskitsEmoji(button.guild))],
               components: [
                 await buildWalletRow(customIdPrefix, guildId),
               ],
@@ -864,7 +915,7 @@ export const Dusk: Command = {
 
           const current = historyPages.at(-1)!;
           await button.update({
-            embeds: [buildHistoryEmbed(current.page, historyPages.length)],
+            embeds: [buildHistoryEmbed(current.page, historyPages.length, getDuskitsEmoji(button.guild))],
             components: [buildHistoryRow(customIdPrefix, historyPages.length, current.page)],
             allowedMentions: { parse: [] },
           });

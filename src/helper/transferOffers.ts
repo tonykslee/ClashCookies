@@ -42,6 +42,17 @@ export type TransferOffer = Readonly<{
   gain: number;
 }>;
 
+export type TransferEvaluationRejectionReason =
+  | "clan_not_ready"
+  | "composition_unscorable"
+  | "composition_regressed"
+  | "no_similar_roster_gain";
+
+export type TransferEvaluationResult = Readonly<{
+  offer: TransferOffer | null;
+  rejectionReason: TransferEvaluationRejectionReason | null;
+}>;
+
 const SCORE_EPSILON = 1e-9;
 const PAIRS_PER_TICK = 200;
 
@@ -53,6 +64,15 @@ export function createTransferEvaluator(
   clans: readonly TransferClan[],
   population: CompoReferencePopulation,
 ): (moves: readonly TransferMove[]) => TransferOffer | null {
+  const evaluate = createTransferEvaluatorWithRejection(clans, population);
+  return (moves) => evaluate(moves).offer;
+}
+
+/** Purpose: retain the shared composition decision and expose its non-personal rejection category to setup diagnostics. */
+export function createTransferEvaluatorWithRejection(
+  clans: readonly TransferClan[],
+  population: CompoReferencePopulation,
+): (moves: readonly TransferMove[]) => TransferEvaluationResult {
   const byTag = new Map(clans.map((clan) => [clan.clanTag, clan]));
   const scorers = new Map<string, ReturnType<CompoRosterScorer["forRoster"]>>();
   const scorerFor = (clan: TransferClan) => {
@@ -71,19 +91,23 @@ export function createTransferEvaluator(
     let improves = false;
     for (const clanTag of affected) {
       const clan = byTag.get(clanTag);
-      if (!clan?.confirmed) return null;
+      if (!clan?.confirmed) return { offer: null, rejectionReason: "clan_not_ready" };
       const add: CompoScoringMember[] = [];
       for (const move of moves) {
         if (move.toClanTag !== clanTag) continue;
         const member = byTag.get(move.fromClanTag)?.members.find((entry) => entry.playerTag === move.playerTag);
-        if (!member) return null;
+        if (!member) return { offer: null, rejectionReason: "composition_unscorable" };
         add.push(member);
       }
       const removePlayerTags = moves.filter((move) => move.fromClanTag === clanTag).map((move) => move.playerTag);
       const simulation = scorerFor(clan).simulate({ removePlayerTags, add });
       const { before, after } = simulation;
-      if (before.status !== "SCORED" || after.status !== "SCORED") return null;
-      if (after.similarCount < before.similarCount || after.score < before.score - SCORE_EPSILON) return null;
+      if (before.status !== "SCORED" || after.status !== "SCORED") {
+        return { offer: null, rejectionReason: "composition_unscorable" };
+      }
+      if (after.similarCount < before.similarCount || after.score < before.score - SCORE_EPSILON) {
+        return { offer: null, rejectionReason: "composition_regressed" };
+      }
       improves ||= after.similarCount > before.similarCount;
       gain += simulation.proportionalGain ?? 0;
       effects.push({
@@ -94,7 +118,9 @@ export function createTransferEvaluator(
         referenceCount: after.referenceCount,
       });
     }
-    return improves ? { moves, effects, gain } : null;
+    return improves
+      ? { offer: { moves, effects, gain }, rejectionReason: null }
+      : { offer: null, rejectionReason: "no_similar_roster_gain" };
   };
 }
 

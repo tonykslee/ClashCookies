@@ -8,7 +8,14 @@ import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import { isStaffPlacementCandidateRole } from "../helper/compoPlaceShortlist";
-import { findReciprocalOffers, type TransferAccount, type TransferClan, type TransferOffer } from "../helper/transferOffers";
+import {
+  createTransferEvaluatorWithRejection,
+  findReciprocalOffers,
+  type TransferAccount,
+  type TransferClan,
+  type TransferEvaluationRejectionReason,
+  type TransferOffer,
+} from "../helper/transferOffers";
 import { prisma } from "../prisma";
 import { clanHomeMembershipService } from "./ClanHomeMembershipService";
 import { loadCompoActualStateContext, type CompoActualStateContext } from "./CompoActualStateService";
@@ -118,6 +125,19 @@ export type TransferPairSurvey = {
   referenceLastSuccessAt: string | null;
   /** How many linked accounts each rule excludes; one account can count under several. */
   excluded: Record<string, number>;
+  /** Aggregate setup diagnostics only; no player tags or member identities are included. */
+  diagnostics: {
+    selectedClanCount: number;
+    observedClanCount: number;
+    linkedAccountCount: number;
+    eligibleAccountCount: number;
+    candidatePairCount: number;
+    qualifyingPairCount: number;
+    sameMemberPairCount: number;
+    sameClanPairCount: number;
+    clanReadiness: { confirmed: number; completeRoster: number; fullyWeighted: number };
+    pairRejections: Record<TransferEvaluationRejectionReason, number>;
+  };
   /** Up to five qualifying swaps; server membership is checked only when a swap is proposed. */
   pairs: TransferOffer[];
 };
@@ -159,7 +179,7 @@ export class TransferHubService {
     );
     if ((await readTransferHold()).offers) return { ...panel, status: "paused", offers: [], names };
     const eligible: TransferAccount[] = [...evidence.accounts.values()]
-      .filter((account) => account.optedIn && account.blockers.length === 0 && account.clanTag)
+      .filter((account) => account.optedIn && account.residenceProven && account.blockers.length === 0 && account.clanTag)
       .map((account) => ({
         playerTag: account.playerTag,
         discordUserId: account.discordUserId,
@@ -203,6 +223,28 @@ export class TransferHubService {
         destinationClanTags: [],
       });
     }
+    const clanReadiness = {
+      confirmed: evidence.clans.filter((clan) => clan.confirmed).length,
+      completeRoster: evidence.clans.filter((clan) => clan.members.length === COMPO_ROSTER_SIZE).length,
+      fullyWeighted: evidence.clans.filter((clan) => clan.members.length === COMPO_ROSTER_SIZE && clan.members.every((member) => member.weight !== null)).length,
+    };
+    const diagnostics: TransferPairSurvey["diagnostics"] = {
+      selectedClanCount: scope.length,
+      observedClanCount: evidence.clans.length,
+      linkedAccountCount: evidence.accounts.size,
+      eligibleAccountCount: eligible.length,
+      candidatePairCount: 0,
+      qualifyingPairCount: 0,
+      sameMemberPairCount: 0,
+      sameClanPairCount: 0,
+      clanReadiness,
+      pairRejections: {
+        clan_not_ready: 0,
+        composition_unscorable: 0,
+        composition_regressed: 0,
+        no_similar_roster_gain: 0,
+      },
+    };
     const survey: TransferPairSurvey = {
       status: "ok",
       clans: this.toPanel("", evidence).clans,
@@ -210,23 +252,52 @@ export class TransferHubService {
       sourceSyncedAt: evidence.context.latestSourceSyncedAt,
       referenceLastSuccessAt: evidence.context.referenceAvailability?.lastSuccessAtIso ?? null,
       excluded,
+      diagnostics,
       pairs: [],
     };
     const reference = await this.references.load();
     if (reference.status !== "ELIGIBLE") return { ...survey, status: "reference_unavailable" };
     const pairs = new Map<string, TransferOffer>();
-    for (const discordUserId of new Set(eligible.map((account) => account.discordUserId))) {
-      const offers = await findReciprocalOffers({
-        requesterDiscordUserId: discordUserId,
-        accounts: eligible,
-        clans: evidence.clans,
-        population: reference.population,
-        limit: OFFER_LIMIT,
-      });
-      for (const offer of offers) pairs.set(offer.moves.map((move) => move.playerTag).sort().join("|"), offer);
-      if (pairs.size >= OFFER_LIMIT) break;
+    const evaluate = createTransferEvaluatorWithRejection(evidence.clans, reference.population);
+    let reachedOfferLimit = false;
+    for (let leftIndex = 0; leftIndex < eligible.length; leftIndex += 1) {
+      if (reachedOfferLimit) break;
+      const left = eligible[leftIndex]!;
+      for (let rightIndex = leftIndex + 1; rightIndex < eligible.length; rightIndex += 1) {
+        const right = eligible[rightIndex]!;
+        if (left.discordUserId === right.discordUserId) {
+          diagnostics.sameMemberPairCount += 1;
+          continue;
+        }
+        if (left.clanTag === right.clanTag) {
+          diagnostics.sameClanPairCount += 1;
+          continue;
+        }
+        diagnostics.candidatePairCount += 1;
+        if (diagnostics.candidatePairCount % 200 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        const result = evaluate([
+          { playerTag: left.playerTag, fromClanTag: left.clanTag, toClanTag: right.clanTag },
+          { playerTag: right.playerTag, fromClanTag: right.clanTag, toClanTag: left.clanTag },
+        ]);
+        if (result.rejectionReason) {
+          diagnostics.pairRejections[result.rejectionReason] += 1;
+          continue;
+        }
+        const offer = result.offer!;
+        pairs.set(offer.moves.map((move) => move.playerTag).sort().join("|"), offer);
+        if (pairs.size >= OFFER_LIMIT) {
+          reachedOfferLimit = true;
+          break;
+        }
+      }
     }
-    return { ...survey, pairs: [...pairs.values()].slice(0, OFFER_LIMIT) };
+    const sortedPairs = [...pairs.values()].sort((left, right) => {
+      const gainOrder = right.gain - left.gain;
+      if (gainOrder) return gainOrder;
+      return left.moves.map((move) => move.playerTag).sort().join("|").localeCompare(right.moves.map((move) => move.playerTag).sort().join("|"));
+    });
+    diagnostics.qualifyingPairCount = sortedPairs.length;
+    return { ...survey, pairs: sortedPairs.slice(0, OFFER_LIMIT) };
   }
 
   /**

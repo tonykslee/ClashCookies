@@ -13,6 +13,7 @@ import type {
   TransferPanel,
   TransferPreview,
 } from "../services/TransferHubService";
+import { formatDuskits } from "../helper/duskitsDisplay";
 
 /** A proposal or accepted swap of the viewing member. */
 export type TransferSwapView = Readonly<{
@@ -60,9 +61,10 @@ const CLOSED_REASON_TEXT: Record<string, string> = {
   home_changed: "a Home was changed first",
 };
 
-const SWAP_TERMS =
-  "A swap is a permanent Home move for both members. Both move within the next two syncs; each then gets 20 Duskits " +
-  "where rewards are on, and 10 more after staying 14 days.";
+/** Purpose: show the approved transfer reward amounts using the available guild currency marker. */
+function swapTerms(): string {
+  return `A swap is a permanent Home move for both members. Both move within the next two syncs; each then gets 20 Duskits where rewards are on, and 10 Duskits more after staying 14 days.`;
+}
 
 const NO_COMMITMENT = "Preview only: nothing moves, nothing is reserved and no Duskits are awarded.";
 
@@ -88,7 +90,7 @@ function accountLine(panel: TransferPanel, account: TransferAccountView): string
     ? account.blockers.map((blocker) => BLOCKER_TEXT[blocker]).join("; ")
     : account.residenceProven
       ? "ready for offers"
-      : "ready to preview; time in clan not yet proven";
+      : "time in clan is not yet proven; offers need two recent syncs";
   const home = account.homeClanTag ? ` · Home: ${clanName(panel, account.homeClanTag)}` : "";
   return `${account.optedIn ? "✅" : "▫️"} **${safe(account.playerName)}** (${safe(account.playerTag)}) · ${clanName(panel, account.clanTag)}${home}\n└ ${state}`;
 }
@@ -108,20 +110,20 @@ function swapMoves(panel: TransferPanel, swap: TransferSwapView): string {
 }
 
 /** The viewer's own rewards for a verified swap; pending never promises that rewards are on. */
-function rewardText(swap: TransferSwapView, discordUserId: string, paused: boolean): string {
+function rewardText(swap: TransferSwapView, discordUserId: string, paused: boolean, currencyEmoji: string | null): string {
   const leg = swap.legs.find((row) => row.discordUserId === discordUserId);
   if (paused && leg?.moveReward === "PENDING") return "rewards are paused for review";
-  if (paused && leg?.moveReward === "PAID" && leg.retention === "PENDING") return "20 Duskits paid; bonus paused for review";
+  if (paused && leg?.moveReward === "PAID" && leg.retention === "PENDING") return `${formatDuskits(20, currencyEmoji)} paid; bonus paused for review`;
   if (leg?.moveReward === "SKIPPED") return "no Duskits: one rewarded swap per 30 days";
   if (leg?.moveReward !== "PAID") return "no Duskits paid yet";
-  if (leg.retention === "PAID") return "30 Duskits paid";
-  if (leg.retention === "FAILED") return "20 Duskits paid; 14-day bonus not met";
-  return "20 Duskits paid; 10 more after 14 days";
+  if (leg.retention === "PAID") return `${formatDuskits(30, currencyEmoji)} paid`;
+  if (leg.retention === "FAILED") return `${formatDuskits(20, currencyEmoji)} paid; 14-day bonus not met`;
+  return `${formatDuskits(20, currencyEmoji)} paid; ${formatDuskits(10, currencyEmoji)} more after 14 days`;
 }
 
-function swapLine(panel: TransferPanel, swap: TransferSwapView, discordUserId: string, paused = false): string {
+function swapLine(panel: TransferPanel, swap: TransferSwapView, discordUserId: string, paused: boolean, currencyEmoji: string | null): string {
   if (swap.status === "VERIFIED") {
-    return `**Verified — Home moved** (${rewardText(swap, discordUserId, paused)}): ${swapMoves(panel, swap)}`;
+    return `**Verified — Home moved** (${rewardText(swap, discordUserId, paused, currencyEmoji)}): ${swapMoves(panel, swap)}`;
   }
   if (swap.status === "EXPIRED" || swap.status === "FAILED") {
     const reason = CLOSED_REASON_TEXT[swap.closedReason ?? ""] ?? "closed";
@@ -165,6 +167,7 @@ export function buildTransferPanelView(
   panel: TransferPanel,
   context?: TransferSwapContext,
   notice?: string,
+  currencyEmoji: string | null = null,
 ): DuskTransferView {
   const optedIn = panel.accounts.filter((account) => account.optedIn);
   const embed = new EmbedBuilder()
@@ -181,12 +184,12 @@ export function buildTransferPanelView(
       name: "How it works",
       value:
         "Choose the accounts you are willing to move and, optionally, where to. Opting in never moves you or commits you to anything. " +
-        (context ? SWAP_TERMS : NO_COMMITMENT),
+        (context ? swapTerms() : NO_COMMITMENT),
     });
   if (context?.swaps.length) {
     // Open swaps first, so a long history can never truncate one that needs the member.
     const open = (swap: TransferSwapView) => Number(swap.status === "PROPOSED" || swap.status === "ACCEPTED");
-    const lines = [...context.swaps].sort((a, b) => open(b) - open(a)).map((swap) => swapLine(panel, swap, context.discordUserId, context.rewardsPaused)).join("\n");
+    const lines = [...context.swaps].sort((a, b) => open(b) - open(a)).map((swap) => swapLine(panel, swap, context.discordUserId, context.rewardsPaused ?? false, currencyEmoji)).join("\n");
     embed.addFields({ name: "Your swaps", value: truncate(lines, 1024) });
   }
   if (notice) embed.addFields({ name: "Result", value: truncate(notice, 1024) });
@@ -275,7 +278,7 @@ export function buildTransferOffersView(
     .setDescription(summary)
     .addFields(preview.offers.map((_, index) => offerText(preview, index)))
     .setFooter({
-      text: truncate(canPropose ? SWAP_TERMS : `${NO_COMMITMENT} A real swap would be a permanent Home move.`, 2048),
+      text: truncate(canPropose ? swapTerms() : `${NO_COMMITMENT} A real swap would be a permanent Home move.`, 2048),
     });
   if (notReady.length) {
     embed.addFields({ name: "Clans not ready for scoring", value: truncate(notReady.join(", "), 1024) });
