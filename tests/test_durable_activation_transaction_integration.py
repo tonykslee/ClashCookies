@@ -971,7 +971,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         receipt_path.chmod(0o640)
         return proof, receipt_path
 
-    def _assert_routine_migration_begin_refused(self, fixture: dict[str, object], migration_plan: dict[str, object], operation_id: str, retry_key: str, proof_to_pass: dict[str, object] | None, receipt_path: Path, *, proof_to_sign: dict[str, object] | None = None, receipt_bytes: bytes | None = None, consume_authorization: bool = False, expected: str) -> None:
+    def _assert_routine_migration_begin_refused(self, fixture: dict[str, object], migration_plan: dict[str, object], operation_id: str, retry_key: str, proof_to_pass: dict[str, object] | None, receipt_path: Path, *, proof_to_sign: dict[str, object] | None = None, receipt_bytes: bytes | None = None, consume_authorization: bool = False, expected_exception: type[Exception] = activation.ActivationError, expected: str) -> None:
         tx = self._transaction(fixture)
         state = tx.store.load()
         signed_proof = proof_to_sign if proof_to_sign is not None else proof_to_pass
@@ -987,7 +987,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         else:
             receipt_path.write_bytes(receipt_bytes)
             receipt_path.chmod(0o640)
-        with patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path), self.assertRaisesRegex(activation.ActivationError, expected):
+        with patch.object(activation, "AUTOMATIC_BACKUP_RECEIPT_PATH", receipt_path), self.assertRaisesRegex(expected_exception, expected):
             tx.begin(operation_id=operation_id, retry_key=retry_key, identity_sha256=str(fixture["identity_digest"]), preparation_metadata_sha256=str(fixture["metadata_digest"]), envelope=envelope, rollback_target=retention.LEGACY_BASELINE_ID, execution_mode="operational", migration=migration_plan, automatic_migration_backup=proof_to_pass, database_observation_sha256=str(migration_plan["database_observation_sha256"]))
         self.assertNotIn(operation_id, tx.store.load()["activation_operations"])
 
@@ -1711,7 +1711,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
 
             replay_id = "integration-migration-replay"
             replay_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, replay_id, migration_plan)
-            self._assert_routine_migration_begin_refused(fixture, migration_plan, replay_id, f"{replay_id}-forward", replay_proof, receipt_path, receipt_bytes=receipt_path.read_bytes(), consume_authorization=True, expected="authorization replay entry has an invalid state")
+            self._assert_routine_migration_begin_refused(fixture, migration_plan, replay_id, f"{replay_id}-forward", replay_proof, receipt_path, receipt_bytes=receipt_path.read_bytes(), consume_authorization=True, expected_exception=provenance.ProvenanceError, expected="authorization replay entry has an invalid state")
 
             no_proof_id = "integration-migration-no-proof"
             _no_proof_receipt, receipt_path = self._automatic_migration_receipt_fixture(fixture, no_proof_id, migration_plan)
