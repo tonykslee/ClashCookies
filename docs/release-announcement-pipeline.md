@@ -18,7 +18,7 @@ There is no assumed day, time, timezone, monthly cadence, or enabled-by-default 
 
 ## Publication and delivery
 
-Preview/Edit/Defer/Publish controls bind the owner and exact draft revision. Publishing writes one immutable public changelog record and one Discord delivery record transactionally. Only approved published copy is returned by the public changelog API. The route remains unreachable until the separately reviewed routing change is activated.
+Preview/Edit/Defer/Publish controls bind the owner and exact draft revision. Publishing writes one immutable public changelog record and one Discord delivery record transactionally. Only approved published copy is returned by the exact public GET endpoint `https://api.duskhq.xyz/api/v1/changelog`; it does not require a bearer key, and browser CORS is limited to `https://duskhq.xyz`. The route becomes externally reachable only after the separately reviewed ingress change is deployed.
 
 Discord source sends and native crossposts have separate states. Each attempt uses a token and compare-and-swap completion; an old operation cannot overwrite state after owner reconciliation fences its token. UNKNOWN source sends are never blindly retried. The owner can `/release-notes recover release_id:<id>` to reopen controls after a DM closes, fence an interrupted CLAIMED attempt, inspect/adopt an exact bot-authored message, or explicitly confirm absence before retry. Crosspost recovery checks the already-persisted source ID and flags, never creates another source post, and its controls are token-bound. When the source is not marked crossposted, checking only offers a second explicit owner-authorized retry action.
 
