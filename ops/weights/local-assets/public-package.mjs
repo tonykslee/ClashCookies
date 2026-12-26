@@ -3,6 +3,7 @@ import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } fro
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { recommendationItems } from '../weight-data.mjs';
+import { representativeItem } from '../active-build-art.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const extensions = new Map([['image/avif', '.avif'], ['image/png', '.png'], ['image/webp', '.webp']]);
@@ -57,7 +58,7 @@ async function publicDescriptor(privateDescriptor, kind, root, stage, files) {
 }
 
 /** Create an external website package containing only mapped, hash-verified original image bytes. */
-export async function buildPublicAssetPackage({ privateManifest, outputDirectory }) {
+export async function buildPublicAssetPackage({ privateManifest, representativeRecords = [], outputDirectory }) {
   if (privateManifest?.schema !== 'weight-lab-private-assets/v1' || !Array.isArray(privateManifest.records)) {
     throw new Error('unsupported private asset manifest');
   }
@@ -80,6 +81,7 @@ export async function buildPublicAssetPackage({ privateManifest, outputDirectory
     const files = new Map();
     const pairs = new Set();
     const assets = [];
+    const representatives = [];
     const coverage = { defense: 0, trap: 0, wall: 0 };
     for (const record of privateManifest.records) {
       const item = recommendationItems[record.key];
@@ -98,8 +100,26 @@ export async function buildPublicAssetPackage({ privateManifest, outputDirectory
       assets.push({ key: record.key, level: record.level, animation, still });
       coverage[item.category] += 1;
     }
+    const representativePairs = new Set();
+    for (const record of representativeRecords) {
+      const isNonDefense = record.category !== 'defense' && record.category !== 'trap' && record.category !== 'wall';
+      if (!Number.isSafeInteger(record.id) || !isNonDefense
+        || !representativeItem(record.id, record.category)) {
+        throw new Error(`item ${record.id} is not an approved non-defense catalog item`);
+      }
+      const id = `${record.category}:${record.id}`;
+      if (representativePairs.has(id)) throw new Error(`duplicate representative item ${id}`);
+      representativePairs.add(id);
+      const root = await realpath(record.assetRoot);
+      outsideProject(root, 'private representative source root');
+      const animation = await publicDescriptor(record.animation, 'animation', root, stage, files);
+      const still = await publicDescriptor(record.still, 'still', root, stage, files);
+      if (!animation && !still) throw new Error(`representative item has no selected art: ${id}`);
+      representatives.push({ id: record.id, category: record.category, level: 1, animation, still });
+    }
     assets.sort((a, b) => a.key.localeCompare(b.key, 'en') || a.level - b.level);
-    const manifestBytes = Buffer.from(JSON.stringify({ schema: 'weight-lab-public-assets/v1', assets }, null, 2) + '\n');
+    representatives.sort((a, b) => a.category.localeCompare(b.category, 'en') || a.id - b.id);
+    const manifestBytes = Buffer.from(JSON.stringify({ schema: 'weight-lab-public-assets/v1', assets, representatives }, null, 2) + '\n');
     await writeFile(path.join(assetDirectory, 'manifest.json'), manifestBytes, { flag: 'wx' });
     const checksums = [];
     let totalBytes = manifestBytes.length;
@@ -112,7 +132,7 @@ export async function buildPublicAssetPackage({ privateManifest, outputDirectory
     }
     await writeFile(path.join(stage, 'SHA256SUMS'), checksums.join('\n') + '\n', { flag: 'wx' });
     await rename(stage, target);
-    return { mappedLevels: assets.length, uniqueFiles: files.size, bytes: totalBytes, coverage };
+    return { mappedLevels: assets.length, representatives: representatives.length, uniqueFiles: files.size, bytes: totalBytes, coverage };
   } catch (error) {
     await rm(stage, { recursive: true, force: true });
     throw error;
@@ -126,7 +146,12 @@ async function main(argv) {
     throw new Error('usage: node public-package.mjs --manifest <private-manifest.json> --out <new-external-release-directory>');
   }
   const privateManifest = JSON.parse(await readFile(argv[manifestIndex + 1], 'utf8'));
-  const result = await buildPublicAssetPackage({ privateManifest, outputDirectory: argv[outputIndex + 1] });
+  const representativeIndex = argv.indexOf('--representatives');
+  const representativeManifest = representativeIndex >= 0 ? JSON.parse(await readFile(argv[representativeIndex + 1], 'utf8')) : null;
+  if (representativeManifest && representativeManifest.schema !== 'weight-lab-private-representatives/v1') {
+    throw new Error('unsupported private representative manifest');
+  }
+  const result = await buildPublicAssetPackage({ privateManifest, representativeRecords: representativeManifest?.records ?? [], outputDirectory: argv[outputIndex + 1] });
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 
