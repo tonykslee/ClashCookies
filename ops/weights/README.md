@@ -90,6 +90,14 @@ The overlay mounts the host path in `DUSK_WEIGHTS_DIR` read-only at `/srv/dusk-w
 
 The owner previously reported an A record for `weights.duskhq.xyz`; DNS was not checked or changed here. Use the [exact existing-ingress activation and rollback checklist](research-intake/activation-checklist.md) after separate owner activation approval. It requires confirming current DNS/TLS and the private subnet, then uses the existing `dusk-ingress` Compose project without changing the bot runtime. The website package includes the crop/redaction helper and its pinned research catalog JSON. Do not publish until the existing source redistribution and Fan Content Policy release gate is reviewed.
 
+## Website-only Weight Lab art package
+
+The opt-in [`docker-compose.weight-lab-site.yml`](../ingress/docker-compose.weight-lab-site.yml) overlay mounts the static site release root read-only and replaces only the empty Weight Lab Caddy fragment. It serves the explicit site module/Fan Kit allowlist, one sanitized `/assets/weight-lab/manifest.json`, and only SHA-256-named `.avif`, `.png`, or `.webp` files. `weightlab.duskhq.xyz` is the candidate canonical host in this fragment; `weights.duskhq.xyz` redirects there. Confirm that this matches the actual approved DNS and existing site before activation; this repository has not verified live DNS or TLS.
+
+Create an external package from an owner-supplied private manifest with `node ops/weights/local-assets/public-package.mjs --manifest <private-manifest.json> --out <new-external-release-directory>`. The output must remain outside this repository and contains only selected exact defense/trap/wall mappings, deduplicated original bytes, and `SHA256SUMS`; it contains no source URLs, private source paths, or raw collection. The public app activates the package only on the canonical HTTPS hostname. If the manifest is missing or invalid, it keeps the existing exact Fan Kit images and initials. Animation visibility and reduced-motion handling reuse the existing art lifecycle.
+
+For a reviewed website-only activation, first deploy the reviewed site source from an approved `main` SHA according to the ingress runbook. Transfer the external package to a new immutable release directory on the host, verify every `SHA256SUMS` row, and capture the current Caddy config/release pointer for rollback. Set `DUSK_WEIGHTS_DIR` to that release root and validate with both ingress Compose files before applying only the Caddy service. Roll back by restoring the recorded prior release root/overlay config and recreating only Caddy. The developer preview and disposable Caddy checks do not create that production snapshot or authorize activation. This task's site source remains a PR until reviewed and merged; do not deploy a `dev` checkout or promote unrelated bot changes.
+
 ## Review notes
 
 - Regenerate `SHA256SUMS` after the final changes using the tracked package files listed there; verify the manifest before transfer.
