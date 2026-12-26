@@ -2,6 +2,8 @@
   const config = window.DUSK_PUBLIC_CONFIG || {};
   const commandsLink = document.getElementById("commands-link");
   if (commandsLink) commandsLink.hidden = config.commandsRouteEnabled !== true;
+  const accountLink = document.getElementById("account-link");
+  if (accountLink) accountLink.hidden = config.accountRouteEnabled !== true;
   for (const [id, candidate] of [["invite-link", config.discordInviteUrl], ["follow-link", config.announcementChannelUrl]]) {
     const link = document.getElementById(id);
     if (!link) continue;
@@ -15,6 +17,8 @@
       link.hidden = true;
     }
   }
+
+  if (!document.getElementById("latest-update") && !document.getElementById("changelog")) return;
 
   const endpoint = config.changelogApiUrl || "https://api.duskhq.xyz/api/v1/changelog";
   const renderEntry = (entry, full) => {
