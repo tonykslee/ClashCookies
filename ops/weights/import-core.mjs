@@ -1,5 +1,6 @@
 import { items, itemsById, recommendationItems } from './weight-data.mjs';
 import { weightedInventoryRows } from './inventory-weight-data.mjs';
+import { representativeItem } from './active-build-art.mjs';
 
 // Native JSON building IDs and sections are treated as local input only.
 export const exportSource = Object.freeze({
@@ -69,7 +70,9 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
   for (const { field, row, id } of rows) {
     const spec = itemsById[id];
     const external = externalById.get(id);
-    const name = spec?.name ?? external?.name ?? `Unknown building #${id}`;
+    const confirmedBuilding = representativeItem(id, 'building');
+    const name = spec?.name ?? external?.name ?? confirmedBuilding?.name ?? `Unknown building #${id}`;
+    const category = spec?.category ?? external?.category ?? confirmedBuilding?.category ?? 'unknown';
     const count = optionalCount(row.cnt, `${name} count`);
     const timer = optionalTimer(row.timer, `${name} timer`);
     const upgrading = timer > 0;
@@ -77,7 +80,7 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
     if (count === 0) continue;
     if (id === BOB_HUT_ID && field === 'buildings') bobHutRows.push({ level, timer, count });
     if (upgrading) {
-      activeBuilds.push({ id, name, key: spec?.key ?? null, category: spec?.category ?? external?.category ?? 'unknown', field, currentLevel: level, pendingLevel: level === null ? null : level + 1, count, timerValue: timer, extra: [true, 1, '1'].includes(row.extra) });
+      activeBuilds.push({ id, name, key: spec?.key ?? null, category, field, currentLevel: level, pendingLevel: level === null ? null : level + 1, count, timerValue: timer, extra: [true, 1, '1'].includes(row.extra) });
     }
     if (id === TOWN_HALL_ID) {
       if (upgrading) pendingDetails.push({ name, key: 'townHall', currentLevel: level, pendingLevel: level + 1, count, timerValue: timer });
@@ -143,7 +146,7 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
   inventory.archerTower21 = possibleMerges;
   inventory.scattershot7 = possibleMerges;
   const builderHuts = Object.values(inventory.buildersHut ?? {}).reduce((sum, count) => sum + count, 0);
-  const bobBuilder = bobHutRows.some((row) => row.level >= 6 && row.timer === 0 && row.count > 0) ? 1 : 0;
+  const bobBuilder = bobHutRows.some((row) => row.level >= 6 && row.count > 0) ? 1 : 0;
   const builderCount = builderHuts + bobBuilder;
   const unmodeledCopies = unmodeledDefenses.reduce((total, entry) => total + entry.count, 0);
   const summary = `${recognized} defense, trap, and wall level rows have selected static weights; ${weightedItems.size} grouped weighted inventory rows shown. ${activeBuilds.length} active build rows include non-defense buildings. ${possibleMerges} legal Firecracker merge pair${possibleMerges === 1 ? '' : 's'} are currently available.${unmodeledCopies ? ` ${unmodeledCopies} unsupported defense copies still reserve verified caps.` : ''}`;
@@ -152,7 +155,7 @@ export function parseVillageExport(input, { projectResearchProfile = null, suppo
     inventory, occupancy, pendingUpgrades, pendingDetails, activeBuilds, unmodeledDefenses,
     weightedInventory: Object.freeze([...weightedItems.values()].sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name) || a.level - b.level)),
     unmodeledItems: Object.freeze([...unmodeledItems.values()]),
-    recognized, unmodeledRecords, builderCount, mergeInputs,
+    recognized, unmodeledRecords, builderCount, builderCountBreakdown: Object.freeze({ builderHuts, bobBuilder }), mergeInputs,
     coverageWarning: 'Selected catalog rows cover listed defenses, traps, walls, Town Hall, Clan Castle, and the supplied troop, spell, hero, pet, and equipment rows. Other known native items or unsupported levels remain unweighted.',
     summary,
   };

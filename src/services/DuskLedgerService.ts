@@ -1628,6 +1628,14 @@ export class DuskLedgerService {
     if (input.earningHook && !walletIdentityId) throw new DuskLedgerValidationError("The earning wallet identity could not be resolved.");
     try {
       return await this.runSerializable(async (tx) => {
+        // Preserve an already admitted, idempotent award even if ownership or guild policy changed later.
+        const existing = await tx.duskLedgerEntry.findUnique({
+          where: { walletId_idempotencyKey: { walletId: prepared.walletId, idempotencyKey: input.idempotencyKey } },
+        });
+        if (existing) {
+          assertSameIdempotentRequest(existing, prepared);
+          return this.buildMutationResult(tx, existing, true);
+        }
         if (admission && !(await admission(tx))) throw new DuskEarningControlClosedError();
         return this.appendInTransaction(tx, {
           ...prepared,

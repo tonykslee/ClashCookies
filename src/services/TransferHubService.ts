@@ -8,13 +8,22 @@ import { COMPO_ROSTER_SIZE } from "../helper/compoRosterScoring";
 import { buildCompoActualCompletionInput } from "../helper/compoActualCompletionInput";
 import { normalizeCompoClanDisplayName } from "../helper/compoDisplay";
 import { isStaffPlacementCandidateRole } from "../helper/compoPlaceShortlist";
-import { findReciprocalOffers, type TransferAccount, type TransferClan, type TransferOffer } from "../helper/transferOffers";
+import {
+  createTransferEvaluatorWithRejection,
+  findReciprocalOffers,
+  type TransferAccount,
+  type TransferClan,
+  type TransferEvaluationRejectionReason,
+  type TransferOffer,
+} from "../helper/transferOffers";
 import { prisma } from "../prisma";
 import { clanHomeMembershipService } from "./ClanHomeMembershipService";
 import { loadCompoActualStateContext, type CompoActualStateContext } from "./CompoActualStateService";
 import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
 import { listFillerAccountTagsForGuild } from "./FillerAccountService";
 import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
+import { findDuskEnrollment } from "./DuskGuildEnrollmentService";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import {
   getPlayerLinksForDiscordUserWithTrust,
   normalizeClanTag,
@@ -23,7 +32,6 @@ import {
 import { isTransferAcceptEnabledEffective, readTransferReservations } from "./TransferSwapState";
 import { readTransferHold } from "./TransferHold";
 import { readTransferBlocks } from "./TransferControls";
-import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 export const TRANSFER_SCOPE_ENV = "DUSK_TRANSFER_GUILD_CLANS";
 const MAX_SCOPE_CLANS = 12;
@@ -69,6 +77,8 @@ export async function readEffectiveTransferScope(guildId: string): Promise<strin
 
 export type TransferBlocker =
   | "ownership_unverified"
+  | "account_link_unavailable"
+  | "not_enrolled"
   | "not_in_scope_clan"
   | "leadership_account"
   | "filler"
@@ -118,6 +128,19 @@ export type TransferPairSurvey = {
   referenceLastSuccessAt: string | null;
   /** How many linked accounts each rule excludes; one account can count under several. */
   excluded: Record<string, number>;
+  /** Aggregate setup diagnostics only; no player tags or member identities are included. */
+  diagnostics: {
+    selectedClanCount: number;
+    observedClanCount: number;
+    linkedAccountCount: number;
+    eligibleAccountCount: number;
+    candidatePairCount: number;
+    qualifyingPairCount: number;
+    sameMemberPairCount: number;
+    sameClanPairCount: number;
+    clanReadiness: { confirmed: number; completeRoster: number; fullyWeighted: number };
+    pairRejections: Record<TransferEvaluationRejectionReason, number>;
+  };
   /** Up to five qualifying swaps; server membership is checked only when a swap is proposed. */
   pairs: TransferOffer[];
 };
@@ -159,7 +182,7 @@ export class TransferHubService {
     );
     if ((await readTransferHold()).offers) return { ...panel, status: "paused", offers: [], names };
     const eligible: TransferAccount[] = [...evidence.accounts.values()]
-      .filter((account) => account.optedIn && account.blockers.length === 0 && account.clanTag)
+      .filter((account) => account.optedIn && account.residenceProven && account.blockers.length === 0 && account.clanTag)
       .map((account) => ({
         playerTag: account.playerTag,
         discordUserId: account.discordUserId,
@@ -203,6 +226,28 @@ export class TransferHubService {
         destinationClanTags: [],
       });
     }
+    const clanReadiness = {
+      confirmed: evidence.clans.filter((clan) => clan.confirmed).length,
+      completeRoster: evidence.clans.filter((clan) => clan.members.length === COMPO_ROSTER_SIZE).length,
+      fullyWeighted: evidence.clans.filter((clan) => clan.members.length === COMPO_ROSTER_SIZE && clan.members.every((member) => member.weight !== null)).length,
+    };
+    const diagnostics: TransferPairSurvey["diagnostics"] = {
+      selectedClanCount: scope.length,
+      observedClanCount: evidence.clans.length,
+      linkedAccountCount: evidence.accounts.size,
+      eligibleAccountCount: eligible.length,
+      candidatePairCount: 0,
+      qualifyingPairCount: 0,
+      sameMemberPairCount: 0,
+      sameClanPairCount: 0,
+      clanReadiness,
+      pairRejections: {
+        clan_not_ready: 0,
+        composition_unscorable: 0,
+        composition_regressed: 0,
+        no_similar_roster_gain: 0,
+      },
+    };
     const survey: TransferPairSurvey = {
       status: "ok",
       clans: this.toPanel("", evidence).clans,
@@ -210,23 +255,52 @@ export class TransferHubService {
       sourceSyncedAt: evidence.context.latestSourceSyncedAt,
       referenceLastSuccessAt: evidence.context.referenceAvailability?.lastSuccessAtIso ?? null,
       excluded,
+      diagnostics,
       pairs: [],
     };
     const reference = await this.references.load();
     if (reference.status !== "ELIGIBLE") return { ...survey, status: "reference_unavailable" };
     const pairs = new Map<string, TransferOffer>();
-    for (const discordUserId of new Set(eligible.map((account) => account.discordUserId))) {
-      const offers = await findReciprocalOffers({
-        requesterDiscordUserId: discordUserId,
-        accounts: eligible,
-        clans: evidence.clans,
-        population: reference.population,
-        limit: OFFER_LIMIT,
-      });
-      for (const offer of offers) pairs.set(offer.moves.map((move) => move.playerTag).sort().join("|"), offer);
-      if (pairs.size >= OFFER_LIMIT) break;
+    const evaluate = createTransferEvaluatorWithRejection(evidence.clans, reference.population);
+    let reachedOfferLimit = false;
+    for (let leftIndex = 0; leftIndex < eligible.length; leftIndex += 1) {
+      if (reachedOfferLimit) break;
+      const left = eligible[leftIndex]!;
+      for (let rightIndex = leftIndex + 1; rightIndex < eligible.length; rightIndex += 1) {
+        const right = eligible[rightIndex]!;
+        if (left.discordUserId === right.discordUserId) {
+          diagnostics.sameMemberPairCount += 1;
+          continue;
+        }
+        if (left.clanTag === right.clanTag) {
+          diagnostics.sameClanPairCount += 1;
+          continue;
+        }
+        diagnostics.candidatePairCount += 1;
+        if (diagnostics.candidatePairCount % 200 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+        const result = evaluate([
+          { playerTag: left.playerTag, fromClanTag: left.clanTag, toClanTag: right.clanTag },
+          { playerTag: right.playerTag, fromClanTag: right.clanTag, toClanTag: left.clanTag },
+        ]);
+        if (result.rejectionReason) {
+          diagnostics.pairRejections[result.rejectionReason] += 1;
+          continue;
+        }
+        const offer = result.offer!;
+        pairs.set(offer.moves.map((move) => move.playerTag).sort().join("|"), offer);
+        if (pairs.size >= OFFER_LIMIT) {
+          reachedOfferLimit = true;
+          break;
+        }
+      }
     }
-    return { ...survey, pairs: [...pairs.values()].slice(0, OFFER_LIMIT) };
+    const sortedPairs = [...pairs.values()].sort((left, right) => {
+      const gainOrder = right.gain - left.gain;
+      if (gainOrder) return gainOrder;
+      return left.moves.map((move) => move.playerTag).sort().join("|").localeCompare(right.moves.map((move) => move.playerTag).sort().join("|"));
+    });
+    diagnostics.qualifyingPairCount = sortedPairs.length;
+    return { ...survey, pairs: sortedPairs.slice(0, OFFER_LIMIT) };
   }
 
   /**
@@ -280,16 +354,27 @@ export class TransferHubService {
    */
   async setOptedInAccounts(guildId: string, discordUserId: string, playerTags: readonly string[]): Promise<void> {
     await this.requireScope(guildId);
+    if (!(await findDuskEnrollment(guildId, discordUserId))) throw new Error("duskit_enrollment_required");
+    const authority = await getDuskGuildEconomyAuthority(guildId);
+    if (authority.source === "unavailable") throw new Error("dusk_account_policy_unavailable");
+    const requireVerified = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
     const requested = [...new Set(playerTags.map((tag) => normalizePlayerTag(tag)).filter(Boolean))];
     await prisma.$transaction(async (tx) => {
       const owned = requested.length
-        ? await tx.$queryRaw<Array<{ playerTag: string }>>`
-            SELECT "playerTag" FROM "PlayerLink"
-            WHERE "discordUserId" = ${discordUserId} AND "playerTag" IN (${Prisma.join(requested)})
+        ? await tx.$queryRaw<Array<{
+            playerTag: string;
+            discordUserId: string;
+            verificationStatus: "UNVERIFIED" | "VERIFIED" | "REVOKED";
+            verificationMethod: "PLAYER_API_TOKEN" | "ADMIN_OVERRIDE" | null;
+            verifiedByDiscordUserId: string | null;
+            verifiedAt: Date | null;
+          }>>`
+            SELECT "playerTag", "discordUserId", "verificationStatus", "verificationMethod", "verifiedByDiscordUserId", "verifiedAt" FROM "PlayerLink"
+            WHERE "discordUserId" = ${discordUserId} AND "playerTag" IN (${Prisma.join(requested)}) AND "verificationStatus" <> 'REVOKED'
             ORDER BY "playerTag"
             FOR SHARE`
         : [];
-      const selected = owned.map((link) => link.playerTag).slice(0, MAX_TRANSFER_ACCOUNTS);
+      const selected = owned.filter((link) => !requireVerified || isTokenOwnershipProof(link)).map((link) => link.playerTag).slice(0, MAX_TRANSFER_ACCOUNTS);
       const current = await tx.transferPreference.findMany({ where: { guildId, discordUserId } });
       const destinationClanTags = current[0]?.destinationClanTags ?? [];
       await tx.transferPreference.deleteMany({ where: { guildId, discordUserId, playerTag: { notIn: selected } } });
@@ -429,7 +514,22 @@ export class TransferHubService {
       clansAtBoundary.set(key, (clansAtBoundary.get(key) ?? new Set()).add(normalizeClanTag(row.clanTag)));
     }
 
-    const linkByTag = new Map(links.map((link) => [normalizePlayerTag(link.playerTag), link]));
+      const linkByTag = new Map(links.map((link) => [normalizePlayerTag(link.playerTag), link]));
+    const accountAuthority = await getDuskGuildEconomyAuthority(guildId);
+    const requireVerified = accountAuthority.source === "database" && accountAuthority.config.accountEligibility.requireVerifiedAccounts;
+    const knownDiscordIds = [...new Set(links.flatMap((link) => link.discordUserId ? [link.discordUserId] : []))];
+    const identityBindings = knownDiscordIds.length ? await prisma.duskIdentityBinding.findMany({
+      where: { discordUserId: { in: knownDiscordIds } }, select: { discordUserId: true, identityId: true },
+    }) : [];
+    const identityByDiscord = new Map(identityBindings.map((binding) => [binding.identityId, binding.discordUserId]));
+    const enrolledRows = identityBindings.length ? await prisma.duskGuildEnrollment.findMany({
+      where: { guildId, identityId: { in: identityBindings.map((binding) => binding.identityId) } },
+      select: { identityId: true },
+    }) : [];
+    const enrolledDiscordIds = new Set(enrolledRows.flatMap((row) => {
+      const discordId = identityByDiscord.get(row.identityId);
+      return discordId ? [discordId] : [];
+    }));
     const fillerTags = new Set(fillers.map((tag) => normalizePlayerTag(tag)));
     const repTags = new Set(reps.map((rep) => normalizePlayerTag(rep.playerTag)));
     const homeByTag = new Map(homes.map((home) => [normalizePlayerTag(home.playerTag), normalizeClanTag(home.clanTag)]));
@@ -446,12 +546,14 @@ export class TransferHubService {
       const current = placed.get(playerTag);
       const clan = current ? clanByTag.get(current.clanTag) : undefined;
       const blockers: TransferBlocker[] = [];
+      if (!enrolledDiscordIds.has(link.discordUserId)) blockers.push("not_enrolled");
       // A boundary listing the account in more than one clan says nothing about where it was.
       const sightings = enoughBoundaries
         ? boundaries.map((row) => clansAtBoundary.get(`${playerTag}|${row.syncTime.getTime()}`) ?? new Set<string>())
         : [];
       const residenceProven = enoughBoundaries && sightings.every((clanTags) => clanTags.size <= 1);
-      if (!isTokenOwnershipProof(link)) blockers.push("ownership_unverified");
+      if (accountAuthority.source === "unavailable" || link.verificationStatus === "REVOKED") blockers.push("account_link_unavailable");
+      else if (requireVerified && !isTokenOwnershipProof(link)) blockers.push("ownership_unverified");
       if (!current || !clan) blockers.push("not_in_scope_clan");
       else {
         if (repTags.has(playerTag) || !isStaffPlacementCandidateRole(current.member.role)) blockers.push("leadership_account");

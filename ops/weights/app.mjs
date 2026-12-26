@@ -1,423 +1,267 @@
 import { parseVillageExport, remainingSeconds } from './import.mjs';
-import { coveredStaticWeight, planFastestToGoal, planLookahead, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
-import { itemsById } from './weight-data.mjs';
-import { artworkFor } from './asset-map.mjs';
+import { planFastestToGoal, planLookahead, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
+import { resolveMeasuredWeight } from './measurement.mjs';
+import { itemsById, recommendationItems } from './weight-data.mjs';
+import { activeBuildLevels } from './active-build-format.mjs';
+import { artNode, buildArtNode, loadArt, releaseArt } from './level-art.mjs';
 
-/** Look up one element in the static page. */
-const $ = (selector) => document.querySelector(selector);
-const villageInput = $('#village-json');
-const importMessage = $('#import-message');
-const importState = $('#import-state');
-const inventoryList = $('#inventory-list');
-const weightedList = $('#weighted-list');
-const availableList = $('#available-list');
-const planList = $('#plan-list');
-let imported = null;
-let selectedMode = 'weight';
-let scheduleCache = null;
+const $ = (s) => document.querySelector(s);
+const el = (tag, cls, ...kids) => { const n = document.createElement(tag); if (cls) n.className = cls; n.append(...kids); return n; };
+const num = (v) => new Intl.NumberFormat('en-US').format(v);
+const count = (n, one, many = `${one}s`) => `${num(n)} ${n === 1 ? one : many}`;
+const input = $('#village-json');
+let village = null, inputMode = 'auto', mode = 'weight', builders = null, showAll = false, schedules = null, run = 0;
 
-/** Format an integer for compact dashboard labels. */
-function numberText(value) { return new Intl.NumberFormat('en-US').format(value); }
-/** Format a signed static delta. */
-function signed(value) { return `${value > 0 ? '+' : ''}${numberText(value)}`; }
-/** Validate measured and goal inputs without browser number steppers. */
-function parseWeight(field, required) {
-  const raw = field.value.trim();
-  if (!raw && !required) return null;
-  if (!/^\d{1,8}$/.test(raw)) throw new Error(required ? 'Enter your measured weight as a whole number.' : 'Enter a whole-number goal or clear the field.');
-  const value = Number(raw);
-  if (value < 1 || value > 10_000_000) throw new Error('Weight must be from 1 to 10,000,000.');
-  return value;
+/** Clear a container and stop its animations first. */
+function fill(node, ...kids) { releaseArt(node); node.replaceChildren(...kids); }
+function duration(seconds) {
+  if (seconds === 0) return 'Instant';
+  let left = Math.floor(seconds); const parts = [];
+  for (const [u, s] of [['d', 86400], ['h', 3600], ['m', 60]]) { const n = Math.floor(left / s); left %= s; if (n) parts.push(`${n}${u}`); }
+  return parts.slice(0, 2).join(' ') || `${left}s`;
 }
-/** Convert a static delta to its visible sensitivity and preserve positive gains. */
-function visibleGainText(staticDelta) {
-  const { gainLow, gainHigh } = visibleWeightRange(1, staticDelta);
-  return `~+${numberText(gainLow)}–${numberText(gainHigh)}`;
+/** Visible war-weight gain for a StrengthWeight change, from the shared estimator. */
+const gain = (delta) => { const { gainLow, gainHigh } = visibleWeightRange(1, delta); const n = document.createDocumentFragment(); n.append(el('span', 'plus', '+'), gainLow === gainHigh ? num(gainLow) : `${num(gainLow)}–${num(gainHigh)}`); return n; };
+/** Spell a duration out for sentences: 14 days 12 hours. */
+const spoken = (s) => (s < 60 ? duration(s) : duration(s).replace(/(\d+)([dhm])/g, (_, n, u) => count(+n, { d: 'day', h: 'hour', m: 'minute' }[u])));
+const verb = (a) => (a.kind === 'build' ? `Build ${article(a.name)} ${a.name}` : a.kind === 'merge' ? `Merge ${article(a.name)} ${a.name}` : `${a.name} to level ${a.toLevel}`);
+const levels = (a) => (a.kind === 'upgrade' ? `Level ${a.fromLevel} to ${a.toLevel}` : a.kind === 'merge' ? 'Merge to level 1' : 'New at level 1');
+const article = (name) => (/^[AEIOU]/.test(name) ? 'an' : 'a');
+const sentence = (a) => (a.kind === 'upgrade' ? `Upgrade your ${a.name} to level ${a.toLevel}` : `${a.kind === 'build' ? 'Build' : 'Merge'} ${article(a.name)} ${a.name}`);
+
+/** Draw upgrades on the horizon. Artwork area is proportional to the weight one copy adds. */
+function renderLineup(items, { idle = false } = {}) {
+  const top = Math.max(...items.map((a) => a.perCopyDelta));
+  fill($('#lineup'), ...items.map((a, i) => {
+    const m = Math.max(0.36, Math.sqrt(a.perCopyDelta / top));
+    const cap = el('div', 'cap');
+    if (!idle) cap.append(el('b', '', gain(a.perCopyDelta * a.availableCopies)), `${items.length > 1 ? `${i + 1}. ` : ''}${verb(a)}`, el('span', '', [a.availableCopies > 1 ? `${a.availableCopies} copies` : '', a.when ?? duration(a.durationSeconds)].filter(Boolean).join(', ')));
+    const li = el('li', i ? '' : 'sun-behind', artNode(a.defense, a.toLevel, a.name, { fit: 'mass', live: true }), cap);
+    li.style.setProperty('--m', m.toFixed(3)); li.style.setProperty('--n', String(cap.querySelector('b')?.textContent.length ?? 1)); return li;
+  }));
 }
-/** Show projected visible weight without rounding small positive gains to zero. */
-function estimateText(measured, staticDelta) {
-  const { low, high } = visibleWeightRange(measured, staticDelta);
-  return `${numberText(measured)} → ${numberText(low)}–${numberText(high)}`;
+/** On phones the horizon sits just under the first item, wherever its artwork ends. */
+function alignHorizon() {
+  const first = $('#lineup li .art'); if (!first) return;
+  const top = first.offsetTop + first.offsetHeight - 22;
+  $('#lineup').style.setProperty('--top', `${top}px`);
+  $('.sky-wrap').style.setProperty('--below', `${$('#lineup').offsetHeight - top}px`);
 }
-/** Format verified elapsed seconds as a readable duration. */
-function durationText(seconds) {
-  if (seconds === 0) return 'Instant · builder slot required';
-  let remaining = Math.max(0, Math.floor(seconds));
-  const parts = [];
-  for (const [label, size] of [['d', 86400], ['h', 3600], ['m', 60]]) {
-    const count = Math.floor(remaining / size);
-    remaining %= size;
-    if (count) parts.push(`${count}${label}`);
-  }
-  if (remaining && !parts.length) parts.push(`${remaining}s`);
-  return parts.slice(0, 2).join(' ') || '0s';
-}
-/** Return a readable, local countdown string for an export-anchored timer. */
-function activeTimerText(build) {
-  const seconds = remainingSeconds(build.timerValue, imported.exportCapturedAt);
-  return seconds > 0 ? `${durationText(seconds)} remaining` : '0 · refresh export to confirm';
-}
-/** Build the key used by grouped village inventory sections. */
-function categoryLabel(category) {
-  return ({ defense: 'Defenses', trap: 'Traps', wall: 'Walls', building: 'Buildings', troops: 'Troops', spells: 'Spells', heroes: 'Heroes', pets: 'Pets', equipment: 'Equipment' })[category] ?? 'Unmodeled';
-}
-/** Render visible category sections with static totals and exact zero/unknown distinction. */
-function renderInventory() {
-  inventoryList.replaceChildren();
-  weightedList.replaceChildren();
-  if (!imported) {
-    inventoryList.append(empty('Paste a valid village export to see inventory.'));
-    $('#town-hall-label').textContent = '—';
-    $('#coverage-note').textContent = '';
-    $('#active-builds').hidden = true;
-    return;
-  }
-  $('#town-hall-label').textContent = `Town Hall ${imported.townHall} · ${imported.builderCount} builders`;
-  const grouped = new Map();
-  for (const row of imported.weightedInventory) {
-    const rows = grouped.get(row.category) ?? [];
-    rows.push(row);
-    grouped.set(row.category, rows);
-  }
-  const primaryCategories = ['defense', 'trap', 'wall'];
-  const otherCategories = ['building', 'troops', 'spells', 'heroes', 'pets', 'equipment'];
-  for (const category of primaryCategories) {
-    const section = inventorySection(category, grouped.get(category) ?? [], true);
-    if (section) inventoryList.append(section);
-  }
-  for (const entry of imported.unmodeledDefenses ?? []) {
-    inventoryList.append(inventoryRow(entry.name, `Lv ${entry.level} × ${entry.count} · weight unknown`, entry.category ?? 'defense', entry.key, entry.level));
-  }
-  for (const category of otherCategories) {
-    const section = inventorySection(category, grouped.get(category) ?? [], false);
-    if (section) weightedList.append(section);
-  }
-  if (imported.unmodeledItems?.length) {
-    const section = inventorySection('unmodeled', imported.unmodeledItems, false);
-    if (section) weightedList.append(section);
-  }
-  $('#coverage-note').textContent = 'Other category StrengthWeight is shown as inventory only; it is not used in the defensive visible-weight estimate.';
-  renderActiveBuilds();
-}
-/** Create one compact category section with a subtotal and exact item rows. */
-function inventorySection(category, rows, open) {
-  if (!rows.length) return null;
-  const section = document.createElement('details');
-  section.className = `inventory-group category-${category}`;
-  section.open = open;
-  const knownTotal = rows.reduce((sum, row) => sum + (Number.isSafeInteger(row.weight) ? row.count * row.weight : 0), 0);
-  const unknownCount = rows.filter((row) => row.weight === null).length;
-  const summary = document.createElement('summary');
-  summary.innerHTML = `<span>${categoryLabel(category)}</span><span>${rows.length} types · ${numberText(knownTotal)} static${unknownCount ? ` · ${unknownCount} unknown` : ''}</span>`;
-  section.append(summary);
-  const list = document.createElement('div');
-  list.className = 'inventory-category-list';
-  for (const row of rows) {
-    const levelText = row.level === null ? 'level unknown' : `Lv ${row.level}`;
-    const weightText = row.weight === null ? 'weight unknown' : `StrengthWeight ${numberText(row.weight)} × ${row.count} = ${numberText(row.weight * row.count)}`;
-    list.append(inventoryRow(row.name, `${levelText} × ${row.count} · ${weightText}`, category, itemsById[row.id]?.key, row.level));
-  }
-  section.append(list);
-  return section;
-}
-/** Create an inventory line with a neutral category-colored mark. */
-function inventoryRow(name, details, category = 'defense', key = null, level = null) {
-  const row = document.createElement('div');
-  row.className = `inventory-row category-${category}`;
-  const icon = artworkNode(key, level, name);
-  const label = document.createElement('span');
-  label.className = 'inventory-name';
-  label.textContent = name;
-  const value = document.createElement('span');
-  value.className = 'inventory-levels';
-  value.textContent = details;
-  row.append(icon, label, value);
-  return row;
-}
-/** Use only an exact local Fan Kit item and level; otherwise show neutral initials. */
-function artworkNode(key, level, name) {
-  const art = artworkFor(key, level);
-  if (art) {
-    const image = document.createElement('img');
-    image.className = 'level-art';
-    image.src = art.path;
-    image.alt = '';
-    image.decoding = 'async';
-    image.setAttribute('aria-hidden', 'true');
-    return image;
-  }
-  const icon = document.createElement('span');
-  icon.className = 'defense-mark';
-  icon.setAttribute('aria-hidden', 'true');
-  icon.textContent = name.split(/\s+/).map((part) => part[0]).join('').slice(0, 2);
-  return icon;
-}
-/** Render every active home build, including non-defense builder occupancy. */
-function renderActiveBuilds() {
-  const panel = $('#active-builds');
-  const active = imported?.activeBuilds ?? [];
-  panel.hidden = active.length === 0;
-  if (!active.length) return;
-  $('#export-time').textContent = `Export ${new Date(imported.exportCapturedAt).toLocaleString()}`;
-  const list = $('#active-list');
-  list.replaceChildren();
-  for (const build of active) {
-    const detail = build.currentLevel === null ? `×${build.count} · ${activeTimerText(build)}` : `Lv ${build.currentLevel} → ${build.pendingLevel} · ×${build.count} · ${activeTimerText(build)}`;
-    list.append(inventoryRow(build.name, detail, build.category, build.key, build.currentLevel === 0 ? build.pendingLevel : build.currentLevel));
-  }
-}
-/** Hide estimates until an export and a valid measured weight are available. */
-function clearResults() {
-  $('#recommendation-summary').hidden = true;
-  $('#builder-plans').hidden = true;
-  availableList.replaceChildren(empty('Recommendations appear after a valid export and measured weight.'));
-  planList.replaceChildren(empty('No plan yet.'));
-  $('#recommendation-state').textContent = imported ? 'Add weight' : 'Waiting';
-}
-/** Create a plain-text empty-state row. */
-function empty(text) {
-  const node = document.createElement('p');
-  node.className = 'empty-state';
-  node.textContent = text;
-  return node;
-}
-/** Format grouped action labels without repeating caveats on every card. */
-function actionCard(action, { step = null, cumulativeDelta = action.staticDelta, staticBefore = 0, measured }) {
-  const card = document.createElement('article');
-  card.className = `action-card category-${action.category}`;
-  const top = document.createElement('div');
-  top.className = 'action-top';
-  const title = document.createElement('h4');
-  const actionLabel = action.kind === 'build' ? `Build ${action.name}` : action.kind === 'merge' ? `Merge ${action.name}` : action.name;
-  title.className = 'action-title';
-  const icon = artworkNode(action.defense, action.toLevel, action.name);
-  icon.classList.add('action-art');
-  const titleText = document.createElement('span');
-  titleText.textContent = `${actionLabel} · Lv ${action.fromLevel} → ${action.toLevel}`;
-  title.append(icon, titleText);
-  const badge = document.createElement('span');
-  badge.className = `action-badge ${step ? 'planned' : 'now'}`;
-  badge.textContent = step ? (step === 1 ? 'Available now' : `After step ${step - 1}`) : 'Available now';
-  top.append(title, badge);
-  const gain = document.createElement('div');
-  gain.className = 'action-gain';
-  const perCopy = document.createElement('strong');
-  perCopy.textContent = signed(action.perCopyDelta);
-  const perCopyLabel = document.createElement('small');
-  perCopyLabel.textContent = ' per copy';
-  perCopy.append(perCopyLabel);
-  const total = document.createElement('span');
-  total.textContent = `×${action.availableCopies} · ${signed(action.staticDelta)} total static`;
-  gain.append(perCopy, total);
-  const projection = document.createElement('p');
-  projection.className = 'action-projection';
-  projection.textContent = `Static ${numberText(staticBefore)} → ${numberText(staticBefore + action.staticDelta)} · ${visibleGainText(action.staticDelta)} visible this step · ${durationText(action.durationSeconds)}`;
-  const cumulative = document.createElement('p');
-  cumulative.className = 'action-cumulative';
-  cumulative.textContent = step && cumulativeDelta !== action.staticDelta
-    ? `${visibleGainText(cumulativeDelta)} cumulative through step ${step} · projected ${estimateText(measured, cumulativeDelta)}`
-    : `Projected ${estimateText(measured, cumulativeDelta)}`;
-  card.append(top, gain, projection, cumulative);
-  return card;
-}
-/** Render one builder-count result without claiming an unproven optimum. */
-function builderResultLine(entry, measured, goal) {
-  const line = document.createElement('div');
-  line.className = 'builder-result';
-  const label = document.createElement('strong');
-  label.textContent = `${entry.builderCount} ${entry.builderCount === 1 ? 'builder' : 'builders'}`;
-  const value = document.createElement('span');
-  if (entry.result.status === 'unavailable') value.textContent = 'Unavailable · active builders exceed this count';
-  else if (entry.result.status === 'unreachable') value.textContent = 'Unreachable with verified actions';
-  else if (entry.result.status === 'bounded-unresolved') value.textContent = 'No reaching plan found within search bound';
-  else if (measured >= goal) value.textContent = 'Already at goal';
-  else {
-    const weight = visibleWeightRange(measured, entry.result.totalStaticDelta);
-    const outcome = weight.low >= goal ? 'range reaches goal' : weight.high >= goal ? 'range straddles goal' : 'best found below goal';
-    value.textContent = `${durationText(entry.result.elapsedSeconds)} · ~+${numberText(weight.gainLow)}–${numberText(weight.gainHigh)} · ${numberText(weight.low)}–${numberText(weight.high)} projected · ${outcome}`;
-  }
-  line.append(label, value);
-  return line;
-}
-/** Group adjacent identical scheduled actions for display, retaining their timing endpoints. */
-function groupedSchedule(steps) {
-  const sorted = [...steps].sort((a, b) => a.startSeconds - b.startSeconds || a.finishSeconds - b.finishSeconds || a.builder - b.builder);
-  const groups = [];
-  for (const step of sorted) {
-    const last = groups.at(-1);
-    if (last && last.key === `${step.kind}:${step.defense}:${step.fromLevel}:${step.toLevel}`) {
-      last.count += 1;
-      last.finish = Math.max(last.finish, step.finishSeconds);
-      last.start = Math.min(last.start, step.startSeconds);
-    } else groups.push({ key: `${step.kind}:${step.defense}:${step.fromLevel}:${step.toLevel}`, name: step.name, kind: step.kind, fromLevel: step.fromLevel, toLevel: step.toLevel, count: 1, start: step.startSeconds, finish: step.finishSeconds });
-  }
-  return groups;
-}
-/** Render best-found steps for the selected builder count. */
-function renderScheduleSequence(entry) {
-  const list = $('#schedule-sequence');
-  list.replaceChildren();
-  if (!entry || entry.result.status !== 'best-found' || !entry.result.steps.length) {
-    list.append(empty('No scheduled action sequence is available for this builder count.'));
-    return;
-  }
-  for (const group of groupedSchedule(entry.result.steps)) {
-    const row = document.createElement('div');
-    row.className = 'schedule-step';
-    const name = document.createElement('strong');
-    name.textContent = `${group.name} · Lv ${group.fromLevel} → ${group.toLevel} · ×${group.count}`;
-    const time = document.createElement('span');
-    time.textContent = `${durationText(group.start)} start · ${durationText(group.finish)} finish`;
-    row.append(name, time);
-    list.append(row);
-  }
-}
-/** Compute bounded schedules only while the fastest-found goal mode is selected. */
-function renderBuilderPlans(data, measured, goal) {
-  const panel = $('#builder-plans');
-  panel.hidden = goal === null || selectedMode !== 'fastest';
-  if (panel.hidden) return;
-  const goalGap = Math.max(0, goal - measured);
-  const requiredStaticDelta = goalGap === 0 ? 0 : Math.ceil(goalGap / 0.095);
-  const key = `${goal}:${measured}:${imported.builderCount}:${JSON.stringify(imported.activeBuilds)}:${JSON.stringify(imported.inventory)}:${JSON.stringify(imported.pendingUpgrades)}`;
-  if (!scheduleCache || scheduleCache.key !== key) {
-    const results = [];
-    for (let builderCount = 1; builderCount <= imported.builderCount; builderCount += 1) {
-      const result = goalGap === 0 ? { status: 'best-found', elapsedSeconds: 0, totalStaticDelta: 0, steps: [] } : planFastestToGoal({
-        ...data, activeBuilds: imported.activeBuilds, exportCapturedAt: imported.exportCapturedAt, builderCount, requiredStaticDelta,
-        beamWidth: 32, maxExpansions: 1400, maxDepth: 90,
-      });
-      results.push({ builderCount, result });
-    }
-    scheduleCache = { key, results };
-  }
-  const select = $('#builder-count');
-  const previous = Number(select.value);
-  select.replaceChildren();
-  if (!scheduleCache.results.length) {
-    const option = document.createElement('option');
-    option.value = '';
-    option.textContent = 'No builders found';
-    select.append(option);
-    $('#builder-results').replaceChildren(empty('No builder is available in the imported village.'));
-    renderScheduleSequence(null);
-    return;
-  }
-  for (const entry of scheduleCache.results) {
-    const option = document.createElement('option');
-    option.value = String(entry.builderCount);
-    option.textContent = `${entry.builderCount} ${entry.builderCount === 1 ? 'builder' : 'builders'}`;
-    select.append(option);
-  }
-  select.value = String(scheduleCache.results.some((entry) => entry.builderCount === previous) ? previous : imported.builderCount);
-  const results = $('#builder-results');
-  results.replaceChildren(...scheduleCache.results.map((entry) => builderResultLine(entry, measured, goal)));
-  renderScheduleSequence(scheduleCache.results.find((entry) => entry.builderCount === Number(select.value)));
-}
-/** Recompute immediate legal actions, five-step lookahead, goal status and schedules. */
-function renderRecommendations() {
-  if (!imported) { clearResults(); return; }
-  try {
-    const measured = parseWeight($('#baseline'), true);
-    const goal = parseWeight($('#goal'), false);
-    const data = { townHall: imported.townHall, inventory: imported.inventory, pendingUpgrades: imported.pendingUpgrades, occupancy: imported.occupancy };
-    const available = recommendUpgrades(data).actions;
-    let plan = planLookahead(data).steps;
-    const staticBefore = coveredStaticWeight(data);
-    if (goal !== null && selectedMode === 'weight') {
-      if (measured >= goal) plan = [];
-      else {
-        const reachingStep = plan.findIndex((step) => visibleWeightRange(measured, step.totalAfter).high >= goal);
-        if (reachingStep >= 0) plan = plan.slice(0, reachingStep + 1);
-      }
-    }
-    availableList.replaceChildren();
-    if (!available.length) availableList.append(empty('No currently legal positive-gain actions exist in the verified defense, trap, and wall catalog.'));
-    else for (const action of available) availableList.append(actionCard(action, { measured, staticBefore }));
-    planList.replaceChildren();
-    if (!plan.length) planList.append(empty(goal !== null && measured >= goal ? 'Current measured weight already meets the goal.' : 'No sourced legal actions are available to plan.'));
-    else for (const item of plan) planList.append(actionCard(item, { step: item.step, cumulativeDelta: item.totalAfter, staticBefore: staticBefore + item.staticBefore, measured }));
-    $('#goal-strategy').hidden = goal === null;
-    $('#recommendation-summary').hidden = false;
-    $('#recommendation-state').textContent = `${available.length} grouped actions`;
-    const total = plan.reduce((sum, action) => sum + action.staticDelta, 0);
-    const summary = $('#recommendation-summary');
-    summary.replaceChildren();
-    const status = document.createElement('strong');
-    const note = document.createElement('span');
-    if (goal !== null) {
-      const range = visibleWeightRange(measured, total);
-      const outcome = measured >= goal ? 'Current measured weight meets the goal.' : range.low >= goal ? 'Estimate range reaches the goal.' : range.high >= goal ? 'Estimate range straddles the goal.' : 'Shown plan stays below goal; more than five steps may be needed.';
-      status.textContent = selectedMode === 'fastest' ? 'Fastest-found schedule · optimality not proven' : `Biggest gains · ${outcome}`;
-      note.textContent = `Goal ${numberText(goal)} · up to ${plan.length} grouped steps · ${visibleGainText(total)} cumulative estimate.`;
-    } else {
-      status.textContent = `Up to ${plan.length} grouped steps · ${signed(total)} total static StrengthWeight`;
-      note.textContent = `${visibleGainText(total)} provisional visible gain through the shown steps.`;
-    }
-    summary.append(status, note);
-    renderBuilderPlans(data, measured, goal);
-    if (goal !== null && selectedMode === 'fastest') {
-      const selected = scheduleCache?.results.find((entry) => entry.builderCount === Number($('#builder-count').value));
-      const total = selected?.result.status === 'best-found' ? selected.result.totalStaticDelta : 0;
-      status.textContent = selected?.result.status === 'best-found' ? 'Fastest-found schedule · optimality not proven' : selected?.result.status === 'unavailable' ? 'Schedule unavailable for this builder count' : 'No best-found schedule within this search bound';
-      note.textContent = selected?.result.status === 'best-found'
-        ? `Goal ${numberText(goal)} · ${durationText(selected.result.elapsedSeconds)} estimate · ${visibleGainText(total)} cumulative static gain estimate.`
-        : `Goal ${numberText(goal)} · ${selected?.result.status === 'unreachable' ? 'No sequence using verified actions reaches it.' : 'No reaching schedule found within the bounded search.'}`;
-    }
-  } catch (error) {
-    $('#recommendation-summary').hidden = true;
-    $('#builder-plans').hidden = true;
-    $('#recommendation-state').textContent = error.message;
-    availableList.replaceChildren(empty(error.message));
-    planList.replaceChildren(empty('Enter valid weight values to calculate projections.'));
-  }
-}
-/** Parse the current paste immediately and clear stale state on errors. */
-function parseCurrentPaste() {
-  $('#recommendation-summary').hidden = true;
-  scheduleCache = null;
-  const raw = villageInput.value;
-  if (!raw.trim()) {
-    imported = null;
-    importState.textContent = 'Waiting for export';
-    importState.className = 'state-chip';
-    importMessage.className = 'message';
-    importMessage.textContent = 'Parsed here as you paste. Nothing is submitted or saved.';
-    renderInventory();
-    clearResults();
-    return;
-  }
-  try {
-    imported = parseVillageExport(raw);
-    importState.textContent = `Town Hall ${imported.townHall} · parsed`;
-    importState.className = 'state-chip good';
-    importMessage.className = 'message success';
-    importMessage.textContent = `${imported.recognized} defensive rows weighted · ${imported.weightedInventory.length} inventory rows · ${imported.activeBuilds.length} active builds · local only.`;
-    renderInventory();
-    renderRecommendations();
-  } catch (error) {
-    imported = null;
-    importState.textContent = 'Check export';
-    importState.className = 'state-chip bad';
-    importMessage.className = 'message error';
-    importMessage.textContent = error.message;
-    renderInventory();
-    clearResults();
-  }
+new ResizeObserver(alignHorizon).observe($('#lineup'));
+
+function renderIdle() {
+  $('#headline').textContent = '';
+  $('#subline').textContent = village ? 'Add your war weight above to see your ranking.' : '';
+  renderLineup([['revengeTower', 2], ['monolith', 5], ['firespitter', 3], ['infernoTower', 12], ['spellTower', 4]].map(([key, level]) => ({ defense: key, toLevel: level, name: recommendationItems[key].name, perCopyDelta: recommendationItems[key].staticWeight[level], availableCopies: 1 })), { idle: true });
 }
 
-villageInput.addEventListener('input', parseCurrentPaste);
-$('#baseline').addEventListener('input', renderRecommendations);
-$('#goal').addEventListener('input', renderRecommendations);
-$('#builder-count').addEventListener('change', renderRecommendations);
-for (const button of document.querySelectorAll('.strategy-button')) {
-  button.addEventListener('click', () => {
-    selectedMode = button.dataset.mode;
-    for (const candidate of document.querySelectorAll('.strategy-button')) {
-      candidate.classList.toggle('selected', candidate === button);
-      candidate.setAttribute('aria-pressed', String(candidate === button));
-    }
-    renderRecommendations();
+/** Weight from now to goal, with each step as a block and the uncertain part hatched. */
+function renderTrack(measured, goal, steps, note) {
+  $('#track').hidden = false;
+  const total = steps.reduce((s, a) => s + a.delta, 0);
+  const range = visibleWeightRange(measured, total);
+  const end = Math.max(goal ?? 0, range.high, measured + 1);
+  const at = (w) => `${Math.min(100, Math.max(0, (100 * (w - measured)) / (end - measured)))}%`;
+  $('#now-num').textContent = num(measured);
+  $('#goal-num').textContent = goal === null ? '' : num(goal); $('#goal-cap').textContent = goal === null ? 'Add a goal to track it' : 'goal';
+  $('#after').textContent = total ? `${note}: ${num(range.low)}–${num(range.high)}` : '';
+  const blocks = []; let sum = 0;
+  steps.forEach((a, i) => {
+    const from = total ? (range.low - measured) * (sum / total) : 0; sum += a.delta;
+    const to = total ? (range.low - measured) * (sum / total) : 0;
+    const b = el('i'); b.style.left = at(measured + from); b.style.width = `${(100 * (to - from)) / (end - measured)}%`;
+    if ((to - from) / (end - measured) > 0.045 && steps.length > 1 && a.label !== null) b.append(el('em', 'n', String(a.label ?? i + 1)));
+    blocks.push(b);
   });
+  if (total) { const m = el('i', 'maybe'); m.style.left = at(range.low); m.style.width = `${(100 * (range.high - range.low)) / (end - measured)}%`; blocks.push(m); }
+  if (goal !== null && goal > measured) { const f = el('span', 'flag'); f.style.left = at(goal); blocks.push(f); }
+  $('#bar').replaceChildren(...blocks);
+  const which = steps.length === 1 ? 'Step 1 alone' : `Steps 1 to ${steps.filter((a) => a.label !== null).length}${steps.some((a) => a.label === null) ? ', plus what is already building,' : ''}`; let text = '';
+  if (goal !== null) text = measured >= goal ? 'You are already at your goal.' : range.low >= goal ? `${which} should reach your goal.` : range.high >= goal ? `${which} could reach your goal. You need ${num(goal - measured)} more; that adds ${num(range.gainLow)} to ${num(range.gainHigh)}.` : `${which} would leave you short. You need ${num(goal - measured)} more; that adds ${num(range.gainLow)} to ${num(range.gainHigh)}.`;
+  else text = 'The striped part is the uncertain end of the estimate.';
+  $('#outcome').textContent = text;
+  $('#bar').setAttribute('aria-label', `Now ${num(measured)}. After these steps ${num(range.low)} to ${num(range.high)}.${goal === null ? '' : ` Goal ${num(goal)}.`}`);
 }
-setInterval(() => { if (imported) renderActiveBuilds(); }, 1000);
+
+function renderGantt(entry) {
+  const box = $('#gantt'); const steps = entry?.result?.steps ?? [];
+  if (entry?.result?.status !== 'best-found' || !steps.length) { fill(box); return; }
+  const end = entry.result.elapsedSeconds;
+  const lanes = Array.from({ length: entry.builderCount }, () => []);
+  village.activeBuilds.filter((b) => !b.extra).flatMap((b) => Array.from({ length: b.count }, () => ({ busy: true, name: b.name, key: b.key, level: b.currentLevel || b.pendingLevel, start: 0, finish: remainingSeconds(b.timerValue, village.exportCapturedAt) })))
+    .sort((a, b) => a.finish - b.finish).forEach((j, i) => lanes[i]?.push(j));
+  for (const s of [...steps].sort((a, b) => a.startSeconds - b.startSeconds)) {
+    const lane = lanes[s.builder - 1], last = lane.at(-1), same = `${s.defense}:${s.toLevel}`;
+    if (last?.same === same) { last.finish = s.finishSeconds; last.n += 1; } else lane.push({ same, n: 1, name: s.name, key: s.defense, level: s.toLevel, kind: s.kind, start: s.startSeconds, finish: s.finishSeconds });
+  }
+  fill(box, ...lanes.map((jobs, i) => {
+    const rail = el('div', 'rail');
+    for (const j of jobs) {
+      const width = (100 * (Math.min(j.finish, end) - j.start)) / end;
+      const label = j.busy ? `${j.name}` : `${j.kind === 'upgrade' ? `${j.name} to ${j.level}` : `${j.kind === 'merge' ? 'Merge' : 'Build'} ${j.name}`}${j.n > 1 ? ` ×${j.n}` : ''}`;
+      const time = j.busy ? `Already building, ${duration(j.finish)}` : duration(j.finish - j.start);
+      const text = el('span', '', label, el('small', '', time));
+      const job = el('div', `job${j.busy ? ' busy' : ''}${width < 11 ? ' tiny' : ''}`, artNode(j.key, j.level, j.name), text);
+      job.title = `${label}. ${time}`; job.style.left = `${(100 * j.start) / end}%`; job.style.width = `max(1.6rem,calc(${width}% - 3px))`; rail.append(job);
+    }
+    return el('div', 'lane', el('span', '', `Builder ${i + 1}`, el('b', '', jobs.length ? `: ${jobs.map((j) => j.name).join(', then ')}` : ': free')), rail);
+  }), el('div', 'axis', el('span', ''), el('div', '', el('span', '', 'Now'), el('span', '', duration(end / 2)), el('span', '', `Goal, ${duration(end)}`))));
+}
+
+const statusText = { unavailable: 'All busy', unreachable: 'Can\'t reach it', 'bounded-unresolved': 'None found' };
+function renderCounts() {
+  $('#builder-count').replaceChildren(...schedules.results.map((e) => {
+    const b = el('button', '', el('strong', '', e.result ? (e.result.status === 'best-found' ? duration(e.result.elapsedSeconds) : statusText[e.result.status]) : 'Working…'), count(e.builderCount, 'builder'));
+    b.type = 'button'; b.setAttribute('aria-pressed', String(e.builderCount === builders)); b.addEventListener('click', () => { builders = e.builderCount; render(); $(`#builder-count button:nth-child(${e.builderCount})`)?.focus(); }); return b;
+  }));
+}
+/** Search one builder count per task so the page stays responsive. */
+async function computeSchedules(data, measured, goal) {
+  const id = ++run; const need = goal <= measured ? 0 : Math.ceil((goal - measured) / 0.095);
+  const order = [...schedules.results].sort((a, b) => (b.builderCount === builders) - (a.builderCount === builders));
+  for (const e of order) {
+    await new Promise((r) => setTimeout(r, 20)); if (id !== run) return;
+    e.result = need === 0 ? { status: 'best-found', elapsedSeconds: 0, totalStaticDelta: 0, steps: [] } : planFastestToGoal({ ...data, activeBuilds: village.activeBuilds, exportCapturedAt: village.exportCapturedAt, builderCount: e.builderCount, requiredStaticDelta: need, beamWidth: 32, maxExpansions: 1400, maxDepth: 90 });
+    if (mode === 'fastest') { if (e.builderCount === builders) render(); else renderCounts(); }
+  }
+}
+
+function renderFastest(data, measured, goal, fallback) {
+  const key = JSON.stringify([goal, measured, village.exportCapturedAt, village.inventory, village.activeBuilds]);
+  if (builders === null || builders > village.builderCount) builders = village.builderCount;
+  $('#builder-plans').hidden = village.builderCount < 1;
+  if (schedules?.key !== key) { schedules = { key, results: Array.from({ length: village.builderCount }, (_, i) => ({ builderCount: i + 1, result: null })) }; computeSchedules(data, measured, goal); }
+  renderCounts();
+  const entry = schedules.results.find((e) => e.builderCount === builders), r = entry?.result;
+  renderGantt(entry);
+  if (r?.status === 'best-found' && r.steps.length) {
+    const groups = new Map();
+    for (const s of r.steps) { const k = `${s.defense}:${s.toLevel}:${s.kind}`; const g = groups.get(k); if (g) { g.availableCopies += 1; g.finish = Math.max(g.finish, s.finishSeconds); } else groups.set(k, { ...s, availableCopies: 1, finish: s.finishSeconds }); }
+    const items = [...groups.values()].sort((a, b) => a.startSeconds - b.startSeconds || b.perCopyDelta - a.perCopyDelta).map((g) => ({ ...g, when: `done in ${duration(g.finish)}` }));
+    $('#headline').textContent = `Reach ${num(goal)} in about ${spoken(r.elapsedSeconds)}`;
+    $('#subline').textContent = `Fastest schedule found for ${count(builders, 'builder')}. ${items.length > 5 ? `Showing the first 5 of ${items.length} steps.` : 'Upgrades already running count too.'}`;
+    renderLineup(items.slice(0, 5));
+    const own = r.steps.reduce((s, a) => s + a.staticDelta, 0), rest = r.totalStaticDelta - own;
+    renderTrack(measured, goal, [...items.map((g, i) => ({ delta: g.perCopyDelta * g.availableCopies, label: i + 1 })), ...(rest > 0 ? [{ delta: rest, label: null }] : [])], 'When it finishes');
+    return;
+  }
+  if (measured >= goal) { $('#headline').textContent = 'You are already at your goal'; $('#subline').textContent = 'Raise the goal to plan further.'; }
+  else if (!r) { $('#headline').textContent = 'Finding the fastest route…'; $('#subline').textContent = `Checking schedules for ${count(builders, 'builder')}.`; }
+  else {
+    $('#headline').textContent = r.status === 'unavailable' ? `${count(builders, 'builder')} ${builders === 1 ? 'is' : 'are'} already busy` : r.status === 'unreachable' ? 'No upgrade path reaches this goal' : 'No fast route found for this goal';
+    $('#subline').textContent = r.status === 'unavailable' ? 'Pick a higher builder count below to include the upgrades already running.' : 'Try a lower goal or another builder count. Your biggest gains are shown here.';
+  }
+  renderLineup(fallback); renderTrack(measured, goal, fallback.map((a) => ({ delta: a.staticDelta })), 'After these steps');
+}
+
+function renderAvailable(actions) {
+  const top = actions[0]?.perCopyDelta ?? 1, shown = showAll ? actions : actions.slice(0, 8);
+  fill($('#available-list'), ...shown.map((a) => {
+    const g = el('div', 'gain', el('b', '', gain(a.perCopyDelta)), el('i'), el('small', '', `${num(a.perCopyDelta)} StrengthWeight`)), share = a.perCopyDelta / top;
+    g.style.cssText = `--p:${(share * 100).toFixed(1)}%;--st:${(68 + Math.sqrt(share) * 50).toFixed(0)}%`;
+    return el('li', '', el('div', 'pic', artNode(a.defense, a.toLevel, a.name)), el('div', '', el('strong', '', a.name), el('small', '', `${levels(a)}${a.availableCopies > 1 ? `, ${num(a.availableCopies)} copies` : ''}`)), g, el('div', 'time', duration(a.durationSeconds)));
+  }));
+  if (!actions.length) $('#available-list').append(el('li', '', 'Everything available at this Town Hall is already done.'));
+  $('#more').hidden = actions.length <= 8; $('#more').textContent = showAll ? 'Show the top 8' : `Show all ${actions.length}`;
+}
+
+const activeTime = (b) => { const s = remainingSeconds(b.timerValue, village.exportCapturedAt); return [s, s > 0 ? `${duration(s)} left` : 'Done? Paste a new export']; };
+function renderActive() {
+  const list = village?.activeBuilds ?? []; $('#active-builds').hidden = !list.length;
+  fill($('#active-list'), ...list.map((b) => {
+    const body = el('div', '', el('strong', '', b.name), ` ${activeBuildLevels(b)}`, el('span', 'left', activeTime(b)[1]));
+    const total = recommendationItems[b.key]?.durationSeconds?.[b.pendingLevel];
+    if (total) { const p = el('progress'); p.max = total; p.setAttribute('aria-label', `${b.name} progress`); body.append(p); }
+    return el('li', '', buildArtNode(b), body);
+  }));
+  if (list.length) $('#export-time').textContent = `Counting from your export, ${new Date(village.exportCapturedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}.`;
+  tick();
+}
+/** Update countdown text in place so artwork never reloads. */
+function tick() {
+  (village?.activeBuilds ?? []).forEach((b, i) => { const li = $('#active-list').children[i]; if (!li) return; const [s, t] = activeTime(b); const n = li.querySelector('.left'); if (n.textContent !== t) n.textContent = t; const p = li.querySelector('progress'); if (p) p.value = Math.max(0, p.max - s); });
+}
+
+const names = { defense: 'Defenses', trap: 'Traps', wall: 'Walls', building: 'Buildings', troops: 'Troops', spells: 'Spells', heroes: 'Heroes', pets: 'Pets', equipment: 'Equipment', unmodeled: 'Not recognized' };
+function renderVillage() {
+  const groups = new Map(); const add = (c, r) => groups.set(c, [...(groups.get(c) ?? []), r]);
+  for (const r of village.weightedInventory) add(r.category, r);
+  for (const r of village.unmodeledDefenses) add(r.category ?? 'defense', { ...r, weight: null, id: null });
+  for (const r of village.unmodeledItems) add('unmodeled', r);
+  fill($('#inventory-list'), ...Object.keys(names).filter((c) => groups.has(c)).map((c) => {
+    const rows = groups.get(c), tiled = ['defense', 'trap', 'wall'].includes(c);
+    const total = rows.reduce((s, r) => s + (r.weight ?? 0) * r.count, 0);
+    const d = el('details', '', el('summary', '', names[c], el('span', '', tiled ? `${num(total)} StrengthWeight` : count(rows.length, 'type')))); d.open = c === 'defense';
+    d.append(el('ul', tiled ? 'tiles' : 'plain', ...rows.map((r) => {
+      const lv = r.level === null ? 'Level unknown' : `Level ${r.level}`, n = r.count > 1 ? ` ×${num(r.count)}` : '';
+      if (!tiled) return el('li', '', el('span', '', r.name), el('span', '', lv + n));
+      const li = el('li', '', artNode(r.key ?? itemsById[r.id]?.key, r.level, r.name), el('div', '', el('b', '', r.name), el('span', '', lv + n), ...(r.upgrading ? [el('em', '', 'Upgrading')] : [])));
+      li.title = r.weight === null ? 'Weight unknown' : `${num(r.weight)} StrengthWeight each`; return li;
+    }))); return d;
+  }));
+}
+
+function measurementText(m) {
+  const th = village?.townHall;
+  if (m.status === 'empty') return 'The total, or what one storage shows.';
+  if (m.status === 'invalid') return 'Enter a whole number from 1 to 10,000,000.';
+  if (m.mode === 'storage') return `One storage × ${m.multiplier} = ${num(m.visibleWeight)} total`;
+  if (m.mode === 'unavailable') return `No storage rule for ${th ? `Town Hall ${th}` : 'this village yet'}. Using ${num(m.visibleWeight)} as the total.`;
+  if (m.inputMode === 'auto' && m.mode === 'unverified') return `Read as the total. ${th ? 'If this is one storage, choose One storage.' : 'Paste your village to detect storages.'}`;
+  return 'Read as the total.';
+}
+
+function render() {
+  const m = resolveMeasuredWeight($('#baseline').value, village?.townHall ?? null, inputMode);
+  const out = $('#measurement-result'); out.textContent = measurementText(m); out.classList.toggle('bad', m.status === 'invalid');
+  const raw = $('#goal').value.trim(), goodGoal = /^\d{1,8}$/.test(raw) && +raw >= 1 && +raw <= 10_000_000, goal = goodGoal ? Number(raw) : null;
+  $('#goal-message').textContent = raw && !goodGoal ? 'Enter a whole number, or clear it.' : m.status === 'valid' && goal !== null ? (goal > m.visibleWeight ? `${num(goal - m.visibleWeight)} to go` : 'Already reached') : 'Total war weight you want to reach.';
+  $('#goal-message').classList.toggle('bad', Boolean(raw) && !goodGoal);
+  const ready = village && m.status === 'valid';
+  document.body.classList.toggle('is-empty', !village);
+  $('#results').hidden = !village; $('#track').hidden = true; $('#builder-plans').hidden = true; $('#goal-strategy').hidden = !ready || goal === null;
+  document.querySelector('.avail').hidden = !ready;
+  if (!ready) { run += 1; schedules = null; renderIdle(); return; }
+  const measured = m.visibleWeight;
+  const data = { townHall: village.townHall, inventory: village.inventory, pendingUpgrades: village.pendingUpgrades, occupancy: village.occupancy };
+  const actions = recommendUpgrades(data).actions; let plan = planLookahead(data).steps;
+  renderAvailable(actions);
+  if (!actions.length) { $('#headline').textContent = 'Nothing left to upgrade'; $('#subline').textContent = 'Every defense, trap and wall is at its limit for this Town Hall.'; fill($('#lineup')); renderTrack(measured, goal, [], ''); return; }
+  if (goal !== null && mode === 'fastest') { renderFastest(data, measured, goal, plan); return; }
+  let reach = plan.length;
+  if (goal !== null) { const i = measured >= goal ? -1 : plan.findIndex((s) => visibleWeightRange(measured, s.totalAfter).high >= goal); reach = measured >= goal ? 0 : i >= 0 ? i + 1 : plan.length; }
+  const first = plan[0], r = visibleWeightRange(1, first.perCopyDelta);
+  $('#headline').textContent = sentence(first);
+  $('#subline').textContent = `It adds about ${num(r.gainLow)} to ${num(r.gainHigh)} war weight, more than anything else you can start today. ${first.durationSeconds ? `It takes ${spoken(first.durationSeconds)}.` : 'It finishes instantly.'}`;
+  renderLineup(plan);
+  renderTrack(measured, goal, plan.slice(0, reach).map((a) => ({ delta: a.staticDelta })), reach > 1 ? `After steps 1 to ${reach}` : 'After step 1');
+}
+
+function readExport() {
+  const msg = $('#import-message'), raw = input.value; schedules = null; showAll = false; builders = null;
+  msg.classList.remove('bad');
+  if (!raw.trim()) { village = null; msg.textContent = 'Read on this device. Nothing is sent or saved.'; }
+  else try {
+    village = parseVillageExport(raw); input.classList.remove('open');
+    msg.textContent = `${count(village.recognized, 'defense, trap and wall group')} read, ${village.activeBuilds.length} building now.`;
+    $('#town-hall-label').textContent = `Town Hall ${village.townHall}, ${count(village.builderCount, 'builder')}`;
+  } catch (error) { village = null; msg.textContent = error.message; msg.classList.add('bad'); }
+  $('#village-summary').hidden = !village; $('#replace').textContent = 'Replace';
+  if (village) { renderVillage(); } renderActive(); render();
+}
+
+input.addEventListener('input', readExport);
+$('#replace').addEventListener('click', () => { const open = input.classList.toggle('open'); $('#replace').textContent = open ? 'Cancel' : 'Replace'; if (open) { input.focus(); input.select(); } });
+$('#baseline').addEventListener('input', render); $('#goal').addEventListener('input', render);
+$('#more').addEventListener('click', () => { showAll = !showAll; render(); });
+const press = (attr, value) => document.querySelectorAll(`[data-${attr}]`).forEach((b) => b.setAttribute('aria-pressed', String(b.getAttribute(`data-${attr}`) === value)));
+document.querySelectorAll('[data-measurement-mode]').forEach((b) => b.addEventListener('click', () => { inputMode = b.dataset.measurementMode; press('measurement-mode', inputMode); render(); }));
+document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => { mode = b.dataset.mode; press('mode', mode); render(); }));
+setInterval(() => { if (village) tick(); }, 1000);
+
+readExport();
+void loadArt(new URL(window.location.href)).then((found) => {
+  if (!found) return;
+  if (village) { renderVillage(); renderActive(); }
+  render();
+});

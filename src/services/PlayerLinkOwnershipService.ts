@@ -52,6 +52,7 @@ export async function resolveVerifiedOwner(input: {
   playerTag: string;
   from: Date;
   to: Date;
+  ownershipMode?: "verified" | "linked";
 }): Promise<VerifiedOwnerResult> {
   const playerTag = normalizeClashTagWithHash(input.playerTag);
   const from = input.from.getTime();
@@ -110,7 +111,7 @@ export async function resolveVerifiedOwner(input: {
       );
       const identityId = covering[0]!.ownerIdentityId;
       if (covering.some((event) => event.ownerIdentityId !== identityId)) return unknown("OWNER_CHANGED");
-      if (identityId === null || covering.some((event) => !event.ownerProven)) return unknown("NOT_PROVEN");
+      if (identityId === null || (input.ownershipMode !== "linked" && covering.some((event) => !event.ownerProven))) return unknown("NOT_PROVEN");
       const erased = await tx.duskIdentityErasure.findUnique({ where: { identityId } });
       return erased ? unknown("NOT_PROVEN") : { status: "KNOWN" as const, identityId };
     },

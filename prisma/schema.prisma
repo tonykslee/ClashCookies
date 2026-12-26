@@ -388,6 +388,8 @@ model TransferSwap {
   createdAt                DateTime           @default(now())
   proposalExpiresAt        DateTime
   acceptedAt               DateTime?
+  /// Ownership verification mode captured at acceptance; accepted obligations keep their admitted mode.
+  requireVerifiedOwnership Boolean            @default(true)
   /// Immutable paid-transfer terms captured at the second acceptance; later guild holds are prospective.
   paidRewardAtAcceptance   Boolean            @default(false)
   paidRewardStartsAt       DateTime?
@@ -3044,6 +3046,7 @@ model DuskIdentity {
   binding             DuskIdentityBinding?
   erasure             DuskIdentityErasure?
   wallets             DuskWallet[]
+  enrollments         DuskGuildEnrollment[]
   actorEntries        DuskLedgerEntry[]               @relation("DuskLedgerEntryActor")
   beneficiaryEntries  DuskLedgerEntry[]               @relation("DuskLedgerEntryBeneficiary")
   beneficiaryClaims   DuskLedgerSourceEventClaim[]    @relation("DuskSourceClaimBeneficiary")
@@ -3149,6 +3152,18 @@ model DuskWallet {
   @@unique([walletId, guildId])
   @@unique([walletId, guildId, identityId])
   @@index([updatedAt])
+}
+
+/// Explicit member opt-in for this guild's Dusk economy. A first `/duskit` invocation creates it;
+/// legacy wallets and historical ledger entries are deliberately not backfilled.
+model DuskGuildEnrollment {
+  guildId    String
+  identityId String   @db.Uuid
+  enrolledAt DateTime @default(now())
+  identity   DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+
+  @@id([guildId, identityId])
+  @@index([identityId, enrolledAt])
 }
 
 /// Append-only signed accounting entries. Never use PlayerLink/playerTag as wallet ownership.

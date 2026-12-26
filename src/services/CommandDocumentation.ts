@@ -217,17 +217,36 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
   },
   dusk: {
-    summary: "View your private guild wallet, transaction history, or open the guild administrator setup panel.",
+    summary: "Open the Duskits economy portal or configure this guild's economy.",
     details: [
-      "Use `/dusk` to view only the wallet owned by your Discord identity. Use `/dusk setup:true` to open the private economy setup panel; setup requires fresh Administrator permission in the same guild.",
+      "Use `/duskit` as the permanent member entry point. Its first deliberate use in an economy-enabled guild enrolls your Discord identity and opens your private wallet; later uses open the portal without changing enrollment. The portal links wallet, earning quests, shop, history and the Transfer Hub when enabled. Existing balances and ledger history are preserved, and enrollment does not create rewards for earlier activity. `/dusk` remains a compatible wallet entry point.",
+      "Use `/dusk setup:true` to open the private economy setup panel; setup requires fresh Administrator permission in the same guild. The account policy defaults to ordinary linked accounts; administrators can require verified accounts for account-based eligibility. Verification remains optional profile flair otherwise. Enrollment and settings are guild scoped.",
       "The wallet hub shows available balance, lifetime qualifying earnings, and a bounded recent transaction list.",
       "Use `View History` to browse bounded pages of your own ledger. Wallet details and history are always private and never accept another user's ID.",
       "An uninitialized wallet is shown as zero without creating a wallet or ledger entry.",
       "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account that is token-verified as yours, has two months of continuous alliance membership and no recent change of owner, plus complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
-      "Where configured, `Clan Transfers` lets you opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
+      "Where configured, `Transfer Hub` (also available as `/transfer-hub`) lets enrolled members opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
       "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the shipped personal +1 Market item. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
     ],
-    examples: ["/dusk", "/dusk setup:true"],
+    examples: ["/duskit", "/transfer-hub", "/dusk setup:true"],
+  },
+  duskit: {
+    summary: "Open the permanent member-facing Duskits economy portal.",
+    details: [
+      "The first deliberate use in an economy-enabled guild enrolls your Discord identity and opens your private wallet. Later uses open the portal without changing enrollment or creating duplicate awards.",
+      "The portal links wallet, earning quests, shop, history, and the Transfer Hub when that separate feature is enabled. Enrollment is guild scoped and does not backdate rewards; existing balances and ledger history are preserved.",
+      "Account-based eligibility still needs a legitimately linked game account. Ordinary linked accounts are the default; an administrator can require verified accounts in `/dusk setup`. Verification remains optional profile flair otherwise.",
+    ],
+    examples: ["/duskit"],
+  },
+  "transfer-hub": {
+    summary: "Open the voluntary Clan Transfer Hub for enrolled members.",
+    details: [
+      "Use the Transfer Hub to opt specific linked accounts into possible clan swaps, select acceptable destinations, and preview offers. It moves no account and grants no Duskits.",
+      "You must first open `/duskit` in this guild. The Hub also keeps its separate activation gate and guild scope; if it is not enabled, this command cannot open it.",
+      "Account ownership and activity evidence are checked under this guild's account policy. Accepted transfer obligations keep their admitted terms if an administrator changes the policy later.",
+    ],
+    examples: ["/transfer-hub"],
   },
   help: {
     summary: "Browse command docs and examples.",

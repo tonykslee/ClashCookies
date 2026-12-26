@@ -73,6 +73,8 @@ export const COMMAND_PERMISSION_TARGETS = [
   "ticket:add",
   "ticket:remove",
   "dusk",
+  "duskit",
+  "transfer-hub",
   "dusk-admin",
   "dusk-admin:audit",
   "dusk-admin:adjust",

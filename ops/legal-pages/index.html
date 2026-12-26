@@ -1,24 +1,129 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="robots" content="noindex,nofollow">
-  <meta name="theme-color" content="#10131d">
-  <title>Dusk — Clan operations for Discord</title>
-  <style>
-    :root{color-scheme:dark;--bg:#10131d;--panel:#191e2b;--ink:#f5f4f8;--muted:#c1c5d1;--amber:#ffc36b;--violet:#b5a1ff;font:16px/1.6 system-ui,sans-serif}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 78% -8%,#3b2c5d,transparent 39rem),var(--bg);color:var(--ink)}a{color:inherit}a:focus-visible{outline:3px solid var(--amber);outline-offset:4px;border-radius:.25rem}.wrap{width:min(68rem,100% - 2.5rem);margin:auto}.top{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1.2rem 0;border-bottom:1px solid #ffffff17}.brand{font-weight:800;letter-spacing:.04em;text-decoration:none}.nav{display:flex;gap:1rem;flex-wrap:wrap}.nav a,.policies a{color:var(--muted);text-decoration:none}.nav a:hover,.policies a:hover{color:var(--amber)}main{padding:clamp(3rem,8vw,7rem) 0}.eyebrow{color:var(--amber);letter-spacing:.14em;text-transform:uppercase;font-size:.8rem;font-weight:750}.hero{max-width:53rem}h1{font-size:clamp(3rem,10vw,6.6rem);letter-spacing:-.055em;line-height:.94;margin:.8rem 0 1.3rem}h1 span{color:var(--violet)}.intro{max-width:43rem;color:var(--muted);font-size:clamp(1.08rem,2vw,1.28rem)}.actions{display:flex;gap:.8rem;flex-wrap:wrap;margin:2rem 0 4rem}.button{display:inline-block;padding:.8rem 1.1rem;border-radius:.75rem;font-weight:750;text-decoration:none;border:1px solid #504567;background:#211c31}.button.primary{background:var(--amber);color:#20170a;border-color:var(--amber)}.button:hover{filter:brightness(1.08)}.section-head{display:flex;align-items:end;justify-content:space-between;gap:1rem;margin:3rem 0 1rem}.section-head h2{margin:0;font-size:1.6rem}.section-head a{color:var(--violet)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14.5rem),1fr));gap:1rem}.card{display:block;padding:1.2rem;border:1px solid #393e50;border-radius:1rem;background:linear-gradient(145deg,#1b2030,#151924);text-decoration:none}.card:hover{border-color:var(--violet)}.card strong,.card span{display:block}.card span,.muted{color:var(--muted);font-size:.94rem}.update{padding:1.2rem 0;border-top:1px solid #ffffff1b}.update h3{margin:.1rem 0 .35rem}.update p{margin:.4rem 0;color:var(--muted);white-space:pre-wrap}.release-meta{color:#a7aabb;font-size:.82rem}.empty{color:var(--muted);padding:1rem 0}.policies{margin-top:4rem;padding-top:1.2rem;border-top:1px solid #ffffff17;color:var(--muted);font-size:.92rem}
-  </style>
-  <script src="/site-config.js"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#241f22">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>Dusk: run your Clash alliance from Discord</title>
+<meta name="description" content="Dusk is a Discord bot for Clash of Clans leaders. See which clans are ready, who's looking after each one, how the match should go, and who followed the plan.">
+<link rel="stylesheet" href="/dusk.css">
+<link rel="stylesheet" href="/home.css">
+<script src="/site-config.js"></script>
 </head>
 <body>
-  <header class="wrap top"><a class="brand" href="/">DUSK</a><nav class="nav" aria-label="Main navigation"><a href="/changelog">Changelog</a><a href="/commands" id="commands-link" hidden>Commands</a><a href="https://api.duskhq.xyz/docs">API Docs</a><a href="https://www.youtube.com/@TiloHQ">YouTube</a></nav></header>
-  <main class="wrap">
-    <section class="hero" aria-labelledby="hero-title"><p class="eyebrow">Clash of Clans operations · in Discord</p><h1 id="hero-title">Keep your clan<br><span>in sync.</span></h1><p class="intro">Dusk brings command-driven clan and alliance workflows into Discord, with a shared view of war activity and the tools leaders need to coordinate.</p><div class="actions"><a class="button primary" id="invite-link" hidden>Add Dusk to Discord</a><a class="button" id="follow-link" hidden>Follow Updates</a><a class="button" href="/changelog">View changelog</a></div></section>
-    <section aria-labelledby="latest-title"><div class="section-head"><h2 id="latest-title">Latest update</h2><a href="/changelog">All updates →</a></div><div id="latest-update" class="empty" aria-live="polite">Loading published updates…</div></section>
-    <section aria-labelledby="resources-title"><div class="section-head"><h2 id="resources-title">Resources</h2></div><div class="grid"><a class="card" href="https://api.duskhq.xyz/docs"><strong>API Docs</strong><span>Integration reference</span></a><a class="card" href="https://logs.duskhq.xyz/"><strong>Grafana</strong><span>Staff access · sign-in required</span></a><a class="card" href="https://www.youtube.com/@TiloHQ"><strong>TiloHQ on YouTube</strong><span>Guides and Clash content</span></a></div></section>
-    <footer class="policies"><a href="/terms">Terms of Service</a> · <a href="/privacy">Privacy Policy</a></footer>
-  </main>
-  <script src="/site.js" defer></script>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top"><div class="wrap">
+  <a class="brand" href="/" aria-label="Dusk home"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="dusk-sun" x1="0" y1="5" x2="0" y2="72" gradientUnits="userSpaceOnUse"><stop stop-color="#ffcb74"/><stop offset="1" stop-color="#ee4f2b"/></linearGradient></defs><path fill="url(#dusk-sun)" d="M6.51 66A46 46 0 1 1 93.49 66H86V72H80V66H74V72H68V45H60.2V52H53.9V45H46.1V52H39.8V45H32V72H26V66H20V72H14V66Z"/><path fill="#ffb457" d="M42.500 94V77.500a7.500 7.500 0 0 1 15 0V94Z"/></svg><span class="wordmark">Dusk</span></a>
+  <nav aria-label="Main navigation">
+    <a class="lab-link" href="https://weightlab.duskhq.xyz/">Weight Lab</a>
+    <a href="/changelog">Changelog</a>
+    <a href="/commands" id="commands-link" hidden>Commands</a>
+    <a href="https://api.duskhq.xyz/docs">API Docs</a>
+    <a href="https://www.youtube.com/@TiloHQ">YouTube</a>
+  </nav>
+</div></header>
+<main id="main">
+<section class="hero" id="top" aria-labelledby="hero-title">
+  <div class="wrap pitch">
+    <h1 id="hero-title" class="display">Run your Clash alliance from Discord</h1>
+    <div>
+      <p>Dusk is a Discord bot for Clash of Clans leaders. See which clans are ready, who's looking after each one, how the match should go, and who followed the plan.</p>
+      <p class="actions">
+        <a class="button" id="invite-link" hidden>Add Dusk to Discord</a>
+        <a class="button" href="#war" id="tour-link">Follow one war</a>
+        <a class="button quiet" href="https://weightlab.duskhq.xyz/">Open Weight Lab</a>
+        <a class="button quiet" id="follow-link" hidden>Follow Updates</a>
+      </p>
+    </div>
+  </div>
+  <div class="horizon" aria-hidden="true">
+    <span class="sun"></span>
+    <span class="setting">Dusk</span>
+    <div class="ground"></div>
+    <div class="lineup" id="lineup"><span class="art" data-art="revengeTower:2"></span><span class="art" data-art="infernoTower:12"></span><span class="art" data-art="eagleArtillery:7"></span><span class="art" data-art="monolith:5"></span><span class="art" data-art="scattershot:7"></span><span class="art" data-art="firecrackerTower:2"></span><span class="art" data-art="xBow:14"></span></div>
+  </div>
+</section>
+
+<section class="war" id="war" aria-labelledby="war-title">
+  <div class="wrap">
+    <h2 id="war-title" class="display">One war, start to finish</h2>
+    <p class="lede">What leaders see in Discord as an FWA war comes together. These examples use made-up clans and players.</p>
+    <div class="phases" role="tablist" aria-label="Stages of a war" id="phases">
+      <button type="button" role="tab" id="tab-0" aria-controls="panel-0"><span>Readiness</span><small>Before the next war</small></button>
+      <button type="button" role="tab" id="tab-1" aria-controls="panel-1"><span>Claims</span><small>Reps pick clans</small></button>
+      <button type="button" role="tab" id="tab-2" aria-controls="panel-2"><span>Matching</span><small>War declared</small></button>
+      <button type="button" role="tab" id="tab-3" aria-controls="panel-3"><span>Bases</span><small>Preparation day</small></button>
+      <button type="button" role="tab" id="tab-4" aria-controls="panel-4"><span>Compliance</span><small>Battle day and after</small></button>
+    </div>
+    <div id="panels">
+      <div class="panel" role="tabpanel" id="panel-0" aria-labelledby="tab-0"><div><h3 class="display">See which clans are ready</h3><p class="say">One dashboard shows every clan's member count, whether its lineup needs work, and how closely it resembles other FWA lineups.</p><p class="cmds"><code>/sync readiness</code><code>/compo advice</code></p></div>
+        <div class="chat"><div class="who"><img src="/dusk.svg" width="40" height="40" alt="">Dusk <b>APP</b></div>
+          <div class="msg"><div class="embed ready"><strong>FWA Readiness (3)</strong><span><b>Similar FWA lineups</b> (last column; not match odds)</span><span>✅ | EC | <u>Ember Company</u> | 50/50 | 34%</span><span>✅ | LT | <u>Low Tide</u> | 50/50 | 21%</span><span>⚠️ | SH | <u>Slate Harbor</u> | 48/50 | 9%</span></div><div class="btns"><span class="blue">🔄 Refresh</span><span>View Availability &amp; Claims</span></div></div></div></div>
+      <div class="panel" role="tabpanel" id="panel-1" aria-labelledby="tab-1"><div><h3 class="display">Every clan has someone on it</h3><p class="say">Reps react with a clan's badge to claim it, or 💤 if they're away. Leaders see the gaps at a glance, and who has been doing the work.</p><p class="cmds"><code>/sync post status</code><code>/clan rep</code><code>/repwork</code></p></div>
+        <div class="chat"><div class="who"><img src="/dusk.svg" width="40" height="40" alt="">Dusk <b>APP</b></div>
+          <div class="msg"><div class="embed claims"><span>Claimed: <strong>2/3</strong></span><span>Unavailable (💤): <strong>1</strong></span><span>💤 <span class="m">@Tuck</span></span><strong>Claimed Clans</strong><span>🔥 <strong>EC</strong> (Ember Company): <span class="m">@Mags</span></span><span>🌊 <strong>LT</strong> (Low Tide): <span class="m">@Orrin</span></span><strong>Unclaimed Clans</strong><span>⚓ <strong>SH</strong> (Slate Harbor)</span></div></div></div></div>
+      <div class="panel" role="tabpanel" id="panel-2" aria-labelledby="tab-2"><div><h3 class="display">Know what the match means</h3><p class="say">Dusk reads the opponent, works out whether it's an FWA match and which side should win. A leader confirms, and the war plan goes to the clan.</p><p class="cmds"><code>/fwa match</code><code>/warplan</code></p></div>
+        <div class="chat"><div class="who"><img src="/dusk.svg" width="40" height="40" alt="">Dusk <b>APP</b></div>
+          <div class="msg"><div class="embed win"><strong>Ember Company vs Northern Lanterns</strong><span>Match type: <strong>FWA</strong></span><span>Outcome: <strong>🟢 WIN</strong></span></div><div class="btns"><span>Send Mail</span><span>Alliance View</span></div></div></div></div>
+      <div class="panel" role="tabpanel" id="panel-3" aria-labelledby="tab-3"><div><h3 class="display">Fifty bases, all checked</h3><p class="say">List the positions that need a base swap. Dusk messages those players directly and counts up as each one confirms.</p><p class="cmds"><code>/fwa base-swap</code><code>/fwa match-checklist</code></p></div>
+        <div class="chat"><div class="who"><img src="/dusk.svg" width="40" height="40" alt="">Dusk <b>APP</b></div>
+          <div class="msg"><h4>47 / 50 war bases</h4><p>✅ #4 <span class="m">@Mags</span></p><p>▫️ #11 <span class="m">@Orrin</span></p><p>▫️ #23 <span class="m">@Tuck</span></p><p>▫️ #38 <span class="m">@Pell</span></p><p>React with ✅ once your base is swapped.</p></div></div></div>
+      <div class="panel" role="tabpanel" id="panel-4" aria-labelledby="tab-4"><div><h3 class="display">See who followed the plan</h3><p class="say">Every attack is checked against the war plan. Leaders get the player, the target and the reason, then a summary of every clan side by side.</p><p class="cmds"><code>/fwa compliance</code><code>/fwa police</code><code>/sync retrospective</code></p></div>
+        <div class="chat"><div class="who"><img src="/dusk.svg" width="40" height="40" alt="">Dusk <b>APP</b></div>
+          <div class="msg"><div class="embed plan"><strong>Ember Company</strong><span>⚔️ Attacks Logged: 97</span><span>❌ Missed Both Attacks: 1</span><span>⚠️ Didn't Follow Plan: 1</span><span><strong>#12 Kestrel</strong><br>→ #31 ★ ★ ★ ⚠️</span></div></div></div></div>
+    </div>
+  </div>
+</section>
+
+<section class="asks" aria-labelledby="asks-title">
+  <div class="wrap">
+    <h2 id="asks-title" class="display">Ask Dusk from any channel</h2>
+    <dl>
+      <div><dt>What do I still have to do?</dt><dd><code>/todo</code> Your unfinished war, CWL, raid and Clan Games attacks across every linked account.</dd></div>
+      <div><dt>Who has gone quiet?</dt><dd><code>/inactive</code> Members with no activity for a number of days, or who skipped both attacks in recent wars.</dd></div>
+      <div><dt>Is this clan healthy?</dt><dd><code>/clan-health</code> Composition, inactivity, unlinked accounts and war history for one clan.</dd></div>
+      <div><dt>Who's playing CWL this month?</dt><dd><code>/roster</code> Signups, Town Hall and weight limits, and pings for whoever hasn't answered.</dd></div>
+      <div><dt>Whose account is that?</dt><dd><code>/accounts</code> Every linked account for a Discord member, grouped by the clan it's in now.</dd></div>
+      <div><dt>How did raid weekend go?</dt><dd><code>/raids</code> Capital progress, medal estimates and hit history for each clan.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="lab" aria-labelledby="lab-title">
+  <div class="wrap">
+    <div class="lab-copy">
+      <h2 id="lab-title" class="display">Weight Lab shows which upgrade adds the most</h2>
+      <p>Paste your village export. Weight Lab ranks every defense, trap and wall you can start today by the war weight it adds, or finds the quickest way to your target.</p>
+      <p class="actions"><a class="button" href="https://weightlab.duskhq.xyz/">Open Weight Lab</a></p>
+    </div>
+  </div>
+  <div class="lab-stage"><div class="wrap" id="lab-stage">
+    <figure class="sun-behind"><span class="art" data-art="spikyTower:1" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>1,680–2,880</b>Build a Spiky Tower</figcaption></figure>
+    <figure><span class="art" data-art="firecrackerTower:1" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>320–549</b>Merge a Firecracker Tower</figcaption></figure>
+    <figure><span class="art" data-art="monolith:5" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>175–300</b>Monolith to level 5</figcaption></figure>
+    <figure><span class="art" data-art="revengeTower:2" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>175–300</b>Revenge Tower to level 2</figcaption></figure>
+  </div></div>
+</section>
+
+<section class="news on-ink">
+  <div class="wrap">
+    <div aria-labelledby="latest-title" role="region"><h2 id="latest-title" class="display">Latest update</h2><div id="latest-update" aria-live="polite">Loading published updates…</div><p><a href="/changelog">See all updates</a></p></div>
+    <div aria-labelledby="res-title" role="region"><h2 id="res-title" class="display">Resources</h2>
+      <ul>
+        <li><a href="https://api.duskhq.xyz/docs">API Docs</a><span>Integration reference</span></li>
+        <li><a href="https://logs.duskhq.xyz/">Grafana</a><span>Staff only, sign-in required</span></li>
+        <li><a href="https://www.youtube.com/@TiloHQ">TiloHQ on YouTube</a><span>Guides and Clash content</span></li>
+      </ul></div>
+  </div>
+</section>
+</main>
+<footer class="on-ink"><div class="wrap">
+  <nav aria-label="Legal"><a href="/terms">Terms of Service</a><a href="/privacy">Privacy Policy</a></nav>
+  <p>Unofficial fan-made platform. Not affiliated with, endorsed, sponsored or specifically approved by Supercell. Clash of Clans and its artwork belong to Supercell.</p>
+</div></footer>
+<script src="/site.js" defer></script>
+<script src="/home.js" defer></script>
 </body>
 </html>

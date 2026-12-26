@@ -92,6 +92,11 @@ describe.skipIf(!databaseUrl)("PlayerLink ownership history (PostgreSQL)", () =>
       identityId: await identityOf("900000000000000001"),
     });
     expect(await ownerAt("#PYLQ2", await instant())).toEqual({ status: "UNKNOWN", reason: "NOT_PROVEN" });
+    const unverifiedLinkedAt = await instant();
+    expect(await resolveVerifiedOwner({ playerTag: "#PYLQ2", from: unverifiedLinkedAt, to: unverifiedLinkedAt, ownershipMode: "linked" })).toEqual({
+      status: "KNOWN",
+      identityId: await identityOf("900000000000000001"),
+    });
   });
 
   it("attributes by activity time across unlink, relink and transfer, without retroactive credit", async () => {

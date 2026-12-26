@@ -6,7 +6,7 @@ The quest framework (`DuskQuestService`) picks one quest per member per week, ps
 
 | Candidate | Stored evidence | Verdict | Missing before it can pay |
 | --- | --- | --- | --- |
-| Three compliant FWA wars | `ClanWarParticipation`, `ClanWarHistory.syncNumber`, completed `WarPlanComplianceEvaluation`, token-proven ownership | **Eligible** (in the pool) | — |
+| Three compliant FWA wars | `ClanWarParticipation`, `ClanWarHistory.syncNumber`, completed `WarPlanComplianceEvaluation`, guild-policy eligible ownership (ordinary current links by default; token proof in strict mode) | **Eligible** (in the pool) | — |
 | Net donations | `DuskContributionWeek`: growth of the live `donations` and `donationsReceived` counters between activity polls, per account, clan and week | **Eligible** (in the pool, 500) | — |
 | Troops received | Same rows | **Not a quest** | Receiving is not a contribution and any clanmate can supply it; it is only subtracted from donations |
 | Capital Gold contributed | `DuskContributionWeek`: growth of the lifetime `clanCapitalContributions` counter | **Eligible** (in the pool, 20,000, one account) | — |
@@ -23,8 +23,8 @@ A raid clan authorized to several servers (`RAID_CLAN_GUILDS`), or an account's 
 The activity poll already reads each tracked clan member; it now keeps counter growth for servers enabled in `DUSK_EARNING_GUILDS`, on active production only, with no extra API calls. History starts when capture starts and cannot be backfilled.
 
 - A week's first observation per account and clan is a baseline, so growth between weeks is lost. A donation counter that goes back (season reset, rejoin) starts a new baseline. A missing counter is unknown, not zero. All of this under-counts.
-- Ownership must be token-proven for the whole observed span.
-- Donations from verified accounts have the troops received by **every linked account** subtracted, so passing troops between a member's linked accounts earns nothing. An **unlinked** second account cannot be detected, and a receiving account that leaves and rejoins between polls can hide what it received. The most this can earn is the one weekly quest (+8).
+- Ownership must resolve to the same current linked owner for the whole observed span. Ordinary current links qualify by default; strict guild policy also requires token proof.
+- Eligible linked accounts have the troops received by **every active linked account** subtracted, so passing troops between a member's linked accounts earns nothing. An **unlinked** second account cannot be detected, and a receiving account that leaves and rejoins between polls can hide what it received. The most this can earn is the one weekly quest (+8).
 - Capital Gold contributed is not transferable. It counts wherever it was contributed between two polls of the same clan and week.
 - The 500 and 20,000 thresholds are untuned test values; no production data was read.
 
@@ -34,7 +34,7 @@ The activity poll already reads each tracked clan member; it now keeps counter g
 
 ## Weekly assignment
 
-`DuskQuestAssignment` stores one quest and threshold per server, identity and week. Active production picks at the start of the week for verified members seen in a war or raid in the last 31 days, and otherwise on first need. Raid quests need verified ownership and a final, attended record in one of the four weekends before the latest one; contribution quests need a verified account observed in one of the two weeks before the quest week. Neither depends on when in the week the pick is made. War is the only quest without either history.
+`DuskQuestAssignment` stores one quest and threshold per server, identity and week. Active production picks at the start of the week for policy-eligible members seen in a war or raid in the last 31 days, and otherwise on first need. Raid quests need policy-eligible ownership and a final, attended record in one of the four weekends before the latest one; contribution quests need a policy-eligible account observed in one of the two weeks before the quest week. Neither depends on when in the week the pick is made. War is the only quest without either history.
 
 ## Base swaps
 
@@ -62,8 +62,12 @@ Nothing is paid when:
 - the war's prep day began before the later of the earning and proactive start times, so capture was not necessarily on;
 - the list for the war type is empty or ambiguous: an FWA war needs `war-bases` and no `fwa-bases`, a BL war the reverse, and mismatch wars never qualify;
 - any of the member's accounts is listed (including under base errors) in that or an earlier announcement in the same sync;
-- the account lacks token-proven ownership or recorded war participation.
+- the account lacks ownership evidence allowed by the guild policy or recorded war participation.
 
 CWL announcements are not evidence.
 
 **Reactive swaps (+2) are disabled.** An acknowledgement reaction does not show that the base changed, and no automatic source does. A later announcement that drops a member is not treated as proof: leaders may post follow-ups that list only some accounts. Enabling this path needs an agreed automatic signal, such as an explicit full recheck of the earlier list.
+
+## Enrollment boundary update
+
+Economy progress and awards begin at the member’s durable guild enrollment time. War and raid intervals that began before enrollment are excluded; contribution week aggregates whose observation interval began before enrollment are excluded whole because they cannot be split safely. This preserves no-backfill behavior.

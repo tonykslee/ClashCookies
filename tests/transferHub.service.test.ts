@@ -18,8 +18,10 @@ const db = vi.hoisted(() => {
     transferPreference,
     queryRaw: vi.fn(),
     playerLink: { findMany: vi.fn() },
+    duskIdentityBinding: { findMany: vi.fn(), findUnique: vi.fn() },
+    duskGuildEnrollment: { findMany: vi.fn(), findUnique: vi.fn() },
     trackedClanRep: { findMany: vi.fn() },
-    botSetting: { findUnique: vi.fn() },
+    botSetting: { findMany: vi.fn(), findUnique: vi.fn() },
     syncClanMemberSnapshot: { groupBy: vi.fn(), findMany: vi.fn() },
     $transaction: vi.fn(),
   };
@@ -113,6 +115,14 @@ beforeEach(() => {
   );
   db.transferPreference.updateMany.mockReset();
   db.playerLink.findMany.mockReset().mockResolvedValue([link(MINE, ME), link(THEIRS, THEM)]);
+  db.botSetting.findMany.mockReset().mockResolvedValue([]);
+  db.botSetting.findUnique.mockReset().mockResolvedValue(null);
+  db.duskIdentityBinding.findMany.mockReset().mockResolvedValue([
+    { identityId: "identity-me", discordUserId: ME }, { identityId: "identity-them", discordUserId: THEM },
+  ]);
+  db.duskIdentityBinding.findUnique.mockReset().mockResolvedValue({ identityId: "identity-me" });
+  db.duskGuildEnrollment.findMany.mockReset().mockResolvedValue([{ identityId: "identity-me" }, { identityId: "identity-them" }]);
+  db.duskGuildEnrollment.findUnique.mockReset().mockResolvedValue({ identityId: "identity-me", enrolledAt: NOW });
   db.trackedClanRep.findMany.mockReset().mockResolvedValue([]);
   db.syncClanMemberSnapshot.groupBy.mockReset().mockResolvedValue([]);
   db.syncClanMemberSnapshot.findMany.mockReset().mockResolvedValue([]);
@@ -132,20 +142,30 @@ describe("transfer scope", () => {
 });
 
 describe("transfer preview", () => {
-  it("shows the member's unverified account and the exact ownership blocker in the private panel data", async () => {
+  it("allows an ordinary current linked account without making token verification a default blocker", async () => {
     db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)]);
 
     const panel = await service().getPanel(GUILD, ME);
 
-    expect(panel.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: ["ownership_unverified"] })]);
+    expect(panel.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: [] })]);
   });
 
   it("offers the swap and reads only the asking server's clans and evidence", async () => {
+    const latest = new Date("2026-12-22T00:00:00Z");
+    const earlier = new Date("2026-12-20T00:00:00Z");
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: latest }, { syncTime: earlier }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([
+      { playerTag: MINE, clanTag: CLAN_A, syncTime: latest },
+      { playerTag: MINE, clanTag: CLAN_A, syncTime: earlier },
+      { playerTag: THEIRS, clanTag: CLAN_B, syncTime: latest },
+      { playerTag: THEIRS, clanTag: CLAN_B, syncTime: earlier },
+    ]);
+
     const preview = await service().getPreview(GUILD, ME);
 
     expect(preview.status).toBe("ok");
     expect(preview.offers.map((offer) => offer.moves.map((move) => move.playerTag))).toEqual([[MINE, THEIRS]]);
-    expect(preview.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: [], residenceProven: false })]);
+    expect(preview.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: [], residenceProven: true })]);
     expect(evidence.context).toHaveBeenCalledWith(GUILD, [CLAN_A, CLAN_B]);
     expect(db.transferPreference.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { guildId: GUILD } }));
     expect(db.syncClanMemberSnapshot.groupBy).toHaveBeenCalledWith(
@@ -156,8 +176,15 @@ describe("transfer preview", () => {
     expect(evidence.pending).toHaveBeenCalledWith(expect.objectContaining({ guildId: GUILD }));
   });
 
+  it("does not advertise an offer that proposal evaluation will refuse for unproven residence", async () => {
+    const preview = await service().getPreview(GUILD, ME);
+
+    expect(preview).toMatchObject({ status: "no_eligible_pair", offers: [] });
+    expect(preview.accounts[0]).toMatchObject({ blockers: [], residenceProven: false });
+    expect(await service().evaluateSwap(GUILD, ME, MINE, THEIRS)).toBeNull();
+  });
+
   it.each([
-    ["ownership_unverified", () => db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)])],
     ["filler", () => evidence.fillers.mockResolvedValue([MINE])],
     ["leadership_account", () => db.trackedClanRep.findMany.mockResolvedValue([{ playerTag: MINE }])],
     ["home_transfer_pending", () => evidence.pending.mockResolvedValue([{ playerTag: MINE }])],
@@ -229,6 +256,8 @@ describe("transfer preview", () => {
   });
 
   it("says scoring is unavailable rather than judging without a reference", async () => {
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: LATEST }, { syncTime: EARLIER }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...seen(MINE, CLAN_A, LATEST, EARLIER), ...theirStays]);
     references.load.mockResolvedValue({ status: "UNAVAILABLE", reason: "not_activated", ageDays: null });
 
     expect(await service().getPreview(GUILD, ME)).toMatchObject({ status: "reference_unavailable", offers: [] });
@@ -242,6 +271,8 @@ describe("transfer preview", () => {
   });
 
   it("marks an empty offer result as scored when an eligible pair and reference were checked", async () => {
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: LATEST }, { syncTime: EARLIER }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([...seen(MINE, CLAN_A, LATEST, EARLIER), ...theirStays]);
     db.transferPreference.findMany.mockResolvedValue([
       { ...preference(MINE, ME), destinationClanTags: [CLAN_A] },
       { ...preference(THEIRS, THEM), destinationClanTags: [CLAN_B] },
@@ -256,6 +287,81 @@ describe("transfer preview", () => {
     await expect(service().setOptedInAccounts("unlisted", ME, [MINE])).rejects.toThrow("transfer_hub_disabled");
     expect(evidence.context).not.toHaveBeenCalled();
     expect(db.transferPreference.upsert).not.toHaveBeenCalled();
+  });
+});
+
+describe("transfer setup survey diagnostics", () => {
+  const surveyBoundaries = () => {
+    const latest = new Date("2026-12-25T14:00:00.000Z");
+    const earlier = new Date("2026-12-23T14:00:00.000Z");
+    db.syncClanMemberSnapshot.groupBy.mockResolvedValue([{ syncTime: latest }, { syncTime: earlier }]);
+    db.syncClanMemberSnapshot.findMany.mockResolvedValue([
+      { playerTag: MINE, clanTag: CLAN_A, syncTime: latest },
+      { playerTag: MINE, clanTag: CLAN_A, syncTime: earlier },
+      { playerTag: THEIRS, clanTag: CLAN_B, syncTime: latest },
+      { playerTag: THEIRS, clanTag: CLAN_B, syncTime: earlier },
+    ]);
+  };
+
+  it("reports aggregate readiness and a known improving pair in an eight-clan selection", async () => {
+    surveyBoundaries();
+    const selectedClans = [CLAN_A, CLAN_B, "#2RRR", "#2JJJ", "#2CCC", "#2UUU", "#2VVV", "#2YYG"];
+    evidence.context.mockResolvedValue({
+      latestSourceSyncedAt: NOW,
+      referenceAvailability: { lastSuccessAtIso: NOW.toISOString() },
+      clans: [
+        clanContext(CLAN_A, "Alpha", "P", WEIGHTS_A),
+        clanContext(CLAN_B, "Bravo", "Y", WEIGHTS_B),
+        ...selectedClans.slice(2).map((tag) => ({ ...clanContext(tag, tag, "P", []), base: { memberCount: 0, rosterCoverage: "unavailable", bucketCounts: {} } })),
+      ],
+    });
+
+    const result = await service().surveyQualifyingPairs(GUILD, selectedClans);
+
+    expect(result.pairs).toHaveLength(1);
+    expect(result.diagnostics).toMatchObject({ selectedClanCount: 8, linkedAccountCount: 2, eligibleAccountCount: 2, candidatePairCount: 1, qualifyingPairCount: 1 });
+    expect(result.diagnostics.clanReadiness).toMatchObject({ confirmed: 2, completeRoster: 2, fullyWeighted: 2 });
+  });
+
+  it("explains an empty eight-clan result with privacy-safe account blocker counts", async () => {
+    surveyBoundaries();
+    const selectedClans = [CLAN_A, CLAN_B, "#2RRR", "#2JJJ", "#2CCC", "#2UUU", "#2VVV", "#2YYG"];
+    db.duskGuildEnrollment.findMany.mockResolvedValue([{ identityId: "identity-me" }]);
+    evidence.context.mockResolvedValue({
+      latestSourceSyncedAt: NOW,
+      clans: [
+        clanContext(CLAN_A, "Alpha", "P", WEIGHTS_A),
+        clanContext(CLAN_B, "Bravo", "Y", WEIGHTS_B),
+        ...selectedClans.slice(2).map((tag) => ({ ...clanContext(tag, tag, "P", []), base: { memberCount: 0, rosterCoverage: "unavailable", bucketCounts: {} } })),
+      ],
+    });
+
+    const result = await service().surveyQualifyingPairs(GUILD, selectedClans);
+
+    expect(result.pairs).toEqual([]);
+    expect(result.diagnostics).toMatchObject({ selectedClanCount: 8, linkedAccountCount: 2, eligibleAccountCount: 1, candidatePairCount: 0, qualifyingPairCount: 0 });
+    expect(result.excluded).toEqual({ not_enrolled: 1 });
+    expect(JSON.stringify(result.diagnostics)).not.toContain(MINE);
+    expect(JSON.stringify(result.diagnostics)).not.toContain(ME);
+  });
+
+  it("counts eligible cross-clan pairs rejected because the shared scorer finds no composition gain", async () => {
+    surveyBoundaries();
+    const selectedClans = [CLAN_A, CLAN_B, "#2RRR", "#2JJJ", "#2CCC", "#2UUU", "#2VVV", "#2YYG"];
+    const noGainWeights = WEIGHTS_A.map((weight, index) => index === SWAP_INDEX_B ? WEIGHTS_A[SWAP_INDEX_A]! : weight);
+    evidence.context.mockResolvedValue({
+      latestSourceSyncedAt: NOW,
+      clans: [
+        clanContext(CLAN_A, "Alpha", "P", noGainWeights),
+        clanContext(CLAN_B, "Bravo", "Y", noGainWeights),
+        ...selectedClans.slice(2).map((tag) => ({ ...clanContext(tag, tag, "P", []), base: { memberCount: 0, rosterCoverage: "unavailable", bucketCounts: {} } })),
+      ],
+    });
+
+    const result = await service().surveyQualifyingPairs(GUILD, selectedClans);
+
+    expect(result.pairs).toEqual([]);
+    expect(result.diagnostics).toMatchObject({ candidatePairCount: 1, qualifyingPairCount: 0, pairRejections: { no_similar_roster_gain: 1 } });
   });
 });
 

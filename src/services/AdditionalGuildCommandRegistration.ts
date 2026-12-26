@@ -8,7 +8,7 @@ import { platformGuildAccess } from "./PlatformGuildAccess";
 
 // Audited by #2586. Keep this list deliberately small: no shared-clan, staff,
 // raid, role, platform-admin, or cross-guild config command may be added without an audit.
-export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "base-contest"]);
+export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "duskit", "transfer-hub", "base-contest"]);
 
 // Pilot-only: registered and honored only in servers named by DISCORD_TEST_COMMAND_GUILD_IDS, never by the
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is

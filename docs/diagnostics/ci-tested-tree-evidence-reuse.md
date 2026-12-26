@@ -11,6 +11,7 @@ Keep every required pre-merge PR check, including the real integration/runtime c
 - Exactly one `ci.yml` pull-request run exists for the PR head SHA. Its repository, head repository, actors and branch match, and every job carries its run ID, attempt and head SHA. A head SHA alone admits nothing.
 - The immutable tested commit tree is identical to the resulting `dev` tree. The PR head commit and merge commit remain distinct identities; no artifact or SHA-bound release evidence crosses that boundary.
 - The exact validation input fingerprint matches: cumulative `main` base SHA, tested tree, changed Git paths/statuses, and actual integration profile. PR and push classifiers use the same cumulative `main` range. Missing main context produces no reusable proof.
+- The recorded PR marker includes `unit_tests=full`. An ordinary feature PR may run an affected Vitest selection for its own feedback, but its `unit_tests=affected` marker cannot satisfy dev push admission, main promotion reuse or release evidence. All non-Vitest required steps remain independently checked.
 - The recorded Standard CI job, application validation steps, PostgreSQL selection and selected database scenario all succeeded in the exact completed attempt. Full profile requires the PostgreSQL scenario. Missing, skipped, failed, duplicated, stale, ambiguous, malformed, forked, wrong-base, wrong-attempt, or mismatched evidence falls back to the existing full dev-push Standard CI.
 
 Only the repeated Standard CI setup, lint, tests, PostgreSQL scenarios and build are eligible for reuse. Keep the required PR checks, `Real Docker lifecycle` dev-push job, `Runtime Artifact Round Trip`, artifact build/attestation/publication, main validation, release-candidate identity, deployment/receiver gates and prior-failure handling. No branch-protection, main-deployment or live-configuration changes are part of this slice.
@@ -56,6 +57,7 @@ The duplicate cost comes from treating the reviewed PR result and its immediatel
 | Missing, partial, skipped, or failed required check/step | Full fallback |
 | Wrong base, PR association, event, branch, source revision, or run attempt | Full fallback |
 | PR success for another revision or tree | Full fallback |
+| Affected-unit-test PR marker offered as full-tree dev/promotion/main/release evidence | Full fallback |
 | Full profile without successful PostgreSQL scenarios | Full fallback |
 | Fork, untrusted repository/actor, malformed or ambiguous metadata | Full fallback |
 | Docs-only PR, unknown input, missing/stale/superseded evidence | Full fallback |

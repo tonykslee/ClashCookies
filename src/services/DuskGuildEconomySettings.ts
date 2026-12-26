@@ -27,6 +27,7 @@ export type DuskGuildEconomyConfig = {
     mode: "closed" | "open" | "held";
     personalPlusOne: { enabled: boolean; priceDuskits: number; roleId: string | null };
   };
+  accountEligibility: { requireVerifiedAccounts: boolean };
   audit: Array<{
     revision: number;
     actor: string;
@@ -53,6 +54,7 @@ export type DuskGuildEconomyPatch = {
   proactiveSwap?: Partial<DuskGuildEconomyConfig["proactiveSwap"]>;
   transfer?: Partial<DuskGuildEconomyConfig["transfer"]>;
   market?: { mode?: DuskGuildEconomyConfig["market"]["mode"]; personalPlusOne?: Partial<DuskGuildEconomyConfig["market"]["personalPlusOne"]> };
+  accountEligibility?: Partial<DuskGuildEconomyConfig["accountEligibility"]>;
 };
 
 export class DuskGuildEconomyStaleRevisionError extends Error {
@@ -91,6 +93,7 @@ export function defaultDuskGuildEconomyConfig(guildId: string): DuskGuildEconomy
       mode: "closed",
       personalPlusOne: { enabled: false, priceDuskits: DUSK_MARKET_PERSONAL_PLUS_ONE_DEFAULT_PRICE, roleId: null },
     },
+    accountEligibility: { requireVerifiedAccounts: false },
     audit: [],
   };
 }
@@ -116,19 +119,21 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   const proactive = decoded.proactiveSwap;
   const transfer = decoded.transfer;
   const market = decoded.market;
+  const accountEligibility = decoded.accountEligibility;
   const product = isRecord(market) ? market.personalPlusOne : null;
   const audit = decoded.audit;
   if (!isRecord(earning) || typeof earning.enabled !== "boolean" || !validTimestamp(earning.effectiveStartsAt)) return null;
   if (!isRecord(proactive) || typeof proactive.enabled !== "boolean" || !validTimestamp(proactive.effectiveStartsAt)) return null;
   if (!isRecord(transfer) || !["off", "preview", "on"].includes(String(transfer.mode)) || typeof transfer.paidEnabled !== "boolean" || !Array.isArray(transfer.clanTags) || transfer.clanTags.some((tag) => typeof tag !== "string" || !/^#[0-9A-Z]{3,15}$/i.test(tag)) || !validTimestamp(transfer.effectiveStartsAt) || !validTimestamp(transfer.paidEffectiveStartsAt)) return null;
   if (!isRecord(market) || !["closed", "open", "held"].includes(String(market.mode)) || !isRecord(product) || typeof product.enabled !== "boolean" || !Number.isSafeInteger(product.priceDuskits) || (product.priceDuskits as number) < 1 || (product.priceDuskits as number) > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE || !(product.roleId === null || (typeof product.roleId === "string" && /^\d{15,22}$/.test(product.roleId)))) return null;
+  if (accountEligibility !== undefined && (!isRecord(accountEligibility) || typeof accountEligibility.requireVerifiedAccounts !== "boolean")) return null;
   if (!Array.isArray(audit)) return null;
   if (!(decoded.updatedAt === null || (typeof decoded.updatedAt === "string" && Number.isFinite(Date.parse(decoded.updatedAt)))) || !(decoded.updatedBy === null || typeof decoded.updatedBy === "string") || !(decoded.reason === null || typeof decoded.reason === "string")) return null;
   for (const entry of audit) {
     if (!isRecord(entry) || !Number.isSafeInteger(entry.revision) || typeof entry.actor !== "string" || !entry.actor.trim() || typeof entry.reason !== "string" || !entry.reason.trim() || typeof entry.at !== "string" || !Number.isFinite(Date.parse(entry.at)) || !isRecord(entry.oldValue) || !isRecord(entry.newValue)) return null;
     if (parseDuskGuildEconomyConfig(guildId, JSON.stringify({ ...entry.oldValue, audit: [] })) === null || parseDuskGuildEconomyConfig(guildId, JSON.stringify({ ...entry.newValue, audit: [] })) === null) return null;
   }
-  return decoded as unknown as DuskGuildEconomyConfig;
+  return { ...decoded, accountEligibility: accountEligibility ?? { requireVerifiedAccounts: false } } as unknown as DuskGuildEconomyConfig;
 }
 
 function keyOf(guildId: string): string {
@@ -156,6 +161,7 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
       ...patch.market,
       personalPlusOne: { ...config.market.personalPlusOne, ...patch.market?.personalPlusOne },
     },
+    accountEligibility: { ...(config.accountEligibility ?? { requireVerifiedAccounts: false }), ...patch.accountEligibility },
   };
   if (!config.transfer.paidEnabled && next.transfer.paidEnabled && !next.transfer.paidEffectiveStartsAt) {
     next.transfer.paidEffectiveStartsAt = at.toISOString();
@@ -396,7 +402,8 @@ export async function seedDuskGuildEconomySettingsIfMissing(input: {
         existing.market.mode !== candidate.market.mode ||
         existing.market.personalPlusOne.enabled !== candidate.market.personalPlusOne.enabled ||
         existing.market.personalPlusOne.priceDuskits !== candidate.market.personalPlusOne.priceDuskits ||
-        existing.market.personalPlusOne.roleId !== candidate.market.personalPlusOne.roleId
+        existing.market.personalPlusOne.roleId !== candidate.market.personalPlusOne.roleId ||
+        existing.accountEligibility.requireVerifiedAccounts !== candidate.accountEligibility.requireVerifiedAccounts
       ) throw new Error("a durable guild settings row conflicts with the reviewed legacy snapshot; migration was not completed");
       return "already_configured";
     }
