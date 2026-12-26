@@ -190,6 +190,10 @@
     {
       "path": "prisma/migrations/20261225130000_add_dusk_guild_enrollment/migration.sql",
       "sha256": "44127d4b4cbdd14ef28683223edb49d27e17f43c39d3da8400d4dc22fa75dc61"
+    },
+    {
+      "path": "prisma/migrations/20261226200000_add_guild_clan_registry/migration.sql",
+      "sha256": "67e091813da2cafee211201453e69b806e72f26858ce3e497d0e3d4b7d76e33f"
     }
   ]
 }
