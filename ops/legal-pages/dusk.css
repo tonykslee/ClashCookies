@@ -1,0 +1,49 @@
+/* Dusk identity, "Firelight": the sun going down behind a dark horizon. Every color comes from the roles below.
+   air is the dusk sky, ground the dark earth under the horizon, night the deepest band, paper the light reading sections. */
+@font-face{font-family:Anybody;src:url(fonts/anybody.woff2) format("woff2");font-weight:100 900;font-stretch:50% 150%;font-display:swap}
+@font-face{font-family:Instrument;src:url(fonts/instrument.woff2) format("woff2");font-weight:400 700;font-stretch:75% 100%;font-display:swap}
+
+:root{
+  color-scheme:light;
+  --sun-hi:#ffcb74;--sun-lo:#ee4f2b;--sun:linear-gradient(var(--sun-hi),var(--sun-lo) 72%);
+  --air:linear-gradient(#241f22 0,#2a2124 42%,#47282a 72%,#7c3730 100%);
+  --air-top:#241f22;--on-air:#fbf4ee;--on-air-soft:#ddd0ca;
+  --word:#171315;
+  --edge:#ffb457;--ground:#1b1719;--on-ground:#f7efe9;--on-ground-soft:#c9bcb6;--num:#ffbe69;--ground-rule:#4a3e40;
+  --night:#141113;--on-night:#f1e9e4;--on-night-soft:#bcafaa;--night-rule:#43383a;--night-chip:#332a2c;
+  --paper:#faf9f9;--ink:#241f22;--ink-soft:#655b5e;--rule:#e2dddd;
+  --cta:#ffb457;--cta-hover:#ffcb82;--on-cta:#241f22;
+  --bar:#e4532b;--fill:#ffb457;--fill-2:#f28a45;--maybe:#ffe2b8;--tag:#a4340f;--code:#eeeaea;--tile:#ebe6e6;--tile-2:#d9d0d0;
+  --display:Anybody,"Arial Black",sans-serif;--body:Instrument,"Segoe UI",system-ui,sans-serif;
+  --page:min(78rem,100% - 2.5rem);
+}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.5 var(--body);overflow-x:clip}
+h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0;padding:0}
+ul,ol{list-style:none}
+img{display:block}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:3px solid currentColor;outline-offset:3px;border-radius:3px}
+.on-ink :focus-visible,.on-ink:focus-visible{outline-color:var(--num)}
+.wrap{width:var(--page);margin-inline:auto}
+.display{font-family:var(--display);font-weight:900;font-stretch:72%;line-height:1.01;letter-spacing:-.012em;text-wrap:balance}
+.wordmark{font-family:var(--display);font-weight:900;font-stretch:120%;font-size:1.5rem;line-height:1;text-decoration:none;letter-spacing:-.02em}
+.button{display:inline-flex;align-items:center;justify-content:center;min-height:3rem;padding:.6rem 1.25rem;border:0;border-radius:6px;background:var(--cta);color:var(--on-cta);font:600 1rem/1.2 var(--body);text-decoration:none;cursor:pointer}
+.button:hover{background:var(--cta-hover)}
+.button.quiet{background:none;color:inherit;box-shadow:inset 0 0 0 2px currentColor}
+.button.quiet:hover{background:#8883}
+.brand{display:inline-flex;align-items:center;gap:.7rem;text-decoration:none}
+.brand svg{width:2.5rem;height:2.5rem;flex:none}
+.top,.top a,.intake,.stage{color:var(--on-air)}
+.skip{position:absolute;left:-99rem;top:.5rem;background:var(--ink);color:#fff;padding:.7rem 1rem;z-index:20}
+.skip:focus{left:.5rem}
+.plus{font-family:var(--body);font-weight:700;margin-right:.04em}
+/* The logo's sun, cut off flat where it meets the horizon. Set --d to its width and bottom to the horizon. */
+.sun,.sun-behind::before{content:"";position:absolute;left:50%;width:var(--d);height:calc(var(--d)*.7);margin-left:calc(var(--d)/-2);background:var(--sun);clip-path:circle(calc(var(--d)/2) at 50% calc(var(--d)/2))}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation:none!important;transition:none!important}
+}
