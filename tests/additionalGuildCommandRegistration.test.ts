@@ -13,9 +13,9 @@ const testId = "223456789012345678";
 const otherId = "323456789012345678";
 const bannedId = "423456789012345678";
 const config = { enabled: true, maxAttempts: 1, baseBackoffMs: 1 };
-const commandNames = ["help", "dusk", "base-contest", "announce", "sync", "link", "permission", "dusk-admin"];
+const commandNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "announce", "sync", "link", "permission", "dusk-admin"];
 const commands = commandNames.map((name) => ({ name }));
-const safeNames = ["help", "dusk", "base-contest", "announce"];
+const safeNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "announce"];
 
 function guild(id: string, preexisting: string[] = []) {
   const registered = preexisting.map((name) => ({ name, edit: vi.fn(async () => {}), delete: vi.fn(async () => {}) }));

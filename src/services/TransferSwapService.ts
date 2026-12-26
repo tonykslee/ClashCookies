@@ -13,6 +13,7 @@ import { cwlAllianceActivityService, type PersistedCwlWindow } from "./CwlAllian
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 import { isDuskEarningRuntime } from "./DuskEarningService";
 import { DuskEarningCapReachedError, duskLedgerService } from "./DuskLedgerService";
+import { getDuskGuildEconomyAuthority, getDuskGuildEconomyAuthorityLocked } from "./DuskGuildEconomySettings";
 import { getConfiguredClanMembersCadenceMinutes, getHomeRosterCoverageMaxAgeMs } from "./HomeRosterService";
 import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
@@ -97,6 +98,9 @@ export class TransferSwapService {
     const { guildId, discordUserId } = input;
     return this.guard(guildId, async () => {
       if ((await readTransferHold()).offers) throw new SwapRefused("paused");
+      const authority = await getDuskGuildEconomyAuthority(guildId);
+      if (authority.source === "unavailable") throw new SwapRefused("ownership_unverified");
+      const requireVerified = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
       const playerTag = normalizePlayerTag(input.playerTag);
       const otherTag = normalizePlayerTag(input.counterpartPlayerTag);
       const evaluation = await this.hub.evaluateSwap(guildId, discordUserId, playerTag, otherTag);
@@ -109,10 +113,14 @@ export class TransferSwapService {
         await lockGuild(tx, guildId);
         if ((await readTransferHoldLocked(tx)).offers) throw new SwapRefused("paused");
         await this.assertFree(tx, guildId, now, [discordUserId, counterpart], evaluation.offer.moves);
-        await assertTokenOwned(tx, [
+        const lockedAuthority = await getDuskGuildEconomyAuthorityLocked(guildId, tx);
+        if (lockedAuthority.source === "unavailable" || (lockedAuthority.source === "database" && lockedAuthority.config.accountEligibility.requireVerifiedAccounts) !== requireVerified) {
+          throw new SwapRefused("not_eligible");
+        }
+        await assertOwned(tx, [
           { playerTag, discordUserId },
           { playerTag: otherTag, discordUserId: counterpart },
-        ]);
+        ], requireVerified);
         const open = await tx.transferSwap.count({
           where: { guildId, status: "PROPOSED", proposerDiscordUserId: discordUserId, proposalExpiresAt: { gt: now } },
         });
@@ -159,6 +167,9 @@ export class TransferSwapService {
       });
       const now = this.clock();
       if (!swap || swap.status !== "PROPOSED" || swap.proposalExpiresAt <= now) throw new SwapRefused("not_available");
+      const authority = await getDuskGuildEconomyAuthority(guildId);
+      if (authority.source === "unavailable") throw new SwapRefused("ownership_unverified");
+      const requireVerified = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
       const proposerLeg = swap.legs.find((leg) => leg.discordUserId === swap.proposerDiscordUserId);
       const ownLeg = swap.legs.find((leg) => leg.discordUserId === discordUserId);
       if (!proposerLeg?.identityId || !proposerLeg.acceptedAt || !ownLeg) throw new SwapRefused("not_available");
@@ -181,7 +192,7 @@ export class TransferSwapService {
         throw new SwapRefused("not_eligible");
       }
       // Ownership that changed away and back since the first acceptance does not count.
-      const owner = await resolveVerifiedOwner({ playerTag: proposerLeg.playerTag, from: proposerLeg.acceptedAt, to: now });
+      const owner = await resolveVerifiedOwner({ playerTag: proposerLeg.playerTag, from: proposerLeg.acceptedAt, to: now, ownershipMode: requireVerified ? "verified" : "linked" });
       if (owner.status !== "KNOWN" || owner.identityId !== proposerLeg.identityId) {
         throw new SwapRefused("ownership_unverified");
       }
@@ -189,15 +200,20 @@ export class TransferSwapService {
       await prisma.$transaction(async (tx) => {
         await lockGuild(tx, guildId);
         if ((await readTransferHoldLocked(tx)).acceptance) throw new SwapRefused("paused");
+        const lockedAuthority = await getDuskGuildEconomyAuthorityLocked(guildId, tx);
+        if (lockedAuthority.source === "unavailable" || (lockedAuthority.source === "database" && lockedAuthority.config.accountEligibility.requireVerifiedAccounts) !== requireVerified) {
+          throw new SwapRefused("not_eligible");
+        }
         const rewardTerms = await snapshotTransferRewardTerms(guildId, now, TRANSFER_REWARD_POLICY.version, tx);
         if (!rewardTerms.acceptanceEnabled) throw new SwapRefused("disabled");
         await this.assertFree(tx, guildId, now, [swap.proposerDiscordUserId, discordUserId], swap.legs);
-        await assertTokenOwned(tx, swap.legs);
+        await assertOwned(tx, swap.legs, requireVerified);
         const claimed = await tx.transferSwap.updateMany({
           where: { id: swap.id, status: "PROPOSED", proposalExpiresAt: { gt: now } },
           data: {
             status: "ACCEPTED",
             acceptedAt: now,
+            requireVerifiedOwnership: requireVerified,
             paidRewardAtAcceptance: rewardTerms.paidRewardAtAcceptance,
             paidRewardStartsAt: rewardTerms.paidRewardStartsAt,
             rewardPolicyVersion: rewardTerms.rewardPolicyVersion,
@@ -347,7 +363,7 @@ export class TransferSwapService {
   private async reconcileSwap(swap: SwapWithLegs, summary: TransferSwapSummary): Promise<void> {
     const now = this.clock();
     const acceptedAt = swap.acceptedAt!;
-    if (!(await currentlyTokenOwned(swap.legs))) {
+    if (!(await currentlyOwned(swap.legs, swap.requireVerifiedOwnership))) {
       if (await closeSwap(swap, "FAILED", "ownership_changed")) summary.failed += 1;
       return;
     }
@@ -365,7 +381,7 @@ export class TransferSwapService {
           isOnlyIn(evidence, leg.playerTag, leg.toClanTag),
       );
       if (!moved) continue;
-      const ownership = await Promise.all(swap.legs.map((leg) => checkOwner(leg, syncTime)));
+      const ownership = await Promise.all(swap.legs.map((leg) => checkOwner(leg, syncTime, swap.requireVerifiedOwnership)));
       if (ownership.includes("CHANGED")) {
         if (await closeSwap(swap, "FAILED", "ownership_changed")) summary.failed += 1;
         return;
@@ -395,7 +411,7 @@ export class TransferSwapService {
   private async verify(swap: SwapWithLegs, syncTime: Date, now: Date): Promise<boolean> {
     return prisma.$transaction(async (tx) => {
       await lockGuild(tx, swap.guildId);
-      await assertTokenOwned(tx, swap.legs);
+      await assertOwned(tx, swap.legs, swap.requireVerifiedOwnership);
       const claimed = await tx.transferSwap.updateMany({
         where: { id: swap.id, status: "ACCEPTED" },
         data: { status: "VERIFIED", verifiedSyncTime: syncTime, verifiedAt: now },
@@ -551,7 +567,7 @@ export class TransferSwapService {
       if (verdict === "UNPROVEN") complete = false;
     }
     if (!closing || !complete || !coversWithoutGap(numbered, closing)) return;
-    const owner = await checkOwner(leg, closing);
+        const owner = await checkOwner(leg, closing, swap.requireVerifiedOwnership);
     if (owner === "CHANGED") return void (await close("FAILED", closing));
     if (owner === "UNKNOWN") return;
     const result = await duskLedgerService.recordEarning({
@@ -667,31 +683,33 @@ async function lockGuild(tx: Prisma.TransactionClient, guildId: string): Promise
 }
 
 /** Reads both links under a row lock, so a relink either finishes first or waits for this write. */
-async function assertTokenOwned(
+async function assertOwned(
   tx: Prisma.TransactionClient,
   owners: ReadonlyArray<{ playerTag: string; discordUserId: string }>,
+  requireVerified: boolean,
 ): Promise<void> {
   const tags = owners.map((owner) => owner.playerTag);
   await tx.$queryRaw`SELECT "playerTag" FROM "PlayerLink" WHERE "playerTag" IN (${Prisma.join(tags)}) ORDER BY "playerTag" FOR SHARE`;
-  if (!(await currentlyTokenOwned(owners, tx))) throw new SwapRefused("ownership_unverified");
+  if (!(await currentlyOwned(owners, requireVerified, tx))) throw new SwapRefused("ownership_unverified");
 }
 
-async function currentlyTokenOwned(
+async function currentlyOwned(
   owners: ReadonlyArray<{ playerTag: string; discordUserId: string }>,
+  requireVerified: boolean,
   db: Pick<typeof prisma, "playerLink"> = prisma,
 ): Promise<boolean> {
-  const links = await db.playerLink.findMany({ where: { playerTag: { in: owners.map((owner) => owner.playerTag) } } });
+  const links = await db.playerLink.findMany({ where: { playerTag: { in: owners.map((owner) => owner.playerTag) }, verificationStatus: { not: "REVOKED" } } });
   return owners.every((owner) =>
     links.some(
       (link) =>
-        link.playerTag === owner.playerTag && link.discordUserId === owner.discordUserId && isTokenOwnershipProof(link),
+        link.playerTag === owner.playerTag && link.discordUserId === owner.discordUserId && (!requireVerified || isTokenOwnershipProof(link)),
     ),
   );
 }
 
 /** Purpose: whether the accepting member provably owned the account from their acceptance to a sync. */
-async function checkOwner(leg: TransferSwapLeg, to: Date): Promise<"SAME" | "CHANGED" | "UNKNOWN"> {
-  const owner = await resolveVerifiedOwner({ playerTag: leg.playerTag, from: leg.acceptedAt!, to });
+async function checkOwner(leg: TransferSwapLeg, to: Date, requireVerified: boolean): Promise<"SAME" | "CHANGED" | "UNKNOWN"> {
+  const owner = await resolveVerifiedOwner({ playerTag: leg.playerTag, from: leg.acceptedAt!, to, ownershipMode: requireVerified ? "verified" : "linked" });
   if (owner.status === "KNOWN") return owner.identityId === leg.identityId ? "SAME" : "CHANGED";
   return owner.reason === "OWNER_CHANGED" || owner.reason === "NOT_PROVEN" ? "CHANGED" : "UNKNOWN";
 }

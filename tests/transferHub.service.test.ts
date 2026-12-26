@@ -18,8 +18,10 @@ const db = vi.hoisted(() => {
     transferPreference,
     queryRaw: vi.fn(),
     playerLink: { findMany: vi.fn() },
+    duskIdentityBinding: { findMany: vi.fn(), findUnique: vi.fn() },
+    duskGuildEnrollment: { findMany: vi.fn(), findUnique: vi.fn() },
     trackedClanRep: { findMany: vi.fn() },
-    botSetting: { findUnique: vi.fn() },
+    botSetting: { findMany: vi.fn(), findUnique: vi.fn() },
     syncClanMemberSnapshot: { groupBy: vi.fn(), findMany: vi.fn() },
     $transaction: vi.fn(),
   };
@@ -113,6 +115,14 @@ beforeEach(() => {
   );
   db.transferPreference.updateMany.mockReset();
   db.playerLink.findMany.mockReset().mockResolvedValue([link(MINE, ME), link(THEIRS, THEM)]);
+  db.botSetting.findMany.mockReset().mockResolvedValue([]);
+  db.botSetting.findUnique.mockReset().mockResolvedValue(null);
+  db.duskIdentityBinding.findMany.mockReset().mockResolvedValue([
+    { identityId: "identity-me", discordUserId: ME }, { identityId: "identity-them", discordUserId: THEM },
+  ]);
+  db.duskIdentityBinding.findUnique.mockReset().mockResolvedValue({ identityId: "identity-me" });
+  db.duskGuildEnrollment.findMany.mockReset().mockResolvedValue([{ identityId: "identity-me" }, { identityId: "identity-them" }]);
+  db.duskGuildEnrollment.findUnique.mockReset().mockResolvedValue({ identityId: "identity-me", enrolledAt: NOW });
   db.trackedClanRep.findMany.mockReset().mockResolvedValue([]);
   db.syncClanMemberSnapshot.groupBy.mockReset().mockResolvedValue([]);
   db.syncClanMemberSnapshot.findMany.mockReset().mockResolvedValue([]);
@@ -132,12 +142,12 @@ describe("transfer scope", () => {
 });
 
 describe("transfer preview", () => {
-  it("shows the member's unverified account and the exact ownership blocker in the private panel data", async () => {
+  it("allows an ordinary current linked account without making token verification a default blocker", async () => {
     db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)]);
 
     const panel = await service().getPanel(GUILD, ME);
 
-    expect(panel.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: ["ownership_unverified"] })]);
+    expect(panel.accounts).toEqual([expect.objectContaining({ playerTag: MINE, blockers: [] })]);
   });
 
   it("offers the swap and reads only the asking server's clans and evidence", async () => {
@@ -175,7 +185,6 @@ describe("transfer preview", () => {
   });
 
   it.each([
-    ["ownership_unverified", () => db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)])],
     ["filler", () => evidence.fillers.mockResolvedValue([MINE])],
     ["leadership_account", () => db.trackedClanRep.findMany.mockResolvedValue([{ playerTag: MINE }])],
     ["home_transfer_pending", () => evidence.pending.mockResolvedValue([{ playerTag: MINE }])],
@@ -317,7 +326,7 @@ describe("transfer setup survey diagnostics", () => {
   it("explains an empty eight-clan result with privacy-safe account blocker counts", async () => {
     surveyBoundaries();
     const selectedClans = [CLAN_A, CLAN_B, "#2RRR", "#2JJJ", "#2CCC", "#2UUU", "#2VVV", "#2YYG"];
-    db.playerLink.findMany.mockResolvedValue([link(MINE, ME, false), link(THEIRS, THEM)]);
+    db.duskGuildEnrollment.findMany.mockResolvedValue([{ identityId: "identity-me" }]);
     evidence.context.mockResolvedValue({
       latestSourceSyncedAt: NOW,
       clans: [
@@ -331,7 +340,7 @@ describe("transfer setup survey diagnostics", () => {
 
     expect(result.pairs).toEqual([]);
     expect(result.diagnostics).toMatchObject({ selectedClanCount: 8, linkedAccountCount: 2, eligibleAccountCount: 1, candidatePairCount: 0, qualifyingPairCount: 0 });
-    expect(result.excluded).toEqual({ ownership_unverified: 1 });
+    expect(result.excluded).toEqual({ not_enrolled: 1 });
     expect(JSON.stringify(result.diagnostics)).not.toContain(MINE);
     expect(JSON.stringify(result.diagnostics)).not.toContain(ME);
   });

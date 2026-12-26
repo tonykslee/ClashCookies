@@ -6,6 +6,7 @@ import { prisma } from "../prisma";
 import { findEffectiveDuskProactiveSwapGate } from "./DuskEarningPolicy";
 import type { CompliantWarEvidence } from "./DuskEarningEvidence";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 import { withDuskEarningCaptureAdmission } from "./DuskEarningRuntimeControl";
 
@@ -205,6 +206,11 @@ export async function loadProactiveSwapEvidence(input: {
   /** The proactive gate's start: capture only runs while it is configured. */
   startsAt: Date;
 }): Promise<CompliantWarEvidence[]> {
+  const accountAuthority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (accountAuthority.source === "unavailable") return [];
+  const ownershipMode = accountAuthority.source === "database" && accountAuthority.config.accountEligibility.requireVerifiedAccounts
+    ? "verified"
+    : "linked";
   const publications = await prisma.fwaBaseSwapPublication.findMany({
     where: {
       guildId: input.guildId,
@@ -267,7 +273,7 @@ export async function loadProactiveSwapEvidence(input: {
     const roster = new Set(evidence.rosterTags);
 
     for (const tag of new Set([...evidence.rosterTags, ...namedTags])) {
-      const owner = await resolveVerifiedOwner({ playerTag: tag, from: war.warStartTime, to: endedAt });
+      const owner = await resolveVerifiedOwner({ playerTag: tag, from: war.warStartTime, to: endedAt, ownershipMode });
       if (owner.status !== "KNOWN") continue;
       const eligible = roster.has(tag) && participants.has(tag) && !namedTags.has(tag);
       const blocked = namedTags.has(tag) || namedIdentities.has(owner.identityId);

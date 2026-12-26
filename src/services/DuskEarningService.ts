@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
+import { filterDuskEarningCandidates, findDuskEnrollment, hasEligibleDuskAccount } from "./DuskGuildEnrollmentService";
 import { findBaseSwapCaptureDeployedAt, loadProactiveSwapEvidence } from "./DuskBaseSwapEvidence";
 import { loadContributionQuestEvidence } from "./DuskContributionEvidence";
 import {
@@ -35,6 +36,8 @@ import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAss
 import { DuskEarningControlClosedError, readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
 import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
+import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
 
 export { isDuskEarningRuntime };
 
@@ -347,7 +350,8 @@ export async function runDuskEarnings(input: {
       (error) => console.error(`[dusk] weekly quest assignment failed guild=${effectiveProgram.guildId}: ${formatError(error)}`),
     );
   }
-  const rewards = await collectDuskRewards(effectiveProgram, now, env);
+  const collected = await collectDuskRewards(effectiveProgram, now, env);
+  const rewards = await filterDuskEarningCandidates(input.guildId, collected);
   if (rewards.length === 0) return { status: "COMPLETED", counts };
   if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
   for (const reward of rewards) counts[await creditDuskReward(reward, env)] += 1;
@@ -360,7 +364,7 @@ export async function getDuskQuestProgress(input: {
   discordUserId: string;
   now?: Date;
   env?: NodeJS.ProcessEnv;
-}): Promise<DuskQuestProgress | { quest: null; reason: "UNVERIFIED_ACCOUNT" } | null> {
+}): Promise<DuskQuestProgress | { quest: null; reason: "UNVERIFIED_ACCOUNT" | "NOT_ENROLLED" } | null> {
   const program = await findEffectiveDuskEarningProgram(input.guildId, input.env ?? process.env);
   const now = input.now ?? new Date();
   if (!program || now < program.startsAt) return null;
@@ -370,12 +374,19 @@ export async function getDuskQuestProgress(input: {
   const effectiveProgram = control.effectiveStartsAt
     ? { ...program, startsAt: new Date(Math.max(program.startsAt.getTime(), Date.parse(control.effectiveStartsAt))) }
     : program;
+  const enrollment = await findDuskEnrollment(input.guildId, input.discordUserId);
+  if (!enrollment || enrollment.enrolledAt.getTime() > now.getTime()) return { quest: null, reason: "NOT_ENROLLED" };
+  if (!(await hasEligibleDuskAccount(input.guildId, input.discordUserId))) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   const links = await prisma.playerLink.findMany({
-    where: { discordUserId: input.discordUserId, verificationMethod: "PLAYER_API_TOKEN", verificationStatus: "VERIFIED" },
-    select: { playerTag: true },
+    where: { discordUserId: input.discordUserId, verificationStatus: { not: "REVOKED" } },
+    select: { playerTag: true, verificationMethod: true, verificationStatus: true, verifiedByDiscordUserId: true, verifiedAt: true, discordUserId: true },
   });
+  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (authority.source === "unavailable") return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
+  const strict = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
+  const eligibleLinks = links.filter((link) => !strict || isTokenOwnershipProof(link));
   const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId: input.discordUserId } });
-  if (links.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
+  if (eligibleLinks.length === 0 || !binding) return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   const weekStart = duskEarningWeekStart(now);
   const assignment = (
     await loadDuskQuestAssignments({
@@ -389,7 +400,7 @@ export async function getDuskQuestProgress(input: {
   if (!assignment) return null;
   const { quest, threshold } = assignment;
   const from = new Date(Math.max(weekStart.getTime(), effectiveProgram.startsAt.getTime()));
-  const playerTags = links.map((link) => link.playerTag);
+  const playerTags = eligibleLinks.map((link) => link.playerTag);
   // Received troops count from every linked account, so contributions are read for all of them.
   const linkedPlayerTags = (
     await prisma.playerLink.findMany({ where: { discordUserId: input.discordUserId }, select: { playerTag: true } })

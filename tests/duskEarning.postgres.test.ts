@@ -17,6 +17,7 @@ import {
   readDuskEarningControlState,
 } from "../src/services/DuskEarningRuntimeControl";
 import { runDuskEarningCommand } from "../src/scripts/duskEarning";
+import { enableDuskGuildEconomyDatabaseAuthority, updateDuskGuildEconomySettings } from "../src/services/DuskGuildEconomySettings";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
 const databaseUrl = process.env.DUSK_EARNING_PG_TEST_URL;
@@ -28,6 +29,7 @@ if (databaseUrl) {
 
 const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
 const TABLES = [
+  "DuskGuildEnrollment",
   "PlayerLinkOwnershipEvent",
   "PlayerLinkOwnershipEpoch",
   "PlayerLink",
@@ -58,8 +60,8 @@ const TABLES = [
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
-const GUILD = "earning-guild-a";
-const OTHER_GUILD = "earning-guild-b";
+const GUILD = "710000000000000011";
+const OTHER_GUILD = "710000000000000012";
 const MEMBER = "100000000000000001";
 const SECOND = "100000000000000002";
 const POSTER = "100000000000000007";
@@ -83,7 +85,7 @@ const env = (guilds = STARTED, proactive = STARTED) =>
 const run = (overrides?: NodeJS.ProcessEnv) => runDuskEarnings({ guildId: GUILD, env: overrides ?? env() });
 const balance = (userId = MEMBER, guildId = GUILD) => duskLedgerService.getBalance(guildId, userId);
 
-async function link(playerTag: string, discordUserId: string, proven = true) {
+async function link(playerTag: string, discordUserId: string, proven = true, enroll = true) {
   await admin.playerLink.create({
     data: {
       playerTag,
@@ -94,11 +96,7 @@ async function link(playerTag: string, discordUserId: string, proven = true) {
       verifiedByDiscordUserId: proven ? discordUserId : null,
     },
   });
-  let binding = await admin.duskIdentityBinding.findUnique({ where: { discordUserId } });
-  if (!binding) {
-    const identity = await admin.duskIdentity.create({ data: {} });
-    binding = await admin.duskIdentityBinding.create({ data: { discordUserId, identityId: identity.id } });
-  }
+  const binding = await ensureMemberIdentity(discordUserId);
   await admin.playerLinkOwnershipEvent.create({
     data: {
       playerTag,
@@ -108,6 +106,20 @@ async function link(playerTag: string, discordUserId: string, proven = true) {
       recordedAt: new Date(PROGRAM_START.getTime() - DAY),
     },
   });
+  if (enroll) await admin.duskGuildEnrollment.upsert({
+    where: { guildId_identityId: { guildId: GUILD, identityId: binding.identityId } },
+    create: { guildId: GUILD, identityId: binding.identityId, enrolledAt: new Date(PROGRAM_START.getTime() - 2 * DAY) },
+    update: {},
+  });
+}
+
+async function ensureMemberIdentity(discordUserId: string) {
+  let binding = await admin.duskIdentityBinding.findUnique({ where: { discordUserId } });
+  if (!binding) {
+    const identity = await admin.duskIdentity.create({ data: {} });
+    binding = await admin.duskIdentityBinding.create({ data: { discordUserId, identityId: identity.id } });
+  }
+  return binding;
 }
 
 type WarInput = {
@@ -187,6 +199,12 @@ async function repEvent(input: {
   eventHours?: number;
 }) {
   const { userId = MEMBER, kind = "mail", warHours = 10, clanTag = CLAN_A } = input;
+  const memberIdentity = await ensureMemberIdentity(userId);
+  await admin.duskGuildEnrollment.upsert({
+    where: { guildId_identityId: { guildId: GUILD, identityId: memberIdentity.identityId } },
+    create: { guildId: GUILD, identityId: memberIdentity.identityId, enrolledAt: new Date(PROGRAM_START.getTime() - 2 * DAY) },
+    update: {},
+  });
   eventNumber += 1;
   const sourceMessageId = `90000000000000${String(1000 + eventNumber)}`;
   const source = kind === "mail" ? "fwa_match_mail_send" : kind === "swap" ? "base_swap" : "mail_checklist";
@@ -609,11 +627,40 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     await war({ sync: 4, endHours: 60, violation: true });
     await war({ sync: 5, endHours: 70, missed: 1 });
     await war({ sync: 6, endHours: 80, matchType: "BL" });
-    await war({ sync: 7, endHours: 90, tag: "#PYLQ8" });
-
     await run();
 
     expect(await admin.duskLedgerEntry.count()).toBe(0);
+  });
+
+  it("pays ordinary current linked accounts without requiring token verification", async () => {
+    await link("#PYLQ8", SECOND, false);
+    await war({ sync: 8, endHours: 90, tag: "#PYLQ8" });
+    await run();
+    expect(await balance(SECOND)).toBe(4);
+  });
+
+  it("does not credit evidence that predates deliberate guild enrollment", async () => {
+    await link("#PYLQ2", MEMBER, true, false);
+    await war({ sync: 9, endHours: 30 });
+    const binding = await admin.duskIdentityBinding.findUniqueOrThrow({ where: { discordUserId: MEMBER } });
+    await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId: binding.identityId, enrolledAt: at(100) } });
+    await run();
+    expect(await balance()).toBe(0);
+  });
+
+  it("requires token ownership only when strict guild account policy is enabled", async () => {
+    await link("#PYLQ8", SECOND, false);
+    await war({ sync: 10, endHours: 90, tag: "#PYLQ8" });
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "strict account policy test", expectedImportedGuilds: [] });
+    await updateDuskGuildEconomySettings({
+      guildId: GUILD,
+      expectedRevision: 0,
+      actor: MEMBER,
+      reason: "test strict mode",
+      patch: { accountEligibility: { requireVerifiedAccounts: true } },
+    });
+    await run();
+    expect(await balance(SECOND)).toBe(0);
   });
 
   it("pays one war reward per member per sync and lets no extra account hide a violation", async () => {
@@ -830,7 +877,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(await balance(MEMBER, OTHER_GUILD)).toBe(0);
   });
 
-  it("requires proven ownership and counts swaps inside the routine cap", async () => {
+  it("applies routine caps to ordinary linked accounts without token proof", async () => {
     await link("#PYLQ2", MEMBER);
     await link("#PYLQ8", SECOND, false);
     for (let i = 1; i <= 4; i += 1) {
@@ -841,9 +888,9 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     const result = await run();
 
-    expect(result.counts.CAP_REACHED).toBe(1);
+    expect(result.counts.CAP_REACHED).toBe(2);
     expect(await balance()).toBe(24);
-    expect(await balance(SECOND)).toBe(0);
+    expect(await balance(SECOND)).toBe(24);
   });
 
   it("records no evidence where earning is not configured", async () => {
@@ -1447,6 +1494,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
 
     it("pays a clan's activity only in the one guild authorized for it", async () => {
       const identityId = await raider("#PYLQ2", MEMBER);
+      await admin.duskGuildEnrollment.create({ data: { guildId: OTHER_GUILD, identityId, enrolledAt: new Date(PROGRAM_START.getTime() - 30 * DAY) } });
       await assign(identityId, "capital-gold-looted", 20000, OTHER_GUILD);
       await weekend({ guildId: OTHER_GUILD, looted: 30000 });
 

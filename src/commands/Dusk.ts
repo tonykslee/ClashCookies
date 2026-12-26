@@ -22,6 +22,7 @@ import { formatError } from "../helper/formatError";
 import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import { getDuskQuestProgress } from "../services/DuskEarningService";
+import { findEffectiveDuskEarningProgram } from "../services/DuskEarningPolicy";
 import {
   DuskLedgerEntryCursor,
   DuskBalanceSummary,
@@ -55,6 +56,7 @@ import {
   getDuskGuildEconomyAuthority,
   updateDuskGuildEconomySettings,
 } from "../services/DuskGuildEconomySettings";
+import { enrollDuskMember, findDuskEnrollment } from "../services/DuskGuildEnrollmentService";
 
 const RECENT_ENTRY_LIMIT = 5;
 const HISTORY_PAGE_SIZE = 8;
@@ -127,7 +129,9 @@ function formatEntry(entry: DuskLedgerEntry, currencyEmoji: string | null): stri
 }
 
 function questText(progress: NonNullable<Awaited<ReturnType<typeof getDuskQuestProgress>>>, currencyEmoji: string | null): string {
-  if (!progress.quest) return "Verify an account with `/link verify` to take part.";
+  if (!progress.quest) return progress.reason === "NOT_ENROLLED"
+    ? "Open `/duskit` to enroll in this server's Duskits economy."
+    : "Link a Clash account with `/link create` to take part. Verification is optional unless this server requires it.";
   const { quest, completed, reward } = progress;
   // Raid results are only known once the weekend closes, so there is no running count to show.
   const status = quest.source === "raid" ? "checked after the raid weekend" : `**${completed}/${quest.target}**`;
@@ -486,6 +490,7 @@ function buildDuskSetupView(input: {
       { name: "Transfer Hub", value: `${config.transfer.mode} · selected: ${config.transfer.clanTags.join(", ") || "none"} · paid ${config.transfer.paidEnabled ? `on from <t:${Math.floor(Date.parse(config.transfer.paidEffectiveStartsAt!) / 1000)}:f>` : "off"}\nOperator holds: offers ${input.transferHold.offers ? "held" : "clear"}, acceptance ${input.transferHold.acceptance ? "held" : "clear"}, payout ${input.transferHold.payout ? "held" : "clear"}`, inline: false },
       { name: "Market · personal +1", value: `${config.market.mode} · item ${config.market.personalPlusOne.enabled ? "enabled" : "disabled"} · ${formatDuskits(config.market.personalPlusOne.priceDuskits, input.currencyEmoji)} · role ${config.market.personalPlusOne.roleId ? `<@&${config.market.personalPlusOne.roleId}>` : "not set"}\nPlatform purchase gate: ${input.marketHold}`, inline: false },
       { name: "Market prerequisites", value: `Runtime: ${input.marketRuntimeReady ? "active production" : "blocked outside active production"} · award role: ${input.marketRoleStatus}. Opening the item confirms giveaway counting and delivery are ready; Dusk still checks eligibility and verifies the role before settling funds.` },
+      { name: "Account eligibility", value: config.accountEligibility.requireVerifiedAccounts ? "Verified account required" : "Any current linked account · verification optional" },
     );
 
   const rows: ActionRowBuilder<any>[] = [];
@@ -502,6 +507,7 @@ function buildDuskSetupView(input: {
   rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId(componentId("market-price")).setLabel("Set +1 price").setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId(componentId("market-open")).setLabel(config.market.mode === "open" ? "Hold Market" : "Open Market").setStyle(config.market.mode === "open" ? ButtonStyle.Secondary : ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(componentId("account-policy")).setLabel(config.accountEligibility.requireVerifiedAccounts ? "Allow linked accounts" : "Require verified accounts").setStyle(ButtonStyle.Secondary),
   ));
   if (input.trackedClanOptions.length >= 2) {
     const menu = new StringSelectMenuBuilder()
@@ -701,6 +707,9 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
         await save({ transfer: { mode: "on" } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
       } else if (action === "transfer-paid") {
         await save({ transfer: { paidEnabled: !state.config.transfer.paidEnabled } }, state.config.transfer.paidEnabled ? "Guild administrator held paid transfers" : "Guild administrator enabled paid transfers");
+      } else if (action === "account-policy") {
+        const requireVerifiedAccounts = !state.config.accountEligibility.requireVerifiedAccounts;
+        await save({ accountEligibility: { requireVerifiedAccounts } }, requireVerifiedAccounts ? "Guild administrator required verified accounts for account rewards" : "Guild administrator allowed current linked accounts for account rewards");
       } else if (action === "market-open") {
         if (state.config.market.mode === "open") {
           await save({ market: { mode: "held" } }, "Guild administrator held new Market purchases");
@@ -764,6 +773,24 @@ export const Dusk: Command = {
     await interaction.deferReply({ ephemeral: true });
 
     try {
+      if (interaction.commandName === "duskit") {
+        const authority = await getDuskGuildEconomyAuthority(guildId);
+        const configured = authority.source === "database" && (
+          authority.config.earning.enabled || authority.config.proactiveSwap.enabled ||
+          authority.config.transfer.mode !== "off" || authority.config.market.mode !== "closed"
+        );
+        const legacyEnabled = authority.source === "legacy" && Boolean(
+          await findEffectiveDuskEarningProgram(guildId) ||
+          (await getDuskMarketGuildConfig(guildId)).itemEnabled ||
+          (await readEffectiveTransferScope(guildId))
+        );
+        if (authority.source === "unavailable" || (!configured && !legacyEnabled)) {
+          await interaction.editReply({ content: "Duskits are not enabled in this server yet.", embeds: [], components: [] });
+          return;
+        }
+        await enrollDuskMember({ guildId, discordUserId });
+        await duskLedgerService.ensureWallet(guildId, discordUserId);
+      }
       const currencyEmoji = getDuskitsEmoji(interaction.guild);
       const walletEmbed = await loadWalletEmbed(guildId, discordUserId, currencyEmoji);
       const customIdPrefix = `dusk:${interaction.id}`;
@@ -951,6 +978,65 @@ export const Dusk: Command = {
         components: [],
         allowedMentions: { parse: [] },
       });
+    }
+  },
+};
+
+/** Purpose: the permanent member-facing economy entry; `/dusk setup` remains the admin panel. */
+export const Duskit: Command = {
+  ...Dusk,
+  name: "duskit",
+  description: "Open your private Duskits economy portal",
+  options: [],
+};
+
+/** Purpose: standalone private entry to the independently gated Transfer Hub. */
+export const TransferHub: Command = {
+  name: "transfer-hub",
+  description: "Open your private, voluntary Clan Transfer Hub",
+  options: [],
+  suppressVisibilityOption: true,
+  run: async (_client: Client, interaction: ChatInputCommandInteraction) => {
+    const guildId = interaction.guildId;
+    if (!guildId) {
+      await interaction.reply({ content: "Clan transfers are available only inside an enabled server.", ephemeral: true });
+      return;
+    }
+    await interaction.deferReply({ ephemeral: true });
+    try {
+      if (!(await findDuskEnrollment(guildId, interaction.user.id))) {
+        await interaction.editReply({ content: "Open `/duskit` first to enroll in this server's Duskits economy.", embeds: [], components: [] });
+        return;
+      }
+      if (!(await readEffectiveTransferScope(guildId))) {
+        await interaction.editReply({ content: "Clan transfers are not enabled here.", embeds: [], components: [] });
+        return;
+      }
+      const prefix = `dusk:${interaction.id}`;
+      const discordUserId = interaction.user.id;
+      const swapsOpen = await isTransferAcceptEnabledEffective(guildId);
+      const view = buildTransferPanelView(
+        prefix,
+        await transferHubService.getPanel(guildId, discordUserId),
+        swapsOpen ? { discordUserId, swaps: await transferSwapService.listForMember(guildId, discordUserId), rewardsPaused: (await readTransferHold()).payout } : undefined,
+        undefined,
+        getDuskitsEmoji(interaction.guild),
+      );
+      await interaction.editReply({ ...view, allowedMentions: { parse: [] } });
+      const message = await interaction.fetchReply();
+      if (!("createMessageComponentCollector" in message)) return;
+      const collector = message.createMessageComponentCollector({
+        time: HISTORY_TIMEOUT_MS,
+        filter: (component) => component.customId.startsWith(prefix),
+      });
+      collector.on("collect", async (component: MessageComponentInteraction) => {
+        if (!isCurrentAdditionalGuildCommandAllowed(guildId, "transfer-hub")) return;
+        if (component.user.id !== discordUserId) return replyToUnauthorizedButton(component);
+        await handleTransferComponent(component, prefix, guildId, discordUserId);
+      });
+      collector.on("end", async () => interaction.editReply({ components: [] }).catch(() => undefined));
+    } catch {
+      await interaction.editReply({ content: "The Transfer Hub is temporarily unavailable. No transfer was started.", embeds: [], components: [], allowedMentions: { parse: [] } });
     }
   },
 };

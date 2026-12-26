@@ -4,6 +4,7 @@ import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { prisma } from "../prisma";
 import { selectPayableRepActions } from "./duskHistoricalEarningsSimulation";
 import { resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 
 const MAX_PARTICIPATION_ROWS = 20_000;
 const MAX_REP_EVENTS = 10_000;
@@ -48,11 +49,21 @@ export async function loadCompliantWarEvidence(input: {
   if (rows.length > MAX_PARTICIPATION_ROWS) throw new Error("Dusk war evidence exceeds its bounded row limit.");
   if (rows.length === 0) return [];
 
-  // Only accounts that were ever token-proven can resolve to an owner, so others are not looked up.
+  const accountAuthority = await getDuskGuildEconomyAuthority(input.guildId);
+  if (accountAuthority.source === "unavailable") return [];
+  const ownershipMode = accountAuthority.source === "database" && accountAuthority.config.accountEligibility.requireVerifiedAccounts
+    ? "verified"
+    : "linked";
+
+  // Look up only linked ownership history; strict guild mode additionally requires a token-proven history row.
   const proven = new Set(
     (
       await prisma.playerLinkOwnershipEvent.findMany({
-        where: { playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] }, ownerProven: true },
+        where: {
+          playerTag: { in: [...new Set(rows.map((row) => normalizeClashTagWithHash(row.playerTag)))] },
+          ownerIdentityId: { not: null },
+          ...(ownershipMode === "verified" ? { ownerProven: true } : {}),
+        },
         select: { playerTag: true },
         distinct: ["playerTag"],
       })
@@ -82,7 +93,7 @@ export async function loadCompliantWarEvidence(input: {
     const war = warById.get(row.warId);
     if (!war?.warEndTime || war.syncNumber === null || war.matchType !== "FWA") continue;
     if (normalizeClashTagWithHash(war.clanTag) !== normalizeClashTagWithHash(row.clanTag)) continue;
-    const owner = await resolveVerifiedOwner({ playerTag: row.playerTag, from: war.warStartTime, to: war.warEndTime });
+    const owner = await resolveVerifiedOwner({ playerTag: row.playerTag, from: war.warStartTime, to: war.warEndTime, ownershipMode });
     if (owner.status !== "KNOWN") continue;
     const evaluation = evaluationById.get(row.warId);
     const tag = normalizeClashTagWithHash(row.playerTag);

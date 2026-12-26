@@ -4,6 +4,8 @@ import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnershipService";
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 import { completeArchiveParticipantsForIdentity } from "./war-events/history";
+import { findDuskEnrollment } from "./DuskGuildEnrollmentService";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import type { DuskMarketEligibility, DuskMarketEligibilityProvider } from "./DuskMarketService";
 
 /**
@@ -35,6 +37,9 @@ export const ELIGIBILITY_REASONS = {
   violation: "A war plan violation is recorded for your accounts in the last 30 days.",
   swapUnacknowledged: "A base-swap request that named you in the last 30 days has no recorded acknowledgment.",
   noVerifiedAccount: "No linked account is currently token-verified as yours without a recent change of owner.",
+  noLinkedAccount: "Link a current Clash account with `/link create` to use account-based Dusk rewards.",
+  ownershipNotEstablished: "No linked account has a consistent ownership history through the eligibility window.",
+  notEnrolled: "Open `/duskit` once to enroll in this server's Duskits economy.",
   tenure: "Two months of continuous alliance membership cannot be confirmed yet.",
   compliancePending: "A recent war for your clan has not finished its compliance check.",
   rosterIncomplete: "The full roster of a recent war cannot be confirmed.",
@@ -117,13 +122,18 @@ async function evaluateEvidence(
   now: Date,
 ): Promise<DuskMarketEligibility> {
   const { guildId, discordUserId } = input;
+  const enrollment = await findDuskEnrollment(guildId, discordUserId);
+  if (!enrollment) return unavailable(ELIGIBILITY_REASONS.notEnrolled);
+  const authority = await getDuskGuildEconomyAuthority(guildId);
+  if (authority.source === "unavailable") return unavailable(ELIGIBILITY_REASONS.failed);
+  const requireVerified = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
   const complianceSince = new Date(now.getTime() - COMPLIANCE_DAYS * DAY_MS);
   const tenureSince = subtractUtcMonths(now, TENURE_MONTHS);
   const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId } });
   const identityId = binding?.identityId ?? null;
   const tags = await complianceTags(discordUserId, identityId, complianceSince);
   const accountTags = [...new Set(tags.all.map(normalizeClashTagWithHash).filter(Boolean))];
-  if (accountTags.length === 0) return unavailable(ELIGIBILITY_REASONS.noVerifiedAccount);
+  if (accountTags.length === 0) return unavailable(requireVerified ? ELIGIBILITY_REASONS.noVerifiedAccount : ELIGIBILITY_REASONS.noLinkedAccount);
 
   // A recorded violation is decisive, so it is reported even when other evidence is incomplete.
   const violation = await prisma.warPlanViolation.findFirst({
@@ -136,13 +146,13 @@ async function evaluateEvidence(
   if (violation) return { status: "ineligible", reason: ELIGIBILITY_REASONS.violation };
 
   if (!identityId) return unavailable(ELIGIBILITY_REASONS.noVerifiedAccount);
-  const verified: string[] = [];
+  const eligibleCurrent: string[] = [];
   for (const playerTag of tags.current) {
-    if (await isCurrentlyOwned({ playerTag, identityId, since: tenureSince, now })) {
-      verified.push(normalizeClashTagWithHash(playerTag));
+    if (await isCurrentlyOwned({ playerTag, identityId, since: tenureSince, now, requireVerified })) {
+      eligibleCurrent.push(normalizeClashTagWithHash(playerTag));
     }
   }
-  if (verified.length === 0) return unavailable(ELIGIBILITY_REASONS.noVerifiedAccount);
+  if (eligibleCurrent.length === 0) return unavailable(requireVerified ? ELIGIBILITY_REASONS.noVerifiedAccount : ELIGIBILITY_REASONS.ownershipNotEstablished);
 
   const intervals = await prisma.allianceClanMembershipInterval.findMany({
     where: {
@@ -152,7 +162,7 @@ async function evaluateEvidence(
     },
   });
   // Tenure belongs to one account; two shorter histories are never joined into one.
-  const tenured = verified.some((tag) =>
+  const tenured = eligibleCurrent.some((tag) =>
     hasContinuousMembership(
       intervals.filter((row) => row.playerTag === tag),
       tenureSince,
@@ -228,11 +238,12 @@ async function isCurrentlyOwned(input: {
   identityId: string;
   since: Date;
   now: Date;
+  requireVerified: boolean;
 }): Promise<boolean> {
   const link = await prisma.playerLink.findUnique({ where: { playerTag: input.playerTag } });
-  if (!link || !isTokenOwnershipProof(link)) return false;
+  if (!link || link.verificationStatus === "REVOKED" || (input.requireVerified && !isTokenOwnershipProof(link))) return false;
   const at = new Date(input.now.getTime() - OWNERSHIP_CLOCK_MARGIN_MS);
-  const owner = await resolveVerifiedOwner({ playerTag: input.playerTag, from: at, to: at });
+  const owner = await resolveVerifiedOwner({ playerTag: input.playerTag, from: at, to: at, ownershipMode: input.requireVerified ? "verified" : "linked" });
   if (owner.status !== "KNOWN" || owner.identityId !== input.identityId) return false;
 
   const events = await prisma.playerLinkOwnershipEvent.findMany({

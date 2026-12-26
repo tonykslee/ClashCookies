@@ -1,6 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { Dusk } from "../src/commands/Dusk";
+import { Dusk, Duskit } from "../src/commands/Dusk";
 import { runDuskEconomySettingsMigration } from "../src/scripts/duskEconomySettingsMigrate";
 import { DuskEntitlementService } from "../src/services/DuskEntitlementService";
 import { findEffectiveDuskEarningProgram } from "../src/services/DuskEarningPolicy";
@@ -16,6 +16,7 @@ import {
 } from "../src/services/DuskGuildEconomySettings";
 import { snapshotTransferRewardTerms } from "../src/services/TransferSwapState";
 import { transferHubService } from "../src/services/TransferHubService";
+import { enrollDuskMember, findDuskEnrollment, hasEligibleDuskAccount } from "../src/services/DuskGuildEnrollmentService";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
 const databaseUrl = process.env.DUSK_GUILD_ECONOMY_PG_TEST_URL;
@@ -86,6 +87,8 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     vi.restoreAllMocks();
     await resetDisposableDatabase(admin, databaseUrl!, [
       "DuskEntitlement",
+      "DuskGuildEnrollment",
+      "PlayerLink",
       "DuskWalletReservation",
       "DuskLedgerReversalResolution",
       "DuskLedgerReversalRequest",
@@ -139,6 +142,84 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(authority.config.earning.enabled).toBe(true);
     expect(Date.parse(authority.config.earning.effectiveStartsAt!)).toBeGreaterThanOrEqual(beforeClick);
     expect(authority.config.audit.at(-1)).toMatchObject({ actor: ADMIN_ID, reason: "Guild administrator enabled earning" });
+
+    const policyClick = {
+      customId: "dusk-setup:guild-economy-setup-interaction:rev:1:account-policy",
+      guildId: GUILD_A,
+      guild: opened.guild,
+      user: { id: ADMIN_ID },
+      isButton: () => true,
+      deferUpdate: vi.fn(),
+      followUp: vi.fn().mockResolvedValue(undefined),
+    };
+    await collect(policyClick);
+    const policySaved = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(policySaved.source).toBe("database");
+    if (policySaved.source !== "database") throw new Error("expected persisted account policy");
+    expect(policySaved.config.accountEligibility.requireVerifiedAccounts).toBe(true);
+    expect(policySaved.config.audit.at(-1)).toMatchObject({ actor: ADMIN_ID, reason: "Guild administrator required verified accounts for account rewards" });
+  });
+
+  it("enrolls through the actual /duskit entry, preserves an existing balance, and collapses concurrent repeats", async () => {
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
+    await updateDuskGuildEconomySettings({
+      guildId: GUILD_A,
+      expectedRevision: 0,
+      actor: ADMIN_ID,
+      reason: "test enabled earning",
+      patch: { earning: { enabled: true, effectiveStartsAt: new Date().toISOString() } },
+    });
+    const identity = await admin.duskIdentity.create({ data: {} });
+    await admin.duskIdentityBinding.create({ data: { discordUserId: "200000000000000031", identityId: identity.id } });
+    const wallet = await admin.duskWallet.create({ data: { guildId: GUILD_A, identityId: identity.id, balance: 29 } });
+    const legacyEntry = await admin.duskLedgerEntry.create({ data: {
+      guildId: GUILD_A, walletId: wallet.walletId, amount: 29, transactionType: "EARNING",
+      sourceEventType: "legacy-fixture", sourceEventId: "pre-enrollment", idempotencyKey: "pre-enrollment",
+      reason: "Existing balance before deliberate enrollment",
+    } });
+    const collector = { on: vi.fn() };
+    const message = { createMessageComponentCollector: vi.fn(() => collector) };
+    const interaction = {
+      id: "duskit-entry",
+      commandName: "duskit",
+      guildId: GUILD_A,
+      guild: makeGuild(true),
+      user: { id: "200000000000000031" },
+      options: { getBoolean: vi.fn(() => false) },
+      deferReply: vi.fn(),
+      reply: vi.fn(),
+      editReply: vi.fn(),
+      fetchReply: vi.fn().mockResolvedValue(message),
+    };
+    await Duskit.run({} as never, interaction as never, {} as never);
+    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({ embeds: expect.any(Array) }));
+    const repeats = await Promise.all([
+      enrollDuskMember({ guildId: GUILD_A, discordUserId: "200000000000000031" }),
+      enrollDuskMember({ guildId: GUILD_A, discordUserId: "200000000000000031" }),
+    ]);
+    expect(repeats.filter((result) => result.created)).toHaveLength(0);
+    expect(await admin.duskGuildEnrollment.count({ where: { guildId: GUILD_A, identityId: identity.id } })).toBe(1);
+    expect(await admin.duskWallet.findUnique({ where: { walletId: wallet.walletId } })).toMatchObject({ balance: 29 });
+    expect(await admin.duskLedgerEntry.findUnique({ where: { id: legacyEntry.id } })).toMatchObject({ amount: 29 });
+  });
+
+  it("isolates enrollment and ordinary versus strict linked-account policy by guild", async () => {
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
+    await admin.playerLink.create({ data: { playerTag: "#PYLQ2", discordUserId: "200000000000000041" } });
+    await enrollDuskMember({ guildId: GUILD_A, discordUserId: "200000000000000041" });
+    expect(await findDuskEnrollment(GUILD_A, "200000000000000041")).not.toBeNull();
+    expect(await findDuskEnrollment(GUILD_B, "200000000000000041")).toBeNull();
+    expect(await hasEligibleDuskAccount(GUILD_A, "200000000000000041")).toBe(true);
+    expect(await hasEligibleDuskAccount(GUILD_B, "200000000000000041")).toBe(true);
+    await updateDuskGuildEconomySettings({
+      guildId: GUILD_A,
+      expectedRevision: 0,
+      actor: ADMIN_ID,
+      reason: "strict policy test",
+      patch: { accountEligibility: { requireVerifiedAccounts: true } },
+    });
+    expect(await hasEligibleDuskAccount(GUILD_A, "200000000000000041")).toBe(false);
+    expect(await hasEligibleDuskAccount(GUILD_B, "200000000000000041")).toBe(true);
   });
 
   it("runs select, preview, fresh-hold confirm, scope edit, pause/resume and paid enable through the private setup collector", async () => {

@@ -57,6 +57,7 @@ const TABLES = [
   "DuskLedgerEntry",
   "DuskWallet",
   "DuskIdentityBinding",
+  "DuskGuildEnrollment",
   "DuskIdentity",
   "DuskRewardPolicyVersion",
 ];
@@ -162,6 +163,7 @@ async function own(playerTag: string, discordUserId: string) {
   });
   const identity = await admin.duskIdentity.create({ data: {} });
   await admin.duskIdentityBinding.create({ data: { discordUserId, identityId: identity.id } });
+  await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId: identity.id, enrolledAt: recordedAt } });
   await admin.playerLinkOwnershipEvent.create({
     data: { playerTag, kind: "SET", ownerIdentityId: identity.id, ownerProven: true, recordedAt },
   });

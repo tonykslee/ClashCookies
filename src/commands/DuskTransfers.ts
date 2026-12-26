@@ -41,6 +41,7 @@ export type TransferSwapContext = Readonly<{
 
 const BLOCKER_TEXT: Record<TransferBlocker, string> = {
   ownership_unverified: "verify this player tag with `/link verify` and the API token from in-game settings",
+  not_enrolled: "open `/duskit` once to enroll in this server's Duskits economy",
   not_in_scope_clan: "not in a transfer clan right now",
   leadership_account: "leader and rep accounts are not moved",
   filler: "registered as a filler",

@@ -22,6 +22,7 @@ if (databaseUrl) {
 
 const admin = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
 const TABLES = [
+  "DuskGuildEnrollment",
   "PlayerLink",
   "PlayerLinkOwnershipEvent",
   "PlayerLinkOwnershipEpoch",
@@ -95,6 +96,7 @@ async function evaluate(guildId = GUILD) {
 async function identity(discordUserId: string): Promise<string> {
   const created = await admin.duskIdentity.create({ data: {} });
   await admin.duskIdentityBinding.create({ data: { discordUserId, identityId: created.id } });
+  await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId: created.id, enrolledAt: ago(120) } });
   return created.id;
 }
 
@@ -372,7 +374,7 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
     await established();
     await membership();
     await war();
-    expect(await evaluate(OTHER_GUILD)).toEqual(unavailable(ELIGIBILITY_REASONS.tenure));
+    expect(await evaluate(OTHER_GUILD)).toEqual(unavailable(ELIGIBILITY_REASONS.notEnrolled));
   });
 
   it.each([
@@ -393,18 +395,28 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
     expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.tenure));
   });
 
-  it.each([
-    ["was never token-proven", false, 100],
-    ["was taken over from another member during the two months", true, 20],
-  ])("rejects an account that %s", async (_label, proven, daysAgo) => {
+  it("accepts an ordinary current link without token verification", async () => {
+    const memberId = await established();
+    await admin.playerLink.update({
+      where: { playerTag: MAIN },
+      data: { verificationStatus: "UNVERIFIED", verificationMethod: null, verifiedAt: null, verifiedByDiscordUserId: null },
+    });
+    await admin.playerLinkOwnershipEvent.updateMany({ where: { playerTag: MAIN }, data: { ownerProven: false } });
+    await membership();
+    await war();
+    expect(await evaluate()).toEqual({ status: "eligible" });
+    expect(memberId).toBeTruthy();
+  });
+
+  it("rejects a linked account with a recent ownership change", async () => {
     const memberId = await established();
     const sellerId = await identity(SELLER);
     await admin.playerLinkOwnershipEvent.deleteMany();
     await owned(MAIN, sellerId, ago(100));
-    await owned(MAIN, memberId, ago(daysAgo), proven);
+    await owned(MAIN, memberId, ago(20));
     await membership();
     await war();
-    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.noVerifiedAccount));
+    expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.ownershipNotEstablished));
   });
 
   it("marks a recorded violation ineligible, even when other evidence is missing", async () => {
