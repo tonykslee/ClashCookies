@@ -4202,3 +4202,15 @@ model CwlSeasonDraftClan {
 
   @@unique([draftId, clanTag])
 }
+
+/// Which Discord server runs which clan. Deliberately separate from `TrackedClan`, which is the FWA
+/// registry that drives FWA polling: a row here starts no FWA work.
+model GuildClan {
+  guildId   String
+  clanTag   String
+  name      String?
+  createdAt DateTime @default(now())
+
+  @@id([guildId, clanTag])
+  @@index([clanTag])
+}
