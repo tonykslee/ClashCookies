@@ -205,8 +205,9 @@ export async function loadContributionQuestEvidence(input: {
     weekStart: { gte: duskEarningWeekStart(input.from), lt: input.to },
     ...(input.playerTags ? { playerTag: { in: [...input.playerTags] } } : {}),
   });
-  // Rows first observed before `from` may hold growth from before the program started, so they earn nothing.
-  // Troops they received still count against the member.
+  // Rows first observed before `from` may hold positive growth from before the program started, so they earn nothing.
+  // Received troops are a conservative negative control: active linked-account receipts remain deducted even
+  // when their aggregate interval overlaps the program or enrollment boundary. They never add positive progress.
   const authority = await getDuskGuildEconomyAuthority(input.guildId);
   if (authority.source === "unavailable") return [];
   const ownershipMode = input.ownershipMode ?? (authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked");
@@ -231,9 +232,8 @@ export async function loadContributionQuestEvidence(input: {
 
   return [...members.values()].map(({ identityId, weekStart, rows: verified }) => {
     const tags = linked.get(identityId) ?? new Set<string>();
-    const enrolledAt = input.enrolledAtByIdentity?.get(identityId);
     const received = rows
-      .filter((row) => row.weekStart.getTime() === weekStart.getTime() && tags.has(row.playerTag) && row.firstObservedAt >= input.from && (!enrolledAt || row.firstObservedAt >= enrolledAt))
+      .filter((row) => row.weekStart.getTime() === weekStart.getTime() && tags.has(row.playerTag))
       .reduce((total, row) => total + row.received, 0);
     const at = new Date(Math.max(...verified.map((row) => row.lastObservedAt.getTime())));
     const contributed = new Map<string, { at: Date; contributed: number }>();

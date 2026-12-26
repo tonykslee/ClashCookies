@@ -36,7 +36,7 @@ import { assignDuskWeeklyQuests, loadDuskQuestAssignments } from "./DuskQuestAss
 import { DuskEarningControlClosedError, readDuskEarningControlLocked, readDuskEarningControlStatus } from "./DuskEarningRuntimeControl";
 import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestService";
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
-import { getDuskGuildEconomyAuthority, getDuskGuildEconomyAuthorityLocked } from "./DuskGuildEconomySettings";
+import { getDuskGuildEconomyAuthority, getDuskGuildEconomyAuthorityLocked, type DuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
 
 export { isDuskEarningRuntime };
@@ -44,6 +44,25 @@ export { isDuskEarningRuntime };
 export const DUSK_WAR_SOURCE_EVENT_TYPE = "dusk-fwa-war";
 export const DUSK_SWAP_SOURCE_EVENT_TYPE = "dusk-base-swap";
 export const DUSK_QUEST_SOURCE_EVENT_TYPE = "dusk-weekly-quest";
+
+export type DuskAccountPolicySnapshot = {
+  source: DuskGuildEconomyAuthority["source"];
+  revision: number | null;
+  requireVerifiedAccounts: boolean | null;
+};
+
+function accountPolicySnapshot(authority: DuskGuildEconomyAuthority): DuskAccountPolicySnapshot {
+  return {
+    source: authority.source,
+    revision: authority.source === "database" ? authority.config.revision : null,
+    requireVerifiedAccounts: authority.source === "unavailable" ? null : authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts,
+  };
+}
+
+function matchesAccountPolicySnapshot(snapshot: DuskAccountPolicySnapshot, authority: DuskGuildEconomyAuthority): boolean {
+  const current = accountPolicySnapshot(authority);
+  return snapshot.source === current.source && snapshot.revision === current.revision && snapshot.requireVerifiedAccounts === current.requireVerifiedAccounts;
+}
 
 export type DuskEarningOutcome = "CREDITED" | "ALREADY_CREDITED" | "CAP_REACHED" | "REFUSED";
 
@@ -62,6 +81,8 @@ export type DuskEarningReward = {
   playerTags?: string[];
   /** Start of the underlying activity interval, if the evidence is an interval. */
   activityStartAt?: Date;
+  /** Account policy fingerprint captured before evidence collection. */
+  accountPolicy?: DuskAccountPolicySnapshot;
 };
 
 export type DuskEarningRun = {
@@ -114,6 +135,7 @@ export async function creditDuskReward(
         if (control.controlled && control.effectiveStartsAt && reward.at.getTime() < Date.parse(control.effectiveStartsAt)) return false;
         const authority = await getDuskGuildEconomyAuthorityLocked(reward.guildId, tx);
         if (authority.source === "unavailable") return false;
+        if (reward.accountPolicy && !matchesAccountPolicySnapshot(reward.accountPolicy, authority)) return false;
         const binding = await tx.duskIdentityBinding.findUnique({ where: { discordUserId: reward.discordUserId }, select: { identityId: true } });
         if (!binding) return false;
         const enrollment = await tx.duskGuildEnrollment.findUnique({ where: { guildId_identityId: { guildId: reward.guildId, identityId: binding.identityId } }, select: { enrolledAt: true } });
@@ -181,6 +203,7 @@ async function collectQuestRewards(input: {
   from: Date;
   now: Date;
   wars: readonly CompliantWarEvidence[];
+  accountPolicy: DuskAccountPolicySnapshot;
 }): Promise<DuskEarningReward[]> {
   const { guildId } = input.program;
   const enrollmentRows = await prisma.duskGuildEnrollment.findMany({ where: { guildId }, select: { identityId: true, enrolledAt: true } });
@@ -258,6 +281,7 @@ async function collectQuestRewards(input: {
         reason: `Weekly quest completed: ${assignment.quest.title(assignment.threshold)}`,
         playerTags: [...(tagsByMemberWeek.get(`${member.identityId}|${weekStart.toISOString()}`) ?? [])],
         activityStartAt: activityStartByMemberWeek.get(`${member.identityId}|${weekStart.toISOString()}`),
+        accountPolicy: input.accountPolicy,
       });
     }
   }
@@ -309,6 +333,9 @@ export async function collectDuskRewards(
 ): Promise<DuskEarningReward[]> {
   const { guildId } = program;
   const { rates } = DUSK_EARNING_POLICY.definition;
+  // All account-based candidates carry this policy fingerprint to ledger admission. A settings revision
+  // change during evidence collection rejects the candidate; the next run collects against the new policy.
+  const accountPolicy = accountPolicySnapshot(await getDuskGuildEconomyAuthority(guildId));
   const from = earningWindowStart(program, now);
   const warsTo = new Date(now.getTime() - DUSK_EARNING_SETTLE_MS);
   const [wars, swaps, repActions] = await Promise.all([
@@ -334,6 +361,7 @@ export async function collectDuskRewards(
       reason: `Compliant FWA war (sync ${war.syncNumber})`,
       playerTags: war.playerTags,
       activityStartAt: war.activityStartAt,
+      accountPolicy,
     });
   }
 
@@ -353,12 +381,13 @@ export async function collectDuskRewards(
       reason: `Proactive base swap (sync ${swap.syncNumber})`,
       playerTags: swap.playerTags,
       activityStartAt: swap.activityStartAt,
+      accountPolicy,
     });
   }
 
   // A quest that cannot be evaluated withholds the quest alone; other earnings carry on and it is retried.
   try {
-    rewards.push(...(await collectQuestRewards({ program, env, from, now, wars })));
+    rewards.push(...(await collectQuestRewards({ program, env, from, now, wars, accountPolicy })));
   } catch (error) {
     console.error(`[dusk] weekly quest evaluation failed guild=${guildId}: ${formatError(error)}`);
   }

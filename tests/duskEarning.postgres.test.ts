@@ -692,6 +692,44 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(await creditDuskReward(makeReward("after-flip"), env())).toBe("REFUSED");
   });
 
+  it("rejects ordinary-mode evidence after a strict-policy flip even when the current link is verified", async () => {
+    await link("#PYLQ8", SECOND, false);
+    expect(await ensureDuskEarningPolicy()).toBe(true);
+    const staleReward = {
+      guildId: GUILD,
+      discordUserId: SECOND,
+      bucket: "routine" as const,
+      amount: 4,
+      at: at(150),
+      sourceEventType: "policy-mode-snapshot-regression",
+      sourceEventId: "collected-in-linked-mode",
+      keySuffix: "collected-in-linked-mode",
+      reason: "Synthetic stale account-policy evidence",
+      playerTags: ["#PYLQ8"],
+      accountPolicy: { source: "legacy" as const, revision: null, requireVerifiedAccounts: false },
+    };
+    await admin.playerLink.update({
+      where: { playerTag: "#PYLQ8" },
+      data: {
+        verificationStatus: "VERIFIED",
+        verificationMethod: "PLAYER_API_TOKEN",
+        verifiedAt: PROGRAM_START,
+        verifiedByDiscordUserId: SECOND,
+      },
+    });
+    await admin.playerLinkOwnershipEvent.updateMany({ where: { playerTag: "#PYLQ8" }, data: { ownerProven: true } });
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "policy mode snapshot test", expectedImportedGuilds: [] });
+    await updateDuskGuildEconomySettings({
+      guildId: GUILD,
+      expectedRevision: 0,
+      actor: MEMBER,
+      reason: "strict policy mode snapshot",
+      patch: { accountEligibility: { requireVerifiedAccounts: true } },
+    });
+
+    expect(await creditDuskReward(staleReward, env())).toBe("REFUSED");
+  });
+
   it("pays one war reward per member per sync and lets no extra account hide a violation", async () => {
     await link("#PYLQ2", MEMBER);
     await link("#PYLQ9", MEMBER);
@@ -1231,6 +1269,24 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
       await observe(30, { donated: 900 });
 
       await run(env(`${GUILD}=${at(20).toISOString()}`));
+
+      expect(await questEntries()).toEqual([]);
+    });
+
+    it("still subtracts linked-alt receipts when its aggregate interval overlaps enrollment", async () => {
+      const identityId = await member();
+      await assign(identityId, "net-donations", 500);
+      await link(ALT, MEMBER);
+      await observe(1, { tag: ALT });
+      await observe(81, {});
+      await observe(90, { donated: 900 });
+      await observe(90, { tag: ALT, received: 900 });
+      await admin.duskGuildEnrollment.update({
+        where: { guildId_identityId: { guildId: GUILD, identityId } },
+        data: { enrolledAt: at(80) },
+      });
+
+      await run();
 
       expect(await questEntries()).toEqual([]);
     });
