@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planFastestToGoal, planLookahead, planRows, recommendUpgrades } from './recommend.mjs';
+import { estimateVisibleWeight, planFastestToGoal, planLookahead, planRows, recommendUpgrades } from './recommend.mjs';
 import { recommendationItems } from './weight-data.mjs';
 
 const inventory = (overrides = {}) => ({
@@ -305,4 +305,11 @@ test('copies that must reach a level first stay in a later row than that level',
   const next = mixed.findIndex(([level]) => level === 4);
   assert.deepEqual(mixed[0], [5, 2], 'only the two level 4 copies are ready today');
   assert.ok(next > 0 && mixed.slice(next).some(([level, copies]) => level === 5 && copies === 1), 'the third copy follows its own level 4 upgrade');
+});
+
+test('visible weight is one estimate at the middle rate and never hides a positive gain', () => {
+  assert.deepEqual(estimateVisibleWeight(177000, 1000), { gain: 95, after: 177095 });
+  assert.deepEqual(estimateVisibleWeight(177000, 0), { gain: 0, after: 177000 });
+  assert.equal(estimateVisibleWeight(177000, 1).gain, 1);
+  assert.throws(() => estimateVisibleWeight(0, 1000), /whole-number measured weight/);
 });

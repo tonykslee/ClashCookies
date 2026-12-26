@@ -154,13 +154,14 @@ export function planFastestToGoal({ townHall, inventory, pendingUpgrades = {}, o
   return { status: pruned ? 'bounded-unresolved' : 'unreachable', reason: pruned ? 'The bounded search did not find a reaching schedule; this is not proof of impossibility.' : 'No sequence from verified legal actions reaches the requested gain.', explored };
 }
 
-/** Estimate visible-weight sensitivity and preserve positive fractional gains. */
-export function visibleWeightRange(measuredWeight, staticDelta) {
+/** Visible war weight per StrengthWeight: the middle of the provisional 7% to 12% sensitivity. */
+export const VISIBLE_PER_STATIC = 0.095;
+/** Estimate visible weight after a static gain. Any positive gain shows as at least 1. */
+export function estimateVisibleWeight(measuredWeight, staticDelta) {
   if (!Number.isSafeInteger(measuredWeight) || measuredWeight < 1 || measuredWeight > 10_000_000) throw new Error('Enter a whole-number measured weight from 1 to 10,000,000.');
   if (!Number.isFinite(staticDelta) || staticDelta < 0) throw new Error('Static gain must be a nonnegative number.');
-  const gainLow = staticDelta === 0 ? 0 : Math.max(1, Math.floor(staticDelta * 0.07));
-  const gainHigh = staticDelta === 0 ? 0 : Math.max(gainLow, Math.ceil(staticDelta * 0.12));
-  return { low: measuredWeight + gainLow, high: measuredWeight + gainHigh, gainLow, gainHigh };
+  const gain = staticDelta === 0 ? 0 : Math.max(1, Math.round(staticDelta * VISIBLE_PER_STATIC));
+  return { gain, after: measuredWeight + gain };
 }
 
 /** Sum exact selected static rows represented by the current defense, trap, and wall inventory. */
