@@ -166,7 +166,7 @@ site_status 404 GET /local-assets/manifest.json
 site_status 405 POST /
 site_headers="$weights_temp_dir/redirect-headers.txt"
 curl -sS --max-time 3 -D "$site_headers" -o /dev/null "http://127.0.0.1:$redirect_port/guide?q=1"
-if ! grep -Eiq '^HTTP/[^ ]+ 308' "$site_headers" || ! grep -Fqi 'Location: https://weightlab.duskhq.xyz/guide?q=1' "$site_headers"; then
+if ! grep -Eiq '^HTTP/[^ ]+ 301' "$site_headers" || ! grep -Fqi 'Location: https://weightlab.duskhq.xyz/guide?q=1' "$site_headers"; then
   echo "Old weights hostname did not preserve the path and query in its permanent redirect." >&2
   docker logs "$container"
   exit 1
