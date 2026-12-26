@@ -871,12 +871,12 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 # history minus one known allowlisted additive migration. This
                 # keeps the real receiver-path rehearsal focused on ordinary
                 # automatic migration eligibility, without broadening SQL policy.
-                target_migration = "20261226200000_add_guild_clan_registry"
+                target_migration = "20261226220000_add_guild_clan_type"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
-                previous_schema = subprocess.run(["git", "show", "a366f8b6f1fc72f3563e94cb487bffbff758cb31:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
+                previous_schema = subprocess.run(["git", "show", "9580aab7a6e2ecd35fcc930286460110f4bccb6d:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
                 schema_path.write_text(previous_schema, encoding="utf-8")
             if partial_incumbent:
@@ -1690,7 +1690,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
                 len(migrations.migration_inventory(legacy_root)) + 1,
             )
-            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261226200000_add_guild_clan_registry").exists())
+            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261226220000_add_guild_clan_type").exists())
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"
             wrong_candidate_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, wrong_candidate_id, migration_plan)
