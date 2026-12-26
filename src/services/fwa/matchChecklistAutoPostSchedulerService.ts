@@ -29,6 +29,7 @@ import {
 } from "../PollingModeService";
 import { fwaMatchChecklistAutoPostService } from "./matchChecklistAutoPostService";
 import type { FwaMatchChecklistAutoPostContext } from "./matchChecklistAutoPostService";
+import { SYNC_CYCLE_SCHEDULE_LOOKBACK_MS } from "../SyncCycleService";
 
 export const DEFAULT_FWA_MATCH_CHECKLIST_AUTO_POST_INTERVAL_MS = 60 * 1000;
 export const FWA_MATCH_CHECKLIST_AUTO_POST_SCHEDULER_JOB_KEY =
@@ -265,7 +266,7 @@ export class FwaMatchChecklistAutoPostSchedulerService {
 
           due += 1;
           dozzleLog.info(
-            `[fwa match checklist auto-post] event=checklist_scheduled_due guild=${tracked.guildId} sync_message=${tracked.messageId} kind=${viewType.toLowerCase()} due_at=${dueAt.toISOString()} sync_epoch_seconds=${metadata.syncEpochSeconds}`,
+            `[fwa match checklist auto-post] event=checklist_scheduled_due guild=${tracked.guildId} sync_message=${tracked.messageId} kind=${viewType.toLowerCase()} ${catchup ? "catchup=expired_sync_root" : `due_at=${dueAt.toISOString()} sync_epoch_seconds=${metadata.syncEpochSeconds}`}`,
           );
 
           const result = await fwaMatchChecklistAutoPostService
@@ -389,6 +390,10 @@ export class FwaMatchChecklistAutoPostSchedulerService {
       const metadata = parseSyncTimeMetadata(root.metadata);
       if (
         !metadata ||
+        !(root.expiresAt instanceof Date) ||
+        !Number.isFinite(root.expiresAt.getTime()) ||
+        root.expiresAt.getTime() > nowMs ||
+        root.expiresAt.getTime() <= nowMs - EXPIRED_SYNC_ROOT_CATCHUP_WINDOW_MS ||
         nowMs < resolveChecklistDueAt(metadata.syncEpochSeconds, "Bases").getTime() ||
         nowMs >= metadata.syncEpochSeconds * 1000 + EXPIRED_SYNC_ROOT_CATCHUP_WINDOW_MS
       ) return [];
@@ -427,7 +432,12 @@ export class FwaMatchChecklistAutoPostSchedulerService {
     for (const root of parsedRoots) {
       if (latestRootByGuild.get(root.guildId) !== root.messageId) continue;
       const syncNumber = await resolveFwaChecklistSyncNumberByMessageId(root.guildId, root.messageId);
-      if (!syncNumber) continue;
+      if (!syncNumber) {
+        if (await this.hasUnnumberedCurrentPreparationEvidence(root, nowMs)) {
+          provenRoots.push(root);
+        }
+        continue;
+      }
       const participantTags = root.metadata.clans
         .map((clan) => normalizeCatchupClanTag(clan.clanTag))
         .filter(Boolean);
@@ -456,6 +466,109 @@ export class FwaMatchChecklistAutoPostSchedulerService {
       if (hasIdentifiedCurrentWar) provenRoots.push(root);
     }
     return provenRoots;
+  }
+
+  /** Purpose: prove an unnumbered preparation belongs to its exact pending sync boundary without creating a cycle. */
+  private async hasUnnumberedCurrentPreparationEvidence(
+    root: {
+      guildId: string;
+      messageId: string;
+      metadata: NonNullable<ReturnType<typeof parseSyncTimeMetadata>>;
+    },
+    nowMs: number,
+  ): Promise<boolean> {
+    const syncTimeMs = root.metadata.syncEpochSeconds * 1000;
+    const metadataTimeMs = Date.parse(root.metadata.syncTimeIso);
+    if (
+      !Number.isFinite(metadataTimeMs) ||
+      metadataTimeMs !== syncTimeMs ||
+      nowMs < syncTimeMs
+    ) return false;
+
+    const exactSchedules = await prisma.scheduledSyncPost.findMany({
+      where: { guildId: root.guildId, syncTime: new Date(syncTimeMs) },
+      select: { id: true, syncTime: true, status: true, publishedMessageId: true },
+      take: 2,
+    });
+    if (
+      exactSchedules.length !== 1 ||
+      exactSchedules[0]!.syncTime.getTime() !== syncTimeMs ||
+      exactSchedules[0]!.status !== "PENDING" ||
+      exactSchedules[0]!.publishedMessageId !== null
+    ) return false;
+    const schedule = exactSchedules[0]!;
+
+    const cycleEvidence = await prisma.syncCycle.findMany({
+      where: {
+        guildId: root.guildId,
+        OR: [{ syncTime: schedule.syncTime }, { scheduledSyncPostId: schedule.id }],
+      },
+      select: { id: true },
+      take: 1,
+    });
+    if (cycleEvidence.length > 0) return false;
+
+    const participantTags = root.metadata.clans
+      .map((clan) => normalizeCatchupClanTag(clan.clanTag))
+      .filter(Boolean);
+    const currentWars = await prisma.currentWar.findMany({
+      where: {
+        guildId: root.guildId,
+        clanTag: { in: participantTags.map((tag) => `#${tag}`) },
+      },
+      select: {
+        clanTag: true,
+        state: true,
+        warId: true,
+        syncNumber: true,
+        syncNum: true,
+        matchType: true,
+        prepStartTime: true,
+        startTime: true,
+        opponentTag: true,
+      },
+      take: 1000,
+    });
+    if (currentWars.some((war) => war.state === "preparation" && !(war.prepStartTime instanceof Date))) {
+      return false;
+    }
+
+    const preparationWindowEndMs = syncTimeMs + SYNC_CYCLE_SCHEDULE_LOOKBACK_MS;
+    const matchingPreparations = currentWars.filter((war) =>
+      participantTags.includes(normalizeCatchupClanTag(war.clanTag)) &&
+      war.prepStartTime instanceof Date &&
+      Number.isFinite(war.prepStartTime.getTime()) &&
+      war.prepStartTime.getTime() >= syncTimeMs &&
+      war.prepStartTime.getTime() <= Math.min(preparationWindowEndMs, nowMs),
+    );
+    if (
+      matchingPreparations.length !== participantTags.length ||
+      new Set(matchingPreparations.map((war) => normalizeCatchupClanTag(war.clanTag))).size !== participantTags.length ||
+      matchingPreparations.some((war) =>
+        war.state !== "preparation" ||
+        war.syncNumber !== null ||
+        war.syncNum !== null ||
+        war.matchType !== null ||
+        !Number.isSafeInteger(war.warId) ||
+        Number(war.warId) <= 0 ||
+        !(war.startTime instanceof Date) ||
+        !Number.isFinite(war.startTime.getTime()) ||
+        war.startTime.getTime() <= war.prepStartTime!.getTime() ||
+        nowMs >= war.startTime.getTime() ||
+        !normalizeCatchupClanTag(war.opponentTag)
+      ) ||
+      new Set(matchingPreparations.map((war) => Number(war.warId))).size !== matchingPreparations.length
+    ) return false;
+
+    const competingSchedules = await prisma.scheduledSyncPost.findMany({
+      where: {
+        guildId: root.guildId,
+        syncTime: { gt: schedule.syncTime, lte: new Date(nowMs) },
+      },
+      select: { id: true, syncTime: true, status: true },
+      take: 1,
+    });
+    return competingSchedules.length === 0;
   }
 
   /** Purpose: refresh only due, current-sync checklist posts and isolate each view's failures. */

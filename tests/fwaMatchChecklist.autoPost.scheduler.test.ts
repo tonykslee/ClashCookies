@@ -225,6 +225,11 @@ describe("FwaMatchChecklistAutoPostSchedulerService", () => {
     expect(autoPostMock.postForSyncTrackedMessage).toHaveBeenCalledWith(
       expect.objectContaining({ tracked: expect.objectContaining({ messageId: "sync-message-1", expiresAt: null }), viewType: "Bases" }),
     );
+    const dueLogs = dozzleLogMock.info.mock.calls
+      .map(([line]) => String(line))
+      .filter((line) => line.includes("event=checklist_scheduled_due"));
+    expect(dueLogs).toHaveLength(2);
+    expect(dueLogs.every((line) => line.includes("catchup=expired_sync_root") && !line.includes("sync_epoch_seconds") && !line.includes("due_at="))).toBe(true);
   });
 
   it("does not duplicate checklist posts on a rerun", async () => {

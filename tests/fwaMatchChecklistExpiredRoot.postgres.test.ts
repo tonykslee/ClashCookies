@@ -71,6 +71,15 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
     const ambiguousGuildId = "catchup-ambiguous-guild";
     const staleGuildId = "catchup-expired-war-guild";
     const supersededGuildId = "catchup-superseded-guild";
+    const unnumberedGuildId = "catchup-unnumbered-guild";
+    const unnumberedRootId = "catchup-unnumbered-root";
+    const unnumberedSyncTime = new Date(Math.floor((nowMs - 20 * 60_000) / 1000) * 1000);
+    const competingGuildId = "catchup-competing-schedule-guild";
+    const terminalGuildId = "catchup-terminal-schedule-guild";
+    const partialGuildId = "catchup-partial-war-guild";
+    const reusedGuildId = "catchup-reused-war-id-guild";
+    const mismatchGuildId = "catchup-mismatched-cycle-guild";
+    const crossGuildId = "catchup-cross-guild-evidence-guild";
 
     /** Purpose: seed one expired tracked root and its canonical scheduled sync-cycle identity. */
     async function seedScheduleAndCycle(
@@ -80,7 +89,7 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
       at: Date,
       cycleCount = 1,
       participantTags = [clanTag],
-    ): Promise<void> {
+    ): Promise<string> {
       const schedule = await db!.scheduledSyncPost.create({
         data: {
           guildId: targetGuildId,
@@ -124,6 +133,31 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
           },
         },
       });
+      return schedule.id;
+    }
+
+    /** Purpose: build one fully identified preparation row with optional conflicting evidence. */
+    function makePreparationWar(
+      targetGuildId: string,
+      targetClanTag: string,
+      warId: number,
+      prepStartTime: Date,
+      overrides: Record<string, unknown> = {},
+    ): any {
+      return {
+        guildId: targetGuildId,
+        clanTag: targetClanTag,
+        channelId: `prep-channel-${targetGuildId}-${targetClanTag}`,
+        warId,
+        state: "preparation",
+        syncNumber: null,
+        syncNum: null,
+        matchType: null,
+        prepStartTime,
+        startTime: new Date(prepStartTime.getTime() + 23 * 60 * 60_000),
+        opponentTag: "#QQQQ",
+        ...overrides,
+      };
     }
 
     await seedScheduleAndCycle(guildId, olderRootId, 41, previousSyncTime, 1, currentClanTags);
@@ -133,6 +167,30 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
     const staleSyncTime = new Date(nowMs - 49 * 60 * 60_000);
     await seedScheduleAndCycle(staleGuildId, "catchup-stale-root", 44, staleSyncTime);
     await seedScheduleAndCycle(supersededGuildId, "catchup-superseded-root", 45, syncTime);
+    await seedScheduleAndCycle(unnumberedGuildId, unnumberedRootId, 46, unnumberedSyncTime, 0, currentClanTags);
+    const competingTime = new Date(nowMs - 30 * 60_000);
+    await seedScheduleAndCycle(competingGuildId, "catchup-competing-root", 47, competingTime, 0);
+    await db.scheduledSyncPost.create({
+      data: {
+        guildId: competingGuildId,
+        channelId: "sync-channel-competing-later",
+        createdByUserId: "system",
+        roleId: "catchup-role",
+        syncTime: new Date(competingTime.getTime() + 10 * 60_000),
+        publishAt: new Date(competingTime.getTime() + 10 * 60_000),
+      },
+    });
+    const terminalTime = new Date(nowMs - 25 * 60_000);
+    const terminalScheduleId = await seedScheduleAndCycle(terminalGuildId, "catchup-terminal-root", 48, terminalTime, 0);
+    await db.scheduledSyncPost.update({ where: { id: terminalScheduleId }, data: { status: "CANCELLED" } });
+    const partialTime = new Date(nowMs - 25 * 60_000);
+    await seedScheduleAndCycle(partialGuildId, "catchup-partial-root", 49, partialTime, 0);
+    const reusedTime = new Date(nowMs - 25 * 60_000);
+    await seedScheduleAndCycle(reusedGuildId, "catchup-reused-root", 50, reusedTime, 0, ["#PYPY", "#PYPQ"]);
+    const mismatchTime = new Date(nowMs - 25 * 60_000);
+    await seedScheduleAndCycle(mismatchGuildId, "catchup-mismatch-root", 51, mismatchTime, 1);
+    const crossGuildTime = new Date(nowMs - 25 * 60_000);
+    await seedScheduleAndCycle(crossGuildId, "catchup-cross-root", 52, crossGuildTime, 0);
     await db.trackedMessage.create({
       data: {
         guildId: supersededGuildId,
@@ -203,6 +261,17 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
           startTime: new Date(syncTime.getTime() + 23 * 60 * 60_000),
           opponentTag: "#QQQQ",
         },
+        ...currentClanTags.map((participantTag, index) => {
+          const prepStartTime = new Date(unnumberedSyncTime.getTime() + [36_000, 72_000, 120_000, 240_000, 360_000, 480_000, 720_000, 1_016_000][index]!);
+          return makePreparationWar(unnumberedGuildId, participantTag, 9201 + index, prepStartTime);
+        }),
+        makePreparationWar(competingGuildId, clanTag, 9301, new Date(competingTime.getTime() + 12 * 60_000)),
+        makePreparationWar(terminalGuildId, clanTag, 9302, new Date(terminalTime.getTime() + 2 * 60_000)),
+        makePreparationWar(partialGuildId, clanTag, 9303, new Date(partialTime.getTime() + 2 * 60_000), { opponentTag: null }),
+        makePreparationWar(reusedGuildId, "#PYPY", 9304, new Date(reusedTime.getTime() + 2 * 60_000)),
+        makePreparationWar(reusedGuildId, "#PYPQ", 9304, new Date(reusedTime.getTime() + 3 * 60_000)),
+        makePreparationWar(mismatchGuildId, clanTag, 9305, new Date(mismatchTime.getTime() + 2 * 60_000), { syncNumber: 52 }),
+        makePreparationWar("catchup-cross-source-guild", clanTag, 9306, new Date(crossGuildTime.getTime() + 2 * 60_000)),
       ],
     });
     const currentWarRows = await db.currentWar.findMany({
@@ -212,6 +281,20 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
     });
     expect(currentWarRows.map((war) => war.warId)).toEqual(currentClanTags.map((_, index) => 9102 + index));
     expect(currentWarRows.every((war) => war.syncNumber === 42 && war.state === "preparation" && war.startTime && war.opponentTag)).toBe(true);
+    const unnumberedRows = await db.currentWar.findMany({
+      where: { guildId: unnumberedGuildId, clanTag: { in: currentClanTags } },
+      orderBy: { warId: "asc" },
+      select: { warId: true, syncNumber: true, syncNum: true, matchType: true, state: true, prepStartTime: true, startTime: true, opponentTag: true },
+    });
+    expect(unnumberedRows.map((war) => war.warId)).toEqual(currentClanTags.map((_, index) => 9201 + index));
+    expect(unnumberedRows.every((war) => war.syncNumber === null && war.syncNum === null && war.matchType === null && war.state === "preparation" && war.prepStartTime && war.startTime && war.opponentTag)).toBe(true);
+    expect(unnumberedRows[0]!.prepStartTime!.getTime() - unnumberedSyncTime.getTime()).toBe(36_000);
+    expect(unnumberedRows.at(-1)!.prepStartTime!.getTime() - unnumberedSyncTime.getTime()).toBe(1_016_000);
+    const unnumberedSchedule = await db.scheduledSyncPost.findFirst({
+      where: { guildId: unnumberedGuildId, syncTime: unnumberedSyncTime },
+      select: { status: true, publishedMessageId: true },
+    });
+    expect(unnumberedSchedule).toEqual({ status: "PENDING", publishedMessageId: null });
 
     const priorMailClaim = await trackedMessageService.claimFwaMatchChecklistPublication({
       guildId,
@@ -265,6 +348,14 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
       { guildId: ambiguousGuildId, clanTag },
       { guildId: staleGuildId, clanTag },
       { guildId: supersededGuildId, clanTag },
+      ...currentClanTags.map((participantTag) => ({ guildId: unnumberedGuildId, clanTag: participantTag })),
+      { guildId: competingGuildId, clanTag },
+      { guildId: terminalGuildId, clanTag },
+      { guildId: partialGuildId, clanTag },
+      { guildId: reusedGuildId, clanTag: "#PYPY" },
+      { guildId: reusedGuildId, clanTag: "#PYPQ" },
+      { guildId: mismatchGuildId, clanTag },
+      { guildId: crossGuildId, clanTag },
     ], nowMs);
     const beforeReconcile = await scheduler.runCycle(nowMs);
     expect(beforeReconcile.posted).toBe(0);
@@ -272,22 +363,37 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
 
     for (const participantTag of currentClanTags) {
       warStartupReconciliationGate.markWarReconciled(guildId, participantTag, nowMs);
+      warStartupReconciliationGate.markWarReconciled(unnumberedGuildId, participantTag, nowMs);
     }
+    for (const [targetGuildId, targetClanTag] of [
+      [competingGuildId, clanTag],
+      [terminalGuildId, clanTag],
+      [partialGuildId, clanTag],
+      [reusedGuildId, "#PYPY"],
+      [reusedGuildId, "#PYPQ"],
+      [mismatchGuildId, clanTag],
+      [crossGuildId, clanTag],
+    ]) warStartupReconciliationGate.markWarReconciled(targetGuildId!, targetClanTag!, nowMs);
     const recovered = await scheduler.runCycle(nowMs);
-    expect(recovered).toMatchObject({ evaluated: 1, due: 2, posted: 1, skipped: 1, failed: 0 });
+    expect(recovered).toMatchObject({ evaluated: 2, due: 4, posted: 3, skipped: 1, failed: 0 });
     expect([...candidates]).toEqual([
       `${guildId}:${currentRootId}:Mail`,
       `${guildId}:${currentRootId}:Bases`,
+      `${unnumberedGuildId}:${unnumberedRootId}:Mail`,
+      `${unnumberedGuildId}:${unnumberedRootId}:Bases`,
     ]);
     expect(candidates.has(`${guildId}:${olderRootId}:Mail`)).toBe(false);
     expect(candidates.has(`${unrelatedGuildId}:catchup-unrelated-root:Mail`)).toBe(false);
     expect(candidates.has(`${ambiguousGuildId}:catchup-ambiguous-root:Mail`)).toBe(false);
     expect(candidates.has(`${staleGuildId}:catchup-stale-root:Mail`)).toBe(false);
     expect(candidates.has(`${supersededGuildId}:catchup-superseded-root:Mail`)).toBe(false);
+    expect(await db.syncCycle.count({ where: { guildId: unnumberedGuildId } })).toBe(0);
 
     const repeated = await scheduler.runCycle(nowMs);
-    expect(repeated).toMatchObject({ posted: 0, due: 2, skipped: 2, failed: 0 });
+    expect(repeated).toMatchObject({ posted: 0, due: 4, skipped: 4, failed: 0 });
     expect(await db.trackedMessageClaim.count({ where: { trackedMessageId: priorMailClaim.sourceTrackedMessageId! } })).toBe(2);
     expect(await db.trackedMessage.count({ where: { guildId, referenceId: currentRootId, featureType: "FWA_MATCH_CHECKLIST" } })).toBe(2);
+    expect(await db.trackedMessageClaim.count({ where: { trackedMessageId: (await db.trackedMessage.findUnique({ where: { messageId: unnumberedRootId }, select: { id: true } }))!.id } })).toBe(2);
+    expect(await db.syncCycle.count({ where: { guildId: unnumberedGuildId } })).toBe(0);
   }, 30_000);
 });
