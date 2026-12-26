@@ -15,6 +15,7 @@ ROUTES = {
     "/dusk.css": "dusk.css",
     "/home.css": "home.css",
     "/dusk.svg": "dusk.svg",
+    "/favicon.svg": "favicon.svg",
     "/fonts/anybody.woff2": "fonts/anybody.woff2",
     "/fonts/instrument.woff2": "fonts/instrument.woff2",
 }

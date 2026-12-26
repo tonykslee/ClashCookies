@@ -149,11 +149,13 @@ class PreviewContractTest(unittest.TestCase):
         for sheet in list(needed):
             needed += [f"/{path}" for path in re.findall(r"url\(([^)]+)\)", (preview.ROOT / sheet[1:]).read_text(encoding="utf-8"))]
         self.assertIn("/fonts/anybody.woff2", needed)
+        self.assertIn('href="/favicon.svg"', page)
+        needed.append("/favicon.svg")
         self.assertNotIn("style=", page, "the policy blocks inline style attributes")
         for route in needed:
             status, body, headers = self.request("GET", route)
             self.assertEqual((status, body), (200, (preview.ROOT / route[1:]).read_bytes()), route)
-            self.assertEqual(headers["Content-Type"], "font/woff2" if route.endswith(".woff2") else "text/css; charset=utf-8")
+            self.assertEqual(headers["Content-Type"], "font/woff2" if route.endswith(".woff2") else "image/svg+xml" if route.endswith(".svg") else "text/css; charset=utf-8")
             for fragment in ("weights-route.caddy.fragment", "weight-research.caddy.fragment", "weight-site.caddy.fragment"):
                 text = (preview.ROOT / fragment).read_text(encoding="utf-8")
                 self.assertIn(f"{route} ", text, f"{fragment} does not allow {route}")
@@ -162,7 +164,7 @@ class PreviewContractTest(unittest.TestCase):
     def test_shared_design_files_match_the_homepage(self):
         """Both sites ship separately, so their copies of the shared look must stay identical."""
         homepage = preview.ROOT.parent / "legal-pages"
-        for name in ("dusk.css", "fonts/anybody.woff2", "fonts/instrument.woff2"):
+        for name in ("dusk.css", "favicon.svg", "fonts/anybody.woff2", "fonts/instrument.woff2"):
             self.assertEqual((preview.ROOT / name).read_bytes(), (homepage / name).read_bytes(), name)
 
     def test_official_fankit_assets_are_exact_webp_files_on_static_allowlist(self):

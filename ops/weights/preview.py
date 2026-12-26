@@ -28,6 +28,7 @@ FILES = {
     "/level-art.mjs": "level-art.mjs",
     "/dusk.css": "dusk.css",
     "/lab.css": "lab.css",
+    "/favicon.svg": "favicon.svg",
     "/fonts/anybody.woff2": "fonts/anybody.woff2",
     "/fonts/instrument.woff2": "fonts/instrument.woff2",
     "/styles.css": "styles.css",
@@ -177,7 +178,7 @@ def create_handler(private_manifest_path=None, public_package_path=None):
                         self.send_error(404)
                         return
                     payload = (ROOT / filename).read_bytes()
-                    content_type = "image/webp" if filename.endswith(".webp") else "font/woff2" if filename.endswith(".woff2") else "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
+                    content_type = "image/webp" if filename.endswith(".webp") else "font/woff2" if filename.endswith(".woff2") else "image/svg+xml" if filename.endswith(".svg") else "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))

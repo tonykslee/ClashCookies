@@ -18,7 +18,7 @@ Then request `http://127.0.0.1:8765/`, `/changelog`, `/terms`, and `/privacy`. O
 
 ## Homepage design and artwork
 
-The homepage uses the "Last light" look shared with Weight Lab. `dusk.css` and `fonts/` are byte-identical copies of the files in `ops/weights`, because the two sites ship separately; a test fails if they drift. Both fonts are under the SIL Open Font License, with the license texts beside them. The Discord messages on the page are examples with made-up clans and players.
+The homepage uses the "Firelight" look shared with Weight Lab. `dusk.css`, `favicon.svg` and `fonts/` are byte-identical copies of the files in `ops/weights`, because the two sites ship separately; a test fails if they drift. Both fonts are under the SIL Open Font License, with the license texts beside them. `dusk.svg` is the logo cropped for the round Discord avatar, and `favicon.svg` is the simplified drawing for small sizes. The Discord messages on the page are examples with made-up clans and players.
 
 Defense artwork is not in the repository. `home.js` reads `/assets/weight-lab/manifest.json` on the homepage's own origin, and the page works without it, just without defenses. Build that small package from the Weight Lab one, outside the repository:
 
@@ -38,7 +38,7 @@ Do not add these routes to an active Caddy file or deployment artifact until the
 If approved later, an operator can place the files in a dedicated read-only document root and add an opt-in Caddy fragment to the reviewed `duskhq.xyz` site block:
 
 ```caddy
-@dusk_legal path / /changelog /terms /privacy /site.js /site-config.js /home.js /dusk.css /home.css /dusk.svg /fonts/anybody.woff2 /fonts/instrument.woff2
+@dusk_legal path / /changelog /terms /privacy /site.js /site-config.js /home.js /dusk.css /home.css /dusk.svg /favicon.svg /fonts/anybody.woff2 /fonts/instrument.woff2
 handle @dusk_legal {
 	root * /srv/dusk-legal-pages
 	rewrite / /index.html

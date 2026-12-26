@@ -36,14 +36,16 @@ function renderLineup(items, { idle = false } = {}) {
     const m = Math.max(0.36, Math.sqrt(a.perCopyDelta / top));
     const cap = el('div', 'cap');
     if (!idle) cap.append(el('b', '', gain(a.perCopyDelta * a.availableCopies)), `${items.length > 1 ? `${i + 1}. ` : ''}${verb(a)}`, el('span', '', [a.availableCopies > 1 ? `${a.availableCopies} copies` : '', a.when ?? duration(a.durationSeconds)].filter(Boolean).join(', ')));
-    const li = el('li', '', artNode(a.defense, a.toLevel, a.name, { fit: 'mass', live: true }), cap);
+    const li = el('li', i ? '' : 'sun-behind', artNode(a.defense, a.toLevel, a.name, { fit: 'mass', live: true }), cap);
     li.style.setProperty('--m', m.toFixed(3)); li.style.setProperty('--n', String(cap.querySelector('b')?.textContent.length ?? 1)); return li;
   }));
 }
 /** On phones the horizon sits just under the first item, wherever its artwork ends. */
 function alignHorizon() {
   const first = $('#lineup li .art'); if (!first) return;
-  $('#lineup').style.setProperty('--top', `${first.offsetTop + first.offsetHeight - 22}px`);
+  const top = first.offsetTop + first.offsetHeight - 22;
+  $('#lineup').style.setProperty('--top', `${top}px`);
+  $('.sky-wrap').style.setProperty('--below', `${$('#lineup').offsetHeight - top}px`);
 }
 new ResizeObserver(alignHorizon).observe($('#lineup'));
 

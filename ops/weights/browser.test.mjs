@@ -129,6 +129,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   assert.deepEqual(steps, [...steps].sort((a, b) => a - b), 'steps stand left to right in rank order');
   for (const width of [1440, 1024, 700, 390]) {
     await page.setViewportSize({ width, height: 1000 });
+    const sun = await page.locator('#lineup li').first().evaluate((node) => { const style = getComputedStyle(node, '::before'); return { top: node.clientHeight - parseFloat(style.bottom) - parseFloat(style.height), height: parseFloat(style.height) }; });
+    assert.ok(sun.height > 50 && sun.top >= -1, `the sun stays below the text above it at ${width}px`);
     const boxes = await page.locator('#lineup .cap b').evaluateAll((nodes) => nodes.map((node) => { const range = document.createRange(); range.selectNodeContents(node); const { left, right, top, bottom } = range.getBoundingClientRect(); return { left, right, top, bottom }; }));
     for (const [index, box] of boxes.entries()) {
       assert.ok(box.left >= 0 && box.right <= width, `gain ${index + 1} stays on screen at ${width}px`);

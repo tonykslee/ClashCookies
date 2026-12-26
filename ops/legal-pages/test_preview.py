@@ -16,7 +16,8 @@ PAGE = (preview.ROOT / "index.html").read_text(encoding="utf-8")
 class HomepageTest(unittest.TestCase):
     def test_every_local_file_the_homepage_loads_has_a_route(self):
         sheets = re.findall(r'<link rel="stylesheet" href="(/[^"]+)"', PAGE)
-        needed = sheets + re.findall(r'src="(/[^"]+)"', PAGE)
+        needed = sheets + re.findall(r'src="(/[^"]+)"', PAGE) + re.findall(r'<link rel="icon"[^>]* href="(/[^"]+)"', PAGE)
+        self.assertIn("/favicon.svg", needed)
         for sheet in sheets:
             needed += [f"/{path}" for path in re.findall(r"url\(([^)]+)\)", (preview.ROOT / sheet[1:]).read_text(encoding="utf-8"))]
         for route in ["/", "/changelog", "/terms", "/privacy", *needed]:
@@ -34,6 +35,13 @@ class HomepageTest(unittest.TestCase):
             self.assertIn(f'href="{link}"', PAGE)
         for unconfigured in ("commands-link", "invite-link", "follow-link"):
             self.assertRegex(PAGE, rf'id="{unconfigured}"[^>]* hidden')
+
+    def test_homepage_does_not_advertise_sync_times(self):
+        """Owner decision 2026-12-26: lead with readiness, claims and compliance, never sync-time announcements."""
+        for phrase in ("sync time", "time zone", "hours before", "hours out", "calls the sync", "<time"):
+            self.assertNotIn(phrase, PAGE.lower())
+        for stage in ("Readiness", "Claims", "Matching", "Bases", "Compliance"):
+            self.assertIn(f"<span>{stage}</span>", PAGE)
 
     def test_art_package_is_opt_in_and_exact(self):
         name = "/assets/weight-lab/" + "a" * 64 + ".webp"
