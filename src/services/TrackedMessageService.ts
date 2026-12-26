@@ -2636,9 +2636,6 @@ export function resolveFwaMatchChecklistViewType(
 
 /** Purpose: render the current sync spin/claim state into one embed shared by the scheduler and the manual command. */
 export function buildSyncSpinStatusEmbed(input: {
-  guildId: string;
-  sourceChannelId: string;
-  sourceMessageId: string;
   metadata: SyncTimeTrackedMetadata;
   claimedClanTags: Iterable<string>;
   title?: string;
@@ -2654,9 +2651,6 @@ export function buildSyncSpinStatusEmbed(input: {
     .setTitle(input.title ?? "Sync Spin Status")
     .setDescription(
       [
-        `Message: https://discord.com/channels/${input.guildId}/${input.sourceChannelId}/${input.sourceMessageId}`,
-        `Sync time: <t:${input.metadata.syncEpochSeconds}:F> (<t:${input.metadata.syncEpochSeconds}:R>)`,
-        "",
         `Claimed: **${claimedCount}/${input.metadata.clans.length}**`,
         "",
         "**Clan Status**",
@@ -3153,9 +3147,6 @@ export class TrackedMessageService {
   } {
     return {
       embeds: [buildSyncSpinStatusEmbed({
-        guildId: aggregation.root.guildId,
-        sourceChannelId: aggregation.root.channelId,
-        sourceMessageId: aggregation.root.messageId,
         metadata: aggregation.metadata,
         claimedClanTags: aggregation.claimedClanTags,
         title: "Sync Spin Status",
@@ -6410,9 +6401,6 @@ export class TrackedMessageService {
         continue;
       }
       const embed = buildSyncSpinStatusEmbed({
-        guildId: aggregation.root.guildId,
-        sourceChannelId: aggregation.root.channelId,
-        sourceMessageId: aggregation.root.messageId,
         metadata: aggregation.metadata,
         claimedClanTags: aggregation.claimedClanTags,
         title: "Sync Spin Status",

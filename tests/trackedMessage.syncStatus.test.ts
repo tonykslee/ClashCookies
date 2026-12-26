@@ -449,6 +449,8 @@ describe("TrackedMessageService sync spin status", () => {
     const embed = payload.embeds[0].toJSON() as any;
     expect(embed.title).toBe("Sync Spin Status");
     expect(embed.description).toContain("Claimed: **0/2**");
+    expect(embed.description).not.toContain("Sync time:");
+    expect(embed.description).not.toContain("Message: https://discord.com/channels/");
     expect(embed.description).toContain("- <:rr:111> **RR** (Rocky Road)");
     expect(embed.description).toContain("- <:twc:222> **TWC** (TheWiseCowboys)");
     expect(payload.components[0].components[0].data.label).toBe("My Leader Accounts");
@@ -798,29 +800,27 @@ describe("TrackedMessageService sync spin status", () => {
       true,
     );
     expect(edit).toHaveBeenCalledTimes(1);
-    expect((edit.mock.calls[0]?.[0] as any).embeds[0].toJSON().description).toContain(
-      "✅ <:rr:111> **RR** (Rocky Road)",
-    );
+    const firstRefreshDescription = (edit.mock.calls[0]?.[0] as any).embeds[0].toJSON().description;
+    expect(firstRefreshDescription).toContain("Claimed: **1/2**");
+    expect(firstRefreshDescription).toContain("✅ <:rr:111> **RR** (Rocky Road)");
+    expect(firstRefreshDescription).toContain("- <:twc:222> **TWC** (TheWiseCowboys)");
     expect((edit.mock.calls[0]?.[0] as any).components[0].components[0].data.label).toBe(
       "My Leader Accounts",
     );
 
     const claimedDescription = (edit.mock.calls[0]?.[0] as any).embeds[0].toJSON().description;
-    expect(claimedDescription).toContain(
-      "https://discord.com/channels/guild-1/source-channel/sync-message-1",
-    );
-    expect(claimedDescription).not.toContain(
-      "https://discord.com/channels/guild-1/typed-sync-channel/sync-message-1",
-    );
+    expect(claimedDescription).not.toContain("Sync time:");
+    expect(claimedDescription).not.toContain("Message: https://discord.com/channels/");
 
     edit.mockClear();
     await expect(trackedMessageService.refreshSyncSpinStatusMessage(message as any)).resolves.toBe(
       true,
     );
     expect(edit).toHaveBeenCalledTimes(1);
-    expect((edit.mock.calls[0]?.[0] as any).embeds[0].toJSON().description).toContain(
-      "- <:rr:111> **RR** (Rocky Road)",
-    );
+    const secondRefreshDescription = (edit.mock.calls[0]?.[0] as any).embeds[0].toJSON().description;
+    expect(secondRefreshDescription).toContain("Claimed: **0/2**");
+    expect(secondRefreshDescription).toContain("- <:rr:111> **RR** (Rocky Road)");
+    expect(secondRefreshDescription).toContain("- <:twc:222> **TWC** (TheWiseCowboys)");
     expect((edit.mock.calls[0]?.[0] as any).components[0].components[0].data.label).toBe(
       "My Leader Accounts",
     );
