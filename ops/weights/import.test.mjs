@@ -69,6 +69,25 @@ test('keeps a non-defense building with no verified ID mapping explicitly unknow
   assert.equal(result.activeBuilds[0].id, 909090);
 });
 
+test('resolves pinned Home Village building IDs in Active Builds without adding weight rows', () => {
+  const result = parseVillageExport(JSON.stringify(nativeSample({
+    buildings: [
+      { data: 1000001, lvl: 19 },
+      { data: 1000000, lvl: 1, timer: 120 },
+      { data: 1000006, lvl: 1, timer: 180 },
+      { data: 1000070, lvl: 11, timer: 240 },
+      { data: 1000015, lvl: 6, timer: 300 },
+    ],
+  })));
+  assert.deepEqual(result.activeBuilds.map(({ id, name, category, currentLevel, pendingLevel }) => ({ id, name, category, currentLevel, pendingLevel })), [
+    { id: 1000000, name: 'Army Camp', category: 'building', currentLevel: 1, pendingLevel: 2 },
+    { id: 1000006, name: 'Barracks', category: 'building', currentLevel: 1, pendingLevel: 2 },
+    { id: 1000070, name: 'Blacksmith', category: 'building', currentLevel: 11, pendingLevel: 12 },
+    { id: 1000015, name: "Builder's Hut", category: 'defense', currentLevel: 6, pendingLevel: 7 },
+  ]);
+  assert.equal(result.weightedInventory.some(({ id }) => [1000000, 1000006, 1000070].includes(id)), false);
+});
+
 test('creates an explicit allowlisted current-defense contribution summary with pending counts separated', () => {
   const imported = parseResearchVillage(JSON.stringify(nativeSample()));
   assert.deepEqual(contributionDefenseRows(imported), [
@@ -308,7 +327,7 @@ test('imports selected defense, trap, wall, Town Hall, Clan Castle and home weig
   assert.equal(row('equipment', 90000000, 18).weight, 2600);
   assert.equal(result.builderCount, 3, 'two owned Builder Huts plus a complete B.O.B. Hut');
   assert.equal(result.activeBuilds.length, 2, 'unknown non-defense builds still occupy builder slots');
-  assert.equal(result.activeBuilds.find((entry) => entry.id === 1000003).name, 'Unknown building #1000003');
+  assert.equal(result.activeBuilds.find((entry) => entry.id === 1000003).name, 'Elixir Storage');
 });
 
 test('active B.O.B. upgrades after level six keep the unlocked sixth builder counted', () => {
