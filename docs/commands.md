@@ -216,6 +216,10 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 - `/remaining war [tag:<trackedClanTag>]` - With `tag`, show one tracked clan's phase-end and remaining duration. Without `tag`, summarize alliance-wide active-war timing using a 10-minute dominant cluster (mean + spread) and list outlier clans.
 - `/remaining cwl [tag:<trackedCwlClanTag>] [all:true]` - With `tag`, show one tracked CWL clan's persisted round state and timing from DB-backed CWL tables only, remembering the last CWL clan you queried for this command. Without `tag`, it reuses the remembered CWL clan when available or prompts for `tag`/`all:true`. `all:true` lists all tracked CWL clans with public output and `Unknown` where persisted timing is missing.
 
+## Clans in other servers
+
+In a pilot server (`DISCORD_TEST_COMMAND_GUILD_IDS`), `/clan add tag:<tag>`, `/clan remove tag:<tag>` and `/clan list` manage that server's own clans (up to 10). Administrator only, private replies. This is separate from the FWA `/clan` in `GUILD_ID` and starts no FWA tracking.
+
 ## Autorole nickname templates
 
 Autorole can apply Discord nicknames during `/autorole refresh` when nickname sync is enabled:

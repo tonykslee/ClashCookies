@@ -14,6 +14,7 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { Commands } from "../Commands";
+import { GuildClanCommand } from "./GuildClan";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
@@ -265,7 +266,8 @@ export function buildHelpDetailEmbeds(
   docOverride?: CommandDoc,
 ): EmbedBuilder[] {
   const usageLines = buildUsageLines(command as Command);
-  const doc = docOverride ?? COMMAND_DOCS[command.name];
+  // `COMMAND_DOCS.clan` describes the FWA command, not the one other servers get.
+  const doc = command === GuildClanCommand ? undefined : docOverride ?? COMMAND_DOCS[command.name];
   const adminDefaults = getAdminDefaultTargetsForCommand(command.name);
   const fwaLeaderDefaults = getFwaLeaderDefaultTargetsForCommand(command.name);
 
@@ -353,8 +355,15 @@ export type HelpRenderState = {
   detailPage: number;
 };
 
-function getAllCommands(): Command[] {
-  return [...Commands].filter((command) => command.name !== "release-notes").sort((a, b) => a.name.localeCompare(b.name));
+/** Purpose: list the commands a server can use. Outside `GUILD_ID` that is only what is registered there. */
+function getAllCommands(guildId: string | null): Command[] {
+  const primaryId = process.env.GUILD_ID ?? "";
+  const elsewhere = Boolean(primaryId && guildId && guildId !== primaryId);
+  return Commands
+    .filter((command) => command.name !== "release-notes")
+    .filter((command) => !elsewhere || isCurrentAdditionalGuildCommandAllowed(guildId, command.name))
+    .map((command) => (elsewhere && command.name === GuildClanCommand.name ? GuildClanCommand : command))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function getOverviewEmbed(
@@ -574,7 +583,7 @@ export const Help: Command = {
     },
   ],
   run: async (_client: Client, interaction: ChatInputCommandInteraction) => {
-    const commands = getAllCommands();
+    const commands = getAllCommands(interaction.guildId);
     const requestedCommand = interaction.options
       .getString("command", false)
       ?.trim()
@@ -752,7 +761,7 @@ export const Help: Command = {
     const query = String(focused.value ?? "")
       .trim()
       .toLowerCase();
-    const names = getAllCommands().map((cmd) => cmd.name);
+    const names = getAllCommands(interaction.guildId).map((cmd) => cmd.name);
     const starts = names.filter((name) => name.startsWith(query));
     const contains = names.filter(
       (name) => !name.startsWith(query) && name.includes(query),

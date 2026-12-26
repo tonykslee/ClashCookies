@@ -1,4 +1,6 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { PermissionFlagsBits } from "discord.js";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { GuildClanCommand } from "../src/commands/GuildClan";
 import { prisma } from "../src/prisma";
 import { GUILD_CLAN_LIMIT, GuildClanService } from "../src/services/GuildClanService";
 
@@ -67,6 +69,44 @@ describe.skipIf(!databaseUrl)("guild clan registry", () => {
     expect(results.filter((result) => result === "limit_reached")).toHaveLength(3);
     expect(await tags(SERVER_A)).toHaveLength(GUILD_CLAN_LIMIT);
     expect(await service.add({ guildId: SERVER_B, clanTag: candidates[0] })).toBe("added");
+  });
+
+  describe("/clan in another server", () => {
+    const cocService = { getClan: vi.fn(async (tag: string) => ({ name: `Clan ${tag}` })) };
+
+    async function run(guildId: string, subcommand: string, tag?: string, administrator = true) {
+      const editReply = vi.fn(async (_input: { content: string }) => undefined);
+      await GuildClanCommand.run(
+        {} as never,
+        {
+          guildId,
+          deferReply: vi.fn(async () => undefined),
+          editReply,
+          memberPermissions: { has: (flag: bigint) => administrator && flag === PermissionFlagsBits.Administrator },
+          options: { getSubcommand: () => subcommand, getString: () => tag ?? null },
+        } as never,
+        cocService as never,
+      );
+      return editReply.mock.calls[0]![0].content;
+    }
+
+    it("lets each server's administrator manage only that server's clans", async () => {
+      expect(await run(SERVER_A, "add", "2qg2c08up")).toBe("Added Clan #2QG2C08UP `#2QG2C08UP`.");
+      expect(await run(SERVER_B, "list")).toBe("No clans yet. Add one with `/clan add`.");
+      expect(await run(SERVER_B, "remove", "#2QG2C08UP")).toBe("`#2QG2C08UP` is not on this server's list.");
+      expect(await run(SERVER_A, "list")).toBe(`Clans (1/${GUILD_CLAN_LIMIT}):\n- Clan #2QG2C08UP \`#2QG2C08UP\``);
+      expect(await run(SERVER_A, "remove", "#2QG2C08UP")).toBe("Removed `#2QG2C08UP`.");
+      expect(await prisma.trackedClan.count()).toBe(0);
+    });
+
+    it("refuses non-administrators and unknown clans without writing", async () => {
+      for (const subcommand of ["add", "remove", "list"]) {
+        expect(await run(SERVER_A, subcommand, "#2QG2C08UP", false)).toContain("Only a server administrator");
+      }
+      cocService.getClan.mockRejectedValueOnce(new Error("404"));
+      expect(await run(SERVER_A, "add", "#2QG2C08UP")).toContain("Could not look up");
+      expect(await prisma.guildClan.count()).toBe(0);
+    });
   });
 
   it("refuses a malformed tag or server id without writing", async () => {
