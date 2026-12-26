@@ -58,6 +58,11 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
             '"UPDATE" "Widget" SET "x" = 1;',
             'ALTER TABLE "Widget" RENAME COLUMN "x" TO "y";',
             'CREATE TABLE "x" ("a" TEXT DEFAULT pg_sleep(1));',
+            'ALTER TABLE "Widget" ADD COLUMN "x" TEXT DEFAULT "unknown_function"();',
+            'ALTER TABLE "Widget" ADD COLUMN "x" INTEGER, ALTER COLUMN "old" SET NOT NULL;',
+            'CREATE TABLE "Widget" ("x" TEXT DEFAULT "unknown_function"());',
+            "CREATE TABLE \"Widget\" (\"x\" TEXT DEFAULT 'path\\\\value');",
+            "ALTER TABLE \"Widget\" ADD COLUMN \"x\" TEXT DEFAULT 'escaped\\\\' ); DROP TABLE \"Widget\"; --';",
             'ALTER TABLE "Child" ADD CONSTRAINT "Child_parent_fkey" FOREIGN KEY ("parentId") REFERENCES "Parent"("id") ON DELETE CASCADE;',
             'CREATE TABLE "x" ("a" TEXT); CASCADE;',
         )

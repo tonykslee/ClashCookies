@@ -70,25 +70,6 @@ HISTORICAL_CHECKSUMS = {
 HISTORICAL_PREFIX_REQUIRED = (HISTORICAL_PREDECESSOR, HISTORICAL_RENAME)
 MAX_OUTPUT_BYTES = 256 * 1024
 MAX_MIGRATION_ENTRIES = 4096
-AUTOMATIC_SQL_SAFE_WORDS = frozenset({
-    "TABLE", "IF", "NOT", "EXISTS", "CREATE", "TYPE", "AS", "ENUM",
-    "INDEX", "UNIQUE", "CONCURRENTLY", "ON", "SEQUENCE", "ALTER",
-    "ADD", "COLUMN", "CONSTRAINT", "PRIMARY", "KEY", "FOREIGN",
-    "REFERENCES", "NO", "ACTION", "RESTRICT", "CASCADE", "SET",
-    "DEFAULT", "NULL", "TRUE", "FALSE", "CURRENT_TIMESTAMP",
-    "INTEGER", "INT", "BIGINT", "SMALLINT", "BOOLEAN", "TEXT",
-    "VARCHAR", "CHAR", "DECIMAL", "NUMERIC", "REAL", "DOUBLE",
-    "PRECISION", "TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIME", "JSON",
-    "JSONB", "UUID", "BYTEA", "SERIAL", "BIGSERIAL", "ASC", "DESC",
-})
-AUTOMATIC_SQL_FORBIDDEN_WORDS = frozenset({
-    "DROP", "TRUNCATE", "DELETE", "UPDATE", "INSERT", "MERGE", "DO",
-    "EXECUTE", "CALL", "PERFORM", "COPY", "GRANT", "REVOKE",
-    "FUNCTION", "PROCEDURE", "TRIGGER", "RENAME", "REPLACE",
-    "SELECT", "WITH", "LOCK", "BEGIN", "COMMIT", "ROLLBACK", "VACUUM",
-})
-
-
 class MigrationCompatibilityError(RuntimeError):
     """Raised when migration state is missing, conflicting, or unsafe."""
 
@@ -133,10 +114,9 @@ def _automatic_sql_statements(source: str) -> list[list[str]]:
                         continue
                     index += 1
                     break
-                if source[index] == "\\" and index + 1 < length:
-                    index += 2
-                else:
-                    index += 1
+                if source[index] == "\\":
+                    raise ValueError("backslash in ordinary string literal is ambiguous")
+                index += 1
             else:
                 raise ValueError("unterminated string literal")
             tokens.append("STRING")
@@ -184,62 +164,215 @@ def _automatic_sql_statements(source: str) -> list[list[str]]:
     return statements
 
 
+_AUTOMATIC_SQL_SCALAR_TYPES = frozenset({
+    "TEXT", "UUID", "BOOLEAN", "INTEGER", "INT", "BIGINT", "SMALLINT",
+    "SERIAL", "BIGSERIAL", "JSON", "JSONB", "BYTEA", "DATE", "TIMESTAMP",
+    "TIMESTAMPTZ", "TIME", "VARCHAR", "CHAR", "NUMERIC", "DECIMAL",
+})
+_AUTOMATIC_SQL_LITERAL_TOKENS = frozenset({"TRUE", "FALSE", "NULL", "CURRENT_TIMESTAMP", "STRING", "NUMBER"})
+
+
+def _sql_type_end(tokens: list[str], index: int) -> int | None:
+    """Return the end of a single supported type spelling, without expressions."""
+    if index >= len(tokens):
+        return None
+    name = tokens[index]
+    if name == "IDENT":  # quoted, already-existing enum or domain name
+        return index + 1
+    if name not in _AUTOMATIC_SQL_SCALAR_TYPES:
+        return None
+    index += 1
+    if name in {"VARCHAR", "CHAR", "NUMERIC", "DECIMAL", "TIMESTAMP", "TIMESTAMPTZ", "TIME"} and index < len(tokens) and tokens[index] == "(":
+        index += 1
+        if index >= len(tokens) or tokens[index] != "NUMBER":
+            return None
+        index += 1
+        if index < len(tokens) and tokens[index] == ",":
+            index += 1
+            if index >= len(tokens) or tokens[index] != "NUMBER":
+                return None
+            index += 1
+        if index >= len(tokens) or tokens[index] != ")":
+            return None
+        index += 1
+    return index
+
+
+def _column_definition_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 2 or tokens[0] != "IDENT":
+        return False
+    index = _sql_type_end(tokens, 1)
+    if index is None:
+        return False
+    if tokens[index:index + 2] == ["NOT", "NULL"]:
+        index += 2
+    if index < len(tokens) and tokens[index] == "DEFAULT":
+        index += 1
+        if index >= len(tokens) or tokens[index] not in _AUTOMATIC_SQL_LITERAL_TOKENS:
+            return False
+        index += 1
+    return index == len(tokens)
+
+
+def _split_top_level(tokens: list[str]) -> list[list[str]] | None:
+    parts: list[list[str]] = []
+    start = 0
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif token == "," and depth == 0:
+            parts.append(tokens[start:index])
+            start = index + 1
+    if depth != 0:
+        return None
+    parts.append(tokens[start:])
+    return parts
+
+
+def _identifier_list_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 3 or tokens[0] != "(" or tokens[-1] != ")":
+        return False
+    parts = _split_top_level(tokens[1:-1])
+    return bool(parts) and all(len(part) == 1 and part[0] == "IDENT" for part in parts)
+
+
+def _create_table_safe(tokens: list[str]) -> bool:
+    index = 2
+    if tokens[1:4] == ["TABLE", "IF", "NOT"]:
+        if tokens[4:5] != ["EXISTS"]:
+            return False
+        index = 5
+    if index >= len(tokens) or tokens[index] != "IDENT":
+        return False
+    index += 1
+    if index + 1 >= len(tokens) or tokens[index] != "(":
+        return False
+    if tokens[-1] != ")":
+        return False
+    parts = _split_top_level(tokens[index + 1:-1])
+    if not parts:
+        return False
+    for part in parts:
+        if part[:3] == ["CONSTRAINT", "IDENT", "PRIMARY"] and len(part) >= 7 and part[3] == "KEY":
+            if not _identifier_list_safe(part[4:]):
+                return False
+        elif not _column_definition_safe(part):
+            return False
+    return True
+
+
+def _create_index_safe(tokens: list[str]) -> bool:
+    index = 1
+    if tokens[index:index + 1] == ["UNIQUE"]:
+        index += 1
+    if tokens[index:index + 1] != ["INDEX"]:
+        return False
+    index += 1
+    if tokens[index:index + 3] == ["IF", "NOT", "EXISTS"]:
+        index += 3
+    if index >= len(tokens) or tokens[index] != "IDENT":
+        return False
+    index += 1
+    if tokens[index:index + 2] != ["ON", "IDENT"]:
+        return False
+    index += 2
+    return _identifier_list_safe(tokens[index:])
+
+
+def _alter_add_column_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 5 or tokens[:3] != ["ALTER", "TABLE", "IDENT"] or tokens[3] != "ADD":
+        return False
+    index = 4
+    if tokens[index:index + 1] == ["COLUMN"]:
+        index += 1
+    return _column_definition_safe(tokens[index:])
+
+
+def _alter_add_foreign_key_safe(tokens: list[str]) -> bool:
+    if len(tokens) < 13 or tokens[:4] != ["ALTER", "TABLE", "IDENT", "ADD"]:
+        return False
+    if tokens[4:7] != ["CONSTRAINT", "IDENT", "FOREIGN"] or tokens[7:9] != ["KEY", "("]:
+        return False
+    index = 7
+    close = index + 2
+    depth = 1
+    while close < len(tokens) and depth:
+        if tokens[close] == "(":
+            depth += 1
+        elif tokens[close] == ")":
+            depth -= 1
+        close += 1
+    if depth or not _identifier_list_safe(tokens[index + 1:close]):
+        return False
+    local_columns = _split_top_level(tokens[index + 2:close - 1])
+    index = close
+    if tokens[index:index + 2] != ["REFERENCES", "IDENT"]:
+        return False
+    index += 2
+    close = index
+    if close >= len(tokens) or tokens[close] != "(":
+        return False
+    depth = 1
+    close += 1
+    while close < len(tokens) and depth:
+        if tokens[close] == "(":
+            depth += 1
+        elif tokens[close] == ")":
+            depth -= 1
+        close += 1
+    if depth or not _identifier_list_safe(tokens[index:close]):
+        return False
+    referenced_columns = _split_top_level(tokens[index + 1:close - 1])
+    if local_columns is None or referenced_columns is None or len(local_columns) != len(referenced_columns):
+        return False
+    index = close
+    seen_actions: set[str] = set()
+    while index < len(tokens):
+        if tokens[index:index + 2] != ["ON", "DELETE"]:
+            if tokens[index:index + 2] != ["ON", "UPDATE"] or tokens[index + 2:index + 3] != ["CASCADE"]:
+                return False
+            if "UPDATE" in seen_actions:
+                return False
+            seen_actions.add("UPDATE")
+            index += 3
+        else:
+            if tokens[index + 2:index + 3] == ["RESTRICT"]:
+                if "DELETE" in seen_actions:
+                    return False
+                seen_actions.add("DELETE")
+                index += 3
+            elif tokens[index + 2:index + 4] == ["NO", "ACTION"]:
+                if "DELETE" in seen_actions:
+                    return False
+                seen_actions.add("DELETE")
+                index += 4
+            else:
+                return False
+    return True
+
+
 def _automatic_sql_statement_safe(tokens: list[str]) -> bool:
+    """Recognize complete supported statement shapes, rejecting every leftover token."""
     if not tokens:
         return False
-    delete_positions = [index for index, token in enumerate(tokens) if token == "DELETE"]
-    if delete_positions:
-        index = delete_positions[0]
-        safe_delete_action = (
-            len(delete_positions) == 1
-            and index >= 1
-            and tokens[index - 1] == "ON"
-            and (tokens[index + 1:index + 2] == ["RESTRICT"] or tokens[index + 1:index + 3] == ["NO", "ACTION"])
-            and "FOREIGN" in tokens
-            and "KEY" in tokens
-            and "REFERENCES" in tokens
-        )
-        if not safe_delete_action:
-            return False
-    update_positions = [index for index, token in enumerate(tokens) if token == "UPDATE"]
-    if update_positions:
-        index = update_positions[0]
-        safe_update_action = (
-            len(update_positions) == 1
-            and index >= 1
-            and tokens[index - 1] == "ON"
-            and tokens[index + 1:index + 2] == ["CASCADE"]
-            and "FOREIGN" in tokens
-            and "KEY" in tokens
-            and "REFERENCES" in tokens
-        )
-        if not safe_update_action:
-            return False
-    allowed_reference_actions = {"DELETE", "UPDATE"}
-    if any(token in AUTOMATIC_SQL_FORBIDDEN_WORDS for token in tokens if token not in allowed_reference_actions):
-        return False
-    cascades = [index for index, token in enumerate(tokens) if token == "CASCADE"]
-    if cascades and (len(cascades) != 1 or cascades[0] < 2 or tokens[cascades[0] - 2:cascades[0] + 1] != ["ON", "UPDATE", "CASCADE"] or "FOREIGN" not in tokens or "KEY" not in tokens or "REFERENCES" not in tokens):
-        return False
-    safe_words = AUTOMATIC_SQL_SAFE_WORDS | {"NOT", "CONSTRAINT"}
-    if any(token.isalpha() and token not in safe_words and token not in {"IDENT", "STRING", "NUMBER"} and token not in allowed_reference_actions for token in tokens):
-        return False
-    if tokens[0:2] == ["CREATE", "TYPE"]:
-        return len(tokens) >= 7 and tokens[3:5] == ["AS", "ENUM"] and tokens[2] in {"IDENT"} and tokens[5] == "(" and tokens[-1] == ")" and all(token in {"IDENT", "STRING", ",", "(" , ")"} for token in tokens[5:])
-    if tokens[0:2] == ["CREATE", "SEQUENCE"]:
-        return len(tokens) == 3 and tokens[2] == "IDENT" or len(tokens) == 6 and tokens[2:5] == ["IF", "NOT", "EXISTS"] and tokens[5] == "IDENT"
-    if tokens[0] == "CREATE" and (tokens[1:2] == ["INDEX"] or tokens[1:3] == ["UNIQUE", "INDEX"]):
-        try:
-            on_index = tokens.index("ON")
-        except ValueError:
-            return False
-        return on_index >= 3 and tokens[on_index + 1] in {"IDENT"} and tokens[on_index + 2] == "(" and tokens[-1] == ")" and all(token in {"IDENT", ",", "(", ")", "ASC", "DESC"} for token in tokens[on_index + 3:])
-    if tokens[0:2] == ["CREATE", "TABLE"] or tokens[0:4] == ["CREATE", "TABLE", "IF", "NOT"]:
-        return "(" in tokens and tokens[-1] == ")" and all(token in safe_words or token in {"IDENT", "STRING", "NUMBER", "(", ")", ",", "."} for token in tokens)
-    if tokens[0:2] == ["ALTER", "TABLE"] and "ADD" in tokens:
-        add_at = tokens.index("ADD")
-        tail = tokens[add_at + 1:]
-        return (tail[:1] == ["COLUMN"] or tail[:1] == ["CONSTRAINT"]) and all(token in safe_words or token in {"IDENT", "STRING", "NUMBER", "(", ")", ",", "."} or token in allowed_reference_actions for token in tokens)
+    if tokens[:2] == ["CREATE", "TYPE"]:
+        values = tokens[6:-1]
+        return len(tokens) >= 7 and tokens[2] == "IDENT" and tokens[3:5] == ["AS", "ENUM"] and tokens[5] == "(" and tokens[-1] == ")" and bool(values) and len(values) % 2 == 1 and all(token == "STRING" if index % 2 == 0 else token == "," for index, token in enumerate(values))
+    if tokens[:2] == ["CREATE", "SEQUENCE"]:
+        return (len(tokens) == 3 and tokens[2] == "IDENT") or (tokens[2:5] == ["IF", "NOT", "EXISTS"] and len(tokens) == 6 and tokens[5] == "IDENT")
+    if tokens[:2] == ["CREATE", "INDEX"] or tokens[:3] == ["CREATE", "UNIQUE", "INDEX"]:
+        return _create_index_safe(tokens)
+    if tokens[:2] == ["CREATE", "TABLE"]:
+        return _create_table_safe(tokens)
+    if tokens[:4] == ["CREATE", "TABLE", "IF", "NOT"]:
+        return _create_table_safe(tokens)
+    if tokens[:4] == ["ALTER", "TABLE", "IDENT", "ADD"]:
+        return _alter_add_column_safe(tokens) or _alter_add_foreign_key_safe(tokens)
     return False
 
 
