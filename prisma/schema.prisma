@@ -4209,6 +4209,8 @@ model GuildClan {
   guildId   String
   clanTag   String
   name      String?
+  /// `COMPETITIVE` or `FWA`; the server's choice, used to pick recommended rewards. Starts no FWA work.
+  type      String   @default("COMPETITIVE")
   createdAt DateTime @default(now())
 
   @@id([guildId, clanTag])

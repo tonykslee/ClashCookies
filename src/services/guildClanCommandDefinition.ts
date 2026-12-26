@@ -11,11 +11,22 @@ const tagOption = {
   required: true,
 };
 
+const typeOption = {
+  name: "type",
+  description: "How this clan wars",
+  type: ApplicationCommandOptionType.String,
+  required: true,
+  choices: [
+    { name: "Competitive", value: "COMPETITIVE" },
+    { name: "FWA", value: "FWA" },
+  ],
+};
+
 export const GUILD_CLAN_COMMAND_DEFINITION = {
   name: "clan",
   description: "Add, remove and list this server's clans",
   options: [
-    { name: "add", description: "Add a clan to this server", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
+    { name: "add", description: "Add a clan to this server", type: ApplicationCommandOptionType.Subcommand, options: [tagOption, typeOption] },
     { name: "remove", description: "Remove a clan from this server", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
     { name: "list", description: "List this server's clans", type: ApplicationCommandOptionType.Subcommand },
   ],
