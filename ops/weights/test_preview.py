@@ -106,7 +106,8 @@ class PreviewContractTest(unittest.TestCase):
         """Allowlisted GET returns the page and its restrictive policy headers."""
         status, body, headers = self.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn(b"Defense Weight", body)
+        self.assertIn(b"Weight Lab", body)
+        self.assertIn("font-src 'self'", headers["Content-Security-Policy"])
         self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
 
@@ -139,6 +140,30 @@ class PreviewContractTest(unittest.TestCase):
         self.assertIn(b"Barbarian", body)
         self.assertEqual(self.request("GET", "/api")[0], 404)
         self.assertEqual(self.request("GET", "/missing.js")[0], 404)
+
+    def test_page_styles_and_fonts_are_packaged_on_every_allowlist(self):
+        """Each stylesheet and font the page loads is served locally and allowed by every route."""
+        page = (preview.ROOT / "index.html").read_text(encoding="utf-8")
+        needed = re.findall(r'<link rel="stylesheet" href="(/[^"]+)"', page)
+        self.assertEqual(needed, ["/dusk.css", "/lab.css"])
+        for sheet in list(needed):
+            needed += [f"/{path}" for path in re.findall(r"url\(([^)]+)\)", (preview.ROOT / sheet[1:]).read_text(encoding="utf-8"))]
+        self.assertIn("/fonts/anybody.woff2", needed)
+        self.assertNotIn("style=", page, "the policy blocks inline style attributes")
+        for route in needed:
+            status, body, headers = self.request("GET", route)
+            self.assertEqual((status, body), (200, (preview.ROOT / route[1:]).read_bytes()), route)
+            self.assertEqual(headers["Content-Type"], "font/woff2" if route.endswith(".woff2") else "text/css; charset=utf-8")
+            for fragment in ("weights-route.caddy.fragment", "weight-research.caddy.fragment", "weight-site.caddy.fragment"):
+                text = (preview.ROOT / fragment).read_text(encoding="utf-8")
+                self.assertIn(f"{route} ", text, f"{fragment} does not allow {route}")
+                self.assertIn("font-src 'self'", text)
+
+    def test_shared_design_files_match_the_homepage(self):
+        """Both sites ship separately, so their copies of the shared look must stay identical."""
+        homepage = preview.ROOT.parent / "legal-pages"
+        for name in ("dusk.css", "fonts/anybody.woff2", "fonts/instrument.woff2"):
+            self.assertEqual((preview.ROOT / name).read_bytes(), (homepage / name).read_bytes(), name)
 
     def test_official_fankit_assets_are_exact_webp_files_on_static_allowlist(self):
         """Serve only manifest-listed local WebP assets with the correct MIME type."""

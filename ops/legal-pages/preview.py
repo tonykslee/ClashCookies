@@ -1,4 +1,6 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).parent
@@ -9,22 +11,51 @@ ROUTES = {
     "/privacy": "privacy.html",
     "/site-config.js": "site-config.js",
     "/site.js": "site.js",
+    "/home.js": "home.js",
+    "/dusk.css": "dusk.css",
+    "/home.css": "home.css",
+    "/dusk.svg": "dusk.svg",
+    "/fonts/anybody.woff2": "fonts/anybody.woff2",
+    "/fonts/instrument.woff2": "fonts/instrument.woff2",
 }
+CONTENT_TYPES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".avif": "image/avif",
+    ".webp": "image/webp",
+    ".png": "image/png",
+}
+# Optional homepage art package made by ops/weights/local-assets/stills.py. It stays outside the repository.
+ART = re.compile(r"/assets/weight-lab/(manifest\.json|[a-f0-9]{64}\.(avif|webp|png))")
+
+
+def resolve(path):
+    """Return the file for one exact public route, or None."""
+    if path in ROUTES:
+        return ROOT / ROUTES[path]
+    package = os.environ.get("DUSK_HOME_ART_DIR")
+    if package and ART.fullmatch(path):
+        candidate = Path(package) / path.lstrip("/")
+        return candidate if candidate.is_file() else None
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        filename = ROUTES.get(self.path)
-        if filename is None:
+        source = resolve(self.path)
+        if source is None:
             self.send_error(404)
             return
         self.send_response(200)
-        content_type = "application/javascript; charset=utf-8" if filename.endswith(".js") else "text/html; charset=utf-8"
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", CONTENT_TYPES[source.suffix])
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.end_headers()
-        self.wfile.write((ROOT / filename).read_bytes())
+        self.wfile.write(source.read_bytes())
 
 
 if __name__ == "__main__":
-    HTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()

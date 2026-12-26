@@ -1,0 +1,32 @@
+/* Dusk identity: three flat bands. Sky holds the question, ground holds the work, ink holds the result. */
+@font-face{font-family:Anybody;src:url(fonts/anybody.woff2) format("woff2");font-weight:100 900;font-stretch:50% 150%;font-display:swap}
+@font-face{font-family:Instrument;src:url(fonts/instrument.woff2) format("woff2");font-weight:400 700;font-stretch:75% 100%;font-display:swap}
+:root{
+  color-scheme:light;
+  --sky:#b9cbe9;--sky-deep:#96afdb;--ink:#151f4b;--ember:#f06548;--ember-deep:#a93218;--paper:#f3f6fc;--lamp:#ffd9a8;
+  --ink-soft:#46507c;--rule:#c9d5ea;
+  --display:Anybody,"Arial Black",sans-serif;--body:Instrument,"Segoe UI",system-ui,sans-serif;
+  --page:min(78rem,100% - 2.5rem);
+}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:1rem/1.5 var(--body);overflow-x:clip}
+h1,h2,h3,p,ul,ol,dl,dd,figure{margin:0;padding:0}
+ul,ol{list-style:none}
+img{display:block}
+a{color:inherit;text-underline-offset:.2em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:3px solid var(--ink);outline-offset:3px;border-radius:3px}
+.on-ink :focus-visible,.on-ink:focus-visible{outline-color:var(--lamp)}
+.wrap{width:var(--page);margin-inline:auto}
+.display{font-family:var(--display);font-weight:900;font-stretch:72%;line-height:1.01;letter-spacing:-.012em;text-wrap:balance}
+.wordmark{font-family:var(--display);font-weight:900;font-stretch:120%;font-size:1.5rem;line-height:1;text-decoration:none;letter-spacing:-.02em}
+.button{display:inline-flex;align-items:center;justify-content:center;min-height:3rem;padding:.6rem 1.25rem;border:0;border-radius:6px;background:var(--ink);color:#fff;font:600 1rem/1.2 var(--body);text-decoration:none;cursor:pointer}
+.button:hover{background:#263372}
+.button.quiet{background:none;color:var(--ink);box-shadow:inset 0 0 0 2px var(--ink)}
+.button.quiet:hover{background:#ffffff59}
+.skip{position:absolute;left:-99rem;top:.5rem;background:var(--ink);color:#fff;padding:.7rem 1rem;z-index:20}
+.skip:focus{left:.5rem}
+.plus{font-family:var(--body);font-weight:700;margin-right:.04em}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*::before,*::after{animation:none!important;transition:none!important}}

@@ -12,6 +12,16 @@ export function publicAssetsEnabled(location) {
   return url.protocol === 'http:' && loopback && new URLSearchParams(url.search).get('public-assets') === '1';
 }
 
+/** Accept only measured drawing bounds that lie inside the image. Older packages have none. */
+function parseFrame(frame) {
+  if (frame === null || frame === undefined) return {};
+  const inside = (start, size) => Number.isFinite(start) && Number.isFinite(size) && start >= 0 && size > 0 && start + size <= 1.002;
+  const { width, height, bounds } = frame;
+  if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1 || !Array.isArray(bounds) || bounds.length !== 4
+    || !inside(bounds[0], bounds[2]) || !inside(bounds[1], bounds[3])) throw new Error('invalid public art frame');
+  return { frame: { width, height, bounds: [...bounds] } };
+}
+
 /** Parse only sanitized mappings to exact catalog levels and content-addressed same-origin paths. */
 export function parsePublicAssetManifest(payload) {
   if (payload?.schema !== 'weight-lab-public-assets/v1' || !Array.isArray(payload.assets)) {
@@ -45,6 +55,7 @@ export function parsePublicAssetManifest(payload) {
       animationType: animation?.mediaType ?? null,
       stillUrl: still?.url ?? null,
       stillType: still?.mediaType ?? null,
+      ...parseFrame(asset.frame),
     });
   }
   const representatives = new Map();
@@ -77,6 +88,7 @@ export function parsePublicAssetManifest(payload) {
       animationType: animation?.mediaType ?? null,
       stillUrl: still?.url ?? null,
       stillType: still?.mediaType ?? null,
+      ...parseFrame(asset.frame),
     });
   }
   map.representatives = representatives;

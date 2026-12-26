@@ -1,0 +1,51 @@
+"""Checks for the homepage files and their local preview."""
+import importlib.util
+import os
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("home_preview", Path(__file__).with_name("preview.py"))
+preview = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(preview)
+PAGE = (preview.ROOT / "index.html").read_text(encoding="utf-8")
+
+
+class HomepageTest(unittest.TestCase):
+    def test_every_local_file_the_homepage_loads_has_a_route(self):
+        sheets = re.findall(r'<link rel="stylesheet" href="(/[^"]+)"', PAGE)
+        needed = sheets + re.findall(r'src="(/[^"]+)"', PAGE)
+        for sheet in sheets:
+            needed += [f"/{path}" for path in re.findall(r"url\(([^)]+)\)", (preview.ROOT / sheet[1:]).read_text(encoding="utf-8"))]
+        for route in ["/", "/changelog", "/terms", "/privacy", *needed]:
+            with self.subTest(route=route):
+                self.assertTrue(preview.resolve(route).is_file())
+                self.assertIn(preview.resolve(route).suffix, preview.CONTENT_TYPES)
+        self.assertNotIn("style=", PAGE)
+        readme = (preview.ROOT / "README.md").read_text(encoding="utf-8")
+        matcher = re.search(r"@dusk_legal path (.+)", readme).group(1).split()
+        for route in needed:
+            self.assertIn(route, matcher)
+
+    def test_navigation_legal_and_weight_lab_links_stay(self):
+        for link in ("/changelog", "/commands", "/terms", "/privacy", "https://api.duskhq.xyz/docs", "https://logs.duskhq.xyz/", "https://www.youtube.com/@TiloHQ", "https://weightlab.duskhq.xyz/"):
+            self.assertIn(f'href="{link}"', PAGE)
+        for unconfigured in ("commands-link", "invite-link", "follow-link"):
+            self.assertRegex(PAGE, rf'id="{unconfigured}"[^>]* hidden')
+
+    def test_art_package_is_opt_in_and_exact(self):
+        name = "/assets/weight-lab/" + "a" * 64 + ".webp"
+        self.assertIsNone(preview.resolve("/assets/weight-lab/manifest.json"))
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"DUSK_HOME_ART_DIR": directory}):
+            path = Path(directory) / name.lstrip("/")
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"synthetic")
+            self.assertEqual(preview.resolve(name), path)
+            for other in ("/assets/weight-lab/" + "b" * 64 + ".webp", "/assets/weight-lab/../SHA256SUMS", "/assets/weight-lab/x.webp"):
+                self.assertIsNone(preview.resolve(other))
+
+
+if __name__ == "__main__":
+    unittest.main()

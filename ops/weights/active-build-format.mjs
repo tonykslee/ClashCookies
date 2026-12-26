@@ -1,8 +1,7 @@
-/** Format one active build row consistently for initial render and timer updates. */
-export function activeBuildDetail(build, timerText) {
-  const multiply = '\u00d7';
-  const separator = '\u00b7';
-  if (build.currentLevel === null) return `${multiply}${build.count} ${separator} ${timerText}`;
-  const arrow = '\u2192';
-  return `Lv ${build.currentLevel} ${arrow} ${build.pendingLevel} ${separator} ${multiply}${build.count} ${separator} ${timerText}`;
+/** Describe the level change and copies of one active build. The countdown is rendered separately. */
+export function activeBuildLevels(build) {
+  const copies = build.count > 1 ? `${build.count} copies` : '';
+  if (build.currentLevel === null) return copies;
+  const change = build.currentLevel === 0 ? 'New build' : `Level ${build.currentLevel} to ${build.pendingLevel}`;
+  return copies ? `${change}, ${copies}` : change;
 }

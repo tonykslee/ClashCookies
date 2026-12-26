@@ -25,6 +25,11 @@ FILES = {
     "/model.mjs": "model.mjs",
     "/weight-data.mjs": "weight-data.mjs",
     "/inventory-weight-data.mjs": "inventory-weight-data.mjs",
+    "/level-art.mjs": "level-art.mjs",
+    "/dusk.css": "dusk.css",
+    "/lab.css": "lab.css",
+    "/fonts/anybody.woff2": "fonts/anybody.woff2",
+    "/fonts/instrument.woff2": "fonts/instrument.woff2",
     "/styles.css": "styles.css",
     "/assets/fankit/manifest.json": "assets/fankit/manifest.json",
     "/assets/fankit/firecrackerTower-1.webp": "assets/fankit/firecrackerTower-1.webp",
@@ -172,11 +177,11 @@ def create_handler(private_manifest_path=None, public_package_path=None):
                         self.send_error(404)
                         return
                     payload = (ROOT / filename).read_bytes()
-                    content_type = "image/webp" if filename.endswith(".webp") else "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
+                    content_type = "image/webp" if filename.endswith(".webp") else "font/woff2" if filename.endswith(".woff2") else "application/json; charset=utf-8" if filename.endswith(".json") else "text/css; charset=utf-8" if filename.endswith(".css") else "text/javascript; charset=utf-8" if filename.endswith(".mjs") else "text/html; charset=utf-8"
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             if request_path.startswith("/local-assets/"):

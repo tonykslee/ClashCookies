@@ -1,65 +1,84 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="A private, import-driven defense weight upgrade recommender.">
-  <title>Defense Weight · Dusk</title>
-  <link rel="stylesheet" href="/styles.css">
-  <script type="module" src="/app.mjs"></script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#b9cbe9">
+<title>Weight Lab: what to upgrade next</title>
+<meta name="description" content="See which Clash of Clans defense, trap or wall upgrade adds the most war weight. Your village export stays in your browser.">
+<link rel="stylesheet" href="/dusk.css">
+<link rel="stylesheet" href="/lab.css">
 </head>
-<body>
-  <header class="topbar"><a class="brand" href="https://duskhq.xyz/" aria-label="Dusk home"><span class="brand-mark">D</span><span>DUSK</span><span class="brand-sub">WEIGHT</span></a><span class="local-chip">LOCAL ONLY</span></header>
-  <main class="shell">
-    <section class="hero">
-      <div class="eyebrow"><span class="live-dot"></span> DEFENSE WEIGHT RECOMMENDER</div>
-      <h1>See what to<br><span>upgrade next.</span></h1>
-      <p>Paste your village export and enter measured defensive war weight. Your export stays in this browser.</p>
-    </section>
-    <section class="input-layout" aria-label="Village and weight inputs">
-      <article class="panel import-panel">
-        <div class="panel-heading"><div><div class="eyebrow">YOUR VILLAGE</div><h2>Import village</h2></div><span id="import-state" class="state-chip">Waiting for export</span></div>
-        <label class="field-label" for="village-json">Paste village JSON</label>
-        <textarea id="village-json" rows="4" spellcheck="false" autocomplete="off" placeholder="Paste the in-game village export"></textarea>
-        <p id="import-message" class="message" role="status" aria-live="polite">Parsed here as you paste. Nothing is submitted or saved.</p>
-        <details class="howto"><summary>How to export your village</summary><p>In Clash of Clans, open Settings → More Settings → Export village data in JSON format → Copy, then paste it above.</p></details>
-      </article>
-      <article class="panel weight-panel">
-        <div class="eyebrow">YOUR MEASUREMENT</div><h2>Current war weight</h2>
-        <label class="field-label" for="baseline">Measured defensive war weight</label>
-        <input id="baseline" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-result measurement-note">
-        <div class="measurement-mode" role="group" aria-label="War weight interpretation"><span>Interpret as</span><div class="measurement-toggle"><button type="button" class="measurement-button selected" data-measurement-mode="auto" aria-pressed="true">Auto</button><button type="button" class="measurement-button" data-measurement-mode="total" aria-pressed="false">Total</button><button type="button" class="measurement-button" data-measurement-mode="storage" aria-pressed="false">Single storage</button></div></div>
-        <p id="measurement-result" class="measurement-result" role="status" aria-live="polite">Auto uses a verified Town Hall cutoff when available. Choose Total or Single storage to override.</p>
-        <label class="field-label goal-label" for="goal">Optional goal</label>
-        <input id="goal" class="numeric-input" type="text" inputmode="numeric" autocomplete="off" placeholder="Target visible weight">
-        <p id="measurement-note" class="microcopy">Use the number shown in a war. <a href="https://youtube.com/shorts/dbYl893NCHs" target="_blank" rel="noopener noreferrer">How to measure it</a></p>
-      </article>
-    </section>
-    <section id="active-builds" class="panel active-panel" hidden aria-labelledby="active-title"><div class="panel-heading"><div><div class="eyebrow">IN PROGRESS</div><h2 id="active-title">Active builds</h2></div><span id="export-time" class="microcopy"></span></div><div id="active-list" class="active-list"></div><p class="microcopy">Timers count down from export time. At zero, refresh your export to confirm completion.</p></section>
-    <section class="dashboard" aria-label="Village inventory and upgrade recommendations">
-      <article class="panel inventory-panel"><div class="panel-heading"><div><div class="eyebrow">CURRENT INVENTORY</div><h2>Your village</h2></div><span id="town-hall-label" class="state-chip">—</span></div>
-        <div id="inventory-list" class="inventory-list"><p class="empty-state">Paste a valid village export to see inventory.</p></div>
-        <div id="weighted-list" class="weighted-list"></div>
-        <p id="coverage-note" class="microcopy"></p>
-      </article>
-      <article class="panel recommendations-panel"><div class="panel-heading"><div><div class="eyebrow">NEXT STEPS</div><h2>Weight gains</h2></div><span id="recommendation-state" class="state-chip">Waiting</span></div>
-        <div id="goal-strategy" class="strategy-wrap" hidden><div class="strategy-label">Goal strategy</div><div class="strategy-toggle" role="group" aria-label="Goal strategy"><button type="button" class="strategy-button selected" aria-pressed="true" data-mode="weight">Biggest gains</button><button type="button" class="strategy-button" aria-pressed="false" data-mode="fastest">Fastest found</button></div></div>
-        <div id="recommendation-summary" class="recommendation-summary" role="status" aria-live="polite" hidden></div>
-        <section id="plan-section" class="plan-section" aria-labelledby="plan-title">
-          <div class="plan-section-heading"><h3 id="plan-title">Cumulative plan <span>up to 5 grouped steps</span></h3><details id="plan-help" class="plan-help"><summary aria-label="How to read the cumulative plan">i</summary><p>Simulated in order: each step starts from levels after the earlier steps. Step 1 is available now; later steps become legal after their prerequisites. Cumulative totals add each step’s net static gain.</p></details></div>
-          <div id="plan-list" class="cumulative-plan"><p class="empty-state">No plan yet.</p></div>
-        </section>
-        <section id="builder-plans" class="builder-plans" hidden aria-label="Goal schedules by builder count">
-          <div class="builder-plan-heading"><h3>Estimated time to goal</h3><label for="builder-count">Plan details</label><select id="builder-count" class="builder-select"></select></div>
-          <div id="builder-results" class="builder-results"></div>
-          <details id="fastest-plan" class="fastest-plan"><summary>Best-found sequence for selected builders</summary><div id="schedule-sequence"></div></details>
-        </section>
-        <h3 class="list-title">Available now</h3><p class="available-explainer">Legal actions you can start now, ranked by gain per copy.</p><div id="available-list" class="action-list"><p class="empty-state">Recommendations appear after a valid export and measured weight.</p></div>
-        <details class="estimate-note"><summary>About estimates</summary><p>Static deltas are exact for the selected rows. Visible gain uses a provisional 0.07–0.12× sensitivity range, not a calibrated predictor; goal search uses the 0.095× midpoint. Goal timing uses pinned durations and a bounded search; it assumes no boosts or resource shortages. Other category StrengthWeight is not included in the defensive visible-weight estimate.</p></details>
-      </article>
-    </section>
-    <section class="source-panel"><div class="source-icon" aria-hidden="true">i</div><div><h2>Data and artwork</h2><p>Defense, trap, wall, Town Hall, Clan Castle, and listed troop, spell, hero, pet, and equipment weights use selected rows from the pinned Nov. 23, 2026 source snapshot. Thirteen exact official Fan Kit level images are included for X-Bow 13–14, Spiky Tower 1–2, Firecracker Tower 1–2, and Scattershot 1–7. Other levels use neutral initials tiles. Unsupported rows remain unknown.</p><p class="fan-notice">Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p></div></section>
-    <footer><span>Village data stays on this device.</span><a href="https://duskhq.xyz/">Dusk</a></footer>
-  </main>
+<body class="is-empty">
+<a class="skip" href="#answer">Skip to recommendations</a>
+<header class="wrap top"><a class="wordmark" href="/" aria-label="Weight Lab">Weight Lab</a><nav aria-label="Main navigation"><a href="https://duskhq.xyz/">Dusk home</a></nav></header>
+
+<main>
+<section class="intake" aria-label="Your village and weight">
+  <div class="wrap">
+    <h1 id="ask" class="display">What should I upgrade next?</h1>
+    <div class="fields">
+      <div class="field village">
+        <label for="village-json" id="village-label">Village export</label>
+        <div id="village-summary" class="summary" hidden><strong id="town-hall-label"></strong><button type="button" id="replace">Replace</button></div>
+        <textarea id="village-json" rows="3" spellcheck="false" autocomplete="off" placeholder="Paste the JSON from the game" aria-describedby="import-message"></textarea>
+        <p id="import-message" role="status" aria-live="polite">Read on this device. Nothing is sent or saved.</p>
+        <details><summary>Where do I find it?</summary><p>In Clash of Clans, open Settings, then More Settings. Choose Export village data in JSON format, copy it, and paste it here.</p></details>
+      </div>
+      <div class="field">
+        <label for="baseline">War weight now</label>
+        <input id="baseline" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 177000" aria-describedby="measurement-result">
+        <p id="measurement-result" role="status" aria-live="polite">The total, or what one storage shows.</p>
+        <details id="measure-help"><summary>How it's read</summary>
+          <div class="seg" role="group" aria-label="War weight interpretation"><button type="button" data-measurement-mode="auto" aria-pressed="true">Auto</button><button type="button" data-measurement-mode="total" aria-pressed="false">Total</button><button type="button" data-measurement-mode="storage" aria-pressed="false">One storage</button></div>
+          <p>Auto turns a single storage into a total (×5, or ×4 at Town Hall 8) when the number is small enough to be one. <a href="https://youtube.com/shorts/dbYl893NCHs" target="_blank" rel="noopener noreferrer">Watch how to measure it</a></p></details>
+      </div>
+      <div class="field">
+        <label for="goal">Goal <span>optional</span></label>
+        <input id="goal" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 185000">
+        <p id="goal-message">Total war weight you want to reach.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="stage" id="answer" aria-labelledby="headline">
+  <div class="wrap verdict">
+    <h2 id="headline" class="display" aria-live="polite"></h2>
+    <div id="goal-strategy" class="seg big" role="group" aria-label="Goal strategy" hidden><button type="button" data-mode="weight" aria-pressed="true">Biggest gains</button><button type="button" data-mode="fastest" aria-pressed="false">Fastest to goal</button></div><p id="subline"></p>
+  </div>
+  <div class="lineup-band"><ol class="wrap lineup" id="lineup"></ol></div>
+</section>
+
+<section class="track on-ink" id="track" aria-label="Progress toward your goal" hidden><div class="wrap">
+  <div class="ends"><p><strong id="now-num" class="num"></strong><span>now</span></p><p id="after"></p><p><strong id="goal-num" class="num"></strong><span id="goal-cap">goal</span></p></div>
+  <div class="bar" id="bar" role="img"></div>
+  <p class="verdict-line" id="outcome" role="status"></p>
+</div></section>
+
+<section class="schedule on-ink" id="builder-plans" aria-labelledby="sched-title" hidden><div class="wrap">
+  <h2 id="sched-title" class="display">Who builds what</h2>
+  <div class="counts" id="builder-count" role="group" aria-label="Number of builders"></div>
+  <div id="gantt"></div>
+</div></section>
+
+<div class="wrap results" id="results" hidden>
+  <section id="active-builds" aria-labelledby="active-title" hidden><h2 id="active-title" class="display">Building now</h2><ul id="active-list"></ul><p class="hint" id="export-time"></p></section>
+  <section aria-labelledby="avail-title" class="avail">
+    <h2 id="avail-title" class="display">Start any of these today</h2>
+    <p class="hint">Most war weight per upgrade first. Bars compare one copy of each.</p>
+    <ol id="available-list"></ol>
+    <button type="button" class="button quiet" id="more" hidden></button>
+  </section>
+  <section aria-labelledby="village-title"><h2 id="village-title" class="display">Your village</h2><div id="inventory-list"></div></section>
+</div>
+
+<section class="notes"><div class="wrap">
+  <details><summary>How the estimates work</summary><p>Ranking uses the exact StrengthWeight difference between two levels. War weight in game moves by roughly 7% to 12% of that, so gains are shown as a range. Schedules aim for the middle of it, use the listed build times, and assume no boosts and enough resources. The search is limited, so a faster schedule may exist. Troops, heroes and other items are listed in your village but don't count toward defensive weight.</p></details>
+  <details><summary>Data and artwork</summary><p>Weights come from a source snapshot taken on Nov. 23, 2026. Artwork shows the exact level of each defense, trap and wall. Items without artwork show their initials.</p></details>
+  <p>Unofficial fan-made tool. Not affiliated with, endorsed, sponsored, or specifically approved by Supercell. Clash of Clans and related marks belong to Supercell.</p>
+</div></section>
+</main>
+<script type="module" src="/app.mjs"></script>
 </body>
 </html>
