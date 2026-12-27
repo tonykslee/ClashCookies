@@ -14,6 +14,22 @@ PAGE = (preview.ROOT / "index.html").read_text(encoding="utf-8")
 
 
 class HomepageTest(unittest.TestCase):
+    def test_account_page_keeps_its_static_routes_and_auth_api_calls(self):
+        page = (preview.ROOT / "account.html").read_text(encoding="utf-8")
+        script = (preview.ROOT / "account.js").read_text(encoding="utf-8")
+        styles = (preview.ROOT / "account.css").read_text(encoding="utf-8")
+        for route in ("/account", "/account.js", "/account.css", "/dusk.css", "/favicon.svg"):
+            with self.subTest(route=route):
+                self.assertTrue(preview.resolve(route).is_file())
+        for route in ("/account/api/me", "/account/api/links", "/auth/discord/login", "/auth/logout"):
+            with self.subTest(route=route):
+                self.assertIn(route, page + script)
+        self.assertIn('name="playerTag"', page)
+        self.assertIn('name="token"', page)
+        self.assertIn('method: "POST"', script)
+        self.assertIn("response.status === 401", script)
+        self.assertIn(".account", styles)
+
     def test_every_local_file_the_homepage_loads_has_a_route(self):
         sheets = re.findall(r'<link rel="stylesheet" href="(/[^"]+)"', PAGE)
         needed = sheets + re.findall(r'src="(/[^"]+)"', PAGE) + re.findall(r'<link rel="icon"[^>]* href="(/[^"]+)"', PAGE)

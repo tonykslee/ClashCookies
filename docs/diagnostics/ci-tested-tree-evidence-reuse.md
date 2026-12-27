@@ -24,6 +24,13 @@ Runs are now found by head SHA and identified by the checkout they recorded. A n
 
 The marker is written by the workflow in the tested tree. It is trusted on the same basis as the step results: trusted author and actors, and a tree identical to the one now on `dev`.
 
+Standard CI routes a `dev` PR from its exact base-to-tested-merge diff. A
+recognized static website-only PR runs its dedicated preview and model checks
+and does not record a tested-tree marker, even when a cumulative `main..head`
+fingerprint is available. Its dev push still classifies the full cumulative
+range and runs the required Standard CI gates. Mixed, renamed, deleted,
+unknown, or structurally uncertain PR inputs keep the full route.
+
 ## Main push reuse (2026-12-24)
 
 Approved by the owner on 2026-12-24, including the release-admission change and one receiver reinstall. A `main` push skips `Lint`, `Test` and `Build` only when all of these hold; otherwise it runs full CI:
@@ -58,6 +65,7 @@ The duplicate cost comes from treating the reviewed PR result and its immediatel
 | Wrong base, PR association, event, branch, source revision, or run attempt | Full fallback |
 | PR success for another revision or tree | Full fallback |
 | Affected-unit-test PR marker offered as full-tree dev/promotion/main/release evidence | Full fallback |
+| Static website-only PR result offered as full-tree dev/promotion/main/release evidence | Full fallback |
 | Full profile without successful PostgreSQL scenarios | Full fallback |
 | Fork, untrusted repository/actor, malformed or ambiguous metadata | Full fallback |
 | Docs-only PR, unknown input, missing/stale/superseded evidence | Full fallback |
