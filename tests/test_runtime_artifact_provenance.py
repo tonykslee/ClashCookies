@@ -366,7 +366,12 @@ def actual_candidate_workflow_steps() -> dict[str, set[str]]:
             current_display = display.group(1)
         step = re.match(r"^      - name: (.+)$", line)
         if step and current_display is not None:
-            current_steps.add(step.group(1))
+            step_name = step.group(1)
+            if step_name.startswith("${{ steps.build.outputs.lifecycle_evidence_marker || "):
+                fallback = re.search(r"\|\| '([^']+)'", step_name)
+                if fallback:
+                    step_name = fallback.group(1)
+            current_steps.add(step_name)
     flush()
     # A main push expands the lifecycle matrix to one entry with an empty suffix.
     definitions["Public lifecycle integration"] = definitions.pop("Public lifecycle integration${{ matrix.suffix }}")
