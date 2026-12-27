@@ -151,9 +151,9 @@ LEGACY_CANDIDATE_REQUIRED_JOBS = {
     },
 }
 
-# This is the exact current main-push workflow contract. Development-only
-# steps are listed separately and must be present as explicit skipped steps;
-# they are not silently ignored or treated as successful work.
+# This is the exact current main-push workflow contract. Non-main steps are
+# listed separately and must be present as explicit skipped steps; they are not
+# silently ignored or treated as successful work.
 CANDIDATE_REQUIRED_JOBS = {
     "Build SHA-bound runtime artifact": {
         "Build runtime artifact in pinned Linux environment",
@@ -229,6 +229,10 @@ for _group in ("A", "B", "C", "D"):
     }
 
 CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
+    "Build SHA-bound runtime artifact": {
+        "Runtime lifecycle evidence not eligible",
+        "Evaluate exact lifecycle evidence reuse",
+    },
     "Validate runtime artifact bytes and provenance": {
         "Install disposable OpenSSH receiver for integration evidence",
         "Prepare exact receiver identity and offline expectation",
