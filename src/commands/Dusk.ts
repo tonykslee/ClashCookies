@@ -51,8 +51,10 @@ import { isTransferAcceptEnabledEffective } from "../services/TransferSwapState"
 import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeControl";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
+import { runDuskAdminHub } from "./DuskAdminHub";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import {
+  ELIGIBILITY_RULE_TEXT,
   buildDuskSetupPanelV2,
   duskSetupSettingValue,
   isDuskSetupSetting,
@@ -61,7 +63,6 @@ import {
   type DuskSetupPanelV2Input,
   type DuskSetupPanelV2Page,
 } from "./DuskSetupPanelV2";
-import { duskMarketEligibilityProvider } from "../services/DuskMarketEligibilityService";
 import {
   DuskGuildEconomyStaleRevisionError,
   duskEligibilityRuleSetting,
@@ -70,7 +71,6 @@ import {
   getDuskGuildEconomyAuthority,
   isDuskEligibilityRuleId,
   updateDuskGuildEconomySettings,
-  type DuskEligibilityRuleId,
   type DuskGuildEconomyConfig,
 } from "../services/DuskGuildEconomySettings";
 import { enrollDuskMember, findDuskEnrollment } from "../services/DuskGuildEnrollmentService";
@@ -519,20 +519,11 @@ function collectPanelCustomIds(value: unknown, ids: string[] = []): string[] {
 function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
   return [
     "overview", "earning", "earning-review", "proactive-review", "eligibility", "eligibility-rules",
-    "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member",
-    "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market",
+    "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review",
+    "account-policy-review", "market",
     "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
   ].includes(value);
 }
-
-const ELIGIBILITY_RULE_TEXT: Record<DuskEligibilityRuleId, { label: string; description: string; audience: string }> = {
-  "fwa-tenure": { label: "FWA: membership tenure", description: "Continuous alliance membership. Default: two calendar months.", audience: "FWA members" },
-  "fwa-compliance": { label: "FWA: war plan compliance", description: "No recorded war plan violation. Default: 30 days.", audience: "FWA members" },
-  "fwa-attacks": { label: "FWA: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "FWA members" },
-  "fwa-base-ack": { label: "FWA: base requests answered", description: "Base-swap and base-error requests reacted to. Default: 30 days.", audience: "FWA members" },
-  "other-tenure": { label: "Other clans: membership tenure", description: "Continuous membership. Default: two calendar months.", audience: "Non-FWA clan members" },
-  "other-attacks": { label: "Other clans: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "Non-FWA clan members" },
-};
 
 function eligibilityRuleViews(config: DuskGuildEconomyConfig): NonNullable<DuskSetupPanelV2Input["eligibilityRules"]> {
   return DUSK_ELIGIBILITY_RULE_IDS.map((id) => {
@@ -602,7 +593,6 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
   let pendingChoice: DuskSetupPanelV2Input["pendingChoice"] = null;
   let ruleDraft: DuskSetupPanelV2Input["pendingEligibilityRuleEdit"] = null;
   let pendingTransferConfirmation: { revision: number; expiresAt: number; clanTags: string[] } | null = null;
-  let memberReview: DuskSetupPanelV2Input["memberReview"] = null;
   let active = true;
   let handlingInteraction = false;
   const panelExpiresAt = Date.now() + HISTORY_TIMEOUT_MS;
@@ -618,9 +608,9 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
     configRevision: state.revision,
     panelStateRevision,
     action,
-    memberId: action === "eligibility-member-check" ? null : memberReview?.discordUserId ?? null,
+    memberId: null,
     ...ruleBinding(action),
-    evidenceRevision: action === "eligibility-member-check" ? null : memberReview?.evidenceRevision ?? null,
+    evidenceRevision: null,
   });
 
   const render = async () => {
@@ -646,10 +636,6 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
       eligibilityRulesHasNextPage: false,
       selectedEligibilityRuleId: ruleDraft?.ruleId ?? null,
       pendingEligibilityRuleEdit: ruleDraft,
-      selectedMemberRuleId: null,
-      selectedMemberExceptionRuleId: null,
-      memberReview,
-      pendingExceptionReason: null,
       pendingMarketPriceDuskits: pendingPrice,
       pendingChoice,
     };
@@ -812,27 +798,6 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
           await notify(stale);
           return;
         }
-        let selectedMemberGuildId: string | null = null;
-        let selectedTargetMemberId: string | null = null;
-        let selectedMemberForCheck: any = null;
-        if (control.memberId) {
-          const selectedMember = await guild.members.fetch({ user: control.memberId, force: true }).catch(() => null);
-          if (selectedMember?.guild.id === guildId) {
-            selectedMemberGuildId = selectedMember.guild.id;
-            selectedTargetMemberId = selectedMember.id;
-          }
-        }
-        if (action === "eligibility-member-check" && component.isUserSelectMenu()) {
-          const requestedMemberId = component.values[0];
-          selectedMemberForCheck = requestedMemberId
-            ? await guild.members.fetch({ user: requestedMemberId, force: true }).catch(() => null)
-            : null;
-          if (selectedMemberForCheck?.guild.id === guildId) {
-            selectedMemberGuildId = selectedMemberForCheck.guild.id;
-            selectedTargetMemberId = selectedMemberForCheck.id;
-          }
-        }
-        const currentMemberId = action === "eligibility-member-check" ? null : memberReview?.discordUserId ?? null;
         const authorization = validateDuskSetupPanelAction({
           panelGuildId: guildId,
           interactionGuildId: component.guildId,
@@ -844,11 +809,10 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             configRevision: latestRevision,
             panelStateRevision,
             action,
-            memberId: currentMemberId,
+            memberId: null,
             ...ruleBinding(action),
-            evidenceRevision: action === "eligibility-member-check" ? null : memberReview?.evidenceRevision ?? null,
+            evidenceRevision: null,
           },
-          ...(control.memberId || action === "eligibility-member-check" ? { selectedTargetMemberId, selectedMemberGuildId } : {}),
         });
         if (!authorization.allowed) {
           await notify("This setup control is stale or no longer authorized. Reopen the panel and try again.");
@@ -864,33 +828,6 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
         } else if (action.startsWith("navigate-") && component.isButton()) {
           const selectedPage = action.slice("navigate-".length);
           if (isDuskSetupPanelPage(selectedPage)) page = selectedPage;
-        } else if (action === "eligibility-member-check" && component.isUserSelectMenu()) {
-          const target = selectedMemberForCheck;
-          if (!target || target.guild.id !== guildId) {
-            memberReview = null;
-            await component.followUp({ content: "That member could not be freshly verified in this guild. No member details were read.", ephemeral: true });
-          } else {
-            const verdict = await duskMarketEligibilityProvider.evaluate({ guildId, discordUserId: target.id });
-            memberReview = {
-              guildId,
-              discordUserId: target.id,
-              displayName: target.displayName ?? target.user.username,
-              eligibilityStatus: verdict.status,
-              eligibilityReason: verdict.status === "eligible" ? null : verdict.reason,
-              actualComplianceStatus: "unavailable",
-              actualComplianceReason: "Separate actual-compliance evidence is not exposed by the current Market eligibility service.",
-              evidencePeriod: null,
-              evidenceRevision: `unversioned-panel-${panelStateRevision}`,
-              waivableRuleIds: [],
-              exceptionServiceStatus: "unavailable",
-              activeExceptionRuleIds: [],
-              activeExceptions: [],
-              activeExceptionsPage: 0,
-              activeExceptionsHasPreviousPage: false,
-              activeExceptionsHasNextPage: false,
-            };
-          }
-          page = "eligibility-member";
         } else if (action === "eligibility-rule-select" && component.isStringSelectMenu()) {
           const ruleId = component.values[0] ?? "";
           if (isDuskEligibilityRuleId(ruleId)) {
@@ -1072,6 +1009,11 @@ export const Dusk: Command = {
     description: "Open this guild's private Dusk economy setup panel (Administrator only)",
     type: ApplicationCommandOptionType.Subcommand,
     options: [],
+  }, {
+    name: "admin",
+    description: "Manage a member's eligibility, Duskits, history and audit (Administrator only)",
+    type: ApplicationCommandOptionType.Subcommand,
+    options: [],
   }],
   suppressVisibilityOption: true,
   enforcedAudience: { audience: "administrator" },
@@ -1088,6 +1030,10 @@ export const Dusk: Command = {
     }
     if (subcommand === "setup") {
       await runDuskSetupPanel(interaction);
+      return;
+    }
+    if (subcommand === "admin") {
+      await runDuskAdminHub(interaction);
       return;
     }
     if (interaction.commandName !== "duskit") {

@@ -13,9 +13,8 @@ import {
   SeparatorBuilder,
   StringSelectMenuBuilder,
   TextDisplayBuilder,
-  UserSelectMenuBuilder,
 } from "discord.js";
-import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskGuildEconomyConfig } from "../services/DuskGuildEconomySettings";
+import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskEligibilityRuleId, type DuskGuildEconomyConfig } from "../services/DuskGuildEconomySettings";
 
 export type DuskSetupPanelV2Page =
   | "overview"
@@ -27,9 +26,6 @@ export type DuskSetupPanelV2Page =
   | "eligibility-rule"
   | "eligibility-rule-edit"
   | "eligibility-rule-review"
-  | "eligibility-member"
-  | "eligibility-waive-review"
-  | "eligibility-restore-review"
   | "account-policy-review"
   | "market"
   | "market-price-review"
@@ -49,42 +45,19 @@ export type DuskSetupEligibilityRuleView = {
   revision: string;
 };
 
-export type DuskSetupMemberExceptionView = {
-  ruleId: string;
-  reason: string;
-  actorId: string;
-  createdAt: string;
-  /** Member exceptions do not expire automatically. */
-  expiresAt: null;
-};
-
-export type DuskSetupMemberReviewView = {
-  guildId: string;
-  discordUserId: string;
-  displayName: string;
-  eligibilityStatus: "eligible" | "ineligible" | "unavailable";
-  eligibilityReason: string | null;
-  actualComplianceStatus: "compliant" | "noncompliant" | "unavailable" | "unknown";
-  actualComplianceReason: string | null;
-  evidencePeriod: string | null;
-  /** Changes whenever any evidence used to produce this member result changes. */
-  evidenceRevision: string;
-  /** Only the eligibility policy service may identify a member/rule pair eligible for a new exception. */
-  waivableRuleIds: string[];
-  /** Complete independent rule IDs let the renderer show exception state even when detail rows are paginated. */
-  exceptionServiceStatus: "available" | "unavailable";
-  activeExceptionRuleIds: string[];
-  /** Each row is an independent paginated member/rule exception; the renderer never chooses one implicitly. */
-  activeExceptions: DuskSetupMemberExceptionView[];
-  activeExceptionsPage: number;
-  activeExceptionsHasPreviousPage: boolean;
-  activeExceptionsHasNextPage: boolean;
-};
-
 export type DuskSetupEligibilityRuleEditView = {
   ruleId: string;
   status: "required" | "disabled" | null;
   durationDays: number | null;
+};
+
+export const ELIGIBILITY_RULE_TEXT: Record<DuskEligibilityRuleId, { label: string; description: string; audience: string }> = {
+  "fwa-tenure": { label: "FWA: membership tenure", description: "Continuous alliance membership. Default: two calendar months.", audience: "FWA members" },
+  "fwa-compliance": { label: "FWA: war plan compliance", description: "No recorded war plan violation. Default: 30 days.", audience: "FWA members" },
+  "fwa-attacks": { label: "FWA: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "FWA members" },
+  "fwa-base-ack": { label: "FWA: base requests answered", description: "Base-swap and base-error requests reacted to. Default: 30 days.", audience: "FWA members" },
+  "other-tenure": { label: "Other clans: membership tenure", description: "Continuous membership. Default: two calendar months.", audience: "Non-FWA clan members" },
+  "other-attacks": { label: "Other clans: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "Non-FWA clan members" },
 };
 
 export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid";
@@ -109,10 +82,6 @@ export type DuskSetupPanelV2Input = {
   eligibilityRulesHasNextPage: boolean;
   selectedEligibilityRuleId: string | null;
   pendingEligibilityRuleEdit: DuskSetupEligibilityRuleEditView | null;
-  selectedMemberRuleId: string | null;
-  selectedMemberExceptionRuleId: string | null;
-  memberReview: DuskSetupMemberReviewView | null;
-  pendingExceptionReason: string | null;
   pendingMarketPriceDuskits: number | null;
   /** A selected but unsaved value. Nothing changes until it is saved. */
   pendingChoice?: { setting: DuskSetupSetting; value: string } | null;
@@ -202,7 +171,7 @@ function buttonRow(...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder>
   return new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
 }
 
-function selectRow(select: StringSelectMenuBuilder | UserSelectMenuBuilder | RoleSelectMenuBuilder): ActionRowBuilder<any> {
+function selectRow(select: StringSelectMenuBuilder | RoleSelectMenuBuilder): ActionRowBuilder<any> {
   return new ActionRowBuilder<any>().addComponents(select);
 }
 
@@ -338,15 +307,15 @@ function earningReview(input: DuskSetupPanelV2Input, proactive: boolean): Contai
 function eligibilityView(input: DuskSetupPanelV2Input): ContainerBuilder {
   return new ContainerBuilder()
     .setAccentColor(0x7560ad)
-    .addTextDisplayComponents(heading(input, "Eligibility", "Guild rules and a member's current result are separate views"))
+    .addTextDisplayComponents(heading(input, "Eligibility", "Guild rules for every member"))
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(
       `**Account policy:** ${input.config.accountEligibility.requireVerifiedAccounts ? "Verified linked accounts required" : "Current linked accounts accepted"}\n` +
-      `**Market requirements:** open Guild rules to see and change each one. FWA and other clans are set separately.`,
+      `**Market requirements:** open Guild rules to see and change each one. FWA and other clans are set separately.\n` +
+      `Check a member or add an exception in \`/dusk admin\`.`,
     ))
     .addActionRowComponents(buttonRow(
       button(input, "navigate-eligibility-rules", "Guild rules", ButtonStyle.Primary),
-      button(input, "navigate-eligibility-member", "Check member", ButtonStyle.Primary),
       button(input, "navigate-account-policy-review", "Account policy", ButtonStyle.Secondary),
     ))
     .addActionRowComponents(backRow(input, "overview"));
@@ -484,137 +453,6 @@ function eligibilityRuleReview(input: DuskSetupPanelV2Input): ContainerBuilder {
       : "The selected rule or draft is no longer available. Refresh before confirming."))
     .addActionRowComponents(buttonRow(button(input, "eligibility-rule-confirm", "Confirm rule change", ButtonStyle.Danger, !valid)))
     .addActionRowComponents(backRow(input, "eligibility-rule-edit", "Back to rule edit"));
-}
-
-function eligibilityMember(input: DuskSetupPanelV2Input): ContainerBuilder {
-  const member = input.memberReview?.guildId === input.config.guildId ? input.memberReview : null;
-  const memberSelect = new UserSelectMenuBuilder()
-    .setCustomId(actionId(input, "eligibility-member-check"))
-    .setPlaceholder("Select a member in this guild")
-    .setMinValues(1)
-    .setMaxValues(1);
-  const selectedRule = input.eligibilityRules?.find((rule) => rule.id === input.selectedMemberRuleId) ?? null;
-  const selectedException = member?.activeExceptions.find((exception) => exception.ruleId === input.selectedMemberExceptionRuleId) ?? null;
-  const ruleChoices = input.eligibilityRules?.slice(0, 25) ?? [];
-  const ruleSelect = member && ruleChoices.length
-    ? new StringSelectMenuBuilder()
-      .setCustomId(actionId(input, "eligibility-member-rule-select"))
-      .setPlaceholder("Choose one policy rule for this member")
-      .setMinValues(1)
-      .setMaxValues(1)
-      .addOptions(ruleChoices.map((rule) => ({
-        label: safeText(rule.label || rule.id, 100),
-        value: rule.id,
-        description: member.activeExceptionRuleIds.includes(rule.id) ? "exception active" : rule.status,
-        default: rule.id === input.selectedMemberRuleId,
-      })))
-    : null;
-  const exceptionChoices = member?.activeExceptions.slice(0, 25) ?? [];
-  const exceptionSelect = exceptionChoices.length
-    ? new StringSelectMenuBuilder()
-      .setCustomId(actionId(input, "eligibility-member-exception-select"))
-      .setPlaceholder("Choose one active exception to restore")
-      .setMinValues(1)
-      .setMaxValues(1)
-      .addOptions(exceptionChoices.map((exception) => ({
-        label: safeText(input.eligibilityRules?.find((rule) => rule.id === exception.ruleId)?.label ?? exception.ruleId, 100),
-        value: exception.ruleId,
-        description: "active exception · no expiry",
-        default: exception.ruleId === input.selectedMemberExceptionRuleId,
-      })))
-    : null;
-  const details = member
-    ? `### Member result · ${safeText(member.displayName || "Guild member", 100)}\n` +
-      `**Eligibility:** ${member.eligibilityStatus === "unavailable" ? "Unavailable" : member.eligibilityStatus === "ineligible" ? "Not eligible" : "Eligible"}` +
-      `${member.eligibilityReason ? ` — ${safeText(member.eligibilityReason, 500)}` : ""}\n` +
-      `**Actual compliance:** ${member.actualComplianceStatus === "unavailable" ? "Unavailable" : member.actualComplianceStatus === "unknown" ? "Unknown" : member.actualComplianceStatus === "noncompliant" ? "Not compliant" : "Compliant"}` +
-      `${member.actualComplianceReason ? ` — ${safeText(member.actualComplianceReason, 300)}` : ""} (exceptions are displayed separately)\n` +
-      `**Evidence period:** ${member.evidencePeriod ? safeText(member.evidencePeriod, 160) : "Not available"}\n` +
-      `**Active exceptions:** ${member.exceptionServiceStatus === "unavailable" ? "Unavailable from the current service" : member.activeExceptionRuleIds.length ? `${member.activeExceptionRuleIds.length} independent rule exception(s)` : member.activeExceptionsHasNextPage || member.activeExceptionsHasPreviousPage ? `No exceptions on page ${member.activeExceptionsPage + 1}; more pages available` : "None"}`
-    : input.memberReview
-      ? "The selected member could not be verified in this guild. Select a guild member and check again."
-      : "Select a member to read this guild's current Market eligibility result. The result is refreshed when the member is selected.";
-  const container = new ContainerBuilder()
-    .setAccentColor(0x7560ad)
-    .addTextDisplayComponents(heading(input, "Check member", "Eligibility evidence · current guild only"))
-    .addActionRowComponents(selectRow(memberSelect))
-    .addSeparatorComponents(new SeparatorBuilder())
-    .addTextDisplayComponents(text(details));
-  if (member && (!input.eligibilityRules || member.exceptionServiceStatus === "unavailable")) {
-    container.addTextDisplayComponents(text("Guild rule and member exception details are unavailable from the current service. No rule can be changed from this panel."));
-  }
-  if (ruleSelect) container.addActionRowComponents(selectRow(ruleSelect));
-  const memberRulePageButtons: ButtonBuilder[] = [];
-  if (member && input.eligibilityRulesHasPreviousPage) memberRulePageButtons.push(button(input, "eligibility-rules-previous", "Previous rules"));
-  if (member && input.eligibilityRulesHasNextPage) memberRulePageButtons.push(button(input, "eligibility-rules-next", "Next rules"));
-  if (memberRulePageButtons.length) container.addActionRowComponents(buttonRow(...memberRulePageButtons));
-  if (member && selectedRule) {
-    const hasException = member.activeExceptionRuleIds.includes(selectedRule.id);
-    if (hasException) {
-      container.addTextDisplayComponents(text(`Rule ${safeText(selectedRule.label || selectedRule.id, 100)} already has an active exception. Choose its exact entry below to review restoring it.`));
-    } else if (member.waivableRuleIds.includes(selectedRule.id)) {
-      container.addTextDisplayComponents(text(`Review a member exception for ${safeText(selectedRule.label || selectedRule.id, 100)}. A new audit reason is required; the exception does not expire and does not change actual compliance.`));
-      container.addActionRowComponents(buttonRow(button(input, "navigate-eligibility-waive-review", "Review exception", ButtonStyle.Primary)));
-    } else {
-      container.addTextDisplayComponents(text("The policy service has not marked this member/rule pair as eligible for an exception."));
-    }
-  }
-  if (exceptionSelect) container.addActionRowComponents(selectRow(exceptionSelect));
-  if (member && (exceptionChoices.length || member.activeExceptionsHasPreviousPage || member.activeExceptionsHasNextPage)) {
-    container.addActionRowComponents(buttonRow(
-      button(input, "navigate-eligibility-restore-review", "Review restoring selected exception", ButtonStyle.Secondary, !selectedException),
-      ...(member.activeExceptionsHasPreviousPage ? [button(input, "eligibility-member-exceptions-previous", "Previous exceptions")] : []),
-      ...(member.activeExceptionsHasNextPage ? [button(input, "eligibility-member-exceptions-next", "Next exceptions")] : []),
-    ));
-  }
-  if (member && member.activeExceptionRuleIds.length > 0 && exceptionChoices.length === 0) {
-    container.addTextDisplayComponents(text(`No exception detail rows on page ${member.activeExceptionsPage + 1}. Use the page controls to load one exact exception.`));
-  }
-  if (exceptionSelect && selectedException) {
-    container.addTextDisplayComponents(text(
-      `**Selected exception:** ${safeText(selectedException.ruleId, 100)} · **No expiry**\n` +
-      `**Audit reason:** ${safeText(selectedException.reason, 240)}\n` +
-      `**Added by:** ${safeText(selectedException.actorId, 40)} · ${safeText(selectedException.createdAt, 40)}\n` +
-      "Other rule exceptions remain independent.",
-    ));
-  }
-  container.addActionRowComponents(backRow(input, "eligibility", "Back to Eligibility"));
-  return container;
-}
-
-function eligibilityExceptionReview(input: DuskSetupPanelV2Input, restoring: boolean): ContainerBuilder {
-  const member = input.memberReview?.guildId === input.config.guildId ? input.memberReview : null;
-  const ruleId = restoring ? input.selectedMemberExceptionRuleId : input.selectedMemberRuleId;
-  const exception = restoring ? member?.activeExceptions.find((candidate) => candidate.ruleId === ruleId) ?? null : null;
-  const rule = input.eligibilityRules?.find((candidate) => candidate.id === ruleId);
-  const ruleLabel = safeText(rule?.label ?? ruleId ?? "Selected rule", 80);
-  const reason = safeText(input.pendingExceptionReason ?? "", 300);
-  const memberCanWaive = Boolean(member && rule && rule.applicability.status === "known" && ruleId && member.waivableRuleIds.includes(ruleId) && !member.activeExceptionRuleIds.includes(ruleId));
-  const canWaive = Boolean(memberCanWaive && reason);
-  const canRestore = Boolean(member && exception && reason);
-  return new ContainerBuilder()
-    .setAccentColor(0xb58128)
-    .addTextDisplayComponents(heading(input, restoring ? "Review restoring exception" : "Review member exception", "This changes one guild policy rule for this member"))
-    .addSeparatorComponents(new SeparatorBuilder())
-    .addTextDisplayComponents(text(
-      `Member: ${member ? safeText(member.displayName || "Guild member", 100) : "Not verified in this guild"}\n` +
-      `Rule: ${ruleLabel}\n` +
-      `Eligibility: ${member ? member.eligibilityStatus : "Unavailable"} · actual compliance: ${member ? member.actualComplianceStatus : "Unavailable"}\n` +
-      `Other rules and core safeguards remain in force. Exceptions do not expire.\n` +
-      (restoring
-        ? `Current audit reason: ${safeText(exception?.reason ?? "No active exception", 240)}\nRequired new audit reason: ${reason || "not entered"}\nRestoring removes this exception only.`
-        : `Required audit reason: ${reason || "not entered"}`),
-    ))
-    .addActionRowComponents(buttonRow(
-      restoring
-        ? reason
-          ? button(input, "eligibility-restore-confirm", "Confirm restore", ButtonStyle.Danger, !canRestore)
-          : button(input, "eligibility-restore-reason", "Enter new audit reason", ButtonStyle.Primary, !exception)
-        : reason
-          ? button(input, "eligibility-waive-confirm", `Confirm exception for ${ruleLabel}`, ButtonStyle.Danger, !canWaive)
-          : button(input, "eligibility-waive-reason", "Enter required audit reason", ButtonStyle.Primary, !memberCanWaive),
-    ))
-    .addActionRowComponents(backRow(input, "eligibility-member", "Back to member result"));
 }
 
 function marketView(input: DuskSetupPanelV2Input): ContainerBuilder {
@@ -774,7 +612,8 @@ function adminView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(
       `**Panel access:** a freshly verified Discord Administrator in this guild who opened this private panel.\n` +
-      `**Wallet operations:** use /dusk-admin audit, adjust, reverse, resolve, reconcile, or consume-win.\n` +
+      `**Members:** use /dusk admin for eligibility, Duskit adjustments, history and audit.\n` +
+      `**Other wallet operations:** /dusk-admin reverse, resolve, reconcile and consume-win.\n` +
       `Guild setup changes are audited by the settings owner; wallet commands retain their separate authorization and audit checks.`,
     ))
     .addActionRowComponents(backRow(input, "overview"));
@@ -799,9 +638,6 @@ export function buildDuskSetupPanelV2(input: DuskSetupPanelV2Input): {
     case "eligibility-rule": container = eligibilityRuleDetail(input); break;
     case "eligibility-rule-edit": container = eligibilityRuleEdit(input); break;
     case "eligibility-rule-review": container = eligibilityRuleReview(input); break;
-    case "eligibility-member": container = eligibilityMember(input); break;
-    case "eligibility-waive-review": container = eligibilityExceptionReview(input, false); break;
-    case "eligibility-restore-review": container = eligibilityExceptionReview(input, true); break;
     case "account-policy-review": container = accountPolicyReview(input); break;
     case "market": container = marketView(input); break;
     case "market-price-review": container = marketPriceReview(input); break;

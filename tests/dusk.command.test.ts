@@ -18,7 +18,6 @@ import * as duskGuildSettings from "../src/services/DuskGuildEconomySettings";
 import * as duskPurchaseControl from "../src/services/DuskMarketPurchaseControl";
 import * as duskEarningRuntime from "../src/services/DuskEarningRuntimeControl";
 import * as transferHoldControl from "../src/services/TransferHold";
-import * as marketEligibility from "../src/services/DuskMarketEligibilityService";
 import { prisma } from "../src/prisma";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
@@ -169,7 +168,7 @@ describe("/dusk setup and /duskit portal", () => {
     expect(Commands.find((command) => command.name === "dusk")).toBe(Dusk);
     expect(hasPermissionTargetForCommand("dusk")).toBe(true);
     expect(Dusk.suppressVisibilityOption).toBe(true);
-    expect(Dusk.options).toMatchObject([{ name: "setup", type: 1, options: [] }]);
+    expect(Dusk.options).toMatchObject([{ name: "setup", type: 1, options: [] }, { name: "admin", type: 1, options: [] }]);
   });
 
   it("redirects a stale /dusk setup:false interaction privately without opening or enrolling a wallet", async () => {
@@ -324,66 +323,6 @@ describe("/dusk setup and /duskit portal", () => {
     expect(update).toHaveBeenCalledTimes(1);
   });
 
-  it("shows only current Market eligibility evidence while rule and exception capabilities are unavailable", async () => {
-    const config = duskGuildSettings.defaultDuskGuildEconomyConfig("guild-1");
-    vi.spyOn(duskGuildSettings, "getDuskGuildEconomyAuthority").mockResolvedValue({ source: "database", config });
-    vi.spyOn(duskGuildSettings, "updateDuskGuildEconomySettings").mockResolvedValue(config);
-    vi.spyOn(duskPurchaseControl, "getDuskMarketPurchaseControl").mockResolvedValue("clear");
-    vi.spyOn(duskEarningRuntime, "readDuskEarningControlStatus").mockResolvedValue({ enabled: true } as any);
-    vi.spyOn(transferHoldControl, "readTransferHold").mockResolvedValue({ offers: false, acceptance: false, payout: false });
-    vi.spyOn(prisma.trackedClanGuildConfig, "findMany").mockResolvedValue([] as any);
-    const evaluate = vi.spyOn(marketEligibility.duskMarketEligibilityProvider, "evaluate").mockResolvedValue({
-      status: "unavailable",
-      reason: "A base-swap request that named you in the last 30 days has no recorded acknowledgment.",
-    });
-    const { interaction, collector } = makeInteraction();
-    const guildMember = {
-      id: "discord-1",
-      guild: { id: "guild-1" },
-      permissions: { has: () => true },
-      displayName: "Admin",
-      user: { username: "Admin" },
-    };
-    const targetMember = {
-      id: "member-2",
-      guild: { id: "guild-1" },
-      displayName: "Member Two",
-      user: { username: "Member Two" },
-    };
-    const guild = {
-      name: "Example Guild",
-      members: { fetch: vi.fn(async (input: any) => input.user === "discord-1" ? guildMember : targetMember) },
-      emojis: { cache: new Map() },
-    };
-    (interaction as any).commandName = "dusk";
-    (interaction as any).guild = guild;
-    (interaction.options as any).getSubcommand = vi.fn(() => "setup");
-    await Dusk.run({} as any, interaction as any, {} as any);
-    const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
-    collect(makePanelComponent(customIdForAction(interaction.editReply.mock.calls.at(-1)![0], "navigate"), guild, "string", ["eligibility"]));
-    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(2));
-    const eligibilityView = interaction.editReply.mock.calls.at(-1)![0];
-    collect(makePanelComponent(customIdForAction(eligibilityView, "navigate-eligibility-member"), guild));
-    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(3));
-    const memberView = interaction.editReply.mock.calls.at(-1)![0];
-    const memberSelectId = customIdForAction(memberView, "eligibility-member-check");
-    collect(makePanelComponent(memberSelectId, guild, "user", ["member-2"]));
-    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(4));
-    const resultText = JSON.stringify(interaction.editReply.mock.calls.at(-1)![0].components[0].toJSON());
-    expect(evaluate).toHaveBeenCalledWith({ guildId: "guild-1", discordUserId: "member-2" });
-    expect(resultText).toContain("A base-swap request that named you in the last 30 days has no recorded acknowledgment.");
-    expect(resultText).toContain("Separate actual-compliance evidence is not exposed");
-    expect(resultText).toContain("Unavailable from the current service");
-    expect(resultText).not.toContain("Review exception");
-    expect(resultText).not.toContain("Choose one policy rule");
-    expect(guild.members.fetch).toHaveBeenCalledWith({ user: "member-2", force: true });
-
-    const staleSelection = makePanelComponent(memberSelectId, guild, "user", ["member-3"]);
-    collect(staleSelection);
-    await vi.waitFor(() => expect(staleSelection.reply).toHaveBeenCalled());
-    expect(evaluate).toHaveBeenCalledTimes(1);
-  });
-
   it("keeps the price modal private, version-bound, and reviewable before saving", async () => {
     let config = duskGuildSettings.defaultDuskGuildEconomyConfig("guild-1");
     const update = vi.spyOn(duskGuildSettings, "updateDuskGuildEconomySettings").mockImplementation(async ({ patch }) => {
@@ -497,22 +436,6 @@ describe("/dusk setup and /duskit portal", () => {
     expect(interaction.deferReply).toHaveBeenCalledWith({ flags: 32832 });
   });
 
-  it("acknowledges Check Member before any permission, settings or evidence lookup", async () => {
-    const fetch = vi.fn().mockResolvedValue(adminMember);
-    const panel = await openSetupPanel(fetch);
-    await panel.press("navigate", "string", ["eligibility"]);
-    await panel.press("navigate-eligibility-member");
-    fetch.mockImplementation(() => new Promise(() => undefined));
-    panel.authority.mockImplementation(() => new Promise(() => undefined));
-    const select = makePanelComponent(customIdForAction(panel.view(), "eligibility-member-check"), panel.guild, "user", ["member-2"]);
-
-    void panel.collect(select);
-    await Promise.resolve();
-
-    expect(select.deferUpdate).toHaveBeenCalledOnce();
-    expect(select.reply).not.toHaveBeenCalled();
-  });
-
   it("saves only the explicitly selected account policy", async () => {
     const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
     await panel.press("navigate", "string", ["eligibility"]);
@@ -536,21 +459,6 @@ describe("/dusk setup and /duskit portal", () => {
     expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
       patch: { accountEligibility: { requireVerifiedAccounts: true } },
     }));
-  });
-
-  it("tells the member privately, with no detail, when an eligibility lookup fails", async () => {
-    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
-    vi.spyOn(marketEligibility.duskMarketEligibilityProvider, "evaluate").mockRejectedValue(new Error("secret database detail"));
-    await panel.press("navigate", "string", ["eligibility"]);
-    await panel.press("navigate-eligibility-member");
-
-    const select = await panel.press("eligibility-member-check", "user", ["discord-1"]);
-
-    await vi.waitFor(() => expect(select.followUp).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("Nothing was changed"),
-      ephemeral: true,
-    })));
-    expect(JSON.stringify(select.followUp.mock.calls)).not.toContain("secret database detail");
   });
 
   it("changes one eligibility requirement through the list, with explicit values and a review before saving", async () => {

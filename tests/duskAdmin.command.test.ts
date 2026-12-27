@@ -94,7 +94,15 @@ function expectEmbedWithinDiscordLimits(embed: any): void {
   expect(data.fields?.every((field: { value: string }) => field.value.length <= 1024)).toBe(true);
 }
 
+/** A component is acknowledged first; the same message is then edited through editReply. */
+function acknowledgeable() {
+  const update = vi.fn();
+  return { update, editReply: update, deferUpdate: vi.fn(async () => undefined), followUp: vi.fn().mockResolvedValue(undefined) };
+}
+
 function makeButtonComponent(interaction: any, customId: string) {
+  // After an acknowledgement the same message is edited through editReply.
+  const update = vi.fn();
   return {
     customId,
     user: { id: "admin-1" },
@@ -106,7 +114,11 @@ function makeButtonComponent(interaction: any, customId: string) {
     isStringSelectMenu: () => false,
     isButton: () => true,
     reply: vi.fn(),
-    update: vi.fn(),
+    update,
+    editReply: update,
+    deferUpdate: vi.fn(async function (this: { deferred: boolean }) {
+      this.deferred = true;
+    }),
     followUp: vi.fn().mockResolvedValue(undefined),
     replied: false,
     deferred: false,
@@ -301,7 +313,7 @@ describe("/dusk-admin audit", () => {
       isStringSelectMenu: () => false,
       isButton: () => true,
       reply: vi.fn(),
-      update: vi.fn(),
+      ...acknowledgeable(),
       replied: false,
       deferred: false,
     };
@@ -313,7 +325,7 @@ describe("/dusk-admin audit", () => {
       ...staleButton,
       memberPermissions: { has: vi.fn(() => true) },
       reply: vi.fn(),
-      update: vi.fn(),
+      ...acknowledgeable(),
     };
     await collect?.(validButton);
     expect(duskLedgerService.listAuditEntryPage).toHaveBeenCalledWith("guild-1", "member-1", null, 8);
@@ -336,7 +348,7 @@ describe("/dusk-admin audit", () => {
       isStringSelectMenu: () => true,
       isButton: () => false,
       reply: vi.fn(),
-      update: vi.fn(),
+      ...acknowledgeable(),
       replied: false,
       deferred: false,
     };
@@ -409,7 +421,7 @@ describe("/dusk-admin audit", () => {
       isStringSelectMenu: () => true,
       isButton: () => false,
       reply: vi.fn(),
-      update: vi.fn(),
+      ...acknowledgeable(),
       replied: false,
       deferred: false,
     };
@@ -468,12 +480,12 @@ describe("/dusk-admin audit", () => {
 
     await DuskAdmin.run({} as any, interaction, {} as any);
 
-    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
-      ephemeral: true,
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
       components: expect.any(Array),
       content: expect.stringContaining("Confirm technical Duskits adjustment"),
     }));
-    expect(interaction.reply.mock.calls[0][0].content).not.toContain("Post to Channel");
+    expect(interaction.editReply.mock.calls[0][0].content).not.toContain("Post to Channel");
     const collect = handlers.get("collect");
     const confirm = makeButtonComponent(interaction, "dusk-admin:mutation:audit-interaction-1:confirm");
     await collect?.(confirm);
@@ -481,9 +493,9 @@ describe("/dusk-admin audit", () => {
     expect(recordCorrection).toHaveBeenCalledWith(expect.objectContaining({
       discordUserId: "member-1",
       amount: -5,
-      sourceEventType: "incident",
-      sourceEventId: "case-123",
-      idempotencyKey: "case-123-adjust",
+      sourceEventType: "admin-adjust",
+      sourceEventId: "audit-interaction-1",
+      idempotencyKey: "admin-adjust:audit-interaction-1",
       actorDiscordUserId: "admin-1",
       reason: "duplicate technical charge",
     }));
@@ -583,7 +595,7 @@ describe("/dusk-admin audit", () => {
       ephemeral: true,
       content: expect.stringContaining("mutation completed"),
     }));
-    expect(confirm.followUp.mock.calls[0][0].content).toContain("idempotency=case-1-adjust");
+    expect(confirm.followUp.mock.calls[0][0].content).toContain("idempotency=admin-adjust:audit-interaction-1");
     expect(confirm.followUp.mock.calls[0][0].content).not.toContain("No wallet change was recorded");
   });
 
@@ -611,5 +623,20 @@ describe("/dusk-admin audit", () => {
     }));
     expect(confirm.update.mock.calls[0][0].content).toContain("idempotency=case-1-adjust");
     expect(confirm.update.mock.calls[0][0].content).not.toContain("No wallet change was recorded");
+  });
+
+  it("asks for only member, signed amount and reason", () => {
+    const adjust = DuskAdmin.options!.find((option) => option.name === "adjust") as any;
+    expect(adjust.options.map((option: any) => [option.name, option.required])).toEqual([["user", true], ["amount", true], ["reason", true]]);
+  });
+
+  it("acknowledges an adjustment before looking the member up", async () => {
+    enableDuskMutationRuntime();
+    const { interaction } = makeInteraction({ admin: true });
+    interaction.options.getSubcommand.mockReturnValue("adjust");
+    interaction.guild.members.fetch.mockImplementation(() => new Promise(() => undefined));
+    void DuskAdmin.run({} as any, interaction, {} as any);
+    await Promise.resolve();
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
   });
 });
