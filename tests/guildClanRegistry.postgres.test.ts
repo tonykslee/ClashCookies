@@ -300,6 +300,10 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
     await setGuildRewards(GUILD, { hitUpBonus: 3 });
     // Two attacks on the same base count its two levels once.
     expect((await load())[0]!.amount).toBe(16);
+    // A 2-star hit up earns no bonus.
+    await prisma.guildClanWarAttack.updateMany({ where: { clanTag: "#W" }, data: { stars: 2 } });
+    expect((await load())[0]?.amount).toBe(4);
+    await prisma.guildClanWarAttack.updateMany({ where: { clanTag: "#W" }, data: { stars: 3 } });
     expect((await load())[0]!.ratePolicy.version).not.toBe(before.ratePolicy.version);
     await setGuildRewards(GUILD, { hitUpBonus: 30 });
     expect((await load())[0]!.amount).toBe(30);

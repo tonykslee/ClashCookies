@@ -115,7 +115,7 @@ async function warAchievements(clans: ClanListing[], amounts: GuildRewardAmounts
       const ownTownHall = townHalls.get(`${war.clanTag}|${war.warStartTime.getTime()}|${playerTag}`);
       const levelsByBase = new Map(
         made
-          .filter((attack) => attack.stars >= 2 && ownTownHall && attack.defenderTownHall)
+          .filter((attack) => attack.stars === 3 && ownTownHall && attack.defenderTownHall)
           .map((attack) => [attack.defenderTag, Math.max(0, attack.defenderTownHall! - ownTownHall!)]),
       );
       const base =
