@@ -169,6 +169,28 @@ describe("Bases carryover over real persistence adapters", () => {
     expect(db.trackedMessage).toHaveLength(1);
   });
 
+  it("reconciles late archive and roster evidence into carry-forward and incoming-player state", async () => {
+    seedCurrentWar(0, roster.map((n) => ({ n })));
+    await confirm(0, "leader-1", roster);
+    seedCurrentWar(1, roster.map((n) => ({ n })));
+
+    // The current war identity and match type stay fixed while the prior canonical archive is absent.
+    expect(await decide(1)).toMatchObject({ status: "not_eligible" });
+
+    seedEndedWar(0, roster);
+    expect(await decide(1)).toMatchObject({ status: "carried_forward", originWarId: internalWarId(0) });
+
+    const lateJoiner = 50;
+    seedCurrentWar(1, [...roster, lateJoiner].map((n) => ({ n, name: `Name${n}` })));
+    const changed = await decide(1);
+    expect(changed).toMatchObject({ status: "delta_required", basis: "carried_baseline" });
+    if (changed.status === "delta_required") {
+      expect(changed.incoming).toEqual([
+        { playerTag: tag(lateJoiner), playerName: `Name${lateJoiner}`, position: roster.length + 1 },
+      ]);
+    }
+  });
+
   it("remains reliable across more than eight consecutive carried wars (restart-safe: derived from rows only)", async () => {
     seedCurrentWar(0, roster.map((n) => ({ n })));
     await confirm(0, "leader-1", roster);
