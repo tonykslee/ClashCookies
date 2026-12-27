@@ -5,6 +5,7 @@ import { prisma } from "../src/prisma";
 import { createPlayerLink, deletePlayerLink, revokePlayerLinkVerification } from "../src/services/PlayerLinkService";
 import { listVerifiedWeights } from "../src/services/WeightLabHistoryService";
 import { WEIGHT_CHECK_MODEL, villageUpgradePoints } from "../src/services/weightLabCheck";
+import { loadRefitPairs } from "../src/services/weightLabRefit";
 import { createWeightLabHandler } from "../src/services/web/WeightLabWebServer";
 import type { DiscordFetch } from "../src/services/web/DiscordWebSession";
 import { assertDisposableDatabaseUrl } from "./helpers/disposableDatabase";
@@ -281,5 +282,21 @@ describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
     // The disposable schema has no ownership triggers, so write the event they would have recorded.
     await prisma.playerLinkOwnershipEvent.create({ data: { playerTag: MAIN, kind: "REMOVED", ownerProven: false, recordedAt: new Date(Date.now() + 60_000) } });
     expect((await history(alice, MAIN)).body.check).toMatchObject({ status: "unverified", reason: "relinked" });
+  });
+
+  it("gives a refit anonymous pairs from held tags only, without excluded members or deleted history", async () => {
+    await deletePlayerLink({ playerTag: ALT, requestingDiscordUserId: ALICE });
+    await link(ALT, BOB);
+    await save(await signIn(ALICE), submission(MAIN));
+    await save(await signIn(BOB), submission(ALT));
+
+    const both = await loadRefitPairs();
+    expect(both).toHaveLength(2);
+    expect(Object.keys(both[0]!).sort()).toEqual(["account", "points", "townHall", "weight"]);
+    expect(await loadRefitPairs([BOB])).toHaveLength(1);
+    await deletePlayerLink({ playerTag: MAIN, requestingDiscordUserId: ALICE });
+    expect(await loadRefitPairs()).toHaveLength(1);
+    await prisma.weightLabAnalysis.deleteMany({ where: { discordUserId: BOB } });
+    expect(await loadRefitPairs()).toEqual([]);
   });
 });

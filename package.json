@@ -37,6 +37,7 @@
     "diagnose:membership-history-backfill": "node dist/scripts/auditMembershipHistoryBackfill.js",
     "diagnose:historical-sync-reconciliation": "node dist/scripts/auditHistoricalSyncReconciliation.js",
     "diagnose:dusk-historical-earnings": "node dist/scripts/duskHistoricalEarningsSimulation.js",
+    "refit:weight-check": "node dist/scripts/refitWeightCheck.js",
     "diagnose:dusk-affordability": "node dist/scripts/duskAffordabilityReport.js",
     "diagnose:compare-historical-war-timestamps": "ts-node scripts/compareHistoricalWarTimestamps.ts",
     "backfill:historical-sync-reconciliation": "node dist/scripts/backfillHistoricalSyncReconciliation.js",
