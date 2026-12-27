@@ -869,13 +869,18 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
             if automatic_migration_baseline:
                 # The disposable database is seeded to the candidate's exact
-                # history minus one known allowlisted additive migration. This
-                # keeps the real receiver-path rehearsal focused on ordinary
-                # automatic migration eligibility, without broadening SQL policy.
+                # incumbent history, excluding the feature migration that is
+                # not yet present in production and one known allowlisted
+                # additive migration. This keeps the real receiver-path
+                # rehearsal aligned with the database while exercising the
+                # candidate's complete forward migration set.
                 target_migration = "20261227080000_add_weight_lab_analysis"
+                feature_migration = "20261227205000_release_note_verified_activation_intake"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
+                self.assertTrue((migrations_root / feature_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
+                shutil.rmtree(migrations_root / feature_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
                 previous_schema = subprocess.run(["git", "show", "d7c282fac192ea246b99adec8776a26a7a00e2e2:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
@@ -1699,7 +1704,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertTrue(migration_plan["required"])
             self.assertEqual(
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
-                len(migrations.migration_inventory(legacy_root)) + 1,
+                len(migrations.migration_inventory(legacy_root)) + 2,
             )
             self.assertFalse((legacy_root / "prisma" / "migrations" / "20261227080000_add_weight_lab_analysis").exists())
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
