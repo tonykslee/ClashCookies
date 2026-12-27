@@ -301,9 +301,10 @@ describe("interactionCreate Dusk private response integration", () => {
 
     await handler(interaction);
 
-    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
-    expectNoPublicPostButton(interaction.reply.mock.calls[0][0]);
-    expect(interaction.reply.mock.calls[0][0].allowedMentions).toEqual({ parse: [] });
+    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({ components: expect.any(Array) }));
+    expectNoPublicPostButton(interaction.editReply.mock.calls[0][0]);
+    expect(interaction.editReply.mock.calls[0][0].allowedMentions).toEqual({ parse: [] });
     expect(duskLedgerService.recordCorrection).not.toHaveBeenCalled();
   }, 30000);
 });

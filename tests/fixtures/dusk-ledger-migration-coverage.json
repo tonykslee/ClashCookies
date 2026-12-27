@@ -222,6 +222,10 @@
     {
       "path": "prisma/migrations/20261227080000_add_weight_lab_analysis/migration.sql",
       "sha256": "6f0e1331e97a44ac335f3b403c0f34c538e1129bbd18d11ae9c7e5974b434baf"
+    },
+    {
+      "path": "prisma/migrations/20261227090000_add_dusk_eligibility_exceptions/migration.sql",
+      "sha256": "3013fd8038d54f2f02f424afa7c9697bc57ec62814103e51ee7e6e21363d1e59"
     }
   ]
 }

@@ -7,6 +7,12 @@ import {
   createDuskMarketEligibilityProvider,
   ELIGIBILITY_REASONS,
 } from "../src/services/DuskMarketEligibilityService";
+import {
+  activeDuskEligibilityExceptions,
+  listDuskEligibilityExceptionEvents,
+  setDuskEligibilityException,
+} from "../src/services/DuskEligibilityExceptionService";
+import { reviewDuskMemberEligibility } from "../src/services/DuskMarketEligibilityService";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
 import * as economySettings from "../src/services/DuskGuildEconomySettings";
 
@@ -48,6 +54,7 @@ const TABLES = [
   "FwaBaseSwapAcknowledgment",
   "DuskEntitlement",
   "DuskWalletReservation",
+  "DuskEligibilityExceptionEvent",
 ];
 
 const GUILD = "eligibility-guild-a";
@@ -620,6 +627,77 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
       await war();
       configure({ "fwa-tenure": { enabled: true, days: 120 } });
       expect(await evaluate()).toEqual(unavailable("120 days of continuous alliance membership cannot be confirmed yet."));
+    });
+  });
+
+  describe("member exceptions", () => {
+    const except = (ruleId: economySettings.DuskEligibilityRuleId, action: "GRANT" | "REMOVE" = "GRANT", requestId = `${ruleId}-${action}`) =>
+      setDuskEligibilityException({
+        guildId: GUILD,
+        discordUserId: MEMBER,
+        ruleId,
+        action,
+        reason: "leadership excused",
+        actorDiscordUserId: SELLER,
+        requestId,
+      });
+
+    /** Tenured, with a recorded violation in one completed war. */
+    async function violator() {
+      await established();
+      await membership();
+      const fought = await war();
+      await violate(fought.evaluation!.id);
+      await recordSyncs();
+    }
+
+    it("waives exactly the excepted rule and still reports actual compliance", async () => {
+      await violator();
+      expect(await except("fwa-compliance")).toBe("saved");
+
+      expect(await judge()).toEqual({ status: "eligible" });
+      const review = await reviewDuskMemberEligibility({ guildId: GUILD, discordUserId: MEMBER }, NOW);
+      expect(review.verdict).toEqual({ status: "eligible" });
+      expect(review.actual.map((blocker) => blocker.ruleIds)).toEqual([["fwa-compliance"]]);
+      expect(review.remaining).toEqual([]);
+      expect([...review.exceptions.keys()]).toEqual(["fwa-compliance"]);
+    });
+
+    it("never lets one rule's exception hide another rule's missing evidence", async () => {
+      await established();
+      await membership();
+      await war({ attacksMissed: 1, evaluation: "PENDING" });
+      await recordSyncs();
+      expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.missedAttack));
+
+      await except("fwa-attacks");
+
+      expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.compliancePending));
+    });
+
+    it("cannot except an account or enrollment safeguard", async () => {
+      await violator();
+      for (const ruleId of economySettings.DUSK_ELIGIBILITY_RULE_IDS) await except(ruleId);
+      await admin.playerLink.deleteMany({});
+      expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.ownershipNotEstablished));
+    });
+
+    it("stays within its guild, removes cleanly and keeps every change", async () => {
+      await violator();
+      await except("fwa-compliance");
+      expect((await activeDuskEligibilityExceptions(OTHER_GUILD, MEMBER)).size).toBe(0);
+      expect(await except("fwa-compliance", "GRANT", "again")).toBe("unchanged");
+      expect(await except("fwa-compliance", "REMOVE")).toBe("saved");
+      // A replay of the first request must not restore what was since removed.
+      expect(await except("fwa-compliance")).toBe("unchanged");
+
+      expect(await judge()).toMatchObject({ status: "ineligible" });
+      expect((await listDuskEligibilityExceptionEvents(GUILD, MEMBER)).map((event) => event.action)).toEqual(["REMOVE", "GRANT"]);
+    });
+
+    it("records nothing for a member who never enrolled", async () => {
+      expect(await except("fwa-tenure")).toBe("not_enrolled");
+      expect(await admin.duskEligibilityExceptionEvent.count()).toBe(0);
     });
   });
 
