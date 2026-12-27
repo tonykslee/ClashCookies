@@ -1,3 +1,4 @@
+import { overlayGuildClanWars } from "../GuildClanWarOverlay";
 import { platformGuildAccess } from "../PlatformGuildAccess";
 import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
@@ -244,9 +245,11 @@ export async function runUserActivityReminderSchedulerCycle(input: {
     }
   }
 
-  const snapshots = await todoSnapshotService.listSnapshotsByPlayerTags({
-    playerTags: uniqueTags,
-  });
+  const snapshots = await overlayGuildClanWars(
+    await todoSnapshotService.listSnapshotsByPlayerTags({ playerTags: uniqueTags }),
+    "allServers",
+    new Date(nowMs),
+  );
   const snapshotByTag = new Map(snapshots.map((row) => [row.playerTag, row]));
 
   const warClanTags = [...new Set(

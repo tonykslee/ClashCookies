@@ -1,3 +1,4 @@
+import { overlayGuildClanWars } from "./GuildClanWarOverlay";
 import { CoCService } from "./CoCService";
 import {
   buildPlayerSignalStateKey,
@@ -224,9 +225,13 @@ export async function buildTodoPagesForUser(input: {
     return cached.pages;
   }
 
-  const snapshotRows = await todoSnapshotService.listSnapshotsByPlayerTags({
+  const storedSnapshotRows = await todoSnapshotService.listSnapshotsByPlayerTags({
     playerTags: linkedTags,
   });
+  const overlayGuildId = resolveTodoRenderScopeGuildId(renderGuildScopeId);
+  const snapshotRows = overlayGuildId
+    ? await overlayGuildClanWars(storedSnapshotRows, { guildId: overlayGuildId })
+    : storedSnapshotRows;
   const snapshotByTag = new Map(snapshotRows.map((row) => [row.playerTag, row]));
   const currentMembershipClanTags = [
     ...new Set(
@@ -966,7 +971,9 @@ export async function buildTodoPagesForUser(input: {
         ? clampInt(trackedWarMember?.attacksUsed ?? 0, 0, 2)
         : null,
       warHeaderBadge: resolvedWarClanTag ? clanBadgeByTag.get(resolvedWarClanTag) ?? null : null,
-      warMatchIndicator: resolveWarMatchStatusIndicator(matchContext),
+      // A server clan war has no FWA match type, so it gets no match marker.
+      warMatchIndicator:
+        snapshot && "guildClanWar" in snapshot ? "" : resolveWarMatchStatusIndicator(matchContext),
       warClanStars: warWarningContext?.clanStars ?? null,
       warFwaWinStarWarning: shouldWarnForFwaWinStarThreshold({
         currentWar: warWarningContext,

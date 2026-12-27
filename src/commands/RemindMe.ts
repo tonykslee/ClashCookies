@@ -1,3 +1,4 @@
+import { linkHint } from "../helper/linkHint";
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -380,7 +381,7 @@ export const RemindMe: Command = {
         await safeReply(interaction, {
           ephemeral: true,
           content:
-            "No linked player tags found for your account. Use `/link create player-tag:<tag>` first.",
+            `No linked player tags found for your account. Use ${linkHint(interaction.guildId)} first.`,
         });
         return;
       }
