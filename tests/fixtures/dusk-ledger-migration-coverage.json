@@ -218,6 +218,10 @@
     {
       "path": "prisma/migrations/20261227060000_add_guild_hit_up_reward/migration.sql",
       "sha256": "5980ae60bc599f036243b3d407e0e508e951a11c99136d0392a3be2f510790e7"
+    },
+    {
+      "path": "prisma/migrations/20261227080000_add_weight_lab_analysis/migration.sql",
+      "sha256": "6f0e1331e97a44ac335f3b403c0f34c538e1129bbd18d11ae9c7e5974b434baf"
     }
   ]
 }

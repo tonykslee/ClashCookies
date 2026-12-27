@@ -21,6 +21,7 @@ HIGH_RISK_PROFILE = "high-risk-or-unknown"
 ORDINARY_INTEGRATION_PROFILE = "ordinary-smoke"
 FULL_INTEGRATION_PROFILE = "full"
 PROMOTION_PROFILE = "promotion-pr"
+STATIC_WEBSITE_PROFILE = "static-website-pr"
 
 _SHA = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 _DOC = re.compile(r"^(?:docs/(?:.*/)?[^/]+\.(?:md|mdx)|README\.md|CHANGELOG\.md|CONTRIBUTING\.md)$")
@@ -50,6 +51,101 @@ _HIGH_RISK_TOKENS = (
     "prisma", "provenance", "runtime", "schema", "shutdown", "startup",
 )
 _HIGH_RISK_TEST_TOKENS = ("docker", "e2e", "integration")
+
+# Exact static website inputs that have dedicated validation below. Caddy
+# fragments, the research intake service, and new paths stay outside this
+# allowlist so route, API, Docker, and unknown changes retain full CI.
+_LEGAL_WEBSITE_FILES = {
+    "ops/legal-pages/README.md", "ops/legal-pages/account.css", "ops/legal-pages/changelog.html", "ops/legal-pages/dusk.css",
+    "ops/legal-pages/dusk.svg", "ops/legal-pages/favicon.svg", "ops/legal-pages/home.css",
+    "ops/legal-pages/home.js", "ops/legal-pages/index.html", "ops/legal-pages/preview.py",
+    "ops/legal-pages/privacy.html",
+    "ops/legal-pages/terms.html", "ops/legal-pages/test_preview.py",
+    "ops/legal-pages/fonts/LICENSE-anybody-OFL.txt", "ops/legal-pages/fonts/LICENSE-instrument-OFL.txt",
+    "ops/legal-pages/fonts/anybody.woff2", "ops/legal-pages/fonts/instrument.woff2",
+}
+_WEIGHTS_WEBSITE_FILES = {
+    "ops/weights/README.md", "ops/weights/active-build-art.mjs", "ops/weights/active-build-art.test.mjs",
+    "ops/weights/active-build-format.mjs", "ops/weights/active-build-format.test.mjs", "ops/weights/app.mjs",
+    "ops/weights/asset-map.mjs", "ops/weights/dusk.css", "ops/weights/favicon.svg",
+    "ops/weights/import-core.mjs", "ops/weights/import.mjs", "ops/weights/import.test.mjs",
+    "ops/weights/index.html", "ops/weights/inventory-weight-data.mjs", "ops/weights/lab.css",
+    "ops/weights/level-art.mjs", "ops/weights/level-art.test.mjs", "ops/weights/measurement.mjs",
+    "ops/weights/measurement.test.mjs", "ops/weights/model.mjs", "ops/weights/model.test.mjs",
+    "ops/weights/preview.py", "ops/weights/recommend.mjs", "ops/weights/recommend.test.mjs",
+    "ops/weights/styles.css", "ops/weights/test_preview.py", "ops/weights/weight-data.mjs",
+    "ops/weights/weight-data.test.mjs",
+    "ops/weights/local-assets/manifest.mjs", "ops/weights/local-assets/manifest.test.mjs",
+    "ops/weights/local-assets/private-art.mjs", "ops/weights/local-assets/private-art.test.mjs",
+    "ops/weights/local-assets/public-art.mjs", "ops/weights/local-assets/public-art.test.mjs",
+    "ops/weights/local-assets/public-package.mjs", "ops/weights/local-assets/public-package.test.mjs",
+    "ops/weights/local-assets/representative-manifest.mjs",
+    "ops/weights/local-assets/representative-manifest.test.mjs",
+    "ops/weights/fonts/LICENSE-anybody-OFL.txt", "ops/weights/fonts/LICENSE-instrument-OFL.txt",
+    "ops/weights/fonts/anybody.woff2", "ops/weights/fonts/instrument.woff2",
+    "ops/weights/assets/fankit/manifest.json",
+    *(f"ops/weights/assets/fankit/{name}" for name in (
+        "firecrackerTower-1.webp", "firecrackerTower-2.webp", "scattershot-1.webp", "scattershot-2.webp",
+        "scattershot-3.webp", "scattershot-4.webp", "scattershot-5.webp", "scattershot-6.webp",
+        "scattershot-7.webp", "spikyTower-1.webp", "spikyTower-2.webp", "xBow-13.webp", "xBow-14.webp",
+    )),
+    *(f"ops/weights/previews/{name}.png" for name in (
+        "desktop-fastest", "desktop", "mobile", "storage-th10-desktop", "storage-th10-mobile",
+    )),
+}
+
+
+def _static_website(path: str) -> str | None:
+    """Return a dedicated static-site test scope for an exact safe path."""
+    if path in _LEGAL_WEBSITE_FILES:
+        return "legal-pages"
+    if path in _WEIGHTS_WEBSITE_FILES:
+        return "weights"
+    return None
+
+
+def _static_site_profile(entries: list[tuple[str, list[str]]]) -> str:
+    """Return a stable site list only when every input is a safe add/modify."""
+    if not entries or any(status not in {"A", "M"} for status, _paths in entries):
+        return ""
+    sites = set()
+    for _status, paths in entries:
+        for path in paths:
+            site = _static_website(path)
+            if site:
+                sites.add(site)
+            elif _DOC.fullmatch(path):
+                continue
+            else:
+                return ""
+    return ",".join(site for site in ("legal-pages", "weights") if site in sites)
+
+
+def _static_site_tests(entries: list[tuple[str, list[str]]]) -> str:
+    """Select site checks for positive website changes in a mixed full run."""
+    if any(status not in {"A", "M"} for status, _paths in entries):
+        return ""
+    sites = {
+        site
+        for _status, paths in entries
+        for path in paths
+        if (site := _static_website(path)) is not None
+    }
+    return ",".join(site for site in ("legal-pages", "weights") if site in sites)
+
+
+def _pr_test_merge(root: Path, base: str, head: str, pr_head_sha: str | None) -> bool:
+    """Prove that the checkout is GitHub's exact base/head test merge."""
+    if not _SHA.fullmatch(base) or pr_head_sha is not None and not _SHA.fullmatch(pr_head_sha):
+        return False
+    try:
+        fields = _git(root, "rev-list", "--parents", "-n", "1", head).split()
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return (
+        len(fields) == 3 and fields[0] == head and fields[1] == base
+        and (pr_head_sha is None or fields[2] == pr_head_sha)
+    )
 
 
 def _run(command: list[str], *, cwd: Path | None = None) -> str:
@@ -143,6 +239,7 @@ def classify_changes(
         "runFull": True,
         "changedFiles": [],
         "reasons": [],
+        "staticSiteProfile": "",
     }
     try:
         if not _SHA.fullmatch(head):
@@ -167,26 +264,35 @@ def classify_changes(
             return result
 
         validation_base_proven = False
-        # PRs targeting dev and dev pushes use the same cumulative main input
-        # range. This keeps the profile and evidence fingerprint equivalent.
+        pr_relative = event == "pull_request" and pr_base_ref == "dev"
+        pr_entries: list[tuple[str, list[str]]] | None = None
+        # PR execution uses only its exact base-to-tested-merge diff. The
+        # cumulative main range remains a separate input for reuse evidence.
+        if pr_relative:
+            if not _pr_test_merge(root, base or "", head, pr_head_sha):
+                raise ValueError("pull request checkout is not the exact base/head test merge")
+            pr_entries = _changed_entries(root, base or "", head)
+            if not pr_entries:
+                raise ValueError("empty pull request range is ambiguous")
+
         if dev_push:
             base = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
             result["baseSha"] = base
             validation_base_proven = True
-        elif event == "pull_request" and pr_base_ref == "dev":
+        elif pr_relative:
             try:
                 cumulative_base = _git(root, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
                 if _SHA.fullmatch(cumulative_base):
-                    base = cumulative_base
-                    result["baseSha"] = base
+                    result["validationBaseSha"] = cumulative_base
                     validation_base_proven = True
             except (OSError, subprocess.CalledProcessError):
                 # Without cumulative main context the existing PR profile stays
                 # intact, but no reuse fingerprint is emitted.
                 pass
-        if not base or not _SHA.fullmatch(base) or base == "0" * 40:
+        if not pr_relative and (not base or not _SHA.fullmatch(base) or base == "0" * 40):
             raise ValueError("base SHA is missing or is an initial push")
-        entries = _changed_entries(root, base, head)
+
+        entries = pr_entries if pr_entries is not None else _changed_entries(root, base or "", head)
         if not entries:
             raise ValueError("empty change range is ambiguous")
         result["changedFiles"] = [path for _status, paths in entries for path in paths]
@@ -194,11 +300,50 @@ def classify_changes(
         result["classification"] = classification
         result["reasons"] = [reason]
 
-        if event == "pull_request" and pr_base_ref == "dev" and _SHA.fullmatch(base):
-            if classification == "docs-only":
-                result.update(profile=DOCS_ONLY_PROFILE, integrationProfile=DOCS_ONLY_PROFILE, runFull=False)
+        static_sites = _static_site_profile(entries) if pr_relative else ""
+        static_tests = _static_site_tests(entries)
+        if static_tests:
+            result["staticSiteProfile"] = static_tests
+
+        validation_entries: list[tuple[str, list[str]]] | None = None
+        validation_profile = FULL_INTEGRATION_PROFILE
+        if dev_push:
+            validation_entries = entries
+        elif pr_relative and validation_base_proven:
+            validation_entries = _changed_entries(root, result["validationBaseSha"], head)
+        if validation_entries:
+            cumulative_class, _cumulative_reason = _path_classification(validation_entries)
+            if cumulative_class in {"docs-only", "ordinary"}:
+                validation_profile = ORDINARY_INTEGRATION_PROFILE
+
+        if pr_relative:
+            result["integrationProfile"] = validation_profile
+            if static_sites:
+                result.update(
+                    classification="static-website",
+                    profile=STATIC_WEBSITE_PROFILE,
+                    prIntegrationProfile=STATIC_WEBSITE_PROFILE,
+                    runFull=False,
+                    reasons=["exact PR-relative changes are limited to recognized static website inputs"],
+                )
+            elif classification == "docs-only":
+                result.update(
+                    profile=DOCS_ONLY_PROFILE,
+                    prIntegrationProfile=DOCS_ONLY_PROFILE,
+                    runFull=False,
+                )
             elif classification == "ordinary":
-                result.update(profile=ORDINARY_PROFILE, integrationProfile=ORDINARY_INTEGRATION_PROFILE)
+                result.update(
+                    profile=ORDINARY_PROFILE,
+                    prIntegrationProfile=ORDINARY_INTEGRATION_PROFILE,
+                )
+            else:
+                result["prIntegrationProfile"] = FULL_INTEGRATION_PROFILE
+            if validation_base_proven and validation_entries:
+                validation_tree = result["treeSha"]
+                result["evidenceSha"] = _validation_evidence_sha(
+                    result["validationBaseSha"], validation_tree, validation_entries, validation_profile
+                )
         elif dev_push and classification in {"docs-only", "ordinary"}:
             result.update(profile=ORDINARY_PROFILE, integrationProfile=ORDINARY_INTEGRATION_PROFILE)
             result["reasons"] = [f"cumulative dev-against-main change: {reason}"]
@@ -206,18 +351,18 @@ def classify_changes(
             result["reasons"].append("only dev pull requests and dev promotions may reduce validation")
         else:
             result["reasons"].append("this push retains the complete validation profile")
-        if event == "pull_request" and pr_base_ref == "dev" and validation_base_proven:
-            # The range already uses main as its base. Docs-only PRs keep their
-            # established lightweight check, but cannot prove dev push coverage.
+
+        if dev_push and classification in {"docs-only", "ordinary", "high-risk"}:
             result["validationBaseSha"] = base
             result["evidenceSha"] = _validation_evidence_sha(
                 base, result["treeSha"], entries, result["integrationProfile"]
             )
-        elif dev_push and classification in {"docs-only", "ordinary", "high-risk"}:
-            result["validationBaseSha"] = base
-            result["evidenceSha"] = _validation_evidence_sha(
-                base, result["treeSha"], entries, result["integrationProfile"]
-            )
+
+        # A PR's test selection follows its own relative changes; the existing
+        # integrationProfile stays cumulative and is used only by the evidence
+        # marker, so affected/static results can never be admitted as full.
+        if pr_relative:
+            result["runFull"] = result["classification"] not in {"docs-only", "static-website"}
         return result
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         result["reasons"] = [f"classification unavailable; full validation required: {error}"]
