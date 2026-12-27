@@ -1,6 +1,13 @@
 import { ChatInputCommandInteraction, Client, PermissionFlagsBits } from "discord.js";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { truncateDiscordContent } from "../helper/discordContent";
+import { formatGuildClanHealth, getGuildClanHealth } from "../services/GuildClanHealthService";
+import {
+  formatGuildClanAttackLines,
+  getGuildClanCwlReport,
+  getGuildClanRaidReport,
+} from "../services/GuildClanReportService";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { CoCService } from "../services/CoCService";
 import { GUILD_CLAN_COMMAND_DEFINITION } from "../services/guildClanCommandDefinition";
@@ -61,6 +68,39 @@ export const GuildClanCommand: Command = {
 
     const clanTag = normalizeClashTagWithHash(interaction.options.getString("tag", true));
     if (!clanTag) return reply(INVALID_TAG);
+    if (subcommand === "health" || subcommand === "cwl" || subcommand === "raids") {
+      // Evidence is shared per clan, so only a clan on this server's list may be asked about.
+      const clan = (await guildClans.list(guildId)).find((entry) => entry.clanTag === clanTag);
+      if (!clan) return reply(`\`${clanTag}\` is not on this server's list.`);
+      const title = `**${clan.name ?? "Unnamed clan"}** \`${clanTag}\``;
+      if (subcommand === "cwl") {
+        const report = await getGuildClanCwlReport(clanTag);
+        if (!report) return reply("No finished CWL round is recorded for this clan this season.");
+        return reply(truncateDiscordContent(
+          [title, `CWL ${report.season} · ${report.rounds} finished rounds`, ...formatGuildClanAttackLines(report.members, "stars")].join("\n"),
+        ));
+      }
+      if (subcommand === "raids") {
+        const report = await getGuildClanRaidReport(guildId, clanTag);
+        if (!report) return reply("No raid weekend is recorded for this clan yet.");
+        const week = `Raid weekend of ${report.weekendStart.toISOString().slice(0, 10)}${report.final ? "" : " (not final)"}`;
+        return reply(truncateDiscordContent([title, week, ...formatGuildClanAttackLines(report.members, "gold")].join("\n")));
+      }
+      const health = await getGuildClanHealth(clanTag, interaction.options.getInteger("weeks") ?? undefined);
+      if (!health) return reply("Nothing has been recorded for this clan yet. Check back after the next update.");
+      let names = new Map<string, string>();
+      try {
+        const members = (await cocService.getClan(clanTag))?.memberList ?? [];
+        names = new Map(members.flatMap((member: { tag?: string; name?: string }) => (member.tag && member.name ? [[member.tag, member.name]] : [])));
+      } catch (error) {
+        console.warn(`[guild-clan] health names unavailable guild=${guildId} tag=${clanTag}: ${formatError(error)}`);
+      }
+      return reply(
+        truncateDiscordContent(
+          [title, ...formatGuildClanHealth(health, names)].join("\n"),
+        ),
+      );
+    }
     if (subcommand === "remove") {
       const result = await guildClans.remove({ guildId, clanTag });
       return reply(result === "removed" ? `Removed \`${clanTag}\`.` : `\`${clanTag}\` is not on this server's list.`);
