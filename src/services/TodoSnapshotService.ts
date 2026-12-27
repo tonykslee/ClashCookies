@@ -401,7 +401,21 @@ function normalizeRosterInt(input: unknown): number | null {
 }
 
 /** Purpose: keep all Todo snapshot reads/writes in one service boundary. */
+/**
+ * Most accounts outside tracked clans refreshed by one background cycle. That group grows with every server whose
+ * members use `/todo`, so beyond this the cycles take turns.
+ */
+export const TODO_NON_TRACKED_REFRESH_LIMIT = 500;
+
+/** Purpose: take the next `limit` items after `offset`, wrapping around, so nothing is skipped for good. */
+export function takeRotating<T>(items: T[], offset: number, limit: number): T[] {
+  if (items.length <= limit) return items;
+  const start = offset % items.length;
+  return [...items, ...items].slice(start, start + limit);
+}
+
 export class TodoSnapshotService {
+  private nonTrackedCursor = 0;
   private readonly refreshByBatchKey = new Map<
     string,
     Promise<TodoSnapshotRefreshResult>
@@ -786,8 +800,14 @@ export class TodoSnapshotService {
       }
     }
 
-    const selectedPlayerTags =
-      input.cadence === "tracked" ? trackedPlayerTags : nonTrackedPlayerTags;
+    let selectedPlayerTags = trackedPlayerTags;
+    if (input.cadence !== "tracked") {
+      selectedPlayerTags = takeRotating(nonTrackedPlayerTags, this.nonTrackedCursor, TODO_NON_TRACKED_REFRESH_LIMIT);
+      // Lost on restart, which only repeats a turn.
+      if (selectedPlayerTags.length < nonTrackedPlayerTags.length) {
+        this.nonTrackedCursor = (this.nonTrackedCursor + selectedPlayerTags.length) % nonTrackedPlayerTags.length;
+      }
+    }
     const producerSource =
       input.cadence === "tracked"
         ? "war_event_poll_cycle"
