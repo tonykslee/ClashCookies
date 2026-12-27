@@ -64,8 +64,14 @@ import {
 import { duskMarketEligibilityProvider } from "../services/DuskMarketEligibilityService";
 import {
   DuskGuildEconomyStaleRevisionError,
+  duskEligibilityRuleSetting,
+  DUSK_ELIGIBILITY_MAX_DAYS,
+  DUSK_ELIGIBILITY_RULE_IDS,
   getDuskGuildEconomyAuthority,
+  isDuskEligibilityRuleId,
   updateDuskGuildEconomySettings,
+  type DuskEligibilityRuleId,
+  type DuskGuildEconomyConfig,
 } from "../services/DuskGuildEconomySettings";
 import { enrollDuskMember, findDuskEnrollment } from "../services/DuskGuildEnrollmentService";
 
@@ -519,6 +525,31 @@ function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
   ].includes(value);
 }
 
+const ELIGIBILITY_RULE_TEXT: Record<DuskEligibilityRuleId, { label: string; description: string; audience: string }> = {
+  "fwa-tenure": { label: "FWA: membership tenure", description: "Continuous alliance membership. Default: two calendar months.", audience: "FWA members" },
+  "fwa-compliance": { label: "FWA: war plan compliance", description: "No recorded war plan violation. Default: 30 days.", audience: "FWA members" },
+  "fwa-attacks": { label: "FWA: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "FWA members" },
+  "fwa-base-ack": { label: "FWA: base requests answered", description: "Base-swap and base-error requests reacted to. Default: 30 days.", audience: "FWA members" },
+  "other-tenure": { label: "Other clans: membership tenure", description: "Continuous membership. Default: two calendar months.", audience: "Non-FWA clan members" },
+  "other-attacks": { label: "Other clans: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "Non-FWA clan members" },
+};
+
+function eligibilityRuleViews(config: DuskGuildEconomyConfig): NonNullable<DuskSetupPanelV2Input["eligibilityRules"]> {
+  return DUSK_ELIGIBILITY_RULE_IDS.map((id) => {
+    const setting = duskEligibilityRuleSetting(config, id);
+    const { label, description, audience } = ELIGIBILITY_RULE_TEXT[id];
+    return {
+      id,
+      label,
+      description,
+      status: setting.enabled ? "required" : "disabled",
+      applicability: { status: "known", label: audience },
+      durationDays: { status: "known", days: setting.days },
+      revision: String(config.revision),
+    };
+  });
+}
+
 const liveSetupPanels = new Set<string>();
 
 /** Purpose: a setup control with no live collector would otherwise go unanswered (timeout or restart). */
@@ -569,6 +600,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
   let panelStateRevision = 0;
   let pendingPrice: number | null = null;
   let pendingChoice: DuskSetupPanelV2Input["pendingChoice"] = null;
+  let ruleDraft: DuskSetupPanelV2Input["pendingEligibilityRuleEdit"] = null;
   let pendingTransferConfirmation: { revision: number; expiresAt: number; clanTags: string[] } | null = null;
   let memberReview: DuskSetupPanelV2Input["memberReview"] = null;
   let active = true;
@@ -576,14 +608,19 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
   const panelExpiresAt = Date.now() + HISTORY_TIMEOUT_MS;
   const displayedBindings = new Map<string, DuskSetupPanelBinding>();
 
+  /** Rule controls are bound to the rule being edited and the settings revision it was read at. */
+  const ruleBinding = (action: string) => {
+    const bound = /^(navigate-)?eligibility-rule-(confirm|status|duration|edit|review)$/.test(action);
+    return { ruleId: bound ? ruleDraft?.ruleId ?? null : null, policyRevision: bound && ruleDraft ? String(state.revision) : null };
+  };
+
   const makeBinding = (action: string): DuskSetupPanelBinding => ({
     configRevision: state.revision,
     panelStateRevision,
     action,
     memberId: action === "eligibility-member-check" ? null : memberReview?.discordUserId ?? null,
-    ruleId: null,
+    ...ruleBinding(action),
     evidenceRevision: action === "eligibility-member-check" ? null : memberReview?.evidenceRevision ?? null,
-    policyRevision: null,
   });
 
   const render = async () => {
@@ -603,12 +640,12 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
       transferHold: await readTransferHold(),
       marketRoleStatus: roleProblem ?? "ready",
       transferConfirmationPending: Boolean(pendingTransferConfirmation && pendingTransferConfirmation.revision === state.revision && pendingTransferConfirmation.expiresAt > Date.now()),
-      eligibilityRules: null,
+      eligibilityRules: page.startsWith("eligibility-rule") ? eligibilityRuleViews(state.config) : null,
       eligibilityRulesPage: 0,
       eligibilityRulesHasPreviousPage: false,
       eligibilityRulesHasNextPage: false,
-      selectedEligibilityRuleId: null,
-      pendingEligibilityRuleEdit: null,
+      selectedEligibilityRuleId: ruleDraft?.ruleId ?? null,
+      pendingEligibilityRuleEdit: ruleDraft,
       selectedMemberRuleId: null,
       selectedMemberExceptionRuleId: null,
       memberReview,
@@ -636,6 +673,48 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
     pendingTransferConfirmation = null;
     pendingPrice = null;
     pendingChoice = null;
+    ruleDraft = null;
+  };
+
+  /** A number form must be the first response; its submission is re-checked before it is used. */
+  const askNumber = async (component: any, form: { name: string; title: string; label: string; value: string; required: boolean }) => {
+    panelStateRevision += 1;
+    const modalRevision = state.revision;
+    const modalPanelStateRevision = panelStateRevision;
+    const customId = `${prefix}:${form.name}:state:${modalPanelStateRevision}:rev:${modalRevision}`;
+    const input = new TextInputBuilder()
+      .setCustomId(form.name)
+      .setLabel(form.label)
+      .setStyle(TextInputStyle.Short)
+      .setRequired(form.required)
+      .setMaxLength(7);
+    if (form.value) input.setValue(form.value);
+    await component.showModal(new ModalBuilder().setCustomId(customId).setTitle(form.title)
+      .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(input)));
+    await render();
+    const waitMs = Math.max(0, Math.min(120_000, panelExpiresAt - Date.now()));
+    handlingInteraction = false;
+    const submitted = await component.awaitModalSubmit({
+      time: waitMs,
+      filter: (modalInteraction: any) => modalInteraction.customId === customId && modalInteraction.user.id === interaction.user.id,
+    }).catch(() => null);
+    if (!submitted) return null;
+    await submitted.deferReply({ ephemeral: true });
+    const answer = (content: string) => submitted.editReply({ content });
+    if (!active || Date.now() >= panelExpiresAt || panelStateRevision !== modalPanelStateRevision || state.revision !== modalRevision) {
+      await answer(`Settings changed while this ${form.name} form was open or the panel expired. Reopen the page and try again.`);
+      return null;
+    }
+    if (submitted.guildId !== guildId || !(await freshlyVerifiedAdministrator(submitted))) {
+      await answer("Administrator permission could not be verified. No setting was changed.");
+      return null;
+    }
+    const latest = await getDuskGuildEconomyAuthority(guildId);
+    if (latest.source !== "database" || latest.config.revision !== modalRevision) {
+      await answer(`Settings changed while this ${form.name} form was open. Reopen the page and try again.`);
+      return null;
+    }
+    return { value: String(submitted.fields.getTextInputValue(form.name)).trim(), answer };
   };
 
   await render();
@@ -678,56 +757,46 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
         }
 
         // A modal must be the first response, so it is shown from panel state alone.
-        // Its submission re-checks the administrator and settings revision before anything is used.
         if (action === "market-price-enter" && component.isButton()) {
-          panelStateRevision += 1;
-          const modalRevision = state.revision;
-          const modalPanelStateRevision = panelStateRevision;
-          const modal = new ModalBuilder()
-            .setCustomId(`${prefix}:price:state:${modalPanelStateRevision}:rev:${modalRevision}`)
-            .setTitle("Set personal +1 price");
-          const price = new TextInputBuilder()
-            .setCustomId("price")
-            .setLabel("Price in Duskits (whole, max 1000000)")
-            .setStyle(TextInputStyle.Short)
-            .setValue(String(pendingPrice ?? state.config.market.personalPlusOne.priceDuskits))
-            .setRequired(true)
-            .setMaxLength(7);
-          modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(price));
-          await component.showModal(modal);
-          await render();
-          const waitMs = Math.max(0, Math.min(120_000, panelExpiresAt - Date.now()));
-          handlingInteraction = false;
-          const submitted = await component.awaitModalSubmit({
-            time: waitMs,
-            filter: (modalInteraction) => modalInteraction.customId === `${prefix}:price:state:${modalPanelStateRevision}:rev:${modalRevision}` && modalInteraction.user.id === interaction.user.id,
-          }).catch(() => null);
-          if (!submitted) return;
-          await submitted.deferReply({ ephemeral: true });
-          const answer = (content: string) => submitted.editReply({ content });
-          if (!active || Date.now() >= panelExpiresAt || panelStateRevision !== modalPanelStateRevision || state.revision !== modalRevision) {
-            await answer("Settings changed while this price form was open or the panel expired. Reopen Market and try again.");
-            return;
-          }
-          if (submitted.guildId !== guildId || !(await freshlyVerifiedAdministrator(submitted))) {
-            await answer("Administrator permission could not be verified. No setting was changed.");
-            return;
-          }
-          const latest = await getDuskGuildEconomyAuthority(guildId);
-          if (latest.source !== "database" || latest.config.revision !== modalRevision) {
-            await answer("Settings changed while this price form was open. Reopen Market and try again.");
-            return;
-          }
-          const parsedPrice = Number(submitted.fields.getTextInputValue("price").trim());
+          const reply = await askNumber(component, {
+            name: "price",
+            title: "Set personal +1 price",
+            label: "Price in Duskits (whole, max 1000000)",
+            value: String(pendingPrice ?? state.config.market.personalPlusOne.priceDuskits),
+            required: true,
+          });
+          if (!reply) return;
+          const parsedPrice = Number(reply.value);
           if (!Number.isSafeInteger(parsedPrice) || parsedPrice < 1 || parsedPrice > 1_000_000) {
-            await answer("Enter a whole number from 1 to 1000000. No setting was changed.");
+            await reply.answer("Enter a whole number from 1 to 1000000. No setting was changed.");
             return;
           }
           pendingPrice = parsedPrice;
           page = "market-price-review";
           panelStateRevision += 1;
           await render();
-          await answer("Review the proposed price in the setup panel. It has not been saved yet.");
+          await reply.answer("Review the proposed price in the setup panel. It has not been saved yet.");
+          return;
+        }
+        if (action === "eligibility-rule-duration" && component.isButton() && ruleDraft) {
+          const draft = ruleDraft;
+          const reply = await askNumber(component, {
+            name: "days",
+            title: "Set lookback days",
+            label: `Days (1-${DUSK_ELIGIBILITY_MAX_DAYS}, blank for default)`,
+            value: draft.durationDays === null ? "" : String(draft.durationDays),
+            required: false,
+          });
+          if (!reply) return;
+          const days = reply.value === "" ? null : Number(reply.value);
+          if (days !== null && (!Number.isSafeInteger(days) || days < 1 || days > DUSK_ELIGIBILITY_MAX_DAYS)) {
+            await reply.answer(`Enter a whole number from 1 to ${DUSK_ELIGIBILITY_MAX_DAYS}, or leave it blank. No setting was changed.`);
+            return;
+          }
+          ruleDraft = { ...draft, durationDays: days };
+          panelStateRevision += 1;
+          await render();
+          await reply.answer("Review the change in the setup panel. It has not been saved yet.");
           return;
         }
 
@@ -776,9 +845,8 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             panelStateRevision,
             action,
             memberId: currentMemberId,
-            ruleId: null,
+            ...ruleBinding(action),
             evidenceRevision: action === "eligibility-member-check" ? null : memberReview?.evidenceRevision ?? null,
-            policyRevision: null,
           },
           ...(control.memberId || action === "eligibility-member-check" ? { selectedTargetMemberId, selectedMemberGuildId } : {}),
         });
@@ -823,6 +891,21 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             };
           }
           page = "eligibility-member";
+        } else if (action === "eligibility-rule-select" && component.isStringSelectMenu()) {
+          const ruleId = component.values[0] ?? "";
+          if (isDuskEligibilityRuleId(ruleId)) {
+            const setting = duskEligibilityRuleSetting(state.config, ruleId);
+            ruleDraft = { ruleId, status: setting.enabled ? "required" : "disabled", durationDays: setting.days };
+            page = "eligibility-rule-edit";
+          }
+        } else if (action === "eligibility-rule-status" && component.isStringSelectMenu() && ruleDraft) {
+          const status = component.values[0];
+          if (status === "required" || status === "disabled") ruleDraft = { ...ruleDraft, status };
+        } else if (action === "eligibility-rule-confirm" && ruleDraft && isDuskEligibilityRuleId(ruleDraft.ruleId) && ruleDraft.status) {
+          const enabled = ruleDraft.status === "required";
+          await save(component.user.id, { market: { eligibility: { [ruleDraft.ruleId]: { enabled, days: ruleDraft.durationDays } } } },
+            `Guild administrator ${enabled ? "required" : "disabled"} eligibility rule ${ruleDraft.ruleId}`);
+          page = "eligibility-rules";
         } else if (action.endsWith("-choice") && component.isStringSelectMenu()) {
           const setting = action.slice(0, -"-choice".length);
           const value = component.values[0];
