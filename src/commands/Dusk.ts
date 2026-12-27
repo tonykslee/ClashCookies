@@ -85,41 +85,50 @@ function formatAmount(amount: number): string {
   return amount > 0 ? `+${amount}` : String(amount);
 }
 
-/** Purpose: explain a closed setup survey with aggregate reasons and no player identities. */
+const SURVEY_REASON_GROUPS: Array<{ title: string; reasons: Record<string, string> }> = [
+  { title: "Clan readiness", reasons: { clan_not_ready: "clan not confirmed/full/weighted", unknown_weight: "account weight unknown", not_in_scope_clan: "not in a selected clan" } },
+  { title: "Account role", reasons: { leadership_account: "leadership or rep account", filler: "registered filler" } },
+  { title: "Movement", reasons: { home_transfer_pending: "Home transfer pending", recently_moved: "not resident for two boundaries", residence_unproven: "two recent residence boundaries unavailable" } },
+  { title: "Account link", reasons: { account_link_unavailable: "account link unavailable", ownership_unverified: "token ownership unverified" } },
+  { title: "Holds and limits", reasons: { swap_in_progress: "swap already in progress", recently_rewarded: "30-day reward cooldown", clan_paused: "clan paused", account_locked: "account locked" } },
+];
+const SURVEY_PAIR_REASONS: Record<string, string> = {
+  clan_not_ready: "clan not confirmed/full/weighted",
+  composition_unscorable: "composition could not be scored",
+  composition_regressed: "score or similar-roster count would fall",
+  no_similar_roster_gain: "no similar-roster count would rise",
+};
+
+/** Purpose: a readable setup survey with aggregate counts and no player identities. Stays within one message. */
 function transferSurveyDiagnosticsText(survey: Awaited<ReturnType<typeof transferHubService.surveyQualifyingPairs>>): string {
-  const reasonLabels: Record<string, string> = {
-    ownership_unverified: "token ownership unverified",
-    account_link_unavailable: "account link unavailable",
-    not_in_scope_clan: "not in a selected clan",
-    leadership_account: "leadership or rep account",
-    filler: "registered filler",
-    home_transfer_pending: "Home transfer pending",
-    recently_moved: "not resident for two boundaries",
-    residence_unproven: "two recent unambiguous residence boundaries unavailable",
-    unknown_weight: "account weight unknown",
-    clan_not_ready: "clan not confirmed/full/weighted",
-    swap_in_progress: "swap already in progress",
-    recently_rewarded: "30-day reward cooldown",
-    clan_paused: "clan paused",
-    account_locked: "account locked",
-    composition_unscorable: "composition could not be scored",
-    composition_regressed: "score or similar-roster count would fall",
-    no_similar_roster_gain: "no similar-roster count would rise",
-  };
-  const reasons = Object.entries(survey.excluded)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([reason, count]) => `${reasonLabels[reason] ?? reason.replaceAll("_", " ")} ${count}`);
-  const pairReasons = Object.entries(survey.diagnostics.pairRejections)
+  const { diagnostics } = survey;
+  const counted = (value: number) => (value >= 5 ? "5+" : String(value));
+  const excluded = SURVEY_REASON_GROUPS.flatMap((group) => {
+    const parts = Object.entries(group.reasons).flatMap(([reason, label]) =>
+      survey.excluded[reason] ? [`${label} ${survey.excluded[reason]}`] : []);
+    return parts.length ? [`• ${group.title}: ${parts.join(", ")}`] : [];
+  });
+  const pairReasons = Object.entries(diagnostics.pairRejections)
     .filter(([, count]) => count > 0)
-    .map(([reason, count]) => `${reasonLabels[reason] ?? reason.replaceAll("_", " ")} ${count}`);
-  const pairShape = survey.diagnostics.candidatePairCount > 0
-    ? `${survey.diagnostics.candidatePairCount} cross-member, cross-clan pair(s) scored; ${survey.diagnostics.qualifyingPairCount} qualify${pairReasons.length ? ` (${pairReasons.join(", ")})` : ""}.`
-    : `No cross-member, cross-clan pair to score (${survey.diagnostics.sameMemberPairCount} same-member and ${survey.diagnostics.sameClanPairCount} same-clan combinations).`;
-  const freshness = survey.sourceSyncedAt ? ` Latest roster capture: <t:${Math.floor(survey.sourceSyncedAt.getTime() / 1000)}:R>.` : " Latest roster capture: unavailable.";
+    .map(([reason, count]) => `${SURVEY_PAIR_REASONS[reason] ?? reason.replaceAll("_", " ")} ${count}`);
+  const scoring = diagnostics.candidatePairCount > 0
+    ? `${diagnostics.candidatePairCount} cross-member, cross-clan pair(s) scored${pairReasons.length ? `; rejected: ${pairReasons.join(", ")}` : ""}`
+    : `No cross-member, cross-clan pair to score (${diagnostics.sameMemberPairCount} same-member and ${diagnostics.sameClanPairCount} same-clan combinations)`;
+  const stamp = (value: number) => `<t:${Math.floor(value / 1000)}:R>`;
+  const capture = survey.sourceSyncedAt ? stamp(survey.sourceSyncedAt.getTime()) : "unavailable";
   const reference = survey.referenceLastSuccessAt
-    ? ` Approved reference last succeeded <t:${Math.floor(Date.parse(survey.referenceLastSuccessAt) / 1000)}:R>.`
-    : " Approved reference timestamp: unavailable.";
-  return `Setup survey: ${survey.diagnostics.eligibleAccountCount}/${survey.diagnostics.linkedAccountCount} linked accounts pass eligibility across ${survey.diagnostics.selectedClanCount} selected clans; evidence covers ${survey.diagnostics.observedClanCount}. Clan readiness: ${survey.diagnostics.clanReadiness.confirmed} confirmed, ${survey.diagnostics.clanReadiness.completeRoster} full rosters, ${survey.diagnostics.clanReadiness.fullyWeighted} fully weighted (full means 50 members). ${pairShape}${reasons.length ? ` Account exclusions can overlap: ${reasons.join(", ")}.` : ""} This setup survey treats linked accounts as hypothetical volunteers; saved opt-ins do not gate it. Residence proof needs two unambiguous sync boundaries in the last seven days.${freshness}${reference}`;
+    ? `built ${stamp(Date.parse(survey.referenceLastSuccessAt))}`
+    : `unavailable${survey.referenceUnavailableReason ? ` (${survey.referenceUnavailableReason.replaceAll("_", " ")})` : ""}`;
+  return [
+    "**Transfer survey** (planning assumes every linked account is enrolled and opted in)",
+    `**Potential pairs:** ${counted(diagnostics.qualifyingPairCount)} · **Can be offered today:** ${counted(survey.actionable.pairs)}`,
+    `**Accounts:** ${diagnostics.eligibleAccountCount}/${diagnostics.linkedAccountCount} linked accounts pass eligibility; ${survey.actionable.accounts} of them have opted in`,
+    `**Not joined yet:** ${survey.participation.notEnrolled} not enrolled, ${survey.participation.notOptedIn} not opted in`,
+    ...(excluded.length ? ["**Excluded** (an account can count more than once)", ...excluded] : []),
+    `**Clans:** ${diagnostics.selectedClanCount} selected, ${diagnostics.observedClanCount} with evidence, ${diagnostics.clanReadiness.confirmed} confirmed, ${diagnostics.clanReadiness.completeRoster} full (50), ${diagnostics.clanReadiness.fullyWeighted} fully weighted`,
+    `**Pair scoring:** ${scoring}`,
+    `**Evidence:** roster capture ${capture} · approved reference ${reference}`,
+  ].join("\n");
 }
 
 function transactionLabel(transactionType: DuskLedgerTransactionType): string {
@@ -996,8 +1005,8 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
           const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
           if (survey.status !== "ok" || survey.pairs.length === 0) {
             const reason = survey.status === "reference_unavailable"
-              ? "The approved composition reference is unavailable; Transfer Hub remains closed."
-              : `No qualifying pair is ready in the selected clans; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`;
+              ? `The approved composition reference is unavailable; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`
+              : `No potential pair exists in the selected clans; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`;
             await component.followUp({ content: reason, ephemeral: true, allowedMentions: { parse: [] } });
             page = "transfer";
           } else {
@@ -1010,7 +1019,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
               const sample = survey.pairs[0]!.moves.map((move) => `${move.playerTag}: ${move.fromClanTag} → ${move.toClanTag}`).join("\n");
               const capture = survey.sourceSyncedAt ? `<t:${Math.floor(survey.sourceSyncedAt.getTime() / 1000)}:R>` : "unknown / not available";
               const reference = survey.referenceLastSuccessAt ? `<t:${Math.floor(Date.parse(survey.referenceLastSuccessAt) / 1000)}:R>` : "unknown / not available";
-              await component.followUp({ content: `Fresh transfer preview (${survey.pairs.length} qualifying pair(s)).\nRoster capture: ${capture} · approved reference: ${reference}\nSample pair:\n${sample}\nClick **Confirm transfers** within two minutes to enable new admissions. The pair and platform holds will be checked again.`, ephemeral: true, allowedMentions: { parse: [] } });
+              await component.followUp({ content: `Fresh transfer preview (${survey.pairs.length} potential pair(s); ${survey.actionable.pairs} can be offered today).\nRoster capture: ${capture} · approved reference: ${reference}\nSample potential pair:\n${sample}\nClick **Confirm transfers** within two minutes to enable new admissions. The pair and platform holds will be checked again.`, ephemeral: true, allowedMentions: { parse: [] } });
               page = "transfer-review";
             }
           }
@@ -1027,7 +1036,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
               const reason = survey.status !== "ok"
                 ? "The approved composition reference is unavailable; Transfer Hub remains closed."
                 : survey.pairs.length === 0
-                  ? `No qualifying pair is ready now; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`
+                  ? `No potential pair exists now; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`
                   : "A platform transfer hold is active. Transfer Hub remains closed.";
               await component.followUp({ content: reason, ephemeral: true, allowedMentions: { parse: [] } });
               page = "transfer";
