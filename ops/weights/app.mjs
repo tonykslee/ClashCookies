@@ -254,6 +254,18 @@ function readExport() {
 }
 
 input.addEventListener('input', readExport);
+/** One tap to read a copied export. Browsers may still ask the person to confirm the paste. */
+async function pasteExport() {
+  const say = (text) => { const msg = $('#import-message'); msg.textContent = text; msg.classList.add('bad'); };
+  let text;
+  try { text = await navigator.clipboard.readText(); }
+  catch { input.focus(); say('The clipboard could not be read. Paste into the box instead.'); return; }
+  if (!text.trim()) { say('Your clipboard is empty. Copy the export from the game first.'); return; }
+  input.value = text; readExport();
+  if (village) ($('#baseline').value ? $('#replace') : $('#baseline')).focus();
+}
+$('#paste').hidden = !navigator.clipboard?.readText;
+$('#paste').addEventListener('click', pasteExport);
 $('#replace').addEventListener('click', () => { const open = input.classList.toggle('open'); $('#replace').textContent = open ? 'Cancel' : 'Replace'; if (open) { input.focus(); input.select(); } });
 $('#baseline').addEventListener('input', render); $('#goal').addEventListener('input', render);
 $('#more').addEventListener('click', () => { showAll = !showAll; render(); });
@@ -264,6 +276,7 @@ setInterval(() => { if (village) tick(); }, 1000);
 
 readExport();
 void loadArt(new URL(window.location.href)).then((found) => {
+  document.body.classList.remove('art-pending');
   if (!found) return;
   if (village) { renderVillage(); renderActive(); }
   render();

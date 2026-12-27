@@ -249,6 +249,36 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   }
   await page.setViewportSize({ width: 320, height: 640 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), 'the copies line fits the narrowest phones');
+
+  // While the artwork map loads, nothing stands in for the art. Without art, the initials then appear.
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, permissions: ['clipboard-read', 'clipboard-write'] });
+  const phone = await context.newPage();
+  phone.on('pageerror', (error) => pageErrors.push(error.message));
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await phone.route('**/manifest.json', async (route) => { await held; await route.abort(); });
+  await phone.goto('http://127.0.0.1:8766/?public-assets=1');
+  await phone.waitForSelector('#lineup .art', { state: 'attached' });
+  assert.equal(await phone.locator('#lineup .art-none').first().isVisible(), false, 'no letter boxes while artwork loads');
+  release();
+  await phone.locator('#lineup .art-none').first().waitFor({ state: 'visible' });
+
+  // One tap pastes a copied export. An empty or refused clipboard says what to do.
+  await phone.evaluate(() => navigator.clipboard.writeText(' '));
+  await phone.locator('#paste').click();
+  await phone.waitForFunction(() => /clipboard is empty/.test(document.querySelector('#import-message').textContent));
+  await phone.evaluate((json) => navigator.clipboard.writeText(json), village);
+  await phone.locator('#paste').click();
+  await phone.waitForFunction(() => /Town Hall 19/.test(document.querySelector('#town-hall-label').textContent));
+  assert.equal(await phone.locator('#paste').isVisible(), false);
+  await phone.locator('#replace').click();
+  assert.equal(await phone.locator('#paste').isVisible(), true, 'the button is there when replacing a village');
+  await phone.evaluate(() => { navigator.clipboard.readText = () => Promise.reject(new Error('denied')); });
+  await phone.locator('#paste').click();
+  await phone.waitForFunction(() => /Paste into the box/.test(document.querySelector('#import-message').textContent));
+  assert.equal(await phone.evaluate(() => document.activeElement.id), 'village-json');
+  await context.close();
+
   assert.deepEqual(pageErrors, []);
   assert.ok(requests.every(({ url }) => new URL(url).origin === 'http://127.0.0.1:8766'));
   assert.ok(requests.every(({ method }) => method === 'GET'));
