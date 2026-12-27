@@ -68,8 +68,8 @@ MAIN_VALIDATION_WORKFLOWS = ((".github/workflows/ci.yml", "Standard CI"), (".git
 # This exact reviewed transition is the sole workflow shape that may omit the
 # Standard CI application steps after a same-tree dev PR merge.
 _LEGACY_FULL_CI_WORKFLOW_BLOB = "bc910748da3417b39707f8fc08b274bfd8c2887d"
-_TESTED_TREE_REUSE_WORKFLOW_BLOB = "47b5fafcf7c942df6c09850aa46f5d6f89ef1d3c"
-_TESTED_TREE_REUSE_CLASSIFIER_BLOB = "281cae138deafe6c8b9ca227a5608c28ee4395ae"
+_TESTED_TREE_REUSE_WORKFLOW_BLOB = "b3fed2df56d55c3c5ee9050199d64988a3e70697"
+_TESTED_TREE_REUSE_CLASSIFIER_BLOB = "44d6d128fb68a894ec189ffce0d5c4a3291dc508"
 _TESTED_TREE_REUSE_ADMISSION_BLOB = "e6522cbdfcc01480c0b0470047c0301363157f4f"
 _TESTED_TREE_REUSE_SELECTOR_BLOB = "9dc600f68bc508f74f979917191bf9fc0392b05b"
 # Import closure of each canonical receiver entry point. A regression test keeps

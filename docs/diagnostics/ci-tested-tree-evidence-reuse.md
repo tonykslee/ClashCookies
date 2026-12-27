@@ -25,11 +25,16 @@ Runs are now found by head SHA and identified by the checkout they recorded. A n
 The marker is written by the workflow in the tested tree. It is trusted on the same basis as the step results: trusted author and actors, and a tree identical to the one now on `dev`.
 
 Standard CI routes a `dev` PR from its exact base-to-tested-merge diff. A
-recognized static website-only PR runs its dedicated preview and model checks
-and does not record a tested-tree marker, even when a cumulative `main..head`
-fingerprint is available. Its dev push still classifies the full cumulative
-range and runs the required Standard CI gates. Mixed, renamed, deleted,
-unknown, or structurally uncertain PR inputs keep the full route.
+recognized static website-only PR runs its dedicated preview, model, and
+focused local headless-browser checks and does not record a tested-tree marker,
+even when a cumulative `main..head` fingerprint is available. The browser
+check exercises homepage tabs and changelog rendering with a local API fixture,
+plus Weight Lab import, estimate, local art and responsive controls. It blocks
+external browser requests. Auth markup/scripts and public config scripts stay
+outside the static allowlist; account CSS alone is eligible. Its dev push still
+classifies the full cumulative range and runs the required Standard CI gates.
+Mixed, renamed, deleted, unknown, or structurally uncertain PR inputs keep the
+full route.
 
 ## Main push reuse (2026-12-24)
 

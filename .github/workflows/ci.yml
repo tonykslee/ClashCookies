@@ -87,10 +87,15 @@ jobs:
         with:
           node-version: 20
 
+      - name: Install pinned lightweight browser driver
+        if: steps.changes.outputs.static_site_profile != ''
+        run: npm install --prefix "$RUNNER_TEMP/static-browser" --no-save --ignore-scripts --package-lock=false playwright-core@1.62.1
+
       - name: Run focused static website checks
         if: steps.changes.outputs.static_site_profile != ''
         env:
           STATIC_SITE_PROFILE: ${{ steps.changes.outputs.static_site_profile }}
+          PLAYWRIGHT_MODULE_PATH: ${{ runner.temp }}/static-browser/node_modules/playwright-core
         run: bash scripts/verify-static-sites.sh "$STATIC_SITE_PROFILE"
 
       - name: Check exact merged PR validation evidence

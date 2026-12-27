@@ -342,11 +342,13 @@ class ClassificationTests(unittest.TestCase):
 
     def test_static_website_allowlist_excludes_routes_research_and_new_paths(self):
         safe = (
-            "ops/legal-pages/account.js", "ops/legal-pages/fonts/anybody.woff2",
-            "ops/weights/model.mjs", "ops/weights/model.test.mjs",
+            "ops/legal-pages/account.css", "ops/legal-pages/fonts/anybody.woff2",
+            "ops/legal-pages/home.js", "ops/weights/model.mjs", "ops/weights/model.test.mjs",
             "ops/weights/local-assets/public-package.mjs", "ops/weights/test_preview.py",
         )
         unsafe = (
+            "ops/legal-pages/account.js", "ops/legal-pages/account.html",
+            "ops/legal-pages/site-config.js", "ops/legal-pages/site.js",
             "ops/legal-pages/account-route.caddy.fragment", "ops/weights/weights-route.caddy.fragment",
             "ops/legal-pages/new-page.css",
             "ops/weights/research-app.mjs", "ops/weights/research-intake/app.py", "ops/weights/new-server.py",
@@ -357,6 +359,14 @@ class ClassificationTests(unittest.TestCase):
             self.assertIsNotNone(ci_validation._static_website(path), path)
         for path in unsafe:
             self.assertIsNone(ci_validation._static_website(path), path)
+        for path in (
+            "ops/legal-pages/account.js", "ops/legal-pages/account.html",
+            "ops/legal-pages/site-config.js", "ops/legal-pages/site.js",
+        ):
+            with self.subTest(auth_or_public_config=path):
+                value = classify_entries([("M", [path])])
+                self.assertTrue(value["runFull"], path)
+                self.assertNotEqual(value["classification"], "static-website", path)
 
     def test_static_website_deletion_and_rename_keep_full_validation(self):
         for entry in (
@@ -1223,7 +1233,7 @@ class StandardCiWorkflowTests(unittest.TestCase):
         self.assertIn("python3 -m unittest ops/legal-pages/test_preview.py", script)
         self.assertIn("python3 -m unittest ops/weights/test_preview.py", script)
         self.assertIn("node --test", script)
-        self.assertIn("ops/weights/browser.test.mjs", script)
+        self.assertIn("scripts/static-website-browser-smoke.mjs", script)
         for forbidden in ("npm run", "vitest", "prisma", "docker", "postgres"):
             self.assertNotIn(forbidden, script.lower())
 

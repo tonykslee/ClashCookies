@@ -56,11 +56,10 @@ _HIGH_RISK_TEST_TOKENS = ("docker", "e2e", "integration")
 # fragments, the research intake service, and new paths stay outside this
 # allowlist so route, API, Docker, and unknown changes retain full CI.
 _LEGAL_WEBSITE_FILES = {
-    "ops/legal-pages/README.md", "ops/legal-pages/account.css", "ops/legal-pages/account.html",
-    "ops/legal-pages/account.js", "ops/legal-pages/changelog.html", "ops/legal-pages/dusk.css",
+    "ops/legal-pages/README.md", "ops/legal-pages/account.css", "ops/legal-pages/changelog.html", "ops/legal-pages/dusk.css",
     "ops/legal-pages/dusk.svg", "ops/legal-pages/favicon.svg", "ops/legal-pages/home.css",
     "ops/legal-pages/home.js", "ops/legal-pages/index.html", "ops/legal-pages/preview.py",
-    "ops/legal-pages/privacy.html", "ops/legal-pages/site-config.js", "ops/legal-pages/site.js",
+    "ops/legal-pages/privacy.html",
     "ops/legal-pages/terms.html", "ops/legal-pages/test_preview.py",
     "ops/legal-pages/fonts/LICENSE-anybody-OFL.txt", "ops/legal-pages/fonts/LICENSE-instrument-OFL.txt",
     "ops/legal-pages/fonts/anybody.woff2", "ops/legal-pages/fonts/instrument.woff2",

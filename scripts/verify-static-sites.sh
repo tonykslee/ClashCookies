@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run focused, dependency-free checks for the named static website packages.
+# Run focused checks for the named static website packages.
 set -euo pipefail
 
 profile="${1:-}"
@@ -31,9 +31,13 @@ if [[ "$seen_weights" == true ]]; then
   node_tests=(ops/weights/*.test.mjs ops/weights/local-assets/*.test.mjs)
   filtered=()
   for test_file in "${node_tests[@]}"; do
-    # The optional Playwright scenario is exercised separately when the
-    # reusable local browser environment is available; it is not a bot test.
+    # Keep the exhaustive interactive scenario out of static CI. A focused
+    # browser smoke runs below against the actual local preview instead.
     [[ "$test_file" == "ops/weights/browser.test.mjs" ]] || filtered+=("$test_file")
   done
   node --test "${filtered[@]}"
 fi
+
+# Requires the pinned Playwright driver supplied by CI and a preinstalled browser.
+# The smoke uses loopback previews and blocks any non-fixture external request.
+node scripts/static-website-browser-smoke.mjs "$profile"
