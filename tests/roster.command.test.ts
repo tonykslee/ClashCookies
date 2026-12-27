@@ -1,4 +1,4 @@
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from "discord.js";
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, MessageFlags } from "discord.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
@@ -5544,9 +5544,10 @@ describe("/roster command", () => {
 
     await Roster.run({} as any, titleOnlyInteraction as any);
 
-    expect(String(titleOnlyInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
-      "Provide at least one roster field to edit.",
-    );
+    // With no direct-edit option the command opens the settings panel and writes nothing.
+    expect(titleOnlyInteraction.editReply.mock.calls.at(-1)?.[0]).toMatchObject({
+      flags: MessageFlags.IsComponentsV2,
+    });
     expect(rosterService.updateRoster.mock.calls.length).toBe(updateCallsBeforeTitle);
 
     const editsBeforeVisitorTests = editedMessage.edit.mock.calls.length;
