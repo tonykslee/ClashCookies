@@ -23,7 +23,7 @@ function outsideProject(root) {
 function safeRelative(relativePath) {
   if (typeof relativePath !== 'string' || !relativePath || path.isAbsolute(relativePath)
     || relativePath.split(/[\\/]/).some((part) => !part || part === '.' || part === '..')) throw new Error('unsafe representative source path');
-  return relativePath;
+  return relativePath.split(/[\\/]/).join(path.sep);
 }
 function inspectImage(bytes, filePath) {
   const mediaType = allowedTypes.get(path.extname(filePath).toLowerCase());
@@ -89,7 +89,7 @@ export async function buildPrivateRepresentativeManifest({ buildingRoot, troopRo
     if (!mediaType) continue;
     const bytes = await readFile(source);
     const type = inspectImage(bytes, source);
-    const descriptor = { relativePath: candidate.relativePath.split(path.sep).join('/'), sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, mediaType: type.mediaType, animated: type.animated };
+    const descriptor = { relativePath: path.relative(root, source).split(path.sep).join('/'), sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length, mediaType: type.mediaType, animated: type.animated };
     selected.push({ item: candidate.item, root, descriptor });
   }
   selected.sort((a, b) => `${a.item.category}:${a.item.id}`.localeCompare(`${b.item.category}:${b.item.id}`, 'en')
