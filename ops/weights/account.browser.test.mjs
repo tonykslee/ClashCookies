@@ -91,7 +91,12 @@ test('Weight Lab accounts: anonymous stays local; signed-in members save, switch
       await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 1);
       assert.doesNotMatch(posts()[0].body, /never-upload/);
       await page.locator('#weight-check.verified').waitFor();
-      assert.match(await page.locator('#weight-check').innerText(), /Verified war weight: 121,000.*estimate-based check/s);
+      assert.match(await page.locator('#weight-check').innerText(), /Verified war weight: 121,000/);
+      assert.equal(await page.locator('#weight-check .bubble').isVisible(), false);
+      await page.locator('#weight-check .info').click();
+      assert.match(await page.locator('#weight-check .bubble').innerText(), /estimate-based check/);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#weight-check .info').getAttribute('aria-expanded'), 'false');
 
       await page.locator('#replace').click();
       await fill(page, '#village-json', village(MAIN, 1798200000));
@@ -100,7 +105,8 @@ test('Weight Lab accounts: anonymous stays local; signed-in members save, switch
       await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 2);
       assert.equal(entries.length, 2);
       assert.equal(await page.locator('.chart circle.dot').count(), 2);
-      assert.match(await page.locator('#weight-check').innerText(), /Unverified war weight: 125,000.*more than 2,000/s);
+      assert.match(await page.locator('#weight-check').innerText(), /Unverified war weight: 125,000/);
+      assert.match(await page.locator('#weight-check .bubble').textContent(), /more than 2,000/);
 
       await page.locator('#accounts button').nth(1).click();
       await noteStarts(page, 'No saved analysis for Little Kettle');

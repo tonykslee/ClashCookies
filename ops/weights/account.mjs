@@ -51,10 +51,18 @@ function renderCheck() {
   if (node.hidden) return;
   const verified = check.status === 'verified';
   node.classList.toggle('verified', verified);
-  node.replaceChildren(el('strong', '', `${verified ? 'Verified' : 'Unverified'} war weight: ${num(check.measuredWeight)}`), verified
-    ? ` It is within 2,000 of what your newest saved village export suggests. This is an estimate-based check, not a game reading. /accounts in Discord shows it to you until ${date(check.expiresAt)}.`
-    : ` ${UNVERIFIED[check.reason] ?? 'It could not be checked.'} It is still saved to your history.`);
+  const about = el('button', 'info', 'i'), bubble = el('span', 'bubble', verified
+    ? `It is within 2,000 of what your newest saved village export suggests. This is an estimate-based check, not a game reading. /accounts in Discord shows it to you until ${date(check.expiresAt)}.`
+    : `${UNVERIFIED[check.reason] ?? 'It could not be checked.'} It is still saved to your history.`);
+  about.type = 'button'; about.setAttribute('aria-label', 'About this check'); about.setAttribute('aria-expanded', 'false');
+  bubble.id = 'weight-check-about'; about.setAttribute('aria-describedby', bubble.id);
+  about.addEventListener('click', () => about.setAttribute('aria-expanded', String(about.getAttribute('aria-expanded') !== 'true')));
+  node.replaceChildren(el('strong', '', `${verified ? 'Verified' : 'Unverified'} war weight: ${num(check.measuredWeight)}`), about, bubble);
 }
+
+const closeAbout = () => $('#weight-check .info')?.setAttribute('aria-expanded', 'false');
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeAbout(); });
+document.addEventListener('click', (event) => { if (!event.target.closest?.('#weight-check')) closeAbout(); });
 
 /** Read only the tag and the fields the calculator uses, so nothing else is ever uploaded. */
 function reduced(text) {
