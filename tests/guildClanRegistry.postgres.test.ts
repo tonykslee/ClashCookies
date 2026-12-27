@@ -387,3 +387,116 @@ describe.skipIf(!databaseUrl)("server clan war overlay for todo and reminders", 
     expect(await overlayGuildClanWars([tracked], { guildId: SERVER_A }, now)).toEqual([tracked]);
   });
 });
+
+describe.skipIf(!databaseUrl)("server clan health", () => {
+  const CLAN = "#2QG2C08UP";
+  const now = new Date("2026-10-15T12:00:00Z");
+  const weeks = [new Date("2026-10-05T00:00:00Z"), new Date("2026-10-12T00:00:00Z")];
+
+  beforeAll(async () => {
+    await prisma.guildClanWarAttack.deleteMany();
+    await prisma.guildClanWarMember.deleteMany();
+    await prisma.guildClanWar.deleteMany();
+    await prisma.guildClanMemberWeek.deleteMany();
+    const row = (playerTag: string, weekStart: Date, activeDays: number, donations = 0) => ({
+      clanTag: CLAN, weekStart, playerTag, donations, lastDonationCount: 0, lastSignature: "", activeDays,
+    });
+    await prisma.guildClanMemberWeek.createMany({
+      data: [
+        row("#A", weeks[0], 0b11, 40), row("#A", weeks[1], 0b1, 10),
+        row("#IDLE", weeks[0], 0), row("#IDLE", weeks[1], 0),
+        row("#NEW", weeks[1], 0),
+        row("#LEFT", weeks[0], 0),
+      ],
+    });
+    const war = async (warStartTime: Date, state: string) => {
+      const key = { clanTag: CLAN, warStartTime };
+      await prisma.guildClanWar.create({
+        data: { ...key, warEndTime: new Date(warStartTime.getTime() + 1), state, teamSize: 5, attacksPerMember: 2 },
+      });
+      await prisma.guildClanWarMember.create({ data: { ...key, playerTag: "#A", playerName: "Ace" } });
+      await prisma.guildClanWarAttack.create({ data: { ...key, playerTag: "#A", attackOrder: 1, stars: 3, destruction: 100 } });
+    };
+    await war(new Date("2026-10-06T00:00:00Z"), "warEnded");
+    await war(new Date("2026-10-13T00:00:00Z"), "inWar");
+  });
+
+  it("counts only finished wars and current members, and does not call a newcomer inactive", async () => {
+    const { getGuildClanHealth, formatGuildClanHealth } = await import("../src/services/GuildClanHealthService");
+    const health = (await getGuildClanHealth(CLAN, 4, now))!;
+    expect(health.warsRecorded).toBe(1);
+    expect(health.members.map((m) => m.playerTag).sort()).toEqual(["#A", "#IDLE", "#NEW"]);
+    expect(health.members.find((m) => m.playerTag === "#A")).toMatchObject({
+      donations: 50, activeDays: 3, warAttacksUsed: 1, warAttacksAllowed: 2,
+    });
+    const text = formatGuildClanHealth(health, new Map()).join("\n");
+    expect(text).toContain("**No activity seen (1)**\n- Unknown player `#IDLE`");
+    expect(text).toContain("- Ace `#A`: 1");
+    expect(await getGuildClanHealth("#2RVGJYLC0", 4, now)).toBeNull();
+  });
+
+  it("refuses a clan the server has not listed", async () => {
+    await prisma.guildClan.deleteMany();
+    await prisma.guildClan.create({ data: { guildId: SERVER_A, clanTag: CLAN } });
+    const editReply = vi.fn();
+    const interaction = {
+      guildId: SERVER_B,
+      memberPermissions: { has: () => true },
+      deferReply: vi.fn(),
+      editReply,
+      options: { getSubcommand: () => "health", getString: () => CLAN, getInteger: () => null },
+    };
+    await GuildClanCommand.run({} as never, interaction as never, {} as never);
+    expect(editReply.mock.calls[0][0].content).toContain("is not on this server's list");
+  });
+});
+
+describe.skipIf(!databaseUrl)("server clan CWL and raid reports", () => {
+  const CLAN = "#2QG2C08UP";
+  const now = new Date("2026-10-05T12:00:00Z");
+
+  beforeAll(async () => {
+    await prisma.cwlEventInstance.deleteMany();
+    await prisma.raidMemberWeekendRecord.deleteMany();
+    const event = await prisma.cwlEventInstance.create({
+      data: { season: "2026-10", anchorWarTag: "#REPORT", firstObservedAt: now, lastObservedAt: now },
+    });
+    for (const [roundDay, roundState] of [[1, "warEnded"], [2, "inWar"]] as const) {
+      const key = { eventInstanceId: event.id, season: "2026-10", clanTag: CLAN, roundDay };
+      await prisma.cwlRoundHistory.create({ data: { ...key, roundState, sourceUpdatedAt: now } });
+      await prisma.cwlRoundMemberHistory.create({
+        data: { ...key, playerTag: "#A", playerName: "Ace", attacksUsed: 0, attacksAvailable: 1 },
+      });
+    }
+    const raid = { sourceClanTag: CLAN, playerTag: "#A", playerName: "Ace", attackLimit: 5, bonusAttackLimit: 1, observedAt: now };
+    await prisma.raidMemberWeekendRecord.createMany({
+      data: [
+        { ...raid, guildId: SERVER_A, raidSeasonStartTime: new Date("2026-09-25T07:00:00Z"), attacksUsed: 6 },
+        { ...raid, guildId: SERVER_A, raidSeasonStartTime: new Date("2026-10-02T07:00:00Z"), attacksUsed: 4, capitalResourcesLooted: 900 },
+        { ...raid, guildId: SERVER_B, raidSeasonStartTime: new Date("2026-10-09T07:00:00Z"), attacksUsed: 1 },
+      ],
+    });
+  });
+
+  it("counts finished rounds only and keeps each server's raid records apart", async () => {
+    const { getGuildClanCwlReport, getGuildClanRaidReport } = await import("../src/services/GuildClanReportService");
+    expect(await getGuildClanCwlReport(CLAN, now)).toMatchObject({
+      rounds: 1, members: [{ playerTag: "#A", used: 0, allowed: 1 }],
+    });
+    expect(await getGuildClanRaidReport(SERVER_A, CLAN)).toMatchObject({
+      weekendStart: new Date("2026-10-02T07:00:00Z"), final: false, members: [{ used: 4, allowed: 6, total: 900 }],
+    });
+    expect(await getGuildClanRaidReport("300000000000000003", CLAN)).toBeNull();
+  });
+});
+
+describe("server clan poll rotation", () => {
+  it("stays within the limit and reaches every clan in turn", async () => {
+    const { guildClanPollSlice, GUILD_CLAN_WAR_INTERVAL_MS } = await import("../src/services/GuildClanWarEvidenceService");
+    const tags = ["#A", "#B", "#C", "#D", "#E"];
+    expect(guildClanPollSlice(tags, new Date(0), 5)).toEqual(tags);
+    const passes = [0, 1, 2].map((pass) => guildClanPollSlice(tags, new Date(pass * GUILD_CLAN_WAR_INTERVAL_MS), 2));
+    expect(passes.every((slice) => slice.length === 2)).toBe(true);
+    expect(new Set(passes.flat())).toEqual(new Set(tags));
+  });
+});
