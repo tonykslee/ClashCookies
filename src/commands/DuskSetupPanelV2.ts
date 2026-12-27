@@ -342,7 +342,7 @@ function eligibilityView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(
       `**Account policy:** ${input.config.accountEligibility.requireVerifiedAccounts ? "Verified linked accounts required" : "Current linked accounts accepted"}\n` +
-      `**Market rule service:** ${input.eligibilityRules === null ? "Unavailable" : `${input.eligibilityRules.length} rule(s) on this page`}`,
+      `**Market requirements:** open Guild rules to see and change each one. FWA and other clans are set separately.`,
     ))
     .addActionRowComponents(buttonRow(
       button(input, "navigate-eligibility-rules", "Guild rules", ButtonStyle.Primary),
@@ -374,7 +374,7 @@ function eligibilityRules(input: DuskSetupPanelV2Input): ContainerBuilder {
       ? "Guild eligibility rules are unavailable right now. No status, duration, applicability, or exception default is inferred."
       : rules.length === 0
         ? "No guild eligibility rules were returned. This does not mean members are eligible."
-        : "Select one service-defined rule to inspect or edit its required/disabled state and evidence duration."))
+        : `${rules.map((rule) => `**${safeText(rule.label || rule.id, 80)}:** ${rule.status}${rule.durationDays.status === "known" && rule.durationDays.days !== null ? ` · ${rule.durationDays.days} days` : ""}`).join("\n").slice(0, 3200)}\n\nSelect a requirement to change it.`))
     .addSeparatorComponents(new SeparatorBuilder());
   if (ruleSelect) container.addActionRowComponents(selectRow(ruleSelect));
   const pageButtons: ButtonBuilder[] = [];
@@ -401,7 +401,7 @@ function eligibilityRuleDetail(input: DuskSetupPanelV2Input): ContainerBuilder {
     container.addTextDisplayComponents(text(
       `**Current state:** ${rule.status}\n` +
       `**Applicability:** ${rule.applicability.status === "unknown" ? "Unknown · policy decision pending" : safeText(rule.applicability.label, 200)}\n` +
-      `**Evidence duration:** ${rule.durationDays.status === "unknown" ? "Unknown" : rule.durationDays.days === null ? "Not configured" : `${rule.durationDays.days} days`}\n` +
+      `**Evidence duration:** ${rule.durationDays.status === "unknown" ? "Unknown" : rule.durationDays.days === null ? "Default" : `${rule.durationDays.days} days`}\n` +
       `**Policy revision:** ${safeText(rule.revision, 80)}\n${safeText(rule.description, 600)}`,
     ));
     if (rule.applicability.status === "unknown") {
@@ -418,13 +418,14 @@ function eligibilityRuleDetail(input: DuskSetupPanelV2Input): ContainerBuilder {
 
 function validRuleDraft(input: DuskSetupPanelV2Input, rule: DuskSetupEligibilityRuleView | null): boolean {
   const draft = input.pendingEligibilityRuleEdit;
+  const keepsDefault = draft?.durationDays === null && rule?.durationDays.status === "known" && rule.durationDays.days === null;
   return Boolean(
     rule &&
     draft &&
     rule.applicability.status === "known" &&
     rule.status !== "unknown" &&
     draft.ruleId === rule.id &&
-    (draft.status === "disabled" || (draft.status === "required" && Number.isSafeInteger(draft.durationDays) && draft.durationDays! > 0)),
+    (draft.status === "disabled" || (draft.status === "required" && (keepsDefault || (Number.isSafeInteger(draft.durationDays) && draft.durationDays! > 0)))),
   );
 }
 
@@ -452,10 +453,10 @@ function eligibilityRuleEdit(input: DuskSetupPanelV2Input): ContainerBuilder {
   } else {
     container.addTextDisplayComponents(text(
       `Current state: ${rule.status}\n` +
-      `Current evidence duration: ${rule.durationDays.status === "unknown" ? "unknown" : rule.durationDays.days === null ? "not configured" : `${rule.durationDays.days} days`}\n` +
+      `Current evidence duration: ${rule.durationDays.status === "unknown" ? "unknown" : rule.durationDays.days === null ? "default" : `${rule.durationDays.days} days`}\n` +
       `Draft state: ${draft.status ?? "not selected"}\n` +
-      `Draft duration: ${draft.durationDays === null ? "not entered" : `${draft.durationDays} days`}\n` +
-      "No default duration is inferred. The policy service validates the allowed range.",
+      `Draft duration: ${draft.durationDays === null ? "default" : `${draft.durationDays} days`}\n` +
+      `${safeText(rule.description, 300)} Lookback must be 1 to 180 days.`,
     ));
     if (statusSelect) container.addActionRowComponents(selectRow(statusSelect));
     if (draft.status === "required") {
@@ -477,7 +478,7 @@ function eligibilityRuleReview(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(rule && draft?.ruleId === rule.id
       ? `Current state: ${rule.status} · ${rule.durationDays.status === "unknown" ? "duration unknown" : rule.durationDays.days === null ? "no duration" : `${rule.durationDays.days} days`}\n` +
-        `Proposed state: ${draft.status ?? "not selected"}${draft.status === "required" ? ` · ${draft.durationDays === null ? "duration not entered" : `${draft.durationDays} days`}` : ""}\n` +
+        `Proposed state: ${draft.status ?? "not selected"}${draft.status === "required" ? ` · ${draft.durationDays === null ? "default duration" : `${draft.durationDays} days`}` : ""}\n` +
         `Applicability: ${rule.applicability.status === "known" ? safeText(rule.applicability.label, 160) : "unknown"}\n` +
         `Policy revision: ${safeText(rule.revision, 80)}`
       : "The selected rule or draft is no longer available. Refresh before confirming."))

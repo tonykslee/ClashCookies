@@ -457,7 +457,7 @@ describe("/dusk setup and /duskit portal", () => {
   async function openSetupPanel(guildMembersFetch: ReturnType<typeof vi.fn>) {
     let config = duskGuildSettings.defaultDuskGuildEconomyConfig("guild-1");
     const update = vi.spyOn(duskGuildSettings, "updateDuskGuildEconomySettings").mockImplementation(async ({ patch }) => {
-      config = { ...config, ...patch, revision: config.revision + 1 } as any;
+      config = { ...config, ...patch, market: { ...config.market, ...patch.market }, revision: config.revision + 1 } as any;
       return config;
     });
     const authority = vi.spyOn(duskGuildSettings, "getDuskGuildEconomyAuthority").mockImplementation(async () => ({ source: "database", config }));
@@ -551,6 +551,49 @@ describe("/dusk setup and /duskit portal", () => {
       ephemeral: true,
     })));
     expect(JSON.stringify(select.followUp.mock.calls)).not.toContain("secret database detail");
+  });
+
+  it("changes one eligibility requirement through the list, with explicit values and a review before saving", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    await panel.press("navigate", "string", ["eligibility"]);
+    await panel.press("navigate-eligibility-rules");
+    const rendered = () => JSON.stringify(panel.view().components[0].toJSON());
+    expect(rendered()).toContain("FWA: war plan compliance:** required");
+    expect(rendered()).toContain("Other clans: required attacks:** required");
+
+    await panel.press("eligibility-rule-select", "string", ["fwa-attacks"]);
+    await panel.press("eligibility-rule-status", "string", ["disabled"]);
+    expect(panel.update).not.toHaveBeenCalled();
+    await panel.press("navigate-eligibility-rule-review");
+    await panel.press("eligibility-rule-confirm");
+
+    expect(panel.update).toHaveBeenCalledTimes(1);
+    expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { market: { eligibility: { "fwa-attacks": { enabled: false, days: null } } } },
+    }));
+  });
+
+  it("saves a configured lookback entered in the days form", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    await panel.press("navigate", "string", ["eligibility"]);
+    await panel.press("navigate-eligibility-rules");
+    await panel.press("eligibility-rule-select", "string", ["fwa-compliance"]);
+    const submitted = {
+      guildId: "guild-1", guild: panel.guild, user: { id: "discord-1" },
+      fields: { getTextInputValue: () => "14" },
+      deferReply: vi.fn(), editReply: vi.fn(),
+    };
+    const form: any = makePanelComponent(customIdForAction(panel.view(), "eligibility-rule-duration"), panel.guild);
+    form.showModal = vi.fn();
+    form.awaitModalSubmit = vi.fn().mockResolvedValue(submitted);
+    await panel.collect(form);
+    await vi.waitFor(() => expect(submitted.editReply).toHaveBeenCalled());
+    await panel.press("navigate-eligibility-rule-review");
+    await panel.press("eligibility-rule-confirm");
+
+    expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { market: { eligibility: { "fwa-compliance": { enabled: true, days: 14 } } } },
+    }));
   });
 
   it("replaces an expired panel with a readable notice instead of dead controls", async () => {
