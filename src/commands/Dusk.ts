@@ -1,3 +1,4 @@
+import { listGuildShopItems } from "../services/GuildShopService";
 import {
   ApplicationCommandOptionType,
   ActionRowBuilder,
@@ -521,7 +522,7 @@ function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
     "overview", "earning", "earning-review", "proactive-review", "eligibility", "eligibility-rules",
     "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member",
     "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market",
-    "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
+    "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
   ].includes(value);
 }
 
@@ -639,6 +640,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
       marketHold: marketControl,
       transferHold: await readTransferHold(),
       marketRoleStatus: roleProblem ?? "ready",
+      guildShopItems: page === "market" ? await listGuildShopItems(guildId).catch(() => []) : [],
       transferConfirmationPending: Boolean(pendingTransferConfirmation && pendingTransferConfirmation.revision === state.revision && pendingTransferConfirmation.expiresAt > Date.now()),
       eligibilityRules: page.startsWith("eligibility-rule") ? eligibilityRuleViews(state.config) : null,
       eligibilityRulesPage: 0,
@@ -937,6 +939,15 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
                 choice === "on" ? "Guild administrator enabled paid transfers" : "Guild administrator held paid transfers");
             }
             page = "transfer";
+          } else if (setting === "market-item") {
+            const market = choice === "on" && state.config.market.mode === "open" ? await canStartDuskMarketPurchase(guildId) : null;
+            if (market && (market.source === "unavailable" || !market.roleId)) {
+              await notify("Choose and validate a guild-local award role first. The item stays off.");
+            } else {
+              await save(component.user.id, { market: { personalPlusOne: { enabled: choice === "on" } } },
+                `Guild administrator turned personal +1 ${choice === "on" ? "on" : "off"}`);
+            }
+            page = "market-item";
           } else if (choice === "held") {
             await save(component.user.id, { market: { mode: "held" } }, "Guild administrator held new Market purchases");
             page = "market";
@@ -949,6 +960,8 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             }
             page = "market";
           }
+        } else if (action === "market-item-select" && component.isStringSelectMenu()) {
+          if (component.values[0] === "personal-plus-one") page = "market-item";
         } else if (action === "market-role" && component.isRoleSelectMenu()) {
           const roleId = component.values[0];
           const problem = await createDiscordRoleGateway(guild).grantProblem(roleId);
@@ -958,7 +971,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             return;
           }
           await save(component.user.id, { market: { personalPlusOne: { roleId } } }, "Guild administrator selected the personal +1 award role");
-          page = "market";
+          page = "market-item";
         } else if (action === "transfer-clans" && component.isStringSelectMenu()) {
           const currentTracked = await prisma.trackedClanGuildConfig.findMany({ where: { guildId }, select: { clanTag: true } });
           const allowed = new Set(currentTracked.map((row) => row.clanTag));
@@ -1028,7 +1041,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             await component.followUp({ content: "Enter a valid price before confirming. No setting was changed.", ephemeral: true });
           } else {
             await save(component.user.id, { market: { personalPlusOne: { priceDuskits: pendingPrice } } }, "Guild administrator confirmed the personal +1 price");
-            page = "market";
+            page = "market-item";
           }
         } else {
           await component.followUp({ content: "This action is unavailable from the current service. No setting was changed.", ephemeral: true });

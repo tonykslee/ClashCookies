@@ -418,8 +418,11 @@ describe("/dusk setup and /duskit portal", () => {
     collect(makePanelComponent(customIdForAction(initial, "navigate"), guild, "string", ["market"]));
     await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(2));
     const marketView = interaction.editReply.mock.calls.at(-1)![0];
-    collect(makePanelComponent(customIdForAction(marketView, "navigate-market-price-review"), guild));
+    collect(makePanelComponent(customIdForAction(marketView, "market-item-select"), guild, "string", ["personal-plus-one"]));
     await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(3));
+    const itemView = interaction.editReply.mock.calls.at(-1)![0];
+    collect(makePanelComponent(customIdForAction(itemView, "navigate-market-price-review"), guild));
+    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(4));
     const priceReview = interaction.editReply.mock.calls.at(-1)![0];
 
     const submitted = {
@@ -435,7 +438,7 @@ describe("/dusk setup and /duskit portal", () => {
     enterPrice.showModal = vi.fn().mockResolvedValue(undefined);
     enterPrice.awaitModalSubmit = vi.fn().mockResolvedValue(submitted);
     collect(enterPrice);
-    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(5));
+    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(6));
     expect(enterPrice.showModal).toHaveBeenCalledOnce();
     const modal = enterPrice.showModal.mock.calls[0][0];
     expect(modal.toJSON().title).toBe("Set personal +1 price");
@@ -511,6 +514,22 @@ describe("/dusk setup and /duskit portal", () => {
 
     expect(select.deferUpdate).toHaveBeenCalledOnce();
     expect(select.reply).not.toHaveBeenCalled();
+  });
+
+  it("turns the selected Market item off only on Save", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    await panel.press("navigate", "string", ["market"]);
+    await panel.press("market-item-select", "string", ["personal-plus-one"]);
+    await panel.press("navigate-market-item-status");
+    await panel.press("market-item-choice", "string", ["off"]);
+    await panel.press("market-item-choice", "string", ["on"]);
+    expect(panel.update).not.toHaveBeenCalled();
+    await panel.press("market-item-save");
+
+    expect(panel.update).toHaveBeenCalledTimes(1);
+    expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { market: { personalPlusOne: { enabled: true } } },
+    }));
   });
 
   it("saves only the explicitly selected account policy", async () => {

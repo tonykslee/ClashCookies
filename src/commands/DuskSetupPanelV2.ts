@@ -32,6 +32,8 @@ export type DuskSetupPanelV2Page =
   | "eligibility-restore-review"
   | "account-policy-review"
   | "market"
+  | "market-item"
+  | "market-item-status"
   | "market-price-review"
   | "market-review"
   | "transfer"
@@ -87,7 +89,7 @@ export type DuskSetupEligibilityRuleEditView = {
   durationDays: number | null;
 };
 
-export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid";
+export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item";
 
 export type DuskSetupPanelV2Input = {
   guildName: string;
@@ -102,6 +104,8 @@ export type DuskSetupPanelV2Input = {
   marketHold: string;
   transferHold: { offers: boolean; acceptance: boolean; payout: boolean };
   marketRoleStatus: string;
+  /** Items this server sells through /shop, listed for reference only. */
+  guildShopItems?: Array<{ name: string; price: number }>;
   transferConfirmationPending: boolean;
   eligibilityRules: DuskSetupEligibilityRuleView[] | null;
   eligibilityRulesPage: number;
@@ -119,7 +123,7 @@ export type DuskSetupPanelV2Input = {
 };
 
 export function isDuskSetupSetting(value: string): value is DuskSetupSetting {
-  return ["earning", "proactive", "account-policy", "market-mode", "paid"].includes(value);
+  return ["earning", "proactive", "account-policy", "market-mode", "market-item", "paid"].includes(value);
 }
 
 /** Purpose: the saved value of a setting, in the same vocabulary its selector offers. */
@@ -129,6 +133,7 @@ export function duskSetupSettingValue(config: DuskGuildEconomyConfig, setting: D
     case "proactive": return config.proactiveSwap.enabled ? "on" : "off";
     case "account-policy": return config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked";
     case "market-mode": return config.market.mode === "closed" ? null : config.market.mode;
+    case "market-item": return config.market.personalPlusOne.enabled ? "on" : "off";
     case "paid": return config.transfer.paidEnabled ? "on" : "off";
   }
 }
@@ -617,30 +622,79 @@ function eligibilityExceptionReview(input: DuskSetupPanelV2Input, restoring: boo
     .addActionRowComponents(backRow(input, "eligibility-member", "Back to member result"));
 }
 
+/** Planned items are listed so admins know they exist; none can be priced, enabled or bought. */
+const OFF_SALE_ITEM_LINES = [
+  "**Clean nickname (7 days):** off sale · no price set, not built",
+  "**Clan-wide +1:** off sale · no price set, not built",
+  "**Custom responses:** parked",
+];
+
 function marketView(input: DuskSetupPanelV2Input): ContainerBuilder {
   const product = input.config.market.personalPlusOne;
-  const roleSelect = new RoleSelectMenuBuilder()
-    .setCustomId(actionId(input, "market-role"))
-    .setPlaceholder("Choose a guild-local personal +1 role")
-    .setMinValues(1)
-    .setMaxValues(1);
+  const shop = input.guildShopItems ?? [];
+  const shopLines = shop.slice(0, 10).map((item) => `${safeText(item.name, 60)}: ${item.price} Duskits`);
+  if (shop.length > 10) shopLines.push(`and ${shop.length - 10} more`);
   return new ContainerBuilder()
     .setAccentColor(0x7560ad)
     .addTextDisplayComponents(heading(input, "Market", `Guild feature: ${input.config.market.mode} · revision ${input.config.revision}`))
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(
-      `**Personal +1 item:** ${product.enabled ? "enabled" : "disabled"}\n` +
-      `**Price:** ${product.priceDuskits} Duskits · **Award role:** ${product.roleId ? `<@&${product.roleId}>` : "not set"}\n` +
-      `**Market runtime:** ${input.marketRuntimeReady ? "ready" : "blocked"} · **Purchase hold:** ${safeText(input.marketHold, 80)}\n` +
-      `**Role readiness:** ${safeText(input.marketRoleStatus, 120)}`,
+      `**Personal +1:** ${product.enabled ? "on" : "off"} · ${product.priceDuskits} Duskits\n` +
+      `${OFF_SALE_ITEM_LINES.join("\n")}\n` +
+      `**Market runtime:** ${input.marketRuntimeReady ? "ready" : "blocked"} · **Purchase hold:** ${safeText(input.marketHold, 80)}`,
     ))
-    .addTextDisplayComponents(text("Opening purchases requires review of runtime, the guild-local role, eligibility, and giveaway counting. Existing reservations keep their snapshotted terms."))
+    .addTextDisplayComponents(text(`**This server's own items** (managed with \`/shop\`)\n${shopLines.join("\n") || "None."}`))
+    .addActionRowComponents(selectRow(new StringSelectMenuBuilder()
+      .setCustomId(actionId(input, "market-item-select"))
+      .setPlaceholder("Choose an item to change")
+      .addOptions({ label: "Personal +1", value: "personal-plus-one", description: `${product.enabled ? "on" : "off"} · ${product.priceDuskits} Duskits` })))
+    .addActionRowComponents(buttonRow(button(input, "navigate-market-review", "Change purchase status", ButtonStyle.Primary)))
+    .addActionRowComponents(backRow(input, "overview"));
+}
+
+function marketItemView(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const product = input.config.market.personalPlusOne;
+  const roleSelect = new RoleSelectMenuBuilder()
+    .setCustomId(actionId(input, "market-role"))
+    .setPlaceholder("Choose the role a purchase awards")
+    .setMinValues(1)
+    .setMaxValues(1);
+  return new ContainerBuilder()
+    .setAccentColor(0x7560ad)
+    .addTextDisplayComponents(heading(input, "Personal +1", "One extra giveaway entry"))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(
+      `**Status:** ${product.enabled ? "on" : "off"}\n` +
+      `**Price:** ${product.priceDuskits} Duskits · **Award role:** ${product.roleId ? `<@&${product.roleId}>` : "not set"}\n` +
+      `**Role readiness:** ${safeText(input.marketRoleStatus, 120)}\n` +
+      "Existing reservations keep their snapshotted terms.",
+    ))
     .addActionRowComponents(buttonRow(
-      button(input, "navigate-market-price-review", "Review price change"),
-      button(input, "navigate-market-review", "Change purchase status", ButtonStyle.Primary),
+      button(input, "navigate-market-item-status", "Turn on or off"),
+      button(input, "navigate-market-price-review", "Change price"),
     ))
     .addActionRowComponents(selectRow(roleSelect))
-    .addActionRowComponents(backRow(input, "overview"));
+    .addActionRowComponents(backRow(input, "market", "Back to Market"));
+}
+
+function marketItemStatus(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const selling = input.config.market.mode === "open";
+  const blocked = !selling ? null
+    : !input.marketRuntimeReady ? "Market runtime is blocked."
+    : input.marketRoleStatus !== "ready" ? `Award role: ${input.marketRoleStatus}.` : null;
+  return settingEditor(input, {
+    setting: "market-item",
+    title: "Personal +1 status",
+    note: selling
+      ? "The Market is open, so turning this on lets members buy it now."
+      : "The Market is not open. Opening purchases also turns this item on.",
+    choices: [
+      { value: "on", label: "On", description: "Sold while the Market is open", blocked },
+      { value: "off", label: "Off", description: "Not sold; existing reservations are kept" },
+    ],
+    back: "market-item",
+    backLabel: "Back to item",
+  });
 }
 
 function marketPriceReview(input: DuskSetupPanelV2Input): ContainerBuilder {
@@ -660,7 +714,7 @@ function marketPriceReview(input: DuskSetupPanelV2Input): ContainerBuilder {
         ? button(input, "market-price-confirm", `Confirm ${nextPrice} Duskits`, ButtonStyle.Danger)
         : button(input, "market-price-enter", "Enter price (1–1,000,000)", ButtonStyle.Primary),
     ))
-    .addActionRowComponents(backRow(input, "market", "Back to Market"));
+    .addActionRowComponents(backRow(input, "market-item", "Back to item"));
 }
 
 function marketReview(input: DuskSetupPanelV2Input): ContainerBuilder {
@@ -804,6 +858,8 @@ export function buildDuskSetupPanelV2(input: DuskSetupPanelV2Input): {
     case "eligibility-restore-review": container = eligibilityExceptionReview(input, true); break;
     case "account-policy-review": container = accountPolicyReview(input); break;
     case "market": container = marketView(input); break;
+    case "market-item": container = marketItemView(input); break;
+    case "market-item-status": container = marketItemStatus(input); break;
     case "market-price-review": container = marketPriceReview(input); break;
     case "market-review": container = marketReview(input); break;
     case "transfer": container = transferView(input); break;
