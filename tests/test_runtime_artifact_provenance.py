@@ -578,6 +578,7 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
     """Exercise PR/push semantics, fail-closed verification, and policy boundaries."""
 
     def test_main_candidate_context_accepts_exact_skipped_workflow_steps_and_rejects_drift(self) -> None:
+        """Replay current main job steps and reject altered Build evidence."""
         request = main_selection_request()
         context = provenance.validate_completed_candidate_run(
             request, candidate_run_metadata(request), candidate_jobs(),

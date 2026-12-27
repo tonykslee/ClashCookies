@@ -162,6 +162,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
                 execve.assert_called_once_with(str(wrapper_path), [str(wrapper_path)], os.environ.copy())
 
     def test_provenance_module_parity_is_required_and_exact(self) -> None:
+        """Accept the reviewed validator and reject stale or absent pins."""
         with TemporaryDirectory() as directory:
             root = Path(directory)
             root.chmod(0o700)

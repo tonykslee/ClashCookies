@@ -89,6 +89,7 @@ def _bounded_digest(path: Path, expected: str, label: str) -> None:
 
 
 def verify_installed_parity(*, wrapper_path: Path, adapter_path: Path, provenance_path: Path, dispatch_path: Path | None = None) -> None:
+    """Require exact reviewed digests for every receiver module used here."""
     expected_wrapper = os.environ.get(APPROVED_WRAPPER_SHA_ENV)
     expected_adapter = os.environ.get(APPROVED_ADAPTER_SHA_ENV)
     _require(isinstance(expected_wrapper, str) and SHA256_RE.fullmatch(expected_wrapper) is not None, f"{APPROVED_WRAPPER_SHA_ENV} is missing or malformed")
