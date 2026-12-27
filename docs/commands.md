@@ -1,5 +1,7 @@
 # Commands Reference
 
+- `/account tag:<playerTag> [visibility:<private|public>]` - Open a compact player profile. The private default can use only your own linked tag for private Weight Lab evidence; explicit public visibility posts game data only. Activity is labelled as observed. War weight uses only a recorded FWA clan roster observation, recorded external measurement, or estimate-checked Weight Lab history for your own linked tag; catalog estimates are not measurements. Missing measured weight links to Weight Lab. The command and `/accounts` profile picker are disabled unless `DUSK_ACCOUNT_PROFILE_ENABLED` is enabled. `/accounts` offers a profile picker only for your own linked accounts. The command uses the existing primary guild registration; DM/user installation and additional guild rollout are not enabled.
+
 For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `/sync readiness`, see the [Dusk command discovery quick starts](feature-showcase/command-discovery.md).
 
 - `/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>` - privately confirms optional Weight Lab reward linkage after verified ownership; leave all three options empty for a one-time challenge. Staff review, the existing earning cap, durable earning control and default-off gates determine whether the +1 Duskit can be granted.

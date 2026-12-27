@@ -5343,6 +5343,55 @@
       "description": "",
       "commands": [
         {
+          "name": "account",
+          "command": "account",
+          "subcommandGroup": null,
+          "subcommand": null,
+          "description": "Open a compact player profile",
+          "usage": "/account <tag:text> [visibility:text]",
+          "examples": [
+            "/account tag:<clan-tag>",
+            "/account tag:<clan-tag> visibility:public"
+          ],
+          "options": [
+            {
+              "name": "tag",
+              "description": "Player tag to open, or choose one of your linked accounts",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            },
+            {
+              "name": "visibility",
+              "description": "Show public game profile data in channel or privately",
+              "type": "text",
+              "required": false,
+              "autocomplete": false,
+              "choices": [
+                "private",
+                "public"
+              ]
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "Use `/account tag:<playerTag>` to open public game data privately, or choose one of your linked tags from autocomplete.",
+            "Use `visibility:public` only when you want the public game profile posted in channel. It never includes Weight Lab history or Discord-link details.",
+            "The profile uses stored game data and labels activity as observed. War weight appears only for your own currently linked tag, from a stored FWA clan roster observation, a recorded external measurement, or estimate-checked Weight Lab history; catalog estimates are not treated as measurements. If the private Weight Lab gate is off, the profile says the value is unavailable; if no measured value exists, it says not recorded and links to Weight Lab.",
+            "The command is currently gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default.",
+            "It uses the existing primary guild command registration; DM/user installation and additional guild rollout are not enabled."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Private by default · profile is disabled unless DUSK_ACCOUNT_PROFILE_ENABLED is enabled; public lookup contains game data only.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
           "name": "accounts",
           "command": "accounts",
           "subcommandGroup": null,
