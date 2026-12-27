@@ -45,6 +45,45 @@ function validEligibilityRules(value: unknown): boolean {
     (rule.days === null || (Number.isSafeInteger(rule.days) && (rule.days as number) >= 1 && (rule.days as number) <= DUSK_ELIGIBILITY_MAX_DAYS)));
 }
 
+/** Earning rules a guild can re-price or switch off; defaults are the owner-approved rates. */
+export const DUSK_EARNING_RULE_IDS = ["fwaWar", "proactiveSwap", "weeklyQuest", "repAction"] as const;
+export type DuskEarningRuleId = (typeof DUSK_EARNING_RULE_IDS)[number];
+export type DuskEarningRuleSetting = { enabled: boolean; amount: number };
+export type DuskEarningRules = Partial<Record<DuskEarningRuleId, DuskEarningRuleSetting>>;
+/** No rate may exceed the weekly cap of its bucket. */
+export const DUSK_EARNING_RULE_DEFAULTS: Record<DuskEarningRuleId, { amount: number; max: number }> = {
+  fwaWar: { amount: 4, max: 30 },
+  proactiveSwap: { amount: 8, max: 30 },
+  weeklyQuest: { amount: 8, max: 30 },
+  repAction: { amount: 2, max: 20 },
+};
+
+export function isDuskEarningRuleId(value: string): value is DuskEarningRuleId {
+  return (DUSK_EARNING_RULE_IDS as readonly string[]).includes(value);
+}
+
+export function duskEarningRuleSetting(config: Pick<DuskGuildEconomyConfig, "earning"> | null, ruleId: DuskEarningRuleId): DuskEarningRuleSetting {
+  return config?.earning.rules?.[ruleId] ?? { enabled: true, amount: DUSK_EARNING_RULE_DEFAULTS[ruleId].amount };
+}
+
+/**
+ * The rule as it stood when an activity happened, read from the settings audit. A later rate or switch
+ * never reprices or revives earlier activity.
+ */
+export function duskEarningRuleAt(config: DuskGuildEconomyConfig | null, ruleId: DuskEarningRuleId, at: Date): DuskEarningRuleSetting {
+  if (!config) return duskEarningRuleSetting(null, ruleId);
+  const before = config.audit.filter((entry) => Date.parse(entry.at) <= at.getTime()).at(-1)?.newValue;
+  return duskEarningRuleSetting(before ?? config.audit[0]?.oldValue ?? config, ruleId);
+}
+
+function validEarningRules(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  return Object.entries(value).every(([ruleId, rule]) =>
+    isDuskEarningRuleId(ruleId) && isRecord(rule) && typeof rule.enabled === "boolean" &&
+    Number.isSafeInteger(rule.amount) && (rule.amount as number) >= 1 && (rule.amount as number) <= DUSK_EARNING_RULE_DEFAULTS[ruleId].max);
+}
+
 const KEY_PREFIX = "dusk_guild_economy:";
 const AUTHORITY_KEY = "dusk_guild_economy_authority";
 
@@ -55,7 +94,7 @@ export type DuskGuildEconomyConfig = {
   updatedAt: string | null;
   updatedBy: string | null;
   reason: string | null;
-  earning: { enabled: boolean; effectiveStartsAt: string | null };
+  earning: { enabled: boolean; effectiveStartsAt: string | null; rules?: DuskEarningRules };
   proactiveSwap: { enabled: boolean; effectiveStartsAt: string | null };
   transfer: { mode: "off" | "preview" | "on"; paidEnabled: boolean; clanTags: string[]; effectiveStartsAt: string | null; paidEffectiveStartsAt: string | null };
   market: {
@@ -159,6 +198,7 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   const product = isRecord(market) ? market.personalPlusOne : null;
   const audit = decoded.audit;
   if (!isRecord(earning) || typeof earning.enabled !== "boolean" || !validTimestamp(earning.effectiveStartsAt)) return null;
+  if (!validEarningRules(earning.rules)) return null;
   if (!isRecord(proactive) || typeof proactive.enabled !== "boolean" || !validTimestamp(proactive.effectiveStartsAt)) return null;
   if (!isRecord(transfer) || !["off", "preview", "on"].includes(String(transfer.mode)) || typeof transfer.paidEnabled !== "boolean" || !Array.isArray(transfer.clanTags) || transfer.clanTags.some((tag) => typeof tag !== "string" || !/^#[0-9A-Z]{3,15}$/i.test(tag)) || !validTimestamp(transfer.effectiveStartsAt) || !validTimestamp(transfer.paidEffectiveStartsAt)) return null;
   if (!isRecord(market) || !["closed", "open", "held"].includes(String(market.mode)) || !isRecord(product) || typeof product.enabled !== "boolean" || !Number.isSafeInteger(product.priceDuskits) || (product.priceDuskits as number) < 1 || (product.priceDuskits as number) > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE || !(product.roleId === null || (typeof product.roleId === "string" && /^\d{15,22}$/.test(product.roleId)))) return null;
@@ -190,7 +230,11 @@ function withoutAudit(config: DuskGuildEconomyConfig): Omit<DuskGuildEconomyConf
 function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch, at: Date): DuskGuildEconomyConfig {
   const next: DuskGuildEconomyConfig = {
     ...config,
-    earning: { ...config.earning, ...patch.earning },
+    earning: {
+      ...config.earning,
+      ...patch.earning,
+      ...(config.earning.rules || patch.earning?.rules ? { rules: { ...config.earning.rules, ...patch.earning?.rules } } : {}),
+    },
     proactiveSwap: { ...config.proactiveSwap, ...patch.proactiveSwap },
     transfer: { ...config.transfer, ...patch.transfer, clanTags: patch.transfer?.clanTags ? [...new Set(patch.transfer.clanTags)] : config.transfer.clanTags },
     market: {
@@ -206,6 +250,7 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
   if (!config.transfer.paidEnabled && next.transfer.paidEnabled && !next.transfer.paidEffectiveStartsAt) {
     next.transfer.paidEffectiveStartsAt = at.toISOString();
   }
+  if (!validEarningRules(next.earning.rules)) throw new Error("earning rule amounts are outside their allowed range");
   if (next.earning.enabled && (!next.earning.effectiveStartsAt || !Number.isFinite(Date.parse(next.earning.effectiveStartsAt)))) throw new Error("earning activation needs an effective start time");
   if (next.proactiveSwap.enabled && (!next.proactiveSwap.effectiveStartsAt || !Number.isFinite(Date.parse(next.proactiveSwap.effectiveStartsAt)))) throw new Error("proactive swap activation needs an effective start time");
   if (next.transfer.mode !== "off" && (!next.transfer.effectiveStartsAt || !Number.isFinite(Date.parse(next.transfer.effectiveStartsAt)))) throw new Error("transfer activation needs an effective start time");
