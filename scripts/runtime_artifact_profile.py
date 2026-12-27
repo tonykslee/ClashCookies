@@ -64,6 +64,7 @@ def classify(*, root: Path, base: str, head: str, event: str, ref_name: str,
         # whose exact cumulative inputs can be reproduced from this test merge.
         full = {
             **cumulative,
+            "classification": "high-risk",
             "profile": ci_validation.HIGH_RISK_PROFILE,
             "integrationProfile": ci_validation.FULL_INTEGRATION_PROFILE,
             "runFull": True,

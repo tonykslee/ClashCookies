@@ -352,6 +352,21 @@ def _reconstruct_pr_tree(base_sha: str, head_sha: str) -> str:
     return tree
 
 
+def _provider_test_merge_identity(repository: str, tested_sha: str, token: str) -> tuple[str, list[str]]:
+    """Read the immutable PR test-merge commit; its short-lived ref may be gone."""
+    if not _valid_sha(tested_sha):
+        raise ValueError("provider-tested merge SHA is malformed")
+    value = _request(f"https://api.github.com/repos/{repository}/git/commits/{tested_sha}", token)
+    tree = value.get("tree") if isinstance(value.get("tree"), dict) else {}
+    parents = value.get("parents")
+    if value.get("sha") != tested_sha or not _valid_sha(tree.get("sha")) or not isinstance(parents, list):
+        raise ValueError("provider-tested merge commit metadata is missing or malformed")
+    parent_shas = [parent.get("sha") for parent in parents if isinstance(parent, dict)]
+    if len(parent_shas) != len(parents) or any(not _valid_sha(parent) for parent in parent_shas):
+        raise ValueError("provider-tested merge parent metadata is malformed")
+    return tree["sha"], parent_shas
+
+
 def _jobs_for_run(repository: str, run_id: int, token: str) -> list[dict[str, Any]]:
     api = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}/jobs"
     values: list[dict[str, Any]] = []
@@ -419,8 +434,7 @@ def find_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, res
             return _fail("producer marker does not bind the exact pull request ancestry")
         if marker_blob != workflow_blob or marker_fingerprint != fingerprint or marker_profile != integration_profile:
             return _fail("producer marker workflow or lifecycle inputs differ")
-        tested_parents = _git("log", "-1", "--format=%P", tested_sha).split()
-        tested_commit_tree = _git("rev-parse", f"{tested_sha}^{{tree}}")
+        tested_commit_tree, tested_parents = _provider_test_merge_identity(repository, tested_sha, token)
         if tested_parents != [marker_base, marker_head] or tested_commit_tree != tested_tree:
             return _fail("producer marker does not match immutable tested merge commit")
         run = {**run, "tested_sha": tested_sha, "tested_tree": tested_tree, "tested_parents": tested_parents}
@@ -519,7 +533,7 @@ def admit_promotion_reuse(*, repository: str, actor: str, owner_id: int, main_ba
         if (tested != dev_head_sha or tree != tested_tree or parents != [parent1, parent2]
                 or _git("rev-parse", f"{tested}^{{tree}}") != tree
                 or blob != workflow_blob or mark_fingerprint != fingerprint or profile != integration_profile
-                or matrix != matrix_fingerprint() or validation != parent1 or validation != main_base_sha
+                or matrix != matrix_fingerprint() or validation != main_base_sha
                 or blob != _git("rev-parse", f"{tested}:{WORKFLOW_PATH}")):
             return _fail("dev push marker differs from immutable source or promotion inputs")
         for scenario in PUBLIC_LIFECYCLE_SCENARIOS:

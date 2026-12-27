@@ -185,7 +185,7 @@ jobs:
           fi
           reuse="$(printf '%s' "$decision" | jq -r '.reuse')"
           echo "reuse_lifecycle=$reuse" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$decision" | jq -r '"Public lifecycle evidence reuse: \\(.reuse) — \\(.reason)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$decision" | jq -r '"Public lifecycle evidence reuse: \(.reuse) — \(.reason)"' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Publish development validation artifact
         if: steps.build.outputs.run_full == 'true'
