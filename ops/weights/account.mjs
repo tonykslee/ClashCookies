@@ -15,7 +15,7 @@ const num = (v) => new Intl.NumberFormat('en-US').format(v);
 const date = (v, options) => new Date(v).toLocaleDateString([], options ?? { dateStyle: 'medium' });
 const day = (v) => date(v, { month: 'short', day: 'numeric' });
 
-let accounts = [], selected = null, entries = [], signedIn = false;
+let accounts = [], selected = null, entries = [], signedIn = false, check = null;
 let lab = { exportText: '', townHall: null, measured: null, goal: null };
 /** snapshot is the saved entry currently on screen; it is shown, never saved again. */
 let snapshot = null, exportKey = null, savedSignature = null, timer = null, view = 0, filling = false;
@@ -35,6 +35,26 @@ function status(text, bad = false) {
 const idleStatus = 'Your war weight, goal and the village details these results need are saved to your private history automatically.';
 const account = () => accounts.find((a) => a.playerTag === selected);
 const label = (a) => a.playerName ?? a.playerTag;
+
+const UNVERIFIED = {
+  unsupported_town_hall: 'The check only covers Town Hall 15, 17 and 18 so far.',
+  unknown_levels: 'This village has upgrades the check does not know yet.',
+  too_far: 'It is more than 2,000 away from what this village export suggests.',
+  export_too_old: 'This export is more than 30 days old. Paste a new one.',
+  town_hall_changed: 'Your Town Hall has changed since this export. Paste a new one.',
+  relinked: 'This account was unlinked or moved since you saved it. Paste a new export.',
+};
+/** The server's check of the newest saved export; the page never works it out itself. */
+function renderCheck() {
+  const node = $('#weight-check');
+  node.hidden = !signedIn || !check;
+  if (node.hidden) return;
+  const verified = check.status === 'verified';
+  node.classList.toggle('verified', verified);
+  node.replaceChildren(el('strong', '', `${verified ? 'Verified' : 'Unverified'} war weight: ${num(check.measuredWeight)}`), verified
+    ? ` It is within 2,000 of what your newest saved village export suggests. This is an estimate-based check, not a game reading. /accounts in Discord shows it to you until ${date(check.expiresAt)}.`
+    : ` ${UNVERIFIED[check.reason] ?? 'It could not be checked.'} It is still saved to your history.`);
+}
 
 /** Read only the tag and the fields the calculator uses, so nothing else is ever uploaded. */
 function reduced(text) {
@@ -83,7 +103,7 @@ async function open(id) {
 
 /** Switch account: its own history and last saved result, or a clean page. */
 async function choose(tag, { keepInputs = false } = {}) {
-  selected = tag; entries = []; const turn = ++view;
+  selected = tag; entries = []; check = null; renderCheck(); const turn = ++view;
   clearTimeout(timer);
   try { localStorage.setItem('weight-lab-account', tag); } catch {}
   renderAccounts();
@@ -92,6 +112,7 @@ async function choose(tag, { keepInputs = false } = {}) {
   if (!result || turn !== view) return;
   if (result.status !== 200) { entries = null; renderHistory(); note('History is unavailable right now. Weight Lab still works on this device.', true); return; }
   entries = result.body.entries;
+  check = result.body.check; renderCheck();
   renderHistory();
   // Never replace something pasted while the history was loading.
   if (!keepInputs && entries.length && !$('#village-json').value.trim()) await open(entries.at(-1).id);
@@ -204,6 +225,7 @@ async function save() {
   if (selected !== tag) return;
   status(result.body.outcome === 'saved' ? `Saved to ${label(chosen)}'s history.` : `Updated the saved result from ${date(entry.savedAt)}.`);
   note('');
+  check = result.body.check; renderCheck();
   if (entries) entries = [...entries.filter((e) => e.id !== entry.id), entry].sort((a, b) => a.savedAt.localeCompare(b.savedAt));
   renderHistory();
 }
@@ -243,7 +265,8 @@ for (const id of ['#baseline', '#goal']) $(id).addEventListener('change', (event
 
 function signedOut(message = '') {
   const wasSignedIn = signedIn;
-  signedIn = false; accounts = []; entries = []; selected = null; view += 1; clearTimeout(timer);
+  signedIn = false; accounts = []; entries = []; selected = null; check = null; view += 1; clearTimeout(timer);
+  renderCheck();
   $('#signin').hidden = false; $('#account').hidden = true; $('#save-row').hidden = true;
   renderHistory();
   // Saved villages leave the screen with the session.
@@ -293,7 +316,7 @@ if (accountsEnabled) {
   window.addEventListener('focus', async () => {
     if (!signedIn || !(await refresh())) return;
     if (accounts.length && !account()) void choose(accounts[0].playerTag);
-    else if (!accounts.length) { selected = null; renderHistory(); }
+    else if (!accounts.length) { selected = null; check = null; renderCheck(); renderHistory(); }
   });
   start().catch(() => {});
 }

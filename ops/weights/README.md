@@ -132,6 +132,12 @@ DELETE FROM "WeightLabAnalysis" WHERE "discordUserId" = '<requester Discord user
 
 Unlinking a tag hides its history but does not delete it.
 
+### Verified weight
+
+The server compares the newest saved export of an account with its measured weight. It is **verified** when the Town Hall is 15, 17 or 18, the weight is within 2,000 of the fitted line, the export is at most 30 days old, the account's Town Hall has not changed and the tag has not been unlinked or moved since. Everything else is saved and shown as unverified with the reason. The member sees their verified weight beside the current weight in their own `/accounts` view. It is not added when someone else looks up their accounts; a view the member posts publicly does include it. It does not change rosters, FWA tools or any stored weight, and nothing extra is stored: the answer is worked out from history, only while `DUSK_WEIGHT_LAB_ENABLED` is on.
+
+It is an estimate-based check, not a game reading. An export can be edited and ordinary linking does not prove ownership. The line was fitted on one player's 29 exports from 14 accounts at those Town Halls (worst miss when the account was left out: 1,266); rushed or unusual villages are untested. To refit, change `WEIGHT_CHECK_MODEL` in `src/services/weightLabCheck.ts` and its version. Raw exports used for fitting are not kept in this repository.
+
 To turn it on, each step needs the owner's approval:
 
 1. Approve and publish privacy wording that covers the stored fields above, and confirm encryption at rest and backup expiry.

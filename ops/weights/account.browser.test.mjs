@@ -11,6 +11,9 @@ const MAIN = '#PYLQ0289', ALT = '#GRJCUV89';
 const types = { mjs: 'text/javascript', css: 'text/css', html: 'text/html', svg: 'image/svg+xml', woff2: 'font/woff2', json: 'application/json' };
 const village = (tag, timestamp) => JSON.stringify({ tag, timestamp, private: 'never-upload', buildings: [{ data: 1000001, lvl: 16 }, { data: 1000009, lvl: 16, cnt: 4 }] });
 
+/** Stand-in for the server's check: only the first weight passes. */
+const checkFor = (e) => ({ entryId: e.id, measuredWeight: e.measuredWeight, ...(e.measuredWeight === 121000 ? { status: 'verified', expiresAt: '2027-01-05T12:00:00.000Z' } : { status: 'unverified', reason: 'too_far' }) });
+
 /** Serve the real page files and a stand-in for this site's API; record everything sent to it. */
 async function open(browser, { enabled, signedIn = true, device = {} }) {
   const context = await browser.newContext(device);
@@ -27,12 +30,15 @@ async function open(browser, { enabled, signedIn = true, device = {} }) {
       if (url.pathname === '/auth/logout') return route.fulfill({ status: 204 });
       const id = url.pathname.split('/')[4];
       if (id) return json(200, { entry: entries.find((e) => e.id === id) });
-      if (request.method() === 'GET') return json(200, { entries: url.searchParams.get('tag') === MAIN ? entries : [] });
+      if (request.method() === 'GET') {
+        const own = url.searchParams.get('tag') === MAIN ? entries : [];
+        return json(200, { entries: own, check: own.length ? checkFor(own.at(-1)) : null });
+      }
       const sent = JSON.parse(request.postData());
       const day = String(entries.length + 1).padStart(2, '0');
       const entry = { id: `entry-${day}`, playerTag: sent.playerTag, savedAt: `2026-12-${day}T12:00:00.000Z`, exportedAt: `2026-12-${day}T11:00:00.000Z`, measuredWeight: sent.measuredWeight, goalWeight: sent.goalWeight, townHall: 16, village: sent.export };
       entries.push(entry);
-      return json(201, { outcome: 'saved', entry });
+      return json(201, { outcome: 'saved', entry, check: checkFor(entry) });
     }
     if (url.pathname === '/account-config.mjs' && enabled) return route.fulfill({ contentType: types.mjs, body: 'export const accountsEnabled = true;' });
     const file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
@@ -84,6 +90,8 @@ test('Weight Lab accounts: anonymous stays local; signed-in members save, switch
       await fill(page, '#baseline', '121000');
       await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 1);
       assert.doesNotMatch(posts()[0].body, /never-upload/);
+      await page.locator('#weight-check.verified').waitFor();
+      assert.match(await page.locator('#weight-check').innerText(), /Verified war weight: 121,000.*estimate-based check/s);
 
       await page.locator('#replace').click();
       await fill(page, '#village-json', village(MAIN, 1798200000));
@@ -92,11 +100,13 @@ test('Weight Lab accounts: anonymous stays local; signed-in members save, switch
       await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 2);
       assert.equal(entries.length, 2);
       assert.equal(await page.locator('.chart circle.dot').count(), 2);
+      assert.match(await page.locator('#weight-check').innerText(), /Unverified war weight: 125,000.*more than 2,000/s);
 
       await page.locator('#accounts button').nth(1).click();
       await noteStarts(page, 'No saved analysis for Little Kettle');
       assert.equal(await page.locator('#baseline').inputValue(), '');
       assert.equal(await page.locator('.entries li').count(), 0);
+      assert.equal(await page.locator('#weight-check').isVisible(), false);
 
       await page.locator('#accounts button').nth(0).click();
       await noteStarts(page, 'Saved ');
