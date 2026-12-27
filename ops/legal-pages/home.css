@@ -85,6 +85,7 @@
 .news .wrap{display:grid;grid-template-columns:1.25fr 1fr;gap:3rem 4rem}
 .news h2{font-size:2rem;color:#fff;margin-bottom:1rem}
 .news p{margin-top:.7rem;max-width:38rem;white-space:pre-line}
+#follow-link{margin-left:1.2rem}
 .news h3{font-size:1.2rem;color:#fff}
 .news .release-meta{color:var(--on-night-soft);font-size:.9rem;margin-top:.5rem}
 .news li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 1rem;padding:.8rem 0;border-top:1px solid var(--night-rule)}
@@ -124,6 +125,7 @@ footer p{max-width:44rem}
 @media (max-width:800px){
   .top .wrap{padding-block:1rem;align-items:flex-start;flex-direction:column;gap:.3rem}
   .top nav{gap:0 1.1rem;font-size:.97rem}
+  .pitch .actions .button{flex:1 1 100%}
   .log-head{padding:8.5rem 0 7rem}
   .log-head .sun{--d:7rem;right:1.25rem}
   .entry{grid-template-columns:1fr;padding:1.5rem 0}
