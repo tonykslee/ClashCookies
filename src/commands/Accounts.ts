@@ -8,6 +8,8 @@ import {
   Client,
   ComponentType,
   EmbedBuilder,
+  MessageFlags,
+  StringSelectMenuBuilder,
 } from "discord.js";
 import { formatCompetitiveLeagueBadge, resolveCompetitiveLeagueBadgeMap, type CompetitiveLeagueBadgeMap } from "../helper/competitiveLeagueBadge";
 import { Command } from "../Command";
@@ -33,6 +35,8 @@ import { toFailureTelemetry } from "../services/telemetry/ingest";
 import { HOME_VILLAGE_LEAGUE_TIER_RECORDS, normalizeHomeVillageLeagueMatchText } from "../services/HomeVillageLeagueTaxonomy";
 import { isWeightLabEnabled } from "../services/web/WeightLabWebServer";
 import { openSelfTodoFromAccounts } from "./Todo";
+import { buildAccountProfileView, canOpenLinkedAccountProfile, extractAccountProfileAchievements, resolveProfileWarWeight } from "../services/AccountProfileViewService";
+import { isAuthoritativeLivePlayerCurrentSource } from "../services/PlayerCurrentFreshness";
 
 type ClanGroup = {
   key: string;
@@ -492,6 +496,23 @@ function buildAccountsControlsRow(
   return [row, viewRow];
 }
 
+function profileSelectRow(prefix: string, rows: AccountDisplayRow[]) {
+  if (rows.length === 0) return null;
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(`${prefix}:profile`)
+    .setPlaceholder("Open player profile")
+    .addOptions(rows.slice(0, 25).map((row) => ({
+      label: `${row.name} · TH${row.townHall ?? "?"}`.slice(0, 100),
+      value: row.tag,
+      description: row.tag,
+    })));
+  return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+}
+
+function profileFeatureEnabled(): boolean {
+  return ["1", "true", "yes", "on", "enabled"].includes((process.env.DUSK_ACCOUNT_PROFILE_ENABLED ?? "").trim().toLowerCase());
+}
+
 function buildEmbeds(
   rows: AccountDisplayRow[],
   townHallEmojiByLevel: AccountDisplayEmojiMap,
@@ -710,13 +731,19 @@ export const Accounts: Command = {
     // Only authorized members are offered Add Weight; every use re-checks.
     const showAddWeight = !selfOnly && (await canAddWeight(interaction));
     const showTodo = !selfOnly && !rawTag && targetDiscordUserId === interaction.user.id;
+    const showProfiles = profileFeatureEnabled() && !rawTag && !selectedDiscordUser && targetDiscordUserId === interaction.user.id;
+    const profiles = showProfiles ? profileSelectRow(prefix, rows) : null;
     let page = 0;
     let refreshing = false;
     let view: AccountsView = "overview";
+    const controls = () => [
+      ...buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
+      ...(profiles ? [profiles] : []),
+    ];
 
     const reply = await interaction.editReply({
       embeds: [embedsByView[view][page]],
-      components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
+      components: controls(),
     });
 
     const collector = reply.createMessageComponentCollector({
@@ -741,7 +768,7 @@ export const Accounts: Command = {
         page = 0;
         await btn.update({
           embeds: [embedsByView[view][page]],
-          components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
+          components: controls(),
         });
         return;
       }
@@ -771,7 +798,7 @@ export const Accounts: Command = {
               if (page >= embedsByView[view].length) page = Math.max(0, embedsByView[view].length - 1);
               await interaction.editReply({
                 embeds: [embedsByView[view][page]],
-                components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, refreshing, showAddWeight, showTodo, view),
+                components: controls(),
               });
             },
           });
@@ -786,7 +813,7 @@ export const Accounts: Command = {
         try {
           await btn.update({
             embeds: [embedsByView[view][page]],
-            components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, true, showAddWeight, showTodo, view),
+            components: controls(),
           });
           try {
             await runWithCoCQueueContext(
@@ -822,7 +849,7 @@ export const Accounts: Command = {
           } finally {
             await interaction.editReply({
               embeds: [embedsByView[view][page]],
-              components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, false, showAddWeight, showTodo, view),
+              components: controls(),
             }).catch(() => undefined);
           }
         } finally {
@@ -835,9 +862,65 @@ export const Accounts: Command = {
       if (btn.customId.endsWith(":next")) page = Math.min(embedsByView[view].length - 1, page + 1);
       await btn.update({
         embeds: [embedsByView[view][page]],
-        components: buildAccountsControlsRow(prefix, page, embedsByView[view].length, false, showAddWeight, showTodo, view),
+        components: controls(),
       });
     });
+
+    if (showProfiles && profiles) {
+      const profileCollector = reply.createMessageComponentCollector({
+        componentType: ComponentType.StringSelect,
+        time: 5 * 60 * 1000,
+        filter: (select) => select.user.id === interaction.user.id && select.customId === `${prefix}:profile`,
+      });
+      profileCollector.on("collect", async (select) => {
+        const selectedTag = normalizeTag(select.values[0] ?? "");
+        const freshLinks = await listPlayerLinksForDiscordUser({ discordUserId: interaction.user.id }).catch(() => []);
+        if (!canOpenLinkedAccountProfile({
+          requesterId: interaction.user.id,
+          interactionUserId: select.user.id,
+          selectedTag,
+          linkedTags: freshLinks.map((link) => link.playerTag),
+        })) {
+          await select.reply({ content: "That linked account is no longer available to you.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+        const current = (await playerCurrentService.listPlayerCurrentByTags([selectedTag])).get(selectedTag);
+        if (!current) {
+          await select.reply({ content: "No saved game profile is available for that account yet.", flags: MessageFlags.Ephemeral });
+          return;
+        }
+        const selectedRow = rows.find((row) => normalizeTag(row.tag) === selectedTag);
+        const weightLabEnabled = isWeightLabEnabled(process.env);
+        const profileWeight = resolveProfileWarWeight({
+          privateView: true,
+          weightLabEnabled,
+          weightLabValue: selectedRow?.verifiedWeight,
+          storedValue: selectedRow?.weight,
+          storedSource: selectedRow?.weightSource,
+        });
+        const profile = buildAccountProfileView({
+          name: current.playerName ?? selectedTag,
+          tag: selectedTag,
+          townHall: current.townHall,
+          clanName: current.currentClanName,
+          clanTag: current.currentClanTag,
+          leagueName: current.leagueName,
+          leagueStatus: selectedRow?.competitive.status ?? "unavailable",
+          trophies: current.trophies,
+          builderTrophies: current.builderTrophies,
+          warStars: current.warStars,
+          expLevel: current.expLevel,
+          lastSeenAt: isAuthoritativeLivePlayerCurrentSource(current.lastSource) ? current.lastSeenAt : null,
+          achievements: extractAccountProfileAchievements(current.achievementsJson),
+          measuredWeight: profileWeight.value,
+          weightStatus: profileWeight.status,
+          weightProvenance: profileWeight.provenance,
+          privateView: true,
+          leagueBadges: competitiveBadges,
+        });
+        await select.reply({ flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2, components: [profile] });
+      });
+    }
 
     collector.on("end", async () => {
       await interaction
