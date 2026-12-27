@@ -43,5 +43,21 @@ export const GUILD_CLAN_COMMAND_DEFINITION = {
       })),
     },
     { name: "list", description: "List this server's clans", type: ApplicationCommandOptionType.Subcommand },
+    {
+      name: "health",
+      description: "See activity, donations and missed war attacks for one of your clans",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [
+        tagOption,
+        {
+          name: "weeks",
+          description: "How many weeks to look back (default 4)",
+          type: ApplicationCommandOptionType.Integer,
+          required: false,
+          min_value: 1,
+          max_value: 8,
+        },
+      ],
+    },
   ],
 };

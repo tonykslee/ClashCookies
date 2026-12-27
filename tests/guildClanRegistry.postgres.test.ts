@@ -350,3 +350,66 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
     expect((await prisma.guildClanMemberWeek.findFirstOrThrow()).donations).toBe(600);
   });
 });
+
+describe.skipIf(!databaseUrl)("server clan health", () => {
+  const CLAN = "#2QG2C08UP";
+  const now = new Date("2026-10-15T12:00:00Z");
+  const weeks = [new Date("2026-10-05T00:00:00Z"), new Date("2026-10-12T00:00:00Z")];
+
+  beforeAll(async () => {
+    await prisma.guildClanWarAttack.deleteMany();
+    await prisma.guildClanWarMember.deleteMany();
+    await prisma.guildClanWar.deleteMany();
+    await prisma.guildClanMemberWeek.deleteMany();
+    const row = (playerTag: string, weekStart: Date, activeDays: number, donations = 0) => ({
+      clanTag: CLAN, weekStart, playerTag, donations, lastDonationCount: 0, lastSignature: "", activeDays,
+    });
+    await prisma.guildClanMemberWeek.createMany({
+      data: [
+        row("#A", weeks[0], 0b11, 40), row("#A", weeks[1], 0b1, 10),
+        row("#IDLE", weeks[0], 0), row("#IDLE", weeks[1], 0),
+        row("#NEW", weeks[1], 0),
+        row("#LEFT", weeks[0], 0),
+      ],
+    });
+    const war = async (warStartTime: Date, state: string) => {
+      const key = { clanTag: CLAN, warStartTime };
+      await prisma.guildClanWar.create({
+        data: { ...key, warEndTime: new Date(warStartTime.getTime() + 1), state, teamSize: 5, attacksPerMember: 2 },
+      });
+      await prisma.guildClanWarMember.create({ data: { ...key, playerTag: "#A", playerName: "Ace" } });
+      await prisma.guildClanWarAttack.create({ data: { ...key, playerTag: "#A", attackOrder: 1, stars: 3, destruction: 100 } });
+    };
+    await war(new Date("2026-10-06T00:00:00Z"), "warEnded");
+    await war(new Date("2026-10-13T00:00:00Z"), "inWar");
+  });
+
+  it("counts only finished wars and current members, and does not call a newcomer inactive", async () => {
+    const { getGuildClanHealth, formatGuildClanHealth } = await import("../src/services/GuildClanHealthService");
+    const health = (await getGuildClanHealth(CLAN, 4, now))!;
+    expect(health.warsRecorded).toBe(1);
+    expect(health.members.map((m) => m.playerTag).sort()).toEqual(["#A", "#IDLE", "#NEW"]);
+    expect(health.members.find((m) => m.playerTag === "#A")).toMatchObject({
+      donations: 50, activeDays: 3, warAttacksUsed: 1, warAttacksAllowed: 2,
+    });
+    const text = formatGuildClanHealth(health, new Map()).join("\n");
+    expect(text).toContain("**No activity seen (1)**\n- Unknown player `#IDLE`");
+    expect(text).toContain("- Ace `#A`: 1");
+    expect(await getGuildClanHealth("#2RVGJYLC0", 4, now)).toBeNull();
+  });
+
+  it("refuses a clan the server has not listed", async () => {
+    await prisma.guildClan.deleteMany();
+    await prisma.guildClan.create({ data: { guildId: SERVER_A, clanTag: CLAN } });
+    const editReply = vi.fn();
+    const interaction = {
+      guildId: SERVER_B,
+      memberPermissions: { has: () => true },
+      deferReply: vi.fn(),
+      editReply,
+      options: { getSubcommand: () => "health", getString: () => CLAN, getInteger: () => null },
+    };
+    await GuildClanCommand.run({} as never, interaction as never, {} as never);
+    expect(editReply.mock.calls[0][0].content).toContain("is not on this server's list");
+  });
+});
