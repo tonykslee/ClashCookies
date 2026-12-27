@@ -61,3 +61,5 @@ export class GuildClanService {
     return count > 0 ? "removed" : "not_found";
   }
 }
+
+export const guildClanService = new GuildClanService();

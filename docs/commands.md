@@ -226,6 +226,8 @@ Linking in those servers: `/link verify` (in-game API token), `/link status`, `/
 
 `/shop` sells a server's own items for its Duskits. Members use `/shop list` and `/shop buy`; administrators use `add` (optionally with a role given automatically), `remove`, `orders`, `deliver` and `refund`.
 
+`/roster` also works there for CWL rosters of clans added with `/clan add`. Season planning, member import and setting account weights are not available, and FWA rosters cannot be created. Creating or refreshing those rosters never changes the CWL registry, CWL state or FWA member data.
+
 ## Autorole nickname templates
 
 Autorole can apply Discord nicknames during `/autorole refresh` when nickname sync is enabled:

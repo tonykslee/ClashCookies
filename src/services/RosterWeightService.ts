@@ -1,3 +1,4 @@
+import { isHomeRosterGuild } from "./RosterHomeGuild";
 import { prisma } from "../prisma";
 import { playerCurrentService } from "./PlayerCurrentService";
 import {
@@ -261,9 +262,10 @@ export class RosterWeightService {
 
     const roster = await prisma.roster.findUnique({
       where: { id: rosterId },
-      select: { id: true },
+      select: { id: true, guildId: true },
     });
-    if (!roster) {
+    // Manual weights are shared by every server, so only the configured server may change them.
+    if (!roster || !isHomeRosterGuild(roster.guildId)) {
       return { outcome: "roster_not_found", rosterId };
     }
 

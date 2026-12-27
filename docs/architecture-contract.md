@@ -171,6 +171,7 @@ Each domain concept must have exactly one authoritative owner.
 | Background to-do refresh of activated users' accounts outside tracked clans: at most 500 accounts per activity cycle, taking turns above that | TodoSnapshotService |
 | Server-clan polling cost: per 15-minute pass, at most 100 clans, each one war read (competitive), one member read, and CWL reads on days 1-12; above 100 clans, passes rotate | GuildClanWarEvidenceService |
 | A linked player's war in a server-listed clan, shown by /todo and war reminders | GuildClanWar evidence, overlaid at read time by GuildClanWarOverlay; stored todo snapshots are never changed |
+| Rosters outside `GUILD_ID` (CWL only, clans from GuildClan); they never write the CWL registry, CWL state, FWA member data or shared manual weights | RosterHomeGuild gate in roster command, RosterService and RosterWeightService |
 | Generic Clash layout link lifecycle, freshness, and post provenance | LayoutRecord |
 | Per-layout expiration-alert policy | LayoutAlertConfig |
 | Durable per-layout/freshness-episode/target expiration-alert delivery claims and outcomes | LayoutAlertDelivery |
