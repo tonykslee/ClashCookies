@@ -533,7 +533,7 @@ def admit_promotion_reuse(*, repository: str, actor: str, owner_id: int, main_ba
         if (tested != dev_head_sha or tree != tested_tree or parents != [parent1, parent2]
                 or _git("rev-parse", f"{tested}^{{tree}}") != tree
                 or blob != workflow_blob or mark_fingerprint != fingerprint or profile != integration_profile
-                or matrix != matrix_fingerprint() or validation != parent1 or validation != main_base_sha
+                or matrix != matrix_fingerprint() or validation != main_base_sha
                 or blob != _git("rev-parse", f"{tested}:{WORKFLOW_PATH}")):
             return _fail("dev push marker differs from immutable source or promotion inputs")
         for scenario in PUBLIC_LIFECYCLE_SCENARIOS:

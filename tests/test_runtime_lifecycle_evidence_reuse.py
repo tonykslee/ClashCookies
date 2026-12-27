@@ -270,8 +270,12 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         jobs.append({"id": len(jobs) + 1, "run_id": run["id"], "run_attempt": 1,
                      "head_sha": "c" * 40, "name": "Publish validated production candidate handoff",
                      "status": "completed", "conclusion": "skipped", "steps": []})
+        # The pushed dev merge's first parent is its prior dev tip, while its
+        # validation base is the main SHA from which the promotion is made.
+        # They are different commit identities in real dev -> main promotion.
+        dev_parent = "8" * 40
         marker = reuse.push_evidence_step_name(
-            tested_sha=dev, tree_sha=tree, parents=[base, "c" * 40], validation_base_sha=base,
+            tested_sha=dev, tree_sha=tree, parents=[dev_parent, "c" * 40], validation_base_sha=base,
             fingerprint=fingerprint, integration_profile="full", workflow_blob=blob,
         )
         next(j for j in jobs if j["name"] == "Build SHA-bound runtime artifact")["steps"] = [
@@ -288,7 +292,7 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         value = self.promotion_fixture()
         git_values = {
             ("rev-parse", f"{'b'*40}^{{tree}}"): "e" * 40,
-            ("log", "-1", "--format=%P", "b" * 40): f"{'a'*40} {'c'*40}",
+            ("log", "-1", "--format=%P", "b" * 40): f"{'8'*40} {'c'*40}",
             ("rev-parse", f"{'b'*40}:{reuse.WORKFLOW_PATH}"): "f" * 40,
             ("log", "-1", "--format=%P", "d" * 40): f"{'a'*40} {'b'*40}",
             ("rev-parse", f"{'d'*40}^{{tree}}"): "e" * 40,
