@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 import hashlib
@@ -1403,9 +1404,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
         names.append(identity["image_observation"]["protected_container_id"])
         subprocess.run(["docker", "rm", "-f", *names], check=False, capture_output=True)
 
-    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
-    def test_real_public_lifecycle_interrupted_activation_recovery(self) -> None:
-        """Recover interrupted activations and rollbacks through the real wrapper and Docker."""
+    @contextmanager
+    def _recovery_harness(self):
+        """Shared port, directory and wrapper calls for the interrupted-recovery cases."""
         docker = lifecycle.DockerClient()
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -1428,6 +1429,12 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             def incumbent_of(fixture: dict[str, object]) -> str:
                 return fixture["legacy_identity"]["container_observation"]["container_id"]
 
+            yield root, port, docker, phase, names, activate, rollback, incumbent_of
+
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
+    def test_real_public_lifecycle_interrupted_activation_recovery(self) -> None:
+        """Recover activations and rollbacks interrupted around incumbent removal and target start."""
+        with self._recovery_harness() as (root, port, docker, phase, names, activate, rollback, incumbent_of):
             with self.subTest("process dies after the incumbent is removed; owner restores it"):
                 fixture = self._fixture(root / "removed-rollback", candidate_nonce="removed-rollback")
                 try:
@@ -1506,6 +1513,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 finally:
                     self._remove_runtime_containers(fixture)
 
+    @unittest.skipUnless(os.name == "posix" and os.environ.get("CC_REAL_RECEIVER") == "1" and os.environ.get("CC_REAL_RUNTIME_LIFECYCLE") == "1", "mandatory Linux Docker lifecycle integration")
+    def test_real_public_lifecycle_interrupted_incumbent_removal_recovery(self) -> None:
+        """Recover after a Docker removal error, and keep recovery authority unused when refused."""
+        with self._recovery_harness() as (root, port, docker, phase, names, activate, rollback, incumbent_of):
             with self.subTest("Docker reports an error after removing an immutable incumbent"):
                 fixture = self._fixture(root / "removed-error", candidate_nonce="removed-error-first")
                 try:
