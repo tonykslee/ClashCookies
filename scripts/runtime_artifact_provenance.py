@@ -251,16 +251,28 @@ CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
     },
 }
 
-# One immutable retained production candidate was built before the lifecycle
-# evidence lookup/reuse marker steps were added to its Build job. This exception
-# is keyed by the exact source commit and provider run/attempt, so retained
-# context metadata cannot opt a new candidate into the historical shape. The
-# workflow blob for that source commit was independently confirmed as
-# 8469540b40b437988d17df6e741d9c99cadd0ab64c3582d640e581d594326874.
+# Two immutable retained production candidates were built before the lifecycle
+# evidence lookup/reuse marker steps were added to their Build jobs. Each
+# exception is keyed by the exact source commit and provider run/attempt, so
+# retained context metadata cannot opt a new candidate into a historical shape.
+# Their workflow blobs were independently confirmed at those immutable source
+# commits: runtime-artifact.yml 8469540b40b437988d17df6e741d9c99cadd0ab64c3582d640e581d594326874
+# (7eded5c7), and 9267b422398e85d6e51d71360fafa7b0fd0a75b9ae67b749a99485330fc84d54
+# (d9c0de09). The paired Standard CI workflow at d9c0de09 is
+# 60a5cb05cc020cc32d4ee3b2aa01a7faeff177e4e600b3fc2587dca4fe5af88c.
 HISTORICAL_CANDIDATE_CONTEXTS = {
     ("7eded5c753d9d8f5f59352f11b6e65dd74a81bfc", 52059455040, 1): {
         "workflow_revision": "7eded5c753d9d8f5f59352f11b6e65dd74a81bfc",
         "standard_ci_run_id": 52059454959,
+        "standard_ci_run_attempt": 1,
+        "build_steps": frozenset({
+            "Build runtime artifact in pinned Linux environment",
+            "Publish development validation artifact",
+        }),
+    },
+    ("d9c0de09794d004f6a45136720e6b86d05ea7ce1", 51974261135, 1): {
+        "workflow_revision": "d9c0de09794d004f6a45136720e6b86d05ea7ce1",
+        "standard_ci_run_id": 51974261140,
         "standard_ci_run_attempt": 1,
         "build_steps": frozenset({
             "Build runtime artifact in pinned Linux environment",
