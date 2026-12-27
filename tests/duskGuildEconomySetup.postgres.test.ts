@@ -286,7 +286,10 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
         eligibleAccounts: 1,
         sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
         referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
+        referenceUnavailableReason: null,
         excluded: { account_link_unavailable: 1 },
+        participation: { notEnrolled: 0, notOptedIn: 0 },
+        actionable: { accounts: 1, pairs: 0 },
         diagnostics: {
           selectedClanCount: 2,
           observedClanCount: 2,
@@ -307,7 +310,10 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
         eligibleAccounts: 2,
         sourceSyncedAt: new Date("2026-12-25T10:00:00.000Z"),
         referenceLastSuccessAt: "2026-12-25T10:00:00.000Z",
+        referenceUnavailableReason: null,
         excluded: {},
+        participation: { notEnrolled: 0, notOptedIn: 0 },
+        actionable: { accounts: 2, pairs: 1 },
         diagnostics: {
           selectedClanCount: 2,
           observedClanCount: 2,
