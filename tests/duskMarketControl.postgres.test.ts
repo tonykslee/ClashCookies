@@ -47,7 +47,9 @@ async function showMarket() {
     guildId: GUILD,
     user: { id: MEMBER },
     reply: vi.fn(),
-    update: vi.fn(),
+    deferUpdate: vi.fn(),
+    editReply: vi.fn(),
+    followUp: vi.fn(),
   };
   await collect(button);
   return { collector, button, collect };
@@ -102,15 +104,15 @@ describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable Postg
   it("fails closed with no row, opens via CLI, and holds future new purchases immediately", async () => {
     expect(await runDuskMarketControl(parseDuskMarketControlArgs(["status", "--guild", GUILD]))).toBe("closed");
     const beforeOpen = await showMarket();
-    const closedEmbed = beforeOpen.button.update.mock.calls[0][0].embeds[0].toJSON();
+    const closedEmbed = beforeOpen.button.editReply.mock.calls[0][0].embeds[0].toJSON();
     expect(JSON.stringify(closedEmbed)).toContain("temporarily paused by an operator");
-    expect(beforeOpen.button.update.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components)).toHaveLength(1);
+    expect(beforeOpen.button.editReply.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components)).toHaveLength(1);
 
     expect(await runDuskMarketControl(parseDuskMarketControlArgs([
       "open", "--guild", GUILD, "--actor", "operator", "--reason", "approved pilot", "--confirm",
     ]))).toBe("open");
     const openMarket = await showMarket();
-    expect(openMarket.button.update.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components).map((button: any) => button.label))
+    expect(openMarket.button.editReply.mock.calls[0][0].components.flatMap((row: any) => row.toJSON().components).map((button: any) => button.label))
       .toContain("Buy for 100 Duskits");
 
     await duskLedgerService.recordEarning({
@@ -170,11 +172,12 @@ describe.skipIf(!databaseUrl)("Dusk Market runtime control with disposable Postg
       guildId: GUILD,
       guild: {},
       user: { id: MEMBER },
-      reply: vi.fn(),
-      update: vi.fn(),
+      deferUpdate: vi.fn(),
+      editReply: vi.fn(),
+      followUp: vi.fn(),
     };
     await openMarket.collect(staleBuy);
-    expect(staleBuy.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringContaining("paused") }));
+    expect(staleBuy.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true, content: expect.stringContaining("paused") }));
 
     const blockedRoles = { grantProblem: vi.fn(), read: vi.fn(), grant: vi.fn() } as any;
     await expect(duskEntitlementService.purchase({
