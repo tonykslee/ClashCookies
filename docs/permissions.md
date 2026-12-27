@@ -18,6 +18,9 @@
 - `/layout` is an Administrator-only creation/presentation mutation; its canonical post buttons remain public under their existing scope rules.
 - `/roster ping` has the independent `roster:ping` target. With no ping-specific policy, it inherits the existing `roster:manage` policy; additive grants preserve inherited manager access, while an existing legacy ping whitelist remains an explicit override. Administrators retain access, and the roster report button plus final confirmation use the same rechecked policy.
 
+## Native Administrator Checks
+- `/dusk setup` requires a freshly verified Administrator in the invoking guild. Its controls recheck Administrator permission and the identity of the administrator who opened the panel; `/permission` grants cannot authorize setup.
+
 ## Default Administrator-Only Targets
 - `/clan configure`, `/clan cwl-tags`, `/clan remove`
 - `/dusk-admin audit`, `/dusk-admin adjust`, `/dusk-admin reverse`, `/dusk-admin resolve` (the Dusk command also performs its own native Administrator and current-member checks; `/permission` role grants cannot authorize wallet mutations)

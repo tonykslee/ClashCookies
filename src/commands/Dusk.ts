@@ -5,12 +5,13 @@ import {
   ButtonStyle,
   ChatInputCommandInteraction,
   Client,
+  ContainerBuilder,
   EmbedBuilder,
   ModalBuilder,
+  MessageFlags,
   MessageComponentInteraction,
   PermissionFlagsBits,
-  RoleSelectMenuBuilder,
-  StringSelectMenuBuilder,
+  TextDisplayBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
@@ -51,6 +52,14 @@ import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeCont
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
+import {
+  buildDuskSetupPanelV2,
+  validateDuskSetupPanelAction,
+  type DuskSetupPanelBinding,
+  type DuskSetupPanelV2Input,
+  type DuskSetupPanelV2Page,
+} from "./DuskSetupPanelV2";
+import { duskMarketEligibilityProvider } from "../services/DuskMarketEligibilityService";
 import {
   DuskGuildEconomyStaleRevisionError,
   getDuskGuildEconomyAuthority,
@@ -332,7 +341,7 @@ async function applySwapChoice(
   const delivered = await component.client.users
     .send(otherId, {
       content: proposed
-        ? `A clan swap is waiting for your answer in ${place}. Run \`/dusk\` there and open Transfers.`
+        ? `A clan swap is waiting for your answer in ${place}. Run \`/duskit\` there and open Transfers.`
         : `Your clan swap in ${place} was accepted. Both of you need to move before the second sync.`,
       allowedMentions: { parse: [] },
     })
@@ -466,63 +475,42 @@ function buildHistoryState(page: DuskLedgerEntryPage, before: DuskLedgerEntryCur
   return { page, before };
 }
 
+/** Purpose: keep setup precondition failures valid in an already deferred Components V2 reply. */
+function buildDuskSetupErrorView(message: string): {
+  flags: MessageFlags.IsComponentsV2;
+  components: ContainerBuilder[];
+  allowedMentions: { parse: [] };
+} {
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    components: [new ContainerBuilder().addTextDisplayComponents(new TextDisplayBuilder().setContent(`## Dusk setup\n${message}`))],
+    allowedMentions: { parse: [] as [] },
+  };
+}
+
 type GuildSetupState = { config: import("../services/DuskGuildEconomySettings").DuskGuildEconomyConfig; revision: number };
 
-function buildDuskSetupView(input: {
-  state: GuildSetupState;
-  customId: string;
-  trackedClanOptions: Array<{ tag: string; name: string }>;
-  marketHold: string;
-  transferHold: Awaited<ReturnType<typeof readTransferHold>>;
-  transferConfirmationPending: boolean;
-  earningRuntimeReady: boolean;
-  marketRuntimeReady: boolean;
-  marketRoleStatus: string;
-  currencyEmoji: string | null;
-}): { embeds: EmbedBuilder[]; components: ActionRowBuilder<any>[] } {
-  const { config } = input.state;
-  const componentId = (action: string) => `${input.customId}:rev:${config.revision}:${action}`;
-  const embed = new EmbedBuilder()
-    .setTitle("Dusk economy setup")
-    .setDescription(`Guild-only settings · revision ${config.revision} · changes are audited. Platform safety holds remain in force.`)
-    .addFields(
-      { name: "Earning", value: `${config.earning.enabled ? input.earningRuntimeReady ? "On" : "On · runtime blocked" : "Off"}${config.earning.effectiveStartsAt ? ` · from <t:${Math.floor(Date.parse(config.earning.effectiveStartsAt) / 1000)}:f>` : ""}`, inline: true },
-      { name: "Proactive +8", value: `${config.proactiveSwap.enabled ? input.earningRuntimeReady ? "On" : "On · runtime blocked" : "Off"}${config.proactiveSwap.effectiveStartsAt ? ` · from <t:${Math.floor(Date.parse(config.proactiveSwap.effectiveStartsAt) / 1000)}:f>` : ""}`, inline: true },
-      { name: "Transfer Hub", value: `${config.transfer.mode} · selected: ${config.transfer.clanTags.join(", ") || "none"} · paid ${config.transfer.paidEnabled ? `on from <t:${Math.floor(Date.parse(config.transfer.paidEffectiveStartsAt!) / 1000)}:f>` : "off"}\nOperator holds: offers ${input.transferHold.offers ? "held" : "clear"}, acceptance ${input.transferHold.acceptance ? "held" : "clear"}, payout ${input.transferHold.payout ? "held" : "clear"}`, inline: false },
-      { name: "Market · personal +1", value: `${config.market.mode} · item ${config.market.personalPlusOne.enabled ? "enabled" : "disabled"} · ${formatDuskits(config.market.personalPlusOne.priceDuskits, input.currencyEmoji)} · role ${config.market.personalPlusOne.roleId ? `<@&${config.market.personalPlusOne.roleId}>` : "not set"}\nPlatform purchase gate: ${input.marketHold}`, inline: false },
-      { name: "Market prerequisites", value: `Runtime: ${input.marketRuntimeReady ? "active production" : "blocked outside active production"} · award role: ${input.marketRoleStatus}. Opening the item confirms giveaway counting and delivery are ready; Dusk still checks eligibility and verifies the role before settling funds.` },
-      { name: "Account eligibility", value: config.accountEligibility.requireVerifiedAccounts ? "Verified account required" : "Any current linked account · verification optional" },
-    );
-
-  const rows: ActionRowBuilder<any>[] = [];
-  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(componentId("earning")).setLabel(config.earning.enabled ? "Hold earning" : "Enable earning").setStyle(config.earning.enabled ? ButtonStyle.Secondary : ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(componentId("proactive")).setLabel(config.proactiveSwap.enabled ? "Hold +8" : "Enable +8").setStyle(config.proactiveSwap.enabled ? ButtonStyle.Secondary : ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(componentId("transfer-clans")).setLabel("Choose transfer clans").setStyle(ButtonStyle.Secondary).setDisabled(input.trackedClanOptions.length < 2),
-  ));
-  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(componentId(config.transfer.mode === "on" ? "transfer-open" : input.transferConfirmationPending ? "transfer-confirm" : "transfer-open")).setLabel(config.transfer.mode === "on" ? "Hold transfers" : input.transferConfirmationPending ? "Confirm transfers" : "Preview transfer pair").setStyle(config.transfer.mode === "on" ? ButtonStyle.Secondary : ButtonStyle.Success).setDisabled(config.transfer.clanTags.length < 2),
-    new ButtonBuilder().setCustomId(componentId("transfer-paid")).setLabel(config.transfer.paidEnabled ? "Hold paid transfers" : "Allow paid transfers").setStyle(config.transfer.paidEnabled ? ButtonStyle.Secondary : ButtonStyle.Success).setDisabled(config.transfer.mode !== "on"),
-    new ButtonBuilder().setCustomId(componentId("market-role")).setLabel("Choose +1 award role").setStyle(ButtonStyle.Secondary),
-  ));
-  rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder().setCustomId(componentId("market-price")).setLabel("Set +1 price").setStyle(ButtonStyle.Secondary),
-    new ButtonBuilder().setCustomId(componentId("market-open")).setLabel(config.market.mode === "open" ? "Hold Market" : "Open Market").setStyle(config.market.mode === "open" ? ButtonStyle.Secondary : ButtonStyle.Success),
-    new ButtonBuilder().setCustomId(componentId("account-policy")).setLabel(config.accountEligibility.requireVerifiedAccounts ? "Allow linked accounts" : "Require verified accounts").setStyle(ButtonStyle.Secondary),
-  ));
-  if (input.trackedClanOptions.length >= 2) {
-    const menu = new StringSelectMenuBuilder()
-      .setCustomId(componentId("clans"))
-      .setPlaceholder("Select 2 to 12 guild-tracked clans")
-      .setMinValues(2)
-      .setMaxValues(Math.min(12, input.trackedClanOptions.length))
-      .addOptions(input.trackedClanOptions.slice(0, 25).map(({ tag, name }) => ({ label: name.slice(0, 100), value: tag, description: tag, default: config.transfer.clanTags.includes(tag) })));
-    rows.push(new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(menu));
+/** Purpose: collect only component IDs generated by this server-rendered panel for binding validation. */
+function collectPanelCustomIds(value: unknown, ids: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) collectPanelCustomIds(item, ids);
+    return ids;
   }
-  rows.push(new ActionRowBuilder<RoleSelectMenuBuilder>().addComponents(
-    new RoleSelectMenuBuilder().setCustomId(componentId("role")).setPlaceholder("Select a guild-local +1 award role").setMinValues(1).setMaxValues(1),
-  ));
-  return { embeds: [embed], components: rows };
+  if (!value || typeof value !== "object") return ids;
+  const record = value as Record<string, unknown>;
+  if (typeof record.custom_id === "string") ids.push(record.custom_id);
+  for (const child of Object.values(record)) collectPanelCustomIds(child, ids);
+  return ids;
+}
+
+/** Purpose: validate a setup route against the available page names before navigation. */
+function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
+  return [
+    "overview", "earning", "earning-review", "proactive-review", "eligibility", "eligibility-rules",
+    "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member",
+    "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market",
+    "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
+  ].includes(value);
 }
 
 async function freshlyVerifiedAdministrator(interaction: { guild: any; user: { id: string } }): Promise<boolean> {
@@ -537,7 +525,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
     return;
   }
   const guild = interaction.guild;
-  await interaction.deferReply({ ephemeral: true });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral | MessageFlags.IsComponentsV2 });
   const guildId = interaction.guildId;
   const prefix = `dusk-setup:${interaction.id}`;
   const tracked = await prisma.trackedClanGuildConfig.findMany({
@@ -549,37 +537,84 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
   const trackedClanOptions = tracked.map((row) => ({ tag: row.clanTag, name: row.clan.name ?? row.clanTag }));
   const authority = await getDuskGuildEconomyAuthority(guildId);
   if (authority.source === "unavailable") {
-    await interaction.editReply({ content: "Guild economy settings are unavailable. No setting was changed.", embeds: [], components: [] });
+    await interaction.editReply(buildDuskSetupErrorView("Guild economy settings are unavailable. No setting was changed."));
     return;
   }
   if (authority.source === "legacy") {
-    await interaction.editReply({ content: "Durable guild settings are not enabled yet. An operator must complete the reviewed one-time compatibility import before this panel can change economy settings.", embeds: [], components: [] });
+    await interaction.editReply(buildDuskSetupErrorView("Durable guild settings are not enabled yet. An operator must complete the reviewed one-time compatibility import before this panel can change economy settings."));
     return;
   }
-  let state: GuildSetupState = {
-    config: authority.config,
-    revision: authority.config.revision,
-  };
-  let pendingTransferConfirmation: { revision: number; expiresAt: number } | null = null;
+  let state: GuildSetupState = { config: authority.config, revision: authority.config.revision };
+  let page: DuskSetupPanelV2Page = "overview";
+  let panelStateRevision = 0;
+  let pendingPrice: number | null = null;
+  let pendingTransferConfirmation: { revision: number; expiresAt: number; clanTags: string[] } | null = null;
+  let memberReview: DuskSetupPanelV2Input["memberReview"] = null;
+  let active = true;
+  let handlingInteraction = false;
+  const panelExpiresAt = Date.now() + HISTORY_TIMEOUT_MS;
+  const displayedBindings = new Map<string, DuskSetupPanelBinding>();
+
+  const makeBinding = (action: string): DuskSetupPanelBinding => ({
+    configRevision: state.revision,
+    panelStateRevision,
+    action,
+    memberId: action === "eligibility-member-check" ? null : memberReview?.discordUserId ?? null,
+    ruleId: null,
+    evidenceRevision: action === "eligibility-member-check" ? null : memberReview?.evidenceRevision ?? null,
+    policyRevision: null,
+  });
+
   const render = async () => {
     const marketControl = await getDuskMarketPurchaseControl(guildId);
     const roleId = state.config.market.personalPlusOne.roleId;
     const roleProblem = roleId ? await createDiscordRoleGateway(guild).grantProblem(roleId) : "not set";
-    const earningRuntimeReady = (await readDuskEarningControlStatus(guildId)).enabled;
-    const view = buildDuskSetupView({
-      state,
-      customId: prefix,
+    const input: DuskSetupPanelV2Input = {
+      guildName: guild.name ?? "This guild",
+      customIdPrefix: prefix,
+      panelStateRevision,
+      page,
+      config: state.config,
       trackedClanOptions,
+      earningRuntimeReady: (await readDuskEarningControlStatus(guildId)).enabled,
+      marketRuntimeReady: isDuskMarketActiveRuntime(),
       marketHold: marketControl,
       transferHold: await readTransferHold(),
-      transferConfirmationPending: Boolean(pendingTransferConfirmation && pendingTransferConfirmation.revision === state.revision && pendingTransferConfirmation.expiresAt > Date.now()),
-      earningRuntimeReady,
-      marketRuntimeReady: isDuskMarketActiveRuntime(),
       marketRoleStatus: roleProblem ?? "ready",
-      currencyEmoji: getDuskitsEmoji(guild),
-    });
+      transferConfirmationPending: Boolean(pendingTransferConfirmation && pendingTransferConfirmation.revision === state.revision && pendingTransferConfirmation.expiresAt > Date.now()),
+      eligibilityRules: null,
+      eligibilityRulesPage: 0,
+      eligibilityRulesHasPreviousPage: false,
+      eligibilityRulesHasNextPage: false,
+      selectedEligibilityRuleId: null,
+      pendingEligibilityRuleEdit: null,
+      selectedMemberRuleId: null,
+      selectedMemberExceptionRuleId: null,
+      memberReview,
+      pendingExceptionReason: null,
+      pendingMarketPriceDuskits: pendingPrice,
+    };
+    const view = buildDuskSetupPanelV2(input);
+    displayedBindings.clear();
+    for (const customId of view.components.flatMap((component) => collectPanelCustomIds(component.toJSON()))) {
+      const match = customId.slice(prefix.length + 1).match(/^state:(\d+):rev:(\d+):([a-z-]+)$/);
+      if (match) displayedBindings.set(customId, makeBinding(match[3]!));
+    }
     await interaction.editReply({ ...view, allowedMentions: { parse: [] } });
   };
+
+  const save = async (
+    actorId: string,
+    patch: import("../services/DuskGuildEconomySettings").DuskGuildEconomyPatch,
+    reason: string,
+    expectedRevision = state.revision,
+  ) => {
+    state.config = await updateDuskGuildEconomySettings({ guildId, expectedRevision, actor: actorId, reason, patch });
+    state.revision = state.config.revision;
+    pendingTransferConfirmation = null;
+    pendingPrice = null;
+  };
+
   await render();
   const message = await interaction.fetchReply();
   if (!("createMessageComponentCollector" in message)) return;
@@ -588,151 +623,305 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
     filter: (component: MessageComponentInteraction) => component.customId.startsWith(`${prefix}:`),
   });
   collector.on("collect", async (component: MessageComponentInteraction) => {
+    if (handlingInteraction) {
+      await component.reply({ content: "Another setup action is still being checked. Try this control again in a moment.", ephemeral: true }).catch(() => undefined);
+      return;
+    }
+    handlingInteraction = true;
     try {
-      if (component.guildId !== guildId || component.user.id !== interaction.user.id || !(await freshlyVerifiedAdministrator(component))) {
-        await component.reply({ content: "Only the verified administrator who opened this private panel may change these settings.", ephemeral: true });
-        return;
-      }
-      const parsedAction = component.customId.slice(prefix.length + 1).match(/^rev:(\d+):([a-z-]+)$/);
-      if (!parsedAction) {
-        await component.reply({ content: "This setup control is invalid. Reopen the panel and try again.", ephemeral: true });
-        return;
-      }
-      const componentRevision = Number(parsedAction[1]);
-      const action = parsedAction[2]!;
-      if (componentRevision !== state.revision) {
-        await component.reply({ content: "Settings changed since this control was shown. Reopen the panel before making another change.", ephemeral: true });
-        return;
-      }
-      const save = async (patch: import("../services/DuskGuildEconomySettings").DuskGuildEconomyPatch, reason: string, expectedRevision = state.revision) => {
-        state.config = await updateDuskGuildEconomySettings({ guildId, expectedRevision, actor: component.user.id, reason, patch });
-        state.revision = state.config.revision;
-        pendingTransferConfirmation = null;
-      };
-      if (action === "market-price" && component.isButton()) {
-        const modalRevision = state.revision;
-        const modal = new ModalBuilder().setCustomId(`${prefix}:price:${modalRevision}`).setTitle("Set personal +1 price");
-        const price = new TextInputBuilder().setCustomId("price").setLabel("Price in Duskits (whole, max 1000000)").setStyle(TextInputStyle.Short).setValue(String(state.config.market.personalPlusOne.priceDuskits)).setRequired(true).setMaxLength(7);
-        modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(price));
-        await component.showModal(modal);
-        const submitted = await component.awaitModalSubmit({ time: 120_000, filter: (modalInteraction) => modalInteraction.customId === `${prefix}:price:${modalRevision}` && modalInteraction.user.id === interaction.user.id }).catch(() => null);
-        if (!submitted) return;
-        if (submitted.guildId !== guildId || !(await freshlyVerifiedAdministrator(submitted))) {
-          await submitted.reply({ content: "Administrator permission could not be verified. No setting was changed.", ephemeral: true });
+        if (!active || Date.now() >= panelExpiresAt) {
+          await component.reply({ content: "This setup panel expired. Reopen `/dusk setup` to continue.", ephemeral: true });
           return;
         }
-        const parsedPrice = Number(submitted.fields.getTextInputValue("price").trim());
-        if (!Number.isSafeInteger(parsedPrice) || parsedPrice < 1 || parsedPrice > 1_000_000) {
-          await submitted.reply({ content: "Enter a whole number from 1 to 1000000. No setting was changed.", ephemeral: true });
+        if (component.guildId !== guildId || component.user.id !== interaction.user.id || !(await freshlyVerifiedAdministrator(component))) {
+          await component.reply({ content: "Only the verified administrator who opened this private panel may change these settings.", ephemeral: true });
           return;
         }
-        try {
-          await save({ market: { personalPlusOne: { priceDuskits: parsedPrice } } }, "Guild administrator confirmed the personal +1 price", modalRevision);
-          await submitted.reply({ content: "Price saved. Existing reservations retain their original price.", ephemeral: true });
-          await render();
-        } catch (error) {
-          await submitted.reply({ content: error instanceof DuskGuildEconomyStaleRevisionError ? "Settings changed while this form was open. Refresh the panel and try again." : "Price could not be saved. No setting was changed.", ephemeral: true });
-        }
-        return;
-      }
-      await component.deferUpdate();
-      if (action === "earning") {
-        const enabled = !state.config.earning.enabled;
-        await save({ earning: { enabled, ...(enabled ? { effectiveStartsAt: new Date().toISOString() } : {}) } }, enabled ? "Guild administrator enabled earning" : "Guild administrator held earning");
-      } else if (action === "proactive") {
-        const enabled = !state.config.proactiveSwap.enabled;
-        await save({ proactiveSwap: { enabled, ...(enabled ? { effectiveStartsAt: new Date().toISOString() } : {}) } }, enabled ? "Guild administrator enabled proactive swap earning" : "Guild administrator held proactive swap earning");
-      } else if (action === "market-role" && component.isButton()) {
-        await component.followUp({ content: "Choose the guild-local +1 award role from the role selector at the bottom of this panel.", ephemeral: true });
-        return;
-      } else if (action === "role" && component.isRoleSelectMenu()) {
-        const roleId = component.values[0];
-        const problem = await createDiscordRoleGateway(guild).grantProblem(roleId);
-        if (problem) {
-          await component.followUp({ content: problem, ephemeral: true });
+        const control = displayedBindings.get(component.customId);
+        const parsed = component.customId.slice(prefix.length + 1).match(/^state:(\d+):rev:(\d+):([a-z-]+)$/);
+        if (!control || !parsed) {
+          await component.reply({ content: "This setup control is invalid or stale. Reopen the panel and try again.", ephemeral: true });
           return;
         }
-        await save({ market: { personalPlusOne: { roleId } } }, "Guild administrator selected the personal +1 award role");
-      } else if (action === "clans" && component.isStringSelectMenu()) {
-        const currentTracked = await prisma.trackedClanGuildConfig.findMany({
-          where: { guildId },
-          select: { clanTag: true },
+        const controlStateRevision = Number(parsed[1]);
+        const controlConfigRevision = Number(parsed[2]);
+        const action = parsed[3]!;
+        const latestAuthority = await getDuskGuildEconomyAuthority(guildId);
+        const latestRevision = latestAuthority.source === "database" ? latestAuthority.config.revision : -1;
+        if (controlStateRevision !== panelStateRevision || controlConfigRevision !== state.revision || latestRevision !== state.revision) {
+          await component.reply({ content: "This setup control is stale. Refresh the panel before trying again.", ephemeral: true });
+          return;
+        }
+        let selectedMemberGuildId: string | null = null;
+        let selectedTargetMemberId: string | null = null;
+        let selectedMemberForCheck: any = null;
+        if (control.memberId) {
+          const selectedMember = await guild.members.fetch({ user: control.memberId, force: true }).catch(() => null);
+          if (selectedMember?.guild.id === guildId) {
+            selectedMemberGuildId = selectedMember.guild.id;
+            selectedTargetMemberId = selectedMember.id;
+          }
+        }
+        if (action === "eligibility-member-check" && component.isUserSelectMenu()) {
+          const requestedMemberId = component.values[0];
+          selectedMemberForCheck = requestedMemberId
+            ? await guild.members.fetch({ user: requestedMemberId, force: true }).catch(() => null)
+            : null;
+          if (selectedMemberForCheck?.guild.id === guildId) {
+            selectedMemberGuildId = selectedMemberForCheck.guild.id;
+            selectedTargetMemberId = selectedMemberForCheck.id;
+          }
+        }
+        const currentMemberId = action === "eligibility-member-check" ? null : memberReview?.discordUserId ?? null;
+        const authorization = validateDuskSetupPanelAction({
+          panelGuildId: guildId,
+          interactionGuildId: component.guildId,
+          panelOwnerId: interaction.user.id,
+          actorId: component.user.id,
+          isFreshAdministrator: true,
+          control,
+          current: {
+            configRevision: latestRevision,
+            panelStateRevision,
+            action,
+            memberId: currentMemberId,
+            ruleId: null,
+            evidenceRevision: action === "eligibility-member-check" ? null : memberReview?.evidenceRevision ?? null,
+            policyRevision: null,
+          },
+          ...(control.memberId || action === "eligibility-member-check" ? { selectedTargetMemberId, selectedMemberGuildId } : {}),
         });
-        const allowed = new Set(currentTracked.map((row) => row.clanTag));
-        if (component.values.some((tag) => !allowed.has(tag)) || component.values.length < 2 || component.values.length > 12) {
-          await component.followUp({ content: "Select 2 to 12 clans tracked in this guild. No setting was changed.", ephemeral: true });
+        if (!authorization.allowed) {
+          await component.reply({ content: "This setup control is stale or no longer authorized. Reopen the panel and try again.", ephemeral: true });
           return;
         }
-        await save({ transfer: { clanTags: component.values, mode: "preview", paidEnabled: false, effectiveStartsAt: state.config.transfer.effectiveStartsAt ?? new Date().toISOString() } }, "Guild administrator selected transfer clans for preview");
-      } else if (action === "transfer-open") {
-        if (state.config.transfer.mode === "on") {
-          await save({ transfer: { mode: "off", paidEnabled: false } }, "Guild administrator held Transfer Hub");
-        } else {
+
+        // Advance the panel revision before asynchronous work so concurrent or replayed controls become stale.
+        panelStateRevision += 1;
+        if (action === "market-price-enter" && component.isButton()) {
+          const modalRevision = state.revision;
+          const modalPanelStateRevision = panelStateRevision;
+          const modal = new ModalBuilder()
+            .setCustomId(`${prefix}:price:state:${modalPanelStateRevision}:rev:${modalRevision}`)
+            .setTitle("Set personal +1 price");
+          const price = new TextInputBuilder()
+            .setCustomId("price")
+            .setLabel("Price in Duskits (whole, max 1000000)")
+            .setStyle(TextInputStyle.Short)
+            .setValue(String(pendingPrice ?? state.config.market.personalPlusOne.priceDuskits))
+            .setRequired(true)
+            .setMaxLength(7);
+          modal.addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(price));
+          await component.showModal(modal);
+          await render();
+          const waitMs = Math.max(0, Math.min(120_000, panelExpiresAt - Date.now()));
+          handlingInteraction = false;
+          const submitted = await component.awaitModalSubmit({
+            time: waitMs,
+            filter: (modalInteraction) => modalInteraction.customId === `${prefix}:price:state:${modalPanelStateRevision}:rev:${modalRevision}` && modalInteraction.user.id === interaction.user.id,
+          }).catch(() => null);
+          if (!submitted) return;
+          if (!active || Date.now() >= panelExpiresAt || panelStateRevision !== modalPanelStateRevision || state.revision !== modalRevision) {
+            await submitted.reply({ content: "Settings changed while this price form was open or the panel expired. Reopen Market and try again.", ephemeral: true });
+            return;
+          }
+          if (submitted.guildId !== guildId || !(await freshlyVerifiedAdministrator(submitted))) {
+            await submitted.reply({ content: "Administrator permission could not be verified. No setting was changed.", ephemeral: true });
+            return;
+          }
+          const latest = await getDuskGuildEconomyAuthority(guildId);
+          if (latest.source !== "database" || latest.config.revision !== modalRevision) {
+            await submitted.reply({ content: "Settings changed while this price form was open. Reopen Market and try again.", ephemeral: true });
+            return;
+          }
+          const parsedPrice = Number(submitted.fields.getTextInputValue("price").trim());
+          if (!Number.isSafeInteger(parsedPrice) || parsedPrice < 1 || parsedPrice > 1_000_000) {
+            await submitted.reply({ content: "Enter a whole number from 1 to 1000000. No setting was changed.", ephemeral: true });
+            return;
+          }
+          pendingPrice = parsedPrice;
+          page = "market-price-review";
+          panelStateRevision += 1;
+          await render();
+          await submitted.reply({ content: "Review the proposed price in the setup panel. It has not been saved yet.", ephemeral: true });
+          return;
+        }
+
+        await component.deferUpdate();
+        if (action === "navigate" && component.isStringSelectMenu()) {
+          const selectedPage = component.values[0];
+          if (selectedPage && isDuskSetupPanelPage(selectedPage)) page = selectedPage;
+        } else if (action.startsWith("navigate-") && component.isButton()) {
+          const selectedPage = action.slice("navigate-".length);
+          if (isDuskSetupPanelPage(selectedPage)) page = selectedPage;
+        } else if ((action === "earning-review" || action === "proactive-review" || action === "market-review") && component.isButton()) {
+          page = action;
+        } else if (action === "eligibility-member-check" && component.isUserSelectMenu()) {
+          const target = selectedMemberForCheck;
+          if (!target || target.guild.id !== guildId) {
+            memberReview = null;
+            await component.followUp({ content: "That member could not be freshly verified in this guild. No member details were read.", ephemeral: true });
+          } else {
+            const verdict = await duskMarketEligibilityProvider.evaluate({ guildId, discordUserId: target.id });
+            memberReview = {
+              guildId,
+              discordUserId: target.id,
+              displayName: target.displayName ?? target.user.username,
+              eligibilityStatus: verdict.status,
+              eligibilityReason: verdict.status === "eligible" ? null : verdict.reason,
+              actualComplianceStatus: "unavailable",
+              actualComplianceReason: "Separate actual-compliance evidence is not exposed by the current Market eligibility service.",
+              evidencePeriod: null,
+              evidenceRevision: `unversioned-panel-${panelStateRevision}`,
+              waivableRuleIds: [],
+              exceptionServiceStatus: "unavailable",
+              activeExceptionRuleIds: [],
+              activeExceptions: [],
+              activeExceptionsPage: 0,
+              activeExceptionsHasPreviousPage: false,
+              activeExceptionsHasNextPage: false,
+            };
+          }
+          page = "eligibility-member";
+        } else if (action === "earning-hold") {
+          await save(component.user.id, { earning: { enabled: false } }, "Guild administrator held earning");
+          page = "earning";
+        } else if (action === "proactive-hold") {
+          await save(component.user.id, { proactiveSwap: { enabled: false } }, "Guild administrator held proactive swap earning");
+          page = "earning";
+        } else if (action === "earning-confirm") {
+          await save(component.user.id, { earning: { enabled: true, effectiveStartsAt: new Date().toISOString() } }, "Guild administrator enabled earning");
+          page = "earning";
+        } else if (action === "proactive-confirm") {
+          await save(component.user.id, { proactiveSwap: { enabled: true, effectiveStartsAt: new Date().toISOString() } }, "Guild administrator enabled proactive swap earning");
+          page = "earning";
+        } else if (action === "market-role" && component.isRoleSelectMenu()) {
+          const roleId = component.values[0];
+          const problem = await createDiscordRoleGateway(guild).grantProblem(roleId);
+          if (problem) {
+            await component.followUp({ content: problem, ephemeral: true });
+            await render();
+            return;
+          }
+          await save(component.user.id, { market: { personalPlusOne: { roleId } } }, "Guild administrator selected the personal +1 award role");
+          page = "market";
+        } else if (action === "transfer-clans" && component.isStringSelectMenu()) {
+          const currentTracked = await prisma.trackedClanGuildConfig.findMany({ where: { guildId }, select: { clanTag: true } });
+          const allowed = new Set(currentTracked.map((row) => row.clanTag));
+          if (component.values.some((tag) => !allowed.has(tag)) || component.values.length < 2 || component.values.length > 12) {
+            await component.followUp({ content: "Select 2 to 12 clans tracked in this guild. No setting was changed.", ephemeral: true });
+            await render();
+            return;
+          }
+          await save(component.user.id, {
+            transfer: {
+              clanTags: component.values,
+              mode: "preview",
+              paidEnabled: false,
+              effectiveStartsAt: state.config.transfer.effectiveStartsAt ?? new Date().toISOString(),
+            },
+          }, "Guild administrator selected transfer clans for preview");
+          page = "transfer";
+        } else if (action === "transfer-hold") {
+          await save(component.user.id, { transfer: { mode: "off", paidEnabled: false } }, "Guild administrator held Transfer Hub");
+          page = "transfer";
+        } else if (action === "transfer-preview") {
           const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
           if (survey.status !== "ok" || survey.pairs.length === 0) {
-            const message = survey.status === "reference_unavailable"
+            const reason = survey.status === "reference_unavailable"
               ? "The approved composition reference is unavailable; Transfer Hub remains closed."
               : `No qualifying pair is ready in the selected clans; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`;
-            await component.followUp({ content: message, ephemeral: true });
-            return;
+            await component.followUp({ content: reason, ephemeral: true, allowedMentions: { parse: [] } });
+            page = "transfer";
+          } else {
+            const holds = await readTransferHold();
+            if (holds.offers || holds.acceptance) {
+              await component.followUp({ content: "A platform transfer hold is active. Transfer Hub remains closed.", ephemeral: true });
+              page = "transfer";
+            } else {
+              pendingTransferConfirmation = { revision: state.revision, expiresAt: Date.now() + 120_000, clanTags: [...state.config.transfer.clanTags] };
+              const sample = survey.pairs[0]!.moves.map((move) => `${move.playerTag}: ${move.fromClanTag} → ${move.toClanTag}`).join("\n");
+              const capture = survey.sourceSyncedAt ? `<t:${Math.floor(survey.sourceSyncedAt.getTime() / 1000)}:R>` : "unknown / not available";
+              const reference = survey.referenceLastSuccessAt ? `<t:${Math.floor(Date.parse(survey.referenceLastSuccessAt) / 1000)}:R>` : "unknown / not available";
+              await component.followUp({ content: `Fresh transfer preview (${survey.pairs.length} qualifying pair(s)).\nRoster capture: ${capture} · approved reference: ${reference}\nSample pair:\n${sample}\nClick **Confirm transfers** within two minutes to enable new admissions. The pair and platform holds will be checked again.`, ephemeral: true, allowedMentions: { parse: [] } });
+              page = "transfer-review";
+            }
           }
-          const holds = await readTransferHold();
-          if (holds.offers || holds.acceptance) {
-            await component.followUp({ content: "A platform transfer hold is active. Transfer Hub remains closed.", ephemeral: true });
-            return;
+        } else if (action === "transfer-confirm") {
+          if (!pendingTransferConfirmation || pendingTransferConfirmation.revision !== state.revision || pendingTransferConfirmation.expiresAt <= Date.now() || pendingTransferConfirmation.clanTags.join("\n") !== state.config.transfer.clanTags.join("\n")) {
+            pendingTransferConfirmation = null;
+            await component.followUp({ content: "The transfer preview expired or settings changed. Preview the pair again before opening Transfer Hub.", ephemeral: true });
+            page = "transfer";
+          } else {
+            const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
+            const holds = await readTransferHold();
+            if (survey.status !== "ok" || survey.pairs.length === 0 || holds.offers || holds.acceptance) {
+              pendingTransferConfirmation = null;
+              const reason = survey.status !== "ok"
+                ? "The approved composition reference is unavailable; Transfer Hub remains closed."
+                : survey.pairs.length === 0
+                  ? `No qualifying pair is ready now; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`
+                  : "A platform transfer hold is active. Transfer Hub remains closed.";
+              await component.followUp({ content: reason, ephemeral: true, allowedMentions: { parse: [] } });
+              page = "transfer";
+            } else {
+              await save(component.user.id, { transfer: { mode: "on" } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
+              page = "transfer";
+            }
           }
-          pendingTransferConfirmation = { revision: state.revision, expiresAt: Date.now() + 120_000 };
-          const sample = survey.pairs[0]!.moves.map((move) => `${move.playerTag}: ${move.fromClanTag} → ${move.toClanTag}`).join("\n");
-          const capture = survey.sourceSyncedAt ? `<t:${Math.floor(survey.sourceSyncedAt.getTime() / 1000)}:R>` : "unknown / not available";
-          const reference = survey.referenceLastSuccessAt ? `<t:${Math.floor(Date.parse(survey.referenceLastSuccessAt) / 1000)}:R>` : "unknown / not available";
-          await component.followUp({ content: `Fresh transfer preview (${survey.pairs.length} qualifying pair(s)).\nRoster capture: ${capture} · approved reference: ${reference}\nSample pair:\n${sample}\nClick **Confirm transfers** within two minutes to enable new admissions. The pair and platform holds will be checked again.`, ephemeral: true, allowedMentions: { parse: [] } });
-        }
-      } else if (action === "transfer-confirm") {
-        if (!pendingTransferConfirmation || pendingTransferConfirmation.revision !== state.revision || pendingTransferConfirmation.expiresAt <= Date.now()) {
-          pendingTransferConfirmation = null;
-          await component.followUp({ content: "The transfer preview expired or settings changed. Preview the pair again before opening Transfer Hub.", ephemeral: true });
-          return;
-        }
-        const survey = await transferHubService.surveyQualifyingPairs(guildId, state.config.transfer.clanTags);
-        const holds = await readTransferHold();
-        if (survey.status !== "ok" || survey.pairs.length === 0 || holds.offers || holds.acceptance) {
-          pendingTransferConfirmation = null;
-          const message = survey.status !== "ok"
-            ? "The approved composition reference is unavailable; Transfer Hub remains closed."
-            : survey.pairs.length === 0
-              ? `No qualifying pair is ready now; Transfer Hub remains closed.\n${transferSurveyDiagnosticsText(survey)}`
-              : "A platform transfer hold is active. Transfer Hub remains closed.";
-          await component.followUp({ content: message, ephemeral: true });
-          return;
-        }
-        await save({ transfer: { mode: "on" } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
-      } else if (action === "transfer-paid") {
-        await save({ transfer: { paidEnabled: !state.config.transfer.paidEnabled } }, state.config.transfer.paidEnabled ? "Guild administrator held paid transfers" : "Guild administrator enabled paid transfers");
-      } else if (action === "account-policy") {
-        const requireVerifiedAccounts = !state.config.accountEligibility.requireVerifiedAccounts;
-        await save({ accountEligibility: { requireVerifiedAccounts } }, requireVerifiedAccounts ? "Guild administrator required verified accounts for account rewards" : "Guild administrator allowed current linked accounts for account rewards");
-      } else if (action === "market-open") {
-        if (state.config.market.mode === "open") {
-          await save({ market: { mode: "held" } }, "Guild administrator held new Market purchases");
-        } else {
+        } else if (action === "transfer-paid-confirm") {
+          const enabling = !state.config.transfer.paidEnabled;
+          await save(component.user.id, {
+            transfer: { paidEnabled: enabling, ...(enabling ? { paidEffectiveStartsAt: new Date().toISOString() } : {}) },
+          }, enabling ? "Guild administrator enabled paid transfers" : "Guild administrator held paid transfers");
+          page = "transfer";
+        } else if (action === "account-policy-confirm") {
+          const requireVerifiedAccounts = !state.config.accountEligibility.requireVerifiedAccounts;
+          await save(component.user.id, { accountEligibility: { requireVerifiedAccounts } }, requireVerifiedAccounts
+            ? "Guild administrator required verified accounts for account rewards"
+            : "Guild administrator allowed current linked accounts for account rewards");
+          page = "eligibility";
+        } else if (action === "market-price-confirm") {
+          if (pendingPrice === null || !Number.isSafeInteger(pendingPrice) || pendingPrice < 1 || pendingPrice > 1_000_000) {
+            await component.followUp({ content: "Enter a valid price before confirming. No setting was changed.", ephemeral: true });
+          } else {
+            await save(component.user.id, { market: { personalPlusOne: { priceDuskits: pendingPrice } } }, "Guild administrator confirmed the personal +1 price");
+            page = "market";
+          }
+        } else if (action === "market-hold") {
+          await save(component.user.id, { market: { mode: "held" } }, "Guild administrator held new Market purchases");
+          page = "market";
+        } else if (action === "market-confirm") {
           const market = await canStartDuskMarketPurchase(guildId);
           if (market.source === "unavailable" || !market.roleId) {
             await component.followUp({ content: "Choose and validate a guild-local award role first. Market remains closed.", ephemeral: true });
-            return;
+            page = "market";
+          } else {
+            await save(component.user.id, { market: { mode: "open", personalPlusOne: { enabled: true } } }, "Guild administrator confirmed +1 role delivery and giveaway counting are ready");
+            page = "market";
           }
-          await save({ market: { mode: "open", personalPlusOne: { enabled: true } } }, "Guild administrator confirmed +1 role delivery and giveaway counting are ready");
+        } else {
+          await component.followUp({ content: "This action is unavailable from the current service. No setting was changed.", ephemeral: true });
+          await render();
+          return;
         }
+        await render();
+      } catch (error) {
+        const messageText = error instanceof DuskGuildEconomyStaleRevisionError
+          ? "Settings changed while this panel was open. Refresh and try again."
+          : "The setting could not be saved. No change was confirmed.";
+        if (!component.replied && !component.deferred) await component.reply({ content: messageText, ephemeral: true }).catch(() => undefined);
+        else await component.followUp({ content: messageText, ephemeral: true }).catch(() => undefined);
+        await render().catch(() => undefined);
       }
-      await render();
-    } catch (error) {
-      const messageText = error instanceof DuskGuildEconomyStaleRevisionError
-        ? "Settings changed while this panel was open. Refresh and try again."
-        : "The setting could not be saved. No change was confirmed.";
-      if (!component.replied && !component.deferred) await component.reply({ content: messageText, ephemeral: true }).catch(() => undefined);
-      else await component.followUp({ content: messageText, ephemeral: true }).catch(() => undefined);
+    finally {
+      handlingInteraction = false;
     }
   });
-  collector.on("end", async () => interaction.editReply({ components: [] }).catch(() => undefined));
+  collector.on("end", async () => {
+    active = false;
+    await interaction.editReply({ components: [] }).catch(() => undefined);
+  });
 }
 
 async function replyToUnauthorizedButton(button: MessageComponentInteraction): Promise<void> {
@@ -744,21 +933,36 @@ async function replyToUnauthorizedButton(button: MessageComponentInteraction): P
 
 export const Dusk: Command = {
   name: "dusk",
-  description: "View your private Duskits wallet and transaction history",
+  description: "Configure this guild's Dusk economy",
   options: [{
     name: "setup",
     description: "Open this guild's private Dusk economy setup panel (Administrator only)",
-    type: ApplicationCommandOptionType.Boolean,
-    required: false,
+    type: ApplicationCommandOptionType.Subcommand,
+    options: [],
   }],
   suppressVisibilityOption: true,
+  enforcedAudience: { audience: "administrator" },
   run: async (
     _client: Client,
     interaction: ChatInputCommandInteraction,
     _cocService: CoCService,
   ) => {
-    if (interaction.options?.getBoolean?.("setup") === true) {
+    let subcommand: string | null = null;
+    try {
+      subcommand = interaction.options.getSubcommand(false);
+    } catch {
+      // Discord may deliver an interaction created from a stale Boolean registration.
+    }
+    if (subcommand === "setup") {
       await runDuskSetupPanel(interaction);
+      return;
+    }
+    if (interaction.commandName !== "duskit") {
+      await interaction.reply({
+        content: "The private wallet is now opened with `/duskit`. Use `/dusk setup` to configure this guild.",
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+      });
       return;
     }
     const discordUserId = interaction.user.id;
@@ -989,6 +1193,7 @@ export const Duskit: Command = {
   name: "duskit",
   description: "Open your private Duskits economy portal",
   options: [],
+  enforcedAudience: undefined,
 };
 
 /** Purpose: standalone private entry to the independently gated Transfer Hub. */

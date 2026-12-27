@@ -115,6 +115,13 @@ for suite in "${suites[@]}"; do
       20261222000000_add_dusk_reservations_and_entitlements; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
+    if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" ]]; then
+      # These command-path suites run the current /duskit entry, including guild enrollment.
+      for migration in 20261222100000_add_transfer_swaps 20261225120000_snapshot_transfer_reward_terms \
+        20261225130000_add_dusk_guild_enrollment; do
+        psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
+      done
+    fi
     if [[ "$database" == "guild_shop_test" ]]; then
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261227040000_add_guild_shop/migration.sql
     fi

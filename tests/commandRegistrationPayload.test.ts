@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApplicationCommandOptionType } from "discord.js";
 import { Commands } from "../src/Commands";
 import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
 
@@ -58,12 +59,14 @@ describe("slash command registration payload", () => {
     }
   });
 
-  it("registers the public /duskit portal, admin /dusk setup and standalone /transfer-hub", () => {
+  it("registers /dusk setup as a subcommand and keeps /duskit and /transfer-hub separate", () => {
     const names = new Set(Commands.map((command) => command.name));
     expect(names.has("duskit")).toBe(true);
     expect(names.has("transfer-hub")).toBe(true);
     expect(names.has("dusk")).toBe(true);
     const dusk = Commands.find((command) => command.name === "dusk")!;
-    expect(dusk.options?.some((option) => option.name === "setup")).toBe(true);
+    expect(dusk.options).toMatchObject([{ name: "setup", type: ApplicationCommandOptionType.Subcommand }]);
+    expect(dusk.options?.[0]?.options).toEqual([]);
+    expect(Commands.find((command) => command.name === "duskit")?.options).toEqual([]);
   });
 });
