@@ -56,3 +56,17 @@ Next slices before widening beyond these four: (1) audit shared `TrackedClan` an
 ## Pilot additions: `/todo` and `/remindme`
 
 Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Public rollout still needs a bound on snapshot refresh for activated users.
+
+## Public release readiness (nothing is switched on)
+
+Pilot-only today: `/permission`, `/clan`, `/link`, `/accounts`, `/shop`, `/todo`, `/remindme`. `DUSK_PUBLIC_GUILD_COMMANDS` registers only the safe set, so none of these can reach other servers through that flag. Making one public is a code change (move its name to the safe set) and needs the owner's approval.
+
+Background cost that grows with other servers:
+
+| Work | Bound | Calls per pass |
+| --- | --- | --- |
+| Server clan evidence (15 minutes) | 100 clans a pass, taking turns above that; 10 clans per server | per clan: 1 war read if competitive, 1 member read, plus CWL reads on days 1-12 |
+| To-do refresh outside tracked clans | 500 accounts per activity cycle, taking turns above that | up to 1 player read per account |
+| Personal reminders | not capped; grows with members' own rules | 1 refresh per distinct account with a rule |
+
+Before approving: these figures come from the code, not from production measurement; personal reminders have no cap; and CoC API headroom with many servers has not been load-tested.
