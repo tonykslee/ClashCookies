@@ -46,3 +46,41 @@ configuration.
 The workflow-level regression seam is the promotion job condition plus the
 admission helper's result. Existing runtime artifact and release verifiers
 remain separate authority boundaries.
+
+## Promotion PR reuse extension
+
+The sole producer for a `dev` → `main` promotion PR is one successful,
+first-attempt `push` run on `dev`. It must have completed every public
+lifecycle scenario itself. A development push whose matrix was skipped because
+it reused PR evidence is not recursively admissible; promotion falls back to
+the full matrix. The consumer still builds, attests and validates its own
+candidate-shaped development artifact and executes all non-lifecycle jobs.
+Main push lifecycle, candidate provenance, receiver backup, authorization and
+activation gates are unchanged.
+
+The consumer must be a trusted same-repository `pull_request` with base `main`,
+head `dev`, a trusted PR author and producer/triggering actor, stable repository and owner IDs, exact
+base/head revisions, and a test-merge tree reconstructed from those immutable
+parents. That tree must equal the dev head tree and the producer's explicitly
+recorded tested tree. The producer run must match the current validation base,
+workflow blob, cumulative full integration profile, fingerprint and matrix
+version, and remain within the existing seven-day freshness bound. Every
+required non-lifecycle job and all nine lifecycle jobs and required steps must
+have succeeded in the same un-replayed producer run. Missing, extra, skipped,
+ambiguous, canceled, partial, stale, or unknown evidence means full promotion
+matrix.
+
+GitHub's `pull_request` event contract defines `GITHUB_SHA` as the last merge
+commit of the PR merge branch. The workflow therefore records the actual
+`GITHUB_SHA`, tested tree and source parents in a successful named step. The
+REST job `head_sha` field is not used as the tested-merge identity. The producer's exact marker and commit graph
+must reconstruct to the claimed tree.
+
+| Promotion producer/consumer case | Expected result |
+| --- | --- |
+| Exact full successful dev push with all nine lifecycle jobs and steps; exact dev→main merge tree, same workflow/profile/base/fingerprint, trusted identities | Reuse public lifecycle matrix only |
+| Dev push skipped any lifecycle job by reusing PR evidence | Full promotion matrix |
+| Wrong repo/owner ID, actor, event/ref, source branch, workflow path/blob, validation base, or profile | Full promotion matrix |
+| Wrong/ambiguous tested SHA, tree, ancestry, test-merge reconstruction, or marker | Full promotion matrix |
+| Canceled/failed/partial/duplicate/replayed/stale run or missing required job/step | Full promotion matrix |
+| Main push offers development evidence | No reuse; production lifecycle and release gates remain independent |

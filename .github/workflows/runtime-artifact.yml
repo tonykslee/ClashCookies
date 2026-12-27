@@ -42,7 +42,7 @@ jobs:
       classification: ${{ steps.build.outputs.classification }}
       profile: ${{ steps.build.outputs.profile }}
       integration_profile: ${{ steps.build.outputs.integration_profile }}
-      reuse_lifecycle: ${{ steps.build.outputs.reuse_lifecycle }}
+      reuse_lifecycle: ${{ steps.lookup.outputs.reuse_lifecycle }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,7 +71,6 @@ jobs:
           GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
@@ -112,30 +111,12 @@ jobs:
               --workflow-blob "$workflow_blob")"
           fi
           echo "lifecycle_evidence_marker=$lifecycle_evidence_marker" >> "$GITHUB_OUTPUT"
-          reuse_lifecycle=false
           if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/dev" && "$integration_profile" == "full" ]]; then
-            read -r merge_base_sha merge_head_sha extra_parents <<<"$(git log -1 --format=%P "$GITHUB_SHA")"
-            if [[ -z "${extra_parents:-}" && -n "$validation_base_sha" && -n "$tree_sha" && -n "$evidence_sha" ]]; then
-              decision="$(python scripts/runtime_lifecycle_evidence_reuse.py \
-                --repository "$GITHUB_REPOSITORY" \
-                --actor "$GITHUB_ACTOR" \
-                --sha "$GITHUB_SHA" \
-                --tree "$tree_sha" \
-                --parents "$merge_base_sha $merge_head_sha" \
-                --merge-base "$merge_base_sha" \
-                --validation-base "$validation_base_sha" \
-                --head "$merge_head_sha" \
-                --tested-tree "$tree_sha" \
-                --workflow-blob "$workflow_blob" \
-                --integration-profile "$integration_profile" \
-                --fingerprint "$evidence_sha")"
-              reuse_lifecycle="$(printf '%s' "$decision" | jq -r '.reuse')"
-              printf '%s\n' "$decision" | jq -r '"Public lifecycle evidence reuse: \(.reuse) — \(.reason)"' | tee -a "$GITHUB_STEP_SUMMARY"
-            else
-              echo "Public lifecycle evidence reuse: false — merge ancestry or validation inputs are incomplete" | tee -a "$GITHUB_STEP_SUMMARY"
-            fi
+            source_parents="$(git log -1 --format=%P "$GITHUB_SHA")"
+            echo "source_parents=$source_parents" >> "$GITHUB_OUTPUT"
+            lifecycle_evidence_marker="$(python scripts/runtime_lifecycle_evidence_reuse.py --push-marker --repository "$GITHUB_REPOSITORY" --actor "$GITHUB_ACTOR" --sha "$GITHUB_SHA" --tree "$tree_sha" --parents "$source_parents" --validation-base "$validation_base_sha" --fingerprint "$evidence_sha" --integration-profile "$integration_profile" --workflow-blob "$workflow_blob")"
+            echo "lifecycle_evidence_marker=$lifecycle_evidence_marker" >> "$GITHUB_OUTPUT"
           fi
-          echo "reuse_lifecycle=$reuse_lifecycle" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" != "true" ]]; then
             echo "Docs-only pull request: runtime artifact and integration jobs are not required."
             exit 0
@@ -158,15 +139,48 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: ${{ steps.build.outputs.lifecycle_evidence_marker || 'Runtime lifecycle evidence not eligible' }}
-        if: github.event_name == 'pull_request' && env.RUNTIME_ARTIFACT_PR_BASE_REF == 'dev' && steps.build.outputs.run_full == 'true' && steps.build.outputs.integration_profile == 'full' && steps.build.outputs.validation_base_sha != '' && steps.build.outputs.evidence_sha != ''
+        if: steps.build.outputs.run_full == 'true' && steps.build.outputs.integration_profile == 'full' && steps.build.outputs.lifecycle_evidence_marker != ''
         run: |
           set -euo pipefail
-          test -n "$RUNTIME_ARTIFACT_PR_NUMBER"
-          test -n "$RUNTIME_ARTIFACT_PR_HEAD_SHA"
           test -n "${{ steps.build.outputs.validation_base_sha }}"
           test -n "${{ steps.build.outputs.evidence_sha }}"
           test "$(git rev-parse "$GITHUB_SHA^{tree}")" = "${{ steps.build.outputs.tree_sha }}"
-          echo "Recorded exact full-profile runtime lifecycle validation inputs for PR #$RUNTIME_ARTIFACT_PR_NUMBER." >> "$GITHUB_STEP_SUMMARY"
+          echo "Recorded exact full-profile tested revision and lifecycle validation inputs." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Evaluate exact lifecycle evidence reuse
+        id: lookup
+        if: steps.build.outputs.run_full == 'true' && steps.build.outputs.integration_profile == 'full' && ((github.event_name == 'push' && github.ref == 'refs/heads/dev') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'))
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
+          SHA: ${{ github.sha }}
+          TREE: ${{ steps.build.outputs.tree_sha }}
+          VALIDATION_BASE: ${{ steps.build.outputs.validation_base_sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha || '' }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          WORKFLOW_BLOB: ${{ steps.build.outputs.workflow_blob }}
+          PROFILE: ${{ steps.build.outputs.integration_profile }}
+          FINGERPRINT: ${{ steps.build.outputs.evidence_sha }}
+          SOURCE_PARENTS: ${{ steps.build.outputs.source_parents }}
+        run: |
+          set -euo pipefail
+          decision='{"reuse":false,"reason":"no eligible lifecycle evidence context"}'
+          if [ "$EVENT_NAME" = push ] && [ "$REF_NAME" = dev ]; then
+            read -r parent1 parent2 extra <<<"$SOURCE_PARENTS"
+            if [ -n "${parent1:-}" ] && [ -n "${parent2:-}" ] && [ -z "${extra:-}" ]; then
+              decision="$(python scripts/runtime_lifecycle_evidence_reuse.py --repository "$REPOSITORY" --actor "$ACTOR" --sha "$SHA" --tree "$TREE" --parents "$parent1 $parent2" --merge-base "$parent1" --validation-base "$VALIDATION_BASE" --head "$parent2" --tested-tree "$TREE" --workflow-blob "$WORKFLOW_BLOB" --integration-profile "$PROFILE" --fingerprint "$FINGERPRINT")"
+            fi
+          elif [ "$EVENT_NAME" = pull_request ] && [ "$PR_BASE_REF" = main ]; then
+            decision="$(python scripts/runtime_lifecycle_evidence_reuse.py --repository "$REPOSITORY" --actor "$ACTOR" --owner-id "$OWNER_ID" --pr-number "$PR_NUMBER" --sha "$SHA" --tree "$TREE" --merge-base "$VALIDATION_BASE" --head "$PR_HEAD" --workflow-blob "$WORKFLOW_BLOB" --integration-profile "$PROFILE" --fingerprint "$FINGERPRINT")"
+          fi
+          reuse="$(printf '%s' "$decision" | jq -r '.reuse')"
+          echo "reuse_lifecycle=$reuse" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$decision" | jq -r '"Public lifecycle evidence reuse: \\(.reuse) — \\(.reason)"' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Publish development validation artifact
         if: steps.build.outputs.run_full == 'true'
@@ -864,7 +878,7 @@ jobs:
     # an empty suffix still yields the exact admitted name.
     name: Public lifecycle integration${{ matrix.suffix }}
     needs: attest-runtime-artifact
-    if: needs.attest-runtime-artifact.result == 'success' && (github.ref == 'refs/heads/main' || needs.attest-runtime-artifact.outputs.integration_profile == 'full') && !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.attest-runtime-artifact.outputs.reuse_lifecycle == 'true')
+    if: needs.attest-runtime-artifact.result == 'success' && (github.ref == 'refs/heads/main' || needs.attest-runtime-artifact.outputs.integration_profile == 'full') && !(github.event_name == 'push' && github.ref == 'refs/heads/dev' && needs.attest-runtime-artifact.outputs.reuse_lifecycle == 'true') && !(github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && needs.attest-runtime-artifact.outputs.reuse_lifecycle == 'true')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1546,8 +1560,10 @@ jobs:
           COORDINATOR_RESULT: ${{ needs.coordinator-integration.result }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref || '' }}
         run: |
           set -euo pipefail
+          PR_BASE_REF="${PR_BASE_REF:-}"
           test -n "$EVENT_NAME"
           test -n "$REF_NAME"
           test "$BUILD_RESULT" = success
@@ -1624,6 +1640,12 @@ jobs:
           test "$PROFILE" = high-risk-or-unknown
           test "$CLASSIFICATION" != docs-only
           test "$INTEGRATION_PROFILE" = full
+          if [ "$EVENT_NAME" = pull_request ] && [ "$PR_BASE_REF" = main ] && [ "${LIFECYCLE_REUSE:-false}" = true ]; then
+            test "$PUBLIC_LIFECYCLE_RESULT" = skipped
+            test "$SSH_DELIVERY_RESULT" = success
+            test "$COORDINATOR_RESULT" = success
+            exit 0
+          fi
           test "$PUBLIC_LIFECYCLE_RESULT" = success
           test "$SSH_DELIVERY_RESULT" = success
           test "$COORDINATOR_RESULT" = success

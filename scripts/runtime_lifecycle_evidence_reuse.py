@@ -18,10 +18,24 @@ import urllib.request
 
 REPOSITORY = "tonykslee/ClashCookies"
 TRUSTED_ACTOR = "tonykslee"
+TRUSTED_ACTOR_ID = 18295450
+TRUSTED_REPOSITORY_ID = 668452496
+TRUSTED_OWNER_ID = 18295450
 WORKFLOW_PATH = ".github/workflows/runtime-artifact.yml"
 MAX_EVIDENCE_AGE = timedelta(days=7)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
+MARKER_RE = re.compile(
+    r"^Record runtime lifecycle evidence pr=([1-9][0-9]*) tested=([0-9a-f]{40}) "
+    r"tree=([0-9a-f]{40}) base=([0-9a-f]{40}) head=([0-9a-f]{40}) "
+    r"workflow=([0-9a-f]{40}) fingerprint=([0-9a-f]{64}) profile=([a-z-]+) context=([0-9a-f]{64})$"
+)
+PUSH_MARKER_RE = re.compile(
+    r"^Record dev lifecycle evidence tested=([0-9a-f]{40}) tree=([0-9a-f]{40}) "
+    r"parents=([0-9a-f]{40}),([0-9a-f]{40}) validation=([0-9a-f]{40}) "
+    r"fingerprint=([0-9a-f]{64}) profile=([a-z-]+) workflow=([0-9a-f]{40}) "
+    r"matrix=([0-9a-f]{64}) context=([0-9a-f]{64})$"
+)
 MERGE_PR_RE = re.compile(r"Merge pull request #([1-9][0-9]*) from ")
 PUBLIC_LIFECYCLE_SCENARIOS = (
     "migration-activation",
@@ -95,6 +109,23 @@ def matrix_fingerprint() -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def push_evidence_step_name(*, tested_sha: str, tree_sha: str, parents: list[str],
+                            validation_base_sha: str, fingerprint: str,
+                            integration_profile: str, workflow_blob: str) -> str:
+    """Provider-recorded exact dev-push identity; job head_sha is not trusted."""
+    payload = {
+        "repository": REPOSITORY, "tested": tested_sha, "tree": tree_sha,
+        "parents": parents, "validationBase": validation_base_sha,
+        "fingerprint": fingerprint, "integrationProfile": integration_profile,
+        "workflowBlob": workflow_blob, "matrixFingerprint": matrix_fingerprint(),
+    }
+    context = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return (f"Record dev lifecycle evidence tested={tested_sha} tree={tree_sha} "
+            f"parents={','.join(parents)} validation={validation_base_sha} "
+            f"fingerprint={fingerprint} profile={integration_profile} "
+            f"workflow={workflow_blob} matrix={matrix_fingerprint()} context={context}")
+
+
 def evidence_step_name(*, pr_number: int, merge_base_sha: str, validation_base_sha: str,
                        head_sha: str, tested_sha: str, tree_sha: str, fingerprint: str, integration_profile: str,
                        workflow_blob: str) -> str:
@@ -113,7 +144,13 @@ def evidence_step_name(*, pr_number: int, merge_base_sha: str, validation_base_s
         "matrixFingerprint": matrix_fingerprint(),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return f"Record runtime lifecycle evidence pr={pr_number} context={hashlib.sha256(encoded).hexdigest()}"
+    context = hashlib.sha256(encoded).hexdigest()
+    # The REST workflow-job head_sha is not the pull_request test-merge SHA.
+    # Put the actual GITHUB_SHA in the provider-recorded step name so lookup can
+    # bind it without relying on that ambiguous job field.
+    return (f"Record runtime lifecycle evidence pr={pr_number} tested={tested_sha} tree={tree_sha} "
+            f"base={merge_base_sha} head={head_sha} workflow={workflow_blob} "
+            f"fingerprint={fingerprint} profile={integration_profile} context={context}")
 
 
 def lifecycle_steps(scenario: str) -> list[dict[str, str]]:
@@ -182,12 +219,20 @@ def admit_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, re
         base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
         head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
         repo_id = base_repo.get("id")
+        owner_id = (base_repo.get("owner") or {}).get("id") if isinstance(base_repo.get("owner"), dict) else None
         if (base.get("ref") != "dev" or head.get("ref", "").startswith("feature/") is False
                 or base_repo.get("full_name") != repository or head_repo.get("full_name") != repository
-                or not isinstance(repo_id, int) or repo_id <= 0 or repo_id != head_repo.get("id")):
+                or repo_id != TRUSTED_REPOSITORY_ID or owner_id != TRUSTED_OWNER_ID
+                or not isinstance(repo_id, int) or repo_id <= 0 or repo_id != head_repo.get("id")
+                or not isinstance(owner_id, int) or owner_id <= 0
+                or owner_id != (head_repo.get("owner") or {}).get("id")):
             return _fail("pull request is not trusted same-repository feature-to-dev work")
-        if pull_request.get("user", {}).get("login") != TRUSTED_ACTOR:
+        if (pull_request.get("user", {}).get("login") != TRUSTED_ACTOR
+                or pull_request.get("user", {}).get("id") != TRUSTED_ACTOR_ID):
             return _fail("pull request author is not trusted")
+        if (pull_request.get("merged_by", {}).get("login") != TRUSTED_ACTOR
+                or pull_request.get("merged_by", {}).get("id") != TRUSTED_ACTOR_ID):
+            return _fail("pull request merge actor is not trusted")
         if head.get("sha") != head_sha:
             return _fail("pull request head revision differs from merge ancestry")
         merged_at = _parse_time(pull_request.get("merged_at"))
@@ -199,10 +244,13 @@ def admit_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, re
             return _fail("producer workflow run is incomplete or unsuccessful")
         if run.get("run_attempt") != 1 or not isinstance(run.get("id"), int) or run["id"] <= 0:
             return _fail("producer workflow was replayed or its identity is malformed")
-        if any(run.get(key, {}).get("login") != TRUSTED_ACTOR for key in ("actor", "triggering_actor")):
+        if any(run.get(key, {}).get("login") != TRUSTED_ACTOR
+               or run.get(key, {}).get("id") != TRUSTED_ACTOR_ID for key in ("actor", "triggering_actor")):
             return _fail("producer workflow actor is not trusted")
         if (run.get("repository", {}).get("id") != repo_id
-                or run.get("head_repository", {}).get("id") != repo_id):
+                or run.get("head_repository", {}).get("id") != repo_id
+                or run.get("repository", {}).get("owner", {}).get("id") != owner_id
+                or run.get("head_repository", {}).get("owner", {}).get("id") != owner_id):
             return _fail("producer workflow repository or source repository is not trusted")
         if run.get("head_branch") != head.get("ref") or run.get("head_sha") != head_sha:
             return _fail("producer workflow revision differs from the merged PR head")
@@ -226,7 +274,7 @@ def admit_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, re
             if not isinstance(job, dict) or not isinstance(job.get("name"), str) or job["name"] in by_name:
                 return _fail("producer job metadata is malformed or ambiguous")
             if (job.get("run_id") != run["id"] or job.get("run_attempt") != 1
-                    or job.get("head_sha") != run["tested_sha"] or job.get("status") != "completed"):
+                    or job.get("status") != "completed"):
                 return _fail("job evidence is from another run, attempt or revision")
             by_name[job["name"]] = job
         expected_lifecycle = {public_lifecycle_job_name(scenario) for scenario in PUBLIC_LIFECYCLE_SCENARIOS}
@@ -249,6 +297,11 @@ def admit_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, re
         markers = [name for name in build_steps if name.startswith("Record runtime lifecycle evidence ")]
         if markers != [expected_marker] or build_steps.get(expected_marker) != "success":
             return _fail("exact tested tree, workflow or lifecycle input marker is missing")
+        marker_parent = [merge_base_sha, head_sha]
+        if not _valid_sha(run.get("tested_sha")) or run.get("tested_tree") != tested_tree:
+            return _fail("provider marker tested merge identity differs from expected tree")
+        if run.get("tested_parents") != marker_parent:
+            return _fail("provider marker merge parents differ from exact base and PR head")
 
         for scenario in PUBLIC_LIFECYCLE_SCENARIOS:
             name = public_lifecycle_job_name(scenario)
@@ -351,9 +404,26 @@ def find_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, res
         if not isinstance(run.get("id"), int) or run.get("head_sha") != head_sha:
             return _fail("producer run revision or identity is malformed")
         jobs = _jobs_for_run(repository, run["id"], token)
-        tested_sha = next((job.get("head_sha") for job in jobs
-                           if job.get("name") == "Build SHA-bound runtime artifact"), None)
-        run = {**run, "tested_sha": tested_sha}
+        build_jobs = [job for job in jobs if job.get("name") == "Build SHA-bound runtime artifact"]
+        if len(build_jobs) != 1:
+            return _fail("producer build job is missing or ambiguous")
+        build_steps = _steps(build_jobs[0])
+        markers = [name for name in build_steps if name.startswith("Record runtime lifecycle evidence ")]
+        if len(markers) != 1 or build_steps.get(markers[0]) != "success":
+            return _fail("producer's exact tested-merge marker is missing or ambiguous")
+        marker = MARKER_RE.fullmatch(markers[0])
+        if not marker:
+            return _fail("producer's tested-merge marker is malformed")
+        pr_number, tested_sha, tested_tree, marker_base, marker_head, marker_blob, marker_fingerprint, marker_profile, _ = marker.groups()
+        if int(pr_number) != number or marker_base != merge_base_sha or marker_head != head_sha:
+            return _fail("producer marker does not bind the exact pull request ancestry")
+        if marker_blob != workflow_blob or marker_fingerprint != fingerprint or marker_profile != integration_profile:
+            return _fail("producer marker workflow or lifecycle inputs differ")
+        tested_parents = _git("log", "-1", "--format=%P", tested_sha).split()
+        tested_commit_tree = _git("rev-parse", f"{tested_sha}^{{tree}}")
+        if tested_parents != [marker_base, marker_head] or tested_commit_tree != tested_tree:
+            return _fail("producer marker does not match immutable tested merge commit")
+        run = {**run, "tested_sha": tested_sha, "tested_tree": tested_tree, "tested_parents": tested_parents}
         return admit_lifecycle_reuse(
             repository=repository, actor=actor, resulting_sha=resulting_sha, resulting_tree=resulting_tree,
             resulting_parents=resulting_parents, merge_base_sha=merge_base_sha,
@@ -366,9 +436,148 @@ def find_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, res
         return _fail(f"GitHub lifecycle evidence unavailable: {type(error).__name__}")
 
 
+def admit_promotion_reuse(*, repository: str, actor: str, owner_id: int, main_base_sha: str,
+                          dev_head_sha: str, test_merge_sha: str, tested_tree: str, workflow_blob: str,
+                          integration_profile: str, fingerprint: str,
+                          pull_request: dict[str, Any], run: dict[str, Any], jobs: list[dict[str, Any]],
+                          now: datetime | None = None) -> dict[str, Any]:
+    """Admit only independently completed full lifecycle evidence from exact dev push."""
+    try:
+        if (repository != REPOSITORY or actor != TRUSTED_ACTOR or owner_id != TRUSTED_OWNER_ID):
+            return _fail("promotion repository, owner or actor is not trusted")
+        if not all(_valid_sha(x) for x in (main_base_sha, dev_head_sha, test_merge_sha, tested_tree, workflow_blob)):
+            return _fail("promotion commit, tree or workflow identity is malformed")
+        if integration_profile != "full" or not _valid_fingerprint(fingerprint):
+            return _fail("promotion lifecycle profile or inputs are ineligible")
+        base, head = pull_request.get("base"), pull_request.get("head")
+        if not isinstance(base, dict) or not isinstance(head, dict):
+            return _fail("promotion pull request refs are missing")
+        base_repo, head_repo = base.get("repo", {}), head.get("repo", {})
+        if (pull_request.get("state") != "open" or base.get("ref") != "main" or head.get("ref") != "dev"
+                or base.get("sha") != main_base_sha or head.get("sha") != dev_head_sha
+                or base_repo.get("full_name") != repository or head_repo.get("full_name") != repository
+                or base_repo.get("id") != TRUSTED_REPOSITORY_ID or base_repo.get("id") != head_repo.get("id")
+                or base_repo.get("id") != run.get("repository", {}).get("id")
+                or base_repo.get("owner", {}).get("id") != owner_id
+                or head_repo.get("owner", {}).get("id") != owner_id
+                or pull_request.get("user", {}).get("login") != TRUSTED_ACTOR
+                or pull_request.get("user", {}).get("id") != TRUSTED_ACTOR_ID):
+            return _fail("promotion PR ancestry or repository identity is not exact and trusted")
+        merge_tree = _reconstruct_pr_tree(main_base_sha, dev_head_sha)
+        dev_tree = _git("rev-parse", f"{dev_head_sha}^{{tree}}")
+        test_parents = _git("log", "-1", "--format=%P", test_merge_sha).split()
+        test_tree = _git("rev-parse", f"{test_merge_sha}^{{tree}}")
+        if (merge_tree != tested_tree or dev_tree != tested_tree or test_tree != tested_tree
+                or test_parents != [main_base_sha, dev_head_sha]):
+            return _fail("promotion test-merge tree differs from exact dev source tree")
+        if (run.get("name") != "Runtime Artifact Round Trip" or run.get("path") != WORKFLOW_PATH
+                or run.get("event") != "push" or run.get("head_branch") != "dev"
+                or run.get("head_sha") != dev_head_sha or run.get("status") != "completed"
+                or run.get("conclusion") != "success" or run.get("run_attempt") != 1
+                or not isinstance(run.get("id"), int) or run.get("id") <= 0):
+            return _fail("producer is not one exact completed first-attempt dev push")
+        if (run.get("actor", {}).get("login") != TRUSTED_ACTOR
+                or run.get("actor", {}).get("id") != TRUSTED_ACTOR_ID
+                or run.get("triggering_actor", {}).get("login") != TRUSTED_ACTOR
+                or run.get("triggering_actor", {}).get("id") != TRUSTED_ACTOR_ID
+                or run.get("repository", {}).get("id") != base_repo.get("id")
+                or run.get("repository", {}).get("owner", {}).get("id") != owner_id
+                or run.get("head_repository", {}).get("id") != base_repo.get("id")
+                or run.get("head_repository", {}).get("owner", {}).get("id") != owner_id):
+            return _fail("dev producer repository or actor is not trusted")
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None or current.astimezone(timezone.utc) - _parse_time(run.get("updated_at")) > MAX_EVIDENCE_AGE:
+            return _fail("dev producer evidence is stale")
+        if _parse_time(run.get("updated_at")) > current.astimezone(timezone.utc):
+            return _fail("dev producer evidence timestamp is in the future")
+        by_name: dict[str, dict[str, Any]] = {}
+        if not isinstance(jobs, list) or not jobs:
+            return _fail("dev producer job metadata is missing")
+        for job in jobs:
+            if not isinstance(job, dict) or not isinstance(job.get("name"), str) or job["name"] in by_name:
+                return _fail("dev producer job metadata is malformed or ambiguous")
+            if job.get("run_id") != run["id"] or job.get("run_attempt") != 1 or job.get("status") != "completed":
+                return _fail("dev producer job belongs to another attempt or is incomplete")
+            by_name[job["name"]] = job
+        expected_lifecycle = {public_lifecycle_job_name(s) for s in PUBLIC_LIFECYCLE_SCENARIOS}
+        expected = set(REQUIRED_SUCCESSFUL_JOBS) | expected_lifecycle | {"Publish validated production candidate handoff"}
+        if set(by_name) != expected:
+            return _fail("dev producer did not run the complete independent lifecycle matrix")
+        if any(by_name[n].get("conclusion") != "success" for n in REQUIRED_SUCCESSFUL_JOBS):
+            return _fail("dev producer required validation job failed")
+        if by_name["Publish validated production candidate handoff"].get("conclusion") != "skipped":
+            return _fail("development producer unexpectedly published production candidate")
+        build_steps = _steps(by_name["Build SHA-bound runtime artifact"])
+        markers = [n for n in build_steps if n.startswith("Record dev lifecycle evidence ")]
+        if len(markers) != 1 or build_steps.get(markers[0]) != "success":
+            return _fail("dev push did not record exact lifecycle inputs")
+        marker = PUSH_MARKER_RE.fullmatch(markers[0])
+        if not marker:
+            return _fail("dev push lifecycle marker is malformed")
+        tested, tree, parent1, parent2, validation, mark_fingerprint, profile, blob, matrix, _ = marker.groups()
+        parents = _git("log", "-1", "--format=%P", tested).split()
+        if (tested != dev_head_sha or tree != tested_tree or parents != [parent1, parent2]
+                or _git("rev-parse", f"{tested}^{{tree}}") != tree
+                or blob != workflow_blob or mark_fingerprint != fingerprint or profile != integration_profile
+                or matrix != matrix_fingerprint() or validation != parent1 or validation != main_base_sha
+                or blob != _git("rev-parse", f"{tested}:{WORKFLOW_PATH}")):
+            return _fail("dev push marker differs from immutable source or promotion inputs")
+        for scenario in PUBLIC_LIFECYCLE_SCENARIOS:
+            job = by_name[public_lifecycle_job_name(scenario)]
+            if job.get("conclusion") != "success":
+                return _fail(f"dev producer lifecycle scenario failed: {scenario}")
+            steps = _steps(job)
+            if any(value not in {"success", "skipped"} for value in steps.values()):
+                return _fail(f"dev producer lifecycle has unsuccessful recorded step: {scenario}")
+            if any(steps.get(name) != "success" for name in LIFECYCLE_REQUIRED_STEPS):
+                return _fail(f"dev producer lifecycle step missing or unsuccessful: {scenario}")
+            if (steps.get("Run mandatory existing-schema baseline migration rehearsal")
+                    != ("success" if scenario in BASELINE_SCENARIOS else "skipped")
+                    or steps.get("Run mandatory migration-bearing wrapper lifecycle rehearsal")
+                    != ("success" if scenario in WRAPPER_SCENARIOS else "skipped")):
+                return _fail(f"dev producer lifecycle profile differs: {scenario}")
+        return {"reuse": True, "reason": "exact independently successful dev lifecycle matrix matches promotion tree"}
+    except Exception as error:
+        return _fail(f"promotion evidence unavailable: {type(error).__name__}")
+
+
+def find_promotion_reuse(*, repository: str, actor: str, owner_id: int, pr_number: int,
+                         main_base_sha: str, dev_head_sha: str, test_merge_sha: str, tested_tree: str,
+                         workflow_blob: str, integration_profile: str, fingerprint: str,
+                         token: str, now: datetime | None = None) -> dict[str, Any]:
+    """Fetch bounded exact dev push metadata and fail closed on any ambiguity."""
+    if repository != REPOSITORY or actor != TRUSTED_ACTOR or owner_id != TRUSTED_OWNER_ID or not token:
+        return _fail("trusted promotion repository, actor or Actions read token is unavailable")
+    try:
+        api = f"https://api.github.com/repos/{repository}"
+        pr = _request(f"{api}/pulls/{pr_number}", token)
+        if pr.get("number") != pr_number:
+            return _fail("promotion pull request identity differs")
+        listing_url = f"{api}/actions/workflows/runtime-artifact.yml/runs?" + urlencode({
+            "branch": "dev", "event": "push", "head_sha": dev_head_sha, "per_page": 100,
+        })
+        listing = _request(listing_url, token)
+        runs = listing.get("workflow_runs")
+        if listing.get("total_count") != 1 or not isinstance(runs, list) or len(runs) != 1:
+            return _fail("exact dev push workflow run is missing or ambiguous")
+        run = runs[0]
+        if not isinstance(run.get("id"), int):
+            return _fail("dev push workflow run identity is malformed")
+        jobs = _jobs_for_run(repository, run["id"], token)
+        return admit_promotion_reuse(
+            repository=repository, actor=actor, owner_id=owner_id, main_base_sha=main_base_sha,
+            dev_head_sha=dev_head_sha, test_merge_sha=test_merge_sha, tested_tree=tested_tree, workflow_blob=workflow_blob,
+            integration_profile=integration_profile, fingerprint=fingerprint,
+            pull_request=pr, run=run, jobs=jobs, now=now,
+        )
+    except Exception as error:
+        return _fail(f"promotion GitHub evidence unavailable: {type(error).__name__}")
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--marker", action="store_true", help="print the successful PR evidence marker name")
+    parser.add_argument("--push-marker", action="store_true", help="print the successful dev-push evidence marker name")
     parser.add_argument("--repository", required=True)
     parser.add_argument("--actor", required=True)
     parser.add_argument("--sha")
@@ -382,6 +591,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--integration-profile")
     parser.add_argument("--fingerprint")
     parser.add_argument("--pr-number", type=int)
+    parser.add_argument("--owner-id", type=int)
     parser.add_argument("--tested-sha")
     parser.add_argument("--token", default=os.environ.get("GITHUB_TOKEN", ""))
     args = parser.parse_args(argv)
@@ -397,6 +607,28 @@ def main(argv: list[str]) -> int:
             tree_sha=args.tree, fingerprint=args.fingerprint, integration_profile=args.integration_profile,
             workflow_blob=args.workflow_blob,
         ))
+        return 0
+    if args.push_marker:
+        if any(value is None for value in (args.sha, args.tree, args.parents, args.validation_base,
+                                           args.fingerprint, args.integration_profile, args.workflow_blob)):
+            parser.error("--push-marker requires tested SHA, tree, parents, validation base, profile, fingerprint and workflow blob")
+        print(push_evidence_step_name(
+            tested_sha=args.sha, tree_sha=args.tree, parents=args.parents.split(),
+            validation_base_sha=args.validation_base, fingerprint=args.fingerprint,
+            integration_profile=args.integration_profile, workflow_blob=args.workflow_blob,
+        ))
+        return 0
+    if args.owner_id is not None:
+        if any(value is None for value in (args.pr_number, args.sha, args.tree, args.merge_base,
+                                           args.head, args.workflow_blob, args.integration_profile, args.fingerprint)):
+            parser.error("promotion lookup requires owner, PR, base, dev head, tree, workflow, profile and fingerprint")
+        result = find_promotion_reuse(
+            repository=args.repository, actor=args.actor, owner_id=args.owner_id, pr_number=args.pr_number,
+            main_base_sha=args.merge_base, dev_head_sha=args.head, test_merge_sha=args.sha, tested_tree=args.tree,
+            workflow_blob=args.workflow_blob, integration_profile=args.integration_profile,
+            fingerprint=args.fingerprint, token=args.token,
+        )
+        print(json.dumps(result, sort_keys=True))
         return 0
     if any(value is None for value in (args.sha, args.tree, args.parents, args.merge_base, args.validation_base,
                                        args.head, args.tested_tree, args.workflow_blob, args.integration_profile,
