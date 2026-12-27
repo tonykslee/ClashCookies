@@ -51,6 +51,9 @@ import { isTransferAcceptEnabledEffective } from "../services/TransferSwapState"
 import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeControl";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
+import { getGuildRewards } from "../services/GuildWarRewardService";
+import { GUILD_REWARD_FIELDS } from "../services/guildRewardFields";
+import { TRANSFER_REWARD_POLICY } from "../services/TransferSwapState";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import {
   buildDuskSetupPanelV2,
@@ -70,6 +73,10 @@ import {
   getDuskGuildEconomyAuthority,
   isDuskEligibilityRuleId,
   updateDuskGuildEconomySettings,
+  DUSK_EARNING_RULE_IDS,
+  DUSK_EARNING_RULE_DEFAULTS,
+  duskEarningRuleSetting,
+  isDuskEarningRuleId,
   type DuskEligibilityRuleId,
   type DuskGuildEconomyConfig,
 } from "../services/DuskGuildEconomySettings";
@@ -527,7 +534,7 @@ function collectPanelCustomIds(value: unknown, ids: string[] = []): string[] {
 /** Purpose: validate a setup route against the available page names before navigation. */
 function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
   return [
-    "overview", "earning", "earning-review", "proactive-review", "eligibility", "eligibility-rules",
+    "overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules",
     "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member",
     "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market",
     "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
@@ -542,6 +549,25 @@ const ELIGIBILITY_RULE_TEXT: Record<DuskEligibilityRuleId, { label: string; desc
   "other-tenure": { label: "Other clans: membership tenure", description: "Continuous membership. Default: two calendar months.", audience: "Non-FWA clan members" },
   "other-attacks": { label: "Other clans: required attacks", description: "Every required war and CWL attack used. Default: 30 days.", audience: "Non-FWA clan members" },
 };
+
+function earningRuleViews(config: DuskGuildEconomyConfig): NonNullable<DuskSetupPanelV2Input["earningRules"]> {
+  return DUSK_EARNING_RULE_IDS.map((id) => ({ id, ...duskEarningRuleSetting(config, id) }));
+}
+
+/** Rules owned elsewhere or not payable, shown so the list is complete without editing them twice. */
+async function otherEarningLines(guildId: string): Promise<string[]> {
+  const amounts = await getGuildRewards(guildId).catch(() => null);
+  const clanRewards = amounts
+    ? GUILD_REWARD_FIELDS.map((field) => `${field.label} ${amounts[field.key] ? `+${amounts[field.key]}` : "off"}`).join("; ")
+    : "unavailable just now";
+  const transfer = TRANSFER_REWARD_POLICY.definition;
+  return [
+    `**All clan types, edit with \`/clan rewards\`:** ${clanRewards}`,
+    `**Transfer Hub:** verified move +${transfer.moveReward}, retention +${transfer.retentionBonus}; switched by Paid transfers`,
+    "**Weight Lab:** verified evidence +1, independent of these settings",
+    "**Not payable:** reactive swap and Blacklist triples have no evidence path yet",
+  ];
+}
 
 function eligibilityRuleViews(config: DuskGuildEconomyConfig): NonNullable<DuskSetupPanelV2Input["eligibilityRules"]> {
   return DUSK_ELIGIBILITY_RULE_IDS.map((id) => {
@@ -610,6 +636,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
   let pendingPrice: number | null = null;
   let pendingChoice: DuskSetupPanelV2Input["pendingChoice"] = null;
   let ruleDraft: DuskSetupPanelV2Input["pendingEligibilityRuleEdit"] = null;
+  let earningDraft: DuskSetupPanelV2Input["earningRuleDraft"] = null;
   let pendingTransferConfirmation: { revision: number; expiresAt: number; clanTags: string[] } | null = null;
   let memberReview: DuskSetupPanelV2Input["memberReview"] = null;
   let active = true;
@@ -655,6 +682,9 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
       eligibilityRulesHasNextPage: false,
       selectedEligibilityRuleId: ruleDraft?.ruleId ?? null,
       pendingEligibilityRuleEdit: ruleDraft,
+      earningRules: earningRuleViews(state.config),
+      earningRuleDraft: earningDraft,
+      otherEarningLines: page.startsWith("earning-rule") ? await otherEarningLines(guildId) : [],
       selectedMemberRuleId: null,
       selectedMemberExceptionRuleId: null,
       memberReview,
@@ -683,6 +713,7 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
     pendingPrice = null;
     pendingChoice = null;
     ruleDraft = null;
+    earningDraft = null;
   };
 
   /** A number form must be the first response; its submission is re-checked before it is used. */
@@ -785,6 +816,29 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
           panelStateRevision += 1;
           await render();
           await reply.answer("Review the proposed price in the setup panel. It has not been saved yet.");
+          return;
+        }
+        if (action === "earning-rule-amount" && component.isButton() && earningDraft) {
+          const draft = earningDraft;
+          const max = DUSK_EARNING_RULE_DEFAULTS[draft.id].max;
+          const reply = await askNumber(component, {
+            name: "amount",
+            title: "Set earning rate",
+            label: `Duskits per activity (1 to ${max})`,
+            value: String(draft.amount),
+            required: true,
+          });
+          if (!reply) return;
+          const amount = Number(reply.value);
+          if (!Number.isSafeInteger(amount) || amount < 1 || amount > max) {
+            await reply.answer(`Enter a whole number from 1 to ${max}. No setting was changed.`);
+            return;
+          }
+          earningDraft = { ...draft, amount };
+          page = "earning-rule-edit";
+          panelStateRevision += 1;
+          await render();
+          await reply.answer("Review the new rate in the setup panel. It has not been saved yet.");
           return;
         }
         if (action === "eligibility-rule-duration" && component.isButton() && ruleDraft) {
@@ -900,6 +954,20 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
             };
           }
           page = "eligibility-member";
+        } else if (action === "earning-rule-select" && component.isStringSelectMenu()) {
+          const ruleId = component.values[0] ?? "";
+          if (isDuskEarningRuleId(ruleId)) {
+            earningDraft = earningRuleViews(state.config).find((rule) => rule.id === ruleId) ?? null;
+            page = "earning-rule-edit";
+          }
+        } else if (action === "earning-rule-status" && component.isStringSelectMenu() && earningDraft) {
+          const status = component.values[0];
+          if (status === "on" || status === "off") earningDraft = { ...earningDraft, enabled: status === "on" };
+        } else if (action === "earning-rule-confirm" && earningDraft) {
+          const { id, enabled, amount } = earningDraft;
+          await save(component.user.id, { earning: { rules: { [id]: { enabled, amount } } } },
+            `Guild administrator set earning rule ${id} to +${amount} ${enabled ? "on" : "off"}`);
+          page = "earning-rules";
         } else if (action === "eligibility-rule-select" && component.isStringSelectMenu()) {
           const ruleId = component.values[0] ?? "";
           if (isDuskEligibilityRuleId(ruleId)) {
