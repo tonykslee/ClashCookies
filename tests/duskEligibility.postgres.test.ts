@@ -8,6 +8,7 @@ import {
   ELIGIBILITY_REASONS,
 } from "../src/services/DuskMarketEligibilityService";
 import { trackedMessageService } from "../src/services/TrackedMessageService";
+import * as economySettings from "../src/services/DuskGuildEconomySettings";
 
 /**
  * Real PostgreSQL scenarios for Dusk Market eligibility over persisted ownership, membership and war
@@ -38,6 +39,11 @@ const TABLES = [
   "WarPlanViolation",
   "CwlTrackedClan",
   "CwlEventInstance",
+  "GuildClan",
+  "GuildClanWar",
+  "GuildClanWarMember",
+  "GuildClanWarAttack",
+  "GuildClanMemberWeek",
   "TrackedMessage",
   "FwaBaseSwapAcknowledgment",
   "DuskEntitlement",
@@ -533,6 +539,88 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
     await membership();
     await war();
     expect(await evaluate()).toEqual(unavailable(ELIGIBILITY_REASONS.cwlIncomplete));
+  });
+
+  describe("guild-configured requirements and mixed clan types", () => {
+    const OTHER_CLAN = "#2QG2C08UR";
+
+    afterEach(() => vi.restoreAllMocks());
+
+    const configure = (eligibility: economySettings.DuskEligibilityRules) => {
+      const config = economySettings.defaultDuskGuildEconomyConfig(GUILD);
+      vi.spyOn(economySettings, "getDuskGuildEconomyAuthority").mockResolvedValue({
+        source: "database",
+        config: { ...config, market: { ...config.market, eligibility } },
+      });
+    };
+
+    /** The member's only clan is a non-FWA server clan with one finished war. */
+    async function competitiveMember(input: { attacks?: number; state?: string } = {}) {
+      await established();
+      await admin.guildClan.create({ data: { guildId: GUILD, clanTag: OTHER_CLAN, type: "COMPETITIVE" } });
+      await membership({ clanTag: OTHER_CLAN });
+      const key = { clanTag: OTHER_CLAN, warStartTime: ago(6) };
+      await admin.guildClanWar.create({ data: { ...key, warEndTime: ago(5), state: input.state ?? "warEnded", teamSize: 1, attacksPerMember: 2 } });
+      await admin.guildClanWarMember.create({ data: { ...key, playerTag: MAIN } });
+      for (let attackOrder = 1; attackOrder <= (input.attacks ?? 2); attackOrder += 1) {
+        await admin.guildClanWarAttack.create({ data: { ...key, playerTag: MAIN, attackOrder, stars: 2, destruction: 80 } });
+      }
+    }
+
+    it("does not apply FWA requirements to a member proven to be only in other clans", async () => {
+      await competitiveMember();
+      await prompt();
+      expect(await judge()).toEqual({ status: "eligible" });
+    });
+
+    it("requires every attack in a non-FWA clan war", async () => {
+      await competitiveMember({ attacks: 1 });
+      expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.missedAttack));
+    });
+
+    it("does not pass a non-FWA war whose end was never observed", async () => {
+      await competitiveMember({ state: "inWar" });
+      expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.compliancePending));
+    });
+
+    it("skips a non-FWA attack requirement the guild turned off", async () => {
+      await competitiveMember({ attacks: 0 });
+      configure({ "other-attacks": { enabled: false, days: null } });
+      expect(await judge()).toEqual({ status: "eligible" });
+    });
+
+    it("keeps FWA requirements for a member with no clan evidence in a mixed guild", async () => {
+      await established();
+      await admin.guildClan.create({ data: { guildId: GUILD, clanTag: OTHER_CLAN, type: "COMPETITIVE" } });
+      expect(await judge()).toEqual(unavailable(ELIGIBILITY_REASONS.tenure));
+    });
+
+    it("stops blocking on a war plan violation once that requirement is off", async () => {
+      await established();
+      await membership();
+      const fought = await war();
+      await violate(fought.evaluation!.id);
+      configure({ "fwa-compliance": { enabled: false, days: null } });
+      expect(await evaluate()).toEqual({ status: "eligible" });
+    });
+
+    it("looks back only as far as the configured number of days", async () => {
+      await established();
+      await membership();
+      const fought = await war({ daysAgo: 10 });
+      await violate(fought.evaluation!.id);
+      await war();
+      configure({ "fwa-compliance": { enabled: true, days: 7 } });
+      expect(await evaluate()).toEqual({ status: "eligible" });
+    });
+
+    it("applies a longer tenure requirement and names it", async () => {
+      await established();
+      await membership({ from: ago(90) });
+      await war();
+      configure({ "fwa-tenure": { enabled: true, days: 120 } });
+      expect(await evaluate()).toEqual(unavailable("120 days of continuous alliance membership cannot be confirmed yet."));
+    });
   });
 
   describe("base-swap requests", () => {
