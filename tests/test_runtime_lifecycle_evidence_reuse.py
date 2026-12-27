@@ -127,6 +127,7 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
             ("run", "head_branch", "attacker-branch"),
             ("run", "path", ".github/workflows/ci.yml"),
             ("run", "repository", {"id": 999}),
+            ("run", "head_repository", {"full_name": reuse.REPOSITORY}),
             ("run", "pull_requests", [{"number": 999}]),
             ("run", "tested_sha", "9" * 40),
             ("pull_request", "base", {"ref": "main", "sha": "a" * 40,
@@ -135,6 +136,8 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
                                         "repo": {"id": 101, "full_name": reuse.REPOSITORY}}),
             ("pull_request", "head", {"ref": "feature/runtime-lifecycle", "sha": "b" * 40,
                                         "repo": {"id": 999, "full_name": "other/ClashCookies"}}),
+            ("pull_request", "base", {"ref": "dev", "sha": "a" * 40,
+                                        "repo": {"full_name": reuse.REPOSITORY}}),
         ):
             with self.subTest(target=target, key=key):
                 value_fixture = self.fixture()
@@ -207,6 +210,11 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
                 mock.patch.object(reuse, "_request", side_effect=lambda url, _token:
                                   {"total_count": 2, "workflow_runs": [run, run]} if "workflows/" in url else pr), \
                 mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
+            decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
+        self.assertFalse(decision["reuse"])
+
+        with mock.patch.object(reuse, "_git", side_effect=lambda *args: git_values[args]), \
+                mock.patch.object(reuse, "_request", side_effect=OSError("provider unavailable")):
             decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
         self.assertFalse(decision["reuse"])
 

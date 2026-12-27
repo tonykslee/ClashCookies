@@ -181,9 +181,10 @@ def admit_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, re
             return _fail("pull request base or head metadata is missing")
         base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
         head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+        repo_id = base_repo.get("id")
         if (base.get("ref") != "dev" or head.get("ref", "").startswith("feature/") is False
                 or base_repo.get("full_name") != repository or head_repo.get("full_name") != repository
-                or base_repo.get("id") != head_repo.get("id")):
+                or not isinstance(repo_id, int) or repo_id <= 0 or repo_id != head_repo.get("id")):
             return _fail("pull request is not trusted same-repository feature-to-dev work")
         if pull_request.get("user", {}).get("login") != TRUSTED_ACTOR:
             return _fail("pull request author is not trusted")
@@ -200,8 +201,8 @@ def admit_lifecycle_reuse(*, repository: str, actor: str, resulting_sha: str, re
             return _fail("producer workflow was replayed or its identity is malformed")
         if any(run.get(key, {}).get("login") != TRUSTED_ACTOR for key in ("actor", "triggering_actor")):
             return _fail("producer workflow actor is not trusted")
-        if (run.get("repository", {}).get("id") != base_repo.get("id")
-                or run.get("head_repository", {}).get("id") != head_repo.get("id")):
+        if (run.get("repository", {}).get("id") != repo_id
+                or run.get("head_repository", {}).get("id") != repo_id):
             return _fail("producer workflow repository or source repository is not trusted")
         if run.get("head_branch") != head.get("ref") or run.get("head_sha") != head_sha:
             return _fail("producer workflow revision differs from the merged PR head")
