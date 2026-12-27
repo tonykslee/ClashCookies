@@ -71,6 +71,7 @@ jobs:
           GITHUB_REPOSITORY_OWNER_ID: ${{ github.repository_owner_id }}
           GITHUB_SHA: ${{ github.sha }}
           GITHUB_SERVER_URL: ${{ github.server_url }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || '' }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
@@ -78,7 +79,7 @@ jobs:
           else
             validation_base="$PUSH_BEFORE_SHA"
           fi
-          classification="$(python scripts/runtime_artifact_profile.py --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$RUNTIME_ARTIFACT_PR_BASE_REF" --pr-head-sha "$RUNTIME_ARTIFACT_PR_HEAD_SHA" --repository "$GITHUB_REPOSITORY")"
+          classification="$(python scripts/runtime_artifact_profile.py --base "$validation_base" --head "$GITHUB_SHA" --event "$GITHUB_EVENT_NAME" --ref-name "$GITHUB_REF_NAME" --pr-base-ref "$RUNTIME_ARTIFACT_PR_BASE_REF" --pr-head-sha "$RUNTIME_ARTIFACT_PR_HEAD_SHA" --pr-head-ref "$RUNTIME_ARTIFACT_PR_HEAD_REF" --pr-head-repository "$PR_HEAD_REPOSITORY" --repository "$GITHUB_REPOSITORY")"
           printf '%s\n' "$classification" | jq -r '"Classification: \(.classification) / \(.profile)\nChanged paths: \(.changedFiles | join(", "))\nReason: \(.reasons | join("; "))"' >> "$GITHUB_STEP_SUMMARY"
           run_full="$(printf '%s' "$classification" | jq -r '.runFull')"
           integration_profile="$(printf '%s' "$classification" | jq -r '.integrationProfile')"
@@ -176,7 +177,11 @@ jobs:
               decision="$(python scripts/runtime_lifecycle_evidence_reuse.py --repository "$REPOSITORY" --actor "$ACTOR" --sha "$SHA" --tree "$TREE" --parents "$parent1 $parent2" --merge-base "$parent1" --validation-base "$VALIDATION_BASE" --head "$parent2" --tested-tree "$TREE" --workflow-blob "$WORKFLOW_BLOB" --integration-profile "$PROFILE" --fingerprint "$FINGERPRINT")"
             fi
           elif [ "$EVENT_NAME" = pull_request ] && [ "$PR_BASE_REF" = main ]; then
-            decision="$(python scripts/runtime_lifecycle_evidence_reuse.py --repository "$REPOSITORY" --actor "$ACTOR" --owner-id "$OWNER_ID" --pr-number "$PR_NUMBER" --sha "$SHA" --tree "$TREE" --merge-base "$VALIDATION_BASE" --head "$PR_HEAD" --workflow-blob "$WORKFLOW_BLOB" --integration-profile "$PROFILE" --fingerprint "$FINGERPRINT")"
+            if [[ "$OWNER_ID" =~ ^[1-9][0-9]*$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ && -n "$VALIDATION_BASE" && -n "$PR_HEAD" && -n "$TREE" && -n "$WORKFLOW_BLOB" && -n "$PROFILE" && -n "$FINGERPRINT" ]]; then
+              decision="$(python scripts/runtime_lifecycle_evidence_reuse.py --repository "$REPOSITORY" --actor "$ACTOR" --owner-id "$OWNER_ID" --pr-number "$PR_NUMBER" --sha "$SHA" --tree "$TREE" --merge-base "$VALIDATION_BASE" --head "$PR_HEAD" --workflow-blob "$WORKFLOW_BLOB" --integration-profile "$PROFILE" --fingerprint "$FINGERPRINT")"
+            else
+              decision='{"reuse":false,"reason":"promotion validation inputs are unavailable"}'
+            fi
           fi
           reuse="$(printf '%s' "$decision" | jq -r '.reuse')"
           echo "reuse_lifecycle=$reuse" >> "$GITHUB_OUTPUT"

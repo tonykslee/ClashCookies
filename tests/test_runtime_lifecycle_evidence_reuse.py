@@ -3,12 +3,13 @@ from __future__ import annotations
 import copy
 import os
 import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from scripts import runtime_lifecycle_evidence_reuse as reuse
+from scripts import runtime_artifact_profile, runtime_lifecycle_evidence_reuse as reuse
 
 
 class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
@@ -107,6 +108,133 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         for job in value["jobs"]:
             job["head_sha"] = value["head_sha"]
         self.assertTrue(reuse.admit_lifecycle_reuse(**value)["reuse"])
+
+    def test_promotion_profile_reproduces_exact_full_dev_push_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit(path, content, message):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                git("add", path)
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "--initial-branch=main")
+            git("config", "user.email", "ci-test@example.invalid")
+            git("config", "user.name", "CI test")
+            main = commit("README.md", "base\n", "main base")
+            git("update-ref", "refs/remotes/origin/main", main)
+            git("checkout", "-qb", "dev")
+            commit("prisma/schema.prisma", "// schema change\n", "high risk dev change")
+            dev_head = git("rev-parse", "HEAD")
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "promotion test merge", "dev")
+            merge = git("rev-parse", "HEAD")
+            repository = reuse.REPOSITORY
+
+            promotion = runtime_artifact_profile.classify(
+                root=root, base=main, head=merge, event="pull_request", ref_name="2821/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository=repository, repository=repository,
+            )
+            dev_push = runtime_artifact_profile.classify(
+                root=root, base=main, head=dev_head, event="push", ref_name="dev",
+                pr_base_ref="", pr_head_sha="", repository=repository,
+            )
+            self.assertTrue(promotion["runFull"])
+            self.assertEqual(promotion["profile"], "high-risk-or-unknown")
+            self.assertEqual(promotion["integrationProfile"], "full")
+            self.assertEqual(promotion["validationBaseSha"], main)
+            self.assertEqual(promotion["treeSha"], dev_push["treeSha"])
+            self.assertEqual(promotion["evidenceSha"], dev_push["evidenceSha"])
+
+            fork = runtime_artifact_profile.classify(
+                root=root, base=main, head=merge, event="pull_request", ref_name="2821/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository="fork/ClashCookies", repository=repository,
+            )
+            self.assertTrue(fork["runFull"])
+            self.assertNotIn("evidenceSha", fork)
+
+            git("checkout", "--detach", merge)
+            (root / "README.md").write_text("not the dev tree\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "--amend", "-qm", "mismatched test merge tree")
+            changed_tree_merge = git("rev-parse", "HEAD")
+            mismatched_tree = runtime_artifact_profile.classify(
+                root=root, base=main, head=changed_tree_merge, event="pull_request", ref_name="2821/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository=repository, repository=repository,
+            )
+            self.assertTrue(mismatched_tree["runFull"])
+            self.assertNotIn("evidenceSha", mismatched_tree)
+
+            bad_base = runtime_artifact_profile.classify(
+                root=root, base="9" * 40, head=merge, event="pull_request", ref_name="2821/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository=repository, repository=repository,
+            )
+            self.assertTrue(bad_base["runFull"])
+            self.assertNotIn("evidenceSha", bad_base)
+
+            git("checkout", "-q", "main")
+            moved_main = commit("README.md", "moved\n", "main moved")
+            git("update-ref", "refs/remotes/origin/main", moved_main)
+            moved = runtime_artifact_profile.classify(
+                root=root, base=main, head=merge, event="pull_request", ref_name="2821/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository=repository, repository=repository,
+            )
+            self.assertTrue(moved["runFull"])
+            self.assertNotIn("evidenceSha", moved)
+            self.assertNotIn("validationBaseSha", moved)
+
+
+    def test_runtime_normalizes_only_verified_static_website_pr_profile(self):
+        safe_static = {
+            "classification": "static-website", "profile": "static-website-pr",
+            "prIntegrationProfile": "static-website-pr", "staticSiteProfile": "weights",
+            "integrationProfile": "full", "runFull": False,
+            "validationBaseSha": "a" * 40, "evidenceSha": "1" * 64,
+            "changedFiles": ["ops/weights/lab.css"], "reasons": [],
+        }
+        with mock.patch.object(runtime_artifact_profile.ci_validation, "classify_changes", return_value=safe_static):
+            normalized = runtime_artifact_profile.classify(
+                root=Path("."), base="a" * 40, head="b" * 40, event="pull_request", ref_name="1/merge",
+                pr_base_ref="dev", pr_head_sha="c" * 40, pr_head_ref="feature/weights",
+                pr_head_repository=reuse.REPOSITORY, repository=reuse.REPOSITORY,
+            )
+        self.assertEqual(normalized["classification"], "ordinary")
+        self.assertEqual(normalized["profile"], "ordinary-application")
+        self.assertEqual(normalized["integrationProfile"], "ordinary-smoke")
+        self.assertTrue(normalized["runFull"])
+        self.assertNotIn("evidenceSha", normalized)
+        combined_static = {**safe_static, "staticSiteProfile": "legal-pages,weights"}
+        with mock.patch.object(runtime_artifact_profile.ci_validation, "classify_changes", return_value=combined_static):
+            combined = runtime_artifact_profile.classify(
+                root=Path("."), base="a" * 40, head="b" * 40, event="pull_request", ref_name="1/merge",
+                pr_base_ref="dev", pr_head_sha="c" * 40, pr_head_ref="feature/sites",
+                pr_head_repository=reuse.REPOSITORY, repository=reuse.REPOSITORY,
+            )
+        self.assertEqual(combined["integrationProfile"], "ordinary-smoke")
+        self.assertTrue(combined["runFull"])
+
+        unsafe_static = {**safe_static, "staticSiteProfile": "unknown", "prIntegrationProfile": "full"}
+        with mock.patch.object(runtime_artifact_profile.ci_validation, "classify_changes", return_value=unsafe_static):
+            fallback = runtime_artifact_profile.classify(
+                root=Path("."), base="a" * 40, head="b" * 40, event="pull_request", ref_name="1/merge",
+                pr_base_ref="dev", pr_head_sha="c" * 40, pr_head_ref="feature/weights",
+                pr_head_repository=reuse.REPOSITORY, repository=reuse.REPOSITORY,
+            )
+        self.assertEqual(fallback["classification"], "high-risk")
+        self.assertEqual(fallback["integrationProfile"], "full")
+        self.assertTrue(fallback["runFull"])
 
     def promotion_fixture(self):
         now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
@@ -415,6 +543,9 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         public_job = workflow[workflow.index("  public-lifecycle-integration:"):]
         self.assertIn("needs.attest-runtime-artifact.outputs.reuse_lifecycle == 'true'", public_job)
         self.assertIn("needs.build-runtime-artifact.outputs.reuse_lifecycle", workflow)
+        build_job = workflow[workflow.index("  build-runtime-artifact:"):workflow.index("  attest-runtime-artifact:")]
+        self.assertIn('--pr-head-ref "$RUNTIME_ARTIFACT_PR_HEAD_REF"', build_job)
+        self.assertIn('--pr-head-repository "$PR_HEAD_REPOSITORY"', build_job)
 
 
 if __name__ == "__main__":

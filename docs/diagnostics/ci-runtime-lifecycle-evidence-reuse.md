@@ -84,3 +84,19 @@ must reconstruct to the claimed tree.
 | Wrong/ambiguous tested SHA, tree, ancestry, test-merge reconstruction, or marker | Full promotion matrix |
 | Canceled/failed/partial/duplicate/replayed/stale run or missing required job/step | Full promotion matrix |
 | Main push offers development evidence | No reuse; production lifecycle and release gates remain independent |
+
+`runtime_artifact_profile.py` keeps main-target PR artifact validation enabled
+even when Standard CI classifies a promotion as `promotion-pr` and skips its
+own suite. It emits promotion lookup inputs only after checking the exact
+main/dev merge parents, identical test-merge and dev-head trees, same-repository
+refs, and an unchanged `origin/main`. It recomputes the cumulative fingerprint
+with `ci_validation.dev_validation_inputs`; an unavailable or ordinary-smoke
+profile leaves evidence inputs absent and the full runtime matrix runs.
+
+When Standard CI reports the exact `static-website-pr` plus a recognized
+`staticSiteProfile` (`legal-pages`, `weights`, or both), runtime PR validation
+is normalized to artifact build, attestation, and ordinary smoke. It discards
+the cumulative lifecycle fingerprint because those PR checks did not run the
+full lifecycle. Unknown or inconsistent static metadata runs the full runtime
+matrix. This supports the static classifier introduced by #2822 while keeping
+the pre-#2822 legal-pages path intact.
