@@ -226,6 +226,10 @@
     {
       "path": "prisma/migrations/20261227090000_add_dusk_eligibility_exceptions/migration.sql",
       "sha256": "3013fd8038d54f2f02f424afa7c9697bc57ec62814103e51ee7e6e21363d1e59"
+    },
+    {
+      "path": "prisma/migrations/20261227230000_add_developer_api_access/migration.sql",
+      "sha256": "2746f29a2a4e163efdd11fe5bb2cc226658a7ffb359bf8802022388fee2a39ef"
     }
   ]
 }

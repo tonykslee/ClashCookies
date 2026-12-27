@@ -126,6 +126,15 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
     examples: ["/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>"],
   },
+  developer: {
+    summary: "Privately manage developer API applications and allow a server's data.",
+    details: [
+      "Opens a private panel. Developers register an application, say what it is for, and ask for scopes; a request is reviewed before anything works. Backend services then create a service key, shown once. Google Apps Script integrations register the script's OAuth client ID and Google account ID and need no key.",
+      "Only the platform owner reviews requests. A server's data also needs that server's owner or an Administrator to allow it from inside the server, and they can stop it at any time.",
+      "Only the FWA war archive is served to applications today. Access is off until the operator turns it on, and the panel expires after 10 minutes.",
+    ],
+    examples: ["/developer"],
+  },
   "release-notes": {
     summary: "Platform-owner-only private release draft and delivery recovery controls.",
     details: [

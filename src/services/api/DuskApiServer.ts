@@ -16,6 +16,8 @@ import {
   type FwaWarArchiveReader,
 } from "./fwaWarArchiveResource";
 import { assertQueryParams } from "./pagination";
+import { ApiAccessGate, type ApiPrincipal } from "../apiAccess/ApiAccessGate";
+import { FWA_ARCHIVE_SCOPE } from "../apiAccess/apiScopes";
 import {
   BLACKLIST_REGISTRY_PATH,
   buildBlacklistRegistryResponse,
@@ -100,6 +102,9 @@ export type DuskApiDependencies = {
   blacklistRegistryReader?: BlacklistRegistryReader;
   /** One explicitly scoped server-to-server credential for the two private archive reads. */
   fwaWarArchive?: { key: string; guildIds: readonly string[]; reader?: FwaWarArchiveReader };
+  /** Approved developer applications, accepted on the archive routes alongside the dedicated bearer. */
+  applications?: ApiAccessGate;
+  applicationArchiveReader?: FwaWarArchiveReader;
   /** The registered commands, supplied by the entry point so services never import command code. */
   commands: readonly Command[];
   limits?: Partial<DuskApiLimits>;
@@ -147,6 +152,11 @@ export function resolveDuskApiConfigFromEnv(env: NodeJS.ProcessEnv): DuskApiConf
     keys,
     problem,
   };
+}
+
+/** Purpose: developer applications are off unless explicitly enabled. */
+export function duskApiApplicationsEnabled(env: NodeJS.ProcessEnv): boolean {
+  return ["1", "true", "yes", "on", "enabled"].includes(String(env.DUSK_API_APPLICATIONS_ENABLED ?? "").trim().toLowerCase());
 }
 
 /** Purpose: keep the browser credential independent from all existing general and member secrets. */
@@ -220,6 +230,9 @@ function recordRequestTelemetry(entry: DuskApiRequestLog): void {
   });
 }
 
+/** What one application request is counted against; empty for every other caller. */
+type ApplicationUsage = { applicationId?: string; credentialId?: string; guildIds?: string[] };
+
 /** Purpose: write the stable error envelope shared by every failure path. */
 function errorBody(code: ApiErrorCode, message: string, requestId: string): string {
   return `${JSON.stringify({ error: { code, message, requestId } })}\n`;
@@ -253,7 +266,9 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     : null;
   const archiveRateLimit = createWindowCounter(limits.requestsPerMinute, now);
   const archiveFailedAuth = createWindowCounter(limits.failedAuthPerMinute, now);
-  let inFlight = 0;
+  const dataSlots = { inFlight: 0, max: limits.maxConcurrent };
+  // Unproven application credentials get their own slots, so a flood of them cannot crowd out data reads.
+  const applicationAuthSlots = { inFlight: 0, max: 4 };
 
   // The registry is fixed for the life of the process, so the directory is built once.
   let commandsCache: Promise<CommandsResponse> | null = null;
@@ -408,16 +423,16 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
   }
 
   /** Purpose: run one read under the concurrency cap and response deadline. */
-  async function runBounded<T>(work: () => Promise<T>): Promise<T> {
-    if (inFlight >= limits.maxConcurrent) {
+  async function runBounded<T>(work: () => Promise<T>, slots = dataSlots): Promise<T> {
+    if (slots.inFlight >= slots.max) {
       throw new ApiError(503, "overloaded", "The API is busy. Retry shortly.", {
         "Retry-After": "1",
       });
     }
-    inFlight += 1;
+    slots.inFlight += 1;
     // The slot is held until the work settles, even after a timeout, so slow reads cannot pile up.
     const running = Promise.resolve().then(work).finally(() => {
-      inFlight -= 1;
+      slots.inFlight -= 1;
     });
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -435,6 +450,29 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     }
   }
 
+  const applications = dependencies.applications;
+
+  /** Purpose: identify an approved application, then apply its own allowance. */
+  async function authenticateApplication(
+    gate: ApiAccessGate, token: string, usage: ApplicationUsage,
+  ): Promise<ApiPrincipal> {
+    const result = await runBounded(() => readOrUnavailable(
+      "application_auth_failed", "Access could not be checked.", () => gate.authenticate(token),
+    ), applicationAuthSlots);
+    if (!result.ok) {
+      usage.applicationId = result.applicationId;
+      usage.credentialId = result.credentialId;
+      enforceRateLimit(archiveFailedAuth());
+      throw new ApiError(401, "unauthorized", "A valid FWA archive credential is required.", { "WWW-Authenticate": "Bearer" });
+    }
+    usage.applicationId = result.principal.applicationId;
+    usage.credentialId = result.principal.credentialId;
+    enforceRateLimit(await readOrUnavailable(
+      "application_quota_failed", "Access could not be checked.", () => gate.consume(result.principal),
+    ));
+    return result.principal;
+  }
+
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const startedAt = Date.now();
     const requestId = randomUUID();
@@ -443,6 +481,7 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
     let code: DuskApiRequestLog["code"] = "ok";
     const unavailableSources: NonNullable<DuskApiRequestLog["unavailableSources"]> = [];
     let body: string;
+    const usage: ApplicationUsage = {};
     response.setHeader("Content-Type", "application/json; charset=utf-8");
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
@@ -466,30 +505,47 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         route = archiveDetail ? "fwa_war_roster" : "fwa_wars";
         const match = /^Bearer ([\x21-\x7e]+)$/i.exec(request.headers.authorization ?? "");
         const presented = match ? digest(match[1]) : null;
-        if (!archiveAuthorization || !presented || request.headersDistinct.authorization?.length !== 1 ||
-            !timingSafeEqual(archiveAuthorization.keyDigest, presented)) {
+        const single = request.headersDistinct.authorization?.length === 1;
+        const dedicated = Boolean(archiveAuthorization && presented && single &&
+          timingSafeEqual(archiveAuthorization.keyDigest, presented));
+        let principal: ApiPrincipal | null = null;
+        if (!dedicated && applications && match && single && applications.looksLikeApplicationToken(match[1])) {
+          principal = await authenticateApplication(applications, match[1], usage);
+        } else if (!dedicated) {
           enforceRateLimit(archiveFailedAuth());
           throw new ApiError(401, "unauthorized", "A valid FWA archive credential is required.", {
             "WWW-Authenticate": "Bearer",
           });
+        } else {
+          enforceRateLimit(archiveRateLimit());
         }
-        enforceRateLimit(archiveRateLimit());
         if (request.method !== "GET") {
           throw new ApiError(405, "method_not_allowed", "Only GET is supported.", { Allow: "GET" });
         }
         const params = new URLSearchParams(target.slice(pathname.length));
-        const guildIds = archiveAuthorization.guildIds.filter(id => platformGuildAccess.allows(id));
-        if (!guildIds.length) throw new ApiError(403, "forbidden", "Guild access unavailable.");
+        let guildIds: string[];
+        if (principal) {
+          const approved = principal;
+          guildIds = await runBounded(() => readOrUnavailable(
+            "application_authorize_failed", "Access could not be checked.",
+            () => applications!.authorize(approved, FWA_ARCHIVE_SCOPE),
+          ));
+          usage.guildIds = guildIds;
+        } else {
+          guildIds = archiveAuthorization!.guildIds.filter(id => platformGuildAccess.allows(id));
+          if (!guildIds.length) throw new ApiError(403, "forbidden", "Guild access unavailable.");
+        }
+        const reader = principal ? dependencies.applicationArchiveReader ?? archive?.reader : archive?.reader;
         const input = { guildIds, asOf: now() };
         const read = (work: () => Promise<unknown>) => runBounded(() => readOrUnavailable(
           "fwa_archive_read_failed", "FWA archive data is temporarily unavailable.", work,
         ));
         if (archiveDetail) {
           assertQueryParams(params, []);
-          body = `${JSON.stringify(await read(() => buildFwaWarArchiveRoster(input, archiveDetail[1], archive?.reader)))}\n`;
+          body = `${JSON.stringify(await read(() => buildFwaWarArchiveRoster(input, archiveDetail[1], reader)))}\n`;
         } else {
           const query = parseFwaWarArchiveListQuery(params);
-          body = `${JSON.stringify(await read(() => buildFwaWarArchiveList(input, query, archive?.reader)))}\n`;
+          body = `${JSON.stringify(await read(() => buildFwaWarArchiveList(input, query, reader)))}\n`;
         }
       } else if (pathname === BLACKLIST_REGISTRY_PATH) {
         route = "blacklist_clans";
@@ -596,6 +652,12 @@ export function createDuskApiHandler(dependencies: DuskApiDependencies) {
         requestId, route, status, code, durationMs: Date.now() - startedAt,
         ...(unavailableSources.length > 0 ? { unavailableSources } : {}),
       });
+      if (applications && usage.applicationId) {
+        applications.record({
+          applicationId: usage.applicationId, credentialId: usage.credentialId, operation: route,
+          scope: FWA_ARCHIVE_SCOPE, guildIds: usage.guildIds, status, durationMs: Date.now() - startedAt, requestId,
+        });
+      }
     } catch {
       // Telemetry must never affect a response.
     }
@@ -697,7 +759,13 @@ export function startDuskApiServer(
   if (archiveConfig === "invalid_config") {
     dozzleLog.warn("[dusk-api] event=fwa_archive_disabled reason=invalid_config");
   }
+  const applications = duskApiApplicationsEnabled(env) ? new ApiAccessGate({
+    notify: client ? async (userId, content) => (await client.users.fetch(userId)).send({ content, allowedMentions: { parse: [] } }) : undefined,
+    platformOwnerId: () => env.DUSK_PLATFORM_OWNER_ID,
+  }) : undefined;
+  applications?.start();
   const server = createDuskApiServer({
+    applications,
     keys: config.keys,
     fwaWarArchive: archiveConfig === "invalid_config" ? undefined : archiveConfig ?? undefined,
     publicChangelogReader: readPublicChangelog,

@@ -29,6 +29,8 @@ services:
     environment:
       DUSK_API_SITE: api.duskhq.xyz
       DUSK_API_UPSTREAM: clashcookies-app:8081
+      # "on" exposes the two war archive routes to approved developer applications only.
+      DUSK_API_ARCHIVE_INGRESS: ${DUSK_API_ARCHIVE_INGRESS:-off}
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /data
     tmpfs:

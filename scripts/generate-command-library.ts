@@ -13,9 +13,9 @@ const PUBLIC_ROOTS = new Set([
 ]);
 const HIDDEN_ROOTS = new Set([
   "ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list",
-  "permission", "reminders", "role-users", "sheet", "telemetry", "transfer-control",
+  "developer", "permission", "reminders", "role-users", "sheet", "telemetry", "transfer-control",
 ]);
-const HIDDEN_COMMAND_REFERENCE = /(?:^|[^a-z0-9_-])\/(?:ban|bot|bot-logs|copy-channel|dump|dusk-admin|example|force|kick-list|permission|release-notes|reminders|role-users|sheet|telemetry|transfer-control)\b/i;
+const HIDDEN_COMMAND_REFERENCE = /(?:^|[^a-z0-9_-])\/(?:ban|bot|bot-logs|copy-channel|developer|dump|dusk-admin|example|force|kick-list|permission|release-notes|reminders|role-users|sheet|telemetry|transfer-control)\b/i;
 const SENSITIVE_EXAMPLE = /(?:discord(?:app)?\.com\/api\/webhooks\/\d+\/|mfa\.[A-Za-z0-9_-]{20,})/i;
 const CAPABILITY_NOTES: Record<string, string> = {
   account: "Private by default · profile is disabled unless DUSK_ACCOUNT_PROFILE_ENABLED is enabled; public lookup contains game data only.",
