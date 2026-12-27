@@ -289,6 +289,43 @@ class ClassificationTests(unittest.TestCase):
             self.assertEqual(pr["evidenceSha"], push["evidenceSha"])
 
     @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_runtime_profile_consumes_static_ci_classification_without_lifecycle_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            run("checkout", "-b", "dev")
+            dev_base = commit("prisma/schema.prisma", "// pending migration\n")
+            run("checkout", "-b", "feature/weights", dev_base)
+            pr_head = commit("ops/weights/lab.css", "/* static website change */\n")
+            run("checkout", "--detach", dev_base)
+            run("merge", "--no-ff", "-m", "PR test merge", "feature/weights")
+            tested = run("rev-parse", "HEAD")
+            repository = "tonykslee/ClashCookies"
+            arguments = {
+                "root": root, "base": dev_base, "head": tested, "event": "pull_request",
+                "ref_name": "2822/merge", "pr_base_ref": "dev", "pr_head_sha": pr_head,
+                "pr_head_ref": "feature/weights", "pr_head_repository": repository,
+                "repository": repository,
+            }
+
+            standard = ci_validation.classify_changes(
+                root=root, base=dev_base, head=tested, event="pull_request", pr_base_ref="dev",
+                pr_head_sha=pr_head, pr_head_ref="feature/weights",
+                pr_head_repository=repository, repository=repository,
+            )
+            runtime = runtime_artifact_profile.classify(**arguments)
+
+            self.assertEqual(standard["classification"], "static-website")
+            self.assertEqual(standard["staticSiteProfile"], "weights")
+            self.assertFalse(standard["runFull"])
+            self.assertEqual(runtime["classification"], "ordinary")
+            self.assertEqual(runtime["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+            self.assertTrue(runtime["runFull"])
+            self.assertNotIn("evidenceSha", runtime)
+            self.assertNotIn("validationBaseSha", runtime)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
     def test_mixed_migration_and_website_pr_keeps_full_profile_and_runs_site_checks(self):
         with tempfile.TemporaryDirectory() as directory:
             root, run, commit = git_repository(directory)
