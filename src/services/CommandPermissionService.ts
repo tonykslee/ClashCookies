@@ -243,6 +243,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "sync:time:post",
   "sync:post:status",
   "say",
+  "shop",
   "copy-channel",
   "bot-logs",
   "bot:status",

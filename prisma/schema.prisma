@@ -4286,3 +4286,34 @@ model GuildClanWarAttack {
 
   @@id([clanTag, warStartTime, playerTag, attackOrder])
 }
+
+/// Something a server sells for its own Duskits. Removing an item only deactivates it.
+model GuildShopItem {
+  id        String   @id @default(cuid())
+  guildId   String
+  name      String
+  price     Int
+  /// Granted automatically on purchase when set; otherwise an administrator delivers the item.
+  roleId    String?
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@index([guildId, active])
+}
+
+/// One purchase, holding its Duskits through `reservationId` until delivered (spent) or refunded (released).
+model GuildShopPurchase {
+  id            String    @id @default(cuid())
+  guildId       String
+  discordUserId String
+  reservationId String    @unique
+  itemName      String
+  price         Int
+  roleId        String?
+  state         String    @default("PENDING")
+  createdAt     DateTime  @default(now())
+  resolvedAt    DateTime?
+  resolvedBy    String?
+
+  @@index([guildId, state])
+}
