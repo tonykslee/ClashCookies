@@ -432,16 +432,30 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         jobs = value.pop("jobs")
         for job in jobs:
             job["head_sha"] = run["head_sha"]
+        synthetic_merge_sha = "d5c609617b056989ec24be595f36b6cac1d01961"
+        run["tested_sha"] = synthetic_merge_sha
+        build = next(job for job in jobs if job["name"] == "Build SHA-bound runtime artifact")
+        build["steps"] = [{
+            "name": reuse.evidence_step_name(
+                pr_number=pr["number"], merge_base_sha=value["merge_base_sha"],
+                validation_base_sha=value["validation_base_sha"], head_sha=value["head_sha"],
+                tested_sha=synthetic_merge_sha, tree_sha=value["tested_tree"],
+                fingerprint=value["fingerprint"], integration_profile=value["integration_profile"],
+                workflow_blob=value["workflow_blob"],
+            ),
+            "conclusion": "success",
+        }]
         value.pop("reconstructed_tree")
         git_values = {
             ("rev-parse", f"{value['resulting_sha']}^{{tree}}"): value["resulting_tree"],
             ("log", "-1", "--format=%P", value["resulting_sha"]): " ".join(value["resulting_parents"]),
             ("show", "-s", "--format=%B", value["resulting_sha"]): "Merge pull request #2816 from tonykslee/feature/runtime-lifecycle\n",
-            ("log", "-1", "--format=%P", run["tested_sha"]): " ".join(run["tested_parents"]),
-            ("rev-parse", f"{run['tested_sha']}^{{tree}}"): run["tested_tree"],
         }
+        commit_url = f"https://api.github.com/repos/{reuse.REPOSITORY}/git/commits/{synthetic_merge_sha}"
         responses = {
             "https://api.github.com/repos/tonykslee/ClashCookies/pulls/2816": pr,
+            commit_url: {"sha": synthetic_merge_sha, "tree": {"sha": value["tested_tree"]},
+                         "parents": [{"sha": value["merge_base_sha"]}, {"sha": value["head_sha"]}]},
         }
 
         def request(url, _token):
@@ -457,6 +471,28 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
                 mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
             decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
         self.assertTrue(decision["reuse"], decision["reason"])
+
+        # The exact synthetic merge object is intentionally absent locally. Its
+        # immutable provider commit metadata must bind the same two parents/tree.
+        self.assertNotIn(("rev-parse", f"{synthetic_merge_sha}^{{tree}}"), git_values)
+        responses[commit_url] = {"sha": synthetic_merge_sha, "tree": {"sha": "9" * 40},
+                                 "parents": [{"sha": value["merge_base_sha"]}, {"sha": value["head_sha"]}]}
+        with mock.patch.object(reuse, "_git", side_effect=lambda *args: git_values[args]), \
+                mock.patch.object(reuse, "_request", side_effect=request), \
+                mock.patch.object(reuse, "_jobs_for_run", return_value=jobs), \
+                mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
+            decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
+        self.assertFalse(decision["reuse"])
+        responses[commit_url] = {"sha": synthetic_merge_sha, "tree": {"sha": value["tested_tree"]},
+                                 "parents": [{"sha": value["merge_base_sha"]}, {"sha": "9" * 40}]}
+        with mock.patch.object(reuse, "_git", side_effect=lambda *args: git_values[args]), \
+                mock.patch.object(reuse, "_request", side_effect=request), \
+                mock.patch.object(reuse, "_jobs_for_run", return_value=jobs), \
+                mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
+            decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
+        self.assertFalse(decision["reuse"])
+        responses[commit_url] = {"sha": synthetic_merge_sha, "tree": {"sha": value["tested_tree"]},
+                                 "parents": [{"sha": value["merge_base_sha"]}, {"sha": value["head_sha"]}]}
 
         # The PR API base.sha may move after merge; the marker is bound to the
         # immutable dev merge parent instead of that mutable branch snapshot.
@@ -543,6 +579,8 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         public_job = workflow[workflow.index("  public-lifecycle-integration:"):]
         self.assertIn("needs.attest-runtime-artifact.outputs.reuse_lifecycle == 'true'", public_job)
         self.assertIn("needs.build-runtime-artifact.outputs.reuse_lifecycle", workflow)
+        self.assertIn(r"\(.reuse)", workflow)
+        self.assertNotIn(r"\\(.reuse)", workflow)
         build_job = workflow[workflow.index("  build-runtime-artifact:"):workflow.index("  attest-runtime-artifact:")]
         self.assertIn('--pr-head-ref "$RUNTIME_ARTIFACT_PR_HEAD_REF"', build_job)
         self.assertIn('--pr-head-repository "$PR_HEAD_REPOSITORY"', build_job)
