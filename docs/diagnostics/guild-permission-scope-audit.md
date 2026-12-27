@@ -48,3 +48,8 @@ Next slices before widening beyond these four: (1) audit shared `TrackedClan` an
 ## Server clan list (#2796)
 
 `/clan` in a pilot server is `commands/GuildClan.ts`, not the FWA `/clan`: `add`, `remove` and `list`, Administrator-only, private replies. It reads and writes `GuildClan` for the invoking server, plus one Clash API clan lookup per `add`; it never touches `TrackedClan`. A clan's `FWA` type is only the server's choice and starts no FWA work. It is pilot-only (the public rollout flag does not register it), and `/permission` offers no `clan:*` targets outside `GUILD_ID` because those name FWA subcommands. `/help` outside `GUILD_ID` lists only the commands registered there.
+
+## Linking in other servers (#2797)
+
+`PlayerLink` is one global table. Outside `GUILD_ID`, `/link` offers only `verify` (writes a link after the Clash API accepts the player token), `status` (the caller's links) and `delete` (the caller's own, never the administrator override); `/accounts` shows only the caller's accounts, with no tag or user lookup, autocomplete, weight entry or todo button. Token-proven ownership applies to every server, so no server can claim or remove another member's tag. Tracked-clan data is not read.
+

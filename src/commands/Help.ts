@@ -14,7 +14,7 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { Commands } from "../Commands";
-import { GuildClanCommand } from "./GuildClan";
+import { GUILD_SERVER_COMMANDS } from "./GuildServerCommands";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
@@ -266,8 +266,8 @@ export function buildHelpDetailEmbeds(
   docOverride?: CommandDoc,
 ): EmbedBuilder[] {
   const usageLines = buildUsageLines(command as Command);
-  // `COMMAND_DOCS.clan` describes the FWA command, not the one other servers get.
-  const doc = command === GuildClanCommand ? undefined : docOverride ?? COMMAND_DOCS[command.name];
+  // `COMMAND_DOCS` describes the primary commands, not the variants other servers get.
+  const doc = GUILD_SERVER_COMMANDS.get(command.name) === command ? undefined : docOverride ?? COMMAND_DOCS[command.name];
   const adminDefaults = getAdminDefaultTargetsForCommand(command.name);
   const fwaLeaderDefaults = getFwaLeaderDefaultTargetsForCommand(command.name);
 
@@ -362,7 +362,7 @@ function getAllCommands(guildId: string | null): Command[] {
   return Commands
     .filter((command) => command.name !== "release-notes")
     .filter((command) => !elsewhere || isCurrentAdditionalGuildCommandAllowed(guildId, command.name))
-    .map((command) => (elsewhere && command.name === GuildClanCommand.name ? GuildClanCommand : command))
+    .map((command) => (elsewhere ? (GUILD_SERVER_COMMANDS.get(command.name) ?? command) : command))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 

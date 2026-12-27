@@ -5,7 +5,7 @@ import {
   type RegisterGuildCommandsInput,
 } from "./StartupCommandRegistrationService";
 import { platformGuildAccess } from "./PlatformGuildAccess";
-import { GUILD_CLAN_COMMAND_DEFINITION } from "./guildClanCommandDefinition";
+import { GUILD_SERVER_COMMAND_DEFINITIONS } from "./guildServerCommandDefinitions";
 
 // Audited by #2586. Keep this list deliberately small: no shared-clan, staff,
 // raid, role, platform-admin, or cross-guild config command may be added without an audit.
@@ -14,8 +14,8 @@ export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk"
 // Pilot-only: registered and honored only in servers named by DISCORD_TEST_COMMAND_GUILD_IDS, never by the
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
 // separately approved for public servers. Never add a name to both sets.
-// `/clan` here is the server-owned clan list (`commands/GuildClan.ts`), never the FWA command of that name.
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan"]);
+// `/clan`, `/link` and `/accounts` here are the reduced server variants (`commands/GuildServerCommands.ts`).
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "link", "accounts"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
@@ -45,6 +45,7 @@ export function additionalSafeComponentCommand(customId: string): string | undef
   if (customId === "fwa-dashboard-status") return "sync";
   if (customId.startsWith("dusk:") || customId.startsWith("dusk-setup:")) return "dusk";
   if (customId.startsWith("base-contest:")) return "base-contest";
+  if (customId.startsWith("link-status-page:")) return "link";
   if (customId === "permission-list-prev" || customId === "permission-list-next") return "permission";
   if (["help-prev:", "help-next:", "help-back:", "help-close:", "help-post-channel:", "help-select:"]
     .some((prefix) => customId.startsWith(prefix))) return "help";
@@ -131,8 +132,8 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   if (!input.config.enabled || (!ids.size && !publicEnabled && !revokePublic)) return;
   const commandsFor = (pilot: boolean) => input.commands
     .filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name) || (pilot && ADDITIONAL_PILOT_COMMAND_NAMES.has(name)))
-    // The primary `/clan` payload carries FWA options that other servers must never receive.
-    .map((command) => (command.name === GUILD_CLAN_COMMAND_DEFINITION.name ? GUILD_CLAN_COMMAND_DEFINITION : command));
+    // The primary payloads carry options that other servers must never receive.
+    .map((command) => GUILD_SERVER_COMMAND_DEFINITIONS.get(command.name) ?? command);
   if (!commandsFor(true).length) return;
   const logger = input.logger ?? console;
   const allowed = input.guildPolicyAllows ?? (() => true);

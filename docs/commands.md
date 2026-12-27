@@ -220,6 +220,8 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 
 In a pilot server (`DISCORD_TEST_COMMAND_GUILD_IDS`), `/clan add tag:<tag> type:<Competitive|FWA>` (adding a listed clan again changes its type), `/clan rewards` (show or change the Duskit amounts for wars, CWL, raid weekends, weekly donations and activity, and Clan Games; 0 turns one off), `/clan remove tag:<tag>` and `/clan list` manage that server's own clans (up to 10). Administrator only, private replies. This is separate from the FWA `/clan` in `GUILD_ID` and starts no FWA tracking.
 
+Linking in those servers: `/link verify` (in-game API token), `/link status`, `/link delete` (own links only) and `/accounts` (own accounts only).
+
 ## Autorole nickname templates
 
 Autorole can apply Discord nicknames during `/autorole refresh` when nickname sync is enabled:
