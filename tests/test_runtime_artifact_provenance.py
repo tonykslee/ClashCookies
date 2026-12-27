@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 from io import StringIO
 import json
+import os
 import re
 import shutil
 import struct
@@ -18,7 +19,7 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -26,11 +27,13 @@ from zipfile import ZipFile
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "runtime_artifact_provenance.py"
+sys.path.insert(0, str(SCRIPT.parent))
 SPEC = importlib.util.spec_from_file_location("runtime_artifact_provenance", SCRIPT)
 assert SPEC and SPEC.loader
 provenance = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = provenance
 SPEC.loader.exec_module(provenance)
+import immutable_runtime_preparation as preparation
 
 
 ARCHIVE_SHA = "a" * 64
@@ -50,6 +53,12 @@ RUN_ATTEMPT = 2
 STANDARD_CI_RUN_ID = 45506759752
 STANDARD_CI_RUN_ATTEMPT = 1
 MAIN_SOURCE_SHA = "1" * 40
+CURRENT_MAIN_SOURCE_SHA = "512d1508fdbb05b269b5417536091b852b6b9e02"
+CURRENT_MAIN_CANDIDATE_RUN_ID = 52088211241
+HISTORICAL_MAIN_SOURCE_SHA = "7eded5c753d9d8f5f59352f11b6e65dd74a81bfc"
+HISTORICAL_CANDIDATE_RUN_ID = 52059455040
+HISTORICAL_CANDIDATE_RUN_ATTEMPT = 1
+HISTORICAL_STANDARD_CI_RUN_ID = 52059454959
 ACTUAL_STANDARD_CI_SOURCE_SHA = "33a01086c4035d6d3039c815e371298e4dcca468"
 ACTUAL_STANDARD_CI_RUN_ID = 47705880647
 ARTIFACT_ID = 1234567890
@@ -381,9 +390,9 @@ def actual_candidate_workflow_steps() -> dict[str, set[str]]:
     return definitions
 
 
-def candidate_jobs() -> list[dict[str, object]]:
+def candidate_jobs(request: object | None = None) -> list[dict[str, object]]:
     """Return the exact current main workflow job/step evidence."""
-    request = main_selection_request()
+    request = request or main_selection_request()
     required = provenance.CANDIDATE_REQUIRED_JOBS
     skipped = provenance.CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS
     actual = actual_candidate_workflow_steps()
@@ -407,7 +416,7 @@ def candidate_jobs() -> list[dict[str, object]]:
     for index, (name, steps) in enumerate(actual.items(), 1):
         step_rows = [{"name": step, "status": "completed", "conclusion": "skipped" if step in skipped.get(name, set()) else "success"} for step in sorted(steps)]
         step_rows.extend({"name": step, "status": "completed", "conclusion": "success"} for step in sorted(platform_steps[name]))
-        jobs.append({"id": index, "name": name, "status": "completed", "conclusion": "success", "run_id": request.run_id, "run_attempt": RUN_ATTEMPT, "head_sha": request.source_sha, "started_at": "2026-11-25T19:45:16Z", "completed_at": "2026-11-25T19:48:12Z", "steps": step_rows})
+        jobs.append({"id": index, "name": name, "status": "completed", "conclusion": "success", "run_id": request.run_id, "run_attempt": request.run_attempt, "head_sha": request.source_sha, "started_at": "2026-11-25T19:45:16Z", "completed_at": "2026-11-25T19:48:12Z", "steps": step_rows})
     return jobs
 
 
@@ -577,8 +586,8 @@ def authoritative_evidence_for(identity: object) -> object:
 class RuntimeArtifactProvenanceTests(unittest.TestCase):
     """Exercise PR/push semantics, fail-closed verification, and policy boundaries."""
 
-    def test_main_candidate_context_accepts_exact_skipped_workflow_steps_and_rejects_drift(self) -> None:
-        """Replay current main job steps and reject altered Build evidence."""
+    def _historical_incumbent_context(self) -> tuple[object, dict[str, object]]:
+        """Rebuild retained 7eded5c7 evidence from the provider's old Build steps."""
         request = main_selection_request()
         context = provenance.validate_completed_candidate_run(
             request, candidate_run_metadata(request), candidate_jobs(),
@@ -586,7 +595,170 @@ class RuntimeArtifactProvenanceTests(unittest.TestCase):
             standard_ci_jobs=standard_ci_jobs(request),
             now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc),
         )
-        identity = trusted_identity()
+        identity = replace(
+            trusted_identity(),
+            source_sha=HISTORICAL_MAIN_SOURCE_SHA,
+            producer_revision=HISTORICAL_MAIN_SOURCE_SHA,
+            signer_revision=HISTORICAL_MAIN_SOURCE_SHA,
+            run_id=HISTORICAL_CANDIDATE_RUN_ID,
+            run_attempt=HISTORICAL_CANDIDATE_RUN_ATTEMPT,
+            artifact_name=provenance.expected_artifact_name(HISTORICAL_CANDIDATE_RUN_ID, HISTORICAL_CANDIDATE_RUN_ATTEMPT),
+            archive_name=f"clashcookies-runtime-{HISTORICAL_MAIN_SOURCE_SHA}.tar.gz",
+        )
+        context["sourceSha"] = identity.source_sha
+        context["run"].update({"id": identity.run_id, "attempt": identity.run_attempt})
+        for job in context["jobs"]:
+            job.update({"runId": identity.run_id, "runAttempt": identity.run_attempt, "headSha": identity.source_sha})
+        build = next(job for job in context["jobs"] if job["name"] == "Build SHA-bound runtime artifact")
+        build["steps"] = [
+            {"name": "Build runtime artifact in pinned Linux environment", "status": "completed", "conclusion": "success"},
+            {"name": "Publish development validation artifact", "status": "completed", "conclusion": "success"},
+        ]
+        standard_ci = context["standardCi"]
+        standard_ci.update({"runId": HISTORICAL_STANDARD_CI_RUN_ID, "runAttempt": 1, "sourceSha": identity.source_sha})
+        for job in standard_ci["jobs"]:
+            job.update({"runId": HISTORICAL_STANDARD_CI_RUN_ID, "runAttempt": 1, "headSha": identity.source_sha})
+        context.update({
+            "attestation": {"status": "official-verifier-authenticated", "authenticated": True, "verifier": "official-gh", "verifierVersion": provenance.SUPPORTED_GH_VERSION, "subjectDigest": identity.archive_sha256},
+            "archiveValidation": {"status": "hardened-validated", "archiveName": identity.archive_name, "archiveSha256": identity.archive_sha256, "archiveBytes": identity.archive_bytes, "extracted": True},
+            "workflowIdentity": {"producerWorkflow": identity.producer_workflow, "producerRevision": identity.producer_revision, "signerWorkflow": identity.signer_workflow, "signerRevision": identity.signer_revision, "policy": "immutable-owner-allowlist"},
+            "verificationCompletedAt": "2026-11-25T20:01:00Z",
+        })
+        return identity, context
+
+    def test_exact_historical_incumbent_context_is_accepted(self) -> None:
+        identity, context = self._historical_incumbent_context()
+        retained, _ = provenance.independent_candidate_verification_context(context, identity)
+        self.assertEqual(identity.source_sha, HISTORICAL_MAIN_SOURCE_SHA)
+        self.assertEqual(identity.run_id, HISTORICAL_CANDIDATE_RUN_ID)
+        self.assertEqual(len(next(job for job in retained["jobs"] if job["name"] == "Build SHA-bound runtime artifact")["steps"]), 2)
+        provenance.validate_candidate_verification_context(retained, identity)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "independent-verification-context.json"
+            path.write_bytes(provenance._canonical_json(retained) + b"\n")
+            loaded, digest, _verified_at = provenance.load_owner_approval_context(path, identity)
+        self.assertEqual(loaded, retained)
+        self.assertEqual(len(digest), 64)
+
+    @unittest.skipUnless(shutil.which("openssl"), "receiver authorization regression requires OpenSSL")
+    def test_historical_context_passes_receiver_candidate_authorization_path(self) -> None:
+        """Exercise the exact context check used before receiver authorization."""
+        identity, context = self._historical_incumbent_context()
+        retained, _ = provenance.independent_candidate_verification_context(context, identity)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / "publication" / f"release-{provenance._identity_fingerprint(identity)}"
+            release.mkdir(mode=0o700, parents=True)
+            context_path = release / "independent-verification-context.json"
+            context_bytes = provenance._canonical_json(retained) + b"\n"
+            context_path.write_bytes(context_bytes)
+            context_path.chmod(0o600)
+            authorization = replace(
+                authorization_for(identity),
+                context=provenance.OWNER_APPROVED_CANDIDATE_AUTHORIZATION_CONTEXT,
+                issued_at="2026-11-25T20:15:00Z",
+                expires_at="2026-11-26T20:15:00Z",
+                verification_context_sha256=hashlib.sha256(context_bytes).hexdigest(),
+                delivery_destination=str(root / "publication"),
+            )
+            envelope, trust, _ = self._signed_envelope(root, authorization)
+            envelope_path = release / "authorization-envelope.json"
+            envelope_path.write_bytes(provenance._canonical_json(envelope) + b"\n")
+            envelope_path.chmod(0o600)
+            allowlist = provenance.AuthorizationRevisionAllowlist(
+                identity.producer_workflow, (identity.producer_revision,),
+                identity.signer_workflow, (identity.signer_revision,),
+            )
+            journal_root = root / "authorization-journal"
+            journal_root.mkdir(mode=0o700)
+            journal = provenance.AuthorizationReplayJournal(journal_root, repository_root=trust.repository_root, development_mode=(os.name == "nt"))
+            try:
+                journal.reserve(envelope, identity, allowlist, trust, operation="forward-release", now=datetime(2026, 11, 25, 20, 30, tzinfo=timezone.utc))
+            finally:
+                journal.close()
+            preparation._verify_current_candidate_authorization(
+                release, asdict(identity), trust, allowlist, journal_root, root / "publication",
+                now=datetime(2026, 11, 25, 20, 30, tzinfo=timezone.utc),
+            )
+
+    def test_old_build_shape_is_never_admitted_as_a_new_candidate_run(self) -> None:
+        request = replace(main_selection_request(), source_sha=CURRENT_MAIN_SOURCE_SHA, run_head_sha=CURRENT_MAIN_SOURCE_SHA,
+                          run_id=CURRENT_MAIN_CANDIDATE_RUN_ID, run_attempt=1,
+                          artifact_name=provenance.expected_artifact_name(CURRENT_MAIN_CANDIDATE_RUN_ID, 1),
+                          archive_name=f"clashcookies-runtime-{CURRENT_MAIN_SOURCE_SHA}.tar.gz")
+        jobs = candidate_jobs(request)
+        build = next(job for job in jobs if job["name"] == "Build SHA-bound runtime artifact")
+        build["steps"] = [step for step in build["steps"] if step["name"] not in {"Runtime lifecycle evidence not eligible", "Evaluate exact lifecycle evidence reuse"}]
+        with self.assertRaisesRegex(provenance.ProvenanceError, "development-only step is missing or not skipped"):
+            provenance.validate_completed_candidate_run(
+                request, candidate_run_metadata(request), jobs,
+                standard_ci_metadata=standard_ci_run_metadata(request),
+                standard_ci_jobs=standard_ci_jobs(request),
+                now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc),
+            )
+
+    def test_historical_shape_rejects_wrong_identity_missing_extra_or_failed_steps(self) -> None:
+        identity, context = self._historical_incumbent_context()
+        retained, _ = provenance.independent_candidate_verification_context(context, identity)
+        wrong_identity = replace(identity, source_sha=CURRENT_MAIN_SOURCE_SHA, run_id=CURRENT_MAIN_CANDIDATE_RUN_ID, run_attempt=1,
+                                 artifact_name=provenance.expected_artifact_name(CURRENT_MAIN_CANDIDATE_RUN_ID, 1),
+                                 archive_name=f"clashcookies-runtime-{CURRENT_MAIN_SOURCE_SHA}.tar.gz")
+        wrong_source = copy.deepcopy(retained)
+        wrong_source.update({"sourceSha": wrong_identity.source_sha, "identitySha256": provenance._identity_fingerprint(wrong_identity)})
+        wrong_source["standardCi"]["sourceSha"] = wrong_identity.source_sha
+        for job in wrong_source["standardCi"]["jobs"]:
+            job["headSha"] = wrong_identity.source_sha
+        wrong_source["run"].update({"id": wrong_identity.run_id, "attempt": wrong_identity.run_attempt})
+        for job in wrong_source["jobs"]:
+            job.update({"runId": wrong_identity.run_id, "runAttempt": wrong_identity.run_attempt, "headSha": wrong_identity.source_sha})
+        with self.assertRaisesRegex(provenance.ProvenanceError, "steps are missing or unbounded"):
+            provenance.validate_candidate_verification_context(wrong_source, wrong_identity)
+
+        mutations = (
+            (lambda steps: steps.pop(), "steps are missing or unbounded"),
+            (lambda steps: steps.append({"name": "Unexpected step", "status": "completed", "conclusion": "success"}), "steps are missing or unbounded"),
+            (lambda steps: steps[0].update(conclusion="failure"), "step is contradictory"),
+        )
+        for mutate, message in mutations:
+            changed = copy.deepcopy(retained)
+            build = next(job for job in changed["jobs"] if job["name"] == "Build SHA-bound runtime artifact")
+            mutate(build["steps"])
+            with self.subTest(message=message), self.assertRaisesRegex(provenance.ProvenanceError, message):
+                provenance.validate_candidate_verification_context(changed, identity)
+
+    def test_historical_shape_requires_exact_workflow_and_standard_ci_identity(self) -> None:
+        identity, context = self._historical_incumbent_context()
+        retained, _ = provenance.independent_candidate_verification_context(context, identity)
+        changed = copy.deepcopy(retained)
+        changed["standardCi"]["runId"] += 1
+        for job in changed["standardCi"]["jobs"]:
+            job["runId"] += 1
+        with self.assertRaisesRegex(provenance.ProvenanceError, "historical candidate Standard CI run identity"):
+            provenance.validate_candidate_verification_context(changed, identity)
+
+        wrong_revision_identity = replace(identity, producer_revision="f" * 40, signer_revision="f" * 40)
+        changed = copy.deepcopy(retained)
+        changed["identitySha256"] = provenance._identity_fingerprint(wrong_revision_identity)
+        changed["workflowIdentity"].update({"producerRevision": "f" * 40, "signerRevision": "f" * 40})
+        with self.assertRaisesRegex(provenance.ProvenanceError, "historical candidate workflow revision"):
+            provenance.validate_candidate_verification_context(changed, wrong_revision_identity)
+
+    def test_main_candidate_context_accepts_exact_skipped_workflow_steps_and_rejects_drift(self) -> None:
+        """Replay current main job steps and reject altered Build evidence."""
+        request = replace(main_selection_request(), source_sha=CURRENT_MAIN_SOURCE_SHA, run_head_sha=CURRENT_MAIN_SOURCE_SHA,
+                          run_id=CURRENT_MAIN_CANDIDATE_RUN_ID, run_attempt=1,
+                          artifact_name=provenance.expected_artifact_name(CURRENT_MAIN_CANDIDATE_RUN_ID, 1),
+                          archive_name=f"clashcookies-runtime-{CURRENT_MAIN_SOURCE_SHA}.tar.gz")
+        context = provenance.validate_completed_candidate_run(
+            request, candidate_run_metadata(request), candidate_jobs(request),
+            standard_ci_metadata=standard_ci_run_metadata(request),
+            standard_ci_jobs=standard_ci_jobs(request),
+            now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc),
+        )
+        identity = replace(trusted_identity(), source_sha=CURRENT_MAIN_SOURCE_SHA,
+                           run_id=CURRENT_MAIN_CANDIDATE_RUN_ID, run_attempt=1,
+                           artifact_name=provenance.expected_artifact_name(CURRENT_MAIN_CANDIDATE_RUN_ID, 1),
+                           archive_name=f"clashcookies-runtime-{CURRENT_MAIN_SOURCE_SHA}.tar.gz")
         retained, _ = provenance.independent_candidate_verification_context(context, identity)
         build = next(job for job in retained["jobs"] if job["name"] == "Build SHA-bound runtime artifact")
         step_map = {step["name"]: step["conclusion"] for step in build["steps"]}

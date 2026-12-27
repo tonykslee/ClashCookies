@@ -250,6 +250,24 @@ CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
         "Prepare isolated integration runner",
     },
 }
+
+# One immutable retained production candidate was built before the lifecycle
+# evidence lookup/reuse marker steps were added to its Build job. This exception
+# is keyed by the exact source commit and provider run/attempt, so retained
+# context metadata cannot opt a new candidate into the historical shape. The
+# workflow blob for that source commit was independently confirmed as
+# 8469540b40b437988d17df6e741d9c99cadd0ab64c3582d640e581d594326874.
+HISTORICAL_CANDIDATE_CONTEXTS = {
+    ("7eded5c753d9d8f5f59352f11b6e65dd74a81bfc", 52059455040, 1): {
+        "workflow_revision": "7eded5c753d9d8f5f59352f11b6e65dd74a81bfc",
+        "standard_ci_run_id": 52059454959,
+        "standard_ci_run_attempt": 1,
+        "build_steps": frozenset({
+            "Build runtime artifact in pinned Linux environment",
+            "Publish development validation artifact",
+        }),
+    },
+}
 CANDIDATE_ALLOWED_OPTIONAL_STEPS = {
     "Build SHA-bound runtime artifact": {"Checkout exact workflow revision"},
     "Validate runtime artifact bytes and provenance": {"Clean disposable validation services"},
@@ -2339,12 +2357,19 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
     run_start_boundary = _run_start_boundary(run_created, run_started, "candidate verification context run")
     require(run_start_boundary <= run_updated, "candidate verification context run timestamp chronology is contradictory")
     current_profile = context.get("workflowProfile")
+    historical_context: dict[str, Any] | None = None
     if current_profile is None:
         required_jobs = LEGACY_CANDIDATE_REQUIRED_JOBS
     else:
         require(current_profile == PRODUCTION_CANDIDATE_PROFILE, "candidate verification context workflow profile is unsupported")
         required_jobs = CANDIDATE_REQUIRED_JOBS
         _validate_standard_ci_context(context.get("standardCi"), identity)
+        historical_context = HISTORICAL_CANDIDATE_CONTEXTS.get((identity.source_sha, identity.run_id, identity.run_attempt))
+        if historical_context is not None:
+            require(identity.producer_revision == historical_context["workflow_revision"] and identity.signer_revision == historical_context["workflow_revision"], "historical candidate workflow revision is not the immutable source revision")
+            standard_ci = context["standardCi"]
+            require(standard_ci["runId"] == historical_context["standard_ci_run_id"] and standard_ci["runAttempt"] == historical_context["standard_ci_run_attempt"], "historical candidate Standard CI run identity is not the immutable recorded attempt")
+            _validate_candidate_workflow_identity(context.get("workflowIdentity"), identity)
     jobs = context.get("jobs")
     require(isinstance(jobs, list) and len(jobs) == len(required_jobs), "candidate verification context jobs are incomplete")
     names: set[str] = set()
@@ -2365,6 +2390,8 @@ def validate_candidate_verification_context(context: Any, identity: TrustedRelea
         completion_times.append(job_completed)
         steps = job["steps"]
         expected_steps = required_jobs[name] | (CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS.get(name, set()) if current_profile is not None else set())
+        if name == "Build SHA-bound runtime artifact" and historical_context is not None:
+            expected_steps = set(historical_context["build_steps"])
         require(isinstance(steps, list) and len(steps) == len(expected_steps), f"candidate verification context steps are missing or unbounded: {name}")
         step_names: set[str] = set()
         for step in steps:
