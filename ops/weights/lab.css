@@ -4,6 +4,7 @@
 .art img:not([src]){display:none}
 .art-whole img{inset:0!important;width:100%!important;height:100%!important}
 .art-none{display:grid;margin:auto;place-items:center;width:var(--s);height:var(--s);background:var(--tile);border-radius:4px;font:800 calc(var(--s)*.36)/1 var(--display);color:var(--ink)}
+.art-pending .art{visibility:hidden}
 body{background:var(--paper)}
 .top,.intake,.stage{background:none}
 .top{width:100%;padding:1.1rem max(1.25rem,(100% - 78rem)/2) .4rem;display:flex;justify-content:space-between;align-items:center}
@@ -18,6 +19,10 @@ details p{max-width:44rem}
 .field label span{font-weight:400}
 .field p,.field details{font-size:.92rem;color:var(--on-air-soft)}
 .field>p{margin-top:.4rem}
+.village{display:grid;grid-template-columns:1fr auto;align-items:start}
+.village>*{grid-column:1/-1}
+.village>textarea{grid-column:1}
+.village>#paste{grid-column:2;min-height:3.2rem;margin-left:.6rem}
 textarea,input{width:100%;border:2px solid #0000;border-radius:6px;background:#fff;color:var(--ink);font:600 1.25rem/1.3 var(--body);padding:.6rem .8rem;min-height:3.2rem;box-shadow:0 0 0 1px var(--ink)}
 textarea{display:block;font:400 1rem/1.4 var(--body);resize:vertical;height:3.2rem}
 ::placeholder{color:var(--ink-soft);opacity:1;font-weight:400}
@@ -148,6 +153,8 @@ progress::-moz-progress-bar{background:var(--ink)}
   .fields{gap:.9rem 1rem}
   .is-empty .fields{grid-template-columns:1fr}
   .field p,.field details{font-size:.9rem}
+  .village>textarea,.village>#paste{grid-column:1/-1}
+  .village>#paste{margin:.6rem 0 0}
   .verdict{padding-top:.6rem}
   .verdict p{font-size:1.06rem}
   .seg.big{width:100%}
