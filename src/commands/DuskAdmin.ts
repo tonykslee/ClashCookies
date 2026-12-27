@@ -1,3 +1,6 @@
+import { duskCode, duskEvidenceNarrative, duskRuleText, duskSourceLabel } from "../helper/duskAuditNarrative";
+import { prisma } from "../prisma";
+import { formatClanBadgeEmoji } from "../helper/clanBadgeEmoji";
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -77,15 +80,6 @@ function sanitize(value: unknown, maxLength = 240): string {
   return truncate(normalized || "—", maxLength);
 }
 
-function safeJson(value: unknown, maxLength = 700): string {
-  if (value === null || value === undefined) return "—";
-  try {
-    return sanitize(JSON.stringify(value), maxLength);
-  } catch {
-    return "UNKNOWN (unserializable provenance)";
-  }
-}
-
 function formatAmount(amount: number): string {
   return amount > 0 ? `+${amount}` : String(amount);
 }
@@ -114,7 +108,7 @@ function formatEntryValue(entry: DuskAuditLedgerEntry, currencyEmoji: string | n
   const lines = [
     `Type: ${transactionLabel(entry.transactionType)} · Amount: ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}`,
     `When: ${formatTimestamp(entry.createdAt)} · Reason: ${sanitize(entry.reason, 180)}`,
-    `Actor identity: ${sanitize(entry.actorIdentityId, 80)} · Source: ${sanitize(entry.sourceEventType, 64)}:${sanitize(entry.sourceEventId, 120)}`,
+    `Actor identity: ${sanitize(entry.actorIdentityId, 80)} · Source: ${duskSourceLabel(entry.sourceEventType)} ${duskCode(entry.sourceEventId, 120)}`,
     `Policy: ${sanitize(entry.policyVersion, 64)} · Original: ${sanitize(entry.reversalOfId, 80)}`,
     `Reversal(s): ${sanitize(entry.reversals.map((reversal) => reversal.id).join(", "), 160)}`,
   ];
@@ -286,7 +280,7 @@ function buildReversalEmbed(
   return embed;
 }
 
-export function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit): EmbedBuilder {
+export function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit, clanBadge: string | null = null): EmbedBuilder {
   const sourceEvent = detail.sourceEvent;
   const claimStatus = detail.claimRecordedForEntry ? "RECORDED" : "MISSING / UNVERIFIED";
   const operational = detail.operationalEvidence;
@@ -295,7 +289,7 @@ export function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAud
         .slice(0, 8)
         .map(
           (claim) =>
-            `${sanitize(claim.id, 80)} · wallet: ${claim.walletId === detail.entry.walletId ? "target member" : "other wallet (not displayed)"} · entry: ${sanitize(claim.ledgerEntryId, 80)} · beneficiary identity: ${sanitize(claim.beneficiaryIdentityId, 100)} · ${formatTimestamp(claim.createdAt)}`,
+            `${duskCode(claim.id, 80)} · wallet: ${claim.walletId === detail.entry.walletId ? "target member" : "other wallet (not displayed)"} · entry: ${duskCode(claim.ledgerEntryId, 80)} · beneficiary identity: ${sanitize(claim.beneficiaryIdentityId, 100)} · ${formatTimestamp(claim.createdAt)}`,
         )
         .join("\n")
     : "No source-event claims are available.";
@@ -312,37 +306,46 @@ export function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAud
   ]
     .filter(Boolean)
     .join("\n");
+  const { entry } = detail;
+  const summary = [
+    entry.amount === undefined ? null : `Amount: ${formatAmount(entry.amount)} Duskits`,
+    entry.createdAt ? `When: ${formatTimestamp(entry.createdAt)}` : null,
+    entry.reason ? `Reason: ${sanitize(entry.reason, 300)}` : null,
+    entry.actorDiscordUserId ? `By: <@${entry.actorDiscordUserId}>` : null,
+  ].filter(Boolean).join("\n");
   const embed = new EmbedBuilder()
     .setTitle("Duskits source-event audit")
     .setDescription(`Target member: ${buildMemberLabel(member)}`);
   addBudgetedFields(embed, [
       {
-        name: "Ledger source reference",
-        value: `${sanitize(detail.entry.sourceEventType, 64)}:${sanitize(detail.entry.sourceEventId, 120)}\nThis reference alone is not proof.`,
+        name: "What happened",
+        value: `${duskSourceLabel(entry.sourceEventType)}${summary ? `\n${summary}` : ""}`,
       },
       {
-        name: "Canonical source event",
-        value: sourceEvent
-          ? `ID: ${sanitize(sourceEvent.id, 100)}\nType: ${sanitize(sourceEvent.sourceEventType, 64)}\nEvent ID: ${sanitize(sourceEvent.sourceEventId, 120)}\nCreated: ${formatTimestamp(sourceEvent.createdAt)}`
-          : "UNKNOWN — no canonical source-event row is available.",
+        name: "Operational evidence",
+        value: `${operational.status}\n${duskEvidenceNarrative(detail, clanBadge)}`,
+      },
+      {
+        name: "Earning rule",
+        value: duskRuleText(detail),
+      },
+      {
+        name: "Eligibility at the time",
+        value: "Not recorded for this entry. The member's current status is not shown here.",
       },
       {
         name: "Source-event claims",
         value: claimsValue,
       },
       {
-        name: "Operational evidence",
-        value: `${operational.status}\nOwner: ${sanitize(operational.owner, 100)}\n${sanitize(operational.summary, 500)}\nRecord: ${safeJson(operational.record)}`,
-      },
-      {
-        name: "Policy provenance",
-        value: detail.policy
-          ? `Version: ${sanitize(detail.policy.version, 80)}\nKey: ${sanitize(detail.policy.policyKey, 80)}\nDefinition: ${safeJson(detail.policy.definition)}`
-          : "UNKNOWN — no stored policy version row is available.",
-      },
-      {
-        name: "Responsible guild",
-        value: sanitize(detail.sourceEvent?.responsibleGuildId ?? detail.entry.guildId, 80),
+        name: "Ledger source reference",
+        value: [
+          `Entry ${duskCode(entry.id, 64)}`,
+          `Event ${duskCode(entry.sourceEventId, 120)}`,
+          sourceEvent ? `Source event ${duskCode(sourceEvent.id, 64)}, saved ${formatTimestamp(sourceEvent.createdAt)}` : "No saved source-event row.",
+          `Server ${duskCode(sourceEvent?.responsibleGuildId ?? entry.guildId, 30)}`,
+          "A reference alone is not proof.",
+        ].join("\n"),
       },
   ]);
   return embed;
@@ -1349,8 +1352,12 @@ export const DuskAdmin: Command = {
           return;
         }
         view = "source";
+        const clanTag = detail.operationalEvidence.record?.clanTag;
+        const clan = typeof clanTag === "string"
+          ? await prisma.trackedClan.findFirst({ where: { tag: clanTag }, select: { clanBadge: true } }).catch(() => null)
+          : null;
         await component.editReply({
-          embeds: [buildSourceEmbed(target, detail)],
+          embeds: [buildSourceEmbed(target, detail, formatClanBadgeEmoji(clan?.clanBadge ?? null) || null)],
           components: [buildSourceControls(prefix)],
           allowedMentions: { parse: [] },
         });

@@ -17,7 +17,7 @@ import {
   readDuskEarningControlState,
 } from "../src/services/DuskEarningRuntimeControl";
 import { runDuskEarningCommand } from "../src/scripts/duskEarning";
-import { enableDuskGuildEconomyDatabaseAuthority, updateDuskGuildEconomySettings } from "../src/services/DuskGuildEconomySettings";
+import { defaultDuskGuildEconomyConfig, enableDuskGuildEconomyDatabaseAuthority, updateDuskGuildEconomySettings } from "../src/services/DuskGuildEconomySettings";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
 const databaseUrl = process.env.DUSK_EARNING_PG_TEST_URL;
@@ -741,6 +741,35 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     await run();
 
     expect(await balance()).toBe(4);
+  });
+
+  it("reprices and switches off rules only for activity after the change", async () => {
+    await link("#PYLQ2", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+    await war({ sync: 2, endHours: 60 });
+    await war({ sync: 3, endHours: 90 });
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "rate history", expectedImportedGuilds: [] });
+    const { audit: _audit, ...start } = defaultDuskGuildEconomyConfig(GUILD);
+    const enabled = { ...start, revision: 1, earning: { enabled: true, effectiveStartsAt: PROGRAM_START.toISOString() } };
+    const raised = { ...enabled, revision: 2, earning: { ...enabled.earning, rules: { fwaWar: { enabled: true, amount: 6 } } } };
+    const stopped = { ...raised, revision: 3, earning: { ...raised.earning, rules: { fwaWar: { enabled: false, amount: 6 }, weeklyQuest: { enabled: false, amount: 8 } } } };
+    const entry = (revision: number, when: Date, oldValue: object, newValue: object) =>
+      ({ revision, actor: MEMBER, reason: "test", at: when.toISOString(), oldValue, newValue });
+    const value = JSON.stringify({ ...stopped, audit: [entry(1, PROGRAM_START, start, enabled), entry(2, at(45), enabled, raised), entry(3, at(75), raised, stopped)] });
+    await admin.botSetting.upsert({
+      where: { key: `dusk_guild_economy:${GUILD}` },
+      create: { key: `dusk_guild_economy:${GUILD}`, value },
+      update: { value },
+    });
+
+    await run();
+    await run();
+
+    expect(await balance()).toBe(4 + 6);
+    const entries = await admin.duskLedgerEntry.findMany({ orderBy: { amount: "asc" } });
+    expect(entries.map((row) => row.amount)).toEqual([4, 6]);
+    expect(entries[0]!.policyVersion).toBe("earning-v1");
+    expect(entries[1]!.policyVersion).toMatch(/^earning-g-/);
   });
 
   it("pays the three-war quest once and shows its progress", async () => {

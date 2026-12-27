@@ -286,7 +286,10 @@ export type DuskOperationalEvidence = {
 };
 
 export type DuskSourceEventAudit = {
-  entry: Pick<
+  entry: Partial<Pick<DuskAuditLedgerEntry, "amount" | "createdAt" | "reason">> & {
+    /** Discord user who acted, for hand-made entries. */
+    actorDiscordUserId?: string | null;
+  } & Pick<
     DuskAuditLedgerEntry,
     "id" | "walletId" | "guildId" | "sourceEventType" | "sourceEventId"
   >;
@@ -1291,6 +1294,10 @@ export class DuskLedgerService {
         walletId: true,
         sourceEventType: true,
         sourceEventId: true,
+        amount: true,
+        createdAt: true,
+        reason: true,
+        actorIdentityId: true,
         policy: {
           select: {
             version: true,
@@ -1377,6 +1384,10 @@ export class DuskLedgerService {
       guildId,
     });
 
+    const actor = entry.actorIdentityId
+      ? await prisma.duskIdentityBinding.findFirst({ where: { identityId: entry.actorIdentityId }, select: { discordUserId: true } })
+      : null;
+
     return {
       entry: {
         id: entry.id,
@@ -1384,6 +1395,10 @@ export class DuskLedgerService {
         sourceEventType: entry.sourceEventType,
         sourceEventId: entry.sourceEventId,
         guildId: entry.guildId,
+        amount: entry.amount,
+        createdAt: entry.createdAt,
+        reason: entry.reason,
+        actorDiscordUserId: actor?.discordUserId ?? null,
       },
       sourceEvent: responsibleSourceEvent
         ? {
