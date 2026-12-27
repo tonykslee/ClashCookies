@@ -72,6 +72,7 @@ export type DuskSetupMemberReviewView = {
   /** Only the eligibility policy service may identify a member/rule pair eligible for a new exception. */
   waivableRuleIds: string[];
   /** Complete independent rule IDs let the renderer show exception state even when detail rows are paginated. */
+  exceptionServiceStatus: "available" | "unavailable";
   activeExceptionRuleIds: string[];
   /** Each row is an independent paginated member/rule exception; the renderer never chooses one implicitly. */
   activeExceptions: DuskSetupMemberExceptionView[];
@@ -471,7 +472,7 @@ function eligibilityMember(input: DuskSetupPanelV2Input): ContainerBuilder {
       `**Actual compliance:** ${member.actualComplianceStatus === "unavailable" ? "Unavailable" : member.actualComplianceStatus === "unknown" ? "Unknown" : member.actualComplianceStatus === "noncompliant" ? "Not compliant" : "Compliant"}` +
       `${member.actualComplianceReason ? ` — ${safeText(member.actualComplianceReason, 300)}` : ""} (exceptions are displayed separately)\n` +
       `**Evidence period:** ${member.evidencePeriod ? safeText(member.evidencePeriod, 160) : "Not available"}\n` +
-      `**Active exceptions:** ${member.activeExceptionRuleIds.length ? `${member.activeExceptionRuleIds.length} independent rule exception(s)` : member.activeExceptionsHasNextPage || member.activeExceptionsHasPreviousPage ? `No exceptions on page ${member.activeExceptionsPage + 1}; more pages available` : "None"}`
+      `**Active exceptions:** ${member.exceptionServiceStatus === "unavailable" ? "Unavailable from the current service" : member.activeExceptionRuleIds.length ? `${member.activeExceptionRuleIds.length} independent rule exception(s)` : member.activeExceptionsHasNextPage || member.activeExceptionsHasPreviousPage ? `No exceptions on page ${member.activeExceptionsPage + 1}; more pages available` : "None"}`
     : input.memberReview
       ? "The selected member could not be verified in this guild. Select a guild member and check again."
       : "Select a member to read this guild's current Market eligibility result. The result is refreshed when the member is selected.";
@@ -481,8 +482,8 @@ function eligibilityMember(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addActionRowComponents(selectRow(memberSelect))
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(details));
-  if (member && !input.eligibilityRules) {
-    container.addTextDisplayComponents(text("Guild rule details are unavailable. The policy service has not supplied a rule that can be changed for this member."));
+  if (member && (!input.eligibilityRules || member.exceptionServiceStatus === "unavailable")) {
+    container.addTextDisplayComponents(text("Guild rule and member exception details are unavailable from the current service. No rule can be changed from this panel."));
   }
   if (ruleSelect) container.addActionRowComponents(selectRow(ruleSelect));
   const memberRulePageButtons: ButtonBuilder[] = [];

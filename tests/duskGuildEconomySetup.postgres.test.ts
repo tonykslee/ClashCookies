@@ -63,13 +63,62 @@ function setupInteraction(isAdmin: boolean, roleGrantable = true) {
       guildId: GUILD_A,
       guild,
       user: { id: ADMIN_ID },
-      deferReply: vi.fn(),
+      deferReply: vi.fn().mockResolvedValue(undefined),
       reply: vi.fn().mockResolvedValue(undefined),
-      editReply: vi.fn(),
+      editReply: vi.fn().mockResolvedValue(undefined),
       fetchReply: vi.fn().mockResolvedValue(message),
       options: { getSubcommand: vi.fn(() => "setup") },
     },
   };
+}
+
+function findSetupCustomId(response: any, action: string): string {
+  const visit = (value: any): string | null => {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = visit(item);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (!value || typeof value !== "object") return null;
+    if (typeof value.custom_id === "string" && value.custom_id.endsWith(`:${action}`)) return value.custom_id;
+    for (const child of Object.values(value)) {
+      const found = visit(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  const result = visit(response.components[0].toJSON());
+  if (!result) throw new Error(`V2 setup action ${action} was not rendered`);
+  return result;
+}
+
+function setupClick(opened: ReturnType<typeof setupInteraction>, action: string, values: string[] = [], kind: "button" | "string" | "role" = "button") {
+  const response = opened.value.editReply.mock.calls.at(-1)?.[0];
+  if (!response) throw new Error("V2 setup has not rendered yet");
+  return {
+    customId: findSetupCustomId(response, action),
+    guildId: GUILD_A,
+    guild: opened.guild,
+    user: { id: ADMIN_ID },
+    values,
+    isButton: () => kind === "button",
+    isStringSelectMenu: () => kind === "string",
+    isUserSelectMenu: () => false,
+    isRoleSelectMenu: () => kind === "role",
+    deferUpdate: vi.fn().mockResolvedValue(undefined),
+    reply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+async function collectSetupAction(opened: ReturnType<typeof setupInteraction>, action: string, values: string[] = [], kind: "button" | "string" | "role" = "button") {
+  const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+  if (typeof collect !== "function") throw new Error("setup collector was not registered");
+  const component = setupClick(opened, action, values, kind);
+  await collect(component);
+  return component;
 }
 
 async function trackGuildClans(guildId: string, tags: readonly string[]): Promise<void> {
@@ -123,19 +172,19 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
 
     const opened = setupInteraction(true);
     await Dusk.run({} as never, opened.value as never, {} as never);
+    expect(opened.value.deferReply).toHaveBeenCalledWith({ flags: 32832 });
+    const initialPayload = opened.value.editReply.mock.calls[0]?.[0] as any;
+    expect(initialPayload.flags).toBe(32768);
+    expect(initialPayload.embeds).toBeUndefined();
+    expect(initialPayload.content).toBeUndefined();
+    expect(initialPayload.components).toHaveLength(1);
+    expect(initialPayload.components[0].toJSON().type).toBe(17);
     const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     expect(collect).toBeTypeOf("function");
-    const click = {
-      customId: "dusk-setup:guild-economy-setup-interaction:rev:0:earning",
-      guildId: GUILD_A,
-      guild: opened.guild,
-      user: { id: ADMIN_ID },
-      isButton: () => true,
-      deferUpdate: vi.fn(),
-      followUp: vi.fn().mockResolvedValue(undefined),
-    };
     const beforeClick = Date.now();
-    await collect(click);
+    await collectSetupAction(opened, "navigate", ["earning"], "string");
+    await collectSetupAction(opened, "earning-review");
+    const click = await collectSetupAction(opened, "earning-confirm");
     expect(click.deferUpdate).toHaveBeenCalledOnce();
     const authority = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(authority.source).toBe("database");
@@ -144,16 +193,10 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(Date.parse(authority.config.earning.effectiveStartsAt!)).toBeGreaterThanOrEqual(beforeClick);
     expect(authority.config.audit.at(-1)).toMatchObject({ actor: ADMIN_ID, reason: "Guild administrator enabled earning" });
 
-    const policyClick = {
-      customId: "dusk-setup:guild-economy-setup-interaction:rev:1:account-policy",
-      guildId: GUILD_A,
-      guild: opened.guild,
-      user: { id: ADMIN_ID },
-      isButton: () => true,
-      deferUpdate: vi.fn(),
-      followUp: vi.fn().mockResolvedValue(undefined),
-    };
-    await collect(policyClick);
+    await collectSetupAction(opened, "navigate-overview");
+    await collectSetupAction(opened, "navigate", ["eligibility"], "string");
+    await collectSetupAction(opened, "navigate-account-policy-review");
+    await collectSetupAction(opened, "account-policy-confirm");
     const policySaved = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(policySaved.source).toBe("database");
     if (policySaved.source !== "database") throw new Error("expected persisted account policy");
@@ -223,7 +266,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(await hasEligibleDuskAccount(GUILD_B, "200000000000000041")).toBe(true);
   });
 
-  it("runs select, preview, fresh-hold confirm, scope edit, pause/resume and paid enable through the private setup collector", async () => {
+  it("runs transfer and earning controls through the real private V2 setup collector", async () => {
     await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
     for (const [tag, name] of [["#P0Y000", "Alpha"], ["#Q0Y000", "Delta"], ["#R0G000", "Gamma"]] as const) {
       await admin.trackedClan.upsert({ where: { tag }, create: { tag, name }, update: { name } });
@@ -278,86 +321,69 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
       });
     const opened = setupInteraction(true);
     await Dusk.run({} as never, opened.value as never, {} as never);
-    const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
-    if (typeof collect !== "function") throw new Error("setup collector was not registered");
-    const click = (action: string, revision: number, values: string[] = []) => ({
-      customId: `dusk-setup:${opened.value.id}:rev:${revision}:${action}`,
-      guildId: GUILD_A,
-      guild: opened.guild,
-      user: { id: ADMIN_ID },
-      values,
-      isButton: () => action !== "clans" && action !== "role",
-      isStringSelectMenu: () => action === "clans",
-      isRoleSelectMenu: () => action === "role",
-      deferUpdate: vi.fn(),
-      reply: vi.fn().mockResolvedValue(undefined),
-      followUp: vi.fn().mockResolvedValue(undefined),
-    });
-    await collect(click("clans", 0, ["#P0Y000", "#Q0Y000"]));
+    await collectSetupAction(opened, "navigate", ["transfer"], "string");
+    await collectSetupAction(opened, "transfer-clans", ["#P0Y000", "#Q0Y000"], "string");
     let config = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(config).toMatchObject({ source: "database", config: { revision: 1, transfer: { mode: "preview", clanTags: ["#P0Y000", "#Q0Y000"] } } });
-    const noPair = click("transfer-open", 1);
-    await collect(noPair);
+
+    const noPair = await collectSetupAction(opened, "transfer-preview");
     expect(transferHubService.surveyQualifyingPairs).toHaveBeenCalledWith(GUILD_A, ["#P0Y000", "#Q0Y000"]);
     expect(noPair.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("account link unavailable 1") }));
     expect(noPair.followUp.mock.calls[0][0].content).toContain("1/2 linked accounts pass eligibility");
     expect(noPair.followUp.mock.calls[0][0].content).not.toContain("#V0J000");
-    await collect(click("transfer-open", 1));
-    await collect(click("transfer-confirm", 1));
+
+    await collectSetupAction(opened, "transfer-preview");
+    await collectSetupAction(opened, "transfer-confirm");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(config).toMatchObject({ source: "database", config: { revision: 2, transfer: { mode: "on", paidEnabled: false } } });
     if (config.source !== "database") throw new Error("expected database config");
     const firstStart = config.config.transfer.effectiveStartsAt;
-    await collect(click("clans", 2, ["#P0Y000", "#R0G000"]));
+    await collectSetupAction(opened, "transfer-clans", ["#P0Y000", "#R0G000"], "string");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(config).toMatchObject({ source: "database", config: { transfer: { mode: "preview", clanTags: ["#P0Y000", "#R0G000"] } } });
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.transfer.effectiveStartsAt).toBe(firstStart);
-    await collect(click("transfer-open", config.config.revision));
+    await collectSetupAction(opened, "transfer-preview");
     await admin.botSetting.upsert({
       where: { key: "dusk_transfer_hold" },
       create: { key: "dusk_transfer_hold", value: JSON.stringify({ acceptance: { actor: "operator", reason: "fresh platform hold", at: new Date().toISOString() } }) },
       update: { value: JSON.stringify({ acceptance: { actor: "operator", reason: "fresh platform hold", at: new Date().toISOString() } }) },
     });
-    const blocked = click("transfer-confirm", config.config.revision);
-    await collect(blocked);
+    const blocked = await collectSetupAction(opened, "transfer-confirm");
     expect(blocked.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("platform transfer hold") }));
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.transfer.mode).toBe("preview");
     await admin.botSetting.delete({ where: { key: "dusk_transfer_hold" } });
-    await collect(click("transfer-open", config.config.revision));
-    await collect(click("transfer-confirm", config.config.revision));
+    await collectSetupAction(opened, "transfer-preview");
+    await collectSetupAction(opened, "transfer-confirm");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     const paidClickAt = Date.now();
-    await collect(click("transfer-paid", config.config.revision));
+    await collectSetupAction(opened, "navigate-transfer-paid-review");
+    await collectSetupAction(opened, "transfer-paid-confirm");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.transfer.paidEnabled).toBe(true);
     expect(Date.parse(config.config.transfer.paidEffectiveStartsAt!)).toBeGreaterThanOrEqual(paidClickAt);
-    await collect(click("transfer-open", config.config.revision));
+    await collectSetupAction(opened, "transfer-hold");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(config).toMatchObject({ source: "database", config: { transfer: { mode: "off", paidEnabled: false } } });
-    if (config.source !== "database") throw new Error("expected database config");
-    await collect(click("clans", config.config.revision, ["#P0Y000", "#R0G000"]));
-    config = await getDuskGuildEconomyAuthority(GUILD_A);
-    if (config.source !== "database") throw new Error("expected database config");
-    await collect(click("transfer-open", config.config.revision));
-    await collect(click("transfer-confirm", config.config.revision));
-    config = await getDuskGuildEconomyAuthority(GUILD_A);
-    expect(config).toMatchObject({ source: "database", config: { transfer: { mode: "on", paidEnabled: false, clanTags: ["#P0Y000", "#R0G000"] } } });
-    if (config.source !== "database") throw new Error("expected database config");
-    await collect(click("earning", config.config.revision));
+
+    await collectSetupAction(opened, "navigate-overview");
+    await collectSetupAction(opened, "navigate", ["earning"], "string");
+    await collectSetupAction(opened, "earning-review");
+    await collectSetupAction(opened, "earning-confirm");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     const firstEarningStart = config.config.earning.effectiveStartsAt;
-    await collect(click("earning", config.config.revision));
+    await collectSetupAction(opened, "earning-hold");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.earning.enabled).toBe(false);
     const resumeAt = Date.now();
-    await collect(click("earning", config.config.revision));
+    await collectSetupAction(opened, "earning-review");
+    await collectSetupAction(opened, "earning-confirm");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.earning.enabled).toBe(true);
@@ -365,44 +391,34 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(config.config.earning.effectiveStartsAt).not.toBe(firstEarningStart);
   });
 
-  it("rechecks administrator and role grantability before writes, and rejects a stale price modal revision", async () => {
+  it("rechecks administrator and guild role permissions, and rejects stale component and modal state", async () => {
     await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "test database authority", expectedImportedGuilds: [] });
     const blocked = setupInteraction(true, false);
     await Dusk.run({} as never, blocked.value as never, {} as never);
-    const blockedCollect = blocked.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
-    if (typeof blockedCollect !== "function") throw new Error("setup collector was not registered");
-    const blockedRole = {
-      customId: `dusk-setup:${blocked.value.id}:rev:0:role`, guildId: GUILD_A, guild: blocked.guild, user: { id: ADMIN_ID },
-      values: ["300000000000000004"], isButton: () => false, isStringSelectMenu: () => false, isRoleSelectMenu: () => true,
-      deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
-    };
-    await blockedCollect(blockedRole);
+    await collectSetupAction(blocked, "navigate", ["market"], "string");
+    const blockedRole = await collectSetupAction(blocked, "market-role", ["300000000000000004"], "role");
     expect(blockedRole.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Manage Roles permission") }));
     expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: 0, market: { personalPlusOne: { roleId: null } } } });
 
     const opened = setupInteraction(true);
     await Dusk.run({} as never, opened.value as never, {} as never);
+    const deniedControl = setupClick(opened, "navigate");
+    deniedControl.guild = makeGuild(false) as any;
     const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     if (typeof collect !== "function") throw new Error("setup collector was not registered");
-    const deniedClick = {
-      customId: `dusk-setup:${opened.value.id}:rev:0:earning`, guildId: GUILD_A, guild: makeGuild(false), user: { id: ADMIN_ID },
-      isButton: () => true, isStringSelectMenu: () => false, isRoleSelectMenu: () => false,
-      deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
-    };
-    await collect(deniedClick);
-    expect(deniedClick.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Only the verified administrator") }));
-    const staleButton = {
-      customId: `dusk-setup:${opened.value.id}:rev:0:earning`, guildId: GUILD_A, guild: opened.guild, user: { id: ADMIN_ID },
-      isButton: () => true, isStringSelectMenu: () => false, isRoleSelectMenu: () => false,
-      deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
-    };
+    await collect(deniedControl);
+    expect(deniedControl.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Only the verified administrator") }));
+
+    const staleControl = setupClick(opened, "navigate", ["earning"], "string");
     await updateDuskGuildEconomySettings({ guildId: GUILD_A, expectedRevision: 0, actor: ADMIN_ID, reason: "race the open panel", patch: { market: { personalPlusOne: { priceDuskits: 175 } } } });
-    await collect(staleButton);
-    expect(staleButton.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("changed while this panel was open") }));
+    await collect(staleControl);
+    expect(staleControl.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("stale") }));
+    expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: 1, market: { personalPlusOne: { priceDuskits: 175 } } } });
+
     const modalOpened = setupInteraction(true);
     await Dusk.run({} as never, modalOpened.value as never, {} as never);
-    const modalCollect = modalOpened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
-    if (typeof modalCollect !== "function") throw new Error("setup collector was not registered");
+    await collectSetupAction(modalOpened, "navigate", ["market"], "string");
+    await collectSetupAction(modalOpened, "navigate-market-price-review");
     const modalAuthority = await getDuskGuildEconomyAuthority(GUILD_A);
     if (modalAuthority.source !== "database") throw new Error("expected database config");
     const modalRevision = modalAuthority.config.revision;
@@ -411,21 +427,20 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
       guild: modalOpened.guild,
       user: { id: ADMIN_ID },
       fields: { getTextInputValue: () => "200" },
-      reply: vi.fn(),
+      reply: vi.fn().mockResolvedValue(undefined),
     };
-    const staleModal = {
-      customId: `dusk-setup:${modalOpened.value.id}:rev:${modalRevision}:market-price`, guildId: GUILD_A, guild: modalOpened.guild, user: { id: ADMIN_ID },
-      isButton: () => true, isStringSelectMenu: () => false, isRoleSelectMenu: () => false,
-      showModal: vi.fn(), deferUpdate: vi.fn(), reply: vi.fn().mockResolvedValue(undefined), followUp: vi.fn().mockResolvedValue(undefined),
-      awaitModalSubmit: vi.fn(async () => {
-        await updateDuskGuildEconomySettings({ guildId: GUILD_A, expectedRevision: modalRevision, actor: ADMIN_ID, reason: "race the open modal", patch: { market: { personalPlusOne: { priceDuskits: 180 } } } });
-        return submitted;
-      }),
-    };
+    const modalCollect = modalOpened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
+    if (typeof modalCollect !== "function") throw new Error("setup collector was not registered");
+    const staleModal: any = setupClick(modalOpened, "market-price-enter");
+    staleModal.showModal = vi.fn().mockResolvedValue(undefined);
+    staleModal.awaitModalSubmit = vi.fn(async () => {
+      await updateDuskGuildEconomySettings({ guildId: GUILD_A, expectedRevision: modalRevision, actor: ADMIN_ID, reason: "race the open modal", patch: { market: { personalPlusOne: { priceDuskits: 180 } } } });
+      return submitted;
+    });
     await modalCollect(staleModal);
     expect(staleModal.showModal).toHaveBeenCalledOnce();
     expect(staleModal.awaitModalSubmit).toHaveBeenCalledOnce();
-    expect(submitted.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Settings changed while this form was open") }));
+    expect(submitted.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Settings changed while this price form was open") }));
     expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: modalRevision + 1, market: { personalPlusOne: { priceDuskits: 180 } } } });
   });
 

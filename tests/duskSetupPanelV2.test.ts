@@ -37,6 +37,7 @@ function memberView(overrides: Partial<DuskSetupMemberReviewView> = {}): DuskSet
     evidencePeriod: "Last 30 days · 2026-11-26 to 2026-12-26",
     evidenceRevision: "evidence-revision-7",
     waivableRuleIds: ["policy-alpha"],
+    exceptionServiceStatus: "available",
     activeExceptionRuleIds: overrides.activeExceptionRuleIds ?? (overrides.activeExceptions ?? []).map((exception) => exception.ruleId),
     activeExceptions: [],
     activeExceptionsPage: 0,
@@ -329,7 +330,7 @@ describe("Dusk setup Components V2 renderer", () => {
     }));
 
     expect(JSON.stringify(components(noEvidence))).not.toContain("eligibility-waive");
-    expect(JSON.stringify(components(noEvidence))).toContain("The policy service has not supplied a rule that can be changed for this member.");
+    expect(JSON.stringify(components(noEvidence))).toContain("Guild rule and member exception details are unavailable from the current service.");
     expect(JSON.stringify(components(noEvidence))).toContain("Actual compliance:** Unknown");
 
     const notSelected = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "eligibility-member" }))));
