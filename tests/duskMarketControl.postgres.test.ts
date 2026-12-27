@@ -8,7 +8,7 @@ import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketS
 import { duskMarketEligibilityProvider } from "../src/services/DuskMarketEligibilityService";
 import { parseDuskMarketControlArgs, runDuskMarketControl } from "../src/scripts/duskMarketControl";
 
-/** Real PostgreSQL control-state scenarios through the operator CLI and actual private `/dusk` interactions. */
+/** Real PostgreSQL control-state scenarios through the operator CLI and actual private `/duskit` interactions. */
 const databaseUrl = process.env.DUSK_MARKET_CONTROL_PG_TEST_URL;
 const BASE = "dusk_market_control_test" as const;
 if (databaseUrl) {

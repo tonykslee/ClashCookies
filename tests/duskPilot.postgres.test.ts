@@ -228,9 +228,11 @@ async function openDusk(userId: string, guildId = GUILD) {
     fetchReply: vi.fn().mockResolvedValue({ createMessageComponentCollector: () => collector }),
   };
   await Duskit.run({} as never, interaction as never, {} as never);
-  const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1] as (c: unknown) => Promise<void>;
-  const first = interaction.editReply.mock.calls[0]![0];
+  const first = interaction.editReply.mock.calls[0]?.[0];
+  if (!first) throw new Error("/duskit did not return a private portal response");
+  const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1] as ((c: unknown) => Promise<void>) | undefined;
   async function use(action: string, values?: string[]) {
+    if (!collect) throw new Error("/duskit portal controls are unavailable in this guild");
     const component = {
       customId: `dusk:${id}:${action}`,
       guildId,
@@ -306,9 +308,7 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
     await compliantWar(1, 1, MINE, CLAN_A);
 
     const wallet = await openDusk(ME);
-    expect(actions(wallet.first)).toEqual(["history"]);
-    expect(field(wallet.first, "Available balance")).toBe("0 Duskits");
-    expect(field(wallet.first, "Weekly quest")).toBeUndefined();
+    expect(wallet.first).toMatchObject({ content: "Duskits are not enabled in this server yet.", components: [] });
     expect((await earn()).status).toBe("DISABLED");
     expect(await transferSwapService.reconcile()).toMatchObject({ verified: 0, moveCredits: 0 });
     expect(
@@ -326,6 +326,7 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
       await admin.duskQuestAssignment.count(),
       await admin.transferSwap.count(),
     ]).toEqual([0, 0, 0, 0]);
+    expect(await admin.duskGuildEnrollment.count({ where: { guildId: GUILD } })).toBe(0);
   });
 
   it("takes a member from an empty wallet through earning, a swap and the retention bonus", async () => {
@@ -427,10 +428,9 @@ describe.skipIf(!databaseUrl)("Duskit member pilot against real PostgreSQL", () 
     await earn();
 
     const elsewhere = await openDusk(ME, OTHER_GUILD);
-    expect(field(elsewhere.first, "Available balance")).toBe("0 Duskits");
-    expect(field(elsewhere.first, "Lifetime earned")).toBe("0 Duskits");
-    expect(field(elsewhere.first, "Weekly quest")).toBeUndefined();
-    expect(actions(elsewhere.first)).toEqual(["history"]);
+    expect(elsewhere.first).toMatchObject({ content: "Duskits are not enabled in this server yet.", components: [] });
+    expect(await admin.duskGuildEnrollment.count({ where: { guildId: OTHER_GUILD } })).toBe(0);
+    expect(await admin.duskWallet.count({ where: { guildId: OTHER_GUILD } })).toBe(0);
     expect((await runDuskEarnings({ guildId: OTHER_GUILD })).status).toBe("DISABLED");
     expect(await balances()).toEqual([4, 0]);
     expect(await balances(OTHER_GUILD)).toEqual([0, 0]);

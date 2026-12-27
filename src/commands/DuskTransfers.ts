@@ -1,4 +1,4 @@
-/** Purpose: the private `/dusk` transfer views (#2605). Rendering only. */
+/** Purpose: the private `/duskit` transfer views (#2605). Rendering only. */
 import {
   ActionRowBuilder,
   ButtonBuilder,
