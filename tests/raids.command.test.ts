@@ -761,26 +761,42 @@ describe("/raids command", () => {
     );
   });
 
-  it("renders active offense when destruction percentages lead stale district stars", async () => {
+  it("renders completed offense while the current opponent remains at zero", async () => {
     prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([makeTrackedClanRows()[0]]);
     const activeSeason = {
       ...makeActiveSeason(),
       members: Array.from({ length: 4 }, () => ({ attacks: 5 })),
       defensiveReward: 324,
-      attackLog: [{
-        defender: { name: "Synthetic Opponent", tag: "#2SYNTHETIC2" },
-        attackCount: 20,
-        districtCount: 9,
-        districtsDestroyed: 9,
-        districts: Array.from({ length: 9 }, (_, index) => ({
-          id: index + 1,
-          name: `Synthetic District ${index + 1}`,
-          districtHallLevel: 4,
+      attackLog: [
+        {
+          defender: { name: "Synthetic Completed Opponent", tag: "#2SYNTHETIC2" },
+          attackCount: 18,
+          districtCount: 9,
+          districtsDestroyed: 9,
+          districts: Array.from({ length: 9 }, (_, index) => ({
+            id: index + 1,
+            name: `Synthetic District ${index + 1}`,
+            districtHallLevel: 4,
+            attackCount: 2,
+            destructionPercentage: 100,
+            stars: 0,
+          })),
+        },
+        {
+          defender: { name: "Synthetic Current Opponent", tag: "#2SYNTHETIC3" },
           attackCount: 2,
-          destructionPercentage: 100,
-          stars: 0,
-        })),
-      }],
+          districtCount: 9,
+          districtsDestroyed: 0,
+          districts: Array.from({ length: 9 }, (_, index) => ({
+            id: index + 1,
+            name: `Synthetic Current District ${index + 1}`,
+            districtHallLevel: 4,
+            attackCount: 0,
+            destructionPercentage: 0,
+            stars: 0,
+          })),
+        },
+      ],
     };
     const cocService = {
       getClanCapitalRaidSeasons: vi.fn(async () => [activeSeason]),
