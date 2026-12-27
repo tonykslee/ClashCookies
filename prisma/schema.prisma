@@ -3039,6 +3039,21 @@ enum DuskReversalResolutionType {
   DECLINED
 }
 
+/// Append-only: the newest event per member and rule decides whether that exception is active.
+model DuskEligibilityExceptionEvent {
+  id              Int      @id @default(autoincrement())
+  guildId         String
+  identityId      String   @db.Uuid
+  ruleId          String
+  action          String
+  reason          String
+  actorIdentityId String   @db.Uuid
+  requestId       String   @unique
+  createdAt       DateTime @default(now())
+
+  @@index([guildId, identityId, id])
+}
+
 /// Opaque Dusk principal. Discord and game-account association changes do not rewrite accounting identity.
 model DuskIdentity {
   id                  String                         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid

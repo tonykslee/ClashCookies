@@ -5,7 +5,6 @@ import {
   buildDuskSetupPanelV2,
   validateDuskSetupPanelAction,
   type DuskSetupEligibilityRuleView,
-  type DuskSetupMemberReviewView,
   type DuskSetupPanelV2Input,
 } from "../src/commands/DuskSetupPanelV2";
 
@@ -21,28 +20,6 @@ function ruleView(overrides: Partial<DuskSetupEligibilityRuleView> = {}): DuskSe
     applicability: { status: "unknown", label: null },
     durationDays: { status: "known", days: 30 },
     revision: "policy-revision-4",
-    ...overrides,
-  };
-}
-
-function memberView(overrides: Partial<DuskSetupMemberReviewView> = {}): DuskSetupMemberReviewView {
-  return {
-    guildId: GUILD,
-    discordUserId: "345678901234567890",
-    displayName: "Member A",
-    eligibilityStatus: "unavailable",
-    eligibilityReason: "A base-swap request that named you in the last 30 days has no recorded acknowledgment.",
-    actualComplianceStatus: "unavailable",
-    actualComplianceReason: "No acknowledgment evidence was recorded.",
-    evidencePeriod: "Last 30 days · 2026-11-26 to 2026-12-26",
-    evidenceRevision: "evidence-revision-7",
-    waivableRuleIds: ["policy-alpha"],
-    exceptionServiceStatus: "available",
-    activeExceptionRuleIds: overrides.activeExceptionRuleIds ?? (overrides.activeExceptions ?? []).map((exception) => exception.ruleId),
-    activeExceptions: [],
-    activeExceptionsPage: 0,
-    activeExceptionsHasPreviousPage: false,
-    activeExceptionsHasNextPage: false,
     ...overrides,
   };
 }
@@ -70,10 +47,6 @@ function input(overrides: Partial<DuskSetupPanelV2Input> = {}): DuskSetupPanelV2
     eligibilityRulesHasNextPage: false,
     selectedEligibilityRuleId: null,
     pendingEligibilityRuleEdit: null,
-    selectedMemberRuleId: null,
-    selectedMemberExceptionRuleId: null,
-    memberReview: null,
-    pendingExceptionReason: null,
     pendingMarketPriceDuskits: null,
     ...overrides,
   };
@@ -164,81 +137,6 @@ describe("Dusk setup Components V2 renderer", () => {
     expect(disableReview.find((entry) => entry.custom_id?.includes("eligibility-rule-confirm"))?.disabled).toBe(false);
   });
 
-  it("keeps independent member exceptions selectable and requires a new reason for both add and restore", () => {
-    const rules = [
-      ruleView({ id: "policy-alpha", label: "Rule Alpha", applicability: { status: "known", label: "Service-defined scope" } }),
-      ruleView({ id: "policy-beta", label: "Rule Beta", applicability: { status: "known", label: "Service-defined scope" } }),
-      ruleView({ id: "policy-gamma", label: "Rule Gamma", applicability: { status: "known", label: "Service-defined scope" } }),
-    ];
-    const member = memberView({
-      waivableRuleIds: ["policy-gamma"],
-      activeExceptions: [
-        { ruleId: "policy-alpha", reason: "First historical reason", actorId: ADMIN, createdAt: "2026-12-01T00:00:00.000Z", expiresAt: null },
-        { ruleId: "policy-beta", reason: "Second historical reason", actorId: "456789012345678901", createdAt: "2026-12-02T00:00:00.000Z", expiresAt: null },
-      ],
-      activeExceptionsHasNextPage: true,
-    });
-    const memberPanel = components(buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      eligibilityRules: rules,
-      eligibilityRulesHasNextPage: true,
-      memberReview: member,
-    }))).flatMap(flatten);
-    const ruleMenu = memberPanel.find((entry) => entry.type === 3 && entry.custom_id?.includes("member-rule"));
-    expect(ruleMenu?.options.map((option: any) => option.value)).toEqual(["policy-alpha", "policy-beta", "policy-gamma"]);
-    expect(JSON.stringify(memberPanel)).toContain("eligibility-rules-next");
-    const memberText = JSON.stringify(memberPanel);
-    expect(memberText).not.toContain("First historical reason");
-    expect(memberText).not.toContain("Second historical reason");
-    const firstException = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      eligibilityRules: rules,
-      selectedMemberExceptionRuleId: "policy-alpha",
-      memberReview: member,
-    }))));
-    const secondException = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      eligibilityRules: rules,
-      selectedMemberExceptionRuleId: "policy-beta",
-      memberReview: member,
-    }))));
-    expect(firstException).toContain("First historical reason");
-    expect(secondException).toContain("Second historical reason");
-    expect(secondException).toContain("eligibility-member-exceptions-next");
-
-    const waiveReview = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-waive-review",
-      eligibilityRules: rules,
-      selectedEligibilityRuleId: "policy-gamma",
-      selectedMemberRuleId: "policy-gamma",
-      memberReview: memberView({ waivableRuleIds: ["policy-gamma"], activeExceptions: member.activeExceptions }),
-    }))));
-    expect(waiveReview).toContain("Enter required audit reason");
-    expect(waiveReview).not.toContain("eligibility-waive-confirm");
-
-    const restoreReview = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-restore-review",
-      eligibilityRules: rules,
-      selectedEligibilityRuleId: "policy-beta",
-      selectedMemberRuleId: null,
-      selectedMemberExceptionRuleId: "policy-beta",
-      memberReview: member,
-    }))));
-    expect(restoreReview).toContain("Enter new audit reason");
-    expect(restoreReview).not.toContain("eligibility-restore-confirm");
-    const restoreConfirm = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-restore-review",
-      eligibilityRules: rules,
-      selectedMemberExceptionRuleId: "policy-beta",
-      pendingExceptionReason: "Reason for restoring the rule.",
-      memberReview: member,
-    }))));
-    expect(restoreConfirm).toContain("Second historical reason");
-    expect(restoreConfirm).toContain("eligibility-restore-confirm");
-    expect(restoreConfirm).toContain("Reason for restoring the rule.");
-    expect(restoreConfirm).not.toContain("eligibility-waive-confirm");
-  });
-
   it("binds controls to panel-state, member, rule, action, and evidence revisions", () => {
     const base = {
       panelGuildId: GUILD,
@@ -294,86 +192,6 @@ describe("Dusk setup Components V2 renderer", () => {
       control: { ...base.control, action: "eligibility-rule-confirm", memberId: null, ruleId: null, evidenceRevision: null, policyRevision: null },
       current: { ...base.current, action: "eligibility-rule-confirm", memberId: null, ruleId: null, evidenceRevision: null, policyRevision: null },
     })).toEqual({ allowed: false, reason: "rule-binding-required" });
-  });
-
-  it("renders the named base-swap blocker, evidence window, and compliance separately from an active exception", () => {
-    const selectedRule = ruleView({ id: "policy-alpha", applicability: { status: "known", label: "Service-defined scope" } });
-    const view = buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      eligibilityRules: [selectedRule],
-      selectedMemberExceptionRuleId: selectedRule.id,
-      memberReview: memberView({
-        activeExceptions: [{
-          ruleId: selectedRule.id,
-          reason: "Owner-approved example exception",
-          actorId: ADMIN,
-          createdAt: "2026-12-26T12:00:00.000Z",
-          expiresAt: null,
-        }],
-      }),
-    }));
-    const text = JSON.stringify(components(view));
-
-    expect(text).toContain("Eligibility:** Unavailable — A base-swap request that named you in the last 30 days has no recorded acknowledgment.");
-    expect(text).toContain("Last 30 days");
-    expect(text).toContain("Actual compliance:** Unavailable — No acknowledgment evidence was recorded.");
-    expect(text).toContain("Active exceptions");
-    expect(text).toContain("No expiry");
-    expect(text).toContain("Owner-approved example exception");
-    expect(text).toContain("Review restoring selected exception");
-  });
-
-  it("does not offer a waiver when the blocker is absent or has no explicit policy rule", () => {
-    const noEvidence = buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      memberReview: memberView({ eligibilityReason: "Evidence is unavailable.", actualComplianceStatus: "unknown", actualComplianceReason: null, waivableRuleIds: [] }),
-    }));
-
-    expect(JSON.stringify(components(noEvidence))).not.toContain("eligibility-waive");
-    expect(JSON.stringify(components(noEvidence))).toContain("Guild rule and member exception details are unavailable from the current service.");
-    expect(JSON.stringify(components(noEvidence))).toContain("Actual compliance:** Unknown");
-
-    const notSelected = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "eligibility-member" }))));
-    expect(notSelected).not.toContain("eligibility-waive");
-
-    const anotherGuild = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      memberReview: memberView({ guildId: "999999999999999999", displayName: "Foreign Member", eligibilityStatus: "ineligible", eligibilityReason: "Private rule detail must stay hidden.", actualComplianceStatus: "noncompliant", actualComplianceReason: "Private compliance detail must stay hidden.", waivableRuleIds: [] }),
-    }))));
-    expect(anotherGuild).not.toContain("Foreign Member");
-    expect(anotherGuild).not.toContain("Private rule detail");
-    expect(anotherGuild).not.toContain("eligibility-waive");
-
-    const knownRule = ruleView({ id: "policy-alpha", applicability: { status: "known", label: "Service-defined scope" } });
-    const actionable = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-member",
-      eligibilityRules: [knownRule],
-      selectedMemberRuleId: knownRule.id,
-      memberReview: memberView(),
-    }))));
-    expect(actionable).toContain("navigate-eligibility-waive-review");
-    expect(actionable).not.toContain("eligibility-waive-confirm");
-    expect(actionable).toContain("A new audit reason is required; the exception does not expire");
-
-    const waiverReview = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-waive-review",
-      eligibilityRules: [knownRule],
-      selectedMemberRuleId: knownRule.id,
-      memberReview: memberView(),
-    }))));
-    expect(waiverReview).toContain("Required audit reason: not entered");
-    expect(waiverReview).toContain("Enter required audit reason");
-    expect(waiverReview).not.toContain("eligibility-waive-confirm");
-
-    const confirmReview = JSON.stringify(components(buildDuskSetupPanelV2(input({
-      page: "eligibility-waive-review",
-      eligibilityRules: [knownRule],
-      selectedMemberRuleId: knownRule.id,
-      pendingExceptionReason: "Reviewed with the guild policy owner.",
-      memberReview: memberView(),
-    }))));
-    expect(confirmReview).toContain("eligibility-waive-confirm");
-    expect(confirmReview).toContain("Reviewed with the guild policy owner.");
   });
 
   it("keeps sensitive earning, Market, and transfer actions on review screens", () => {
@@ -456,7 +274,7 @@ describe("Dusk setup Components V2 renderer", () => {
     expect(transferTree.flatMap(flatten).some((entry) => entry.type === 3)).toBe(true);
 
     const admin = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "admin" }))));
-    expect(admin).toContain("/dusk-admin audit, adjust, reverse, resolve, reconcile, or consume-win");
+    expect(admin).toContain("/dusk admin for eligibility, Duskit adjustments, history and audit");
     expect(admin.toLowerCase()).not.toContain("planned");
     expect(admin.toLowerCase()).not.toContain("mock");
   });
@@ -472,7 +290,7 @@ describe("Dusk setup Components V2 renderer", () => {
       control: {
         configRevision: 8,
         panelStateRevision: 1,
-        action: "navigate-eligibility-member",
+        action: "navigate-eligibility-rules",
         memberId: null,
         ruleId: null,
         evidenceRevision: null,
@@ -481,7 +299,7 @@ describe("Dusk setup Components V2 renderer", () => {
       current: {
         configRevision: 8,
         panelStateRevision: 1,
-        action: "navigate-eligibility-member",
+        action: "navigate-eligibility-rules",
         memberId: null,
         ruleId: null,
         evidenceRevision: null,
@@ -497,7 +315,7 @@ describe("Dusk setup Components V2 renderer", () => {
   });
 
   it("keeps every generated view within Discord's V2 component and custom ID limits", () => {
-    const views = ["overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules", "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member", "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market", "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin"] as const;
+    const views = ["overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules", "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "account-policy-review", "market", "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin"] as const;
     for (const page of views) {
       const tree = components(buildDuskSetupPanelV2(input({ page })));
       const all = tree.flatMap(flatten);

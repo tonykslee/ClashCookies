@@ -1,4 +1,5 @@
 import { isDeadDuskSetupControl } from "../commands/Dusk";
+import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
 import {
   handleBaseContestComponent,
   isBaseContestCustomId,
@@ -704,6 +705,11 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadDuskSetupControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This setup panel expired. Run `/dusk setup` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDuskHubControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This admin panel expired. Run `/dusk admin` again." }).catch(() => undefined);
       return;
     }
 
