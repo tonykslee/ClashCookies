@@ -12,6 +12,24 @@ from unittest import mock
 from scripts import runtime_artifact_profile, runtime_lifecycle_evidence_reuse as reuse
 
 
+def workflow_aggregate_script() -> tuple[str, str]:
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+    start = workflow.index("      - name: Require every validation group to succeed")
+    run_start = workflow.index("        run: |", start) + len("        run: |\n")
+    lines = []
+    for line in workflow[run_start:].splitlines():
+        if line.startswith("  publish-production-candidate-handoff:"):
+            break
+        if line.startswith("          "):
+            lines.append(line[10:])
+        elif not line.strip():
+            lines.append("")
+        else:
+            break
+    return workflow, "\n".join(lines)
+
+
 class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
     def fixture(self):
         now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
@@ -148,6 +166,7 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
                 pr_base_ref="", pr_head_sha="", repository=repository,
             )
             self.assertTrue(promotion["runFull"])
+            self.assertEqual(promotion["classification"], "high-risk")
             self.assertEqual(promotion["profile"], "high-risk-or-unknown")
             self.assertEqual(promotion["integrationProfile"], "full")
             self.assertEqual(promotion["validationBaseSha"], main)
@@ -194,6 +213,103 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
             self.assertTrue(moved["runFull"])
             self.assertNotIn("evidenceSha", moved)
             self.assertNotIn("validationBaseSha", moved)
+
+    def test_promotion_classification_and_verified_reuse_pass_exact_aggregate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit(path, content, message):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                git("add", path)
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "--initial-branch=main")
+            git("config", "user.email", "ci-test@example.invalid")
+            git("config", "user.name", "CI test")
+            (root / reuse.WORKFLOW_PATH).parent.mkdir(parents=True)
+            commit("README.md", "base\n", "main base")
+            commit(reuse.WORKFLOW_PATH, "name: runtime test workflow\n", "workflow input")
+            main_base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", main_base)
+            git("checkout", "-qb", "dev")
+            git("checkout", "-qb", "feature/high-risk")
+            commit("prisma/schema.prisma", "// schema change\n", "high-risk schema change")
+            git("checkout", "-q", "dev")
+            git("merge", "-q", "--no-ff", "-m", "dev merge", "feature/high-risk")
+            dev_head = git("rev-parse", "HEAD")
+            dev_parents = git("rev-list", "--parents", "-n", "1", dev_head).split()[1:]
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "promotion test merge", "dev")
+            test_merge = git("rev-parse", "HEAD")
+            promotion = runtime_artifact_profile.classify(
+                root=root, base=main_base, head=test_merge, event="pull_request", ref_name="2829/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository=reuse.REPOSITORY, repository=reuse.REPOSITORY,
+            )
+            self.assertEqual(promotion["classification"], "high-risk")
+            self.assertEqual(promotion["profile"], "high-risk-or-unknown")
+            self.assertEqual(promotion["integrationProfile"], "full")
+            self.assertTrue(promotion["runFull"])
+
+            value = self.promotion_fixture()
+            workflow_blob = git("rev-parse", f"{dev_head}:{reuse.WORKFLOW_PATH}")
+            value.update(
+                main_base_sha=main_base, dev_head_sha=dev_head, test_merge_sha=test_merge,
+                tested_tree=promotion["treeSha"], workflow_blob=workflow_blob,
+                fingerprint=promotion["evidenceSha"],
+            )
+            value["pull_request"]["base"]["sha"] = main_base
+            value["pull_request"]["head"]["sha"] = dev_head
+            value["pull_request"]["head"]["ref"] = "dev"
+            marker = reuse.push_evidence_step_name(
+                tested_sha=dev_head, tree_sha=promotion["treeSha"], parents=dev_parents,
+                validation_base_sha=main_base, fingerprint=promotion["evidenceSha"],
+                integration_profile="full", workflow_blob=workflow_blob,
+            )
+            value["run"]["head_sha"] = dev_head
+            build_job = next(job for job in value["jobs"]
+                             if job["name"] == "Build SHA-bound runtime artifact")
+            build_job["steps"] = [{"name": marker, "conclusion": "success"}]
+            with mock.patch.object(reuse, "_git", side_effect=lambda *args: git(*args)), \
+                    mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=promotion["treeSha"]):
+                verified = reuse.admit_promotion_reuse(**value)
+            self.assertTrue(verified["reuse"], verified["reason"])
+
+            _workflow, aggregate = workflow_aggregate_script()
+            common = {
+                "BUILD_RESULT": "success", "ATTEST_RESULT": "success",
+                "VALIDATION_RUN_FULL": str(promotion["runFull"]).lower(),
+                "CLASSIFICATION": promotion["classification"], "PROFILE": promotion["profile"],
+                "INTEGRATION_PROFILE": promotion["integrationProfile"],
+                "ARTIFACT_INTEGRITY_RESULT": "success", "SSH_DELIVERY_RESULT": "success",
+                "COORDINATOR_RESULT": "success", "EVENT_NAME": "pull_request",
+                "REF_NAME": "2829/merge", "PR_BASE_REF": "main",
+            }
+            cases = (
+                ("false", "success", True),       # full fallback executed every group
+                ("true", "skipped", True),        # verified lifecycle matrix reused
+                ("false", "skipped", False),      # cannot omit lifecycle without evidence
+                ("true", "failure", False),       # reuse cannot hide a failed group
+                ("true", "skipped", False, {"SSH_DELIVERY_RESULT": "skipped"}),
+                ("true", "skipped", False, {"COORDINATOR_RESULT": "failure"}),
+                ("true", "skipped", False, {"ATTEST_RESULT": "failure"}),
+            )
+            for case in cases:
+                reuse_enabled, lifecycle_result, expected, *extra = case
+                environment = os.environ.copy()
+                environment.update({**common, "LIFECYCLE_REUSE": reuse_enabled,
+                                    "PUBLIC_LIFECYCLE_RESULT": lifecycle_result,
+                                    **(extra[0] if extra else {})})
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", aggregate], cwd=root,
+                                        env=environment, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
 
 
     def test_runtime_normalizes_only_verified_static_website_pr_profile(self):
