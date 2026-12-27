@@ -14,6 +14,7 @@ import {
   reconcileReleaseNoteDelivery,
   recordReleaseActivationSummary,
 } from "../src/services/ReleaseAnnouncementService";
+import { syncVerifiedAutomaticProductionDeployments } from "../src/services/ReleaseNoteAutomaticIntakeService";
 import { assertDisposableDatabaseUrl } from "./helpers/disposableDatabase";
 
 const url = process.env.RELEASE_NOTE_PG_TEST_URL;
@@ -33,6 +34,68 @@ suite("release announcements on disposable PostgreSQL", () => {
     await db.$queryRaw`SELECT 1`;
   });
   afterAll(async () => { await db.$disconnect(); });
+
+  it("imports one exact successful automatic deployment and creates a private weekly draft from its curated shipped notes", async () => {
+    const now = new Date();
+    const completedAt = new Date(now.getTime() - 60_000);
+    const runId = String(Date.now());
+    const sha = "e".repeat(40);
+    await db.releaseNoteVerifiedActivationCursor.upsert({
+      where: { source: "automatic-production-deployment" },
+      create: { source: "automatic-production-deployment", firstSeenAt: new Date(now.getTime() - 5 * 60_000) },
+      update: { firstSeenAt: new Date(now.getTime() - 5 * 60_000) },
+    });
+    const run = {
+      id: Number(runId), run_attempt: 1,
+      path: ".github/workflows/auto-deploy-prod.yml@refs/heads/main",
+      event: "push", head_branch: "main", head_sha: sha, status: "completed", conclusion: "success",
+      updated_at: completedAt.toISOString(),
+      html_url: `https://github.com/tonykslee/ClashCookies/actions/runs/${runId}`,
+    };
+    const fetchImpl = async (input: RequestInfo | URL) => {
+      if (String(input).includes("/actions/workflows/")) {
+        return { status: 200, data: { total_count: 1, workflow_runs: [run] } };
+      }
+      return { status: 200, data: [{
+        number: 50001,
+        html_url: "https://github.com/tonykslee/ClashCookies/pull/50001",
+        merged_at: completedAt.toISOString(), merge_commit_sha: sha, base: { ref: "main" },
+        body: "## Highlights\n- Leaders can review shipped changes in one private weekly draft.\n\n## Full changelog\n- abc123 implementation details",
+      }] };
+    };
+    const syncInput = {
+      now,
+      env: { DUSK_RELEASE_ANNOUNCEMENTS_ENABLED: "true", DUSK_PLATFORM_OWNER_ID: "release-note-test-owner" } as NodeJS.ProcessEnv,
+      fetchImpl: fetchImpl as unknown as (url: string) => Promise<{ status: number; data: unknown }>,
+    };
+    const concurrentSyncs = await Promise.all([
+      syncVerifiedAutomaticProductionDeployments(syncInput),
+      syncVerifiedAutomaticProductionDeployments(syncInput),
+    ]);
+    expect(concurrentSyncs.reduce((total, result) => total + result.imported, 0)).toBe(1);
+    expect(concurrentSyncs.every((result) => result.pendingCopy === 0)).toBe(true);
+    await expect(syncVerifiedAutomaticProductionDeployments(syncInput)).resolves.toMatchObject({ status: "current", imported: 0 });
+    expect(await db.releaseNoteVerifiedActivation.count({ where: { workflowRunId: runId, workflowRunAttempt: 1 } })).toBe(1);
+    const activation = await db.releaseNoteVerifiedActivation.findUniqueOrThrow({ where: { workflowRunId_workflowRunAttempt: { workflowRunId: runId, workflowRunAttempt: 1 } } });
+    expect(activation.productionSha).toBe(sha);
+    expect(activation.verifiedAt).toEqual(completedAt);
+    expect(activation.verificationEvidence).toContain(`/attempts/1`);
+    expect(activation.curatedHighlights).toBe("- Leaders can review shipped changes in one private weekly draft.");
+    expect(activation.ownerDiscordUserId).toBe("release-note-test-owner");
+    const scheduleKey = `America/Los_Angeles:auto-${runId}`;
+    const prepared = await Promise.all([
+      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now }),
+      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now }),
+    ]);
+    expect(prepared.map((result) => result.status).sort()).toEqual(["created", "existing"]);
+    const draftId = prepared[0]?.status === "created" || prepared[0]?.status === "existing" ? prepared[0].draft.id : null;
+    expect(prepared[1]?.status === "created" || prepared[1]?.status === "existing" ? prepared[1].draft.id : null).toBe(draftId);
+    if (!draftId) return;
+    const draft = await db.releaseNoteDraft.findUniqueOrThrow({ where: { id: draftId } });
+    expect(draft.body).toBe("- Leaders can review shipped changes in one private weekly draft.");
+    expect(await db.releaseNoteVerifiedActivation.count({ where: { id: activation.id, weeklyDraftId: draftId } })).toBe(1);
+    await publishReleaseDraft({ userId: "release-note-test-owner", draftId, expectedRevision: 1, channelId: "12345678901234567" });
+  });
 
   it("enforces immutable public records and serializes duplicate publish and delivery operations", async () => {
     const suffix = Date.now().toString() + "-" + Math.random().toString(16).slice(2);

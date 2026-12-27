@@ -4061,6 +4061,7 @@ model ReleaseNoteDraft {
   updatedAt          DateTime           @updatedAt
   publishedRecord    PublicReleaseNote?
   activationSummaries ReleaseNoteActivationSummary[]
+  verifiedActivations ReleaseNoteVerifiedActivation[]
 
   @@index([status, updatedAt])
 }
@@ -4079,6 +4080,33 @@ model ReleaseNoteActivationSummary {
   weeklyDraft        ReleaseNoteDraft? @relation(fields: [weeklyDraftId], references: [id], onDelete: Restrict)
 
   @@index([weeklyDraftId, verifiedAt])
+}
+
+/// Exact successful ordinary production activation evidence imported read-only from GitHub Actions.
+model ReleaseNoteVerifiedActivation {
+  id                    String            @id @default(cuid())
+  activationId          String            @unique
+  workflowRunId         String
+  workflowRunAttempt    Int
+  workflowPath          String
+  productionSha         String            @db.VarChar(40)
+  verifiedAt            DateTime
+  verificationEvidence  String            @db.Text
+  curatedHighlights     String?           @db.Text
+  ownerDiscordUserId    String
+  weeklyDraftId         String?
+  createdAt             DateTime          @default(now())
+  weeklyDraft           ReleaseNoteDraft? @relation(fields: [weeklyDraftId], references: [id], onDelete: Restrict)
+
+  @@unique([workflowRunId, workflowRunAttempt], map: "ReleaseNoteVerifiedActivation_run_attempt_key")
+  @@index([weeklyDraftId, verifiedAt])
+  @@index([ownerDiscordUserId, verifiedAt])
+}
+
+/// First observation fence prevents historical GitHub deployment runs from being backfilled.
+model ReleaseNoteVerifiedActivationCursor {
+  source      String   @id
+  firstSeenAt DateTime @default(now())
 }
 
 /// The immutable public website changelog record created by explicit owner publication.

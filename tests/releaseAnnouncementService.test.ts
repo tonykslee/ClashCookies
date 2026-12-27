@@ -5,12 +5,14 @@ const mocks = vi.hoisted(() => ({
   draftCreate: vi.fn(), draftUpdateMany: vi.fn(), draftFindUniqueOrThrow: vi.fn(),
   draftFindFirst: vi.fn(), draftFindUnique: vi.fn(), publicCreate: vi.fn(), publicFindUniqueOrThrow: vi.fn(),
   summaryCreate: vi.fn(), summaryFindMany: vi.fn(), summaryUpdateMany: vi.fn(),
+  verifiedFindUnique: vi.fn(), verifiedFindMany: vi.fn(), verifiedUpdateMany: vi.fn(),
   deliveryCreate: vi.fn(), deliveryUpdateMany: vi.fn(), deliveryUpdate: vi.fn(), deliveryFindUniqueOrThrow: vi.fn(), transaction: vi.fn(),
 }));
 
 vi.mock("../src/prisma", () => ({ prisma: {
   releaseNoteDraft: { create: mocks.draftCreate, updateMany: mocks.draftUpdateMany, findUniqueOrThrow: mocks.draftFindUniqueOrThrow, findFirst: mocks.draftFindFirst, findUnique: mocks.draftFindUnique },
   releaseNoteActivationSummary: { create: mocks.summaryCreate, findMany: mocks.summaryFindMany, updateMany: mocks.summaryUpdateMany },
+  releaseNoteVerifiedActivation: { findUnique: mocks.verifiedFindUnique, findMany: mocks.verifiedFindMany, updateMany: mocks.verifiedUpdateMany },
   publicReleaseNote: { create: mocks.publicCreate, findUniqueOrThrow: mocks.publicFindUniqueOrThrow },
   releaseNoteDiscordDelivery: { create: mocks.deliveryCreate, updateMany: mocks.deliveryUpdateMany, update: mocks.deliveryUpdate, findUniqueOrThrow: mocks.deliveryFindUniqueOrThrow },
   $transaction: mocks.transaction,
@@ -37,9 +39,13 @@ describe("release announcement workflow", () => {
     mocks.draftFindUnique.mockResolvedValue(null);
     mocks.summaryFindMany.mockResolvedValue([]);
     mocks.summaryUpdateMany.mockResolvedValue({ count: 0 });
+    mocks.verifiedFindUnique.mockResolvedValue(null);
+    mocks.verifiedFindMany.mockResolvedValue([]);
+    mocks.verifiedUpdateMany.mockResolvedValue({ count: 0 });
     mocks.transaction.mockImplementation(async (fn) => fn({
       releaseNoteDraft: { findFirst: mocks.draftFindFirst, findUnique: mocks.draftFindUnique, create: mocks.draftCreate, updateMany: mocks.draftUpdateMany },
       releaseNoteActivationSummary: { updateMany: mocks.summaryUpdateMany },
+      releaseNoteVerifiedActivation: { updateMany: mocks.verifiedUpdateMany },
       publicReleaseNote: { create: mocks.publicCreate },
       releaseNoteDiscordDelivery: { create: mocks.deliveryCreate },
     }));
@@ -161,6 +167,27 @@ describe("release announcement workflow", () => {
     expect(result.status).toBe("created");
     expect(mocks.draftCreate).toHaveBeenCalledTimes(1);
     expect(mocks.summaryUpdateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { weeklyDraftId: "weekly-1" } }));
+  });
+
+  it("creates a private weekly draft from exact verified deployments and curated public highlights", async () => {
+    mocks.draftFindFirst.mockResolvedValue(null);
+    mocks.verifiedFindMany.mockResolvedValue([{
+      id: "verified-1", activationId: "github-actions:123:1", productionSha: "c".repeat(40),
+      verifiedAt: new Date("2026-12-22T14:00:00Z"), verificationEvidence: "https://github.com/tonykslee/ClashCookies/actions/runs/123/attempts/1",
+      curatedHighlights: "- Leaders can review a complete weekly summary.", ownerDiscordUserId: "owner-1",
+    }]);
+    mocks.draftCreate.mockResolvedValue({ ...draft, id: "weekly-auto-1" });
+    mocks.verifiedUpdateMany.mockResolvedValue({ count: 1 });
+    const { prepareWeeklyReleaseDraft } = await import("../src/services/ReleaseAnnouncementService");
+    const result = await prepareWeeklyReleaseDraft({ userId: "owner-1", scheduleKey: "America/Los_Angeles:2026-12-28T18:00:00.000Z", now: new Date("2026-12-28T18:01:00Z") });
+    expect(result.status).toBe("created");
+    expect(mocks.draftCreate).toHaveBeenCalledWith({ data: expect.objectContaining({
+      activationId: expect.stringMatching(/^weekly:[a-f0-9]{24}$/),
+      productionSha: "c".repeat(40),
+      body: "- Leaders can review a complete weekly summary.",
+      verificationEvidence: expect.stringContaining("1 verified automatic deployments"),
+    }) });
+    expect(mocks.verifiedUpdateMany).toHaveBeenCalledWith({ where: { id: { in: ["verified-1"] }, weeklyDraftId: null }, data: { weeklyDraftId: "weekly-auto-1" } });
   });
 
   it("keeps a deferred weekly draft untouched until its defer time", async () => {

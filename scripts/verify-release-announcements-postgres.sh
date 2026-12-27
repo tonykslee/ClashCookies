@@ -38,4 +38,5 @@ cleanup() {
 trap cleanup EXIT
 docker exec "$container" psql -U postgres -d postgres -X -q -v ON_ERROR_STOP=1 -c "COMMENT ON DATABASE $database IS 'clashcookies:disposable-test-database'"
 docker exec -i "$container" psql -U postgres -d "$database" -X -q -v ON_ERROR_STOP=1 < prisma/migrations/20261222200000_release_announcement_pipeline/migration.sql
+docker exec -i "$container" psql -U postgres -d "$database" -X -q -v ON_ERROR_STOP=1 < prisma/migrations/20261227205000_release_note_verified_activation_intake/migration.sql
 DATABASE_URL="$url" RELEASE_NOTE_PG_TEST_URL="$url" npx vitest run tests/releaseAnnouncement.postgres.integration.test.ts

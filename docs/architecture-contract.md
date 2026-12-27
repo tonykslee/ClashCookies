@@ -154,6 +154,12 @@ Commands:
 
 Read from CurrentWar + ClanPointsSync + TodoPlayerSnapshot + feed-backed tables + other persisted owners. `TodoPlayerSnapshot` keeps current membership separate from WAR lineup identity so stale WAR context can be cleared independently.
 
+Production release announcements:
+
+`Automatic Production Deployment` successful GitHub Actions run on `main` -> `ReleaseNoteVerifiedActivation` -> curated-only weekly private draft -> configured owner Preview/Edit/Defer/Publish -> immutable `PublicReleaseNote` + one native Discord Announcement delivery.
+
+Only the exact public run ID/attempt, production SHA, completion timestamp and attempt evidence URL are imported for ordinary activations. This read-only intake does not gate deployment. Failed/manual runs are excluded, old history is not backfilled, and raw commit lists or unfiltered PR descriptions do not become public copy. A missing curated source leaves the activation without a draft; an AI coordinator write identity and owner-facing missing-copy alert are not currently implemented. The feature remains default-off, and publication remains an explicit owner action.
+
 ## 0) State ownership map (single source of truth)
 
 Each domain concept must have exactly one authoritative owner.
@@ -225,6 +231,8 @@ Each domain concept must have exactly one authoritative owner.
 | Scheduled-sync clan-goal and sync-retrospective delivery idempotency | SyncEvent |
 | Immutable bot-observed sync reaction transitions | SyncReactionHistory |
 | Posted notify/mail messages | ClanPostedMessage |
+| Exact successful automatic production activation evidence and weekly draft linkage | ReleaseNoteVerifiedActivation |
+| First-seen boundary for no-backfill production activation intake | ReleaseNoteVerifiedActivationCursor |
 | Active-war mail lifecycle | WarMailLifecycle |
 | Active-runtime war-plan finalization/retry | WarPlanViolationService |
 | Notify overrides | ClanNotifyConfig |

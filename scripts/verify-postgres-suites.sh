@@ -135,6 +135,7 @@ for suite in "${suites[@]}"; do
   elif [[ "$database" == "release_note_test" ]]; then
     create_database "$database"
     psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261222200000_release_announcement_pipeline/migration.sql
+    psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261227205000_release_note_verified_activation_intake/migration.sql
     sql "COMMENT ON DATABASE $database IS '$marker'"
   else
     create_suite_database "$database"
