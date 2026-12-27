@@ -7,7 +7,7 @@ if (!databaseUrl || !testDatabaseUrl || databaseUrl !== testDatabaseUrl) {
 }
 assertDisposableDatabaseUrl(testDatabaseUrl, "dusk_market_test");
 
-const { Dusk } = require("../../src/commands/Dusk");
+const { Duskit } = require("../../src/commands/Dusk");
 const { DuskAdmin } = require("../../src/commands/DuskAdmin");
 const { duskMarketEligibilityProvider } = require("../../src/services/DuskMarketEligibilityService");
 const { prisma } = require("../../src/prisma");
@@ -52,8 +52,9 @@ async function purchaseWithUncertainGrant() {
   duskMarketEligibilityProvider.evaluate = async () => ({ status: "eligible" });
   const id = "market-process-one";
   const ui = collector();
-  await Dusk.run({}, {
+  await Duskit.run({}, {
     id,
+    commandName: "duskit",
     guildId: GUILD,
     user: { id: MEMBER },
     reply: async () => undefined,

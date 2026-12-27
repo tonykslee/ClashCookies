@@ -14,7 +14,16 @@
 <a class="skip" href="#answer">Skip to recommendations</a>
 <main>
 <div class="sky-wrap">
-<header class="wrap top"><a class="brand" href="/" aria-label="Weight Lab"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="dusk-sun" x1="0" y1="5" x2="0" y2="72" gradientUnits="userSpaceOnUse"><stop stop-color="#ffcb74"/><stop offset="1" stop-color="#ee4f2b"/></linearGradient></defs><path fill="url(#dusk-sun)" d="M6.51 66A46 46 0 1 1 93.49 66H86V72H80V66H74V72H68V45H60.2V52H53.9V45H46.1V52H39.8V45H32V72H26V66H20V72H14V66Z"/><path fill="#ffb457" d="M42.500 94V77.500a7.500 7.500 0 0 1 15 0V94Z"/></svg><span class="wordmark">Weight Lab</span></a><nav aria-label="Main navigation"><a href="https://duskhq.xyz/">Dusk home</a></nav></header>
+<header class="wrap top"><a class="brand" href="/" aria-label="Weight Lab"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" aria-hidden="true"><defs><linearGradient id="dusk-sun" x1="0" y1="5" x2="0" y2="72" gradientUnits="userSpaceOnUse"><stop stop-color="#ffcb74"/><stop offset="1" stop-color="#ee4f2b"/></linearGradient></defs><path fill="url(#dusk-sun)" d="M6.51 66A46 46 0 1 1 93.49 66H86V72H80V66H74V72H68V45H60.2V52H53.9V45H46.1V52H39.8V45H32V72H26V66H20V72H14V66Z"/><path fill="#ffb457" d="M42.500 94V77.500a7.500 7.500 0 0 1 15 0V94Z"/></svg><span class="wordmark">Weight Lab</span></a><nav aria-label="Main navigation"><a href="https://duskhq.xyz/">Dusk home</a><a class="button" id="signin" href="/auth/discord/login" hidden>Sign in<span class="wide"> with Discord</span></a></nav></header>
+
+<div class="wrap account" id="account" hidden>
+  <div id="account-signed-in">
+    <div class="who"><p>Signed in as <strong id="account-name"></strong></p><p><a id="history-link" href="#history" hidden>History</a><a id="link-account" target="_blank" rel="noopener">Link another account</a><button type="button" id="signout">Sign out</button></p></div>
+    <div class="accounts" id="accounts" role="group" aria-label="Your linked accounts"></div>
+  </div>
+  <p class="snapshot" id="account-note" role="status" hidden></p>
+  <div class="weight-check" id="weight-check" role="status" hidden></div>
+</div>
 
 <section class="intake" aria-label="Your village and weight">
   <div class="wrap">
@@ -42,6 +51,7 @@
         <p id="goal-message">Total war weight you want to reach.</p>
       </div>
     </div>
+    <p class="save" id="save-row" hidden><span id="save-message" role="status"></span></p>
   </div>
 </section>
 
@@ -78,6 +88,11 @@
   <section aria-labelledby="village-title"><h2 id="village-title" class="display">Your village</h2><div id="inventory-list"></div></section>
 </div>
 
+<section class="history" id="history" aria-labelledby="history-title" hidden><div class="wrap">
+  <h2 id="history-title" class="display">War weight history</h2>
+  <div id="history-body"></div>
+</div></section>
+
 <section class="notes"><div class="wrap">
   <details><summary>How the estimates work</summary><p>Ranking uses the exact StrengthWeight difference between two levels. War weight in game seems to move by roughly 7% to 12% of that, so gains use the middle, 9.5%. The ranking does not depend on that rate, which has not been confirmed. Schedules use the same rate and the listed build times, and assume no boosts and enough resources. The search is limited, so a faster schedule may exist. Troops, heroes and other items are listed in your village but don't count toward defensive weight.</p></details>
   <details><summary>Data and artwork</summary><p>Weights come from a source snapshot taken on Nov. 23, 2026. Artwork shows the exact level of each defense, trap and wall. Items without artwork show their initials.</p></details>
@@ -85,5 +100,6 @@
 </div></section>
 </main>
 <script type="module" src="/app.mjs"></script>
+<script type="module" src="/account.mjs"></script>
 </body>
 </html>

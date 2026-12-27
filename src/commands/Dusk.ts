@@ -332,7 +332,7 @@ async function applySwapChoice(
   const delivered = await component.client.users
     .send(otherId, {
       content: proposed
-        ? `A clan swap is waiting for your answer in ${place}. Run \`/dusk\` there and open Transfers.`
+        ? `A clan swap is waiting for your answer in ${place}. Run \`/duskit\` there and open Transfers.`
         : `Your clan swap in ${place} was accepted. Both of you need to move before the second sync.`,
       allowedMentions: { parse: [] },
     })
@@ -744,21 +744,36 @@ async function replyToUnauthorizedButton(button: MessageComponentInteraction): P
 
 export const Dusk: Command = {
   name: "dusk",
-  description: "View your private Duskits wallet and transaction history",
+  description: "Configure this guild's Dusk economy",
   options: [{
     name: "setup",
     description: "Open this guild's private Dusk economy setup panel (Administrator only)",
-    type: ApplicationCommandOptionType.Boolean,
-    required: false,
+    type: ApplicationCommandOptionType.Subcommand,
+    options: [],
   }],
   suppressVisibilityOption: true,
+  enforcedAudience: { audience: "administrator" },
   run: async (
     _client: Client,
     interaction: ChatInputCommandInteraction,
     _cocService: CoCService,
   ) => {
-    if (interaction.options?.getBoolean?.("setup") === true) {
+    let subcommand: string | null = null;
+    try {
+      subcommand = interaction.options.getSubcommand(false);
+    } catch {
+      // Discord may deliver an interaction created from a stale Boolean registration.
+    }
+    if (subcommand === "setup") {
       await runDuskSetupPanel(interaction);
+      return;
+    }
+    if (interaction.commandName !== "duskit") {
+      await interaction.reply({
+        content: "The private wallet is now opened with `/duskit`. Use `/dusk setup` to configure this guild.",
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+      });
       return;
     }
     const discordUserId = interaction.user.id;
@@ -989,6 +1004,7 @@ export const Duskit: Command = {
   name: "duskit",
   description: "Open your private Duskits economy portal",
   options: [],
+  enforcedAudience: undefined,
 };
 
 /** Purpose: standalone private entry to the independently gated Transfer Hub. */

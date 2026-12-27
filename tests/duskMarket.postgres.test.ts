@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
 import { duskLedgerService, DuskInsufficientBalanceError } from "../src/services/DuskLedgerService";
-import { Dusk } from "../src/commands/Dusk";
+import { Duskit } from "../src/commands/Dusk";
 import { DuskAdmin } from "../src/commands/DuskAdmin";
 import { duskMarketEligibilityProvider } from "../src/services/DuskMarketEligibilityService";
 import {
@@ -831,10 +831,11 @@ describe.skipIf(!databaseUrl)("Dusk Market on real PostgreSQL", () => {
     async function openMarket(guildId = HOME) {
       const id = `market-${++interactions}`;
       const ui = collecting();
-      await Dusk.run(
+      await Duskit.run(
         {} as never,
         {
           id,
+          commandName: "duskit",
           guildId,
           user: { id: MEMBER },
           reply: vi.fn(),

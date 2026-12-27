@@ -101,6 +101,7 @@ suites=(
   "tests/ban.evidence.postgres.test.ts|BAN_EVIDENCE_PG_TEST_URL|ban_evidence_test"
   "tests/cwlSeason.postgres.test.ts|CWL_SEASON_PG_TEST_URL|cwl_season_test"
   "tests/cwlSeasonPublish.postgres.test.ts|CWL_SEASON_PUBLISH_PG_TEST_URL|cwl_season_test_publish"
+  "tests/weightLabHistory.postgres.test.ts|WEIGHT_LAB_HISTORY_PG_TEST_URL|weight_lab_history_test"
   "tests/weightLabReward.postgres.test.ts|WEIGHT_LAB_REWARD_PG_TEST_URL|weight_lab_reward_test"
 )
 files=()
@@ -114,6 +115,13 @@ for suite in "${suites[@]}"; do
       20261222000000_add_dusk_reservations_and_entitlements; do
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
     done
+    if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" ]]; then
+      # These command-path suites run the current /duskit entry, including guild enrollment.
+      for migration in 20261222100000_add_transfer_swaps 20261225120000_snapshot_transfer_reward_terms \
+        20261225130000_add_dusk_guild_enrollment; do
+        psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
+      done
+    fi
     if [[ "$database" == "guild_shop_test" ]]; then
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261227040000_add_guild_shop/migration.sql
     fi

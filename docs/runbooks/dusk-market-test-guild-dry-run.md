@@ -38,7 +38,7 @@ have not been run. Running it needs the owner's approval, and it does not enable
 
 | Step | Expected |
 | --- | --- |
-| `/dusk` → `Dusk Market` as the test member | Eligible, `Buy` shown |
+| `/duskit` → `Dusk Market` as the test member | Eligible, `Buy` shown |
 | Buy and confirm | Role granted, 100 Duskits spent once |
 | Buy again | Refused: already held |
 | `/dusk-admin consume-win` while the role is still on | Refused |

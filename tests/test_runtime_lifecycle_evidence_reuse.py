@@ -12,6 +12,24 @@ from unittest import mock
 from scripts import runtime_artifact_profile, runtime_lifecycle_evidence_reuse as reuse
 
 
+def workflow_aggregate_script() -> tuple[str, str]:
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/runtime-artifact.yml").read_text(encoding="utf-8")
+    start = workflow.index("      - name: Require every validation group to succeed")
+    run_start = workflow.index("        run: |", start) + len("        run: |\n")
+    lines = []
+    for line in workflow[run_start:].splitlines():
+        if line.startswith("  publish-production-candidate-handoff:"):
+            break
+        if line.startswith("          "):
+            lines.append(line[10:])
+        elif not line.strip():
+            lines.append("")
+        else:
+            break
+    return workflow, "\n".join(lines)
+
+
 class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
     def fixture(self):
         now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
@@ -148,6 +166,7 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
                 pr_base_ref="", pr_head_sha="", repository=repository,
             )
             self.assertTrue(promotion["runFull"])
+            self.assertEqual(promotion["classification"], "high-risk")
             self.assertEqual(promotion["profile"], "high-risk-or-unknown")
             self.assertEqual(promotion["integrationProfile"], "full")
             self.assertEqual(promotion["validationBaseSha"], main)
@@ -194,6 +213,103 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
             self.assertTrue(moved["runFull"])
             self.assertNotIn("evidenceSha", moved)
             self.assertNotIn("validationBaseSha", moved)
+
+    def test_promotion_classification_and_verified_reuse_pass_exact_aggregate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            def commit(path, content, message):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                git("add", path)
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "--initial-branch=main")
+            git("config", "user.email", "ci-test@example.invalid")
+            git("config", "user.name", "CI test")
+            (root / reuse.WORKFLOW_PATH).parent.mkdir(parents=True)
+            commit("README.md", "base\n", "main base")
+            commit(reuse.WORKFLOW_PATH, "name: runtime test workflow\n", "workflow input")
+            main_base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", main_base)
+            git("checkout", "-qb", "dev")
+            git("checkout", "-qb", "feature/high-risk")
+            commit("prisma/schema.prisma", "// schema change\n", "high-risk schema change")
+            git("checkout", "-q", "dev")
+            git("merge", "-q", "--no-ff", "-m", "dev merge", "feature/high-risk")
+            dev_head = git("rev-parse", "HEAD")
+            dev_parents = git("rev-list", "--parents", "-n", "1", dev_head).split()[1:]
+            git("checkout", "-q", "main")
+            git("merge", "-q", "--no-ff", "-m", "promotion test merge", "dev")
+            test_merge = git("rev-parse", "HEAD")
+            promotion = runtime_artifact_profile.classify(
+                root=root, base=main_base, head=test_merge, event="pull_request", ref_name="2829/merge",
+                pr_base_ref="main", pr_head_sha=dev_head, pr_head_ref="dev",
+                pr_head_repository=reuse.REPOSITORY, repository=reuse.REPOSITORY,
+            )
+            self.assertEqual(promotion["classification"], "high-risk")
+            self.assertEqual(promotion["profile"], "high-risk-or-unknown")
+            self.assertEqual(promotion["integrationProfile"], "full")
+            self.assertTrue(promotion["runFull"])
+
+            value = self.promotion_fixture()
+            workflow_blob = git("rev-parse", f"{dev_head}:{reuse.WORKFLOW_PATH}")
+            value.update(
+                main_base_sha=main_base, dev_head_sha=dev_head, test_merge_sha=test_merge,
+                tested_tree=promotion["treeSha"], workflow_blob=workflow_blob,
+                fingerprint=promotion["evidenceSha"],
+            )
+            value["pull_request"]["base"]["sha"] = main_base
+            value["pull_request"]["head"]["sha"] = dev_head
+            value["pull_request"]["head"]["ref"] = "dev"
+            marker = reuse.push_evidence_step_name(
+                tested_sha=dev_head, tree_sha=promotion["treeSha"], parents=dev_parents,
+                validation_base_sha=main_base, fingerprint=promotion["evidenceSha"],
+                integration_profile="full", workflow_blob=workflow_blob,
+            )
+            value["run"]["head_sha"] = dev_head
+            build_job = next(job for job in value["jobs"]
+                             if job["name"] == "Build SHA-bound runtime artifact")
+            build_job["steps"] = [{"name": marker, "conclusion": "success"}]
+            with mock.patch.object(reuse, "_git", side_effect=lambda *args: git(*args)), \
+                    mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=promotion["treeSha"]):
+                verified = reuse.admit_promotion_reuse(**value)
+            self.assertTrue(verified["reuse"], verified["reason"])
+
+            _workflow, aggregate = workflow_aggregate_script()
+            common = {
+                "BUILD_RESULT": "success", "ATTEST_RESULT": "success",
+                "VALIDATION_RUN_FULL": str(promotion["runFull"]).lower(),
+                "CLASSIFICATION": promotion["classification"], "PROFILE": promotion["profile"],
+                "INTEGRATION_PROFILE": promotion["integrationProfile"],
+                "ARTIFACT_INTEGRITY_RESULT": "success", "SSH_DELIVERY_RESULT": "success",
+                "COORDINATOR_RESULT": "success", "EVENT_NAME": "pull_request",
+                "REF_NAME": "2829/merge", "PR_BASE_REF": "main",
+            }
+            cases = (
+                ("false", "success", True),       # full fallback executed every group
+                ("true", "skipped", True),        # verified lifecycle matrix reused
+                ("false", "skipped", False),      # cannot omit lifecycle without evidence
+                ("true", "failure", False),       # reuse cannot hide a failed group
+                ("true", "skipped", False, {"SSH_DELIVERY_RESULT": "skipped"}),
+                ("true", "skipped", False, {"COORDINATOR_RESULT": "failure"}),
+                ("true", "skipped", False, {"ATTEST_RESULT": "failure"}),
+            )
+            for case in cases:
+                reuse_enabled, lifecycle_result, expected, *extra = case
+                environment = os.environ.copy()
+                environment.update({**common, "LIFECYCLE_REUSE": reuse_enabled,
+                                    "PUBLIC_LIFECYCLE_RESULT": lifecycle_result,
+                                    **(extra[0] if extra else {})})
+                result = subprocess.run(["bash", "-euo", "pipefail", "-c", aggregate], cwd=root,
+                                        env=environment, text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
 
 
     def test_runtime_normalizes_only_verified_static_website_pr_profile(self):
@@ -270,8 +386,12 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         jobs.append({"id": len(jobs) + 1, "run_id": run["id"], "run_attempt": 1,
                      "head_sha": "c" * 40, "name": "Publish validated production candidate handoff",
                      "status": "completed", "conclusion": "skipped", "steps": []})
+        # The pushed dev merge's first parent is its prior dev tip, while its
+        # validation base is the main SHA from which the promotion is made.
+        # They are different commit identities in real dev -> main promotion.
+        dev_parent = "8" * 40
         marker = reuse.push_evidence_step_name(
-            tested_sha=dev, tree_sha=tree, parents=[base, "c" * 40], validation_base_sha=base,
+            tested_sha=dev, tree_sha=tree, parents=[dev_parent, "c" * 40], validation_base_sha=base,
             fingerprint=fingerprint, integration_profile="full", workflow_blob=blob,
         )
         next(j for j in jobs if j["name"] == "Build SHA-bound runtime artifact")["steps"] = [
@@ -288,7 +408,7 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         value = self.promotion_fixture()
         git_values = {
             ("rev-parse", f"{'b'*40}^{{tree}}"): "e" * 40,
-            ("log", "-1", "--format=%P", "b" * 40): f"{'a'*40} {'c'*40}",
+            ("log", "-1", "--format=%P", "b" * 40): f"{'8'*40} {'c'*40}",
             ("rev-parse", f"{'b'*40}:{reuse.WORKFLOW_PATH}"): "f" * 40,
             ("log", "-1", "--format=%P", "d" * 40): f"{'a'*40} {'b'*40}",
             ("rev-parse", f"{'d'*40}^{{tree}}"): "e" * 40,
@@ -432,16 +552,30 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         jobs = value.pop("jobs")
         for job in jobs:
             job["head_sha"] = run["head_sha"]
+        synthetic_merge_sha = "d5c609617b056989ec24be595f36b6cac1d01961"
+        run["tested_sha"] = synthetic_merge_sha
+        build = next(job for job in jobs if job["name"] == "Build SHA-bound runtime artifact")
+        build["steps"] = [{
+            "name": reuse.evidence_step_name(
+                pr_number=pr["number"], merge_base_sha=value["merge_base_sha"],
+                validation_base_sha=value["validation_base_sha"], head_sha=value["head_sha"],
+                tested_sha=synthetic_merge_sha, tree_sha=value["tested_tree"],
+                fingerprint=value["fingerprint"], integration_profile=value["integration_profile"],
+                workflow_blob=value["workflow_blob"],
+            ),
+            "conclusion": "success",
+        }]
         value.pop("reconstructed_tree")
         git_values = {
             ("rev-parse", f"{value['resulting_sha']}^{{tree}}"): value["resulting_tree"],
             ("log", "-1", "--format=%P", value["resulting_sha"]): " ".join(value["resulting_parents"]),
             ("show", "-s", "--format=%B", value["resulting_sha"]): "Merge pull request #2816 from tonykslee/feature/runtime-lifecycle\n",
-            ("log", "-1", "--format=%P", run["tested_sha"]): " ".join(run["tested_parents"]),
-            ("rev-parse", f"{run['tested_sha']}^{{tree}}"): run["tested_tree"],
         }
+        commit_url = f"https://api.github.com/repos/{reuse.REPOSITORY}/git/commits/{synthetic_merge_sha}"
         responses = {
             "https://api.github.com/repos/tonykslee/ClashCookies/pulls/2816": pr,
+            commit_url: {"sha": synthetic_merge_sha, "tree": {"sha": value["tested_tree"]},
+                         "parents": [{"sha": value["merge_base_sha"]}, {"sha": value["head_sha"]}]},
         }
 
         def request(url, _token):
@@ -457,6 +591,28 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
                 mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
             decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
         self.assertTrue(decision["reuse"], decision["reason"])
+
+        # The exact synthetic merge object is intentionally absent locally. Its
+        # immutable provider commit metadata must bind the same two parents/tree.
+        self.assertNotIn(("rev-parse", f"{synthetic_merge_sha}^{{tree}}"), git_values)
+        responses[commit_url] = {"sha": synthetic_merge_sha, "tree": {"sha": "9" * 40},
+                                 "parents": [{"sha": value["merge_base_sha"]}, {"sha": value["head_sha"]}]}
+        with mock.patch.object(reuse, "_git", side_effect=lambda *args: git_values[args]), \
+                mock.patch.object(reuse, "_request", side_effect=request), \
+                mock.patch.object(reuse, "_jobs_for_run", return_value=jobs), \
+                mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
+            decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
+        self.assertFalse(decision["reuse"])
+        responses[commit_url] = {"sha": synthetic_merge_sha, "tree": {"sha": value["tested_tree"]},
+                                 "parents": [{"sha": value["merge_base_sha"]}, {"sha": "9" * 40}]}
+        with mock.patch.object(reuse, "_git", side_effect=lambda *args: git_values[args]), \
+                mock.patch.object(reuse, "_request", side_effect=request), \
+                mock.patch.object(reuse, "_jobs_for_run", return_value=jobs), \
+                mock.patch.object(reuse, "_reconstruct_pr_tree", return_value=value["resulting_tree"]):
+            decision = reuse.find_lifecycle_reuse(**value, token="fixture-token")
+        self.assertFalse(decision["reuse"])
+        responses[commit_url] = {"sha": synthetic_merge_sha, "tree": {"sha": value["tested_tree"]},
+                                 "parents": [{"sha": value["merge_base_sha"]}, {"sha": value["head_sha"]}]}
 
         # The PR API base.sha may move after merge; the marker is bound to the
         # immutable dev merge parent instead of that mutable branch snapshot.
@@ -543,6 +699,8 @@ class RuntimeLifecycleEvidenceReuseTests(unittest.TestCase):
         public_job = workflow[workflow.index("  public-lifecycle-integration:"):]
         self.assertIn("needs.attest-runtime-artifact.outputs.reuse_lifecycle == 'true'", public_job)
         self.assertIn("needs.build-runtime-artifact.outputs.reuse_lifecycle", workflow)
+        self.assertIn(r"\(.reuse)", workflow)
+        self.assertNotIn(r"\\(.reuse)", workflow)
         build_job = workflow[workflow.index("  build-runtime-artifact:"):workflow.index("  attest-runtime-artifact:")]
         self.assertIn('--pr-head-ref "$RUNTIME_ARTIFACT_PR_HEAD_REF"', build_job)
         self.assertIn('--pr-head-repository "$PR_HEAD_REPOSITORY"', build_job)

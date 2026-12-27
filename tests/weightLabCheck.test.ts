@@ -1,0 +1,35 @@
+import { describe, expect, it } from "vitest";
+import { WEIGHT_CHECK_MODEL, compareWithVillage, villageUpgradePoints } from "../src/services/weightLabCheck";
+import { WEIGHT_CHECK_POINTS } from "../src/services/weightLabCheckPoints";
+// @ts-expect-error The website module is plain JavaScript without declarations.
+import { items } from "../ops/weights/weight-data.mjs";
+
+const village = { buildings: [{ data: 1000001, lvl: 15 }, { data: 1000009, lvl: 20, cnt: 8 }], traps: [{ data: 12000000, lvl: 8, cnt: 5 }] };
+
+describe("Weight Lab weight check", () => {
+  it("copies exactly the website's defense, trap and wall upgrade points", () => {
+    const expected = Object.fromEntries(
+      (Object.values(items) as Array<{ id: number; category: string; staticWeight: Record<string, number> }>)
+        .filter((item) => ["defense", "trap", "wall"].includes(item.category))
+        .map((item) => [item.id, { ...item.staticWeight }]),
+    );
+    expect(WEIGHT_CHECK_POINTS).toEqual(expected);
+  });
+
+  it("counts standing defenses and traps, skips unfinished ones and refuses unknown levels", () => {
+    const points = 8 * WEIGHT_CHECK_POINTS[1000009]![20]! + 5 * WEIGHT_CHECK_POINTS[12000000]![8]!;
+    expect(villageUpgradePoints(village)).toBe(points);
+    expect(villageUpgradePoints({ ...village, buildings: [...village.buildings, { data: 1000009, lvl: 0 }] })).toBe(points);
+    expect(villageUpgradePoints({ buildings: [{ data: 1000009, lvl: 99 }] })).toBeNull();
+  });
+
+  it("passes a weight within the tolerance of the fitted line, only at tested Town Halls", () => {
+    const estimate = WEIGHT_CHECK_MODEL.starts[15]! + WEIGHT_CHECK_MODEL.slope * villageUpgradePoints(village)!;
+    expect(compareWithVillage(village, 15, Math.round(estimate))).toBeNull();
+    expect(compareWithVillage(village, 15, Math.floor(estimate + 2000))).toBeNull();
+    expect(compareWithVillage(village, 15, Math.ceil(estimate - 2000))).toBeNull();
+    expect(compareWithVillage(village, 15, Math.ceil(estimate + 2001))).toBe("too_far");
+    expect(compareWithVillage(village, 15, Math.floor(estimate - 2001))).toBe("too_far");
+    for (const townHall of [13, 14, 16, 19]) expect(compareWithVillage(village, townHall, Math.round(estimate))).toBe("unsupported_town_hall");
+  });
+});
