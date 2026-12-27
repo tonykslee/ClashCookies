@@ -203,6 +203,7 @@ import {
   handleRosterPostCustomizeMenuInteraction,
   handleRosterPostClearButtonInteraction,
   handleRosterManageWeightOpenButtonInteraction,
+  handleRosterEditHubInteraction,
   handleRosterManageWeightModalSubmit,
   isRosterPostClearButtonCustomId,
   isRosterPostCustomizeColumnsMenuCustomId,
@@ -259,6 +260,7 @@ import {
   isRaidsReviewButtonCustomId,
 } from "../commands/RaidsReview";
 import { handleCwlSeasonInteraction, isCwlSeasonCustomId } from "../commands/RosterSeason";
+import { isRosterEditHubCustomId, isRosterEditHubPayload } from "../commands/RosterEditHubView";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
   handleTicketClaimButton,
@@ -608,7 +610,8 @@ function maybeAttachPostButton(
   userId: string,
   isPublic: boolean
 ): unknown {
-  if (isPublic) return payload;
+  // The roster settings panel is private by design and must not offer to repost itself.
+  if (isPublic || isRosterEditHubPayload(payload)) return payload;
 
   const normalized =
     typeof payload === "string"
@@ -1165,6 +1168,11 @@ const handleButtonInteraction = async (
 
   if (isCwlSeasonCustomId(interaction.customId)) {
     await handleCwlSeasonInteraction(interaction, cocService);
+    return;
+  }
+
+  if (isRosterEditHubCustomId(interaction.customId)) {
+    await handleRosterEditHubInteraction(interaction, cocService);
     return;
   }
 
@@ -2234,6 +2242,11 @@ const handleModalSubmit = async (
 ): Promise<void> => {
   if (isCwlSeasonCustomId(interaction.customId)) {
     await handleCwlSeasonInteraction(interaction, _cocService);
+    return;
+  }
+
+  if (isRosterEditHubCustomId(interaction.customId)) {
+    await handleRosterEditHubInteraction(interaction, _cocService);
     return;
   }
 

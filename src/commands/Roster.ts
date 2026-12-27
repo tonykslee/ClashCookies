@@ -1,4 +1,5 @@
 import { isHomeRosterGuild } from "../services/RosterHomeGuild";
+import { handleRosterEditHub, openRosterEditHub } from "./RosterEditHub";
 import { guildClanService } from "../services/GuildClanService";
 import {
   ApplicationCommandOptionType,
@@ -4417,6 +4418,74 @@ async function handleRosterManageSubcommand(
   await interaction.editReply("Unsupported roster manage action.");
 }
 
+/** Purpose: whether this server may use the entered category and clan. */
+async function rosterClanAvailabilityError(
+  guildId: string,
+  categorySeed: string | null,
+  clanSeed: string | null,
+): Promise<string | null> {
+  if (!isHomeRosterGuild(guildId)) {
+    if (categorySeed && categorySeed !== "CWL") return "Only CWL rosters are available in this server.";
+    const tag = clanSeed ? normalizeClanTag(clanSeed) : null;
+    if (clanSeed && !(await guildClanService.list(guildId)).some((clan) => clan.clanTag === tag)) {
+      return "Add that clan with `/clan add` first.";
+    }
+    return null;
+  }
+  if (!clanSeed) return null;
+  const normalizedClan = normalizeClanTag(clanSeed);
+  if (!normalizedClan) return "Use a valid tracked CWL clan tag.";
+  const season = resolveCurrentCwlSeasonKey();
+  const trackedClan = await prisma.cwlTrackedClan.findFirst({
+    where: { season, tag: normalizedClan },
+    select: { tag: true },
+  });
+  return trackedClan ? null : `No tracked CWL clan found for ${normalizedClan} in ${season}.`;
+}
+
+/** Purpose: whether the home server has data for the category the roster would end up with. */
+async function rosterCategoryDataError(
+  guildId: string,
+  roster: RosterRecord,
+  categorySeed: string | null,
+  clanSeed: string | null,
+): Promise<string | null> {
+  if (!isHomeRosterGuild(guildId) || (!categorySeed && !clanSeed)) return null;
+  const rosterType = categorySeed ?? roster.rosterType;
+  const clanTag = normalizeClanTag(clanSeed ?? roster.clanTag ?? "");
+  if (rosterType === "CWL") {
+    const season = resolveCurrentCwlSeasonKey();
+    const trackedClan = await prisma.cwlTrackedClan.findFirst({
+      where: { season, tag: clanTag },
+      select: { tag: true },
+    });
+    return trackedClan ? null : `No tracked CWL clan found for ${clanTag || "that tag"} in ${season}.`;
+  }
+  if (rosterType === "FWA") {
+    const fwaClan = clanTag
+      ? await prisma.fwaClanMemberCurrent.findFirst({ where: { clanTag }, select: { clanTag: true } })
+      : null;
+    return fwaClan ? null : `No current FWA clan data was found for ${clanTag || "that tag"}.`;
+  }
+  return null;
+}
+
+const ROSTER_EDIT_HUB_TIP = "-# Tip: `/roster edit` with only the roster opens the settings panel.";
+
+/** Purpose: buttons and modals of the `/roster edit` settings panel. */
+export async function handleRosterEditHubInteraction(
+  interaction: ButtonInteraction | ModalSubmitInteraction,
+  cocService: CoCService,
+): Promise<void> {
+  await handleRosterEditHub(interaction, {
+    refreshPost: (source, rosterId) => refreshExistingRosterPost(source, rosterId, cocService),
+    listClanChoices: listRosterClanChoices,
+    clanCategoryError: async (guildId, roster, category, clanTag) =>
+      (await rosterClanAvailabilityError(guildId, category, clanTag)) ??
+      (await rosterCategoryDataError(guildId, roster, category, clanTag)),
+  });
+}
+
 async function handleRosterEditSubcommand(
   interaction: ChatInputCommandInteraction,
   cocService: CoCService,
@@ -4521,49 +4590,19 @@ async function handleRosterEditSubcommand(
     sortBy === undefined &&
     importMembers === undefined
   ) {
-    await interaction.editReply("Provide at least one roster field to edit.");
+    await openRosterEditHub(interaction, roster.id);
     return;
   }
 
   const homeGuild = isHomeRosterGuild(interaction.guildId);
-  if (!homeGuild) {
-    const refusal = categorySeed && categorySeed !== "CWL"
-      ? "Only CWL rosters are available in this server."
-      : importMembers
-        ? "Importing members isn't available in this server yet."
-        : null;
-    if (refusal) {
-      await interaction.editReply(refusal);
-      return;
-    }
-    const tag = clanSeed ? normalizeClanTag(clanSeed) : null;
-    if (clanSeed && !(await guildClanService.list(interaction.guildId!)).some((clan) => clan.clanTag === tag)) {
-      await interaction.editReply("Add that clan with `/clan add` first.");
-      return;
-    }
+  if (!homeGuild && importMembers && !(categorySeed && categorySeed !== "CWL")) {
+    await interaction.editReply("Importing members isn't available in this server yet.");
+    return;
   }
-
-  if (clanSeed && homeGuild) {
-    const normalizedClan = normalizeClanTag(clanSeed);
-    if (!normalizedClan) {
-      await interaction.editReply("Use a valid tracked CWL clan tag.");
-      return;
-    }
-
-    const season = resolveCurrentCwlSeasonKey();
-    const trackedClan = await prisma.cwlTrackedClan.findFirst({
-      where: {
-        season,
-        tag: normalizedClan,
-      },
-      select: {
-        tag: true,
-      },
-    });
-    if (!trackedClan) {
-      await interaction.editReply(`No tracked CWL clan found for ${normalizedClan} in ${season}.`);
-      return;
-    }
+  const clanRefusal = await rosterClanAvailabilityError(interaction.guildId!, categorySeed, clanSeed);
+  if (clanRefusal) {
+    await interaction.editReply(clanRefusal);
+    return;
   }
 
   const timezone = timezoneSeed ? normalizeSyncTimeZone(timezoneSeed) : null;
@@ -4613,44 +4652,10 @@ async function handleRosterEditSubcommand(
     return;
   }
 
-  let resolvedRosterType = categorySeed ?? roster.rosterType;
-  if (homeGuild && (categorySeed || clanSeed)) {
-    if (resolvedRosterType === "CWL") {
-      const season = resolveCurrentCwlSeasonKey();
-      const trackedClan = await prisma.cwlTrackedClan.findFirst({
-        where: {
-          season,
-          tag: normalizeClanTag(clanSeed ?? roster.clanTag ?? ""),
-        },
-        select: {
-          tag: true,
-        },
-      });
-      if (!trackedClan) {
-        await interaction.editReply(
-          `No tracked CWL clan found for ${normalizeClanTag(clanSeed ?? roster.clanTag ?? "") ?? "that tag"} in ${season}.`,
-        );
-        return;
-      }
-    } else if (resolvedRosterType === "FWA") {
-      const clanTag = normalizeClanTag(clanSeed ?? roster.clanTag ?? "");
-      const fwaClan = clanTag
-        ? await prisma.fwaClanMemberCurrent.findFirst({
-            where: {
-              clanTag,
-            },
-            select: {
-              clanTag: true,
-            },
-          })
-        : null;
-      if (!fwaClan) {
-        await interaction.editReply(
-          `No current FWA clan data was found for ${normalizeClanTag(clanSeed ?? roster.clanTag ?? "") ?? "that tag"}.`,
-        );
-        return;
-      }
-    }
+  const categoryRefusal = await rosterCategoryDataError(interaction.guildId!, roster, categorySeed, clanSeed);
+  if (categoryRefusal) {
+    await interaction.editReply(categoryRefusal);
+    return;
   }
 
   const updated = await rosterService.updateRoster({
@@ -4689,7 +4694,7 @@ async function handleRosterEditSubcommand(
 
   await syncRosterRolesForRoster(interaction.client, roster.id).catch(() => undefined);
   await refreshExistingRosterPost(interaction, roster.id, cocService).catch(() => undefined);
-  await interaction.editReply(`Updated roster ${updated.title}.`);
+  await interaction.editReply(`Updated roster ${updated.title}.\n${ROSTER_EDIT_HUB_TIP}`);
 }
 
 async function handleRosterClearWeightBoundSubcommand(
@@ -4740,7 +4745,7 @@ async function handleRosterClearWeightBoundSubcommand(
 
   await syncRosterRolesForRoster(interaction.client, roster.id).catch(() => undefined);
   await refreshExistingRosterPost(interaction, roster.id, cocService).catch(() => undefined);
-  await interaction.editReply(`Cleared ${bound} weight limit for ${updated.title}.`);
+  await interaction.editReply(`Cleared ${bound} weight limit for ${updated.title}.\n${ROSTER_EDIT_HUB_TIP}`);
 }
 
 async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -4925,20 +4930,26 @@ async function autocompleteRosterTrackedClan(interaction: AutocompleteInteractio
   const query = String(focused.value ?? "")
     .trim()
     .toLowerCase();
-  const season = resolveCurrentCwlSeasonKey();
-  if (!isHomeRosterGuild(interaction.guildId)) {
-    const clans = await guildClanService.list(interaction.guildId ?? "");
-    await interaction.respond(
-      clans
-        .map((clan) => ({
-          name: buildRosterTrackedClanChoiceLabel({ tag: clan.clanTag, name: clan.name }).slice(0, 100),
-          value: clan.clanTag,
-        }))
-        .filter((choice) => `${choice.name} ${choice.value}`.toLowerCase().includes(query))
-        .slice(0, 25),
-    );
-    return;
+  const choices = (await listRosterClanChoices(interaction.guildId))
+    .filter(
+      (choice) =>
+        choice.name.toLowerCase().includes(query) || choice.value.toLowerCase().includes(query),
+    )
+    .slice(0, 25);
+
+  await interaction.respond(choices);
+}
+
+/** Purpose: every clan a roster in this server can be linked to. */
+async function listRosterClanChoices(guildId: string): Promise<Array<{ name: string; value: string }>> {
+  if (!isHomeRosterGuild(guildId)) {
+    const clans = await guildClanService.list(guildId);
+    return clans.map((clan) => ({
+      name: buildRosterTrackedClanChoiceLabel({ tag: clan.clanTag, name: clan.name }).slice(0, 100),
+      value: clan.clanTag,
+    }));
   }
+  const season = resolveCurrentCwlSeasonKey();
   const [trackedRows, raidRows, cwlRows] = await Promise.all([
     prisma.trackedClan.findMany({
       orderBy: [{ createdAt: "asc" }, { tag: "asc" }],
@@ -4966,19 +4977,9 @@ async function autocompleteRosterTrackedClan(interaction: AutocompleteInteractio
     upsertRosterTrackedClanAutocompleteChoice(choiceByTag, clan.tag, clan.name);
   }
 
-  const choices = [...choiceByTag.values()]
-    .map((clan) => {
-      const name = buildRosterTrackedClanChoiceLabel(clan).slice(0, 100);
-      return { name, value: clan.tag };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name) || a.value.localeCompare(b.value))
-    .filter(
-      (choice) =>
-        choice.name.toLowerCase().includes(query) || choice.value.toLowerCase().includes(query),
-    )
-    .slice(0, 25);
-
-  await interaction.respond(choices);
+  return [...choiceByTag.values()]
+    .map((clan) => ({ name: buildRosterTrackedClanChoiceLabel(clan).slice(0, 100), value: clan.tag }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.value.localeCompare(b.value));
 }
 
 async function autocompleteRosterGroup(interaction: AutocompleteInteraction): Promise<void> {
