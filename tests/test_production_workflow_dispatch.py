@@ -104,6 +104,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             dispatch.APPROVED_WRAPPER_SHA_ENV: hashlib.sha256(wrapper_path.read_bytes()).hexdigest(),
             dispatch.APPROVED_ADAPTER_SHA_ENV: hashlib.sha256(adapter_path.read_bytes()).hexdigest(),
             dispatch.APPROVED_DISPATCH_SHA_ENV: hashlib.sha256(dispatch_path.read_bytes()).hexdigest(),
+            dispatch.APPROVED_PROVENANCE_SHA_ENV: hashlib.sha256((dispatch_path.parent / "runtime_artifact_provenance.py").read_bytes()).hexdigest(),
             wrapper.RECEIVER_TRUSTED_ROOT_ENV: str(root / "runtime" / "trusted-root.jsonl"),
             wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV: str(root / "runtime" / "activation-journal"),
             wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV: str(root / "runtime" / "authorization-policy.json"),
@@ -129,6 +130,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             adapter_path.write_text("adapter\n", encoding="utf-8")
             dispatch_path = root / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py"
             dispatch_path.write_text("dispatch\n", encoding="utf-8")
+            (dispatch_path.parent / "runtime_artifact_provenance.py").write_text("provenance\n", encoding="utf-8")
             self._request(root, include_authorization=False)
             environment = self._environment(root, wrapper_path, adapter_path, dispatch_path)
             with patch.dict(os.environ, environment, clear=True), patch.object(Path, "home", return_value=root), patch("os.execve") as execve:
@@ -152,11 +154,40 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             adapter_path.write_text("adapter\n", encoding="utf-8")
             dispatch_path = root / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py"
             dispatch_path.write_text("dispatch\n", encoding="utf-8")
+            (dispatch_path.parent / "runtime_artifact_provenance.py").write_text("provenance\n", encoding="utf-8")
             self._request(root)
             environment = self._environment(root, wrapper_path, adapter_path, dispatch_path)
             with patch.dict(os.environ, environment, clear=True), patch.object(Path, "home", return_value=root), patch("os.execve") as execve:
                 self.assertEqual(dispatch.main(), 0)
                 execve.assert_called_once_with(str(wrapper_path), [str(wrapper_path)], os.environ.copy())
+
+    def test_provenance_module_parity_is_required_and_exact(self) -> None:
+        """Accept the reviewed validator and reject stale or absent pins."""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o700)
+            base = root / "receiver"
+            base.mkdir(mode=0o700)
+            wrapper_path = base / "deploy-prod.sh"
+            adapter_path = base / "adapter.py"
+            provenance_path = base / "runtime_artifact_provenance.py"
+            dispatch_path = base / "dispatch.py"
+            for path, value in ((wrapper_path, b"wrapper"), (adapter_path, b"adapter"), (provenance_path, b"provenance"), (dispatch_path, b"dispatch")):
+                path.write_bytes(value)
+            env = {
+                dispatch.APPROVED_WRAPPER_SHA_ENV: hashlib.sha256(b"wrapper").hexdigest(),
+                dispatch.APPROVED_ADAPTER_SHA_ENV: hashlib.sha256(b"adapter").hexdigest(),
+                dispatch.APPROVED_PROVENANCE_SHA_ENV: hashlib.sha256(b"provenance").hexdigest(),
+                dispatch.APPROVED_DISPATCH_SHA_ENV: hashlib.sha256(b"dispatch").hexdigest(),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                dispatch.verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path, provenance_path=provenance_path, dispatch_path=dispatch_path)
+                provenance_path.write_bytes(b"stale provenance")
+                with self.assertRaisesRegex(dispatch.DispatchError, "runtime provenance module does not match exact reviewed material"):
+                    dispatch.verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path, provenance_path=provenance_path, dispatch_path=dispatch_path)
+                del os.environ[dispatch.APPROVED_PROVENANCE_SHA_ENV]
+                with self.assertRaisesRegex(dispatch.DispatchError, "APPROVED_PROVENANCE_SHA256 is missing"):
+                    dispatch.verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path, provenance_path=provenance_path, dispatch_path=dispatch_path)
 
     def test_mocked_ssh_forwards_only_declared_environment_including_main_ref(self) -> None:
         ssh_step = self._deploy_workflow_remote_step()
@@ -177,10 +208,11 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             adapter_path.write_text("adapter\n", encoding="utf-8")
             dispatch_path = root / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py"
             dispatch_path.write_text("dispatch\n", encoding="utf-8")
+            (dispatch_path.parent / "runtime_artifact_provenance.py").write_text("provenance\n", encoding="utf-8")
             self._request(root)
             runner_environment = {"IMMUTABLE_REQUEST_ID": "release-0", "IMMUTABLE_APPROVED_MAIN_SHA": "1" * 40, "IMMUTABLE_WORKFLOW_REVISION": "1" * 40, "IMMUTABLE_GITHUB_REF": "refs/heads/main", "UNDECLARED_SECRET": "must-not-forward"}
             configured = self._environment(root, wrapper_path, adapter_path, dispatch_path)
-            remote_environment = {key: configured[key] for key in (wrapper.RECEIVER_TRUSTED_ROOT_ENV, wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV, wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV, dispatch.APPROVED_WRAPPER_SHA_ENV, dispatch.APPROVED_ADAPTER_SHA_ENV, dispatch.APPROVED_DISPATCH_SHA_ENV, "HOME")}
+            remote_environment = {key: configured[key] for key in (wrapper.RECEIVER_TRUSTED_ROOT_ENV, wrapper.RECEIVER_ACTIVATION_JOURNAL_ENV, wrapper.preparation.RECEIVER_AUTHORIZATION_POLICY_ENV, dispatch.APPROVED_WRAPPER_SHA_ENV, dispatch.APPROVED_ADAPTER_SHA_ENV, dispatch.APPROVED_DISPATCH_SHA_ENV, dispatch.APPROVED_PROVENANCE_SHA_ENV, "HOME")}
             remote_environment.update({dispatch.DISPATCH_REF_ENV: runner_environment["IMMUTABLE_GITHUB_REF"], dispatch.REQUEST_ID_ENV: runner_environment["IMMUTABLE_REQUEST_ID"], dispatch.APPROVED_MAIN_SHA_ENV: runner_environment["IMMUTABLE_APPROVED_MAIN_SHA"], dispatch.WORKFLOW_REVISION_ENV: runner_environment["IMMUTABLE_WORKFLOW_REVISION"], wrapper.REQUEST_ROOT_ENV: str(root / "requests")})
             self.assertNotIn("UNDECLARED_SECRET", remote_environment)
             with patch.dict(os.environ, remote_environment, clear=True), patch.object(Path, "home", return_value=root), patch("os.execve") as execve:
@@ -193,6 +225,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
             "CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256": ROOT / "ops" / "deploy" / "deploy-prod.sh",
             "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256": ROOT / "scripts" / "production_wrapper_immutable_runtime.py",
             "CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256": ROOT / "scripts" / "production_workflow_dispatch.py",
+            "CC_IMMUTABLE_RUNTIME_APPROVED_PROVENANCE_SHA256": ROOT / "scripts" / "runtime_artifact_provenance.py",
         }
         for variable, path in expected.items():
             prefix = f"export {variable}="
@@ -207,6 +240,7 @@ class ProductionWorkflowDispatchTests(unittest.TestCase):
         self.assertIn('check_parity "$HOME/deploy-prod.sh"', workflow)
         self.assertIn('check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py"', workflow)
         self.assertIn('check_parity "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"', workflow)
+        self.assertIn('check_parity "$HOME/.local/lib/clashcookies/runtime_artifact_provenance.py"', workflow)
         self.assertIn('python3 "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py"', workflow)
 
 
