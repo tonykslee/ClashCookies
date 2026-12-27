@@ -29,6 +29,7 @@ vi.mock("../src/services/fwa/FwaBasesRosterEvidence", async () => {
 import {
   TRACKED_MESSAGE_FEATURE_TYPE,
   TRACKED_MESSAGE_STATUS,
+  TrackedMessageService,
   trackedMessageService,
 } from "../src/services/TrackedMessageService";
 import {
@@ -347,6 +348,67 @@ describe("fwa checklist badge reaction reconciliation", () => {
       "findLatestFwaMatchChecklistBasesCompletionForClan",
     ).mockResolvedValue(null);
     vi.spyOn(repWorkActivityService, "recordBasesChecklistChecked").mockResolvedValue(true);
+  });
+
+  it("keeps a completed Bases checklist eligible for bounded evidence reconciliation", async () => {
+    const nowMs = Date.parse("2026-06-13T18:30:00.000Z");
+    const tracked: any = {
+      ...makeBasesTrackedChecklistRow(),
+      status: TRACKED_MESSAGE_STATUS.ACTIVE,
+      expiresAt: new Date("2026-06-14T17:00:00.000Z"),
+      metadata: {
+        ...makeBasesTrackedChecklistRow().metadata,
+        createdAtIso: "2026-06-13T17:00:00.000Z",
+        autoRefreshLastAttemptAtIso: "2026-06-13T18:00:00.000Z",
+        autoRefreshCompletedAtIso: "2026-06-13T18:00:00.000Z",
+        rows: [
+          makeBasesRow({
+            clanTag: "#PYPY",
+            compactCopyLine: "Alpha | ✅ Bases checked and all good",
+            badgeEmojiInline: "<:alpha:111>",
+            badgeEmojiId: "111",
+            badgeEmojiName: "alpha",
+            basesStatus: "all_good",
+          }),
+        ],
+      },
+    };
+    prismaMock.trackedMessage.findUnique.mockResolvedValue(tracked);
+    prismaMock.trackedMessage.updateMany.mockImplementation(async (args: any) => {
+      if (JSON.stringify(args.where.metadata.equals) !== JSON.stringify(tracked.metadata)) return { count: 0 };
+      tracked.metadata = args.data.metadata;
+      return { count: 1 };
+    });
+
+    const claim = await trackedMessageService.claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-message-1",
+      nowMs,
+      safetyCutoffAtMs: Date.parse("2026-06-15T17:00:00.000Z"),
+      intervalMs: 15 * 60 * 1000,
+      syncEpochMs: Date.parse("2026-06-13T17:00:00.000Z"),
+    });
+
+    expect(claim).toMatchObject({ claimed: true, reason: "claimed" });
+    expect(claim.claimToken).toContain("fwa-checklist-auto-refresh:bases-message-1");
+    expect(tracked.metadata.autoRefreshCompletedAtIso).toBeNull();
+
+    const sameCadenceSlot = await new TrackedMessageService().claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-message-1",
+      nowMs,
+      safetyCutoffAtMs: Date.parse("2026-06-15T17:00:00.000Z"),
+      intervalMs: 15 * 60 * 1000,
+      syncEpochMs: Date.parse("2026-06-13T17:00:00.000Z"),
+    });
+    expect(sameCadenceSlot).toMatchObject({ claimed: false, reason: "not_due" });
+
+    const retryAfterRestart = await new TrackedMessageService().claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-message-1",
+      nowMs: nowMs + 15 * 60 * 1000,
+      safetyCutoffAtMs: Date.parse("2026-06-15T17:00:00.000Z"),
+      intervalMs: 15 * 60 * 1000,
+      syncEpochMs: Date.parse("2026-06-13T17:00:00.000Z"),
+    });
+    expect(retryAfterRestart).toMatchObject({ claimed: true, reason: "claimed" });
   });
 
   it("repairs newly eligible rows on a listener refresh from final rows", async () => {

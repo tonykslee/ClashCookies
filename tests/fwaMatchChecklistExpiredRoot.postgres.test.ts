@@ -11,7 +11,7 @@ import {
 } from "./helpers/disposableDatabase";
 import { FwaMatchChecklistAutoPostSchedulerService } from "../src/services/fwa/matchChecklistAutoPostSchedulerService";
 import { fwaMatchChecklistAutoPostService } from "../src/services/fwa/matchChecklistAutoPostService";
-import { trackedMessageService } from "../src/services/TrackedMessageService";
+import { TrackedMessageService, trackedMessageService } from "../src/services/TrackedMessageService";
 import { warStartupReconciliationGate } from "../src/services/WarStartupReconciliationGate";
 
 const databaseUrl = process.env.FWA_CHECKLIST_CATCHUP_PG_TEST_URL;
@@ -395,5 +395,90 @@ describe.skipIf(!databaseUrl)("expired FWA checklist sync-root catch-up against 
     expect(await db.trackedMessage.count({ where: { guildId, referenceId: currentRootId, featureType: "FWA_MATCH_CHECKLIST" } })).toBe(2);
     expect(await db.trackedMessageClaim.count({ where: { trackedMessageId: (await db.trackedMessage.findUnique({ where: { messageId: unnumberedRootId }, select: { id: true } }))!.id } })).toBe(2);
     expect(await db.syncCycle.count({ where: { guildId: unnumberedGuildId } })).toBe(0);
+  }, 30_000);
+
+  it("reclaims a completed Bases checklist across persisted cadence slots and stops at its safety cutoff", async () => {
+    assertDisposableDatabaseUrl(databaseUrl!, databaseName);
+    db ??= new PrismaClient({ datasources: { db: { url: databaseUrl } } });
+    await verifyDatabaseMarker(db);
+    await resetDisposableDatabase(db, databaseUrl!, ["TrackedMessage"], databaseName);
+    Object.assign(prisma as any, { trackedMessage: db.trackedMessage });
+
+    const nowMs = Date.parse("2026-12-27T01:00:00.000Z");
+    const intervalMs = 15 * 60 * 1000;
+    const safetyCutoffAtMs = nowMs + intervalMs * 2;
+    await db.trackedMessage.create({
+      data: {
+        guildId: "bases-refresh-retry-guild",
+        channelId: "bases-refresh-retry-channel",
+        messageId: "bases-refresh-retry-message",
+        featureType: "FWA_MATCH_CHECKLIST",
+        status: "ACTIVE",
+        referenceId: "bases-refresh-retry-sync",
+        expiresAt: new Date(nowMs + 48 * 60 * 60 * 1000),
+        metadata: {
+          kind: "bases_checklist",
+          createdByUserId: "system",
+          createdAtIso: new Date(nowMs - 60 * 60 * 1000).toISOString(),
+          autoRefreshLastAttemptAtIso: new Date(nowMs - 30 * 60 * 1000).toISOString(),
+          autoRefreshCompletedAtIso: new Date(nowMs - 15 * 60 * 1000).toISOString(),
+          rows: [{
+            clanTag: "#PYPY",
+            compactCopyLine: "RR | ✅ Bases checked and all good",
+            matchType: "FWA",
+            outcome: "WIN",
+            basesStatus: "all_good",
+            rosterDigest: "persisted-roster-digest",
+          }],
+        },
+      },
+    });
+
+    const serviceAfterRestart = new TrackedMessageService();
+    const first = await serviceAfterRestart.claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-refresh-retry-message",
+      nowMs,
+      safetyCutoffAtMs,
+      intervalMs,
+    });
+    expect(first).toMatchObject({ claimed: true, reason: "claimed" });
+    expect(first.metadata?.autoRefreshCompletedAtIso).toBeNull();
+
+    const duplicate = await new TrackedMessageService().claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-refresh-retry-message",
+      nowMs,
+      safetyCutoffAtMs,
+      intervalMs,
+    });
+    expect(duplicate).toMatchObject({ claimed: false, reason: "not_due" });
+
+    const nextCadence = await new TrackedMessageService().claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-refresh-retry-message",
+      nowMs: nowMs + intervalMs,
+      safetyCutoffAtMs,
+      intervalMs,
+    });
+    expect(nextCadence).toMatchObject({ claimed: true, reason: "claimed" });
+    await expect(new TrackedMessageService().finalizeFwaMatchChecklistAutoRefresh({
+      messageId: "bases-refresh-retry-message",
+      claimToken: nextCadence.claimToken!,
+      expectedTrackedClanTags: ["#PYPY"],
+      completedAtIso: new Date(nowMs + intervalMs).toISOString(),
+    })).resolves.toBe(true);
+
+    const atSafetyCutoff = await new TrackedMessageService().claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-refresh-retry-message",
+      nowMs: safetyCutoffAtMs,
+      safetyCutoffAtMs,
+      intervalMs,
+    });
+    expect(atSafetyCutoff).toMatchObject({ claimed: false, reason: "stopped" });
+    const afterSafetyCutoff = await new TrackedMessageService().claimFwaMatchChecklistAutoRefresh({
+      messageId: "bases-refresh-retry-message",
+      nowMs: safetyCutoffAtMs + intervalMs,
+      safetyCutoffAtMs,
+      intervalMs,
+    });
+    expect(afterSafetyCutoff).toMatchObject({ claimed: false, reason: "stopped" });
   }, 30_000);
 });
