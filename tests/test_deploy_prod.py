@@ -323,6 +323,7 @@ class DeployProdTests(unittest.TestCase):
                 "WRAPPER": ROOT / "ops" / "deploy" / "deploy-prod.sh",
                 "ADAPTER": ROOT / "scripts" / "production_wrapper_immutable_runtime.py",
                 "DISPATCH": ROOT / "scripts" / "production_workflow_dispatch.py",
+                "PROVENANCE": ROOT / "scripts" / "runtime_artifact_provenance.py",
             }
             for parity_name, parity_path in parity_files.items():
                 marker = f"CC_IMMUTABLE_RUNTIME_APPROVED_{parity_name}_SHA256"

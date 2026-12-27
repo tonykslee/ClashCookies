@@ -75,7 +75,8 @@ jobs:
             set -euo pipefail
             export CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256=c9b85b8e9aeddc09b132e512fa9e1801e12744cfeb3125a89d340e60fede254e
             export CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256=2d3ac78b21a4c10249d0e7a7b355b3f6fc74de31819d737d1340854b2849e95b
-            export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=50fd91a8de65a6b71125e6a133760ef564db84e2f7f4c098c94bd1fc155e4575
+            export CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256=92cc58d339be03ce81ab3e212b72b8078e798f0c07ebffcfd99d0c4e06c6e4b4
+            export CC_IMMUTABLE_RUNTIME_APPROVED_PROVENANCE_SHA256=e8bec6a91ebb95410fabacb10fe89445d67476e5a364d15434e6a481e438de2a
             check_parity() {
               local path="$1" expected="$2" label="$3"
               python3 -c 'import hashlib,os,stat,sys; from pathlib import Path; p=Path(sys.argv[1]); expected=sys.argv[2]; label=sys.argv[3]; check=lambda ok,msg: ok or (_ for _ in ()).throw(SystemExit(msg)); check(p.is_absolute() and not p.is_symlink() and p.is_file(),label+" is missing or substituted"); check(len(p.parents)<=64,label+" ancestor chain is unbounded"); check(all((lambda m: stat.S_ISDIR(m.st_mode) and not stat.S_ISLNK(m.st_mode))(os.lstat(parent)) for parent in p.parents),label+" ancestor is unsafe"); before=os.lstat(p); check(stat.S_ISREG(before.st_mode) and before.st_nlink==1 and before.st_size<=16777216,label+" is not a bounded regular file"); fd=os.open(p,os.O_RDONLY|getattr(os,"O_BINARY",0)|getattr(os,"O_NOFOLLOW",0)); opened=os.fstat(fd); check((opened.st_dev,opened.st_ino,opened.st_size)==(before.st_dev,before.st_ino,before.st_size),label+" changed before read"); digest=hashlib.sha256(b"".join(iter(lambda:os.read(fd,1048576),b""))).hexdigest(); after=os.fstat(fd); os.close(fd); check((after.st_dev,after.st_ino,after.st_size)==(opened.st_dev,opened.st_ino,opened.st_size),label+" changed during read"); check(digest==expected,label+" does not match exact reviewed material")' "$path" "$expected" "$label"
@@ -83,6 +84,7 @@ jobs:
             check_parity "$HOME/deploy-prod.sh" "$CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256" "wrapper"
             check_parity "$HOME/.local/lib/clashcookies/production_wrapper_immutable_runtime.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256" "adapter"
             check_parity "$HOME/.local/lib/clashcookies/production_workflow_dispatch.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256" "dispatch"
+            check_parity "$HOME/.local/lib/clashcookies/runtime_artifact_provenance.py" "$CC_IMMUTABLE_RUNTIME_APPROVED_PROVENANCE_SHA256" "runtime provenance"
             export CC_IMMUTABLE_RUNTIME_MODE=activate
             export CC_IMMUTABLE_RUNTIME_REQUEST_ID="$IMMUTABLE_REQUEST_ID"
             export CC_IMMUTABLE_RUNTIME_APPROVED_MAIN_SHA="$IMMUTABLE_APPROVED_MAIN_SHA"

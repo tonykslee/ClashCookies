@@ -577,6 +577,35 @@ def authoritative_evidence_for(identity: object) -> object:
 class RuntimeArtifactProvenanceTests(unittest.TestCase):
     """Exercise PR/push semantics, fail-closed verification, and policy boundaries."""
 
+    def test_main_candidate_context_accepts_exact_skipped_workflow_steps_and_rejects_drift(self) -> None:
+        request = main_selection_request()
+        context = provenance.validate_completed_candidate_run(
+            request, candidate_run_metadata(request), candidate_jobs(),
+            standard_ci_metadata=standard_ci_run_metadata(request),
+            standard_ci_jobs=standard_ci_jobs(request),
+            now=datetime(2026, 11, 25, 20, tzinfo=timezone.utc),
+        )
+        identity = trusted_identity()
+        retained, _ = provenance.independent_candidate_verification_context(context, identity)
+        build = next(job for job in retained["jobs"] if job["name"] == "Build SHA-bound runtime artifact")
+        step_map = {step["name"]: step["conclusion"] for step in build["steps"]}
+        self.assertEqual(step_map["Runtime lifecycle evidence not eligible"], "skipped")
+        self.assertEqual(step_map["Evaluate exact lifecycle evidence reuse"], "skipped")
+        self.assertEqual(step_map["Build runtime artifact in pinned Linux environment"], "success")
+        self.assertEqual(step_map["Publish development validation artifact"], "success")
+        provenance.validate_candidate_verification_context(retained, identity)
+
+        for mutate, expected_message in (
+            (lambda steps: steps.pop(), "steps are missing or unbounded"),
+            (lambda steps: steps.append({"name": "Unexpected step", "status": "completed", "conclusion": "success"}), "steps are missing or unbounded"),
+            (lambda steps: steps[0].update(conclusion="failure"), "step is contradictory"),
+        ):
+            changed = copy.deepcopy(retained)
+            changed_build = next(job for job in changed["jobs"] if job["name"] == "Build SHA-bound runtime artifact")
+            mutate(changed_build["steps"])
+            with self.assertRaisesRegex(provenance.ProvenanceError, expected_message):
+                provenance.validate_candidate_verification_context(changed, identity)
+
     def test_current_fixture_housekeeping_steps_match_checked_in_workflow(self) -> None:
         workflow = (SCRIPT.parents[1] / ".github" / "workflows" / "runtime-artifact.yml").read_text(encoding="utf-8")
         fixture_steps = {row["name"] for job in candidate_jobs() for row in job["steps"]}
