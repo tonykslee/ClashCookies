@@ -191,8 +191,17 @@ def classify_process(changes, event, *, invalid_base=False, ref_name="main", pr_
 def classify_entries(entries, **context):
     context.setdefault("event", "pull_request")
     context.setdefault("pr_base_ref", "dev")
-    with mock.patch.object(ci_validation, "_changed_entries", lambda *_args: entries), mock.patch.object(ci_validation, "_git", lambda *_args: "tree"):
-        return ci_validation.classify_changes(root=Path("."), base="a" * 40, head="b" * 40, **context)
+    context.setdefault("base", "a" * 40)
+    context.setdefault("head", "b" * 40)
+    context.setdefault("pr_head_sha", "c" * 40)
+
+    def fake_git(_root, *arguments):
+        if arguments[:3] == ("rev-list", "--parents", "-n"):
+            return f"{'b' * 40} {'a' * 40} {'c' * 40}"
+        return "tree"
+
+    with mock.patch.object(ci_validation, "_changed_entries", lambda *_args: entries), mock.patch.object(ci_validation, "_git", fake_git):
+        return ci_validation.classify_changes(root=Path("."), **context)
 
 
 def git_repository(directory):
@@ -223,14 +232,19 @@ class ClassificationTests(unittest.TestCase):
             run("update-ref", "refs/remotes/origin/main", main)
             run("checkout", "-b", "dev")
             risk = commit("prisma/schema.prisma", "// schema\n")
-            target = commit("src/helper/score.ts", "export const score = 1;\n")
+            run("checkout", "-b", "feature/ordinary", risk)
+            pr_head = commit("src/helper/score.ts", "export const score = 1;\n")
+            run("checkout", "--detach", risk)
+            run("merge", "--no-ff", "-m", "PR test merge", "feature/ordinary")
+            target = run("rev-parse", "HEAD")
             run("update-ref", "refs/remotes/origin/main", main)
             pr = ci_validation.classify_changes(
-                root=root, base=risk, head=target, event="pull_request", pr_base_ref="dev"
+                root=root, base=risk, head=target, event="pull_request", pr_base_ref="dev", pr_head_sha=pr_head
             )
             push = ci_validation.classify_changes(
                 root=root, base=risk, head=target, event="push", ref_name="dev"
             )
+            self.assertEqual(pr["classification"], "ordinary")
             self.assertEqual(pr["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
             self.assertEqual(pr["evidenceSha"], push["evidenceSha"])
 
@@ -246,6 +260,162 @@ class ClassificationTests(unittest.TestCase):
             self.assertTrue(value["runFull"])
             self.assertNotIn("evidenceSha", value)
 
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_static_website_pr_uses_own_diff_while_pending_migration_stays_in_dev_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            run("checkout", "-b", "dev")
+            base = commit("prisma/schema.prisma", "// pending migration input\n")
+            run("checkout", "-b", "feature/website", base)
+            pr_head = commit("ops/weights/lab.css", "/* website change */\n")
+            run("checkout", "--detach", base)
+            run("merge", "--no-ff", "-m", "PR test merge", "feature/website")
+            tested = run("rev-parse", "HEAD")
+
+            pr = ci_validation.classify_changes(
+                root=root, base=base, head=tested, event="pull_request", pr_base_ref="dev", pr_head_sha=pr_head
+            )
+            push = ci_validation.classify_changes(root=root, base=base, head=tested, event="push", ref_name="dev")
+
+            self.assertEqual(pr["classification"], "static-website")
+            self.assertEqual(pr["staticSiteProfile"], "weights")
+            self.assertFalse(pr["runFull"])
+            self.assertEqual(pr["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
+            self.assertIn("evidenceSha", pr)  # cumulative evidence exists, but the static PR does not record it
+            self.assertEqual(push["classification"], "high-risk")
+            self.assertTrue(push["runFull"])
+            self.assertEqual(pr["evidenceSha"], push["evidenceSha"])
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_runtime_profile_consumes_static_ci_classification_without_lifecycle_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            run("checkout", "-b", "dev")
+            dev_base = commit("prisma/schema.prisma", "// pending migration\n")
+            run("checkout", "-b", "feature/weights", dev_base)
+            pr_head = commit("ops/weights/lab.css", "/* static website change */\n")
+            run("checkout", "--detach", dev_base)
+            run("merge", "--no-ff", "-m", "PR test merge", "feature/weights")
+            tested = run("rev-parse", "HEAD")
+            repository = "tonykslee/ClashCookies"
+            arguments = {
+                "root": root, "base": dev_base, "head": tested, "event": "pull_request",
+                "ref_name": "2822/merge", "pr_base_ref": "dev", "pr_head_sha": pr_head,
+                "pr_head_ref": "feature/weights", "pr_head_repository": repository,
+                "repository": repository,
+            }
+
+            standard = ci_validation.classify_changes(
+                root=root, base=dev_base, head=tested, event="pull_request", pr_base_ref="dev",
+                pr_head_sha=pr_head, pr_head_ref="feature/weights",
+                pr_head_repository=repository, repository=repository,
+            )
+            runtime = runtime_artifact_profile.classify(**arguments)
+
+            self.assertEqual(standard["classification"], "static-website")
+            self.assertEqual(standard["staticSiteProfile"], "weights")
+            self.assertFalse(standard["runFull"])
+            self.assertEqual(runtime["classification"], "ordinary")
+            self.assertEqual(runtime["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+            self.assertTrue(runtime["runFull"])
+            self.assertNotIn("evidenceSha", runtime)
+            self.assertNotIn("validationBaseSha", runtime)
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_mixed_migration_and_website_pr_keeps_full_profile_and_runs_site_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("update-ref", "refs/remotes/origin/main", main)
+            run("checkout", "-b", "dev")
+            base = commit("src/helper/existing.ts", "export const existing = 1;\n")
+            run("checkout", "-b", "feature/mixed", base)
+            commit("prisma/schema.prisma", "// migration-sensitive change\n")
+            pr_head = commit("ops/legal-pages/home.css", "/* website change */\n")
+            run("checkout", "--detach", base)
+            run("merge", "--no-ff", "-m", "PR test merge", "feature/mixed")
+            tested = run("rev-parse", "HEAD")
+
+            value = ci_validation.classify_changes(
+                root=root, base=base, head=tested, event="pull_request", pr_base_ref="dev", pr_head_sha=pr_head
+            )
+            self.assertEqual(value["classification"], "high-risk")
+            self.assertTrue(value["runFull"])
+            self.assertEqual(value["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
+            self.assertEqual(value["staticSiteProfile"], "legal-pages")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_static_site_changes_with_unknown_or_structurally_uncertain_inputs_fail_closed(self):
+        for extra_path in ("ops/weights/research-intake/app.py", "new/unknown/input.txt", ".github/workflows/ci.yml"):
+            with self.subTest(path=extra_path):
+                with tempfile.TemporaryDirectory() as directory:
+                    root, run, commit = git_repository(directory)
+                    main = commit("README.md", "base\n")
+                    run("update-ref", "refs/remotes/origin/main", main)
+                    run("checkout", "-b", "dev")
+                    base = commit("src/helper/existing.ts", "export const existing = 1;\n")
+                    run("checkout", "-b", "feature/unknown", base)
+                    commit("ops/weights/lab.css", "/* website change */\n")
+                    pr_head = commit(extra_path, "unknown\n")
+                    run("checkout", "--detach", base)
+                    run("merge", "--no-ff", "-m", "PR test merge", "feature/unknown")
+                    tested = run("rev-parse", "HEAD")
+
+                    mixed = ci_validation.classify_changes(
+                        root=root, base=base, head=tested, event="pull_request", pr_base_ref="dev", pr_head_sha=pr_head
+                    )
+                    structurally_uncertain = ci_validation.classify_changes(
+                        root=root, base=base, head=tested, event="pull_request", pr_base_ref="dev", pr_head_sha=base
+                    )
+                    self.assertEqual(mixed["classification"], "high-risk")
+                    self.assertTrue(mixed["runFull"])
+                    self.assertEqual(structurally_uncertain["classification"], "unknown")
+                    self.assertTrue(structurally_uncertain["runFull"])
+                    self.assertNotIn("evidenceSha", structurally_uncertain)
+
+    def test_static_website_allowlist_excludes_routes_research_and_new_paths(self):
+        safe = (
+            "ops/legal-pages/account.css", "ops/legal-pages/fonts/anybody.woff2",
+            "ops/legal-pages/home.js", "ops/weights/model.mjs", "ops/weights/model.test.mjs",
+            "ops/weights/local-assets/public-package.mjs", "ops/weights/test_preview.py",
+        )
+        unsafe = (
+            "ops/legal-pages/account.js", "ops/legal-pages/account.html",
+            "ops/legal-pages/site-config.js", "ops/legal-pages/site.js",
+            "ops/legal-pages/account-route.caddy.fragment", "ops/weights/weights-route.caddy.fragment",
+            "ops/legal-pages/new-page.css",
+            "ops/weights/research-app.mjs", "ops/weights/research-intake/app.py", "ops/weights/new-server.py",
+            "ops/weights/new-view.mjs", "ops/weights/browser.test.mjs", "ops/weights/local-assets/stills.py",
+            "ops/weights/assets/fankit/new-defense.webp",
+        )
+        for path in safe:
+            self.assertIsNotNone(ci_validation._static_website(path), path)
+        for path in unsafe:
+            self.assertIsNone(ci_validation._static_website(path), path)
+        for path in (
+            "ops/legal-pages/account.js", "ops/legal-pages/account.html",
+            "ops/legal-pages/site-config.js", "ops/legal-pages/site.js",
+        ):
+            with self.subTest(auth_or_public_config=path):
+                value = classify_entries([("M", [path])])
+                self.assertTrue(value["runFull"], path)
+                self.assertNotEqual(value["classification"], "static-website", path)
+
+    def test_static_website_deletion_and_rename_keep_full_validation(self):
+        for entry in (
+            ("D", ["ops/legal-pages/home.css"]),
+            ("R100", ["ops/weights/lab.css", "ops/weights/new-lab.css"]),
+        ):
+            with self.subTest(entry=entry):
+                value = classify_entries([entry])
+                self.assertEqual(value["classification"], "high-risk")
+                self.assertTrue(value["runFull"])
+                self.assertEqual(value["staticSiteProfile"], "")
+
 
     def test_docs_classifier_differs_by_event_and_main_push_is_full(self):
         entries = [("M", ["docs/ci.md", "README.md"])]
@@ -253,7 +423,7 @@ class ClassificationTests(unittest.TestCase):
         push = classify_entries(entries, event="push", ref_name="main")
         self.assertEqual(pr["classification"], "docs-only")
         self.assertFalse(pr["runFull"])
-        self.assertEqual(pr["integrationProfile"], ci_validation.DOCS_ONLY_PROFILE)
+        self.assertEqual(pr["prIntegrationProfile"], ci_validation.DOCS_ONLY_PROFILE)
         self.assertTrue(push["runFull"])
         self.assertEqual(push["profile"], ci_validation.FULL_PUSH_PROFILE)
         self.assertEqual(push["integrationProfile"], ci_validation.FULL_INTEGRATION_PROFILE)
@@ -270,7 +440,7 @@ class ClassificationTests(unittest.TestCase):
         ):
             value = classify_entries([("M", [path]), ("A", ["docs/commands.md"])])
             self.assertEqual(value["classification"], "ordinary", path)
-            self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE, path)
+            self.assertEqual(value["prIntegrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE, path)
             self.assertTrue(value["runFull"], path)
 
     def test_high_risk_and_unknown_paths_are_full(self):
@@ -311,7 +481,7 @@ class ClassificationTests(unittest.TestCase):
         entries = [("M", [path]) for path in PR_2301_PATHS]
         value = classify_entries(entries)
         self.assertEqual(value["classification"], "ordinary")
-        self.assertEqual(value["integrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
+        self.assertEqual(value["prIntegrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE)
         self.assertTrue(value["runFull"])
         main_push = classify_entries(entries, event="push", ref_name="main")
         self.assertEqual(main_push["profile"], ci_validation.FULL_PUSH_PROFILE)
@@ -334,6 +504,7 @@ class ClassificationTests(unittest.TestCase):
             self.assertTrue((ROOT / path).is_file(), path)
             value = classify_entries([("M", [path])])
             self.assertEqual(value["classification"], "ordinary", path)
+            self.assertEqual(value["prIntegrationProfile"], ci_validation.ORDINARY_INTEGRATION_PROFILE, path)
 
     def test_isolated_paths_mixed_with_high_risk_or_unknown_are_full(self):
         for path in (
@@ -1059,6 +1230,50 @@ class CompilerHeapTests(unittest.TestCase):
 
 
 class StandardCiWorkflowTests(unittest.TestCase):
+    @unittest.skipUnless(all(map(shutil.which, ("git", "bash", "jq"))), "git, bash and jq are required")
+    def test_real_standard_workflow_routes_static_pr_and_keeps_dev_push_full(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, run, commit = git_repository(directory)
+            main = commit("README.md", "base\n")
+            run("remote", "add", "origin", str(root))
+            run("update-ref", "refs/remotes/origin/main", main)
+            run("checkout", "-b", "dev")
+            base = commit("prisma/schema.prisma", "// migration on dev\n")
+            run("checkout", "-b", "feature/static", base)
+            head = commit("ops/legal-pages/home.css", "/* static website change */\n")
+            run("checkout", "--detach", base)
+            run("merge", "-q", "--no-ff", "-m", "PR test merge", "feature/static")
+            tested = run("rev-parse", "HEAD")
+
+            pr = run_classify_step(root, event="pull_request", checkout=tested, pr_number="81",
+                                   pr_base=base, pr_head=head, head_ref="feature/static")
+            push = run_classify_step(root, event="push", checkout=tested, before=base)
+
+            self.assertEqual(pr["run_full"], "false")
+            self.assertEqual(pr["profile"], ci_validation.STATIC_WEBSITE_PROFILE)
+            self.assertEqual(pr["static_site_profile"], "legal-pages")
+            self.assertEqual(pr["integration_profile"], "full")
+            self.assertEqual(push["run_full"], "true")
+            self.assertEqual(push["integration_profile"], "full")
+            self.assertEqual(pr["evidence_sha"], push["evidence_sha"])
+
+            checks = ci_jobs()["checks"][1]
+            self.assertIn("steps.changes.outputs.static_site_profile != ''", checks["Run focused static website checks"])
+            self.assertIn("bash scripts/verify-static-sites.sh", checks["Run focused static website checks"])
+            self.assertIn("steps.changes.outputs.run_full == 'true'", ci_jobs()["docker-lifecycle"][1]["Run production wrapper lifecycle tests"])
+            evidence = next(name for name in checks if name.startswith("Record tested tree evidence "))
+            self.assertIn("steps.changes.outputs.run_full == 'true'", checks[evidence])
+            self.assertIn("unit_tests=${{ steps.parallel.outputs.unit_test_scope }}", evidence)
+
+    def test_static_site_entrypoint_has_exact_site_scopes_and_no_bot_suite(self):
+        script = (ROOT / "scripts/verify-static-sites.sh").read_text(encoding="utf-8")
+        self.assertIn("python3 -m unittest ops/legal-pages/test_preview.py", script)
+        self.assertIn("python3 -m unittest ops/weights/test_preview.py", script)
+        self.assertIn("node --test", script)
+        self.assertIn("scripts/static-website-browser-smoke.mjs", script)
+        for forbidden in ("npm run", "vitest", "prisma", "docker", "postgres"):
+            self.assertNotIn(forbidden, script.lower())
+
     def test_tested_tree_reuse_is_push_only_and_full_fallback_is_wired(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertIn("actions: read", workflow)

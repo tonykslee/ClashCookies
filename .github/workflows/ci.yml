@@ -63,6 +63,8 @@ jobs:
           echo "run_full=$run_full" >> "$GITHUB_OUTPUT"
           echo "profile=$(printf '%s' "$classification" | jq -r '.profile')" >> "$GITHUB_OUTPUT"
           echo "integration_profile=$(printf '%s' "$classification" | jq -r '.integrationProfile')" >> "$GITHUB_OUTPUT"
+          echo "pr_integration_profile=$(printf '%s' "$classification" | jq -r '.prIntegrationProfile // empty')" >> "$GITHUB_OUTPUT"
+          echo "static_site_profile=$(printf '%s' "$classification" | jq -r '.staticSiteProfile // empty')" >> "$GITHUB_OUTPUT"
           echo "evidence_sha=$(printf '%s' "$classification" | jq -r '.evidenceSha // empty')" >> "$GITHUB_OUTPUT"
           echo "tree_sha=$(printf '%s' "$classification" | jq -r '.treeSha // empty')" >> "$GITHUB_OUTPUT"
           # A dev push is measured against main, so take the base the classifier actually used.
@@ -78,6 +80,23 @@ jobs:
           fi
           echo "tested_context=$tested_context" >> "$GITHUB_OUTPUT"
           if [[ "$run_full" == "true" ]]; then echo "Full Standard CI required"; else echo "Lightweight PR: application Standard CI is not required"; fi
+
+      - name: Set up Node.js for static website checks
+        if: steps.changes.outputs.static_site_profile != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pinned lightweight browser driver
+        if: steps.changes.outputs.static_site_profile != ''
+        run: npm install --prefix "$RUNNER_TEMP/static-browser" --no-save --ignore-scripts --package-lock=false playwright-core@1.62.1
+
+      - name: Run focused static website checks
+        if: steps.changes.outputs.static_site_profile != ''
+        env:
+          STATIC_SITE_PROFILE: ${{ steps.changes.outputs.static_site_profile }}
+          PLAYWRIGHT_MODULE_PATH: ${{ runner.temp }}/static-browser/node_modules/playwright-core
+        run: bash scripts/verify-static-sites.sh "$STATIC_SITE_PROFILE"
 
       - name: Check exact merged PR validation evidence
         id: reuse
@@ -143,7 +162,7 @@ jobs:
         if: steps.changes.outputs.run_full == 'true' && (steps.reuse.outputs.run_reuse != 'true' || steps.reuse.outputs.run_postgres == 'true')
         shell: bash
         env:
-          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.pr_integration_profile || steps.changes.outputs.integration_profile }}
           BASE_SHA: ${{ steps.changes.outputs.base_sha }}
         run: |
           set -euo pipefail
@@ -212,7 +231,7 @@ jobs:
         id: parallel
         if: steps.changes.outputs.run_full == 'true' && steps.reuse.outputs.run_reuse != 'true' && github.event_name == 'pull_request' && github.base_ref == 'dev'
         env:
-          INTEGRATION_PROFILE: ${{ steps.changes.outputs.integration_profile }}
+          INTEGRATION_PROFILE: ${{ steps.changes.outputs.pr_integration_profile || steps.changes.outputs.integration_profile }}
           EVENT_NAME: ${{ github.event_name }}
           PROFILE: ${{ steps.changes.outputs.profile }}
           PR_BASE_REF: ${{ github.base_ref }}
