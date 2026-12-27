@@ -106,7 +106,9 @@ function makePanelComponent(customId: string, guild: any, kind: "button" | "stri
     isUserSelectMenu: () => kind === "user",
     isRoleSelectMenu: () => false,
     reply: vi.fn().mockResolvedValue(undefined),
-    deferUpdate: vi.fn().mockResolvedValue(undefined),
+    deferUpdate: vi.fn(async function (this: { deferred: boolean }) {
+      this.deferred = true;
+    }),
     followUp: vi.fn().mockResolvedValue(undefined),
   };
 }
@@ -197,11 +199,9 @@ describe("/dusk setup and /duskit portal", () => {
 
     await Dusk.run({} as any, interaction as any, {} as any);
 
-    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("Administrator"),
-      ephemeral: true,
-    }));
-    expect(interaction.deferReply).not.toHaveBeenCalled();
+    const denied = interaction.editReply.mock.calls.at(-1)![0] as any;
+    expect(JSON.stringify(denied.components[0].toJSON())).toContain("Administrator");
+    expect(interaction.fetchReply).not.toHaveBeenCalled();
   });
 
   it("opens the private setup panel as a Components V2 message with category navigation", async () => {
@@ -294,20 +294,23 @@ describe("/dusk setup and /duskit portal", () => {
     collect(selectCategory);
     await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(2));
     const earningView = interaction.editReply.mock.calls.at(-1)![0];
-    expect(JSON.stringify(earningView.components[0].toJSON())).toContain("Review enabling earning");
+    expect(JSON.stringify(earningView.components[0].toJSON())).toContain("Change guild earning");
     expect(update).not.toHaveBeenCalled();
 
-    const review = makePanelComponent(customIdForAction(earningView, "earning-review"), guild);
+    const review = makePanelComponent(customIdForAction(earningView, "navigate-earning-review"), guild);
     collect(review);
     await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(3));
     const reviewView = interaction.editReply.mock.calls.at(-1)![0];
-    expect(JSON.stringify(reviewView.components[0].toJSON())).toContain("Review earning");
+    expect(JSON.stringify(reviewView.components[0].toJSON())).toContain("Saved now:** Off");
     expect(update).not.toHaveBeenCalled();
 
-    const confirmId = customIdForAction(reviewView, "earning-confirm");
+    collect(makePanelComponent(customIdForAction(reviewView, "earning-choice"), guild, "string", ["on"]));
+    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(4));
+    expect(update).not.toHaveBeenCalled();
+    const confirmId = customIdForAction(interaction.editReply.mock.calls.at(-1)![0], "earning-save");
     collect(makePanelComponent(confirmId, guild));
     await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(4));
+    await vi.waitFor(() => expect(interaction.editReply).toHaveBeenCalledTimes(5));
     expect(update).toHaveBeenCalledWith(expect.objectContaining({
       guildId: "guild-1",
       expectedRevision: 0,
@@ -425,7 +428,8 @@ describe("/dusk setup and /duskit portal", () => {
       guild,
       user: { id: "discord-1" },
       fields: { getTextInputValue: vi.fn(() => "150") },
-      reply: vi.fn().mockResolvedValue(undefined),
+      deferReply: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
     };
     const enterPrice: any = makePanelComponent(customIdForAction(priceReview, "market-price-enter"), guild);
     enterPrice.showModal = vi.fn().mockResolvedValue(undefined);
@@ -439,7 +443,8 @@ describe("/dusk setup and /duskit portal", () => {
     expect(update).not.toHaveBeenCalled();
     const proposedView = interaction.editReply.mock.calls.at(-1)![0];
     expect(JSON.stringify(proposedView.components[0].toJSON())).toContain("Proposed price: 150 Duskits");
-    expect(submitted.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(submitted.deferReply).toHaveBeenCalledWith({ ephemeral: true });
+    await vi.waitFor(() => expect(submitted.editReply).toHaveBeenCalled());
 
     collect(makePanelComponent(customIdForAction(proposedView, "market-price-confirm"), guild));
     await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1));
@@ -447,6 +452,131 @@ describe("/dusk setup and /duskit portal", () => {
       expectedRevision: 0,
       patch: { market: { personalPlusOne: { priceDuskits: 150 } } },
     }));
+  });
+
+  async function openSetupPanel(guildMembersFetch: ReturnType<typeof vi.fn>) {
+    let config = duskGuildSettings.defaultDuskGuildEconomyConfig("guild-1");
+    const update = vi.spyOn(duskGuildSettings, "updateDuskGuildEconomySettings").mockImplementation(async ({ patch }) => {
+      config = { ...config, ...patch, revision: config.revision + 1 } as any;
+      return config;
+    });
+    const authority = vi.spyOn(duskGuildSettings, "getDuskGuildEconomyAuthority").mockImplementation(async () => ({ source: "database", config }));
+    vi.spyOn(duskPurchaseControl, "getDuskMarketPurchaseControl").mockResolvedValue("clear");
+    vi.spyOn(duskEarningRuntime, "readDuskEarningControlStatus").mockResolvedValue({ enabled: true } as any);
+    vi.spyOn(transferHoldControl, "readTransferHold").mockResolvedValue({ offers: false, acceptance: false, payout: false });
+    vi.spyOn(prisma.trackedClanGuildConfig, "findMany").mockResolvedValue([] as any);
+    const { interaction, collector } = makeInteraction();
+    const guild = { name: "Example Guild", members: { fetch: guildMembersFetch }, emojis: { cache: new Map() } };
+    (interaction as any).commandName = "dusk";
+    (interaction as any).guild = guild;
+    (interaction.options as any).getSubcommand = vi.fn(() => "setup");
+    await Dusk.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
+    const view = () => interaction.editReply.mock.calls.at(-1)![0];
+    const press = async (action: string, kind: "button" | "string" | "user" = "button", values: string[] = []) => {
+      const before = interaction.editReply.mock.calls.length;
+      const component = makePanelComponent(customIdForAction(view(), action), guild, kind, values);
+      await collect(component);
+      await vi.waitFor(() => expect(interaction.editReply.mock.calls.length).toBeGreaterThan(before));
+      return component;
+    };
+    return { interaction, collector, collect, guild, update, authority, view, press };
+  }
+
+  const adminMember = { id: "discord-1", guild: { id: "guild-1" }, permissions: { has: () => true } };
+
+  it("acknowledges the slash command before the administrator lookup", async () => {
+    const { interaction } = makeInteraction();
+    (interaction as any).commandName = "dusk";
+    (interaction as any).guild = { members: { fetch: vi.fn(() => new Promise(() => undefined)) } };
+    (interaction.options as any).getSubcommand = vi.fn(() => "setup");
+
+    void Dusk.run({} as any, interaction as any, {} as any);
+    await Promise.resolve();
+
+    expect(interaction.deferReply).toHaveBeenCalledWith({ flags: 32832 });
+  });
+
+  it("acknowledges Check Member before any permission, settings or evidence lookup", async () => {
+    const fetch = vi.fn().mockResolvedValue(adminMember);
+    const panel = await openSetupPanel(fetch);
+    await panel.press("navigate", "string", ["eligibility"]);
+    await panel.press("navigate-eligibility-member");
+    fetch.mockImplementation(() => new Promise(() => undefined));
+    panel.authority.mockImplementation(() => new Promise(() => undefined));
+    const select = makePanelComponent(customIdForAction(panel.view(), "eligibility-member-check"), panel.guild, "user", ["member-2"]);
+
+    void panel.collect(select);
+    await Promise.resolve();
+
+    expect(select.deferUpdate).toHaveBeenCalledOnce();
+    expect(select.reply).not.toHaveBeenCalled();
+  });
+
+  it("saves only the explicitly selected account policy", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    await panel.press("navigate", "string", ["eligibility"]);
+    await panel.press("navigate-account-policy-review");
+    const saveButton = () => JSON.stringify(panel.view().components[0].toJSON());
+    expect(saveButton()).toContain("Allow linked accounts");
+    expect(saveButton()).toContain("Require verified accounts");
+
+    // Re-selecting the current value never flips it.
+    await panel.press("account-policy-choice", "string", ["linked"]);
+    const unchanged = makePanelComponent(customIdForAction(panel.view(), "account-policy-save"), panel.guild);
+    await panel.collect(unchanged);
+    await vi.waitFor(() => expect(unchanged.deferUpdate).toHaveBeenCalled());
+    expect(panel.update).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => expect(panel.view()).toBeDefined());
+    await panel.press("account-policy-choice", "string", ["verified"]);
+    expect(panel.update).not.toHaveBeenCalled();
+    await panel.press("account-policy-save");
+    expect(panel.update).toHaveBeenCalledTimes(1);
+    expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { accountEligibility: { requireVerifiedAccounts: true } },
+    }));
+  });
+
+  it("tells the member privately, with no detail, when an eligibility lookup fails", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    vi.spyOn(marketEligibility.duskMarketEligibilityProvider, "evaluate").mockRejectedValue(new Error("secret database detail"));
+    await panel.press("navigate", "string", ["eligibility"]);
+    await panel.press("navigate-eligibility-member");
+
+    const select = await panel.press("eligibility-member-check", "user", ["discord-1"]);
+
+    await vi.waitFor(() => expect(select.followUp).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("Nothing was changed"),
+      ephemeral: true,
+    })));
+    expect(JSON.stringify(select.followUp.mock.calls)).not.toContain("secret database detail");
+  });
+
+  it("replaces an expired panel with a readable notice instead of dead controls", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    const end = panel.collector.on.mock.calls.find(([event]) => event === "end")![1];
+    await end();
+    expect(JSON.stringify(panel.view().components[0].toJSON())).toContain("expired");
+  });
+
+  it.each(["history", "market", "buy", "confirm", "wallet"])("acknowledges the %s wallet control before reading anything", async (action) => {
+    const config = { ...duskGuildSettings.defaultDuskGuildEconomyConfig("guild-1"), earning: { enabled: true, effectiveStartsAt: null } };
+    const authority = vi.spyOn(duskGuildSettings, "getDuskGuildEconomyAuthority").mockResolvedValue({ source: "database", config } as any);
+    const { interaction, collector } = makeInteraction();
+    await Duskit.run({} as any, interaction as any, {} as any);
+    const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
+    const stuck = () => new Promise<never>(() => undefined);
+    authority.mockImplementation(stuck);
+    vi.spyOn(duskLedgerService, "listEntryPage").mockImplementation(stuck);
+    vi.spyOn(duskLedgerService, "getBalanceSummary").mockImplementation(stuck);
+    const button = { ...makePanelComponent(`dusk:interaction-1:${action}`, {}), editReply: vi.fn() };
+
+    void collect(button);
+    await Promise.resolve();
+
+    expect(button.deferUpdate).toHaveBeenCalledOnce();
+    expect(button.reply).not.toHaveBeenCalled();
   });
 
   it("shows zero for an uninitialized wallet without creating one", async () => {
@@ -573,26 +703,28 @@ describe("/dusk setup and /duskit portal", () => {
       user: { id: "caller-only" },
       guild: { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME, available: true }]]) } },
       reply: vi.fn(),
-      update: vi.fn(),
+      deferUpdate: vi.fn(),
+      editReply: vi.fn(),
       replied: false,
       deferred: false,
     };
     await collect(historyButton);
     expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "caller-only", null, 8);
-    expect(historyButton.update.mock.calls[0][0].embeds[0].toJSON().description).toContain(`Earned +10 ${DUSKIT_EMOJI_MARKUP}`);
-    expect(historyButton.update).toHaveBeenCalled();
+    expect(historyButton.editReply.mock.calls[0][0].embeds[0].toJSON().description).toContain(`Earned +10 ${DUSKIT_EMOJI_MARKUP}`);
+    expect(historyButton.editReply).toHaveBeenCalled();
 
     const olderButton = {
       customId: "dusk:interaction-1:older",
       user: { id: "caller-only" },
       reply: vi.fn(),
-      update: vi.fn(),
+      deferUpdate: vi.fn(),
+      editReply: vi.fn(),
       replied: false,
       deferred: false,
     };
     await collect(olderButton);
     expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "caller-only", nextCursor, 8);
-    expect(olderButton.update).toHaveBeenCalled();
+    expect(olderButton.editReply).toHaveBeenCalled();
   });
 
   it("re-reads lifetime earnings on wallet refresh, and reports a failed refresh privately", async () => {
@@ -667,13 +799,15 @@ describe("/dusk setup and /duskit portal", () => {
       guild: { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME, available: true }]]) } },
       user: { id: "caller-only" },
       reply: vi.fn(),
-      update: vi.fn(),
+      deferUpdate: vi.fn(),
+      editReply: vi.fn(),
+      followUp: vi.fn(),
       replied: false,
       deferred: false,
     };
     await collect(button);
     expect(preview).toHaveBeenCalledWith({ guildId: "guild-1", discordUserId: "caller-only" });
-    const payload = button.update.mock.calls[0][0];
+    const payload = button.editReply.mock.calls[0][0];
     const embed = payload.embeds[0].toJSON();
     const text = JSON.stringify(embed);
     expect(embed.title).toBe("Dusk Market — preview");
@@ -687,7 +821,7 @@ describe("/dusk setup and /duskit portal", () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "");
     await collect(button);
     expect(preview).not.toHaveBeenCalled();
-    expect(button.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(button.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
   });
 
   it.each([undefined, "", "other-guild"])("hides and rejects Market when not opted in (%s)", async (flag) => {
@@ -698,10 +832,10 @@ describe("/dusk setup and /duskit portal", () => {
     const labels = interaction.editReply.mock.calls[0][0].components[0].toJSON().components;
     expect(labels.map((button: any) => button.label)).toEqual(["View History"]);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
-    const button = { customId: "dusk:interaction-1:market", guildId: "guild-1", user: { id: "discord-1" }, reply: vi.fn(), update: vi.fn() };
+    const button = { customId: "dusk:interaction-1:market", guildId: "guild-1", user: { id: "discord-1" }, reply: vi.fn(), deferUpdate: vi.fn(), editReply: vi.fn(), followUp: vi.fn() };
     await collect(button);
-    expect(button.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
-    expect(button.update).not.toHaveBeenCalled();
+    expect(button.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(button.editReply).not.toHaveBeenCalled();
     expect(preview).not.toHaveBeenCalled();
   });
 
@@ -728,9 +862,9 @@ describe("/dusk setup and /duskit portal", () => {
         guild: {},
         user: { id: "caller-only" },
         reply: vi.fn(),
-        update: vi.fn(),
         deferUpdate: vi.fn(),
         editReply: vi.fn(),
+        followUp: vi.fn(),
       };
       await collect(button);
       return button;
@@ -738,8 +872,8 @@ describe("/dusk setup and /duskit portal", () => {
     const labels = (payload: any) =>
       payload.components.flatMap((row: any) => row.toJSON().components.map((component: any) => component.label));
 
-    expect(labels((await press("market")).update.mock.calls[0][0])).toEqual(["Wallet", "Buy for 100 Duskits"]);
-    expect(labels((await press("buy")).update.mock.calls[0][0])).toEqual(["Wallet", "Confirm purchase"]);
+    expect(labels((await press("market")).editReply.mock.calls[0][0])).toEqual(["Wallet", "Buy for 100 Duskits"]);
+    expect(labels((await press("buy")).editReply.mock.calls[0][0])).toEqual(["Wallet", "Confirm purchase"]);
     expect(purchase).not.toHaveBeenCalled();
     const confirmed = await press("confirm");
     await press("confirm");
@@ -750,7 +884,7 @@ describe("/dusk setup and /duskit portal", () => {
 
     purchase.mockClear();
     vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "");
-    expect((await press("confirm")).reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect((await press("confirm")).followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
     expect(purchase).not.toHaveBeenCalled();
   });
 
@@ -834,7 +968,8 @@ describe("/duskit clan transfers", () => {
     expect(ids(interaction.editReply.mock.calls[0][0])).toEqual(["history"]);
     const forged = component("transfers");
     await collect(forged);
-    expect(forged.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(forged.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(forged.editReply).not.toHaveBeenCalled();
     expect(getPanel).not.toHaveBeenCalled();
   });
 
