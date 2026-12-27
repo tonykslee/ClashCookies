@@ -160,13 +160,14 @@ describe("interactionCreate Dusk private response integration", () => {
       replied: false,
       deferred: false,
       reply: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
     };
     await collect?.(historyButton);
 
     expect(duskLedgerService.listEntryPage).toHaveBeenCalledWith("guild-1", "discord-1", null, 8);
-    expect(historyButton.update).toHaveBeenCalledTimes(1);
-    expectNoPublicPostButton(historyButton.update.mock.calls[0][0]);
+    expect(historyButton.editReply).toHaveBeenCalledTimes(1);
+    expectNoPublicPostButton(historyButton.editReply.mock.calls[0][0]);
   }, 30000);
 
   it("routes /dusk setup and keeps the panel behind a fresh Administrator check", async () => {
@@ -176,11 +177,19 @@ describe("interactionCreate Dusk private response integration", () => {
     await handler(interaction);
 
     expect(interaction.options.getSubcommand).toHaveBeenCalledWith(false);
-    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("freshly verified Discord Administrator"),
-      ephemeral: true,
-    }));
-    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(interaction.deferReply).toHaveBeenCalled();
+    expect(JSON.stringify(interaction.editReply.mock.calls.at(-1)![0].components[0].toJSON())).toContain("freshly verified Discord Administrator");
+    expect(interaction.fetchReply).not.toHaveBeenCalled();
+  });
+
+  it("answers a setup control that has no live panel instead of letting it time out", async () => {
+    const handler = await loadInteractionHandler();
+    const { interaction } = makeDuskInteraction("dusk");
+    Object.assign(interaction, { customId: "dusk-setup:gone:state:0:rev:0:navigate", isChatInputCommand: () => false });
+
+    await handler(interaction);
+
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("expired"), ephemeral: true }));
   });
 
   it("privately redirects a stale /dusk setup:false interaction without enrolling", async () => {
@@ -224,13 +233,14 @@ describe("interactionCreate Dusk private response integration", () => {
       replied: false,
       deferred: false,
       reply: vi.fn(),
-      update: vi.fn().mockResolvedValue(undefined),
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
     };
     await collect?.(marketButton);
 
     expect(duskMarketService.getPreview).toHaveBeenCalledWith({ guildId: "guild-1", discordUserId: "discord-1" });
-    expect(marketButton.update).toHaveBeenCalledTimes(1);
-    expectNoPublicPostButton(marketButton.update.mock.calls[0][0]);
+    expect(marketButton.editReply).toHaveBeenCalledTimes(1);
+    expectNoPublicPostButton(marketButton.editReply.mock.calls[0][0]);
   }, 30000);
 
   it("keeps a failed wallet read private without a public-post control", async () => {

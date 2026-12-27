@@ -164,7 +164,8 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
   it("uses the actual private /dusk setup component path and requires a freshly verified administrator", async () => {
     const refused = setupInteraction(false);
     await Dusk.run({} as never, refused.value as never, {} as never);
-    expect(refused.value.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(refused.value.deferReply).toHaveBeenCalledWith({ flags: 32832 });
+    expect(JSON.stringify(refused.value.editReply.mock.calls[0]![0].components[0].toJSON())).toContain("freshly verified Discord Administrator");
     expect(refused.collector.on).not.toHaveBeenCalled();
     expect((await getDuskGuildEconomyAuthority(GUILD_A)).source).toBe("legacy");
 
@@ -183,8 +184,9 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(collect).toBeTypeOf("function");
     const beforeClick = Date.now();
     await collectSetupAction(opened, "navigate", ["earning"], "string");
-    await collectSetupAction(opened, "earning-review");
-    const click = await collectSetupAction(opened, "earning-confirm");
+    await collectSetupAction(opened, "navigate-earning-review");
+    await collectSetupAction(opened, "earning-choice", ["on"], "string");
+    const click = await collectSetupAction(opened, "earning-save");
     expect(click.deferUpdate).toHaveBeenCalledOnce();
     const authority = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(authority.source).toBe("database");
@@ -196,7 +198,8 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     await collectSetupAction(opened, "navigate-overview");
     await collectSetupAction(opened, "navigate", ["eligibility"], "string");
     await collectSetupAction(opened, "navigate-account-policy-review");
-    await collectSetupAction(opened, "account-policy-confirm");
+    await collectSetupAction(opened, "account-policy-choice", ["verified"], "string");
+    await collectSetupAction(opened, "account-policy-save");
     const policySaved = await getDuskGuildEconomyAuthority(GUILD_A);
     expect(policySaved.source).toBe("database");
     if (policySaved.source !== "database") throw new Error("expected persisted account policy");
@@ -361,7 +364,8 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     if (config.source !== "database") throw new Error("expected database config");
     const paidClickAt = Date.now();
     await collectSetupAction(opened, "navigate-transfer-paid-review");
-    await collectSetupAction(opened, "transfer-paid-confirm");
+    await collectSetupAction(opened, "paid-choice", ["on"], "string");
+    await collectSetupAction(opened, "paid-save");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.transfer.paidEnabled).toBe(true);
@@ -372,18 +376,22 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
 
     await collectSetupAction(opened, "navigate-overview");
     await collectSetupAction(opened, "navigate", ["earning"], "string");
-    await collectSetupAction(opened, "earning-review");
-    await collectSetupAction(opened, "earning-confirm");
+    await collectSetupAction(opened, "navigate-earning-review");
+    await collectSetupAction(opened, "earning-choice", ["on"], "string");
+    await collectSetupAction(opened, "earning-save");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     const firstEarningStart = config.config.earning.effectiveStartsAt;
-    await collectSetupAction(opened, "earning-hold");
+    await collectSetupAction(opened, "navigate-earning-review");
+    await collectSetupAction(opened, "earning-choice", ["off"], "string");
+    await collectSetupAction(opened, "earning-save");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.earning.enabled).toBe(false);
     const resumeAt = Date.now();
-    await collectSetupAction(opened, "earning-review");
-    await collectSetupAction(opened, "earning-confirm");
+    await collectSetupAction(opened, "navigate-earning-review");
+    await collectSetupAction(opened, "earning-choice", ["on"], "string");
+    await collectSetupAction(opened, "earning-save");
     config = await getDuskGuildEconomyAuthority(GUILD_A);
     if (config.source !== "database") throw new Error("expected database config");
     expect(config.config.earning.enabled).toBe(true);
@@ -407,12 +415,12 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     const collect = opened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     if (typeof collect !== "function") throw new Error("setup collector was not registered");
     await collect(deniedControl);
-    expect(deniedControl.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Only the verified administrator") }));
+    expect(deniedControl.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Only the verified administrator") }));
 
     const staleControl = setupClick(opened, "navigate", ["earning"], "string");
     await updateDuskGuildEconomySettings({ guildId: GUILD_A, expectedRevision: 0, actor: ADMIN_ID, reason: "race the open panel", patch: { market: { personalPlusOne: { priceDuskits: 175 } } } });
     await collect(staleControl);
-    expect(staleControl.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("stale") }));
+    expect(staleControl.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("stale") }));
     expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: 1, market: { personalPlusOne: { priceDuskits: 175 } } } });
 
     const modalOpened = setupInteraction(true);
@@ -427,7 +435,8 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
       guild: modalOpened.guild,
       user: { id: ADMIN_ID },
       fields: { getTextInputValue: () => "200" },
-      reply: vi.fn().mockResolvedValue(undefined),
+      deferReply: vi.fn().mockResolvedValue(undefined),
+      editReply: vi.fn().mockResolvedValue(undefined),
     };
     const modalCollect = modalOpened.collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     if (typeof modalCollect !== "function") throw new Error("setup collector was not registered");
@@ -440,7 +449,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     await modalCollect(staleModal);
     expect(staleModal.showModal).toHaveBeenCalledOnce();
     expect(staleModal.awaitModalSubmit).toHaveBeenCalledOnce();
-    expect(submitted.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Settings changed while this price form was open") }));
+    expect(submitted.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Settings changed while this price form was open") }));
     expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: modalRevision + 1, market: { personalPlusOne: { priceDuskits: 180 } } } });
   });
 
