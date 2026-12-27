@@ -52,6 +52,9 @@ import { todoSnapshotService } from "./TodoSnapshotService";
 import { normalizeSyncTimeZone } from "./syncTimeZone";
 import { toEpochSeconds } from "../helper/zonedDateTime";
 
+/** A guarded roster edit found the stored values already changed. */
+export class RosterStaleWriteError extends Error {}
+
 export const ROSTER_LIFECYCLE_STATE = {
   ACTIVE: "ACTIVE",
   OPEN: "OPEN",
@@ -7185,6 +7188,8 @@ export class RosterService {
     importMembers?: boolean | null;
     lifecycleState?: RosterLifecycleState | null;
     updatedByDiscordUserId?: string | null;
+    /** Stored values the caller edited from; the write is refused if any of them changed since. */
+    expected?: Partial<RosterRecord>;
   }): Promise<RosterRecord | null> {
     const roster = await prisma.roster.findUnique({
       where: { id: input.rosterId },
@@ -7289,12 +7294,15 @@ export class RosterService {
     let updated: any;
     try {
       updated = await prisma.roster.update({
-        where: { id: roster.id },
+        where: { ...((input.expected ?? {}) as object), id: roster.id },
         data,
         select: ROSTER_RECORD_SELECT,
       });
     } catch (error) {
       const candidate = error as { code?: unknown; meta?: unknown };
+      if (input.expected && candidate?.code === "P2025") {
+        throw new RosterStaleWriteError();
+      }
       if (
         candidate?.code === "P2004" &&
         JSON.stringify(candidate.meta ?? {}).includes("Roster_weight_bounds_check")

@@ -1050,7 +1050,7 @@ jobs:
             # predecessor Prisma schema; the real wrapper applies the candidate
             # SQL through its routine authorization path.
             automatic_schema="$RUNNER_TEMP/automatic-migration-baseline.prisma"
-            git show d7c282fac192ea246b99adec8776a26a7a00e2e2:prisma/schema.prisma > "$automatic_schema"
+            git show 23d708770591b8e28e5e2d4cd46a3164c0790194:prisma/schema.prisma > "$automatic_schema"
             test -s "$automatic_schema"
             automatic_url="$CC_AUTOMATIC_MIGRATION_DATABASE_URL"
             docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$automatic_url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$automatic_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate
@@ -1061,7 +1061,7 @@ jobs:
           sys.path.insert(0, "scripts")
           import migration_compatibility as migrations
           output = Path(sys.argv[2])
-          target = "20261227080000_add_weight_lab_analysis"
+          target = "20261227090000_add_dusk_eligibility_exceptions"
           inventory = [item for item in migrations.migration_inventory(Path(sys.argv[1])) if item["name"] < target]
           def sql(value):
               return "'" + value.replace("'", "''") + "'"

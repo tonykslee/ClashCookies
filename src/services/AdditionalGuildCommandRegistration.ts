@@ -43,7 +43,7 @@ export function publicGuildCommandRevocationRequested(raw: string | undefined): 
 export function additionalSafeComponentCommand(customId: string): string | undefined {
   // The dashboard status button follows `/sync`, so it stays unavailable wherever that command is.
   if (customId === "fwa-dashboard-status") return "sync";
-  if (customId.startsWith("dusk:") || customId.startsWith("dusk-setup:")) return "dusk";
+  if (customId.startsWith("dusk:") || customId.startsWith("dusk-setup:") || customId.startsWith("dusk-hub:")) return "dusk";
   if (customId.startsWith("base-contest:")) return "base-contest";
   if (customId.startsWith("link-status-page:")) return "link";
   if (customId.startsWith("todo-page:") || customId.startsWith("todo-refresh:")) return "todo";
