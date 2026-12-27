@@ -6,6 +6,7 @@ export const GUILD_REWARD_FIELDS = [
   { key: "participation", option: "war_attacks", recommended: 4, label: "War: using every attack" },
   { key: "sixPackBonus", option: "war_six_pack", recommended: 4, label: "War: two 3-star attacks, extra" },
   { key: "speedBonus", option: "war_speed", recommended: 2, label: "War: every attack within 12 hours, extra" },
+  { key: "hitUpBonus", option: "war_hit_up", recommended: 0, label: "War: per Town Hall level hit up (2+ stars)" },
   { key: "cwlAttack", option: "cwl_attack", recommended: 2, label: "CWL: using the day's attack" },
   { key: "cwlThreeStar", option: "cwl_three_star", recommended: 2, label: "CWL: three stars, extra" },
   { key: "raidAllAttacks", option: "raid", recommended: 4, label: "Raid weekend: using every attack" },
