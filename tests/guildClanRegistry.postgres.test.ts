@@ -387,3 +387,14 @@ describe.skipIf(!databaseUrl)("server clan war overlay for todo and reminders", 
     expect(await overlayGuildClanWars([tracked], { guildId: SERVER_A }, now)).toEqual([tracked]);
   });
 });
+
+describe("server clan poll rotation", () => {
+  it("stays within the limit and reaches every clan in turn", async () => {
+    const { guildClanPollSlice, GUILD_CLAN_WAR_INTERVAL_MS } = await import("../src/services/GuildClanWarEvidenceService");
+    const tags = ["#A", "#B", "#C", "#D", "#E"];
+    expect(guildClanPollSlice(tags, new Date(0), 5)).toEqual(tags);
+    const passes = [0, 1, 2].map((pass) => guildClanPollSlice(tags, new Date(pass * GUILD_CLAN_WAR_INTERVAL_MS), 2));
+    expect(passes.every((slice) => slice.length === 2)).toBe(true);
+    expect(new Set(passes.flat())).toEqual(new Set(tags));
+  });
+});

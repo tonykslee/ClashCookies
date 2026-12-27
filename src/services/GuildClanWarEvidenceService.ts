@@ -15,6 +15,17 @@ export const GUILD_CLAN_CWL_LAST_DAY = 12;
 type CurrentWarSource = { getCurrentWar(tag: string): Promise<ClanWar | null> };
 
 /**
+ * Purpose: keep each pass within the limit while every listed clan still gets its turn. Successive 15-minute passes
+ * take successive slices; the choice depends only on the time, so it survives restarts.
+ */
+export function guildClanPollSlice(clanTags: string[], now: Date, limit = GUILD_CLAN_WAR_POLL_LIMIT): string[] {
+  if (clanTags.length <= limit) return clanTags;
+  const pass = Math.floor(now.getTime() / GUILD_CLAN_WAR_INTERVAL_MS);
+  const start = (pass * limit) % clanTags.length;
+  return [...clanTags, ...clanTags].slice(start, start + limit);
+}
+
+/**
  * Purpose: store one observed war of a server clan. Idempotent: the lineup and each attack are written once, and an
  * ended war never goes back to in progress. Preparation and unreadable wars write nothing.
  */
@@ -99,7 +110,7 @@ export async function collectGuildClanEvidence(
     console.warn(`[guild-clan] event=poll_limit_reached limit=${GUILD_CLAN_WAR_POLL_LIMIT}`);
   }
   const counts = { polled: 0, failed: 0 };
-  for (const clanTag of clanTags.slice(0, GUILD_CLAN_WAR_POLL_LIMIT)) {
+  for (const clanTag of guildClanPollSlice(clanTags, now)) {
     counts.polled += 1;
     const attempt = async (source: string, work: () => Promise<unknown>) => {
       try {
