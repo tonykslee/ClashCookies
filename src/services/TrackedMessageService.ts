@@ -4759,7 +4759,11 @@ export class TrackedMessageService {
     const reopen =
       hasUnboundFwaBasesRows ||
       metadata.rows.some((row) => isProvisionalFwaMatchChecklistRow(row, params.syncEpochMs));
-    if (metadata.autoRefreshCompletedAtIso && !reopen) {
+    // Bases rows can change after they first have a valid roster digest: late canonical archives
+    // can unlock carry-forward, and a later roster snapshot can introduce incoming players. Keep
+    // their existing checklist eligible for the bounded sync safety window so the scheduler can
+    // reconcile those source changes in place. Mail completion remains terminal as before.
+    if (metadata.autoRefreshCompletedAtIso && !reopen && metadata.kind !== "bases_checklist") {
       return { claimed: false, reason: "completed", claimToken: null, metadata };
     }
     if (metadata.autoRefreshStoppedAtIso) {
@@ -4777,7 +4781,7 @@ export class TrackedMessageService {
           where: {
             id: tracked.id,
             status: TRACKED_MESSAGE_STATUS.ACTIVE,
-            metadata: tracked.metadata as any,
+            metadata: { equals: tracked.metadata as any },
           },
           data: { metadata: stoppedMetadata as any },
         })
@@ -4803,7 +4807,9 @@ export class TrackedMessageService {
     const claimToken = `fwa-checklist-auto-refresh:${params.messageId}:${params.nowMs}:${Math.random().toString(36).slice(2)}`;
     const nextMetadata: FwaMatchChecklistTrackedMetadata = {
       ...metadata,
-      ...(reopen ? { autoRefreshCompletedAtIso: null } : {}),
+      ...(reopen || metadata.kind === "bases_checklist"
+        ? { autoRefreshCompletedAtIso: null }
+        : {}),
       autoRefreshLastAttemptAtIso: new Date(params.nowMs).toISOString(),
       autoRefreshClaimToken: claimToken,
     };
@@ -4812,7 +4818,7 @@ export class TrackedMessageService {
         id: tracked.id,
         status: TRACKED_MESSAGE_STATUS.ACTIVE,
         expiresAt: { gt: new Date(params.nowMs) },
-        metadata: tracked.metadata as any,
+        metadata: { equals: tracked.metadata as any },
       },
       data: { metadata: nextMetadata as any },
     });
@@ -4842,14 +4848,16 @@ export class TrackedMessageService {
       ...(params.expectedTrackedClanTags
         ? { expectedTrackedClanTags: params.expectedTrackedClanTags }
         : {}),
-      ...(params.completedAtIso ? { autoRefreshCompletedAtIso: params.completedAtIso } : {}),
+      ...(params.completedAtIso !== undefined
+        ? { autoRefreshCompletedAtIso: params.completedAtIso }
+        : {}),
       ...(params.stoppedAtIso ? { autoRefreshStoppedAtIso: params.stoppedAtIso } : {}),
     };
     const updated = await prisma.trackedMessage.updateMany({
       where: {
         id: tracked.id,
         status: TRACKED_MESSAGE_STATUS.ACTIVE,
-        metadata: tracked.metadata as any,
+        metadata: { equals: tracked.metadata as any },
       },
       data: { metadata: nextMetadata as any },
     });

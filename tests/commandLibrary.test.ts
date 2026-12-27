@@ -7,7 +7,7 @@ const root = resolve(__dirname, "..");
 const catalogPath = resolve(root, "ops/commands/catalog.json");
 const catalog = JSON.parse(readFileSync(catalogPath, "utf8")) as {
   categories: Array<{ name: string; commands: Array<{
-    name: string; command: string; usage: string; examples: string[]; audienceLabel: string; capabilityNote?: string;
+    name: string; command: string; subcommand: string | null; usage: string; examples: string[]; audienceLabel: string; capabilityNote?: string;
     details: string[]; audiences: string[]; options: Array<{ name: string; required: boolean; type: string }>;
   }> }>;
 };
@@ -27,7 +27,12 @@ describe("static command library", () => {
     for (const name of hiddenRoots) expect(serialized).not.toMatch(new RegExp(`/${name}(?:\\s|\\b)`, "i"));
     expect(serialized).not.toContain("linklist-01");
     expect(all.find((command) => command.command === "base-contest")?.capabilityNote).toContain("Pilot only");
-    expect(all.find((command) => command.command === "dusk")?.capabilityNote).toContain("earning, market purchases, and clan transfers");
+    expect(all.find((command) => command.command === "dusk")?.capabilityNote).toContain("Administrator setup");
+    const duskSetup = all.find((command) => command.command === "dusk" && command.subcommand === "setup");
+    expect(duskSetup).toMatchObject({ name: "dusk setup", audienceLabel: "Administrator", usage: "/dusk setup" });
+    expect(duskSetup?.examples).toEqual(["/dusk setup"]);
+    expect(JSON.stringify(duskSetup)).not.toContain("setup:true");
+    expect(all.find((command) => command.command === "duskit")?.audienceLabel).toBe("Member");
     expect(all.find((command) => command.command === "ticket")?.capabilityNote).toContain("Pilot only");
     expect(all.find((command) => command.command === "fwa")?.audienceLabel).toBe("FWA Leader");
   });

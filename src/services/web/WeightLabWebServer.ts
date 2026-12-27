@@ -21,10 +21,15 @@ const MAX_BODY_BYTES = 256 * 1024;
 const SAVE_ATTEMPTS = { limit: 30, windowMs: 10 * 60_000 };
 const SAVE_STATUS = { saved: 201, duplicate: 200, invalid_request: 400, invalid_export: 400, wrong_account: 409, not_linked: 404, history_full: 409 };
 
+/** Purpose: the one switch for signed-in Weight Lab, its history and verified weights. */
+export function isWeightLabEnabled(env: NodeJS.ProcessEnv): boolean {
+  return ["1", "true", "yes", "on", "enabled"].includes(String(env.DUSK_WEIGHT_LAB_ENABLED ?? "").trim().toLowerCase());
+}
+
 /** Purpose: read the opt-in settings; anything missing or unsafe keeps the listener off. */
 export function resolveWeightLabWebConfig(env: NodeJS.ProcessEnv): DiscordWebSessionConfig | null | "invalid_config" {
   const value = (name: string) => String(env[name] ?? "").trim();
-  if (!["1", "true", "yes", "on", "enabled"].includes(value("DUSK_WEIGHT_LAB_ENABLED").toLowerCase())) return null;
+  if (!isWeightLabEnabled(env)) return null;
   const origin = value("DUSK_WEIGHT_LAB_ORIGIN");
   const clientId = value("DISCORD_OAUTH_CLIENT_ID");
   const clientSecret = value("DISCORD_OAUTH_CLIENT_SECRET");
@@ -69,8 +74,8 @@ export function createWeightLabHandler(dependencies: { config: DiscordWebSession
         return entry ? sendJson(response, 200, { entry }) : sendJson(response, 404, { outcome: "not_found" });
       }
       if (request.method === "GET") {
-        const entries = await listWeightLabHistory(session.id, url.searchParams.get("tag") ?? "");
-        return entries ? sendJson(response, 200, { entries }) : sendJson(response, 404, { outcome: "not_linked" });
+        const history = await listWeightLabHistory(session.id, url.searchParams.get("tag") ?? "", now());
+        return history ? sendJson(response, 200, history) : sendJson(response, 404, { outcome: "not_linked" });
       }
       if (!String(request.headers["content-type"] ?? "").startsWith("application/json")) return sendJson(response, 415, { outcome: "invalid_request" });
       if (!saveAllowed(session.id)) return sendJson(response, 429, { outcome: "rate_limited" });

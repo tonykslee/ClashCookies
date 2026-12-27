@@ -208,6 +208,53 @@ describe("FWA checklist automatic-refresh production path", () => {
     expect(client.channels.fetch).not.toHaveBeenCalled();
   });
 
+  it("rebuilds a completed Bases post so late roster evidence can add incoming players", async () => {
+    const target = makeTarget("bases-1");
+    target.metadata.kind = "bases_checklist";
+    target.metadata.autoRefreshCompletedAtIso = "2026-05-13T00:10:00.000Z";
+    target.metadata.rows[0] = {
+      clanTag: "#PYPY",
+      compactCopyLine: "RR | 🟢 | #OPP | FWA-WIN · ✅ Bases checked and all good",
+      matchType: "FWA",
+      outcome: "WIN",
+      basesStatus: "all_good",
+      rosterDigest: "previous-roster-digest",
+    };
+    const updatedRows = [{
+      ...target.metadata.rows[0],
+      compactCopyLine: "RR | 🟢 | #OPP | FWA-WIN · ❌ Bases not checked · 1 incoming player",
+      basesStatus: "not_checked",
+      rosterDigest: "new-roster-digest",
+      detailLines: ["#23 New Player (TH17)"],
+    }];
+    const message = makeMessage();
+    trackedMessageServiceMock.findCurrentFwaMatchChecklistAutoRefreshTargets.mockResolvedValue([target]);
+    trackedMessageServiceMock.claimFwaMatchChecklistAutoRefresh.mockResolvedValue({
+      claimed: true,
+      reason: "claimed",
+      claimToken: "claim-bases-late-roster",
+      metadata: target.metadata,
+    });
+    stateMock.buildFwaMatchChecklistRenderStateForGuild.mockResolvedValue({
+      rows: updatedRows,
+      scopeKey: "scope-new-roster",
+      expectedTrackedClanTags: ["#PYPY"],
+      syncNumber: 609,
+    });
+    const client = { channels: { fetch: vi.fn().mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } }) } } as any;
+
+    await new FwaMatchChecklistAutoPostSchedulerService(client).runCycle(refreshAt);
+
+    expect(stateMock.buildFwaMatchChecklistRenderStateForGuild).toHaveBeenCalledWith(
+      expect.objectContaining({ guildId: "guild-1", syncMessageId: "sync-1", viewType: "Bases" }),
+    );
+    expect(trackedMessageServiceMock.refreshFwaMatchChecklistMessage).toHaveBeenCalledWith(
+      message,
+      null,
+      expect.objectContaining({ rows: updatedRows, automatic: true, syncNumber: 609 }),
+    );
+  });
+
   it("publishes the roster digest when evidence becomes valid after early Bases completion", async () => {
     const target = makeTarget("bases-1");
     target.metadata.kind = "bases_checklist";

@@ -207,6 +207,13 @@ progress::-moz-progress-bar{background:var(--ink)}
 .accounts button[aria-pressed=true]{background:var(--on-air);color:var(--air-top)}
 .snapshot{margin-top:.6rem;padding:.7rem .9rem;border-left:4px solid var(--edge);background:#00000040;border-radius:0 6px 6px 0}
 .snapshot.bad{font-weight:700}
+.weight-check{position:relative;display:flex;align-items:center;gap:.6rem;width:fit-content;max-width:100%;margin-top:.6rem;padding:.4rem .9rem;border-left:4px solid var(--edge);border-radius:0 6px 6px 0;background:#00000040}
+.weight-check[hidden]{display:none}
+.weight-check.verified{border-left-color:#3fb27f}
+.weight-check .info{flex:none;width:1.6rem;height:1.6rem;padding:0;border:1px solid currentColor;border-radius:50%;background:none;color:inherit;font:italic 700 .95rem/1 serif;cursor:pointer}
+.weight-check .bubble{display:none;position:absolute;z-index:5;top:100%;left:0;width:min(24rem,calc(100vw - 2.5rem));padding:.7rem .9rem;border:1px solid var(--edge);border-radius:6px;background:#1d191b;font-size:.92rem;box-shadow:0 6px 20px #0008}
+.weight-check .info[aria-expanded=true]+.bubble{display:block}
+@media (hover:hover){.weight-check .info:hover+.bubble,.weight-check .bubble:hover{display:block}.weight-check .bubble::before{content:'';position:absolute;bottom:100%;left:0;right:0;height:.6rem}}
 .save{margin-top:1rem;font-size:.92rem;color:var(--on-air-soft);max-width:48rem}
 .save .bad{color:var(--num);font-weight:700}
 .history{background:var(--paper);padding:3rem 0;border-top:1px solid var(--rule)}

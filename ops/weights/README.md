@@ -1,6 +1,6 @@
 # Dusk Defense Weight Recommender V2
 
-The primary page is an import-driven, weight-first recommender. A native village JSON export is parsed on input in the browser, and measured defensive war weight is entered separately. For anonymous visitors, and everyone while accounts are off, no export data, derived profile, measurement, or analytics is submitted or stored. Signed-in members can keep a private history (see below). The manual what-if editor and contribution controls are absent from the page. The previous UI and research importer remain dormant and are not loaded by V2. The existing research intake service, deletion-receipt handling, and admitted reward-processing APIs are unchanged, so they retain their existing ability to honor prior receipts and admitted reward records.
+The primary page is an import-driven, weight-first recommender. A native village JSON export is parsed on input in the browser, and measured defensive war weight is entered separately. For anonymous visitors, and everyone while accounts are off, no export data, derived profile, measurement, or analytics is submitted or stored. Signed-in members can keep a history, also used to improve the estimate (see below). The manual what-if editor and contribution controls are absent from the page. The previous UI and research importer remain dormant and are not loaded by V2. The existing research intake service, deletion-receipt handling, and admitted reward-processing APIs are unchanged, so they retain their existing ability to honor prior receipts and admitted reward records.
 
 The page answers first. Inputs fold into one row after a valid paste, then the headline names the best upgrade and a five-step plan stands on one horizon line. "Paste from clipboard" reads a copied export in one tap, on this device only; if the browser refuses, the page asks for a normal paste. Artwork slots stay empty until the artwork map has loaded, and initials show only when there is no art. Artwork area follows the war weight one copy adds, with a floor so small gains stay visible, and each number's width follows it too. Below that are a bar from the current weight to the goal, a builder timeline for the fastest route, active builds, every upgrade available today, and the village inventory. Visible war-weight estimates lead because the goal uses that unit; exact StrengthWeight is shown second. Ranking is unchanged: gain per copy first. With a goal set, all plan steps stay in the lineup and the bar counts only the steps needed to reach it.
 
@@ -116,7 +116,7 @@ For a website-only activation, require an owner-authorized, reviewed, merged exa
 - The preview and disposable Caddy checks do not prove production DNS, HTTPS, or host readiness.
 - No merge, deployment, route activation, DNS edit, live Compose change, or live Caddy change is part of this handoff.
 
-## Signed-in accounts and private history (off by default)
+## Signed-in accounts and saved history (off by default)
 
 `account.mjs` does nothing while `account-config.mjs` says `accountsEnabled = false`. When it is on, a member can sign in with Discord, choose one of their linked accounts and keep a dated history of measured war weights. The page calls `/auth/*` and `/lab/api/*` on its own origin. The bot answers them on a separate listener that is off by default and never starts in mirror mode. Sign-in uses its own host-only cookie, so duskhq.xyz and Weight Lab sessions are never shared and no cross-origin access is granted. Links come from the same `PlayerLink` records as `/link` and duskhq.xyz; linking itself stays on `https://duskhq.xyz/account`.
 
@@ -130,11 +130,25 @@ Manual privacy deletion (the operator runs this for the verified requester, afte
 DELETE FROM "WeightLabAnalysis" WHERE "discordUserId" = '<requester Discord user ID>';
 ```
 
-Unlinking a tag hides its history but does not delete it.
+Unlinking a tag hides its history but does not delete it, and it is no longer used for refits.
+
+### Improving the estimate from saved history
+
+Saved history is also used to refit the verified-weight line, without Discord IDs or player tags. There is no separate opt-in; the privacy wording must say this and how to object before sign-in is turned on. See `docs/specs/weight-lab-training-privacy.md`.
+
+The refit is manual and read-only. With Weight Lab enabled, on a built release, run `npm run refit:weight-check`. It prints totals only. It uses at most 3 exports per account and 30 accounts per member, drops weights more than 8,000 from what similar villages report, and ignores tags the member no longer holds. A proposal is `accepted` only if it keeps every supported Town Hall and, on accounts left out of the fit, misses by less on average with no fewer weights within 2,000. A new Town Hall needs 3 accounts and 95% within 2,000. Review the output, then change `WEIGHT_CHECK_MODEL` in a pull request. The filter cannot catch a believable made-up weight, so the review matters.
+
+Nothing is copied out of history, so deleted entries are never used again. Numbers already in `WEIGHT_CHECK_MODEL` are totals and are not recalculated. To honor an objection without deleting history, add the member's Discord user ID to `DUSK_WEIGHT_LAB_TRAINING_EXCLUDE` (comma separated).
+
+### Verified weight
+
+The server compares the newest saved export of an account with its measured weight. It is **verified** when the Town Hall is 15, 17 or 18, the weight is within 2,000 of the fitted line, the export is at most 30 days old, the account's Town Hall has not changed and the tag has not been unlinked or moved since. Everything else is saved and shown as unverified with the reason. The member sees their verified weight beside the current weight in their own `/accounts` view. It is not added when someone else looks up their accounts; a view the member posts publicly does include it. It does not change rosters, FWA tools or any stored weight, and nothing extra is stored: the answer is worked out from history, only while `DUSK_WEIGHT_LAB_ENABLED` is on.
+
+It is an estimate-based check, not a game reading. An export can be edited and ordinary linking does not prove ownership. The line was fitted on one player's 29 exports from 14 accounts at those Town Halls (worst miss when the account was left out: 1,266); rushed or unusual villages are untested. The line lives in `WEIGHT_CHECK_MODEL` in `src/services/weightLabCheck.ts`. Raw exports used for the first fit are not kept in this repository.
 
 To turn it on, each step needs the owner's approval:
 
-1. Approve and publish privacy wording that covers the stored fields above, and confirm encryption at rest and backup expiry.
+1. Approve and publish privacy wording that covers the stored fields above and their use to improve the estimate, and confirm encryption at rest and backup expiry.
 2. Deploy the release with migration `20261227080000_add_weight_lab_analysis`.
 3. Add the redirect URL `https://weightlab.duskhq.xyz/auth/discord/callback` to the Discord application.
 4. Set `DUSK_WEIGHT_LAB_ENABLED=true`, `DUSK_WEIGHT_LAB_ORIGIN=https://weightlab.duskhq.xyz`, `DUSK_WEB_HOST=0.0.0.0`, `DUSK_WEB_SESSION_SECRET`, `DISCORD_OAUTH_CLIENT_ID` and `DISCORD_OAUTH_CLIENT_SECRET` in the private runtime configuration. Port 8083 (`DUSK_WEIGHT_LAB_PORT`) stays on the private Docker network.

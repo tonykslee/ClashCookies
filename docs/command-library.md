@@ -13,7 +13,7 @@ node -r ts-node/register scripts/generate-command-library.ts --check
 
 The generator classifies every current root into a reviewed public allowlist or a hidden list. It fails if a registered root is unclassified or a listed root disappears, so command changes require an explicit visibility decision. Hidden roots include operational, owner-only, moderation, permissions, and data-link surfaces such as `bot-logs`, `telemetry`, `force`, `dusk-admin`, and `sheet`. Documentation paragraphs that invoke hidden roots are omitted from public command details/examples, and Discord IDs and player tags in copied docs are replaced with placeholders.
 
-Capability notes distinguish `/base-contest` as pilot-only for explicitly configured test servers; `/dusk`'s private wallet view from separately gated earning, purchase, and transfer features; and FWA, staff, and server-configuration-dependent commands from member defaults. Per-guild roles, permissions, and setup still affect access; the page does not claim production activation.
+Capability notes distinguish `/base-contest` as pilot-only for explicitly configured test servers; `/duskit`'s private wallet portal from separately gated earning, purchase, and transfer features; and FWA, staff, and server-configuration-dependent commands from member defaults. Per-guild roles, permissions, and setup still affect access; the page does not claim production activation.
 
 ## Route handoff
 

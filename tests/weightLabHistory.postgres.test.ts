@@ -3,6 +3,9 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { createPlayerLink, deletePlayerLink, revokePlayerLinkVerification } from "../src/services/PlayerLinkService";
+import { listVerifiedWeights } from "../src/services/WeightLabHistoryService";
+import { WEIGHT_CHECK_MODEL, villageUpgradePoints } from "../src/services/weightLabCheck";
+import { loadRefitPairs } from "../src/services/weightLabRefit";
 import { createWeightLabHandler } from "../src/services/web/WeightLabWebServer";
 import type { DiscordFetch } from "../src/services/web/DiscordWebSession";
 import { assertDisposableDatabaseUrl } from "./helpers/disposableDatabase";
@@ -90,6 +93,7 @@ const link = (playerTag: string, targetDiscordUserId: string) => createPlayerLin
 describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
   beforeEach(async () => {
     await prisma.weightLabAnalysis.deleteMany();
+    await prisma.playerLinkOwnershipEvent.deleteMany();
     await prisma.playerCurrent.deleteMany();
     await prisma.playerLink.deleteMany();
     clock = Date.parse("2026-12-27T00:00:00Z");
@@ -233,5 +237,66 @@ describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
     const cookie = await signIn(ALICE);
     expect((await save(cookie, submission(MAIN, override))).status).toBe(400);
     expect(await prisma.weightLabAnalysis.count()).toBe(0);
+  });
+
+  const checked = (timestamp = Date.parse("2026-12-26T00:00:00Z") / 1000) =>
+    village(MAIN, { timestamp, buildings: [{ data: 1000001, lvl: 15 }, { data: 1000009, lvl: 20, cnt: 8 }], traps: [] });
+  const fitting = Math.round(WEIGHT_CHECK_MODEL.starts[15]! + WEIGHT_CHECK_MODEL.slope * villageUpgradePoints(checked())!);
+  const saveChecked = (cookie: string, extra: Record<string, unknown> = {}) =>
+    save(cookie, submission(MAIN, { export: checked(), measuredWeight: fitting, ...extra }));
+
+  it("verifies a weight that agrees with the village, and only that member's /accounts view learns it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: clock });
+    try {
+      const alice = await signIn(ALICE);
+      expect((await saveChecked(alice)).body.check).toMatchObject({ status: "verified", measuredWeight: fitting, expiresAt: "2027-01-25T00:00:00.000Z" });
+      expect((await history(alice, MAIN)).body.check).toMatchObject({ status: "verified" });
+      expect(await listVerifiedWeights(ALICE, [MAIN, ALT])).toEqual(new Map([[MAIN, fitting]]));
+      expect(await listVerifiedWeights(BOB, [MAIN])).toEqual(new Map());
+
+      expect((await saveChecked(alice, { measuredWeight: fitting + 5000 })).body.check).toMatchObject({ status: "unverified", reason: "too_far" });
+      expect(await listVerifiedWeights(ALICE, [MAIN])).toEqual(new Map());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an unsupported Town Hall saved but unverified", async () => {
+    const saved = await save(await signIn(ALICE), submission(MAIN));
+    expect(saved.body).toMatchObject({ outcome: "saved", check: { status: "unverified", reason: "unsupported_town_hall" } });
+  });
+
+  it("stops counting after 30 days or a Town Hall change", async () => {
+    const alice = await signIn(ALICE);
+    await saveChecked(alice);
+    await prisma.playerCurrent.create({ data: { playerTag: MAIN, townHall: 16 } });
+    expect((await history(alice, MAIN)).body.check).toMatchObject({ status: "unverified", reason: "town_hall_changed" });
+    await prisma.playerCurrent.deleteMany();
+    clock = Date.parse("2027-01-26T00:00:00Z");
+    expect((await history(await signIn(ALICE), MAIN)).body.check).toMatchObject({ status: "unverified", reason: "export_too_old" });
+  });
+
+  it("stops counting once the tag has been unlinked or has changed hands, even if it comes back", async () => {
+    const alice = await signIn(ALICE);
+    await saveChecked(alice);
+    // The disposable schema has no ownership triggers, so write the event they would have recorded.
+    await prisma.playerLinkOwnershipEvent.create({ data: { playerTag: MAIN, kind: "REMOVED", ownerProven: false, recordedAt: new Date(Date.now() + 60_000) } });
+    expect((await history(alice, MAIN)).body.check).toMatchObject({ status: "unverified", reason: "relinked" });
+  });
+
+  it("gives a refit anonymous pairs from held tags only, without excluded members or deleted history", async () => {
+    await deletePlayerLink({ playerTag: ALT, requestingDiscordUserId: ALICE });
+    await link(ALT, BOB);
+    await save(await signIn(ALICE), submission(MAIN));
+    await save(await signIn(BOB), submission(ALT));
+
+    const both = await loadRefitPairs();
+    expect(both).toHaveLength(2);
+    expect(Object.keys(both[0]!).sort()).toEqual(["account", "points", "townHall", "weight"]);
+    expect(await loadRefitPairs([BOB])).toHaveLength(1);
+    await deletePlayerLink({ playerTag: MAIN, requestingDiscordUserId: ALICE });
+    expect(await loadRefitPairs()).toHaveLength(1);
+    await prisma.weightLabAnalysis.deleteMany({ where: { discordUserId: BOB } });
+    expect(await loadRefitPairs()).toEqual([]);
   });
 });

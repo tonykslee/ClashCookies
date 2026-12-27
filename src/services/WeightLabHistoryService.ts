@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { getPlayerLinksForDiscordUserWithTrust, normalizePlayerTag } from "./PlayerLinkService";
+import { readWeightCheck, type WeightCheck } from "./weightLabCheck";
 
 /**
  * Private Weight Lab history. PlayerLink stays the only owner of who holds a tag: every read and write needs the
@@ -29,7 +30,7 @@ export type WeightLabEntry = {
 };
 
 export type WeightLabSaveResult =
-  | { outcome: "saved" | "duplicate"; entry: WeightLabEntry }
+  | { outcome: "saved" | "duplicate"; entry: WeightLabEntry; check: WeightCheck | null }
   | { outcome: "invalid_request" | "invalid_export" | "wrong_account" | "not_linked" | "history_full" };
 
 const integer = (value: unknown, min: number, max: number): value is number =>
@@ -110,8 +111,10 @@ export async function listWeightLabAccounts(discordUserId: string) {
   });
 }
 
-/** Purpose: the member's own history for one held tag, oldest first; null when they do not hold it. */
-export async function listWeightLabHistory(discordUserId: string, tag: string): Promise<WeightLabEntry[] | null> {
+/** Purpose: the member's own history for one held tag, oldest first, with the check of its newest export; null when they do not hold it. */
+export async function listWeightLabHistory(
+  discordUserId: string, tag: string, now = Date.now(),
+): Promise<{ entries: WeightLabEntry[]; check: WeightCheck | null } | null> {
   const playerTag = normalizePlayerTag(tag);
   if (!playerTag) return null;
   return prisma.$transaction(async (tx) => {
@@ -121,7 +124,7 @@ export async function listWeightLabHistory(discordUserId: string, tag: string): 
       orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       select: entrySelect,
     });
-    return rows.map(toEntry);
+    return { entries: rows.map(toEntry), check: await readWeightCheck(discordUserId, playerTag, now, tx) };
   });
 }
 
@@ -171,6 +174,15 @@ export async function saveWeightLabAnalysis(discordUserId: string, input: Record
       skipDuplicates: true,
     });
     const row = await tx.weightLabAnalysis.update({ where: key, data: count ? {} : { measuredWeight, goalWeight, calculatorVersion }, select: entrySelect });
-    return { outcome: count ? "saved" : "duplicate", entry: toEntry(row) };
+    return { outcome: count ? "saved" : "duplicate", entry: toEntry(row), check: await readWeightCheck(discordUserId, playerTag, now, tx) };
   });
+}
+
+/** Purpose: verified weights among the member's own held tags, for their own `/accounts` view. */
+export async function listVerifiedWeights(discordUserId: string, playerTags: string[]): Promise<Map<string, number>> {
+  const saved = await prisma.weightLabAnalysis.findMany({
+    where: { discordUserId, playerTag: { in: playerTags } }, distinct: ["playerTag"], select: { playerTag: true },
+  });
+  const checks = await Promise.all(saved.map(async ({ playerTag }) => [playerTag, await readWeightCheck(discordUserId, playerTag)] as const));
+  return new Map(checks.flatMap(([tag, check]) => (check?.status === "verified" ? [[tag, check.measuredWeight] as const] : [])));
 }

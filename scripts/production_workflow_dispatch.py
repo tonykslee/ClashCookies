@@ -2,7 +2,7 @@
 """Receiver-side preflight for the explicit immutable production dispatch.
 
 This is orchestration glue only.  It validates the main-only dispatch, exact
-reviewed wrapper/adapter parity, and receiver-owned request custody before
+reviewed wrapper/adapter/provenance parity, and receiver-owned request custody before
 ``execve`` hands control to the established ``deploy-prod.sh`` wrapper.
 """
 
@@ -26,6 +26,7 @@ DISPATCH_REF_ENV = "CC_IMMUTABLE_RUNTIME_GITHUB_REF"
 APPROVED_WRAPPER_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_WRAPPER_SHA256"
 APPROVED_ADAPTER_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_ADAPTER_SHA256"
 APPROVED_DISPATCH_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_DISPATCH_SHA256"
+APPROVED_PROVENANCE_SHA_ENV = "CC_IMMUTABLE_RUNTIME_APPROVED_PROVENANCE_SHA256"
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -87,13 +88,17 @@ def _bounded_digest(path: Path, expected: str, label: str) -> None:
     _require(digest.hexdigest() == expected, f"{label} does not match exact reviewed material")
 
 
-def verify_installed_parity(*, wrapper_path: Path, adapter_path: Path, dispatch_path: Path | None = None) -> None:
+def verify_installed_parity(*, wrapper_path: Path, adapter_path: Path, provenance_path: Path, dispatch_path: Path | None = None) -> None:
+    """Require exact reviewed digests for every receiver module used here."""
     expected_wrapper = os.environ.get(APPROVED_WRAPPER_SHA_ENV)
     expected_adapter = os.environ.get(APPROVED_ADAPTER_SHA_ENV)
     _require(isinstance(expected_wrapper, str) and SHA256_RE.fullmatch(expected_wrapper) is not None, f"{APPROVED_WRAPPER_SHA_ENV} is missing or malformed")
     _require(isinstance(expected_adapter, str) and SHA256_RE.fullmatch(expected_adapter) is not None, f"{APPROVED_ADAPTER_SHA_ENV} is missing or malformed")
     _bounded_digest(wrapper_path, expected_wrapper, "installed deploy wrapper")
     _bounded_digest(adapter_path, expected_adapter, "installed immutable adapter")
+    expected_provenance = os.environ.get(APPROVED_PROVENANCE_SHA_ENV)
+    _require(isinstance(expected_provenance, str) and SHA256_RE.fullmatch(expected_provenance) is not None, f"{APPROVED_PROVENANCE_SHA_ENV} is missing or malformed")
+    _bounded_digest(provenance_path, expected_provenance, "installed runtime provenance module")
     if dispatch_path is not None:
         expected_dispatch = os.environ.get(APPROVED_DISPATCH_SHA_ENV)
         _require(isinstance(expected_dispatch, str) and SHA256_RE.fullmatch(expected_dispatch) is not None, f"{APPROVED_DISPATCH_SHA_ENV} is missing or malformed")
@@ -108,7 +113,8 @@ def prepare_dispatch_environment() -> tuple[Path, dict[str, Any]]:
     wrapper_path = Path.home() / "deploy-prod.sh"
     adapter_path = Path.home() / ".local" / "lib" / "clashcookies" / "production_wrapper_immutable_runtime.py"
     dispatch_path = Path.home() / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py"
-    verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path, dispatch_path=dispatch_path)
+    provenance_path = adapter_path.with_name("runtime_artifact_provenance.py")
+    verify_installed_parity(wrapper_path=wrapper_path, adapter_path=adapter_path, provenance_path=provenance_path, dispatch_path=dispatch_path)
     import immutable_runtime_preparation as preparation
     import production_wrapper_immutable_runtime as wrapper
 
