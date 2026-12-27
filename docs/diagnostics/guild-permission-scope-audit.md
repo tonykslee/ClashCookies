@@ -53,3 +53,6 @@ Next slices before widening beyond these four: (1) audit shared `TrackedClan` an
 
 `PlayerLink` is one global table. Outside `GUILD_ID`, `/link` offers only `verify` (writes a link after the Clash API accepts the player token), `status` (the caller's links) and `delete` (the caller's own, never the administrator override); `/accounts` shows only the caller's accounts, with no tag or user lookup, autocomplete, weight entry or todo button. Token-proven ownership applies to every server, so no server can claim or remove another member's tag. Tracked-clan data is not read.
 
+## Pilot additions: `/todo` and `/remindme`
+
+Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Public rollout still needs a bound on snapshot refresh for activated users.

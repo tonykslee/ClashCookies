@@ -222,6 +222,8 @@ In a pilot server (`DISCORD_TEST_COMMAND_GUILD_IDS`), `/clan add tag:<tag> type:
 
 Linking in those servers: `/link verify` (in-game API token), `/link status`, `/link delete` (own links only) and `/accounts` (own accounts only).
 
+`/todo` and `/remindme` work there too, for your own linked accounts. War status and war reminders include regular wars of the competitive clans a server lists with `/clan`.
+
 `/shop` sells a server's own items for its Duskits. Members use `/shop list` and `/shop buy`; administrators use `add` (optionally with a role given automatically), `remove`, `orders`, `deliver` and `refund`.
 
 ## Autorole nickname templates

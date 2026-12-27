@@ -1,4 +1,5 @@
-﻿import {
+﻿import { linkHint } from "../helper/linkHint";
+import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
   ButtonBuilder,
@@ -452,7 +453,7 @@ async function buildTodoRenderResult(input: {
     return {
       ok: false,
       message:
-        "no_linked_tags: no linked player tags found for your Discord account. Use `/link create player-tag:<tag>` first.",
+        `no_linked_tags: no linked player tags found for your Discord account. Use ${linkHint(input.scope.guildScopeId)} first.`,
     };
   }
 

@@ -351,6 +351,43 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
   });
 });
 
+describe.skipIf(!databaseUrl)("server clan war overlay for todo and reminders", () => {
+  const CLAN = "#2QG2C08UP";
+  const PLAYER = "#PY2QGLV";
+  const start = new Date("2026-10-01T00:00:00Z");
+  const now = new Date("2026-10-01T06:00:00Z");
+  const snapshot = { playerTag: PLAYER, warActive: false, warSourceUpdatedAt: null };
+
+  beforeAll(async () => {
+    await prisma.guildClanWarAttack.deleteMany();
+    await prisma.guildClanWarMember.deleteMany();
+    await prisma.guildClanWar.deleteMany();
+    await prisma.guildClan.deleteMany();
+    await prisma.guildClan.create({ data: { guildId: SERVER_A, clanTag: CLAN, name: "Alpha" } });
+    const key = { clanTag: CLAN, warStartTime: start };
+    await prisma.guildClanWar.create({
+      data: { ...key, warEndTime: new Date("2026-10-02T00:00:00Z"), state: "inWar", teamSize: 10, attacksPerMember: 2 },
+    });
+    await prisma.guildClanWarMember.create({ data: { ...key, playerTag: PLAYER, mapPosition: 3 } });
+    await prisma.guildClanWarAttack.create({ data: { ...key, playerTag: PLAYER, attackOrder: 1, stars: 3, destruction: 100 } });
+  });
+
+  it("shows a war only to the server that lists the clan, and not after it ends", async () => {
+    const { overlayGuildClanWars } = await import("../src/services/GuildClanWarOverlay");
+    const [shown] = await overlayGuildClanWars([snapshot], { guildId: SERVER_A }, now);
+    expect(shown).toMatchObject({
+      warActive: true, warClanTag: CLAN, warClanName: "Alpha", warPosition: 3, warAttacksUsed: 1, warAttacksMax: 2,
+    });
+    expect(await overlayGuildClanWars([snapshot], { guildId: SERVER_B }, now)).toEqual([snapshot]);
+
+    const [own] = await overlayGuildClanWars([snapshot], "allServers", now);
+    expect(own).toMatchObject({ warActive: true, warClanName: CLAN });
+    expect(await overlayGuildClanWars([snapshot], { guildId: SERVER_A }, new Date("2026-10-03T00:00:00Z"))).toEqual([snapshot]);
+    const tracked = { ...snapshot, warActive: true };
+    expect(await overlayGuildClanWars([tracked], { guildId: SERVER_A }, now)).toEqual([tracked]);
+  });
+});
+
 describe.skipIf(!databaseUrl)("server clan health", () => {
   const CLAN = "#2QG2C08UP";
   const now = new Date("2026-10-15T12:00:00Z");
