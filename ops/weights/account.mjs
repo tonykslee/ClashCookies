@@ -1,5 +1,5 @@
 /**
- * Optional signed-in layer over Weight Lab: linked accounts and private history from this site's own API.
+ * Optional signed-in layer over Weight Lab: linked accounts and saved history from this site's own API.
  * With accounts off, or signed out, nothing about a village leaves the browser.
  */
 import { accountsEnabled } from './account-config.mjs';
@@ -32,7 +32,7 @@ function note(text, bad = false) {
 function status(text, bad = false) {
   const node = $('#save-message'); node.textContent = text; node.classList.toggle('bad', bad);
 }
-const idleStatus = 'Your war weight, goal and the village details these results need are saved to your private history automatically.';
+const idleStatus = 'Adding your weight saves this to your history. Saved entries also improve the estimate, without your name or tag. You can ask us to leave yours out.';
 const account = () => accounts.find((a) => a.playerTag === selected);
 const label = (a) => a.playerName ?? a.playerTag;
 
@@ -243,7 +243,7 @@ document.addEventListener('lab:state', (event) => {
   lab = event.detail;
   if (!signedIn) return;
   const message = $('#import-message');
-  if (message.textContent.startsWith('Read on this device.')) message.textContent = 'Read on this device, and saved to your private history once you add the weight.';
+  if (message.textContent.startsWith('Read on this device.')) message.textContent = 'Read on this device, and saved to your history once you add the weight.';
   if (filling) return;
   if (snapshot) {
     if (lab.exportText === snapshot.text) return;
