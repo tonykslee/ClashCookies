@@ -103,7 +103,7 @@ describe.skipIf(!databaseUrl)("guild clan registry", () => {
       await run(SERVER_A, "add", "#2QG2C08UP");
       await run(SERVER_B, "add", "#2QG2C08UP");
       expect(await run(SERVER_A, "add", "#2QG2C08UP", true, "FWA")).toBe(
-        "`#2QG2C08UP` is now FWA. FWA tools are not available in this server yet.",
+        "`#2QG2C08UP` is now FWA. Check its points with `/clan points`.",
       );
       expect((await service.list(SERVER_A)).map((clan) => clan.type)).toEqual(["FWA"]);
       expect((await service.list(SERVER_B)).map((clan) => clan.type)).toEqual(["COMPETITIVE"]);

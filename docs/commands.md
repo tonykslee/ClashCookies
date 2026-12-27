@@ -228,6 +228,8 @@ Linking in those servers: `/link verify` (in-game API token), `/link status`, `/
 
 `/roster` also works there for CWL rosters of clans added with `/clan add`. Season planning, member import and setting account weights are not available, and FWA rosters cannot be created. Creating or refreshing those rosters never changes the CWL registry, CWL state or FWA member data.
 
+`/clan points [tag:<tag>]` reads the FWA points balance for the server's FWA-type clans, and for each one's current war opponent. It runs only when asked (administrators only), starts no FWA job, and is the only FWA tool available there.
+
 ## Autorole nickname templates
 
 Autorole can apply Discord nicknames during `/autorole refresh` when nickname sync is enabled:
