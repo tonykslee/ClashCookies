@@ -410,6 +410,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     const blocked = setupInteraction(true, false);
     await Dusk.run({} as never, blocked.value as never, {} as never);
     await collectSetupAction(blocked, "navigate", ["market"], "string");
+    await collectSetupAction(blocked, "market-item-select", ["personal-plus-one"], "string");
     const blockedRole = await collectSetupAction(blocked, "market-role", ["300000000000000004"], "role");
     expect(blockedRole.followUp).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining("Manage Roles permission") }));
     expect(await getDuskGuildEconomyAuthority(GUILD_A)).toMatchObject({ source: "database", config: { revision: 0, market: { personalPlusOne: { roleId: null } } } });
@@ -432,6 +433,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     const modalOpened = setupInteraction(true);
     await Dusk.run({} as never, modalOpened.value as never, {} as never);
     await collectSetupAction(modalOpened, "navigate", ["market"], "string");
+    await collectSetupAction(modalOpened, "market-item-select", ["personal-plus-one"], "string");
     await collectSetupAction(modalOpened, "navigate-market-price-review");
     const modalAuthority = await getDuskGuildEconomyAuthority(GUILD_A);
     if (modalAuthority.source !== "database") throw new Error("expected database config");

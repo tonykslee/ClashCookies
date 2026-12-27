@@ -383,7 +383,7 @@ describe("Dusk setup Components V2 renderer", () => {
 
     expect(earning).toContain("earning-review");
     expect(market).toContain("market-review");
-    expect(market).toContain("navigate-market-price-review");
+    expect(market).not.toContain("market-price");
     expect(transfer).toContain("transfer-preview");
     expect(transfer).not.toContain("transfer-confirm");
 
@@ -432,12 +432,21 @@ describe("Dusk setup Components V2 renderer", () => {
     expect(eligibility).toContain("account-policy-review");
     expect(eligibility).toContain("Account policy");
 
-    const marketTree = components(buildDuskSetupPanelV2(input({ page: "market" })));
-    const market = JSON.stringify(marketTree);
-    expect(market).toContain("market-role");
-    expect(market).toContain("navigate-market-price-review");
+    const market = JSON.stringify(components(buildDuskSetupPanelV2(input({
+      page: "market",
+      guildShopItems: [{ name: "Sticker", price: 5 }],
+    }))));
+    expect(market).toContain("market-item-select");
     expect(market).toContain("market-review");
-    expect(marketTree.flatMap(flatten).some((entry) => entry.type === 6)).toBe(true);
+    expect(market).toContain("Clean nickname (7 days):** off sale");
+    expect(market).toContain("Clan-wide +1:** off sale");
+    expect(market).toContain("Sticker: 5 Duskits");
+    const itemTree = components(buildDuskSetupPanelV2(input({ page: "market-item" })));
+    const item = JSON.stringify(itemTree);
+    expect(item).toContain("market-role");
+    expect(item).toContain("navigate-market-price-review");
+    expect(item).toContain("navigate-market-item-status");
+    expect(itemTree.flatMap(flatten).some((entry) => entry.type === 6)).toBe(true);
 
     const transferTree = components(buildDuskSetupPanelV2(input({ page: "transfer" })));
     const transfer = JSON.stringify(transferTree);
@@ -488,7 +497,7 @@ describe("Dusk setup Components V2 renderer", () => {
   });
 
   it("keeps every generated view within Discord's V2 component and custom ID limits", () => {
-    const views = ["overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules", "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member", "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin"] as const;
+    const views = ["overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules", "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member", "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market", "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin"] as const;
     for (const page of views) {
       const tree = components(buildDuskSetupPanelV2(input({ page })));
       const all = tree.flatMap(flatten);
