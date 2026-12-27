@@ -229,6 +229,9 @@ for _group in ("A", "B", "C", "D"):
     }
 
 CANDIDATE_DEVELOPMENT_ONLY_SKIPPED_STEPS = {
+    "Build SHA-bound runtime artifact": {
+        "Runtime lifecycle evidence not eligible",
+    },
     "Validate runtime artifact bytes and provenance": {
         "Install disposable OpenSSH receiver for integration evidence",
         "Prepare exact receiver identity and offline expectation",
