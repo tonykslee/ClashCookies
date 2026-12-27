@@ -106,6 +106,17 @@ type HelpOption = {
 };
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
+  account: {
+    summary: "Open a compact, private-by-default profile for one player tag.",
+    details: [
+      "Use `/account tag:<playerTag>` to open public game data privately, or choose one of your linked tags from autocomplete.",
+      "Use `visibility:public` only when you want the public game profile posted in channel. It never includes Weight Lab history or Discord-link details.",
+      "The profile uses stored game data and labels activity as observed. War weight appears only for your own currently linked tag, from a stored FWA clan roster observation, a recorded external measurement, or estimate-checked Weight Lab history; catalog estimates are not treated as measurements. If the private Weight Lab gate is off, the profile says the value is unavailable; if no measured value exists, it says not recorded and links to Weight Lab.",
+      "The command is currently gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default.",
+      "It uses the existing primary guild command registration; DM/user installation and additional guild rollout are not enabled.",
+    ],
+    examples: ["/account tag:#2QG2C08UP", "/account tag:#2QG2C08UP visibility:public"],
+  },
   "weight-lab-link": {
     summary: "Privately link verified Weight Lab evidence to your Dusk identity after explicit reward consent.",
     details: [

@@ -16,6 +16,7 @@ import { Fwa } from "./commands/Fwa";
 import { KickList } from "./commands/KickList";
 import { Recruitment } from "./commands/Recruitment";
 import { Accounts } from "./commands/Accounts";
+import { Account } from "./commands/Account";
 import { Fillers } from "./commands/Fillers";
 import { TransferControl } from "./commands/TransferControl";
 import { Notify } from "./commands/Notify";
@@ -64,6 +65,7 @@ export const Commands = [
   FindClan,
   CC,
   Accounts,
+  Account,
   GuildShopCommand,
   Todo,
   RemindMe,
