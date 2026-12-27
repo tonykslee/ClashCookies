@@ -35,6 +35,7 @@ export type DisposableDatabaseBase =
   | "ban_evidence_test"
   | "cwl_season_test"
   | "weight_lab_reward_test"
+  | "weight_lab_history_test"
   | "fwa_checklist_catchup_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 

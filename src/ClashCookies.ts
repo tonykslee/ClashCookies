@@ -26,6 +26,7 @@ import { installShutdownSignalHandlers, runtimeLifecycle } from "./services/Runt
 import { TelemetryIngestService } from "./services/telemetry/ingest";
 import { startDuskApiServer } from "./services/api/DuskApiServer";
 import { startDuskWebAccountServer } from "./services/web/DuskWebAccountServer";
+import { startWeightLabWebServer } from "./services/web/WeightLabWebServer";
 import { Commands } from "./Commands";
 import { prisma } from "./prisma";
 import "dotenv/config";
@@ -110,6 +111,7 @@ installShutdownSignalHandlers({
 startDuskApiServer(process.env, Commands, client);
 // Website sign-in and player linking. Does nothing unless DUSK_WEB_ENABLED is set.
 startDuskWebAccountServer(process.env, cocService);
+startWeightLabWebServer(process.env);
 
 // Register listeners once before login attempts.
 interactionCreate(client, cocService);

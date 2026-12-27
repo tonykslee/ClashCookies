@@ -31,6 +31,7 @@ import {
 } from "../services/AccountDisplayService";
 import { toFailureTelemetry } from "../services/telemetry/ingest";
 import { HOME_VILLAGE_LEAGUE_TIER_RECORDS, normalizeHomeVillageLeagueMatchText } from "../services/HomeVillageLeagueTaxonomy";
+import { isWeightLabEnabled } from "../services/web/WeightLabWebServer";
 import { openSelfTodoFromAccounts } from "./Todo";
 
 type ClanGroup = {
@@ -688,12 +689,15 @@ export const Accounts: Command = {
         .filter((entry): entry is [string, string] => Boolean(entry[0] && entry[1])),
     );
     const townHallEmojiByLevel = await resolveTownHallEmojiMap(client);
+    // Weight Lab history is private, so its verified weights show only to the member they belong to.
+    const verifiedWeightsFor = isWeightLabEnabled(process.env) && targetDiscordUserId === interaction.user.id ? targetDiscordUserId : null;
     const [rows, targetGuildMember] = await Promise.all([
       buildAccountDisplayRows({
         includeObservations: true,
         guildId,
         linkedNameByTag,
         tags: uniqueTags,
+        verifiedWeightsFor,
       }),
       resolveTargetGuildMember(interaction, targetDiscordUserId),
     ]);
@@ -755,7 +759,7 @@ export const Accounts: Command = {
             cocService: cocService as never,
             onCommitted: async () => {
               const [freshRows, freshMember] = await Promise.all([
-                buildAccountDisplayRows({ includeObservations: true, guildId, linkedNameByTag, tags: uniqueTags }),
+                buildAccountDisplayRows({ includeObservations: true, guildId, linkedNameByTag, tags: uniqueTags, verifiedWeightsFor }),
                 resolveTargetGuildMember(interaction, targetDiscordUserId),
               ]);
               const freshEmbedsByView = {
@@ -804,6 +808,7 @@ export const Accounts: Command = {
                 guildId,
                 linkedNameByTag,
                 tags: uniqueTags,
+                verifiedWeightsFor,
               }),
               resolveTargetGuildMember(interaction, targetDiscordUserId),
             ]);

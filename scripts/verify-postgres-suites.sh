@@ -101,6 +101,7 @@ suites=(
   "tests/ban.evidence.postgres.test.ts|BAN_EVIDENCE_PG_TEST_URL|ban_evidence_test"
   "tests/cwlSeason.postgres.test.ts|CWL_SEASON_PG_TEST_URL|cwl_season_test"
   "tests/cwlSeasonPublish.postgres.test.ts|CWL_SEASON_PUBLISH_PG_TEST_URL|cwl_season_test_publish"
+  "tests/weightLabHistory.postgres.test.ts|WEIGHT_LAB_HISTORY_PG_TEST_URL|weight_lab_history_test"
   "tests/weightLabReward.postgres.test.ts|WEIGHT_LAB_REWARD_PG_TEST_URL|weight_lab_reward_test"
 )
 files=()

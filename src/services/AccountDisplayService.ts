@@ -7,12 +7,15 @@ import {
 import { buildAccountsRows, type AccountRow } from "./AccountRowsService";
 import { listTrackedClanRepBadgesForPlayerTags } from "./TrackedClanRepService";
 import { observationFreshness } from "./api/freshness";
+import { listVerifiedWeights } from "./WeightLabHistoryService";
 
 export type AccountDisplayEmojiMap = TownHallEmojiMap;
 
 export type AccountDisplayRow = AccountRow & {
   repBadgeTokens: string[];
   tenureLabel?: string;
+  /** Weight Lab's checked weight; only ever set for the member looking at their own accounts. */
+  verifiedWeight?: number;
 };
 
 export async function resolveTownHallEmojiMap(
@@ -98,7 +101,8 @@ export function buildAccountDisplayRowText(
     entry.repBadgeTokens.length > 0 ? `${entry.repBadgeTokens.join(" ")} ` : "";
   const tenureSuffix = entry.tenureLabel ? ` · ${entry.tenureLabel}` : "";
   const clanAgeSuffix = options.includeClanObservationAge ? ` · ${formatClanObservationAge(entry)}` : "";
-  return `${badgePrefix}${renderTownHallIcon(entry.townHall, townHallEmojiByLevel)} ${playerLink}${crown} \`${entry.tag}\` - ${formatCompactWeightK(entry.weight)}${tenureSuffix}${clanAgeSuffix}`;
+  const verifiedSuffix = entry.verifiedWeight ? ` · verified ${formatCompactWeightK(entry.verifiedWeight)}` : "";
+  return `${badgePrefix}${renderTownHallIcon(entry.townHall, townHallEmojiByLevel)} ${playerLink}${crown} \`${entry.tag}\` - ${formatCompactWeightK(entry.weight)}${verifiedSuffix}${tenureSuffix}${clanAgeSuffix}`;
 }
 
 /** Purpose: combine canonical persisted account rows with display-only rep badge tokens. */
@@ -107,14 +111,20 @@ export async function buildAccountDisplayRows(input: {
   linkedNameByTag: Map<string, string>;
   tags: string[];
   includeObservations?: boolean;
+  verifiedWeightsFor?: string | null;
 }): Promise<AccountDisplayRow[]> {
-  const [accountRows, repBadgeTokensByTag] = await Promise.all([
+  const [accountRows, repBadgeTokensByTag, verifiedByTag] = await Promise.all([
     buildAccountsRows(input),
     listTrackedClanRepBadgesForPlayerTags(input.tags),
+    // An extra mark only: the list still renders when the history cannot be read.
+    input.verifiedWeightsFor
+      ? listVerifiedWeights(input.verifiedWeightsFor, input.tags).catch(() => new Map<string, number>())
+      : new Map<string, number>(),
   ]);
 
   return accountRows.map((row) => ({
     ...row,
     repBadgeTokens: repBadgeTokensByTag.get(row.tag) ?? [],
+    ...(verifiedByTag.has(row.tag) ? { verifiedWeight: verifiedByTag.get(row.tag) } : {}),
   }));
 }

@@ -4319,3 +4319,23 @@ model GuildShopPurchase {
 
   @@index([guildId, state])
 }
+
+/// Private, member-saved Weight Lab analyses. Readable only while PlayerLink still maps the tag to the same
+/// Discord user. Manual privacy deletion: delete by discordUserId.
+model WeightLabAnalysis {
+  id                String   @id @default(uuid())
+  discordUserId     String
+  playerTag         String
+  exportCapturedAt  DateTime
+  measuredWeight    Int
+  goalWeight        Int?
+  townHall          Int
+  /// Allowlisted subset of the village export, enough to reproduce the recommendations.
+  village           Json
+  calculatorVersion String
+  contentHash       String
+  createdAt         DateTime @default(now())
+
+  @@unique([discordUserId, playerTag, contentHash])
+  @@index([discordUserId, playerTag, createdAt])
+}
