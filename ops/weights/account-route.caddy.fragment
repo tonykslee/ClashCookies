@@ -1,0 +1,11 @@
+# Inactive opt-in routes for Weight Lab sign-in and private history. Not included by any active config.
+# Place inside the weightlab.duskhq.xyz block BEFORE the @weights_nonread handler, which refuses every POST.
+# The bot listens only when DUSK_WEIGHT_LAB_ENABLED is set; see README.md before activating.
+@weightlab_account path_regexp ^/(auth/discord/login|auth/discord/callback|auth/logout|lab/api/me|lab/api/analyses(/[0-9a-f-]{36})?)$
+handle @weightlab_account {
+	request_body {
+		max_size 256KB
+	}
+	header Cache-Control no-store
+	reverse_proxy clashcookies-app:8083
+}
