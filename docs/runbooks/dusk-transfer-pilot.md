@@ -75,13 +75,13 @@ DUSK_TRANSFER_PAYOUT_GUILDS=<guildId>=<start>
 
 Leave the third unset for a pilot without Duskits. A swap accepted then is never paid later.
 
-Malformed values are ignored without an error. After the release, check that `/dusk` shows `Clan Transfers` in the server.
+Malformed values are ignored without an error. After the release, check that `/duskit` shows `Clan Transfers` in the server.
 
 ## Steps and evidence
 
 Log lines start with `[transfer-swap]` and carry the server and swap id, no member or account.
 
-| Step | Member sees (`/dusk` → `Clan Transfers`) | Log |
+| Step | Member sees (`/duskit` → `Clan Transfers`) | Log |
 | --- | --- | --- |
 | Both opt their account in; one presses `Find offers` and proposes | "Waiting for the other member" | `event=proposed` |
 | The other accepts within 48 hours | "Accepted — move before the second sync" | `event=accepted` |
@@ -100,7 +100,7 @@ needs no release. `--step all` stops offers, acceptance and payout; accepted swa
 To switch transfers off altogether, remove the server from `DUSK_TRANSFER_ACCEPT_GUILDS`. That stops proposals,
 verification **and payout of already verified swaps**, and resumes return-home reminders for accounts in an accepted
 swap. To stop only Duskits, remove `DUSK_TRANSFER_PAYOUT_GUILDS`. Either change takes effect only with a new release, as
-under [Configuration](#configuration). Either member can also withdraw an open proposal from `/dusk`.
+under [Configuration](#configuration). Either member can also withdraw an open proposal from `/duskit`.
 
 Nothing is reversed: a Home already moved stays moved. Paid Duskits are corrected only by `/dusk-admin adjust`, which
 needs `DUSK_WALLET_MUTATIONS_ENABLED=true` in the same runtime file.

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type ListenerHandler = (interaction: unknown) => Promise<void>;
 
-function makeDuskInteraction(commandName = "dusk") {
+function makeDuskInteraction(commandName = "duskit") {
   const collectorHandlers = new Map<string, (value?: unknown) => Promise<void> | void>();
   const collector = {
     on: vi.fn((event: string, callback: (value?: unknown) => Promise<void> | void) => {
@@ -25,6 +25,7 @@ function makeDuskInteraction(commandName = "dusk") {
           id: "target-1",
           displayName: "Target Member",
           user: { username: "target" },
+          permissions: { has: () => false },
         }),
       },
     },
@@ -42,7 +43,7 @@ function makeDuskInteraction(commandName = "dusk") {
     isChatInputCommand: () => true,
     options: {
       data: [],
-      getSubcommand: vi.fn(() => (commandName === "dusk-admin" ? "audit" : null)),
+      getSubcommand: vi.fn(() => (commandName === "dusk-admin" ? "audit" : commandName === "dusk" ? "setup" : null)),
       getSubcommandGroup: vi.fn(() => null),
       getUser: vi.fn(() => ({ id: "target-1" })),
       getInteger: vi.fn(() => 5),
@@ -65,6 +66,19 @@ function makeDuskInteraction(commandName = "dusk") {
 
 async function loadInteractionHandler(): Promise<ListenerHandler> {
   vi.stubEnv("GUILD_ID", "guild-1");
+  const duskEarningPolicy = await import("../src/services/DuskEarningPolicy");
+  vi.spyOn(duskEarningPolicy, "findEffectiveDuskEarningProgram").mockResolvedValue({
+    guildId: "guild-1",
+    startsAt: new Date("2026-01-01T00:00:00.000Z"),
+  });
+  const enrollment = await import("../src/services/DuskGuildEnrollmentService");
+  vi.spyOn(enrollment, "enrollDuskMember").mockResolvedValue({
+    identityId: "test-identity",
+    enrolledAt: new Date("2026-01-01T00:00:00.000Z"),
+    created: false,
+  });
+  const ledger = await import("../src/services/DuskLedgerService");
+  vi.spyOn(ledger.duskLedgerService, "ensureWallet").mockResolvedValue({ walletId: "test-wallet", balance: 0 });
   const { CommandPermissionService } = await import("../src/services/CommandPermissionService");
   vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
 
@@ -94,7 +108,7 @@ function expectNoPublicPostButton(payload: any): void {
 
 afterEach(() => vi.unstubAllEnvs());
 
-describe("interactionCreate /dusk private response integration", () => {
+describe("interactionCreate Dusk private response integration", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
@@ -132,6 +146,7 @@ describe("interactionCreate /dusk private response integration", () => {
       hasMore: false,
       nextCursor: null,
     });
+
     const handler = await loadInteractionHandler();
     const { interaction, collectorHandlers } = makeDuskInteraction();
 
@@ -153,6 +168,37 @@ describe("interactionCreate /dusk private response integration", () => {
     expect(historyButton.update).toHaveBeenCalledTimes(1);
     expectNoPublicPostButton(historyButton.update.mock.calls[0][0]);
   }, 30000);
+
+  it("routes /dusk setup and keeps the panel behind a fresh Administrator check", async () => {
+    const handler = await loadInteractionHandler();
+    const { interaction } = makeDuskInteraction("dusk");
+
+    await handler(interaction);
+
+    expect(interaction.options.getSubcommand).toHaveBeenCalledWith(false);
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("freshly verified Discord Administrator"),
+      ephemeral: true,
+    }));
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+  });
+
+  it("privately redirects a stale /dusk setup:false interaction without enrolling", async () => {
+    const enrollment = await import("../src/services/DuskGuildEnrollmentService");
+    const handler = await loadInteractionHandler();
+    const { interaction } = makeDuskInteraction("dusk");
+    interaction.options.getSubcommand.mockReturnValue(null);
+    interaction.options.getBoolean = vi.fn(() => false);
+
+    await handler(interaction);
+
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("`/duskit`"),
+      ephemeral: true,
+    }));
+    expect(interaction.options.getBoolean).not.toHaveBeenCalled();
+    expect(enrollment.enrollDuskMember).not.toHaveBeenCalled();
+  });
 
   it("keeps the Dusk Market preview private, caller-scoped and without a public-post control", async () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", "other-guild, guild-1");

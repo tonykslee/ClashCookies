@@ -245,7 +245,7 @@ def _workflow_parity_pins(config: DeployConfig, approved_main_sha: str, runner: 
     except (ValueError, UnicodeDecodeError, binascii.Error) as error:
         _fail(f"approved main workflow content is unreadable: {error}", EXIT_AUTHORIZATION)
     pins: dict[str, str] = {}
-    for name in ("WRAPPER", "ADAPTER", "DISPATCH"):
+    for name in ("WRAPPER", "ADAPTER", "DISPATCH", "PROVENANCE"):
         marker = f"CC_IMMUTABLE_RUNTIME_APPROVED_{name}_SHA256"
         matches = re.findall(rf"{re.escape(marker)}=([0-9a-f]{{64}})", raw)
         _require(len(matches) == 1, f"{marker} is missing or ambiguous in the reviewed main workflow", EXIT_AUTHORIZATION)
@@ -1563,8 +1563,11 @@ if all(name in parity for name in parity_names):
         os.environ[dispatch.APPROVED_WRAPPER_SHA_ENV] = parity["wrapper_sha256"]
         os.environ[dispatch.APPROVED_ADAPTER_SHA_ENV] = parity["adapter_sha256"]
         os.environ[dispatch.APPROVED_DISPATCH_SHA_ENV] = parity["dispatch_sha256"]
-        dispatch.verify_installed_parity(wrapper_path=Path.home() / "deploy-prod.sh", adapter_path=installed_adapter, dispatch_path=Path.home() / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py")
-        finding("installed-parity", "PASS", "exact-approved-main-material", "installed wrapper, immutable adapter, and dispatch helper match the exact approved main workflow pins")
+        os.environ[dispatch.APPROVED_PROVENANCE_SHA_ENV] = parity["provenance_sha256"]
+        dispatch.verify_installed_parity(wrapper_path=Path.home() / "deploy-prod.sh", adapter_path=installed_adapter,
+                                         provenance_path=installed_adapter.with_name("runtime_artifact_provenance.py"),
+                                         dispatch_path=Path.home() / ".local" / "lib" / "clashcookies" / "production_workflow_dispatch.py")
+        finding("installed-parity", "PASS", "exact-approved-main-material", "installed wrapper, immutable adapter, provenance validator, and dispatch helper match the exact approved main workflow pins")
     except Exception:
         finding("installed-parity", "BLOCKED", "parity-mismatch-or-unavailable", "installed wrapper, adapter, and dispatch parity could not be proven against the exact configured digests")
 else:

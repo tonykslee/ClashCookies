@@ -90,6 +90,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "inactive",
   "role-users",
   "accounts",
+  "account",
   "accounts:add-weight",
   "todo",
   "remindme",
