@@ -43,6 +43,12 @@ export const GUILD_CLAN_COMMAND_DEFINITION = {
       })),
     },
     { name: "list", description: "List this server's clans", type: ApplicationCommandOptionType.Subcommand },
+    {
+      name: "points",
+      description: "FWA points for your FWA clans and their current opponents",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [{ ...tagOption, description: "One of your FWA clans (default: all of them)", required: false }],
+    },
     { name: "cwl", description: "This season's CWL attacks for one of your clans", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
     { name: "raids", description: "The latest raid weekend for one of your clans", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
     {

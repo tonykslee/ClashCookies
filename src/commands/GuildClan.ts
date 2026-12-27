@@ -14,6 +14,7 @@ import { GUILD_CLAN_COMMAND_DEFINITION } from "../services/guildClanCommandDefin
 import { GUILD_REWARD_FIELDS, GuildRewardAmounts } from "../services/guildRewardFields";
 import { getGuildRewards, GUILD_REWARD_MAX, setGuildRewards } from "../services/GuildWarRewardService";
 import { GUILD_CLAN_LIMIT, GuildClanService, GuildClanType } from "../services/GuildClanService";
+import { getPointsSnapshotForClan } from "./Fwa";
 
 const guildClans = new GuildClanService();
 
@@ -66,6 +67,44 @@ export const GuildClanCommand: Command = {
       return reply([`Clans (${clans.length}/${GUILD_CLAN_LIMIT}):`, ...lines].join("\n"));
     }
 
+    if (subcommand === "points") {
+      const asked = interaction.options.getString("tag");
+      const askedTag = asked ? normalizeClashTagWithHash(asked) : null;
+      if (asked && !askedTag) return reply(INVALID_TAG);
+      const fwaClans = (await guildClans.list(guildId)).filter(
+        (clan) => clan.type === "FWA" && (!askedTag || clan.clanTag === askedTag),
+      );
+      if (fwaClans.length === 0) {
+        return reply(
+          askedTag
+            ? `\`${askedTag}\` is not one of this server's FWA clans.`
+            : "This server has no FWA clans. Add one with `/clan add` and the FWA type.",
+        );
+      }
+      const balance = async (tag: string): Promise<string> => {
+        try {
+          const points = (await getPointsSnapshotForClan(cocService, tag)).balance;
+          return points === null ? "points unavailable" : `${points} points`;
+        } catch (error) {
+          console.warn(`[guild-clan] points unavailable guild=${guildId} tag=${tag}: ${formatError(error)}`);
+          return "points unavailable";
+        }
+      };
+      const lines: string[] = [];
+      // One at a time: the points site is shared with the home server.
+      for (const clan of fwaClans) {
+        lines.push(`**${clan.name ?? "Unnamed clan"}** \`${clan.clanTag}\` · ${await balance(clan.clanTag)}`);
+        const war = await cocService.getCurrentWar(clan.clanTag).catch(() => null);
+        const opponentTag = war && war.state !== "notInWar" && war.state !== "warEnded"
+          ? normalizeClashTagWithHash(war.opponent?.tag ?? "")
+          : null;
+        if (opponentTag) {
+          lines.push(`- against ${war?.opponent?.name ?? "Unknown"} \`${opponentTag}\` · ${await balance(opponentTag)}`);
+        }
+      }
+      return reply(truncateDiscordContent(lines.join("\n")));
+    }
+
     const clanTag = normalizeClashTagWithHash(interaction.options.getString("tag", true));
     if (!clanTag) return reply(INVALID_TAG);
     if (subcommand === "health" || subcommand === "cwl" || subcommand === "raids") {
@@ -115,7 +154,7 @@ export const GuildClanCommand: Command = {
       return reply(`Could not look up \`${clanTag}\`. Check the tag, or try again shortly.`);
     }
     const result = await guildClans.add({ guildId, clanTag, name, type });
-    const note = type === "FWA" ? " FWA tools are not available in this server yet." : "";
+    const note = type === "FWA" ? " Check its points with `/clan points`." : "";
     if (result === "added") return reply(`Added ${name || "clan"} \`${clanTag}\` as ${TYPE_LABELS[type]}.${note}`);
     if (result === "type_changed") return reply(`\`${clanTag}\` is now ${TYPE_LABELS[type]}.${note}`);
     if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.`);

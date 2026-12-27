@@ -172,6 +172,7 @@ Each domain concept must have exactly one authoritative owner.
 | Server-clan polling cost: per 15-minute pass, at most 100 clans, each one war read (competitive), one member read, and CWL reads on days 1-12; above 100 clans, passes rotate | GuildClanWarEvidenceService |
 | A linked player's war in a server-listed clan, shown by /todo and war reminders | GuildClanWar evidence, overlaid at read time by GuildClanWarOverlay; stored todo snapshots are never changed |
 | Rosters outside `GUILD_ID` (CWL only, clans from GuildClan); they never write the CWL registry, CWL state, FWA member data or shared manual weights | RosterHomeGuild gate in roster command, RosterService and RosterWeightService |
+| FWA outside `GUILD_ID` is on-demand points lookup for the server's own FWA-type clans and their opponents; no background FWA work | `/clan points` through the existing points snapshot gate and cache |
 | Generic Clash layout link lifecycle, freshness, and post provenance | LayoutRecord |
 | Per-layout expiration-alert policy | LayoutAlertConfig |
 | Durable per-layout/freshness-episode/target expiration-alert delivery claims and outcomes | LayoutAlertDelivery |
