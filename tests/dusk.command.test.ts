@@ -513,6 +513,26 @@ describe("/dusk setup and /duskit portal", () => {
     expect(select.reply).not.toHaveBeenCalled();
   });
 
+  it("changes one earning rule from the list and saves only on Save", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    await panel.press("navigate", "string", ["earning"]);
+    await panel.press("navigate-earning-rules");
+    const rendered = () => JSON.stringify(panel.view().components[0].toJSON());
+    expect(rendered()).toContain("FWA war, plan followed:** +4 · on");
+    expect(rendered()).toContain("Not payable");
+    expect(rendered()).toContain("/clan rewards");
+
+    await panel.press("earning-rule-select", "string", ["fwaWar"]);
+    await panel.press("earning-rule-status", "string", ["off"]);
+    expect(panel.update).not.toHaveBeenCalled();
+    await panel.press("earning-rule-confirm");
+
+    expect(panel.update).toHaveBeenCalledTimes(1);
+    expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { earning: { rules: { fwaWar: { enabled: false, amount: 4 } } } },
+    }));
+  });
+
   it("saves only the explicitly selected account policy", async () => {
     const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
     await panel.press("navigate", "string", ["eligibility"]);
