@@ -15,7 +15,9 @@ import {
   ModalSubmitInteraction,
   StringSelectMenuInteraction,
 } from "discord.js";
+import { Command } from "../Command";
 import { Commands } from "../Commands";
+import { GUILD_SERVER_COMMANDS } from "../commands/GuildServerCommands";
 import {
   additionalSafeComponentCommand,
   isAdditionalGuildCommandAllowed,
@@ -2297,6 +2299,13 @@ const handleModalSubmit = async (
   }
 };
 
+/** Purpose: outside `GUILD_ID`, `/clan` is the server's own clan list, never the FWA command. */
+export function resolveSlashCommand(commandName: string, guildId: string | null): Command | undefined {
+  const variant = GUILD_SERVER_COMMANDS.get(commandName);
+  if (variant && guildId !== (process.env.GUILD_ID ?? "")) return variant;
+  return Commands.find((c) => c.name === commandName);
+}
+
 const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
@@ -2311,7 +2320,7 @@ const handleAutocomplete = async (
     await interaction.respond([]).catch(() => undefined);
     return;
   }
-  const slashCommand = Commands.find((c) => c.name === interaction.commandName);
+  const slashCommand = resolveSlashCommand(interaction.commandName, interaction.guildId);
   if (!slashCommand?.autocomplete) {
     try {
       await interaction.respond([]);
@@ -2338,7 +2347,7 @@ const handleSlashCommand = async (
   interaction: ChatInputCommandInteraction,
   cocService: CoCService
 ): Promise<void> => {
-  const slashCommand = Commands.find((c) => c.name === interaction.commandName);
+  const slashCommand = resolveSlashCommand(interaction.commandName, interaction.guildId);
 
   if (!isAdditionalGuildCommandAllowed({
     guildId: interaction.guildId,

@@ -1,0 +1,10 @@
+# Opt-in duskhq.xyz routes for website sign-in and player linking. Not included by any active config.
+# The bot listens only when DUSK_WEB_ENABLED is set; see README.md before activating.
+@dusk_account path_regexp ^/(auth/discord/login|auth/discord/callback|auth/logout|account/api/me|account/api/links)$
+handle @dusk_account {
+	request_body {
+		max_size 1KB
+	}
+	header Cache-Control no-store
+	reverse_proxy clashcookies-app:8082
+}

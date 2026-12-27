@@ -27,6 +27,8 @@ export async function persistRaidMemberWeekendRecords(input: {
   observedAt?: Date;
   /** True only for an authoritative ended-season payload; never inferred from the clock. */
   final?: boolean;
+  /** The server lists this clan itself (`GuildClan`); the rows are written for that server only. */
+  serverListed?: boolean;
 }): Promise<{ upsertedCount: number; skippedCount: number }> {
   const guildId = String(input.guildId ?? "").trim();
   const sourceClanTag = normalizeRaidTrackedClanTag(input.sourceClanTag);
@@ -34,7 +36,7 @@ export async function persistRaidMemberWeekendRecords(input: {
   if (
     !guildId ||
     !sourceClanTag ||
-    !isRaidClanAuthorized(guildId, sourceClanTag) ||
+    !(input.serverListed || isRaidClanAuthorized(guildId, sourceClanTag)) ||
     !start ||
     !Array.isArray(input.season.members)
   ) {

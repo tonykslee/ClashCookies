@@ -1,4 +1,10 @@
+import * as playerLinks from "../src/services/PlayerLinkService";
+import { GuildAccountsCommand, GuildLinkCommand } from "../src/commands/GuildServerCommands";
 import { describe, expect, it, vi } from "vitest";
+import { GuildClanCommand } from "../src/commands/GuildClan";
+import { TrackedClan } from "../src/commands/TrackedClan";
+import { resolveSlashCommand } from "../src/listeners/interactionCreate";
+import { getPermissionTargetsForGuild } from "../src/services/CommandPermissionService";
 import {
   additionalCommandGuildIds,
   additionalSafeComponentCommand,
@@ -62,8 +68,8 @@ describe("additional guild slash commands", () => {
       client: client.client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
       guildPolicyAllows: (id) => id !== bannedId, commands, config, logger: {},
     });
-    // /permission is pilot-only: the public path never registers it.
-    expect(pilot.commands.create.mock.calls.map(([command]) => command.name)).toEqual([...safeNames, "permission"]);
+    // /permission and the reduced /link are pilot-only: the public path never registers them.
+    expect(pilot.commands.create.mock.calls.map(([command]) => command.name)).toEqual([...safeNames, "link", "permission"]);
     expect(publicGuild.commands.create.mock.calls.map(([command]) => command.name)).toEqual(safeNames);
     expect(pilot.registered.map(({ name }) => name)).toContain("unrelated");
     expect(publicGuild.registered.map(({ name }) => name)).toContain("other-app-feature");
@@ -231,6 +237,80 @@ describe("additional guild slash commands", () => {
       });
       expect(publicGuild.registered.find(({ name }) => name === "permission")?.delete).toHaveBeenCalledOnce();
       expect(pilot.registered.find(({ name }) => name === "permission")?.delete).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("/clan outside the primary server", () => {
+    const fwaClan = { name: "clan", description: "FWA", options: [{ name: "configure" }, { name: "cwl-tags" }] };
+
+    it("registers only the server clan list in pilot guilds, never the FWA options", async () => {
+      const primary = guild(primaryId), pilot = guild(testId), publicGuild = guild(otherId, ["clan"]);
+      await registerAdditionalGuildCommands({
+        client: clientFor(primary, pilot, publicGuild).client as never, rawGuildIds: testId, primaryId,
+        publicRolloutEnabled: true, commands: [...commands, fwaClan], config, logger: {},
+      });
+      const registered = pilot.commands.create.mock.calls.map(([command]) => command).find(({ name }) => name === "clan") as any;
+      expect(registered.options.map((option: { name: string }) => option.name)).toEqual(["add", "remove", "rewards", "list", "points", "cwl", "raids", "health"]);
+      expect(publicGuild.commands.create.mock.calls.map(([command]) => command.name)).not.toContain("clan");
+      // A leftover copy is removed from a server that is not a pilot.
+      expect(publicGuild.registered.find(({ name }) => name === "clan")?.delete).toHaveBeenCalled();
+    });
+
+    it("offers no role targets for the FWA command of the same name", () => {
+      vi.stubEnv("GUILD_ID", primaryId);
+      expect(getPermissionTargetsForGuild(testId).filter((target) => target.startsWith("clan"))).toEqual([]);
+      expect(getPermissionTargetsForGuild(primaryId)).toContain("clan:configure");
+      vi.unstubAllEnvs();
+    });
+
+    it("routes /clan to the server clan list everywhere but the primary server", () => {
+      vi.stubEnv("GUILD_ID", primaryId);
+      expect(resolveSlashCommand("clan", testId)).toBe(GuildClanCommand);
+      expect(resolveSlashCommand("clan", primaryId)).toBe(TrackedClan);
+      vi.unstubAllEnvs();
+    });
+  });
+
+  describe("/link and /accounts outside the primary server", () => {
+    it("registers only the own-account options in pilot guilds", async () => {
+      const primary = guild(primaryId), pilot = guild(testId), publicGuild = guild(otherId);
+      await registerAdditionalGuildCommands({
+        client: clientFor(primary, pilot, publicGuild).client as never, rawGuildIds: testId, primaryId,
+        publicRolloutEnabled: true,
+        commands: [...commands, { name: "link", description: "primary", options: [{ name: "create" }, { name: "sync-clashperk" }] }, { name: "accounts", options: [{ name: "tag" }, { name: "discord-id" }] }] as never,
+        config, logger: {},
+      });
+      const created = pilot.commands.create.mock.calls.map(([command]) => command as any);
+      expect(created.find(({ name }) => name === "link").options.map((option: any) => option.name)).toEqual(["verify", "status", "delete"]);
+      expect(created.find(({ name }) => name === "accounts").options.map((option: any) => option.name)).toEqual(["visibility"]);
+      const publicNames = publicGuild.commands.create.mock.calls.map(([command]) => (command as any).name);
+      expect(publicNames).not.toContain("link");
+      expect(publicNames).not.toContain("accounts");
+    });
+
+    it("routes to the server variants and offers no primary-only permission targets", () => {
+      vi.stubEnv("GUILD_ID", primaryId);
+      expect(resolveSlashCommand("link", testId)).toBe(GuildLinkCommand);
+      expect(resolveSlashCommand("accounts", testId)).toBe(GuildAccountsCommand);
+      expect(resolveSlashCommand("link", primaryId)).not.toBe(GuildLinkCommand);
+      const targets = getPermissionTargetsForGuild(testId);
+      expect(targets).toContain("link:verify");
+      for (const target of ["link:create", "link:delete:admin", "link:sync-clashperk", "accounts:add-weight"]) {
+        expect(targets).not.toContain(target);
+      }
+    });
+
+    it("never lets an administrator of another server remove someone else's link", async () => {
+      const remove = vi.spyOn(playerLinks, "deletePlayerLink").mockResolvedValue({ outcome: "not_owner", playerTag: "#PY2QGLV" });
+      const editReply = vi.fn();
+      await GuildLinkCommand.run({} as never, {
+        user: { id: "900000000000000009" },
+        memberPermissions: { has: () => true },
+        options: { getSubcommand: () => "delete", getString: () => "#PY2QGLV" },
+        deferReply: vi.fn(), editReply,
+      } as never, {} as never);
+      expect(remove).toHaveBeenCalledWith({ playerTag: "#PY2QGLV", requestingDiscordUserId: "900000000000000009", allowAdminDelete: false });
+      expect(editReply).toHaveBeenCalledWith("#PY2QGLV is not linked to your account.");
     });
   });
 });

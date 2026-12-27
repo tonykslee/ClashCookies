@@ -190,6 +190,34 @@
     {
       "path": "prisma/migrations/20261225130000_add_dusk_guild_enrollment/migration.sql",
       "sha256": "44127d4b4cbdd14ef28683223edb49d27e17f43c39d3da8400d4dc22fa75dc61"
+    },
+    {
+      "path": "prisma/migrations/20261226200000_add_guild_clan_registry/migration.sql",
+      "sha256": "67e091813da2cafee211201453e69b806e72f26858ce3e497d0e3d4b7d76e33f"
+    },
+    {
+      "path": "prisma/migrations/20261226220000_add_guild_clan_type/migration.sql",
+      "sha256": "ead123f488fe29ac0d8749e297ebcad2e6fce673e08b2e31df286386dd28e995"
+    },
+    {
+      "path": "prisma/migrations/20261226240000_add_guild_clan_war_evidence/migration.sql",
+      "sha256": "7e2c223a70039b1e9ec344e5c360164a8b5b6d53e783ec090ae0da981f697d0e"
+    },
+    {
+      "path": "prisma/migrations/20261227000000_add_guild_war_reward/migration.sql",
+      "sha256": "9a0ac6a6b48ed43d94dea42823e2c3668ba740070366900ec7ba84dcfbfcabc4"
+    },
+    {
+      "path": "prisma/migrations/20261227020000_add_guild_reward_sources/migration.sql",
+      "sha256": "76b368f8efdba2580992578cc6775798e0dfa29f74decd7e1d66714800327596"
+    },
+    {
+      "path": "prisma/migrations/20261227040000_add_guild_shop/migration.sql",
+      "sha256": "d8ca5a5dcf5b9cdcbc561a3ca8643ea6a6cd0202a477fcbd60c6f2cff02d9211"
+    },
+    {
+      "path": "prisma/migrations/20261227060000_add_guild_hit_up_reward/migration.sql",
+      "sha256": "5980ae60bc599f036243b3d407e0e508e951a11c99136d0392a3be2f510790e7"
     }
   ]
 }

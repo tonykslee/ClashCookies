@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#241f22">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Dusk: run your Clash alliance from Discord</title>
-<meta name="description" content="Dusk is a Discord bot for Clash of Clans leaders. See which clans are ready, who's looking after each one, how the match should go, and who followed the plan.">
+<meta name="description" content="Dusk is a Discord bot for Clash of Clans leaders. See who still has attacks left, who has gone quiet, who's in CWL and whose account is whose. FWA war tools are built in.">
 <link rel="stylesheet" href="/dusk.css">
 <link rel="stylesheet" href="/home.css">
 <script src="/site-config.js"></script>
@@ -22,6 +22,7 @@
     <a href="/commands" id="commands-link" hidden>Commands</a>
     <a href="https://api.duskhq.xyz/docs">API Docs</a>
     <a href="https://www.youtube.com/@TiloHQ">YouTube</a>
+    <a href="/account" id="account-link" hidden>Sign in</a>
   </nav>
 </div></header>
 <main id="main">
@@ -29,12 +30,10 @@
   <div class="wrap pitch">
     <h1 id="hero-title" class="display">Run your Clash alliance from Discord</h1>
     <div>
-      <p>Dusk is a Discord bot for Clash of Clans leaders. See which clans are ready, who's looking after each one, how the match should go, and who followed the plan.</p>
+      <p>Dusk is a Discord bot for Clash of Clans leaders. See who still has attacks left, who has gone quiet, who's in CWL and whose account is whose. FWA war tools are built in.</p>
       <p class="actions">
         <a class="button" id="invite-link" hidden>Add Dusk to Discord</a>
-        <a class="button" href="#war" id="tour-link">Follow one war</a>
-        <a class="button quiet" href="https://weightlab.duskhq.xyz/">Open Weight Lab</a>
-        <a class="button quiet" id="follow-link" hidden>Follow Updates</a>
+        <a class="button" href="#ask" id="tour-link">See what it answers</a>
       </p>
     </div>
   </div>
@@ -46,10 +45,24 @@
   </div>
 </section>
 
+<section class="asks" id="ask" aria-labelledby="asks-title">
+  <div class="wrap">
+    <h2 id="asks-title" class="display">Ask Dusk from any channel</h2>
+    <dl>
+      <div><dt>What do I still have to do?</dt><dd><code>/todo</code> Your unfinished war, CWL, raid and Clan Games attacks across every linked account.</dd></div>
+      <div><dt>Who has gone quiet?</dt><dd><code>/inactive</code> Members with no activity for a number of days, or who skipped both attacks in recent wars.</dd></div>
+      <div><dt>Is this clan healthy?</dt><dd><code>/clan-health</code> Composition, inactivity, unlinked accounts and war history for one clan.</dd></div>
+      <div><dt>Who's playing CWL this month?</dt><dd><code>/roster</code> Signups, Town Hall and weight limits, and pings for whoever hasn't answered.</dd></div>
+      <div><dt>Whose account is that?</dt><dd><code>/accounts</code> Every linked account for a Discord member, grouped by the clan it's in now.</dd></div>
+      <div><dt>How did raid weekend go?</dt><dd><code>/raids</code> Capital progress, medal estimates and hit history for each clan.</dd></div>
+    </dl>
+  </div>
+</section>
+
 <section class="war" id="war" aria-labelledby="war-title">
   <div class="wrap">
-    <h2 id="war-title" class="display">One war, start to finish</h2>
-    <p class="lede">What leaders see in Discord as an FWA war comes together. These examples use made-up clans and players.</p>
+    <h2 id="war-title" class="display">Running FWA? Follow one war</h2>
+    <p class="lede">Dusk also handles FWA: what leaders see in Discord as a war comes together. These examples use made-up clans and players.</p>
     <div class="phases" role="tablist" aria-label="Stages of a war" id="phases">
       <button type="button" role="tab" id="tab-0" aria-controls="panel-0"><span>Readiness</span><small>Before the next war</small></button>
       <button type="button" role="tab" id="tab-1" aria-controls="panel-1"><span>Claims</span><small>Reps pick clans</small></button>
@@ -77,20 +90,6 @@
   </div>
 </section>
 
-<section class="asks" aria-labelledby="asks-title">
-  <div class="wrap">
-    <h2 id="asks-title" class="display">Ask Dusk from any channel</h2>
-    <dl>
-      <div><dt>What do I still have to do?</dt><dd><code>/todo</code> Your unfinished war, CWL, raid and Clan Games attacks across every linked account.</dd></div>
-      <div><dt>Who has gone quiet?</dt><dd><code>/inactive</code> Members with no activity for a number of days, or who skipped both attacks in recent wars.</dd></div>
-      <div><dt>Is this clan healthy?</dt><dd><code>/clan-health</code> Composition, inactivity, unlinked accounts and war history for one clan.</dd></div>
-      <div><dt>Who's playing CWL this month?</dt><dd><code>/roster</code> Signups, Town Hall and weight limits, and pings for whoever hasn't answered.</dd></div>
-      <div><dt>Whose account is that?</dt><dd><code>/accounts</code> Every linked account for a Discord member, grouped by the clan it's in now.</dd></div>
-      <div><dt>How did raid weekend go?</dt><dd><code>/raids</code> Capital progress, medal estimates and hit history for each clan.</dd></div>
-    </dl>
-  </div>
-</section>
-
 <section class="lab" aria-labelledby="lab-title">
   <div class="wrap">
     <div class="lab-copy">
@@ -100,16 +99,16 @@
     </div>
   </div>
   <div class="lab-stage"><div class="wrap" id="lab-stage">
-    <figure class="sun-behind"><span class="art" data-art="spikyTower:1" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>1,680–2,880</b>Build a Spiky Tower</figcaption></figure>
-    <figure><span class="art" data-art="firecrackerTower:1" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>320–549</b>Merge a Firecracker Tower</figcaption></figure>
-    <figure><span class="art" data-art="monolith:5" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>175–300</b>Monolith to level 5</figcaption></figure>
-    <figure><span class="art" data-art="revengeTower:2" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>175–300</b>Revenge Tower to level 2</figcaption></figure>
+    <figure class="sun-behind"><span class="art" data-art="spikyTower:1" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>2,280</b>Build a Spiky Tower</figcaption></figure>
+    <figure><span class="art" data-art="firecrackerTower:1" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>434</b>Merge a Firecracker Tower</figcaption></figure>
+    <figure><span class="art" data-art="monolith:5" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>238</b>Monolith to level 5</figcaption></figure>
+    <figure><span class="art" data-art="revengeTower:2" aria-hidden="true"></span><figcaption><b><span class="plus">+</span>238</b>Revenge Tower to level 2</figcaption></figure>
   </div></div>
 </section>
 
 <section class="news on-ink">
   <div class="wrap">
-    <div aria-labelledby="latest-title" role="region"><h2 id="latest-title" class="display">Latest update</h2><div id="latest-update" aria-live="polite">Loading published updates…</div><p><a href="/changelog">See all updates</a></p></div>
+    <div aria-labelledby="latest-title" role="region"><h2 id="latest-title" class="display">Latest update</h2><div id="latest-update" aria-live="polite">Loading published updates…</div><p><a href="/changelog">See all updates</a> <a id="follow-link" hidden>Follow Updates</a></p></div>
     <div aria-labelledby="res-title" role="region"><h2 id="res-title" class="display">Resources</h2>
       <ul>
         <li><a href="https://api.duskhq.xyz/docs">API Docs</a><span>Integration reference</span></li>

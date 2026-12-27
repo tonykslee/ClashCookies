@@ -243,6 +243,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "sync:time:post",
   "sync:post:status",
   "say",
+  "shop",
   "copy-channel",
   "bot-logs",
   "bot:status",
@@ -305,9 +306,24 @@ export function getPermissionTargetsForGuild(
   return COMMAND_PERMISSION_TARGETS.filter(
     (target) =>
       !isPrefixPermissionTarget(target) &&
-      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]),
+      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]) &&
+      // Outside `GUILD_ID`, `/clan` is Administrator-only and has no role policy; these targets name the FWA command.
+      target.split(":")[0] !== "clan" &&
+      !PRIMARY_ONLY_LINKING_TARGETS.has(target),
   );
 }
+
+/** Parts of `/link` and `/accounts` that other servers do not get. */
+const PRIMARY_ONLY_LINKING_TARGETS: ReadonlySet<string> = new Set([
+  "accounts:add-weight",
+  "link:create",
+  "link:create:other-user",
+  "link:create:admin",
+  "link:delete:admin",
+  "link:list",
+  "link:embed",
+  "link:sync-clashperk",
+]);
 
 type GuildInteraction =
   | ButtonInteraction

@@ -164,6 +164,15 @@ Each domain concept must have exactly one authoritative owner.
 | CWL clan-to-current-event pointer | CwlEventClan |
 | CWL war-tag-to-event mapping | CwlEventWarTag |
 | Tracked FWA clans | TrackedClan |
+| Which clans each server runs (not FWA enrollment; starts no FWA polling) | GuildClan, written only by GuildClanService |
+| Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
+| A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
+| A server's shop items and purchases (Duskits held by a ledger reservation until delivered or refunded) | GuildShopItem and GuildShopPurchase, written only by GuildShopService |
+| Background to-do refresh of activated users' accounts outside tracked clans: at most 500 accounts per activity cycle, taking turns above that | TodoSnapshotService |
+| Server-clan polling cost: per 15-minute pass, at most 100 clans, each one war read (competitive), one member read, and CWL reads on days 1-12; above 100 clans, passes rotate | GuildClanWarEvidenceService |
+| A linked player's war in a server-listed clan, shown by /todo and war reminders | GuildClanWar evidence, overlaid at read time by GuildClanWarOverlay; stored todo snapshots are never changed |
+| Rosters outside `GUILD_ID` (CWL only, clans from GuildClan); they never write the CWL registry, CWL state, FWA member data or shared manual weights | RosterHomeGuild gate in roster command, RosterService and RosterWeightService |
+| FWA outside `GUILD_ID` is on-demand points lookup for the server's own FWA-type clans and their opponents; no background FWA work | `/clan points` through the existing points snapshot gate and cache |
 | Generic Clash layout link lifecycle, freshness, and post provenance | LayoutRecord |
 | Per-layout expiration-alert policy | LayoutAlertConfig |
 | Durable per-layout/freshness-episode/target expiration-alert delivery claims and outcomes | LayoutAlertDelivery |

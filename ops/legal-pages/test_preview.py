@@ -43,6 +43,28 @@ class HomepageTest(unittest.TestCase):
         for stage in ("Readiness", "Claims", "Matching", "Bases", "Compliance"):
             self.assertIn(f"<span>{stage}</span>", PAGE)
 
+    def test_hero_scenery_never_covers_the_buttons(self):
+        """The giant word grows with the window, so it must stay behind the pitch and ignore the mouse."""
+        css = (preview.ROOT / "home.css").read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.horizon\{[^}]*pointer-events:none")
+        self.assertRegex(css, r"\.pitch\{[^}]*position:relative;z-index:1")
+        self.assertRegex(css, r"\.setting\{[^}]*font:900 min\(")
+
+    def test_hero_offers_two_actions(self):
+        """Weight Lab stays in the menu and its own section; Follow Updates sits with the latest update."""
+        hero = PAGE[PAGE.index('<p class="actions">'):PAGE.index("</p>", PAGE.index('<p class="actions">'))]
+        self.assertEqual(re.findall(r'id="([^"]+)"', hero), ["invite-link", "tour-link"])
+        self.assertEqual(hero.count("<a "), 2)
+        self.assertGreater(PAGE.index('id="follow-link"'), PAGE.index('id="latest-title"'))
+        self.assertIn('class="lab-link" href="https://weightlab.duskhq.xyz/"', PAGE)
+
+    def test_changelog_shares_the_homepage_look(self):
+        log = (preview.ROOT / "changelog.html").read_text(encoding="utf-8")
+        for shared in ('href="/dusk.css"', 'href="/home.css"', 'href="/favicon.svg"', 'class="top"', 'id="changelog"', 'src="/site.js"', 'href="/terms"', 'href="/privacy"', 'content="noindex,nofollow"'):
+            self.assertIn(shared, log)
+        self.assertNotIn("<style", log)
+        self.assertNotIn("style=", log)
+
     def test_art_package_is_opt_in_and_exact(self):
         name = "/assets/weight-lab/" + "a" * 64 + ".webp"
         self.assertIsNone(preview.resolve("/assets/weight-lab/manifest.json"))

@@ -87,6 +87,7 @@ import {
 import * as rosterRoleSyncService from "../src/services/RosterRoleSyncService";
 import { rosterExportService } from "../src/services/RosterExportService";
 import { rosterWeightService } from "../src/services/RosterWeightService";
+import { guildClanService } from "../src/services/GuildClanService";
 import * as playerLinkService from "../src/services/PlayerLinkService";
 import * as cwlRegistryService from "../src/services/CwlRegistryService";
 import { resolveCurrentCwlSeasonKey } from "../src/services/CwlRegistryService";
@@ -492,6 +493,31 @@ describe("/roster command", () => {
     expect(String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Use /roster post roster:roster-1 to publish it.",
     );
+  });
+
+  it("creates another server's CWL roster only for its own clans, without the CWL registry", async () => {
+    vi.stubEnv("GUILD_ID", "home-guild");
+    (rosterService.createRoster as any).mockResolvedValue({ id: "roster-9" });
+    const list = vi.spyOn(guildClanService, "list").mockResolvedValue([]);
+    const run = async (input: Parameters<typeof makeInteraction>[0]) => {
+      const interaction = makeInteraction(input) as any;
+      await Roster.run({} as any, interaction);
+      return String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "");
+    };
+
+    expect(await run({ subcommand: "season" })).toContain("isn't available");
+    expect(await run({ subcommand: "create", clan: "#2QG2C08UP", category: "FWA" })).toContain("Only CWL");
+    expect(await run({ subcommand: "create", clan: "#2QG2C08UP" })).toContain("/clan add");
+    expect(rosterService.createRoster).not.toHaveBeenCalled();
+
+    list.mockResolvedValue([{ clanTag: "#2QG2C08UP", name: "Our Clan", type: "COMPETITIVE" } as any]);
+    await run({ subcommand: "create", clan: "#2QG2C08UP" });
+    expect(rosterService.createRoster).toHaveBeenCalledWith(
+      expect.objectContaining({ name: expect.stringContaining("Our Clan CWL Signup") }),
+    );
+    expect(prismaMock.cwlTrackedClan.findFirst).not.toHaveBeenCalled();
+    expect(cwlRegistryService.refreshCwlTrackedClanMetadataForSeason).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
   });
 
   it("accepts title as a compatibility alias when creating a roster", async () => {

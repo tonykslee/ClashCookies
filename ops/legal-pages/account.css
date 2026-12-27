@@ -1,0 +1,14 @@
+.bar{background:var(--ground);color:var(--on-ground);border-bottom:3px solid var(--edge)}
+.bar .wrap{display:flex;align-items:center;justify-content:space-between;padding-block:1rem}
+.bar .button{min-height:2.5rem}
+.account{max-width:34rem;padding-block:2.5rem 4rem}
+.account h1{font-size:clamp(2.2rem,7vw,3.4rem);margin-bottom:1rem}
+.account h2{font-size:1.8rem;margin-top:2rem}
+.account p{margin-block:.6rem}
+#accounts li{display:flex;justify-content:space-between;gap:1rem;padding-block:.7rem;border-bottom:1px solid var(--rule)}
+#accounts span:last-child{color:var(--ink-soft)}
+#link-form{display:flex;flex-direction:column;gap:.5rem;align-items:stretch}
+#link-form label{font-weight:600;margin-top:.5rem}
+#link-form input{width:100%;min-height:3rem;padding:.5rem .75rem;border:1px solid var(--ink-soft);border-radius:6px;background:#fff;color:var(--ink);font:inherit}
+#link-form .button{margin-top:.5rem}
+.legal{margin-top:2.5rem;font-size:.9rem}

@@ -216,6 +216,20 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 - `/remaining war [tag:<trackedClanTag>]` - With `tag`, show one tracked clan's phase-end and remaining duration. Without `tag`, summarize alliance-wide active-war timing using a 10-minute dominant cluster (mean + spread) and list outlier clans.
 - `/remaining cwl [tag:<trackedCwlClanTag>] [all:true]` - With `tag`, show one tracked CWL clan's persisted round state and timing from DB-backed CWL tables only, remembering the last CWL clan you queried for this command. Without `tag`, it reuses the remembered CWL clan when available or prompts for `tag`/`all:true`. `all:true` lists all tracked CWL clans with public output and `Unknown` where persisted timing is missing.
 
+## Clans in other servers
+
+In a pilot server (`DISCORD_TEST_COMMAND_GUILD_IDS`), `/clan add tag:<tag> type:<Competitive|FWA>` (adding a listed clan again changes its type), `/clan rewards` (show or change the Duskit amounts for wars, CWL, raid weekends, weekly donations and activity, and Clan Games; 0 turns one off; `war_hit_up` is off until set and pays that many per Town Hall level a 3-star war attack hits above the member's own, once per base, never pushing one war reward past the weekly cap), `/clan remove tag:<tag>` and `/clan list` manage that server's own clans (up to 10). `/clan health tag:<tag> [weeks:1-8]` shows donations, members with no activity seen and missed regular-war attacks for one of them. `/clan cwl tag:<tag>` shows this season's finished CWL rounds and `/clan raids tag:<tag>` the latest raid weekend, members with attacks left first. Administrator only, private replies. This is separate from the FWA `/clan` in `GUILD_ID` and starts no FWA tracking.
+
+Linking in those servers: `/link verify` (in-game API token), `/link status`, `/link delete` (own links only) and `/accounts` (own accounts only).
+
+`/todo` and `/remindme` work there too, for your own linked accounts. War status and war reminders include regular wars of the competitive clans a server lists with `/clan`.
+
+`/shop` sells a server's own items for its Duskits. Members use `/shop list` and `/shop buy`; administrators use `add` (optionally with a role given automatically), `remove`, `orders`, `deliver` and `refund`.
+
+`/roster` also works there for CWL rosters of clans added with `/clan add`. Season planning, member import and setting account weights are not available, and FWA rosters cannot be created. Creating or refreshing those rosters never changes the CWL registry, CWL state or FWA member data.
+
+`/clan points [tag:<tag>]` reads the FWA points balance for the server's FWA-type clans, and for each one's current war opponent. It runs only when asked (administrators only), starts no FWA job, and is the only FWA tool available there.
+
 ## Autorole nickname templates
 
 Autorole can apply Discord nicknames during `/autorole refresh` when nickname sync is enabled:

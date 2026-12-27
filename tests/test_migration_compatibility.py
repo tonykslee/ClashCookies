@@ -46,6 +46,27 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         enrolled_schema_migration = ROOT / "prisma" / "migrations" / "20261225130000_add_dusk_guild_enrollment" / "migration.sql"
         eligible, reason = compatibility.automatic_migration_sql_eligible(enrolled_schema_migration.read_bytes())
         self.assertTrue(eligible, reason)
+        guild_clan_migration = ROOT / "prisma" / "migrations" / "20261226200000_add_guild_clan_registry" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(guild_clan_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        guild_clan_type_migration = ROOT / "prisma" / "migrations" / "20261226220000_add_guild_clan_type" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(guild_clan_type_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        guild_clan_war_migration = ROOT / "prisma" / "migrations" / "20261226240000_add_guild_clan_war_evidence" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(guild_clan_war_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        guild_war_reward_migration = ROOT / "prisma" / "migrations" / "20261227000000_add_guild_war_reward" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(guild_war_reward_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        guild_reward_sources_migration = ROOT / "prisma" / "migrations" / "20261227020000_add_guild_reward_sources" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(guild_reward_sources_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        guild_shop_migration = ROOT / "prisma" / "migrations" / "20261227040000_add_guild_shop" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(guild_shop_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        hit_up_migration = ROOT / "prisma" / "migrations" / "20261227060000_add_guild_hit_up_reward" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(hit_up_migration.read_bytes())
+        self.assertTrue(eligible, reason)
 
     def test_automatic_sql_allowlist_rejects_obfuscated_destructive_and_unknown_sql(self) -> None:
         unsafe = (

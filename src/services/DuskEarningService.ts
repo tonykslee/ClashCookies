@@ -38,6 +38,7 @@ import { EMPTY_DUSK_QUEST_EVIDENCE, type DuskQuestEvidence } from "./DuskQuestSe
 import { loadRaidQuestEvidence } from "./DuskRaidQuestEvidence";
 import { getDuskGuildEconomyAuthority, getDuskGuildEconomyAuthorityLocked, type DuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
+import { loadGuildRewards } from "./GuildWarRewardService";
 
 export { isDuskEarningRuntime };
 
@@ -83,7 +84,11 @@ export type DuskEarningReward = {
   activityStartAt?: Date;
   /** Account policy fingerprint captured before evidence collection. */
   accountPolicy?: DuskAccountPolicySnapshot;
+  /** Rates other than the built-in policy, stored as this entry's provenance. */
+  ratePolicy?: DuskRatePolicy;
 };
+
+export type DuskRatePolicy = { version: string; policyKey: string; definition: object };
 
 export type DuskEarningRun = {
   status: "COMPLETED" | "DISABLED" | "HELD" | "NOT_ACTIVE_PRODUCTION_RUNTIME";
@@ -97,8 +102,8 @@ export type DuskQuestProgress = {
 };
 
 /** Purpose: store the approved rates once, and refuse to credit if the stored version says otherwise. */
-export async function ensureDuskEarningPolicy(): Promise<boolean> {
-  const { version, policyKey, definition } = DUSK_EARNING_POLICY;
+export async function ensureDuskEarningPolicy(policy: DuskRatePolicy = DUSK_EARNING_POLICY): Promise<boolean> {
+  const { version, policyKey, definition } = policy;
   // Not an upsert: overlapping first runs would both insert, and one would fail on the unique version.
   await prisma.duskRewardPolicyVersion.createMany({
     data: [{ version, policyKey, definition: definition as unknown as Prisma.InputJsonValue }],
@@ -124,7 +129,7 @@ export async function creditDuskReward(
         sourceEventId: reward.sourceEventId,
         idempotencyKey: `${bucketPrefix}${reward.keySuffix}`,
         reason: reward.reason,
-        policyVersion: DUSK_EARNING_POLICY.version,
+        policyVersion: reward.ratePolicy?.version ?? DUSK_EARNING_POLICY.version,
       },
       { bucketPrefix, limit: DUSK_EARNING_POLICY.definition.weeklyCaps[reward.bucket] },
       async (tx) => {
@@ -385,6 +390,16 @@ export async function collectDuskRewards(
     });
   }
 
+  if (warsTo > from) {
+    const guildRewards = await loadGuildRewards({
+      guildId,
+      from,
+      to: warsTo,
+      requireVerifiedAccounts: accountPolicy.requireVerifiedAccounts === true,
+    });
+    rewards.push(...guildRewards.map((reward) => ({ ...reward, accountPolicy })));
+  }
+
   // A quest that cannot be evaluated withholds the quest alone; other earnings carry on and it is retried.
   try {
     rewards.push(...(await collectQuestRewards({ program, env, from, now, wars, accountPolicy })));
@@ -435,7 +450,13 @@ export async function runDuskEarnings(input: {
   const rewards = await filterDuskEarningCandidates(input.guildId, collected);
   if (rewards.length === 0) return { status: "COMPLETED", counts };
   if (!(await ensureDuskEarningPolicy())) return { status: "DISABLED", counts };
-  for (const reward of rewards) counts[await creditDuskReward(reward, env)] += 1;
+  const ratePolicies = new Map(rewards.flatMap((reward) => (reward.ratePolicy ? [[reward.ratePolicy.version, reward.ratePolicy]] : [])));
+  const usableRates = new Set<string>();
+  for (const policy of ratePolicies.values()) if (await ensureDuskEarningPolicy(policy)) usableRates.add(policy.version);
+  for (const reward of rewards) {
+    if (reward.ratePolicy && !usableRates.has(reward.ratePolicy.version)) continue;
+    counts[await creditDuskReward(reward, env)] += 1;
+  }
   return { status: "COMPLETED", counts };
 }
 

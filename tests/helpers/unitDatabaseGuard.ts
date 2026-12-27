@@ -26,6 +26,8 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/duskMarketControl.postgres.test.ts": "DUSK_MARKET_CONTROL_PG_TEST_URL",
   "tests/duskGuildEconomySetup.postgres.test.ts": "DUSK_GUILD_ECONOMY_PG_TEST_URL",
   "tests/duskRepWorkCrediting.postgres.test.ts": "DUSK_REP_WORK_CREDITING_PG_TEST_URL",
+  "tests/guildClanRegistry.postgres.test.ts": "GUILD_CLAN_PG_TEST_URL",
+  "tests/guildShop.postgres.test.ts": "GUILD_SHOP_PG_TEST_URL",
   "tests/fwaWarArchive.postgres.test.ts": "FWA_WAR_ARCHIVE_PG_TEST_URL",
   "tests/nativeHeatMapRefPopulation.postgres.test.ts": "HEATMAPREF_POPULATION_PG_TEST_URL",
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts": "HEATMAPREF_REGEN_PG_TEST_URL",

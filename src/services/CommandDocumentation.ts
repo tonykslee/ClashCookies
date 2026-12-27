@@ -1118,6 +1118,15 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/announce template message:Planning call starts at {time}.",
     ],
   },
+  shop: {
+    summary: "Spend Duskits on items this server sells.",
+    details: [
+      "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+      "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+      "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold.",
+    ],
+    examples: ["/shop list", "/shop buy item:War MVP", "/shop add name:War MVP price:40"],
+  },
   say: {
     summary: "Post plain text or an embed message as the bot.",
     details: [

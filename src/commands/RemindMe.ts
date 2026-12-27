@@ -1,3 +1,4 @@
+import { linkHint } from "../helper/linkHint";
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -17,6 +18,7 @@ import { Command } from "../Command";
 import { safeReply } from "../helper/safeReply";
 import {
   createUserActivityReminderRules,
+  USER_ACTIVITY_REMINDER_RULE_LIMIT,
   formatOffsetMinutes,
   getReminderMaxOffsetMinutes,
   listLinkedPlayerTagOptionsForRemindme,
@@ -376,11 +378,19 @@ export const RemindMe: Command = {
         return;
       }
 
+      if (result.outcome === "limit_reached") {
+        await safeReply(interaction, {
+          ephemeral: true,
+          content: `You have ${result.activeRuleCount} reminders and the limit is ${USER_ACTIVITY_REMINDER_RULE_LIMIT}. Remove some with \`/remindme remove\` first.`,
+        });
+        return;
+      }
+
       if (result.outcome === "no_linked_tags") {
         await safeReply(interaction, {
           ephemeral: true,
           content:
-            "No linked player tags found for your account. Use `/link create player-tag:<tag>` first.",
+            `No linked player tags found for your account. Use ${linkHint(interaction.guildId)} first.`,
         });
         return;
       }

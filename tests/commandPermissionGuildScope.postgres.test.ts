@@ -209,8 +209,12 @@ describe.skipIf(!databaseUrl)("command permission server isolation (PostgreSQL)"
     const other = getPermissionTargetsForGuild(OTHER) as readonly string[];
     expect(other).toEqual(expect.arrayContaining(["help", "announce:template", "dusk", "duskit", "transfer-hub", "base-contest:setup", "permission:add"]));
     for (const target of other) {
-      expect(["help", "announce", "dusk", "duskit", "transfer-hub", "base-contest", "permission"], target).toContain(target.split(":")[0]);
+      expect(["help", "announce", "dusk", "duskit", "transfer-hub", "base-contest", "permission", "link", "accounts", "shop", "todo", "remindme", "roster"], target).toContain(target.split(":")[0]);
     }
+    // Only the parts of /link and /accounts that other servers get.
+    expect(other.filter((target) => ["link", "accounts"].includes(target.split(":")[0])).sort()).toEqual(
+      ["accounts", "link", "link:delete", "link:status", "link:verify"],
+    );
     expect(getPermissionTargetsForGuild(OWNER)).toBe(COMMAND_PERMISSION_TARGETS);
     expect(getPermissionTargetsForGuild(undefined)).not.toContain("fwa:match");
 

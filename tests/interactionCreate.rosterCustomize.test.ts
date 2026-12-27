@@ -61,6 +61,8 @@ describe("interactionCreate roster customize fallback", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.resetModules();
+    // Roster components are gated by server; this one is the configured server.
+    vi.stubEnv("GUILD_ID", "guild-1");
   });
 
   it("swallows fallback reply failures when the roster customize interaction already expired", async () => {

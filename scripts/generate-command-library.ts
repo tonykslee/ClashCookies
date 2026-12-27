@@ -9,7 +9,7 @@ const PUBLIC_ROOTS = new Set([
   "accounts", "announce", "autorole", "base-contest", "cc", "clan", "clan-health", "compo",
   "cwl", "defer", "dusk", "duskit", "emoji", "fillers", "find-clan", "fwa", "help", "inactive",
   "lastseen", "layout", "link", "notify", "potion", "raids", "recruitment", "remaining", "remindme",
-  "repwork", "roster", "say", "sync", "ticket", "todo", "transfer-hub", "unlinked", "war", "warplan", "weight-lab-link",
+  "repwork", "roster", "say", "shop", "sync", "ticket", "todo", "transfer-hub", "unlinked", "war", "warplan", "weight-lab-link",
 ]);
 const HIDDEN_ROOTS = new Set([
   "ban", "bot", "bot-logs", "copy-channel", "dump", "dusk-admin", "example", "force", "kick-list",
@@ -29,6 +29,7 @@ const CAPABILITY_NOTES: Record<string, string> = {
   layout: "Staff configuration · publishing and alert routing depend on channel permissions and server setup.",
   notify: "Staff workflow · event notices require tracked-clan and destination-channel setup.",
   roster: "Staff workflow · roster operations require a configured roster and the command's role access.",
+  shop: "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
   sync: "FWA workflow · tracked-clan settings and FWA Leader access are required by default.",
   warplan: "Staff configuration · changes clan war-plan settings and is Administrator-only by default.",
   "weight-lab-link": "Optional Weight Lab reward linkage · private Discord confirmation and verified player ownership required; reward processing is separately gated.",

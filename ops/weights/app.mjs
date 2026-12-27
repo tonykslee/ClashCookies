@@ -1,5 +1,5 @@
 import { parseVillageExport, remainingSeconds } from './import.mjs';
-import { planFastestToGoal, planLookahead, planRows, recommendUpgrades, visibleWeightRange } from './recommend.mjs';
+import { planFastestToGoal, planLookahead, planRows, recommendUpgrades, estimateVisibleWeight, VISIBLE_PER_STATIC } from './recommend.mjs';
 import { resolveMeasuredWeight } from './measurement.mjs';
 import { itemsById, recommendationItems } from './weight-data.mjs';
 import { activeBuildLevels } from './active-build-format.mjs';
@@ -21,7 +21,7 @@ function duration(seconds) {
   return parts.slice(0, 2).join(' ') || `${left}s`;
 }
 /** Visible war-weight gain for a StrengthWeight change, from the shared estimator. */
-const gain = (delta) => { const { gainLow, gainHigh } = visibleWeightRange(1, delta); const n = document.createDocumentFragment(); n.append(el('span', 'plus', '+'), gainLow === gainHigh ? num(gainLow) : `${num(gainLow)}–${num(gainHigh)}`); return n; };
+const gain = (delta) => { const n = document.createDocumentFragment(); n.append(el('span', 'plus', '+'), num(estimateVisibleWeight(1, delta).gain)); return n; };
 /** Spell a duration out for sentences: 14 days 12 hours. */
 const spoken = (s) => (s < 60 ? duration(s) : duration(s).replace(/(\d+)([dhm])/g, (_, n, u) => count(+n, { d: 'day', h: 'hour', m: 'minute' }[u])));
 const verb = (a) => (a.kind === 'build' ? `Build ${article(a.name)} ${a.name}` : a.kind === 'merge' ? `Merge ${article(a.name)} ${a.name}` : `${a.name} to level ${a.toLevel}`);
@@ -60,32 +60,30 @@ function renderIdle() {
   renderLineup([['revengeTower', 2], ['monolith', 5], ['firespitter', 3], ['infernoTower', 12], ['spellTower', 4]].map(([key, level]) => ({ defense: key, toLevel: level, name: recommendationItems[key].name, perCopyDelta: recommendationItems[key].staticWeight[level], availableCopies: 1 })), { idle: true });
 }
 
-/** Weight from now to goal, with each step as a block and the uncertain part hatched. */
+/** Weight from now to goal, with each step as a block ending at the estimate. */
 function renderTrack(measured, goal, steps, note) {
   $('#track').hidden = false;
   const total = steps.reduce((s, a) => s + a.delta, 0);
-  const range = visibleWeightRange(measured, total);
-  const end = Math.max(goal ?? 0, range.high, measured + 1);
+  const estimate = estimateVisibleWeight(measured, total);
+  const end = Math.max(goal ?? 0, estimate.after, measured + 1);
   const at = (w) => `${Math.min(100, Math.max(0, (100 * (w - measured)) / (end - measured)))}%`;
   $('#now-num').textContent = num(measured);
   $('#goal-num').textContent = goal === null ? '' : num(goal); $('#goal-cap').textContent = goal === null ? 'Add a goal to track it' : 'goal';
-  $('#after').textContent = total ? `${note}: ${num(range.low)}–${num(range.high)}` : '';
+  $('#after').textContent = total ? `${note}: about ${num(estimate.after)}` : '';
   const blocks = []; let sum = 0;
   steps.forEach((a, i) => {
-    const from = total ? (range.low - measured) * (sum / total) : 0; sum += a.delta;
-    const to = total ? (range.low - measured) * (sum / total) : 0;
+    const from = total ? estimate.gain * (sum / total) : 0; sum += a.delta;
+    const to = total ? estimate.gain * (sum / total) : 0;
     const b = el('i'); b.style.left = at(measured + from); b.style.width = `${(100 * (to - from)) / (end - measured)}%`;
     if ((to - from) / (end - measured) > 0.045 && steps.length > 1 && a.label !== null) b.append(el('em', 'n', String(a.label ?? i + 1)));
     blocks.push(b);
   });
-  if (total) { const m = el('i', 'maybe'); m.style.left = at(range.low); m.style.width = `${(100 * (range.high - range.low)) / (end - measured)}%`; blocks.push(m); }
   if (goal !== null && goal > measured) { const f = el('span', 'flag'); f.style.left = at(goal); blocks.push(f); }
   $('#bar').replaceChildren(...blocks);
   const which = steps.length === 1 ? 'Step 1 alone' : `Steps 1 to ${steps.filter((a) => a.label !== null).length}${steps.some((a) => a.label === null) ? ', plus what is already building,' : ''}`; let text = '';
-  if (goal !== null) text = measured >= goal ? 'You are already at your goal.' : range.low >= goal ? `${which} should reach your goal.` : range.high >= goal ? `${which} could reach your goal. You need ${num(goal - measured)} more; that adds ${num(range.gainLow)} to ${num(range.gainHigh)}.` : `${which} would leave you short. You need ${num(goal - measured)} more; that adds ${num(range.gainLow)} to ${num(range.gainHigh)}.`;
-  else text = 'The striped part is the uncertain end of the estimate.';
+  if (goal !== null) text = measured >= goal ? 'You are already at your goal.' : estimate.after >= goal ? `${which} should reach your goal.` : `${which} would leave you short. You need ${num(goal - measured)} more; that adds about ${num(estimate.gain)}.`;
   $('#outcome').textContent = text;
-  $('#bar').setAttribute('aria-label', `Now ${num(measured)}. After these steps ${num(range.low)} to ${num(range.high)}.${goal === null ? '' : ` Goal ${num(goal)}.`}`);
+  $('#bar').setAttribute('aria-label', `Now ${num(measured)}. After these steps about ${num(estimate.after)}.${goal === null ? '' : ` Goal ${num(goal)}.`}`);
 }
 
 function renderGantt(entry) {
@@ -122,7 +120,7 @@ function renderCounts() {
 }
 /** Search one builder count per task so the page stays responsive. */
 async function computeSchedules(data, measured, goal) {
-  const id = ++run; const need = goal <= measured ? 0 : Math.ceil((goal - measured) / 0.095);
+  const id = ++run; const need = goal <= measured ? 0 : Math.ceil((goal - measured) / VISIBLE_PER_STATIC);
   const order = [...schedules.results].sort((a, b) => (b.builderCount === builders) - (a.builderCount === builders));
   for (const e of order) {
     await new Promise((r) => setTimeout(r, 20)); if (id !== run) return;
@@ -234,10 +232,10 @@ function render() {
   if (!actions.length) { $('#headline').textContent = 'Nothing left to upgrade'; $('#subline').textContent = 'Every defense, trap and wall is at its limit for this Town Hall.'; fill($('#lineup')); renderTrack(measured, goal, [], ''); return; }
   if (goal !== null && mode === 'fastest') { renderFastest(data, measured, goal, plan); return; }
   let reach = plan.length;
-  if (goal !== null) { const i = measured >= goal ? -1 : plan.findIndex((s) => visibleWeightRange(measured, s.totalAfter).high >= goal); reach = measured >= goal ? 0 : i >= 0 ? i + 1 : plan.length; }
-  const first = plan[0], r = visibleWeightRange(1, first.perCopyDelta);
+  if (goal !== null) { const i = measured >= goal ? -1 : plan.findIndex((s) => estimateVisibleWeight(measured, s.totalAfter).after >= goal); reach = measured >= goal ? 0 : i >= 0 ? i + 1 : plan.length; }
+  const first = plan[0];
   $('#headline').textContent = sentence(first);
-  $('#subline').textContent = `It adds about ${num(r.gainLow)} to ${num(r.gainHigh)} war weight, more than anything else you can start today. ${first.durationSeconds ? `It takes ${spoken(first.durationSeconds)}.` : 'It finishes instantly.'}`;
+  $('#subline').textContent = `It adds about ${num(estimateVisibleWeight(1, first.perCopyDelta).gain)} war weight, more than anything else you can start today. ${first.durationSeconds ? `It takes ${spoken(first.durationSeconds)}.` : 'It finishes instantly.'}`;
   renderLineup(plan);
   renderTrack(measured, goal, plan.slice(0, reach).map((a) => ({ delta: a.staticDelta })), reach > 1 ? `After steps 1 to ${reach}` : 'After step 1');
 }
@@ -256,6 +254,18 @@ function readExport() {
 }
 
 input.addEventListener('input', readExport);
+/** One tap to read a copied export. Browsers may still ask the person to confirm the paste. */
+async function pasteExport() {
+  const say = (text) => { const msg = $('#import-message'); msg.textContent = text; msg.classList.add('bad'); };
+  let text;
+  try { text = await navigator.clipboard.readText(); }
+  catch { input.focus(); say('The clipboard could not be read. Paste into the box instead.'); return; }
+  if (!text.trim()) { say('Your clipboard is empty. Copy the export from the game first.'); return; }
+  input.value = text; readExport();
+  if (village) ($('#baseline').value ? $('#replace') : $('#baseline')).focus();
+}
+$('#paste').hidden = !navigator.clipboard?.readText;
+$('#paste').addEventListener('click', pasteExport);
 $('#replace').addEventListener('click', () => { const open = input.classList.toggle('open'); $('#replace').textContent = open ? 'Cancel' : 'Replace'; if (open) { input.focus(); input.select(); } });
 $('#baseline').addEventListener('input', render); $('#goal').addEventListener('input', render);
 $('#more').addEventListener('click', () => { showAll = !showAll; render(); });
@@ -266,6 +276,7 @@ setInterval(() => { if (village) tick(); }, 1000);
 
 readExport();
 void loadArt(new URL(window.location.href)).then((found) => {
+  document.body.classList.remove('art-pending');
   if (!found) return;
   if (village) { renderVillage(); renderActive(); }
   render();

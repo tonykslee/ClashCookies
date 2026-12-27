@@ -8,6 +8,7 @@ const prismaMock = vi.hoisted(() => ({
   userActivityReminderRule: {
     findMany: vi.fn(),
     createMany: vi.fn(),
+    count: vi.fn(),
     deleteMany: vi.fn(),
   },
 }));
@@ -42,6 +43,7 @@ describe("UserActivityReminderService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     prismaMock.userActivityReminderRule.findMany.mockResolvedValue([]);
+    prismaMock.userActivityReminderRule.count.mockResolvedValue(0);
     prismaMock.userActivityReminderRule.createMany.mockResolvedValue({ count: 0 });
     prismaMock.userActivityReminderRule.deleteMany.mockResolvedValue({ count: 0 });
     playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([]);
@@ -95,6 +97,26 @@ describe("UserActivityReminderService", () => {
     expect(result.outcome).toBe("non_linked_tags");
     if (result.outcome !== "non_linked_tags") return;
     expect(result.rejectedNonLinkedTags).toEqual(["#QGRJ2222"]);
+  });
+
+  it("refuses new rules past the per-member limit", async () => {
+    playerLinkServiceMock.listPlayerLinksForDiscordUser.mockResolvedValue([
+      { playerTag: "#PYLQ0289", linkedAt: new Date("2026-03-27T00:00:00.000Z"), linkedName: "Alpha" },
+    ]);
+    prismaMock.userActivityReminderRule.count.mockResolvedValue(99);
+
+    const result = await createUserActivityReminderRules({
+      discordUserId: "111111111111111111",
+      type: UserActivityReminderType.WAR,
+      rawPlayerTags: "#PYLQ0289",
+      rawOffsets: "2h,1h",
+      method: UserActivityReminderMethod.DM,
+      surfaceGuildId: "guild-1",
+      surfaceChannelId: null,
+    });
+
+    expect(result).toMatchObject({ outcome: "limit_reached", activeRuleCount: 99 });
+    expect(prismaMock.userActivityReminderRule.createMany).not.toHaveBeenCalled();
   });
 
   it("creates one row per linked tag and offset without duplicates", async () => {

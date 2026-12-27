@@ -1,3 +1,5 @@
+import { guildClanService } from "./GuildClanService";
+import { isHomeRosterGuild } from "./RosterHomeGuild";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -5824,6 +5826,12 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
     currentClanSnapshotRows.find((row) => normalizeRosterText(row.clanName ?? null))?.clanName ??
     snapshotRows.find((row) => normalizeRosterText(row.clanName ?? null))?.clanName ??
     null;
+  // Another server's clan is usually not in the CWL registry, so its own clan list supplies the name.
+  const guildClanName = isHomeRosterGuild(roster.guildId)
+    ? null
+    : (await guildClanService.list(roster.guildId)).find(
+        (clan) => clan.clanTag === normalizeClanTag(roster.clanTag ?? ""),
+      )?.name ?? null;
   const trackedClan =
     roster.rosterType === "CWL" && roster.clanTag
       ? await prisma.cwlTrackedClan.findFirst({
@@ -5863,7 +5871,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       clanName: sourceRow?.clanName ?? null,
     };
   });
-  const normalizedTrackedClanName = normalizeRosterText(trackedClan?.name ?? null);
+  const normalizedTrackedClanName = normalizeRosterText(trackedClan?.name ?? guildClanName);
   const normalizedTrackedClanTag = normalizeClanTag(roster.clanTag ?? "") ?? normalizeRosterText(roster.clanTag ?? null);
   const clanDisplayName =
     roster.rosterType === "CWL"
@@ -6458,7 +6466,7 @@ export class RosterService {
     }
 
     const roster = mapRosterRecord(created);
-    if (roster.rosterType === "CWL" && roster.clanTag && input.cocService) {
+    if (roster.rosterType === "CWL" && roster.clanTag && input.cocService && isHomeRosterGuild(roster.guildId)) {
       await ensureAndHydrateCwlTrackedClanMetadataForSeason({
         clanTags: [roster.clanTag],
         season: resolveCurrentCwlSeasonKey(),
@@ -6830,7 +6838,8 @@ export class RosterService {
       }
     }
 
-    if (cocService && roster.clanTag) {
+    const homeRoster = isHomeRosterGuild(roster.guildId);
+    if (cocService && roster.clanTag && homeRoster) {
       if (roster.rosterType === "CWL") {
         await cwlStateService.refreshTrackedCwlStateForClan({
           cocService,
@@ -6843,7 +6852,7 @@ export class RosterService {
       }
     }
 
-    if (cocService && roster.rosterType === "CWL" && roster.clanTag) {
+    if (cocService && roster.rosterType === "CWL" && roster.clanTag && homeRoster) {
       await refreshCwlTrackedClanMetadataForSeason({
         clanTags: [roster.clanTag],
         season: rosterRegistrySeason(roster),

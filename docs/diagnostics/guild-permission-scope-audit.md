@@ -44,3 +44,44 @@ The default-off `DUSK_PUBLIC_GUILD_COMMANDS` switch can add only the #2586 audit
 The set's handlers retain their existing boundaries: announcement template reads/writes target the invoking guild and require Manage Server; announcements require channel send permission and constrain role mentions to that guild. Dusk wallet and history are private and caller-only, while market and transfer buttons remain behind their own guild gates. Base-contest remains behind its per-guild operator gate; setup and resolution require Administrator, and entries/ballots are private and guild-scoped. `/permission`, `/dusk-admin`, link/account mutations and all other commands remain unavailable in additional guilds.
 
 Next slices before widening beyond these four: (1) audit shared `TrackedClan` and FWA/layout readers/writers and decide which data is platform-wide versus guild-owned; (2) audit raid/war data, points and collectors for cross-guild reads and event fan-out; (3) decide per-guild sheet configuration and permission management; (4) separately review verified link operations, ownership impact and account linking before exposing any `/link` path. The current remaining shared-state table is not a full audit of every Prisma model, so these domains stay blocked.
+
+## Server clan list (#2796)
+
+`/clan` in a pilot server is `commands/GuildClan.ts`, not the FWA `/clan`: `add`, `remove` and `list`, Administrator-only, private replies. It reads and writes `GuildClan` for the invoking server, plus one Clash API clan lookup per `add`; it never touches `TrackedClan`. A clan's `FWA` type is only the server's choice and starts no FWA work. It is pilot-only (the public rollout flag does not register it), and `/permission` offers no `clan:*` targets outside `GUILD_ID` because those name FWA subcommands. `/help` outside `GUILD_ID` lists only the commands registered there.
+
+## Linking in other servers (#2797)
+
+`PlayerLink` is one global table. Outside `GUILD_ID`, `/link` offers only `verify` (writes a link after the Clash API accepts the player token), `status` (the caller's links) and `delete` (the caller's own, never the administrator override); `/accounts` shows only the caller's accounts, with no tag or user lookup, autocomplete, weight entry or todo button. Token-proven ownership applies to every server, so no server can claim or remove another member's tag. Tracked-clan data is not read.
+
+## Pilot additions: `/todo` and `/remindme`
+
+Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Public rollout still needs a bound on snapshot refresh for activated users.
+
+## Public release readiness (nothing is switched on)
+
+Pilot-only today: `/permission`, `/clan`, `/link`, `/accounts`, `/shop`, `/todo`, `/remindme`. `DUSK_PUBLIC_GUILD_COMMANDS` registers only the safe set, so none of these can reach other servers through that flag. Making one public is a code change (move its name to the safe set) and needs the owner's approval.
+
+Background cost that grows with other servers:
+
+| Work | Bound | Calls per pass |
+| --- | --- | --- |
+| Server clan evidence (15 minutes) | 100 clans a pass, taking turns above that; 10 clans per server | per clan: 1 war read if competitive, 1 member read, plus CWL reads on days 1-12 |
+| To-do refresh outside tracked clans | 500 accounts per activity cycle, taking turns above that | up to 1 player read per account |
+| Personal reminders (every minute) | 250 accounts a pass, taking turns above that; 100 rules per member | up to 1 player read per account |
+
+Game API budget: all of the bot's requests share one queue with a 120 ms base spacing (`COC_REQUEST_QUEUE_BASE_SPACING_MS`), so about 8 requests a second or 500 a minute before any rate-limit slowdown. At the bounds above:
+
+- Personal reminders can take at most 250 a minute, half that budget. With more than 250 distinct accounts holding reminders, each is re-read every few minutes instead of every minute, so a reminder can arrive for an attack just made.
+- The server clan pass is at most about 200 reads in 15 minutes outside CWL, plus CWL reads on days 1-12.
+- The to-do cycle is at most 500 reads, about a minute of the whole budget, per cycle.
+
+Before approving: these figures come from the code, not from production measurement. Check how many accounts hold reminders today and watch queue depth after opening to the first extra servers.
+
+## Rosters in other servers
+
+`/roster` is a pilot command. Outside `GUILD_ID`:
+
+- Only CWL rosters, and only for clans the server added with `/clan add`. The clan picker lists only those.
+- `/roster season`, member import and setting account weights are refused. Weights are shared by every server.
+- Creating or refreshing a roster never writes the CWL registry, CWL state or FWA member data.
+
