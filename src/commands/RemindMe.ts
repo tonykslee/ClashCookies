@@ -18,6 +18,7 @@ import { Command } from "../Command";
 import { safeReply } from "../helper/safeReply";
 import {
   createUserActivityReminderRules,
+  USER_ACTIVITY_REMINDER_RULE_LIMIT,
   formatOffsetMinutes,
   getReminderMaxOffsetMinutes,
   listLinkedPlayerTagOptionsForRemindme,
@@ -373,6 +374,14 @@ export const RemindMe: Command = {
           ]
             .filter(Boolean)
             .join("\n"),
+        });
+        return;
+      }
+
+      if (result.outcome === "limit_reached") {
+        await safeReply(interaction, {
+          ephemeral: true,
+          content: `You have ${result.activeRuleCount} reminders and the limit is ${USER_ACTIVITY_REMINDER_RULE_LIMIT}. Remove some with \`/remindme remove\` first.`,
         });
         return;
       }

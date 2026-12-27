@@ -24,6 +24,7 @@ import {
 } from "../BotPollJobStatusService";
 import { normalizeClanTag } from "../PlayerLinkService";
 import {
+  takeRotating,
   todoSnapshotService,
   type TodoSnapshotRecord,
 } from "../TodoSnapshotService";
@@ -33,6 +34,8 @@ import {
 } from "./UserActivityReminderDispatchService";
 
 const DEFAULT_USER_ACTIVITY_REMINDER_INTERVAL_MS = 60 * 1000;
+/** Most accounts re-read from the game in one minute's reminder pass. */
+export const REMINDER_REFRESH_LIMIT = 250;
 const DEFAULT_GAMES_COMPLETE_TARGET = 4000;
 const USER_ACTIVITY_REMINDER_JOB_KEY = "user_activity_reminder_scheduler";
 const USER_ACTIVITY_REMINDER_DISPLAY_NAME = "User activity reminder scheduler";
@@ -235,8 +238,10 @@ export async function runUserActivityReminderSchedulerCycle(input: {
   const uniqueTags = [...new Set(rules.map((rule) => rule.playerTag))];
   if (uniqueTags.length > 0) {
     try {
+      // Above the limit, minutes take turns so reminders can't use up the whole game API allowance.
+      const minute = Math.floor(nowMs / DEFAULT_USER_ACTIVITY_REMINDER_INTERVAL_MS);
       await todoSnapshotService.refreshSnapshotsForPlayerTags({
-        playerTags: uniqueTags,
+        playerTags: takeRotating(uniqueTags, minute * REMINDER_REFRESH_LIMIT, REMINDER_REFRESH_LIMIT),
         cocService: input.cocService,
         nowMs,
       });

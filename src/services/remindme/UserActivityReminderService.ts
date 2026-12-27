@@ -42,6 +42,9 @@ export type CreateUserActivityReminderRulesResult = {
   groups: UserActivityReminderRuleGroup[];
 };
 
+/** Most active personal reminder rules one member can hold. Existing rules above it keep working. */
+export const USER_ACTIVITY_REMINDER_RULE_LIMIT = 100;
+
 /** Purpose: parse one `HhMm` token into positive minutes or null. */
 export function parseReminderOffsetTokenToMinutes(input: string): number | null {
   const normalized = String(input ?? "")
@@ -154,6 +157,11 @@ export async function createUserActivityReminderRules(input: {
       rejectedNonLinkedTags: string[];
     }
   | {
+      outcome: "limit_reached";
+      parsed: ParsedReminderOffsetMinutesInput;
+      activeRuleCount: number;
+    }
+  | {
       outcome: "ok";
       parsed: ParsedReminderOffsetMinutesInput;
       result: CreateUserActivityReminderRulesResult;
@@ -234,6 +242,13 @@ export async function createUserActivityReminderRules(input: {
   );
 
   if (toCreate.length > 0) {
+    // Every account with a rule is read from the game each minute, so one member can't grow that without end.
+    const active = await prisma.userActivityReminderRule.count({
+      where: { discordUserId: input.discordUserId, isActive: true },
+    });
+    if (active + toCreate.length > USER_ACTIVITY_REMINDER_RULE_LIMIT) {
+      return { outcome: "limit_reached", parsed: parsedOffsets, activeRuleCount: active };
+    }
     await prisma.userActivityReminderRule.createMany({
       data: toCreate,
       skipDuplicates: true,

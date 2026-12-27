@@ -15,7 +15,7 @@ export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk"
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
 // separately approved for public servers. Never add a name to both sets.
 // `/clan`, `/link` and `/accounts` here are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "link", "accounts", "shop", "todo", "remindme"]);
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "link", "accounts", "shop", "todo", "remindme", "roster"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
@@ -48,6 +48,7 @@ export function additionalSafeComponentCommand(customId: string): string | undef
   if (customId.startsWith("link-status-page:")) return "link";
   if (customId.startsWith("todo-page:") || customId.startsWith("todo-refresh:")) return "todo";
   if (customId.startsWith("remindme:")) return "remindme";
+  if (customId.startsWith("roster-")) return "roster";
   if (customId === "permission-list-prev" || customId === "permission-list-next") return "permission";
   if (["help-prev:", "help-next:", "help-back:", "help-close:", "help-post-channel:", "help-select:"]
     .some((prefix) => customId.startsWith(prefix))) return "help";
