@@ -43,6 +43,8 @@ export const GUILD_CLAN_COMMAND_DEFINITION = {
       })),
     },
     { name: "list", description: "List this server's clans", type: ApplicationCommandOptionType.Subcommand },
+    { name: "cwl", description: "This season's CWL attacks for one of your clans", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
+    { name: "raids", description: "The latest raid weekend for one of your clans", type: ApplicationCommandOptionType.Subcommand, options: [tagOption] },
     {
       name: "health",
       description: "See activity, donations and missed war attacks for one of your clans",

@@ -413,3 +413,42 @@ describe.skipIf(!databaseUrl)("server clan health", () => {
     expect(editReply.mock.calls[0][0].content).toContain("is not on this server's list");
   });
 });
+
+describe.skipIf(!databaseUrl)("server clan CWL and raid reports", () => {
+  const CLAN = "#2QG2C08UP";
+  const now = new Date("2026-10-05T12:00:00Z");
+
+  beforeAll(async () => {
+    await prisma.cwlEventInstance.deleteMany();
+    await prisma.raidMemberWeekendRecord.deleteMany();
+    const event = await prisma.cwlEventInstance.create({
+      data: { season: "2026-10", anchorWarTag: "#REPORT", firstObservedAt: now, lastObservedAt: now },
+    });
+    for (const [roundDay, roundState] of [[1, "warEnded"], [2, "inWar"]] as const) {
+      const key = { eventInstanceId: event.id, season: "2026-10", clanTag: CLAN, roundDay };
+      await prisma.cwlRoundHistory.create({ data: { ...key, roundState, sourceUpdatedAt: now } });
+      await prisma.cwlRoundMemberHistory.create({
+        data: { ...key, playerTag: "#A", playerName: "Ace", attacksUsed: 0, attacksAvailable: 1 },
+      });
+    }
+    const raid = { sourceClanTag: CLAN, playerTag: "#A", playerName: "Ace", attackLimit: 5, bonusAttackLimit: 1, observedAt: now };
+    await prisma.raidMemberWeekendRecord.createMany({
+      data: [
+        { ...raid, guildId: SERVER_A, raidSeasonStartTime: new Date("2026-09-25T07:00:00Z"), attacksUsed: 6 },
+        { ...raid, guildId: SERVER_A, raidSeasonStartTime: new Date("2026-10-02T07:00:00Z"), attacksUsed: 4, capitalResourcesLooted: 900 },
+        { ...raid, guildId: SERVER_B, raidSeasonStartTime: new Date("2026-10-09T07:00:00Z"), attacksUsed: 1 },
+      ],
+    });
+  });
+
+  it("counts finished rounds only and keeps each server's raid records apart", async () => {
+    const { getGuildClanCwlReport, getGuildClanRaidReport } = await import("../src/services/GuildClanReportService");
+    expect(await getGuildClanCwlReport(CLAN, now)).toMatchObject({
+      rounds: 1, members: [{ playerTag: "#A", used: 0, allowed: 1 }],
+    });
+    expect(await getGuildClanRaidReport(SERVER_A, CLAN)).toMatchObject({
+      weekendStart: new Date("2026-10-02T07:00:00Z"), final: false, members: [{ used: 4, allowed: 6, total: 900 }],
+    });
+    expect(await getGuildClanRaidReport("300000000000000003", CLAN)).toBeNull();
+  });
+});
