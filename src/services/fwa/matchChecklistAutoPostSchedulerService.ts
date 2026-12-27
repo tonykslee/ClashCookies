@@ -608,7 +608,12 @@ export class FwaMatchChecklistAutoPostSchedulerService {
             intervalMs: FWA_MATCH_CHECKLIST_AUTO_REFRESH_INTERVAL_MS,
             syncEpochMs: target.syncEpochSeconds * 1000,
           })
-          .catch(() => null);
+          .catch((err) => {
+            dozzleLog.error(
+              `[fwa-checklist-auto-refresh] event=failed guild=${guildId} sync_identity=${syncIdentity} view_type=${viewType.toLowerCase()} message_id=${target.messageId} reason=claim error=${formatError(err)}`,
+            );
+            return null;
+          });
         if (!claim || !claim.claimed || !claim.claimToken || !claim.metadata) {
           continue;
         }
