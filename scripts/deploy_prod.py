@@ -940,7 +940,7 @@ def _supported_failure_steps(workflow: str, name: Any) -> set[str] | None:
     }
     if name in fixed:
         return fixed[name]
-    if name in {"Public lifecycle integration", *(f"Public lifecycle integration ({suffix})" for suffix in ("migration-interruption", "signed-activation", "raid-noop", "host-transition"))}:
+    if name in {"Public lifecycle integration", *(f"Public lifecycle integration ({suffix})" for suffix in ("migration-interruption", "partial-history-repair", "partial-history-roster", "signed-activation", "raid-noop", "host-transition"))}:
         return {"Run mandatory public lifecycle integration"}
     if name in {f"Coordinator integration group {group}" for group in "ABCD"}:
         return {"Run required coordinator tests for this measured group"}

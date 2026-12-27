@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts import ci_validation, runtime_artifact_provenance
+from scripts import ci_validation, runtime_artifact_profile, runtime_artifact_provenance
 from scripts import ci_tested_tree_admission
 
 
@@ -1513,22 +1513,26 @@ LIFECYCLE_SCENARIOS = {
         BASELINE_PREFIX + "test_real_existing_schema_baseline_and_repeated_deployment": "artifact_migration_incumbent",
         BASELINE_PREFIX + "test_partial_interruption_is_classified_uncertain": "artifact_migration_incumbent",
         LIFECYCLE_PREFIX + "test_real_public_lifecycle_migration_interruption_reconciles": "artifact_migration_interruption",
-        LIFECYCLE_PREFIX + "test_real_public_lifecycle_partial_history_after_normalization_recovers": "artifact_partial_repair",
-        LIFECYCLE_PREFIX + "test_real_public_lifecycle_partial_history_after_schema_repair_recovers": "artifact_partial_roster",
     },
+    "partial-history-repair": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_partial_history_after_normalization_recovers": "artifact_partial_repair"},
+    "partial-history-roster": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_partial_history_after_schema_repair_recovers": "artifact_partial_roster"},
     "signed-activation": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_activate_and_restart_with_signed_fixture": "artifact_code_only"},
     "raid-noop": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_historical_raid_noop_restart_and_legacy_rollback": "artifact_raid_noop"},
     "host-transition": {"tests.test_host_transition_integration": "artifact_code_only"},
     "interrupted-recovery": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_interrupted_activation_recovery": "artifact_code_only"},
+    "interrupted-removal-recovery": {LIFECYCLE_PREFIX + "test_real_public_lifecycle_interrupted_incumbent_removal_recovery": "artifact_code_only"},
 }
 LIFECYCLE_DATABASES = {
     "migration-activation": {"artifact_migration_incumbent", "artifact_automatic_migration"},
     # The baseline rehearsal reads its own database through CC_MIGRATION_ENV_FILE.
-    "migration-interruption": {"artifact_migration_baseline", "artifact_migration_interruption", "artifact_partial_repair", "artifact_partial_roster"},
+    "migration-interruption": {"artifact_migration_baseline", "artifact_migration_interruption"},
+    "partial-history-repair": {"artifact_partial_repair"},
+    "partial-history-roster": {"artifact_partial_roster"},
     "signed-activation": {"artifact_code_only"},
     "raid-noop": {"artifact_raid_noop"},
     "host-transition": {"artifact_code_only"},
     "interrupted-recovery": {"artifact_code_only"},
+    "interrupted-removal-recovery": {"artifact_code_only"},
 }
 LIFECYCLE_STEPS = (
     "Initialize verified existing-schema migration baselines",
@@ -1697,6 +1701,78 @@ class RuntimeIntegrationShardingTests(unittest.TestCase):
                     with self.subTest(event=event, group=group, result=result):
                         code, output = aggregate_process(**event, **{group: result})
                         self.assertNotEqual(code, 0, output)
+
+
+class RuntimeArtifactProfileTests(unittest.TestCase):
+    """A dev pull request is judged by its own changes; everything else stays cumulative."""
+
+    def profile(self, own, *, event="pull_request", pr_base_ref="dev", pr_head_sha=None, delete=()):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+            def commit(files, message, removed=()):
+                for path, content in files.items():
+                    target = root / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                for path in removed:
+                    git("rm", "-q", path)
+                git("add", ".")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "--initial-branch=main")
+            git("config", "user.email", "ci-test@example.invalid")
+            git("config", "user.name", "CI test")
+            main = commit({"README.md": "base\n"}, "main")
+            git("update-ref", "refs/remotes/origin/main", main)
+            git("checkout", "-qb", "dev")
+            # An unpromoted migration that the pull request does not touch.
+            dev = commit({"prisma/migrations/1_add/migration.sql": "SELECT 1;\n", "src/services/Old.ts": "old\n"}, "dev")
+            git("checkout", "-qb", "feature")
+            head = commit(own, "feature", delete)
+            git("checkout", "-q", "dev")
+            git("merge", "-q", "--no-ff", "-m", "test merge", "feature")
+            return runtime_artifact_profile.classify(
+                root=root, base=dev, head=git("rev-parse", "HEAD"), event=event, ref_name="x",
+                pr_base_ref=pr_base_ref, pr_head_sha=pr_head_sha or head, repository="tonykslee/ClashCookies",
+            )
+
+    def assert_profile(self, value, integration, run_full=True):
+        self.assertEqual((value["integrationProfile"], value["runFull"]), (integration, run_full), value)
+
+    def test_light_changes_skip_lifecycle_despite_unpromoted_migration(self):
+        for own in ({"src/commands/Todo.ts": "x\n"}, {"ops/legal-pages/index.html": "x\n", "ops/legal-pages/home.css": "x\n"},
+                    {"ops/legal-pages/README.md": "x\n"}):
+            with self.subTest(own=list(own)):
+                value = self.profile(own)
+                self.assert_profile(value, "ordinary-smoke")
+                self.assertEqual((value["profile"], value["classification"]), ("ordinary-application", "ordinary"))
+                self.assertEqual(aggregate_process(
+                    PROFILE=value["profile"], CLASSIFICATION=value["classification"], INTEGRATION_PROFILE="ordinary-smoke",
+                    PUBLIC_LIFECYCLE_RESULT="skipped", SSH_DELIVERY_RESULT="skipped", COORDINATOR_RESULT="skipped")[0], 0)
+        self.assert_profile(self.profile({"docs/note.md": "x\n"}), "docs-only-pr", run_full=False)
+
+    def test_risky_or_unproven_changes_keep_the_full_set(self):
+        for own in ({"prisma/schema.prisma": "x\n"}, {"scripts/deploy_prod.py": "x\n"},
+                    {"ops/legal-pages/account-route.caddy.fragment": "x\n"},
+                    {"src/commands/Todo.ts": "x\n", ".github/workflows/runtime-artifact.yml": "x\n"}):
+            with self.subTest(own=list(own)):
+                self.assert_profile(self.profile(own), "full")
+        self.assert_profile(self.profile({"src/commands/Todo.ts": "x\n"}, delete=("src/services/Old.ts",)), "full")
+        self.assert_profile(self.profile({"src/commands/Todo.ts": "x\n"}, pr_head_sha="0" * 40), "full")
+
+    def test_promotion_and_dev_push_stay_cumulative(self):
+        self.assert_profile(self.profile({"src/commands/Todo.ts": "x\n"}, pr_base_ref="main"), "full")
+        self.assert_profile(self.profile({"src/commands/Todo.ts": "x\n"}, event="push"), "full")
+
+    def test_workflow_uses_the_own_change_profile(self):
+        build = runtime_job("build-runtime-artifact")
+        self.assertIn("python scripts/runtime_artifact_profile.py", build)
+        self.assertIn('--pr-head-sha "$RUNTIME_ARTIFACT_PR_HEAD_SHA"', build)
 
 
 if __name__ == "__main__":
