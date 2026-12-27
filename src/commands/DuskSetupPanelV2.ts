@@ -87,6 +87,8 @@ export type DuskSetupEligibilityRuleEditView = {
   durationDays: number | null;
 };
 
+export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid";
+
 export type DuskSetupPanelV2Input = {
   guildName: string;
   customIdPrefix: string;
@@ -112,7 +114,24 @@ export type DuskSetupPanelV2Input = {
   memberReview: DuskSetupMemberReviewView | null;
   pendingExceptionReason: string | null;
   pendingMarketPriceDuskits: number | null;
+  /** A selected but unsaved value. Nothing changes until it is saved. */
+  pendingChoice?: { setting: DuskSetupSetting; value: string } | null;
 };
+
+export function isDuskSetupSetting(value: string): value is DuskSetupSetting {
+  return ["earning", "proactive", "account-policy", "market-mode", "paid"].includes(value);
+}
+
+/** Purpose: the saved value of a setting, in the same vocabulary its selector offers. */
+export function duskSetupSettingValue(config: DuskGuildEconomyConfig, setting: DuskSetupSetting): string | null {
+  switch (setting) {
+    case "earning": return config.earning.enabled ? "on" : "off";
+    case "proactive": return config.proactiveSwap.enabled ? "on" : "off";
+    case "account-policy": return config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked";
+    case "market-mode": return config.market.mode === "closed" ? null : config.market.mode;
+    case "paid": return config.transfer.paidEnabled ? "on" : "off";
+  }
+}
 
 export type DuskSetupPanelAuthorizationInput = {
   panelGuildId: string;
@@ -195,6 +214,51 @@ function heading(input: DuskSetupPanelV2Input, title: string, subtitle?: string)
   return text(`## ${safeText(title, 100)}${subtitle ? `\n${safeText(subtitle, 240)}` : ""}`);
 }
 
+type SettingChoice = { value: string; label: string; description: string; blocked?: string | null };
+
+/** Purpose: one setting edited by picking the wanted value and saving it; nothing is inverted. */
+function settingEditor(
+  input: DuskSetupPanelV2Input,
+  editor: {
+    setting: DuskSetupSetting;
+    title: string;
+    note: string;
+    choices: SettingChoice[];
+    back: DuskSetupPanelV2Page;
+    backLabel: string;
+  },
+): ContainerBuilder {
+  const current = duskSetupSettingValue(input.config, editor.setting);
+  const draft = input.pendingChoice?.setting === editor.setting ? input.pendingChoice.value : null;
+  const selected = editor.choices.find((choice) => choice.value === (draft ?? current)) ?? null;
+  const currentLabel = editor.choices.find((choice) => choice.value === current)?.label ?? "Closed";
+  const changed = draft !== null && draft !== current && selected !== null;
+  const select = new StringSelectMenuBuilder()
+    .setCustomId(actionId(input, `${editor.setting}-choice`))
+    .setPlaceholder("Choose a value")
+    .setMinValues(1)
+    .setMaxValues(1)
+    .addOptions(editor.choices.map((choice) => ({
+      label: choice.label,
+      value: choice.value,
+      description: choice.description,
+      default: choice.value === selected?.value,
+    })));
+  return new ContainerBuilder()
+    .setAccentColor(0xb58128)
+    .addTextDisplayComponents(heading(input, editor.title, "Choose a value, then save"))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(
+      `**Saved now:** ${currentLabel}\n` +
+      `${changed ? `**Selected, not saved:** ${selected.label}\n` : ""}` +
+      `${changed && selected.blocked ? `**Cannot save:** ${safeText(selected.blocked, 200)}\n` : ""}` +
+      editor.note,
+    ))
+    .addActionRowComponents(selectRow(select))
+    .addActionRowComponents(buttonRow(button(input, `${editor.setting}-save`, "Save", ButtonStyle.Success, !changed || Boolean(selected.blocked))))
+    .addActionRowComponents(backRow(input, editor.back, editor.backLabel));
+}
+
 function overview(input: DuskSetupPanelV2Input): ContainerBuilder {
   const { config } = input;
   const earning = config.earning.enabled
@@ -250,32 +314,25 @@ function earningView(input: DuskSetupPanelV2Input): ContainerBuilder {
     ))
     .addTextDisplayComponents(text("Enabling starts at confirmation time and does not backdate. Runtime and platform gates still apply."))
     .addActionRowComponents(buttonRow(
-      config.earning.enabled
-        ? button(input, "earning-hold", "Hold earning")
-        : button(input, "earning-review", "Review enabling earning", ButtonStyle.Primary),
-      config.proactiveSwap.enabled
-        ? button(input, "proactive-hold", "Hold proactive +8")
-        : button(input, "proactive-review", "Review enabling +8", ButtonStyle.Primary),
+      button(input, "navigate-earning-review", "Change guild earning", ButtonStyle.Primary),
+      button(input, "navigate-proactive-review", "Change proactive +8", ButtonStyle.Primary),
     ))
     .addActionRowComponents(backRow(input, "overview"));
   return container;
 }
 
 function earningReview(input: DuskSetupPanelV2Input, proactive: boolean): ContainerBuilder {
-  const enabled = proactive ? input.config.proactiveSwap.enabled : input.config.earning.enabled;
-  const title = proactive ? "Review proactive +8" : "Review earning";
-  const action = proactive ? "proactive-confirm" : "earning-confirm";
-  return new ContainerBuilder()
-    .setAccentColor(0xb58128)
-    .addTextDisplayComponents(heading(input, title, "Review before changing this guild setting"))
-    .addSeparatorComponents(new SeparatorBuilder())
-    .addTextDisplayComponents(text(
-      `Current state: ${enabled ? "On" : "Off"}\n` +
-      `Runtime: ${input.earningRuntimeReady ? "ready" : "blocked"}\n` +
-      `New effective start: at confirmation time; no earlier activity will be credited.`,
-    ))
-    .addActionRowComponents(buttonRow(button(input, action, proactive ? "Confirm enabling +8" : "Confirm enabling earning", ButtonStyle.Success)))
-    .addActionRowComponents(backRow(input, "earning", "Back to Earning"));
+  return settingEditor(input, {
+    setting: proactive ? "proactive" : "earning",
+    title: proactive ? "Proactive +8" : "Guild earning",
+    note: `Runtime: ${input.earningRuntimeReady ? "ready" : "blocked"}. Turning on starts at save time; no earlier activity is credited.`,
+    choices: [
+      { value: "on", label: "On", description: "New qualifying activity earns Duskits" },
+      { value: "off", label: "Off", description: "No new Duskits are earned" },
+    ],
+    back: "earning",
+    backLabel: "Back to Earning",
+  });
 }
 
 function eligibilityView(input: DuskSetupPanelV2Input): ContainerBuilder {
@@ -290,7 +347,7 @@ function eligibilityView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addActionRowComponents(buttonRow(
       button(input, "navigate-eligibility-rules", "Guild rules", ButtonStyle.Primary),
       button(input, "navigate-eligibility-member", "Check member", ButtonStyle.Primary),
-      button(input, "navigate-account-policy-review", "Review account policy", ButtonStyle.Secondary),
+      button(input, "navigate-account-policy-review", "Account policy", ButtonStyle.Secondary),
     ))
     .addActionRowComponents(backRow(input, "overview"));
 }
@@ -579,9 +636,7 @@ function marketView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addTextDisplayComponents(text("Opening purchases requires review of runtime, the guild-local role, eligibility, and giveaway counting. Existing reservations keep their snapshotted terms."))
     .addActionRowComponents(buttonRow(
       button(input, "navigate-market-price-review", "Review price change"),
-      input.config.market.mode === "open"
-        ? button(input, "market-hold", "Hold new purchases")
-        : button(input, "market-review", "Review opening Market", ButtonStyle.Primary),
+      button(input, "navigate-market-review", "Change purchase status", ButtonStyle.Primary),
     ))
     .addActionRowComponents(selectRow(roleSelect))
     .addActionRowComponents(backRow(input, "overview"));
@@ -608,35 +663,37 @@ function marketPriceReview(input: DuskSetupPanelV2Input): ContainerBuilder {
 }
 
 function marketReview(input: DuskSetupPanelV2Input): ContainerBuilder {
-  const ready = input.marketRuntimeReady && input.marketRoleStatus === "ready" && input.marketHold !== "held" && input.marketHold !== "unavailable";
-  return new ContainerBuilder()
-    .setAccentColor(0xb58128)
-    .addTextDisplayComponents(heading(input, "Review opening Market", "This confirmation affects new purchases only"))
-    .addSeparatorComponents(new SeparatorBuilder())
-    .addTextDisplayComponents(text(
-      `Runtime: ${input.marketRuntimeReady ? "ready" : "blocked"}\n` +
-      `Guild award role: ${safeText(input.marketRoleStatus, 120)}\n` +
-      `Purchase hold: ${safeText(input.marketHold, 80)}\n` +
-      `Current price: ${input.config.market.personalPlusOne.priceDuskits} Duskits\n` +
-      `Ready to confirm: ${ready ? "yes" : "no"}`,
-    ))
-    .addActionRowComponents(buttonRow(button(input, "market-confirm", "Confirm opening Market", ButtonStyle.Success, !ready)))
-    .addActionRowComponents(backRow(input, "market", "Back to Market"));
+  const blocked = !input.marketRuntimeReady
+    ? "Market runtime is blocked."
+    : input.marketRoleStatus !== "ready"
+      ? `Award role: ${input.marketRoleStatus}.`
+      : input.marketHold === "held" || input.marketHold === "unavailable" ? `Purchase hold: ${input.marketHold}.` : null;
+  return settingEditor(input, {
+    setting: "market-mode",
+    title: "Market purchases",
+    note: `Personal +1 price: ${input.config.market.personalPlusOne.priceDuskits} Duskits. Opening needs a ready role and runtime. ` +
+      "Existing reservations keep their snapshotted terms.",
+    choices: [
+      { value: "open", label: "Open for purchases", description: "Members can buy new items", blocked },
+      { value: "held", label: "Hold new purchases", description: "Existing reservations are kept" },
+    ],
+    back: "market",
+    backLabel: "Back to Market",
+  });
 }
 
 function accountPolicyReview(input: DuskSetupPanelV2Input): ContainerBuilder {
-  const requireVerified = input.config.accountEligibility.requireVerifiedAccounts;
-  return new ContainerBuilder()
-    .setAccentColor(0xb58128)
-    .addTextDisplayComponents(heading(input, "Review account policy", "Guild setting · account-based reward eligibility"))
-    .addSeparatorComponents(new SeparatorBuilder())
-    .addTextDisplayComponents(text(
-      `Current rule: ${requireVerified ? "verified linked account required" : "current linked account accepted"}\n` +
-      `Proposed rule: ${requireVerified ? "current linked account accepted" : "verified linked account required"}\n` +
-      "This changes only the guild account-verification requirement. Other Market rules and evidence checks remain in force.",
-    ))
-    .addActionRowComponents(buttonRow(button(input, "account-policy-confirm", "Confirm account policy change", ButtonStyle.Success)))
-    .addActionRowComponents(backRow(input, "eligibility", "Back to Eligibility"));
+  return settingEditor(input, {
+    setting: "account-policy",
+    title: "Account policy",
+    note: "This changes only the guild account-verification requirement. Other Market rules and evidence checks remain in force.",
+    choices: [
+      { value: "linked", label: "Allow linked accounts", description: "A current linked account is enough" },
+      { value: "verified", label: "Require verified accounts", description: "Members must verify with an API token" },
+    ],
+    back: "eligibility",
+    backLabel: "Back to Eligibility",
+  });
 }
 
 function transferView(input: DuskSetupPanelV2Input): ContainerBuilder {
@@ -674,26 +731,24 @@ function transferView(input: DuskSetupPanelV2Input): ContainerBuilder {
       currentlyOpen
         ? button(input, "transfer-hold", "Hold new admissions")
         : button(input, "transfer-preview", "Preview qualifying pairs", ButtonStyle.Primary, input.config.transfer.clanTags.length < 2 || !noTransferHold),
-      button(input, "navigate-transfer-paid-review", input.config.transfer.paidEnabled ? "Review paid transfer hold" : "Review paid transfers", ButtonStyle.Secondary, !currentlyOpen),
+      button(input, "navigate-transfer-paid-review", "Paid transfers", ButtonStyle.Secondary, !currentlyOpen && !input.config.transfer.paidEnabled),
     ));
   container.addActionRowComponents(backRow(input, "overview"));
   return container;
 }
 
 function transferPaidReview(input: DuskSetupPanelV2Input): ContainerBuilder {
-  const enabling = !input.config.transfer.paidEnabled;
-  return new ContainerBuilder()
-    .setAccentColor(0xb58128)
-    .addTextDisplayComponents(heading(input, "Review paid transfers", "Separate guild setting · no backpay"))
-    .addSeparatorComponents(new SeparatorBuilder())
-    .addTextDisplayComponents(text(
-      `Transfer Hub: ${input.config.transfer.mode}\n` +
-      `Paid transfers: ${input.config.transfer.paidEnabled ? "on" : "off"}\n` +
-      `Proposed change: ${enabling ? "allow new eligible paid transfers after confirmation" : "hold new paid transfers"}\n` +
-      `Platform payout hold: ${input.transferHold.payout ? "active" : "clear"}`,
-    ))
-    .addActionRowComponents(buttonRow(button(input, "transfer-paid-confirm", enabling ? "Confirm paid transfers" : "Confirm paid transfer hold", ButtonStyle.Success)))
-    .addActionRowComponents(backRow(input, "transfer", "Back to Transfer Hub"));
+  return settingEditor(input, {
+    setting: "paid",
+    title: "Paid transfers",
+    note: `Transfer Hub: ${input.config.transfer.mode}. Platform payout hold: ${input.transferHold.payout ? "active" : "clear"}. No backpay.`,
+    choices: [
+      { value: "on", label: "On", description: "New eligible transfers are paid", blocked: input.config.transfer.mode === "on" ? null : "Open Transfer Hub first." },
+      { value: "off", label: "Off", description: "No new paid transfers" },
+    ],
+    back: "transfer",
+    backLabel: "Back to Transfer Hub",
+  });
 }
 
 function transferReview(input: DuskSetupPanelV2Input): ContainerBuilder {
