@@ -168,6 +168,7 @@ Each domain concept must have exactly one authoritative owner.
 | Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
 | A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | A server's shop items and purchases (Duskits held by a ledger reservation until delivered or refunded) | GuildShopItem and GuildShopPurchase, written only by GuildShopService |
+| A linked player's war in a server-listed clan, shown by /todo and war reminders | GuildClanWar evidence, overlaid at read time by GuildClanWarOverlay; stored todo snapshots are never changed |
 | Generic Clash layout link lifecycle, freshness, and post provenance | LayoutRecord |
 | Per-layout expiration-alert policy | LayoutAlertConfig |
 | Durable per-layout/freshness-episode/target expiration-alert delivery claims and outcomes | LayoutAlertDelivery |
