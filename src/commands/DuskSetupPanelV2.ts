@@ -15,12 +15,14 @@ import {
   TextDisplayBuilder,
   UserSelectMenuBuilder,
 } from "discord.js";
-import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskGuildEconomyConfig } from "../services/DuskGuildEconomySettings";
+import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskEarningRuleId, type DuskGuildEconomyConfig } from "../services/DuskGuildEconomySettings";
 
 export type DuskSetupPanelV2Page =
   | "overview"
   | "earning"
   | "earning-review"
+  | "earning-rules"
+  | "earning-rule-edit"
   | "proactive-review"
   | "eligibility"
   | "eligibility-rules"
@@ -89,6 +91,19 @@ export type DuskSetupEligibilityRuleEditView = {
   durationDays: number | null;
 };
 
+export const EARNING_RULE_TEXT: Record<DuskEarningRuleId, { label: string; evidence: string; cap: string }> = {
+  fwaWar: { label: "FWA war, plan followed", evidence: "completed war compliance check", cap: "30/week routine" },
+  proactiveSwap: { label: "FWA proactive base swap", evidence: "base-swap post and reaction", cap: "30/week routine" },
+  weeklyQuest: { label: "Weekly quest", evidence: "war, raid or contribution records", cap: "30/week routine" },
+  repAction: { label: "FWA rep action", evidence: "verified clan mail or base-swap post", cap: "20/week rep work" },
+};
+
+export type DuskSetupEarningRuleView = {
+  id: DuskEarningRuleId;
+  enabled: boolean;
+  amount: number;
+};
+
 export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item";
 
 export type DuskSetupPanelV2Input = {
@@ -118,6 +133,10 @@ export type DuskSetupPanelV2Input = {
   memberReview: DuskSetupMemberReviewView | null;
   pendingExceptionReason: string | null;
   pendingMarketPriceDuskits: number | null;
+  /** Editable rules with their saved values, the rule being edited, and rules owned elsewhere. */
+  earningRules?: DuskSetupEarningRuleView[];
+  earningRuleDraft?: DuskSetupEarningRuleView | null;
+  otherEarningLines?: string[];
   /** A selected but unsaved value. Nothing changes until it is saved. */
   pendingChoice?: { setting: DuskSetupSetting; value: string } | null;
 };
@@ -289,7 +308,7 @@ function overview(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addTextDisplayComponents(text(
       `### Feature status\n` +
       `**Earning:** ${earning}\n` +
-      `**Proactive +8:** ${proactive}\n` +
+      `**Proactive swap:** ${proactive}\n` +
       `**Eligibility:** ${verification}\n` +
       `**Market:** ${market} · personal +1 ${config.market.personalPlusOne.enabled ? "enabled" : "disabled"}\n` +
       `**Transfer Hub:** ${transfer} · ${config.transfer.clanTags.length} selected clan(s) · paid ${config.transfer.paidEnabled ? "on" : "off"}`,
@@ -314,22 +333,84 @@ function earningView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addTextDisplayComponents(text(
       `**Guild earning:** ${config.earning.enabled ? "On" : "Off"} · runtime ${input.earningRuntimeReady ? "ready" : "blocked"}` +
       `${config.earning.effectiveStartsAt ? ` · effective from ${safeText(config.earning.effectiveStartsAt, 40)}` : ""}\n` +
-      `**Proactive +8:** ${config.proactiveSwap.enabled ? "On" : "Off"} · runtime ${input.earningRuntimeReady ? "ready" : "blocked"}` +
+      `**Proactive swap:** ${config.proactiveSwap.enabled ? "On" : "Off"} · runtime ${input.earningRuntimeReady ? "ready" : "blocked"}` +
       `${config.proactiveSwap.effectiveStartsAt ? ` · effective from ${safeText(config.proactiveSwap.effectiveStartsAt, 40)}` : ""}`,
     ))
     .addTextDisplayComponents(text("Enabling starts at confirmation time and does not backdate. Runtime and platform gates still apply."))
     .addActionRowComponents(buttonRow(
       button(input, "navigate-earning-review", "Change guild earning", ButtonStyle.Primary),
-      button(input, "navigate-proactive-review", "Change proactive +8", ButtonStyle.Primary),
+      button(input, "navigate-proactive-review", "Change proactive swap", ButtonStyle.Primary),
     ))
+    .addActionRowComponents(buttonRow(button(input, "navigate-earning-rules", "Rules and rates", ButtonStyle.Secondary)))
     .addActionRowComponents(backRow(input, "overview"));
   return container;
+}
+
+/** Proactive swap keeps its own switch, so its rule view follows that setting. */
+function earningRuleOn(input: DuskSetupPanelV2Input, rule: DuskSetupEarningRuleView): boolean {
+  return rule.id === "proactiveSwap" ? input.config.proactiveSwap.enabled : rule.enabled;
+}
+
+function earningRulesView(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const rules = input.earningRules ?? [];
+  const lines = rules.map((rule) =>
+    `**${EARNING_RULE_TEXT[rule.id].label}:** +${rule.amount} · ${earningRuleOn(input, rule) ? "on" : "off"} · ${EARNING_RULE_TEXT[rule.id].cap}\n` +
+    `Evidence: ${EARNING_RULE_TEXT[rule.id].evidence}`);
+  const container = new ContainerBuilder()
+    .setAccentColor(0x7560ad)
+    .addTextDisplayComponents(heading(input, "Earning rules", input.config.earning.enabled ? "Guild earning is on" : "Guild earning is off, so nothing below pays yet"))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(lines.join("\n") || "Rates are unavailable just now."))
+    .addTextDisplayComponents(text((input.otherEarningLines ?? []).join("\n") || "No other rules."));
+  if (rules.length) {
+    container.addActionRowComponents(selectRow(new StringSelectMenuBuilder()
+      .setCustomId(actionId(input, "earning-rule-select"))
+      .setPlaceholder("Choose a rule to change")
+      .addOptions(rules.map((rule) => ({
+        label: EARNING_RULE_TEXT[rule.id].label,
+        value: rule.id,
+        description: `+${rule.amount} · ${earningRuleOn(input, rule) ? "on" : "off"}`,
+      })))));
+  }
+  return container.addActionRowComponents(backRow(input, "earning", "Back to Earning"));
+}
+
+function earningRuleEdit(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const draft = input.earningRuleDraft;
+  const saved = input.earningRules?.find((rule) => rule.id === draft?.id);
+  if (!draft || !saved) return earningRulesView(input);
+  const hasOwnSwitch = draft.id === "proactiveSwap";
+  const changed = draft.amount !== saved.amount || draft.enabled !== saved.enabled;
+  const container = new ContainerBuilder()
+    .setAccentColor(0xb58128)
+    .addTextDisplayComponents(heading(input, EARNING_RULE_TEXT[draft.id].label, "Choose values, then save"))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(
+      `**Saved now:** +${saved.amount} · ${earningRuleOn(input, saved) ? "on" : "off"}\n` +
+      (changed ? `**Selected, not saved:** +${draft.amount}${hasOwnSwitch ? "" : ` · ${draft.enabled ? "on" : "off"}`}\n` : "") +
+      (hasOwnSwitch ? "Turn this rule on or off from Earning → Change proactive swap.\n" : "") +
+      "A change applies to activity after it is saved. Earlier activity keeps its old rate and no past entry is edited.",
+    ));
+  if (!hasOwnSwitch) {
+    container.addActionRowComponents(selectRow(new StringSelectMenuBuilder()
+      .setCustomId(actionId(input, "earning-rule-status"))
+      .addOptions(
+        { label: "On", value: "on", default: draft.enabled },
+        { label: "Off", value: "off", default: !draft.enabled },
+      )));
+  }
+  return container
+    .addActionRowComponents(buttonRow(
+      button(input, "earning-rule-amount", "Set amount", ButtonStyle.Secondary),
+      button(input, "earning-rule-confirm", "Save", ButtonStyle.Success, !changed),
+    ))
+    .addActionRowComponents(backRow(input, "earning-rules", "Back to rules"));
 }
 
 function earningReview(input: DuskSetupPanelV2Input, proactive: boolean): ContainerBuilder {
   return settingEditor(input, {
     setting: proactive ? "proactive" : "earning",
-    title: proactive ? "Proactive +8" : "Guild earning",
+    title: proactive ? "Proactive swap" : "Guild earning",
     note: `Runtime: ${input.earningRuntimeReady ? "ready" : "blocked"}. Turning on starts at save time; no earlier activity is credited.`,
     choices: [
       { value: "on", label: "On", description: "New qualifying activity earns Duskits" },
@@ -846,6 +927,8 @@ export function buildDuskSetupPanelV2(input: DuskSetupPanelV2Input): {
   switch (page) {
     case "overview": container = overview(input); break;
     case "earning": container = earningView(input); break;
+    case "earning-rules": container = earningRulesView(input); break;
+    case "earning-rule-edit": container = earningRuleEdit(input); break;
     case "earning-review": container = earningReview(input, false); break;
     case "proactive-review": container = earningReview(input, true); break;
     case "eligibility": container = eligibilityView(input); break;

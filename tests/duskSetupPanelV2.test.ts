@@ -497,7 +497,7 @@ describe("Dusk setup Components V2 renderer", () => {
   });
 
   it("keeps every generated view within Discord's V2 component and custom ID limits", () => {
-    const views = ["overview", "earning", "earning-review", "proactive-review", "eligibility", "eligibility-rules", "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member", "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market", "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin"] as const;
+    const views = ["overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules", "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review", "eligibility-member", "eligibility-waive-review", "eligibility-restore-review", "account-policy-review", "market", "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin"] as const;
     for (const page of views) {
       const tree = components(buildDuskSetupPanelV2(input({ page })));
       const all = tree.flatMap(flatten);
