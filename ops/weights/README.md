@@ -1,6 +1,6 @@
 # Dusk Defense Weight Recommender V2
 
-The primary page is an import-driven, weight-first recommender. A native village JSON export is parsed on input in the browser, and measured defensive war weight is entered separately. No export data, derived profile, measurement, or analytics is submitted or stored. The manual what-if editor and contribution controls are absent from the page. The previous UI and research importer remain dormant and are not loaded by V2. The existing research intake service, deletion-receipt handling, and admitted reward-processing APIs are unchanged, so they retain their existing ability to honor prior receipts and admitted reward records.
+The primary page is an import-driven, weight-first recommender. A native village JSON export is parsed on input in the browser, and measured defensive war weight is entered separately. For anonymous visitors, and everyone while accounts are off, no export data, derived profile, measurement, or analytics is submitted or stored. Signed-in members can keep a private history (see below). The manual what-if editor and contribution controls are absent from the page. The previous UI and research importer remain dormant and are not loaded by V2. The existing research intake service, deletion-receipt handling, and admitted reward-processing APIs are unchanged, so they retain their existing ability to honor prior receipts and admitted reward records.
 
 The page answers first. Inputs fold into one row after a valid paste, then the headline names the best upgrade and a five-step plan stands on one horizon line. "Paste from clipboard" reads a copied export in one tap, on this device only; if the browser refuses, the page asks for a normal paste. Artwork slots stay empty until the artwork map has loaded, and initials show only when there is no art. Artwork area follows the war weight one copy adds, with a floor so small gains stay visible, and each number's width follows it too. Below that are a bar from the current weight to the goal, a builder timeline for the fastest route, active builds, every upgrade available today, and the village inventory. Visible war-weight estimates lead because the goal uses that unit; exact StrengthWeight is shown second. Ranking is unchanged: gain per copy first. With a goal set, all plan steps stay in the lineup and the bar counts only the steps needed to reach it.
 
@@ -115,3 +115,32 @@ For a website-only activation, require an owner-authorized, reviewed, merged exa
 - Regenerate `SHA256SUMS` after the final changes using the tracked package files listed there; verify the manifest before transfer.
 - The preview and disposable Caddy checks do not prove production DNS, HTTPS, or host readiness.
 - No merge, deployment, route activation, DNS edit, live Compose change, or live Caddy change is part of this handoff.
+
+## Signed-in accounts and private history (off by default)
+
+`account.mjs` does nothing while `account-config.mjs` says `accountsEnabled = false`. When it is on, a member can sign in with Discord, choose one of their linked accounts and keep a dated history of measured war weights. The page calls `/auth/*` and `/lab/api/*` on its own origin. The bot answers them on a separate listener that is off by default and never starts in mirror mode. Sign-in uses its own host-only cookie, so duskhq.xyz and Weight Lab sessions are never shared and no cross-origin access is granted. Links come from the same `PlayerLink` records as `/link` and duskhq.xyz; linking itself stays on `https://duskhq.xyz/account`.
+
+What is stored (`WeightLabAnalysis`): Discord user ID, player tag, export time, measured weight, optional goal, Town Hall, calculator version, a content hash, and the export reduced to each item's ID, level, count, timer and extra-build flag. API tokens and every other export field are dropped, in the browser and again on the server. Saving is automatic once a signed-in member has pasted an export for the selected account and entered its weight. One export is one entry, so correcting a weight replaces it. A reopened entry is never saved again.
+
+Access: every read and write needs a current session and a current `PlayerLink` from that tag to that member, and only reaches entries that member saved. After a relink the new owner sees none of the old history, and the old owner cannot read it unless the tag returns to them. Sessions are signed cookies that last seven days; signing out clears the browser's cookie but cannot revoke a copied one before it expires. Rotating `DUSK_WEB_SESSION_SECRET` signs everyone out.
+
+Manual privacy deletion (the operator runs this for the verified requester, after approval):
+
+```sql
+DELETE FROM "WeightLabAnalysis" WHERE "discordUserId" = '<requester Discord user ID>';
+```
+
+Unlinking a tag hides its history but does not delete it.
+
+To turn it on, each step needs the owner's approval:
+
+1. Approve and publish privacy wording that covers the stored fields above, and confirm encryption at rest and backup expiry.
+2. Deploy the release with migration `20261227080000_add_weight_lab_analysis`.
+3. Add the redirect URL `https://weightlab.duskhq.xyz/auth/discord/callback` to the Discord application.
+4. Set `DUSK_WEIGHT_LAB_ENABLED=true`, `DUSK_WEIGHT_LAB_ORIGIN=https://weightlab.duskhq.xyz`, `DUSK_WEB_HOST=0.0.0.0`, `DUSK_WEB_SESSION_SECRET`, `DISCORD_OAUTH_CLIENT_ID` and `DISCORD_OAUTH_CLIENT_SECRET` in the private runtime configuration. Port 8083 (`DUSK_WEIGHT_LAB_PORT`) stays on the private Docker network.
+5. Add `account-route.caddy.fragment` to the live `weightlab.duskhq.xyz` block before its method check.
+6. Publish the site with `account-config.mjs` set to `accountsEnabled = true`, and update the page's description meta, which says the export stays in the browser.
+
+The "Link another account" button also needs the duskhq.xyz account page to be live.
+
+Browser check: `node --test ops/weights/account.browser.test.mjs`. Server check: `tests/weightLabHistory.postgres.test.ts`, run by `scripts/verify-postgres-suites.sh`.

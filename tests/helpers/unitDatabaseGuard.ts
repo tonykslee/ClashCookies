@@ -32,6 +32,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/nativeHeatMapRefPopulation.postgres.test.ts": "HEATMAPREF_POPULATION_PG_TEST_URL",
   "tests/nativeHeatMapRefRegeneration.postgres.test.ts": "HEATMAPREF_REGEN_PG_TEST_URL",
   "tests/playerCurrent.postgres.test.ts": "PLAYER_CURRENT_PG_TEST_URL",
+  "tests/weightLabHistory.postgres.test.ts": "WEIGHT_LAB_HISTORY_PG_TEST_URL",
   "tests/playerLinkOwnership.postgres.test.ts": "PLAYER_LINK_OWNERSHIP_PG_TEST_URL",
   "tests/playerLinkImport.postgres.test.ts": "PLAYER_LINK_IMPORT_PG_TEST_URL",
   "tests/trackedMessage.baseSwapConcurrency.postgres.test.ts": "BASE_SWAP_TRACKED_PG_TEST_URL",

@@ -33,7 +33,7 @@ if [[ "$seen_weights" == true ]]; then
   for test_file in "${node_tests[@]}"; do
     # Keep the exhaustive interactive scenario out of static CI. A focused
     # browser smoke runs below against the actual local preview instead.
-    [[ "$test_file" == "ops/weights/browser.test.mjs" ]] || filtered+=("$test_file")
+    [[ "$test_file" == ops/weights/*browser.test.mjs ]] || filtered+=("$test_file")
   done
   node --test "${filtered[@]}"
 fi
