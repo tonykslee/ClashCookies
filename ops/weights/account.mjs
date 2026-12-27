@@ -93,7 +93,8 @@ async function choose(tag, { keepInputs = false } = {}) {
   if (result.status !== 200) { entries = null; renderHistory(); note('History is unavailable right now. Weight Lab still works on this device.', true); return; }
   entries = result.body.entries;
   renderHistory();
-  if (!keepInputs && entries.length) await open(entries.at(-1).id);
+  // Never replace something pasted while the history was loading.
+  if (!keepInputs && entries.length && !$('#village-json').value.trim()) await open(entries.at(-1).id);
 }
 
 function renderAccounts() {
