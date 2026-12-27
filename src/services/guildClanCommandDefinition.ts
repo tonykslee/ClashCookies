@@ -35,7 +35,7 @@ export const GUILD_CLAN_COMMAND_DEFINITION = {
       type: ApplicationCommandOptionType.Subcommand,
       options: GUILD_REWARD_FIELDS.map((field) => ({
         name: field.option,
-        description: `${field.label} (recommended ${field.recommended}, 0 is off)`,
+        description: `${field.label} (${field.recommended ? `recommended ${field.recommended}, 0 is off` : "off unless set"})`,
         type: ApplicationCommandOptionType.Integer,
         required: false,
         min_value: 0,

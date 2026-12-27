@@ -289,6 +289,30 @@ describe.skipIf(!databaseUrl)("guild war rewards", () => {
     await prisma.guildClanWarAttack.updateMany({ ...second, data: { firstSeenAt: null } });
     expect(await amounts()).toEqual([10]);
   });
+  it("adds the hit-up bonus only once a server turns it on, once per higher base", async () => {
+    const { loadGuildRewards, setGuildRewards, getGuildRewards, guildRewardRatePolicy } = await import("../src/services/GuildWarRewardService");
+    const load = () => loadGuildRewards({ guildId: GUILD, from: new Date("2026-12-01T00:00:00Z"), to: now, requireVerifiedAccounts: false });
+    await prisma.guildClanWarMember.create({ data: { clanTag: "#W", warStartTime: start, playerTag: "#PY2QGLV", townHall: 14 } });
+    await prisma.guildClanWarAttack.updateMany({ where: { clanTag: "#W" }, data: { defenderTag: "#D1", defenderTownHall: 16 } });
+    const before = (await load())[0]!;
+    expect(before.amount).toBe(10);
+
+    await setGuildRewards(GUILD, { hitUpBonus: 3 });
+    // Two attacks on the same base count its two levels once.
+    expect((await load())[0]!.amount).toBe(16);
+    // A 2-star hit up earns no bonus.
+    await prisma.guildClanWarAttack.updateMany({ where: { clanTag: "#W" }, data: { stars: 2 } });
+    expect((await load())[0]?.amount).toBe(4);
+    await prisma.guildClanWarAttack.updateMany({ where: { clanTag: "#W" }, data: { stars: 3 } });
+    expect((await load())[0]!.ratePolicy.version).not.toBe(before.ratePolicy.version);
+    await setGuildRewards(GUILD, { hitUpBonus: 30 });
+    expect((await load())[0]!.amount).toBe(30);
+
+    await setGuildRewards(GUILD, { hitUpBonus: 0 });
+    expect(guildRewardRatePolicy(await getGuildRewards(GUILD)).version).toBe(before.ratePolicy.version);
+    await prisma.guildClanWarMember.deleteMany({ where: { clanTag: "#W" } });
+  });
+
   it("pays CWL, raids, donations, activity and Clan Games from the stored evidence, once each", async () => {
     const evidence = await import("../src/services/GuildClanActivityEvidenceService");
     const { persistRaidMemberWeekendRecords } = await import("../src/services/RaidMemberWeekendRecordService");

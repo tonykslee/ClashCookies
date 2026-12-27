@@ -4229,6 +4229,8 @@ model GuildWarReward {
   donationWeek   Int      @default(2)
   activeWeek     Int      @default(2)
   clanGames      Int      @default(4)
+  /// Extra per Town Hall level hit above the attacker's own; 0 (the default) is off.
+  hitUpBonus     Int      @default(0)
   updatedAt      DateTime @updatedAt
 }
 

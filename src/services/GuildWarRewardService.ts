@@ -48,7 +48,13 @@ export function guildRewardRatePolicy(amounts: GuildRewardAmounts) {
     donationTarget: GUILD_DONATION_WEEK_TARGET,
     activeDaysTarget: GUILD_ACTIVE_DAYS_TARGET,
     clanGamesTarget: GUILD_CLAN_GAMES_TARGET,
-    ...Object.fromEntries(GUILD_REWARD_FIELDS.map((field) => [field.key, amounts[field.key]])),
+    // Fields that start off are left out while off, so servers that never set them keep the same rate version.
+    ...Object.fromEntries(
+      GUILD_REWARD_FIELDS.filter((field) => field.recommended > 0 || amounts[field.key] > 0).map((field) => [
+        field.key,
+        amounts[field.key],
+      ]),
+    ),
   };
   return {
     version: `guild-v3-${duskEarningDigest(JSON.stringify(definition))}`,
@@ -83,8 +89,15 @@ async function warAchievements(clans: ClanListing[], amounts: GuildRewardAmounts
   if (wars.length === 0) return [];
   const attacks = await prisma.guildClanWarAttack.findMany({
     where: { OR: wars.map((war) => ({ clanTag: war.clanTag, warStartTime: war.warStartTime })) },
-    select: { clanTag: true, warStartTime: true, playerTag: true, stars: true, firstSeenAt: true },
+    select: { clanTag: true, warStartTime: true, playerTag: true, stars: true, firstSeenAt: true, defenderTag: true, defenderTownHall: true },
   });
+  const members = amounts.hitUpBonus > 0
+    ? await prisma.guildClanWarMember.findMany({
+        where: { OR: wars.map((war) => ({ clanTag: war.clanTag, warStartTime: war.warStartTime })) },
+        select: { clanTag: true, warStartTime: true, playerTag: true, townHall: true },
+      })
+    : [];
+  const townHalls = new Map(members.map((m) => [`${m.clanTag}|${m.warStartTime.getTime()}|${m.playerTag}`, m.townHall]));
 
   return wars.flatMap((war) => {
     const byPlayer = new Map<string, typeof attacks>();
@@ -98,12 +111,22 @@ async function warAchievements(clans: ClanListing[], amounts: GuildRewardAmounts
       const sixPack = made.filter((attack) => attack.stars === 3).length >= 2;
       // An unknown attack time never earns the speed bonus.
       const fast = usedAll && made.every((attack) => attack.firstSeenAt !== null && attack.firstSeenAt.getTime() <= deadline);
+      // Town Hall levels above the attacker's own, once per base. An unknown Town Hall pays nothing.
+      const ownTownHall = townHalls.get(`${war.clanTag}|${war.warStartTime.getTime()}|${playerTag}`);
+      const levelsByBase = new Map(
+        made
+          .filter((attack) => attack.stars === 3 && ownTownHall && attack.defenderTownHall)
+          .map((attack) => [attack.defenderTag, Math.max(0, attack.defenderTownHall! - ownTownHall!)]),
+      );
+      const base =
+        (usedAll ? amounts.participation : 0) + (sixPack ? amounts.sixPackBonus : 0) + (fast ? amounts.speedBonus : 0);
+      const hitUp = amounts.hitUpBonus * [...levelsByBase.values()].reduce((sum, levels) => sum + levels, 0);
       return {
         kind: "war",
         event: `${war.clanTag}|${war.warStartTime.toISOString()}`,
         playerTag,
-        amount:
-          (usedAll ? amounts.participation : 0) + (sixPack ? amounts.sixPackBonus : 0) + (fast ? amounts.speedBonus : 0),
+        // A reward over the weekly cap is refused whole, so the bonus never pushes one past it.
+        amount: base + Math.min(hitUp, Math.max(0, GUILD_REWARD_MAX - base)),
         startAt: war.warStartTime,
         at: war.warEndTime,
         reason: "Clan war attacks",
