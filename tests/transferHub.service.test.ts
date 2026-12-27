@@ -323,10 +323,42 @@ describe("transfer setup survey diagnostics", () => {
     expect(result.diagnostics.clanReadiness).toMatchObject({ confirmed: 2, completeRoster: 2, fullyWeighted: 2 });
   });
 
+  it("counts a potential pair for members who have not joined, but nothing that can be offered", async () => {
+    surveyBoundaries();
+    db.duskGuildEnrollment.findMany.mockResolvedValue([{ identityId: "identity-me" }]);
+    db.transferPreference.findMany.mockResolvedValue([]);
+    evidence.context.mockResolvedValue({
+      latestSourceSyncedAt: NOW,
+      clans: [clanContext(CLAN_A, "Alpha", "P", WEIGHTS_A), clanContext(CLAN_B, "Bravo", "Y", WEIGHTS_B)],
+    });
+
+    const result = await service().surveyQualifyingPairs(GUILD, [CLAN_A, CLAN_B]);
+
+    expect(result.pairs).toHaveLength(1);
+    expect(result.excluded).toEqual({});
+    expect(result.participation).toEqual({ notEnrolled: 1, notOptedIn: 1 });
+    expect(result.actionable).toEqual({ accounts: 0, pairs: 0 });
+    expect(db.transferPreference.upsert).not.toHaveBeenCalled();
+  });
+
+  it("offers today only between enrolled members who opted in, and dates the reference that scored", async () => {
+    surveyBoundaries();
+    evidence.context.mockResolvedValue({
+      latestSourceSyncedAt: NOW,
+      referenceAvailability: { lastSuccessAtIso: null },
+      clans: [clanContext(CLAN_A, "Alpha", "P", WEIGHTS_A), clanContext(CLAN_B, "Bravo", "Y", WEIGHTS_B)],
+    });
+
+    const result = await service().surveyQualifyingPairs(GUILD, [CLAN_A, CLAN_B]);
+
+    expect(result.actionable).toEqual({ accounts: 2, pairs: 1 });
+    expect(result.referenceLastSuccessAt).toBe(transferPopulation().provenance.evaluationAtIso);
+  });
+
   it("explains an empty eight-clan result with privacy-safe account blocker counts", async () => {
     surveyBoundaries();
     const selectedClans = [CLAN_A, CLAN_B, "#2RRR", "#2JJJ", "#2CCC", "#2UUU", "#2VVV", "#2YYG"];
-    db.duskGuildEnrollment.findMany.mockResolvedValue([{ identityId: "identity-me" }]);
+    db.trackedClanRep.findMany.mockResolvedValue([{ playerTag: THEIRS }]);
     evidence.context.mockResolvedValue({
       latestSourceSyncedAt: NOW,
       clans: [
@@ -340,7 +372,7 @@ describe("transfer setup survey diagnostics", () => {
 
     expect(result.pairs).toEqual([]);
     expect(result.diagnostics).toMatchObject({ selectedClanCount: 8, linkedAccountCount: 2, eligibleAccountCount: 1, candidatePairCount: 0, qualifyingPairCount: 0 });
-    expect(result.excluded).toEqual({ not_enrolled: 1 });
+    expect(result.excluded).toEqual({ leadership_account: 1 });
     expect(JSON.stringify(result.diagnostics)).not.toContain(MINE);
     expect(JSON.stringify(result.diagnostics)).not.toContain(ME);
   });
