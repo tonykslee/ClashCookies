@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { buildMarketRow, Dusk } from "../src/commands/Dusk";
+import { buildMarketRow, Dusk, Duskit } from "../src/commands/Dusk";
 import { buildTransferOffersView } from "../src/commands/DuskTransfers";
 import { Commands } from "../src/Commands";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
@@ -12,6 +12,8 @@ import { transferSwapService } from "../src/services/TransferSwapService";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 import { DUSKIT_EMOJI_ID, DUSKIT_EMOJI_MARKUP, DUSKIT_EMOJI_NAME } from "../src/helper/duskitsDisplay";
 import * as duskEarningService from "../src/services/DuskEarningService";
+import * as duskEarningPolicy from "../src/services/DuskEarningPolicy";
+import * as duskEnrollmentService from "../src/services/DuskGuildEnrollmentService";
 
 function makeEntry(overrides: Record<string, unknown> = {}) {
   return {
@@ -44,6 +46,7 @@ function makeInteraction(userId = "discord-1", guildId: string | null = "guild-1
   return {
     interaction: {
       id: "interaction-1",
+      commandName: "duskit",
       guildId,
       user: { id: userId },
       reply: vi.fn(),
@@ -51,6 +54,7 @@ function makeInteraction(userId = "discord-1", guildId: string | null = "guild-1
       editReply: vi.fn(),
       fetchReply: vi.fn().mockResolvedValue(message),
       options: {
+        getSubcommand: vi.fn(() => null),
         getString: vi.fn(() => {
           throw new Error("/dusk must not inspect target-user options");
         }),
@@ -62,10 +66,24 @@ function makeInteraction(userId = "discord-1", guildId: string | null = "guild-1
 
 afterEach(() => vi.unstubAllEnvs());
 
-describe("/dusk", () => {
+function mockDuskitEntryDependencies() {
+  vi.spyOn(duskEarningPolicy, "findEffectiveDuskEarningProgram").mockImplementation(async (guildId) => ({
+    guildId,
+    startsAt: new Date("2026-01-01T00:00:00.000Z"),
+  }));
+  vi.spyOn(duskEnrollmentService, "enrollDuskMember").mockResolvedValue({
+    identityId: "test-identity",
+    enrolledAt: new Date("2026-01-01T00:00:00.000Z"),
+    created: false,
+  });
+  vi.spyOn(duskLedgerService, "ensureWallet").mockResolvedValue({ walletId: "test-wallet", balance: 0 });
+}
+
+describe("/dusk setup and /duskit portal", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.stubEnv("GUILD_ID", "guild-1");
+    mockDuskitEntryDependencies();
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
@@ -80,12 +98,13 @@ describe("/dusk", () => {
     vi.stubEnv("GUILD_ID", "primary-guild");
     vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
     vi.stubEnv("DUSK_MARKET_PURCHASE_GUILD_IDS", "public-guild");
+    vi.stubEnv("DUSK_EARNING_GUILDS", "public-guild=2026-01-01T00:00:00.000Z");
     vi.stubEnv("POLLING_MODE", "active");
     vi.stubEnv("POLLING_ENV", "prod");
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
     const purchase = vi.spyOn(duskEntitlementService, "purchase").mockResolvedValue({ status: "pending" });
     const { interaction, collector } = makeInteraction("caller-only", "public-guild");
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     expect(collect).toBeTypeOf("function");
     vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
@@ -101,13 +120,47 @@ describe("/dusk", () => {
     expect(Commands.find((command) => command.name === "dusk")).toBe(Dusk);
     expect(hasPermissionTargetForCommand("dusk")).toBe(true);
     expect(Dusk.suppressVisibilityOption).toBe(true);
-    expect(Dusk.options).toMatchObject([{ name: "setup", required: false }]);
+    expect(Dusk.options).toMatchObject([{ name: "setup", type: 1, options: [] }]);
+  });
+
+  it("redirects a stale /dusk setup:false interaction privately without opening or enrolling a wallet", async () => {
+    const { interaction } = makeInteraction();
+    (interaction as any).commandName = "dusk";
+    (interaction.options as any).getBoolean = vi.fn(() => false);
+
+    await Dusk.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("`/duskit`"),
+      ephemeral: true,
+    }));
+    expect(interaction.deferReply).not.toHaveBeenCalled();
+    expect(duskLedgerService.getBalanceSummary).not.toHaveBeenCalled();
+    expect(duskEnrollmentService.enrollDuskMember).not.toHaveBeenCalled();
+    expect((interaction.options as any).getBoolean).not.toHaveBeenCalled();
+  });
+
+  it("keeps /dusk setup administrator-only through its existing runtime check", async () => {
+    const { interaction } = makeInteraction();
+    (interaction as any).commandName = "dusk";
+    (interaction as any).guild = {
+      members: { fetch: vi.fn().mockResolvedValue({ permissions: { has: () => false } }) },
+    };
+    (interaction.options as any).getSubcommand = vi.fn(() => "setup");
+
+    await Dusk.run({} as any, interaction as any, {} as any);
+
+    expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("Administrator"),
+      ephemeral: true,
+    }));
+    expect(interaction.deferReply).not.toHaveBeenCalled();
   });
 
   it("shows zero for an uninitialized wallet without creating one", async () => {
     const { interaction } = makeInteraction();
 
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
 
     expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(duskLedgerService.getBalanceSummary).toHaveBeenCalledWith("guild-1", "discord-1");
@@ -127,7 +180,7 @@ describe("/dusk", () => {
   it("fails privately outside a guild without looking up a wallet", async () => {
     const { interaction } = makeInteraction("discord-1", null);
 
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
 
     expect(interaction.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
     expect(duskLedgerService.getBalanceSummary).not.toHaveBeenCalled();
@@ -148,7 +201,7 @@ describe("/dusk", () => {
     const { interaction } = makeInteraction("caller-only");
     (interaction as any).guild = { emojis: { cache: new Map([[DUSKIT_EMOJI_ID, { id: DUSKIT_EMOJI_ID, name: DUSKIT_EMOJI_NAME, available: true }]]) } };
 
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
 
     expect(duskLedgerService.getBalanceSummary).toHaveBeenCalledWith("guild-1", "caller-only");
     expect(duskLedgerService.getLifetimeEarned).toHaveBeenCalledWith("guild-1", "caller-only");
@@ -191,8 +244,8 @@ describe("/dusk", () => {
   it("keeps wallet reads and private replies scoped to each invoking guild", async () => {
     const first = makeInteraction("same-user", "guild-a").interaction;
     const second = makeInteraction("same-user", "guild-b").interaction;
-    await Dusk.run({} as any, first as any, {} as any);
-    await Dusk.run({} as any, second as any, {} as any);
+    await Duskit.run({} as any, first as any, {} as any);
+    await Duskit.run({} as any, second as any, {} as any);
     expect(duskLedgerService.getBalanceSummary.mock.calls).toEqual([["guild-a", "same-user"], ["guild-b", "same-user"]]);
     expect(duskLedgerService.getLifetimeEarned.mock.calls).toEqual([["guild-a", "same-user"], ["guild-b", "same-user"]]);
     expect(first.deferReply).toHaveBeenCalledWith({ ephemeral: true });
@@ -206,7 +259,7 @@ describe("/dusk", () => {
       .mockResolvedValueOnce({ entries: [], hasMore: false, nextCursor: null });
     const { interaction, collector } = makeInteraction("caller-only");
 
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     expect(collect).toBeTypeOf("function");
 
@@ -252,11 +305,12 @@ describe("/dusk", () => {
 
   it("re-reads lifetime earnings on wallet refresh, and reports a failed refresh privately", async () => {
     vi.restoreAllMocks();
+    mockDuskitEntryDependencies();
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 20, reserved: 0, available: 20 });
     const lifetime = vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValueOnce(0).mockResolvedValueOnce(20);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
     const { interaction, collector } = makeInteraction();
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
     const press = () => ({
       customId: "dusk:interaction-1:wallet",
@@ -304,7 +358,7 @@ describe("/dusk", () => {
     } as any);
     const { interaction, collector } = makeInteraction("caller-only");
 
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const labels = (payload: any) =>
       payload.components.flatMap((row: any) => row.toJSON().components.map((button: any) => button.label));
     expect(labels(interaction.editReply.mock.calls[0][0])).toEqual(["View History", "Dusk Market"]);
@@ -348,7 +402,7 @@ describe("/dusk", () => {
     vi.stubEnv("DUSK_MARKET_TEST_GUILD_IDS", flag);
     const preview = vi.spyOn(duskMarketService, "getPreview");
     const { interaction, collector } = makeInteraction();
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const labels = interaction.editReply.mock.calls[0][0].components[0].toJSON().components;
     expect(labels.map((button: any) => button.label)).toEqual(["View History"]);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
@@ -373,7 +427,7 @@ describe("/dusk", () => {
     vi.spyOn(duskEntitlementService, "findOpen").mockResolvedValue(null);
     const purchase = vi.spyOn(duskEntitlementService, "purchase").mockResolvedValue({ status: "pending" });
     const { interaction, collector } = makeInteraction("caller-only");
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     const press = async (action: string) => {
       const button = {
@@ -412,7 +466,7 @@ describe("/dusk", () => {
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockRejectedValue(new Error("db unavailable"));
     const { interaction } = makeInteraction();
 
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
 
     expect(interaction.editReply).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -423,7 +477,7 @@ describe("/dusk", () => {
   });
 });
 
-describe("/dusk clan transfers", () => {
+describe("/duskit clan transfers", () => {
   const panel = {
     clans: [
       { clanTag: "#2PPP", clanName: "Alpha", ready: true },
@@ -446,6 +500,7 @@ describe("/dusk clan transfers", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.stubEnv("GUILD_ID", "guild-1");
+    mockDuskitEntryDependencies();
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 0, reserved: 0, available: 0 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(0);
     vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([]);
@@ -474,7 +529,7 @@ describe("/dusk clan transfers", () => {
 
   async function open() {
     const { interaction, collector } = makeInteraction();
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     return { interaction, collect };
   }
@@ -704,7 +759,7 @@ describe("/dusk clan transfers", () => {
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
     const saveAccounts = vi.spyOn(transferHubService, "setOptedInAccounts").mockResolvedValue();
     const { interaction, collector } = makeInteraction("discord-1", "public-guild");
-    await Dusk.run({} as any, interaction as any, {} as any);
+    await Duskit.run({} as any, interaction as any, {} as any);
     const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
     vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
 

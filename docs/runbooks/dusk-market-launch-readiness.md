@@ -71,7 +71,7 @@ wallet mutation, or role mutation.
    them. Removing the temporary allowlist entries later also requires a new
    release.
 4. After the separately approved new release is activated, have an approved
-   test member run `/dusk`, then open `Dusk Market`.
+   test member run `/duskit`, then open `Dusk Market`.
 5. Check the response is private, shows the 100-Duskit item and the member's
    guild-local balance/eligibility result, and has no `Buy` or confirmation
    control while purchasing is disabled. Do not press any purchase control.
@@ -90,7 +90,7 @@ separately authorized.
 
 ## Disposable command-path evidence
 
-`tests/duskMarket.postgres.test.ts` uses the actual `/dusk` and
+`tests/duskMarket.postgres.test.ts` uses the actual `/duskit` and
 `/dusk-admin` command entry points, fake Discord adapters, and disposable
 PostgreSQL built from the reservation/entitlement migrations. The scenarios
 cover verified spend, atomic reservations and ledger settlement, same-request

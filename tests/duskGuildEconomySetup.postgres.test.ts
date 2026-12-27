@@ -59,6 +59,7 @@ function setupInteraction(isAdmin: boolean, roleGrantable = true) {
     guild,
     value: {
       id: "guild-economy-setup-interaction",
+      commandName: "dusk",
       guildId: GUILD_A,
       guild,
       user: { id: ADMIN_ID },
@@ -66,7 +67,7 @@ function setupInteraction(isAdmin: boolean, roleGrantable = true) {
       reply: vi.fn().mockResolvedValue(undefined),
       editReply: vi.fn(),
       fetchReply: vi.fn().mockResolvedValue(message),
-      options: { getBoolean: vi.fn(() => true) },
+      options: { getSubcommand: vi.fn(() => "setup") },
     },
   };
 }
@@ -185,7 +186,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
       guildId: GUILD_A,
       guild: makeGuild(true),
       user: { id: "200000000000000031" },
-      options: { getBoolean: vi.fn(() => false) },
+      options: { getSubcommand: vi.fn(() => null) },
       deferReply: vi.fn(),
       reply: vi.fn(),
       editReply: vi.fn(),

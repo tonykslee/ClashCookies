@@ -22,7 +22,7 @@ A sync capture needs `/sync time post`, which is not offered to additional serve
 
 | Feature | In the test server | Setting | Writes |
 | --- | --- | --- | --- |
-| `/dusk` wallet, lifetime earned, history; another server's balance not shown | Yes | `DISCORD_TEST_COMMAND_GUILD_IDS` | None |
+| `/duskit` wallet, lifetime earned, history; another server's balance not shown | Yes | `DISCORD_TEST_COMMAND_GUILD_IDS` | None |
 | `Dusk Market` preview (eligibility shows unavailable) | Yes | `DUSK_MARKET_TEST_GUILD_IDS` | None |
 | `Clan Transfers` panel, account and destination opt-in | Yes | `DUSK_TRANSFER_GUILD_CLANS` | Opt-in rows for this server |
 | `Find offers` preview | Yes, with the conditions below | Same | None |
@@ -72,7 +72,7 @@ a war quest drawn there cannot complete. Leave `DUSK_QUEST_THRESHOLDS` alone: it
 
 | Step | Expected |
 | --- | --- |
-| Test member runs `/dusk` | Private reply with that server's balance only (0 on a first run); `View History`, `Dusk Market`, `Clan Transfers` |
+| Test member runs `/duskit` | Private reply with that server's balance only (0 on a first run); `View History`, `Dusk Market`, `Clan Transfers` |
 | `Dusk Market` | Price and eligibility; no `Buy` button |
 | `Clan Transfers`, tick an account, reopen | Still ticked; no accept or propose control |
 | `Find offers` with two opted-in members | A preview, or why there is none |
@@ -200,16 +200,16 @@ lookups fail; that is expected.
 
 | Step | Expected |
 | --- | --- |
-| Test member runs `/dusk` | Private reply: 0 balance, 0 lifetime, quest `Fight 1 compliant FWA wars` **0/1** or **1/1**; buttons `View History`, `Clan Transfers`; no `Dusk Market` |
+| Test member runs `/duskit` | Private reply: 0 balance, 0 lifetime, quest `Fight 1 compliant FWA wars` **0/1** or **1/1**; buttons `View History`, `Clan Transfers`; no `Dusk Market` |
 | `Clan Transfers` | `#PYLQ0`: "not in a transfer clan right now"; no accept or propose control |
 | Select the account, reopen `Clan Transfers` | Still ticked |
 | `Find offers` | No beneficial swap; nothing awarded |
 | Another member presses a button on that reply | Cannot (the reply is private) |
 | Wait 24 hours, then restart (or wait for the hourly run) | Log: `event=run ... status=COMPLETED credited=2` |
-| `/dusk`, then `View History` | 12 balance, 12 lifetime: `+4` compliant war (sync 1000) and `+8` weekly quest |
+| `/duskit`, then `View History` | 12 balance, 12 lifetime: `+4` compliant war (sync 1000) and `+8` weekly quest |
 | Restart again | `credited=0 already_credited=2`; balance still 12 |
-| `/dusk` in the second server | 0 balance, no quest, no `Clan Transfers` |
-| Stop; `set "DUSK_EARNING_GUILDS="` and `set "DUSK_TRANSFER_GUILD_CLANS="`; start; `/dusk` | No earning loop line; no quest or `Clan Transfers`; history still shows 12 |
+| `/duskit` in the second server | 0 balance, no quest, no `Clan Transfers` |
+| Stop; `set "DUSK_EARNING_GUILDS="` and `set "DUSK_TRANSFER_GUILD_CLANS="`; start; `/duskit` | No earning loop line; no quest or `Clan Transfers`; history still shows 12 |
 
 The quest line shows the current week, so after a Monday 00:00 UTC it reads 0/1 while the earned 12 stays.
 

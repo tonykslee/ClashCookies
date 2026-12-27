@@ -1,7 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
-import { Dusk } from "../src/commands/Dusk";
+import { Duskit } from "../src/commands/Dusk";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
@@ -26,20 +26,21 @@ function interaction() {
     collector,
     value: {
       id: "market-control-interaction",
+      commandName: "duskit",
       guildId: GUILD,
       user: { id: MEMBER },
       deferReply: vi.fn(),
       reply: vi.fn(),
       editReply: vi.fn(),
       fetchReply: vi.fn().mockResolvedValue(message),
-      options: { getString: vi.fn() },
+      options: { getSubcommand: vi.fn(() => null), getString: vi.fn() },
     },
   };
 }
 
 async function showMarket() {
   const { value, collector } = interaction();
-  await Dusk.run({} as any, value as any, {} as any);
+  await Duskit.run({} as any, value as any, {} as any);
   const collect = collector.on.mock.calls.find(([event]) => event === "collect")?.[1];
   const button = {
     customId: "dusk:market-control-interaction:market",

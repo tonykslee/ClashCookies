@@ -2,7 +2,7 @@ import { PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 import { prisma } from "../src/prisma";
-import { Dusk } from "../src/commands/Dusk";
+import { Duskit } from "../src/commands/Dusk";
 import {
   createDuskMarketEligibilityProvider,
   ELIGIBILITY_REASONS,
@@ -659,7 +659,7 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
       expect(await evaluate()).toEqual(eligible);
     });
 
-    describe("through /dusk", () => {
+    describe("through /duskit", () => {
       beforeEach(() => {
         vi.useFakeTimers({ toFake: ["Date"], now: NOW });
         vi.stubEnv("GUILD_ID", GUILD);
@@ -674,11 +674,12 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
         vi.unstubAllEnvs();
       });
 
-      /** Open `/dusk` as the member and return a button presser that reports what Discord was shown. */
+      /** Open `/duskit` as the member and return a button presser that reports what Discord was shown. */
       async function openDusk() {
         const collector = { on: vi.fn() };
         const interaction = {
           id: "interaction-1",
+          commandName: "duskit",
           guildId: GUILD,
           user: { id: MEMBER },
           reply: vi.fn(),
@@ -686,7 +687,7 @@ describe.skipIf(!databaseUrl)("Dusk Market eligibility on real PostgreSQL", () =
           editReply: vi.fn(),
           fetchReply: vi.fn().mockResolvedValue({ createMessageComponentCollector: () => collector }),
         };
-        await Dusk.run({} as any, interaction as any, {} as any);
+        await Duskit.run({} as any, interaction as any, {} as any);
         const collect = collector.on.mock.calls.find(([event]) => event === "collect")![1];
         const press = async (action: string) => {
           const button = {
