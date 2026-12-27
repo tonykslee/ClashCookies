@@ -8947,6 +8947,247 @@
       ]
     },
     {
+      "name": "Shop",
+      "description": "Spend Duskits on items this server sells.",
+      "commands": [
+        {
+          "name": "shop add",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "add",
+          "description": "Add an item (Administrator only)",
+          "usage": "/shop add <name:text> <price:number> [role:@role]",
+          "examples": [
+            "/shop add name:War MVP price:40"
+          ],
+          "options": [
+            {
+              "name": "name",
+              "description": "Item name",
+              "type": "text",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "price",
+              "description": "Price in Duskits",
+              "type": "number",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "role",
+              "description": "Role given automatically on purchase",
+              "type": "role",
+              "required": false,
+              "autocomplete": false
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop buy",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "buy",
+          "description": "Buy an item with your Duskits",
+          "usage": "/shop buy <item:text>",
+          "examples": [
+            "/shop buy item:War MVP"
+          ],
+          "options": [
+            {
+              "name": "item",
+              "description": "Item to buy",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop deliver",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "deliver",
+          "description": "Mark an order delivered (Administrator only)",
+          "usage": "/shop deliver <order:text>",
+          "examples": [],
+          "options": [
+            {
+              "name": "order",
+              "description": "Order",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop list",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "list",
+          "description": "See what this server sells",
+          "usage": "/shop list",
+          "examples": [
+            "/shop list"
+          ],
+          "options": [],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop orders",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "orders",
+          "description": "See orders waiting for delivery (Administrator only)",
+          "usage": "/shop orders",
+          "examples": [],
+          "options": [],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop refund",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "refund",
+          "description": "Refund an order (Administrator only)",
+          "usage": "/shop refund <order:text>",
+          "examples": [],
+          "options": [
+            {
+              "name": "order",
+              "description": "Order",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop remove",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "remove",
+          "description": "Stop selling an item (Administrator only)",
+          "usage": "/shop remove <item:text>",
+          "examples": [],
+          "options": [
+            {
+              "name": "item",
+              "description": "Item to remove",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        }
+      ]
+    },
+    {
       "name": "Sync",
       "description": "Post structured messages such as sync time announcements.",
       "commands": [
