@@ -5,7 +5,12 @@ import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnersh
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 import { completeArchiveParticipantsForIdentity } from "./war-events/history";
 import { findDuskEnrollment } from "./DuskGuildEnrollmentService";
-import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
+import {
+  duskEligibilityRuleSetting,
+  getDuskGuildEconomyAuthority,
+  type DuskEligibilityRuleId,
+  type DuskGuildEconomyConfig,
+} from "./DuskGuildEconomySettings";
 import type { DuskMarketEligibility, DuskMarketEligibilityProvider } from "./DuskMarketService";
 
 /**
@@ -32,6 +37,18 @@ const TEAM_SIZE_SOURCES = new Set(["war_event_snapshot", "war_log"]);
 const OWNERSHIP_CLOCK_MARGIN_MS = 60 * 1000;
 
 const unavailable = (reason: string): DuskMarketEligibility => ({ status: "unavailable", reason });
+
+/** One unmet requirement. `ruleIds` is empty for safeguards that are not configurable rules. */
+export type DuskEligibilityBlocker = {
+  ruleIds: DuskEligibilityRuleId[];
+  status: "ineligible" | "unavailable";
+  reason: string;
+};
+
+/** Windows are spelled out only when a guild changed them from the approved defaults. */
+const lookback = (days: number | null): string => `${days ?? COMPLIANCE_DAYS} days`;
+const reasonFor = (reason: string, days: number | null): string =>
+  days === null ? reason : reason.replace("last 30 days", `last ${lookback(days)}`);
 
 export const ELIGIBILITY_REASONS = {
   violation: "A war plan violation is recorded for your accounts in the last 30 days.",
@@ -117,64 +134,203 @@ async function complianceTags(discordUserId: string, identityId: string | null, 
   return { current, all: [...current, ...heldInWindow] };
 }
 
-async function evaluateEvidence(
+type RuleWindow = { enabled: boolean; days: number | null; since: Date };
+
+function ruleWindow(config: DuskGuildEconomyConfig | null, ruleId: DuskEligibilityRuleId, now: Date): RuleWindow {
+  const { enabled, days } = duskEligibilityRuleSetting(config, ruleId);
+  const tenure = ruleId.endsWith("-tenure");
+  const since = days === null && tenure ? subtractUtcMonths(now, TENURE_MONTHS) : new Date(now.getTime() - (days ?? COMPLIANCE_DAYS) * DAY_MS);
+  return { enabled, days, since };
+}
+
+const earliest = (windows: RuleWindow[], fallback: Date): Date =>
+  windows.filter((window) => window.enabled).reduce((found, window) => (window.since < found ? window.since : found), fallback);
+
+/**
+ * Which rule sets apply to a member. FWA rules apply unless every account is proven to belong only to
+ * non-FWA server clans, so an account with no clan evidence never removes a requirement.
+ */
+async function memberAudiences(input: { guildId: string; accountTags: string[]; since: Date; now: Date }) {
+  const { guildId, accountTags, since, now } = input;
+  const [serverClans, tracked] = await Promise.all([
+    prisma.guildClan.findMany({ where: { guildId }, select: { clanTag: true, type: true } }),
+    prisma.trackedClan.findMany({ select: { tag: true } }),
+  ]);
+  const registry = new Set(tracked.map((clan) => normalizeClashTagWithHash(clan.tag)));
+  const fwaClans = new Set(registry);
+  const otherClans = new Set<string>();
+  for (const clan of serverClans) {
+    if (clan.type === "FWA") fwaClans.add(clan.clanTag);
+    else if (!registry.has(clan.clanTag)) otherClans.add(clan.clanTag);
+  }
+  if (otherClans.size === 0) return { fwaApplies: true, otherApplies: false, fwaClans, otherClans };
+
+  const inWindow = { gte: since, lte: now };
+  const [intervals, participation, wars, weeks] = await Promise.all([
+    prisma.allianceClanMembershipInterval.findMany({
+      where: { guildId, playerTag: { in: accountTags }, OR: [{ endedAt: null }, { endedAt: { gte: since } }] },
+      select: { playerTag: true, clanTag: true },
+    }),
+    prisma.clanWarParticipation.findMany({
+      where: { guildId, playerTag: { in: accountTags }, warStartTime: inWindow },
+      select: { playerTag: true, clanTag: true },
+    }),
+    prisma.guildClanWarMember.findMany({
+      where: { clanTag: { in: [...otherClans] }, playerTag: { in: accountTags }, warStartTime: inWindow },
+      select: { playerTag: true, clanTag: true },
+    }),
+    prisma.guildClanMemberWeek.findMany({
+      where: { clanTag: { in: [...otherClans] }, playerTag: { in: accountTags }, weekStart: inWindow },
+      select: { playerTag: true, clanTag: true },
+    }),
+  ]);
+  const seen = [...intervals, ...participation, ...wars, ...weeks];
+  const otherTags = new Set(seen.filter((row) => otherClans.has(row.clanTag)).map((row) => row.playerTag));
+  const fwaTags = new Set(seen.filter((row) => !otherClans.has(row.clanTag)).map((row) => row.playerTag));
+  const fwaApplies = accountTags.some((tag) => fwaTags.has(tag) || !otherTags.has(tag));
+  return { fwaApplies, otherApplies: otherTags.size > 0, fwaClans, otherClans };
+}
+
+/** Every unmet requirement, in the order a member should be told about them. */
+async function collectBlockers(
   input: { guildId: string; discordUserId: string },
   now: Date,
-): Promise<DuskMarketEligibility> {
+): Promise<DuskEligibilityBlocker[]> {
   const { guildId, discordUserId } = input;
+  const safeguard = (reason: string): DuskEligibilityBlocker[] => [{ ruleIds: [], status: "unavailable", reason }];
   const enrollment = await findDuskEnrollment(guildId, discordUserId);
-  if (!enrollment) return unavailable(ELIGIBILITY_REASONS.notEnrolled);
+  if (!enrollment) return safeguard(ELIGIBILITY_REASONS.notEnrolled);
   const authority = await getDuskGuildEconomyAuthority(guildId);
-  if (authority.source === "unavailable") return unavailable(ELIGIBILITY_REASONS.failed);
-  const requireVerified = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;
+  if (authority.source === "unavailable") return safeguard(ELIGIBILITY_REASONS.failed);
+  const config = authority.source === "database" ? authority.config : null;
+  const requireVerified = Boolean(config?.accountEligibility.requireVerifiedAccounts);
+  const noAccount = requireVerified ? ELIGIBILITY_REASONS.noVerifiedAccount : ELIGIBILITY_REASONS.noLinkedAccount;
+  const window = (ruleId: DuskEligibilityRuleId) => ruleWindow(config, ruleId, now);
   const complianceSince = new Date(now.getTime() - COMPLIANCE_DAYS * DAY_MS);
-  const tenureSince = subtractUtcMonths(now, TENURE_MONTHS);
+  // Ownership is an account safeguard: its window never follows a guild's tenure setting.
+  const ownershipSince = subtractUtcMonths(now, TENURE_MONTHS);
+  const historySince = earliest([window("fwa-compliance"), window("fwa-attacks"), window("other-attacks")], complianceSince);
   const binding = await prisma.duskIdentityBinding.findUnique({ where: { discordUserId } });
   const identityId = binding?.identityId ?? null;
-  const tags = await complianceTags(discordUserId, identityId, complianceSince);
+  const tags = await complianceTags(discordUserId, identityId, historySince);
   const accountTags = [...new Set(tags.all.map(normalizeClashTagWithHash).filter(Boolean))];
-  if (accountTags.length === 0) return unavailable(requireVerified ? ELIGIBILITY_REASONS.noVerifiedAccount : ELIGIBILITY_REASONS.noLinkedAccount);
+  if (accountTags.length === 0) return safeguard(noAccount);
+
+  const tenureSince = earliest([window("fwa-tenure"), window("other-tenure")], ownershipSince);
+  const audiences = await memberAudiences({ guildId, accountTags, since: earliest([window("fwa-compliance")], tenureSince), now });
+  const applies = (ruleId: DuskEligibilityRuleId) => {
+    const found = window(ruleId);
+    const audience = ruleId.startsWith("fwa-") ? audiences.fwaApplies : audiences.otherApplies;
+    return audience && found.enabled ? found : null;
+  };
+  const blockers: DuskEligibilityBlocker[] = [];
+  const block = (ruleIds: DuskEligibilityRuleId[], reason: string, status: DuskEligibilityBlocker["status"] = "unavailable") =>
+    blockers.push({ ruleIds, status, reason });
 
   // A recorded violation is decisive, so it is reported even when other evidence is incomplete.
-  const violation = await prisma.warPlanViolation.findFirst({
-    where: {
-      playerTag: { in: accountTags },
-      evaluation: { is: { guildId, warHistory: { is: { warEndTime: { gte: complianceSince } } } } },
-    },
-    select: { id: true },
-  });
-  if (violation) return { status: "ineligible", reason: ELIGIBILITY_REASONS.violation };
+  const compliance = applies("fwa-compliance");
+  if (compliance) {
+    const violation = await prisma.warPlanViolation.findFirst({
+      where: {
+        playerTag: { in: accountTags },
+        evaluation: { is: { guildId, warHistory: { is: { warEndTime: { gte: compliance.since } } } } },
+      },
+      select: { id: true },
+    });
+    if (violation) block(["fwa-compliance"], reasonFor(ELIGIBILITY_REASONS.violation, compliance.days), "ineligible");
+  }
 
-  if (!identityId) return unavailable(ELIGIBILITY_REASONS.noVerifiedAccount);
+  if (!identityId) return [...blockers, ...safeguard(ELIGIBILITY_REASONS.noVerifiedAccount)];
   const eligibleCurrent: string[] = [];
   for (const playerTag of tags.current) {
-    if (await isCurrentlyOwned({ playerTag, identityId, since: tenureSince, now, requireVerified })) {
+    if (await isCurrentlyOwned({ playerTag, identityId, since: ownershipSince, now, requireVerified })) {
       eligibleCurrent.push(normalizeClashTagWithHash(playerTag));
     }
   }
-  if (eligibleCurrent.length === 0) return unavailable(requireVerified ? ELIGIBILITY_REASONS.noVerifiedAccount : ELIGIBILITY_REASONS.ownershipNotEstablished);
+  if (eligibleCurrent.length === 0) {
+    return [...blockers, ...safeguard(requireVerified ? ELIGIBILITY_REASONS.noVerifiedAccount : ELIGIBILITY_REASONS.ownershipNotEstablished)];
+  }
 
   const intervals = await prisma.allianceClanMembershipInterval.findMany({
     where: {
       guildId,
       playerTag: { in: accountTags },
-      OR: [{ endedAt: null }, { endedAt: { gte: tenureSince } }],
+      OR: [{ endedAt: null }, { endedAt: { gte: earliest([window("fwa-attacks"), window("other-attacks")], tenureSince) } }],
     },
   });
   // Tenure belongs to one account; two shorter histories are never joined into one.
-  const tenured = eligibleCurrent.some((tag) =>
-    hasContinuousMembership(
-      intervals.filter((row) => row.playerTag === tag),
-      tenureSince,
-      now,
-    ),
-  );
-  if (!tenured) return unavailable(ELIGIBILITY_REASONS.tenure);
+  const untenured = (["fwa-tenure", "other-tenure"] as const).filter((ruleId) => {
+    const rule = applies(ruleId);
+    return rule && !eligibleCurrent.some((tag) =>
+      hasContinuousMembership(intervals.filter((row) => row.playerTag === tag), rule.since, now),
+    );
+  });
+  if (untenured.length > 0) {
+    const days = Math.max(0, ...untenured.map((ruleId) => window(ruleId).days ?? 0));
+    block([...untenured], days === 0 ? ELIGIBILITY_REASONS.tenure : `${days} days of continuous alliance membership cannot be confirmed yet.`);
+  }
 
-  const swap = await evaluateBaseSwapRequests({ guildId, discordUserId, since: complianceSince });
-  if (swap) return unavailable(swap);
+  const baseAck = applies("fwa-base-ack");
+  if (baseAck) {
+    const swap = await evaluateBaseSwapRequests({ guildId, discordUserId, since: baseAck.since });
+    if (swap) block(["fwa-base-ack"], reasonFor(swap, baseAck.days));
+  }
 
-  return evaluateWars({ guildId, accountTags, intervals, since: complianceSince, now });
+  const attacks = applies("fwa-attacks");
+  if (compliance || attacks) {
+    const wars = await evaluateWars({ guildId, accountTags, intervals, compliance, attacks, audiences, now });
+    blockers.push(...wars);
+  }
+  const otherAttacks = applies("other-attacks");
+  if (otherAttacks) {
+    blockers.push(...(await evaluateServerClanWars({ accountTags, clanTags: [...audiences.otherClans], rule: otherAttacks, now })));
+  }
+  return blockers;
+}
+
+/** Required attacks in non-FWA server clans, from that clan's own recorded wars and CWL rounds. */
+async function evaluateServerClanWars(input: { accountTags: string[]; clanTags: string[]; rule: RuleWindow; now: Date }): Promise<DuskEligibilityBlocker[]> {
+  const { accountTags, clanTags, rule, now } = input;
+  const blocker = (reason: string): DuskEligibilityBlocker => ({ ruleIds: ["other-attacks"], status: "unavailable", reason: reasonFor(reason, rule.days) });
+  const members = await prisma.guildClanWarMember.findMany({
+    where: { clanTag: { in: clanTags }, playerTag: { in: accountTags }, warStartTime: { gte: new Date(rule.since.getTime() - 3 * DAY_MS) } },
+    select: { clanTag: true, warStartTime: true, playerTag: true },
+  });
+  const cwl = await prisma.cwlRoundMemberHistory.findMany({
+    where: { playerTag: { in: accountTags }, subbedIn: true, round: { is: { clanTag: { in: clanTags }, endTime: { gte: rule.since, lte: now } } } },
+    select: { attacksUsed: true, attacksAvailable: true },
+  });
+  if (cwl.some((row) => row.attacksUsed < row.attacksAvailable)) return [blocker(ELIGIBILITY_REASONS.missedAttack)];
+  if (members.length === 0) return cwl.length > 0 ? [] : [blocker(ELIGIBILITY_REASONS.noWarEvidence)];
+
+  const keys = members.map((row) => ({ clanTag: row.clanTag, warStartTime: row.warStartTime }));
+  const [wars, attacks] = await Promise.all([
+    prisma.guildClanWar.findMany({ where: { OR: keys } }),
+    prisma.guildClanWarAttack.findMany({ where: { OR: keys, playerTag: { in: accountTags } }, select: { clanTag: true, warStartTime: true, playerTag: true } }),
+  ]);
+  let examined = cwl.length;
+  for (const member of members) {
+    const same = (row: { clanTag: string; warStartTime: Date }) => row.clanTag === member.clanTag && row.warStartTime.getTime() === member.warStartTime.getTime();
+    const war = wars.find(same);
+    if (!war) return [blocker(ELIGIBILITY_REASONS.rosterIncomplete)];
+    if (war.warEndTime > now || war.warEndTime < rule.since) continue;
+    // A war whose end was never observed may hide later attacks or a missed one.
+    if (war.state !== "warEnded") return [blocker(ELIGIBILITY_REASONS.compliancePending)];
+    const used = attacks.filter((row) => same(row) && row.playerTag === member.playerTag).length;
+    if (used < war.attacksPerMember) return [blocker(ELIGIBILITY_REASONS.missedAttack)];
+    examined += 1;
+  }
+  return examined > 0 ? [] : [blocker(ELIGIBILITY_REASONS.noWarEvidence)];
+}
+
+async function evaluateEvidence(
+  input: { guildId: string; discordUserId: string },
+  now: Date,
+): Promise<DuskMarketEligibility> {
+  const blockers = await collectBlockers(input, now);
+  // A proven violation outranks anything that merely could not be shown.
+  const first = blockers.find((row) => row.status === "ineligible") ?? blockers[0];
+  return first ? { status: first.status, reason: first.reason } : { status: "eligible" };
 }
 
 /**
@@ -265,36 +421,48 @@ type WarsInput = {
   guildId: string;
   accountTags: string[];
   intervals: ObservedInterval[];
-  since: Date;
+  compliance: RuleWindow | null;
+  attacks: RuleWindow | null;
+  audiences: { fwaClans: Set<string>; otherClans: Set<string> };
   now: Date;
 };
 
 const residedAt = (row: ObservedInterval, from: Date, to: Date): boolean =>
   row.firstObservedAt <= to && (row.endedAt === null || row.endedAt >= from);
 
-/** Every finished war and CWL round these accounts could have been in must have complete evidence. */
-async function evaluateWars(input: WarsInput): Promise<DuskMarketEligibility> {
-  const { guildId, accountTags, intervals, since, now } = input;
-  const ended = { gte: since, lte: now };
-  const participation = await prisma.clanWarParticipation.findMany({
-    where: { guildId, playerTag: { in: accountTags }, warStartTime: { gte: new Date(since.getTime() - 3 * DAY_MS) } },
-    select: { warId: true, warStartTime: true, warEndTime: true, attacksMissed: true },
-  });
-  const recent = participation.filter((row) => (row.warEndTime ?? row.warStartTime) >= since);
-  if (recent.some((row) => row.attacksMissed > 0)) return unavailable(ELIGIBILITY_REASONS.missedAttack);
+/** Every finished FWA war and CWL round these accounts could have been in must have complete evidence. */
+async function evaluateWars(input: WarsInput): Promise<DuskEligibilityBlocker[]> {
+  const { guildId, accountTags, intervals, compliance, attacks, audiences, now } = input;
+  const { fwaClans, otherClans } = audiences;
+  // Missing evidence blocks every enabled rule that would have relied on it.
+  const evidenceRules: DuskEligibilityRuleId[] = [...(compliance ? ["fwa-compliance" as const] : []), ...(attacks ? ["fwa-attacks" as const] : [])];
+  const windows = [compliance, attacks].filter((row): row is RuleWindow => row !== null);
+  const since = windows.reduce((found, row) => (row.since < found ? row.since : found), windows[0]!.since);
+  const days = windows.find((row) => row.since === since)!.days;
+  const missing = (reason: string): DuskEligibilityBlocker[] => [{ ruleIds: evidenceRules, status: "unavailable", reason: reasonFor(reason, days) }];
+  const missed = (): DuskEligibilityBlocker[] => [{ ruleIds: ["fwa-attacks"], status: "unavailable", reason: reasonFor(ELIGIBILITY_REASONS.missedAttack, attacks!.days) }];
 
-  const missedCwl = await prisma.cwlRoundMemberHistory.findMany({
-    where: { playerTag: { in: accountTags }, subbedIn: true, round: { is: { endTime: ended } } },
-    select: { attacksUsed: true, attacksAvailable: true },
-  });
-  if (missedCwl.some((row) => row.attacksUsed < row.attacksAvailable)) {
-    return unavailable(ELIGIBILITY_REASONS.missedAttack);
+  const ended = { gte: since, lte: now };
+  const participation = (await prisma.clanWarParticipation.findMany({
+    where: { guildId, playerTag: { in: accountTags }, warStartTime: { gte: new Date(since.getTime() - 3 * DAY_MS) } },
+    select: { warId: true, clanTag: true, warStartTime: true, warEndTime: true, attacksMissed: true },
+  })).filter((row) => !otherClans.has(row.clanTag));
+  const recent = participation.filter((row) => (row.warEndTime ?? row.warStartTime) >= since);
+  if (attacks) {
+    if (recent.some((row) => row.attacksMissed > 0 && (row.warEndTime ?? row.warStartTime) >= attacks.since)) return missed();
+    const missedCwl = await prisma.cwlRoundMemberHistory.findMany({
+      where: {
+        playerTag: { in: accountTags },
+        subbedIn: true,
+        round: { is: { endTime: { gte: attacks.since, lte: now }, ...(otherClans.size ? { clanTag: { notIn: [...otherClans] } } : {}) } },
+      },
+      select: { attacksUsed: true, attacksAvailable: true },
+    });
+    if (missedCwl.some((row) => row.attacksUsed < row.attacksAvailable)) return missed();
   }
 
-  const resided = intervals.filter((row) => residedAt(row, since, now));
+  const resided = intervals.filter((row) => !otherClans.has(row.clanTag) && residedAt(row, since, now));
   const clanTags = [...new Set(resided.map((row) => row.clanTag))];
-  const tracked = await prisma.trackedClan.findMany({ select: { tag: true } });
-  const fwaClans = new Set(tracked.map((clan) => normalizeClashTagWithHash(clan.tag)));
 
   const history = await prisma.clanWarHistory.findMany({
     where: {
@@ -313,13 +481,15 @@ async function evaluateWars(input: WarsInput): Promise<DuskMarketEligibility> {
   );
 
   const timeline = await evaluateTimeline({ guildId, since, now, resided, fwaClans });
-  if (timeline) return unavailable(timeline);
-  const cwl = await evaluateCwl({ since, now, resided, fwaClans });
-  if (cwl) return unavailable(cwl);
-  if (relevant.length === 0) return unavailable(ELIGIBILITY_REASONS.noWarEvidence);
+  if (timeline) return missing(timeline);
+  if (attacks) {
+    const cwl = await evaluateCwl({ since: attacks.since, now, resided, fwaClans });
+    if (cwl) return missing(cwl);
+  }
+  if (relevant.length === 0) return missing(ELIGIBILITY_REASONS.noWarEvidence);
   // Every recorded participation must belong to a war that can be examined.
   const known = new Set(history.map((war) => String(war.warId)));
-  if ([...playedWarIds].some((warId) => !known.has(warId))) return unavailable(ELIGIBILITY_REASONS.rosterIncomplete);
+  if ([...playedWarIds].some((warId) => !known.has(warId))) return missing(ELIGIBILITY_REASONS.rosterIncomplete);
 
   const warIds = relevant.map((war) => String(war.warId));
   const [archives, rosters, evaluations] = await Promise.all([
@@ -338,13 +508,14 @@ async function evaluateWars(input: WarsInput): Promise<DuskMarketEligibility> {
     const archive = archives.find((row) => row.warId === String(war.warId));
     const roster = rosters.filter((row) => row.warId === String(war.warId) && row.clanTag === war.clanTag);
     if (!hasCompleteRoster(war, archive?.payload, roster.map((row) => row.playerTag))) {
-      return unavailable(ELIGIBILITY_REASONS.rosterIncomplete);
+      return missing(ELIGIBILITY_REASONS.rosterIncomplete);
     }
-    if (war.matchType === null || (war.matchType === "FWA" && !evaluated.has(war.warId))) {
-      return unavailable(ELIGIBILITY_REASONS.compliancePending);
+    if (war.matchType === null) return missing(ELIGIBILITY_REASONS.compliancePending);
+    if (compliance && war.warEndTime! >= compliance.since && war.matchType === "FWA" && !evaluated.has(war.warId)) {
+      return [{ ruleIds: ["fwa-compliance"], status: "unavailable", reason: ELIGIBILITY_REASONS.compliancePending }];
     }
   }
-  return { status: "eligible" };
+  return [];
 }
 
 /**
