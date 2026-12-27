@@ -626,6 +626,9 @@ function normalizeRaidDistrictRow(raw: unknown): RaidDashboardDistrictRow | null
 }
 
 function isDistrictFullyDestroyed(row: RaidDashboardDistrictRow): boolean | null {
+  if (row.destructionPercent !== null && row.destructionPercent >= 100) {
+    return true;
+  }
   if (row.stars !== null) {
     return row.stars >= 3;
   }

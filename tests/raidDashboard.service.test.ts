@@ -1401,6 +1401,59 @@ describe("RaidDashboardService", () => {
     expect(overview).not.toContain("Est. Offense ~0");
   });
 
+  it("uses complete destruction percentages when the district star count is stale", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
+      {
+        clanTag: "2QG2C08UP",
+        name: "Synthetic Raid",
+        upgrades: 2210,
+        joinType: "open",
+        createdAt: new Date("2026-05-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+      },
+    ]);
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [{
+        startTime: "2026-05-08T00:00:00.000Z",
+        endTime: "2026-05-11T00:00:00.000Z",
+        state: "ongoing",
+        members: Array.from({ length: 4 }, () => ({ attacks: 5 })),
+        attackLog: [{
+          defender: { name: "Synthetic Opponent", tag: "2SYNTHETIC2" },
+          attackCount: 20,
+          districtCount: 9,
+          districtsDestroyed: 9,
+          districts: Array.from({ length: 9 }, (_, index) => ({
+            id: index + 1,
+            name: `Synthetic District ${index + 1}`,
+            districtHallLevel: 4,
+            attackCount: 2,
+            destructionPercentage: 100,
+            stars: 0,
+          })),
+        }],
+        defenseLog: [],
+        defensiveReward: 324,
+      }]),
+      getClan: vi.fn(),
+    };
+
+    const rows = await listRaidDashboardRows({ cocService: cocService as any, guildId: "guild-1" });
+    const overview = buildRaidDashboardOverviewDescription(rows);
+    const drilldown = buildRaidDashboardSingleClanDescription(rows[0]!);
+
+    expect(rows[0]?.offensiveDistrictsDestroyed).toBe(9);
+    expect(rows[0]?.raidMedalEstimate).toMatchObject({
+      offensiveBaseValue: 3645,
+      offensiveMedalsPerAttack: 183,
+      offensiveMedalsForSixAttacks: 1098,
+      defensiveMedals: 324,
+      confidence: "complete",
+    });
+    expect(overview).toContain("Est. Offense ~1098 | Defense 324 | Total ~1422");
+    expect(drilldown).toContain("Estimated medals: Offense 1098 | Defense 324 | Total 1422");
+  });
+
   it("renders offense unavailable when members report more attacks than the zero-destruction log covers", async () => {
     prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([
       {
