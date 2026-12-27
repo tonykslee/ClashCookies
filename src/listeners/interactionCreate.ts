@@ -1,3 +1,4 @@
+import { isDeadDuskSetupControl } from "../commands/Dusk";
 import {
   handleBaseContestComponent,
   isBaseContestCustomId,
@@ -695,6 +696,11 @@ export default (client: Client, cocService: CoCService): void => {
       if ("reply" in interaction) {
         await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
       }
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDuskSetupControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This setup panel expired. Run `/dusk setup` again." }).catch(() => undefined);
       return;
     }
 

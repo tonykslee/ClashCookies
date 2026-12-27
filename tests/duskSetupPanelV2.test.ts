@@ -422,11 +422,15 @@ describe("Dusk setup Components V2 renderer", () => {
       proactiveSwap: { enabled: true, effectiveStartsAt: "2026-12-01T00:00:00.000Z" },
     };
     const earningOn = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "earning", config: earningConfig }))));
-    expect(earningOn).toContain("Hold earning");
+    expect(earningOn).toContain("navigate-earning-review");
+    const editor = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "earning-review", config: earningConfig }))));
+    expect(editor).toContain("earning-choice");
+    expect(editor).toContain("earning-save");
+    expect(editor).toContain("Saved now:** On");
 
     const eligibility = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "eligibility" }))));
     expect(eligibility).toContain("account-policy-review");
-    expect(eligibility).toContain("Review account policy");
+    expect(eligibility).toContain("Account policy");
 
     const marketTree = components(buildDuskSetupPanelV2(input({ page: "market" })));
     const market = JSON.stringify(marketTree);
