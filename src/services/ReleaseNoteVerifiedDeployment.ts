@@ -37,7 +37,7 @@ export function parseVerifiedAutomaticDeploymentRun(value: unknown): VerifiedAut
   const updatedAt = typeof run.updated_at === "string" ? new Date(run.updated_at) : null;
   const htmlUrl = typeof run.html_url === "string" ? run.html_url : "";
   if (!id || !Number.isSafeInteger(attempt) || Number(attempt) < 1 ||
-      run.path !== `${AUTOMATIC_PRODUCTION_DEPLOYMENT_WORKFLOW_PATH}@refs/heads/main` ||
+      run.path !== AUTOMATIC_PRODUCTION_DEPLOYMENT_WORKFLOW_PATH ||
       run.event !== "push" || run.head_branch !== "main" ||
       run.status !== "completed" || run.conclusion !== "success" ||
       typeof run.head_sha !== "string" || !SHA_RE.test(run.head_sha) ||
@@ -145,7 +145,33 @@ const defaultGitHubFetch: GitHubFetch = async (url) => {
   return { status: response.status, data: response.data };
 };
 
-/** Reads public run records without a token, and stops at known identity or first-seen time. */
+/** Verifies that this exact run attempt completed the release job and promoted-revision step. */
+async function automaticDeploymentAttemptSucceeded(
+  activation: VerifiedAutomaticDeployment,
+  fetchImpl: GitHubFetch,
+): Promise<boolean> {
+  const url = `https://api.github.com/repos/${RELEASE_NOTE_GITHUB_REPOSITORY}/actions/runs/${activation.workflowRunId}/attempts/${activation.workflowRunAttempt}/jobs?per_page=100`;
+  const response = await githubRequest(fetchImpl, url);
+  const payload = record(response.data);
+  if (!payload || !Array.isArray(payload.jobs) || payload.jobs.length > 100 ||
+      !Number.isSafeInteger(payload.total_count) || Number(payload.total_count) !== payload.jobs.length) {
+    throw new ReleaseNoteGitHubSourceError("GitHub release source job listing was incomplete.");
+  }
+  const releaseJobs = payload.jobs.map(record).filter((job): job is Record<string, unknown> => job !== null && job.name === "release");
+  if (releaseJobs.length !== 1) throw new ReleaseNoteGitHubSourceError("GitHub release source did not contain exactly one release job.");
+  const job = releaseJobs[0];
+  if (String(job.run_id) !== activation.workflowRunId || job.run_attempt !== activation.workflowRunAttempt ||
+      typeof job.head_sha !== "string" || job.head_sha.toLowerCase() !== activation.productionSha ||
+      !Array.isArray(job.steps) || job.steps.length > 100) {
+    throw new ReleaseNoteGitHubSourceError("GitHub release source job identity was incomplete or contradictory.");
+  }
+  if (job.status !== "completed" || job.conclusion !== "success") return false;
+  const deploySteps = job.steps.map(record).filter((step): step is Record<string, unknown> => step !== null && step.name === "Deploy the promoted revision");
+  if (deploySteps.length !== 1) throw new ReleaseNoteGitHubSourceError("GitHub release source did not contain the promoted-revision deployment step.");
+  return deploySteps[0]?.status === "completed" && deploySteps[0]?.conclusion === "success";
+}
+
+/** Scans the bounded public run history without relying on pagination ordering for completeness. */
 export async function fetchVerifiedAutomaticDeploymentRuns(input: {
   after: Date;
   now?: Date;
@@ -170,24 +196,24 @@ export async function fetchVerifiedAutomaticDeploymentRuns(input: {
     if (!payload || !Array.isArray(payload.workflow_runs) || !Number.isSafeInteger(payload.total_count) || Number(payload.total_count) < 0 || payload.workflow_runs.length > 100) {
       throw new ReleaseNoteGitHubSourceError("GitHub release source run listing was incomplete.");
     }
-    let foundKnown = false;
-    let foundOld = false;
+    if (Number(payload.total_count) > MAX_WORKFLOW_RUN_PAGES * 100) {
+      throw new ReleaseNoteGitHubSourceError("GitHub release source history exceeded the bounded scan; reconciliation is required.");
+    }
+    if (payload.workflow_runs.length === 0 && page * 100 < Number(payload.total_count)) {
+      throw new ReleaseNoteGitHubSourceError("GitHub release source run listing ended before the reported history.");
+    }
     for (const rawRun of payload.workflow_runs) {
+      const run = record(rawRun);
+      if (!run) throw new ReleaseNoteGitHubSourceError("GitHub release source workflow evidence was malformed.");
+      if (run.status !== "completed" || run.conclusion !== "success") continue;
       const activation = parseVerifiedAutomaticDeploymentRun(rawRun);
       if (!activation) throw new ReleaseNoteGitHubSourceError("GitHub release source workflow evidence was incomplete or contradictory.");
       if (activation.verifiedAt > now) throw new ReleaseNoteGitHubSourceError("GitHub release source reported a future completion time.");
       const identity = `${activation.workflowRunId}:${activation.workflowRunAttempt}`;
-      if (input.knownRunIdentities?.has(identity)) {
-        foundKnown = true;
-        break;
-      }
-      if (activation.verifiedAt <= input.after) {
-        foundOld = true;
-        break;
-      }
-      result.push(activation);
+      if (input.knownRunIdentities?.has(identity) || activation.verifiedAt <= input.after) continue;
+      if (await automaticDeploymentAttemptSucceeded(activation, fetchImpl)) result.push(activation);
     }
-    if (foundKnown || foundOld || payload.workflow_runs.length === 0 || page * 100 >= Number(payload.total_count)) return result;
+    if (page * 100 >= Number(payload.total_count)) return result;
   }
   throw new ReleaseNoteGitHubSourceError("GitHub release source history exceeded the bounded scan; reconciliation is required.");
 }

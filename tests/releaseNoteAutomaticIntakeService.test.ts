@@ -21,7 +21,7 @@ import { syncVerifiedAutomaticProductionDeployments } from "../src/services/Rele
 const run = {
   id: 123456789,
   run_attempt: 1,
-  path: ".github/workflows/auto-deploy-prod.yml@refs/heads/main",
+  path: ".github/workflows/auto-deploy-prod.yml",
   event: "push",
   head_branch: "main",
   head_sha: "a".repeat(40),
@@ -53,6 +53,12 @@ describe("automatic verified release intake", () => {
       if (url.includes("/actions/workflows/")) {
         return { status: 200, data: { total_count: 1, workflow_runs: [run] } };
       }
+      if (url.includes("/attempts/")) {
+        return { status: 200, data: { total_count: 1, jobs: [{
+          id: 7001, run_id: run.id, run_attempt: run.run_attempt, name: "release", head_sha: run.head_sha,
+          status: "completed", conclusion: "success", steps: [{ name: "Deploy the promoted revision", status: "completed", conclusion: "success" }],
+        }] } };
+      }
       return { status: 200, data: [{
         number: 88,
         html_url: "https://github.com/tonykslee/ClashCookies/pull/88",
@@ -82,7 +88,7 @@ describe("automatic verified release intake", () => {
       })],
       skipDuplicates: true,
     });
-    expect(requests).toHaveLength(2);
+    expect(requests).toHaveLength(3);
     expect(requests.every((url) => url.startsWith("https://api.github.com/"))).toBe(true);
   });
 

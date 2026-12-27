@@ -158,7 +158,7 @@ Production release announcements:
 
 `Automatic Production Deployment` successful GitHub Actions run on `main` -> `ReleaseNoteVerifiedActivation` -> curated-only weekly private draft -> configured owner Preview/Edit/Defer/Publish -> immutable `PublicReleaseNote` + one native Discord Announcement delivery.
 
-Only the exact public run ID/attempt, production SHA, completion timestamp and attempt evidence URL are imported for ordinary activations. This read-only intake does not gate deployment. Failed/manual runs are excluded, old history is not backfilled, and raw commit lists or unfiltered PR descriptions do not become public copy. A missing curated source leaves the activation without a draft; an AI coordinator write identity and owner-facing missing-copy alert are not currently implemented. The feature remains default-off, and publication remains an explicit owner action.
+Only an exact run ID/attempt whose `release` job and `Deploy the promoted revision` step both succeeded is imported with its production SHA, completion timestamp and attempt evidence URL. This read-only intake does not gate deployment. Failed/manual/skipped runs are excluded, the bounded scan does not rely on API ordering, old history is not backfilled, and raw commit lists or unfiltered PR descriptions do not become public copy. A missing curated source leaves the activation without a draft; an AI coordinator write identity and owner-facing missing-copy alert are not currently implemented. The feature remains default-off, and publication remains an explicit owner action.
 
 ## 0) State ownership map (single source of truth)
 

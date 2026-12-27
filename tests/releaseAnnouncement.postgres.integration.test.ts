@@ -47,7 +47,7 @@ suite("release announcements on disposable PostgreSQL", () => {
     });
     const run = {
       id: Number(runId), run_attempt: 1,
-      path: ".github/workflows/auto-deploy-prod.yml@refs/heads/main",
+      path: ".github/workflows/auto-deploy-prod.yml",
       event: "push", head_branch: "main", head_sha: sha, status: "completed", conclusion: "success",
       updated_at: completedAt.toISOString(),
       html_url: `https://github.com/tonykslee/ClashCookies/actions/runs/${runId}`,
@@ -55,6 +55,12 @@ suite("release announcements on disposable PostgreSQL", () => {
     const fetchImpl = async (input: RequestInfo | URL) => {
       if (String(input).includes("/actions/workflows/")) {
         return { status: 200, data: { total_count: 1, workflow_runs: [run] } };
+      }
+      if (String(input).includes("/attempts/")) {
+        return { status: 200, data: { total_count: 1, jobs: [{
+          id: 7001, run_id: run.id, run_attempt: run.run_attempt, name: "release", head_sha: run.head_sha,
+          status: "completed", conclusion: "success", steps: [{ name: "Deploy the promoted revision", status: "completed", conclusion: "success" }],
+        }] } };
       }
       return { status: 200, data: [{
         number: 50001,

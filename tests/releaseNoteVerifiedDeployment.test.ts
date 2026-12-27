@@ -9,7 +9,7 @@ import {
 const validRun = {
   id: 123456789,
   run_attempt: 2,
-  path: ".github/workflows/auto-deploy-prod.yml@refs/heads/main",
+  path: ".github/workflows/auto-deploy-prod.yml",
   event: "push",
   head_branch: "main",
   head_sha: "a".repeat(40),
@@ -100,6 +100,10 @@ describe("verified automatic production deployment source", () => {
     const fetcher = async (input: string) => {
       const url = new URL(input);
       requests.push(url.toString());
+      if (url.pathname.includes("/attempts/")) return { status: 200, data: { total_count: 1, jobs: [{
+        id: 7001, run_id: validRun.id, run_attempt: validRun.run_attempt, name: "release", head_sha: validRun.head_sha,
+        status: "completed", conclusion: "success", steps: [{ name: "Deploy the promoted revision", status: "completed", conclusion: "success" }],
+      }] } };
       return { status: 200, data: { total_count: 2, workflow_runs: [validRun, { ...validRun, id: 123456788, updated_at: "2026-12-26T18:15:00Z", html_url: "https://github.com/tonykslee/ClashCookies/actions/runs/123456788" }] } };
     };
     const result = await fetchVerifiedAutomaticDeploymentRuns({
@@ -115,6 +119,98 @@ describe("verified automatic production deployment source", () => {
     expect(requests[0]).toContain("status=success");
     expect(requests[0]).toContain("sort=updated");
     expect(requests[0]).toContain("direction=desc");
+  });
+
+  it("accepts the sanitized production run shape and requires the exact deployment job step", async () => {
+    const actualRun = {
+      id: 52155767608,
+      run_attempt: 1,
+      path: ".github/workflows/auto-deploy-prod.yml",
+      event: "push",
+      head_branch: "main",
+      head_sha: "76cf9e1015db1b0e87257ea15850f34c5310d480",
+      status: "completed",
+      conclusion: "success",
+      updated_at: "2026-12-27T19:06:02Z",
+      html_url: "https://github.com/tonykslee/ClashCookies/actions/runs/52155767608",
+    };
+    const skippedRun = { ...actualRun, id: 52104254897, conclusion: "skipped", updated_at: "2026-12-26T18:00:00Z", html_url: "https://github.com/tonykslee/ClashCookies/actions/runs/52104254897" };
+    const otherRuns = [
+      { id: 52155767607, conclusion: "failure" },
+      { id: 52155767606, conclusion: "cancelled" },
+      { id: 52155767605, conclusion: "failure" },
+      { id: 52155767604, conclusion: "skipped" },
+    ].map((item) => ({ ...actualRun, ...item, updated_at: "2026-12-26T18:00:00Z", html_url: `https://github.com/tonykslee/ClashCookies/actions/runs/${item.id}` }));
+    const requests: string[] = [];
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      requests.push(url.toString());
+      if (url.pathname.endsWith("/runs")) return { status: 200, data: { total_count: 6, workflow_runs: [skippedRun, ...otherRuns, actualRun] } };
+      if (url.pathname.endsWith("/attempts/1/jobs")) return { status: 200, data: { total_count: 1, jobs: [{
+        id: 9001, run_id: actualRun.id, run_attempt: 1, name: "release", head_sha: actualRun.head_sha,
+        status: "completed", conclusion: "success", steps: [{ name: "Deploy the promoted revision", status: "completed", conclusion: "success" }],
+      }] } };
+      throw new Error(`Unexpected GitHub request: ${url.pathname}`);
+    };
+    const result = await fetchVerifiedAutomaticDeploymentRuns({
+      after: new Date("2026-12-27T00:00:00Z"), now: new Date("2026-12-28T00:00:00Z"), fetchImpl: fetcher,
+    });
+    expect(result).toEqual([{
+      activationId: "github-actions:52155767608:1",
+      workflowRunId: "52155767608",
+      workflowRunAttempt: 1,
+      productionSha: "76cf9e1015db1b0e87257ea15850f34c5310d480",
+      verifiedAt: new Date("2026-12-27T19:06:02Z"),
+      verificationEvidence: "https://github.com/tonykslee/ClashCookies/actions/runs/52155767608/attempts/1",
+    }]);
+    expect(requests).toContain("https://api.github.com/repos/tonykslee/ClashCookies/actions/runs/52155767608/attempts/1/jobs?per_page=100");
+  });
+
+  it("scans past old-created and known runs instead of stopping on page order", async () => {
+    const requests: string[] = [];
+    const recent = { ...validRun, id: 123456790, updated_at: "2026-12-27T22:00:00Z", html_url: "https://github.com/tonykslee/ClashCookies/actions/runs/123456790" };
+    const known = { ...validRun, id: 123456789, run_attempt: 2 };
+    const oldRuns = Array.from({ length: 99 }, (_, index) => ({
+      ...validRun,
+      id: 123400000 + index,
+      run_attempt: 1,
+      updated_at: "2026-12-26T22:00:00Z",
+      html_url: `https://github.com/tonykslee/ClashCookies/actions/runs/${123400000 + index}`,
+    }));
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      requests.push(url.toString());
+      if (url.pathname.includes("/attempts/")) return { status: 200, data: { total_count: 1, jobs: [{
+        id: 7002, run_id: recent.id, run_attempt: recent.run_attempt, name: "release", head_sha: recent.head_sha,
+        status: "completed", conclusion: "success", steps: [{ name: "Deploy the promoted revision", status: "completed", conclusion: "success" }],
+      }] } };
+      return url.searchParams.get("page") === "1"
+        ? { status: 200, data: { total_count: 101, workflow_runs: [known, ...oldRuns] } }
+        : { status: 200, data: { total_count: 101, workflow_runs: [recent] } };
+    };
+    const result = await fetchVerifiedAutomaticDeploymentRuns({
+      after: new Date("2026-12-27T00:00:00Z"),
+      now: new Date("2026-12-28T00:00:00Z"),
+      knownRunIdentities: new Set(["123456789:2"]),
+      fetchImpl: fetcher,
+    });
+    expect(result.map((run) => run.workflowRunId)).toEqual([recent.id.toString()]);
+    expect(requests.some((request) => request.includes("page=2"))).toBe(true);
+    expect(requests).toContain("https://api.github.com/repos/tonykslee/ClashCookies/actions/runs/123456790/attempts/2/jobs?per_page=100");
+  });
+
+  it("does not count a successful workflow with a skipped deployment step as an activation", async () => {
+    const fetcher = async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname.includes("/attempts/")) return { status: 200, data: { total_count: 1, jobs: [{
+        id: 7003, run_id: validRun.id, run_attempt: validRun.run_attempt, name: "release", head_sha: validRun.head_sha,
+        status: "completed", conclusion: "success", steps: [{ name: "Deploy the promoted revision", status: "completed", conclusion: "skipped" }],
+      }] } };
+      return { status: 200, data: { total_count: 1, workflow_runs: [validRun] } };
+    };
+    await expect(fetchVerifiedAutomaticDeploymentRuns({
+      after: new Date("2026-12-27T00:00:00Z"), now: new Date("2026-12-28T00:00:00Z"), fetchImpl: fetcher,
+    })).resolves.toEqual([]);
   });
 
   it("fails closed when the public workflow response claims success with a wrong workflow identity", async () => {
