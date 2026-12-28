@@ -17,7 +17,7 @@ import {
   readDuskEarningControlState,
 } from "../src/services/DuskEarningRuntimeControl";
 import { runDuskEarningCommand } from "../src/scripts/duskEarning";
-import { enableDuskGuildEconomyDatabaseAuthority, updateDuskGuildEconomySettings } from "../src/services/DuskGuildEconomySettings";
+import { defaultDuskGuildEconomyConfig, enableDuskGuildEconomyDatabaseAuthority, updateDuskGuildEconomySettings } from "../src/services/DuskGuildEconomySettings";
 
 /** Real PostgreSQL scenarios for the #2606 earning slice. All identities are synthetic. */
 const databaseUrl = process.env.DUSK_EARNING_PG_TEST_URL;
@@ -743,6 +743,35 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     expect(await balance()).toBe(4);
   });
 
+  it("reprices and switches off rules only for activity after the change", async () => {
+    await link("#PYLQ2", MEMBER);
+    await war({ sync: 1, endHours: 30 });
+    await war({ sync: 2, endHours: 60 });
+    await war({ sync: 3, endHours: 90 });
+    await enableDuskGuildEconomyDatabaseAuthority({ actor: "test-operator", reason: "rate history", expectedImportedGuilds: [] });
+    const { audit: _audit, ...start } = defaultDuskGuildEconomyConfig(GUILD);
+    const enabled = { ...start, revision: 1, earning: { enabled: true, effectiveStartsAt: PROGRAM_START.toISOString() } };
+    const raised = { ...enabled, revision: 2, earning: { ...enabled.earning, rules: { fwaWar: { enabled: true, amount: 6 } } } };
+    const stopped = { ...raised, revision: 3, earning: { ...raised.earning, rules: { fwaWar: { enabled: false, amount: 6 }, weeklyQuest: { enabled: false, amount: 8 } } } };
+    const entry = (revision: number, when: Date, oldValue: object, newValue: object) =>
+      ({ revision, actor: MEMBER, reason: "test", at: when.toISOString(), oldValue, newValue });
+    const value = JSON.stringify({ ...stopped, audit: [entry(1, PROGRAM_START, start, enabled), entry(2, at(45), enabled, raised), entry(3, at(75), raised, stopped)] });
+    await admin.botSetting.upsert({
+      where: { key: `dusk_guild_economy:${GUILD}` },
+      create: { key: `dusk_guild_economy:${GUILD}`, value },
+      update: { value },
+    });
+
+    await run();
+    await run();
+
+    expect(await balance()).toBe(4 + 6);
+    const entries = await admin.duskLedgerEntry.findMany({ orderBy: { amount: "asc" } });
+    expect(entries.map((row) => row.amount)).toEqual([4, 6]);
+    expect(entries[0]!.policyVersion).toBe("earning-v1");
+    expect(entries[1]!.policyVersion).toMatch(/^earning-g-/);
+  });
+
   it("pays the three-war quest once and shows its progress", async () => {
     await link("#PYLQ2", MEMBER);
     await war({ sync: 1, endHours: 30 });
@@ -1379,6 +1408,12 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     /** A settled weekend before the quest week, which is what makes a member eligible for raid quests. */
     const HISTORY = RAID_START - 14 * 24;
 
+    /**
+     * A final record exists only for a weekend that has ended, and ownership cannot be proven into the future.
+     * The quest week's weekend ends Monday 07:00 UTC, so before then it is treated as just ended.
+     */
+    const ended = (hours: number) => new Date(Math.min(at(hours).getTime(), Date.now() - 60_000));
+
     beforeEach(async () => {
       vi.stubEnv("GUILD_ID", GUILD);
       vi.stubEnv("RAID_CLAN_GUILDS", "");
@@ -1401,11 +1436,11 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
           guildId,
           sourceClanTag: input.clan ?? "2QGRJ",
           raidSeasonStartTime: at(startHours),
-          raidSeasonEndTime: at(startHours + 72),
+          raidSeasonEndTime: ended(startHours + 72),
           playerTag: tag.slice(1),
           attacksUsed: 6,
           capitalResourcesLooted: input.looted ?? 100,
-          observedAt: at(startHours + 73),
+          observedAt: ended(startHours + 73),
           evidenceFinal: input.final ?? true,
         },
       });
@@ -1431,7 +1466,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
           attackerTag: attacker.slice(1),
           districtFinalAttackCount: input.reported ?? attackers.length,
           districtFinalDestructionPercent: input.destroyed ?? 100,
-          observedAt: at(RAID_END + 1),
+          observedAt: ended(RAID_END + 1),
           evidenceFinal: input.final ?? true,
         })),
       });

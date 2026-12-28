@@ -1,3 +1,6 @@
+import { duskCode, duskEvidenceNarrative, duskRuleText, duskSourceLabel } from "../helper/duskAuditNarrative";
+import { prisma } from "../prisma";
+import { formatClanBadgeEmoji } from "../helper/clanBadgeEmoji";
 import {
   ActionRowBuilder,
   ApplicationCommandOptionType,
@@ -77,20 +80,11 @@ function sanitize(value: unknown, maxLength = 240): string {
   return truncate(normalized || "—", maxLength);
 }
 
-function safeJson(value: unknown, maxLength = 700): string {
-  if (value === null || value === undefined) return "—";
-  try {
-    return sanitize(JSON.stringify(value), maxLength);
-  } catch {
-    return "UNKNOWN (unserializable provenance)";
-  }
-}
-
 function formatAmount(amount: number): string {
   return amount > 0 ? `+${amount}` : String(amount);
 }
 
-function transactionLabel(transactionType: DuskLedgerTransactionType): string {
+export function transactionLabel(transactionType: DuskLedgerTransactionType): string {
   switch (transactionType) {
     case DuskLedgerTransactionType.EARNING:
       return "EARNING";
@@ -114,7 +108,7 @@ function formatEntryValue(entry: DuskAuditLedgerEntry, currencyEmoji: string | n
   const lines = [
     `Type: ${transactionLabel(entry.transactionType)} · Amount: ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}`,
     `When: ${formatTimestamp(entry.createdAt)} · Reason: ${sanitize(entry.reason, 180)}`,
-    `Actor identity: ${sanitize(entry.actorIdentityId, 80)} · Source: ${sanitize(entry.sourceEventType, 64)}:${sanitize(entry.sourceEventId, 120)}`,
+    `Actor identity: ${sanitize(entry.actorIdentityId, 80)} · Source: ${duskSourceLabel(entry.sourceEventType)} ${duskCode(entry.sourceEventId, 120)}`,
     `Policy: ${sanitize(entry.policyVersion, 64)} · Original: ${sanitize(entry.reversalOfId, 80)}`,
     `Reversal(s): ${sanitize(entry.reversals.map((reversal) => reversal.id).join(", "), 160)}`,
   ];
@@ -286,7 +280,7 @@ function buildReversalEmbed(
   return embed;
 }
 
-function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit): EmbedBuilder {
+export function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit, clanBadge: string | null = null): EmbedBuilder {
   const sourceEvent = detail.sourceEvent;
   const claimStatus = detail.claimRecordedForEntry ? "RECORDED" : "MISSING / UNVERIFIED";
   const operational = detail.operationalEvidence;
@@ -295,7 +289,7 @@ function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit): Em
         .slice(0, 8)
         .map(
           (claim) =>
-            `${sanitize(claim.id, 80)} · wallet: ${claim.walletId === detail.entry.walletId ? "target member" : "other wallet (not displayed)"} · entry: ${sanitize(claim.ledgerEntryId, 80)} · beneficiary identity: ${sanitize(claim.beneficiaryIdentityId, 100)} · ${formatTimestamp(claim.createdAt)}`,
+            `${duskCode(claim.id, 80)} · wallet: ${claim.walletId === detail.entry.walletId ? "target member" : "other wallet (not displayed)"} · entry: ${duskCode(claim.ledgerEntryId, 80)} · beneficiary identity: ${sanitize(claim.beneficiaryIdentityId, 100)} · ${formatTimestamp(claim.createdAt)}`,
         )
         .join("\n")
     : "No source-event claims are available.";
@@ -312,37 +306,46 @@ function buildSourceEmbed(member: AuditMember, detail: DuskSourceEventAudit): Em
   ]
     .filter(Boolean)
     .join("\n");
+  const { entry } = detail;
+  const summary = [
+    entry.amount === undefined ? null : `Amount: ${formatAmount(entry.amount)} Duskits`,
+    entry.createdAt ? `When: ${formatTimestamp(entry.createdAt)}` : null,
+    entry.reason ? `Reason: ${sanitize(entry.reason, 300)}` : null,
+    entry.actorDiscordUserId ? `By: <@${entry.actorDiscordUserId}>` : null,
+  ].filter(Boolean).join("\n");
   const embed = new EmbedBuilder()
     .setTitle("Duskits source-event audit")
     .setDescription(`Target member: ${buildMemberLabel(member)}`);
   addBudgetedFields(embed, [
       {
-        name: "Ledger source reference",
-        value: `${sanitize(detail.entry.sourceEventType, 64)}:${sanitize(detail.entry.sourceEventId, 120)}\nThis reference alone is not proof.`,
+        name: "What happened",
+        value: `${duskSourceLabel(entry.sourceEventType)}${summary ? `\n${summary}` : ""}`,
       },
       {
-        name: "Canonical source event",
-        value: sourceEvent
-          ? `ID: ${sanitize(sourceEvent.id, 100)}\nType: ${sanitize(sourceEvent.sourceEventType, 64)}\nEvent ID: ${sanitize(sourceEvent.sourceEventId, 120)}\nCreated: ${formatTimestamp(sourceEvent.createdAt)}`
-          : "UNKNOWN — no canonical source-event row is available.",
+        name: "Operational evidence",
+        value: `${operational.status}\n${duskEvidenceNarrative(detail, clanBadge)}`,
+      },
+      {
+        name: "Earning rule",
+        value: duskRuleText(detail),
+      },
+      {
+        name: "Eligibility at the time",
+        value: "Not recorded for this entry. The member's current status is not shown here.",
       },
       {
         name: "Source-event claims",
         value: claimsValue,
       },
       {
-        name: "Operational evidence",
-        value: `${operational.status}\nOwner: ${sanitize(operational.owner, 100)}\n${sanitize(operational.summary, 500)}\nRecord: ${safeJson(operational.record)}`,
-      },
-      {
-        name: "Policy provenance",
-        value: detail.policy
-          ? `Version: ${sanitize(detail.policy.version, 80)}\nKey: ${sanitize(detail.policy.policyKey, 80)}\nDefinition: ${safeJson(detail.policy.definition)}`
-          : "UNKNOWN — no stored policy version row is available.",
-      },
-      {
-        name: "Responsible guild",
-        value: sanitize(detail.sourceEvent?.responsibleGuildId ?? detail.entry.guildId, 80),
+        name: "Ledger source reference",
+        value: [
+          `Entry ${duskCode(entry.id, 64)}`,
+          `Event ${duskCode(entry.sourceEventId, 120)}`,
+          sourceEvent ? `Source event ${duskCode(sourceEvent.id, 64)}, saved ${formatTimestamp(sourceEvent.createdAt)}` : "No saved source-event row.",
+          `Server ${duskCode(sourceEvent?.responsibleGuildId ?? entry.guildId, 30)}`,
+          "A reference alone is not proof.",
+        ].join("\n"),
       },
   ]);
   return embed;
@@ -495,7 +498,7 @@ function makeMember(target: { id: string; displayName?: string; user?: { usernam
   };
 }
 
-type DuskAdminMutationDraft =
+export type DuskAdminMutationDraft =
   | {
       kind: "adjust";
       targetId: string;
@@ -569,27 +572,6 @@ function mutationOptionDefinitions() {
       type: ApplicationCommandOptionType.String,
       required: true,
       maxLength: 500,
-    },
-    {
-      name: "source-type",
-      description: "Durable source or case type",
-      type: ApplicationCommandOptionType.String,
-      required: true,
-      maxLength: 64,
-    },
-    {
-      name: "source-id",
-      description: "Durable source or case identifier",
-      type: ApplicationCommandOptionType.String,
-      required: true,
-      maxLength: 128,
-    },
-    {
-      name: "idempotency-key",
-      description: "Stable key for safe retries of this exact correction",
-      type: ApplicationCommandOptionType.String,
-      required: true,
-      maxLength: 128,
     },
   ];
 }
@@ -725,7 +707,7 @@ function buildMutationControls(prefix: string): ActionRowBuilder<ButtonBuilder> 
   );
 }
 
-function buildMutationReference(draft: DuskAdminMutationDraft): DuskLedgerMutationReference {
+export function buildMutationReference(draft: DuskAdminMutationDraft): DuskLedgerMutationReference {
   if (draft.kind === "adjust") {
     return {
       operation: "correction",
@@ -793,7 +775,7 @@ function addResultReference(
   return ledgerEntryId ? { ...reference, ledgerEntryId } : reference;
 }
 
-function formatMutationError(
+export function formatMutationError(
   error: unknown,
   fallbackReference: DuskLedgerMutationReference = { operation: "correction" },
 ): string {
@@ -877,7 +859,7 @@ async function deliverMutationOutcome(
     allowedMentions: { parse: [] },
   };
   try {
-    await component.update(payload);
+    await component.editReply(payload);
     return;
   } catch (error) {
     dozzleLog.error(
@@ -942,13 +924,15 @@ async function runDuskAdminMutation(
     return;
   }
 
+  // Acknowledge first: the member lookup can outlast Discord's three-second window.
+  await interaction.deferReply({ ephemeral: true });
+
   let targetUser: { id: string };
   try {
     targetUser = interaction.options.getUser("user", true);
   } catch {
-    await interaction.reply({
+    await interaction.editReply({
       content: "A current guild member target is required.",
-      ephemeral: true,
       allowedMentions: { parse: [] },
     });
     return;
@@ -961,9 +945,8 @@ async function runDuskAdminMutation(
     targetMember = null;
   }
   if (!targetMember || targetMember.id !== targetUser.id) {
-    await interaction.reply({
+    await interaction.editReply({
       content: "I could not verify that target as a current member of this guild.",
-      ephemeral: true,
       allowedMentions: { parse: [] },
     });
     return;
@@ -979,9 +962,10 @@ async function runDuskAdminMutation(
         target,
         amount: interaction.options.getInteger("amount", true),
         reason: interaction.options.getString("reason", true),
-        sourceEventType: interaction.options.getString("source-type", true),
-        sourceEventId: interaction.options.getString("source-id", true),
-        idempotencyKey: interaction.options.getString("idempotency-key", true),
+        // Provenance and retry safety come from this command invocation, not from typed identifiers.
+        sourceEventType: "admin-adjust",
+        sourceEventId: interaction.id,
+        idempotencyKey: `admin-adjust:${interaction.id}`,
       };
     } else if (subcommand === "reverse") {
       draft = {
@@ -999,10 +983,9 @@ async function runDuskAdminMutation(
       const action = interaction.options.getString("action", true);
       const request = await duskLedgerService.getReversalRequest(interaction.guildId!, target.id, reversalRequestId);
       if (!request) {
-        await interaction.reply({
+        await interaction.editReply({
           content: "That reversal request was not found for the verified target member.",
-          ephemeral: true,
-          allowedMentions: { parse: [] },
+            allowedMentions: { parse: [] },
         });
         return;
       }
@@ -1020,19 +1003,17 @@ async function runDuskAdminMutation(
       };
     }
   } catch (error) {
-    await interaction.reply({
+    await interaction.editReply({
       content: formatMutationPreparationError(error),
-      ephemeral: true,
       allowedMentions: { parse: [] },
     });
     return;
   }
 
   const prefix = `dusk-admin:mutation:${interaction.id}`;
-  await interaction.reply({
+  await interaction.editReply({
     content: buildMutationPreview(draft, getDuskitsEmoji(interaction.guild)),
     components: [buildMutationControls(prefix)],
-    ephemeral: true,
     allowedMentions: { parse: [] },
   });
 
@@ -1066,6 +1047,7 @@ async function runDuskAdminMutation(
         return;
       }
       if (component.customId !== `${prefix}:confirm`) return;
+      await component.deferUpdate();
 
       let currentTarget;
       try {
@@ -1074,7 +1056,7 @@ async function runDuskAdminMutation(
         currentTarget = null;
       }
       if (!currentTarget || currentTarget.id !== draft.targetId) {
-        await component.update({
+        await component.editReply({
           content: "The target is no longer a verified current guild member; no ledger operation was attempted.",
           components: [],
           allowedMentions: { parse: [] },
@@ -1087,7 +1069,7 @@ async function runDuskAdminMutation(
         !isAuthorizedDuskAdminInteraction(component, interaction.user.id, component.user.id, interaction.guildId!) ||
         !isDuskMutationRuntimeAllowed()
       ) {
-        await component.update({
+        await component.editReply({
           content: "Wallet mutation authorization is no longer active; no ledger operation was attempted.",
           components: [],
           allowedMentions: { parse: [] },
@@ -1153,13 +1135,13 @@ async function runDuskAdminMutation(
         collector.stop("completed");
         return;
       }
-      if (!component.replied && !component.deferred) {
-        await component.reply({
-          content: "Duskits mutation verification failed; no ledger operation was attempted.",
-          ephemeral: true,
-          allowedMentions: { parse: [] },
-        }).catch(() => undefined);
-      }
+      const failure = {
+        content: "Duskits mutation verification failed; no ledger operation was attempted.",
+        ephemeral: true,
+        allowedMentions: { parse: [] },
+      };
+      if (component.replied || component.deferred) await component.followUp(failure).catch(() => undefined);
+      else await component.reply(failure).catch(() => undefined);
     }
   });
 
@@ -1324,7 +1306,7 @@ export const DuskAdmin: Command = {
           components: [buildWalletRow(prefix)],
           allowedMentions: { parse: [] as never[] },
         };
-        if (component) await component.update(payload);
+        if (component) await component.editReply(payload);
         else await interaction.editReply(payload);
       };
 
@@ -1339,7 +1321,7 @@ export const DuskAdmin: Command = {
           components: buildHistoryControls(prefix, historyPages.length, page, getDuskitsEmoji(interaction.guild)),
           allowedMentions: { parse: [] as never[] },
         };
-        if (component) await component.update(payload);
+        if (component) await component.editReply(payload);
         else await interaction.editReply(payload);
       };
 
@@ -1353,7 +1335,7 @@ export const DuskAdmin: Command = {
           components: [buildReversalControls(prefix, reversalPageNumber, pageCount)],
           allowedMentions: { parse: [] as never[] },
         };
-        if (component) await component.update(payload);
+        if (component) await component.editReply(payload);
         else await interaction.editReply(payload);
       };
 
@@ -1362,7 +1344,7 @@ export const DuskAdmin: Command = {
         if (!entryId) return;
         const detail = await duskLedgerService.getSourceEventAudit(guildId, target.id, entryId);
         if (!detail) {
-          await component.reply({
+          await component.followUp({
             content: "That transaction's source detail is unavailable.",
             ephemeral: true,
             allowedMentions: { parse: [] },
@@ -1370,8 +1352,12 @@ export const DuskAdmin: Command = {
           return;
         }
         view = "source";
-        await component.update({
-          embeds: [buildSourceEmbed(target, detail)],
+        const clanTag = detail.operationalEvidence.record?.clanTag;
+        const clan = typeof clanTag === "string"
+          ? await prisma.trackedClan.findFirst({ where: { tag: clanTag }, select: { clanBadge: true } }).catch(() => null)
+          : null;
+        await component.editReply({
+          embeds: [buildSourceEmbed(target, detail, formatClanBadgeEmoji(clan?.clanBadge ?? null) || null)],
           components: [buildSourceControls(prefix)],
           allowedMentions: { parse: [] },
         });
@@ -1399,6 +1385,8 @@ export const DuskAdmin: Command = {
             return;
           }
 
+          // Acknowledge before any ledger read; every view below edits the acknowledged message.
+          await component.deferUpdate();
           if (component.isStringSelectMenu()) {
             await renderSource(component);
             return;
@@ -1430,13 +1418,13 @@ export const DuskAdmin: Command = {
             return;
           }
         } catch {
-          if (!component.replied && !component.deferred) {
-            await component.reply({
-              content: "Duskits audit data is temporarily unavailable. Please try again later.",
-              ephemeral: true,
-              allowedMentions: { parse: [] },
-            });
-          }
+          const failure = {
+            content: "Duskits audit data is temporarily unavailable. Please try again later.",
+            ephemeral: true,
+            allowedMentions: { parse: [] },
+          };
+          if (component.replied || component.deferred) await component.followUp(failure).catch(() => undefined);
+          else await component.reply(failure).catch(() => undefined);
         }
       };
 

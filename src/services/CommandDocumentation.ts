@@ -107,15 +107,17 @@ type HelpOption = {
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
   account: {
-    summary: "Open a compact, private-by-default profile for one player tag.",
+    summary: "Open a private player profile with progression, to-do, stats and clan history.",
     details: [
-      "Use `/account tag:<playerTag>` to open public game data privately, or choose one of your linked tags from autocomplete.",
-      "Use `visibility:public` only when you want the public game profile posted in channel. It never includes Weight Lab history or Discord-link details.",
-      "The profile uses stored game data and labels activity as observed. War weight appears only for your own currently linked tag, from a stored FWA clan roster observation, a recorded external measurement, or estimate-checked Weight Lab history; catalog estimates are not treated as measurements. If the private Weight Lab gate is off, the profile says the value is unavailable; if no measured value exists, it says not recorded and links to Weight Lab.",
-      "The command is currently gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default.",
-      "It uses the existing primary guild command registration; DM/user installation and additional guild rollout are not enabled.",
+      "Use `/account` to open your first linked account, or `/account tag:<playerTag>` for a specific one. With profiles enabled it also works as a personal app in DMs, private channels and servers without Dusk.",
+      "Pages are chosen from one list: Overview, Progression (buildings, troops, heroes and equipment), To-do (war, CWL, capital raids, clan games), Stats and Clan history. Opened from `/accounts`, a Back button returns to the list as you left it.",
+      "Only your own linked accounts show war weight, building levels, to-do, war stats and history. Ownership is checked on every press. Another player's tag shows public game data only.",
+      "War weight is labelled verified, recorded or estimated with its source. Building levels come only from a village you saved in Weight Lab.",
+      "Records from the Dusk server's tracked clans show only to its members. Missing figures are named as missing, never shown as zero.",
+      "Use `visibility:public` with a `tag` to post public game data in channel.",
+      "The command is gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default.",
     ],
-    examples: ["/account tag:#2QG2C08UP", "/account tag:#2QG2C08UP visibility:public"],
+    examples: ["/account", "/account tag:#2QG2C08UP", "/account tag:#2QG2C08UP visibility:public"],
   },
   "weight-lab-link": {
     summary: "Privately link verified Weight Lab evidence to your Dusk identity after explicit reward consent.",
@@ -125,6 +127,15 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "The bot creates and consumes a short-lived one-time nonce inside the private confirmation. The feature is unavailable unless the active production runtime, Rising Dawn earning program, separate Weight Lab reward gate and private adapter secrets are configured. It is disabled by default.",
     ],
     examples: ["/weight-lab-link receipt-id:<id> evidence-id:<id> player-tag:<tag>"],
+  },
+  developer: {
+    summary: "Privately manage developer API applications and allow a server's data.",
+    details: [
+      "Opens a private panel. Developers register an application, say what it is for, and ask for scopes; a request is reviewed before anything works. Backend services then create a service key, shown once. Google Apps Script integrations register the script's OAuth client ID and Google account ID and need no key.",
+      "Only the platform owner reviews requests. A server's data also needs that server's owner or an Administrator to allow it from inside the server, and they can stop it at any time.",
+      "Only the FWA war archive is served to applications today. Access is off until the operator turns it on, and the panel expires after 10 minutes.",
+    ],
+    examples: ["/developer"],
   },
   "release-notes": {
     summary: "Platform-owner-only private release draft and delivery recovery controls.",
@@ -228,15 +239,16 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
   },
   dusk: {
-    summary: "Configure this guild's Dusk economy.",
+    summary: "Configure this guild's Dusk economy and manage its members.",
     details: [
       "Use `/dusk setup` to open the private economy setup panel. Setup requires a freshly verified Administrator in the same guild, and every setup component rechecks the opening administrator. The account policy defaults to ordinary linked accounts; administrators can require verified accounts for account-based eligibility. Verification remains optional profile flair otherwise. Settings are guild scoped.",
       "The old `/dusk` wallet entry is retired. A stale or bare invocation gets a private direction to `/duskit`; it does not open a wallet or enroll anyone.",
       "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account that is token-verified as yours, has two months of continuous alliance membership and no recent change of owner, plus complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
       "Where configured, `Transfer Hub` (also available as `/transfer-hub`) lets enrolled members opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
       "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the shipped personal +1 Market item. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
+      "Use `/dusk admin` for the private member hub: choose a member once, then view eligibility, add or remove a specific eligibility exception with a reason, add or remove Duskits with a reason, and read history and audit records. It requires a freshly verified Administrator in the same guild.",
     ],
-    examples: ["/dusk setup"],
+    examples: ["/dusk setup", "/dusk admin"],
   },
   duskit: {
     summary: "Open the permanent member-facing Duskits economy portal.",
@@ -728,6 +740,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "`/roster delayed-signup-role add|remove|list|clear` manages the guild-wide delayed-signup role IDs that roster signup policy reads later. `add` and `remove` use a Discord role picker, `list` shows the configured mentions and count, and `clear` removes every delayed-signup role without touching roster opening times.",
       "`/roster post roster:<roster>` posts the roster signup message or refreshes the existing post if it already exists. The built-in board layout is exactly `townhall_icons | discord_username | player_name | player_tag` plus `Refresh`, `Signup`, `Opt-out`, and `Settings` controls. `Settings` includes `Customize` for saved column-order and sort-mode overrides, `Add User` and `Remove User` roster member panels, and additional columns from the registry can be enabled from there.",
       "`/roster manage roster:<roster> action:<add|move|remove|change_roster|set_weight|open|close|archive> [user:<discordUser>] ...` is the roster-keyed manager surface for mutation, manual fallback weight entry, and lifecycle changes. For add/move/remove/change_roster/set_weight, selecting a user opens the interactive account picker; `Change Group` (`action:move`) uses `target_group` as the destination group and defaults to `Confirmed` when omitted, while `Change Roster` (`action:change_roster`) transfers signups to another roster. Resolved roster weights use the higher of FWA Stats and manual weight before falling back to lower-confidence sources like `PlayerCurrent.currentWeight` when needed.",
+      "`/roster edit roster:<roster>` with no other option opens a private settings panel (General, Signups, Schedule, Roles, Display tabs). Each setting has its own Edit button; submitting the form applies it at once, and an empty field or role menu clears weight and town hall bounds, member and account limits, start, end, visitor opening and roles. The panel refuses inverted town hall or weight bounds, an end before the start, and a save over a value someone else changed while the form was open. The no-role signup limit is the total number of accounts, across the roster, that may sign up without the required role. Importing clan members (home server) asks for confirmation; Refresh redraws the posted roster and also needs `roster:refresh`. Opening, closing and archiving stay on the posted roster's Settings menu and `/roster manage`.",
       "`/roster edit roster:<roster>` edits roster metadata such as name, category, clan scope, limits, minimum and maximum account weight, town-hall gates, signup role requirement, roster role, sort order, timezone fields, and `end_time`. Weight values use existing units and maximum is inclusive. Clear either weight bound with `/roster clear-weight-bound roster:<roster> bound:<minimum|maximum> [minimum_weight:<n>] [maximum_weight:<n>]`; the opposite bound can be changed at the same time. This uses the edit permission policy. `end_time` remains the self-service signup deadline and automatic closure time; authorized manager maintenance remains available after it. `visitor_signup_open_time` is interpreted in the roster timezone, `clear_visitor_signup_open_time:true` removes it without deleting the configured delayed roles, and verified/family members plus roster managers keep their existing bypass behavior. `name` is the supported label for edit.",
       "`/roster` settings actions currently include export, customize, Change Group, Change Roster, close roster, clear roster, hide buttons, archive mode, unregistered members, and missing members; destructive actions require confirmation where applicable. Export opens a Google Sheet from the ephemeral roster settings flow.",
       "`/roster delete roster:<roster>` removes the posted Discord message first when one exists, then hard-deletes the roster and its persisted signup data. If the message cannot be removed, the roster stays intact so you can retry safely.",
@@ -752,6 +765,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/roster manage roster:roster_123 action:change_roster user:@RosterUser",
       "/roster manage roster:roster_123 action:set_weight user:@RosterUser",
       "/roster manage roster:roster_123 action:open",
+      "/roster edit roster:roster_123",
       "/roster edit roster:roster_123 name:CWL Alpha Signup required-role:@Leaders no-role-signup-limit:0 timezone:America/New_York visitor_signup_open_time:2026-07-01 12:00",
       "/roster edit roster:roster_123 clear_visitor_signup_open_time:true",
       "/roster clear-weight-bound roster:roster_123 bound:minimum",

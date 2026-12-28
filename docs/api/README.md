@@ -114,6 +114,7 @@ Handle these cases:
 | `DUSK_API_BLACKLIST_READ_KEY` | unset | Optional dedicated 43-character URL-safe bearer accepted only for the complete blacklist snapshot route. Keep it out of page JS and userscript source; future consumers must enter/store it through private Tampermonkey runtime APIs. Unset or invalid configuration disables this route. |
 | `DUSK_API_FWA_ARCHIVE_READ_KEY` | unset | Optional independent 43-character URL-safe bearer for the private archive routes only |
 | `DUSK_API_FWA_ARCHIVE_GUILD_IDS` | unset | Comma-separated explicit source guild IDs for that bearer; both settings are required |
+| `DUSK_API_APPLICATIONS_ENABLED` | off | Accept approved [developer applications](developer-access.md) and open `/developer` |
 | `DUSK_API_HOST` | `127.0.0.1` | Bind address. Behind the ingress, production uses `0.0.0.0` *inside the container*; the port is never published to the host |
 | `DUSK_API_PORT` | `8081` | Port; must differ from `HEALTHCHECK_PORT` |
 | `DUSK_MEMBER_API_KEY` | unset | Dedicated bearer key for the member endpoint |

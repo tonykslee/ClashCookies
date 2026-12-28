@@ -59,14 +59,17 @@ describe("slash command registration payload", () => {
     }
   });
 
-  it("registers /dusk setup as a subcommand and keeps /duskit and /transfer-hub separate", () => {
+  it("registers /dusk setup and /dusk admin as subcommands and keeps /duskit and /transfer-hub separate", () => {
     const names = new Set(Commands.map((command) => command.name));
     expect(names.has("duskit")).toBe(true);
     expect(names.has("transfer-hub")).toBe(true);
     expect(names.has("dusk")).toBe(true);
     const dusk = Commands.find((command) => command.name === "dusk")!;
-    expect(dusk.options).toMatchObject([{ name: "setup", type: ApplicationCommandOptionType.Subcommand }]);
-    expect(dusk.options?.[0]?.options).toEqual([]);
+    expect(dusk.options).toMatchObject([
+      { name: "setup", type: ApplicationCommandOptionType.Subcommand },
+      { name: "admin", type: ApplicationCommandOptionType.Subcommand },
+    ]);
+    expect(dusk.options?.map((option) => (option as { options?: unknown }).options)).toEqual([[], []]);
     expect(Commands.find((command) => command.name === "duskit")?.options).toEqual([]);
   });
 });

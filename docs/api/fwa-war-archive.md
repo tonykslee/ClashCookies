@@ -15,4 +15,6 @@ Private, read-only, server-to-server audit API. These routes are **not exposed b
 - Roster statuses: `complete` (players and size present), `unavailable` (no authorized roster rows or usable lookup), `incomplete` (could not prove a full roster), `ambiguous` (lookup identity or complete authorized copies disagree). The last three return null for both players and size. No Discord identifiers, player links, raw archive payloads, or planned sync data are returned.
 
 ## Operator settings
+These routes also accept approved [developer applications](developer-access.md) with the `fwa-archive:read:guild` scope; each reads only the servers whose Administrators allowed it, through the same ownership and proof rules.
+
 Set both `DUSK_API_FWA_ARCHIVE_READ_KEY` (43 URL-safe characters; a separate secret from all other API keys) and `DUSK_API_FWA_ARCHIVE_GUILD_IDS` (1–16 unique explicit guild IDs) only after approval. Neither request filters nor cursors select a guild. Missing or invalid settings fail closed. These routes share a dedicated bearer quota and use the existing connection, concurrency, and deadline bounds. Responses use `Cache-Control: no-store`. The audit client is responsible for its own authorized storage and retention. It must not copy data to a shared destination by default.

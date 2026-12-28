@@ -4,6 +4,7 @@ These repository skills were copied from the pinned sources below. Preserve the 
 
 - P-Stack: [cursor/plugins/pstack at `65f7ce609b20660d4aee5dd5bd748df433459a0c`](https://github.com/cursor/plugins/tree/65f7ce609b20660d4aee5dd5bd748df433459a0c/pstack). MIT, Copyright (c) 2026 Lauren Tan; see [LICENSE.pstack](LICENSE.pstack).
 - Pocock: [mattpocock/skills at `4cf254eb8ad1036500595515332f8b3030c25cce`](https://github.com/mattpocock/skills/tree/4cf254eb8ad1036500595515332f8b3030c25cce). MIT, Copyright (c) 2026 Matt Pocock; see [LICENSE.mattpocock](LICENSE.mattpocock).
+- Anthropic: [claude-plugins-official at `c9308d8f85c0dd11919e9c9620743e5246980241`](https://github.com/anthropics/claude-plugins-official/tree/c9308d8f85c0dd11919e9c9620743e5246980241/plugins/frontend-design/skills/frontend-design). `frontend-design` is copied byte for byte from `plugins/frontend-design/skills/frontend-design/SKILL.md`; its Apache License 2.0 is retained as [frontend-design/LICENSE.txt](frontend-design/LICENSE.txt).
 - Noodle comparison source: [poteto/noodle at `82d2921c52370f23f29086de81ccfb600939c037`](https://github.com/poteto/noodle/tree/82d2921c52370f23f29086de81ccfb600939c037). No Noodle scheduler or skills were copied.
 
 | Local skill | Pinned upstream path |
@@ -13,6 +14,7 @@ These repository skills were copied from the pinned sources below. Preserve the 
 | `grill-with-docs`, `domain-modeling`, `to-spec`, `to-tickets`, `diagnosing-bugs`, `retro`, `codebase-design`, `prototype` | `skills/engineering/<name>/SKILL.md` |
 | `tdd`, `code-review` (already in this PR) | `skills/engineering/<name>/SKILL.md` |
 | `implement-spec` | `skills/engineering/implement-spec/SKILL.md` |
+| `frontend-design` | `plugins/frontend-design/skills/frontend-design/SKILL.md` |
 
 The supporting upstream files referenced by `create-verification-skill`, `domain-modeling`, `codebase-design`, `prototype`, `tdd`, and `code-review` are kept beside their skill bodies.
 

@@ -10,6 +10,80 @@ export const DUSK_MARKET_PERSONAL_PLUS_ONE = "DUSKITS_PLUS_ONE";
 export const DUSK_MARKET_PERSONAL_PLUS_ONE_DEFAULT_PRICE = 100;
 export const DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE = 1_000_000;
 
+/**
+ * Configurable Market eligibility requirements. FWA and other server clans are configured separately.
+ * Account ownership, enrollment and ledger safeguards are not rules and cannot be switched off.
+ */
+export const DUSK_ELIGIBILITY_RULE_IDS = [
+  "fwa-tenure",
+  "fwa-compliance",
+  "fwa-attacks",
+  "fwa-base-ack",
+  "other-tenure",
+  "other-attacks",
+] as const;
+export type DuskEligibilityRuleId = (typeof DUSK_ELIGIBILITY_RULE_IDS)[number];
+/** `days: null` keeps the approved default: two calendar months of tenure, 30 days for everything else. */
+export type DuskEligibilityRuleSetting = { enabled: boolean; days: number | null };
+export type DuskEligibilityRules = Partial<Record<DuskEligibilityRuleId, DuskEligibilityRuleSetting>>;
+export const DUSK_ELIGIBILITY_MAX_DAYS = 180;
+
+export function isDuskEligibilityRuleId(value: string): value is DuskEligibilityRuleId {
+  return (DUSK_ELIGIBILITY_RULE_IDS as readonly string[]).includes(value);
+}
+
+/** A rule with no stored setting is on with its default lookback. */
+export function duskEligibilityRuleSetting(config: DuskGuildEconomyConfig | null, ruleId: DuskEligibilityRuleId): DuskEligibilityRuleSetting {
+  return config?.market.eligibility?.[ruleId] ?? { enabled: true, days: null };
+}
+
+function validEligibilityRules(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  return Object.entries(value).every(([ruleId, rule]) =>
+    isDuskEligibilityRuleId(ruleId) && isRecord(rule) && typeof rule.enabled === "boolean" &&
+    (rule.days === null || (Number.isSafeInteger(rule.days) && (rule.days as number) >= 1 && (rule.days as number) <= DUSK_ELIGIBILITY_MAX_DAYS)));
+}
+
+/** Earning rules a guild can re-price or switch off; defaults are the owner-approved rates. */
+export const DUSK_EARNING_RULE_IDS = ["fwaWar", "proactiveSwap", "weeklyQuest", "repAction"] as const;
+export type DuskEarningRuleId = (typeof DUSK_EARNING_RULE_IDS)[number];
+export type DuskEarningRuleSetting = { enabled: boolean; amount: number };
+export type DuskEarningRules = Partial<Record<DuskEarningRuleId, DuskEarningRuleSetting>>;
+/** No rate may exceed the weekly cap of its bucket. */
+export const DUSK_EARNING_RULE_DEFAULTS: Record<DuskEarningRuleId, { amount: number; max: number }> = {
+  fwaWar: { amount: 4, max: 30 },
+  proactiveSwap: { amount: 8, max: 30 },
+  weeklyQuest: { amount: 8, max: 30 },
+  repAction: { amount: 2, max: 20 },
+};
+
+export function isDuskEarningRuleId(value: string): value is DuskEarningRuleId {
+  return (DUSK_EARNING_RULE_IDS as readonly string[]).includes(value);
+}
+
+export function duskEarningRuleSetting(config: Pick<DuskGuildEconomyConfig, "earning"> | null, ruleId: DuskEarningRuleId): DuskEarningRuleSetting {
+  return config?.earning.rules?.[ruleId] ?? { enabled: true, amount: DUSK_EARNING_RULE_DEFAULTS[ruleId].amount };
+}
+
+/**
+ * The rule as it stood when an activity happened, read from the settings audit. A later rate or switch
+ * never reprices or revives earlier activity.
+ */
+export function duskEarningRuleAt(config: DuskGuildEconomyConfig | null, ruleId: DuskEarningRuleId, at: Date): DuskEarningRuleSetting {
+  if (!config) return duskEarningRuleSetting(null, ruleId);
+  const before = config.audit.filter((entry) => Date.parse(entry.at) <= at.getTime()).at(-1)?.newValue;
+  return duskEarningRuleSetting(before ?? config.audit[0]?.oldValue ?? config, ruleId);
+}
+
+function validEarningRules(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isRecord(value)) return false;
+  return Object.entries(value).every(([ruleId, rule]) =>
+    isDuskEarningRuleId(ruleId) && isRecord(rule) && typeof rule.enabled === "boolean" &&
+    Number.isSafeInteger(rule.amount) && (rule.amount as number) >= 1 && (rule.amount as number) <= DUSK_EARNING_RULE_DEFAULTS[ruleId].max);
+}
+
 const KEY_PREFIX = "dusk_guild_economy:";
 const AUTHORITY_KEY = "dusk_guild_economy_authority";
 
@@ -20,12 +94,13 @@ export type DuskGuildEconomyConfig = {
   updatedAt: string | null;
   updatedBy: string | null;
   reason: string | null;
-  earning: { enabled: boolean; effectiveStartsAt: string | null };
+  earning: { enabled: boolean; effectiveStartsAt: string | null; rules?: DuskEarningRules };
   proactiveSwap: { enabled: boolean; effectiveStartsAt: string | null };
   transfer: { mode: "off" | "preview" | "on"; paidEnabled: boolean; clanTags: string[]; effectiveStartsAt: string | null; paidEffectiveStartsAt: string | null };
   market: {
     mode: "closed" | "open" | "held";
     personalPlusOne: { enabled: boolean; priceDuskits: number; roleId: string | null };
+    eligibility?: DuskEligibilityRules;
   };
   accountEligibility: { requireVerifiedAccounts: boolean };
   audit: Array<{
@@ -53,7 +128,7 @@ export type DuskGuildEconomyPatch = {
   earning?: Partial<DuskGuildEconomyConfig["earning"]>;
   proactiveSwap?: Partial<DuskGuildEconomyConfig["proactiveSwap"]>;
   transfer?: Partial<DuskGuildEconomyConfig["transfer"]>;
-  market?: { mode?: DuskGuildEconomyConfig["market"]["mode"]; personalPlusOne?: Partial<DuskGuildEconomyConfig["market"]["personalPlusOne"]> };
+  market?: { mode?: DuskGuildEconomyConfig["market"]["mode"]; personalPlusOne?: Partial<DuskGuildEconomyConfig["market"]["personalPlusOne"]>; eligibility?: DuskEligibilityRules };
   accountEligibility?: Partial<DuskGuildEconomyConfig["accountEligibility"]>;
 };
 
@@ -123,9 +198,11 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   const product = isRecord(market) ? market.personalPlusOne : null;
   const audit = decoded.audit;
   if (!isRecord(earning) || typeof earning.enabled !== "boolean" || !validTimestamp(earning.effectiveStartsAt)) return null;
+  if (!validEarningRules(earning.rules)) return null;
   if (!isRecord(proactive) || typeof proactive.enabled !== "boolean" || !validTimestamp(proactive.effectiveStartsAt)) return null;
   if (!isRecord(transfer) || !["off", "preview", "on"].includes(String(transfer.mode)) || typeof transfer.paidEnabled !== "boolean" || !Array.isArray(transfer.clanTags) || transfer.clanTags.some((tag) => typeof tag !== "string" || !/^#[0-9A-Z]{3,15}$/i.test(tag)) || !validTimestamp(transfer.effectiveStartsAt) || !validTimestamp(transfer.paidEffectiveStartsAt)) return null;
   if (!isRecord(market) || !["closed", "open", "held"].includes(String(market.mode)) || !isRecord(product) || typeof product.enabled !== "boolean" || !Number.isSafeInteger(product.priceDuskits) || (product.priceDuskits as number) < 1 || (product.priceDuskits as number) > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE || !(product.roleId === null || (typeof product.roleId === "string" && /^\d{15,22}$/.test(product.roleId)))) return null;
+  if (!validEligibilityRules(market.eligibility)) return null;
   if (accountEligibility !== undefined && (!isRecord(accountEligibility) || typeof accountEligibility.requireVerifiedAccounts !== "boolean")) return null;
   if (!Array.isArray(audit)) return null;
   if (!(decoded.updatedAt === null || (typeof decoded.updatedAt === "string" && Number.isFinite(Date.parse(decoded.updatedAt)))) || !(decoded.updatedBy === null || typeof decoded.updatedBy === "string") || !(decoded.reason === null || typeof decoded.reason === "string")) return null;
@@ -153,19 +230,27 @@ function withoutAudit(config: DuskGuildEconomyConfig): Omit<DuskGuildEconomyConf
 function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch, at: Date): DuskGuildEconomyConfig {
   const next: DuskGuildEconomyConfig = {
     ...config,
-    earning: { ...config.earning, ...patch.earning },
+    earning: {
+      ...config.earning,
+      ...patch.earning,
+      ...(config.earning.rules || patch.earning?.rules ? { rules: { ...config.earning.rules, ...patch.earning?.rules } } : {}),
+    },
     proactiveSwap: { ...config.proactiveSwap, ...patch.proactiveSwap },
     transfer: { ...config.transfer, ...patch.transfer, clanTags: patch.transfer?.clanTags ? [...new Set(patch.transfer.clanTags)] : config.transfer.clanTags },
     market: {
       ...config.market,
       ...patch.market,
       personalPlusOne: { ...config.market.personalPlusOne, ...patch.market?.personalPlusOne },
+      ...(config.market.eligibility || patch.market?.eligibility
+        ? { eligibility: { ...config.market.eligibility, ...patch.market?.eligibility } }
+        : {}),
     },
     accountEligibility: { ...(config.accountEligibility ?? { requireVerifiedAccounts: false }), ...patch.accountEligibility },
   };
   if (!config.transfer.paidEnabled && next.transfer.paidEnabled && !next.transfer.paidEffectiveStartsAt) {
     next.transfer.paidEffectiveStartsAt = at.toISOString();
   }
+  if (!validEarningRules(next.earning.rules)) throw new Error("earning rule amounts are outside their allowed range");
   if (next.earning.enabled && (!next.earning.effectiveStartsAt || !Number.isFinite(Date.parse(next.earning.effectiveStartsAt)))) throw new Error("earning activation needs an effective start time");
   if (next.proactiveSwap.enabled && (!next.proactiveSwap.effectiveStartsAt || !Number.isFinite(Date.parse(next.proactiveSwap.effectiveStartsAt)))) throw new Error("proactive swap activation needs an effective start time");
   if (next.transfer.mode !== "off" && (!next.transfer.effectiveStartsAt || !Number.isFinite(Date.parse(next.transfer.effectiveStartsAt)))) throw new Error("transfer activation needs an effective start time");
@@ -174,6 +259,7 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
   if (next.market.mode === "open" && next.market.personalPlusOne.enabled && !next.market.personalPlusOne.roleId) throw new Error("the personal +1 item needs a guild role before purchases can open");
   if (!Number.isSafeInteger(next.market.personalPlusOne.priceDuskits) || next.market.personalPlusOne.priceDuskits < 1 || next.market.personalPlusOne.priceDuskits > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE) throw new Error(`price must be a whole number from 1 to ${DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE}`);
   if (next.market.personalPlusOne.roleId !== null && !/^\d{15,22}$/.test(next.market.personalPlusOne.roleId)) throw new Error("the award role ID is invalid");
+  if (!validEligibilityRules(next.market.eligibility)) throw new Error(`an eligibility lookback must be a whole number of days from 1 to ${DUSK_ELIGIBILITY_MAX_DAYS}`);
   if (next.transfer.clanTags.some((tag) => !/^#[0-9A-Z]{3,15}$/i.test(tag))) throw new Error("a transfer clan tag is invalid");
 
   if (!config.earning.enabled && next.earning.enabled) {

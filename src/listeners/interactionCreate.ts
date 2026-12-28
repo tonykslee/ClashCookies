@@ -1,3 +1,6 @@
+import { isDeadDuskSetupControl } from "../commands/Dusk";
+import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
+import { handleDeveloperReviewButton, isDeadDeveloperControl, isDeveloperReviewButton } from "../commands/Developer";
 import {
   handleBaseContestComponent,
   isBaseContestCustomId,
@@ -14,6 +17,7 @@ import {
   Interaction,
   ModalSubmitInteraction,
   StringSelectMenuInteraction,
+  ButtonInteraction,
 } from "discord.js";
 import { Command } from "../Command";
 import { Commands } from "../Commands";
@@ -26,6 +30,7 @@ import {
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
+import { accountProfileEnabled, handleAccountProfileInteraction, isAccountProfileCustomId } from "../commands/Account";
 import { redactLogText } from "../helper/logRedaction";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -200,6 +205,7 @@ import {
   handleRosterPostCustomizeMenuInteraction,
   handleRosterPostClearButtonInteraction,
   handleRosterManageWeightOpenButtonInteraction,
+  handleRosterEditHubInteraction,
   handleRosterManageWeightModalSubmit,
   isRosterPostClearButtonCustomId,
   isRosterPostCustomizeColumnsMenuCustomId,
@@ -256,6 +262,7 @@ import {
   isRaidsReviewButtonCustomId,
 } from "../commands/RaidsReview";
 import { handleCwlSeasonInteraction, isCwlSeasonCustomId } from "../commands/RosterSeason";
+import { isRosterEditHubCustomId, isRosterEditHubPayload } from "../commands/RosterEditHubView";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
   handleTicketClaimButton,
@@ -295,6 +302,7 @@ import {
 const commandPermissionService = new CommandPermissionService();
 const GLOBAL_POST_BUTTON_PREFIX = "post-channel";
 const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
+  "account",
   "help",
   "dusk",
   "duskit",
@@ -605,7 +613,8 @@ function maybeAttachPostButton(
   userId: string,
   isPublic: boolean
 ): unknown {
-  if (isPublic) return payload;
+  // The roster settings panel is private by design and must not offer to repost itself.
+  if (isPublic || isRosterEditHubPayload(payload)) return payload;
 
   const normalized =
     typeof payload === "string"
@@ -684,7 +693,9 @@ export default (client: Client, cocService: CoCService): void => {
   client.on("interactionCreate", runtimeLifecycle.intake("interactionCreate", async (interaction: Interaction) => {
     const customId = "customId" in interaction ? interaction.customId : undefined;
     const componentCommand = typeof customId === "string" ? additionalSafeComponentCommand(customId) : undefined;
-    if (componentCommand && !isAdditionalGuildCommandAllowed({
+    // The reviewer's panel lives in a private message. It checks its own user, and the service checks the owner.
+    const privateDeveloperPanel = componentCommand === "developer" && !interaction.guildId;
+    if (componentCommand && !privateDeveloperPanel && !isAdditionalGuildCommandAllowed({
       guildId: interaction.guildId,
       commandName: componentCommand,
       primaryId: process.env.GUILD_ID ?? "",
@@ -695,6 +706,28 @@ export default (client: Client, cocService: CoCService): void => {
       if ("reply" in interaction) {
         await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
       }
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDuskSetupControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This setup panel expired. Run `/dusk setup` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDuskHubControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This admin panel expired. Run `/dusk admin` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDeveloperControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This panel expired. Run `/developer` again." }).catch(() => undefined);
+      return;
+    }
+
+    // Sent to the platform owner in a private message, so it is not tied to a server's command list.
+    if (typeof customId === "string" && isDeveloperReviewButton(customId) && interaction.isButton()) {
+      await handleDeveloperReviewButton(client, interaction).catch((error) =>
+        console.error(`Developer review failed: ${formatError(error)}`));
       return;
     }
 
@@ -747,6 +780,11 @@ export default (client: Client, cocService: CoCService): void => {
       `select:${interaction.customId.split(":")[0] ?? "unknown"}`,
       () => handleRosterPostSettingsUserSelectInteraction(interaction),
     );
+    return;
+  }
+
+  if (interaction.isStringSelectMenu() && isAccountProfileCustomId(interaction.customId)) {
+    await runWithInteractiveQueueContext("select:acct", () => handleAccountProfile(interaction, cocService));
     return;
   }
 
@@ -1141,6 +1179,11 @@ const handleButtonInteraction = async (
     return;
   }
 
+  if (isRosterEditHubCustomId(interaction.customId)) {
+    await handleRosterEditHubInteraction(interaction, cocService);
+    return;
+  }
+
   if (isReleaseNoteButton(interaction.customId)) {
     await handleReleaseNoteButton(interaction);
     return;
@@ -1238,6 +1281,11 @@ const handleButtonInteraction = async (
         });
       }
     }
+    return;
+  }
+
+  if (isAccountProfileCustomId(interaction.customId)) {
+    await handleAccountProfile(interaction, cocService);
     return;
   }
 
@@ -2210,6 +2258,11 @@ const handleModalSubmit = async (
     return;
   }
 
+  if (isRosterEditHubCustomId(interaction.customId)) {
+    await handleRosterEditHubInteraction(interaction, _cocService);
+    return;
+  }
+
   if (isReleaseNoteModal(interaction.customId)) {
     await handleReleaseNoteModal(interaction);
     return;
@@ -2300,6 +2353,38 @@ const handleModalSubmit = async (
   }
 };
 
+/** `/account` is also a personal app: it works in DMs and in servers where Dusk is not installed. */
+function isUserAppCommand(commandName: string): boolean {
+  return commandName === "account" && accountProfileEnabled();
+}
+
+/**
+ * Purpose: a banned server stays banned for the global command. Only the server install is governed; a member's own
+ * personal install works anywhere.
+ */
+function isUserAppBlocked(interaction: { guildId: string | null; authorizingIntegrationOwners?: unknown }): boolean {
+  const { guildId } = interaction;
+  const owners = interaction.authorizingIntegrationOwners as Record<string, string | undefined> | undefined;
+  if (!guildId || guildId === (process.env.GUILD_ID ?? "")) return false;
+  if (owners && owners["0"] !== guildId) return false;
+  return !platformGuildAccess.allows(guildId);
+}
+
+/** Purpose: route one profile button or list and answer if it fails. */
+async function handleAccountProfile(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+  cocService: CoCService,
+): Promise<void> {
+  try {
+    await handleAccountProfileInteraction(interaction.client, interaction, cocService);
+  } catch (err) {
+    console.error(`Account profile control failed: ${formatError(err)}`);
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({ ephemeral: true, content: "Could not update this profile. Run `/account` again." }).catch(() => undefined);
+    }
+  }
+}
+
 /** Purpose: outside `GUILD_ID`, `/clan` is the server's own clan list, never the FWA command. */
 export function resolveSlashCommand(commandName: string, guildId: string | null): Command | undefined {
   const variant = GUILD_SERVER_COMMANDS.get(commandName);
@@ -2310,7 +2395,7 @@ export function resolveSlashCommand(commandName: string, guildId: string | null)
 const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
-  if (!isAdditionalGuildCommandAllowed({
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !isAdditionalGuildCommandAllowed({
     guildId: interaction.guildId,
     commandName: interaction.commandName,
     primaryId: process.env.GUILD_ID ?? "",
@@ -2350,7 +2435,7 @@ const handleSlashCommand = async (
 ): Promise<void> => {
   const slashCommand = resolveSlashCommand(interaction.commandName, interaction.guildId);
 
-  if (!isAdditionalGuildCommandAllowed({
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !isAdditionalGuildCommandAllowed({
     guildId: interaction.guildId,
     commandName: interaction.commandName,
     primaryId: process.env.GUILD_ID ?? "",
@@ -2491,7 +2576,10 @@ const handleSlashCommand = async (
       async () => {
         const permissionStartedAtMs = Date.now();
         const targets = getCommandTargetsFromInteraction(interaction);
-        const allowed = await commandPermissionService.canUseAnyTarget(
+        // A personal-app use in a server without Dusk is not governed by that server's role settings.
+        const personalUse = isUserAppCommand(interaction.commandName) &&
+          (!interaction.guildId || interaction.authorizingIntegrationOwners?.["0"] !== interaction.guildId);
+        const allowed = personalUse || await commandPermissionService.canUseAnyTarget(
           targets,
           interaction
         );

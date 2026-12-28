@@ -761,6 +761,65 @@ describe("/raids command", () => {
     );
   });
 
+  it("renders completed offense while the current opponent remains at zero", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValueOnce([makeTrackedClanRows()[0]]);
+    const activeSeason = {
+      ...makeActiveSeason(),
+      members: Array.from({ length: 4 }, () => ({ attacks: 5 })),
+      defensiveReward: 324,
+      attackLog: [
+        {
+          defender: { name: "Synthetic Completed Opponent", tag: "#2SYNTHETIC2" },
+          attackCount: 18,
+          districtCount: 9,
+          districtsDestroyed: 9,
+          districts: Array.from({ length: 9 }, (_, index) => ({
+            id: index + 1,
+            name: `Synthetic District ${index + 1}`,
+            districtHallLevel: 4,
+            attackCount: 2,
+            destructionPercentage: 100,
+            stars: 0,
+          })),
+        },
+        {
+          defender: { name: "Synthetic Current Opponent", tag: "#2SYNTHETIC3" },
+          attackCount: 2,
+          districtCount: 9,
+          districtsDestroyed: 0,
+          districts: Array.from({ length: 9 }, (_, index) => ({
+            id: index + 1,
+            name: `Synthetic Current District ${index + 1}`,
+            districtHallLevel: 4,
+            attackCount: 0,
+            destructionPercentage: 0,
+            stars: 0,
+          })),
+        },
+      ],
+    };
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [activeSeason]),
+      getClan: vi.fn(async () => ({ type: "open" })),
+    };
+    const overviewInteraction = makeChatInteraction();
+
+    await Raids.run({} as any, overviewInteraction as any, cocService as any);
+
+    const overviewPayload = overviewInteraction.editReply.mock.calls.at(-1)?.[0] as any;
+    expect(overviewPayload.embeds[0].toJSON().description).toContain(
+      "Est. Offense ~1098 | Defense 324 | Total ~1422",
+    );
+
+    const drilldownInteraction = makeChatInteraction({ clan: makeTrackedClanRows()[0]!.clanTag });
+    await Raids.run({} as any, drilldownInteraction as any, cocService as any);
+
+    const drilldownPayload = drilldownInteraction.editReply.mock.calls.at(-1)?.[0] as any;
+    expect(drilldownPayload.embeds[0].toJSON().description).toContain(
+      "Estimated medals: Offense 1098 | Defense 324 | Total 1422",
+    );
+  });
+
   it("enforces latest controls and the eight-week history floor", async () => {
     const latestStartMs = Date.parse("2026-05-08T00:00:00.000Z");
     const seasons = Array.from({ length: 8 }, (_, index) =>

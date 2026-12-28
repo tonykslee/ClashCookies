@@ -174,6 +174,8 @@ type ObservedCwlRoundMember = {
   attacksAvailable: number;
   stars: number;
   destruction: number;
+  /** Target's order within this war (1 = top), null when unused or not evidenced. */
+  defenderPosition: number | null;
   subbedIn: boolean;
   subbedOut: boolean;
 };
@@ -815,6 +817,7 @@ const HISTORY_MEMBER_DOMAIN_FIELDS = {
   attacksAvailable: true,
   stars: true,
   destruction: true,
+  defenderPosition: true,
   subbedIn: true,
   subbedOut: true,
 } satisfies Record<keyof HistoryMemberRow, true>;
@@ -1002,6 +1005,14 @@ function sumAttackDestruction(member: ClanWarMember | null | undefined): number 
   );
 }
 
+/** Purpose: rank war members by map position, since CWL positions can skip numbers within one war. */
+function rankWarMembers(members: ClanWarMember[] | undefined): Map<string, number> {
+  const ordered = (Array.isArray(members) ? members : [])
+    .filter((member) => Number.isFinite(Number(member?.mapPosition)))
+    .sort((a, b) => Number(a.mapPosition) - Number(b.mapPosition));
+  return new Map(ordered.map((member, index) => [normalizePlayerTag(String(member.tag ?? "")), index + 1]));
+}
+
 function resolveTrackedLeagueRosterClan(
   trackedClanTag: string,
   group: ClanWarLeagueGroup | null,
@@ -1072,6 +1083,7 @@ function buildObservedRound(input: {
   const attacksAvailable = roundState.toLowerCase().includes("preparation")
     ? 0
     : attacksPerMember;
+  const opponentPositions = rankWarMembers(sides.opponentSide.members);
   const members = (Array.isArray(sides.ownSide.members) ? sides.ownSide.members : [])
     .map((member): ObservedCwlRoundMember | null => {
       const playerTag = normalizePlayerTag(String(member?.tag ?? ""));
@@ -1097,6 +1109,8 @@ function buildObservedRound(input: {
         attacksAvailable,
         stars: sumAttackStars(member),
         destruction: sumAttackDestruction(member),
+        defenderPosition:
+          opponentPositions.get(normalizePlayerTag(String(member?.attacks?.[0]?.defenderTag ?? ""))) ?? null,
         subbedIn: true,
         subbedOut: false,
       };
@@ -2016,6 +2030,7 @@ export class CwlStateService {
               attacksAvailable: member.attacksAvailable,
               stars: member.stars,
               destruction: member.destruction,
+              defenderPosition: member.defenderPosition,
               subbedIn: member.subbedIn,
               subbedOut: member.subbedOut,
               sourceRoundState: observed.currentRound!.roundState,
@@ -2069,6 +2084,7 @@ export class CwlStateService {
           attacksAvailable: member.attacksAvailable,
           stars: member.stars,
           destruction: member.destruction,
+          defenderPosition: member.defenderPosition,
           subbedIn: member.subbedIn,
           subbedOut: member.subbedOut,
         })),

@@ -126,8 +126,17 @@ export type TransferPairSurvey = {
   eligibleAccounts: number;
   sourceSyncedAt: Date | null;
   referenceLastSuccessAt: string | null;
-  /** How many linked accounts each rule excludes; one account can count under several. */
+  /** Why the reference that scores pairs cannot be used; null when it can. */
+  referenceUnavailableReason: string | null;
+  /**
+   * How many linked accounts each rule excludes; one account can count under several. Enrollment and opt-in are
+   * assumed for planning, so they never appear here.
+   */
   excluded: Record<string, number>;
+  /** Linked accounts that planning counted although their members have not joined in yet. */
+  participation: { notEnrolled: number; notOptedIn: number };
+  /** The same rules applied only to accounts whose members enrolled and opted in: what could be offered today. */
+  actionable: { accounts: number; pairs: number };
   /** Aggregate setup diagnostics only; no player tags or member identities are included. */
   diagnostics: {
     selectedClanCount: number;
@@ -141,7 +150,7 @@ export type TransferPairSurvey = {
     clanReadiness: { confirmed: number; completeRoster: number; fullyWeighted: number };
     pairRejections: Record<TransferEvaluationRejectionReason, number>;
   };
-  /** Up to five qualifying swaps; server membership is checked only when a swap is proposed. */
+  /** Up to five potential swaps; server membership is checked only when a swap is proposed. */
   pairs: TransferOffer[];
 };
 
@@ -206,8 +215,9 @@ export class TransferHubService {
   }
 
   /**
-   * Purpose: before activation (#2686), which real pairs would qualify today in these clans, counting every linked
-   * account as if it had opted in. Reads only: it stores nothing and messages nobody.
+   * Purpose: before activation (#2686), which real pairs could qualify in these clans if every linked account's
+   * member enrolled and opted in, beside how many can be offered today. Reads only: it stores nothing, enrolls
+   * nobody and messages nobody.
    */
   async surveyQualifyingPairs(guildId: string, clanTags: readonly string[]): Promise<TransferPairSurvey> {
     const scope = [...new Set(clanTags.map((tag) => normalizeClanTag(tag)).filter(Boolean))];
@@ -215,8 +225,14 @@ export class TransferHubService {
     const evidence = await this.loadEvidence(guildId, "", scope, "survey");
     const excluded: Record<string, number> = {};
     const eligible: TransferAccount[] = [];
+    const volunteering: TransferAccount[] = [];
+    const participation = { notEnrolled: 0, notOptedIn: 0 };
     for (const account of evidence.accounts.values()) {
-      const reasons: string[] = account.residenceProven ? account.blockers : [...account.blockers, "residence_unproven"];
+      const enrolled = !account.blockers.includes("not_enrolled");
+      if (!enrolled) participation.notEnrolled += 1;
+      else if (!account.optedIn) participation.notOptedIn += 1;
+      const reasons: string[] = account.blockers.filter((blocker) => blocker !== "not_enrolled");
+      if (!account.residenceProven) reasons.push("residence_unproven");
       for (const reason of reasons) excluded[reason] = (excluded[reason] ?? 0) + 1;
       if (reasons.length || !account.clanTag) continue;
       eligible.push({
@@ -225,6 +241,14 @@ export class TransferHubService {
         clanTag: account.clanTag,
         destinationClanTags: [],
       });
+      if (enrolled && account.optedIn) {
+        volunteering.push({
+          playerTag: account.playerTag,
+          discordUserId: account.discordUserId,
+          clanTag: account.clanTag,
+          destinationClanTags: account.destinationClanTags,
+        });
+      }
     }
     const clanReadiness = {
       confirmed: evidence.clans.filter((clan) => clan.confirmed).length,
@@ -253,13 +277,20 @@ export class TransferHubService {
       clans: this.toPanel("", evidence).clans,
       eligibleAccounts: eligible.length,
       sourceSyncedAt: evidence.context.latestSourceSyncedAt,
-      referenceLastSuccessAt: evidence.context.referenceAvailability?.lastSuccessAtIso ?? null,
+      referenceLastSuccessAt: null,
+      referenceUnavailableReason: null,
       excluded,
+      participation,
+      actionable: { accounts: volunteering.length, pairs: 0 },
       diagnostics,
       pairs: [],
     };
     const reference = await this.references.load();
-    if (reference.status !== "ELIGIBLE") return { ...survey, status: "reference_unavailable" };
+    if (reference.status !== "ELIGIBLE") {
+      return { ...survey, status: "reference_unavailable", referenceUnavailableReason: reference.reason };
+    }
+    // Report the reference that actually scores pairs, not the roster view's legacy rebuild status.
+    survey.referenceLastSuccessAt = reference.population.provenance.evaluationAtIso;
     const pairs = new Map<string, TransferOffer>();
     const evaluate = createTransferEvaluatorWithRejection(evidence.clans, reference.population);
     let reachedOfferLimit = false;
@@ -300,6 +331,21 @@ export class TransferHubService {
       return left.moves.map((move) => move.playerTag).sort().join("|").localeCompare(right.moves.map((move) => move.playerTag).sort().join("|"));
     });
     diagnostics.qualifyingPairCount = sortedPairs.length;
+    const wanted = (from: TransferAccount, to: TransferAccount) =>
+      from.destinationClanTags.length === 0 || from.destinationClanTags.includes(to.clanTag);
+    for (let leftIndex = 0; leftIndex < volunteering.length && survey.actionable.pairs < OFFER_LIMIT; leftIndex += 1) {
+      const left = volunteering[leftIndex]!;
+      for (let rightIndex = leftIndex + 1; rightIndex < volunteering.length && survey.actionable.pairs < OFFER_LIMIT; rightIndex += 1) {
+        const right = volunteering[rightIndex]!;
+        if (left.discordUserId === right.discordUserId || left.clanTag === right.clanTag) continue;
+        if (!wanted(left, right) || !wanted(right, left)) continue;
+        const result = evaluate([
+          { playerTag: left.playerTag, fromClanTag: left.clanTag, toClanTag: right.clanTag },
+          { playerTag: right.playerTag, fromClanTag: right.clanTag, toClanTag: left.clanTag },
+        ]);
+        if (!result.rejectionReason) survey.actionable.pairs += 1;
+      }
+    }
     return { ...survey, pairs: sortedPairs.slice(0, OFFER_LIMIT) };
   }
 
@@ -436,19 +482,27 @@ export class TransferHubService {
       }),
       mode === "survey" ? [] : getPlayerLinksForDiscordUserWithTrust({ discordUserId }),
     ]);
-    // A survey treats every linked account in the clans as opted in, without storing anything.
+    // A survey looks at every linked account in the clans, and remembers which ones really opted in.
     let preferences = stored;
+    let realOptIns: Set<string> | null = null;
     if (mode === "survey") {
       const playerTags = context.clans.flatMap((clan) => clan.members.map((member) => normalizePlayerTag(member.playerTag)));
       const linked = await prisma.playerLink.findMany({
         where: { playerTag: { in: playerTags }, discordUserId: { not: null } },
         select: { playerTag: true, discordUserId: true },
       });
-      preferences = linked.map((link) => ({
-        playerTag: link.playerTag,
-        discordUserId: link.discordUserId!,
-        destinationClanTags: [],
-      }));
+      const storedByTag = new Map(stored.map((row) => [row.playerTag, row]));
+      realOptIns = new Set();
+      preferences = linked.map((link) => {
+        const own = storedByTag.get(link.playerTag);
+        const optedIn = own?.discordUserId === link.discordUserId;
+        if (optedIn) realOptIns!.add(normalizePlayerTag(link.playerTag));
+        return {
+          playerTag: link.playerTag,
+          discordUserId: link.discordUserId!,
+          destinationClanTags: optedIn ? own.destinationClanTags : [],
+        };
+      });
     }
 
     const clans: TransferClan[] = context.clans.map((clan) => {
@@ -579,7 +633,7 @@ export class TransferHubService {
         playerTag,
         playerName: current?.member.playerName || link.playerName || playerTag,
         discordUserId: link.discordUserId,
-        optedIn: Boolean(preference),
+        optedIn: realOptIns ? realOptIns.has(playerTag) : Boolean(preference),
         destinationClanTags: preference?.destinationClanTags ?? [],
         clanTag: current?.clanTag ?? null,
         homeClanTag: homeByTag.get(playerTag) ?? null,
