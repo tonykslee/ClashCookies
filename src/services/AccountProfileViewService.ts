@@ -9,6 +9,7 @@ import {
   TextDisplayBuilder,
   ThumbnailBuilder,
 } from "discord.js";
+import { BUILDING_GROUPS, buildingIconEmojiName, profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import type {
   LivePlayer,
@@ -175,6 +176,8 @@ export type OverviewModel = {
   /** Null when not shown to this viewer. */
   leftToDo: string | null;
   observedAt: Date | null;
+  /** Last player action Dusk observed; null when none, undefined when not shown to this viewer. */
+  lastSeenAt?: Date | null;
 };
 
 function emojiUrl(badge: string | null): string | null {
@@ -182,7 +185,11 @@ function emojiUrl(badge: string | null): string | null {
   return match ? `https://cdn.discordapp.com/emojis/${match[2]}.${match[1] ? "gif" : "png"}?size=128&quality=lossless` : null;
 }
 
-export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): ContainerBuilder {
+export function buildOverviewPage(
+  frame: ProfileFrame,
+  model: OverviewModel,
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   const { identity, context } = frame;
   const league = model.leagueName
     ? `${model.leagueEmoji ? `${model.leagueEmoji} ` : ""}**${safeText(model.leagueName)}**`
@@ -197,9 +204,14 @@ export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): Co
   } else container.addTextDisplayComponents(header);
   const icon = identity.townHallIcon ? `${identity.townHallIcon} ` : "";
   container.addTextDisplayComponents(
-    text(`${icon}**Town Hall ${model.townHall ?? "not known"}**, XP level **${num(model.expLevel)}**\n🏆 **${num(model.trophies)}** trophies\n⭐ **${num(model.warStars)}** war stars`),
+    text(`${icon}**Town Hall ${model.townHall ?? "not known"}**\n${uiIcon(icons, "xp", "✨")} XP level **${num(model.expLevel)}**\n${uiIcon(icons, "trophy", "🏆")} **${num(model.trophies)}** trophies\n⭐ **${num(model.warStars)}** war stars`),
     text(`**Clan** ${clanText(model.clanName, model.clanTag)}`),
   );
+  if (model.lastSeenAt !== undefined) {
+    container.addTextDisplayComponents(text(model.lastSeenAt
+      ? `**Last seen** ${relative(model.lastSeenAt)}\n-# When Dusk last noticed activity. Not a login time; the activity may be older.`
+      : "**Last seen** unavailable"));
+  }
   container.addSeparatorComponents(new SeparatorBuilder());
   const observed = model.observedAt ? relative(model.observedAt) : "an unknown time";
   container.addTextDisplayComponents(text(context.mode === "o"
@@ -208,55 +220,84 @@ export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): Co
   return finish(container, frame);
 }
 
+/** A game icon from the application emojis, or the plain character used before it was added. */
+const uiIcon = (icons: ReadonlyMap<string, string>, name: "xp" | "trophy" | "raid" | "war" | "cwl" | "games", fallback: string): string =>
+  icons.get(profileIconEmojiName("ui", name)) ?? fallback;
+
 /** Purpose: list items on wrapped lines without ever passing one block's budget. */
 function fitItems(items: string[], budget: number): string {
+  const gap = " · ";
   const kept: string[] = [];
   let used = 0;
   for (const item of items) {
-    if (used + item.length + 3 > budget) return `${kept.join(" · ")} · and ${items.length - kept.length} more`;
+    if (used + item.length + 3 > budget) return `${kept.join(gap)}${gap}and ${items.length - kept.length} more`;
     kept.push(item);
     used += item.length + 3;
   }
-  return kept.join(" · ");
+  return kept.join(gap);
 }
 
-const level = (value: number | undefined, max: number | undefined): string =>
-  max && value !== undefined && value < max ? `\`${value}/${max}\`` : `\`${value ?? "?"}\``;
+const levelText = (value: number | undefined, max: number | undefined): string =>
+  max && value !== undefined && value < max ? `${value}/${max}` : `${value ?? "?"}`;
+const level = (value: number | undefined, max: number | undefined): string => `\`${levelText(value, max)}\``;
 
-const BUILDING_GROUPS: Array<[string, Array<[number, string]>]> = [
-  ["Defenses", [
-    [1000008, "Cannon"], [1000009, "Archer Tower"], [1000011, "Wizard Tower"], [1000012, "Air Defense"], [1000013, "Mortar"],
-    [1000019, "Hidden Tesla"], [1000021, "X-Bow"], [1000027, "Inferno Tower"], [1000032, "Bomb Tower"], [1000028, "Air Sweeper"],
-    [1000031, "Eagle Artillery"], [1000067, "Scattershot"], [1000015, "Builder's Hut"], [1000072, "Spell Tower"], [1000077, "Monolith"],
-    [1000084, "Multi-Archer Tower"], [1000085, "Ricochet Cannon"], [1000079, "Multi-Gear Tower"], [1000089, "Firespitter"],
-    [1000086, "Revenge Tower"], [1000102, "Super Wizard Tower"], [1000107, "Spiky Tower"], [1000108, "Firecracker Tower"],
-  ]],
-  ["Traps", [
-    [12000000, "Bomb"], [12000001, "Spring Trap"], [12000002, "Giant Bomb"], [12000005, "Air Bomb"],
-    [12000006, "Seeking Air Mine"], [12000008, "Skeleton Trap"], [12000016, "Tornado Trap"], [12000020, "Giga Bomb"],
-  ]],
-  ["Walls", [[1000010, "Wall"]]],
-];
+type Cell = { icon: string; value: string };
 
-function villageGroups(village: NonNullable<SavedVillage>): string[] {
+/** A level in a box padded to a set width, so boxes under each other start in the same place. */
+const cell = ({ icon, value }: Cell, width: number): string => `${icon}\`${value.padEnd(width, " ").replace(/ /g, "\u00a0")}\``;
+
+/** Purpose: as many equal columns as a phone holds without wrapping a row, read left to right in the given order. */
+function iconGrid(cells: Cell[], budget: number): string {
+  const width = Math.max(...cells.map((entry) => entry.value.length));
+  // Measured against a phone, where a wider row would wrap and break the columns.
+  const columns = width <= 5 ? 3 : 2;
+  const rows: string[] = [];
+  let used = 0;
+  for (const [index, entry] of cells.entries()) {
+    const text = cell(entry, width);
+    if (used + text.length + 1 > budget) return `${rows.join("\n")}\nand ${cells.length - index} more`;
+    if (index % columns === 0) rows.push(text);
+    else rows[rows.length - 1] += ` ${text}`;
+    used += text.length + 1;
+  }
+  return rows.join("\n");
+}
+
+function villageGroups(village: NonNullable<SavedVillage>, icons: ReadonlyMap<string, string>): string[] {
   const rows = [...(village.village.buildings ?? []), ...(village.village.traps ?? [])];
-  return BUILDING_GROUPS.flatMap(([title, items]) => {
+  const groups = BUILDING_GROUPS.flatMap(([title, items]) => {
     const entries = items.flatMap(([id, name]) => {
       const counts = new Map<number, number>();
       for (const row of rows) {
         if (row.data === id && row.lvl) counts.set(row.lvl, (counts.get(row.lvl) ?? 0) + (row.cnt ?? 1));
       }
       const max = Math.max(...Object.keys(WEIGHT_CHECK_POINTS[id] ?? {}).map(Number));
-      return [...counts.entries()].sort(([a], [b]) => b - a)
-        .map(([lvl, count]) => `${name} ${level(lvl, max)}${count > 1 ? ` ×${count}` : ""}`);
+      return [...counts.entries()].sort(([a], [b]) => b - a).map(([lvl, count]) => ({
+        icon: icons.get(buildingIconEmojiName(id, lvl)),
+        name,
+        level: levelText(lvl, max),
+        count: count > 1 ? `×${count}` : "",
+      }));
     });
-    return entries.length ? [`**${title}**\n${fitItems(entries, title === "Defenses" ? 1500 : 500)}`] : [];
+    if (!entries.length) return [];
+    const drawn = entries.every((entry) => entry.icon);
+    return [{ title, body: (budget: number) => (drawn
+      ? iconGrid(entries.map((entry) => ({ icon: entry.icon!, value: [entry.level, entry.count].filter(Boolean).join(" ") })), budget)
+      : fitItems(entries.map((entry) => `${entry.name} \`${entry.level}\`${entry.count ? ` ${entry.count}` : ""}`), budget)) }];
   });
+  return shareBudget(groups, VILLAGE_BUDGET);
 }
+
+/** Of the 4,000 characters a message allows, what the village may use beside the header and controls. */
+const VILLAGE_BUDGET = 3400;
 
 const WEIGHT_WORD = { verified: "verified", recorded: "recorded", estimated: "estimated" } as const;
 
-export function buildBuildingsPage(frame: ProfileFrame, model: { weight: ProfileWeight; village: SavedVillage }): ContainerBuilder {
+export function buildBuildingsPage(
+  frame: ProfileFrame,
+  model: { weight: ProfileWeight; village: SavedVillage },
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   const { weight, village } = model;
   const container = startPage(frame, ACCOUNT_PROFILE_COLOR.normal);
   const lab = new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(WEIGHT_LAB_URL).setLabel("Open Weight Lab");
@@ -266,12 +307,10 @@ export function buildBuildingsPage(frame: ProfileFrame, model: { weight: Profile
       .setButtonAccessory(lab));
   } else {
     const summary = text(`### War weight ${num(weight.value)}, ${WEIGHT_WORD[weight.kind]}\n${weight.source}${weight.at ? `, ${day(weight.at)}` : ""}.`);
-    if (weight.kind === "estimated") {
-      container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(summary).setButtonAccessory(lab));
-    } else container.addTextDisplayComponents(summary);
+    container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(summary).setButtonAccessory(lab));
   }
   if (village) {
-    const groups = villageGroups(village);
+    const groups = villageGroups(village, icons);
     container.addSeparatorComponents(new SeparatorBuilder());
     for (const group of groups) container.addTextDisplayComponents(text(group));
     container.addTextDisplayComponents(text(`${groups.length ? "-# `8/9` has levels left. A single number is maxed.\n" : ""}-# From the village you saved in Weight Lab ${day(village.savedAt)}`));
@@ -288,13 +327,75 @@ const DARK_TROOPS = new Set(["Minion", "Hog Rider", "Valkyrie", "Golem", "Witch"
 const SUPER_FORMS = new Set(["Sneaky Goblin", "Rocket Balloon", "Inferno Dragon", "Ice Hound"]);
 
 const home = (units: LiveUnit[] | undefined): LiveUnit[] => (units ?? []).filter((unit) => unit.name && (unit.village ?? "home") === "home");
-const unitText = (unit: LiveUnit): string => `${safeText(unit.name!, 40)} ${level(unit.level, unit.maxLevel)}`;
+type UnitGroup = { title: string; units: LiveUnit[]; kind: ProfileIconKind; icons: ReadonlyMap<string, string> };
 
-function unitGroup(title: string, units: LiveUnit[], budget: number): string[] {
-  return units.length ? [`**${title}**\n${fitItems(units.map(unitText), budget)}`] : [];
+const unitIcon = (unit: LiveUnit, kind: ProfileIconKind, icons: ReadonlyMap<string, string>): string | undefined =>
+  icons.get(profileIconEmojiName(kind, unit.name!));
+
+/** The icon stands in for the name where the application has one. */
+function unitText(unit: LiveUnit, kind: ProfileIconKind, icons: ReadonlyMap<string, string>): string {
+  return `${unitIcon(unit, kind, icons) ?? safeText(unit.name!, 40)} ${level(unit.level, unit.maxLevel)}`;
 }
 
-export function buildUnitsPage(frame: ProfileFrame, player: LivePlayer | null): ContainerBuilder {
+function unitGroup(title: string, units: LiveUnit[], kind: ProfileIconKind, icons: ReadonlyMap<string, string>): UnitGroup {
+  return { title, units, kind, icons };
+}
+
+/** Columns when every unit has an icon; words otherwise, which would not line up. */
+function unitBody({ units, kind, icons }: UnitGroup, budget: number): string {
+  return units.every((unit) => unitIcon(unit, kind, icons))
+    ? iconGrid(units.map((unit) => ({ icon: unitIcon(unit, kind, icons)!, value: levelText(unit.level, unit.maxLevel) })), budget)
+    : fitItems(units.map((unit) => unitText(unit, kind, icons)), budget);
+}
+
+/** Purpose: share one page's text budget so a long group uses what short ones leave, in the order given. */
+function shareBudget(groups: Array<{ title: string; body: (budget: number) => string }>, total: number): string[] {
+  const size = (group: (typeof groups)[number]) => group.body(Number.MAX_SAFE_INTEGER).length + group.title.length + 8;
+  const budgets = new Map<(typeof groups)[number], number>();
+  let remaining = total;
+  [...groups].sort((a, b) => size(a) - size(b)).forEach((group, index) => {
+    const budget = Math.min(size(group), Math.floor(remaining / (groups.length - index)));
+    budgets.set(group, budget);
+    remaining -= budget;
+  });
+  return groups.map((group) => `**${group.title}**\n${group.body(budgets.get(group)!)}`);
+}
+
+function fitGroups(groups: UnitGroup[], total: number): string[] {
+  return shareBudget(groups.filter((group) => group.units.length)
+    .map((group) => ({ title: group.title, body: (budget: number) => unitBody(group, budget) })), total);
+}
+
+/** One row per hero: the hero, then what it wears, spaced tightly enough to stay on one phone line. */
+function heroRows(heroes: NonNullable<LivePlayer["heroes"]>, icons: ReadonlyMap<string, string>): string {
+  const gearOf = (hero: (typeof heroes)[number]): LiveUnit[] => (hero.equipment ?? []).filter((item) => item.name);
+  const drawn = heroes.every((hero) => unitIcon(hero, "hero", icons) && gearOf(hero).every((item) => unitIcon(item, "equipment", icons)));
+  if (!drawn) {
+    return heroes.map((hero) => {
+      const gear = gearOf(hero).map((item) => unitText(item, "equipment", icons)).join(" · ");
+      const icon = unitIcon(hero, "hero", icons);
+      return `${icon ? `${icon} ` : ""}**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
+    }).join("\n");
+  }
+  const widest = (units: LiveUnit[]) => Math.max(1, ...units.map((unit) => levelText(unit.level, unit.maxLevel).length));
+  const heroWidth = widest(heroes);
+  const gearWidth = widest(heroes.flatMap(gearOf));
+  return heroes.map((hero) => {
+    const gear = gearOf(hero)
+      .map((item) => cell({ icon: unitIcon(item, "equipment", icons)!, value: levelText(item.level, item.maxLevel) }, gearWidth))
+      .join(" ");
+    return `${cell({ icon: unitIcon(hero, "hero", icons)!, value: levelText(hero.level, hero.maxLevel) }, heroWidth)}${gear ? ` ${gear}` : ""}`;
+  }).join("\n");
+}
+
+/** Of the 4,000 characters a message allows, what unit lists may use beside the header and controls. */
+const PAGE_UNIT_BUDGET = 3600;
+
+export function buildUnitsPage(
+  frame: ProfileFrame,
+  player: LivePlayer | null,
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   if (!player) {
     const container = startPage(frame, ACCOUNT_PROFILE_COLOR.error);
     const what = frame.tab === "heroes" ? "Hero levels" : "Troop levels";
@@ -307,27 +408,27 @@ export function buildUnitsPage(frame: ProfileFrame, player: LivePlayer | null): 
   if (frame.tab === "heroes") {
     const heroes = home(player.heroes as LiveUnit[] | undefined) as NonNullable<LivePlayer["heroes"]>;
     const worn = new Set(heroes.flatMap((hero) => (hero.equipment ?? []).map((item) => item.name)));
-    const heroLines = heroes.map((hero) => {
-      const gear = (hero.equipment ?? []).filter((item) => item.name).map(unitText).join(" · ");
-      return `**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
-    });
+    const lines = heroRows(heroes, icons);
     groups = [
-      ...(heroLines.length ? [heroLines.join("\n")] : []),
-      ...unitGroup("Not equipped", home(player.heroEquipment).filter((item) => !worn.has(item.name)), 1200),
-      ...unitGroup("Pets", troops.filter((unit) => PETS.has(unit.name!)), 500),
+      ...(lines ? [lines] : []),
+      ...fitGroups([
+        unitGroup("Not equipped", home(player.heroEquipment).filter((item) => !worn.has(item.name)), "equipment", icons),
+        unitGroup("Pets", troops.filter((unit) => PETS.has(unit.name!)), "pet", icons),
+      ], Math.max(400, PAGE_UNIT_BUDGET - lines.length)),
     ];
   } else {
     const fighters = troops.filter((unit) => !PETS.has(unit.name!));
-    groups = [
-      ...unitGroup("Elixir troops", fighters.filter((unit) => !DARK_TROOPS.has(unit.name!) && !SIEGES.has(unit.name!)), 900),
-      ...unitGroup("Dark elixir troops", fighters.filter((unit) => DARK_TROOPS.has(unit.name!)), 600),
-      ...unitGroup("Siege machines", fighters.filter((unit) => SIEGES.has(unit.name!)), 400),
-      ...unitGroup("Spells", home(player.spells).map((spell) => ({ ...spell, name: spell.name!.replace(/ Spell$/, "") })), 700),
-    ];
+    groups = fitGroups([
+      unitGroup("Elixir troops", fighters.filter((unit) => !DARK_TROOPS.has(unit.name!) && !SIEGES.has(unit.name!)), "troop", icons),
+      unitGroup("Dark elixir troops", fighters.filter((unit) => DARK_TROOPS.has(unit.name!)), "troop", icons),
+      unitGroup("Siege machines", fighters.filter((unit) => SIEGES.has(unit.name!)), "troop", icons),
+      unitGroup("Spells", home(player.spells).map((spell) => ({ ...spell, name: spell.name!.replace(/ Spell$/, "") })), "spell", icons),
+    ], PAGE_UNIT_BUDGET);
   }
   if (!groups.length) groups = ["The game returned no levels for this account."];
   for (const group of groups) container.addTextDisplayComponents(text(group));
-  container.addTextDisplayComponents(text("-# `14/15` has levels left in the game. A single number is maxed."));
+  const credit = [...icons.keys()].some((name) => name.startsWith("ck_")) ? "\n-# Icons from ClashKing. Unofficial, not endorsed by Supercell." : "";
+  container.addTextDisplayComponents(text(`-# \`14/15\` has levels left in the game. A single number is maxed.${credit}`));
   return finish(container, frame);
 }
 
@@ -345,14 +446,19 @@ export function summarizeLeftToDo(todo: ProfileTodo | null): string | null {
   const left = [
     war && !war.preparation && war.used < war.max ? plural(war.max - war.used, "war hit") : null,
     cwl && !cwl.preparation && cwl.used < cwl.max ? plural(cwl.max - cwl.used, "CWL hit") : null,
-    raids && raids.used < raids.max ? plural(raids.max - raids.used, "raid attack") : null,
+    raids && raids.used !== null && raids.used < raids.max ? plural(raids.max - raids.used, "raid attack") : null,
     games && !games.ended && games.points < games.target ? `${num(games.target - games.points)} clan games points` : null,
   ].filter(Boolean);
   if (todo.status.stale) return left.length ? `${left.join(", ")} (may be out of date)` : "not known, Dusk is checking again";
+  if (raids && raids.used === null) left.push("raid attacks not checked yet");
   return left.length ? left.join(", ") : "nothing right now";
 }
 
-export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): ContainerBuilder {
+export function buildTodoPage(
+  frame: ProfileFrame,
+  todo: ProfileTodo,
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   const { status } = todo;
   type Block = { text: string; state: "left" | "done" | "idle" };
   if (!status.checked) {
@@ -361,6 +467,7 @@ export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): Container
     return finish(container, frame);
   }
   const mark = (done: boolean) => (done ? "✅" : "🟡");
+  const named = (icon: "raid" | "war" | "cwl" | "games", label: string) => [uiIcon(icons, icon, ""), label].filter(Boolean).join(" ");
   const ends = (label: string, at: Date | null, clan: string) => `${at ? `${label} ${relative(at)}` : "End time not known"}, ${clan}`;
   const blocks: Block[] = [];
 
@@ -374,28 +481,32 @@ export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): Container
     });
     blocks.push({
       state: war.preparation ? "idle" : left > 0 ? "left" : "done",
-      text: [`### ${war.preparation ? "" : `${mark(left <= 0)} `}${title}`, ends(war.preparation ? "Phase ends" : "Ends", war.endsAt, clanText(war.clanName, war.clanTag)), ...lines].join("\n"),
+      text: [`### ${war.preparation ? "" : `${mark(left <= 0)} `}${named("war", title)}`, ends(war.preparation ? "Phase ends" : "Ends", war.endsAt, clanText(war.clanName, war.clanTag)), ...lines].join("\n"),
     });
-  } else blocks.push({ state: "idle", text: "### War\nNo war right now." });
+  } else blocks.push({ state: "idle", text: `### ${named("war", "War")}\nNo war right now.` });
 
   const { cwl } = status;
-  const hits = todo.cwlHits.slice(0, 7).map((hit) => `${hit.label}. ${hitText(hit)}`);
   if (cwl) {
+    const hits = todo.cwlHits.slice(0, 7).map((hit) => `${hit.label}. ${hitText(hit)}`);
     const done = cwl.used >= cwl.max;
     const dayText = todo.cwlRoundDay ? ` day ${todo.cwlRoundDay}` : "";
     const title = cwl.preparation ? `CWL${dayText}: preparation` : done ? `CWL${dayText}: hit done` : `CWL${dayText}: 1 hit left`;
     blocks.push({
       state: cwl.preparation ? "idle" : done ? "done" : "left",
-      text: [`### ${cwl.preparation ? "" : `${mark(done)} `}${title}`, ends(cwl.preparation ? "Phase ends" : "Battle day ends", cwl.endsAt, clanText(cwl.clanName, cwl.clanTag)), ...hits].join("\n"),
+      text: [`### ${cwl.preparation ? "" : `${mark(done)} `}${named("cwl", title)}`, ends(cwl.preparation ? "Phase ends" : "Battle day ends", cwl.endsAt, clanText(cwl.clanName, cwl.clanTag)), ...hits].join("\n"),
     });
-  } else blocks.push({ state: "idle", text: ["### CWL", "No CWL right now.", ...hits].join("\n") });
+  } else blocks.push({ state: "idle", text: "-# No CWL right now." });
 
   const { raids } = status;
   if (raids) {
-    const done = raids.used >= raids.max;
+    const done = raids.used !== null && raids.used >= raids.max;
+    const heading = named("raid", "Capital raids");
+    const title = raids.used === null
+      ? `${heading}: attacks not checked yet`
+      : `${mark(done)} ${heading}: ${raids.used} of ${raids.max} attacks`;
     blocks.push({
-      state: done ? "done" : "left",
-      text: `### ${mark(done)} Capital raids: ${raids.used} of ${raids.max} attacks\n${ends("Ends", raids.endsAt, raids.clanTag ? clanText(raids.clanName, raids.clanTag) : "raid clan not known")}`,
+      state: raids.used === null ? "idle" : done ? "done" : "left",
+      text: `### ${title}\n${ends("Ends", raids.endsAt, raids.clanTag ? clanText(raids.clanName, raids.clanTag) : "raid clan not known")}`,
     });
   } else blocks.push({ state: "idle", text: "### Capital raids\nNo raid weekend right now." });
 
@@ -405,9 +516,9 @@ export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): Container
     const clan = todo.gamesClan ? clanText(todo.gamesClan.name, todo.gamesClan.tag) : "clan not confirmed";
     blocks.push({
       state: done ? "done" : games.ended ? "idle" : "left",
-      text: `### ${done ? "✅ " : games.ended ? "" : "🟡 "}Clan games: ${num(games.points)} of ${num(games.target)} points\n${ends(games.ended ? "Rewards close" : "Ends", games.endsAt, clan)}`,
+      text: `### ${done ? "✅ " : games.ended ? "" : "🟡 "}${named("games", "Clan games")}: ${num(games.points)} of ${num(games.target)} points\n${ends(games.ended ? "Rewards close" : "Ends", games.endsAt, clan)}`,
     });
-  } else blocks.push({ state: "idle", text: "### Clan games\nNo clan games right now." });
+  } else blocks.push({ state: "idle", text: `### ${named("games", "Clan games")}\nNo clan games right now.` });
 
   const order = { left: 0, done: 1, idle: 2 };
   blocks.sort((a, b) => order[a.state] - order[b.state]);

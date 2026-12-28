@@ -48,6 +48,17 @@ describe("townHallEmoji", () => {
     expect(map.get(19)).toBe("<:th19:1572442203844902932>");
   });
 
+  it("prefers the imported Town Hall artwork and keeps the older emoji for the rest", async () => {
+    const entries = new Map([["th18", { rendered: "<:th18:118>" }], ["th19", { rendered: "<:th19:119>" }], ["ck_th19", { rendered: "<:ck_th19:919>" }]]);
+    emojiResolverServiceMock.fetchApplicationEmojiInventory.mockResolvedValue(
+      { ok: true, snapshot: { exactByName: entries, lowercaseByName: entries } });
+
+    const map = await resolveTownHallEmojiMap({} as any);
+
+    expect(map.get(18)).toBe("<:th18:118>");
+    expect(map.get(19)).toBe("<:ck_th19:919>");
+  });
+
   it("preserves the safe fallback for unknown and unsupported levels", () => {
     const map = new Map([[19, "<:th19:1572442203844902932>"]]);
 

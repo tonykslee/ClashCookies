@@ -13,6 +13,7 @@ import { prisma } from "../prisma";
 import {
   todoSnapshotService,
   resolveClanGamesCycleBoundaryFromCycleKey,
+  resolveRaidWeekendWindow,
   type TodoSnapshotRecord,
 } from "./TodoSnapshotService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
@@ -1114,7 +1115,8 @@ export type TodoAccountStatus = {
     clanName: string | null;
     stale: boolean;
   };
-  raids: null | { used: number; max: number; endsAt: Date; clanTag: string | null; clanName: string | null };
+  /** Set for the whole raid weekend; `used` is null until this account has been checked this weekend. */
+  raids: null | { used: number | null; max: number; endsAt: Date; clanTag: string | null; clanName: string | null };
   games: null | { points: number; target: number; endsAt: Date | null; startedAt: Date | null; earningEndsAt: Date | null; ended: boolean };
   /** True when the stored snapshot is too old to trust "nothing to do". */
   stale: boolean;
@@ -1155,7 +1157,6 @@ export async function buildTodoAccountStatus(input: {
 
   const war = snapshot.warActive ? getWarRowProgress(row) : null;
   const cwl = snapshot.cwlActive && hasCwlRenderContext(row) ? getCwlRowProgress(row) : null;
-  const raids = isTodoRaidSnapshotActive(snapshot, nowMs) ? getRaidRowProgress(row, nowMs) : null;
   const gamesActive = isTodoGamesSessionActive(snapshot, nowMs);
   const rewardEndsAt = gamesActive ? null : resolveGamesRewardCollectionEndsAt([row], nowMs);
   const gamesBoundary = resolveClanGamesCycleBoundaryFromCycleKey(snapshot.gamesCycleKey);
@@ -1188,15 +1189,7 @@ export async function buildTodoAccountStatus(input: {
       clanName: row.cwlClanName,
       stale: row.staleSnapshot,
     },
-    raids: raids && snapshot.raidEndsAt
-      ? {
-          used: raids.used,
-          max: raids.max,
-          endsAt: snapshot.raidEndsAt,
-          clanTag: normalizeClanTag(snapshot.raidClanTag ?? "") || null,
-          clanName: sanitizeStatusText(snapshot.raidClanName) || null,
-        }
-      : null,
+    raids: resolveAccountRaidStatus(row, nowMs),
     games: (gamesActive || rewardEndsAt) && points !== null
       ? {
           points: Math.max(0, points),
@@ -1209,6 +1202,29 @@ export async function buildTodoAccountStatus(input: {
       : null,
     freshness,
   };
+}
+
+/**
+ * Purpose: the raid weekend is on by the calendar, whether or not this account has attacked. An account that has not
+ * is absent from the raid log, so its stored snapshot says inactive.
+ */
+function resolveAccountRaidStatus(row: TodoRenderRow, nowMs: number): TodoAccountStatus["raids"] {
+  const window = resolveRaidWeekendWindow(nowMs);
+  if (!window.active) return null;
+  const snapshot = row.snapshot;
+  const endsAt = new Date(window.endMs);
+  if (snapshot && isTodoRaidSnapshotActive(snapshot, nowMs) && snapshot.raidEndsAt?.getTime() === window.endMs) {
+    const { used, max } = getRaidRowProgress(row, nowMs);
+    return {
+      used,
+      max,
+      endsAt,
+      clanTag: normalizeClanTag(snapshot.raidClanTag ?? "") || null,
+      clanName: sanitizeStatusText(snapshot.raidClanName) || null,
+    };
+  }
+  // No stored attack does not mean none: the log that was searched may not be the clan they raided with.
+  return { used: null, max: 6, endsAt, clanTag: null, clanName: null };
 }
 
 /** Purpose: safely convert nullable Dates into freshness timestamps. */

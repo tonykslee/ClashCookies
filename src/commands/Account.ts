@@ -13,11 +13,13 @@ import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { resolveCompetitiveLeagueBadgeMap, formatCompetitiveLeagueBadge } from "../helper/competitiveLeagueBadge";
 import { formatError } from "../helper/formatError";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
+import { emojiResolverService } from "../services/emoji/EmojiResolverService";
 import {
   listOwnedAccounts,
   loadLivePlayer,
   loadProfileHistory,
   loadProfileStats,
+  loadLastObservedActivity,
   loadProfileTodo,
   loadProfileWeight,
   type LivePlayer,
@@ -88,6 +90,12 @@ function needsLiveRead(current: CurrentRow | undefined): boolean {
   return !current || !isAuthoritativeLivePlayerCurrentSource(current.lastSource) || isPlayerCurrentStaleForSignup(current, new Date());
 }
 
+/** Purpose: application emojis by name, which work in DMs and other servers. Empty when they cannot be read. */
+async function resolveProfileIcons(client: Client): Promise<Map<string, string>> {
+  const inventory = await emojiResolverService.fetchApplicationEmojiInventory(client).catch(() => null);
+  return new Map(inventory?.ok ? [...inventory.snapshot.exactByName].map(([name, emoji]) => [name, emoji.rendered]) : []);
+}
+
 type Show = (container: ContainerBuilder) => Promise<unknown>;
 
 /** Purpose: load only what one page needs and draw it, showing stored data first where it exists. */
@@ -126,12 +134,14 @@ async function showPage(input: {
   try {
     if (page === "overview") {
       const badges = await resolveCompetitiveLeagueBadgeMap(client);
+      const icons = await resolveProfileIcons(client);
       const leftToDo = own
         ? await resolveScopes(client, interaction)
           .then((scopes) => loadProfileTodo({ discordUserId: context.requesterId, tag, ...scopes }))
           .then(summarizeLeftToDo)
           .catch(() => null)
         : null;
+      const lastSeenAt = own ? await loadLastObservedActivity(tag).catch(() => null) : undefined;
       const model = (live: LivePlayer | null): OverviewModel => {
         const leagueName = (live ? live.leagueTier?.name : current?.leagueName) ?? null;
         const leagueCurrent = Boolean(live) || !needsLiveRead(current);
@@ -146,6 +156,7 @@ async function showPage(input: {
           clanName: live ? live.clan?.name ?? null : current?.currentClanName ?? null,
           clanTag: live ? normalizeClashTagWithHash(live.clan?.tag ?? "") || null : current?.currentClanTag ?? null,
           leftToDo,
+          lastSeenAt,
           observedAt: live ? new Date() : current?.lastFetchedAt ?? null,
         };
       };
@@ -153,11 +164,11 @@ async function showPage(input: {
         await show(buildFailedPage(frame));
         return;
       }
-      await show(buildOverviewPage(frame, model(unseen)));
+      await show(buildOverviewPage(frame, model(unseen), icons));
       // Stored data is on screen already; bring it up to date in the same message.
       if (current && needsLiveRead(current)) {
         const live = await loadLivePlayer(cocService, tag);
-        if (live) await show(buildOverviewPage(frame, model(live)));
+        if (live) await show(buildOverviewPage(frame, model(live), icons));
       }
       return;
     }
@@ -171,18 +182,19 @@ async function showPage(input: {
           linkedName: owned.find((account) => account.tag === tag)?.name ?? "",
           recordGuildIds,
         });
-        await show(buildBuildingsPage(frame, data));
+        await show(buildBuildingsPage(frame, data, await resolveProfileIcons(client)));
         return;
       }
-      await show(buildUnitsPage(frame, await loadLivePlayer(cocService, tag)));
+      const [player, icons] = await Promise.all([loadLivePlayer(cocService, tag), resolveProfileIcons(client)]);
+      await show(buildUnitsPage(frame, player, icons));
       return;
     }
 
     // Everything below is private to the owner, apart from the public figures on Stats.
     if (page === "todo" && own) {
       const scopes = await resolveScopes(client, interaction);
-      const todo = await loadProfileTodo({ discordUserId: context.requesterId, tag, ...scopes });
-      await show(todo ? buildTodoPage(frame, todo) : buildUnlinkedPage(context));
+      const todo = await loadProfileTodo({ discordUserId: context.requesterId, tag, ...scopes, cocService });
+      await show(todo ? buildTodoPage(frame, todo, await resolveProfileIcons(client)) : buildUnlinkedPage(context));
       return;
     }
     if (page === "history" && own) {
