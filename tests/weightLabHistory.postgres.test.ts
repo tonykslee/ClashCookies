@@ -113,8 +113,8 @@ describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
     const me = await get("/lab/api/me", await signIn(ALICE));
     expect(me.status).toBe(200);
     expect(me.body.accounts).toEqual([
-      { playerTag: MAIN, playerName: "Mossfern", townHall: 16, lastSavedAt: null },
-      { playerTag: ALT, playerName: null, townHall: null, lastSavedAt: null },
+      { playerTag: MAIN, playerName: "Mossfern", townHall: 16, lastSavedAt: null, warWeight: null },
+      { playerTag: ALT, playerName: null, townHall: null, lastSavedAt: null, warWeight: null },
     ]);
   });
 
@@ -139,6 +139,16 @@ describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
     await save(cookie, submission(ALT, { measuredWeight: 90000 }));
     expect((await history(cookie, MAIN)).body.entries.map((e: any) => e.measuredWeight)).toEqual([150000]);
     expect((await history(cookie, ALT)).body.entries.map((e: any) => e.measuredWeight)).toEqual([90000]);
+  });
+
+  it("shows a saved storage reading as the unverified total everywhere", async () => {
+    const cookie = await signIn(ALICE);
+    const saved = await save(cookie, submission(MAIN, { measuredWeight: 33800 }));
+    expect(saved.body.entry.measuredWeight).toBe(169000);
+    const listed = await history(cookie, MAIN);
+    expect(listed.body.entries.map((e: any) => e.measuredWeight)).toEqual([169000]);
+    expect(listed.body.check).toMatchObject({ status: "unverified", reason: "storage_reading", measuredWeight: 169000 });
+    expect((await get("/lab/api/me", cookie)).body.accounts[0].warWeight).toBe(169000);
   });
 
   it("refuses an export from a different account and stores nothing", async () => {

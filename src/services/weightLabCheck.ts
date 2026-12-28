@@ -24,11 +24,23 @@ export const WEIGHT_CHECK_MODEL = {
 
 const DAY_MS = 24 * 60 * 60_000;
 
-export type WeightCheckReason = "unsupported_town_hall" | "unknown_levels" | "too_far" | "export_too_old" | "town_hall_changed" | "relinked";
+export type WeightCheckReason = "storage_reading" | "unsupported_town_hall" | "unknown_levels" | "too_far" | "export_too_old" | "town_hall_changed" | "relinked";
 export type WeightCheck = { entryId: string; measuredWeight: number } & (
   | { status: "verified"; expiresAt: string }
   | { status: "unverified"; reason: WeightCheckReason }
 );
+
+/** The largest one storage can show: a fifth of the highest known total (TH19, 190,000). */
+const MAX_STORAGE_READING = 38_000;
+
+/**
+ * Purpose: saved entries do not say how the number was read. From Town Hall 9 a total is above any single storage,
+ * so a number that small is one storage, a fifth of the total. Lower Town Halls overlap and are left as saved.
+ * Keep in step with `resolveMeasuredWeight` in ops/weights/measurement.mjs.
+ */
+export function totalWarWeight(measuredWeight: number, townHall: number): number {
+  return townHall >= 9 && measuredWeight <= MAX_STORAGE_READING ? measuredWeight * 5 : measuredWeight;
+}
 
 /** Purpose: total upgrade points of the standing defenses, traps and walls; null when a level is not in the table. */
 export function villageUpgradePoints(village: unknown): number | null {
@@ -79,9 +91,11 @@ export async function readWeightCheck(
     select: { id: true, measuredWeight: true, townHall: true, village: true, exportCapturedAt: true, createdAt: true },
   });
   if (!row) return null;
-  const base = { entryId: row.id, measuredWeight: row.measuredWeight };
+  const base = { entryId: row.id, measuredWeight: totalWarWeight(row.measuredWeight, row.townHall) };
   const unverified = (reason: WeightCheckReason): WeightCheck => ({ ...base, status: "unverified", reason });
 
+  // A converted number was never checked as typed, so it stays unverified.
+  if (base.measuredWeight !== row.measuredWeight) return unverified("storage_reading");
   const reason = compareWithVillage(row.village, row.townHall, row.measuredWeight);
   if (reason) return unverified(reason);
   const expiresAt = row.exportCapturedAt.getTime() + WEIGHT_CHECK_MODEL.validDays * DAY_MS;

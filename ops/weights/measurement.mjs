@@ -7,6 +7,8 @@ export const verifiedTownHallMaximums = Object.freeze({ 19: 190_000 });
 // It does not establish one-storage multipliers for TH1–7.
 export const verifiedStorageMultipliers = Object.freeze({ 8: 4, ...Object.fromEntries(Array.from({ length: 11 }, (_, index) => [index + 9, 5])) });
 
+const MAX_STORAGE_READING = verifiedTownHallMaximums[19] / verifiedStorageMultipliers[19];
+
 /** Interpret one preserved input string without converting a previous derived value. */
 export function resolveMeasuredWeight(rawInput, townHall, inputMode = 'auto') {
   const raw = typeof rawInput === 'string' ? rawInput.trim() : '';
@@ -26,8 +28,20 @@ export function resolveMeasuredWeight(rawInput, townHall, inputMode = 'auto') {
     return { status: 'valid', ...base, enteredValue, visibleWeight: enteredValue * multiplier, mode: 'storage', multiplier };
   }
 
-  if (maximumVisibleWeight !== null && multiplier !== null && enteredValue <= maximumVisibleWeight / multiplier) {
+  // From TH9 a total is above any single storage, so a number within the largest storage reading is one storage.
+  // Keep in step with `totalWarWeight` in src/services/weightLabCheck.ts.
+  if (townHall >= 9 && multiplier !== null && enteredValue <= MAX_STORAGE_READING) {
     return { status: 'valid', ...base, enteredValue, visibleWeight: enteredValue * multiplier, mode: 'storage', multiplier };
   }
   return { status: 'valid', ...base, enteredValue, visibleWeight: enteredValue, mode: maximumVisibleWeight === null ? 'unverified' : 'visible' };
+}
+
+/**
+ * Account cards: last saved day (the date the card shows), then war weight, then Town Hall, each highest first.
+ * A missing value goes last; full ties keep the given order.
+ */
+export function sortAccounts(accounts) {
+  const day = (at) => (at ? new Date(at).setHours(0, 0, 0, 0) : null);
+  const down = (a, b) => (b ?? -Infinity) - (a ?? -Infinity) || 0;
+  return [...accounts].sort((a, b) => down(day(a.lastSavedAt), day(b.lastSavedAt)) || down(a.warWeight, b.warWeight) || down(a.townHall, b.townHall));
 }

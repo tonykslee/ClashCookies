@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveMeasuredWeight, verifiedTownHallMaximums } from './measurement.mjs';
+import { resolveMeasuredWeight, sortAccounts, verifiedTownHallMaximums } from './measurement.mjs';
 
 test('TH19 storage boundary converts exactly once and the next integer stays a total', () => {
   assert.equal(verifiedTownHallMaximums[19], 190_000);
@@ -51,4 +51,25 @@ test('blank and invalid measurements do not become a projected total', () => {
     assert.equal(result.status, 'invalid', `${raw} must be rejected`);
     assert.equal(result.visibleWeight, null);
   }
+});
+
+test('Auto reads one storage from Town Hall 9, and never multiplies a total', () => {
+  for (const townHall of [9, 15, 17, 18, 19]) assert.equal(resolveMeasuredWeight('33800', townHall).visibleWeight, 169_000);
+  assert.equal(resolveMeasuredWeight('169000', 17).visibleWeight, 169_000);
+  assert.equal(resolveMeasuredWeight('38001', 17).visibleWeight, 38_001);
+  assert.equal(resolveMeasuredWeight('33800', 8).visibleWeight, 33_800, 'lower Town Halls overlap and stay as entered');
+  assert.equal(resolveMeasuredWeight('33800', 17, 'total').visibleWeight, 33_800);
+});
+
+test('account cards sort by saved day, then war weight, then Town Hall, with missing values last', () => {
+  const card = (name, lastSavedAt, warWeight, townHall) => ({ name, lastSavedAt, warWeight, townHall });
+  const given = [
+    card('never', null, null, null), card('neverTh18', null, null, 18),
+    card('older', '2026-12-01T12:00:00Z', 190_000, 19),
+    card('lowTh', '2026-12-20T12:00:00Z', 150_000, 15), card('tieA', '2026-12-20T12:01:00Z', 150_000, 16),
+    card('noWeight', '2026-12-20T13:00:00Z', null, 19), card('heavy', '2026-12-20T11:00:00Z', 169_000, 14),
+    card('tieB', '2026-12-20T12:00:00Z', 150_000, 16),
+  ];
+  assert.deepEqual(sortAccounts(given).map((a) => a.name), ['heavy', 'tieA', 'tieB', 'lowTh', 'noWeight', 'older', 'neverTh18', 'never']);
+  assert.equal(given[0].name, 'never', 'the given list is not reordered in place');
 });

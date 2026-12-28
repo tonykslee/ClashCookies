@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WEIGHT_CHECK_MODEL, compareWithVillage, villageUpgradePoints } from "../src/services/weightLabCheck";
+import { WEIGHT_CHECK_MODEL, compareWithVillage, totalWarWeight, villageUpgradePoints } from "../src/services/weightLabCheck";
 import { WEIGHT_CHECK_POINTS } from "../src/services/weightLabCheckPoints";
 // @ts-expect-error The website module is plain JavaScript without declarations.
 import { items } from "../ops/weights/weight-data.mjs";
@@ -7,6 +7,13 @@ import { items } from "../ops/weights/weight-data.mjs";
 const village = { buildings: [{ data: 1000001, lvl: 15 }, { data: 1000009, lvl: 20, cnt: 8 }], traps: [{ data: 12000000, lvl: 8, cnt: 5 }] };
 
 describe("Weight Lab weight check", () => {
+  it("turns a saved storage reading into the total once, and leaves totals alone", () => {
+    expect(totalWarWeight(33_800, 17)).toBe(169_000);
+    expect(totalWarWeight(totalWarWeight(33_800, 17), 17)).toBe(169_000);
+    expect(totalWarWeight(38_001, 17)).toBe(38_001);
+    expect(totalWarWeight(33_800, 8)).toBe(33_800);
+  });
+
   it("copies exactly the website's defense, trap and wall upgrade points", () => {
     const expected = Object.fromEntries(
       (Object.values(items) as Array<{ id: number; category: string; staticWeight: Record<string, number> }>)

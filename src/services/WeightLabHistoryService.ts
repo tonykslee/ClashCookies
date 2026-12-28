@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { getPlayerLinksForDiscordUserWithTrust, normalizePlayerTag } from "./PlayerLinkService";
-import { readWeightCheck, type WeightCheck } from "./weightLabCheck";
+import { readWeightCheck, totalWarWeight, type WeightCheck } from "./weightLabCheck";
 
 /**
  * Private Weight Lab history. PlayerLink stays the only owner of who holds a tag: every read and write needs the
@@ -82,7 +82,7 @@ const entrySelect = {
 } satisfies Prisma.WeightLabAnalysisSelect;
 
 function toEntry({ createdAt, exportCapturedAt, ...row }: Prisma.WeightLabAnalysisGetPayload<{ select: typeof entrySelect }>): WeightLabEntry {
-  return { ...row, savedAt: createdAt.toISOString(), exportedAt: exportCapturedAt.toISOString() };
+  return { ...row, measuredWeight: totalWarWeight(row.measuredWeight, row.townHall), savedAt: createdAt.toISOString(), exportedAt: exportCapturedAt.toISOString() };
 }
 
 /** Purpose: confirm the member holds the tag, and keep that true until the surrounding transaction ends. */
@@ -96,17 +96,26 @@ async function holdsTag(tx: Prisma.TransactionClient, discordUserId: string, pla
 export async function listWeightLabAccounts(discordUserId: string) {
   const links = await getPlayerLinksForDiscordUserWithTrust({ discordUserId });
   const playerTags = links.map((link) => link.playerTag);
-  const [current, saved] = await Promise.all([
+  const [current, saved, newest] = await Promise.all([
     prisma.playerCurrent.findMany({ where: { playerTag: { in: playerTags } }, select: { playerTag: true, playerName: true, townHall: true } }),
     prisma.weightLabAnalysis.groupBy({ by: ["playerTag"], where: { discordUserId, playerTag: { in: playerTags } }, _max: { createdAt: true } }),
+    // The same "newest export" the weight check reads, one row per account.
+    prisma.weightLabAnalysis.findMany({
+      where: { discordUserId, playerTag: { in: playerTags } },
+      distinct: ["playerTag"],
+      orderBy: [{ playerTag: "asc" }, { exportCapturedAt: "desc" }, { createdAt: "desc" }],
+      select: { playerTag: true, measuredWeight: true, townHall: true },
+    }),
   ]);
   return links.map(({ playerTag, playerName }) => {
     const known = current.find((row) => row.playerTag === playerTag);
+    const weight = newest.find((row) => row.playerTag === playerTag);
     return {
       playerTag,
       playerName: playerName ?? known?.playerName ?? null,
       townHall: known?.townHall ?? null,
       lastSavedAt: saved.find((row) => row.playerTag === playerTag)?._max.createdAt?.toISOString() ?? null,
+      warWeight: weight ? totalWarWeight(weight.measuredWeight, weight.townHall) : null,
     };
   });
 }
