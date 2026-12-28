@@ -1403,13 +1403,8 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
   });
 
   describe("stored weekly quests", () => {
-    // End Sunday morning so the database's real clock has settled the fixture even when CI starts early Monday.
-    const RAID_START = 3 * 24 + 7;
+    const RAID_START = 4 * 24 + 7;
     const RAID_END = RAID_START + 72;
-    const AFTER_SETTLEMENT = at(RAID_END + 26);
-    const runAt = (now: Date, overrides?: NodeJS.ProcessEnv) =>
-      runDuskEarnings({ guildId: GUILD, env: overrides ?? env(), now });
-    const run = (overrides?: NodeJS.ProcessEnv) => runAt(AFTER_SETTLEMENT, overrides);
     /** A settled weekend before the quest week, which is what makes a member eligible for raid quests. */
     const HISTORY = RAID_START - 14 * 24;
 
@@ -1669,8 +1664,8 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
       }) as NodeJS.ProcessEnv;
     const runBoth = async (overrides: NodeJS.ProcessEnv) => {
       await Promise.all([
-        runDuskEarnings({ guildId: GUILD, env: overrides, now: AFTER_SETTLEMENT }),
-        runDuskEarnings({ guildId: OTHER_GUILD, env: overrides, now: AFTER_SETTLEMENT }),
+        runDuskEarnings({ guildId: GUILD, env: overrides }),
+        runDuskEarnings({ guildId: OTHER_GUILD, env: overrides }),
       ]);
     };
     async function sameRaidInBothGuilds() {
