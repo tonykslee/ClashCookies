@@ -221,7 +221,7 @@ export function buildOverviewPage(
 }
 
 /** A game icon from the application emojis, or the plain character used before it was added. */
-const uiIcon = (icons: ReadonlyMap<string, string>, name: "xp" | "trophy" | "raid", fallback: string): string =>
+const uiIcon = (icons: ReadonlyMap<string, string>, name: "xp" | "trophy" | "raid" | "war" | "cwl" | "games", fallback: string): string =>
   icons.get(profileIconEmojiName("ui", name)) ?? fallback;
 
 /** Purpose: list items on wrapped lines without ever passing one block's budget. */
@@ -467,6 +467,7 @@ export function buildTodoPage(
     return finish(container, frame);
   }
   const mark = (done: boolean) => (done ? "✅" : "🟡");
+  const named = (icon: "raid" | "war" | "cwl" | "games", label: string) => [uiIcon(icons, icon, ""), label].filter(Boolean).join(" ");
   const ends = (label: string, at: Date | null, clan: string) => `${at ? `${label} ${relative(at)}` : "End time not known"}, ${clan}`;
   const blocks: Block[] = [];
 
@@ -480,9 +481,9 @@ export function buildTodoPage(
     });
     blocks.push({
       state: war.preparation ? "idle" : left > 0 ? "left" : "done",
-      text: [`### ${war.preparation ? "" : `${mark(left <= 0)} `}${title}`, ends(war.preparation ? "Phase ends" : "Ends", war.endsAt, clanText(war.clanName, war.clanTag)), ...lines].join("\n"),
+      text: [`### ${war.preparation ? "" : `${mark(left <= 0)} `}${named("war", title)}`, ends(war.preparation ? "Phase ends" : "Ends", war.endsAt, clanText(war.clanName, war.clanTag)), ...lines].join("\n"),
     });
-  } else blocks.push({ state: "idle", text: "### War\nNo war right now." });
+  } else blocks.push({ state: "idle", text: `### ${named("war", "War")}\nNo war right now.` });
 
   const { cwl } = status;
   if (cwl) {
@@ -492,18 +493,17 @@ export function buildTodoPage(
     const title = cwl.preparation ? `CWL${dayText}: preparation` : done ? `CWL${dayText}: hit done` : `CWL${dayText}: 1 hit left`;
     blocks.push({
       state: cwl.preparation ? "idle" : done ? "done" : "left",
-      text: [`### ${cwl.preparation ? "" : `${mark(done)} `}${title}`, ends(cwl.preparation ? "Phase ends" : "Battle day ends", cwl.endsAt, clanText(cwl.clanName, cwl.clanTag)), ...hits].join("\n"),
+      text: [`### ${cwl.preparation ? "" : `${mark(done)} `}${named("cwl", title)}`, ends(cwl.preparation ? "Phase ends" : "Battle day ends", cwl.endsAt, clanText(cwl.clanName, cwl.clanTag)), ...hits].join("\n"),
     });
   } else blocks.push({ state: "idle", text: "-# No CWL right now." });
 
   const { raids } = status;
   if (raids) {
     const done = raids.used !== null && raids.used >= raids.max;
-    const raidIcon = uiIcon(icons, "raid", "");
-    const named = `${raidIcon ? `${raidIcon} ` : ""}Capital raids`;
+    const heading = named("raid", "Capital raids");
     const title = raids.used === null
-      ? `${named}: attacks not checked yet`
-      : `${mark(done)} ${named}: ${raids.used} of ${raids.max} attacks`;
+      ? `${heading}: attacks not checked yet`
+      : `${mark(done)} ${heading}: ${raids.used} of ${raids.max} attacks`;
     blocks.push({
       state: raids.used === null ? "idle" : done ? "done" : "left",
       text: `### ${title}\n${ends("Ends", raids.endsAt, raids.clanTag ? clanText(raids.clanName, raids.clanTag) : "raid clan not known")}`,
@@ -516,9 +516,9 @@ export function buildTodoPage(
     const clan = todo.gamesClan ? clanText(todo.gamesClan.name, todo.gamesClan.tag) : "clan not confirmed";
     blocks.push({
       state: done ? "done" : games.ended ? "idle" : "left",
-      text: `### ${done ? "✅ " : games.ended ? "" : "🟡 "}Clan games: ${num(games.points)} of ${num(games.target)} points\n${ends(games.ended ? "Rewards close" : "Ends", games.endsAt, clan)}`,
+      text: `### ${done ? "✅ " : games.ended ? "" : "🟡 "}${named("games", "Clan games")}: ${num(games.points)} of ${num(games.target)} points\n${ends(games.ended ? "Rewards close" : "Ends", games.endsAt, clan)}`,
     });
-  } else blocks.push({ state: "idle", text: "### Clan games\nNo clan games right now." });
+  } else blocks.push({ state: "idle", text: `### ${named("games", "Clan games")}\nNo clan games right now.` });
 
   const order = { left: 0, done: 1, idle: 2 };
   blocks.sort((a, b) => order[a.state] - order[b.state]);

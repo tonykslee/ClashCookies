@@ -5410,7 +5410,7 @@
             "Only your own linked accounts show war weight, building levels, to-do, war stats and history. Ownership is checked on every press. Another player's tag shows public game data only.",
             "War weight is labelled verified, recorded or estimated with its source and links to Weight Lab. Building levels come only from a village you saved there.",
             "Last seen is the latest thing Dusk saw your account do, such as donating or earning war stars. It is not a login time.",
-            "Troop, spell, hero, equipment, pet, defense, trap, wall, Town Hall, XP, trophy and raid icons appear once the bot's icon emojis are added; until then names are shown. Artwork from ClashKing; unofficial content, not endorsed by Supercell.",
+            "Troop, spell, hero, equipment, pet, defense, trap, wall, Town Hall, XP, trophy, raid, war, CWL and clan games icons appear once the bot's icon emojis are added; until then names are shown. Artwork from ClashKing; unofficial content, not endorsed by Supercell.",
             "Records from the Dusk server's tracked clans show only to its members. Missing figures are named as missing, never shown as zero.",
             "Use `visibility:public` with a `tag` to post public game data in channel.",
             "The command is gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default."

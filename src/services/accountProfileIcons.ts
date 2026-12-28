@@ -25,7 +25,8 @@ export const BUILDING_GROUPS: Array<[string, Array<[number, string]>]> = [
 const PREFIX: Record<ProfileIconKind, string> = { troop: "tr", spell: "sp", hero: "hr", equipment: "eq", pet: "pt", ui: "ui" };
 const CATALOG_KINDS: CatalogKind[] = ["troop", "spell", "hero", "equipment", "pet"];
 const TOWN_HALLS = 19;
-const UI_ICONS = { xp: "icons/Icon_HV_XP.png", trophy: "icons/Icon_HV_Trophy.png", raid: "icons/Icon_HV_Raid_Attack.png" };
+const UI_ICONS = { xp: "icons/Icon_HV_XP.png", trophy: "icons/Icon_HV_Trophy.png", raid: "icons/Icon_HV_Raid_Attack.png",
+  war: "icons/Icon_DC_War.png", cwl: "icons/Icon_DC_CWL.png", games: "icons/Icon_HV_Clan_Games_Medal.png" };
 
 /** Town Hall emojis from this import; preferred over the older `th<level>` ones, which are left in place. */
 export const townHallIconEmojiName = (level: number): string => `ck_th${level}`;

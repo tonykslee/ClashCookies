@@ -369,11 +369,16 @@ describe("icon columns", () => {
   });
 
   it("uses the game's XP, trophy and raid icons once they are added", () => {
-    const icons = new Map(["xp", "trophy", "raid"].map((name) => [profileIconEmojiName("ui", name), `<:ck_ui_${name}:${id}>`]));
+    const icons = new Map(["xp", "trophy", "raid", "war", "cwl", "games"].map((name) => [profileIconEmojiName("ui", name), `<:ck_ui_${name}:${id}>`]));
     const top = textOf(buildOverviewPage(frame("overview"), overview, icons));
     expect(top).toContain(`<:ck_ui_xp:${id}> XP level **243**`);
     expect(top).toContain(`<:ck_ui_trophy:${id}> **5,214** trophies`);
     expect(textOf(buildTodoPage(frame("todo"), todo, icons))).toContain(`<:ck_ui_raid:${id}> Capital raids`);
+    const todoText = textOf(buildTodoPage(frame("todo"), todo, icons));
+    expect(todoText).toContain(`<:ck_ui_war:${id}> War`);
+    expect(todoText).toContain(`<:ck_ui_games:${id}> Clan games`);
+    const cwl = { ...todo, status: { ...todo.status, cwl: { preparation: false, used: 0, max: 1, endsAt: null, clanName: "Dusk", clanTag: "#2QPLY8GV" } } };
+    expect(textOf(buildTodoPage(frame("todo"), cwl as typeof todo, icons))).toContain(`<:ck_ui_cwl:${id}> CWL`);
   });
 });
 
