@@ -18,7 +18,7 @@ import {
   type ProfilePage,
   type ProgressionTab,
 } from "../src/services/AccountProfileViewService";
-import { profileIconEmojiName } from "../src/services/accountProfileIcons";
+import { BUILDING_GROUPS, buildingIconEmojiName, profileIconEmojiName } from "../src/services/accountProfileIcons";
 import type { ProfileStats, ProfileTodo } from "../src/services/AccountProfileDataService";
 import { WEIGHT_CHECK_POINTS } from "../src/services/weightLabCheckPoints";
 
@@ -283,7 +283,7 @@ describe("account follow-ups", () => {
     const all = textOf(buildUnitsPage(frame("progression", {}, "troops"), {
       troops: [unit("P.E.K.K.A", 9, 10), unit("Archer", 12, 13)], spells: [], heroes: [], heroEquipment: [],
     }, icons));
-    expect(all).toContain("<:ck_tr_pekka:123456789012345678>\u00a0`9/10`");
+    expect(all).toContain("<:ck_tr_pekka:123456789012345678> `9/10`");
     expect(all).not.toContain("P.E.K.K.A");
     expect(all).toContain("Archer `12/13`");
   });
@@ -307,6 +307,73 @@ describe("account follow-ups", () => {
       expectWithinLimits(page);
       expect(textOf(page).match(/and \d+ more/g)).toBeNull();
     }
+  });
+});
+
+describe("icon columns", () => {
+  const id = "123456789012345678";
+  const unit = (name: string, level: number, maxLevel = level) => ({ name, level, maxLevel, village: "home" });
+  const iconsFor = (kind: "troop" | "hero" | "equipment", names: string[]) =>
+    names.map((name) => [profileIconEmojiName(kind, name), `<:${profileIconEmojiName(kind, name)}:${id}>`] as const);
+  const boxes = (line: string) => [...line.matchAll(/`([^`]*)`/g)].map((match) => match[1]);
+
+  it("lays troops out in equal columns, in order, with every level kept", () => {
+    const names = ["Barbarian", "Archer", "Giant", "Goblin", "Wall Breaker", "Balloon"];
+    const troops = names.map((name, i) => (i === 4 ? unit(name, 14, 15) : unit(name, 10 + i)));
+    const all = textOf(buildUnitsPage(frame("progression", {}, "troops"), { troops, spells: [], heroes: [], heroEquipment: [] },
+      new Map(iconsFor("troop", names))));
+    const rows = all.split("\n").filter((line) => line.startsWith("<:ck_tr_"));
+    expect(rows.map((row) => boxes(row).length)).toEqual([3, 3]);
+    expect(rows.flatMap(boxes).map((box) => box.trim())).toEqual(["10", "11", "12", "13", "14/15", "15"]);
+    expect(new Set(rows.flatMap(boxes).map((box) => box.length))).toEqual(new Set([5]));
+    expect(rows.join(" ").match(/ck_tr_[a-z_]+/g)).toEqual(names.map((name) => profileIconEmojiName("troop", name)));
+  });
+
+  it("gives each hero one row with its equipment beside it", () => {
+    const heroes = [
+      { ...unit("Barbarian King", 112, 115), equipment: [unit("Giant Gauntlet", 27), unit("Spiky Ball", 24, 27)] },
+      { ...unit("Archer Queen", 95), equipment: [unit("Frozen Arrow", 27)] },
+    ];
+    const all = textOf(buildUnitsPage(frame("progression", {}, "heroes"), { troops: [], spells: [], heroes, heroEquipment: [] },
+      new Map([...iconsFor("hero", ["Barbarian King", "Archer Queen"]), ...iconsFor("equipment", ["Giant Gauntlet", "Spiky Ball", "Frozen Arrow"])])));
+    const rows = all.split("\n").filter((line) => line.startsWith("<:ck_hr_"));
+    expect(rows.map((row) => boxes(row).map((box) => box.trim()))).toEqual([["112/115", "27", "24/27"], ["95", "27"]]);
+    expect(boxes(rows[1])[0]).toHaveLength(boxes(rows[0])[0].length);
+  });
+
+  it("draws each defence, trap and wall at the level the player has", () => {
+    const max = (data: number) => Math.max(...Object.keys(WEIGHT_CHECK_POINTS[data]).map(Number));
+    const rows = [{ data: 1000008, lvl: max(1000008), cnt: 7 }, { data: 1000008, lvl: max(1000008) - 1, cnt: 1 }];
+    const levels = rows.map((row) => row.lvl);
+    const icons = new Map(levels.map((lvl) => [buildingIconEmojiName(1000008, lvl), `<:${buildingIconEmojiName(1000008, lvl)}:${id}>`]));
+    const all = textOf(buildBuildingsPage(frame("progression", {}, "buildings"),
+      { weight: { kind: "none" }, village: { savedAt: new Date("2026-12-20T00:00:00Z"), village: { timestamp: 1, buildings: rows } } }, icons));
+    const line = all.split("\n").find((entry) => entry.startsWith("<:ck_b"))!;
+    expect(line.match(/ck_b8_\d+/g)).toEqual(levels.map((lvl) => `ck_b8_${lvl}`));
+    expect(boxes(line).map((box) => box.trim())).toEqual([`${levels[0]}\u00a0×7`, `${levels[1]}/${levels[0]}`]);
+  });
+
+  it("keeps every level of a half-upgraded village inside one message", () => {
+    const items = BUILDING_GROUPS.flatMap(([, list]) => list);
+    const buildings = items.flatMap(([data]) => {
+      const max = Math.max(...Object.keys(WEIGHT_CHECK_POINTS[data] ?? {}).map(Number));
+      return [{ data, lvl: max, cnt: 140 }, { data, lvl: max - 1, cnt: 140 }].filter((row) => row.lvl > 0);
+    });
+    const icons = new Map(buildings.map((row) => [buildingIconEmojiName(row.data, row.lvl),
+      `<:${buildingIconEmojiName(row.data, row.lvl)}:1234567890123456789>`]));
+    const all = textOf(buildBuildingsPage(frame("progression", {}, "buildings"),
+      { weight: { kind: "none" }, village: { savedAt: new Date("2026-12-20T00:00:00Z"), village: { timestamp: 1, buildings } } }, icons));
+    expect(all).not.toMatch(/and \d+ more/);
+    expect(all.match(/<:ck_[bt]\d+_\d+:/g)).toHaveLength(buildings.length);
+    expect(all.length).toBeLessThanOrEqual(4000);
+  });
+
+  it("uses the game's XP, trophy and raid icons once they are added", () => {
+    const icons = new Map(["xp", "trophy", "raid"].map((name) => [profileIconEmojiName("ui", name), `<:ck_ui_${name}:${id}>`]));
+    const top = textOf(buildOverviewPage(frame("overview"), overview, icons));
+    expect(top).toContain(`<:ck_ui_xp:${id}> XP level **243**`);
+    expect(top).toContain(`<:ck_ui_trophy:${id}> **5,214** trophies`);
+    expect(textOf(buildTodoPage(frame("todo"), todo, icons))).toContain(`<:ck_ui_raid:${id}> Capital raids`);
   });
 });
 

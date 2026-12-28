@@ -134,6 +134,7 @@ async function showPage(input: {
   try {
     if (page === "overview") {
       const badges = await resolveCompetitiveLeagueBadgeMap(client);
+      const icons = await resolveProfileIcons(client);
       const leftToDo = own
         ? await resolveScopes(client, interaction)
           .then((scopes) => loadProfileTodo({ discordUserId: context.requesterId, tag, ...scopes }))
@@ -163,11 +164,11 @@ async function showPage(input: {
         await show(buildFailedPage(frame));
         return;
       }
-      await show(buildOverviewPage(frame, model(unseen)));
+      await show(buildOverviewPage(frame, model(unseen), icons));
       // Stored data is on screen already; bring it up to date in the same message.
       if (current && needsLiveRead(current)) {
         const live = await loadLivePlayer(cocService, tag);
-        if (live) await show(buildOverviewPage(frame, model(live)));
+        if (live) await show(buildOverviewPage(frame, model(live), icons));
       }
       return;
     }
@@ -181,7 +182,7 @@ async function showPage(input: {
           linkedName: owned.find((account) => account.tag === tag)?.name ?? "",
           recordGuildIds,
         });
-        await show(buildBuildingsPage(frame, data));
+        await show(buildBuildingsPage(frame, data, await resolveProfileIcons(client)));
         return;
       }
       const [player, icons] = await Promise.all([loadLivePlayer(cocService, tag), resolveProfileIcons(client)]);
@@ -193,7 +194,7 @@ async function showPage(input: {
     if (page === "todo" && own) {
       const scopes = await resolveScopes(client, interaction);
       const todo = await loadProfileTodo({ discordUserId: context.requesterId, tag, ...scopes, cocService });
-      await show(todo ? buildTodoPage(frame, todo) : buildUnlinkedPage(context));
+      await show(todo ? buildTodoPage(frame, todo, await resolveProfileIcons(client)) : buildUnlinkedPage(context));
       return;
     }
     if (page === "history" && own) {

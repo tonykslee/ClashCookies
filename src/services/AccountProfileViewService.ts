@@ -9,7 +9,7 @@ import {
   TextDisplayBuilder,
   ThumbnailBuilder,
 } from "discord.js";
-import { profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
+import { BUILDING_GROUPS, buildingIconEmojiName, profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import type {
   LivePlayer,
@@ -185,7 +185,11 @@ function emojiUrl(badge: string | null): string | null {
   return match ? `https://cdn.discordapp.com/emojis/${match[2]}.${match[1] ? "gif" : "png"}?size=128&quality=lossless` : null;
 }
 
-export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): ContainerBuilder {
+export function buildOverviewPage(
+  frame: ProfileFrame,
+  model: OverviewModel,
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   const { identity, context } = frame;
   const league = model.leagueName
     ? `${model.leagueEmoji ? `${model.leagueEmoji} ` : ""}**${safeText(model.leagueName)}**`
@@ -200,7 +204,7 @@ export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): Co
   } else container.addTextDisplayComponents(header);
   const icon = identity.townHallIcon ? `${identity.townHallIcon} ` : "";
   container.addTextDisplayComponents(
-    text(`${icon}**Town Hall ${model.townHall ?? "not known"}**, XP level **${num(model.expLevel)}**\n🏆 **${num(model.trophies)}** trophies\n⭐ **${num(model.warStars)}** war stars`),
+    text(`${icon}**Town Hall ${model.townHall ?? "not known"}**\n${uiIcon(icons, "xp", "✨")} XP level **${num(model.expLevel)}**\n${uiIcon(icons, "trophy", "🏆")} **${num(model.trophies)}** trophies\n⭐ **${num(model.warStars)}** war stars`),
     text(`**Clan** ${clanText(model.clanName, model.clanTag)}`),
   );
   if (model.lastSeenAt !== undefined) {
@@ -216,10 +220,13 @@ export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): Co
   return finish(container, frame);
 }
 
+/** A game icon from the application emojis, or the plain character used before it was added. */
+const uiIcon = (icons: ReadonlyMap<string, string>, name: "xp" | "trophy" | "raid", fallback: string): string =>
+  icons.get(profileIconEmojiName("ui", name)) ?? fallback;
+
 /** Purpose: list items on wrapped lines without ever passing one block's budget. */
 function fitItems(items: string[], budget: number): string {
-  // Icons separate themselves with space alone; words need a dot between them.
-  const gap = items.every((item) => item.startsWith("<")) ? "\u2003" : " · ";
+  const gap = " · ";
   const kept: string[] = [];
   let used = 0;
   for (const item of items) {
@@ -230,43 +237,67 @@ function fitItems(items: string[], budget: number): string {
   return kept.join(gap);
 }
 
-const level = (value: number | undefined, max: number | undefined): string =>
-  max && value !== undefined && value < max ? `\`${value}/${max}\`` : `\`${value ?? "?"}\``;
+const levelText = (value: number | undefined, max: number | undefined): string =>
+  max && value !== undefined && value < max ? `${value}/${max}` : `${value ?? "?"}`;
+const level = (value: number | undefined, max: number | undefined): string => `\`${levelText(value, max)}\``;
 
-const BUILDING_GROUPS: Array<[string, Array<[number, string]>]> = [
-  ["Defenses", [
-    [1000008, "Cannon"], [1000009, "Archer Tower"], [1000011, "Wizard Tower"], [1000012, "Air Defense"], [1000013, "Mortar"],
-    [1000019, "Hidden Tesla"], [1000021, "X-Bow"], [1000027, "Inferno Tower"], [1000032, "Bomb Tower"], [1000028, "Air Sweeper"],
-    [1000031, "Eagle Artillery"], [1000067, "Scattershot"], [1000015, "Builder's Hut"], [1000072, "Spell Tower"], [1000077, "Monolith"],
-    [1000084, "Multi-Archer Tower"], [1000085, "Ricochet Cannon"], [1000079, "Multi-Gear Tower"], [1000089, "Firespitter"],
-    [1000086, "Revenge Tower"], [1000102, "Super Wizard Tower"], [1000107, "Spiky Tower"], [1000108, "Firecracker Tower"],
-  ]],
-  ["Traps", [
-    [12000000, "Bomb"], [12000001, "Spring Trap"], [12000002, "Giant Bomb"], [12000005, "Air Bomb"],
-    [12000006, "Seeking Air Mine"], [12000008, "Skeleton Trap"], [12000016, "Tornado Trap"], [12000020, "Giga Bomb"],
-  ]],
-  ["Walls", [[1000010, "Wall"]]],
-];
+type Cell = { icon: string; value: string };
 
-function villageGroups(village: NonNullable<SavedVillage>): string[] {
+/** A level in a box padded to a set width, so boxes under each other start in the same place. */
+const cell = ({ icon, value }: Cell, width: number): string => `${icon}\`${value.padEnd(width, " ").replace(/ /g, "\u00a0")}\``;
+
+/** Purpose: as many equal columns as a phone holds without wrapping a row, read left to right in the given order. */
+function iconGrid(cells: Cell[], budget: number): string {
+  const width = Math.max(...cells.map((entry) => entry.value.length));
+  // Measured against a phone, where a wider row would wrap and break the columns.
+  const columns = width <= 5 ? 3 : 2;
+  const rows: string[] = [];
+  let used = 0;
+  for (const [index, entry] of cells.entries()) {
+    const text = cell(entry, width);
+    if (used + text.length + 1 > budget) return `${rows.join("\n")}\nand ${cells.length - index} more`;
+    if (index % columns === 0) rows.push(text);
+    else rows[rows.length - 1] += ` ${text}`;
+    used += text.length + 1;
+  }
+  return rows.join("\n");
+}
+
+function villageGroups(village: NonNullable<SavedVillage>, icons: ReadonlyMap<string, string>): string[] {
   const rows = [...(village.village.buildings ?? []), ...(village.village.traps ?? [])];
-  return BUILDING_GROUPS.flatMap(([title, items]) => {
+  const groups = BUILDING_GROUPS.flatMap(([title, items]) => {
     const entries = items.flatMap(([id, name]) => {
       const counts = new Map<number, number>();
       for (const row of rows) {
         if (row.data === id && row.lvl) counts.set(row.lvl, (counts.get(row.lvl) ?? 0) + (row.cnt ?? 1));
       }
       const max = Math.max(...Object.keys(WEIGHT_CHECK_POINTS[id] ?? {}).map(Number));
-      return [...counts.entries()].sort(([a], [b]) => b - a)
-        .map(([lvl, count]) => `${name} ${level(lvl, max)}${count > 1 ? ` ×${count}` : ""}`);
+      return [...counts.entries()].sort(([a], [b]) => b - a).map(([lvl, count]) => ({
+        icon: icons.get(buildingIconEmojiName(id, lvl)),
+        name,
+        level: levelText(lvl, max),
+        count: count > 1 ? `×${count}` : "",
+      }));
     });
-    return entries.length ? [`**${title}**\n${fitItems(entries, title === "Defenses" ? 1500 : 500)}`] : [];
+    if (!entries.length) return [];
+    const drawn = entries.every((entry) => entry.icon);
+    return [{ title, body: (budget: number) => (drawn
+      ? iconGrid(entries.map((entry) => ({ icon: entry.icon!, value: [entry.level, entry.count].filter(Boolean).join(" ") })), budget)
+      : fitItems(entries.map((entry) => `${entry.name} \`${entry.level}\`${entry.count ? ` ${entry.count}` : ""}`), budget)) }];
   });
+  return shareBudget(groups, VILLAGE_BUDGET);
 }
+
+/** Of the 4,000 characters a message allows, what the village may use beside the header and controls. */
+const VILLAGE_BUDGET = 3400;
 
 const WEIGHT_WORD = { verified: "verified", recorded: "recorded", estimated: "estimated" } as const;
 
-export function buildBuildingsPage(frame: ProfileFrame, model: { weight: ProfileWeight; village: SavedVillage }): ContainerBuilder {
+export function buildBuildingsPage(
+  frame: ProfileFrame,
+  model: { weight: ProfileWeight; village: SavedVillage },
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   const { weight, village } = model;
   const container = startPage(frame, ACCOUNT_PROFILE_COLOR.normal);
   const lab = new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(WEIGHT_LAB_URL).setLabel("Open Weight Lab");
@@ -279,7 +310,7 @@ export function buildBuildingsPage(frame: ProfileFrame, model: { weight: Profile
     container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(summary).setButtonAccessory(lab));
   }
   if (village) {
-    const groups = villageGroups(village);
+    const groups = villageGroups(village, icons);
     container.addSeparatorComponents(new SeparatorBuilder());
     for (const group of groups) container.addTextDisplayComponents(text(group));
     container.addTextDisplayComponents(text(`${groups.length ? "-# `8/9` has levels left. A single number is maxed.\n" : ""}-# From the village you saved in Weight Lab ${day(village.savedAt)}`));
@@ -296,31 +327,65 @@ const DARK_TROOPS = new Set(["Minion", "Hog Rider", "Valkyrie", "Golem", "Witch"
 const SUPER_FORMS = new Set(["Sneaky Goblin", "Rocket Balloon", "Inferno Dragon", "Ice Hound"]);
 
 const home = (units: LiveUnit[] | undefined): LiveUnit[] => (units ?? []).filter((unit) => unit.name && (unit.village ?? "home") === "home");
+type UnitGroup = { title: string; units: LiveUnit[]; kind: ProfileIconKind; icons: ReadonlyMap<string, string> };
+
+const unitIcon = (unit: LiveUnit, kind: ProfileIconKind, icons: ReadonlyMap<string, string>): string | undefined =>
+  icons.get(profileIconEmojiName(kind, unit.name!));
+
 /** The icon stands in for the name where the application has one. */
 function unitText(unit: LiveUnit, kind: ProfileIconKind, icons: ReadonlyMap<string, string>): string {
-  const icon = icons.get(profileIconEmojiName(kind, unit.name!));
-  // A non-breaking space keeps a level on the same line as its icon.
-  return icon ? `${icon}\u00a0${level(unit.level, unit.maxLevel)}` : `${safeText(unit.name!, 40)} ${level(unit.level, unit.maxLevel)}`;
+  return `${unitIcon(unit, kind, icons) ?? safeText(unit.name!, 40)} ${level(unit.level, unit.maxLevel)}`;
 }
 
-type UnitGroup = { title: string; items: string[] };
-
 function unitGroup(title: string, units: LiveUnit[], kind: ProfileIconKind, icons: ReadonlyMap<string, string>): UnitGroup {
-  return { title, items: units.map((unit) => unitText(unit, kind, icons)) };
+  return { title, units, kind, icons };
+}
+
+/** Columns when every unit has an icon; words otherwise, which would not line up. */
+function unitBody({ units, kind, icons }: UnitGroup, budget: number): string {
+  return units.every((unit) => unitIcon(unit, kind, icons))
+    ? iconGrid(units.map((unit) => ({ icon: unitIcon(unit, kind, icons)!, value: levelText(unit.level, unit.maxLevel) })), budget)
+    : fitItems(units.map((unit) => unitText(unit, kind, icons)), budget);
 }
 
 /** Purpose: share one page's text budget so a long group uses what short ones leave, in the order given. */
-function fitGroups(groups: UnitGroup[], total: number): string[] {
-  const shown = groups.filter((group) => group.items.length);
-  const size = (group: UnitGroup) => group.items.reduce((sum, item) => sum + item.length + 3, 0);
-  const budgets = new Map<UnitGroup, number>();
+function shareBudget(groups: Array<{ title: string; body: (budget: number) => string }>, total: number): string[] {
+  const size = (group: (typeof groups)[number]) => group.body(Number.MAX_SAFE_INTEGER).length + group.title.length + 8;
+  const budgets = new Map<(typeof groups)[number], number>();
   let remaining = total;
-  [...shown].sort((a, b) => size(a) - size(b)).forEach((group, index) => {
-    const budget = Math.min(size(group), Math.floor(remaining / (shown.length - index)));
+  [...groups].sort((a, b) => size(a) - size(b)).forEach((group, index) => {
+    const budget = Math.min(size(group), Math.floor(remaining / (groups.length - index)));
     budgets.set(group, budget);
     remaining -= budget;
   });
-  return shown.map((group) => `**${group.title}**\n${fitItems(group.items, budgets.get(group)!)}`);
+  return groups.map((group) => `**${group.title}**\n${group.body(budgets.get(group)!)}`);
+}
+
+function fitGroups(groups: UnitGroup[], total: number): string[] {
+  return shareBudget(groups.filter((group) => group.units.length)
+    .map((group) => ({ title: group.title, body: (budget: number) => unitBody(group, budget) })), total);
+}
+
+/** One row per hero: the hero, then what it wears, spaced tightly enough to stay on one phone line. */
+function heroRows(heroes: NonNullable<LivePlayer["heroes"]>, icons: ReadonlyMap<string, string>): string {
+  const gearOf = (hero: (typeof heroes)[number]): LiveUnit[] => (hero.equipment ?? []).filter((item) => item.name);
+  const drawn = heroes.every((hero) => unitIcon(hero, "hero", icons) && gearOf(hero).every((item) => unitIcon(item, "equipment", icons)));
+  if (!drawn) {
+    return heroes.map((hero) => {
+      const gear = gearOf(hero).map((item) => unitText(item, "equipment", icons)).join(" · ");
+      const icon = unitIcon(hero, "hero", icons);
+      return `${icon ? `${icon} ` : ""}**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
+    }).join("\n");
+  }
+  const widest = (units: LiveUnit[]) => Math.max(1, ...units.map((unit) => levelText(unit.level, unit.maxLevel).length));
+  const heroWidth = widest(heroes);
+  const gearWidth = widest(heroes.flatMap(gearOf));
+  return heroes.map((hero) => {
+    const gear = gearOf(hero)
+      .map((item) => cell({ icon: unitIcon(item, "equipment", icons)!, value: levelText(item.level, item.maxLevel) }, gearWidth))
+      .join(" ");
+    return `${cell({ icon: unitIcon(hero, "hero", icons)!, value: levelText(hero.level, hero.maxLevel) }, heroWidth)}${gear ? ` ${gear}` : ""}`;
+  }).join("\n");
 }
 
 /** Of the 4,000 characters a message allows, what unit lists may use beside the header and controls. */
@@ -343,12 +408,7 @@ export function buildUnitsPage(
   if (frame.tab === "heroes") {
     const heroes = home(player.heroes as LiveUnit[] | undefined) as NonNullable<LivePlayer["heroes"]>;
     const worn = new Set(heroes.flatMap((hero) => (hero.equipment ?? []).map((item) => item.name)));
-    const heroLines = heroes.map((hero) => {
-      const gear = (hero.equipment ?? []).filter((item) => item.name).map((item) => unitText(item, "equipment", icons)).join("\u2003");
-      const icon = icons.get(profileIconEmojiName("hero", hero.name!));
-      return `${icon ? `${icon} ` : ""}**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
-    });
-    const lines = heroLines.join("\n");
+    const lines = heroRows(heroes, icons);
     groups = [
       ...(lines ? [lines] : []),
       ...fitGroups([
@@ -394,7 +454,11 @@ export function summarizeLeftToDo(todo: ProfileTodo | null): string | null {
   return left.length ? left.join(", ") : "nothing right now";
 }
 
-export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): ContainerBuilder {
+export function buildTodoPage(
+  frame: ProfileFrame,
+  todo: ProfileTodo,
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   const { status } = todo;
   type Block = { text: string; state: "left" | "done" | "idle" };
   if (!status.checked) {
@@ -435,9 +499,11 @@ export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): Container
   const { raids } = status;
   if (raids) {
     const done = raids.used !== null && raids.used >= raids.max;
+    const raidIcon = uiIcon(icons, "raid", "");
+    const named = `${raidIcon ? `${raidIcon} ` : ""}Capital raids`;
     const title = raids.used === null
-      ? "Capital raids: attacks not checked yet"
-      : `${mark(done)} Capital raids: ${raids.used} of ${raids.max} attacks`;
+      ? `${named}: attacks not checked yet`
+      : `${mark(done)} ${named}: ${raids.used} of ${raids.max} attacks`;
     blocks.push({
       state: raids.used === null ? "idle" : done ? "done" : "left",
       text: `### ${title}\n${ends("Ends", raids.endsAt, raids.clanTag ? clanText(raids.clanName, raids.clanTag) : "raid clan not known")}`,

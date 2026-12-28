@@ -24,13 +24,33 @@ describe("profile icon names", () => {
 });
 
 describe("profile icon import plan", () => {
+  it("takes every level picture of each defence, trap and wall, every Town Hall and the three game icons", () => {
+    const files = new Set([
+      "buildings/home-village/x-bow/level_2.webp", "buildings/home-village/x-bow/level_14.webp",
+      "buildings/home-village/builder's_hut/level_9.webp", "traps/home-village/bomb/level_14.webp",
+      "buildings/home-village/wall/level_20.webp",
+      "buildings/home-village/town_hall/level_19.webp", "buildings/home-village/town_hall/level_19_archer.webp",
+      "icons/Icon_HV_XP.png",
+    ]);
+    const urls = new Map(planProfileIconImport({ catalog, published: files, existing: new Set() }).upload
+      .map((icon) => [icon.emojiName, icon.url.replace("https://assets.clashk.ing/", "")]));
+    expect(urls.get("ck_b21_2")).toBe("buildings/home-village/x-bow/level_2.webp");
+    expect(urls.get("ck_b21_14")).toBe("buildings/home-village/x-bow/level_14.webp");
+    expect(urls.get("ck_b15_9")).toBe("buildings/home-village/builder's_hut/level_9.webp");
+    expect(urls.get("ck_t0_14")).toBe("traps/home-village/bomb/level_14.webp");
+    expect(urls.get("ck_b10_20")).toBe("buildings/home-village/wall/level_20.webp");
+    expect(urls.get("ck_th19")).toBe("buildings/home-village/town_hall/level_19.webp");
+    expect(urls.get("ck_ui_xp")).toBe("icons/Icon_HV_XP.png");
+    expect([...urls.values()]).not.toContain("buildings/home-village/town_hall/level_19_archer.webp");
+  });
+
   it("adds only listed home units with a published file, and reports the rest", () => {
     const plan = planProfileIconImport({ catalog, published, existing: new Set() });
     expect(plan.upload.map((icon) => icon.emojiName).sort()).toEqual(
       ["ck_hr_dragon_duke", "ck_pt_lassi", "ck_sp_lightning", "ck_tr_pekka"]);
     expect(plan.upload.find((icon) => icon.emojiName === "ck_sp_lightning")?.url)
       .toBe("https://assets.clashk.ing/spells/lightning_spell.webp");
-    expect(plan.missing).toEqual(["equipment Giant Gauntlet"]);
+    expect(plan.missing.filter((label) => !/^(building|town hall|icon) /.test(label))).toEqual(["equipment Giant Gauntlet"]);
   });
 
   it("adds nothing that is already there, so a second run uploads nothing", () => {

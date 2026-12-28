@@ -1,5 +1,5 @@
 /**
- * Adds the /account unit icons to the bot's application emojis, from ClashKing's published artwork
+ * Adds the /account unit, building, Town Hall and game icons to the bot's application emojis, from ClashKing's published artwork
  * (https://github.com/ClashKingInc/ClashKingAssets). Unofficial content, not endorsed by Supercell:
  * https://supercell.com/en/fan-content-policy/
  *
@@ -36,8 +36,9 @@ async function main(): Promise<void> {
   const apply = process.argv.includes("--apply");
   const token = process.env.DISCORD_TOKEN?.trim();
   if (apply && !token) throw new Error("DISCORD_TOKEN is required with --apply");
-  const manifest = (await (await get("manifest.json")).json()) as { assets: Record<string, Array<{ path: string }>> };
-  const published = new Set(Object.values(manifest.assets).flat().map((asset) => asset.path));
+  const manifest = (await (await get("manifest.json")).json()) as { assets: Record<string, Array<{ path: string; animated?: boolean }>> };
+  // Still pictures only; animated artwork is kept for the website.
+  const published = new Set(Object.values(manifest.assets).flat().filter((asset) => !asset.animated).map((asset) => asset.path));
 
   const rest = token ? new REST({ version: "10" }).setToken(token) : null;
   let applicationId = "";
@@ -59,7 +60,7 @@ async function main(): Promise<void> {
     const image = Buffer.from(await (await get(icon.url)).arrayBuffer()).toString("base64");
     // discord.js waits out Discord's rate limits; the pause keeps the import from reaching them.
     await rest.post(Routes.applicationEmojis(applicationId), {
-      body: { name: icon.emojiName, image: `data:image/webp;base64,${image}` },
+      body: { name: icon.emojiName, image: `data:image/${icon.url.endsWith(".png") ? "png" : "webp"};base64,${image}` },
     });
     console.log(`added ${index + 1}/${plan.upload.length} ${icon.emojiName}`);
     await new Promise((resolve) => setTimeout(resolve, PAUSE_MS));

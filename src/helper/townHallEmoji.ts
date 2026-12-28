@@ -1,5 +1,6 @@
 import { Client } from "discord.js";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
+import { townHallIconEmojiName } from "../services/accountProfileIcons";
 
 export type TownHallEmojiMap = Map<number, string>;
 
@@ -28,9 +29,10 @@ export async function resolveTownHallEmojiMap(
   const renderedByTownHall = new Map<number, string>();
   for (let townHall = 1; townHall <= TOWN_HALL_EMOJI_MAX_LEVEL; townHall += 1) {
     const shortcode = `th${townHall}`;
+    const imported = inventory.snapshot.exactByName.get(townHallIconEmojiName(townHall));
     const exact = inventory.snapshot.exactByName.get(shortcode);
     const lower = inventory.snapshot.lowercaseByName.get(shortcode.toLowerCase());
-    const rendered = exact?.rendered ?? lower?.rendered ?? null;
+    const rendered = imported?.rendered ?? exact?.rendered ?? lower?.rendered ?? null;
     if (rendered) {
       renderedByTownHall.set(townHall, rendered);
     }
