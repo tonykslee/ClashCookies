@@ -5,6 +5,7 @@ import { isTokenOwnershipProof, resolveVerifiedOwner } from "./PlayerLinkOwnersh
 import { parseFwaBaseSwapMetadata } from "./TrackedMessageService";
 import { completeArchiveParticipantsForIdentity } from "./war-events/history";
 import { findDuskEnrollment } from "./DuskGuildEnrollmentService";
+import { activeDuskEligibilityExceptions, type DuskEligibilityException } from "./DuskEligibilityExceptionService";
 import {
   duskEligibilityRuleSetting,
   getDuskGuildEconomyAuthority,
@@ -191,10 +192,17 @@ async function memberAudiences(input: { guildId: string; accountTags: string[]; 
   return { fwaApplies, otherApplies: otherTags.size > 0, fwaClans, otherClans };
 }
 
-/** Every unmet requirement, in the order a member should be told about them. */
+export type DuskEligibilityAudiences = { fwa: boolean; other: boolean };
+
+/**
+ * Every unmet requirement, in the order a member should be told about them. A rule the member is excepted
+ * from is not evaluated at all, so it can never hide another rule's missing evidence.
+ */
 async function collectBlockers(
   input: { guildId: string; discordUserId: string },
   now: Date,
+  excepted: ReadonlySet<DuskEligibilityRuleId> = new Set(),
+  observed: { audiences?: DuskEligibilityAudiences } = {},
 ): Promise<DuskEligibilityBlocker[]> {
   const { guildId, discordUserId } = input;
   const safeguard = (reason: string): DuskEligibilityBlocker[] => [{ ruleIds: [], status: "unavailable", reason }];
@@ -218,7 +226,9 @@ async function collectBlockers(
 
   const tenureSince = earliest([window("fwa-tenure"), window("other-tenure")], ownershipSince);
   const audiences = await memberAudiences({ guildId, accountTags, since: earliest([window("fwa-compliance")], tenureSince), now });
+  observed.audiences = { fwa: audiences.fwaApplies, other: audiences.otherApplies };
   const applies = (ruleId: DuskEligibilityRuleId) => {
+    if (excepted.has(ruleId)) return null;
     const found = window(ruleId);
     const audience = ruleId.startsWith("fwa-") ? audiences.fwaApplies : audiences.otherApplies;
     return audience && found.enabled ? found : null;
@@ -327,10 +337,38 @@ async function evaluateEvidence(
   input: { guildId: string; discordUserId: string },
   now: Date,
 ): Promise<DuskMarketEligibility> {
-  const blockers = await collectBlockers(input, now);
-  // A proven violation outranks anything that merely could not be shown.
+  const excepted = await activeDuskEligibilityExceptions(input.guildId, input.discordUserId);
+  const blockers = await collectBlockers(input, now, new Set(excepted.keys()));
+  return verdictOf(blockers);
+}
+
+/** A proven violation outranks anything that merely could not be shown. */
+function verdictOf(blockers: DuskEligibilityBlocker[]): DuskMarketEligibility {
   const first = blockers.find((row) => row.status === "ineligible") ?? blockers[0];
   return first ? { status: first.status, reason: first.reason } : { status: "eligible" };
+}
+
+export type DuskMemberEligibilityReview = {
+  verdict: DuskMarketEligibility;
+  /** Unmet requirements on the evidence alone, ignoring exceptions. */
+  actual: DuskEligibilityBlocker[];
+  /** Unmet requirements after this member's exceptions: what the Market acts on. */
+  remaining: DuskEligibilityBlocker[];
+  exceptions: Map<DuskEligibilityRuleId, DuskEligibilityException>;
+  /** Null when a safeguard stopped the check before the member's clans were read. */
+  audiences: DuskEligibilityAudiences | null;
+};
+
+/** Administrator view: actual compliance and exceptions side by side. Read-only; throws when it cannot read. */
+export async function reviewDuskMemberEligibility(
+  input: { guildId: string; discordUserId: string },
+  now: Date = new Date(),
+): Promise<DuskMemberEligibilityReview> {
+  const observed: { audiences?: DuskEligibilityAudiences } = {};
+  const exceptions = await activeDuskEligibilityExceptions(input.guildId, input.discordUserId);
+  const actual = await collectBlockers(input, now, new Set(), observed);
+  const remaining = exceptions.size ? await collectBlockers(input, now, new Set(exceptions.keys())) : actual;
+  return { verdict: verdictOf(remaining), actual, remaining, exceptions, audiences: observed.audiences ?? null };
 }
 
 /**

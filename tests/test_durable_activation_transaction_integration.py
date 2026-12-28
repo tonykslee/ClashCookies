@@ -869,12 +869,11 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
             if automatic_migration_baseline:
                 # The disposable database is seeded to the candidate's exact
-                # incumbent history, excluding the feature migration that is
-                # not yet present in production and one known allowlisted
-                # additive migration. This keeps the real receiver-path
-                # rehearsal aligned with the database while exercising the
-                # candidate's complete forward migration set.
-                target_migration = "20261227080000_add_weight_lab_analysis"
+                # incumbent history, omitting the eligible Dusk migration
+                # under test and this feature's unmerged release-note migration.
+                # The receiver rehearsal therefore validates both separate
+                # forward migrations against the exact pre-feature database.
+                target_migration = "20261227090000_add_dusk_eligibility_exceptions"
                 feature_migration = "20261227205000_release_note_verified_activation_intake"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
@@ -882,7 +881,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 shutil.rmtree(migrations_root / target_migration)
                 shutil.rmtree(migrations_root / feature_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
-                previous_schema = subprocess.run(["git", "show", "d7c282fac192ea246b99adec8776a26a7a00e2e2:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
+                previous_schema = subprocess.run(["git", "show", "23d708770591b8e28e5e2d4cd46a3164c0790194:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
                 schema_path.write_text(previous_schema, encoding="utf-8")
             if partial_incumbent:
@@ -1706,7 +1705,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
                 len(migrations.migration_inventory(legacy_root)) + 2,
             )
-            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261227080000_add_weight_lab_analysis").exists())
+            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261227090000_add_dusk_eligibility_exceptions").exists())
+            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261227205000_release_note_verified_activation_intake").exists())
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"
             wrong_candidate_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, wrong_candidate_id, migration_plan)

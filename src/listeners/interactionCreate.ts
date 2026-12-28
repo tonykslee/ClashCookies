@@ -1,4 +1,5 @@
 import { isDeadDuskSetupControl } from "../commands/Dusk";
+import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
 import {
   handleBaseContestComponent,
   isBaseContestCustomId,
@@ -201,6 +202,7 @@ import {
   handleRosterPostCustomizeMenuInteraction,
   handleRosterPostClearButtonInteraction,
   handleRosterManageWeightOpenButtonInteraction,
+  handleRosterEditHubInteraction,
   handleRosterManageWeightModalSubmit,
   isRosterPostClearButtonCustomId,
   isRosterPostCustomizeColumnsMenuCustomId,
@@ -257,6 +259,7 @@ import {
   isRaidsReviewButtonCustomId,
 } from "../commands/RaidsReview";
 import { handleCwlSeasonInteraction, isCwlSeasonCustomId } from "../commands/RosterSeason";
+import { isRosterEditHubCustomId, isRosterEditHubPayload } from "../commands/RosterEditHubView";
 import { handleSayModalSubmit, isSayModalCustomId } from "../commands/Say";
 import {
   handleTicketClaimButton,
@@ -606,7 +609,8 @@ function maybeAttachPostButton(
   userId: string,
   isPublic: boolean
 ): unknown {
-  if (isPublic) return payload;
+  // The roster settings panel is private by design and must not offer to repost itself.
+  if (isPublic || isRosterEditHubPayload(payload)) return payload;
 
   const normalized =
     typeof payload === "string"
@@ -701,6 +705,11 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadDuskSetupControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This setup panel expired. Run `/dusk setup` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDuskHubControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This admin panel expired. Run `/dusk admin` again." }).catch(() => undefined);
       return;
     }
 
@@ -1144,6 +1153,11 @@ const handleButtonInteraction = async (
 
   if (isCwlSeasonCustomId(interaction.customId)) {
     await handleCwlSeasonInteraction(interaction, cocService);
+    return;
+  }
+
+  if (isRosterEditHubCustomId(interaction.customId)) {
+    await handleRosterEditHubInteraction(interaction, cocService);
     return;
   }
 
@@ -2213,6 +2227,11 @@ const handleModalSubmit = async (
 ): Promise<void> => {
   if (isCwlSeasonCustomId(interaction.customId)) {
     await handleCwlSeasonInteraction(interaction, _cocService);
+    return;
+  }
+
+  if (isRosterEditHubCustomId(interaction.customId)) {
+    await handleRosterEditHubInteraction(interaction, _cocService);
     return;
   }
 
