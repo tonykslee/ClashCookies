@@ -1,621 +1,177 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApplicationCommandOptionType } from "discord.js";
-import { ChannelType } from "discord.js";
-import {
-  Layout,
-  LAYOUT_COMMAND_OPTIONS,
-  LAYOUT_UPDATE_OPTIONS,
-  runLayoutCommand,
-} from "../src/commands/Layout";
+import { ApplicationCommandOptionType, PermissionFlagsBits } from "discord.js";
+import { describe, expect, it, vi } from "vitest";
+import { autocompleteLayout, Layout, runLayoutBrowser } from "../src/commands/Layout";
 import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
-import { MAX_LAYOUT_ATTACHMENT_BYTES } from "../src/services/LayoutPostPublicationService";
 
-const LINK =
-  "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3APAYLOAD18";
+const NOW = new Date("2026-12-28T00:00:00Z");
+const link = (townHall: number, tag: string) =>
+  `https://link.clashofclans.com/en?action=OpenLayout&id=TH${townHall}%3AWB%3A${tag}`;
+const entry = (townHall: number, tag: string, variant: string | null = null, extra: object = {}) => ({
+  layoutId: tag,
+  townHall,
+  variant,
+  layoutLink: link(townHall, tag),
+  imageUrl: null,
+  title: null,
+  submittedAt: NOW,
+  lastConfirmedAt: null,
+  brokenAt: null,
+  ...extra,
+});
+const collection = (name: string, layouts: ReturnType<typeof entry>[]) => ({
+  id: name.toLowerCase(),
+  name,
+  category: "CWL" as const,
+  fwaType: null,
+  shared: false,
+  visibleRoleIds: [],
+  canEdit: false,
+  layoutCount: layouts.length,
+  townHalls: [...new Set(layouts.map((layout) => layout.townHall))].sort((a, b) => b - a),
+  layouts: [...layouts].sort((a, b) => b.townHall - a.townHall),
+});
+const war = collection("War", [entry(18, "ring", "Ring"), entry(18, "island", "Island"), entry(16, "low")]);
+const cwl = collection("cwl01-27", [entry(17, "cwl17"), entry(16, "cwl16")]);
 
-function buildRecord(overrides: Record<string, unknown> = {}) {
-  return {
-    id: "layout-1",
-    layoutLink: LINK,
-    title: null,
-    description: null,
-    imageUrl: null,
-    postedByDiscordUserId: "user-1",
-    discordGuildId: null,
-    discordChannelId: null,
-    discordMessageId: null,
-    submittedAt: new Date("2026-08-25T00:00:00.000Z"),
-    lastConfirmedAt: null,
-    lastConfirmedByDiscordUserId: null,
-    createdAt: new Date("2026-08-25T00:00:00.000Z"),
-    updatedAt: new Date("2026-08-25T00:00:00.000Z"),
-    ...overrides,
-  };
-}
-
-function makeInteraction(input: {
-  subcommand?: string;
-  guildId?: string;
-  channelId?: string;
-  link?: string | null;
-  messageId?: string | null;
-  title?: string | null;
-  description?: string | null;
-  imageUrl?: string | null;
-  attachment?: Record<string, unknown> | null;
-  alertType?: string | null;
-  alertChannel?: Record<string, unknown> | null;
-  isAdmin?: boolean;
-}) {
-  const reply = vi.fn().mockResolvedValue(undefined);
+function setup(options: { type?: string; th?: number; allowed?: boolean; list?: unknown[] } = {}) {
+  const collector = { on: vi.fn() };
+  const user = { id: "user-1" };
+  const member = { roles: ["role-1"] };
+  const memberPermissions = { has: (flag: bigint) => flag !== PermissionFlagsBits.Administrator };
   const interaction: any = {
-    user: { id: "user-1" },
-    client: { user: { id: "bot-1" }, channels: { fetch: vi.fn() } },
-    guildId: input.guildId ?? "guild-1",
-    channelId: input.channelId ?? "channel-1",
-    channel: { id: input.channelId ?? "channel-1", send: vi.fn() },
-    memberPermissions: { has: vi.fn(() => input.isAdmin ?? true) },
-    reply,
-    deferred: false,
-    deferReply: vi.fn().mockImplementation(async () => { interaction.deferred = true; }),
-    editReply: vi.fn().mockResolvedValue(undefined),
+    id: `browse-${++panels}`,
+    guildId: "guild-1",
+    user,
+    member,
+    memberPermissions,
     options: {
-      getSubcommand: vi.fn(() => input.subcommand ?? "post"),
-      getString: vi.fn((name: string) => {
-        if (name === "link") return input.link ?? null;
-        if (name === "message-id") return input.messageId ?? null;
-        if (name === "title") return input.title ?? null;
-        if (name === "description") return input.description ?? null;
-        if (name === "img-url") return input.imageUrl ?? null;
-        if (name === "alert-type") return input.alertType ?? null;
-        return null;
-      }),
-      getAttachment: vi.fn(() => input.attachment ?? null),
-      getChannel: vi.fn(() => input.alertChannel ?? null),
+      getString: () => options.type ?? "war",
+      getInteger: () => options.th ?? null,
+      getFocused: () => "cwl",
     },
+    deferReply: vi.fn(),
+    editReply: vi.fn(),
+    respond: vi.fn(),
+    fetchReply: vi.fn(async () => ({ createMessageComponentCollector: () => collector })),
   };
-  return { interaction, reply };
-}
-
-function makeDeps() {
+  const collections = {
+    listDetailsForViewer: vi.fn(async () => (options.list ?? [cwl, war]) as any),
+    getLayoutPresentation: vi.fn(async () => null),
+  };
+  const deps = { collections, permissions: { canUseAnyTarget: async () => options.allowed ?? true }, now: () => NOW };
+  const rendered = () => JSON.stringify(interaction.editReply.mock.calls.at(-1)![0].components[0].toJSON());
+  const press = async (action: string, value: string, extra: object = {}) => {
+    const customId = rendered().match(new RegExp(`layout-browse:${interaction.id}:\\d+:${action}(?=")`))?.[0];
+    if (!customId) throw new Error(`no ${action} control in ${rendered()}`);
+    const component = {
+      customId,
+      values: [value],
+      guildId: "guild-1",
+      user,
+      member,
+      memberPermissions,
+      reply: vi.fn(),
+      followUp: vi.fn(),
+      deferUpdate: vi.fn(),
+      ...extra,
+    };
+    await collector.on.mock.calls.find(([event]) => event === "collect")![1](component);
+    return component;
+  };
   return {
-    getOrCreate: vi.fn().mockResolvedValue(buildRecord()),
-    findByLayoutLink: vi.fn().mockResolvedValue(null),
-    findByDiscordMessage: vi.fn().mockResolvedValue(null),
-    replaceLink: vi.fn().mockResolvedValue(buildRecord()),
-    publish: vi.fn().mockResolvedValue({
-      layout: buildRecord({
-        discordGuildId: "guild-1",
-        discordChannelId: "channel-1",
-        discordMessageId: "message-1",
-      }),
-      messageId: "message-1",
-      jumpUrl: "https://discord.com/channels/guild-1/channel-1/message-1",
-    }),
-    setPolicy: vi.fn().mockResolvedValue(undefined),
-    disablePolicy: vi.fn().mockResolvedValue(undefined),
-    getChannelIdForType: vi.fn().mockResolvedValue("alerts-1"),
-    collapseBeforeLinkReplacement: vi.fn().mockResolvedValue(undefined),
+    interaction,
+    collections,
+    rendered,
+    press,
+    run: () => runLayoutBrowser({} as any, interaction, deps),
+    deps,
   };
 }
+let panels = 0;
 
 describe("/layout command shape", () => {
-  it("registers post and update subcommands while preserving post options", () => {
+  it("takes a collection and an optional Town Hall, with no subcommands", () => {
     const registered = injectVisibilityOptionsForTest(Layout) as any;
-    expect(registered.options.map((option: any) => option.name)).toEqual([
-      "post",
-      "update",
+    expect(registered.options.map((option: any) => [option.name, option.type, option.required])).toEqual([
+      ["type", ApplicationCommandOptionType.String, true],
+      ["th", ApplicationCommandOptionType.Integer, false],
     ]);
-    expect(LAYOUT_COMMAND_OPTIONS[0]).toEqual(expect.objectContaining({
-      name: "link",
-      type: ApplicationCommandOptionType.String,
-      required: true,
-    }));
-    expect(LAYOUT_COMMAND_OPTIONS[3]).toEqual(expect.objectContaining({
-      name: "image",
-      type: ApplicationCommandOptionType.Attachment,
-      required: false,
-    }));
-    expect(Layout.options?.some((option) => option.name === "visibility")).toBe(false);
-    expect(Layout.suppressVisibilityOption).toBe(true);
-    expect(LAYOUT_UPDATE_OPTIONS.map((option) => option.name)).toEqual(["message-id", "link"]);
+    expect(registered.options[0].autocomplete).toBe(true);
+    expect(Layout.enforcedAudience).toBeUndefined();
   });
 });
 
-describe("/layout command behavior", () => {
-  beforeEach(() => vi.clearAllMocks());
+describe("/layout browser", () => {
+  it("opens the highest Town Hall privately with one link button and reads with the member's roles", async () => {
+    const browser = setup();
+    await browser.run();
 
-  it("requires Administrator before any persistence", async () => {
-    const { interaction, reply } = makeInteraction({ isAdmin: false, link: LINK });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-    });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      ephemeral: true,
-      content: expect.stringContaining("Only administrators"),
-    }));
-  });
-
-  it.each([
-    ["malformed link", "https://example.com/not-a-layout"],
-    ["empty link", ""],
-    ["whitespace link", "   "],
-  ])("rejects %s before persistence", async (_label, link) => {
-    const { interaction, reply } = makeInteraction({ link });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-    });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(deps.publish).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      ephemeral: true,
-      content: "Invalid Clash layout link.",
-    }));
-  });
-
-  it("creates a generic record, publishes publicly, and acknowledges privately", async () => {
-    const { interaction, reply } = makeInteraction({
-      link: `  ${LINK}  `,
-      title: "TH18 War Base",
-      description: "CC troops",
-      imageUrl: "https://example.com/base.png",
-    });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-    });
-
-    expect(deps.getOrCreate).toHaveBeenCalledWith({
-      layoutLink: LINK,
-      title: "TH18 War Base",
-      description: "CC troops",
-      imageUrl: "https://example.com/base.png",
-      postedByDiscordUserId: "user-1",
-    });
-    expect(deps.publish).toHaveBeenCalledWith(expect.objectContaining({
-      layout: expect.anything(),
+    expect(browser.interaction.deferReply).toHaveBeenCalledWith({ flags: expect.any(Number) });
+    expect(browser.collections.listDetailsForViewer).toHaveBeenCalledWith({
       guildId: "guild-1",
-      channel: interaction.channel,
-    }));
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      ephemeral: true,
-      content: "Layout posted: [View post](https://discord.com/channels/guild-1/channel-1/message-1)",
-    }));
-    expect(reply.mock.calls[0][0].content).not.toContain(LINK);
+      roleIds: ["role-1"],
+      isAdmin: false,
+    });
+    const view = browser.rendered();
+    expect(view).toContain("Town Hall 18, Ring");
+    expect(view).toContain(link(18, "ring"));
+    expect(view.match(/"style":5/g)).toHaveLength(1);
+    expect(view).not.toMatch(/It opened|Not working/i);
   });
 
-  it("rejects invalid external image URLs before persistence", async () => {
-    const { interaction, reply } = makeInteraction({ link: LINK, imageUrl: "notaurl" });
-    const deps = makeDeps();
+  it("swaps the base through the collection, Town Hall and variant menus", async () => {
+    const browser = setup();
+    await browser.run();
 
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: "Invalid image URL. Expected a valid http(s) URL.",
-    }));
+    await browser.press("variant", "island");
+    expect(browser.rendered()).toContain("Town Hall 18, Island");
+    await browser.press("th", "16");
+    expect(browser.rendered()).toContain(link(16, "low"));
+    expect(browser.rendered()).not.toContain(":variant");
+    await browser.press("collection", "cwl01-27");
+    expect(browser.rendered()).toContain(link(16, "cwl16"));
   });
 
-  it("rejects image and img-url together before persistence", async () => {
-    const { interaction, reply } = makeInteraction({
-      link: LINK,
-      imageUrl: "https://example.com/base.png",
-      attachment: { url: "https://cdn.discord.test/base.png", name: "base.png", contentType: "image/png" },
-    });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: "Choose either `image` or `img-url`, not both.",
-    }));
+  it("says when the asked collection or Town Hall is not there", async () => {
+    const missing = setup({ type: "nope" });
+    await missing.run();
+    expect(missing.rendered()).toContain("That collection was not found.");
+    const noTownHall = setup({ th: 12 });
+    await noTownHall.run();
+    expect(noTownHall.rendered()).toContain("This collection has no TH12 layout.");
+    const empty = setup({ list: [] });
+    await empty.run();
+    expect(empty.rendered()).toContain("no layouts for you");
   });
 
-  it("rejects a clearly non-image attachment before persistence", async () => {
-    const { interaction, reply } = makeInteraction({
-      link: LINK,
-      attachment: { url: "https://cdn.discord.test/base.pdf", name: "base.pdf", contentType: "application/pdf" },
-    });
-    const deps = makeDeps();
+  it("stops showing a collection the member can no longer see", async () => {
+    const browser = setup();
+    await browser.run();
+    browser.collections.listDetailsForViewer.mockResolvedValue([cwl]);
 
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: "The `image` attachment must be an image file.",
-    }));
+    await browser.press("th", "16");
+    expect(browser.rendered()).toContain("That collection was not found.");
+    expect(browser.rendered()).not.toContain(link(16, "low"));
   });
 
-  it("reuses exact-link lifecycle without resetting omitted presentation", async () => {
-    const { interaction } = makeInteraction({ link: LINK });
-    const deps = makeDeps();
-    deps.getOrCreate.mockResolvedValue(buildRecord({
-      discordGuildId: "guild-1",
-      discordChannelId: "channel-1",
-      discordMessageId: "existing-message",
-      submittedAt: new Date("2026-08-01T00:00:00.000Z"),
-    }));
+  it("refuses other people and members without the permission", async () => {
+    const denied = setup({ allowed: false });
+    await denied.run();
+    expect(denied.rendered()).toContain("do not have permission");
+    expect(denied.collections.listDetailsForViewer).not.toHaveBeenCalled();
 
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.getOrCreate).toHaveBeenCalledWith({
-      layoutLink: LINK,
-      postedByDiscordUserId: "user-1",
-    });
-    expect(deps.publish).toHaveBeenCalledTimes(1);
-    expect(deps.setPolicy).not.toHaveBeenCalled();
-    expect(deps.disablePolicy).not.toHaveBeenCalled();
+    const browser = setup();
+    await browser.run();
+    const component = await browser.press("th", "16", { user: { id: "someone-else" } });
+    expect(component.reply).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+    expect(browser.rendered()).toContain("Town Hall 18");
   });
 
-  it("persists an explicit alert policy only after publication", async () => {
-    const { interaction } = makeInteraction({ link: LINK, alertType: "dm" });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.publish).toHaveBeenCalledTimes(1);
-    expect(deps.setPolicy).toHaveBeenCalledWith({
-      layoutId: "layout-1",
-      mode: "DM",
-      customChannelId: null,
-    });
-  });
-
-  it("disables an explicit none policy after publication", async () => {
-    const { interaction } = makeInteraction({ link: LINK, alertType: "none" });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.disablePolicy).toHaveBeenCalledWith("layout-1");
-    expect(deps.setPolicy).not.toHaveBeenCalled();
-  });
-
-  it("requires the configured default channel before persistence", async () => {
-    const { interaction, reply } = makeInteraction({
-      link: LINK,
-      alertType: "default-channel",
-    });
-    const deps = makeDeps();
-    deps.getChannelIdForType.mockResolvedValue(null);
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("No layout-alerts channel is configured"),
-    }));
-  });
-
-  it("reports policy failure after publication without claiming alerts are enabled", async () => {
-    const { interaction, reply } = makeInteraction({ link: LINK, alertType: "dm" });
-    const deps = makeDeps();
-    deps.setPolicy.mockRejectedValue(new Error("config unavailable"));
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.publish).toHaveBeenCalledTimes(1);
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("Alert configuration failed; the layout was saved, but the alert policy could not be updated."),
-    }));
-    expect(reply.mock.calls[0][0].content).not.toContain("expiration alerts are not enabled");
-  });
-
-  it("resolves default routing from an exact-link record's canonical guild", async () => {
-    const { interaction, reply } = makeInteraction({ link: LINK, alertType: "default-channel" });
-    const deps = makeDeps();
-    deps.findByLayoutLink.mockResolvedValue(buildRecord({
-      discordGuildId: "guild-B",
-      discordChannelId: "channel-B",
-      discordMessageId: "message-B",
-    }));
-    deps.publish.mockResolvedValue({
-      layout: buildRecord({
-        discordGuildId: "guild-B",
-        discordChannelId: "channel-B",
-        discordMessageId: "message-B",
-      }),
-      messageId: "message-B",
-      jumpUrl: "https://discord.com/channels/guild-B/channel-B/message-B",
-    });
-    deps.getChannelIdForType.mockImplementation(async (guildId: string) =>
-      guildId === "guild-1" ? "alerts-A" : null,
-    );
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.getChannelIdForType).toHaveBeenCalledWith("guild-B", "layout-alerts");
-    expect(deps.getChannelIdForType).not.toHaveBeenCalledWith("guild-1", "layout-alerts");
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("No layout-alerts channel is configured"),
-    }));
-  });
-
-  it("rejects a custom channel from the invoking guild when the canonical post is elsewhere", async () => {
-    const { interaction, reply } = makeInteraction({
-      link: LINK,
-      alertType: "custom-channel",
-      alertChannel: { id: "channel-A", guildId: "guild-1", type: ChannelType.GuildText },
-    });
-    const deps = makeDeps();
-    deps.findByLayoutLink.mockResolvedValue(buildRecord({
-      discordGuildId: "guild-B",
-      discordChannelId: "channel-B",
-      discordMessageId: "message-B",
-    }));
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("same server"),
-    }));
-  });
-
-  it("uses the invoking guild for a new unposted layout", async () => {
-    const { interaction } = makeInteraction({ link: LINK, alertType: "default-channel" });
-    const deps = makeDeps();
-    deps.getChannelIdForType.mockResolvedValue("alerts-A");
-    deps.publish.mockResolvedValue({
-      layout: buildRecord({
-        discordGuildId: "guild-1",
-        discordChannelId: "channel-1",
-        discordMessageId: "message-1",
-      }),
-      messageId: "message-1",
-      jumpUrl: "https://discord.com/channels/guild-1/channel-1/message-1",
-    });
-
-    await runLayoutCommand(interaction, {
-      layoutService: deps,
-      publicationService: deps as any,
-      alertConfigService: deps as any,
-      botLogChannelService: deps as any,
-    });
-
-    expect(deps.findByLayoutLink).toHaveBeenCalledWith(LINK);
-    expect(deps.getChannelIdForType).toHaveBeenCalledWith("guild-1", "layout-alerts");
-    expect(deps.setPolicy).toHaveBeenCalled();
-  });
-
-  it("passes native image uploads to the publication layer without persisting the source URL", async () => {
-    const { interaction } = makeInteraction({
-      link: LINK,
-      attachment: {
-        url: "https://cdn.discord.test/base.png",
-        name: "folder/base image.png",
-        contentType: "image/png",
-        size: 4,
-      },
-    });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.getOrCreate.mock.calls[0][0]).not.toHaveProperty("imageUrl");
-    expect(deps.publish).toHaveBeenCalledWith(expect.objectContaining({
-      attachment: {
-        url: "https://cdn.discord.test/base.png",
-        filename: "folder/base image.png",
-        contentType: "image/png",
-        size: 4,
-      },
-    }));
-  });
-
-  it("rejects an oversized image attachment before persistence or publication", async () => {
-    const { interaction, reply } = makeInteraction({
-      link: LINK,
-      attachment: {
-        url: "https://cdn.discord.test/large.png",
-        name: "large.png",
-        contentType: "image/png",
-        size: MAX_LAYOUT_ATTACHMENT_BYTES + 1,
-      },
-    });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.getOrCreate).not.toHaveBeenCalled();
-    expect(deps.publish).not.toHaveBeenCalled();
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({
-      content: "The `image` attachment is too large.",
-    }));
-  });
-
-  it("updates the existing bot-authored post without publishing another message", async () => {
-    const replacement = "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3ANEW_PAYLOAD";
-    const { interaction } = makeInteraction({
-      subcommand: "update",
-      messageId: "123456789012345678",
-      link: replacement,
-    });
-    const deps = makeDeps();
-    const existing = buildRecord({
-      discordGuildId: "guild-1",
-      discordChannelId: "channel-1",
-      discordMessageId: "123456789012345678",
-      title: "Keep title",
-      description: "Keep description",
-      imageUrl: "https://example.com/old.png",
-      lastConfirmedAt: new Date("2026-09-01T00:00:00.000Z"),
-    });
-    const message = {
-      id: existing.discordMessageId,
-      author: { id: "bot-1" },
-      editable: true,
-      edit: vi.fn().mockResolvedValue(undefined),
-      attachments: { first: vi.fn(() => ({ name: "native.png", url: "https://cdn.test/native.png" })) },
-    };
-    interaction.client.channels.fetch.mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } });
-    deps.findByDiscordMessage.mockResolvedValue(existing);
-    deps.replaceLink.mockResolvedValue(buildRecord({ ...existing, layoutLink: replacement, submittedAt: new Date() }));
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(interaction.deferReply).toHaveBeenCalledWith({ ephemeral: true });
-    expect(deps.collapseBeforeLinkReplacement).toHaveBeenCalledWith({ layout: existing, message });
-    expect(deps.replaceLink).toHaveBeenCalledWith({
-      id: existing.id,
-      expectedOldLayoutLink: existing.layoutLink,
-      replacementLink: replacement,
-    });
-    expect(deps.publish).not.toHaveBeenCalled();
-    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("View original post"),
-    }));
-  });
-
-  it("accepts an exact full Discord message URL", async () => {
-    const replacement = "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3ANEW_FULL_URL";
-    const guildId = "123456789012345670";
-    const channelId = "123456789012345671";
-    const messageId = "123456789012345678";
-    const { interaction } = makeInteraction({
-      subcommand: "update",
-      guildId,
-      channelId,
-      messageId: `https://discord.com/channels/${guildId}/${channelId}/${messageId}`,
-      link: replacement,
-    });
-    const deps = makeDeps();
-    const existing = buildRecord({
-      discordGuildId: guildId,
-      discordChannelId: channelId,
-      discordMessageId: messageId,
-    });
-    const message = {
-      id: messageId,
-      author: { id: "bot-1" },
-      editable: true,
-      edit: vi.fn().mockResolvedValue(undefined),
-      attachments: { first: vi.fn(() => undefined) },
-    };
-    interaction.client.channels.fetch.mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } });
-    deps.findByDiscordMessage.mockResolvedValue(existing);
-    deps.replaceLink.mockResolvedValue(buildRecord({ ...existing, layoutLink: replacement }));
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.findByDiscordMessage).toHaveBeenCalledWith({
-      guildId,
-      channelId,
-      messageId,
-    });
-    expect(deps.replaceLink).toHaveBeenCalledTimes(1);
-  });
-
-  it("rejects a full Discord message URL from another guild before lookup", async () => {
-    const guildId = "123456789012345670";
-    const { interaction } = makeInteraction({
-      subcommand: "update",
-      guildId,
-      messageId: "https://discord.com/channels/123456789012345679/123456789012345671/123456789012345678",
-      link: LINK,
-    });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.findByDiscordMessage).not.toHaveBeenCalled();
-    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
-      content: "The Discord message URL must point to this server.",
-    }));
-  });
-
-  it("rejects a raw message ID outside the persisted invoking guild scope", async () => {
-    const { interaction, reply } = makeInteraction({
-      subcommand: "update",
-      messageId: "123456789012345678",
-      link: LINK,
-    });
-    const deps = makeDeps();
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.findByDiscordMessage).toHaveBeenCalledWith({
-      guildId: "guild-1",
-      messageId: "123456789012345678",
-    });
-    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("could not be found"),
-    }));
-    expect(reply).not.toHaveBeenCalled();
-  });
-
-  it("does not mutate the database when the pre-commit Discord collapse fails", async () => {
-    const replacement = "https://link.clashofclans.com/en?action=OpenLayout&id=TH18%3AWB%3AEDIT_FAIL";
-    const { interaction } = makeInteraction({
-      subcommand: "update",
-      messageId: "123456789012345678",
-      link: replacement,
-    });
-    const deps = makeDeps();
-    const existing = buildRecord({
-      discordGuildId: "guild-1",
-      discordChannelId: "channel-1",
-      discordMessageId: "123456789012345678",
-    });
-    const message = {
-      id: existing.discordMessageId,
-      author: { id: "bot-1" },
-      editable: true,
-      edit: vi.fn().mockResolvedValue(undefined),
-      attachments: { first: vi.fn(() => undefined) },
-    };
-    interaction.client.channels.fetch.mockResolvedValue({ messages: { fetch: vi.fn().mockResolvedValue(message) } });
-    deps.findByDiscordMessage.mockResolvedValue(existing);
-    deps.collapseBeforeLinkReplacement.mockRejectedValue(new Error("edit failed"));
-
-    await runLayoutCommand(interaction, { layoutService: deps, publicationService: deps as any });
-
-    expect(deps.replaceLink).not.toHaveBeenCalled();
-    expect(interaction.editReply).toHaveBeenCalledWith(expect.objectContaining({
-      content: expect.stringContaining("existing link remains authoritative"),
-    }));
+  it("suggests only collections the member can see", async () => {
+    const browser = setup();
+    await autocompleteLayout(browser.interaction, browser.deps);
+    expect(browser.interaction.respond).toHaveBeenCalledWith([
+      { name: "cwl01-27 (CWL, TH16 to TH17)", value: "cwl01-27" },
+    ]);
   });
 });

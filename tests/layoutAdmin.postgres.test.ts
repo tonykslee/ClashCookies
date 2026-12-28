@@ -1,6 +1,8 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { runLayoutBrowser } from "../src/commands/Layout";
 import { runLayoutAdmin } from "../src/commands/LayoutAdmin";
+import { LayoutCollectionService } from "../src/services/LayoutCollectionService";
 import { LayoutAlertDeliveryService } from "../src/services/LayoutAlertDeliveryService";
 import { LayoutAdminError, LayoutAdminService } from "../src/services/LayoutAdminService";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
@@ -374,6 +376,53 @@ describe.skipIf(!databaseUrl)("/layout-admin panel on PostgreSQL", () => {
     expect(panel.rendered()).toContain("__page:1");
     await panel.press("collection", "__page:1");
     expect(panel.rendered()).toContain("__page:0");
+  });
+});
+
+describe.skipIf(!databaseUrl)("/layout browser on PostgreSQL", () => {
+  beforeEach(async () => {
+    await resetDisposableDatabase(
+      database,
+      databaseUrl!,
+      ["LayoutImage", "LayoutCollectionRole", "LayoutCollectionEntry", "LayoutCollection", "FwaLayouts", "LayoutRecord"],
+      "layout_admin_test",
+    );
+  });
+
+  it("shows a member an uploaded picture and notes, and never a role-limited collection", async () => {
+    const open = await service().createCollection(admin(HOME), fields("war"));
+    await service().addLayout(admin(HOME), open, {
+      ...layout(18, "seen"),
+      notes: "Clan castle on defense.",
+      image: { data: PNG, filename: "shot.png" },
+    });
+    const limited = await service().createCollection(admin(HOME), {
+      ...fields("leaders"),
+      roleIds: ["900000000000000010"],
+    });
+    await service().addLayout(admin(HOME), limited, layout(17, "hidden"));
+
+    const interaction = {
+      id: "member-1",
+      guildId: HOME,
+      user: { id: "900000000000000077" },
+      member: { roles: [] },
+      memberPermissions: { has: () => false },
+      options: { getString: () => "war", getInteger: () => null },
+      deferReply: vi.fn(),
+      editReply: vi.fn(),
+      fetchReply: vi.fn(async () => ({ createMessageComponentCollector: () => ({ on: vi.fn() }) })),
+    };
+    await runLayoutBrowser({} as any, interaction as any, {
+      collections: new LayoutCollectionService({ db: database, homeGuildId: HOME }),
+      permissions: { canUseAnyTarget: async () => true },
+    });
+    const view = interaction.editReply.mock.calls.at(-1)![0];
+    const rendered = JSON.stringify(view.components[0].toJSON());
+    expect(rendered).toContain("attachment://layout.png");
+    expect(rendered).toContain("Clan castle on defense.");
+    expect(rendered).not.toContain("leaders");
+    expect(view.files).toHaveLength(1);
   });
 });
 

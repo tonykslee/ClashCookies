@@ -1,6 +1,7 @@
 import { isDeadDuskSetupControl } from "../commands/Dusk";
 import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
 import { isDeadLayoutAdminControl } from "../commands/LayoutAdmin";
+import { isDeadLayoutBrowserControl } from "../commands/Layout";
 import { handleDeveloperReviewButton, isDeadDeveloperControl, isDeveloperReviewButton } from "../commands/Developer";
 import {
   handleBaseContestComponent,
@@ -723,6 +724,11 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadLayoutAdminControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This panel expired. Run `/layout-admin` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadLayoutBrowserControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This browser expired. Run `/layout` again." }).catch(() => undefined);
       return;
     }
 

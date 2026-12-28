@@ -118,6 +118,20 @@ export class LayoutCollectionService {
     return detail && (viewer.isAdmin || detail.layoutCount > 0) ? detail : null;
   }
 
+  /** Purpose: what the browser shows about one layout beyond its collection entry, picture included. */
+  async getLayoutPresentation(layoutId: string) {
+    return this.db.layoutRecord.findUnique({
+      where: { id: layoutId },
+      select: {
+        description: true,
+        discordGuildId: true,
+        discordChannelId: true,
+        discordMessageId: true,
+        image: { select: { data: true, filename: true } },
+      },
+    });
+  }
+
   /**
    * Purpose: list the server's layouts that no collection of its own holds and FWA does not designate.
    * Layouts that were never posted to a server belong to the home server.

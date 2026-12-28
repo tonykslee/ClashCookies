@@ -420,21 +420,14 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     examples: ["/role-users role:@Leaders"],
   },
   layout: {
-    summary: "Create or update a tracked Clash layout post.",
+    summary: "Browse layout collections and open a base.",
     details: [
-      "The old `/layout link:<link> ...` root syntax is now `/layout post link:<link> ...`; `post` creates or reuses a generic tracked LayoutRecord. Town Hall is derived automatically from the shared Clash parser. Omitted alert options preserve existing policy; `none`, `dm`, `default-channel`, `both`, and `custom-channel` configure the durable per-layout policy, with `alert-channel` required only for custom-channel.",
-      "`/layout update message-id:<Discord message ID or full message URL> link:<replacement link>` replaces the link behind the existing bot-authored post. It preserves the original post, title, description, image, alerts, history, and stable LayoutRecord ID; a successful replacement starts a new freshness episode with submittedAt reset and no confirmation.",
-      "The canonical public post is minimal: optional title/image plus Layout Link and Info buttons. Description is shown through the ephemeral Info interaction, not on the collapsed post.",
-      "Use either a native `image` attachment or an external `img-url`, not both. Native images are uploaded into the bot-authored canonical post.",
-      "Only a successful `Yes, It Opened` confirmation refreshes freshness. Exact-link reuse preserves lifecycle and post ownership.",
-      "The 28-day stale-age value is a conservative internal reminder threshold, not a guaranteed Clash expiration date; this slice stores policy but does not send alerts.",
-      "FWA layout catalog management lives under `/fwa layout`.",
+      "`/layout type:<collection> [th:]` opens a private browser. Menus switch the collection, Town Hall and, when there are several, the layout.",
+      "Open Layout is the official Clash of Clans link. Opening or viewing a base records nothing.",
+      "Estimated expiration is 28 days after the link was last added or confirmed. It is an estimate.",
+      "Collections can be limited to roles; you only see the ones you can open. Administrators manage them with `/layout-admin`.",
     ],
-    examples: [
-      "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... image:base.png",
-      "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... title:\"TH18 War Base\"",
-      "/layout update message-id:123456789012345678 link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18...",
-    ],
+    examples: ["/layout type:FWA-RisingDawn", "/layout type:FWA-RisingDawn th:18"],
   },
   "layout-admin": {
     summary: "Manage layout collections and the layouts in them.",
