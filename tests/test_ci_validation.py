@@ -1782,10 +1782,21 @@ export RUNNER_TEMP="$(mktemp -d)"
 trap 'rm -rf "$RUNNER_TEMP"' EXIT
 export CC_MIGRATION_ENV_FILE="$RUNNER_TEMP/migration.env"
 : > "$CC_MIGRATION_ENV_FILE"
-git() { echo schema; }
+git() {
+  if [ "$1" = archive ]; then
+    tar -cf - --files-from /dev/null
+  else
+    echo schema
+  fi
+}
 docker() { echo "DOCKER ${*//$'\n'/ }"; }
 python() {
-  if [ "$1" = - ]; then cat >/dev/null; : > "$3"; return 0; fi
+  if [ "$1" = - ]; then
+    cat >/dev/null
+    for output_path do :; done
+    : > "$output_path"
+    return 0
+  fi
   database="${CC_PREPARED_CANDIDATE_DATABASE_URL##*/}"
   database="${database%%\?*}"
   echo "UNITTEST $database $*"
