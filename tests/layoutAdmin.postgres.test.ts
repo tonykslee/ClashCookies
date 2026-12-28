@@ -325,6 +325,13 @@ describe.skipIf(!databaseUrl)("/layout-admin panel on PostgreSQL", () => {
     expect(panel.rendered()).not.toMatch(/:(fresh|edit|broken|remove)"/);
   });
 
+  it("says when the asked collection or Town Hall is not there", async () => {
+    const missing = await openPanel({ collection: "nope" });
+    expect(missing.rendered()).toContain("That collection was not found.");
+    const noTownHall = await openPanel({ collection: "FWA-ICE", th: 12 });
+    expect(noTownHall.rendered()).toContain("This collection has no TH12 layout.");
+  });
+
   it("keeps a long collection list inside Discord's menu limit", async () => {
     await database.layoutCollection.createMany({
       data: Array.from({ length: 30 }, (_, i) => ({

@@ -1005,10 +1005,12 @@ export async function runLayoutAdmin(
   };
 
   livePanels.add(panel);
-  await apply(async () => {
+  try {
     await openFrom();
-    return null;
-  });
+  } catch (error) {
+    dozzleLog.warn(`[layout-admin] event=open_failed error=${formatError(error)}`);
+    state.notice = { tone: "error", text: "That collection could not be opened." };
+  }
   await render();
   const message = await interaction.fetchReply();
   const collector = message.createMessageComponentCollector({
