@@ -1191,6 +1191,57 @@ describe("CwlStateService", () => {
     expect(prismaMock.cwlTrackedClan.findMany).not.toHaveBeenCalled();
   });
 
+  it("records each attack's target position in opponent war order, and null without evidence", async () => {
+    const warTag = buildValidCwlTag(5001);
+    const member = (tag: string, position: number, defenderTag?: string) => ({
+      tag,
+      name: tag,
+      townhallLevel: 16,
+      mapPosition: position,
+      attacks: defenderTag ? [{ defenderTag, stars: 3, destructionPercentage: 100 }] : [],
+    });
+    const war = {
+      ...buildNeutralLeagueWar(HISTORY_CLAN_TAG),
+      state: "warEnded",
+      clan: {
+        tag: HISTORY_CLAN_TAG,
+        name: "CWL Alpha",
+        members: [
+          member("#PYLQ0289", 3, "#QGRJ2222"),
+          member("#PYLQ0290", 7, "#CUV0PYLQ"),
+          member("#PYLQ0298", 9),
+        ],
+      },
+      opponent: {
+        tag: "#Q2V8P9L2",
+        name: "Opponent One",
+        // League positions skip numbers; the game shows the order within this war.
+        members: [member("#QGRJ2222", 14), member("#LLLL2222", 2)],
+      },
+    };
+    const cocService = {
+      getClanWarLeagueGroup: vi.fn().mockResolvedValue({
+        season: "2026-04",
+        state: "warEnded",
+        clans: [{ tag: HISTORY_CLAN_TAG, members: buildValidCwlRosterMembers(3) }],
+        rounds: [{ warTags: [warTag] }],
+      }),
+      getClanWarLeagueWar: vi.fn().mockResolvedValue(war),
+    };
+
+    await cwlStateService.refreshTrackedCwlStateForClan({
+      cocService: cocService as unknown as Parameters<typeof cwlStateService.refreshTrackedCwlStateForClan>[0]["cocService"],
+      clanTag: HISTORY_CLAN_TAG,
+      season: "2026-04",
+    });
+
+    expect(Object.fromEntries(writtenHistoryMembers().map((row) => [row.playerTag, row.defenderPosition]))).toEqual({
+      "#PYLQ0289": 2,
+      "#PYLQ0290": null,
+      "#PYLQ0298": null,
+    });
+  });
+
   it("prefers a live battle-day round over a later preparation round and persists the overlap prep snapshot", async () => {
     prismaMock.cwlTrackedClan.findMany.mockResolvedValue([
       { tag: "#2QG2C08UP" },

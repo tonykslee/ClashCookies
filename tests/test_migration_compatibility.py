@@ -73,6 +73,9 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         eligibility_exception_migration = ROOT / "prisma" / "migrations" / "20261227090000_add_dusk_eligibility_exceptions" / "migration.sql"
         eligible, reason = compatibility.automatic_migration_sql_eligible(eligibility_exception_migration.read_bytes())
         self.assertTrue(eligible, reason)
+        cwl_position_migration = ROOT / "prisma" / "migrations" / "20261228010000_add_cwl_defender_position" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(cwl_position_migration.read_bytes())
+        self.assertTrue(eligible, reason)
 
     def test_automatic_sql_allowlist_rejects_obfuscated_destructive_and_unknown_sql(self) -> None:
         unsafe = (
