@@ -2326,6 +2326,12 @@ model LayoutRecord {
   submittedAt                  DateTime?
   lastConfirmedAt              DateTime?
   lastConfirmedByDiscordUserId String?
+  /// Set while an administrator has marked the link not working; cleared by a new link or "mark refreshed".
+  brokenAt                     DateTime?
+  brokenByDiscordUserId        String?
+  /// The server that added an unposted layout from /layout-admin.
+  ownerGuildId                 String?
+  image                        LayoutImage?
   createdAt                    DateTime              @default(now())
   updatedAt                    DateTime              @updatedAt
   fwaLayouts                   FwaLayouts[]
@@ -2335,6 +2341,17 @@ model LayoutRecord {
 
   @@unique([discordGuildId, discordChannelId, discordMessageId])
   @@index([discordMessageId])
+}
+
+// An uploaded base picture. Its own table so ordinary layout queries never load the bytes.
+model LayoutImage {
+  layoutId    String   @id
+  data        Bytes
+  filename    String
+  contentType String
+  updatedAt   DateTime @updatedAt
+
+  layout LayoutRecord @relation(fields: [layoutId], references: [id], onDelete: Restrict)
 }
 
 // A server's named group of layouts. The three shared FWA collections are not rows: LayoutCollectionService

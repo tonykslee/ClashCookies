@@ -436,6 +436,18 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "/layout update message-id:123456789012345678 link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18...",
     ],
   },
+  "layout-admin": {
+    summary: "Manage layout collections and the layouts in them.",
+    details: [
+      "Administrator-only by default; grant a role with `/permission add` target `layout-admin`. Every reply is private.",
+      "The hub opens on layouts that need attention. Use the menu at the bottom to move to collections or layouts.",
+      "Collections can be created, renamed, limited to roles, filled and deleted. Removing or deleting never erases a layout.",
+      "On a layout you can edit the link, name, title, notes and picture, mark it refreshed or not working, or remove it.",
+      "Estimated expiration is 28 days after the link was last added or confirmed. It is an estimate; opening a link changes nothing.",
+      "The three FWA collections are shared and can only be changed by an administrator of the home server.",
+    ],
+    examples: ["/layout-admin", "/layout-admin collection:FWA-RisingDawn th:18"],
+  },
   "base-contest": {
     summary: "Submit, edit and privately vote on entries for the FWA base-building contest.",
     details: [

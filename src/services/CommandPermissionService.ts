@@ -106,6 +106,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "reminders:edit",
   "link",
   "layout",
+  "layout-admin",
   "base-contest",
   "base-contest:setup",
   "base-contest:voting",
@@ -336,6 +337,7 @@ type GuildInteraction =
   | ChannelSelectMenuInteraction;
 
 const ADMIN_DEFAULT_TARGETS = new Set<string>([
+  "layout-admin",
   "base-contest:setup",
   "base-contest:voting",
   "base-contest:results",
