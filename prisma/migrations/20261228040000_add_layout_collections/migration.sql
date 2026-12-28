@@ -48,4 +48,3 @@ ALTER TABLE "LayoutCollectionEntry" ADD CONSTRAINT "LayoutCollectionEntry_collec
 
 -- AddForeignKey
 ALTER TABLE "LayoutCollectionEntry" ADD CONSTRAINT "LayoutCollectionEntry_layoutId_fkey" FOREIGN KEY ("layoutId") REFERENCES "LayoutRecord"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
-
