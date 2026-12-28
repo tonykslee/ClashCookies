@@ -375,6 +375,8 @@ export class LayoutService {
             submittedAt: new Date(this.now().getTime()),
             lastConfirmedAt: null,
             lastConfirmedByDiscordUserId: null,
+            brokenAt: null,
+            brokenByDiscordUserId: null,
           },
         });
 

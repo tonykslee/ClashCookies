@@ -31,6 +31,7 @@ import { Defer } from "./commands/Defer";
 import { Link } from "./commands/Link";
 import { Dump } from "./commands/Dump";
 import { Layout } from "./commands/Layout";
+import { LayoutAdmin } from "./commands/LayoutAdmin";
 import { BaseContest } from "./commands/BaseContest";
 import { Say } from "./commands/Say";
 import { BotLogs } from "./commands/BotLogs";
@@ -73,6 +74,7 @@ export const Commands = [
   Reminders,
   Link,
   Layout,
+  LayoutAdmin,
   BaseContest,
   Fwa,
   War,

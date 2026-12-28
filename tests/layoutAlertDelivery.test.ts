@@ -13,6 +13,8 @@ function makeDb(input: {
   layout?: Partial<any>;
   deliveries?: Array<Partial<any>>;
   createError?: unknown;
+  config?: Partial<any> | null;
+  defaults?: Array<Partial<any>>;
 } = {}) {
   const layout = {
     id: "layout-1",
@@ -32,6 +34,9 @@ function makeDb(input: {
     customChannelId: input.customChannelId ?? null,
     layout,
   }];
+  if (input.config === null) configs.length = 0;
+  else Object.assign(configs[0], input.config ?? {});
+  const defaults: any[] = input.defaults ?? [];
   const rows: any[] = (input.deliveries ?? []).map((row, index) => ({
     id: `delivery-${index + 1}`,
     status: "SENT",
@@ -46,8 +51,12 @@ function makeDb(input: {
       findMany: vi.fn(async () => configs),
       findUnique: vi.fn(async () => configs[0] ?? null),
     },
+    layoutCollectionAlert: {
+      findMany: vi.fn(async () => defaults),
+    },
     layoutRecord: {
       findUnique: vi.fn(async () => layout),
+      findMany: vi.fn(async () => (defaults.length ? [{ ...layout, alertConfig: configs[0] ?? null }] : [])),
     },
     layoutAlertDelivery: {
       findUnique: vi.fn(async ({ where }: any) => rows.find((row) =>
@@ -434,5 +443,92 @@ describe("LayoutAlertDeliveryService", () => {
     expect(result.counts.claimed).toBe(0);
     expect(result.counts.failed).toBe(0);
     expect(result.counts.skipped).toBe(0);
+  });
+});
+
+describe("LayoutAlertDeliveryService days, pings and collection defaults", () => {
+  const day = (days: number) => new Date(ANCHOR.getTime() + days * 24 * 60 * 60 * 1000);
+  const run = (db: any, client: any, now: Date) =>
+    new LayoutAlertDeliveryService({
+      db,
+      homeGuildId: "guild-1",
+      botLogChannelService: { getChannelIdForType: vi.fn(async () => "alert-channel") },
+    } as any).evaluateAndDeliver({ ...ACTIVE_PROD, client, now });
+  const entry = (id: string, name: string) => ({ collection: { id, name, guildId: "guild-1" } });
+  const collectionDefault = (collectionKey: string, extra: object = {}) => ({
+    guildId: "guild-1",
+    collectionKey,
+    mode: LayoutAlertMode.CUSTOM_CHANNEL,
+    customChannelId: `${collectionKey}-channel`,
+    days: 28,
+    pings: null,
+    ...extra,
+  });
+
+  it("uses the layout's own days and pings only the chosen people and roles", async () => {
+    const { db } = makeDb({
+      config: { days: 21, pingPoster: false, pings: "u:111,r:222,r:guild-1" },
+      layout: { collectionEntries: [entry("war", "War")] },
+    });
+    const channelSend = vi.fn(async () => ({ id: "m" }));
+    const client = makeClient({ channelSend });
+
+    expect((await run(db, client, day(20))).counts.notDue).toBe(1);
+    expect((await run(db, client, day(21))).counts.sent).toBe(1);
+    const sent = channelSend.mock.calls[0]?.[0] as any;
+    expect(sent.content).toContain("**War, TH18 may expire soon** <@111> <@&222>");
+    expect(sent.content).toContain("Not confirmed for 21 days");
+    expect(sent.allowedMentions).toEqual({ parse: [], users: ["111"], roles: ["222"] });
+    expect(sent.components[0].components[0].data).toMatchObject({ label: "Open Layout", url: LINK });
+  });
+
+  it("applies a collection default to an unposted layout, once even across collections", async () => {
+    const { db, rows } = makeDb({
+      config: null,
+      layout: {
+        discordGuildId: null,
+        discordChannelId: null,
+        discordMessageId: null,
+        ownerGuildId: "guild-1",
+        collectionEntries: [entry("a", "Alpha"), entry("b", "Bravo")],
+      },
+      defaults: [collectionDefault("a"), collectionDefault("b", { days: 14 })],
+    });
+    const channelSend = vi.fn(async () => ({ id: "m" }));
+    const client = makeClient({ channelSend });
+
+    expect((await run(db, client, day(14))).counts.sent).toBe(1);
+    expect((await run(db, client, day(28))).counts.deduped).toBe(1);
+    expect(channelSend).toHaveBeenCalledTimes(1);
+    expect(rows[0]).toMatchObject({ destinationId: "b-channel" });
+    expect((channelSend.mock.calls[0]?.[0] as any).content).toContain("Bravo, TH18");
+    expect((channelSend.mock.calls[0]?.[0] as any).content).not.toContain("View canonical post");
+  });
+
+  it("sends nothing for a layout turned off or marked not working", async () => {
+    for (const input of [
+      { config: { off: true }, defaults: [collectionDefault("a")] },
+      { layout: { brokenAt: ANCHOR } },
+    ]) {
+      const { db, rows } = makeDb({
+        ...input,
+        layout: { collectionEntries: [entry("a", "Alpha")], ...(input as any).layout },
+      });
+      await run(db, makeClient({}), DUE);
+      expect(rows).toHaveLength(0);
+    }
+  });
+
+  it("does not repeat an alert already sent for the countdown when the settings change", async () => {
+    const { db } = makeDb({
+      config: null,
+      layout: { collectionEntries: [entry("a", "Alpha")] },
+      defaults: [collectionDefault("a", { days: 7 })],
+      deliveries: [{ layoutId: "layout-1", freshnessAnchorAt: ANCHOR, target: "CHANNEL" }],
+    });
+    const channelSend = vi.fn(async () => ({ id: "m" }));
+
+    expect((await run(db, makeClient({ channelSend }), DUE)).counts.deduped).toBe(1);
+    expect(channelSend).not.toHaveBeenCalled();
   });
 });

@@ -419,7 +419,7 @@ export class LayoutPostPublicationService {
   }
 
   /** Purpose: download and sanitize one Discord interaction attachment before it becomes canonical bot-owned content. */
-  private async prepareAttachment(source: LayoutPostAttachmentSource): Promise<PreparedLayoutPostAttachment> {
+  async prepareAttachment(source: LayoutPostAttachmentSource): Promise<PreparedLayoutPostAttachment> {
     const url = String(source.url ?? "").trim();
     if (!/^https?:\/\//i.test(url)) throw new Error("The layout image attachment URL is invalid.");
     if (!isLayoutAttachmentSizeSupported(source.size)) {

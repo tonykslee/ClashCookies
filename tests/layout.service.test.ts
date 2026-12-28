@@ -173,6 +173,8 @@ describe("LayoutService", () => {
         submittedAt: now,
         lastConfirmedAt: null,
         lastConfirmedByDiscordUserId: null,
+        brokenAt: null,
+        brokenByDiscordUserId: null,
       },
     });
     expect(updated.id).toBe(current.id);

@@ -719,7 +719,7 @@ describe("GET /api/v1/commands", () => {
     ["repwork", "fwa_leader", "Leader"],
     ["ban add", "administrator", "Admin"],
     // Enforced inside the command, beyond what the listener checks.
-    ["layout post", "administrator", "Admin"],
+    ["layout", "everyone", ""],
     ["dusk-admin adjust", "administrator", "Admin"],
     ["roster delayed-signup-role add", "administrator", "Admin"],
     ["roster delayed-signup-role list", "administrator", "Admin"],

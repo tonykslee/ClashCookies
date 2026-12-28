@@ -37,7 +37,9 @@ export type DisposableDatabaseBase =
   | "weight_lab_reward_test"
   | "weight_lab_history_test"
   | "fwa_checklist_catchup_test"
-  | "developer_api_test";
+  | "developer_api_test"
+  | "layout_collection_test"
+  | "layout_admin_test";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 
 export class UnsafeTestDatabaseError extends Error {

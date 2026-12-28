@@ -136,7 +136,7 @@ export function formatLayoutAlertPolicyLine(
   policy: LayoutAlertPolicy | null,
   defaultChannelId: string | null = null,
 ): string | null {
-  if (!policy) return null;
+  if (!policy || policy.off) return null;
   if (policy.mode === LayoutAlertMode.DM) return "Expiration alert: DM";
   if (policy.mode === LayoutAlertMode.DEFAULT_CHANNEL) {
     return defaultChannelId
@@ -182,13 +182,23 @@ export class LayoutAlertConfigService {
       update: {
         mode: input.mode,
         customChannelId: normalizeChannelId(input.customChannelId),
+        off: false,
+        days: LAYOUT_ALERT_STALE_AFTER_DAYS,
+        pings: null,
+        guildId: null,
+        pingPoster: true,
       },
     });
   }
 
   async disablePolicy(layoutId: string): Promise<void> {
     await this.requireLayout(layoutId);
-    await this.db.layoutAlertConfig.deleteMany({ where: { layoutId } });
+    // Kept as "off" so that a collection default cannot turn the alert back on.
+    await this.db.layoutAlertConfig.upsert({
+      where: { layoutId },
+      create: { layoutId, mode: LayoutAlertMode.DEFAULT_CHANNEL, off: true },
+      update: { off: true },
+    });
   }
 
   private async requireLayout(layoutId: string): Promise<LayoutRecord> {
