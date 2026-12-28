@@ -20,6 +20,7 @@ import {
   LayoutCollectionSummary,
   SHARED_FWA_COLLECTIONS,
 } from "./LayoutCollectionService";
+import { buildLayoutExport, LayoutExportResult } from "./LayoutExport";
 import { estimateLayoutFreshness, LayoutFreshness } from "./LayoutFreshness";
 import {
   DuplicateLayoutLinkError,
@@ -170,6 +171,20 @@ export class LayoutAdminService {
           })
         : { source: "none" },
       canEdit,
+    };
+  }
+
+  /** Purpose: the chosen collections this administrator may see, as import files. Nothing is written. */
+  async exportLinks(
+    actor: LayoutAdminActor,
+    collectionIds: readonly string[],
+  ): Promise<LayoutExportResult & { collections: { name: string; layouts: number }[] }> {
+    const chosen = (await this.collections.listDetailsForViewer(this.viewer(actor))).filter((detail) =>
+      collectionIds.includes(detail.id),
+    );
+    return {
+      ...buildLayoutExport(chosen, this.now()),
+      collections: chosen.map((detail) => ({ name: detail.name, layouts: detail.layoutCount })),
     };
   }
 
