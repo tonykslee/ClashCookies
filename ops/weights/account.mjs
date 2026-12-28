@@ -3,6 +3,7 @@
  * With accounts off, or signed out, nothing about a village leaves the browser.
  */
 import { accountsEnabled } from './account-config.mjs';
+import { sortAccounts } from './measurement.mjs';
 
 const CALCULATOR_VERSION = 'weights-2026-11-23';
 const SECTIONS = ['buildings', 'traps', 'units', 'siege_machines', 'heroes', 'spells', 'pets', 'equipment'];
@@ -37,6 +38,7 @@ const account = () => accounts.find((a) => a.playerTag === selected);
 const label = (a) => a.playerName ?? a.playerTag;
 
 const UNVERIFIED = {
+  storage_reading: 'This was saved as one storage reading, so it was multiplied by 5 and not checked.',
   unsupported_town_hall: 'The check only covers Town Hall 15, 17 and 18 so far.',
   unknown_levels: 'This village has upgrades the check does not know yet.',
   too_far: 'It is more than 2,000 away from what this village export suggests.',
@@ -229,6 +231,8 @@ async function save() {
   const entry = result.body.entry;
   const chosen = accounts.find((a) => a.playerTag === tag);
   if (chosen && !(chosen.lastSavedAt > entry.savedAt)) chosen.lastSavedAt = entry.savedAt;
+  if (chosen && result.body.check) chosen.warWeight = result.body.check.measuredWeight;
+  accounts = sortAccounts(accounts);
   renderAccounts();
   if (selected !== tag) return;
   status(result.body.outcome === 'saved' ? `Saved to ${label(chosen)}'s history.` : `Updated the saved result from ${date(entry.savedAt)}.`);
@@ -287,7 +291,7 @@ async function refresh() {
   const result = await call('/lab/api/me');
   if (!result) return false;
   if (result.status !== 200) return false;
-  signedIn = true; accounts = result.body.accounts;
+  signedIn = true; accounts = sortAccounts(result.body.accounts);
   $('#signin').hidden = true; $('#account').hidden = false; $('#account-signed-in').hidden = false; $('#account-name').textContent = result.body.user.name;
   renderAccounts();
   return true;
@@ -303,7 +307,7 @@ async function start() {
   }
   if (!response.ok) return;
   const data = await response.json();
-  signedIn = true; accounts = data.accounts;
+  signedIn = true; accounts = sortAccounts(data.accounts);
   $('#account').hidden = false; $('#account-signed-in').hidden = false; $('#account-name').textContent = data.user.name;
   if (!accounts.length) { note('No linked accounts yet. Link one to save your history.'); return; }
   let remembered = null;
