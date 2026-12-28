@@ -62,6 +62,21 @@ export type LayoutAdminLayout = {
   canEdit: boolean;
 };
 
+/** A collection item and the reviewed state that must still match before a batch refresh is written. */
+export type LayoutRefreshCandidate = {
+  /** LayoutRecord id, or a shared FWA Town Hall key for an unassociated legacy row. */
+  key: string;
+  layoutId: string | null;
+  backingRecordId: string | null;
+  townHall: number;
+  layoutLink: string;
+  name: string;
+  membershipVersion: string;
+  submittedAt: string | null;
+  lastConfirmedAt: string | null;
+  brokenAt: string | null;
+};
+
 /** An alert as an administrator fills it in. */
 export type LayoutAlertDraft = Pick<LayoutAlertSettings, "mode" | "customChannelId" | "days" | "userIds" | "roleIds">;
 
@@ -98,6 +113,22 @@ const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/;
 const NOT_FOUND = "That is no longer there. Nothing was changed.";
 const VIEW_ONLY =
   "This layout is shared by every FWA server and can only be changed by an administrator of the home server.";
+const STALE_REFRESH_SELECTION =
+  "This collection changed while you were reviewing it. Nothing was marked refreshed. Cancel and review the selection again.";
+
+type RefreshReadClient = Pick<
+  PrismaClient,
+  "layoutCollection" | "layoutCollectionEntry" | "fwaLayouts" | "layoutRecord"
+>;
+
+function sameRefreshSnapshot(a: readonly LayoutRefreshCandidate[], b: readonly LayoutRefreshCandidate[]): boolean {
+  return a.length === b.length && a.every((candidate, index) => {
+    const current = b[index];
+    return current !== undefined && Object.keys(candidate).every(
+      (key) => candidate[key as keyof LayoutRefreshCandidate] === current[key as keyof LayoutRefreshCandidate],
+    );
+  });
+}
 
 /** Purpose: the one write owner for /layout-admin; every change is checked against the server it came from. */
 export class LayoutAdminService {
@@ -458,6 +489,177 @@ export class LayoutAdminService {
       this.db.layoutCollectionEntry.createMany({ data: add, skipDuplicates: true }),
     ]);
     return { added: added.count, removed: removed.count };
+  }
+
+  /** Purpose: snapshot the layouts this actor can mark refreshed in one editable collection. */
+  async listCollectionRefreshCandidates(
+    actor: LayoutAdminActor,
+    collectionId: string,
+  ): Promise<LayoutRefreshCandidate[]> {
+    return this.db.$transaction(
+      (tx) => this.readCollectionRefreshCandidates(actor, collectionId, tx),
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
+  }
+
+  /** Purpose: atomically mark exactly the reviewed collection layouts refreshed, after rechecking the full snapshot. */
+  async markCollectionRefreshed(
+    actor: LayoutAdminActor,
+    collectionId: string,
+    reviewed: readonly LayoutRefreshCandidate[],
+    selectedKeys: readonly string[],
+  ): Promise<number> {
+    if (!selectedKeys.length) throw new LayoutAdminError("Select at least one layout to mark refreshed.");
+    if (new Set(selectedKeys).size !== selectedKeys.length || new Set(reviewed.map((item) => item.key)).size !== reviewed.length) {
+      throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+    }
+
+    try {
+      return await this.db.$transaction(
+        async (tx) => {
+          const current = await this.readCollectionRefreshCandidates(actor, collectionId, tx);
+          if (!sameRefreshSnapshot(reviewed, current)) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+
+          const byKey = new Map(current.map((candidate) => [candidate.key, candidate]));
+          const selected = selectedKeys.map((key) => byKey.get(key));
+          if (selected.some((candidate) => !candidate)) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+          const sharedFwaType = SHARED_FWA_COLLECTIONS.find((item) => item.id === collectionId)?.fwaType;
+
+          const records: { id: string; layoutLink: string }[] = [];
+          for (const candidate of selected as LayoutRefreshCandidate[]) {
+            if (candidate.layoutId) {
+              records.push({ id: candidate.layoutId, layoutLink: candidate.layoutLink });
+              continue;
+            }
+
+            // Legacy shared FWA designations follow the single-layout path: associate a record without
+            // inventing submission freshness or changing the FWA link, image, title, or post.
+            const existing = candidate.backingRecordId
+              ? await tx.layoutRecord.findFirst({
+                  where: { id: candidate.backingRecordId, layoutLink: candidate.layoutLink },
+                  select: { id: true },
+                })
+              : null;
+            const record =
+              existing ??
+              (await tx.layoutRecord.create({
+                data: { layoutLink: candidate.layoutLink, submittedAt: null },
+                select: { id: true },
+              }));
+            const designation = await tx.fwaLayouts.updateMany({
+              where: {
+                Type: sharedFwaType,
+                Townhall: candidate.townHall,
+                layoutId: null,
+                LayoutLink: candidate.layoutLink,
+              },
+              data: { layoutId: record.id },
+            });
+            if (designation.count !== 1) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+            records.push({ id: record.id, layoutLink: candidate.layoutLink });
+          }
+
+          if (new Set(records.map((record) => record.id)).size !== records.length) {
+            throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+          }
+          const confirmedAt = this.now();
+          const updated = await tx.layoutRecord.updateMany({
+            where: { OR: records.map((record) => ({ id: record.id, layoutLink: record.layoutLink })) },
+            data: {
+              lastConfirmedAt: confirmedAt,
+              lastConfirmedByDiscordUserId: actor.userId,
+              brokenAt: null,
+              brokenByDiscordUserId: null,
+            },
+          });
+          if (updated.count !== records.length) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+          return updated.count;
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      );
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034") {
+        throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+      }
+      throw error;
+    }
+  }
+
+  private async readCollectionRefreshCandidates(
+    actor: LayoutAdminActor,
+    collectionId: string,
+    db: RefreshReadClient,
+  ): Promise<LayoutRefreshCandidate[]> {
+    const reader = new LayoutCollectionService({ db, homeGuildId: this.homeGuildId });
+    const collection = await reader.findForViewer(collectionId, this.viewer(actor));
+    if (!collection) throw new LayoutAdminError(NOT_FOUND);
+    if (!this.mayEditCollection(actor, collection)) throw new LayoutAdminError(VIEW_ONLY);
+
+    const ids = [...new Set(collection.layouts.flatMap((entry) => (entry.layoutId ? [entry.layoutId] : [])))];
+    const legacyLinks = collection.shared
+      ? [...new Set(collection.layouts.flatMap((entry) => (entry.layoutId ? [] : [entry.layoutLink])))]
+      : [];
+    const conditions: Prisma.LayoutRecordWhereInput[] = [
+      ...(ids.length ? [{ id: { in: ids } }] : []),
+      ...(legacyLinks.length ? [{ layoutLink: { in: legacyLinks } }] : []),
+    ];
+    const records = conditions.length
+      ? await db.layoutRecord.findMany({
+          where: { OR: conditions },
+          select: {
+            id: true,
+            layoutLink: true,
+            title: true,
+            submittedAt: true,
+            lastConfirmedAt: true,
+            brokenAt: true,
+            discordGuildId: true,
+            ownerGuildId: true,
+            fwaLayouts: { select: { Type: true, Townhall: true } },
+          },
+        })
+      : [];
+    const byId = new Map(records.map((record) => [record.id, record]));
+    const byLink = new Map(records.map((record) => [record.layoutLink, record]));
+    const memberships = collection.shared
+      ? []
+      : await db.layoutCollectionEntry.findMany({
+          where: { collectionId: collection.id },
+          select: { layoutId: true, addedAt: true },
+        });
+    const membershipById = new Map(memberships.map((membership) => [membership.layoutId, membership.addedAt]));
+    const candidates: LayoutRefreshCandidate[] = [];
+    const seen = new Set<string>();
+    for (const entry of collection.layouts) {
+      const record = entry.layoutId ? byId.get(entry.layoutId) : collection.shared ? byLink.get(entry.layoutLink) : null;
+      if (entry.layoutId && !record) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+      if (record && !this.mayEditRecord(actor, record, collection.shared || record.fwaLayouts.length > 0)) {
+        continue;
+      }
+      if (!record && !collection.shared) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+
+      const key = entry.layoutId ?? `th${entry.townHall}`;
+      const identity = record?.id ?? `${collection.id}:${key}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      const addedAt = entry.layoutId ? membershipById.get(entry.layoutId) : undefined;
+      if (!collection.shared && !addedAt) throw new LayoutAdminError(STALE_REFRESH_SELECTION);
+      candidates.push({
+        key,
+        layoutId: entry.layoutId,
+        backingRecordId: record?.id ?? null,
+        townHall: entry.townHall,
+        layoutLink: entry.layoutLink,
+        name: entry.variant?.trim() || entry.title?.trim() || `link ending ${entry.layoutLink.slice(-6)}`,
+        membershipVersion: collection.shared
+          ? `fwa:${collection.fwaType}:${entry.townHall}:${entry.layoutId ?? "legacy"}:${entry.layoutLink}`
+          : `entry:${addedAt!.getTime()}`,
+        submittedAt: record?.submittedAt?.toISOString() ?? null,
+        lastConfirmedAt: record?.lastConfirmedAt?.toISOString() ?? null,
+        brokenAt: record?.brokenAt?.toISOString() ?? null,
+      });
+    }
+    return candidates.sort((a, b) => b.townHall - a.townHall || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
   }
 
   /** Purpose: add a link to one collection. A new link starts its countdown now. */
