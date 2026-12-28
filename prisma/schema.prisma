@@ -4356,3 +4356,121 @@ model WeightLabAnalysis {
   @@unique([discordUserId, playerTag, contentHash])
   @@index([discordUserId, playerTag, createdAt])
 }
+
+/// Developer API access (#2852). Purpose and contact are developer claims, never evidence.
+model ApiApplication {
+  id             String    @id @default(cuid())
+  ownerDiscordId String
+  name           String
+  contact        String?
+  purpose        String
+  /// BACKEND (service keys) or APPS_SCRIPT (Google identity).
+  type           String
+  /// PENDING, APPROVED, SUSPENDED, REVOKED, REJECTED or WITHDRAWN.
+  status         String    @default("PENDING")
+  perMinute      Int       @default(60)
+  perDay         Int       @default(5000)
+  lastSeenAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([ownerDiscordId, status])
+  @@index([status, updatedAt])
+}
+
+model ApiAccessRequest {
+  id            String    @id @default(cuid())
+  applicationId String
+  /// Set to the application ID while open, so one application has at most one open request.
+  openKey       String?   @unique
+  revision      Int       @default(1)
+  /// Space-separated scope names. Arrays are outside the automatic migration grammar.
+  scopes        String
+  /// Space-separated Discord server IDs.
+  guildIds      String
+  /// PENDING, NEEDS_INFO, APPROVED, REJECTED or WITHDRAWN.
+  status        String    @default("PENDING")
+  note          String?
+  decidedBy     String?
+  decidedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@index([applicationId, createdAt])
+}
+
+model ApiScopeGrant {
+  applicationId String
+  scope         String
+  grantedBy     String
+  grantedAt     DateTime  @default(now())
+  removedAt     DateTime?
+
+  @@id([applicationId, scope])
+}
+
+/// A server Administrator's consent, created only from inside that server.
+model ApiGuildGrant {
+  applicationId String
+  guildId       String
+  scope         String
+  grantedBy     String
+  grantedAt     DateTime  @default(now())
+  removedAt     DateTime?
+
+  @@id([applicationId, guildId, scope])
+  @@index([guildId])
+}
+
+model ApiCredential {
+  id             String    @id @default(cuid())
+  applicationId  String
+  /// SERVICE_KEY or GOOGLE_IDENTITY.
+  kind           String
+  /// Public half of a service key.
+  publicId       String?   @unique
+  secretHash     String?
+  googleClientId String?
+  googleSubject  String?
+  /// "clientId:subject" while active, so one Google identity serves one application.
+  identityKey    String?   @unique
+  expiresAt      DateTime?
+  revokedAt      DateTime?
+  remindedAt     DateTime?
+  lastUsedAt     DateTime?
+  lastRequestId  String?
+  createdBy      String
+  createdAt      DateTime  @default(now())
+
+  @@index([applicationId, createdAt])
+}
+
+model ApiAuditEvent {
+  id            String   @id @default(cuid())
+  applicationId String
+  actorId       String
+  action        String
+  detail        String?
+  createdAt     DateTime @default(now())
+
+  @@index([applicationId, createdAt])
+  @@index([actorId, action, createdAt])
+}
+
+model ApiUsageRollup {
+  bucketStart     DateTime
+  /// HOUR for 30 days, then folded into DAY.
+  granularity     String
+  applicationId   String
+  operation       String
+  scope           String
+  /// Empty when the request used no server data.
+  guildId         String
+  status          Int
+  count           Int
+  totalDurationMs BigInt
+  maxDurationMs   Int
+
+  @@id([applicationId, bucketStart, granularity, operation, scope, guildId, status])
+  @@index([granularity, bucketStart])
+}

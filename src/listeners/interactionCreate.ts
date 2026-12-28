@@ -1,5 +1,6 @@
 import { isDeadDuskSetupControl } from "../commands/Dusk";
 import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
+import { handleDeveloperReviewButton, isDeadDeveloperControl, isDeveloperReviewButton } from "../commands/Developer";
 import {
   handleBaseContestComponent,
   isBaseContestCustomId,
@@ -692,7 +693,9 @@ export default (client: Client, cocService: CoCService): void => {
   client.on("interactionCreate", runtimeLifecycle.intake("interactionCreate", async (interaction: Interaction) => {
     const customId = "customId" in interaction ? interaction.customId : undefined;
     const componentCommand = typeof customId === "string" ? additionalSafeComponentCommand(customId) : undefined;
-    if (componentCommand && !isAdditionalGuildCommandAllowed({
+    // The reviewer's panel lives in a private message. It checks its own user, and the service checks the owner.
+    const privateDeveloperPanel = componentCommand === "developer" && !interaction.guildId;
+    if (componentCommand && !privateDeveloperPanel && !isAdditionalGuildCommandAllowed({
       guildId: interaction.guildId,
       commandName: componentCommand,
       primaryId: process.env.GUILD_ID ?? "",
@@ -713,6 +716,18 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadDuskHubControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This admin panel expired. Run `/dusk admin` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadDeveloperControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This panel expired. Run `/developer` again." }).catch(() => undefined);
+      return;
+    }
+
+    // Sent to the platform owner in a private message, so it is not tied to a server's command list.
+    if (typeof customId === "string" && isDeveloperReviewButton(customId) && interaction.isButton()) {
+      await handleDeveloperReviewButton(client, interaction).catch((error) =>
+        console.error(`Developer review failed: ${formatError(error)}`));
       return;
     }
 
