@@ -63,6 +63,7 @@ type TodoRenderRow = {
   warAttackDetails: Array<{
     defenderPosition: number | null;
     stars: number | null;
+    destruction?: number | null;
   }>;
   warHeaderBadge: string | null;
   warMatchIndicator: string;
@@ -225,6 +226,77 @@ export async function buildTodoPagesForUser(input: {
     return cached.pages;
   }
 
+  const renderRows = await loadTodoRenderRows({ links, renderGuildScopeId, nowMs });
+  const warFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "WAR");
+  const cwlFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "CWL");
+  const raidsFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "RAIDS");
+  const gamesFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "GAMES");
+  const warView = buildWarPageDescription(renderRows, linkedTags.length, warFreshnessAtMs);
+  const activeLineupCount = renderRows.filter((row) => Boolean(row.snapshot?.warActive)).length;
+  const nonLineupCount = renderRows.filter(
+    (row) =>
+      row.activeTrackedWarClan &&
+      row.currentMembershipFresh &&
+      Boolean(row.snapshot) &&
+      !row.snapshot?.warActive &&
+      !row.inValidatedWarMemberSet,
+  ).length;
+  const suppressedNonLineupStaleMembershipCount = renderRows.filter(
+    (row) =>
+      row.activeTrackedWarClan &&
+      Boolean(row.snapshot) &&
+      !row.snapshot?.warActive &&
+      !row.inValidatedWarMemberSet &&
+      !row.currentMembershipFresh,
+  ).length;
+  const activeTrackedWarClanCount = new Set(
+    renderRows
+      .filter((row) => row.activeTrackedWarClan)
+      .map((row) => normalizeClanTag(row.clanTag ?? "")),
+  ).size;
+  const missingWarPositionCount = renderRows.filter(
+    (row) => row.snapshot?.warActive && row.warPosition === null,
+  ).length;
+  const legacyWarFieldUsageCount = renderRows.filter(
+    (row) => row.snapshot?.warActive && !row.snapshot?.warClanTag,
+  ).length;
+  const missingSnapshotCount = renderRows.filter((row) => row.missingSnapshot).length;
+  const staleSnapshotCount = renderRows.filter((row) => row.staleSnapshot).length;
+  console.info(
+    `[todo-service] event=todo_war_render_summary user_id=${input.discordUserId} linked_player_count=${linkedTags.length} active_lineup_count=${activeLineupCount} non_lineup_count=${nonLineupCount} suppressed_non_lineup_stale_membership_count=${suppressedNonLineupStaleMembershipCount} active_tracked_war_clan_count=${activeTrackedWarClanCount} missing_war_position_count=${missingWarPositionCount} legacy_war_field_usage_count=${legacyWarFieldUsageCount} missing_snapshot_count=${missingSnapshotCount} stale_snapshot_count=${staleSnapshotCount} page=WAR`,
+  );
+  const cwlView = buildCwlPageDescription(renderRows, linkedTags.length, cwlFreshnessAtMs);
+  const pages = {
+    linkedPlayerCount: linkedTags.length,
+    pages: {
+      WAR: warView.description,
+      CWL: cwlView.description,
+      RAIDS: buildRaidsPageDescription(renderRows, linkedTags.length, raidsFreshnessAtMs, nowMs),
+      GAMES: buildGamesPageDescription(renderRows, linkedTags.length, nowMs, gamesFreshnessAtMs),
+    },
+    sidebarStateByType: {
+      WAR: warView.sidebarState,
+      CWL: cwlView.sidebarState,
+      RAIDS: "default",
+      GAMES: "default",
+    },
+  } satisfies TodoPagesResult;
+
+  todoRenderCacheByKey.set(cacheKey, {
+    expiresAtMs: nowMs + TODO_RENDER_CACHE_TTL_MS,
+    pages,
+  });
+  return pages;
+}
+
+/** Purpose: resolve one render row per linked account from persisted state, shared by `/todo` and `/account`. */
+async function loadTodoRenderRows(input: {
+  links: Awaited<ReturnType<typeof listPlayerLinksForDiscordUser>>;
+  renderGuildScopeId: string;
+  nowMs: number;
+}): Promise<TodoRenderRow[]> {
+  const { links, renderGuildScopeId, nowMs } = input;
+  const linkedTags = links.map((row) => row.playerTag);
   const storedSnapshotRows = await todoSnapshotService.listSnapshotsByPlayerTags({
     playerTags: linkedTags,
   });
@@ -730,6 +802,7 @@ export async function buildTodoPagesForUser(input: {
             attackNumber: true,
             defenderPosition: true,
             stars: true,
+            destruction: true,
             attackSeenAt: true,
           },
         })
@@ -1013,67 +1086,129 @@ export async function buildTodoPagesForUser(input: {
       })
       .catch(() => undefined);
   }
+  return renderRows;
+}
 
-  const warFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "WAR");
-  const cwlFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "CWL");
-  const raidsFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "RAIDS");
-  const gamesFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(renderRows, "GAMES");
-  const warView = buildWarPageDescription(renderRows, linkedTags.length, warFreshnessAtMs);
-  const activeLineupCount = renderRows.filter((row) => Boolean(row.snapshot?.warActive)).length;
-  const nonLineupCount = renderRows.filter(
-    (row) =>
-      row.activeTrackedWarClan &&
-      row.currentMembershipFresh &&
-      Boolean(row.snapshot) &&
-      !row.snapshot?.warActive &&
-      !row.inValidatedWarMemberSet,
-  ).length;
-  const suppressedNonLineupStaleMembershipCount = renderRows.filter(
-    (row) =>
-      row.activeTrackedWarClan &&
-      Boolean(row.snapshot) &&
-      !row.snapshot?.warActive &&
-      !row.inValidatedWarMemberSet &&
-      !row.currentMembershipFresh,
-  ).length;
-  const activeTrackedWarClanCount = new Set(
-    renderRows
-      .filter((row) => row.activeTrackedWarClan)
-      .map((row) => normalizeClanTag(row.clanTag ?? "")),
-  ).size;
-  const missingWarPositionCount = renderRows.filter(
-    (row) => row.snapshot?.warActive && row.warPosition === null,
-  ).length;
-  const legacyWarFieldUsageCount = renderRows.filter(
-    (row) => row.snapshot?.warActive && !row.snapshot?.warClanTag,
-  ).length;
-  const missingSnapshotCount = renderRows.filter((row) => row.missingSnapshot).length;
-  const staleSnapshotCount = renderRows.filter((row) => row.staleSnapshot).length;
-  console.info(
-    `[todo-service] event=todo_war_render_summary user_id=${input.discordUserId} linked_player_count=${linkedTags.length} active_lineup_count=${activeLineupCount} non_lineup_count=${nonLineupCount} suppressed_non_lineup_stale_membership_count=${suppressedNonLineupStaleMembershipCount} active_tracked_war_clan_count=${activeTrackedWarClanCount} missing_war_position_count=${missingWarPositionCount} legacy_war_field_usage_count=${legacyWarFieldUsageCount} missing_snapshot_count=${missingSnapshotCount} stale_snapshot_count=${staleSnapshotCount} page=WAR`,
+export type TodoAccountAttack = { position: number | null; stars: number | null; destruction: number | null };
+
+export type TodoAccountStatus = {
+  playerName: string;
+  /** False until the account has been observed at least once. */
+  checked: boolean;
+  war: null | {
+    preparation: boolean;
+    used: number;
+    max: number;
+    endsAt: Date | null;
+    clanTag: string | null;
+    clanName: string | null;
+    attacks: TodoAccountAttack[];
+    stale: boolean;
+  };
+  cwl: null | {
+    preparation: boolean;
+    used: number;
+    max: number;
+    endsAt: Date | null;
+    clanTag: string | null;
+    clanName: string | null;
+    stale: boolean;
+  };
+  raids: null | { used: number; max: number; endsAt: Date; clanTag: string | null; clanName: string | null };
+  games: null | { points: number; target: number; endsAt: Date | null; startedAt: Date | null; earningEndsAt: Date | null; ended: boolean };
+  /** True when the stored snapshot is too old to trust "nothing to do". */
+  stale: boolean;
+  freshness: { war: Date | null; cwl: Date | null };
+};
+
+/**
+ * Purpose: the `/todo` status of one linked account, using the same persisted evidence and progress rules.
+ * Returns null unless the viewer holds the tag right now.
+ */
+export async function buildTodoAccountStatus(input: {
+  discordUserId: string;
+  playerTag: string;
+  guildScopeId?: string | null;
+  nowMs?: number;
+}): Promise<TodoAccountStatus | null> {
+  const wanted = normalizePlayerTag(input.playerTag);
+  const links = (await listPlayerLinksForDiscordUser({ discordUserId: input.discordUserId })).filter(
+    (link) => normalizePlayerTag(link.playerTag) === wanted,
   );
-  const cwlView = buildCwlPageDescription(renderRows, linkedTags.length, cwlFreshnessAtMs);
-  const pages = {
-    linkedPlayerCount: linkedTags.length,
-    pages: {
-      WAR: warView.description,
-      CWL: cwlView.description,
-      RAIDS: buildRaidsPageDescription(renderRows, linkedTags.length, raidsFreshnessAtMs, nowMs),
-      GAMES: buildGamesPageDescription(renderRows, linkedTags.length, nowMs, gamesFreshnessAtMs),
-    },
-    sidebarStateByType: {
-      WAR: warView.sidebarState,
-      CWL: cwlView.sidebarState,
-      RAIDS: "default",
-      GAMES: "default",
-    },
-  } satisfies TodoPagesResult;
+  if (!wanted || links.length <= 0) return null;
 
-  todoRenderCacheByKey.set(cacheKey, {
-    expiresAtMs: nowMs + TODO_RENDER_CACHE_TTL_MS,
-    pages,
+  const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now();
+  const [row] = await loadTodoRenderRows({
+    links,
+    renderGuildScopeId: resolveTodoRenderScopeId(input.guildScopeId),
+    nowMs,
   });
-  return pages;
+  const snapshot = row.snapshot;
+  const asDate = (ms: number | null): Date | null => (ms === null ? null : new Date(ms));
+  const freshness = {
+    war: asDate(row.displayedFreshnessAtMsByType.WAR),
+    cwl: asDate(row.displayedFreshnessAtMsByType.CWL),
+  };
+  if (!snapshot) {
+    return { playerName: row.playerName, checked: false, war: null, cwl: null, raids: null, games: null, stale: false, freshness };
+  }
+
+  const war = snapshot.warActive ? getWarRowProgress(row) : null;
+  const cwl = snapshot.cwlActive && hasCwlRenderContext(row) ? getCwlRowProgress(row) : null;
+  const raids = isTodoRaidSnapshotActive(snapshot, nowMs) ? getRaidRowProgress(row, nowMs) : null;
+  const gamesActive = isTodoGamesSessionActive(snapshot, nowMs);
+  const rewardEndsAt = gamesActive ? null : resolveGamesRewardCollectionEndsAt([row], nowMs);
+  const gamesBoundary = resolveClanGamesCycleBoundaryFromCycleKey(snapshot.gamesCycleKey);
+  const points = toFiniteIntOrNull(snapshot.gamesPoints);
+
+  return {
+    playerName: row.playerName,
+    checked: true,
+    stale: row.staleSnapshot,
+    war: war && {
+      preparation: !isWarRowAttackPhaseActive(row),
+      used: war.used,
+      max: war.max,
+      endsAt: snapshot.warEndsAt ?? null,
+      clanTag: row.warClanTag ?? row.clanTag,
+      clanName: row.warClanTag ? row.warClanName : row.clanName,
+      attacks: row.warAttackDetails.slice(0, war.max).map((attack) => ({
+        position: attack.defenderPosition,
+        stars: attack.stars,
+        destruction: attack.destruction ?? null,
+      })),
+      stale: row.staleSnapshot,
+    },
+    cwl: cwl && {
+      preparation: !isCwlRowAttackPhaseActive(row),
+      used: cwl.used,
+      max: cwl.max,
+      endsAt: snapshot.cwlEndsAt ?? null,
+      clanTag: row.cwlClanTag,
+      clanName: row.cwlClanName,
+      stale: row.staleSnapshot,
+    },
+    raids: raids && snapshot.raidEndsAt
+      ? {
+          used: raids.used,
+          max: raids.max,
+          endsAt: snapshot.raidEndsAt,
+          clanTag: normalizeClanTag(snapshot.raidClanTag ?? "") || null,
+          clanName: sanitizeStatusText(snapshot.raidClanName) || null,
+        }
+      : null,
+    games: (gamesActive || rewardEndsAt) && points !== null
+      ? {
+          points: Math.max(0, points),
+          target: toFiniteIntOrNull(snapshot.gamesTarget) ?? TODO_DEFAULT_GAMES_TARGET,
+          endsAt: gamesActive ? snapshot.gamesEndsAt ?? null : rewardEndsAt,
+          startedAt: gamesBoundary ? new Date(gamesBoundary.startMs) : null,
+          earningEndsAt: gamesBoundary ? new Date(gamesBoundary.earningEndsMs) : null,
+          ended: !gamesActive,
+        }
+      : null,
+    freshness,
+  };
 }
 
 /** Purpose: safely convert nullable Dates into freshness timestamps. */

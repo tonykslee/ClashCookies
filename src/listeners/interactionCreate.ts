@@ -17,6 +17,7 @@ import {
   Interaction,
   ModalSubmitInteraction,
   StringSelectMenuInteraction,
+  ButtonInteraction,
 } from "discord.js";
 import { Command } from "../Command";
 import { Commands } from "../Commands";
@@ -29,6 +30,7 @@ import {
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
+import { accountProfileEnabled, handleAccountProfileInteraction, isAccountProfileCustomId } from "../commands/Account";
 import { redactLogText } from "../helper/logRedaction";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { dozzleLog } from "../helper/dozzleLogger";
@@ -300,6 +302,7 @@ import {
 const commandPermissionService = new CommandPermissionService();
 const GLOBAL_POST_BUTTON_PREFIX = "post-channel";
 const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
+  "account",
   "help",
   "dusk",
   "duskit",
@@ -777,6 +780,11 @@ export default (client: Client, cocService: CoCService): void => {
       `select:${interaction.customId.split(":")[0] ?? "unknown"}`,
       () => handleRosterPostSettingsUserSelectInteraction(interaction),
     );
+    return;
+  }
+
+  if (interaction.isStringSelectMenu() && isAccountProfileCustomId(interaction.customId)) {
+    await runWithInteractiveQueueContext("select:acct", () => handleAccountProfile(interaction, cocService));
     return;
   }
 
@@ -1273,6 +1281,11 @@ const handleButtonInteraction = async (
         });
       }
     }
+    return;
+  }
+
+  if (isAccountProfileCustomId(interaction.customId)) {
+    await handleAccountProfile(interaction, cocService);
     return;
   }
 
@@ -2340,6 +2353,38 @@ const handleModalSubmit = async (
   }
 };
 
+/** `/account` is also a personal app: it works in DMs and in servers where Dusk is not installed. */
+function isUserAppCommand(commandName: string): boolean {
+  return commandName === "account" && accountProfileEnabled();
+}
+
+/**
+ * Purpose: a banned server stays banned for the global command. Only the server install is governed; a member's own
+ * personal install works anywhere.
+ */
+function isUserAppBlocked(interaction: { guildId: string | null; authorizingIntegrationOwners?: unknown }): boolean {
+  const { guildId } = interaction;
+  const owners = interaction.authorizingIntegrationOwners as Record<string, string | undefined> | undefined;
+  if (!guildId || guildId === (process.env.GUILD_ID ?? "")) return false;
+  if (owners && owners["0"] !== guildId) return false;
+  return !platformGuildAccess.allows(guildId);
+}
+
+/** Purpose: route one profile button or list and answer if it fails. */
+async function handleAccountProfile(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+  cocService: CoCService,
+): Promise<void> {
+  try {
+    await handleAccountProfileInteraction(interaction.client, interaction, cocService);
+  } catch (err) {
+    console.error(`Account profile control failed: ${formatError(err)}`);
+    if (!interaction.replied && !interaction.deferred) {
+      await interaction.reply({ ephemeral: true, content: "Could not update this profile. Run `/account` again." }).catch(() => undefined);
+    }
+  }
+}
+
 /** Purpose: outside `GUILD_ID`, `/clan` is the server's own clan list, never the FWA command. */
 export function resolveSlashCommand(commandName: string, guildId: string | null): Command | undefined {
   const variant = GUILD_SERVER_COMMANDS.get(commandName);
@@ -2350,7 +2395,7 @@ export function resolveSlashCommand(commandName: string, guildId: string | null)
 const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
-  if (!isAdditionalGuildCommandAllowed({
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !isAdditionalGuildCommandAllowed({
     guildId: interaction.guildId,
     commandName: interaction.commandName,
     primaryId: process.env.GUILD_ID ?? "",
@@ -2390,7 +2435,7 @@ const handleSlashCommand = async (
 ): Promise<void> => {
   const slashCommand = resolveSlashCommand(interaction.commandName, interaction.guildId);
 
-  if (!isAdditionalGuildCommandAllowed({
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !isAdditionalGuildCommandAllowed({
     guildId: interaction.guildId,
     commandName: interaction.commandName,
     primaryId: process.env.GUILD_ID ?? "",
@@ -2531,7 +2576,10 @@ const handleSlashCommand = async (
       async () => {
         const permissionStartedAtMs = Date.now();
         const targets = getCommandTargetsFromInteraction(interaction);
-        const allowed = await commandPermissionService.canUseAnyTarget(
+        // A personal-app use in a server without Dusk is not governed by that server's role settings.
+        const personalUse = isUserAppCommand(interaction.commandName) &&
+          (!interaction.guildId || interaction.authorizingIntegrationOwners?.["0"] !== interaction.guildId);
+        const allowed = personalUse || await commandPermissionService.canUseAnyTarget(
           targets,
           interaction
         );

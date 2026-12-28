@@ -65,6 +65,8 @@ import {
   runWithTransientRetry,
   shouldEmitStartupRetrySummary,
 } from "../services/StartupCommandRegistrationService";
+import { accountProfileEnabled } from "../commands/Account";
+import { syncGlobalUserAppCommand } from "../services/GlobalUserAppCommandService";
 import {
   setNextNotifyRefreshAtMs,
   setNextWarMailRefreshAtMs,
@@ -646,9 +648,20 @@ export default (client: Client, cocService: CoCService): void => {
       }`
     );
     const registrationConfig = getCommandRegistrationConfigFromEnv(process.env);
+    // With profiles on, /account is global (so it also works as a personal app) and left out of the server set.
+    const userAppCommand = accountProfileEnabled()
+      ? commandsWithVisibility.find((command) => command.name === "account") ?? null
+      : null;
+    const registeredGlobally = await syncGlobalUserAppCommand({
+      commands: client.application?.commands as never,
+      name: "account",
+      command: userAppCommand,
+      config: registrationConfig,
+      logger: console,
+    });
     const registrationResult = await registerGuildCommandsWithRetry({
       guild,
-      commands: commandsWithVisibility,
+      commands: commandsWithVisibility.filter((command) => !registeredGlobally || command !== userAppCommand),
       config: registrationConfig,
       logger: console,
     });

@@ -1141,6 +1141,7 @@ model CwlRoundMemberCurrent {
   attacksAvailable Int             @default(1)
   stars            Int             @default(0)
   destruction      Float           @default(0)
+  defenderPosition Int?
   subbedIn         Boolean         @default(true)
   subbedOut        Boolean         @default(false)
   sourceRoundState String?
@@ -1219,6 +1220,7 @@ model CwlRoundMemberHistory {
   attacksAvailable Int             @default(1)
   stars            Int             @default(0)
   destruction      Float           @default(0)
+  defenderPosition Int?
   subbedIn         Boolean         @default(true)
   subbedOut        Boolean         @default(false)
   createdAt        DateTime        @default(now())

@@ -228,7 +228,11 @@
       "sha256": "3013fd8038d54f2f02f424afa7c9697bc57ec62814103e51ee7e6e21363d1e59"
     },
     {
-      "path": "prisma/migrations/20261227230000_add_developer_api_access/migration.sql",
+      "path": "prisma/migrations/20261228010000_add_cwl_defender_position/migration.sql",
+      "sha256": "eb16b061de9b7133709ace733dfc8002d593943e1b2871f32bd4c37dcdd33b94"
+    },
+    {
+      "path": "prisma/migrations/20261228020000_add_developer_api_access/migration.sql",
       "sha256": "2746f29a2a4e163efdd11fe5bb2cc226658a7ffb359bf8802022388fee2a39ef"
     }
   ]
