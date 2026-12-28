@@ -1,5 +1,4 @@
 import {
-  ActionRowBuilder,
   ApplicationCommandOptionType,
   AttachmentBuilder,
   AutocompleteInteraction,
@@ -8,7 +7,6 @@ import {
   ChatInputCommandInteraction,
   Client,
   ContainerBuilder,
-  escapeMarkdown,
   FileUploadBuilder,
   LabelBuilder,
   MediaGalleryBuilder,
@@ -17,10 +15,8 @@ import {
   ModalBuilder,
   PermissionFlagsBits,
   RoleSelectMenuBuilder,
-  SectionBuilder,
   SeparatorBuilder,
   StringSelectMenuBuilder,
-  TextDisplayBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from "discord.js";
@@ -40,8 +36,20 @@ import {
   LayoutAdminService,
   LayoutChoice,
   layoutAdminService,
+  validateLayoutAlertDraft,
   LayoutImageUpload,
 } from "../services/LayoutAdminService";
+import {
+  buildAlertForm,
+  buildAlertPreview,
+  buildAlertsPage,
+  checkAlertAccess,
+  layoutAlertText,
+  readAlertForm,
+  type PendingAlert,
+} from "./layoutAdminAlerts";
+import type { LayoutAlertSettings } from "../services/LayoutAlertPolicy";
+import { button, clean, date, menu, row, section, text } from "./layoutAdminUi";
 import { LayoutCollectionSummary } from "../services/LayoutCollectionService";
 import { LayoutFreshness } from "../services/LayoutFreshness";
 import {
@@ -82,7 +90,7 @@ export type LayoutAdminDeps = {
   botLogChannels?: Pick<BotLogChannelService, "getChannelIdForType">;
 };
 
-type Page = "home" | "collections" | "collection" | "layout" | "choose" | "confirm-remove" | "confirm-delete";
+type Page = "home" | "collections" | "collection" | "layout" | "choose" | "confirm-remove" | "confirm-delete" | "alerts" | "alert-preview";
 
 type State = {
   page: Page;
@@ -91,13 +99,19 @@ type State = {
   /** Where each "View" button on the home page leads. */
   targets: { collectionId: string; key: string }[];
   draft: { townHall: number | null; add: Set<string>; remove: Set<string> };
+  /** An alert filled in and waiting on Save. */
+  alertDraft: PendingAlert | null;
   /** Which page each long menu is showing. */
   menuPages: Record<string, number>;
   notice: { tone: "ok" | "error"; text: string } | null;
 };
 
 /** What the last render showed, so a form can open without another read. */
-type Shown = { collection: LayoutAdminCollection | null; layout: LayoutAdminLayout | null };
+type Shown = {
+  collection: LayoutAdminCollection | null;
+  layout: LayoutAdminLayout | null;
+  collectionDefault: LayoutAlertSettings | null;
+};
 
 const livePanels = new Set<string>();
 
@@ -107,16 +121,7 @@ export function isDeadLayoutAdminControl(customId: string): boolean {
   return !livePanels.has(customId.split(":").slice(0, 2).join(":"));
 }
 
-const text = (content: string) => new TextDisplayBuilder().setContent(content.slice(0, 3000));
-const clean = (value: string) => escapeMarkdown(value).replaceAll("@", "@\u200b");
-const row = (...components: any[]) => new ActionRowBuilder<any>().addComponents(...components);
-const button = (id: string, label: string, style: ButtonStyle = ButtonStyle.Secondary) =>
-  new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style);
-const section = (content: string, accessory: ButtonBuilder) =>
-  new SectionBuilder().addTextDisplayComponents(text(content)).setButtonAccessory(accessory);
 const relative = (at: Date) => `<t:${Math.floor(at.getTime() / 1000)}:R>`;
-const date = (at: Date) => `<t:${Math.floor(at.getTime() / 1000)}:d>`;
-
 function statusWord({ state }: LayoutFreshness): [string, string] {
   if (state === "broken") return ["⛔", "Marked not working"];
   if (state === "unknown") return ["⚪", "No estimate yet"];
@@ -146,34 +151,6 @@ const describe = (summary: LayoutCollectionSummary) =>
     ? `${summary.layoutCount} layout${summary.layoutCount === 1 ? "" : "s"}, ${span(summary.townHalls)}`
     : "Empty, hidden from members";
 
-type Option = { label: string; value: string; description?: string; default?: boolean; emoji?: { name: string } };
-
-/** Purpose: keep a menu within Discord's 25 options, moving between pages with extra entries. */
-function menu(state: State, name: string, id: string, placeholder: string, options: Option[]) {
-  let shown = options;
-  if (options.length > 25) {
-    const size = 23;
-    const pages = Math.ceil(options.length / size);
-    const chosen = options.findIndex((option) => option.default);
-    const page = Math.min(state.menuPages[name] ?? Math.max(0, Math.floor(chosen / size)), pages - 1);
-    shown = options.slice(page * size, (page + 1) * size);
-    if (page > 0) shown.unshift({ label: "Previous page", value: `__page:${page - 1}` });
-    if (page < pages - 1) shown.push({ label: "More", value: `__page:${page + 1}` });
-  }
-  return row(
-    new StringSelectMenuBuilder()
-      .setCustomId(id)
-      .setPlaceholder(placeholder)
-      .addOptions(
-        shown.map((option) => ({
-          ...option,
-          label: option.label.slice(0, 100),
-          ...(option.description ? { description: option.description.slice(0, 100) } : {}),
-        })),
-      ),
-  );
-}
-
 type View = { container: ContainerBuilder; files: AttachmentBuilder[] };
 
 type BuildContext = {
@@ -193,10 +170,19 @@ async function buildPanel(context: BuildContext): Promise<View> {
   const files: AttachmentBuilder[] = [];
   shown.collection = null;
   shown.layout = null;
+  shown.collectionDefault = null;
 
   const summaries = await service.listCollections(actor);
   if (state.collectionId) shown.collection = await service.getCollection(actor, state.collectionId);
+  if (state.page === "alerts" && !shown.collection) {
+    const first = summaries.find((summary) => summary.layoutCount > 0) ?? summaries[0];
+    if (first) {
+      state.collectionId = first.id;
+      shown.collection = await service.getCollection(actor, first.id);
+    }
+  }
   if (!shown.collection && !["home", "collections"].includes(state.page)) state.page = "collections";
+  if (state.page === "alert-preview" && !state.alertDraft) state.page = "alerts";
   if (state.page === "layout" || state.page === "confirm-remove") {
     shown.layout = state.layoutKey
       ? await service.getLayout(actor, shown.collection!.id, state.layoutKey)
@@ -231,7 +217,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
       })),
     );
   const pageMenu = () => {
-    const current = state.page === "home" ? "home" : state.page === "layout" ? "layout" : "collections";
+    const current = ["home", "layout", "alerts"].includes(state.page) ? state.page : "collections";
     container.addActionRowComponents(
       menu(
         state,
@@ -242,6 +228,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
           { label: "Needs attention", value: "home", description: "Not working, expiring and unconfirmed layouts" },
           { label: "Collections", value: "collections", description: "Create, rename and fill collections" },
           { label: "Layouts", value: "layout", description: "Links, images, notes and expiration" },
+          { label: "Alerts", value: "alerts", description: "Who is told when a link gets old" },
         ].map((option) => ({ ...option, default: option.value === current })),
       ),
     );
@@ -261,7 +248,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
         : "Never confirmed";
       container.addSectionComponents(
         section(
-          `${emoji} **${clean(item.collection.name)} ${clean(label(item.collection, item.entry))}**, ${word.toLowerCase()}\n-# ${confirmed}\n-# ${expiryLine(item.entry.freshness)}\n-# ${found?.alert ? "Alert on" : "No alert"}`,
+          `${emoji} **${clean(item.collection.name)} ${clean(label(item.collection, item.entry))}**, ${word.toLowerCase()}\n-# ${confirmed}\n-# ${expiryLine(item.entry.freshness)}\n-# ${found && (found.alert.source === "own" || found.alert.source === "default") ? "Alert on" : "No alert"}`,
           button(id(`open-${index}`), "View"),
         ),
       );
@@ -273,6 +260,31 @@ async function buildPanel(context: BuildContext): Promise<View> {
     }
     if (!attention.items.length) say("Nothing needs attention.");
     container.addSeparatorComponents(new SeparatorBuilder());
+  } else if (state.page === "alerts") {
+    const alerts = (await service.getCollectionAlerts(actor, collection!.id))!;
+    shown.collectionDefault = alerts.default;
+    await buildAlertsPage({
+      container,
+      alerts,
+      botLogChannels: context.botLogChannels,
+      guildId: actor.guildId,
+      state,
+      label: (entry) => label(alerts.collection, entry),
+      id,
+    });
+    container.addActionRowComponents(collectionMenu("Another collection", summaries));
+  } else if (state.page === "alert-preview") {
+    await buildAlertPreview({
+      container,
+      service,
+      botLogChannels: context.botLogChannels,
+      actor,
+      collection: collection!,
+      pending: state.alertDraft!,
+      label: (entry) => label(collection!, entry),
+      now: new Date(),
+      id,
+    });
   } else if (state.page === "collections") {
     container.addSectionComponents(section("## Collections", button(id("new"), "New collection")));
     const groups = Object.entries(CATEGORY_LABELS).flatMap(([category, name]) => {
@@ -366,7 +378,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
       ),
     );
   }
-  if (state.page === "home" || state.page === "collections" || state.page === "collection" || state.page === "layout") {
+  if (["home", "collections", "collection", "layout", "alerts"].includes(state.page)) {
     pageMenu();
   }
   return { container, files };
@@ -495,7 +507,19 @@ async function buildLayout(context: BuildContext, container: ContainerBuilder, f
   if (canEdit) container.addSectionComponents(section(details, button(id("edit"), "Edit")));
   else container.addTextDisplayComponents(text(details));
 
-  container.addTextDisplayComponents(text(await alertText(context, alert, entry)));
+  const alertBlock = await layoutAlertText({
+    botLogChannels: context.botLogChannels,
+    alert,
+    entry,
+    guildId: context.actor.guildId,
+    now: new Date(),
+  });
+  if (canEdit) {
+    const verb = alert.source === "none" ? "Add alert" : "Edit alert";
+    container.addSectionComponents(section(alertBlock, button(id("alert"), verb)));
+  } else {
+    container.addTextDisplayComponents(text(alertBlock));
+  }
   const actions = [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open Layout").setURL(entry.layoutLink)];
   if (canEdit) {
     actions.push(button(id("broken"), "Mark not working"), button(id("remove"), "Remove", ButtonStyle.Danger));
@@ -508,29 +532,6 @@ async function buildLayout(context: BuildContext, container: ContainerBuilder, f
       text("-# This layout is shared with FWA and can only be changed from the home server."),
     );
   }
-}
-
-async function alertText(
-  context: BuildContext,
-  alert: LayoutAdminLayout["alert"],
-  entry: LayoutAdminEntry,
-): Promise<string> {
-  if (!alert) return "**No alert**\nNobody is told when this link gets old.";
-  const needsDefault = alert.mode === "DEFAULT_CHANNEL" || alert.mode === "BOTH";
-  const guildId = context.shown.layout!.record?.discordGuildId ?? context.actor.guildId;
-  const fallback = needsDefault
-    ? await context.botLogChannels.getChannelIdForType(guildId, "layout-alerts")
-    : null;
-  const channel = alert.mode === "CUSTOM_CHANNEL" ? alert.customChannelId : fallback;
-  const place = [
-    alert.mode === "DM" || alert.mode === "BOTH" ? "DM to the poster" : "",
-    alert.mode === "DM" ? "" : channel ? `<#${channel}>` : "no channel set",
-  ]
-    .filter(Boolean)
-    .join(" and ");
-  const due = entry.freshness.estimatedExpiresAt;
-  const next = !due ? "Waits for a first confirmation" : entry.freshness.state === "expired" ? "Now due" : `Next alert ${date(due)}`;
-  return `**Alert**\n${place}\n-# ${next}`;
 }
 
 /** Purpose: prefer the uploaded picture, then the external address, then the picture on the layout post. */
@@ -664,6 +665,7 @@ const newState = (): State => ({
   targets: [],
   draft: { townHall: null, add: new Set(), remove: new Set() },
   menuPages: {},
+  alertDraft: null,
   notice: null,
 });
 
@@ -700,7 +702,7 @@ export async function runLayoutAdmin(
 
   const panel = `${PREFIX}${interaction.id}`;
   const state = newState();
-  const shown: Shown = { collection: null, layout: null };
+  const shown: Shown = { collection: null, layout: null, collectionDefault: null };
   let actor = actorFor(interaction);
   /** Bumped on every render, so a superseded control is refused. */
   let revision = 0;
@@ -789,6 +791,23 @@ export async function runLayoutAdmin(
 
   const submitForm = async (action: string, submitted: any) => {
     const field = (name: string): string => String(submitted.fields.getTextInputValue(name) ?? "");
+    if (action.startsWith("alert")) {
+      const collectionId = shown.collection!.id;
+      const key =
+        action === "alert-default" ? null : action === "alert-change" ? state.alertDraft!.key : shown.layout!.entry.key;
+      const choice = readAlertForm(submitted);
+      await apply(async () => {
+        if (choice.kind === "own") {
+          validateLayoutAlertDraft(actor, choice.alert);
+          await checkAlertAccess({ interaction: submitted, botLogChannels, alert: choice.alert });
+        }
+        state.alertDraft = { collectionId, key, choice };
+        state.page = "alert-preview";
+        state.menuPages = {};
+        return null;
+      });
+      return;
+    }
     if (action === "new" || action === "edit-collection") {
       const input = {
         name: field("name"),
@@ -846,10 +865,31 @@ export async function runLayoutAdmin(
   };
 
   /** A form must be the first response; the permission is checked again when it comes back. */
+  /** The alert form for the shown layout, the collection default, or the draft being changed. */
+  const alertForm = (customId: string, action: string) => {
+    const draft = action === "alert-change" ? state.alertDraft : null;
+    const collection = shown.collection!;
+    const key = draft ? draft.key : action === "alert-default" ? null : shown.layout!.entry.key;
+    const entry = collection.layouts.find((layout) => layout.key === key);
+    const applies = shown.layout?.alert;
+    const settings = applies && "settings" in applies ? applies.settings : null;
+    return buildAlertForm({
+      customId,
+      title: entry ? `Alert for ${label(collection, entry)}` : `Default for ${collection.name}`,
+      forDefault: key === null,
+      mode: draft?.choice.kind ?? (key === null ? "own" : applies?.source === "off" ? "off" : applies?.source === "default" ? "default" : "own"),
+      draft: draft
+        ? draft.choice.kind === "own" ? draft.choice.alert : null
+        : key === null ? shown.collectionDefault : settings,
+    });
+  };
+
   const askForm = async (component: any, action: string) => {
     const openedRevision = revision;
     const customId = `${panel}:${openedRevision}:form-${action}`;
-    await component.showModal(buildForm(customId, action, shown));
+    await component.showModal(
+      action.startsWith("alert") ? alertForm(customId, action) : buildForm(customId, action, shown),
+    );
     const submitted = await component
       .awaitModalSubmit({
         time: Math.max(1, Math.min(FORM_TIMEOUT_MS, expiresAt - Date.now())),
@@ -875,7 +915,7 @@ export async function runLayoutAdmin(
     }
   };
 
-  const handle = async (action: string, value: string | undefined, values: string[]) => {
+  const handle = async (component: any, action: string, value: string | undefined, values: string[]) => {
     const collectionId = shown.collection?.id ?? "";
     const key = shown.layout?.entry.key ?? "";
     const go = (page: Page) => {
@@ -903,8 +943,8 @@ export async function runLayoutAdmin(
           go("layout");
         }
       } else {
-        go(value === "home" ? "home" : "collections");
-        state.collectionId = null;
+        go(value === "home" || value === "alerts" ? value : "collections");
+        if (value !== "alerts") state.collectionId = null;
       }
     } else if (action.startsWith("open-")) {
       const target = state.targets[Number(action.slice("open-".length))];
@@ -919,8 +959,31 @@ export async function runLayoutAdmin(
         state.layoutKey = next?.layouts[0]?.key ?? null;
         go(state.layoutKey ? "layout" : "collection");
       } else {
-        go("collection");
+        go(state.page === "alerts" ? "alerts" : "collection");
       }
+    } else if (action === "alert-discard") {
+      go(state.alertDraft?.key ? "layout" : "alerts");
+      state.layoutKey = state.alertDraft?.key ?? state.layoutKey;
+      state.alertDraft = null;
+    } else if (action === "alert-save") {
+      const pending = state.alertDraft;
+      if (!pending) return;
+      await apply(async () => {
+        const { collectionId, key, choice } = pending;
+        if (choice.kind === "own") {
+          await checkAlertAccess({ interaction: component, botLogChannels, alert: choice.alert });
+        }
+        if (key === null) {
+          await service.saveCollectionAlert(actor, collectionId, choice.kind === "own" ? choice.alert : null);
+          go("alerts");
+        } else {
+          await service.saveLayoutAlert(actor, collectionId, key, choice);
+          state.layoutKey = key;
+          go("layout");
+        }
+        state.alertDraft = null;
+        return key === null ? "Default saved." : "Alert saved.";
+      });
     } else if (action === "layout" && value) {
       state.layoutKey = value;
     } else if (action === "fresh") {
@@ -1031,7 +1094,15 @@ export async function runLayoutAdmin(
         return;
       }
       // A form can be dismissed without any event, so opening one never holds the panel busy.
-      if (["new", "edit-collection", "add", "edit"].includes(action)) {
+      if (action === "alert-pick" && !component.values?.[0]?.startsWith("__page:")) {
+        // The menu opens the form for the chosen layout, so that layout is read first.
+        shown.layout = await service.getLayout(actorFor(component), shown.collection!.id, component.values[0]);
+        if (shown.layout) {
+          await askForm(component, "alert");
+          return;
+        }
+      }
+      if (["new", "edit-collection", "add", "edit", "alert", "alert-default", "alert-change"].includes(action)) {
         await askForm(component, action);
         return;
       }
@@ -1044,7 +1115,7 @@ export async function runLayoutAdmin(
         }
         actor = actorFor(component);
         state.notice = null;
-        await handle(action, component.values?.[0], component.values ?? []);
+        await handle(component, action, component.values?.[0], component.values ?? []);
         await render();
       } finally {
         busy = false;

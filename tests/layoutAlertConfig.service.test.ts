@@ -53,7 +53,10 @@ describe("LayoutAlertConfigService", () => {
     const service = new LayoutAlertConfigService({ db: db as any });
     expect(await service.getPolicy("layout-1")).toBeNull();
     await service.disablePolicy("layout-1");
-    expect(db.layoutAlertConfig.deleteMany).toHaveBeenCalledWith({ where: { layoutId: "layout-1" } });
+    // "None" is kept as off, so a collection default cannot turn the alert back on.
+    expect(db.layoutAlertConfig.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { layoutId: "layout-1" }, update: { off: true } }),
+    );
   });
 
   it.each([

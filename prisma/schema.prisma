@@ -2399,10 +2399,35 @@ model LayoutAlertConfig {
   layoutId        String          @id
   mode            LayoutAlertMode
   customChannelId String?
+  /// Days after the last confirmation or submission before the alert is due.
+  days            Int             @default(28)
+  /// Turned off for this layout, including any collection default.
+  off             Boolean         @default(false)
+  /// Alerts saved by the older layout commands mention the poster in channel messages.
+  pingPoster      Boolean         @default(true)
+  /// Server the alert sends in. Null follows the canonical post, then the layout's owner.
+  guildId         String?
+  /// Comma-separated `u:<id>` and `r:<id>` mentions.
+  pings           String?
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
 
   layout LayoutRecord @relation(fields: [layoutId], references: [id], onDelete: Cascade)
+}
+
+/// A collection's default alert. Shared FWA collections have no row of their own, so there is no relation.
+model LayoutCollectionAlert {
+  guildId                String
+  collectionKey          String
+  mode                   LayoutAlertMode
+  customChannelId        String?
+  days                   Int             @default(28)
+  pings                  String?
+  updatedByDiscordUserId String
+  createdAt              DateTime        @default(now())
+  updatedAt              DateTime        @updatedAt
+
+  @@id([guildId, collectionKey])
 }
 
 model LayoutAlertDelivery {

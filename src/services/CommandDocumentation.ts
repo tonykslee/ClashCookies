@@ -440,9 +440,10 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     summary: "Manage layout collections and the layouts in them.",
     details: [
       "Administrator-only by default; grant a role with `/permission add` target `layout-admin`. Every reply is private.",
-      "The hub opens on layouts that need attention. Use the menu at the bottom to move to collections or layouts.",
+      "The hub opens on layouts that need attention. Use the menu at the bottom to move to collections, layouts or alerts.",
       "Collections can be created, renamed, limited to roles, filled and deleted. Removing or deleting never erases a layout.",
       "On a layout you can edit the link, name, title, notes and picture, mark it refreshed or not working, or remove it.",
+      "Alerts: a collection has one default (off until set up). A layout follows it, has its own settings or is turned off, and you see the message before saving.",
       "Estimated expiration is 28 days after the link was last added or confirmed. It is an estimate; opening a link changes nothing.",
       "The three FWA collections are shared and can only be changed by an administrator of the home server.",
     ],

@@ -1,7 +1,18 @@
-import { LayoutCollectionCategory, LayoutRecord, Prisma, PrismaClient } from "@prisma/client";
+import { LayoutAlertMode, LayoutCollectionCategory, LayoutRecord, Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
 import { InvalidClashLayoutLinkError, parseClashLayoutLink } from "./ClashLayoutLinkService";
 import { FwaLayoutService } from "./FwaLayoutService";
+import {
+  EffectiveLayoutAlert,
+  encodeLayoutAlertPings,
+  LAYOUT_ALERT_MAX_DAYS,
+  LAYOUT_ALERT_MAX_PINGS,
+  LAYOUT_ALERT_MIN_DAYS,
+  LAYOUT_ALERT_TARGET_INCLUDE,
+  LayoutAlertSettings,
+  layoutAlertSettings,
+  resolveEffectiveLayoutAlert,
+} from "./LayoutAlertPolicy";
 import {
   LayoutCollectionDetail,
   LayoutCollectionLayout,
@@ -46,8 +57,19 @@ export type LayoutAdminLayout = {
   entry: LayoutAdminEntry;
   record: LayoutRecord | null;
   hasStoredImage: boolean;
-  alert: { mode: string; customChannelId: string | null } | null;
+  alert: EffectiveLayoutAlert;
   canEdit: boolean;
+};
+
+/** An alert as an administrator fills it in. */
+export type LayoutAlertDraft = Pick<LayoutAlertSettings, "mode" | "customChannelId" | "days" | "userIds" | "roleIds">;
+
+export type LayoutAlertChoice = { kind: "own"; alert: LayoutAlertDraft } | { kind: "off" } | { kind: "default" };
+
+export type LayoutCollectionAlerts = {
+  collection: LayoutAdminCollection;
+  default: LayoutAlertSettings | null;
+  layouts: { entry: LayoutAdminEntry; alert: EffectiveLayoutAlert }[];
 };
 
 export type LayoutAttention = { collection: LayoutAdminCollection; entry: LayoutAdminEntry };
@@ -126,9 +148,9 @@ export class LayoutAdminService {
       ? await this.db.layoutRecord.findUnique({
           where: { id: entry.layoutId },
           include: {
+            ...LAYOUT_ALERT_TARGET_INCLUDE,
             alertConfig: true,
             image: { select: { layoutId: true } },
-            fwaLayouts: { select: { Type: true } },
           },
         })
       : null;
@@ -139,9 +161,143 @@ export class LayoutAdminService {
       entry,
       record: row,
       hasStoredImage: Boolean(row?.image),
-      alert: row?.alertConfig ?? null,
+      alert: row
+        ? resolveEffectiveLayoutAlert({
+            layout: row,
+            config: row.alertConfig,
+            defaults: await this.db.layoutCollectionAlert.findMany(),
+            homeGuildId: this.homeGuildId,
+          })
+        : { source: "none" },
       canEdit,
     };
+  }
+
+  /** Purpose: one collection's default and what each of its layouts actually gets. */
+  async getCollectionAlerts(actor: LayoutAdminActor, collectionId: string): Promise<LayoutCollectionAlerts | null> {
+    const collection = await this.getCollection(actor, collectionId);
+    if (!collection) return null;
+    const ids = collection.layouts.flatMap((layout) => (layout.layoutId ? [layout.layoutId] : []));
+    const [records, defaults] = await Promise.all([
+      this.db.layoutRecord.findMany({
+        where: { id: { in: ids } },
+        include: { ...LAYOUT_ALERT_TARGET_INCLUDE, alertConfig: true },
+      }),
+      this.db.layoutCollectionAlert.findMany(),
+    ]);
+    const byId = new Map(records.map((record) => [record.id, record]));
+    const own = defaults.find((row) => row.guildId === actor.guildId && row.collectionKey === collection.id);
+    return {
+      collection,
+      default: own ? layoutAlertSettings(own) : null,
+      layouts: collection.layouts.map((entry) => {
+        const record = entry.layoutId ? byId.get(entry.layoutId) : undefined;
+        const alert: EffectiveLayoutAlert = record
+          ? resolveEffectiveLayoutAlert({
+              layout: record,
+              config: record.alertConfig,
+              defaults,
+              homeGuildId: this.homeGuildId,
+            })
+          : { source: "none" };
+        return { entry, alert };
+      }),
+    };
+  }
+
+  /** Purpose: what saving a default would change: who follows it and how many are already due. */
+  async previewCollectionAlert(
+    actor: LayoutAdminActor,
+    collectionId: string,
+    days: number,
+  ): Promise<{ followers: number; own: number; dueNow: number }> {
+    const alerts = await this.getCollectionAlerts(actor, collectionId);
+    if (!alerts) throw new LayoutAdminError(NOT_FOUND);
+    const followers = alerts.layouts.filter(({ alert }) => alert.source === "default" || alert.source === "none");
+    const cutoff = this.now().getTime() - days * 24 * 60 * 60 * 1000;
+    const due = followers.flatMap(({ entry }) =>
+      entry.layoutId && entry.freshness.anchorAt && !entry.brokenAt && entry.freshness.anchorAt.getTime() <= cutoff
+        ? [{ layoutId: entry.layoutId, freshnessAnchorAt: entry.freshness.anchorAt }]
+        : [],
+    );
+    const sent = due.length
+      ? await this.db.layoutAlertDelivery.findMany({
+          where: { status: "SENT", OR: due },
+          select: { layoutId: true },
+          distinct: ["layoutId"],
+        })
+      : [];
+    return {
+      followers: followers.length,
+      own: alerts.layouts.length - followers.length,
+      dueNow: due.length - sent.length,
+    };
+  }
+
+  /** Purpose: give one layout its own alert, turn it off, or hand it back to the collection default. */
+  async saveLayoutAlert(
+    actor: LayoutAdminActor,
+    collectionId: string,
+    key: string,
+    choice: LayoutAlertChoice,
+  ): Promise<void> {
+    const alert = choice.kind === "own" ? validateLayoutAlertDraft(actor, choice.alert) : null;
+    const { record } = await this.requireEditableLayout(actor, collectionId, key);
+    const layoutId = record.id;
+    if (choice.kind === "default") {
+      await this.db.layoutAlertConfig.deleteMany({ where: { layoutId } });
+      return;
+    }
+    if (alert && alert.mode !== LayoutAlertMode.DEFAULT_CHANNEL && alert.mode !== LayoutAlertMode.CUSTOM_CHANNEL) {
+      if (!record.postedByDiscordUserId) {
+        throw new LayoutAdminError("This layout has no recorded poster, so it cannot be sent by DM.");
+      }
+    }
+    const data = alert
+      ? {
+          mode: alert.mode,
+          customChannelId: alert.customChannelId,
+          days: alert.days,
+          pings: encodeLayoutAlertPings(alert.userIds, alert.roleIds),
+          off: false,
+          pingPoster: false,
+          guildId: actor.guildId,
+        }
+      : { off: true, guildId: actor.guildId };
+    await this.db.layoutAlertConfig.upsert({
+      where: { layoutId },
+      create: { mode: LayoutAlertMode.DEFAULT_CHANNEL, ...data, layoutId },
+      update: data,
+    });
+  }
+
+  /** Purpose: set or clear the alert every layout of a collection follows unless it says otherwise. */
+  async saveCollectionAlert(
+    actor: LayoutAdminActor,
+    collectionId: string,
+    draft: LayoutAlertDraft | null,
+  ): Promise<void> {
+    const alert = draft ? validateLayoutAlertDraft(actor, draft) : null;
+    const collection = await this.getCollection(actor, collectionId);
+    if (!collection) throw new LayoutAdminError(NOT_FOUND);
+    if (!collection.canEdit) throw new LayoutAdminError(VIEW_ONLY);
+    const id = { guildId: actor.guildId, collectionKey: collection.id };
+    if (!alert) {
+      await this.db.layoutCollectionAlert.deleteMany({ where: id });
+      return;
+    }
+    const data = {
+      mode: alert.mode,
+      customChannelId: alert.customChannelId,
+      days: alert.days,
+      pings: encodeLayoutAlertPings(alert.userIds, alert.roleIds),
+      updatedByDiscordUserId: actor.userId,
+    };
+    await this.db.layoutCollectionAlert.upsert({
+      where: { guildId_collectionKey: id },
+      create: { ...id, ...data },
+      update: data,
+    });
   }
 
   /** Purpose: the only read of the picture bytes. */
@@ -230,6 +386,7 @@ export class LayoutAdminService {
     await this.db.$transaction([
       this.db.layoutCollectionEntry.deleteMany({ where: { collectionId } }),
       this.db.layoutCollectionRole.deleteMany({ where: { collectionId } }),
+      this.db.layoutCollectionAlert.deleteMany({ where: { guildId: actor.guildId, collectionKey: collectionId } }),
       this.db.layoutCollection.delete({ where: { id: collectionId } }),
     ]);
   }
@@ -520,6 +677,21 @@ export class LayoutAdminService {
     // Choosing @everyone is the same as no limit.
     return [...new Set(roleIds)].filter((roleId) => roleId !== actor.guildId).map((roleId) => ({ roleId }));
   }
+}
+
+export function validateLayoutAlertDraft(actor: LayoutAdminActor, draft: LayoutAlertDraft): LayoutAlertDraft {
+  if (!Number.isInteger(draft.days) || draft.days < LAYOUT_ALERT_MIN_DAYS || draft.days > LAYOUT_ALERT_MAX_DAYS) {
+    throw new LayoutAdminError(`Days must be a whole number from ${LAYOUT_ALERT_MIN_DAYS} to ${LAYOUT_ALERT_MAX_DAYS}.`);
+  }
+  const custom = draft.mode === LayoutAlertMode.CUSTOM_CHANNEL;
+  if (custom && !draft.customChannelId) throw new LayoutAdminError("Choose the channel to send to.");
+  const userIds = [...new Set(draft.userIds)];
+  const roleIds = [...new Set(draft.roleIds)];
+  if (roleIds.includes(actor.guildId)) throw new LayoutAdminError("Alerts cannot ping @everyone.");
+  if (userIds.length + roleIds.length > LAYOUT_ALERT_MAX_PINGS) {
+    throw new LayoutAdminError(`Ping at most ${LAYOUT_ALERT_MAX_PINGS} people or roles.`);
+  }
+  return { ...draft, customChannelId: custom ? draft.customChannelId : null, userIds, roleIds };
 }
 
 function validateName(input: string): string {
