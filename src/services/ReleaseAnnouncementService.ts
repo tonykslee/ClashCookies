@@ -343,7 +343,8 @@ export async function recordReleaseActivationSummary(input: {
   validateIdentity(input.activationId, input.productionSha, input.verifiedAt, input.verificationEvidence);
   if (!input.summary.trim() || input.summary.trim().length > 600) throw new ReleaseAnnouncementError("Enter a meaningful user-facing summary (1–600 characters).");
   const existingDraft = await prisma.releaseNoteDraft.findUnique({ where: { activationId: input.activationId } });
-  if (existingDraft) throw new ReleaseAnnouncementError("That production activation is already covered by an owner draft or published note.");
+  const verifiedActivation = await prisma.releaseNoteVerifiedActivation.findUnique({ where: { activationId: input.activationId } });
+  if (existingDraft || verifiedActivation) throw new ReleaseAnnouncementError("That production activation is already covered by an owner draft or verified deployment record.");
   return prisma.releaseNoteActivationSummary.create({ data: {
     activationId: input.activationId, productionSha: input.productionSha.toLowerCase(), verifiedAt: input.verifiedAt,
     verificationEvidence: input.verificationEvidence.trim(), summary: input.summary.trim(), ownerDiscordUserId: input.userId,
@@ -371,7 +372,14 @@ export async function prepareWeeklyReleaseDraft(input: { userId: string; schedul
   if (active) return weeklyScheduleResult(active, input.now);
   const scheduled = await prisma.releaseNoteDraft.findUnique({ where: { weeklyScheduleKey: input.scheduleKey } });
   if (scheduled) return weeklyScheduleResult(scheduled, input.now);
-  const sources = await prisma.releaseNoteActivationSummary.findMany({ where: { ownerDiscordUserId: input.userId, weeklyDraftId: null }, orderBy: [{ verifiedAt: "asc" }, { createdAt: "asc" }], take: 10 });
+  const [manualSources, verifiedSources] = await Promise.all([
+    prisma.releaseNoteActivationSummary.findMany({ where: { ownerDiscordUserId: input.userId, weeklyDraftId: null }, orderBy: [{ verifiedAt: "asc" }, { createdAt: "asc" }], take: 10 }),
+    prisma.releaseNoteVerifiedActivation.findMany({ where: { ownerDiscordUserId: input.userId, weeklyDraftId: null, curatedHighlights: { not: null } }, orderBy: [{ verifiedAt: "asc" }, { createdAt: "asc" }], take: 10 }),
+  ]);
+  const sources = [
+    ...manualSources.map((source) => ({ kind: "manual" as const, ...source, publicCopy: source.summary })),
+    ...verifiedSources.map((source) => ({ kind: "verified" as const, ...source, publicCopy: source.curatedHighlights ?? "" })),
+  ].filter((source) => source.publicCopy.trim()).sort((left, right) => left.verifiedAt.getTime() - right.verifiedAt.getTime() || left.createdAt.getTime() - right.createdAt.getTime());
   if (!sources.length) {
     // A concurrent caller can create the weekly draft and link all summaries
     // after our schedule lookup but before this query. Recover that draft
@@ -383,7 +391,7 @@ export async function prepareWeeklyReleaseDraft(input: { userId: string; schedul
   const selected: typeof sources = [];
   let summaryBody = "";
   for (const source of sources) {
-    const entry = `• ${source.summary.trim()}`;
+    const entry = source.kind === "manual" ? `• ${source.publicCopy.trim()}` : source.publicCopy.trim();
     const next = summaryBody ? `${summaryBody}\n${entry}` : entry;
     if (next.length > MAX_BODY_CHARS) break;
     summaryBody = next;
@@ -397,12 +405,17 @@ export async function prepareWeeklyReleaseDraft(input: { userId: string; schedul
     result = await prisma.$transaction(async (tx) => {
       const draft = await tx.releaseNoteDraft.create({ data: {
         activationId: activationKey, productionSha: latest.productionSha, verifiedAt: latest.verifiedAt,
-        verificationEvidence: `Owner-attested weekly batch: ${selected.length} verified production activation summaries.`,
+        verificationEvidence: `Owner-reviewed weekly batch: ${selected.filter((source) => source.kind === "verified").length} verified automatic deployments and ${selected.filter((source) => source.kind === "manual").length} owner-attested fallback summaries.`,
         title: "Dusk weekly update", body: summaryBody, ownerDiscordUserId: input.userId,
         weeklyScheduleKey: input.scheduleKey,
       } });
-      const linked = await tx.releaseNoteActivationSummary.updateMany({ where: { id: { in: selected.map((source: { id: string }) => source.id) }, weeklyDraftId: null }, data: { weeklyDraftId: draft.id } });
-      if (linked.count !== selected.length) throw new ReleaseAnnouncementError("Activation summaries changed during weekly draft creation. Try the next scheduled check.");
+      const manualIds = selected.filter((source) => source.kind === "manual").map((source) => source.id);
+      const verifiedIds = selected.filter((source) => source.kind === "verified").map((source) => source.id);
+      const [linkedManual, linkedVerified] = await Promise.all([
+        manualIds.length ? tx.releaseNoteActivationSummary.updateMany({ where: { id: { in: manualIds }, weeklyDraftId: null }, data: { weeklyDraftId: draft.id } }) : Promise.resolve({ count: 0 }),
+        verifiedIds.length ? tx.releaseNoteVerifiedActivation.updateMany({ where: { id: { in: verifiedIds }, weeklyDraftId: null }, data: { weeklyDraftId: draft.id } }) : Promise.resolve({ count: 0 }),
+      ]);
+      if (linkedManual.count + linkedVerified.count !== selected.length) throw new ReleaseAnnouncementError("Activation summaries changed during weekly draft creation. Try the next scheduled check.");
       return draft;
     });
   } catch (error) {

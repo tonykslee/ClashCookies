@@ -868,14 +868,16 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 _prune_historical_migration_directories(migrations_root, migrations.SUPPORTED_BASELINE_FIRST_DELTA)
             if automatic_migration_baseline:
-                # The disposable database is seeded to the candidate's exact
-                # history minus one known allowlisted additive migration. This
-                # keeps the real receiver-path rehearsal focused on ordinary
-                # automatic migration eligibility, without broadening SQL policy.
+                # The incumbent is the exact pre-release dev schema. Remove
+                # both migrations introduced after that incumbent, but keep
+                # migrations already present there (including the CWL delta).
                 target_migration = "20261228020000_add_developer_api_access"
+                feature_migration = "20261228030000_release_note_verified_activation_intake"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
+                self.assertTrue((migrations_root / feature_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
+                shutil.rmtree(migrations_root / feature_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
                 previous_schema = subprocess.run(["git", "show", "ff81d1a039235226baea4bc66cca14f69991053c:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
@@ -1699,9 +1701,17 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertTrue(migration_plan["required"])
             self.assertEqual(
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
-                len(migrations.migration_inventory(legacy_root)) + 1,
+                len(migrations.migration_inventory(legacy_root)) + 2,
             )
-            self.assertFalse((legacy_root / "prisma" / "migrations" / "20261228020000_add_developer_api_access").exists())
+            incumbent_migrations = {item["name"] for item in migrations.migration_inventory(legacy_root)}
+            candidate_migrations = {item["name"] for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")}
+            self.assertIn("20261228010000_add_cwl_defender_position", incumbent_migrations)
+            self.assertNotIn("20261228030000_release_note_verified_activation_intake", incumbent_migrations)
+            self.assertNotIn("20261228020000_add_developer_api_access", incumbent_migrations)
+            self.assertEqual(candidate_migrations - incumbent_migrations, {
+                "20261228030000_release_note_verified_activation_intake",
+                "20261228020000_add_developer_api_access",
+            })
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"
             wrong_candidate_proof, receipt_path = self._automatic_migration_receipt_fixture(fixture, wrong_candidate_id, migration_plan)
