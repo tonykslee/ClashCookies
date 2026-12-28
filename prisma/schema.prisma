@@ -1341,6 +1341,14 @@ enum FwaLayoutType {
   ICE
 }
 
+enum LayoutCollectionCategory {
+  FWA
+  WAR
+  CWL
+  LEGENDS
+  OTHER
+}
+
 enum LayoutAlertMode {
   DM
   DEFAULT_CHANNEL
@@ -2321,11 +2329,53 @@ model LayoutRecord {
   createdAt                    DateTime              @default(now())
   updatedAt                    DateTime              @updatedAt
   fwaLayouts                   FwaLayouts[]
+  collectionEntries            LayoutCollectionEntry[]
   alertConfig                  LayoutAlertConfig?
   alertDeliveries              LayoutAlertDelivery[]
 
   @@unique([discordGuildId, discordChannelId, discordMessageId])
   @@index([discordMessageId])
+}
+
+// A server's named group of layouts. The three shared FWA collections are not rows: LayoutCollectionService
+// defines them and reads their layouts from FwaLayouts.
+model LayoutCollection {
+  id                     String                   @id @default(cuid())
+  guildId                String
+  name                   String
+  nameKey                String
+  category               LayoutCollectionCategory
+  createdByDiscordUserId String?
+  createdAt              DateTime                 @default(now())
+  updatedAt              DateTime                 @updatedAt
+
+  visibleRoles LayoutCollectionRole[]
+  entries      LayoutCollectionEntry[]
+
+  @@unique([guildId, nameKey])
+}
+
+// Limits a collection to these roles; with none, everyone in the server may view it.
+model LayoutCollectionRole {
+  collectionId String
+  roleId       String
+
+  collection LayoutCollection @relation(fields: [collectionId], references: [id], onDelete: Restrict)
+
+  @@id([collectionId, roleId])
+}
+
+model LayoutCollectionEntry {
+  collectionId String
+  layoutId     String
+  variant      String?
+  addedAt      DateTime @default(now())
+
+  collection LayoutCollection @relation(fields: [collectionId], references: [id], onDelete: Restrict)
+  layout     LayoutRecord     @relation(fields: [layoutId], references: [id], onDelete: Restrict)
+
+  @@id([collectionId, layoutId])
+  @@index([layoutId])
 }
 
 model LayoutAlertConfig {

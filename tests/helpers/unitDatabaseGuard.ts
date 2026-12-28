@@ -52,6 +52,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/cwlSeasonPublish.postgres.test.ts": "CWL_SEASON_PUBLISH_PG_TEST_URL",
   "tests/weightLabReward.postgres.test.ts": "WEIGHT_LAB_REWARD_PG_TEST_URL",
   "tests/developerApi.postgres.test.ts": "DEVELOPER_API_PG_TEST_URL",
+  "tests/layoutCollection.postgres.test.ts": "LAYOUT_COLLECTION_PG_TEST_URL",
 };
 
 /** A suite that also requires an enable flag stays refused until that flag is "1", matching its own skip rule. */
