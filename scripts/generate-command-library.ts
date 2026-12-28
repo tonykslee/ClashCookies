@@ -27,7 +27,6 @@ const CAPABILITY_NOTES: Record<string, string> = {
   ticket: "Pilot only · native ticket opening requires operator enablement; setup commands remain available while opening is off.",
   autorole: "Server configuration · requires Administrator or FWA Leader access and the bot's Discord role permissions.",
   clan: "Server configuration · tracked-clan settings and destinations vary by guild; Administrator or FWA Leader by default.",
-  layout: "Staff configuration · publishing and alert routing depend on channel permissions and server setup.",
   "layout-admin": "Staff configuration · Administrator by default; shared FWA layouts change only from the home server.",
   notify: "Staff workflow · event notices require tracked-clan and destination-channel setup.",
   roster: "Staff workflow · roster operations require a configured roster and the command's role access.",

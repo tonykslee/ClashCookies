@@ -34,7 +34,7 @@ import {
   type EffectiveLayoutAlert,
   type LayoutAlertSettings,
 } from "../services/LayoutAlertPolicy";
-import { button, clean, date, menu, row, section, text } from "./layoutAdminUi";
+import { button, clean, date, menu, row, section, text } from "./layoutUi";
 
 /** The alert pages of /layout-admin: what applies, the form, and the check before saving. */
 

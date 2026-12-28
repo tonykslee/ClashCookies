@@ -5819,6 +5819,49 @@
           ]
         },
         {
+          "name": "layout",
+          "command": "layout",
+          "subcommandGroup": null,
+          "subcommand": null,
+          "description": "Browse layout collections and open a base",
+          "usage": "/layout <type:text> [th:number]",
+          "examples": [
+            "/layout type:FWA-RisingDawn",
+            "/layout type:FWA-RisingDawn th:18"
+          ],
+          "options": [
+            {
+              "name": "type",
+              "description": "Layout collection",
+              "type": "text",
+              "required": true,
+              "autocomplete": true
+            },
+            {
+              "name": "th",
+              "description": "Town Hall",
+              "type": "number",
+              "required": false,
+              "autocomplete": false
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/layout type:<collection> [th:]` opens a private browser. Menus switch the collection, Town Hall and, when there are several, the layout.",
+            "Open Layout is the official Clash of Clans link. Opening or viewing a base records nothing.",
+            "Estimated expiration is 28 days after the link was last added or confirmed. It is an estimate.",
+            "Collections can be limited to roles; you only see the ones you can open. Administrators manage them with `/layout-admin`."
+          ],
+          "audienceLabel": "Member",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
           "name": "layout-admin",
           "command": "layout-admin",
           "subcommandGroup": null,
@@ -6104,141 +6147,6 @@
             "member",
             "leader",
             "rep",
-            "admin"
-          ]
-        }
-      ]
-    },
-    {
-      "name": "Layout",
-      "description": "Create or update a tracked Clash layout post.",
-      "commands": [
-        {
-          "name": "layout post",
-          "command": "layout",
-          "subcommandGroup": null,
-          "subcommand": "post",
-          "description": "Create or reuse a tracked Clash layout post",
-          "usage": "/layout post <link:text> [title:text] [description:text] [image:file] [img-url:text] [alert-type:text] [alert-channel:#channel]",
-          "examples": [
-            "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... image:base.png",
-            "/layout post link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18... title:\"TH18 War Base\""
-          ],
-          "options": [
-            {
-              "name": "link",
-              "description": "Clash layout link",
-              "type": "text",
-              "required": true,
-              "autocomplete": false
-            },
-            {
-              "name": "title",
-              "description": "Optional public layout title",
-              "type": "text",
-              "required": false,
-              "autocomplete": false
-            },
-            {
-              "name": "description",
-              "description": "Optional description shown through Info",
-              "type": "text",
-              "required": false,
-              "autocomplete": false
-            },
-            {
-              "name": "image",
-              "description": "Optional image attachment",
-              "type": "file",
-              "required": false,
-              "autocomplete": false
-            },
-            {
-              "name": "img-url",
-              "description": "Optional public image URL",
-              "type": "text",
-              "required": false,
-              "autocomplete": false
-            },
-            {
-              "name": "alert-type",
-              "description": "Expiration alert policy",
-              "type": "text",
-              "required": false,
-              "autocomplete": false,
-              "choices": [
-                "None",
-                "DM",
-                "Default channel",
-                "DM + default channel",
-                "Custom channel"
-              ]
-            },
-            {
-              "name": "alert-channel",
-              "description": "Custom expiration alert channel",
-              "type": "channel",
-              "required": false,
-              "autocomplete": false
-            }
-          ],
-          "defaultAudience": "administrator",
-          "permission": "Admin",
-          "details": [
-            "The old `/layout link:<link> ...` root syntax is now `/layout post link:<link> ...`; `post` creates or reuses a generic tracked LayoutRecord. Town Hall is derived automatically from the shared Clash parser. Omitted alert options preserve existing policy; `none`, `dm`, `default-channel`, `both`, and `custom-channel` configure the durable per-layout policy, with `alert-channel` required only for custom-channel.",
-            "`/layout update message-id:<Discord message ID or full message URL> link:<replacement link>` replaces the link behind the existing bot-authored post. It preserves the original post, title, description, image, alerts, history, and stable LayoutRecord ID; a successful replacement starts a new freshness episode with submittedAt reset and no confirmation.",
-            "The canonical public post is minimal: optional title/image plus Layout Link and Info buttons. Description is shown through the ephemeral Info interaction, not on the collapsed post.",
-            "Use either a native `image` attachment or an external `img-url`, not both. Native images are uploaded into the bot-authored canonical post.",
-            "Only a successful `Yes, It Opened` confirmation refreshes freshness. Exact-link reuse preserves lifecycle and post ownership.",
-            "The 28-day stale-age value is a conservative internal reminder threshold, not a guaranteed Clash expiration date; this slice stores policy but does not send alerts.",
-            "FWA layout catalog management lives under `/fwa layout`."
-          ],
-          "audienceLabel": "Administrator",
-          "capabilityNote": "Staff configuration · publishing and alert routing depend on channel permissions and server setup.",
-          "audiences": [
-            "admin"
-          ]
-        },
-        {
-          "name": "layout update",
-          "command": "layout",
-          "subcommandGroup": null,
-          "subcommand": "update",
-          "description": "Replace the link in an existing tracked layout post",
-          "usage": "/layout update <message-id:text> <link:text>",
-          "examples": [
-            "/layout update message-id:<discord-id> link:https://link.clashofclans.com/en?action=OpenLayout&id=TH18..."
-          ],
-          "options": [
-            {
-              "name": "message-id",
-              "description": "Original Discord message ID or full message URL",
-              "type": "text",
-              "required": true,
-              "autocomplete": false
-            },
-            {
-              "name": "link",
-              "description": "Replacement Clash layout link",
-              "type": "text",
-              "required": true,
-              "autocomplete": false
-            }
-          ],
-          "defaultAudience": "administrator",
-          "permission": "Admin",
-          "details": [
-            "The old `/layout link:<link> ...` root syntax is now `/layout post link:<link> ...`; `post` creates or reuses a generic tracked LayoutRecord. Town Hall is derived automatically from the shared Clash parser. Omitted alert options preserve existing policy; `none`, `dm`, `default-channel`, `both`, and `custom-channel` configure the durable per-layout policy, with `alert-channel` required only for custom-channel.",
-            "`/layout update message-id:<Discord message ID or full message URL> link:<replacement link>` replaces the link behind the existing bot-authored post. It preserves the original post, title, description, image, alerts, history, and stable LayoutRecord ID; a successful replacement starts a new freshness episode with submittedAt reset and no confirmation.",
-            "The canonical public post is minimal: optional title/image plus Layout Link and Info buttons. Description is shown through the ephemeral Info interaction, not on the collapsed post.",
-            "Use either a native `image` attachment or an external `img-url`, not both. Native images are uploaded into the bot-authored canonical post.",
-            "Only a successful `Yes, It Opened` confirmation refreshes freshness. Exact-link reuse preserves lifecycle and post ownership.",
-            "The 28-day stale-age value is a conservative internal reminder threshold, not a guaranteed Clash expiration date; this slice stores policy but does not send alerts.",
-            "FWA layout catalog management lives under `/fwa layout`."
-          ],
-          "audienceLabel": "Administrator",
-          "capabilityNote": "Staff configuration · publishing and alert routing depend on channel permissions and server setup.",
-          "audiences": [
             "admin"
           ]
         }

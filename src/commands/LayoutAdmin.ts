@@ -30,7 +30,6 @@ import {
   LAYOUT_VARIANT_MAX_LENGTH,
   LayoutAdminActor,
   LayoutAdminCollection,
-  LayoutAdminEntry,
   LayoutAdminError,
   LayoutAdminLayout,
   LayoutAdminService,
@@ -50,9 +49,21 @@ import {
 } from "./layoutAdminAlerts";
 import { buildExportPage, handleExportAction, newExportState, type ExportState } from "./layoutAdminExport";
 import type { LayoutAlertSettings } from "../services/LayoutAlertPolicy";
-import { button, clean, date, menu, row, section, text } from "./layoutAdminUi";
+import {
+  button,
+  clean,
+  expiryLine,
+  layoutLabel as label,
+  menu,
+  relative,
+  resolveLayoutPicture,
+  row,
+  section,
+  span,
+  statusWord,
+  text,
+} from "./layoutUi";
 import { LayoutCollectionSummary } from "../services/LayoutCollectionService";
-import { LayoutFreshness } from "../services/LayoutFreshness";
 import {
   createDiscordLayoutPostResolver,
   LayoutPostPublicationService,
@@ -122,31 +133,6 @@ const livePanels = new Set<string>();
 export function isDeadLayoutAdminControl(customId: string): boolean {
   if (!customId.startsWith(PREFIX)) return false;
   return !livePanels.has(customId.split(":").slice(0, 2).join(":"));
-}
-
-const relative = (at: Date) => `<t:${Math.floor(at.getTime() / 1000)}:R>`;
-function statusWord({ state }: LayoutFreshness): [string, string] {
-  if (state === "broken") return ["⛔", "Marked not working"];
-  if (state === "unknown") return ["⚪", "No estimate yet"];
-  if (state === "expired") return ["🔴", "May have expired"];
-  return state === "aging" ? ["🟡", "Getting old"] : ["🟢", "Fresh"];
-}
-
-const expiryLine = (freshness: LayoutFreshness) =>
-  freshness.estimatedExpiresAt ? `Est. expiry ${date(freshness.estimatedExpiresAt)}` : "No expiry estimate";
-
-/** "TH18", with the layout's name when its Town Hall has more than one. */
-function label(collection: LayoutAdminCollection, entry: LayoutAdminEntry): string {
-  const same = collection.layouts.filter((layout) => layout.townHall === entry.townHall);
-  if (same.length < 2) return `TH${entry.townHall}`;
-  return `TH${entry.townHall} ${entry.variant ?? `#${same.indexOf(entry) + 1}`}`;
-}
-
-function span(townHalls: number[]): string {
-  if (!townHalls.length) return "";
-  const low = Math.min(...townHalls);
-  const high = Math.max(...townHalls);
-  return low === high ? `TH${low}` : `TH${low} to TH${high}`;
 }
 
 const describe = (summary: LayoutCollectionSummary) =>
@@ -483,7 +469,14 @@ async function buildLayout(context: BuildContext, container: ContainerBuilder, f
   state.layoutKey = entry.key;
   container.addTextDisplayComponents(text(`## ${clean(collection.name)}, ${clean(label(collection, entry))}`));
 
-  const picture = await resolvePicture(context, files);
+  const picture = await resolveLayoutPicture({
+    client: context.client,
+    guildId: context.actor.guildId,
+    imageUrl: entry.imageUrl,
+    record,
+    image: context.shown.layout!.hasStoredImage && entry.layoutId ? await context.service.getImage(entry.layoutId) : null,
+    files,
+  });
   if (picture) {
     container.addMediaGalleryComponents(
       new MediaGalleryBuilder().addItems(
@@ -537,32 +530,6 @@ async function buildLayout(context: BuildContext, container: ContainerBuilder, f
     container.addTextDisplayComponents(
       text("-# This layout is shared with FWA and can only be changed from the home server."),
     );
-  }
-}
-
-/** Purpose: prefer the uploaded picture, then the external address, then the picture on the layout post. */
-async function resolvePicture(context: BuildContext, files: AttachmentBuilder[]): Promise<string | null> {
-  const { entry, record, hasStoredImage } = context.shown.layout!;
-  if (hasStoredImage && entry.layoutId) {
-    const image = await context.service.getImage(entry.layoutId);
-    if (image) {
-      files.push(new AttachmentBuilder(image.data, { name: image.filename }));
-      return `attachment://${image.filename}`;
-    }
-  }
-  if (/^https?:\/\//i.test(entry.imageUrl ?? "")) return entry.imageUrl;
-  if (!record?.discordGuildId || !record.discordChannelId || !record.discordMessageId) return null;
-  if (record.discordGuildId !== context.actor.guildId) return null;
-  try {
-    const message = await createDiscordLayoutPostResolver(context.client).resolve({
-      guildId: record.discordGuildId,
-      channelId: record.discordChannelId,
-      messageId: record.discordMessageId,
-    });
-    const url = message?.attachments?.first?.()?.url ?? message?.embeds?.[0]?.image?.url ?? "";
-    return /^https?:\/\//i.test(url) ? url : null;
-  } catch {
-    return null;
   }
 }
 

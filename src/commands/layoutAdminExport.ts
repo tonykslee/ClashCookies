@@ -2,7 +2,7 @@ import { AttachmentBuilder, ButtonStyle, ContainerBuilder, FileBuilder, Separato
 import type { LayoutAdminActor, LayoutAdminService } from "../services/LayoutAdminService";
 import { LAYOUT_EXPORT_HELPER_TOWN_HALLS } from "../services/LayoutExport";
 import type { LayoutCollectionSummary } from "../services/LayoutCollectionService";
-import { button, clean, row, text } from "./layoutAdminUi";
+import { button, clean, row, text } from "./layoutUi";
 
 /** The export page of /layout-admin. */
 
