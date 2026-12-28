@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { WEIGHT_CHECK_MODEL, compareWithVillage, totalWarWeight, villageUpgradePoints } from "../src/services/weightLabCheck";
+import { WEIGHT_CHECK_MODEL, compareWithVillage, resolveStoredWeight, totalWarWeight, villageUpgradePoints } from "../src/services/weightLabCheck";
 import { WEIGHT_CHECK_POINTS } from "../src/services/weightLabCheckPoints";
 // @ts-expect-error The website module is plain JavaScript without declarations.
 import { items } from "../ops/weights/weight-data.mjs";
@@ -14,6 +14,15 @@ describe("Weight Lab weight check", () => {
     expect(totalWarWeight(33_800, 8)).toBe(33_800);
     expect(totalWarWeight(14_000, 9)).toBe(70_000);
     expect(totalWarWeight(33_800, 11)).toBe(33_800);
+  });
+
+  it("honors persisted input mode and marks ambiguous legacy storage inference", () => {
+    expect(totalWarWeight(14_000, 9, "total")).toBe(14_000);
+    expect(totalWarWeight(14_000, 9, "auto")).toBe(70_000);
+    expect(totalWarWeight(14_000, 9, "storage")).toBe(70_000);
+    expect(totalWarWeight(10_000, 8, "storage")).toBe(40_000);
+    expect(resolveStoredWeight(14_000, 9, null)).toEqual({ total: 70_000, storageReading: true, ambiguousLegacy: true });
+    expect(resolveStoredWeight(14_000, 9, "total")).toEqual({ total: 14_000, storageReading: false, ambiguousLegacy: false });
   });
 
   it("copies exactly the website's defense, trap and wall upgrade points", () => {

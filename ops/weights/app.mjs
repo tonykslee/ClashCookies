@@ -222,7 +222,7 @@ function render() {
   $('#goal-message').classList.toggle('bad', Boolean(raw) && !goodGoal);
   const ready = village && m.status === 'valid';
   // The signed-in layer follows the calculator through this one event; anonymous use ignores it.
-  document.dispatchEvent(new CustomEvent('lab:state', { detail: { exportText: input.value, townHall: village?.townHall ?? null, measured: m.status === 'valid' ? m.visibleWeight : null, goal } }));
+  document.dispatchEvent(new CustomEvent('lab:state', { detail: { exportText: input.value, townHall: village?.townHall ?? null, measured: m.status === 'valid' ? m.enteredValue : null, measurementMode: m.status === 'valid' ? m.inputMode : null, goal } }));
   document.body.classList.toggle('is-empty', !village);
   $('#results').hidden = !village; $('#track').hidden = true; $('#builder-plans').hidden = true; $('#goal-strategy').hidden = !ready || goal === null;
   document.querySelector('.avail').hidden = !ready;
