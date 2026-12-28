@@ -2351,7 +2351,7 @@ model LayoutImage {
   contentType String
   updatedAt   DateTime @updatedAt
 
-  layout LayoutRecord @relation(fields: [layoutId], references: [id], onDelete: Cascade)
+  layout LayoutRecord @relation(fields: [layoutId], references: [id], onDelete: Restrict)
 }
 
 // A server's named group of layouts. The three shared FWA collections are not rows: LayoutCollectionService
