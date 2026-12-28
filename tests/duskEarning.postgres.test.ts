@@ -1408,6 +1408,12 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
     /** A settled weekend before the quest week, which is what makes a member eligible for raid quests. */
     const HISTORY = RAID_START - 14 * 24;
 
+    /**
+     * A final record exists only for a weekend that has ended, and ownership cannot be proven into the future.
+     * The quest week's weekend ends Monday 07:00 UTC, so before then it is treated as just ended.
+     */
+    const ended = (hours: number) => new Date(Math.min(at(hours).getTime(), Date.now() - 60_000));
+
     beforeEach(async () => {
       vi.stubEnv("GUILD_ID", GUILD);
       vi.stubEnv("RAID_CLAN_GUILDS", "");
@@ -1430,11 +1436,11 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
           guildId,
           sourceClanTag: input.clan ?? "2QGRJ",
           raidSeasonStartTime: at(startHours),
-          raidSeasonEndTime: at(startHours + 72),
+          raidSeasonEndTime: ended(startHours + 72),
           playerTag: tag.slice(1),
           attacksUsed: 6,
           capitalResourcesLooted: input.looted ?? 100,
-          observedAt: at(startHours + 73),
+          observedAt: ended(startHours + 73),
           evidenceFinal: input.final ?? true,
         },
       });
@@ -1460,7 +1466,7 @@ describe.skipIf(!databaseUrl)("Dusk earning (PostgreSQL)", () => {
           attackerTag: attacker.slice(1),
           districtFinalAttackCount: input.reported ?? attackers.length,
           districtFinalDestructionPercent: input.destroyed ?? 100,
-          observedAt: at(RAID_END + 1),
+          observedAt: ended(RAID_END + 1),
           evidenceFinal: input.final ?? true,
         })),
       });
