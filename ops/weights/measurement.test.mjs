@@ -54,7 +54,9 @@ test('blank and invalid measurements do not become a projected total', () => {
 });
 
 test('Auto reads one storage from Town Hall 9, and never multiplies a total', () => {
-  for (const townHall of [9, 15, 17, 18, 19]) assert.equal(resolveMeasuredWeight('33800', townHall).visibleWeight, 169_000);
+  for (const townHall of [15, 16, 17, 18, 19]) assert.equal(resolveMeasuredWeight('33800', townHall).visibleWeight, 169_000);
+  assert.equal(resolveMeasuredWeight('14000', 9).visibleWeight, 70_000);
+  assert.equal(resolveMeasuredWeight('33800', 11).visibleWeight, 33_800, 'a light total is not multiplied');
   assert.equal(resolveMeasuredWeight('169000', 17).visibleWeight, 169_000);
   assert.equal(resolveMeasuredWeight('38001', 17).visibleWeight, 38_001);
   assert.equal(resolveMeasuredWeight('33800', 8).visibleWeight, 33_800, 'lower Town Halls overlap and stay as entered');

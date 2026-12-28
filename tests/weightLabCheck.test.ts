@@ -12,6 +12,8 @@ describe("Weight Lab weight check", () => {
     expect(totalWarWeight(totalWarWeight(33_800, 17), 17)).toBe(169_000);
     expect(totalWarWeight(38_001, 17)).toBe(38_001);
     expect(totalWarWeight(33_800, 8)).toBe(33_800);
+    expect(totalWarWeight(14_000, 9)).toBe(70_000);
+    expect(totalWarWeight(33_800, 11)).toBe(33_800);
   });
 
   it("copies exactly the website's defense, trap and wall upgrade points", () => {

@@ -191,8 +191,8 @@ test('V2 locally parses selected inventory, legal grouped actions, schedules, an
   await page.locator('#village-json').fill(th10);
   assert.match(await text('#town-hall-label'), /Town Hall 10, 5 builders/);
   assert.equal(await page.locator('#baseline').inputValue(), '38000', 'changing TH never rewrites the raw measurement');
-  assert.match(await text('#measurement-result'), /One storage × 5 = 190,000 total/);
-  assert.match(await text('#now-num'), /190,000/);
+  assert.match(await text('#measurement-result'), /Read as the total.*choose One storage/i);
+  assert.match(await text('#now-num'), /38,000/);
   await page.locator('#baseline').fill('87000');
   assert.match(await text('#measurement-result'), /Read as the total/i);
   assert.match(await text('#now-num'), /87,000/);

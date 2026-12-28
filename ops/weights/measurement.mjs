@@ -7,7 +7,8 @@ export const verifiedTownHallMaximums = Object.freeze({ 19: 190_000 });
 // It does not establish one-storage multipliers for TH1–7.
 export const verifiedStorageMultipliers = Object.freeze({ 8: 4, ...Object.fromEntries(Array.from({ length: 11 }, (_, index) => [index + 9, 5])) });
 
-const MAX_STORAGE_READING = verifiedTownHallMaximums[19] / verifiedStorageMultipliers[19];
+// Largest number Auto reads as one storage: a fifth of the top FWA band for TH9 to 14, and of TH19's maximum from TH15.
+const LOW_STORAGE_LIMITS = Object.freeze({ 9: 14_000, 10: 18_000, 11: 22_000, 12: 24_000, 13: 26_000, 14: 28_000 });
 
 /** Interpret one preserved input string without converting a previous derived value. */
 export function resolveMeasuredWeight(rawInput, townHall, inputMode = 'auto') {
@@ -28,9 +29,9 @@ export function resolveMeasuredWeight(rawInput, townHall, inputMode = 'auto') {
     return { status: 'valid', ...base, enteredValue, visibleWeight: enteredValue * multiplier, mode: 'storage', multiplier };
   }
 
-  // From TH9 a total is above any single storage, so a number within the largest storage reading is one storage.
+  // Saved entries follow the same rule when read.
   // Keep in step with `totalWarWeight` in src/services/weightLabCheck.ts.
-  if (townHall >= 9 && multiplier !== null && enteredValue <= MAX_STORAGE_READING) {
+  if (townHall >= 9 && multiplier !== null && enteredValue <= (LOW_STORAGE_LIMITS[townHall] ?? verifiedTownHallMaximums[19] / multiplier)) {
     return { status: 'valid', ...base, enteredValue, visibleWeight: enteredValue * multiplier, mode: 'storage', multiplier };
   }
   return { status: 'valid', ...base, enteredValue, visibleWeight: enteredValue, mode: maximumVisibleWeight === null ? 'unverified' : 'visible' };

@@ -30,16 +30,19 @@ export type WeightCheck = { entryId: string; measuredWeight: number } & (
   | { status: "unverified"; reason: WeightCheckReason }
 );
 
-/** The largest one storage can show: a fifth of the highest known total (TH19, 190,000). */
-const MAX_STORAGE_READING = 38_000;
+/**
+ * The largest number read as one storage: a fifth of that Town Hall's top FWA band for TH9 to 14, and of the
+ * highest known total (TH19, 190,000) from TH15, where real totals start above 100,000.
+ */
+const LOW_STORAGE_LIMITS: Readonly<Record<number, number>> = { 9: 14_000, 10: 18_000, 11: 22_000, 12: 24_000, 13: 26_000, 14: 28_000 };
 
 /**
- * Purpose: saved entries do not say how the number was read. From Town Hall 9 a total is above any single storage,
- * so a number that small is one storage, a fifth of the total. Lower Town Halls overlap and are left as saved.
+ * Purpose: saved entries do not say how the number was read, so from Town Hall 9 a number within the limit is
+ * taken as one storage, a fifth of the total. Lower Town Halls overlap and are left as saved.
  * Keep in step with `resolveMeasuredWeight` in ops/weights/measurement.mjs.
  */
 export function totalWarWeight(measuredWeight: number, townHall: number): number {
-  return townHall >= 9 && measuredWeight <= MAX_STORAGE_READING ? measuredWeight * 5 : measuredWeight;
+  return townHall >= 9 && measuredWeight <= (LOW_STORAGE_LIMITS[townHall] ?? 38_000) ? measuredWeight * 5 : measuredWeight;
 }
 
 /** Purpose: total upgrade points of the standing defenses, traps and walls; null when a level is not in the table. */
