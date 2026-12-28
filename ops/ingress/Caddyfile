@@ -141,6 +141,35 @@ import /etc/caddy/weight-research.caddy.fragment
 		}
 	}
 
+	# War archive for approved developer applications. Off unless DUSK_API_ARCHIVE_INGRESS is "on".
+	# Only application credentials are forwarded, so the dedicated archive key cannot be used from here.
+	@fwaArchive {
+		expression `"{$DUSK_API_ARCHIVE_INGRESS:off}" == "on"`
+		path_regexp ^/api/v1/fwa/wars(/[1-9][0-9]{0,9}/roster)?$
+		header_regexp Authorization "^Bearer (dusk_sk_[0-9a-f]{16}_[A-Za-z0-9_-]{43}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$"
+	}
+	handle @fwaArchive {
+		vars route_label fwa_archive
+		@archiveNotGet not method GET
+		handle @archiveNotGet {
+			header Allow GET
+			error "method not allowed" 405
+		}
+		reverse_proxy {$DUSK_API_UPSTREAM} {
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-Host
+			header_up -Forwarded
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 8s
+				max_conns_per_host 16
+			}
+			lb_try_duration 2s
+			lb_try_interval 250ms
+		}
+	}
+
 	handle {
 		error "not found" 404
 	}

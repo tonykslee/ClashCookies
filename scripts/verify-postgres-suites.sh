@@ -103,6 +103,7 @@ suites=(
   "tests/cwlSeasonPublish.postgres.test.ts|CWL_SEASON_PUBLISH_PG_TEST_URL|cwl_season_test_publish"
   "tests/weightLabHistory.postgres.test.ts|WEIGHT_LAB_HISTORY_PG_TEST_URL|weight_lab_history_test"
   "tests/weightLabReward.postgres.test.ts|WEIGHT_LAB_REWARD_PG_TEST_URL|weight_lab_reward_test"
+  "tests/developerApi.postgres.test.ts|DEVELOPER_API_PG_TEST_URL|developer_api_test"
 )
 files=()
 opt_ins=()

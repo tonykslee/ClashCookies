@@ -60,7 +60,10 @@ describe("ingress configuration contract", () => {
     );
     expect(caddyfile).toContain("@blacklistRegistry path /api/v1/fwa/blacklist-clans");
     expect(caddyfile).toContain("vars @blacklistRegistry route_label blacklist_clans");
-    expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
+    expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(2);
+    // The second proxy is the war archive: off by default and for application credentials only.
+    expect(caddyfile).toContain('expression `"{$DUSK_API_ARCHIVE_INGRESS:off}" == "on"`');
+    expect(compose).toContain("DUSK_API_ARCHIVE_INGRESS: ${DUSK_API_ARCHIVE_INGRESS:-off}");
     expect(caddyfile).toMatch(/handle \{\s+error "not found" 404/);
     expect(caddyfile).not.toMatch(/healthz|metrics|8080|2019:|5432/);
     expect(caddyfile).toContain("admin off");
@@ -127,7 +130,7 @@ describe("interactive API documentation contract", () => {
     expect(caddyfile).not.toMatch(/browse|file_server\s+\{|root \* \/(?!srv)/);
     // The API route allow-list, including the separately approved public changelog, is untouched by documentation routes.
     expect(caddyfile).toContain("@routes path_regexp ^/api/v1/(commands|fwa/layouts|members/me|clans|rosters|changelog)$");
-    expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(1);
+    expect(caddyfile.match(/reverse_proxy/g)).toHaveLength(2);
   });
 
   it("restricts the page to its own origin: no third-party host, eval or framing", () => {
@@ -567,11 +570,11 @@ describe("real API with hostile stored data, checked through the external script
     const memberConfig = { key: "m".repeat(43), signingSecret: "s".repeat(43), guildId: ID, roleIds: [] };
 
     /** Purpose: start Caddy with the production Caddyfile, pointed at a local stand-in site and upstream. */
-    async function startCaddy(upstreamPort: number): Promise<number> {
+    async function startCaddy(upstreamPort: number, extraEnv: NodeJS.ProcessEnv = {}): Promise<number> {
       const port = await freePort();
       caddy = spawn(caddyBin as string, ["run", "--config", join(ROOT, "ops/ingress/Caddyfile"), "--adapter", "caddyfile"], {
         cwd: tmpdir(),
-        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, DUSK_API_DOCS_DIR: join(ROOT, "ops/ingress/docs"), DUSK_API_SPEC_DIR: join(ROOT, "docs/api") },
+        env: { PATH: process.env.PATH ?? "", HOME: tmpdir(), DUSK_API_SITE: `http://127.0.0.1:${port}`, DUSK_API_UPSTREAM: `127.0.0.1:${upstreamPort}`, DUSK_API_DOCS_DIR: join(ROOT, "ops/ingress/docs"), DUSK_API_SPEC_DIR: join(ROOT, "docs/api"), ...extraEnv },
         stdio: ["ignore", "pipe", "pipe"],
       });
       caddy.stdout?.on("data", (c) => log.push(String(c)));
@@ -647,6 +650,41 @@ describe("real API with hostile stored data, checked through the external script
       const results = await runChecks({ baseUrl: `http://127.0.0.1:${front}/api/v1`, key: KEY, allowInsecure: true });
       expect(results.filter((r: { ok: boolean }) => !r.ok)).toEqual([]);
     });
+
+    it("keeps the war archive closed until turned on, and then forwards application credentials only", async () => {
+      const serviceKey = `dusk_sk_${"0".repeat(16)}_${"k".repeat(43)}`;
+      const googleToken = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln";
+      const archiveKey = "A".repeat(43);
+      const paths = ["/api/v1/fwa/wars", "/api/v1/fwa/wars/100/roster"];
+      let before = upstreamHits;
+      for (const path of paths) expect((await ingress(path, { key: serviceKey })).status).toBe(404);
+      expect(upstreamHits).toBe(before);
+
+      const running = caddy;
+      const closed = front;
+      try {
+        front = await startCaddy(apiPort, { DUSK_API_ARCHIVE_INGRESS: "on" });
+        before = upstreamHits;
+        // This stand-in API accepts no applications, so reaching it shows as its 401.
+        for (const path of paths) {
+          for (const key of [serviceKey, googleToken]) expect((await ingress(path, { key })).status).toBe(401);
+        }
+        expect(upstreamHits).toBe(before + 4);
+        for (const path of paths) {
+          for (const key of [archiveKey, KEY, null]) expect((await ingress(path, { key })).status).toBe(404);
+        }
+        for (const path of ["/api/v1/fwa/wars/", "/api/v1/fwa/WARS", "/api/v1/fwa/wars/0/roster", "/api/v1/fwa/wars/100"]) {
+          expect((await ingress(path, { key: serviceKey })).status).toBe(404);
+        }
+        expect((await ingress("/api/v1/fwa/wars", { key: serviceKey, method: "POST" })).status).toBe(405);
+        expect(upstreamHits).toBe(before + 4);
+        expect(log.join("")).not.toContain(serviceKey);
+      } finally {
+        if (caddy !== running) caddy?.kill("SIGTERM");
+        caddy = running;
+        front = closed;
+      }
+    }, 30_000);
 
     it("forwards the allowlisted routes, including the API's own authentication and validation", async () => {
       expect((await ingress("/api/v1/commands")).status).toBe(200);

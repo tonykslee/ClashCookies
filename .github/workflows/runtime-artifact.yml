@@ -1045,24 +1045,40 @@ jobs:
             docker exec -i -e PGPASSWORD=artifact-test-password "$CC_RUNTIME_ARTIFACT_POSTGRES" psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 < tests/fixtures/dusk-pre-tb7-catalog.sql
           done
           if [ "$LIFECYCLE_SCENARIO" = migration-activation ]; then
-            # Seed a second disposable database at the full candidate history
-            # minus its final allowlisted additive migration. Use the exact
-            # predecessor Prisma schema; the real wrapper applies the candidate
-            # SQL through its routine authorization path.
+            # Seed only the exact incumbent's migration history. The candidate
+            # may contain an earlier-named PR migration, so filtering candidate
+            # migrations by the final target name can falsely mark it applied.
+            # The real wrapper must apply every release migration from here.
+            automatic_baseline_revision=ff81d1a039235226baea4bc66cca14f69991053c
             automatic_schema="$RUNNER_TEMP/automatic-migration-baseline.prisma"
-            git show a42670f5d2467310d7194cfaaf23f93e92e41b07:prisma/schema.prisma > "$automatic_schema"
+            git show "$automatic_baseline_revision:prisma/schema.prisma" > "$automatic_schema"
             test -s "$automatic_schema"
+            incumbent_migrations="$RUNNER_TEMP/automatic-migration-incumbent"
+            mkdir -p "$incumbent_migrations"
+            git archive "$automatic_baseline_revision" prisma/migrations | tar -x -C "$incumbent_migrations"
             automatic_url="$CC_AUTOMATIC_MIGRATION_DATABASE_URL"
             docker run --rm --pull=never --platform "$RUNTIME_ARTIFACT_PLATFORM" --network "$CC_RUNTIME_ARTIFACT_DOCKER_NETWORK" --env "DATABASE_URL=$automatic_url" --volume "$CC_MIGRATION_RUNTIME_ROOT:/app:ro" --volume "$automatic_schema:/baseline/schema.prisma:ro" --entrypoint /app/node_modules/.bin/prisma "$RUNTIME_ARTIFACT_IMAGE" db push --schema /baseline/schema.prisma --skip-generate
             history_seed="$RUNNER_TEMP/automatic-migration-history.sql"
-            python - "$CC_MIGRATION_RUNTIME_ROOT" "$history_seed" <<'PY'
+            python - "$incumbent_migrations" "$CC_MIGRATION_RUNTIME_ROOT" "$history_seed" <<'PY'
           import sys
           from pathlib import Path
           sys.path.insert(0, "scripts")
           import migration_compatibility as migrations
-          output = Path(sys.argv[2])
-          target = "20261228010000_add_cwl_defender_position"
-          inventory = [item for item in migrations.migration_inventory(Path(sys.argv[1])) if item["name"] < target]
+          incumbent = migrations.migration_inventory(Path(sys.argv[1]))
+          candidate = migrations.migration_inventory(Path(sys.argv[2]))
+          output = Path(sys.argv[3])
+          incumbent_by_name = {item["name"]: item["sha256"] for item in incumbent}
+          candidate_by_name = {item["name"]: item["sha256"] for item in candidate}
+          if any(candidate_by_name.get(name) != checksum for name, checksum in incumbent_by_name.items()):
+              raise SystemExit("automatic migration incumbent is missing or changes a historical migration")
+          new_migrations = sorted(set(candidate_by_name) - set(incumbent_by_name))
+          expected_new_migrations = [
+              "20261227205000_release_note_verified_activation_intake",
+              "20261228020000_add_developer_api_access",
+          ]
+          if new_migrations != expected_new_migrations:
+              raise SystemExit(f"automatic migration rehearsal candidate delta is unexpected: {new_migrations}")
+          inventory = incumbent
           def sql(value):
               return "'" + value.replace("'", "''") + "'"
           lines = [

@@ -167,6 +167,10 @@ Requires explicit owner approval. The ingress itself (steps 5-7) touches no part
 **Logs site overlay:** if [the Grafana ingress](grafana-https-ingress.md) is installed, plain `docker compose up`
 here drops `logs.duskhq.xyz` (the API is unaffected). Re-run that installer afterwards.
 
+## War archive for developer applications
+
+`GET /api/v1/fwa/wars` and `/api/v1/fwa/wars/{warId}/roster` answer 404 unless `DUSK_API_ARCHIVE_INGRESS=on` is set for the ingress container. When on, only [developer application](../api/developer-access.md) credentials are forwarded. Turning it on needs its own approval; turning it off closes outside access at once.
+
 ## Key rotation and revocation
 
 `ops/ingress/dusk-api-keys.sh ENV_FILE status|generate|revoke FINGERPRINT` edits only the `DUSK_API_KEYS` line (atomic write, mode 0600, other lines byte-identical, never prints a stored key, refuses to remove the last key, refuses a file with duplicate or malformed keys). Key values are handled by shell builtins and pipes only, never as arguments of another process, so they are not visible in the process list. The optional `DUSK_API_BLACKLIST_READ_KEY` is a separate single route-only value and is not managed by this general-key helper; removing or replacing that variable revokes it on the next owner-approved activation. Because the file is applied only by an activation (see above), each change below takes effect at the next owner-approved activation of a new release SHA; edit before invoking the launcher, with the private recovery copy from step 2 of [Activation](#activation), and not at any other time.
