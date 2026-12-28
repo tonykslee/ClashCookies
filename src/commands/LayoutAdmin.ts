@@ -111,6 +111,8 @@ type State = {
   /** Where each "View" button on the home page leads. */
   targets: { collectionId: string; key: string }[];
   draft: { townHall: number | null; add: Set<string>; remove: Set<string> };
+  /** The choice filter changes the view only; pending additions and removals stay intact. */
+  choiceFilter: "all" | "uncollected";
   /** The collections ticked for export. */
   export: ExportState;
   /** An alert filled in and waiting on Save. */
@@ -381,7 +383,11 @@ async function buildChoose(context: BuildContext, container: ContainerBuilder): 
   const { service, actor, state, shown, id } = context;
   const collection = shown.collection!;
   const choices = await service.listChoices(actor, collection.id);
-  const townHalls = [...new Set(choices.map((choice) => choice.townHall))].sort((a, b) => b - a);
+  const visibleChoices =
+    state.choiceFilter === "uncollected"
+      ? choices.filter((choice) => !choice.member && !choice.from)
+      : choices;
+  const townHalls = [...new Set(visibleChoices.map((choice) => choice.townHall))].sort((a, b) => b - a);
   if (!townHalls.includes(state.draft.townHall ?? -1)) state.draft.townHall = townHalls[0] ?? null;
   const ticked = (choice: LayoutChoice) =>
     state.draft.add.has(choice.layoutId) || (choice.member && !state.draft.remove.has(choice.layoutId));
@@ -397,11 +403,29 @@ async function buildChoose(context: BuildContext, container: ContainerBuilder): 
     ...choices.filter((c) => state.draft.add.has(c.layoutId)).map((c) => `Add ${clean(full(c))}`),
     ...choices.filter((c) => state.draft.remove.has(c.layoutId)).map((c) => `Remove ${clean(full(c))}. It stays saved.`),
   ];
+  container.addActionRowComponents(
+    menu(
+      state,
+      "tick-filter",
+      id("tick-filter"),
+      "Layout filter",
+      [
+        { label: "All layouts", value: "all", description: "Layouts in this or other collections, and uncollected", default: state.choiceFilter === "all" },
+        { label: "Uncollected only", value: "uncollected", description: "No collection membership, including shared FWA layouts", default: state.choiceFilter === "uncollected" },
+      ],
+    ),
+  );
   if (!townHalls.length) {
-    container.addTextDisplayComponents(text("This server has no layouts yet. Go back and choose Add layout."));
+    container.addTextDisplayComponents(
+      text(
+        state.choiceFilter === "uncollected"
+          ? "No uncollected layouts. Switch to All layouts to review existing collection members."
+          : "This server has no layouts yet. Go back and choose Add layout.",
+      ),
+    );
   } else {
     const pageSize = 25;
-    const inTownHall = choices.filter((choice) => choice.townHall === state.draft.townHall);
+    const inTownHall = visibleChoices.filter((choice) => choice.townHall === state.draft.townHall);
     const pages = Math.ceil(inTownHall.length / pageSize);
     const page = (state.menuPages.tick ?? 0) % pages;
     const listed = inTownHall.slice(page * pageSize, (page + 1) * pageSize);
@@ -520,6 +544,7 @@ async function buildLayout(context: BuildContext, container: ContainerBuilder, f
     container.addTextDisplayComponents(text(alertBlock));
   }
   const actions = [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open Layout").setURL(entry.layoutLink)];
+  if (collection.canEdit) actions.push(button(id("add"), "Add another", ButtonStyle.Primary));
   if (canEdit) {
     actions.push(button(id("broken"), "Mark not working"), button(id("remove"), "Remove", ButtonStyle.Danger));
   } else if (collection.canEdit) {
@@ -637,6 +662,7 @@ const newState = (): State => ({
   layoutKey: null,
   targets: [],
   draft: { townHall: null, add: new Set(), remove: new Set() },
+  choiceFilter: "all",
   menuPages: {},
   alertDraft: null,
   export: newExportState(),
@@ -898,6 +924,7 @@ export async function runLayoutAdmin(
     };
     const clearDraft = () => {
       state.draft = { townHall: null, add: new Set(), remove: new Set() };
+      state.choiceFilter = "all";
     };
     if (value?.startsWith("__page:")) {
       state.menuPages[action] = Number(value.slice("__page:".length));
@@ -1003,9 +1030,16 @@ export async function runLayoutAdmin(
       state.menuPages.tick = 0;
     } else if (action === "tick-more") {
       state.menuPages.tick = (state.menuPages.tick ?? 0) + 1;
+    } else if (action === "tick-filter" && value) {
+      state.choiceFilter = value === "uncollected" ? "uncollected" : "all";
+      state.menuPages.tick = 0;
     } else if (action === "tick") {
       const choices = await service.listChoices(actor, collectionId);
-      const inTownHall = choices.filter((choice) => choice.townHall === state.draft.townHall);
+      const visibleChoices =
+        state.choiceFilter === "uncollected"
+          ? choices.filter((choice) => !choice.member && !choice.from)
+          : choices;
+      const inTownHall = visibleChoices.filter((choice) => choice.townHall === state.draft.townHall);
       const page = state.menuPages.tick ?? 0;
       for (const choice of inTownHall.slice(page * 25, (page + 1) * 25)) {
         state.draft.add.delete(choice.layoutId);
