@@ -1073,8 +1073,8 @@ jobs:
               raise SystemExit("automatic migration incumbent is missing or changes a historical migration")
           new_migrations = sorted(set(candidate_by_name) - set(incumbent_by_name))
           expected_new_migrations = [
-              "20261227205000_release_note_verified_activation_intake",
               "20261228020000_add_developer_api_access",
+              "20261228030000_release_note_verified_activation_intake",
           ]
           if new_migrations != expected_new_migrations:
               raise SystemExit(f"automatic migration rehearsal candidate delta is unexpected: {new_migrations}")

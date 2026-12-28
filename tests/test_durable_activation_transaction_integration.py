@@ -872,7 +872,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 # both migrations introduced after that incumbent, but keep
                 # migrations already present there (including the CWL delta).
                 target_migration = "20261228020000_add_developer_api_access"
-                feature_migration = "20261227205000_release_note_verified_activation_intake"
+                feature_migration = "20261228030000_release_note_verified_activation_intake"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / feature_migration / "migration.sql").is_file())
@@ -1706,10 +1706,10 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             incumbent_migrations = {item["name"] for item in migrations.migration_inventory(legacy_root)}
             candidate_migrations = {item["name"] for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")}
             self.assertIn("20261228010000_add_cwl_defender_position", incumbent_migrations)
-            self.assertNotIn("20261227205000_release_note_verified_activation_intake", incumbent_migrations)
+            self.assertNotIn("20261228030000_release_note_verified_activation_intake", incumbent_migrations)
             self.assertNotIn("20261228020000_add_developer_api_access", incumbent_migrations)
             self.assertEqual(candidate_migrations - incumbent_migrations, {
-                "20261227205000_release_note_verified_activation_intake",
+                "20261228030000_release_note_verified_activation_intake",
                 "20261228020000_add_developer_api_access",
             })
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
