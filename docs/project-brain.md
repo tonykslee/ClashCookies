@@ -24,6 +24,7 @@ High-level runtime model:
 - Mirror runtime instances do not own upstream polling; they mirror a guarded runtime-table allowlist from production for staging-safe reads.
 - Active runtime owns war-plan enrollment, finalization, and bounded retry through `WarPlanViolationService`; mirror runtime only mirrors the resulting tables.
 - The app exposes health endpoints and emits internal telemetry in addition to the external droplet observability stack.
+- Weekly release announcements: a default-off active-production scheduler reads exact successful `Automatic Production Deployment` GitHub Actions runs and stores immutable activation identity in `ReleaseNoteVerifiedActivation`; curated shipped PR sections feed the existing owner-only private review. It performs no deployment writes, does not backfill old run history, and never auto-publishes. A missing curated-copy alert and AI coordinator write bridge are not implemented.
 
 Core subsystems:
 

@@ -1,17 +1,15 @@
 export type ReleaseNoteWeeklySchedule = { day: number; hour: number; minute: number; timeZone: string };
 
+export const APPROVED_RELEASE_NOTE_WEEKLY_SCHEDULE: ReleaseNoteWeeklySchedule = {
+  day: 1,
+  hour: 10,
+  minute: 0,
+  timeZone: "America/Los_Angeles",
+};
+
 export function resolveReleaseNoteWeeklySchedule(env: NodeJS.ProcessEnv): ReleaseNoteWeeklySchedule | null {
   if (env.DUSK_RELEASE_ANNOUNCEMENTS_ENABLED !== "true" || !env.DUSK_PLATFORM_OWNER_ID) return null;
-  const day = Number(env.DUSK_RELEASE_NOTES_WEEKLY_DAY);
-  const time = env.DUSK_RELEASE_NOTES_WEEKLY_TIME ?? "";
-  const zone = env.DUSK_RELEASE_NOTES_TIMEZONE ?? "";
-  const match = /^(\d{2}):(\d{2})$/.exec(time);
-  if (!Number.isInteger(day) || day < 1 || day > 7 || !match) return null;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (hour > 23 || minute > 59) return null;
-  try { new Intl.DateTimeFormat("en-US", { timeZone: zone }).format(new Date()); } catch { return null; }
-  return { day, hour, minute, timeZone: zone };
+  return APPROVED_RELEASE_NOTE_WEEKLY_SCHEDULE;
 }
 
 function partsAt(date: Date, timeZone: string): Record<string, string> {
