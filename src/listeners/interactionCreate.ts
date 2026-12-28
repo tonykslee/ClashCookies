@@ -1,5 +1,6 @@
 import { isDeadDuskSetupControl } from "../commands/Dusk";
 import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
+import { isDeadLayoutAdminControl } from "../commands/LayoutAdmin";
 import { handleDeveloperReviewButton, isDeadDeveloperControl, isDeveloperReviewButton } from "../commands/Developer";
 import {
   handleBaseContestComponent,
@@ -310,6 +311,7 @@ const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
   "transfer-control",
   "fwa",
   "layout",
+  "layout-admin",
   "compo",
   "emoji",
   "say",
@@ -716,6 +718,11 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadDuskHubControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This admin panel expired. Run `/dusk admin` again." }).catch(() => undefined);
+      return;
+    }
+
+    if (typeof customId === "string" && isDeadLayoutAdminControl(customId) && "reply" in interaction) {
+      await interaction.reply({ ephemeral: true, content: "This panel expired. Run `/layout-admin` again." }).catch(() => undefined);
       return;
     }
 

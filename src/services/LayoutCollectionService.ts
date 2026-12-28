@@ -17,6 +17,9 @@ export type LayoutCollectionLayout = {
   layoutLink: string;
   imageUrl: string | null;
   title: string | null;
+  submittedAt: Date | null;
+  lastConfirmedAt: Date | null;
+  brokenAt: Date | null;
 };
 
 export type LayoutCollectionSummary = {
@@ -73,6 +76,11 @@ export class LayoutCollectionService {
 
   /** Purpose: list the collections this viewer may open. Empty ones are shown to administrators only. */
   async listForViewer(viewer: LayoutCollectionViewer): Promise<LayoutCollectionSummary[]> {
+    return (await this.listDetailsForViewer(viewer)).map(({ layouts: _layouts, ...summary }) => summary);
+  }
+
+  /** Purpose: the same collections with their layouts, read in one pass. */
+  async listDetailsForViewer(viewer: LayoutCollectionViewer): Promise<LayoutCollectionDetail[]> {
     const rows = await this.db.layoutCollection.findMany({
       where: { guildId: viewer.guildId },
       include: collectionInclude,
@@ -83,7 +91,6 @@ export class LayoutCollectionService {
     ];
     return details
       .filter((detail) => viewer.isAdmin || detail.layoutCount > 0)
-      .map(({ layouts: _layouts, ...summary }) => summary)
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
@@ -118,7 +125,11 @@ export class LayoutCollectionService {
   async listUncollected(guildId: string): Promise<LayoutCollectionLayout[]> {
     const records = await this.db.layoutRecord.findMany({
       where: {
-        OR: [{ discordGuildId: guildId }, ...(this.isHome(guildId) ? [{ discordGuildId: null }] : [])],
+        OR: [
+          { discordGuildId: guildId },
+          { discordGuildId: null, ownerGuildId: guildId },
+          ...(this.isHome(guildId) ? [{ discordGuildId: null, ownerGuildId: null }] : []),
+        ],
         fwaLayouts: { none: {} },
         collectionEntries: { none: { collection: { guildId } } },
       },
@@ -157,6 +168,9 @@ export class LayoutCollectionService {
             layoutLink: designation.layoutRecord?.layoutLink ?? designation.LayoutLink,
             imageUrl: designation.layoutRecord?.imageUrl ?? designation.ImageUrl,
             title: designation.layoutRecord?.title ?? null,
+            submittedAt: designation.layoutRecord?.submittedAt ?? null,
+            lastConfirmedAt: designation.layoutRecord?.lastConfirmedAt ?? null,
+            brokenAt: designation.layoutRecord?.brokenAt ?? null,
           })),
       ),
     );
@@ -203,7 +217,15 @@ function mayView(row: CollectionRow, viewer: LayoutCollectionViewer): boolean {
 
 /** A record's Town Hall comes from its link; a link that cannot be parsed has none and is not listed. */
 function fromRecord(
-  record: { id: string; layoutLink: string; imageUrl: string | null; title: string | null },
+  record: {
+    id: string;
+    layoutLink: string;
+    imageUrl: string | null;
+    title: string | null;
+    submittedAt: Date | null;
+    lastConfirmedAt: Date | null;
+    brokenAt: Date | null;
+  },
   variant: string | null,
 ): LayoutCollectionLayout[] {
   try {
@@ -215,6 +237,9 @@ function fromRecord(
         layoutLink: record.layoutLink,
         imageUrl: record.imageUrl,
         title: record.title,
+        submittedAt: record.submittedAt,
+        lastConfirmedAt: record.lastConfirmedAt,
+        brokenAt: record.brokenAt,
       },
     ];
   } catch {

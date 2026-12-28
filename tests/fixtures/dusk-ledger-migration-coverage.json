@@ -242,6 +242,10 @@
     {
       "path": "prisma/migrations/20261228040000_add_layout_collections/migration.sql",
       "sha256": "a2b72199054f1e0ba84092213f5bf13d72a02dd0655b0e6b0cebd95a75e1b187"
+    },
+    {
+      "path": "prisma/migrations/20261228050000_add_layout_admin/migration.sql",
+      "sha256": "2cfda25f73c9d806541d808b90e154f258a0047472fd76b5e10f1bcc0ef1465d"
     }
   ]
 }
