@@ -107,15 +107,17 @@ type HelpOption = {
 
 export const COMMAND_DOCS: Record<string, CommandDoc> = {
   account: {
-    summary: "Open a compact, private-by-default profile for one player tag.",
+    summary: "Open a private player profile with progression, to-do, stats and clan history.",
     details: [
-      "Use `/account tag:<playerTag>` to open public game data privately, or choose one of your linked tags from autocomplete.",
-      "Use `visibility:public` only when you want the public game profile posted in channel. It never includes Weight Lab history or Discord-link details.",
-      "The profile uses stored game data and labels activity as observed. War weight appears only for your own currently linked tag, from a stored FWA clan roster observation, a recorded external measurement, or estimate-checked Weight Lab history; catalog estimates are not treated as measurements. If the private Weight Lab gate is off, the profile says the value is unavailable; if no measured value exists, it says not recorded and links to Weight Lab.",
-      "The command is currently gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default.",
-      "It uses the existing primary guild command registration; DM/user installation and additional guild rollout are not enabled.",
+      "Use `/account` to open your first linked account, or `/account tag:<playerTag>` for a specific one. With profiles enabled it also works as a personal app in DMs, private channels and servers without Dusk.",
+      "Pages are chosen from one list: Overview, Progression (buildings, troops, heroes and equipment), To-do (war, CWL, capital raids, clan games), Stats and Clan history. Opened from `/accounts`, a Back button returns to the list as you left it.",
+      "Only your own linked accounts show war weight, building levels, to-do, war stats and history. Ownership is checked on every press. Another player's tag shows public game data only.",
+      "War weight is labelled verified, recorded or estimated with its source. Building levels come only from a village you saved in Weight Lab.",
+      "Records from the Dusk server's tracked clans show only to its members. Missing figures are named as missing, never shown as zero.",
+      "Use `visibility:public` with a `tag` to post public game data in channel.",
+      "The command is gated by `DUSK_ACCOUNT_PROFILE_ENABLED` and is unavailable by default.",
     ],
-    examples: ["/account tag:#2QG2C08UP", "/account tag:#2QG2C08UP visibility:public"],
+    examples: ["/account", "/account tag:#2QG2C08UP", "/account tag:#2QG2C08UP visibility:public"],
   },
   "weight-lab-link": {
     summary: "Privately link verified Weight Lab evidence to your Dusk identity after explicit reward consent.",

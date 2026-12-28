@@ -4,87 +4,226 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   links: vi.fn(),
   current: vi.fn(),
-  weights: vi.fn(),
-  badges: vi.fn(),
+  todo: vi.fn(),
+  weight: vi.fn(),
+  stats: vi.fn(),
+  history: vi.fn(),
+  live: vi.fn(),
 }));
 
-vi.mock("../src/services/PlayerLinkService", () => ({ listPlayerLinksForDiscordUser: state.links }));
+vi.mock("../src/services/AccountProfileDataService", () => ({
+  listOwnedAccounts: state.links,
+  loadLivePlayer: state.live,
+  loadProfileTodo: state.todo,
+  loadProfileWeight: state.weight,
+  loadProfileStats: state.stats,
+  loadProfileHistory: state.history,
+}));
 vi.mock("../src/services/PlayerCurrentService", () => ({ playerCurrentService: { listPlayerCurrentByTags: state.current } }));
-vi.mock("../src/services/WeightLabHistoryService", () => ({ listVerifiedWeights: state.weights }));
 vi.mock("../src/helper/competitiveLeagueBadge", () => ({
-  resolveCompetitiveLeagueBadgeMap: state.badges,
-  formatCompetitiveLeagueBadge: (name: string | null) => name ?? "League unavailable",
+  resolveCompetitiveLeagueBadgeMap: vi.fn().mockResolvedValue(new Map()),
+  formatCompetitiveLeagueBadge: (name: string) => name,
 }));
+vi.mock("../src/helper/townHallEmoji", () => ({ resolveTownHallEmojiMap: vi.fn().mockResolvedValue(new Map()) }));
 
-import { Account } from "../src/commands/Account";
+import {
+  Account,
+  accountsListKeepAlive,
+  handleAccountProfileInteraction,
+  openAccountProfileFromAccounts,
+} from "../src/commands/Account";
+import { buildProfileCustomId, type ProfileContext } from "../src/services/AccountProfileViewService";
 
-const savedEnv = process.env.DUSK_ACCOUNT_PROFILE_ENABLED;
-const savedWeightLab = process.env.DUSK_WEIGHT_LAB_ENABLED;
+const HOME = "900000000000000001";
+const VIEWER = "111111111111111111";
+const OWN = "#PYLQ0289";
+const OTHER = "#QGRJ2222";
+const saved = { ...process.env };
 
-function interaction(tag: string, visibility?: string) {
+const homeMember = vi.fn();
+const client = { guilds: { cache: new Map([[HOME, { members: { fetch: homeMember } }]]) } } as never;
+const coc = {} as never;
+
+const currentRow = (overrides: object = {}) => ({
+  playerName: "Mira", townHall: 18, currentClanName: "Dusk Vanguard", currentClanTag: "#2QPLY8GV", leagueName: "Legend League",
+  trophies: 5800, warStars: 900, expLevel: 250, achievementsJson: [], lastSource: "accounts-refresh", lastFetchedAt: new Date(),
+  lastSeenAt: new Date(), ...overrides,
+});
+
+function command(options: { tag?: string; visibility?: string; guildId?: string | null; owners?: Record<string, string> } = {}) {
   return {
-    user: { id: "viewer-1" },
-    options: { getString: (name: string) => name === "tag" ? tag : visibility ?? null },
+    user: { id: VIEWER },
+    guildId: options.guildId ?? null,
+    authorizingIntegrationOwners: options.owners,
+    options: { getString: (name: string) => (name === "tag" ? options.tag ?? null : options.visibility ?? null) },
     deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue(undefined),
     reply: vi.fn().mockResolvedValue(undefined),
   };
 }
 
-describe("/account profile command", () => {
+function control(customId: string, values?: string[], userId = VIEWER) {
+  return {
+    customId, values, user: { id: userId }, guildId: null,
+    reply: vi.fn().mockResolvedValue(undefined),
+    deferUpdate: vi.fn().mockResolvedValue(undefined),
+    deferReply: vi.fn().mockResolvedValue(undefined),
+    editReply: vi.fn().mockResolvedValue(undefined),
+    deleteReply: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+const context: ProfileContext = { requesterId: VIEWER, tag: OWN, mode: "o", origin: null };
+const shown = (target: { editReply: ReturnType<typeof vi.fn> }, call = -1) =>
+  JSON.stringify(target.editReply.mock.calls.at(call)?.[0]);
+
+describe("/account", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    accountsListKeepAlive.clear();
     process.env.DUSK_ACCOUNT_PROFILE_ENABLED = "true";
-    process.env.DUSK_WEIGHT_LAB_ENABLED = "true";
-    state.links.mockResolvedValue([{ playerTag: "#PYLQ0289", linkedName: "My account" }]);
-    const currentRow = {
-      playerName: "Mira", townHall: 18, currentClanName: "Dusk Vanguard", currentClanTag: "#CLAN1",
-      leagueName: "Legend League", trophies: 5800, builderTrophies: 2200, warStars: 900, expLevel: 250,
-      lastSeenAt: new Date("2026-04-02T00:00:00Z"), achievementsJson: [], lastSource: "accounts-refresh",
-      lastFetchedAt: new Date(),
-    };
-    state.current.mockImplementation(async (tags: string[]) => new Map(tags.map((tag) => [tag, currentRow])));
-    state.weights.mockResolvedValue(new Map([["#PYLQ0289", 187200]]));
-    state.badges.mockResolvedValue(new Map());
+    process.env.GUILD_ID = HOME;
+    homeMember.mockResolvedValue({ id: VIEWER });
+    state.links.mockResolvedValue([{ tag: OWN, name: "Mira" }, { tag: "#PYLQ0290", name: "Alt" }]);
+    state.current.mockImplementation(async (tags: string[]) => new Map(tags.map((tag) => [tag, currentRow()])));
+    state.todo.mockResolvedValue(null);
+    state.history.mockResolvedValue([]);
+    state.weight.mockResolvedValue({ weight: { kind: "none" }, village: null });
+    state.stats.mockResolvedValue({
+      seasonStart: new Date(), cwl: { triples: 0, hits: 0 }, clanWars: { triples: 0, hits: 0 }, fwa: null, capital: null, records: true,
+    });
+    state.live.mockResolvedValue({ reportedDonations: 5, donationsReceived: 6, troops: [], spells: [] });
   });
-  afterEach(() => {
-    if (savedEnv === undefined) delete process.env.DUSK_ACCOUNT_PROFILE_ENABLED;
-    else process.env.DUSK_ACCOUNT_PROFILE_ENABLED = savedEnv;
-    if (savedWeightLab === undefined) delete process.env.DUSK_WEIGHT_LAB_ENABLED;
-    else process.env.DUSK_WEIGHT_LAB_ENABLED = savedWeightLab;
-  });
+  afterEach(() => { process.env = { ...saved }; });
 
-  it("fails closed while the profile feature gate is off", async () => {
+  it("fails closed while the feature is off, for the command and its controls", async () => {
     delete process.env.DUSK_ACCOUNT_PROFILE_ENABLED;
-    const target = interaction("#PYLQ0289");
-    await Account.run({} as never, target as never, {} as never);
-    expect(target.reply).toHaveBeenCalledWith({ content: "Player profiles are not enabled yet.", flags: MessageFlags.Ephemeral });
+    const target = command();
+    await Account.run(client, target as never, coc);
+    const press = control(buildProfileCustomId("page", context), ["stats"]);
+    await handleAccountProfileInteraction(client, press as never, coc);
+    for (const interaction of [target, press]) {
+      expect(interaction.reply).toHaveBeenCalledWith({ content: "Player profiles are not enabled yet.", flags: MessageFlags.Ephemeral });
+    }
+    expect(state.links).not.toHaveBeenCalled();
     expect(state.current).not.toHaveBeenCalled();
   });
 
-  it("does not inspect target links or read private weight for public visibility", async () => {
-    const target = interaction("#PYLQ0289", "public");
-    await Account.run({} as never, target as never, {} as never);
-    expect(target.deferReply).toHaveBeenCalledWith({ flags: undefined });
-    expect(state.links).not.toHaveBeenCalled();
-    expect(state.weights).not.toHaveBeenCalled();
-    const payload = target.editReply.mock.calls[0][0] as { flags: number; components: Array<{ toJSON: () => unknown }> };
-    expect(payload.flags).toBe(MessageFlags.IsComponentsV2);
-    expect(JSON.stringify(payload.components[0].toJSON())).toContain("War weight: Private");
-    expect(JSON.stringify(payload.components[0].toJSON())).not.toContain("187,200");
+  it("opens the first linked account privately from a DM, with an account list and no game call", async () => {
+    const target = command();
+    await Account.run(client, target as never, coc);
+    expect(target.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(target.editReply).toHaveBeenCalledTimes(1);
+    expect(shown(target)).toContain(OWN);
+    expect(shown(target)).toContain("Switch account");
+    expect(shown(target)).not.toContain("Back to Accounts");
+    expect(state.live).not.toHaveBeenCalled();
+    // A home-server member keeps the home server's records in a DM.
+    expect(state.todo).toHaveBeenCalledWith(expect.objectContaining({ recordGuildIds: [HOME], todoGuildId: HOME }));
   });
 
-  it("reads private Weight Lab evidence only when the requested tag is the viewer's own link", async () => {
-    const target = interaction("#PYLQ0289");
-    await Account.run({} as never, target as never, {} as never);
-    expect(state.links).toHaveBeenCalledWith({ discordUserId: "viewer-1" });
-    expect(state.weights).toHaveBeenCalledWith("viewer-1", ["#PYLQ0289"]);
-    expect(JSON.stringify(target.editReply.mock.calls[0][0])).toContain("187,200");
+  it("hides server records from a viewer who is not in the Dusk server", async () => {
+    homeMember.mockRejectedValue(new Error("Unknown Member"));
+    await handleAccountProfileInteraction(client, control(buildProfileCustomId("page", context), ["history"]) as never, coc);
+    expect(state.history).toHaveBeenCalledWith({ tag: OWN, recordGuildIds: [] });
+  });
 
+  it("shows stored data first and then refreshes it in the same message when old", async () => {
+    state.current.mockResolvedValue(new Map([[OWN, currentRow({ lastFetchedAt: new Date("2026-01-01T00:00:00Z") })]]));
+    state.live.mockResolvedValue({ trophies: 6001, townHallLevel: 19 });
+    const target = command({ tag: OWN });
+    await Account.run(client, target as never, coc);
+    expect(target.editReply).toHaveBeenCalledTimes(2);
+    expect(shown(target, 0)).toContain("5,800");
+    expect(shown(target, 1)).toContain("6,001");
+  });
+
+  it("reads nothing private for someone else's tag, whatever page is asked for", async () => {
+    const target = command({ tag: OTHER });
+    await Account.run(client, target as never, coc);
+    expect(shown(target)).toContain("only show to the account's owner");
+    for (const page of ["todo", "history", "stats", "progression"]) {
+      await handleAccountProfileInteraction(client, control(buildProfileCustomId("page", { ...context, tag: OTHER, mode: "x" }), [page]) as never, coc);
+    }
+    await handleAccountProfileInteraction(client, control(buildProfileCustomId("tab", { ...context, tag: OTHER, mode: "x" }, "buildings")) as never, coc);
+    for (const loader of [state.todo, state.history, state.stats, state.weight]) expect(loader).not.toHaveBeenCalled();
+  });
+
+  it("posts publicly only for a given tag and reads no links", async () => {
+    const without = command({ visibility: "public" });
+    await Account.run(client, without as never, coc);
+    expect(without.reply).toHaveBeenCalledWith(expect.objectContaining({ flags: MessageFlags.Ephemeral }));
+    const target = command({ tag: OWN, visibility: "public" });
+    await Account.run(client, target as never, coc);
+    expect(target.deferReply).toHaveBeenCalledWith({ flags: undefined });
+    expect(state.links).not.toHaveBeenCalled();
+    expect(state.todo).not.toHaveBeenCalled();
+    expect(shown(target)).not.toContain("Left to do");
+  });
+
+  it("refuses another user's press and a malformed control", async () => {
+    const stranger = control(buildProfileCustomId("page", context), ["stats"], "999999999999999999");
+    const broken = control("acct:page:nonsense");
+    await handleAccountProfileInteraction(client, stranger as never, coc);
+    await handleAccountProfileInteraction(client, broken as never, coc);
+    for (const press of [stranger, broken]) {
+      expect(press.reply).toHaveBeenCalledWith(expect.objectContaining({ flags: MessageFlags.Ephemeral }));
+      expect(press.deferUpdate).not.toHaveBeenCalled();
+    }
+    expect(state.links).not.toHaveBeenCalled();
+    expect(state.stats).not.toHaveBeenCalled();
+  });
+
+  it("closes the profile once the account is unlinked, including when switched to a tag not held", async () => {
     state.links.mockResolvedValue([]);
-    const otherTag = interaction("#PYLQ0290");
-    await Account.run({} as never, otherTag as never, {} as never);
-    expect(state.weights).toHaveBeenCalledTimes(1);
-    expect(JSON.stringify(otherTag.editReply.mock.calls[0][0])).toContain("War weight: Private");
+    const press = control(buildProfileCustomId("page", { ...context, origin: "222" }), ["todo"]);
+    await handleAccountProfileInteraction(client, press as never, coc);
+    expect(shown(press)).toContain("no longer linked to you");
+    expect(shown(press)).toContain("Back to Accounts");
+    state.links.mockResolvedValue([{ tag: OWN, name: "Mira" }]);
+    const forged = control(buildProfileCustomId("switch", context), [OTHER]);
+    await handleAccountProfileInteraction(client, forged as never, coc);
+    expect(shown(forged)).toContain("no longer linked to you");
+    expect(state.todo).not.toHaveBeenCalled();
+  });
+
+  it("goes Back by closing the panel over the untouched list and keeping the list alive", async () => {
+    const keepAlive = vi.fn();
+    accountsListKeepAlive.set("222", keepAlive);
+    const press = control(buildProfileCustomId("back", { ...context, origin: "222" }));
+    await handleAccountProfileInteraction(client, press as never, coc);
+    expect(press.deferUpdate).toHaveBeenCalled();
+    expect(press.deleteReply).toHaveBeenCalled();
+    expect(press.editReply).not.toHaveBeenCalled();
+    expect(keepAlive).toHaveBeenCalled();
+    expect(state.current).not.toHaveBeenCalled();
+  });
+
+  it("loads only the opened page", async () => {
+    await handleAccountProfileInteraction(client, control(buildProfileCustomId("page", context), ["progression"]) as never, coc);
+    expect(state.weight).toHaveBeenCalledTimes(1);
+    for (const loader of [state.todo, state.history, state.stats, state.live]) expect(loader).not.toHaveBeenCalled();
+    await handleAccountProfileInteraction(client, control(buildProfileCustomId("tab", context, "troops")) as never, coc);
+    expect(state.live).toHaveBeenCalledTimes(1);
+    expect(state.weight).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the navigation when a page fails to load", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    state.history.mockRejectedValue(new Error("database down"));
+    const press = control(buildProfileCustomId("page", context), ["history"]);
+    await handleAccountProfileInteraction(client, press as never, coc);
+    expect(shown(press)).toContain("This page did not load");
+    expect(shown(press)).toContain(buildProfileCustomId("page", context));
+  });
+
+  it("opens from /accounts as a separate private panel, only for a held tag", async () => {
+    const select = control("accounts:222:profile", [OWN]);
+    await openAccountProfileFromAccounts({ client, interaction: select as never, cocService: coc, origin: "222" });
+    expect(select.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+    expect(shown(select)).toContain("Back to Accounts");
+    const foreign = control("accounts:222:profile", [OTHER]);
+    await openAccountProfileFromAccounts({ client, interaction: foreign as never, cocService: coc, origin: "222" });
+    expect(foreign.editReply).toHaveBeenCalledWith("That linked account is no longer available to you.");
   });
 });

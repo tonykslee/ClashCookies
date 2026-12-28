@@ -50,6 +50,7 @@ export type TodoTrackedWarAttackRow = {
   attackNumber: number;
   defenderPosition: number | null;
   stars: number;
+  destruction?: number | null;
   attackSeenAt: Date;
 };
 
@@ -61,6 +62,7 @@ export type TodoTrackedWarRosterRow = Pick<
 export type TodoTrackedWarAttackDetail = {
   defenderPosition: number | null;
   stars: number | null;
+  destruction?: number | null;
   seenAtMs: number;
 };
 
@@ -89,6 +91,7 @@ type MutableTrackedWarMemberState = {
     seenAtMs: number;
     defenderPosition: number | null;
     stars: number | null;
+    destruction?: number | null;
   }>;
 };
 
@@ -276,6 +279,7 @@ export function buildTrackedWarMemberStateByClanAndPlayer(input: {
       seenAtMs: row.attackSeenAt.getTime(),
       defenderPosition: toFiniteIntOrNull(row.defenderPosition),
       stars: toFiniteIntOrNull(row.stars),
+      destruction: row.destruction ?? undefined,
     });
   }
 
@@ -291,6 +295,7 @@ export function buildTrackedWarMemberStateByClanAndPlayer(input: {
         .map((detail) => ({
           defenderPosition: detail.defenderPosition,
           stars: detail.stars,
+          destruction: detail.destruction,
           seenAtMs: detail.seenAtMs,
         }));
     const attacksUsed = Math.max(

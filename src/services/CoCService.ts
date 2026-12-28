@@ -587,6 +587,8 @@ export class CoCService {
       },
       trophies: player.trophies ?? 0,
       donations: player.donations ?? 0,
+      /** The unfilled value, so readers can tell a missing count from zero. */
+      reportedDonations: player.donations ?? null,
       warStars: player.warStars ?? 0,
       builderBaseTrophies:
         runtimePlayer.builderBaseTrophies ?? player.versusTrophies ?? 0,
