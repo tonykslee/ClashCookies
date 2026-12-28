@@ -95,6 +95,57 @@ describe.skipIf(!databaseUrl)("/layout-admin writes on PostgreSQL", () => {
     expect(await database.layoutImage.count()).toBe(1);
   });
 
+  it("offers only owned layouts to a collection and labels collection and shared FWA membership", async () => {
+    const destination = await service().createCollection(admin(OTHER), fields("destination"));
+    const otherCollection = await service().createCollection(admin(OTHER), fields("already filed"));
+    const uncollected = await database.layoutRecord.create({
+      data: { layoutLink: link(18, "uncollected"), ownerGuildId: OTHER },
+    });
+    const filed = await database.layoutRecord.create({
+      data: { layoutLink: link(17, "filed"), ownerGuildId: OTHER },
+    });
+    const fwa = await database.layoutRecord.create({
+      data: { layoutLink: link(16, "fwa"), ownerGuildId: OTHER },
+    });
+    await database.layoutCollectionEntry.create({ data: { collectionId: otherCollection, layoutId: filed.id } });
+    await database.fwaLayouts.create({
+      data: { Townhall: 16, Type: "ICE", LayoutLink: fwa.layoutLink, layoutId: fwa.id },
+    });
+
+    const choices = await service().listChoices(admin(OTHER), destination);
+    expect(choices.find((choice) => choice.layoutId === uncollected.id)).toMatchObject({ from: null, member: false });
+    expect(choices.find((choice) => choice.layoutId === filed.id)).toMatchObject({ from: "already filed", member: false });
+    expect(choices.find((choice) => choice.layoutId === fwa.id)).toMatchObject({ from: "FWA-ICE", member: false });
+    await expect(service().listChoices(admin(HOME), destination)).rejects.toThrow("no longer there");
+  });
+
+  it("revalidates stale choices and preserves intentional membership in several collections", async () => {
+    const destination = await service().createCollection(admin(HOME), fields("destination"));
+    const other = await service().createCollection(admin(HOME), fields("other"));
+    const shared = await database.layoutRecord.create({
+      data: { layoutLink: link(18, "shared"), ownerGuildId: HOME },
+    });
+    const stale = await database.layoutRecord.create({
+      data: { layoutLink: link(17, "stale"), ownerGuildId: HOME },
+    });
+    const initial = await service().listChoices(admin(HOME), destination);
+    expect(initial.find((choice) => choice.layoutId === shared.id)).toMatchObject({ from: null, member: false });
+
+    // Another administrator files the same link after this panel loaded. Multi-collection membership remains valid.
+    await database.layoutCollectionEntry.create({ data: { collectionId: other, layoutId: shared.id } });
+    expect(await service().applyChoices(admin(HOME), destination, { add: [shared.id], remove: [] })).toEqual({
+      added: 1,
+      removed: 0,
+    });
+    expect(await database.layoutCollectionEntry.count({ where: { layoutId: shared.id } })).toBe(2);
+
+    expect(initial.some((choice) => choice.layoutId === stale.id)).toBe(true);
+    await database.layoutRecord.delete({ where: { id: stale.id } });
+    await expect(service().applyChoices(admin(HOME), destination, { add: [stale.id], remove: [] })).rejects.toThrow(
+      "no longer there",
+    );
+  });
+
   it("rejects a bad link or picture without writing anything", async () => {
     const id = await service().createCollection(admin(HOME), fields("war"));
     await expect(service().addLayout(admin(HOME), id, { ...layout(18, "x"), link: "https://example.test" })).rejects.toThrow(
@@ -132,6 +183,65 @@ describe.skipIf(!databaseUrl)("/layout-admin writes on PostgreSQL", () => {
       lastConfirmedAt: null,
       brokenAt: null,
     });
+  });
+
+  it("marks an explicitly selected reviewed set atomically and rejects stale or unauthorized reviews", async () => {
+    const id = await service().createCollection(admin(HOME), fields("batch refresh"));
+    const first = await database.layoutRecord.create({
+      data: { layoutLink: link(18, "batch-first"), ownerGuildId: HOME, brokenAt: new Date("2026-12-01Z"), brokenByDiscordUserId: "old" },
+    });
+    const second = await database.layoutRecord.create({
+      data: { layoutLink: link(17, "batch-second"), ownerGuildId: HOME },
+    });
+    await database.layoutCollectionEntry.createMany({ data: [
+      { collectionId: id, layoutId: first.id },
+      { collectionId: id, layoutId: second.id },
+    ] });
+    const reviewed = await service().listCollectionRefreshCandidates(admin(HOME), id);
+    expect(reviewed).toHaveLength(2);
+    expect(await service().markCollectionRefreshed(admin(HOME), id, reviewed, [first.id])).toBe(1);
+    expect(await database.layoutRecord.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({
+      lastConfirmedAt: NOW, lastConfirmedByDiscordUserId: admin(HOME).userId, brokenAt: null, brokenByDiscordUserId: null,
+    });
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: second.id } })).lastConfirmedAt).toBeNull();
+
+    const stale = await service().listCollectionRefreshCandidates(admin(HOME), id);
+    await database.layoutRecord.update({ where: { id: second.id }, data: { layoutLink: link(17, "replacement") } });
+    await expect(service().markCollectionRefreshed(admin(HOME), id, stale, [second.id])).rejects.toThrow("collection changed");
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: second.id } })).lastConfirmedAt).toBeNull();
+
+    const third = await database.layoutRecord.create({ data: { layoutLink: link(16, "membership-third"), ownerGuildId: HOME } });
+    const fourth = await database.layoutRecord.create({ data: { layoutLink: link(15, "membership-fourth"), ownerGuildId: HOME } });
+    await database.layoutCollectionEntry.createMany({ data: [
+      { collectionId: id, layoutId: third.id },
+      { collectionId: id, layoutId: fourth.id },
+    ] });
+    const membershipReview = await service().listCollectionRefreshCandidates(admin(HOME), id);
+    await database.layoutCollectionEntry.delete({ where: { collectionId_layoutId: { collectionId: id, layoutId: fourth.id } } });
+    await expect(service().markCollectionRefreshed(admin(HOME), id, membershipReview, [third.id, fourth.id])).rejects.toThrow("collection changed");
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: third.id } })).lastConfirmedAt).toBeNull();
+
+    const otherOwned = await database.layoutRecord.create({ data: { layoutLink: link(16, "other-owned"), ownerGuildId: OTHER } });
+    const otherCollection = await service().createCollection(admin(OTHER), fields("other refresh"));
+    await database.layoutCollectionEntry.create({ data: { collectionId: otherCollection, layoutId: otherOwned.id } });
+    const otherReview = await service().listCollectionRefreshCandidates(admin(OTHER), otherCollection);
+    await expect(service().markCollectionRefreshed(admin(HOME), otherCollection, otherReview, [otherOwned.id])).rejects.toThrow();
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: otherOwned.id } })).lastConfirmedAt).toBeNull();
+  });
+
+  it("applies shared FWA batch refresh only for the home administrator and associates legacy rows without submission freshness", async () => {
+    const shared = await database.layoutRecord.create({ data: { layoutLink: link(18, "fwa-batch"), ownerGuildId: HOME } });
+    await database.fwaLayouts.create({ data: { Townhall: 18, Type: "ICE", LayoutLink: shared.layoutLink, layoutId: shared.id } });
+    await database.fwaLayouts.create({ data: { Townhall: 17, Type: "ICE", LayoutLink: link(17, "legacy-fwa") } });
+    const candidates = await service().listCollectionRefreshCandidates(admin(HOME), "fwa-ice");
+    expect(candidates).toHaveLength(2);
+    await expect(service().markCollectionRefreshed(admin(OTHER), "fwa-ice", candidates, candidates.map((item) => item.key))).rejects.toThrow();
+    await expect(service().markCollectionRefreshed(admin(HOME, false), "fwa-ice", candidates, candidates.map((item) => item.key))).rejects.toThrow();
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: shared.id } })).lastConfirmedAt).toBeNull();
+    expect(await service().markCollectionRefreshed(admin(HOME), "fwa-ice", candidates, candidates.map((item) => item.key))).toBe(2);
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: shared.id } })).lastConfirmedAt).toEqual(NOW);
+    const designation = await database.fwaLayouts.findFirstOrThrow({ where: { Type: "ICE", Townhall: 17 }, include: { layoutRecord: true } });
+    expect(designation.layoutRecord).toMatchObject({ submittedAt: null, lastConfirmedAt: NOW });
   });
 
   it("lets only a home-server Discord administrator change the shared FWA collections", async () => {
@@ -198,7 +308,13 @@ const fakeGuild = (guildId: string) => ({
 });
 
 /** A minimal Discord stand-in: it records each panel and replays presses on its controls. */
-async function openPanel(options: { guildId?: string; allowed?: boolean; collection?: string; th?: number } = {}) {
+async function openPanel(options: {
+  guildId?: string;
+  allowed?: boolean;
+  collection?: string;
+  th?: number;
+  service?: LayoutAdminService;
+} = {}) {
   const guildId = options.guildId ?? HOME;
   const user = { id: "900000000000000099" };
   const memberPermissions = { has: () => true };
@@ -216,7 +332,7 @@ async function openPanel(options: { guildId?: string; allowed?: boolean; collect
   };
   const publication = { publish: vi.fn(), prepareAttachment: vi.fn(async () => ({ data: PNG, filename: "shot.png" })) };
   await runLayoutAdmin({} as any, interaction as any, {
-    service: service(),
+    service: options.service ?? service(),
     publication: publication as any,
     permissions: { canUseAnyTarget: async () => options.allowed ?? true },
     botLogChannels: { getChannelIdForType: async () => null },
@@ -283,6 +399,81 @@ async function openPanel(options: { guildId?: string; allowed?: boolean; collect
 }
 let panels = 0;
 
+describe("/layout-admin entrypoint", () => {
+  it("opens Add another from layout details and returns to that collection after saving", async () => {
+    const collectionId = "collection-1";
+    let layouts = [
+      {
+        key: "layout-1",
+        townHall: 18,
+        variant: "Island",
+        layoutLink: link(18, "first"),
+        imageUrl: null,
+        title: null,
+        submittedAt: NOW,
+        lastConfirmedAt: null,
+        freshness: { state: "fresh", expiringSoon: false, estimatedExpiresAt: new Date("2027-01-25T00:00:00Z") },
+      },
+    ];
+    const getCollection = async () => ({
+      id: collectionId,
+      name: "war",
+      category: "WAR",
+      fwaType: null,
+      shared: false,
+      visibleRoleIds: [],
+      canEdit: true,
+      layoutCount: layouts.length,
+      townHalls: [...new Set(layouts.map((entry) => entry.townHall))],
+      layouts,
+    });
+    const fakeService = {
+      listCollections: async () => [{
+        id: collectionId,
+        name: "war",
+        category: "WAR",
+        fwaType: null,
+        shared: false,
+        visibleRoleIds: [],
+        canEdit: true,
+        layoutCount: layouts.length,
+        townHalls: [...new Set(layouts.map((entry) => entry.townHall))],
+      }],
+      getCollection,
+      getLayout: async (_actor: unknown, _id: string, key: string) => {
+        const collection = await getCollection();
+        const entry = layouts.find((item) => item.key === key);
+        return entry
+          ? { collection, entry, record: null, hasStoredImage: false, alert: { source: "none" }, canEdit: true }
+          : null;
+      },
+      addLayout: async (_actor: unknown, _id: string, input: { link: string; variant: string }) => {
+        const layoutId = `layout-${layouts.length + 1}`;
+        const parsed = input.link.match(/TH(\d+)/);
+        layouts = [...layouts, {
+          key: layoutId,
+          townHall: Number(parsed?.[1] ?? 18),
+          variant: input.variant,
+          layoutLink: input.link,
+          imageUrl: null,
+          title: null,
+          submittedAt: NOW,
+          lastConfirmedAt: null,
+          freshness: { state: "fresh", expiringSoon: false, estimatedExpiresAt: new Date("2027-01-25T00:00:00Z") },
+        }];
+        return { layoutId };
+      },
+    } as unknown as LayoutAdminService;
+
+    const panel = await openPanel({ collection: collectionId, th: 18, service: fakeService });
+    expect(panel.rendered()).toContain('"label":"Add another"');
+    const modal = await panel.submit("add", { link: link(17, "second"), variant: "Ring", notes: "" });
+    expect(modal.title).toContain("Add layout to war");
+    expect(panel.rendered()).toContain("war, TH17");
+    expect(panel.rendered()).toContain('"label":"Add another"');
+  });
+});
+
 describe.skipIf(!databaseUrl)("/layout-admin panel on PostgreSQL", () => {
   beforeEach(async () => {
     await resetDisposableDatabase(
@@ -347,12 +538,157 @@ describe.skipIf(!databaseUrl)("/layout-admin panel on PostgreSQL", () => {
     expect(await database.layoutRecord.count()).toBe(1);
   });
 
+  it("adds another layout from a layout page using the same collection modal context", async () => {
+    const collectionId = await service().createCollection(admin(HOME), fields("war"));
+    const first = await service().addLayout(admin(HOME), collectionId, layout(18, "first"));
+    const panel = await openPanel({ collection: collectionId, th: 18 });
+    expect(panel.rendered()).toContain('"label":"Add another"');
+
+    const modal = await panel.submit("add", { link: link(17, "second"), variant: "Ring", notes: "" });
+    expect(modal.title).toContain("Add layout to war");
+    expect(panel.rendered()).toContain("Add another");
+    expect(panel.rendered()).toContain("TH17");
+    expect(panel.rendered()).toContain("war, TH17");
+    expect(await database.layoutCollectionEntry.count({ where: { collectionId } })).toBe(2);
+    expect(await database.layoutRecord.findUnique({ where: { id: first.layoutId } })).not.toBeNull();
+  });
+
+  it("reviews a collection refresh across menu pages and Town Halls, preserves exclusions, and confirms the exact set", async () => {
+    const collectionId = await service().createCollection(admin(HOME), fields("ICE experiments"));
+    const records = await Promise.all(Array.from({ length: 27 }, async (_, index) => {
+      const record = await database.layoutRecord.create({
+        data: {
+          layoutLink: link(18, `ice-${String(index).padStart(2, "0")}`),
+          ownerGuildId: HOME,
+          ...(index < 4 ? { brokenAt: new Date("2026-12-01Z"), brokenByDiscordUserId: "broken-user" } : {}),
+        },
+      });
+      await database.layoutCollectionEntry.create({ data: { collectionId, layoutId: record.id, variant: `ICE experiment ${String(index).padStart(2, "0")}` } });
+      return record;
+    }));
+    const secondTownHall = await service().addLayout(admin(HOME), collectionId, layout(17, "ice-other-th"));
+    const panel = await openPanel({ collection: collectionId });
+    await panel.press("refresh-start");
+    expect(panel.rendered()).toContain("All eligible layouts start selected");
+    expect(panel.rendered()).toContain("28 of 28 selected");
+
+    const candidates = await service().listCollectionRefreshCandidates(admin(HOME), collectionId);
+    const firstPage = candidates.filter((candidate) => candidate.townHall === 18).slice(0, 25);
+    await panel.press("refresh-pick", ...firstPage.slice(2).map((candidate) => candidate.key));
+    expect(panel.rendered()).toContain("26 of 28 selected");
+    await panel.press("refresh-more");
+    expect(panel.rendered()).toContain("More layouts (2/2)");
+    const secondPage = candidates.filter((candidate) => candidate.townHall === 18).slice(25);
+    await panel.press("refresh-pick", secondPage[0].key);
+    expect(panel.rendered()).toContain("25 of 28 selected");
+    await panel.press("refresh-th", "17");
+    expect(panel.rendered()).toContain("25 of 28 selected");
+    await panel.press("refresh-review");
+    expect(panel.rendered()).toContain("Confirm refresh: ICE experiments");
+    expect(panel.rendered()).toContain("Confirm 25 refreshed");
+    await panel.press("refresh-confirm");
+    expect(panel.rendered()).toContain("Marked refreshed for 25 layouts in ICE experiments.");
+    const confirmed = await database.layoutRecord.findMany({ where: { id: { in: [...records.map((record) => record.id), secondTownHall.layoutId] } } });
+    expect(confirmed.filter((record) => record.lastConfirmedAt?.getTime() === NOW.getTime())).toHaveLength(25);
+    expect(confirmed.filter((record) => record.lastConfirmedAt === null)).toHaveLength(3);
+    expect(confirmed.find((record) => record.id === records[0].id)?.brokenAt).not.toBeNull();
+    expect(confirmed.find((record) => record.id === records[1].id)?.brokenAt).not.toBeNull();
+    expect(confirmed.find((record) => record.id === records[2].id)?.brokenAt).toBeNull();
+    expect(confirmed.find((record) => record.id === records[3].id)?.brokenAt).toBeNull();
+    expect(confirmed.every((record) => record.lastConfirmedByDiscordUserId === admin(HOME).userId || record.lastConfirmedAt === null)).toBe(true);
+  });
+
+  it("cancels collection refresh without changing any layout", async () => {
+    const collectionId = await service().createCollection(admin(HOME), fields("cancel refresh"));
+    const added = await service().addLayout(admin(HOME), collectionId, layout(18, "cancel"));
+    const panel = await openPanel({ collection: collectionId });
+    await panel.press("refresh-start");
+    await panel.press("refresh-cancel");
+    expect(panel.rendered()).toContain("Refresh cancelled. Nothing was marked refreshed.");
+    expect((await database.layoutRecord.findUniqueOrThrow({ where: { id: added.layoutId } })).lastConfirmedAt).toBeNull();
+  });
+
+  it("shows a clear no-eligible state for an empty collection refresh", async () => {
+    const collectionId = await service().createCollection(admin(HOME), fields("empty refresh"));
+    const panel = await openPanel({ collection: collectionId });
+    expect(panel.rendered()).toContain('"label":"Mark refreshed"');
+    await panel.press("refresh-start");
+    expect(panel.rendered()).toContain("No eligible layouts are in this collection.");
+    expect(panel.rendered()).toContain("0 of 0 selected");
+    await panel.press("refresh-cancel");
+  });
+
+  it("keeps pending choices while switching between all and uncollected filters", async () => {
+    const collectionId = await service().createCollection(admin(HOME), fields("war"));
+    const candidate = await database.layoutRecord.create({ data: { layoutLink: link(18, "candidate"), ownerGuildId: HOME } });
+    const filed = await database.layoutRecord.create({ data: { layoutLink: link(18, "filed"), ownerGuildId: HOME } });
+    const fwa = await database.layoutRecord.create({ data: { layoutLink: link(18, "fwa"), ownerGuildId: HOME } });
+    const other = await service().createCollection(admin(HOME), fields("other"));
+    await database.layoutRecord.createMany({
+      data: Array.from({ length: 27 }, (_, index) => ({
+        layoutLink: link(17, `pagination-${String(index).padStart(2, "0")}`),
+        ownerGuildId: HOME,
+      })),
+    });
+    await database.layoutCollectionEntry.create({ data: { collectionId: other, layoutId: filed.id } });
+    await database.fwaLayouts.create({ data: { Townhall: 18, Type: "BASIC", LayoutLink: fwa.layoutLink, layoutId: fwa.id } });
+
+    const panel = await openPanel({ collection: collectionId });
+    await panel.press("choose");
+    expect(panel.rendered()).toContain("All layouts");
+    expect(panel.rendered()).toContain("FWA-Basic");
+    expect(panel.rendered()).toContain("other");
+    await panel.press("tick", candidate.id);
+    expect(panel.rendered()).toContain(`Add TH18 link ending ${candidate.layoutLink.slice(-6)}`);
+
+    await panel.press("tick-th", "17");
+    expect(panel.rendered()).toContain("More (page 1 of 2)");
+    expect(panel.rendered()).toContain(`Add TH18 link ending ${candidate.layoutLink.slice(-6)}`);
+    await panel.press("tick-more");
+    expect(panel.rendered()).toContain("More (page 2 of 2)");
+    expect(panel.rendered()).toContain(`link ending ${link(17, "pagination-26").slice(-6)}`);
+
+    await panel.press("tick-filter", "uncollected");
+    expect(panel.rendered()).toContain('"label":"Uncollected only"');
+    expect(panel.rendered()).toContain("More (page 1 of 2)");
+    expect(panel.rendered()).not.toContain("FWA-Basic");
+    expect(panel.rendered()).not.toContain("(other)");
+    expect(panel.rendered()).toContain(`Add TH18 link ending ${candidate.layoutLink.slice(-6)}`);
+    await panel.press("tick-filter", "all");
+    expect(panel.rendered()).not.toContain("FWA-Basic");
+    expect(panel.rendered()).toContain(`Add TH18 link ending ${candidate.layoutLink.slice(-6)}`);
+    await panel.press("tick-th", "18");
+    expect(panel.rendered()).toContain("FWA-Basic");
+    expect(panel.rendered()).toContain(`Add TH18 link ending ${candidate.layoutLink.slice(-6)}`);
+
+    await panel.press("tick-save");
+    expect(await database.layoutCollectionEntry.findUnique({
+      where: { collectionId_layoutId: { collectionId, layoutId: candidate.id } },
+    })).not.toBeNull();
+    expect(await database.layoutCollectionEntry.findUnique({
+      where: { collectionId_layoutId: { collectionId, layoutId: filed.id } },
+    })).toBeNull();
+    expect(await database.layoutCollectionEntry.findUnique({
+      where: { collectionId_layoutId: { collectionId, layoutId: fwa.id } },
+    })).toBeNull();
+  });
+
   it("opens the asked Town Hall and offers no changes on a shared collection from another server", async () => {
     await database.fwaLayouts.create({ data: { Townhall: 18, Type: "RISINGDAWN", LayoutLink: link(18, "rd18") } });
     const panel = await openPanel({ guildId: OTHER, collection: "FWA-RisingDawn", th: 18 });
     expect(panel.rendered()).toContain("FWA-RisingDawn, TH18");
     expect(panel.rendered()).toContain("can only be changed from the home server");
     expect(panel.rendered()).not.toMatch(/:(fresh|edit|broken|remove)"/);
+  });
+
+  it("explains when a collection has no layouts matching the active filter", async () => {
+    const collection = await service().createCollection(admin(HOME), fields("empty"));
+    const panel = await openPanel({ collection });
+    await panel.press("choose");
+    expect(panel.rendered()).toContain("This server has no layouts yet");
+    await panel.press("tick-filter", "uncollected");
+    expect(panel.rendered()).toContain("No uncollected layouts");
+    expect(panel.rendered()).toContain("All layouts");
   });
 
   it("says when the asked collection or Town Hall is not there", async () => {
@@ -497,6 +833,21 @@ describe.skipIf(!databaseUrl)("/layout-admin alerts on PostgreSQL", () => {
     expect(await deliver(later(27))).toHaveLength(0);
     const sent = await deliver(later(28));
     expect(sent[0].allowedMentions).toEqual({ parse: [], users: ["900000000000000042"] });
+  });
+
+  it("starts the existing alert cooldown from a collection-level refresh confirmation", async () => {
+    process.env.POLLING_MODE = "active";
+    const collectionId = await service().createCollection(admin(HOME), fields("refreshed alert"));
+    const record = await database.layoutRecord.create({
+      data: { layoutLink: link(18, "refresh-cooldown"), submittedAt: new Date(NOW.getTime() - 60 * 24 * 60 * 60 * 1000), ownerGuildId: HOME },
+    });
+    await database.layoutCollectionEntry.create({ data: { collectionId, layoutId: record.id } });
+    await service().saveLayoutAlert(admin(HOME), collectionId, record.id, { kind: "own", alert: { ...draft, days: 28 } });
+    const reviewed = await service().listCollectionRefreshCandidates(admin(HOME), collectionId);
+    await service().markCollectionRefreshed(admin(HOME), collectionId, reviewed, [record.id]);
+
+    expect(await deliver(later(27))).toHaveLength(0);
+    expect(await deliver(later(28))).toHaveLength(1);
   });
 
   it("refuses bad days, @everyone, too many pings and another server's shared default", async () => {

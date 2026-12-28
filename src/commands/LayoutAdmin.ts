@@ -32,6 +32,7 @@ import {
   LayoutAdminCollection,
   LayoutAdminError,
   LayoutAdminLayout,
+  LayoutRefreshCandidate,
   LayoutAdminService,
   LayoutChoice,
   layoutAdminService,
@@ -102,7 +103,7 @@ export type LayoutAdminDeps = {
   botLogChannels?: Pick<BotLogChannelService, "getChannelIdForType">;
 };
 
-type Page = "home" | "collections" | "collection" | "layout" | "choose" | "confirm-remove" | "confirm-delete" | "alerts" | "alert-preview" | "export";
+type Page = "home" | "collections" | "collection" | "layout" | "choose" | "refresh-select" | "refresh-confirm" | "confirm-remove" | "confirm-delete" | "alerts" | "alert-preview" | "export";
 
 type State = {
   page: Page;
@@ -111,10 +112,14 @@ type State = {
   /** Where each "View" button on the home page leads. */
   targets: { collectionId: string; key: string }[];
   draft: { townHall: number | null; add: Set<string>; remove: Set<string> };
+  /** The choice filter changes the view only; pending additions and removals stay intact. */
+  choiceFilter: "all" | "uncollected";
   /** The collections ticked for export. */
   export: ExportState;
   /** An alert filled in and waiting on Save. */
   alertDraft: PendingAlert | null;
+  /** Reviewed collection refresh candidates and pending selected keys. */
+  refresh: { reviewed: LayoutRefreshCandidate[]; selected: Set<string>; townHall: number | null } | null;
   /** Which page each long menu is showing. */
   menuPages: Record<string, number>;
   notice: { tone: "ok" | "error"; text: string } | null;
@@ -318,7 +323,10 @@ async function buildPanel(context: BuildContext): Promise<View> {
       if (own) actions.push(button(id("choose"), "Choose layouts"));
     }
     if (own) actions.push(button(id("delete"), "Delete collection", ButtonStyle.Danger));
-    if (collection!.canEdit) container.addActionRowComponents(row(...actions));
+    if (collection!.canEdit) {
+      actions.push(button(id("refresh-start"), "Mark refreshed", ButtonStyle.Success));
+      container.addActionRowComponents(row(...actions));
+    }
     else say("-# View only. This collection is shared by every FWA server and managed from the home server.");
     container.addSeparatorComponents(new SeparatorBuilder());
     container.addActionRowComponents(collectionMenu("Open a collection", summaries));
@@ -343,6 +351,58 @@ async function buildPanel(context: BuildContext): Promise<View> {
     container.addActionRowComponents(
       row(button(id("remove-yes"), "Remove from collection", ButtonStyle.Danger), button(id("back"), "Keep it")),
     );
+  } else if (state.page === "refresh-select" || state.page === "refresh-confirm") {
+    const refresh = state.refresh;
+    if (!refresh || !collection!.canEdit) {
+      state.refresh = null;
+      state.page = "collection";
+    } else if (state.page === "refresh-select") {
+      const townHalls = [...new Set(refresh.reviewed.map((candidate) => candidate.townHall))].sort((a, b) => b - a);
+      if (!townHalls.includes(refresh.townHall ?? -1)) refresh.townHall = townHalls[0] ?? null;
+      say(`## Mark refreshed: ${clean(collection!.name)}\nAll eligible layouts start selected. Keep only layouts you manually refreshed in game; simply opening a link here does not count. Your choices stay selected while you change Town Hall or page.`);
+      if (!refresh.reviewed.length) {
+        say("No eligible layouts are in this collection.");
+      } else {
+        const inTownHall = refresh.reviewed.filter((candidate) => candidate.townHall === refresh.townHall);
+        const pages = Math.ceil(inTownHall.length / 25);
+        const page = (state.menuPages.refresh ?? 0) % pages;
+        const listed = inTownHall.slice(page * 25, (page + 1) * 25);
+        state.menuPages.refresh = page;
+        container.addActionRowComponents(row(
+          new StringSelectMenuBuilder()
+            .setCustomId(id("refresh-pick"))
+            .setPlaceholder(`Select refreshed TH${refresh.townHall} layouts`)
+            .setMinValues(0)
+            .setMaxValues(listed.length)
+            .addOptions(listed.map((candidate) => ({
+              label: `TH${candidate.townHall} ${candidate.name}`.slice(0, 100),
+              value: candidate.key,
+              default: refresh.selected.has(candidate.key),
+              description: candidate.layoutLink.slice(-90),
+            }))),
+        ));
+        container.addActionRowComponents(menu(state, "refresh-th", id("refresh-th"), "Town Hall", townHalls.map((townHall) => ({
+          label: `TH${townHall}`, value: String(townHall), default: townHall === refresh.townHall,
+        }))));
+        if (pages > 1) container.addActionRowComponents(row(button(id("refresh-more"), `More layouts (${page + 1}/${pages})`)));
+      }
+      say(`**${refresh.selected.size} of ${refresh.reviewed.length} selected**`);
+      container.addActionRowComponents(row(
+        button(id("refresh-all"), "Select all").setDisabled(!refresh.reviewed.length),
+        button(id("refresh-none"), "Clear selection").setDisabled(!refresh.reviewed.length),
+        button(id("refresh-review"), `Review ${refresh.selected.size} selected`, ButtonStyle.Primary).setDisabled(!refresh.selected.size),
+        button(id("refresh-cancel"), "Cancel"),
+      ));
+    } else {
+      const selected = refresh.reviewed.filter((candidate) => refresh.selected.has(candidate.key));
+      say(`## Confirm refresh: ${clean(collection!.name)}`);
+      say(`Mark **${selected.length}** selected layout${selected.length === 1 ? "" : "s"} refreshed in **${clean(collection!.name)}**? This records your manual in-game refresh, restarts their freshness countdowns and clears any broken status. Opening a link here does not count.`);
+      say(selected.slice(0, 12).map((candidate) => `• TH${candidate.townHall} ${clean(candidate.name)}`).join("\n") + (selected.length > 12 ? `\n…and ${selected.length - 12} more.` : ""));
+      container.addActionRowComponents(row(
+        button(id("refresh-confirm"), `Confirm ${selected.length} refreshed`, ButtonStyle.Success),
+        button(id("refresh-cancel"), "Cancel"),
+      ));
+    }
   } else if (state.page === "choose") {
     await buildChoose(context, container);
   } else {
@@ -381,7 +441,11 @@ async function buildChoose(context: BuildContext, container: ContainerBuilder): 
   const { service, actor, state, shown, id } = context;
   const collection = shown.collection!;
   const choices = await service.listChoices(actor, collection.id);
-  const townHalls = [...new Set(choices.map((choice) => choice.townHall))].sort((a, b) => b - a);
+  const visibleChoices =
+    state.choiceFilter === "uncollected"
+      ? choices.filter((choice) => !choice.member && !choice.from)
+      : choices;
+  const townHalls = [...new Set(visibleChoices.map((choice) => choice.townHall))].sort((a, b) => b - a);
   if (!townHalls.includes(state.draft.townHall ?? -1)) state.draft.townHall = townHalls[0] ?? null;
   const ticked = (choice: LayoutChoice) =>
     state.draft.add.has(choice.layoutId) || (choice.member && !state.draft.remove.has(choice.layoutId));
@@ -397,11 +461,29 @@ async function buildChoose(context: BuildContext, container: ContainerBuilder): 
     ...choices.filter((c) => state.draft.add.has(c.layoutId)).map((c) => `Add ${clean(full(c))}`),
     ...choices.filter((c) => state.draft.remove.has(c.layoutId)).map((c) => `Remove ${clean(full(c))}. It stays saved.`),
   ];
+  container.addActionRowComponents(
+    menu(
+      state,
+      "tick-filter",
+      id("tick-filter"),
+      "Layout filter",
+      [
+        { label: "All layouts", value: "all", description: "Layouts in this or other collections, and uncollected", default: state.choiceFilter === "all" },
+        { label: "Uncollected only", value: "uncollected", description: "No collection membership, including shared FWA layouts", default: state.choiceFilter === "uncollected" },
+      ],
+    ),
+  );
   if (!townHalls.length) {
-    container.addTextDisplayComponents(text("This server has no layouts yet. Go back and choose Add layout."));
+    container.addTextDisplayComponents(
+      text(
+        state.choiceFilter === "uncollected"
+          ? "No uncollected layouts. Switch to All layouts to review existing collection members."
+          : "This server has no layouts yet. Go back and choose Add layout.",
+      ),
+    );
   } else {
     const pageSize = 25;
-    const inTownHall = choices.filter((choice) => choice.townHall === state.draft.townHall);
+    const inTownHall = visibleChoices.filter((choice) => choice.townHall === state.draft.townHall);
     const pages = Math.ceil(inTownHall.length / pageSize);
     const page = (state.menuPages.tick ?? 0) % pages;
     const listed = inTownHall.slice(page * pageSize, (page + 1) * pageSize);
@@ -520,6 +602,7 @@ async function buildLayout(context: BuildContext, container: ContainerBuilder, f
     container.addTextDisplayComponents(text(alertBlock));
   }
   const actions = [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel("Open Layout").setURL(entry.layoutLink)];
+  if (collection.canEdit) actions.push(button(id("add"), "Add another", ButtonStyle.Primary));
   if (canEdit) {
     actions.push(button(id("broken"), "Mark not working"), button(id("remove"), "Remove", ButtonStyle.Danger));
   } else if (collection.canEdit) {
@@ -637,8 +720,10 @@ const newState = (): State => ({
   layoutKey: null,
   targets: [],
   draft: { townHall: null, add: new Set(), remove: new Set() },
+  choiceFilter: "all",
   menuPages: {},
   alertDraft: null,
+  refresh: null,
   export: newExportState(),
   notice: null,
 });
@@ -898,6 +983,7 @@ export async function runLayoutAdmin(
     };
     const clearDraft = () => {
       state.draft = { townHall: null, add: new Set(), remove: new Set() };
+      state.choiceFilter = "all";
     };
     if (value?.startsWith("__page:")) {
       state.menuPages[action] = Number(value.slice("__page:".length));
@@ -929,6 +1015,7 @@ export async function runLayoutAdmin(
       go("layout");
     } else if (action === "collection" && value) {
       state.collectionId = value;
+      state.refresh = null;
       if (state.page === "layout") {
         const next = await service.getCollection(actor, value);
         state.layoutKey = next?.layouts[0]?.key ?? null;
@@ -968,6 +1055,58 @@ export async function runLayoutAdmin(
         await service.markRefreshed(actor, collectionId, key);
         return "Marked refreshed. The countdown restarted.";
       });
+    } else if (action === "refresh-start") {
+      await apply(async () => {
+        const reviewed = await service.listCollectionRefreshCandidates(actor, collectionId);
+        state.refresh = {
+          reviewed,
+          selected: new Set(reviewed.map((candidate) => candidate.key)),
+          townHall: reviewed[0]?.townHall ?? null,
+        };
+        state.menuPages.refresh = 0;
+        go("refresh-select");
+        return null;
+      });
+    } else if (action === "refresh-pick") {
+      const refresh = state.refresh;
+      if (!refresh) return;
+      const inTownHall = refresh.reviewed.filter((candidate) => candidate.townHall === refresh.townHall);
+      const page = state.menuPages.refresh ?? 0;
+      const listed = inTownHall.slice(page * 25, (page + 1) * 25);
+      for (const candidate of listed) {
+        if (values.includes(candidate.key)) refresh.selected.add(candidate.key);
+        else refresh.selected.delete(candidate.key);
+      }
+    } else if (action === "refresh-th" && value) {
+      if (state.refresh) state.refresh.townHall = Number(value);
+      state.menuPages.refresh = 0;
+    } else if (action === "refresh-more") {
+      const refresh = state.refresh;
+      if (refresh) {
+        const count = refresh.reviewed.filter((candidate) => candidate.townHall === refresh.townHall).length;
+        const pages = Math.ceil(count / 25);
+        state.menuPages.refresh = pages ? ((state.menuPages.refresh ?? 0) + 1) % pages : 0;
+      }
+    } else if (action === "refresh-all") {
+      if (state.refresh) state.refresh.selected = new Set(state.refresh.reviewed.map((candidate) => candidate.key));
+    } else if (action === "refresh-none") {
+      if (state.refresh) state.refresh.selected.clear();
+    } else if (action === "refresh-review") {
+      if (state.refresh?.selected.size) go("refresh-confirm");
+    } else if (action === "refresh-cancel") {
+      state.refresh = null;
+      state.menuPages.refresh = 0;
+      go("collection");
+      state.notice = { tone: "ok", text: "Refresh cancelled. Nothing was marked refreshed." };
+    } else if (action === "refresh-confirm") {
+      const refresh = state.refresh;
+      if (!refresh) return;
+      await apply(async () => {
+        const count = await service.markCollectionRefreshed(actor, collectionId, refresh.reviewed, [...refresh.selected]);
+        state.refresh = null;
+        go("collection");
+        return `Marked refreshed for ${count} layout${count === 1 ? "" : "s"} in ${clean(shown.collection!.name)}.`;
+      });
     } else if (action === "broken") {
       await apply(async () => {
         await service.markNotWorking(actor, collectionId, key);
@@ -1003,9 +1142,16 @@ export async function runLayoutAdmin(
       state.menuPages.tick = 0;
     } else if (action === "tick-more") {
       state.menuPages.tick = (state.menuPages.tick ?? 0) + 1;
+    } else if (action === "tick-filter" && value) {
+      state.choiceFilter = value === "uncollected" ? "uncollected" : "all";
+      state.menuPages.tick = 0;
     } else if (action === "tick") {
       const choices = await service.listChoices(actor, collectionId);
-      const inTownHall = choices.filter((choice) => choice.townHall === state.draft.townHall);
+      const visibleChoices =
+        state.choiceFilter === "uncollected"
+          ? choices.filter((choice) => !choice.member && !choice.from)
+          : choices;
+      const inTownHall = visibleChoices.filter((choice) => choice.townHall === state.draft.townHall);
       const page = state.menuPages.tick ?? 0;
       for (const choice of inTownHall.slice(page * 25, (page + 1) * 25)) {
         state.draft.add.delete(choice.layoutId);
