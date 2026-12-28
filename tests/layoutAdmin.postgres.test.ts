@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { runLayoutAdmin } from "../src/commands/LayoutAdmin";
+import { LayoutAlertDeliveryService } from "../src/services/LayoutAlertDeliveryService";
 import { LayoutAdminError, LayoutAdminService } from "../src/services/LayoutAdminService";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
@@ -33,7 +34,7 @@ describe.skipIf(!databaseUrl)("/layout-admin writes on PostgreSQL", () => {
     await resetDisposableDatabase(
       database,
       databaseUrl!,
-      ["LayoutImage", "LayoutCollectionRole", "LayoutCollectionEntry", "LayoutCollection", "FwaLayouts", "LayoutRecord"],
+      ["LayoutAlertDelivery", "LayoutAlertConfig", "LayoutCollectionAlert", "LayoutImage", "LayoutCollectionRole", "LayoutCollectionEntry", "LayoutCollection", "FwaLayouts", "LayoutRecord"],
       "layout_admin_test",
     );
   });
@@ -181,6 +182,19 @@ describe.skipIf(!databaseUrl)("/layout-admin writes on PostgreSQL", () => {
   });
 });
 
+const CHANNEL = "900000000000000500";
+const ROLE = "900000000000000600";
+const LOCKED = "900000000000000601";
+
+const fakeGuild = (guildId: string) => ({
+  id: guildId,
+  members: { me: { id: "bot" }, fetch: async () => ({}) },
+  channels: {
+    fetch: async (id: string) => ({ id, guildId, type: 0, permissionsFor: () => ({ has: (flag: unknown) => Array.isArray(flag) }) }),
+  },
+  roles: { fetch: async (id: string) => ({ id, mentionable: id !== LOCKED }) },
+});
+
 /** A minimal Discord stand-in: it records each panel and replays presses on its controls. */
 async function openPanel(options: { guildId?: string; allowed?: boolean; collection?: string; th?: number } = {}) {
   const guildId = options.guildId ?? HOME;
@@ -217,6 +231,8 @@ async function openPanel(options: { guildId?: string; allowed?: boolean; collect
     customId: control(action),
     values,
     guildId,
+    guild: fakeGuild(guildId),
+    member: { id: user.id },
     user,
     memberPermissions,
     reply: vi.fn(),
@@ -226,8 +242,13 @@ async function openPanel(options: { guildId?: string; allowed?: boolean; collect
   const press = async (action: string, ...values: string[]) => {
     await collect()(component(action, values));
   };
-  const submit = async (action: string, fields: Record<string, string>, files: Record<string, unknown> = {}) => {
-    const button: any = component(action);
+  const submit = async (
+    action: string,
+    fields: Record<string, string>,
+    files: Record<string, unknown> = {},
+    picked?: string,
+  ) => {
+    const button: any = component(action, picked ? [picked] : []);
     let form: any;
     button.showModal = vi.fn(async (modal: any) => {
       form = modal.toJSON();
@@ -235,13 +256,20 @@ async function openPanel(options: { guildId?: string; allowed?: boolean; collect
     button.awaitModalSubmit = vi.fn(async () => ({
       customId: form.custom_id,
       guildId,
+      guild: fakeGuild(guildId),
+      member: { id: user.id },
       user,
       memberPermissions,
       deferUpdate: vi.fn(),
       followUp: vi.fn(),
       fields: {
         getTextInputValue: (name: string) => fields[name] ?? "",
-        getStringSelectValues: () => ["CWL"],
+        getStringSelectValues: (name: string) => [fields[name] ?? "CWL"],
+        getSelectedMentionables: () => ({
+          users: new Map(),
+          roles: new Map((fields.roles ? fields.roles.split(",") : []).map((id) => [id, {}])),
+        }),
+        getSelectedChannels: () => (fields.channel ? { first: () => ({ id: fields.channel }) } : null),
         getSelectedRoles: () => null,
         getUploadedFiles: () => (files.image ? { first: () => files.image } : null),
       },
@@ -258,7 +286,7 @@ describe.skipIf(!databaseUrl)("/layout-admin panel on PostgreSQL", () => {
     await resetDisposableDatabase(
       database,
       databaseUrl!,
-      ["LayoutImage", "LayoutCollectionRole", "LayoutCollectionEntry", "LayoutCollection", "FwaLayouts", "LayoutRecord"],
+      ["LayoutAlertDelivery", "LayoutAlertConfig", "LayoutCollectionAlert", "LayoutImage", "LayoutCollectionRole", "LayoutCollectionEntry", "LayoutCollection", "FwaLayouts", "LayoutRecord"],
       "layout_admin_test",
     );
   });
@@ -346,5 +374,137 @@ describe.skipIf(!databaseUrl)("/layout-admin panel on PostgreSQL", () => {
     expect(panel.rendered()).toContain("__page:1");
     await panel.press("collection", "__page:1");
     expect(panel.rendered()).toContain("__page:0");
+  });
+});
+
+describe.skipIf(!databaseUrl)("/layout-admin alerts on PostgreSQL", () => {
+  beforeEach(async () => {
+    await resetDisposableDatabase(
+      database,
+      databaseUrl!,
+      ["LayoutAlertDelivery", "LayoutAlertConfig", "LayoutCollectionAlert", "LayoutImage", "LayoutCollectionRole", "LayoutCollectionEntry", "LayoutCollection", "FwaLayouts", "LayoutRecord"],
+      "layout_admin_test",
+    );
+  });
+
+  const draft = { mode: "CUSTOM_CHANNEL" as const, customChannelId: CHANNEL, days: 14, userIds: [], roleIds: [ROLE] };
+  const deliver = async (now: Date) => {
+    const sent: any[] = [];
+    const client = {
+      users: { fetch: async () => null },
+      channels: {
+        fetch: async () => ({
+          guildId: HOME,
+          isTextBased: () => true,
+          send: async (payload: unknown) => {
+            sent.push(payload);
+            return { id: "900000000000000700" };
+          },
+        }),
+      },
+    };
+    await new LayoutAlertDeliveryService({
+      db: database as any,
+      homeGuildId: HOME,
+      botLogChannelService: { getChannelIdForType: async () => null },
+    }).evaluateAndDeliver({ client: client as any, now, pollingMode: "active", runtimeEnvironment: "prod" });
+    return sent;
+  };
+  const later = (days: number) => new Date(NOW.getTime() + days * 24 * 60 * 60 * 1000);
+
+  it("sends a saved collection default once, honours own and off, and drops the default with the collection", async () => {
+    process.env.POLLING_MODE = "active";
+    const id = await service().createCollection(admin(HOME), fields("war"));
+    const follows = await service().addLayout(admin(HOME), id, layout(18, "follows"));
+    const own = await service().addLayout(admin(HOME), id, layout(17, "own"));
+    const off = await service().addLayout(admin(HOME), id, layout(16, "off"));
+    await service().saveCollectionAlert(admin(HOME), id, draft);
+    await service().saveLayoutAlert(admin(HOME), id, own.layoutId, { kind: "own", alert: { ...draft, days: 40, roleIds: [] } });
+    await service().saveLayoutAlert(admin(HOME), id, off.layoutId, { kind: "off" });
+
+    expect(await service().previewCollectionAlert(admin(HOME), id, 14)).toEqual({ followers: 1, own: 2, dueNow: 0 });
+    const first = await deliver(later(14));
+    expect(first).toHaveLength(1);
+    expect(first[0].allowedMentions).toEqual({ parse: [], roles: [ROLE] });
+    expect(await deliver(later(15))).toHaveLength(0);
+    expect(await deliver(later(40))).toHaveLength(1);
+    expect((await database.layoutAlertDelivery.findMany()).map((row) => row.layoutId).sort()).toEqual(
+      [follows.layoutId, own.layoutId].sort(),
+    );
+
+    await service().saveLayoutAlert(admin(HOME), id, off.layoutId, { kind: "default" });
+    expect((await service().getLayout(admin(HOME), id, off.layoutId))?.alert.source).toBe("default");
+    await service().deleteCollection(admin(HOME), id);
+    expect(await database.layoutCollectionAlert.count()).toBe(0);
+  });
+
+  it("keeps an existing alert as its own setting at 28 days with the poster mention", async () => {
+    const record = await database.layoutRecord.create({
+      data: { layoutLink: link(18, "old"), submittedAt: NOW, postedByDiscordUserId: "900000000000000042", ownerGuildId: HOME },
+    });
+    await database.layoutAlertConfig.create({
+      data: { layoutId: record.id, mode: "CUSTOM_CHANNEL", customChannelId: CHANNEL },
+    });
+    expect(await deliver(later(27))).toHaveLength(0);
+    const sent = await deliver(later(28));
+    expect(sent[0].allowedMentions).toEqual({ parse: [], users: ["900000000000000042"] });
+  });
+
+  it("refuses bad days, @everyone, too many pings and another server's shared default", async () => {
+    const id = await service().createCollection(admin(HOME), fields("war"));
+    const save = (value: object) => service().saveCollectionAlert(admin(HOME), id, { ...draft, ...value });
+    await expect(save({ days: 61 })).rejects.toThrow("Days must be");
+    await expect(save({ days: Number.NaN })).rejects.toThrow("Days must be");
+    await expect(save({ roleIds: [HOME] })).rejects.toThrow("@everyone");
+    await expect(save({ userIds: ["1", "2", "3", "4", "5"] })).rejects.toThrow("at most 5");
+    await expect(service().saveCollectionAlert(admin(OTHER), id, draft)).rejects.toThrow("no longer there");
+    await expect(service().saveCollectionAlert(admin(OTHER), "fwa-ice", draft)).rejects.toThrow("home server");
+    expect(await database.layoutCollectionAlert.count()).toBe(0);
+  });
+
+  it("hides the home server's shared alert settings from another server", async () => {
+    await database.fwaLayouts.create({ data: { Townhall: 18, Type: "RISINGDAWN", LayoutLink: link(18, "rd18") } });
+    const added = await database.layoutRecord.create({ data: { layoutLink: link(18, "rd18"), submittedAt: NOW } });
+    await database.fwaLayouts.updateMany({ data: { layoutId: added.id } });
+    await service().saveCollectionAlert(admin(HOME), "fwa-risingdawn", draft);
+
+    const panel = await openPanel({ guildId: OTHER, collection: "FWA-RisingDawn", th: 18 });
+    expect(panel.rendered()).toContain("Set by another server.");
+    await panel.press("page", "alerts");
+    expect(panel.rendered()).toContain("set from the home server");
+    expect(panel.rendered()).not.toContain(CHANNEL);
+  });
+
+  it("previews before saving from the panel and saves only on Save", async () => {
+    const id = await service().createCollection(admin(HOME), fields("war"));
+    const added = await service().addLayout(admin(HOME), id, layout(18, "panel"));
+    const panel = await openPanel();
+    await panel.press("page", "alerts");
+    expect(panel.rendered()).toContain("Alerts for");
+    expect(panel.rendered()).toContain("Off.");
+    // Shared FWA collections sort first.
+    await panel.press("collection", id);
+
+    const values = { kind: "own", days: "21", send: "CUSTOM_CHANNEL", channel: CHANNEL, roles: LOCKED };
+    const form = await panel.submit("alert-default", values);
+    expect(form.components).toHaveLength(5);
+    expect(panel.rendered()).toContain("cannot be mentioned");
+
+    await panel.submit("alert-default", { ...values, roles: ROLE });
+    expect(panel.rendered()).toContain("Not saved yet");
+    expect(panel.rendered()).toContain("Applies to **1 layout**");
+    expect(panel.rendered()).toContain("What Dusk will post");
+    expect(await database.layoutCollectionAlert.count()).toBe(0);
+    await panel.press("alert-save");
+    expect(panel.rendered()).toContain("Default saved.");
+    expect(panel.rendered()).toContain("Follow the default (1)");
+
+    await panel.submit("alert-pick", { kind: "off" }, {}, added.layoutId);
+    expect(panel.rendered()).toContain("Turned off for this layout");
+    await panel.press("alert-discard");
+    expect(panel.rendered()).toContain("Alert: war default");
+    await panel.submit("alert", { kind: "off" });
+    await panel.press("alert-save");
+    expect(panel.rendered()).toContain("Alert: turned off here");
   });
 });

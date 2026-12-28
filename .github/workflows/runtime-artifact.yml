@@ -1077,6 +1077,7 @@ jobs:
               "20261228030000_release_note_verified_activation_intake",
               "20261228040000_add_layout_collections",
               "20261228050000_add_layout_admin",
+              "20261228070000_add_layout_alert_defaults",
           ]
           if new_migrations != expected_new_migrations:
               raise SystemExit(f"automatic migration rehearsal candidate delta is unexpected: {new_migrations}")
