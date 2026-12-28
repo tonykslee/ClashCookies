@@ -104,6 +104,7 @@ suites=(
   "tests/weightLabHistory.postgres.test.ts|WEIGHT_LAB_HISTORY_PG_TEST_URL|weight_lab_history_test"
   "tests/weightLabReward.postgres.test.ts|WEIGHT_LAB_REWARD_PG_TEST_URL|weight_lab_reward_test"
   "tests/developerApi.postgres.test.ts|DEVELOPER_API_PG_TEST_URL|developer_api_test"
+  "tests/layoutCollection.postgres.test.ts|LAYOUT_COLLECTION_PG_TEST_URL|layout_collection_test"
 )
 files=()
 opt_ins=()
