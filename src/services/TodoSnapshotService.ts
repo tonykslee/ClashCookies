@@ -6022,22 +6022,12 @@ function selectRelevantRaidSeason(input: {
       entry.startMs === input.raidWindow.startMs ||
       entry.endMs === input.raidWindow.endMs,
   );
-  if (exact) return exact.season;
-
-  const nearestByEnd = [...withTimes]
-    .filter((entry): entry is { season: ClanCapitalRaidSeason; startMs: number | null; endMs: number } => entry.endMs !== null)
-    .sort(
-      (a, b) =>
-        Math.abs(a.endMs - input.raidWindow.endMs) -
-        Math.abs(b.endMs - input.raidWindow.endMs),
-    )[0];
-  if (nearestByEnd) return nearestByEnd.season;
-
-  return input.seasons[0];
+  // Never the nearest other weekend: before a clan starts raiding, that is last week's attacks.
+  return exact?.season ?? null;
 }
 
 /** Purpose: compute the current or next raid-weekend window with UTC-safe boundaries. */
-function resolveRaidWeekendWindow(nowMs: number): TodoWindow {
+export function resolveRaidWeekendWindow(nowMs: number): TodoWindow {
   const dayMs = 24 * 60 * 60 * 1000;
   const hourMs = 60 * 60 * 1000;
   const now = new Date(nowMs);

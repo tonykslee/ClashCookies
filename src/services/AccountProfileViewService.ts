@@ -9,6 +9,7 @@ import {
   TextDisplayBuilder,
   ThumbnailBuilder,
 } from "discord.js";
+import { profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import type {
   LivePlayer,
@@ -175,6 +176,8 @@ export type OverviewModel = {
   /** Null when not shown to this viewer. */
   leftToDo: string | null;
   observedAt: Date | null;
+  /** Last player action Dusk observed; null when none, undefined when not shown to this viewer. */
+  lastSeenAt?: Date | null;
 };
 
 function emojiUrl(badge: string | null): string | null {
@@ -200,6 +203,11 @@ export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): Co
     text(`${icon}**Town Hall ${model.townHall ?? "not known"}**, XP level **${num(model.expLevel)}**\n🏆 **${num(model.trophies)}** trophies\n⭐ **${num(model.warStars)}** war stars`),
     text(`**Clan** ${clanText(model.clanName, model.clanTag)}`),
   );
+  if (model.lastSeenAt !== undefined) {
+    container.addTextDisplayComponents(text(model.lastSeenAt
+      ? `**Last seen** ${relative(model.lastSeenAt)}\n-# When Dusk last noticed activity. Not a login time; the activity may be older.`
+      : "**Last seen** unavailable"));
+  }
   container.addSeparatorComponents(new SeparatorBuilder());
   const observed = model.observedAt ? relative(model.observedAt) : "an unknown time";
   container.addTextDisplayComponents(text(context.mode === "o"
@@ -210,14 +218,16 @@ export function buildOverviewPage(frame: ProfileFrame, model: OverviewModel): Co
 
 /** Purpose: list items on wrapped lines without ever passing one block's budget. */
 function fitItems(items: string[], budget: number): string {
+  // Icons separate themselves with space alone; words need a dot between them.
+  const gap = items.every((item) => item.startsWith("<")) ? "\u2003" : " · ";
   const kept: string[] = [];
   let used = 0;
   for (const item of items) {
-    if (used + item.length + 3 > budget) return `${kept.join(" · ")} · and ${items.length - kept.length} more`;
+    if (used + item.length + 3 > budget) return `${kept.join(gap)}${gap}and ${items.length - kept.length} more`;
     kept.push(item);
     used += item.length + 3;
   }
-  return kept.join(" · ");
+  return kept.join(gap);
 }
 
 const level = (value: number | undefined, max: number | undefined): string =>
@@ -266,9 +276,7 @@ export function buildBuildingsPage(frame: ProfileFrame, model: { weight: Profile
       .setButtonAccessory(lab));
   } else {
     const summary = text(`### War weight ${num(weight.value)}, ${WEIGHT_WORD[weight.kind]}\n${weight.source}${weight.at ? `, ${day(weight.at)}` : ""}.`);
-    if (weight.kind === "estimated") {
-      container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(summary).setButtonAccessory(lab));
-    } else container.addTextDisplayComponents(summary);
+    container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(summary).setButtonAccessory(lab));
   }
   if (village) {
     const groups = villageGroups(village);
@@ -288,13 +296,41 @@ const DARK_TROOPS = new Set(["Minion", "Hog Rider", "Valkyrie", "Golem", "Witch"
 const SUPER_FORMS = new Set(["Sneaky Goblin", "Rocket Balloon", "Inferno Dragon", "Ice Hound"]);
 
 const home = (units: LiveUnit[] | undefined): LiveUnit[] => (units ?? []).filter((unit) => unit.name && (unit.village ?? "home") === "home");
-const unitText = (unit: LiveUnit): string => `${safeText(unit.name!, 40)} ${level(unit.level, unit.maxLevel)}`;
-
-function unitGroup(title: string, units: LiveUnit[], budget: number): string[] {
-  return units.length ? [`**${title}**\n${fitItems(units.map(unitText), budget)}`] : [];
+/** The icon stands in for the name where the application has one. */
+function unitText(unit: LiveUnit, kind: ProfileIconKind, icons: ReadonlyMap<string, string>): string {
+  const icon = icons.get(profileIconEmojiName(kind, unit.name!));
+  // A non-breaking space keeps a level on the same line as its icon.
+  return icon ? `${icon}\u00a0${level(unit.level, unit.maxLevel)}` : `${safeText(unit.name!, 40)} ${level(unit.level, unit.maxLevel)}`;
 }
 
-export function buildUnitsPage(frame: ProfileFrame, player: LivePlayer | null): ContainerBuilder {
+type UnitGroup = { title: string; items: string[] };
+
+function unitGroup(title: string, units: LiveUnit[], kind: ProfileIconKind, icons: ReadonlyMap<string, string>): UnitGroup {
+  return { title, items: units.map((unit) => unitText(unit, kind, icons)) };
+}
+
+/** Purpose: share one page's text budget so a long group uses what short ones leave, in the order given. */
+function fitGroups(groups: UnitGroup[], total: number): string[] {
+  const shown = groups.filter((group) => group.items.length);
+  const size = (group: UnitGroup) => group.items.reduce((sum, item) => sum + item.length + 3, 0);
+  const budgets = new Map<UnitGroup, number>();
+  let remaining = total;
+  [...shown].sort((a, b) => size(a) - size(b)).forEach((group, index) => {
+    const budget = Math.min(size(group), Math.floor(remaining / (shown.length - index)));
+    budgets.set(group, budget);
+    remaining -= budget;
+  });
+  return shown.map((group) => `**${group.title}**\n${fitItems(group.items, budgets.get(group)!)}`);
+}
+
+/** Of the 4,000 characters a message allows, what unit lists may use beside the header and controls. */
+const PAGE_UNIT_BUDGET = 3600;
+
+export function buildUnitsPage(
+  frame: ProfileFrame,
+  player: LivePlayer | null,
+  icons: ReadonlyMap<string, string> = new Map(),
+): ContainerBuilder {
   if (!player) {
     const container = startPage(frame, ACCOUNT_PROFILE_COLOR.error);
     const what = frame.tab === "heroes" ? "Hero levels" : "Troop levels";
@@ -308,26 +344,31 @@ export function buildUnitsPage(frame: ProfileFrame, player: LivePlayer | null): 
     const heroes = home(player.heroes as LiveUnit[] | undefined) as NonNullable<LivePlayer["heroes"]>;
     const worn = new Set(heroes.flatMap((hero) => (hero.equipment ?? []).map((item) => item.name)));
     const heroLines = heroes.map((hero) => {
-      const gear = (hero.equipment ?? []).filter((item) => item.name).map(unitText).join(" · ");
-      return `**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
+      const gear = (hero.equipment ?? []).filter((item) => item.name).map((item) => unitText(item, "equipment", icons)).join("\u2003");
+      const icon = icons.get(profileIconEmojiName("hero", hero.name!));
+      return `${icon ? `${icon} ` : ""}**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
     });
+    const lines = heroLines.join("\n");
     groups = [
-      ...(heroLines.length ? [heroLines.join("\n")] : []),
-      ...unitGroup("Not equipped", home(player.heroEquipment).filter((item) => !worn.has(item.name)), 1200),
-      ...unitGroup("Pets", troops.filter((unit) => PETS.has(unit.name!)), 500),
+      ...(lines ? [lines] : []),
+      ...fitGroups([
+        unitGroup("Not equipped", home(player.heroEquipment).filter((item) => !worn.has(item.name)), "equipment", icons),
+        unitGroup("Pets", troops.filter((unit) => PETS.has(unit.name!)), "pet", icons),
+      ], Math.max(400, PAGE_UNIT_BUDGET - lines.length)),
     ];
   } else {
     const fighters = troops.filter((unit) => !PETS.has(unit.name!));
-    groups = [
-      ...unitGroup("Elixir troops", fighters.filter((unit) => !DARK_TROOPS.has(unit.name!) && !SIEGES.has(unit.name!)), 900),
-      ...unitGroup("Dark elixir troops", fighters.filter((unit) => DARK_TROOPS.has(unit.name!)), 600),
-      ...unitGroup("Siege machines", fighters.filter((unit) => SIEGES.has(unit.name!)), 400),
-      ...unitGroup("Spells", home(player.spells).map((spell) => ({ ...spell, name: spell.name!.replace(/ Spell$/, "") })), 700),
-    ];
+    groups = fitGroups([
+      unitGroup("Elixir troops", fighters.filter((unit) => !DARK_TROOPS.has(unit.name!) && !SIEGES.has(unit.name!)), "troop", icons),
+      unitGroup("Dark elixir troops", fighters.filter((unit) => DARK_TROOPS.has(unit.name!)), "troop", icons),
+      unitGroup("Siege machines", fighters.filter((unit) => SIEGES.has(unit.name!)), "troop", icons),
+      unitGroup("Spells", home(player.spells).map((spell) => ({ ...spell, name: spell.name!.replace(/ Spell$/, "") })), "spell", icons),
+    ], PAGE_UNIT_BUDGET);
   }
   if (!groups.length) groups = ["The game returned no levels for this account."];
   for (const group of groups) container.addTextDisplayComponents(text(group));
-  container.addTextDisplayComponents(text("-# `14/15` has levels left in the game. A single number is maxed."));
+  const credit = [...icons.keys()].some((name) => name.startsWith("ck_")) ? "\n-# Icons from ClashKing. Unofficial, not endorsed by Supercell." : "";
+  container.addTextDisplayComponents(text(`-# \`14/15\` has levels left in the game. A single number is maxed.${credit}`));
   return finish(container, frame);
 }
 
@@ -345,10 +386,11 @@ export function summarizeLeftToDo(todo: ProfileTodo | null): string | null {
   const left = [
     war && !war.preparation && war.used < war.max ? plural(war.max - war.used, "war hit") : null,
     cwl && !cwl.preparation && cwl.used < cwl.max ? plural(cwl.max - cwl.used, "CWL hit") : null,
-    raids && raids.used < raids.max ? plural(raids.max - raids.used, "raid attack") : null,
+    raids && raids.used !== null && raids.used < raids.max ? plural(raids.max - raids.used, "raid attack") : null,
     games && !games.ended && games.points < games.target ? `${num(games.target - games.points)} clan games points` : null,
   ].filter(Boolean);
   if (todo.status.stale) return left.length ? `${left.join(", ")} (may be out of date)` : "not known, Dusk is checking again";
+  if (raids && raids.used === null) left.push("raid attacks not checked yet");
   return left.length ? left.join(", ") : "nothing right now";
 }
 
@@ -379,8 +421,8 @@ export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): Container
   } else blocks.push({ state: "idle", text: "### War\nNo war right now." });
 
   const { cwl } = status;
-  const hits = todo.cwlHits.slice(0, 7).map((hit) => `${hit.label}. ${hitText(hit)}`);
   if (cwl) {
+    const hits = todo.cwlHits.slice(0, 7).map((hit) => `${hit.label}. ${hitText(hit)}`);
     const done = cwl.used >= cwl.max;
     const dayText = todo.cwlRoundDay ? ` day ${todo.cwlRoundDay}` : "";
     const title = cwl.preparation ? `CWL${dayText}: preparation` : done ? `CWL${dayText}: hit done` : `CWL${dayText}: 1 hit left`;
@@ -388,14 +430,17 @@ export function buildTodoPage(frame: ProfileFrame, todo: ProfileTodo): Container
       state: cwl.preparation ? "idle" : done ? "done" : "left",
       text: [`### ${cwl.preparation ? "" : `${mark(done)} `}${title}`, ends(cwl.preparation ? "Phase ends" : "Battle day ends", cwl.endsAt, clanText(cwl.clanName, cwl.clanTag)), ...hits].join("\n"),
     });
-  } else blocks.push({ state: "idle", text: ["### CWL", "No CWL right now.", ...hits].join("\n") });
+  } else blocks.push({ state: "idle", text: "-# No CWL right now." });
 
   const { raids } = status;
   if (raids) {
-    const done = raids.used >= raids.max;
+    const done = raids.used !== null && raids.used >= raids.max;
+    const title = raids.used === null
+      ? "Capital raids: attacks not checked yet"
+      : `${mark(done)} Capital raids: ${raids.used} of ${raids.max} attacks`;
     blocks.push({
-      state: done ? "done" : "left",
-      text: `### ${mark(done)} Capital raids: ${raids.used} of ${raids.max} attacks\n${ends("Ends", raids.endsAt, raids.clanTag ? clanText(raids.clanName, raids.clanTag) : "raid clan not known")}`,
+      state: raids.used === null ? "idle" : done ? "done" : "left",
+      text: `### ${title}\n${ends("Ends", raids.endsAt, raids.clanTag ? clanText(raids.clanName, raids.clanTag) : "raid clan not known")}`,
     });
   } else blocks.push({ state: "idle", text: "### Capital raids\nNo raid weekend right now." });
 

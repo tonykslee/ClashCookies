@@ -6588,6 +6588,47 @@ describe("/todo refresh button", () => {
     });
     expect(interaction.deferUpdate).not.toHaveBeenCalled();
   });
+
+  describe("/account raid weekend status", () => {
+    const TAG = "#PYLQ0289";
+    const start = Date.parse("2026-03-27T07:00:00.000Z");
+    const end = Date.parse("2026-03-30T07:00:00.000Z");
+
+    beforeEach(() => {
+      prismaMock.playerLink.findMany.mockResolvedValue([{ playerTag: TAG, createdAt: new Date("2026-03-01T00:00:00.000Z") }]);
+    });
+
+    async function raidsAt(nowMs: number, row: Partial<Parameters<typeof makeSnapshotRow>[0]>) {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date(nowMs));
+      prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+        makeSnapshotRow({ playerTag: TAG, playerName: "Alpha", ...row }),
+      ]);
+      const status = await TodoServiceModule.buildTodoAccountStatus({ discordUserId: "111111111111111111", playerTag: TAG, nowMs });
+      return status?.raids;
+    }
+
+    it("runs from Friday 07:00 UTC up to, not including, Monday 07:00 UTC", async () => {
+      expect(await raidsAt(start - 1, {})).toBeNull();
+      expect(await raidsAt(start, {})).toMatchObject({ endsAt: new Date(end) });
+      expect(await raidsAt(end - 1, {})).toMatchObject({ endsAt: new Date(end) });
+      expect(await raidsAt(end, {})).toBeNull();
+    });
+
+    it("stays on for an account with no stored attack, without claiming zero", async () => {
+      const now = start + 60 * 60 * 1000;
+      expect(await raidsAt(now, { raidActive: false, raidSourceUpdatedAt: new Date(start + 1000) })).toMatchObject({ used: null, max: 6 });
+      expect(await raidsAt(now, { raidActive: false, raidSourceUpdatedAt: new Date(start - 1000) })).toMatchObject({ used: null });
+    });
+
+    it("shows this weekend's progress and ignores last weekend's", async () => {
+      const now = start + 60 * 60 * 1000;
+      const attacked = { raidActive: true, raidAttacksUsed: 4, raidClanTag: "#PQL0289", raidClanName: "Clan One" };
+      expect(await raidsAt(now, { ...attacked, raidEndsAt: new Date(end), raidSourceUpdatedAt: new Date(now) }))
+        .toMatchObject({ used: 4, max: 6, clanTag: "#PQL0289" });
+      expect(await raidsAt(now, {
+        ...attacked, raidEndsAt: new Date(end - 7 * 24 * 60 * 60 * 1000), raidSourceUpdatedAt: new Date(start - 1000),
+      })).toMatchObject({ used: null, clanTag: null });
+    });
+  });
 });
-
-

@@ -1,10 +1,13 @@
 import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { buildAccountDisplayRows } from "./AccountDisplayService";
+import { ActivitySignalService } from "./ActivitySignalService";
 import type { CoCService } from "./CoCService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 import { listPlayerLinksForDiscordUser } from "./PlayerLinkService";
 import { buildTodoAccountStatus, type TodoAccountStatus } from "./TodoService";
+import { resolveRaidWeekendWindow } from "./TodoSnapshotService";
+import { parseCocTime } from "./war-events/core";
 import { listVerifiedWeights, type WeightLabVillage } from "./WeightLabHistoryService";
 import { isWeightLabEnabled } from "./web/WeightLabWebServer";
 
@@ -69,6 +72,7 @@ export type LiveUnit = { name?: string; level?: number; maxLevel?: number; villa
 const liveCache = new Map<string, { at: number; player: Promise<LivePlayer | null> }>();
 
 export function resetAccountProfileCacheForTest(): void {
+  raidLogs.clear();
   liveCache.clear();
 }
 
@@ -188,6 +192,85 @@ async function listSeasonCwlRounds(tag: string) {
   return [...byRound.values()].sort((a, b) => b.roundDay - a.roundDay);
 }
 
+/**
+ * Changes only the player can cause. Upgrades finish on their own, and trophies, defences and clan moves can change
+ * without the player, so none of those count.
+ */
+const PLAYER_ACTION_SIGNALS = ["donations", "capitalGold", "warStars", "attackWins", "versusBattleWins", "gamesChampion"] as const;
+
+/** Purpose: when Dusk last saw this account do something. Not a login time; null when nothing reliable was seen. */
+export async function loadLastObservedActivity(tag: string): Promise<Date | null> {
+  const state = await new ActivitySignalService().getState(tag);
+  const times = PLAYER_ACTION_SIGNALS.map((key) => state?.signalTimes?.[key])
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  return times.length ? new Date(Math.max(...times)) : null;
+}
+
+/**
+ * A raid log is read for this page only and written nowhere, so opening a profile cannot change the stored to-do.
+ * One read per clan is shared by everyone who asks within the cache time.
+ */
+const RAID_LOG_TTL_MS = 5 * 60 * 1000;
+const RAID_LOG_WAIT_MS = 4000;
+type RaidLog = Map<string, number> | null;
+const raidLogs = new Map<string, { at: number; log: Promise<RaidLog> }>();
+
+/** Attacks by player tag for this weekend; empty when the clan has not started it, null when it could not be read. */
+function readRaidLog(clanTag: string, window: { startMs: number; endMs: number }, cocService: CoCService, nowMs: number): Promise<RaidLog> {
+  const cached = raidLogs.get(clanTag);
+  if (cached && nowMs - cached.at < RAID_LOG_TTL_MS) return cached.log;
+  if (raidLogs.size >= LIVE_CACHE_LIMIT) raidLogs.clear();
+  const log = cocService.getClanCapitalRaidSeasons(clanTag, 2).then((seasons): RaidLog => {
+    const season = seasons.find((entry) =>
+      parseCocTime(entry.startTime)?.getTime() === window.startMs || parseCocTime(entry.endTime)?.getTime() === window.endMs);
+    return new Map((season?.members ?? []).map((member) => [normalizeClashTagWithHash(String(member.tag ?? "")), Number(member.attacks) || 0]));
+  }).catch(() => {
+    raidLogs.delete(clanTag);
+    return null;
+  });
+  raidLogs.set(clanTag, { at: nowMs, log });
+  return log;
+}
+
+/**
+ * Purpose: this weekend's attacks from the raid logs of the clan already on record and the clan the account is in now.
+ * Zero is reported only when the current clan's log was read; otherwise the stored answer stands.
+ */
+async function readRaidProgress(
+  tag: string,
+  stored: NonNullable<TodoAccountStatus["raids"]>,
+  cocService: CoCService,
+  nowMs: number,
+): Promise<NonNullable<TodoAccountStatus["raids"]>> {
+  const window = resolveRaidWeekendWindow(nowMs);
+  const live = await loadLivePlayer(cocService, tag);
+  const currentClan = normalizeClashTagWithHash(live?.clan?.tag ?? "") || null;
+  for (const clanTag of new Set([stored.clanTag, currentClan].filter((clan): clan is string => Boolean(clan)))) {
+    const log = await readRaidLog(clanTag, window, cocService, nowMs);
+    const used = log?.get(tag);
+    const clanName = clanTag === currentClan ? live?.clan?.name ?? null : stored.clanName;
+    if (used !== undefined) return { ...stored, used: Math.min(used, stored.max), clanTag, clanName };
+    // Not in the current clan's log, and nothing on record says they raided elsewhere.
+    if (log && clanTag === currentClan && !stored.used) return { ...stored, used: 0, clanTag, clanName };
+  }
+  return stored;
+}
+
+async function withRaidLog(
+  tag: string,
+  stored: NonNullable<TodoAccountStatus["raids"]>,
+  cocService: CoCService,
+  nowMs: number,
+): Promise<NonNullable<TodoAccountStatus["raids"]>> {
+  let timer: NodeJS.Timeout | undefined;
+  const result = await Promise.race([
+    readRaidProgress(tag, stored, cocService, nowMs).catch(() => stored),
+    new Promise<typeof stored>((resolve) => { timer = setTimeout(() => resolve(stored), RAID_LOG_WAIT_MS); }),
+  ]);
+  clearTimeout(timer);
+  return result;
+}
+
 /** Purpose: names for clan tags from the clan lists Dusk keeps. */
 async function resolveClanNames(tags: string[]): Promise<Map<string, string>> {
   const names = new Map<string, string>();
@@ -213,6 +296,8 @@ export async function loadProfileTodo(input: {
   todoGuildId: string | null;
   recordGuildIds: string[];
   nowMs?: number;
+  /** Given by the To-do page, which can wait for a fresh raid log. */
+  cocService?: CoCService;
 }): Promise<ProfileTodo | null> {
   const nowMs = input.nowMs ?? Date.now();
   const status = await buildTodoAccountStatus({
@@ -222,6 +307,8 @@ export async function loadProfileTodo(input: {
     nowMs,
   });
   if (!status) return null;
+  // The status exists only for an account the viewer holds.
+  if (status.raids && input.cocService) status.raids = await withRaidLog(input.tag, status.raids, input.cocService, nowMs);
 
   // Server clan wars keep their attacks in their own table.
   if (status.war && status.war.attacks.length === 0 && status.war.used > 0 && status.war.clanTag) {

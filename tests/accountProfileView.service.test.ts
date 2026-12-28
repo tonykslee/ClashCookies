@@ -18,6 +18,7 @@ import {
   type ProfilePage,
   type ProgressionTab,
 } from "../src/services/AccountProfileViewService";
+import { profileIconEmojiName } from "../src/services/accountProfileIcons";
 import type { ProfileStats, ProfileTodo } from "../src/services/AccountProfileDataService";
 import { WEIGHT_CHECK_POINTS } from "../src/services/weightLabCheckPoints";
 
@@ -242,6 +243,70 @@ describe("to-do", () => {
   it("summarises what is left and does not call an unchecked account done", () => {
     expect(summarizeLeftToDo(todo)).toBe("1 war hit, 1,350 clan games points");
     expect(summarizeLeftToDo({ ...todo, status: { ...todo.status, checked: false } })).toBeNull();
+  });
+});
+
+describe("account follow-ups", () => {
+  const unit = (name: string, level: number, maxLevel: number) => ({ name, level, maxLevel, village: "home" });
+
+  it("drops old CWL results when no CWL is on, and admits unchecked raid attacks", () => {
+    const model: ProfileTodo = {
+      ...todo,
+      status: { ...todo.status, war: null, cwl: null, games: null, raids: { ...todo.status.raids!, used: null, clanTag: null } },
+      cwlHits: [{ label: "Day 7", position: 4, stars: 3, destruction: 100 }],
+    };
+    const all = textOf(buildTodoPage(frame("todo"), model));
+    expect(all).toContain("-# No CWL right now.");
+    expect(all).not.toContain("Day 7");
+    expect(all).not.toContain("### CWL");
+    expect(all).toContain("Capital raids: attacks not checked yet\nEnds <t:");
+    expect(summarizeLeftToDo(model)).toBe("raid attacks not checked yet");
+  });
+
+  it("links Weight Lab whether or not a weight is recorded", () => {
+    for (const weight of [{ kind: "none" as const }, { kind: "recorded" as const, value: 168400, source: "FWA clan roster", at: null }]) {
+      const page = buildBuildingsPage(frame("progression", {}, "buildings"), { weight, village: null });
+      expect(nodes(page).some((node) => node.url === "https://weightlab.duskhq.xyz/")).toBe(true);
+    }
+  });
+
+  it("shows observed activity, unavailable without one, and nothing to other viewers", () => {
+    const seen = textOf(buildOverviewPage(frame("overview"), { ...overview, lastSeenAt: new Date("2026-12-27T20:00:00Z") }));
+    expect(seen).toContain("**Last seen** <t:1798401600:R>");
+    expect(seen).toContain("Not a login time");
+    expect(textOf(buildOverviewPage(frame("overview"), { ...overview, lastSeenAt: null }))).toContain("**Last seen** unavailable");
+    expect(textOf(buildOverviewPage(frame("overview"), overview))).not.toContain("Last seen");
+  });
+
+  it("draws unit icons where the application has them and words where it does not", () => {
+    const icons = new Map([["ck_tr_pekka", "<:ck_tr_pekka:123456789012345678>"]]);
+    const all = textOf(buildUnitsPage(frame("progression", {}, "troops"), {
+      troops: [unit("P.E.K.K.A", 9, 10), unit("Archer", 12, 13)], spells: [], heroes: [], heroEquipment: [],
+    }, icons));
+    expect(all).toContain("<:ck_tr_pekka:123456789012345678>\u00a0`9/10`");
+    expect(all).not.toContain("P.E.K.K.A");
+    expect(all).toContain("Archer `12/13`");
+  });
+
+  it("stays within limits with an icon for every unit in the game", () => {
+    const named = (kind: "troop" | "spell" | "hero" | "equipment" | "pet", names: string[]) => names.map((name) =>
+      [profileIconEmojiName(kind, name), `<:${profileIconEmojiName(kind, name)}:1234567890123456789>`] as const);
+    const fill = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix} ${i}`);
+    const [troopNames, spellNames, heroNames, gearNames] = [fill("Troop", 48), fill("Spell", 18), fill("Hero", 8), fill("Equipment", 45)];
+    const petNames = ["L.A.S.S.I", "Electro Owl", "Mighty Yak", "Unicorn", "Phoenix", "Poison Lizard", "Diggy", "Frosty", "Spirit Fox", "Angry Jelly", "Sneezy", "Greedy Raven"];
+    const icons = new Map([...named("troop", troopNames), ...named("spell", spellNames), ...named("hero", heroNames),
+      ...named("equipment", gearNames), ...named("pet", petNames)]);
+    const full = {
+      troops: [...troopNames, ...petNames].map((name) => unit(name, 10, 12)),
+      spells: spellNames.map((name) => unit(name, 10, 12)),
+      heroes: heroNames.map((name, i) => ({ ...unit(name, 90, 100), equipment: [unit(gearNames[i], 18, 27), unit(gearNames[i + 8], 18, 27)] })),
+      heroEquipment: gearNames.map((name) => unit(name, 18, 27)),
+    };
+    for (const tab of ["troops", "heroes"] as const) {
+      const page = buildUnitsPage(frame("progression", {}, tab), full, icons);
+      expectWithinLimits(page);
+      expect(textOf(page).match(/and \d+ more/g)).toBeNull();
+    }
   });
 });
 

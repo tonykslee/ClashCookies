@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({
   stats: vi.fn(),
   history: vi.fn(),
   live: vi.fn(),
+  lastSeen: vi.fn(),
 }));
 
 vi.mock("../src/services/AccountProfileDataService", () => ({
@@ -18,6 +19,7 @@ vi.mock("../src/services/AccountProfileDataService", () => ({
   loadProfileWeight: state.weight,
   loadProfileStats: state.stats,
   loadProfileHistory: state.history,
+  loadLastObservedActivity: state.lastSeen,
 }));
 vi.mock("../src/services/PlayerCurrentService", () => ({ playerCurrentService: { listPlayerCurrentByTags: state.current } }));
 vi.mock("../src/helper/competitiveLeagueBadge", () => ({
@@ -88,6 +90,7 @@ describe("/account", () => {
     state.current.mockImplementation(async (tags: string[]) => new Map(tags.map((tag) => [tag, currentRow()])));
     state.todo.mockResolvedValue(null);
     state.history.mockResolvedValue([]);
+    state.lastSeen.mockResolvedValue(null);
     state.weight.mockResolvedValue({ weight: { kind: "none" }, village: null });
     state.stats.mockResolvedValue({
       seasonStart: new Date(), cwl: { triples: 0, hits: 0 }, clanWars: { triples: 0, hits: 0 }, fwa: null, capital: null, records: true,

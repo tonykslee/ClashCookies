@@ -9,14 +9,20 @@ const db = vi.hoisted(() => {
     weightInputDeferment: table(), externalPlayerWeightCurrent: table(), fwaClanMemberCurrent: table(),
   };
 });
-const state = vi.hoisted(() => ({ todo: vi.fn(), rows: vi.fn(), verified: vi.fn() }));
+const state = vi.hoisted(() => ({ todo: vi.fn(), rows: vi.fn(), verified: vi.fn(), signals: vi.fn() }));
 
 vi.mock("../src/prisma", () => ({ prisma: db }));
 vi.mock("../src/services/TodoService", () => ({ buildTodoAccountStatus: state.todo }));
+vi.mock("../src/services/ActivitySignalService", () => ({ ActivitySignalService: class { getState = state.signals; } }));
+vi.mock("../src/services/TodoSnapshotService", () => ({
+  resolveRaidWeekendWindow: () => ({ active: true, startMs: Date.parse("2026-12-25T07:00:00Z"), endMs: Date.parse("2026-12-28T07:00:00Z") }),
+}));
+vi.mock("../src/services/PlayerLinkService", () => ({ listPlayerLinksForDiscordUser: vi.fn().mockResolvedValue([]) }));
 vi.mock("../src/services/AccountDisplayService", () => ({ buildAccountDisplayRows: state.rows }));
 vi.mock("../src/services/WeightLabHistoryService", () => ({ listVerifiedWeights: state.verified }));
 
 import {
+  loadLastObservedActivity,
   loadLivePlayer,
   loadProfileHistory,
   loadProfileStats,
@@ -51,6 +57,48 @@ describe("live player reads", () => {
     expect(a).toEqual({ name: "Mira" });
     expect(b).toBe(a);
     expect(cocService.getPlayerRaw).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("last observed activity", () => {
+  it("takes the newest player action and ignores changes the player may not have caused", async () => {
+    const ms = (value: string) => at(value).getTime();
+    state.signals.mockResolvedValue({ signalTimes: {
+      donations: ms("2026-12-20T00:00:00"), attackWins: ms("2026-12-22T00:00:00"),
+      trophies: ms("2026-12-27T00:00:00"), clan: ms("2026-12-27T00:00:00"), troops: ms("2026-12-27T00:00:00"),
+    } });
+    expect(await loadLastObservedActivity(TAG)).toEqual(at("2026-12-22T00:00:00"));
+    state.signals.mockResolvedValue({ signalTimes: { trophies: ms("2026-12-27T00:00:00") }, lastSeenAtMs: ms("2026-12-27T00:00:00") });
+    expect(await loadLastObservedActivity(TAG)).toBeNull();
+    state.signals.mockResolvedValue(null);
+    expect(await loadLastObservedActivity(TAG)).toBeNull();
+  });
+});
+
+describe("raid log", () => {
+  const nowMs = at("2026-12-27T00:00:00").getTime();
+  const stored = { used: null, max: 6, endsAt: at("2026-12-28T07:00:00"), clanTag: null, clanName: null };
+  const season = (start: string, members: Array<{ tag: string; attacks: number }>) => ({ startTime: start, endTime: undefined, members });
+  const coc = (seasons: unknown) => ({
+    getPlayerRaw: vi.fn().mockResolvedValue({ clan: { tag: "#QGRJ2222", name: "Dusk Capital" } }),
+    getClanCapitalRaidSeasons: seasons instanceof Error ? vi.fn().mockRejectedValue(seasons) : vi.fn().mockResolvedValue(seasons),
+  });
+  const load = async (cocService: ReturnType<typeof coc>) => {
+    state.todo.mockResolvedValue({ playerName: "Mira", checked: true, war: null, cwl: null, games: null, raids: { ...stored }, freshness: { war: null, cwl: null } });
+    return (await loadProfileTodo({ discordUserId: "1", tag: TAG, todoGuildId: null, recordGuildIds: [], cocService: cocService as never, nowMs }))?.status.raids;
+  };
+
+  it("reads this weekend's attacks from the current clan and shares one read", async () => {
+    const service = coc([season("20261225T070000.000Z", [{ tag: TAG, attacks: 4 }])]);
+    expect(await load(service)).toMatchObject({ used: 4, clanTag: "#QGRJ2222", clanName: "Dusk Capital" });
+    await load(service);
+    expect(service.getClanCapitalRaidSeasons).toHaveBeenCalledTimes(1);
+  });
+
+  it("never counts last weekend, and says zero only when the current log was read", async () => {
+    expect(await load(coc([season("20261218T070000.000Z", [{ tag: TAG, attacks: 6 }])]))).toMatchObject({ used: 0 });
+    resetAccountProfileCacheForTest();
+    expect(await load(coc(new Error("down")))).toMatchObject({ used: null, clanTag: null });
   });
 });
 
