@@ -475,6 +475,35 @@ describe.skipIf(!databaseUrl)("/layout-admin alerts on PostgreSQL", () => {
     expect(panel.rendered()).not.toContain(CHANNEL);
   });
 
+  it("exports the ticked collections to one private file and changes nothing", async () => {
+    const war = await service().createCollection(admin(HOME), fields("war"));
+    const cwl = await service().createCollection(admin(HOME), fields("cwl"));
+    const { layoutId } = await service().addLayout(admin(HOME), war, layout(18, "shared"));
+    await service().addLayout(admin(HOME), cwl, layout(17, "only"));
+    await database.layoutCollectionEntry.create({ data: { collectionId: cwl, layoutId } });
+    const theirs = await service().createCollection(admin(OTHER), fields("secret"));
+    await service().addLayout(admin(OTHER), theirs, layout(16, "theirs"));
+    const before = await database.layoutRecord.findMany({ orderBy: { id: "asc" } });
+
+    const panel = await openPanel();
+    await panel.press("page", "export");
+    expect(panel.rendered()).toContain("Choose collections");
+    expect(panel.rendered()).not.toContain("secret");
+    await panel.press("export-pick", war, cwl, theirs);
+    expect(panel.rendered()).toContain("**2 links** from 2 collections");
+    await panel.press("export-make");
+
+    const [file] = panel.view().files;
+    const rows = JSON.parse(file.attachment.toString());
+    expect(rows.map((row: any) => row.label)).toEqual(["cwl TH18", "cwl TH17"]);
+    expect(rows[0].layout_url).toContain("/en/?action=OpenLayout&id=");
+    expect(panel.rendered()).toContain(`attachment://${file.name}`);
+    expect(await database.layoutRecord.findMany({ orderBy: { id: "asc" } })).toEqual(before);
+
+    await panel.press("export-again");
+    expect(panel.view().files).toHaveLength(0);
+  });
+
   it("previews before saving from the panel and saves only on Save", async () => {
     const id = await service().createCollection(admin(HOME), fields("war"));
     const added = await service().addLayout(admin(HOME), id, layout(18, "panel"));

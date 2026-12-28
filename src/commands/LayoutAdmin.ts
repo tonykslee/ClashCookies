@@ -48,6 +48,7 @@ import {
   readAlertForm,
   type PendingAlert,
 } from "./layoutAdminAlerts";
+import { buildExportPage, handleExportAction, newExportState, type ExportState } from "./layoutAdminExport";
 import type { LayoutAlertSettings } from "../services/LayoutAlertPolicy";
 import { button, clean, date, menu, row, section, text } from "./layoutAdminUi";
 import { LayoutCollectionSummary } from "../services/LayoutCollectionService";
@@ -90,7 +91,7 @@ export type LayoutAdminDeps = {
   botLogChannels?: Pick<BotLogChannelService, "getChannelIdForType">;
 };
 
-type Page = "home" | "collections" | "collection" | "layout" | "choose" | "confirm-remove" | "confirm-delete" | "alerts" | "alert-preview";
+type Page = "home" | "collections" | "collection" | "layout" | "choose" | "confirm-remove" | "confirm-delete" | "alerts" | "alert-preview" | "export";
 
 type State = {
   page: Page;
@@ -99,6 +100,8 @@ type State = {
   /** Where each "View" button on the home page leads. */
   targets: { collectionId: string; key: string }[];
   draft: { townHall: number | null; add: Set<string>; remove: Set<string> };
+  /** The collections ticked for export. */
+  export: ExportState;
   /** An alert filled in and waiting on Save. */
   alertDraft: PendingAlert | null;
   /** Which page each long menu is showing. */
@@ -181,7 +184,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
       shown.collection = await service.getCollection(actor, first.id);
     }
   }
-  if (!shown.collection && !["home", "collections"].includes(state.page)) state.page = "collections";
+  if (!shown.collection && !["home", "collections", "export"].includes(state.page)) state.page = "collections";
   if (state.page === "alert-preview" && !state.alertDraft) state.page = "alerts";
   if (state.page === "layout" || state.page === "confirm-remove") {
     shown.layout = state.layoutKey
@@ -217,7 +220,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
       })),
     );
   const pageMenu = () => {
-    const current = ["home", "layout", "alerts"].includes(state.page) ? state.page : "collections";
+    const current = ["home", "layout", "alerts", "export"].includes(state.page) ? state.page : "collections";
     container.addActionRowComponents(
       menu(
         state,
@@ -229,6 +232,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
           { label: "Collections", value: "collections", description: "Create, rename and fill collections" },
           { label: "Layouts", value: "layout", description: "Links, images, notes and expiration" },
           { label: "Alerts", value: "alerts", description: "Who is told when a link gets old" },
+          { label: "Export", value: "export", description: "Link file for your refresh helper" },
         ].map((option) => ({ ...option, default: option.value === current })),
       ),
     );
@@ -273,6 +277,8 @@ async function buildPanel(context: BuildContext): Promise<View> {
       id,
     });
     container.addActionRowComponents(collectionMenu("Another collection", summaries));
+  } else if (state.page === "export") {
+    await buildExportPage({ container, files, service, actor, summaries, state: state.export, id });
   } else if (state.page === "alert-preview") {
     await buildAlertPreview({
       container,
@@ -378,7 +384,7 @@ async function buildPanel(context: BuildContext): Promise<View> {
       ),
     );
   }
-  if (["home", "collections", "collection", "layout", "alerts"].includes(state.page)) {
+  if (["home", "collections", "collection", "layout", "alerts", "export"].includes(state.page)) {
     pageMenu();
   }
   return { container, files };
@@ -666,6 +672,7 @@ const newState = (): State => ({
   draft: { townHall: null, add: new Set(), remove: new Set() },
   menuPages: {},
   alertDraft: null,
+  export: newExportState(),
   notice: null,
 });
 
@@ -943,7 +950,8 @@ export async function runLayoutAdmin(
           go("layout");
         }
       } else {
-        go(value === "home" || value === "alerts" ? value : "collections");
+        go(value === "home" || value === "alerts" || value === "export" ? value : "collections");
+        state.export = newExportState();
         if (value !== "alerts") state.collectionId = null;
       }
     } else if (action.startsWith("open-")) {
@@ -961,6 +969,8 @@ export async function runLayoutAdmin(
       } else {
         go(state.page === "alerts" ? "alerts" : "collection");
       }
+    } else if (action.startsWith("export-")) {
+      handleExportAction(state.export, action, values, await service.listCollections(actor));
     } else if (action === "alert-discard") {
       go(state.alertDraft?.key ? "layout" : "alerts");
       state.layoutKey = state.alertDraft?.key ?? state.layoutKey;
