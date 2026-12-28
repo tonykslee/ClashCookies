@@ -516,6 +516,17 @@ describe("/fwa layout", () => {
     }), now)).toContain("confirmed");
   });
 
+  it("calls a layout that only has recent opens likely fresh", () => {
+    const now = new Date("2026-08-25T00:00:00.000Z");
+    const row = buildFwaLayoutListRowForTest(buildCanonical({
+      layoutRecord: buildRecord({
+        submittedAt: new Date("2026-06-01T00:00:00.000Z"),
+        lastOpenedAt: new Date("2026-08-24T00:00:00.000Z"),
+      }),
+    }), now);
+    expect(row).toContain("🟢 likely fresh, opened <t:");
+  });
+
   it("keeps catalog embeds within Discord per-embed and combined limits", () => {
     const embeds = buildFwaLayoutCatalogEmbedsForTest([
       { type: "RISINGDAWN", lines: Array.from({ length: 100 }, (_, index) => `TH${index + 8} — ${"x".repeat(120)}`) },

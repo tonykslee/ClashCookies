@@ -238,6 +238,10 @@
     {
       "path": "prisma/migrations/20261228030000_release_note_verified_activation_intake/migration.sql",
       "sha256": "23cb374b4bad99c1e98e1620e6a1e95415f3e53e8774f5496341a879f6e02c55"
+    },
+    {
+      "path": "prisma/migrations/20261228040000_add_layout_last_opened_at/migration.sql",
+      "sha256": "5adaceeb571ee477a5ce8035d22397dabd6b0f9570b7ad829e6464620b5d1525"
     }
   ]
 }

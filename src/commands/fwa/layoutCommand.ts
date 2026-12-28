@@ -21,6 +21,7 @@ import {
   InvalidClashLayoutLinkError,
   parseClashLayoutLink,
 } from "../../services/ClashLayoutLinkService";
+import { deriveLayoutCountdown } from "../../services/LayoutCountdown";
 import {
   LAYOUT_ALERT_TYPE_CHOICES,
   LayoutAlertConfigService,
@@ -41,7 +42,6 @@ import {
   createDiscordLayoutPostResolver,
   layoutPostPublicationService,
 } from "../../services/LayoutPostPublicationService";
-import { deriveLayoutFreshnessTimestamp } from "../../services/LayoutService";
 
 export const FWA_LAYOUT_SUBCOMMAND = {
   name: "layout",
@@ -421,7 +421,8 @@ function formatFreshness(
   now: Date,
 ): string {
   if (!record) return "⚪ freshness unknown";
-  const timestamp = deriveLayoutFreshnessTimestamp(record);
+  const countdown = deriveLayoutCountdown(record);
+  const timestamp = countdown?.anchor;
   const timestampMs = timestamp instanceof Date ? timestamp.getTime() : Number.NaN;
   const nowMs = now.getTime();
   if (!Number.isFinite(timestampMs) || !Number.isFinite(nowMs) || timestampMs > nowMs) {
@@ -434,7 +435,10 @@ function formatFreshness(
     : ageMs < 27 * 24 * 60 * 60 * 1000
       ? "🟡"
       : "🔴";
-  const label = record.lastConfirmedAt ? "confirmed" : "submitted";
+  // Only a person's confirmation or a submission reads as verified; an open alone is an estimate.
+  const label = countdown!.basis === "opened"
+    ? ageMs < 27 * 24 * 60 * 60 * 1000 ? "likely fresh, opened" : "opened"
+    : countdown!.basis;
   return `${grade} ${label} <t:${Math.floor(timestampMs / 1000)}:R>`;
 }
 

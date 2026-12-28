@@ -2318,6 +2318,7 @@ model LayoutRecord {
   submittedAt                  DateTime?
   lastConfirmedAt              DateTime?
   lastConfirmedByDiscordUserId String?
+  lastOpenedAt                 DateTime?
   createdAt                    DateTime              @default(now())
   updatedAt                    DateTime              @updatedAt
   fwaLayouts                   FwaLayouts[]

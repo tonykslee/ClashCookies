@@ -6,7 +6,8 @@ import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
 import { buildDiscordJumpUrl } from "./LayoutPostPublicationService";
-import { deriveLayoutFreshnessTimestamp } from "./LayoutService";
+import { deriveLayoutCountdown } from "./LayoutCountdown";
+import { buildLayoutOpenUrl } from "./LayoutOpenLink";
 import { BotLogChannelService } from "./BotLogChannelService";
 import { LAYOUT_ALERT_STALE_AFTER_DAYS } from "./LayoutAlertConfigService";
 import { parseClashLayoutLink } from "./ClashLayoutLinkService";
@@ -29,6 +30,7 @@ type LayoutAlertRecord = {
   title: string | null;
   lastConfirmedAt: Date | null;
   submittedAt: Date | null;
+  lastOpenedAt?: Date | null;
   postedByDiscordUserId: string | null;
   discordGuildId: string | null;
   discordChannelId: string | null;
@@ -195,18 +197,25 @@ function buildAlertMessage(input: {
   const parsed = parseClashLayoutLink(input.layout.layoutLink);
   const kind = parsed.layoutKind.replace(/[-_]+/g, " ").toUpperCase();
   const title = (input.layout.title?.trim() || `TH${parsed.townHall} ${kind}`).slice(0, 200);
-  const ageLine = input.layout.lastConfirmedAt
-    ? `Last confirmed: <t:${Math.floor(input.layout.lastConfirmedAt.getTime() / 1000)}:R>`
-    : `Submitted: <t:${Math.floor(input.freshnessAnchor.getTime() / 1000)}:R>\nNo successful-open confirmation is recorded.`;
+  const anchorTime = `<t:${Math.floor(input.freshnessAnchor.getTime() / 1000)}:R>`;
+  const basis = deriveLayoutCountdown(input.layout)?.basis;
+  const ageLine = basis === "opened"
+    ? `Last opened: ${anchorTime}`
+    : basis === "confirmed"
+      ? `Last confirmed: ${anchorTime}`
+      : `Submitted: ${anchorTime}\nNo open or confirmation is recorded.`;
+  const openUrl = buildLayoutOpenUrl(input.layout);
   const mention = input.mentionPoster && input.layout.postedByDiscordUserId
     ? ` <@${input.layout.postedByDiscordUserId}>`
     : "";
   return [
-    `⚠️ This Clash layout has not been confirmed active in ${LAYOUT_ALERT_STALE_AFTER_DAYS} days.${mention}`,
+    `⚠️ This Clash layout may have expired: nothing recorded in ${LAYOUT_ALERT_STALE_AFTER_DAYS} days (estimate).${mention}`,
     `**${title}**`,
     ageLine,
     `[View canonical post](${input.jumpUrl})`,
-    "Open Layout Link and choose **Yes, It Opened** if it still works.",
+    openUrl !== input.layout.layoutLink
+      ? `[Open Layout](<${openUrl}>) to check it. Opening restarts the estimate.`
+      : "Open Layout Link and choose **Yes, It Opened** if it still works.",
   ].join("\n").slice(0, MAX_MESSAGE_LENGTH);
 }
 
@@ -273,6 +282,7 @@ export class LayoutAlertDeliveryService {
             title: true,
             lastConfirmedAt: true,
             submittedAt: true,
+            lastOpenedAt: true,
             postedByDiscordUserId: true,
             discordGuildId: true,
             discordChannelId: true,
@@ -308,7 +318,7 @@ export class LayoutAlertDeliveryService {
       return;
     }
     if (!platformGuildAccess.allows(layout.discordGuildId)) return;
-    const freshnessAnchor = deriveLayoutFreshnessTimestamp(layout);
+    const freshnessAnchor = deriveLayoutCountdown(layout)?.anchor;
     if (!freshnessAnchor || !isValidDate(freshnessAnchor)) {
       input.counts.unknownFreshness += 1;
       return;
@@ -543,7 +553,7 @@ export class LayoutAlertDeliveryService {
       this.db.layoutAlertConfig.findUnique({ where: { layoutId: input.layoutId } }),
     ]);
     if (!layout) return { kind: "policy_changed", code: "LAYOUT_MISSING", reason: "Layout record no longer exists." };
-    const currentAnchor = deriveLayoutFreshnessTimestamp(layout);
+    const currentAnchor = deriveLayoutCountdown(layout)?.anchor;
     if (!currentAnchor || !isValidDate(currentAnchor) || currentAnchor.getTime() !== input.freshnessAnchor.getTime()) {
       await this.markSuperseded(input);
       dozzleLog.warn(`[layout-alert] episode_superseded layout_id=${input.layoutId} delivery_id=${input.claim.id}`);

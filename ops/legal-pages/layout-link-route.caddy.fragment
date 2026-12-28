@@ -1,0 +1,19 @@
+# Opt-in duskhq.xyz route for tracked layout links. Not included by any active config.
+# The bot listens only when DUSK_LAYOUT_LINK_ORIGIN is set; see docs/runbooks/layout-link-redirect.md.
+@dusk_layout_link path_regexp ^/l/[A-Za-z0-9_-]{1,64}$
+handle @dusk_layout_link {
+	request_body {
+		max_size 1KB
+	}
+	header Cache-Control no-store
+	reverse_proxy clashcookies-app:8084 {
+		header_up -X-Forwarded-For
+		lb_try_duration 2s
+	}
+}
+# While the bot is down or restarting, send the visitor straight to the layout named in the URL. The host
+# is fixed, so the query can only change which layout Clash is asked to open.
+handle_errors 502 503 504 {
+	@dusk_layout_link_down path_regexp ^/l/[A-Za-z0-9_-]{1,64}$
+	redir @dusk_layout_link_down "https://link.clashofclans.com/en?action=OpenLayout&{query}" 302
+}

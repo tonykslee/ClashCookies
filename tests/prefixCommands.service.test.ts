@@ -190,6 +190,16 @@ describe("!th layouts", () => {
     expect(events).toEqual([expect.objectContaining({ family: "layout", trigger: "!th18", outcome: "success", reason: "ok", actorId: ADMIN })]);
   });
 
+  it("posts a plain-words label over the tracked link once the redirect is configured", async () => {
+    const { type, sent, findCanonical } = await setup({ env: { ...DEV, DUSK_LAYOUT_LINK_ORIGIN: "https://duskhq.xyz" } });
+    findCanonical.mockResolvedValueOnce({ layoutRecord: { id: "layout18", layoutLink: LINK_TH18 } } as any);
+    await type("!th18", ADMIN);
+    const id = encodeURIComponent(new URL(LINK_TH18).searchParams.get("id")!);
+    expect(sent()).toEqual([
+      { content: `[Open FWA-RisingDawn TH18](<https://duskhq.xyz/l/layout18?id=${id}>)`, allowedMentions: { parse: [] } },
+    ]);
+  });
+
   it("works in an ordinary channel and returns the new link after the canonical layout changes", async () => {
     const { type, sent, findCanonical, ordinary } = await setup();
     await type("!th18", ADMIN, { channel: ordinary });

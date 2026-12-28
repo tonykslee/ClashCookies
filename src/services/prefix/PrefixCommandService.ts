@@ -11,6 +11,7 @@ import { prisma } from "../../prisma";
 import { CommandPermissionService, type PermissionActor, type PrefixPermissionTarget } from "../CommandPermissionService";
 import { emojiResolverService } from "../emoji/EmojiResolverService";
 import { FwaLayoutService, fwaLayoutService, isValidFwaLayoutLink, wrapDiscordLink } from "../FwaLayoutService";
+import { buildLayoutOpenUrl } from "../LayoutOpenLink";
 import { isActivePollingMode } from "../PollingModeService";
 import { DURATION_OVERRIDE_TRIGGER, ticketCommandService, type TicketCommandService } from "../tickets/TicketCommandService";
 import { isTicketOpeningEnabled } from "../tickets/ticketAvailability";
@@ -131,7 +132,12 @@ export class PrefixCommandService {
     if (!link || !isValidFwaLayoutLink(link)) {
       return this.reply(context, "layout", `No RISINGDAWN layout is set for TH${parsed.townhall} yet.`, "no_layout");
     }
-    await this.reply(context, "layout", wrapDiscordLink(link), "ok", "success");
+    const openUrl = buildLayoutOpenUrl({ id: canonical!.layoutRecord!.id, layoutLink: link }, this.env);
+    // A plain-words label: Discord shows a masked link whose label is itself a URL as raw text.
+    const content = openUrl === link
+      ? wrapDiscordLink(link)
+      : `[Open FWA-RisingDawn TH${parsed.townhall}](${wrapDiscordLink(openUrl)})`;
+    await this.reply(context, "layout", content, "ok", "success");
   }
 
   // ---- clan -----------------------------------------------------------------------------------

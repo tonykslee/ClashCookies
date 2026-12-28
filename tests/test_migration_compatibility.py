@@ -76,6 +76,9 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         cwl_position_migration = ROOT / "prisma" / "migrations" / "20261228010000_add_cwl_defender_position" / "migration.sql"
         eligible, reason = compatibility.automatic_migration_sql_eligible(cwl_position_migration.read_bytes())
         self.assertTrue(eligible, reason)
+        layout_opened_migration = ROOT / "prisma" / "migrations" / "20261228040000_add_layout_last_opened_at" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(layout_opened_migration.read_bytes())
+        self.assertTrue(eligible, reason)
         release_note_activation_migration = ROOT / "prisma" / "migrations" / "20261228030000_release_note_verified_activation_intake" / "migration.sql"
         eligible, reason = compatibility.automatic_migration_sql_eligible(release_note_activation_migration.read_bytes())
         self.assertTrue(eligible, reason)

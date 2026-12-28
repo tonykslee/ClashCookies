@@ -2,6 +2,8 @@ import { LayoutRecord, Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "../prisma";
 import { parseClashLayoutLink } from "./ClashLayoutLinkService";
 
+const LAYOUT_OPEN_DEDUPE_MS = 10 * 60 * 1000;
+
 export type CreateLayoutRecordInput = {
   layoutLink: string;
   title?: string | null;
@@ -375,6 +377,7 @@ export class LayoutService {
             submittedAt: new Date(this.now().getTime()),
             lastConfirmedAt: null,
             lastConfirmedByDiscordUserId: null,
+            lastOpenedAt: null,
           },
         });
 
@@ -568,6 +571,22 @@ export class LayoutService {
     const updated = await this.findById(input.id);
     if (!updated) throw new LayoutRecordNotFoundError(input.id);
     return updated;
+  }
+
+  /**
+   * Purpose: count one tracked-link open. Repeats within the window are dropped by the write itself, so the
+   * rule survives restarts. It never touches confirmation, which only a person can set.
+   */
+  async recordOpen(id: string): Promise<boolean> {
+    const now = this.now();
+    const result = await this.db.layoutRecord.updateMany({
+      where: {
+        id,
+        OR: [{ lastOpenedAt: null }, { lastOpenedAt: { lte: new Date(now.getTime() - LAYOUT_OPEN_DEDUPE_MS) } }],
+      },
+      data: { lastOpenedAt: now },
+    });
+    return result.count === 1;
   }
 
   /** Purpose: derive the current semantic freshness timestamp for one persisted layout. */

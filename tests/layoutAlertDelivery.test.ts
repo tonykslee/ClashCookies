@@ -130,6 +130,40 @@ describe("LayoutAlertDeliveryService", () => {
     expect(rows[0]).toMatchObject({ status: "SENT", destinationId: "alert-channel" });
   });
 
+  it("does not send an alert that was due once the layout has been opened", async () => {
+    const { db, rows } = makeDb({ layout: { lastOpenedAt: new Date("2026-01-28T00:00:00.000Z") } });
+    const result = await new LayoutAlertDeliveryService({ db } as any)
+      .evaluateAndDeliver({ ...ACTIVE_PROD, client: makeClient({}), now: DUE });
+    expect(result.counts.notDue).toBe(1);
+    expect(rows).toHaveLength(0);
+  });
+
+  it("alerts again, once, 28 days after the last open and links the tracked redirect", async () => {
+    vi.stubEnv("DUSK_LAYOUT_LINK_ORIGIN", "https://duskhq.xyz");
+    const opened = new Date("2026-01-28T00:00:00.000Z");
+    const { db, rows } = makeDb({
+      layout: { lastOpenedAt: opened },
+      deliveries: [{ layoutId: "layout-1", freshnessAnchorAt: ANCHOR, target: "CHANNEL" }],
+    });
+    const channelSend = vi.fn(async () => ({ id: "message-2" }));
+    const service = new LayoutAlertDeliveryService({
+      db,
+      botLogChannelService: { getChannelIdForType: vi.fn(async () => "alert-channel") },
+    } as any);
+    const run = () => service.evaluateAndDeliver({
+      ...ACTIVE_PROD, client: makeClient({ channelSend }), now: new Date("2026-02-25T00:00:00.000Z"),
+    });
+
+    expect((await run()).counts.sent).toBe(1);
+    expect((await run()).counts.deduped).toBe(1);
+    expect(rows[1]).toMatchObject({ freshnessAnchorAt: opened, status: "SENT" });
+    const content = channelSend.mock.calls[0]?.[0].content;
+    expect(content).toContain("[Open Layout](<https://duskhq.xyz/l/layout-1?id=");
+    expect(content).toContain("Last opened: <t:");
+    expect(content).not.toContain("Yes, It Opened");
+    vi.unstubAllEnvs();
+  });
+
   it("does not create a delivery for unknown, future, or not-yet-due freshness", async () => {
     for (const layout of [
       { submittedAt: null, lastConfirmedAt: null },

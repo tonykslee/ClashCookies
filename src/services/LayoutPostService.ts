@@ -22,6 +22,8 @@ import {
   layoutAlertConfigService,
 } from "./LayoutAlertConfigService";
 import { BotLogChannelService, botLogChannelService } from "./BotLogChannelService";
+import { deriveLayoutCountdown } from "./LayoutCountdown";
+import { buildLayoutOpenUrl } from "./LayoutOpenLink";
 
 const LAYOUT_POST_PREFIX = "layout";
 const LAYOUT_POST_CUSTOM_ID_MAX_LENGTH = 100;
@@ -193,7 +195,9 @@ export function buildLayoutPostPayload(
   const embed = new EmbedBuilder();
   const title = record.title?.trim();
   const imageUrl = resolveImageUrl(record, imageSource);
-  const versionToken = mode === "link"
+  const openUrl = buildLayoutOpenUrl(record);
+  const tracked = openUrl !== record.layoutLink;
+  const versionToken = mode === "link" && !tracked
     ? buildLayoutPostVersionToken(record.layoutLink, record.submittedAt)
     : undefined;
 
@@ -202,7 +206,9 @@ export function buildLayoutPostPayload(
 
   if (mode === "link") {
     embed.setDescription(
-      `[Open Layout](<${record.layoutLink}>)\n\nDid the layout open successfully in Clash of Clans?`,
+      tracked
+        ? `[Open Layout](<${openUrl}>)\n\nOpening it restarts this layout's estimated 28-day countdown.`
+        : `[Open Layout](<${openUrl}>)\n\nDid the layout open successfully in Clash of Clans?`,
     );
   } else if (mode === "info") {
     embed.setDescription(buildLayoutInfoDescription(record, alertLine));
@@ -211,7 +217,7 @@ export function buildLayoutPostPayload(
   const hasVisibleEmbedContent = Boolean(title || imageUrl || mode !== "collapsed");
   return {
     embeds: hasVisibleEmbedContent ? [embed] : [],
-    components: [buildLayoutPostButtonRow(record.id, mode, versionToken)],
+    components: [buildLayoutPostButtonRow(record.id, mode, versionToken, tracked)],
     allowedMentions: { parse: [], repliedUser: false },
   };
 }
@@ -253,6 +259,13 @@ export function buildLayoutInfoDescription(record: LayoutRecord, alertLine?: str
   }
   if (record.lastConfirmedByDiscordUserId?.trim()) {
     lines.push(`Confirmed by: <@${record.lastConfirmedByDiscordUserId.trim()}>`);
+  }
+  if (record.lastOpenedAt) {
+    lines.push(`Last opened: ${formatRelativeDiscordTimestamp(record.lastOpenedAt)}`);
+  }
+  const countdown = deriveLayoutCountdown(record);
+  if (countdown) {
+    lines.push(`Estimated expiration: <t:${Math.floor(countdown.expiresAt.getTime() / 1000)}:D> (estimate)`);
   }
   if (alertLine) lines.push(alertLine);
 
@@ -473,6 +486,7 @@ function buildLayoutPostButtonRow(
   layoutId: string,
   mode: LayoutPostRenderMode,
   versionToken?: string,
+  tracked = false,
 ): ActionRowBuilder<ButtonBuilder> {
   const buttons = mode === "collapsed"
     ? [
@@ -487,10 +501,15 @@ function buildLayoutPostButtonRow(
       ]
     : mode === "link"
       ? [
-          new ButtonBuilder()
-            .setCustomId(buildLayoutPostCustomId("confirm", layoutId, versionToken))
-            .setLabel("Yes, It Opened")
-            .setStyle(ButtonStyle.Success),
+          // The tracked redirect records the open itself, so there is nothing left to confirm.
+          ...(tracked
+            ? []
+            : [
+                new ButtonBuilder()
+                  .setCustomId(buildLayoutPostCustomId("confirm", layoutId, versionToken))
+                  .setLabel("Yes, It Opened")
+                  .setStyle(ButtonStyle.Success),
+              ]),
           new ButtonBuilder()
             .setCustomId(buildLayoutPostCustomId("close", layoutId))
             .setLabel("Close")

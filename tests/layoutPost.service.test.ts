@@ -197,6 +197,24 @@ describe("layout post rendering", () => {
     ]);
   });
 
+  it("links the tracked redirect and drops the confirmation step once configured", () => {
+    vi.stubEnv("DUSK_LAYOUT_LINK_ORIGIN", "https://duskhq.xyz");
+    const payload = buildLayoutPostPayload(record, "link");
+    const description = payload.embeds?.[0]?.toJSON().description;
+    expect(description).toContain(`[Open Layout](<https://duskhq.xyz/l/${record.id}?id=`);
+    expect(description).not.toContain("Did the layout open");
+    expect(payload.components[0]?.toJSON().components.map((button: any) => button.label)).toEqual(["Close", "Info"]);
+    vi.unstubAllEnvs();
+  });
+
+  it("shows the last open and the estimated expiration in Info", () => {
+    const opened = new Date("2026-09-01T00:00:00.000Z");
+    const description = buildLayoutPostPayload({ ...record, lastOpenedAt: opened }, "info")
+      .embeds?.[0]?.toJSON().description;
+    expect(description).toContain(`Last opened: <t:${opened.getTime() / 1000}:R>`);
+    expect(description).toContain(`Estimated expiration: <t:${opened.getTime() / 1000 + 28 * 86400}:D> (estimate)`);
+  });
+
   it("renders Info metadata in the public post without exposing the URL", () => {
     const payload = buildLayoutPostPayload(record, "info");
     const embed = payload.embeds?.[0]?.toJSON();

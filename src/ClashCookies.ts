@@ -27,6 +27,7 @@ import { TelemetryIngestService } from "./services/telemetry/ingest";
 import { startDuskApiServer } from "./services/api/DuskApiServer";
 import { startDuskWebAccountServer } from "./services/web/DuskWebAccountServer";
 import { startWeightLabWebServer } from "./services/web/WeightLabWebServer";
+import { startLayoutLinkServer } from "./services/web/LayoutLinkServer";
 import { Commands } from "./Commands";
 import { prisma } from "./prisma";
 import "dotenv/config";
@@ -112,6 +113,8 @@ startDuskApiServer(process.env, Commands, client);
 // Website sign-in and player linking. Does nothing unless DUSK_WEB_ENABLED is set.
 startDuskWebAccountServer(process.env, cocService);
 startWeightLabWebServer(process.env);
+// Tracked layout redirect. Does nothing unless DUSK_LAYOUT_LINK_ORIGIN is set.
+startLayoutLinkServer(process.env);
 
 // Register listeners once before login attempts.
 interactionCreate(client, cocService);
