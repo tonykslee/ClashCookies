@@ -174,6 +174,7 @@ Each domain concept must have exactly one authoritative owner.
 | Platform feature policy: feature stages, test servers, testers, their history and what the runtime applied (dormant) | PlatformPolicyStore (only writer of `PlatformPolicyState`/`PlatformPolicyChange`, called by the owner console process); PlatformFeaturePolicy (reader; only writer of `PlatformPolicyRuntime`, active runtime only) |
 | A server's setup progress and choices, whether it is turned on, its waiting-list place and leader role; the limit of 100 distinct active clans across public servers (not `GUILD_ID` or pilot). `GUILD_ID` is always on. Servers that listed clans before setup existed count as turned on | GuildSetup, written only by GuildSetupService; every turn-on and clan add serializes on one advisory lock |
 | Which servers Dusk may collect for right now: joined (Discord client; a server in an outage stays joined, not-ready is unknown and skips), allowed by PlatformGuildAccess and turned on (unreadable setup state answers `GUILD_ID` only). Every background read of GuildClan across servers (war, CWL and member polling, raid capture, reward payout) asks here; nothing is deleted | GuildCollectionAccess |
+| Blacklist member ties: per server and active blacklisted clan, counts of members with a linked account there, when each server was last observed, and each clan's daily request budget and last outcome (counts only; not mirrored) | BlacklistMemberTieChecker (only writer of `BlacklistMemberTie`, `BlacklistMemberTieCoverage` and `BlacklistMemberTieCheck`, active runtime only); `readServerTies` (read) |
 | Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
 | A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | A server's shop items and purchases (Duskits held by a ledger reservation until delivered or refunded) | GuildShopItem and GuildShopPurchase, written only by GuildShopService |
@@ -724,6 +725,16 @@ Guild-aware scheduler checks skip deliveries including recruitment, sync and bas
 
 Guild-originated DMs require a source check before handing the send to Discord. Personal reminders without guild provenance are independent. Already dispatched work, queued DM sends after handoff, interaction-token or webhook responses, lifecycle bookkeeping, registrations and global collection are outside the guild/channel write check. Preserve guild identity on new delivery paths and check access before claiming work and at handoff.
 
+## Blacklist member ties
+
+#2908 slice 1. Nothing is shown, sent, held or blocked by it, and it is not evidence for a `PlatformGuildAccess` decision on its own.
+
+- Every 10 minutes the active runtime takes `ceil(active clans / 72)` (at most 25) due clans from `BlacklistClan`, longest waiting first. Each costs one background `getClan`; the attempt is counted before the request, so a clan costs at most three a UTC day (one unless a check fails, or a server cannot be looked up). A clan the game reports as gone counts as observed and empty.
+- Linked members come from `PlayerLink`. Discord is asked, over the gateway, for those user ids only (100 per request, one a second), for every joined server including blocked ones. A clan with no linked member needs no Discord request.
+- Only a complete observation of a server replaces its findings. A CoC error, an incomplete member list, a failed Discord lookup, unknown joined servers or a stopping runtime changes no finding and records no observation for what was not seen.
+- `readServerTies`: `flagged` is three or more members, or any leader or co-leader, in one active blacklisted clan, however old the finding. `clear` needs every active clan observed for that server within 48 hours. Everything else is `unknown`, including an empty blacklist and a server joined since the observation. Coverage is dropped when Dusk leaves a server.
+- User ids, player tags and names are never stored or logged, and errors from the check are not logged.
+
 ## Platform feature policy
 
 Dormant (#2904): nothing starts the reader, and only the owner console below calls the store, so bot behavior is unchanged. Code in `src/services/platformPolicy/`; none of its tables is mirrored.
@@ -740,6 +751,7 @@ The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is
 - It must not load the bot token, a Discord client, CoC services, pollers or the runtime lifecycle; a test pins everything it can load.
 - It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history only, history insert-only, runtime status read-only.
 - Only `DUSK_PLATFORM_OWNER_ID` gets a session, checked again on every request. The actor of a change comes from the session, never from the request body.
+- Its pages (#2907, `src/owner-console`, copied to `dist` by the build) are served to anyone from a fixed list of paths, so they hold no data or feature name. They derive every state from the API: a version is shown as applied only from a fresh `PlatformPolicyRuntime` heartbeat at or past it, and nothing is claimed about Discord's command list.
 
 ## Developer API access
 
