@@ -4595,3 +4595,34 @@ model ApiUsageRollup {
   @@id([applicationId, bucketStart, granularity, operation, scope, guildId, status])
   @@index([granularity, bucketStart])
 }
+
+/// Platform owner's runtime feature policy. One row. Not mirrored. See PlatformPolicyStore.
+model PlatformPolicyState {
+  id        Int      @id @default(1)
+  version   Int
+  document  Json
+  updatedAt DateTime
+}
+
+/// Append-only: a database trigger in the migration refuses UPDATE, DELETE and TRUNCATE.
+model PlatformPolicyChange {
+  version       Int      @id
+  requestId     String   @unique
+  actorId       String
+  kind          String
+  target        String
+  before        Json
+  after         Json
+  reason        String
+  undoesVersion Int?
+  createdAt     DateTime @default(now())
+}
+
+/// What the active runtime last applied. One row.
+model PlatformPolicyRuntime {
+  id             Int       @id @default(1)
+  appliedVersion Int
+  appliedAt      DateTime?
+  heartbeatAt    DateTime
+  refusal        String?
+}

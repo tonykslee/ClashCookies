@@ -254,6 +254,10 @@
     {
       "path": "prisma/migrations/20261228090000_persist_weight_measurement_mode/migration.sql",
       "sha256": "fb6324e0508a1e37eadefa96bb0ce8892640f0d82d3a6cce4792535364a29716"
+    },
+    {
+      "path": "prisma/migrations/20261229120000_add_platform_policy/migration.sql",
+      "sha256": "105a895f4a4f2f0a20b74fbd75a599f4331d8c78ae902197d1c54573ca53b855"
     }
   ]
 }
