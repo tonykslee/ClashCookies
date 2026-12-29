@@ -25,6 +25,7 @@ import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import { getDuskQuestProgress } from "../services/DuskEarningService";
 import { duskitsConfigured, readDuskitsEnabled } from "../services/DuskitsAvailability";
+import { isPublicGuild } from "../services/GuildCollectionAccess";
 import {
   DuskLedgerEntryCursor,
   DuskBalanceSummary,
@@ -1147,7 +1148,10 @@ export const Dusk: Command = {
     }
     if (interaction.commandName !== "duskit") {
       await interaction.reply({
-        content: "The private wallet is now opened with `/duskit`. Use `/dusk setup` to configure this guild.",
+        // `/duskit` is still in testing, so public servers are not sent to it.
+        content: interaction.guildId && isPublicGuild(interaction.guildId)
+          ? "Use `/dusk setup` to configure this server."
+          : "The private wallet is now opened with `/duskit`. Use `/dusk setup` to configure this guild.",
         ephemeral: true,
         allowedMentions: { parse: [] },
       });
@@ -1395,7 +1399,10 @@ export const TransferHub: Command = {
     await interaction.deferReply({ ephemeral: true });
     try {
       if (!(await findDuskEnrollment(guildId, interaction.user.id))) {
-        await interaction.editReply({ content: "Open `/duskit` first to enroll in this server's Duskits economy.", embeds: [], components: [] });
+        const content = isPublicGuild(guildId)
+          ? "Duskits are not open in this server yet."
+          : "Open `/duskit` first to enroll in this server's Duskits economy.";
+        await interaction.editReply({ content, embeds: [], components: [] });
         return;
       }
       if (!(await readEffectiveTransferScope(guildId))) {

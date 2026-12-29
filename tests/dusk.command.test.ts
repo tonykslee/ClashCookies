@@ -476,7 +476,7 @@ describe("/dusk setup and /duskit portal", () => {
     }));
   });
 
-  it("adds /duskit to this server as soon as setup turns Duskits on, and a failed sync keeps the save", async () => {
+  it("re-applies this server's commands when setup turns Duskits on, and a failed sync keeps the save", async () => {
     // The panel is opened as the primary server, then registration treats this server as a public one.
     const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
     vi.stubEnv("GUILD_ID", "999999999999999999");
@@ -499,8 +499,11 @@ describe("/dusk setup and /duskit portal", () => {
       await setup.press("earning-choice", "string", ["on"]);
       await setup.press("earning-save");
     };
+    const synced = manager.fetch.mock.calls.length;
     await turnOn(panel);
-    await vi.waitFor(() => expect(registered).toEqual([{ name: "duskit" }]));
+    await vi.waitFor(() => expect(manager.fetch.mock.calls.length).toBeGreaterThan(synced));
+    // `/duskit` itself stays with pilot servers.
+    expect(registered).toEqual([]);
 
     vi.restoreAllMocks();
     vi.stubEnv("GUILD_ID", "guild-1");

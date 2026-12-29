@@ -14,16 +14,17 @@ import { GUILD_SERVER_COMMAND_DEFINITIONS } from "./guildServerCommandDefinition
 // (docs/diagnostics/guild-permission-scope-audit.md). Never put a name in two sets.
 
 /** The public baseline: pilots, and every allowed server while the public rollout flag is on. */
-export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "link", "accounts", "todo", "remindme"]);
+export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set([
+  "help", "announce", "dusk", "link", "accounts", "todo", "remindme", "clan", "shop", "permission", "developer",
+]);
 
 // Pilot-only: registered and honored only in servers named by DISCORD_TEST_COMMAND_GUILD_IDS, never by the
-// public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
-// separately approved for public servers.
+// public rollout flag. `/duskit` is still being tested, and `/roster` fails the audit.
 // `/clan`, `/link` and `/accounts` are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "shop", "roster", "developer"]);
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["roster", "duskit"]);
 
 /** Hidden from ordinary public servers: pilots, or public servers the feature's own approval gate allows. */
-export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["clan", "duskit", "transfer-hub", "base-contest"]);
+export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["transfer-hub", "base-contest"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
@@ -39,14 +40,8 @@ const ADMINISTRATOR_PERMISSION = "8";
 /** The approval gate of a gated feature. `null` means it could not be read, so nothing should change. */
 export async function guildFeatureApproval(guildId: string, commandName: string): Promise<boolean | null> {
   if (commandName === "base-contest") return isBaseContestEnabled(guildId);
-  if (commandName !== "clan" && commandName !== "transfer-hub" && commandName !== "duskit") return false;
+  if (commandName !== "transfer-hub") return false;
   try {
-    if (commandName === "clan") {
-      // `read` throws when the state is unreadable; the cached `access` would report it as off.
-      const state = await (await import("./GuildSetupService")).guildSetupService.read(guildId);
-      return state.status === "on" && state.clans.length > 0;
-    }
-    if (commandName === "duskit") return await (await import("./DuskitsAvailability")).readDuskitsEnabled(guildId);
     if ((await getDuskGuildEconomyAuthority(guildId)).source === "unavailable") return null;
     const { readEffectiveTransferScope } = await import("./TransferHubService");
     return (await readEffectiveTransferScope(guildId, { throwOnReadError: true })) !== null;
@@ -78,9 +73,16 @@ function guildClanPayload(command: { name: string }, pilot: boolean, leaderRoleI
   return payload;
 }
 
-/** The synchronous half of the gates. `/clan`, Duskits and the transfer hub need the database, so their handlers enforce it. */
+/** The synchronous half of the gates. The transfer hub needs the database, so its handler enforces it. */
 function guildFeatureOpen(guildId: string, commandName: string): boolean {
   return commandName !== "base-contest" || isBaseContestEnabled(guildId);
+}
+
+/** Whether a server is, or could be approved to be, given a command. For lists of targets such as `/permission`. */
+export function guildCanHaveCommand(guildId: string, commandName: string): boolean {
+  if (!ADDITIONAL_GUILD_COMMAND_NAMES.has(commandName)) return false;
+  if (additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, process.env.GUILD_ID ?? "").has(guildId)) return true;
+  return !ADDITIONAL_PILOT_COMMAND_NAMES.has(commandName) && guildFeatureOpen(guildId, commandName);
 }
 
 export function additionalCommandGuildIds(raw: string | undefined, primaryId: string): Set<string> {

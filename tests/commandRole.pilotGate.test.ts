@@ -57,12 +57,13 @@ beforeEach(() => {
   vi.restoreAllMocks();
   vi.stubEnv("GUILD_ID", PRIMARY);
   vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", PILOT);
-  vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+  // Off by default here, so pilot status is what admits a server.
+  vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "");
 });
 afterEach(() => vi.unstubAllEnvs());
 
-describe("/permission dispatch is pilot-only", () => {
-  it("denies a public-rollout guild that is not a pilot, for the command and for autocomplete", async () => {
+describe("/permission dispatch", () => {
+  it("denies a guild that is not a pilot while the public rollout is off, for the command and for autocomplete", async () => {
     const { handler, run, autocomplete, platformGuildAccess } = await loadDispatcher();
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
     const call = slash(PUBLIC_ONLY);
@@ -85,6 +86,16 @@ describe("/permission dispatch is pilot-only", () => {
     expect(autocomplete).toHaveBeenCalledTimes(1);
   });
 
+  it("runs it for any allowed guild while the public rollout is on", async () => {
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    const { handler, run, autocomplete, platformGuildAccess } = await loadDispatcher();
+    vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
+    await handler(slash(PUBLIC_ONLY));
+    await handler(typing(PUBLIC_ONLY));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(autocomplete).toHaveBeenCalledTimes(1);
+  });
+
   it("denies an opted-in guild once the platform denylist rejects it", async () => {
     const { handler, run, autocomplete, platformGuildAccess } = await loadDispatcher();
     vi.spyOn(platformGuildAccess, "allows").mockImplementation((id) => id !== PILOT);
@@ -98,7 +109,7 @@ describe("/permission dispatch is pilot-only", () => {
     expect(autocomplete).not.toHaveBeenCalled();
   });
 
-  it("denies a guild whose pilot status was removed even while the public rollout is on", async () => {
+  it("denies a guild whose pilot status was removed while the public rollout is off", async () => {
     vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", "");
     const { handler, run, platformGuildAccess } = await loadDispatcher();
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);

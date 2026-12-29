@@ -4,7 +4,7 @@ import { Announce } from "../src/commands/Announce";
 import { GuildClanCommand } from "../src/commands/GuildClan";
 import { Roster } from "../src/commands/Roster";
 import {
-  guildFeatureApproval,
+  isCurrentAdditionalGuildCommandListed,
   registerAdditionalGuildCommands,
 } from "../src/services/AdditionalGuildCommandRegistration";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
@@ -38,7 +38,7 @@ beforeEach(() => {
 });
 
 type Registered = { name: string; delete: ReturnType<typeof vi.fn>; edit: ReturnType<typeof vi.fn>; defaultMemberPermissions?: unknown };
-async function register(guildId: string, leader: string | null | undefined, approved: boolean | null, preexisting: Registered[] = []) {
+async function register(guildId: string, leader: string | null | undefined, preexisting: Registered[] = []) {
   const registered = [...preexisting];
   const create = vi.fn(async (_command: any) => {});
   const guild = {
@@ -50,7 +50,7 @@ async function register(guildId: string, leader: string | null | undefined, appr
     rawGuildIds: pilotId,
     primaryId,
     publicRolloutEnabled: true,
-    guildFeatureApproval: async (_id, name) => (name === "clan" ? approved : false),
+    guildFeatureApproval: async () => false,
     guildLeaderRole: async () => leader,
     commands: [{ name: "clan" }],
     config,
@@ -67,45 +67,37 @@ const existing = (admin: boolean): Registered => ({
 const subcommands = (command: any): string[] => command.options.map((option: { name: string }) => option.name);
 
 describe("/clan in public servers", () => {
-  it("is listed once the server is turned on with a clan, and not before", async () => {
-    const read = vi.spyOn(guildSetupService, "read");
-    read.mockResolvedValue({ status: "on", clans: [clanRow] } as never);
-    expect(await guildFeatureApproval(publicId, "clan")).toBe(true);
-    read.mockResolvedValue({ status: "on", clans: [] } as never);
-    expect(await guildFeatureApproval(publicId, "clan")).toBe(false);
-    read.mockResolvedValue({ status: "waitlisted", clans: [clanRow] } as never);
-    expect(await guildFeatureApproval(publicId, "clan")).toBe(false);
-    read.mockRejectedValue(new Error("down"));
-    expect(await guildFeatureApproval(publicId, "clan")).toBeNull();
+  it("is listed before the server is turned on, and in /help", async () => {
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    vi.spyOn(guildSetupService, "read").mockResolvedValue({ status: "off", clans: [], leaderRoleId: null } as never);
+    expect(await register(publicId, null)).toBeDefined();
+    expect(await isCurrentAdditionalGuildCommandListed(publicId, "clan")).toBe(true);
+    vi.unstubAllEnvs();
   });
 
   it("registers without the Duskits subcommand, hidden from members while no leader role is set", async () => {
-    const command = await register(publicId, null, true);
+    const command = await register(publicId, null);
     expect(subcommands(command)).not.toContain("rewards");
     expect(command.default_member_permissions).toBe("8");
-    expect(subcommands(await register(pilotId, null, false))).toContain("rewards");
+    expect(subcommands(await register(pilotId, null))).toContain("rewards");
   });
 
   it("drops the administrator default when a leader role is set, and restores it when cleared", async () => {
-    expect((await register(publicId, leaderRole, true)).default_member_permissions).toBeNull();
+    expect((await register(publicId, leaderRole)).default_member_permissions).toBeNull();
     const hidden = existing(true);
-    await register(publicId, leaderRole, true, [hidden]);
+    await register(publicId, leaderRole, [hidden]);
     expect(hidden.edit).toHaveBeenCalledWith(expect.objectContaining({ default_member_permissions: null }));
     const open = existing(false);
-    await register(publicId, null, true, [open]);
+    await register(publicId, null, [open]);
     expect(open.edit).toHaveBeenCalledWith(expect.objectContaining({ default_member_permissions: "8" }));
   });
 
-  it("changes nothing that could not be read", async () => {
-    const kept = existing(false);
-    await register(publicId, null, null, [kept]);
-    expect(kept.edit).not.toHaveBeenCalled();
-    expect(kept.delete).not.toHaveBeenCalled();
-    // An unreadable leader role leaves the registered visibility alone and creates hidden.
+  it("leaves the visibility alone when the leader role cannot be read", async () => {
     const open = existing(false);
-    await register(publicId, undefined, true, [open]);
+    await register(publicId, undefined, [open]);
+    expect(open.delete).not.toHaveBeenCalled();
     expect(open.edit.mock.calls[0]?.[0]).not.toHaveProperty("default_member_permissions");
-    expect((await register(publicId, undefined, true)).default_member_permissions).toBe("8");
+    expect((await register(publicId, undefined)).default_member_permissions).toBe("8");
   });
 });
 

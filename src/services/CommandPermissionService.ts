@@ -8,7 +8,7 @@ import {
   PermissionFlagsBits,
   StringSelectMenuInteraction,
 } from "discord.js";
-import { ADDITIONAL_GUILD_COMMAND_NAMES } from "./AdditionalGuildCommandRegistration";
+import { guildCanHaveCommand } from "./AdditionalGuildCommandRegistration";
 import { SettingsService } from "./SettingsService";
 
 export const MANAGE_COMMAND_ROLES_COMMAND = "permission";
@@ -298,7 +298,7 @@ export type CommandPermissionTarget =
 
 /**
  * Purpose: the targets `/permission` may show or change in one server. The configured server
- * (`GUILD_ID`) keeps every target. Any other server only sees targets of commands registered there,
+ * (`GUILD_ID`) keeps every target. Any other server only sees targets of commands it can have,
  * so its administrators cannot browse or pre-configure FWA, raid or other unreviewed commands, and the
  * `!` families (answered only in the configured server) are never offered.
  */
@@ -310,7 +310,7 @@ export function getPermissionTargetsForGuild(
   return COMMAND_PERMISSION_TARGETS.filter(
     (target) =>
       !isPrefixPermissionTarget(target) &&
-      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]) &&
+      guildCanHaveCommand(guildId ?? "", target.split(":")[0]) &&
       // Outside `GUILD_ID`, `/clan` is Administrator-only and has no role policy; these targets name the FWA command.
       target.split(":")[0] !== "clan" &&
       !PRIMARY_ONLY_LINKING_TARGETS.has(target),

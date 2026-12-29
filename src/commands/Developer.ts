@@ -25,6 +25,7 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import { isActivePollingMode } from "../services/PollingModeService";
 import { duskApiApplicationsEnabled } from "../services/api/DuskApiServer";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { ApiAccessError, ApiApplicationService, type ApiApplicationDetail } from "../services/apiAccess/ApiApplicationService";
 import { API_SCOPES, isApiScope, plainText as clean, splitList } from "../services/apiAccess/apiScopes";
 
@@ -545,6 +546,8 @@ async function runHub(
 
   collector.on("collect", async (component: any) => {
     try {
+      // The server can lose the command while a panel is open; the dispatcher answers that press.
+      if (interaction.guildId && !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, "developer")) return;
       if (component.user.id !== interaction.user.id) {
         await component.reply({ content: "This panel belongs to someone else.", ephemeral: true });
         return;
