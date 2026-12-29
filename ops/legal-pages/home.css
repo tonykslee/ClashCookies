@@ -4,7 +4,18 @@
 .top nav a{padding-block:.5rem;text-decoration:none;font-weight:500}
 .top nav a:hover{text-decoration:underline}
 .top .lab-link{font-weight:700}
-.top #account-link{display:inline-flex;align-items:center;min-height:2.75rem;padding:0 1.1rem;border-radius:6px;box-shadow:inset 0 0 0 2px currentColor}
+.top #account-link,#account-menu summary{display:inline-flex;align-items:center;min-height:2.75rem;padding:0 1.1rem;border-radius:6px;box-shadow:inset 0 0 0 2px currentColor}
+.top #account-link[hidden]{display:none}
+#account-menu{position:relative}
+#account-menu summary{gap:.55rem;padding:0 .8rem 0 .4rem;cursor:pointer;list-style:none;font-weight:600}
+#account-menu summary::-webkit-details-marker{display:none}
+#account-menu summary::after{content:"";width:.4rem;height:.4rem;border:solid currentColor;border-width:0 2px 2px 0;rotate:45deg;translate:0 -2px}
+#account-menu[open] summary::after{rotate:225deg;translate:0 2px}
+#account-menu .avatar{width:2rem;height:2rem;flex:none;border-radius:50%;display:inline-grid;place-items:center;background:var(--cta);color:var(--on-cta);font-weight:700}
+#account-menu .name{max-width:11rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#account-menu div{position:absolute;right:0;top:calc(100% + .4rem);display:grid;min-width:12rem;padding:.35rem;border-radius:6px;background:var(--air-top);box-shadow:0 0 0 1px #ffffff2e,0 8px 24px #0008}
+.top #account-menu div a,#account-menu button{min-height:2.75rem;display:flex;align-items:center;padding:0 .8rem;border:0;border-radius:4px;background:none;color:var(--on-air);font:500 1rem/1.2 var(--body);text-align:left;cursor:pointer}
+#account-menu div a:hover,#account-menu button:hover{background:#ffffff1f;text-decoration:none}
 .hero{background:var(--air) 0 0/100% calc(100% - 8rem) no-repeat var(--ground);min-height:min(100svh,60rem);display:flex;flex-direction:column;overflow:hidden;color:var(--on-air)}
 .pitch{position:relative;z-index:1;display:grid;grid-template-columns:1.25fr 1fr;gap:2rem 4rem;align-items:end;padding-top:6.8rem}
 .pitch h1{font-size:clamp(2.6rem,5.2vw,4.9rem)}
@@ -128,7 +139,8 @@ footer p{max-width:44rem}
   .top nav{gap:0 1.1rem;font-size:.97rem}
   /* Sign in sits opposite the logo, so the links below it stay on one line. */
   .top .wrap{position:relative}
-  .top #account-link{position:absolute;top:.875rem;right:0}
+  .top #account-link,#account-menu{position:absolute;top:.875rem;right:0}
+  #account-menu .name{max-width:min(7.5rem,100vw - 16rem)}
   .pitch .actions .button{flex:1 1 100%}
   .log-head{padding:8.5rem 0 7rem}
   .log-head .sun{--d:7rem;right:1.25rem}
