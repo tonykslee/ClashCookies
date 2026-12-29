@@ -6,9 +6,12 @@ import {
   GUILD_LINK_COMMAND_DEFINITION,
 } from "../services/guildServerCommandDefinitions";
 import { createPlayerLink, deletePlayerLink } from "../services/PlayerLinkService";
+import { createLimiter, LINK_ATTEMPTS } from "../services/web/DiscordWebSession";
 import { Accounts } from "./Accounts";
 import { GuildClanCommand } from "./GuildClan";
 import { Link } from "./Link";
+
+const linkAllowed = createLimiter(LINK_ATTEMPTS, Date.now);
 
 export const GuildLinkCommand: Command = {
   ...GUILD_LINK_COMMAND_DEFINITION,
@@ -20,6 +23,10 @@ export const GuildLinkCommand: Command = {
     }
     await interaction.deferReply({ ephemeral: true });
     if (subcommand === "create") {
+      if (!linkAllowed(interaction.user.id)) {
+        await interaction.editReply("Too many link attempts. Wait 10 minutes and try again.");
+        return;
+      }
       // Self-service like the website: the caller only, and an existing owner is never replaced.
       const result = await createPlayerLink({
         playerTag: interaction.options.getString("player-tag", true),

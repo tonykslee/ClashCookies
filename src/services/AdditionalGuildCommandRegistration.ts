@@ -20,10 +20,10 @@ export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk"
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
 // separately approved for public servers.
 // `/clan`, `/link` and `/accounts` are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "shop", "roster", "developer", "duskit"]);
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "shop", "roster", "developer"]);
 
 /** Hidden from ordinary public servers: pilots, or public servers the feature's own approval gate allows. */
-export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["transfer-hub", "base-contest"]);
+export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["duskit", "transfer-hub", "base-contest"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
@@ -39,8 +39,9 @@ const ADMINISTRATOR_PERMISSION = "8";
 /** The approval gate of a gated feature. `null` means it could not be read, so nothing should change. */
 export async function guildFeatureApproval(guildId: string, commandName: string): Promise<boolean | null> {
   if (commandName === "base-contest") return isBaseContestEnabled(guildId);
-  if (commandName !== "transfer-hub") return false;
+  if (commandName !== "transfer-hub" && commandName !== "duskit") return false;
   try {
+    if (commandName === "duskit") return await (await import("./DuskitsAvailability")).readDuskitsEnabled(guildId);
     if ((await getDuskGuildEconomyAuthority(guildId)).source === "unavailable") return null;
     const { readEffectiveTransferScope } = await import("./TransferHubService");
     return (await readEffectiveTransferScope(guildId)) !== null;
@@ -49,7 +50,7 @@ export async function guildFeatureApproval(guildId: string, commandName: string)
   }
 }
 
-/** The synchronous half of the gates. The transfer hub's needs the database, so its handler enforces it. */
+/** The synchronous half of the gates. Duskits and the transfer hub need the database, so their handlers enforce it. */
 function guildFeatureOpen(guildId: string, commandName: string): boolean {
   return commandName !== "base-contest" || isBaseContestEnabled(guildId);
 }
@@ -179,6 +180,13 @@ type Input = {
   logger?: RegisterGuildCommandsInput["logger"];
 };
 
+let resyncRegisteredGuild: ((guild: Guild) => Promise<void>) | null = null;
+
+/** Apply a changed feature approval to one server now, under the same rules as startup. */
+export async function resyncAdditionalGuildCommands(guild: Guild): Promise<void> {
+  await resyncRegisteredGuild?.(guild);
+}
+
 /** Register only the audited names. Per-command REST calls preserve unrelated registrations. */
 export async function registerAdditionalGuildCommands(input: Input): Promise<void> {
   const ids = additionalCommandGuildIds(input.rawGuildIds, input.primaryId);
@@ -210,50 +218,52 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   };
   const logger = input.logger ?? console;
   const allowed = input.guildPolicyAllows ?? (() => true);
-  const pending = new Set<string>();
+  // One run at a time per server, so a later change is applied after the run that may have missed it.
+  const queued = new Map<string, Promise<void>>();
   const retryConfig = {
     baseBackoffMs: input.config.baseBackoffMs,
     maxBackoffMs: input.config.baseBackoffMs * Math.pow(2, Math.max(0, input.config.maxAttempts - 1)),
     maxAttempts: input.config.maxAttempts,
   };
 
-  const updateGuild = async (guild: Guild, revoke: boolean): Promise<void> => {
-    if (guild.id === input.primaryId || !allowed(guild.id) || pending.has(guild.id)) return;
-    pending.add(guild.id);
+  const runUpdate = async (guild: Guild, revoke: boolean): Promise<void> => {
     const manager = guild.commands as unknown as CommandManager;
     const pilot = ids.has(guild.id);
-    try {
-      const { wanted: commandPayloads, staleNames } = revoke
-        ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
-        : await entitlements(guild.id, pilot);
-      const result = await runWithTransientRetry({
-        execute: async () => {
-          const existing = await manager.fetch();
-          for (const command of commandPayloads) {
-            const match = existing.find((registered) => registered.name === command.name);
-            if (revoke) {
-              if (match) await match.delete();
-            } else if (match) {
-              if (!commandMatches(match, command as Record<string, unknown>)) await match.edit(command);
-            } else {
-              await manager.create(command);
-            }
+    const { wanted: commandPayloads, staleNames } = revoke
+      ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
+      : await entitlements(guild.id, pilot);
+    const result = await runWithTransientRetry({
+      execute: async () => {
+        const existing = await manager.fetch();
+        for (const command of commandPayloads) {
+          const match = existing.find((registered) => registered.name === command.name);
+          if (revoke) {
+            if (match) await match.delete();
+          } else if (match) {
+            if (!commandMatches(match, command as Record<string, unknown>)) await match.edit(command);
+          } else {
+            await manager.create(command);
           }
-          for (const name of staleNames) {
-            const stale = existing.find((registered) => registered.name === name);
-            if (stale) await stale.delete();
-          }
-        },
-        config: retryConfig,
-        isTransientError: isTransientRegistrationError,
-      });
-      logger.info?.(`[startup:commands] additional guild_id=${guild.id} status=${result.status}${revoke ? " action=revoke" : ""}`);
-      if (result.status === "failed") {
-        logger.warn?.(`[startup:commands] additional registration unavailable guild_id=${guild.id} attempts=${result.attempts}`);
-      }
-    } finally {
-      pending.delete(guild.id);
+        }
+        for (const name of staleNames) {
+          const stale = existing.find((registered) => registered.name === name);
+          if (stale) await stale.delete();
+        }
+      },
+      config: retryConfig,
+      isTransientError: isTransientRegistrationError,
+    });
+    logger.info?.(`[startup:commands] additional guild_id=${guild.id} status=${result.status}${revoke ? " action=revoke" : ""}`);
+    if (result.status === "failed") {
+      logger.warn?.(`[startup:commands] additional registration unavailable guild_id=${guild.id} attempts=${result.attempts}`);
     }
+  };
+
+  const updateGuild = (guild: Guild, revoke: boolean): Promise<void> => {
+    if (guild.id === input.primaryId || !allowed(guild.id)) return Promise.resolve();
+    const run = (queued.get(guild.id) ?? Promise.resolve()).catch(() => undefined).then(() => runUpdate(guild, revoke));
+    queued.set(guild.id, run);
+    return run;
   };
 
   const handleJoin = async (guild: Guild): Promise<void> => {
@@ -267,6 +277,9 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     else if (ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
   };
 
+  resyncRegisteredGuild = async (guild) => {
+    if (ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
+  };
   input.client.on("guildCreate", (guild) => { void handleJoin(guild); });
   try {
     // One current snapshot is enough for all guilds present at startup.

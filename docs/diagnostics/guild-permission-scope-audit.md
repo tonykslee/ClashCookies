@@ -44,10 +44,10 @@ This table covers `BotSetting` and the clan and layout configuration models. It 
 | Set | Commands | Who gets them |
 | --- | --- | --- |
 | Public | `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme` | pilots, and every allowed server while `DUSK_PUBLIC_GUILD_COMMANDS` is on |
-| Pilot only | `/permission`, `/clan`, `/shop`, `/roster`, `/developer`, `/duskit` | pilots |
-| Gated | `/transfer-hub`, `/base-contest` | pilots, and public servers the feature's gate allows (transfer scope; `BASE_CONTEST_TEST_GUILD_ID`) |
+| Pilot only | `/permission`, `/clan`, `/shop`, `/roster`, `/developer` | pilots |
+| Gated | `/duskit`, `/transfer-hub`, `/base-contest` | pilots, and public servers the feature's gate allows (Duskits on in the server's settings; transfer scope; `BASE_CONTEST_TEST_GUILD_ID`) |
 
-The flag is off by default. Registration is per command (fetch, then create/edit/delete), never a bulk replacement, and leaves the primary guild path unchanged. Each pass deletes stale pilot-only and unapproved gated commands from the non-pilot servers it reaches; an unreadable transfer setting changes nothing. A server that gains or loses a gate is re-registered on the next pass (startup or join), while the transfer and contest handlers check their gates on every use. With the flag unset, non-pilot servers are not visited, so a removed pilot's old entries stay listed but are refused; setting the flag to `false` removes every audited name from allowed non-pilot servers. Unknown or malformed platform policy prevents registration, and `!guild-access ban ID reason` revokes one server.
+The flag is off by default. Registration is per command (fetch, then create/edit/delete), never a bulk replacement, and leaves the primary guild path unchanged. Each pass deletes stale pilot-only and unapproved gated commands from the non-pilot servers it reaches; an unreadable Duskits or transfer setting changes nothing. A `/dusk setup` save that changes a Duskits or transfer gate re-registers that one server at once; other changes apply on the next pass (startup or join). The Duskits, transfer and contest handlers check their gates on every use. With the flag unset, non-pilot servers are not visited, so a removed pilot's old entries stay listed but are refused; setting the flag to `false` removes every audited name from allowed non-pilot servers. Unknown or malformed platform policy prevents registration, and `!guild-access ban ID reason` revokes one server.
 
 `/dusk` and `/clan` are Administrator-only for every subcommand, so they carry `default_member_permissions` in non-primary payloads. Commands with any member-facing use, including `/announce local-time`, stay visible.
 
@@ -59,11 +59,11 @@ Shared reads and writes of the public commands:
 | `/accounts` | the caller's links; game data for those accounts (current player, war weights, FWA catalogues, tracked-clan rep badges); activity rows of the asking server only; profile panels of the caller's own accounts | Refresh updates the stored current-player data for the caller's accounts |
 | `/todo`, `/remindme` | see below | see below |
 
-`/announce`, `/dusk` and `/base-contest` keep the boundaries audited in #2586: template reads and writes target the invoking server, wallet and history are private and caller-only, and contest entries and ballots are private and server-scoped. `/duskit` is no longer public, so a public server with an approved transfer scope offers `/transfer-hub` to members who cannot newly enroll there.
+`/announce`, `/dusk` and `/base-contest` keep the boundaries audited in #2586: template reads and writes target the invoking server, wallet and history are private and caller-only, and contest entries and ballots are private and server-scoped. `/duskit` follows the server's own Duskits settings (`services/DuskitsAvailability.ts`, shared with its handler), so a server with an approved transfer scope also offers enrollment. A server still on legacy environment settings uses the same legacy checks as the handler.
 
 Component IDs for `/link` pages, `/accounts`, `/todo` and `/remindme` pass the same gate in the dispatcher.
 
-Open risk: tag-only `create` lets a member of any public server claim a tag that nobody has linked. It never replaces an owner, and `/link verify` recovers the tag. The website offers the same, with an attempt limit that the command does not have.
+Open risk: tag-only `create` lets a member of any public server claim a tag that nobody has linked. It never replaces an owner, and `/link verify` recovers the tag. The command and the website each limit a member to 10 attempts per 10 minutes (`LINK_ATTEMPTS`, counted separately per surface and reset on restart).
 
 ## Server clan list (#2796)
 

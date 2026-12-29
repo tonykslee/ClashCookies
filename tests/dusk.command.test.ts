@@ -3,6 +3,7 @@ import { buildMarketRow, Dusk, Duskit } from "../src/commands/Dusk";
 import { buildTransferOffersView } from "../src/commands/DuskTransfers";
 import { Commands } from "../src/Commands";
 import { hasPermissionTargetForCommand } from "../src/services/CommandPermissionService";
+import { registerAdditionalGuildCommands } from "../src/services/AdditionalGuildCommandRegistration";
 import { duskLedgerService } from "../src/services/DuskLedgerService";
 import { duskEntitlementService } from "../src/services/DuskEntitlementService";
 import { DUSK_MARKET_ITEM, duskMarketService } from "../src/services/DuskMarketService";
@@ -473,6 +474,41 @@ describe("/dusk setup and /duskit portal", () => {
     expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
       patch: { earning: { rules: { fwaWar: { enabled: false, amount: 4 } } } },
     }));
+  });
+
+  it("adds /duskit to this server as soon as setup turns Duskits on, and a failed sync keeps the save", async () => {
+    vi.stubEnv("GUILD_ID", "999999999999999999");
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    const registered: Array<{ name: string }> = [];
+    const manager = {
+      fetch: vi.fn(async () => ({ find: (match: (command: { name: string }) => boolean) => registered.find(match) })),
+      create: vi.fn(async (command: { name: string }) => { registered.push({ name: command.name }); }),
+    };
+    Object.assign(panel.guild, { id: "guild-1", commands: manager });
+    await registerAdditionalGuildCommands({
+      client: { guilds: { cache: new Map([["guild-1", panel.guild]]) }, on: vi.fn() } as never,
+      primaryId: "999999999999999999", rawGuildIds: undefined, publicRolloutEnabled: true,
+      commands: [{ name: "duskit" }], config: { enabled: true, maxAttempts: 1, baseBackoffMs: 1 }, logger: {},
+    });
+    expect(registered).toEqual([]);
+
+    const turnOn = async (setup: typeof panel) => {
+      await setup.press("navigate", "string", ["earning"]);
+      await setup.press("navigate-earning-review");
+      await setup.press("earning-choice", "string", ["on"]);
+      await setup.press("earning-save");
+    };
+    await turnOn(panel);
+    await vi.waitFor(() => expect(registered).toEqual([{ name: "duskit" }]));
+
+    vi.restoreAllMocks();
+    const failing = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    const fetch = vi.fn().mockRejectedValue(new Error("Missing Access"));
+    Object.assign(failing.guild, { id: "guild-1", commands: { fetch, create: vi.fn() } });
+    await turnOn(failing);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    expect(failing.update).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(failing.view().components[0].toJSON())).not.toContain("unavailable");
   });
 
   it("saves only the explicitly selected account policy", async () => {

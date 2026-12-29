@@ -178,6 +178,50 @@ describe("additional guild slash commands", () => {
     vi.unstubAllEnvs();
   });
 
+  const economy = (patch: Partial<ReturnType<typeof economySettings.defaultDuskGuildEconomyConfig>>) =>
+    ({ source: "database" as const, config: { ...economySettings.defaultDuskGuildEconomyConfig(otherId), ...patch } });
+
+  it("offers /duskit to a public server only while its Duskits settings are on", async () => {
+    const authority = vi.spyOn(economySettings, "getDuskGuildEconomyAuthority").mockResolvedValue(economy({}));
+    const off = economySettings.defaultDuskGuildEconomyConfig(otherId);
+    expect(await guildFeatureApproval(otherId, "duskit")).toBe(false);
+    for (const on of [
+      economy({ earning: { ...off.earning, enabled: true } }),
+      economy({ market: { ...off.market, mode: "held" } }),
+      economy({ transfer: { ...off.transfer, mode: "preview" } }),
+    ]) {
+      authority.mockResolvedValue(on);
+      expect(await guildFeatureApproval(otherId, "duskit")).toBe(true);
+    }
+    authority.mockResolvedValue({ source: "unavailable" });
+    expect(await guildFeatureApproval(otherId, "duskit")).toBeNull();
+    authority.mockRestore();
+  });
+
+  it("lets a public server's /duskit reach its handler, and never registers or deletes it on unknown settings", async () => {
+    const approved = guild(otherId), off = guild(bannedId, ["duskit"]), pilot = guild(testId);
+    await registerAdditionalGuildCommands({
+      client: clientFor(approved, off, pilot).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
+      guildFeatureApproval: async (id, name) => name === "duskit" && id === otherId, commands, config, logger: {},
+    });
+    expect(approved.registered.map(({ name }) => name)).toContain("duskit");
+    expect(off.registered.find(({ name }) => name === "duskit")?.delete).toHaveBeenCalledOnce();
+    expect(pilot.registered.map(({ name }) => name)).toContain("duskit");
+
+    const unknown = guild(otherId, ["duskit"]), fresh = guild(bannedId);
+    await registerAdditionalGuildCommands({
+      client: clientFor(unknown, fresh).client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
+      guildFeatureApproval: async () => null, commands, config, logger: {},
+    });
+    expect(unknown.registered[0]?.delete).not.toHaveBeenCalled();
+    expect(fresh.registered.map(({ name }) => name)).not.toContain("duskit");
+
+    // The synchronous gate admits it; the handler refuses where Duskits are off.
+    const gate = { primaryId, pilotGuildIds: testId, publicEnabled: true, guildPolicyAllows: () => true, commandName: "duskit" };
+    expect(isAdditionalGuildCommandAllowed({ ...gate, guildId: otherId })).toBe(true);
+    expect(isAdditionalGuildCommandAllowed({ ...gate, guildId: otherId, publicEnabled: false })).toBe(false);
+  });
+
   it("hides whole admin-only commands from members outside the primary server only", async () => {
     const pilot = guild(testId);
     const payloads = ["help", "announce", "dusk", "clan", "permission", "transfer-hub"].map((name) => ({ name }));
@@ -399,6 +443,24 @@ describe("additional guild slash commands", () => {
       const { create, reply } = await runCreate("already_linked_to_other_user");
       expect(reply).toContain("/link verify");
       expect(reply).not.toContain("800000000000000008");
+      create.mockRestore();
+    });
+
+    it("limits how often one member can try to link, without affecting others", async () => {
+      const create = vi.spyOn(playerLinks, "createPlayerLink").mockResolvedValue({ outcome: "invalid_tag", playerTag: "" } as never);
+      const attempt = async (userId: string) => {
+        const editReply = vi.fn();
+        await GuildLinkCommand.run({} as never, {
+          user: { id: userId }, options: { getSubcommand: () => "create", getString: () => "#PYLQG" },
+          deferReply: vi.fn(), editReply,
+        } as never, {} as never);
+        return String(editReply.mock.calls[0]?.[0]);
+      };
+      for (let i = 0; i < 10; i += 1) await attempt("600000000000000006");
+      expect(await attempt("600000000000000006")).toContain("Too many link attempts");
+      expect(create).toHaveBeenCalledTimes(10);
+      await attempt("610000000000000006");
+      expect(create).toHaveBeenCalledTimes(11);
       create.mockRestore();
     });
 
