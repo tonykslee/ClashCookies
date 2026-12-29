@@ -1242,7 +1242,7 @@ export default (client: Client, cocService: CoCService): void => {
       autoRoleScheduler.start();
       console.log("Autorole scheduler loop initialized.");
       // Final raid-weekend evidence is captured here so it never depends on someone opening /raids.
-      new RaidFinalCaptureService(cocService, () => [...client.guilds.cache.keys()]).start();
+      new RaidFinalCaptureService(cocService).start();
       // DB-only clan rep role reconcile (startup + hourly); no Clash API calls.
       getTrackedClanRepRoleSyncRuntime(client).start();
     } else {

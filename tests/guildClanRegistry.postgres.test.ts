@@ -3,6 +3,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { GuildClanCommand } from "../src/commands/GuildClan";
 import { prisma } from "../src/prisma";
 import { GUILD_CLAN_LIMIT, GuildClanService } from "../src/services/GuildClanService";
+import { setJoinedGuildSource } from "../src/services/GuildCollectionAccess";
 
 /**
  * Real PostgreSQL proof that each server owns its own clan list.
@@ -17,6 +18,8 @@ const SERVER_B = "200000000000000002";
 
 const service = new GuildClanService();
 const tags = async (guildId: string) => (await service.list(guildId)).map((clan) => clan.clanTag);
+// Collection and rewards run only for servers Dusk is in.
+setJoinedGuildSource(() => [SERVER_A, SERVER_B, "1", "2", "300000000000000003"]);
 
 describe.skipIf(!databaseUrl)("guild clan registry", () => {
   beforeAll(async () => {

@@ -171,6 +171,7 @@ Each domain concept must have exactly one authoritative owner.
 | CWL war-tag-to-event mapping | CwlEventWarTag |
 | Tracked FWA clans | TrackedClan |
 | Which clans each server runs (not FWA enrollment; starts no FWA polling) | GuildClan, written only by GuildClanService |
+| Which servers Dusk may collect for right now: joined (Discord client; a server in an outage stays joined, not-ready is unknown and skips) and allowed by PlatformGuildAccess. Every background read of GuildClan across servers (war, CWL and member polling, raid capture, reward payout) asks here; nothing is deleted | GuildCollectionAccess |
 | Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
 | A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | A server's shop items and purchases (Duskits held by a ledger reservation until delivered or refunded) | GuildShopItem and GuildShopPurchase, written only by GuildShopService |

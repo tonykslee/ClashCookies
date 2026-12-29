@@ -1,4 +1,5 @@
 import { prisma } from "../prisma";
+import { collectionGuildIds } from "./GuildCollectionAccess";
 import { DUSK_EARNING_POLICY, duskEarningDigest, duskEarningWeekStart, DUSK_EARNING_WEEK_MS } from "./DuskEarningPolicy";
 import { GUILD_REWARD_FIELDS, GuildRewardAmounts } from "./guildRewardFields";
 import { isTokenOwnershipProof } from "./PlayerLinkOwnershipService";
@@ -262,7 +263,7 @@ async function gamesAchievements(clans: ClanListing[], amounts: GuildRewardAmoun
 /**
  * Purpose: everything one server owes its members from observed evidence of the clans it lists. Regular wars pay only
  * for competitive clans; CWL, raids, donations, activity and Clan Games pay for every listed clan. Activity that
- * started before the server listed the clan never pays.
+ * started before the server listed the clan never pays. Owes nothing while the server is not in `collectionGuildIds`.
  */
 export async function loadGuildRewards(input: {
   guildId: string;
@@ -271,6 +272,7 @@ export async function loadGuildRewards(input: {
   requireVerifiedAccounts: boolean;
 }) {
   const { guildId, from, to } = input;
+  if (!collectionGuildIds()?.includes(guildId)) return [];
   const clans = await prisma.guildClan.findMany({
     where: { guildId },
     select: { clanTag: true, type: true, createdAt: true },
