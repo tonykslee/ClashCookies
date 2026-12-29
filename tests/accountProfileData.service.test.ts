@@ -15,7 +15,8 @@ vi.mock("../src/prisma", () => ({ prisma: db }));
 vi.mock("../src/services/TodoService", () => ({ buildTodoAccountStatus: state.todo }));
 vi.mock("../src/services/ActivitySignalService", () => ({ ActivitySignalService: class { getState = state.signals; } }));
 vi.mock("../src/services/TodoSnapshotService", () => ({
-  resolveRaidWeekendWindow: () => ({ active: true, startMs: Date.parse("2026-12-25T07:00:00Z"), endMs: Date.parse("2026-12-28T07:00:00Z") }),
+  resolveRaidWeekendWindow: (nowMs: number) => ({ active: nowMs < Date.parse("2026-12-28T07:00:00Z"), startMs: Date.parse("2026-12-25T07:00:00Z"), endMs: Date.parse("2026-12-28T07:00:00Z") }),
+  resolveClanGamesWindow: (nowMs: number) => ({ active: nowMs < Date.parse("2026-12-28T08:00:00Z") }),
 }));
 vi.mock("../src/services/PlayerLinkService", () => ({ listPlayerLinksForDiscordUser: vi.fn().mockResolvedValue([]) }));
 vi.mock("../src/services/AccountDisplayService", () => ({ buildAccountDisplayRows: state.rows }));
@@ -99,6 +100,123 @@ describe("raid log", () => {
     expect(await load(coc([season("20261218T070000.000Z", [{ tag: TAG, attacks: 6 }])]))).toMatchObject({ used: 0 });
     resetAccountProfileCacheForTest();
     expect(await load(coc(new Error("down")))).toMatchObject({ used: null, clanTag: null });
+  });
+});
+
+describe("live check of what is left", () => {
+  const CLAN = "#2QPLY8GV";
+  const WAR_CLAN = "#QGRJ2222";
+  const nowMs = at("2026-12-29T09:00:00").getTime();
+  const stored = (over: object = {}) => ({
+    playerName: "Mira", checked: true, war: null, cwl: null, raids: null, games: null, stale: true,
+    freshness: { war: null, cwl: null }, ...over,
+  });
+  const member = (hits: number) => ({
+    tag: TAG, attacks: Array.from({ length: hits }, (_, order) => ({ order, defenderTag: "#D1", stars: 3, destructionPercentage: 100 })),
+  });
+  const war = (state: string, hits: number, clanTag = CLAN) => ({
+    state, endTime: "20261230T070000.000Z", startTime: "20261229T070000.000Z", attacksPerMember: 2,
+    clan: { tag: clanTag, name: "Dusk Vanguard", members: [member(hits)] },
+    opponent: { tag: "#9999", name: "Them", members: [{ tag: "#D1", mapPosition: 4 }] },
+  });
+  const coc = (over: Record<string, unknown> = {}) => ({
+    getPlayerRaw: vi.fn().mockResolvedValue({ clan: { tag: CLAN, name: "Dusk Vanguard" }, achievements: [] }),
+    getCurrentWar: vi.fn().mockResolvedValue({ state: "notInWar", clan: { members: [] }, opponent: { members: [] } }),
+    getClanWarLeagueGroup: vi.fn().mockResolvedValue(null),
+    getClanWarLeagueWar: vi.fn(),
+    getClanCapitalRaidSeasons: vi.fn().mockResolvedValue([]),
+    ...over,
+  });
+  const load = async (cocService: ReturnType<typeof coc>, status: object = stored(), now = nowMs) => {
+    state.todo.mockResolvedValue(status);
+    return (await loadProfileTodo({ discordUserId: "1", tag: TAG, todoGuildId: null, recordGuildIds: [], cocService: cocService as never, nowMs: now }))!.status;
+  };
+
+  it("replaces an old stored answer with the game's current war", async () => {
+    const status = await load(coc({ getCurrentWar: vi.fn().mockResolvedValue(war("inWar", 1)) }));
+    expect(status.stale).toBe(false);
+    expect(status.war).toMatchObject({ preparation: false, used: 1, max: 2, clanTag: CLAN, attacks: [{ position: 4, stars: 3, destruction: 100 }] });
+  });
+
+  it("trusts nothing to do once every check answered", async () => {
+    const status = await load(coc(), stored({ war: { preparation: false, used: 1, max: 2, endsAt: null, clanTag: CLAN, clanName: null, attacks: [], stale: true } }));
+    expect(status).toMatchObject({ war: null, stale: false });
+  });
+
+  it("finds a war in the stored war clan after the account has moved on", async () => {
+    const getCurrentWar = vi.fn(async (tag: string) => tag === WAR_CLAN ? war("inWar", 2, WAR_CLAN) : { state: "notInWar", clan: { members: [] } });
+    const status = await load(coc({ getCurrentWar }), stored({ war: { preparation: false, used: 0, max: 2, endsAt: null, clanTag: WAR_CLAN, clanName: null, attacks: [], stale: true } }));
+    expect(status.war).toMatchObject({ used: 2, clanTag: WAR_CLAN });
+  });
+
+  it("keeps the stored answer and stays unsure when the war cannot be read", async () => {
+    const kept = { preparation: false, used: 1, max: 2, endsAt: null, clanTag: CLAN, clanName: null, attacks: [], stale: true };
+    for (const getCurrentWar of [vi.fn().mockRejectedValue(new Error("403")), vi.fn().mockResolvedValue(null)]) {
+      resetAccountProfileCacheForTest();
+      const status = await load(coc({ getCurrentWar }), stored({ war: { ...kept } }));
+      expect(status).toMatchObject({ stale: true, war: { used: 1 } });
+    }
+  });
+
+  it("shares one war read for a minute, then reads again", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const service = coc({ getCurrentWar: vi.fn().mockResolvedValue(war("inWar", 1)) });
+      await load(service);
+      await load(service);
+      expect(service.getCurrentWar).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 61_000);
+      await load(service, stored(), nowMs + 61_000);
+      expect(service.getCurrentWar).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads the CWL battle day, not the preparation day after it", async () => {
+    const wars: Record<string, unknown> = { "#W1": war("warEnded", 1), "#W2": war("inWar", 0), "#W3": war("preparation", 0) };
+    const service = coc({
+      getClanWarLeagueGroup: vi.fn().mockResolvedValue({ rounds: [{ warTags: ["#W1"] }, { warTags: ["#W2"] }, { warTags: ["#W3"] }, { warTags: ["#0"] }] }),
+      getClanWarLeagueWar: vi.fn(async (tag: string) => wars[tag]),
+    });
+    const status = await load(service, stored(), at("2026-12-03T09:00:00").getTime());
+    expect(status.cwl).toMatchObject({ preparation: false, used: 0, max: 1, clanTag: CLAN });
+    expect(service.getClanWarLeagueWar).not.toHaveBeenCalledWith("#W1");
+  });
+
+  it("does not ask about CWL outside the CWL part of the month", async () => {
+    const service = coc();
+    await load(service);
+    expect(service.getClanWarLeagueGroup).not.toHaveBeenCalled();
+  });
+
+  it("counts clan games from the game's total", async () => {
+    const getPlayerRaw = vi.fn().mockResolvedValue({ achievements: [{ name: "Games Champion", value: 53000 }] });
+    const games = { points: 1000, target: 4000, endsAt: null, startedAt: null, ended: false, championBaseline: 50000 };
+    const status = await load(coc({ getPlayerRaw }), stored({ games }), at("2026-12-27T09:00:00").getTime());
+    expect(status.games).toMatchObject({ points: 3000 });
+    expect(status.stale).toBe(false);
+  });
+
+  it("answers for an account Dusk has not stored yet", async () => {
+    const status = await load(coc({ getCurrentWar: vi.fn().mockResolvedValue(war("inWar", 0)) }), stored({ checked: false, stale: false }));
+    expect(status).toMatchObject({ checked: true, stale: false, war: { used: 0 } });
+  });
+
+  it("marks the stored answer unsure when the player cannot be read", async () => {
+    const status = await load(coc({ getPlayerRaw: vi.fn().mockRejectedValue(new Error("down")) }), stored({ stale: false }));
+    expect(status).toMatchObject({ stale: true, war: null });
+  });
+
+  it("marks a recent stored answer unsure when the war read fails", async () => {
+    const status = await load(coc({ getCurrentWar: vi.fn().mockRejectedValue(new Error("down")) }), stored({ stale: false }));
+    expect(status).toMatchObject({ stale: true });
+  });
+
+  it("says a private war log hides the war instead of asking the user to retry", async () => {
+    const hidden = Object.assign(new Error("CoC API error 403"), { status: 403 });
+    const status = await load(coc({ getCurrentWar: vi.fn().mockRejectedValue(hidden) }));
+    expect(status).toMatchObject({ stale: false, warHidden: true, war: null });
   });
 });
 

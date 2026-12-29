@@ -484,8 +484,10 @@ export function summarizeLeftToDo(todo: ProfileTodo | null): string | null {
     raids && raids.used !== null && raids.used < raids.max ? plural(raids.max - raids.used, "raid attack") : null,
     games && !games.ended && games.points < games.target ? `${num(games.target - games.points)} clan games points` : null,
   ].filter(Boolean);
-  if (todo.status.stale) return left.length ? `${left.join(", ")} (may be out of date)` : "not known, Dusk is checking again";
+  if (todo.status.stale) return left.length ? `${left.join(", ")} (may be out of date)` : "could not check just now, open this again in a minute";
   if (raids && raids.used === null) left.push("raid attacks not checked yet");
+  if (todo.status.gamesUnknown) left.push("clan games not checked yet");
+  if (todo.status.warHidden) left.push("war hits hidden by the clan's private war log");
   return left.length ? left.join(", ") : "nothing right now";
 }
 
@@ -518,7 +520,7 @@ export function buildTodoPage(
       state: war.preparation ? "idle" : left > 0 ? "left" : "done",
       text: [`### ${war.preparation ? "" : `${mark(left <= 0)} `}${named("war", title)}`, ends(war.preparation ? "Phase ends" : "Ends", war.endsAt, clanText(war.clanName, war.clanTag)), ...lines].join("\n"),
     });
-  } else blocks.push({ state: "idle", text: `### ${named("war", "War")}\nNo war right now.` });
+  } else blocks.push({ state: "idle", text: `### ${named("war", "War")}\n${status.warHidden ? "Hidden by the clan's private war log." : "No war right now."}` });
 
   const { cwl } = status;
   if (cwl) {
@@ -553,7 +555,7 @@ export function buildTodoPage(
       state: done ? "done" : games.ended ? "idle" : "left",
       text: `### ${done ? "✅ " : games.ended ? "" : "🟡 "}${named("games", "Clan games")}: ${num(games.points)} of ${num(games.target)} points\n${ends(games.ended ? "Rewards close" : "Ends", games.endsAt, clan)}`,
     });
-  } else blocks.push({ state: "idle", text: `### ${named("games", "Clan games")}\nNo clan games right now.` });
+  } else blocks.push({ state: "idle", text: `### ${named("games", "Clan games")}\n${status.gamesUnknown ? "Points not checked yet." : "No clan games right now."}` });
 
   const order = { left: 0, done: 1, idle: 2 };
   blocks.sort((a, b) => order[a.state] - order[b.state]);
@@ -562,7 +564,7 @@ export function buildTodoPage(
   const container = startPage(frame, color);
   for (const block of blocks) container.addTextDisplayComponents(text(block.text));
   const freshness = status.war ? ["War", status.freshness.war] as const : status.cwl ? ["CWL", status.freshness.cwl] as const : null;
-  const stale = status.stale ? "-# This may be out of date; Dusk is checking again." : "";
+  const stale = status.stale ? "-# Some of this could not be checked just now and may be out of date." : "";
   const note = [freshness?.[1] ? `-# ${freshness[0]} data from ${relative(freshness[1])}` : "", stale].filter(Boolean).join("\n");
   if (note) container.addTextDisplayComponents(text(note));
   return finish(container, frame);

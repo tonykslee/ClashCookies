@@ -61,6 +61,9 @@ type CurrentRow = Awaited<ReturnType<typeof playerCurrentService.listPlayerCurre
 
 const NOT_ENABLED = "Player profiles are not enabled yet.";
 
+/** Presses seen per profile message, so a slow live check never draws Overview over a page opened since. */
+const presses = new Map<string, number>();
+
 /**
  * Purpose: which servers' records this viewer may see for their own accounts. A user-installed use elsewhere, or a
  * DM, still shows the home server's records to its members, and to nobody else.
@@ -97,6 +100,25 @@ async function resolveProfileIcons(client: Client): Promise<Map<string, string>>
 }
 
 type Show = (container: ContainerBuilder) => Promise<unknown>;
+
+/** Purpose: what the game says is left; the stored answer when the live check fails; null when neither loads. */
+async function loadLeftToDo(
+  client: Client,
+  interaction: ProfileInteraction,
+  cocService: CoCService,
+  discordUserId: string,
+  tag: string,
+): Promise<string | null> {
+  try {
+    const scopes = await resolveScopes(client, interaction);
+    const todo = await loadProfileTodo({ discordUserId, tag, ...scopes, cocService })
+      .catch(() => loadProfileTodo({ discordUserId, tag, ...scopes }));
+    return summarizeLeftToDo(todo);
+  } catch (err) {
+    console.error(`[account-profile] left_to_do failed: ${formatError(err)}`);
+    return null;
+  }
+}
 
 /** Purpose: load only what one page needs and draw it, showing stored data first where it exists. */
 async function showPage(input: {
@@ -135,12 +157,7 @@ async function showPage(input: {
     if (page === "overview") {
       const badges = await resolveCompetitiveLeagueBadgeMap(client);
       const icons = await resolveProfileIcons(client);
-      const leftToDo = own
-        ? await resolveScopes(client, interaction)
-          .then((scopes) => loadProfileTodo({ discordUserId: context.requesterId, tag, ...scopes }))
-          .then(summarizeLeftToDo)
-          .catch(() => null)
-        : null;
+      let leftToDo = own ? "checking now" : null;
       const lastSeenAt = own ? await loadLastObservedActivity(tag).catch(() => null) : undefined;
       const model = (live: LivePlayer | null): OverviewModel => {
         const leagueName = (live ? live.leagueTier?.name : current?.leagueName) ?? null;
@@ -164,11 +181,18 @@ async function showPage(input: {
         await show(buildFailedPage(frame));
         return;
       }
-      await show(buildOverviewPage(frame, model(unseen), icons));
-      // Stored data is on screen already; bring it up to date in the same message.
-      if (current && needsLiveRead(current)) {
-        const live = await loadLivePlayer(cocService, tag);
-        if (live) await show(buildOverviewPage(frame, model(live), icons));
+      const sent = await show(buildOverviewPage(frame, model(unseen), icons)) as { id?: string } | undefined;
+      // Stored data is on screen already; check the game and bring it up to date in the same message.
+      const messageId = sent?.id ?? "";
+      const pressed = presses.get(messageId);
+      const refresh = current && needsLiveRead(current);
+      const [live, checked] = await Promise.all([
+        refresh ? loadLivePlayer(cocService, tag) : null,
+        own ? loadLeftToDo(client, interaction, cocService, context.requesterId, tag) : null,
+      ]);
+      leftToDo = checked;
+      if ((own || live) && presses.get(messageId) === pressed) {
+        await show(buildOverviewPage(frame, model(live ?? unseen), icons));
       }
       return;
     }
@@ -266,6 +290,11 @@ export async function handleAccountProfileInteraction(
   if (!accountProfileEnabled()) return void (await refuse(NOT_ENABLED));
 
   const { action, arg, ...context } = parsed;
+  const messageId = interaction.message?.id;
+  if (messageId) {
+    if (presses.size >= 500) presses.clear();
+    presses.set(messageId, (presses.get(messageId) ?? 0) + 1);
+  }
   await interaction.deferUpdate();
   if (context.origin) accountsListKeepAlive.get(context.origin)?.();
   if (action === "back") {

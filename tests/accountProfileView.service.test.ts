@@ -259,6 +259,14 @@ describe("to-do", () => {
 describe("account follow-ups", () => {
   const unit = (name: string, level: number, maxLevel: number) => ({ name, level, maxLevel, village: "home" });
 
+  it("says what could not be checked instead of claiming nothing is left", () => {
+    const empty = { ...todo.status, war: null, cwl: null, raids: null, games: null };
+    expect(summarizeLeftToDo({ ...todo, status: { ...empty, stale: true } })).toBe("could not check just now, open this again in a minute");
+    expect(summarizeLeftToDo({ ...todo, status: { ...empty, stale: false, gamesUnknown: true } })).toBe("clan games not checked yet");
+    expect(summarizeLeftToDo({ ...todo, status: { ...empty, stale: false, warHidden: true } })).toBe("war hits hidden by the clan's private war log");
+    expect(summarizeLeftToDo({ ...todo, status: { ...empty, stale: false } })).toBe("nothing right now");
+  });
+
   it("drops old CWL results when no CWL is on, and admits unchecked raid attacks", () => {
     const model: ProfileTodo = {
       ...todo,

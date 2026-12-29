@@ -6140,3 +6140,4 @@ function resolveClanGamesWindow(nowMs: number): TodoClanGamesWindow {
 }
 
 export const resolveClanGamesWindowForTest = resolveClanGamesWindow;
+export { resolveClanGamesWindow };
