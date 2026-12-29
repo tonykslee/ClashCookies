@@ -156,8 +156,11 @@ suite("release announcements on disposable PostgreSQL", () => {
 
   it("deduplicates weekly drafts and preserves deferred owner edits across repeated checks", async () => {
     const suffix = Date.now().toString();
+    const scheduleStart = new Date(Date.now() + 60_000);
+    const minute = 60_000;
+    const week = 7 * 24 * 60 * minute;
     const scheduleKey = `America/New_York:weekly-${suffix}`;
-    const empty = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey: `empty-${suffix}`, now: new Date("2026-12-22T15:01:00Z") });
+    const empty = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey: `empty-${suffix}`, now: scheduleStart });
     expect(empty.status).toBe("empty");
     await recordReleaseActivationSummary({
       userId: "release-note-test-owner", activationId: `weekly-source-${suffix}`, productionSha: "b".repeat(40),
@@ -165,7 +168,7 @@ suite("release announcements on disposable PostgreSQL", () => {
     });
     const concurrentCallCount = 16;
     const outcomes = await Promise.all(Array.from({ length: concurrentCallCount }, () =>
-      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-22T15:01:00Z") }),
+      prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: scheduleStart }),
     ));
     const drafts = outcomes.flatMap((result) => "draft" in result ? [result.draft] : []);
     expect(drafts, `Concurrent results: ${outcomes.map((result) => result.status).join(", ")}`).toHaveLength(concurrentCallCount);
@@ -174,27 +177,27 @@ suite("release announcements on disposable PostgreSQL", () => {
     expect(await db.releaseNoteDraft.count({ where: { weeklyScheduleKey: scheduleKey } })).toBe(1);
     expect(await db.releaseNoteActivationSummary.count({ where: { weeklyDraftId: weeklyDraft.id } })).toBe(1);
     const notificationClaims = await Promise.all([
-      claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date("2026-12-22T15:02:00Z") }),
-      claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date("2026-12-22T15:02:00Z") }),
+      claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date(scheduleStart.getTime() + minute) }),
+      claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date(scheduleStart.getTime() + minute) }),
     ]);
     expect(notificationClaims.filter(Boolean)).toHaveLength(1);
     await finishReleaseDraftNotification({ draftId: weeklyDraft.id, token: notificationClaims.find(Boolean)!, outcome: "unknown" });
-    expect(await claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date("2026-12-22T15:03:00Z") })).toBeNull();
-    const edited = await deferReleaseDraft({ userId: "release-note-test-owner", draftId: weeklyDraft.id, expectedRevision: 1, until: new Date("2026-12-29T00:00:00Z") });
+    expect(await claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: 1, now: new Date(scheduleStart.getTime() + 2 * minute) })).toBeNull();
+    const edited = await deferReleaseDraft({ userId: "release-note-test-owner", draftId: weeklyDraft.id, expectedRevision: 1, until: new Date(scheduleStart.getTime() + week) });
     await recordReleaseActivationSummary({
       userId: "release-note-test-owner", activationId: `weekly-source-later-${suffix}`, productionSha: "c".repeat(40),
       verifiedAt: new Date(Date.now() - 5_000), verificationEvidence: "synthetic owner-attested test receipt", summary: "A later synthetic change.",
     });
-    const beforeDefer = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-28T23:59:00Z") });
+    const beforeDefer = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date(scheduleStart.getTime() + week - minute) });
     expect(beforeDefer.status).toBe("deferred");
-    const afterDefer = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-29T00:01:00Z") });
+    const afterDefer = await prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date(scheduleStart.getTime() + week + minute) });
     expect(afterDefer.status).toBe("existing");
     expect(afterDefer.draft?.body).toBe(edited.body);
-    const dueNotification = await claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: edited.revision, now: new Date("2026-12-29T00:01:00Z") });
+    const dueNotification = await claimReleaseDraftNotification({ userId: "release-note-test-owner", draftId: weeklyDraft.id, revision: edited.revision, now: new Date(scheduleStart.getTime() + week + minute) });
     expect(dueNotification).toBeTruthy();
     await finishReleaseDraftNotification({ draftId: weeklyDraft.id, token: dueNotification!, outcome: "sent" });
     const published = await publishReleaseDraft({ userId: "release-note-test-owner", draftId: weeklyDraft.id, expectedRevision: edited.revision, channelId: "12345678901234567" });
-    await expect(prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date("2026-12-29T00:02:00Z") })).resolves.toEqual({ status: "already-covered" });
+    await expect(prepareWeeklyReleaseDraft({ userId: "release-note-test-owner", scheduleKey, now: new Date(scheduleStart.getTime() + week + 2 * minute) })).resolves.toEqual({ status: "already-covered" });
     expect(published.draftId).toBe(weeklyDraft.id);
   });
 

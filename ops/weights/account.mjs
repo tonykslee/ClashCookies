@@ -17,7 +17,7 @@ const date = (v, options) => new Date(v).toLocaleDateString([], options ?? { dat
 const day = (v) => date(v, { month: 'short', day: 'numeric' });
 
 let accounts = [], selected = null, entries = [], signedIn = false, check = null;
-let lab = { exportText: '', townHall: null, measured: null, goal: null };
+let lab = { exportText: '', townHall: null, measured: null, measurementMode: null, goal: null };
 /** snapshot is the saved entry currently on screen; it is shown, never saved again. */
 let snapshot = null, exportKey = null, savedSignature = null, timer = null, view = 0, filling = false;
 
@@ -207,7 +207,7 @@ function renderHistory() {
   })));
 }
 
-const signature = () => JSON.stringify([selected, lab.exportText, lab.measured, lab.goal]);
+const signature = () => JSON.stringify([selected, lab.exportText, lab.measured, lab.measurementMode, lab.goal]);
 
 async function save() {
   clearTimeout(timer);
@@ -218,7 +218,7 @@ async function save() {
   savedSignature = sent; status('Saving…');
   let result;
   try {
-    result = await call('/lab/api/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ playerTag: tag, export: body, measuredWeight: lab.measured, goalWeight: lab.goal, calculatorVersion: CALCULATOR_VERSION }) });
+    result = await call('/lab/api/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ playerTag: tag, export: body, measuredWeight: lab.measured, measurementMode: lab.measurementMode, goalWeight: lab.goal, calculatorVersion: CALCULATOR_VERSION }) });
   } catch { result = { status: 0, body: {} }; }
   if (!result) return;
   if (result.status !== 200 && result.status !== 201) {
