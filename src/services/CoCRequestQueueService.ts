@@ -497,8 +497,10 @@ export class CoCRequestQueueService {
             controller.abort();
           }, requestTimeoutMs)
         : null;
+      const startedAtMs = Date.now();
       try {
         const result = await task.run(controller.signal);
+        this.recordProviderTiming(task, Date.now() - startedAtMs, "success");
         this.endMaintenance();
         this.noteSuccess();
         task.resolve(result);
@@ -511,6 +513,7 @@ export class CoCRequestQueueService {
               cause: err,
             })
           : err;
+        this.recordProviderTiming(task, Date.now() - startedAtMs, "failure", resolveHttpStatus(failure), timedOut);
         this.noteFailure(failure, task);
         task.reject(failure);
       } finally {
@@ -536,6 +539,27 @@ export class CoCRequestQueueService {
       `[coc-queue] event=dispatch priority=${task.priority} source=${task.source} operation=${task.operation} detail=${task.detail ?? "none"} wait_ms=${waitMs} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length} in_flight=${this.inFlight} penalty_ms=${this.penaltyMs} spacing_ms=${this.currentSpacingMs()}`,
     );
     this.recordDispatchTelemetry(task, waitMs);
+  }
+
+  /** Purpose: record the provider's share of a read's time, apart from its wait in the queue. */
+  private recordProviderTiming(
+    task: PendingCoCQueueTask<unknown>,
+    durationMs: number,
+    status: "success" | "failure",
+    httpStatus: number | null = null,
+    timeout = false,
+  ): void {
+    this.telemetryIngest.recordApiTiming({
+      namespace: "coc_provider",
+      operation: task.operation,
+      source: "api",
+      status,
+      guildId: task.telemetryContext?.guildId ?? null,
+      commandName: task.telemetryContext?.commandName ?? null,
+      durationMs,
+      errorCode: httpStatus ? `HTTP_${httpStatus}` : undefined,
+      timeout,
+    });
   }
 
   private noteSkipped(

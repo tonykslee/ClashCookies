@@ -155,6 +155,8 @@ At most 1000 interactive reads wait at once (`COC_REQUEST_QUEUE_MAX_INTERACTIVE`
 
 A 429 or 503 with `Retry-After` (seconds or date) stops new requests until that time; repeated answers extend the one pause. A maintenance 503 (`event=maintenance_started`) fails every waiting and new read with the same 503 and sends one probe every 30 s (`COC_REQUEST_QUEUE_MAINTENANCE_PROBE_MS`, or `Retry-After`) until the API answers (`event=maintenance_ended`). A rejected Dusk key logs `event=key_rejected` and reaches callers without an HTTP status, so it is never mistaken for a private war log or a wrong player token. Clash errors are copied without the request, key or player token.
 
+Each dispatched read records two timings: its queue wait (`coc_queue` `interactive_wait` or `background_wait`) and the provider's response time (`coc_provider`, by operation). Neither carries a tag.
+
 ## Player collection cycles (#2287)
 
 Scheduled Todo player refreshes run in chunks of 25 with no delay between chunks. The shared CoC queue still provides request spacing, interactive-first dispatch, stale-task skipping and 429 backoff. The first war poll after startup does not block other schedulers.
