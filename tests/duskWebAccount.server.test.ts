@@ -28,6 +28,7 @@ import {
 
 const ORIGIN = "https://duskhq.example";
 const USER_ID = "111111111111111111";
+const AVATAR = "0123456789abcdef0123456789abcdef";
 const OTHER_ID = "222222222222222222";
 const config: DuskWebAccountConfig = {
   origin: ORIGIN,
@@ -54,7 +55,7 @@ let verify: ReturnType<typeof vi.fn>;
 const fakeDiscord = (async (url: string, init?: RequestInit) => {
   discordCalls.push({ url, body: String(init?.body ?? "") });
   if (url.endsWith("/oauth2/token")) return new Response(JSON.stringify({ access_token: "discord-token" }), { status: 200 });
-  return new Response(JSON.stringify({ id: USER_ID, username: "tilo", global_name: "Tilo" }), { status: 200 });
+  return new Response(JSON.stringify({ id: USER_ID, username: "tilo", global_name: "Tilo", avatar: AVATAR }), { status: 200 });
 }) as unknown as DiscordFetch;
 
 beforeEach(async () => {
@@ -106,7 +107,7 @@ describe("Dusk web account sign-in", () => {
     expect(cookie).toBeTruthy();
     expect(Buffer.from(cookie.split("=")[1].split(".")[0], "base64url").toString()).not.toContain("discord-token");
     expect(discordCalls[0].body).toContain("code_verifier=");
-    expect(await me(cookie)).toEqual({ user: { id: USER_ID, name: "Tilo" }, accounts: [] });
+    expect(await me(cookie)).toEqual({ user: { id: USER_ID, name: "Tilo", avatar: AVATAR }, accounts: [] });
   });
 
   it("rejects a callback whose state was not issued to this browser", async () => {

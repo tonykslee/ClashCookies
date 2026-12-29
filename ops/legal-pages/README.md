@@ -33,6 +33,8 @@ Check the page files with `python3 -m unittest ops/legal-pages/test_preview.py`.
 
 ## Website sign-in and player linking
 
+The homepage and changelog header show a signed-in visitor's Discord name and picture with a menu holding Your accounts and Sign out. The picture loads from Discord, so the `duskhq.xyz` Content-Security-Policy needs `img-src 'self' https://cdn.discordapp.com`; without it the header shows the first letter of the name instead.
+
 `/account` lets a visitor sign in with Discord and link player tags. The page calls `/auth/*` and `/account/api/*` on its own origin; the bot answers those on a separate listener that is off by default and never starts in mirror mode. Links are written through the same service as `/link create` and `/link verify`. A tag someone else holds moves only when its in-game API token is supplied.
 
 To turn it on, an operator needs to:
