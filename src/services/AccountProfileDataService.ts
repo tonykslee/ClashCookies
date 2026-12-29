@@ -9,6 +9,7 @@ import { buildTodoAccountStatus, type TodoAccountStatus } from "./TodoService";
 import { resolveRaidWeekendWindow } from "./TodoSnapshotService";
 import { parseCocTime } from "./war-events/core";
 import { listVerifiedWeights, type WeightLabVillage } from "./WeightLabHistoryService";
+import { totalWarWeight } from "./weightLabCheck";
 import { isWeightLabEnabled } from "./web/WeightLabWebServer";
 
 /**
@@ -127,7 +128,7 @@ export async function loadProfileWeight(input: {
       ? prisma.weightLabAnalysis.findFirst({
           where: { discordUserId, playerTag: tag },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-          select: { measuredWeight: true, createdAt: true, village: true },
+          select: { measuredWeight: true, measurementMode: true, townHall: true, createdAt: true, village: true },
         }).catch(() => null)
       : null,
   ]);
@@ -165,7 +166,7 @@ export async function loadProfileWeight(input: {
         return { weight: { kind: "recorded", value, source: "Stored in Dusk", at: null }, village };
     }
   }
-  if (saved) return { weight: { kind: "recorded", value: saved.measuredWeight, source: "Saved in Weight Lab", at: saved.createdAt }, village };
+  if (saved) return { weight: { kind: "recorded", value: totalWarWeight(saved.measuredWeight, saved.townHall, saved.measurementMode as "auto" | "total" | "storage" | null), source: "Saved in Weight Lab", at: saved.createdAt }, village };
   return { weight: { kind: "none" }, village };
 }
 

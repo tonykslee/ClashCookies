@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
 import { getPlayerLinksForDiscordUserWithTrust, normalizePlayerTag } from "./PlayerLinkService";
-import { readWeightCheck, type WeightCheck } from "./weightLabCheck";
+import { readWeightCheck, resolveStoredWeight, totalWarWeight, type WeightCheck, type WeightLabMeasurementMode } from "./weightLabCheck";
 
 /**
  * Private Weight Lab history. PlayerLink stays the only owner of who holds a tag: every read and write needs the
@@ -24,6 +24,7 @@ export type WeightLabEntry = {
   savedAt: string;
   exportedAt: string;
   measuredWeight: number;
+  measurementMode: WeightLabMeasurementMode | null;
   goalWeight: number | null;
   townHall: number;
   calculatorVersion: string;
@@ -77,12 +78,12 @@ function normalizeVillage(input: Record<string, unknown>, now: number): { villag
 }
 
 const entrySelect = {
-  id: true, playerTag: true, createdAt: true, exportCapturedAt: true, measuredWeight: true,
+  id: true, playerTag: true, createdAt: true, exportCapturedAt: true, measuredWeight: true, measurementMode: true,
   goalWeight: true, townHall: true, calculatorVersion: true,
 } satisfies Prisma.WeightLabAnalysisSelect;
 
 function toEntry({ createdAt, exportCapturedAt, ...row }: Prisma.WeightLabAnalysisGetPayload<{ select: typeof entrySelect }>): WeightLabEntry {
-  return { ...row, savedAt: createdAt.toISOString(), exportedAt: exportCapturedAt.toISOString() };
+  return { ...row, measurementMode: row.measurementMode as WeightLabMeasurementMode | null, measuredWeight: totalWarWeight(row.measuredWeight, row.townHall, row.measurementMode as WeightLabMeasurementMode | null), savedAt: createdAt.toISOString(), exportedAt: exportCapturedAt.toISOString() };
 }
 
 /** Purpose: confirm the member holds the tag, and keep that true until the surrounding transaction ends. */
@@ -96,17 +97,26 @@ async function holdsTag(tx: Prisma.TransactionClient, discordUserId: string, pla
 export async function listWeightLabAccounts(discordUserId: string) {
   const links = await getPlayerLinksForDiscordUserWithTrust({ discordUserId });
   const playerTags = links.map((link) => link.playerTag);
-  const [current, saved] = await Promise.all([
+  const [current, saved, newest] = await Promise.all([
     prisma.playerCurrent.findMany({ where: { playerTag: { in: playerTags } }, select: { playerTag: true, playerName: true, townHall: true } }),
     prisma.weightLabAnalysis.groupBy({ by: ["playerTag"], where: { discordUserId, playerTag: { in: playerTags } }, _max: { createdAt: true } }),
+    // The same "newest export" the weight check reads, one row per account.
+    prisma.weightLabAnalysis.findMany({
+      where: { discordUserId, playerTag: { in: playerTags } },
+      distinct: ["playerTag"],
+      orderBy: [{ playerTag: "asc" }, { exportCapturedAt: "desc" }, { createdAt: "desc" }],
+      select: { playerTag: true, measuredWeight: true, measurementMode: true, townHall: true },
+    }),
   ]);
   return links.map(({ playerTag, playerName }) => {
     const known = current.find((row) => row.playerTag === playerTag);
+    const weight = newest.find((row) => row.playerTag === playerTag);
     return {
       playerTag,
       playerName: playerName ?? known?.playerName ?? null,
       townHall: known?.townHall ?? null,
       lastSavedAt: saved.find((row) => row.playerTag === playerTag)?._max.createdAt?.toISOString() ?? null,
+      warWeight: weight ? totalWarWeight(weight.measuredWeight, weight.townHall, weight.measurementMode as WeightLabMeasurementMode | null) : null,
     };
   });
 }
@@ -144,8 +154,9 @@ export async function openWeightLabAnalysis(discordUserId: string, id: string) {
  */
 export async function saveWeightLabAnalysis(discordUserId: string, input: Record<string, unknown>, now = Date.now()): Promise<WeightLabSaveResult> {
   const playerTag = typeof input.playerTag === "string" ? normalizePlayerTag(input.playerTag) : "";
-  const { measuredWeight, goalWeight = null, calculatorVersion } = input;
+  const { measuredWeight, measurementMode, goalWeight = null, calculatorVersion } = input;
   if (!playerTag || !integer(measuredWeight, 1, MAX_WEIGHT) || !(goalWeight === null || integer(goalWeight, 1, MAX_WEIGHT))
+    || !["auto", "total", "storage"].includes(String(measurementMode))
     || typeof calculatorVersion !== "string" || !/^[A-Za-z0-9._-]{1,64}$/.test(calculatorVersion)) {
     return { outcome: "invalid_request" };
   }
@@ -155,6 +166,8 @@ export async function saveWeightLabAnalysis(discordUserId: string, input: Record
   if (exportTag !== playerTag) return { outcome: "wrong_account" };
   const normalized = normalizeVillage(source, now);
   if (!normalized) return { outcome: "invalid_export" };
+  const mode = measurementMode as WeightLabMeasurementMode;
+  if (resolveStoredWeight(measuredWeight, normalized.townHall, mode).total > MAX_WEIGHT) return { outcome: "invalid_request" };
 
   const contentHash = createHash("sha256").update(JSON.stringify(normalized.village)).digest("hex");
   const key = { discordUserId_playerTag_contentHash: { discordUserId, playerTag, contentHash } };
@@ -166,14 +179,14 @@ export async function saveWeightLabAnalysis(discordUserId: string, input: Record
     }
     const { count } = await tx.weightLabAnalysis.createMany({
       data: [{
-        discordUserId, playerTag, contentHash, measuredWeight, goalWeight, calculatorVersion,
+        discordUserId, playerTag, contentHash, measuredWeight, measurementMode: mode, goalWeight, calculatorVersion,
         townHall: normalized.townHall,
         exportCapturedAt: new Date(normalized.village.timestamp * 1000),
         village: normalized.village as unknown as Prisma.InputJsonValue,
       }],
       skipDuplicates: true,
     });
-    const row = await tx.weightLabAnalysis.update({ where: key, data: count ? {} : { measuredWeight, goalWeight, calculatorVersion }, select: entrySelect });
+    const row = await tx.weightLabAnalysis.update({ where: key, data: count ? {} : { measuredWeight, measurementMode: mode, goalWeight, calculatorVersion }, select: entrySelect });
     return { outcome: count ? "saved" : "duplicate", entry: toEntry(row), check: await readWeightCheck(discordUserId, playerTag, now, tx) };
   });
 }

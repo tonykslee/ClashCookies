@@ -3,6 +3,7 @@
  * With accounts off, or signed out, nothing about a village leaves the browser.
  */
 import { accountsEnabled } from './account-config.mjs';
+import { sortAccounts } from './measurement.mjs';
 
 const CALCULATOR_VERSION = 'weights-2026-11-23';
 const SECTIONS = ['buildings', 'traps', 'units', 'siege_machines', 'heroes', 'spells', 'pets', 'equipment'];
@@ -16,7 +17,7 @@ const date = (v, options) => new Date(v).toLocaleDateString([], options ?? { dat
 const day = (v) => date(v, { month: 'short', day: 'numeric' });
 
 let accounts = [], selected = null, entries = [], signedIn = false, check = null;
-let lab = { exportText: '', townHall: null, measured: null, goal: null };
+let lab = { exportText: '', townHall: null, measured: null, measurementMode: null, goal: null };
 /** snapshot is the saved entry currently on screen; it is shown, never saved again. */
 let snapshot = null, exportKey = null, savedSignature = null, timer = null, view = 0, filling = false;
 
@@ -37,6 +38,7 @@ const account = () => accounts.find((a) => a.playerTag === selected);
 const label = (a) => a.playerName ?? a.playerTag;
 
 const UNVERIFIED = {
+  storage_reading: 'This was saved as one storage reading, so it was multiplied by 5 and not checked.',
   unsupported_town_hall: 'The check only covers Town Hall 15, 17 and 18 so far.',
   unknown_levels: 'This village has upgrades the check does not know yet.',
   too_far: 'It is more than 2,000 away from what this village export suggests.',
@@ -205,7 +207,7 @@ function renderHistory() {
   })));
 }
 
-const signature = () => JSON.stringify([selected, lab.exportText, lab.measured, lab.goal]);
+const signature = () => JSON.stringify([selected, lab.exportText, lab.measured, lab.measurementMode, lab.goal]);
 
 async function save() {
   clearTimeout(timer);
@@ -216,7 +218,7 @@ async function save() {
   savedSignature = sent; status('Saving…');
   let result;
   try {
-    result = await call('/lab/api/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ playerTag: tag, export: body, measuredWeight: lab.measured, goalWeight: lab.goal, calculatorVersion: CALCULATOR_VERSION }) });
+    result = await call('/lab/api/analyses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ playerTag: tag, export: body, measuredWeight: lab.measured, measurementMode: lab.measurementMode, goalWeight: lab.goal, calculatorVersion: CALCULATOR_VERSION }) });
   } catch { result = { status: 0, body: {} }; }
   if (!result) return;
   if (result.status !== 200 && result.status !== 201) {
@@ -229,6 +231,8 @@ async function save() {
   const entry = result.body.entry;
   const chosen = accounts.find((a) => a.playerTag === tag);
   if (chosen && !(chosen.lastSavedAt > entry.savedAt)) chosen.lastSavedAt = entry.savedAt;
+  if (chosen && result.body.check) chosen.warWeight = result.body.check.measuredWeight;
+  accounts = sortAccounts(accounts);
   renderAccounts();
   if (selected !== tag) return;
   status(result.body.outcome === 'saved' ? `Saved to ${label(chosen)}'s history.` : `Updated the saved result from ${date(entry.savedAt)}.`);
@@ -287,7 +291,7 @@ async function refresh() {
   const result = await call('/lab/api/me');
   if (!result) return false;
   if (result.status !== 200) return false;
-  signedIn = true; accounts = result.body.accounts;
+  signedIn = true; accounts = sortAccounts(result.body.accounts);
   $('#signin').hidden = true; $('#account').hidden = false; $('#account-signed-in').hidden = false; $('#account-name').textContent = result.body.user.name;
   renderAccounts();
   return true;
@@ -303,7 +307,7 @@ async function start() {
   }
   if (!response.ok) return;
   const data = await response.json();
-  signedIn = true; accounts = data.accounts;
+  signedIn = true; accounts = sortAccounts(data.accounts);
   $('#account').hidden = false; $('#account-signed-in').hidden = false; $('#account-name').textContent = data.user.name;
   if (!accounts.length) { note('No linked accounts yet. Link one to save your history.'); return; }
   let remembered = null;

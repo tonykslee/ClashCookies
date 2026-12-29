@@ -6,6 +6,7 @@ import { createPlayerLink, deletePlayerLink, revokePlayerLinkVerification } from
 import { listVerifiedWeights } from "../src/services/WeightLabHistoryService";
 import { WEIGHT_CHECK_MODEL, villageUpgradePoints } from "../src/services/weightLabCheck";
 import { loadRefitPairs } from "../src/services/weightLabRefit";
+import { loadProfileWeight } from "../src/services/AccountProfileDataService";
 import { createWeightLabHandler } from "../src/services/web/WeightLabWebServer";
 import type { DiscordFetch } from "../src/services/web/DiscordWebSession";
 import { assertDisposableDatabaseUrl } from "./helpers/disposableDatabase";
@@ -83,6 +84,7 @@ const submission = (tag: string, extra: Record<string, unknown> = {}) => ({
   playerTag: tag,
   export: village(tag),
   measuredWeight: 150000,
+  measurementMode: "auto",
   goalWeight: null,
   calculatorVersion: "2026-11-23.1",
   ...extra,
@@ -113,8 +115,8 @@ describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
     const me = await get("/lab/api/me", await signIn(ALICE));
     expect(me.status).toBe(200);
     expect(me.body.accounts).toEqual([
-      { playerTag: MAIN, playerName: "Mossfern", townHall: 16, lastSavedAt: null },
-      { playerTag: ALT, playerName: null, townHall: null, lastSavedAt: null },
+      { playerTag: MAIN, playerName: "Mossfern", townHall: 16, lastSavedAt: null, warWeight: null },
+      { playerTag: ALT, playerName: null, townHall: null, lastSavedAt: null, warWeight: null },
     ]);
   });
 
@@ -139,6 +141,58 @@ describe.skipIf(!databaseUrl)("Weight Lab private history", () => {
     await save(cookie, submission(ALT, { measuredWeight: 90000 }));
     expect((await history(cookie, MAIN)).body.entries.map((e: any) => e.measuredWeight)).toEqual([150000]);
     expect((await history(cookie, ALT)).body.entries.map((e: any) => e.measuredWeight)).toEqual([90000]);
+  });
+
+  it("shows a saved storage reading as the unverified total everywhere", async () => {
+    const cookie = await signIn(ALICE);
+    const saved = await save(cookie, submission(MAIN, { measuredWeight: 33800 }));
+    expect(saved.body.entry.measuredWeight).toBe(169000);
+    const listed = await history(cookie, MAIN);
+    expect(listed.body.entries.map((e: any) => e.measuredWeight)).toEqual([169000]);
+    expect(listed.body.check).toMatchObject({ status: "unverified", reason: "storage_reading", measuredWeight: 169000 });
+    expect((await get("/lab/api/me", cookie)).body.accounts[0].warWeight).toBe(169000);
+  });
+
+  it("persists explicit Total, Auto and One storage semantics through every Weight Lab read", async () => {
+    const cookie = await signIn(ALICE);
+    const th9 = (tag: string) => village(tag, { buildings: [{ data: 1000001, lvl: 9 }] });
+    const explicitTotal = await save(cookie, submission(MAIN, { export: th9(MAIN), measuredWeight: 14000, measurementMode: "total" }));
+    const automatic = await save(cookie, submission(ALT, { export: th9(ALT), measuredWeight: 14000, measurementMode: "auto" }));
+    expect(explicitTotal.body.entry.measuredWeight).toBe(14000);
+    expect(automatic.body.entry.measuredWeight).toBe(70000);
+    expect((await history(cookie, MAIN)).body.entries[0].measuredWeight).toBe(14000);
+    expect((await history(cookie, ALT)).body.entries[0].measuredWeight).toBe(70000);
+    const accounts = (await get("/lab/api/me", cookie)).body.accounts;
+    expect(new Map(accounts.map((account: any) => [account.playerTag, account.warWeight]))).toEqual(new Map([[MAIN, 14000], [ALT, 70000]]));
+    const enabled = process.env.DUSK_WEIGHT_LAB_ENABLED;
+    process.env.DUSK_WEIGHT_LAB_ENABLED = "true";
+    try {
+      expect((await loadProfileWeight({ discordUserId: ALICE, tag: MAIN, linkedName: "Mossfern", recordGuildIds: [] })).weight).toMatchObject({ kind: "recorded", value: 14000, source: "Saved in Weight Lab" });
+    } finally {
+      if (enabled === undefined) delete process.env.DUSK_WEIGHT_LAB_ENABLED;
+      else process.env.DUSK_WEIGHT_LAB_ENABLED = enabled;
+    }
+
+    const th8 = village(MAIN, { timestamp: 1798300100, buildings: [{ data: 1000001, lvl: 8 }] });
+    const oneStorage = await save(cookie, submission(MAIN, { export: th8, measuredWeight: 10000, measurementMode: "storage" }));
+    expect(oneStorage.body.entry.measuredWeight).toBe(40000);
+    expect((await history(cookie, MAIN)).body.entries.map((entry: any) => entry.measuredWeight)).toEqual([14000, 40000]);
+    const raw = await prisma.weightLabAnalysis.findUniqueOrThrow({ where: { id: oneStorage.body.entry.id } });
+    expect(raw).toMatchObject({ measuredWeight: 10000, measurementMode: "storage", townHall: 8 });
+  });
+
+  it("keeps legacy low totals raw for users and excludes their ambiguous refit pair", async () => {
+    const cookie = await signIn(ALICE);
+    const th9 = village(MAIN, { buildings: [{ data: 1000001, lvl: 9 }] });
+    const legacy = await prisma.weightLabAnalysis.create({ data: {
+      discordUserId: ALICE, playerTag: MAIN, contentHash: "legacy-low-total", measuredWeight: 14000,
+      measurementMode: null, townHall: 9, exportCapturedAt: new Date(th9.timestamp * 1000),
+      village: th9, calculatorVersion: "legacy", goalWeight: null,
+    } });
+    expect((await history(cookie, MAIN)).body.entries[0].measuredWeight).toBe(70000);
+    expect((await history(cookie, MAIN)).body.check).toMatchObject({ status: "unverified", reason: "storage_reading" });
+    expect(await loadRefitPairs()).toEqual([]);
+    expect(await prisma.weightLabAnalysis.findUniqueOrThrow({ where: { id: legacy.id } })).toMatchObject({ measuredWeight: 14000, measurementMode: null });
   });
 
   it("refuses an export from a different account and stores nothing", async () => {

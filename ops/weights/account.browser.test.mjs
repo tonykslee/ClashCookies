@@ -10,6 +10,7 @@ const ORIGIN = 'https://weightlab.test';
 const MAIN = '#PYLQ0289', ALT = '#GRJCUV89';
 const types = { mjs: 'text/javascript', css: 'text/css', html: 'text/html', svg: 'image/svg+xml', woff2: 'font/woff2', json: 'application/json' };
 const village = (tag, timestamp) => JSON.stringify({ tag, timestamp, private: 'never-upload', buildings: [{ data: 1000001, lvl: 16 }, { data: 1000009, lvl: 16, cnt: 4 }] });
+const villageAt = (tag, timestamp, townHall) => JSON.stringify({ tag, timestamp, buildings: [{ data: 1000001, lvl: townHall }] });
 
 /** Stand-in for the server's check: only the first weight passes. */
 const checkFor = (e) => ({ entryId: e.id, measuredWeight: e.measuredWeight, ...(e.measuredWeight === 121000 ? { status: 'verified', expiresAt: '2027-01-05T12:00:00.000Z' } : { status: 'unverified', reason: 'too_far' }) });
@@ -36,7 +37,12 @@ async function open(browser, { enabled, signedIn = true, device = {} }) {
       }
       const sent = JSON.parse(request.postData());
       const day = String(entries.length + 1).padStart(2, '0');
-      const entry = { id: `entry-${day}`, playerTag: sent.playerTag, savedAt: `2026-12-${day}T12:00:00.000Z`, exportedAt: `2026-12-${day}T11:00:00.000Z`, measuredWeight: sent.measuredWeight, goalWeight: sent.goalWeight, townHall: 16, village: sent.export };
+      const exported = typeof sent.export === 'string' ? JSON.parse(sent.export) : sent.export;
+      const townHall = exported.buildings.find((row) => row.data === 1000001)?.lvl ?? 16;
+      const inferredStorage = townHall >= 9 && sent.measuredWeight <= ({ 9: 14000, 10: 18000, 11: 22000, 12: 24000, 13: 26000, 14: 28000 }[townHall] ?? 38000);
+      const multiplier = townHall === 8 ? 4 : townHall >= 9 ? 5 : 1;
+      const storage = sent.measurementMode === 'storage' || (sent.measurementMode === 'auto' && inferredStorage);
+      const entry = { id: `entry-${day}`, playerTag: sent.playerTag, savedAt: `2026-12-${day}T12:00:00.000Z`, exportedAt: new Date(exported.timestamp * 1000).toISOString(), measuredWeight: storage ? sent.measuredWeight * multiplier : sent.measuredWeight, measurementMode: sent.measurementMode, goalWeight: sent.goalWeight, townHall, village: exported };
       entries.push(entry);
       return json(201, { outcome: 'saved', entry, check: checkFor(entry) });
     }
@@ -51,6 +57,10 @@ async function open(browser, { enabled, signedIn = true, device = {} }) {
 
 const fill = async (page, selector, value) => { await page.locator(selector).fill(value); await page.locator(selector).blur(); };
 const noteStarts = (page, text) => page.waitForFunction((t) => document.querySelector('#account-note').textContent.startsWith(t), text);
+const chooseMode = async (page, mode) => {
+  if (!(await page.locator('#measure-help').evaluate((node) => node.open))) await page.locator('#measure-help summary').click();
+  await page.locator(`[data-measurement-mode="${mode}"]`).click();
+};
 
 test('Weight Lab accounts: anonymous stays local; signed-in members save, switch, graph and reopen', async (t) => {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
@@ -133,4 +143,59 @@ test('Weight Lab accounts: anonymous stays local; signed-in members save, switch
       await context.close();
     });
   }
+});
+
+test('Weight Lab stores explicit Total, Auto and One storage mode without multiplying reopened totals again', async (t) => {
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] });
+  t.after(() => browser.close());
+  const { context, page, api, entries } = await open(browser, { enabled: true });
+  const posts = () => api.filter((r) => r.method === 'POST' && r.path === '/lab/api/analyses');
+
+  await fill(page, '#village-json', villageAt(MAIN, 1798300000, 9));
+  await page.locator('#results').waitFor({ state: 'visible' });
+  await chooseMode(page, 'total');
+  await fill(page, '#baseline', '14000');
+  await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 1);
+  assert.equal(JSON.parse(posts()[0].body).measurementMode, 'total');
+  assert.equal(JSON.parse(posts()[0].body).measuredWeight, 14000);
+  assert.equal(entries[0].measuredWeight, 14000);
+  assert.match(await page.locator('.entries li').first().innerText(), /14,000/);
+  assert.match(await page.locator('.chart svg').getAttribute('aria-label'), /14,000/);
+
+  await page.locator('#replace').click();
+  await fill(page, '#village-json', villageAt(MAIN, 1798300100, 9));
+  await fill(page, '#baseline', '14000');
+  await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 2);
+  assert.equal(JSON.parse(posts()[1].body).measurementMode, 'auto');
+  assert.equal(entries[1].measuredWeight, 70000);
+  assert.match(await page.locator('.entries li').first().innerText(), /70,000/);
+  assert.match(await page.locator('.chart svg').getAttribute('aria-label'), /70,000/);
+
+  await page.locator('#replace').click();
+  await fill(page, '#village-json', villageAt(MAIN, 1798300200, 8));
+  await chooseMode(page, 'storage');
+  await fill(page, '#baseline', '10000');
+  await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 3);
+  assert.equal(JSON.parse(posts()[2].body).measurementMode, 'storage');
+  assert.equal(entries[2].measuredWeight, 40000);
+  assert.match(await page.locator('.entries li').first().innerText(), /40,000/);
+
+  await page.locator('.entries button').nth(2).click();
+  await page.waitForFunction(() => document.querySelector('#baseline').value === '14000');
+  assert.equal(await page.locator('[data-measurement-mode="total"]').getAttribute('aria-pressed'), 'true');
+  await page.locator('.entries button').nth(0).click();
+  await page.waitForFunction(() => document.querySelector('#baseline').value === '40000');
+  assert.equal(await page.locator('[data-measurement-mode="total"]').getAttribute('aria-pressed'), 'true');
+  await page.waitForTimeout(700);
+  assert.equal(posts().length, 3, 'reopened totals are display snapshots and do not save or scale again');
+
+  await page.locator('#accounts button').nth(1).click();
+  await noteStarts(page, 'No saved analysis for Little Kettle');
+  await fill(page, '#village-json', villageAt(ALT, 1700000000, 9));
+  await fill(page, '#baseline', '14000');
+  await page.waitForFunction(() => document.querySelectorAll('.entries li').length === 1);
+  assert.ok(Date.parse(entries[3].exportedAt) < Date.parse(entries[0].exportedAt), 'the most recently saved card can come from an older export');
+  assert.match(await page.locator('#accounts button').first().innerText(), /Little Kettle/);
+  assert.match(await page.locator('#accounts button').first().innerText(), /Last saved Dec 4/);
+  await context.close();
 });

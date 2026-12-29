@@ -24,11 +24,44 @@ export const WEIGHT_CHECK_MODEL = {
 
 const DAY_MS = 24 * 60 * 60_000;
 
-export type WeightCheckReason = "unsupported_town_hall" | "unknown_levels" | "too_far" | "export_too_old" | "town_hall_changed" | "relinked";
+export type WeightCheckReason = "storage_reading" | "unsupported_town_hall" | "unknown_levels" | "too_far" | "export_too_old" | "town_hall_changed" | "relinked";
 export type WeightCheck = { entryId: string; measuredWeight: number } & (
   | { status: "verified"; expiresAt: string }
   | { status: "unverified"; reason: WeightCheckReason }
 );
+
+/**
+ * The largest number read as one storage: a fifth of that Town Hall's top FWA band for TH9 to 14, and of the
+ * highest known total (TH19, 190,000) from TH15, where real totals start above 100,000.
+ */
+const LOW_STORAGE_LIMITS: Readonly<Record<number, number>> = { 9: 14_000, 10: 18_000, 11: 22_000, 12: 24_000, 13: 26_000, 14: 28_000 };
+
+export type WeightLabMeasurementMode = "auto" | "total" | "storage";
+export type StoredWeightResolution = { total: number; storageReading: boolean; ambiguousLegacy: boolean };
+
+/** Resolve raw saved input once from its recorded mode; null mode is a legacy row. */
+export function resolveStoredWeight(
+  measuredWeight: number, townHall: number, measurementMode: WeightLabMeasurementMode | null = null,
+): StoredWeightResolution {
+  const multiplier = townHall === 8 ? 4 : townHall >= 9 ? 5 : null;
+  const inferredLimit = townHall >= 9 ? (LOW_STORAGE_LIMITS[townHall] ?? 38_000) : null;
+  const inferredStorage = inferredLimit !== null && measuredWeight <= inferredLimit;
+  if (measurementMode === "total") return { total: measuredWeight, storageReading: false, ambiguousLegacy: false };
+  if (measurementMode === "storage") {
+    return multiplier === null
+      ? { total: measuredWeight, storageReading: false, ambiguousLegacy: false }
+      : { total: measuredWeight * multiplier, storageReading: true, ambiguousLegacy: false };
+  }
+  if (inferredStorage && multiplier !== null) {
+    return { total: measuredWeight * multiplier, storageReading: true, ambiguousLegacy: measurementMode === null };
+  }
+  return { total: measuredWeight, storageReading: false, ambiguousLegacy: false };
+}
+
+/** Total visible weight used by history, profiles, cards and checks. */
+export function totalWarWeight(measuredWeight: number, townHall: number, measurementMode: WeightLabMeasurementMode | null = null): number {
+  return resolveStoredWeight(measuredWeight, townHall, measurementMode).total;
+}
 
 /** Purpose: total upgrade points of the standing defenses, traps and walls; null when a level is not in the table. */
 export function villageUpgradePoints(village: unknown): number | null {
@@ -76,13 +109,16 @@ export async function readWeightCheck(
   const row = await db.weightLabAnalysis.findFirst({
     where: { discordUserId, playerTag },
     orderBy: [{ exportCapturedAt: "desc" }, { createdAt: "desc" }],
-    select: { id: true, measuredWeight: true, townHall: true, village: true, exportCapturedAt: true, createdAt: true },
+    select: { id: true, measuredWeight: true, measurementMode: true, townHall: true, village: true, exportCapturedAt: true, createdAt: true },
   });
   if (!row) return null;
-  const base = { entryId: row.id, measuredWeight: row.measuredWeight };
+  const resolved = resolveStoredWeight(row.measuredWeight, row.townHall, row.measurementMode as WeightLabMeasurementMode | null);
+  const base = { entryId: row.id, measuredWeight: resolved.total };
   const unverified = (reason: WeightCheckReason): WeightCheck => ({ ...base, status: "unverified", reason });
 
-  const reason = compareWithVillage(row.village, row.townHall, row.measuredWeight);
+  // A converted number was never checked as typed, so it stays unverified.
+  if (resolved.storageReading) return unverified("storage_reading");
+  const reason = compareWithVillage(row.village, row.townHall, resolved.total);
   if (reason) return unverified(reason);
   const expiresAt = row.exportCapturedAt.getTime() + WEIGHT_CHECK_MODEL.validDays * DAY_MS;
   if (now > expiresAt) return unverified("export_too_old");

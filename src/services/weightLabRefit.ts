@@ -1,6 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
-import { villageUpgradePoints, WEIGHT_CHECK_MODEL } from "./weightLabCheck";
+import { resolveStoredWeight, villageUpgradePoints, WEIGHT_CHECK_MODEL, type WeightLabMeasurementMode } from "./weightLabCheck";
 
 /**
  * Refits the verified-weight line on saved Weight Lab history. Nothing is stored: every run reads the history rows as
@@ -117,7 +117,7 @@ export async function loadRefitPairs(excludedDiscordUserIds: string[] = [], db: 
   const rows = await db.weightLabAnalysis.findMany({
     where: { discordUserId: { notIn: excludedDiscordUserIds } },
     orderBy: [{ exportCapturedAt: "desc" }, { createdAt: "desc" }],
-    select: { discordUserId: true, playerTag: true, townHall: true, village: true, measuredWeight: true },
+    select: { discordUserId: true, playerTag: true, townHall: true, village: true, measuredWeight: true, measurementMode: true },
   });
   const links = await db.playerLink.findMany({
     where: { playerTag: { in: [...new Set(rows.map((r) => r.playerTag))] } }, select: { playerTag: true, discordUserId: true },
@@ -128,6 +128,9 @@ export async function loadRefitPairs(excludedDiscordUserIds: string[] = [], db: 
   const pairs: RefitPair[] = [];
   for (const row of rows) {
     if (holder.get(row.playerTag) !== row.discordUserId) continue;
+    const resolved = resolveStoredWeight(row.measuredWeight, row.townHall, row.measurementMode as WeightLabMeasurementMode | null);
+    // Legacy low values cannot distinguish an intentional total from one storage; keep them out of calibration.
+    if (resolved.ambiguousLegacy) continue;
     const points = villageUpgradePoints(row.village);
     if (!points) continue;
     let account = accounts.get(row.playerTag);
@@ -139,7 +142,7 @@ export async function loadRefitPairs(excludedDiscordUserIds: string[] = [], db: 
       accounts.set(row.playerTag, account);
     }
     if (account.pairs++ >= PAIRS_PER_ACCOUNT) continue;
-    pairs.push({ account: account.id, townHall: row.townHall, points, weight: row.measuredWeight });
+    pairs.push({ account: account.id, townHall: row.townHall, points, weight: resolved.total });
   }
   return pairs;
 }

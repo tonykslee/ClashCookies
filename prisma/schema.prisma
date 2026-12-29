@@ -4465,6 +4465,7 @@ model WeightLabAnalysis {
   playerTag         String
   exportCapturedAt  DateTime
   measuredWeight    Int
+  measurementMode   String?  @db.VarChar(16)
   goalWeight        Int?
   townHall          Int
   /// Allowlisted subset of the village export, enough to reproduce the recommendations.
