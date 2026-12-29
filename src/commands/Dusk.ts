@@ -59,6 +59,7 @@ import { getGuildRewards } from "../services/GuildWarRewardService";
 import { GUILD_REWARD_FIELDS } from "../services/guildRewardFields";
 import { TRANSFER_REWARD_POLICY } from "../services/TransferSwapState";
 import { runDuskAdminHub } from "./DuskAdminHub";
+import { registerGuildSetupHooks, runGuildSetup } from "./GuildSetup";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import {
   ELIGIBILITY_RULE_TEXT,
@@ -594,7 +595,7 @@ async function freshlyVerifiedAdministrator(interaction: { guild: any; user: { i
   return Boolean(member?.permissions.has(PermissionFlagsBits.Administrator));
 }
 
-async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Promise<void> {
+export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Promise<void> {
   const denied = "A freshly verified Discord Administrator in this guild is required.";
   if (!interaction.guildId || !interaction.guild) {
     await interaction.reply({ content: denied, ephemeral: true, allowedMentions: { parse: [] } });
@@ -1101,6 +1102,8 @@ async function replyToUnauthorizedButton(button: MessageComponentInteraction): P
   });
 }
 
+registerGuildSetupHooks({ openEconomyPanel: runDuskSetupPanel });
+
 export const Dusk: Command = {
   name: "dusk",
   description: "Configure this guild's Dusk economy",
@@ -1120,7 +1123,7 @@ export const Dusk: Command = {
   run: async (
     _client: Client,
     interaction: ChatInputCommandInteraction,
-    _cocService: CoCService,
+    cocService: CoCService,
   ) => {
     let subcommand: string | null = null;
     try {
@@ -1129,6 +1132,12 @@ export const Dusk: Command = {
       // Discord may deliver an interaction created from a stale Boolean registration.
     }
     if (subcommand === "setup") {
+      // Other servers get onboarding and the hub; the primary server keeps its economy panel.
+      const primaryId = String(process.env.GUILD_ID ?? "").trim();
+      if (primaryId && interaction.guildId && interaction.guildId !== primaryId) {
+        await runGuildSetup(interaction, cocService);
+        return;
+      }
       await runDuskSetupPanel(interaction);
       return;
     }

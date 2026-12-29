@@ -1,5 +1,7 @@
 import { GuildClanCommand } from "../commands/GuildClan";
 import { isDeadDuskSetupControl } from "../commands/Dusk";
+import { handleGuildSetupInteraction, isGuildSetupCustomId } from "../commands/GuildSetup";
+import { handleGuildIntroInteraction, isGuildIntroCustomId } from "../commands/GuildSetupIntro";
 import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
 import { isDeadLayoutAdminControl } from "../commands/LayoutAdmin";
 import { isDeadLayoutBrowserControl } from "../commands/Layout";
@@ -713,6 +715,20 @@ export default (client: Client, cocService: CoCService): void => {
     })) {
       if ("reply" in interaction) {
         await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
+      }
+      return;
+    }
+
+    // Server setup and the member introduction keep their own state, so they need no live collector.
+    if (typeof customId === "string" && (isGuildSetupCustomId(customId) || isGuildIntroCustomId(customId))) {
+      const handle = isGuildSetupCustomId(customId) ? handleGuildSetupInteraction : handleGuildIntroInteraction;
+      try {
+        await runWithInteractiveQueueContext(
+          `guild-setup:${customId.split(":")[0]}`,
+          () => handle(interaction, cocService),
+        );
+      } catch (err) {
+        console.error(`Guild setup interaction failed: ${formatError(err)}`);
       }
       return;
     }
