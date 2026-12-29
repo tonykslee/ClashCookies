@@ -1,10 +1,11 @@
 /**
  * Purpose: what a server other than `GUILD_ID` may reach through `/roster`: only its own rosters, only the
- * account holders it can already see, and only Discord roles the administrator could give out. In
- * `GUILD_ID` every function here allows everything.
+ * account holders it can already see, only Discord roles the administrator could give out, and no Sheet
+ * export unless it is a pilot server. In `GUILD_ID` every function here allows everything.
  */
 import type { BaseInteraction } from "discord.js";
 import { formatError } from "../helper/formatError";
+import { isPublicGuild } from "./GuildCollectionAccess";
 import { isHomeRosterGuild, type VisibleRosterHolders } from "./RosterHomeGuild";
 import { referencesForeignRoster } from "./RosterService";
 
@@ -57,6 +58,14 @@ export async function isForeignRosterInteraction(interaction: {
     console.error(`[roster] scope_check_failed guildId=${guildId} error=${formatError(error)}`);
     return true;
   }
+}
+
+/**
+ * The roster export is an anyone-with-the-link Google Sheet on the platform's account, so only the
+ * configured and pilot servers may create one.
+ */
+export function canExportRoster(guildId: string | null): boolean {
+  return isHomeRosterGuild(guildId) || Boolean(guildId && !isPublicGuild(guildId));
 }
 
 /** Why this administrator may not attach a role that Dusk would then assign to signed-up members. */

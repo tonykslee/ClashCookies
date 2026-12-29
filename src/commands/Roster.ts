@@ -1,5 +1,10 @@
 import { isHomeRosterGuild } from "../services/RosterHomeGuild";
-import { canSeeRosterUser, rosterHoldersFor, rosterRoleRefusal } from "../services/RosterGuildScope";
+import {
+  canExportRoster,
+  canSeeRosterUser,
+  rosterHoldersFor,
+  rosterRoleRefusal,
+} from "../services/RosterGuildScope";
 import { isPublicGuild } from "../services/GuildCollectionAccess";
 import { guildSetupService } from "../services/GuildSetupService";
 import { isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
@@ -988,6 +993,7 @@ function buildRosterPostSettingsActions(lifecycleState: RosterRecord["lifecycleS
 function buildRosterPostSettingsMenu(
   rosterId: string,
   lifecycleState: RosterRecord["lifecycleState"],
+  guildId: string,
 ): ActionRowBuilder<StringSelectMenuBuilder> {
   return new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
     new StringSelectMenuBuilder()
@@ -996,11 +1002,13 @@ function buildRosterPostSettingsMenu(
       .setMinValues(1)
       .setMaxValues(1)
       .addOptions(
-        buildRosterPostSettingsActions(lifecycleState).map((option) => ({
-          label: option.label,
-          value: option.value,
-          description: option.description,
-        })),
+        buildRosterPostSettingsActions(lifecycleState)
+          .filter((option) => option.value !== "export" || canExportRoster(guildId))
+          .map((option) => ({
+            label: option.label,
+            value: option.value,
+            description: option.description,
+          })),
       ),
   );
 }
@@ -1079,7 +1087,7 @@ async function buildRosterSettingsPanel(rosterId: string): Promise<{
       .setColor(0xfee75c)
       .setTitle("Roster settings")
       .setDescription(info),
-    components: [buildRosterPostSettingsMenu(rosterId, view.roster.lifecycleState)],
+    components: [buildRosterPostSettingsMenu(rosterId, view.roster.lifecycleState, view.roster.guildId)],
   };
 }
 
@@ -1584,6 +1592,11 @@ export async function handleRosterPostSettingsMenuInteraction(
   }
 
   if (choice === "export") {
+    // A menu posted before this restriction still offers the choice.
+    if (!canExportRoster(interaction.guildId)) {
+      await interaction.reply({ content: "Google Sheet export isn't available in this server.", ephemeral: true });
+      return;
+    }
     await interaction.deferReply({ ephemeral: true }).catch(() => undefined);
 
     try {

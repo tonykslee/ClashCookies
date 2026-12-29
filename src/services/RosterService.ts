@@ -3744,11 +3744,6 @@ function buildRosterPostChangeRosterPlayerDescription(input: {
   return parts.join(" • ");
 }
 
-/** Another server's signups never conflict with, or show through, this server's rosters. */
-function conflictRosterScope(guildId: string): { guildId?: string } {
-  return isHomeRosterGuild(guildId) ? {} : { guildId };
-}
-
 async function buildRosterPostChangeRosterPlayerOptions(
   sourceView: RosterSignupView,
   targetView: RosterSignupView | null,
@@ -3783,7 +3778,8 @@ async function buildRosterPostChangeRosterPlayerOptions(
             playerTag: { in: candidateTags },
             rosterId: { notIn: [sourceView.roster.id, targetView.roster.id] },
             roster: {
-              ...conflictRosterScope(targetView.roster.guildId),
+              // Another server's signups never conflict with, or show through, this server's rosters.
+              guildId: targetView.roster.guildId,
               rosterType: targetView.roster.rosterType,
               rosterCategory: targetView.roster.rosterCategory,
               lifecycleState: { in: ROSTER_CONFLICT_LIFECYCLE_STATES.filter(isRosterConflictEligible) },
@@ -8423,7 +8419,7 @@ export class RosterService {
                 playerTag: { in: candidateTags },
                 rosterId: { notIn: [sourceRoster.id, targetRoster.id] },
                 roster: {
-                  ...conflictRosterScope(sourceRoster.guildId),
+                  guildId: sourceRoster.guildId,
                   rosterType: targetRoster.rosterType,
                   rosterCategory: targetRoster.rosterCategory,
                   lifecycleState: { in: ROSTER_CONFLICT_LIFECYCLE_STATES.filter(isRosterConflictEligible) },
@@ -10639,7 +10635,7 @@ export class RosterService {
             playerTag: { in: createdCandidates },
             rosterId: { not: roster.id },
             roster: {
-              ...conflictRosterScope(roster.guildId),
+              guildId: roster.guildId,
               rosterType: roster.rosterType,
               rosterCategory: roster.rosterCategory,
               lifecycleState: { in: ROSTER_CONFLICT_LIFECYCLE_STATES.filter(isRosterConflictEligible) },

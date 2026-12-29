@@ -7,6 +7,12 @@ export function isHomeRosterGuild(guildId: string | null | undefined): boolean {
   return !homeId || guildId === homeId;
 }
 
+/** Narrows a roster query that is not already tied to a server to the configured server's rosters. */
+export function homeRosterFilter(): { guildId?: string } {
+  const homeId = String(process.env.GUILD_ID ?? "").trim();
+  return homeId ? { guildId: homeId } : {};
+}
+
 /** Of the given Discord users, the ones the asking server may be told about. */
 export type VisibleRosterHolders = (discordUserIds: string[]) => Promise<ReadonlySet<string>>;
 

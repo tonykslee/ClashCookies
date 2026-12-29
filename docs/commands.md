@@ -255,6 +255,7 @@ When Dusk joins a server where `/dusk` is available, it posts one welcome, once 
 - Account lookups show or add only the member's own accounts and accounts of people currently in the server. An account whose holder is not in the server reads as not linked, also for members of the server's listed clans. Completing another member's tags needs `roster:manage`.
 - Attaching a roster's Discord role needs an administrator (or a `/permission` grant) and, unless the caller owns the server, a role below their own highest role.
 - A typed `/roster ping` message can mention users only, never `@everyone`, `@here` or a role.
+- The settings panel offers no **Export**, and refuses one from an older menu: it makes an anyone-with-the-link Google Sheet on the platform account. Pilot servers keep it.
 
 ## Clans in other servers
 

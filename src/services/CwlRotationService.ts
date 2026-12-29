@@ -10,6 +10,7 @@ import {
 } from "./CwlStateService";
 import { normalizeClanTag, normalizePersistedPlayerName, normalizePlayerTag } from "./PlayerLinkService";
 import { FwaClanMembersSyncService } from "./fwa-feeds/FwaClanMembersSyncService";
+import { homeRosterFilter } from "./RosterHomeGuild";
 import { rosterService, ROSTER_LIFECYCLE_STATE } from "./RosterService";
 
 type CwlRotationPlanPlayerRow = {
@@ -1184,8 +1185,10 @@ async function loadCwlRotationExportRosterDetailsMap(input: {
     return resolvedByPlanId;
   }
 
+  // Any server may make a roster for this clan; only the configured server's may label its export.
   const rosterRows = (await prisma.roster.findMany({
     where: {
+      ...homeRosterFilter(),
       rosterType: "CWL",
       rosterCategory: "signup",
       OR: rosterFilter,

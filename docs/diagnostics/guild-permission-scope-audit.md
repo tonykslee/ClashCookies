@@ -158,6 +158,8 @@ It is listed before the server is turned on; the handler refuses a public server
 | Autocompletes `roster`, `target_roster`, `group`, `target_group`, `players`, `clan` | this server's rosters and clans; another member's tags only for `roster:manage` |
 | Settings `Add User` menu | visible users only |
 | Signup board, signup, opt-out, refresh, settings, change group/roster, customize, clear | the dispatcher refuses any ID segment or menu value naming another server's roster, directly or through a panel session. Signup acts on the caller's own links; a tag relinked since signup shows no username |
-| Signup and change-roster conflicts | only this server's rosters |
+| Signup and change-roster conflicts | only this server's rosters, in `GUILD_ID` too |
+| `/cwl rotations export` roster labels (`GUILD_ID`) | only `GUILD_ID` rosters |
+| Settings `Export` (public Google Sheet on the platform account) | `GUILD_ID` and pilot servers only; no menu choice elsewhere, and the handler refuses |
 
-Residual risks, not closed: nothing caps how many rosters a server creates (each posted board adds background refresh and game reads); the settings panel's `Export` creates a link-shared Google Sheet of that roster on the platform's Google account, with no rate limit; signed-up accounts show the shared recorded weight.
+Residual risks, not closed: nothing caps how many rosters a server creates (each posted board adds background refresh and game reads); `Export` in pilot servers has no rate limit; signed-up accounts show the shared recorded weight; a signed-up holder who later leaves the server stays on its boards.

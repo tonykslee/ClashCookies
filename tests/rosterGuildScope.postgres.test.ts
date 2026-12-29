@@ -3,6 +3,8 @@ import { Collection } from "discord.js";
 import { prisma } from "../src/prisma";
 import {
   handleRosterPingActionButtonInteraction,
+  handleRosterPostSettingsButtonInteraction,
+  handleRosterPostSettingsMenuInteraction,
   handleRosterPostSettingsUserSelectInteraction,
   Roster,
 } from "../src/commands/Roster";
@@ -10,6 +12,7 @@ import registerInteractionCreate from "../src/listeners/interactionCreate";
 import { GuildClanService } from "../src/services/GuildClanService";
 import { guildSetupService } from "../src/services/GuildSetupService";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
+import { rosterExportService } from "../src/services/RosterExportService";
 import { isForeignRosterInteraction, rosterHoldersFor, rosterRoleRefusal } from "../src/services/RosterGuildScope";
 import { rosterService } from "../src/services/RosterService";
 
@@ -298,6 +301,53 @@ describe.skipIf(!databaseUrl)("rosters in another server", () => {
     if (updated.outcome !== "updated") throw new Error(updated.outcome);
     const menus = updated.panel.components.map((row) => JSON.stringify(row.toJSON())).join();
     expect(menus).toContain(`"value":"${MEMBER_TAG}"`);
+  });
+
+  it("does not let a signup in another server block one in the configured server", async () => {
+    const signUp = (rosterId: string) =>
+      rosterService.signupLinkedAccounts({
+        rosterId,
+        groupKey: "confirmed",
+        discordUserId: MEMBER,
+        playerTags: [MEMBER_TAG],
+      });
+    const fwaStyle = async (guildId: string, title: string) => {
+      const id = await makeRoster(guildId, title);
+      await prisma.roster.update({ where: { id }, data: { rosterType: "FWA", allowMultiSignup: false } });
+      return id;
+    };
+    expect((await signUp(await fwaStyle(B, "Elsewhere"))).outcome).toBe("created");
+    expect((await signUp(await fwaStyle(HOME, "Home"))).outcome).toBe("created");
+    // Within one server the conflict still applies.
+    expect((await signUp(await fwaStyle(HOME, "Home too"))).outcome).not.toBe("created");
+  });
+
+  it("offers the Google Sheet export only in the configured and pilot servers", async () => {
+    const PILOT = "500000000000000005";
+    vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", PILOT);
+    const create = vi.spyOn(rosterExportService, "createRosterExport").mockResolvedValue({
+      spreadsheetId: "sheet", spreadsheetUrl: "https://example.invalid/sheet", tabName: "Roster Export", rowCount: 0,
+    });
+    const outcomes: unknown[] = [];
+    for (const guildId of [A, HOME, PILOT]) {
+      const rosterId = guildId === A ? ours : await makeRoster(guildId, `Export ${guildId}`);
+      const panel = { ...actor(guildId), customId: `roster-post-action:settings:${rosterId}`, reply: vi.fn(async () => {}) };
+      await handleRosterPostSettingsButtonInteraction(panel as never);
+      const press = {
+        ...actor(guildId), customId: `roster-post-settings:${rosterId}`, values: ["export"],
+        reply: vi.fn(async () => {}), deferReply: vi.fn(async () => {}), editReply: vi.fn(async () => {}),
+      };
+      create.mockClear();
+      await handleRosterPostSettingsMenuInteraction(press as never, coc);
+      outcomes.push([
+        guildId,
+        JSON.stringify((panel.reply.mock.calls as unknown[][])[0]).includes('"value":"export"'),
+        create.mock.calls.length,
+        JSON.stringify(press.reply.mock.calls).includes("isn't available in this server"),
+      ]);
+    }
+    expect(outcomes).toEqual([[A, false, 0, true], [HOME, true, 1, false], [PILOT, true, 1, false]]);
+    create.mockRestore();
   });
 
   it("lets a typed ping message reach users only", async () => {
