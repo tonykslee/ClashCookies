@@ -15,13 +15,13 @@ import { GUILD_SERVER_COMMAND_DEFINITIONS } from "./guildServerCommandDefinition
 
 /** The public baseline: pilots, and every allowed server while the public rollout flag is on. */
 export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set([
-  "help", "announce", "dusk", "link", "accounts", "todo", "remindme", "clan", "shop", "permission", "developer",
+  "help", "announce", "dusk", "link", "accounts", "todo", "remindme", "clan", "shop", "permission", "developer", "roster",
 ]);
 
 // Pilot-only: registered and honored only in servers named by DISCORD_TEST_COMMAND_GUILD_IDS, never by the
-// public rollout flag. `/duskit` is still being tested, and `/roster` fails the audit.
+// public rollout flag. `/duskit` is still being tested.
 // `/clan`, `/link` and `/accounts` are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["roster", "duskit"]);
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["duskit"]);
 
 /** Hidden from ordinary public servers: pilots, or public servers the feature's own approval gate allows. */
 export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["transfer-hub", "base-contest"]);
@@ -114,7 +114,7 @@ export function additionalSafeComponentCommand(customId: string): string | undef
   if (customId.startsWith("accounts:")) return "accounts";
   if (customId.startsWith("todo-page:") || customId.startsWith("todo-refresh:")) return "todo";
   if (customId.startsWith("remindme:")) return "remindme";
-  if (customId.startsWith("roster-")) return "roster";
+  if (customId.startsWith("roster-") || customId.startsWith("cwl-season:")) return "roster";
   if (customId.startsWith("developer:")) return "developer";
   if (customId === "permission-list-prev" || customId === "permission-list-next") return "permission";
   if (["help-prev:", "help-next:", "help-back:", "help-close:", "help-post-channel:", "help-select:"]

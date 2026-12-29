@@ -1,4 +1,7 @@
 import { isHomeRosterGuild } from "../services/RosterHomeGuild";
+import { canSeeRosterUser, rosterHoldersFor, rosterRoleRefusal } from "../services/RosterGuildScope";
+import { isPublicGuild } from "../services/GuildCollectionAccess";
+import { guildSetupService } from "../services/GuildSetupService";
 import { isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
 import { handleRosterEditHub, openRosterEditHub } from "./RosterEditHub";
 import { guildClanService } from "../services/GuildClanService";
@@ -1708,6 +1711,7 @@ export async function handleRosterPostSettingsMenuInteraction(
     const readiness = await rosterService.buildRosterManagerReadinessView({
       rosterId: roster.id,
       cocService,
+      holders: rosterHoldersFor(interaction),
     });
     const lines = !readiness
       ? ["That roster is no longer available."]
@@ -1777,6 +1781,11 @@ export async function handleRosterPostSettingsUserSelectInteraction(
       content: "Select a Discord user to continue.",
       ephemeral: true,
     });
+    return;
+  }
+
+  if (!(await canSeeRosterUser(interaction, selectedUserId))) {
+    await interaction.reply({ content: "Select a member of this server.", ephemeral: true });
     return;
   }
 
@@ -2093,6 +2102,7 @@ export async function handleRosterManageActionButtonInteraction(
   const result = await rosterService.confirmRosterManageSession({
     sessionId: parsed.sessionId,
     discordUserId: interaction.user.id,
+    holders: rosterHoldersFor(interaction),
     cocService: cocService ?? null,
   });
   if (result.outcome === "session_not_found") {
@@ -2254,6 +2264,7 @@ export async function handleRosterPostSettingsActionButtonInteraction(
   const result = await rosterService.confirmRosterSelectionPanel({
     sessionId: parsed.sessionId,
     discordUserId: interaction.user.id,
+    holders: rosterHoldersFor(interaction),
     cocService: cocService ?? null,
   });
   const mutationMs = Date.now() - mutationStartedAt;
@@ -3173,6 +3184,8 @@ export async function handleRosterPingActionButtonInteraction(interaction: Butto
     for (const content of result.messageContents) {
       await channel.send({
         content,
+        // Outside `GUILD_ID` the typed message must not reach @everyone or a role through Dusk.
+        ...(isHomeRosterGuild(interaction.guildId) ? {} : { allowedMentions: { parse: ["users" as const] } }),
       });
     }
     await interaction.editReply({
@@ -3729,6 +3742,10 @@ async function handleRosterListSubcommand(interaction: ChatInputCommandInteracti
 
   const selectedUser = interaction.options.getUser("user", false);
   if (selectedUser) {
+    if (!(await canSeeRosterUser(interaction, selectedUser.id))) {
+      await interaction.editReply(`No linked accounts found for <@${selectedUser.id}>.`);
+      return;
+    }
     const result = await rosterService.listRosterSignupsForDiscordUser({
       guildId: interaction.guildId,
       discordUserId: selectedUser.id,
@@ -3996,6 +4013,7 @@ async function handleRosterReportSubcommand(
   const reportText = await rosterService.buildRosterManagerReadinessText({
     rosterId: roster.id,
     cocService,
+    holders: rosterHoldersFor(interaction),
     emojiClient: interaction.client,
   });
   if (!reportText) {
@@ -4029,6 +4047,7 @@ export async function handleRosterReportPingButtonInteraction(
     discordUserId: interaction.user.id,
     pingOption: "everyone",
     cocService,
+    holders: rosterHoldersFor(interaction),
   });
 
   if (panel.outcome === "roster_not_found") {
@@ -4089,6 +4108,7 @@ async function handleRosterPingSubcommand(
     groupKey,
     message,
     cocService,
+    holders: rosterHoldersFor(interaction),
   });
 
   if (panel.outcome === "roster_not_found") {
@@ -4156,6 +4176,11 @@ async function handleRosterManageSubcommand(
   const playerTags = parseRosterPlayerTags(playersInput);
   const interactiveActions: RosterMutationAction[] = ["add", "move", "remove", "change_roster", "set_weight"];
   const selectedUserId = selectedUser?.id ?? null;
+
+  if (selectedUserId && !(await canSeeRosterUser(interaction, selectedUserId))) {
+    await interaction.editReply("Select a user with linked accounts to continue.");
+    return;
+  }
 
   if (action === "set_weight" && !isHomeRosterGuild(interaction.guildId)) {
     await interaction.editReply("Setting account weights isn't available in this server.");
@@ -4371,6 +4396,7 @@ async function handleRosterManageSubcommand(
         updatedByDiscordUserId: interaction.user.id,
         bypassEligibility: true,
         cocService,
+        holders: rosterHoldersFor(interaction),
       });
       await syncRosterRolesForRoster(interaction.client, roster.id).catch(() => undefined);
       await refreshExistingRosterPost(interaction, roster.id, cocService).catch(() => undefined);
@@ -4983,6 +5009,10 @@ async function listRosterClanChoices(guildId: string): Promise<Array<{ name: str
     .sort((a, b) => a.name.localeCompare(b.name) || a.value.localeCompare(b.value));
 }
 
+function isOtherServersRoster(roster: { guildId: string }, guildId: string | null): boolean {
+  return !isHomeRosterGuild(guildId) && roster.guildId !== guildId;
+}
+
 async function autocompleteRosterGroup(interaction: AutocompleteInteraction): Promise<void> {
   if (!interaction.inGuild() || !interaction.guildId) {
     await interaction.respond([]);
@@ -5006,7 +5036,7 @@ async function autocompleteRosterGroup(interaction: AutocompleteInteraction): Pr
   }
 
   const rosterView = await rosterService.getRosterView(rosterId);
-  if (!rosterView) {
+  if (!rosterView || isOtherServersRoster(rosterView.roster, interaction.guildId)) {
     await interaction.respond([]);
     return;
   }
@@ -5056,7 +5086,11 @@ async function autocompleteRosterManagePlayers(interaction: AutocompleteInteract
   }
 
   const rosterView = await rosterService.getRosterView(rosterId);
-  if (!rosterView || rosterView.roster.lifecycleState === ROSTER_LIFECYCLE_STATE.ARCHIVED) {
+  if (
+    !rosterView ||
+    isOtherServersRoster(rosterView.roster, interaction.guildId) ||
+    rosterView.roster.lifecycleState === ROSTER_LIFECYCLE_STATE.ARCHIVED
+  ) {
     await interaction.respond([]);
     return;
   }
@@ -5088,7 +5122,7 @@ async function autocompleteRosterManagePlayers(interaction: AutocompleteInteract
   const targetRosterView =
     action === "change_roster" && targetRosterId ? await rosterService.getRosterView(targetRosterId) : null;
   if (action === "change_roster") {
-    if (!targetRosterId || !targetRosterView) {
+    if (!targetRosterId || !targetRosterView || isOtherServersRoster(targetRosterView.roster, interaction.guildId)) {
       await interaction.respond([]);
       return;
     }
@@ -5105,6 +5139,16 @@ async function autocompleteRosterManagePlayers(interaction: AutocompleteInteract
       ? new Set(targetRosterView.signups.map((signup) => normalizePlayerTag(signup.playerTag)).filter(Boolean))
       : new Set<string>();
   const addUserId = selectedUserId ?? interaction.user.id;
+  // Outside `GUILD_ID` only a roster manager completes another member's tags.
+  if (action === "add" && addUserId !== interaction.user.id && !isHomeRosterGuild(interaction.guildId)
+    && !(await rosterPermissionService.canUseAnyTarget(["roster:manage"], interaction as unknown as ChatInputCommandInteraction))) {
+    await interaction.respond([]);
+    return;
+  }
+  if (action === "add" && !(await canSeeRosterUser(interaction, addUserId))) {
+    await interaction.respond([]);
+    return;
+  }
 
   const choices =
     action === "add"
@@ -5158,6 +5202,10 @@ async function otherServerRosterRefusal(
 ): Promise<string | null> {
   const { guildId } = interaction;
   if (!guildId || isHomeRosterGuild(guildId)) return null;
+  // Public servers reach this command before setup only through an old registration.
+  if (isPublicGuild(guildId) && !(await guildSetupService.isTurnedOn(guildId))) {
+    return "Dusk is not turned on in this server. An administrator can do that in `/dusk setup`.";
+  }
   if (await isFeatureSwitchedOff(guildId, "cwl")) return "CWL rosters are turned off in this server's settings.";
   // The leader role manages rosters; it never changes settings or attaches Discord roles.
   const allowedWithoutLeaderRole = (target: "roster:manage" | "roster:create" | "roster:edit") =>
@@ -5172,7 +5220,10 @@ async function otherServerRosterRefusal(
   ) {
     return "Only an administrator can attach or remove a roster's Discord role.";
   }
-  return null;
+  const rosterRoleRaw =
+    subcommand === "create" || subcommand === "edit" ? interaction.options.getString("roster_role", false) : null;
+  const rosterRoleId = normalizeRosterRoleIdInput(rosterRoleRaw);
+  return rosterRoleId ? rosterRoleRefusal(interaction, rosterRoleId) : null;
 }
 
 export const Roster: Command = {

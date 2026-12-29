@@ -107,6 +107,7 @@ suites=(
   "tests/developerApi.postgres.test.ts|DEVELOPER_API_PG_TEST_URL|developer_api_test"
   "tests/layoutCollection.postgres.test.ts|LAYOUT_COLLECTION_PG_TEST_URL|layout_collection_test"
   "tests/layoutAdmin.postgres.test.ts|LAYOUT_ADMIN_PG_TEST_URL|layout_admin_test"
+  "tests/rosterGuildScope.postgres.test.ts|ROSTER_SCOPE_PG_TEST_URL|roster_scope_test"
 )
 files=()
 opt_ins=()

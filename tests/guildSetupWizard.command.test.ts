@@ -402,7 +402,7 @@ describe("hub", () => {
   });
 });
 
-describe("rosters are mentioned only where /roster is available", () => {
+describe("rosters are mentioned where /roster is available", () => {
   /** Every screen of onboarding, the waiting list, the hub and the introduction, as one text. */
   async function everyScreen() {
     const seen: string[] = [];
@@ -437,14 +437,7 @@ describe("rosters are mentioned only where /roster is available", () => {
     return seen.join("\n");
   }
 
-  it("says nothing about rosters or sign-ups in an ordinary server", async () => {
-    const words = await everyScreen();
-    expect(words).toContain("This role can see clan reports.");
-    expect(words).not.toMatch(/roster|sign-up/i);
-  });
-
-  it("offers them in a server that has /roster", async () => {
-    vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", GUILD);
+  it("offers them in an ordinary server, which has /roster", async () => {
     const words = await everyScreen();
     expect(words).toContain("This role can see clan reports and manage rosters.");
     expect(words).toContain("CWL results and roster sign-ups");
