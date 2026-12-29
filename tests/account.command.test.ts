@@ -112,11 +112,11 @@ describe("/account", () => {
     expect(state.current).not.toHaveBeenCalled();
   });
 
-  it("opens the first linked account privately from a DM, with an account list and no game call", async () => {
+  it("opens the first linked account privately from a DM, with an account list, then checks what is left", async () => {
     const target = command();
     await Account.run(client, target as never, coc);
     expect(target.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
-    expect(target.editReply).toHaveBeenCalledTimes(1);
+    expect(target.editReply).toHaveBeenCalledTimes(2);
     expect(shown(target)).toContain(OWN);
     expect(shown(target)).toContain("Switch account");
     expect(shown(target)).not.toContain("Back to Accounts");
@@ -139,6 +139,43 @@ describe("/account", () => {
     expect(target.editReply).toHaveBeenCalledTimes(2);
     expect(shown(target, 0)).toContain("5,800");
     expect(shown(target, 1)).toContain("6,001");
+  });
+
+  it("says it is checking, then shows what the game says is left", async () => {
+    const hits = (used: number) => ({ status: {
+      checked: true, stale: false, raids: null, cwl: null, games: null,
+      war: { preparation: false, used, max: 2 },
+    } });
+    state.todo.mockImplementation(async (input: { cocService?: unknown }) => hits(input.cocService ? 1 : 0));
+    const target = command({ tag: OWN });
+    await Account.run(client, target as never, coc);
+    expect(shown(target, 0)).toContain("**Left to do** checking now");
+    expect(shown(target, -1)).toContain("**Left to do** 1 war hit");
+    expect(state.live).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the stored answer when the live check fails", async () => {
+    state.todo.mockImplementation(async (input: { cocService?: unknown }) => {
+      if (input.cocService) throw new Error("game down");
+      return { status: { checked: true, stale: true, raids: null, cwl: null, games: null, war: { preparation: false, used: 0, max: 2 } } };
+    });
+    const target = command({ tag: OWN });
+    await Account.run(client, target as never, coc);
+    expect(shown(target, -1)).toContain("2 war hits (may be out of date)");
+  });
+
+  it("does not draw Overview over a page opened while it was still checking", async () => {
+    let answer!: (value: null) => void;
+    state.todo.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const message = { id: "900000000000000123" };
+    const target = command({ tag: OWN });
+    target.editReply.mockResolvedValue(message);
+    const running = Account.run(client, target as never, coc);
+    await vi.waitFor(() => expect(state.todo).toHaveBeenCalled());
+    await handleAccountProfileInteraction(client, { ...control(buildProfileCustomId("page", context), ["history"]), message } as never, coc);
+    answer(null);
+    await running;
+    expect(target.editReply).toHaveBeenCalledTimes(1);
   });
 
   it("reads nothing private for someone else's tag, whatever page is asked for", async () => {
