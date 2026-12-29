@@ -107,7 +107,8 @@ describe("Dusk web account sign-in", () => {
     expect(cookie).toBeTruthy();
     expect(Buffer.from(cookie.split("=")[1].split(".")[0], "base64url").toString()).not.toContain("discord-token");
     expect(discordCalls[0].body).toContain("code_verifier=");
-    expect(await me(cookie)).toEqual({ user: { id: USER_ID, name: "Tilo", avatar: AVATAR }, accounts: [] });
+    expect(Buffer.from(cookie.split("=")[1].split(".")[0], "base64url").toString()).not.toContain(AVATAR);
+    expect(await me(cookie)).toEqual({ user: { id: USER_ID, name: "Tilo" }, accounts: [] });
   });
 
   it("rejects a callback whose state was not issued to this browser", async () => {
