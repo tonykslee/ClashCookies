@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
@@ -13,12 +16,16 @@ const db = vi.hoisted(() => ({
 }));
 vi.mock("../src/services/platformPolicy/PlatformPolicyStore", () => db.store);
 
+import { FEATURES } from "../src/services/platformPolicy/featureCatalog";
 import type { DiscordFetch } from "../src/services/web/DiscordWebSession";
 import {
+  PAGE_FILES,
   createOwnerConsoleHandler,
   resolveOwnerConsoleConfig,
   type OwnerConsoleConfig,
 } from "../src/services/web/OwnerConsoleServer";
+
+const { copyOwnerConsoleFiles } = require("../scripts/compile-typescript.js");
 
 const ORIGIN = "https://console.example";
 const HOST = "console.example";
@@ -75,7 +82,10 @@ function send(path: string, { method = "GET", headers = {}, body }: Send = {}): 
       let text = "";
       response.setEncoding("utf8");
       response.on("data", (chunk) => (text += chunk));
-      response.on("end", () => resolve({ status: response.statusCode!, headers: response.headers, text, body: text ? JSON.parse(text) : null }));
+      response.on("end", () => {
+        const json = String(response.headers["content-type"]).startsWith("application/json");
+        resolve({ status: response.statusCode!, headers: response.headers, text, body: json && text ? JSON.parse(text) : null });
+      });
     });
     request.on("error", reject);
     request.end(body);
@@ -211,7 +221,7 @@ describe("owner console sign-in", () => {
   });
 
   it("tells nobody else what exists", async () => {
-    const paths = ["/api/session", "/api/policy", "/api/history", "/api/nothing", "/", "/api/policy/changes"];
+    const paths = ["/api/session", "/api/policy", "/api/history", "/api/nothing", "/nothing.js", "/api/policy/changes"];
     for (const method of ["GET", "POST", "PUT"]) {
       const answers = await Promise.all(paths.map((path) => send(path, { method, headers: { origin: ORIGIN } })));
       expect(new Set(answers.map(({ status, text }) => `${status} ${text}`))).toEqual(new Set(['401 {"outcome":"signed_out"}']));
@@ -406,5 +416,86 @@ describe("owner console requests", () => {
       expect([answer.status, answer.body]).toEqual([503, { outcome: "service_error" }]);
     }
     expect(JSON.stringify(logged.map((spy) => spy.mock.calls))).not.toContain("hunter2");
+  });
+});
+
+describe("owner console pages", () => {
+  const pages: Array<[string, string]> = [
+    ["/", "text/html; charset=utf-8"],
+    ["/app.js", "text/javascript; charset=utf-8"],
+    ["/words.js", "text/javascript; charset=utf-8"],
+    ["/console.css", "text/css; charset=utf-8"],
+    ["/favicon.svg", "image/svg+xml"],
+    ["/mark.svg", "image/svg+xml"],
+    ["/fonts/anybody.woff2", "font/woff2"],
+    ["/fonts/instrument.woff2", "font/woff2"],
+  ];
+  const PAGE_CSP =
+    "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; " +
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+  it.each(pages)("serves %s signed out, with the page policy and no API data", async (path, type) => {
+    const answer = await send(path);
+    expect(answer.status).toBe(200);
+    expect(answer.headers["content-type"]).toBe(type);
+    expect(answer.headers["content-security-policy"]).toBe(PAGE_CSP);
+    expect(answer.headers["x-content-type-options"]).toBe("nosniff");
+    expect(answer.headers["x-frame-options"]).toBe("DENY");
+    expect(answer.headers["cache-control"]).toBe("no-store");
+    expect(Number(answer.headers["content-length"])).toBeGreaterThan(0);
+    for (const call of Object.values(db.store)) expect(call).not.toHaveBeenCalled();
+  });
+
+  it("answers HEAD like GET, without a body", async () => {
+    for (const [path] of pages) {
+      const [get, head] = [await send(path), await send(path, { method: "HEAD" })];
+      expect([head.status, head.text]).toEqual([200, ""]);
+      expect(head.headers["content-length"]).toBe(get.headers["content-length"]);
+    }
+  });
+
+  it("lands on the page after a failed sign-in", async () => {
+    const answer = await send("/?error=sign_in");
+    expect([answer.status, answer.headers["content-type"]]).toEqual([200, "text/html; charset=utf-8"]);
+  });
+
+  it("serves only the listed files; no part of a path reaches the file system", async () => {
+    const paths = [
+      "/index.html", "/APP.JS", "/app.js/", "/fonts", "/fonts/", "/fonts/LICENSE-anybody-OFL.txt",
+      "/../package.json", "/%2e%2e/package.json", "/fonts/..%2f..%2fpackage.json", "/..%2fOwnerConsole.ts",
+      "/fonts/%00", "/__proto__", "/constructor",
+    ];
+    for (const path of paths) {
+      const answer = await send(path);
+      expect([path, answer.status, answer.text]).toEqual([path, 401, '{"outcome":"signed_out"}']);
+    }
+    // Dot segments are resolved by URL parsing before the lookup, so they can only name a listed file.
+    expect((await send("/fonts/../app.js")).text).toBe((await send("/app.js")).text);
+  });
+
+  it("refuses the pages for another Host, and any other method", async () => {
+    expect((await send("/", { headers: { host: "other.example" } })).status).toBe(421);
+    expect((await send("/", { method: "POST", headers: { origin: "https://evil.example" } })).status).toBe(403);
+    expect((await send("/app.js", { method: "PUT" })).status).toBe(401);
+  });
+
+  it("puts no feature name, inline script or inline style in what a stranger can read", async () => {
+    const texts = await Promise.all(["/", "/app.js", "/words.js", "/console.css"].map(async (path) => (await send(path)).text));
+    const all = texts.join("\n");
+    for (const feature of Object.values(FEATURES)) expect(all).not.toContain(feature.name);
+    expect(texts[0]).not.toMatch(/<script(?![^>]*\ssrc=)|\sstyle=|<style|\son[a-z]+=|https?:\/\/(?!www\.w3\.org)/i);
+    expect(all).not.toMatch(/\u2014|competitive|innerHTML|insertAdjacentHTML|eval\(/i);
+  });
+
+  it("finds its files where the build puts them", () => {
+    const dist = mkdtempSync(join(tmpdir(), "owner-console-dist-"));
+    try {
+      copyOwnerConsoleFiles(process.cwd(), dist);
+      for (const { file } of Object.values(PAGE_FILES)) expect(statSync(join(dist, "owner-console", file)).size).toBeGreaterThan(0);
+      // The same relative step leads there from the compiled handler and from the source one.
+      expect(relative(join(dist, "services", "web"), join(dist, "owner-console"))).toBe(join("..", "..", "owner-console"));
+    } finally {
+      rmSync(dist, { recursive: true, force: true });
+    }
   });
 });
