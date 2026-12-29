@@ -121,8 +121,10 @@ def create_handler(private_manifest_path=None, public_package_path=None):
         media_extensions = {".avif": "image/avif", ".png": "image/png", ".webp": "image/webp"}
         if not isinstance(manifest.get("representatives", []), list):
             raise ValueError("public representative mappings must be a list")
-        for record in [*manifest["assets"], *manifest.get("representatives", [])]:
-            pair = ("representative", record.get("category"), record.get("id")) if "id" in record else ("exact", record.get("key"), record.get("level"))
+        if not isinstance(manifest.get("buildings", []), list):
+            raise ValueError("public building pictures must be a list")
+        for record in [*manifest["assets"], *manifest.get("representatives", []), *manifest.get("buildings", [])]:
+            pair = ("building", record.get("category"), record.get("id"), record.get("level")) if "id" in record else ("exact", record.get("key"), record.get("level"))
             if pair in seen_pairs:
                 raise ValueError("duplicate public item mapping")
             seen_pairs.add(pair)
