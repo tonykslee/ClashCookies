@@ -24,7 +24,7 @@ import {
  */
 
 /** Accounts of one member checked side by side, so a long list does not take every shared read slot at once. */
-const ACCOUNTS_AT_ONCE = 4;
+const ACCOUNTS_AT_ONCE = 2;
 const GAMES_TARGET = 4000;
 
 type Link = { playerTag: string; linkedName?: string | null };

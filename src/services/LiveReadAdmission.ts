@@ -5,10 +5,14 @@ import { cocRequestQueueService } from "./CoCRequestQueueService";
  * queue with the pollers, so a burst of new installs must be refused here, not queued: a refused read shows the stored
  * answer or "could not check", never a guess.
  */
-export const LIVE_READS_PER_USER_PER_MINUTE = 60;
-/** At most a quarter of the shared queue's best case (about 500 a minute); pollers and server commands keep the rest. */
-export const LIVE_READS_PER_MINUTE = 120;
-export const LIVE_READS_IN_FLIGHT = 24;
+export const LIVE_READS_PER_USER_PER_MINUTE = 30;
+/**
+ * The shared queue waits for each answer before the next request, so it sends an estimated 120 to 240 a minute, not the
+ * 500 its spacing suggests. This is a quarter to half of that; pollers and server commands keep the rest.
+ */
+export const LIVE_READS_PER_MINUTE = 60;
+/** About what the queue can answer before a waiting page gives up. */
+export const LIVE_READS_IN_FLIGHT = 12;
 const WINDOW_MS = 60_000;
 const MAX_TRACKED_USERS = 5_000;
 

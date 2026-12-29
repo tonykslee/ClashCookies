@@ -29,7 +29,7 @@ vi.mock("../src/prisma", () => ({ prisma: db.prisma }));
 import { handleTodoPageButtonInteraction, handleTodoRefreshButtonInteraction, Todo } from "../src/commands/Todo";
 import { resetAccountProfileCacheForTest } from "../src/services/AccountProfileDataService";
 import { cocRequestQueueService } from "../src/services/CoCRequestQueueService";
-import { LIVE_READS_PER_MINUTE, LIVE_READS_PER_USER_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
+import { LIVE_READS_IN_FLIGHT, LIVE_READS_PER_MINUTE, LIVE_READS_PER_USER_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
 
 const DIGITS = "0289PYLQGRJCUV";
 const tagOf = (n: number) => `#2${[...String(n).padStart(6, "0")].map((digit) => DIGITS[Number(digit)]).join("")}`;
@@ -278,7 +278,7 @@ describe("launch load", () => {
     users.forEach((user, n) => { links[user] = [tagOf(1000 + n * 2), tagOf(1001 + n * 2)]; });
     const opened = await Promise.all(users.map((user) => open({ user, type: "WAR" }, service)));
     expect(reads(service)).toBeLessThanOrEqual(LIVE_READS_PER_MINUTE);
-    expect(peak).toBeLessThanOrEqual(24);
+    expect(peak).toBeLessThanOrEqual(LIVE_READS_IN_FLIGHT);
     // Everyone gets an answer, and nobody who was turned away is told there is no war.
     const refused = opened.filter(({ target }) => textOf(target).includes("Could not check right now"));
     expect(refused.length).toBeGreaterThan(1900);
@@ -309,7 +309,7 @@ describe("launch load", () => {
 
   it("serves stored answers while the game is rate limiting or the queue is long", async () => {
     const healthy = cocRequestQueueService.getStatus();
-    for (const status of [{ ...healthy, degraded: true }, { ...healthy, interactiveQueueDepth: 24 }]) {
+    for (const status of [{ ...healthy, degraded: true }, { ...healthy, interactiveQueueDepth: LIVE_READS_IN_FLIGHT }]) {
       vi.spyOn(cocRequestQueueService, "getStatus").mockReturnValue(status);
       const { target, service } = await open({ type: "WAR" });
       expect(reads(service)).toBe(0);
