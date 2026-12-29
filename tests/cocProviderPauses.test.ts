@@ -109,6 +109,75 @@ describe("Retry-After", () => {
   });
 });
 
+describe("long provider pauses", () => {
+  function pausedQueue(retryAfter: string) {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-02T00:00:00.000Z"));
+    const queue = new CoCRequestQueueService();
+    const origin = Date.now();
+    const sent: number[] = [];
+    const read = (priority: "interactive" | "background", reply?: Error) => {
+      const state: { settledAt: number | null; error: any } = { settledAt: null, error: null };
+      const done = queue
+        .enqueue({
+          priority,
+          source: "test",
+          operation: "op",
+          run: async () => {
+            sent.push(Date.now() - origin);
+            if (reply) throw reply;
+          },
+        })
+        .catch((error: unknown) => void (state.error = error))
+        .then(() => void (state.settledAt = Date.now() - origin));
+      return { state, done };
+    };
+    const refusal = Object.assign(new Error("unavailable"), {
+      response: { status: 503, headers: { "retry-after": retryAfter } },
+    });
+    return { queue, sent, read, refusal };
+  }
+
+  it("refuses waiting and new command reads at once and sends nothing until the pause ends", async () => {
+    const { queue, sent, read, refusal } = pausedQueue("600");
+    const first = read("background", refusal);
+    // Let it be the one on the wire before command reads join the line.
+    await vi.advanceTimersByTimeAsync(0);
+    const waiting = read("interactive");
+    const poll = read("background");
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const later = read("interactive");
+    await vi.advanceTimersByTimeAsync(0);
+    for (const refused of [waiting, later]) {
+      expect(refused.state.settledAt).not.toBeNull();
+      expect(refused.state.settledAt!).toBeLessThanOrEqual(1_000);
+      expect(refused.state.error).toMatchObject({ code: "COC_PROVIDER_PAUSED", status: 503 });
+    }
+    expect(queue.getStatus().degraded).toBe(true);
+    expect(logged.filter((line) => String(line[0]).includes("event=provider_paused"))).toHaveLength(1);
+    expect(String(logged.find((line) => String(line[0]).includes("event=provider_paused"))![0]))
+      .toContain("status=503 pause_ms=600000");
+
+    await vi.advanceTimersByTimeAsync(598_000);
+    expect(sent).toHaveLength(1);
+    await vi.runAllTimersAsync();
+    await Promise.all([first.done, poll.done]);
+    expect(sent[1]).toBeGreaterThanOrEqual(600_000);
+    expect(queue.getStatus().degraded).toBe(false);
+  });
+
+  it("lets a command read wait out a short pause", async () => {
+    const { sent, read, refusal } = pausedQueue("7");
+    read("interactive", refusal);
+    const waiting = read("interactive");
+    await vi.runAllTimersAsync();
+    await waiting.done;
+    expect(waiting.state.error).toBeNull();
+    expect(sent[1]).toBeGreaterThanOrEqual(7_000);
+  });
+});
+
 describe("maintenance", () => {
   it("sends only a probe while the API is in maintenance, then resumes", async () => {
     vi.stubEnv("COC_REQUEST_QUEUE_MAINTENANCE_PROBE_MS", "100");

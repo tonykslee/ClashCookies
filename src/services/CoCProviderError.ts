@@ -27,6 +27,18 @@ export class CoCMaintenanceError extends Error {
   }
 }
 
+/** The provider asked for a long pause, so a command is told now instead of waiting it out. */
+export class CoCProviderPausedError extends Error {
+  readonly code = "COC_PROVIDER_PAUSED";
+  readonly status = 503;
+  readonly response = { status: 503, data: { reason: "providerPaused" } };
+
+  constructor() {
+    super("CoC API error 503");
+    this.name = "CoCProviderPausedError";
+  }
+}
+
 /** Purpose: recognise a maintenance answer among other 503s. */
 export function isCoCMaintenanceResponse(err: unknown): boolean {
   const response = (err as any)?.response;

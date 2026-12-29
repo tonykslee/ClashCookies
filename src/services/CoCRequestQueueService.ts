@@ -1,6 +1,12 @@
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
-import { CoCKeyRejectedError, CoCMaintenanceError, isCoCMaintenanceResponse, readRetryAfterMs } from "./CoCProviderError";
+import {
+  CoCKeyRejectedError,
+  CoCMaintenanceError,
+  CoCProviderPausedError,
+  isCoCMaintenanceResponse,
+  readRetryAfterMs,
+} from "./CoCProviderError";
 import type { CoCQueuePriority } from "./CoCQueueContext";
 import type { TelemetryCommandContext } from "./telemetry/context";
 import { TelemetryIngestService } from "./telemetry/ingest";
@@ -45,6 +51,9 @@ type BackgroundStaleness = {
   reason: string;
   deadlineMs: number | null;
 };
+
+/** A command read waits out a provider pause only when this little of it remains. */
+const MAX_INTERACTIVE_PAUSE_WAIT_MS = 10_000;
 
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -264,6 +273,11 @@ export class CoCRequestQueueService {
         return;
       }
 
+      if (priority === "interactive" && this.isPauseTooLongToWait()) {
+        reject(new CoCProviderPausedError());
+        return;
+      }
+
       if (priority === "interactive") {
         if (this.interactiveQueue.length >= this.maxInteractiveQueued) {
           this.dropExpiredInteractive();
@@ -295,7 +309,7 @@ export class CoCRequestQueueService {
       inFlight: this.inFlight,
       penaltyMs: this.penaltyMs,
       spacingMs: this.currentSpacingMs(),
-      degraded: this.penaltyMs > 0,
+      degraded: this.penaltyMs > 0 || this.inMaintenance || this.pausedUntilMs > Date.now(),
       lastInteractiveWaitMs: this.lastInteractiveWaitMs,
       lastBackgroundWaitMs: this.lastBackgroundWaitMs,
       backgroundSkippedCount: this.backgroundSkippedCount,
@@ -618,6 +632,27 @@ export class CoCRequestQueueService {
     }
   }
 
+  private isPauseTooLongToWait(): boolean {
+    return this.pausedUntilMs - Date.now() > MAX_INTERACTIVE_PAUSE_WAIT_MS;
+  }
+
+  /** Purpose: hold every new start until the provider allows one, and free waiting commands if that is long. */
+  private pauseForProvider(retryAfterMs: number, status: number): void {
+    const now = Date.now();
+    const alreadyPaused = this.pausedUntilMs > now;
+    // A later answer extends the one pause; pauses never add up.
+    this.pausedUntilMs = Math.max(this.pausedUntilMs, now + retryAfterMs);
+    if (!alreadyPaused) {
+      dozzleLog.warn(
+        `[coc-queue] event=provider_paused status=${status} pause_ms=${retryAfterMs} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length}`,
+      );
+    }
+    if (!this.isPauseTooLongToWait()) return;
+    const waiting = this.interactiveQueue;
+    this.interactiveQueue = [];
+    for (const queued of waiting) queued.reject(new CoCProviderPausedError());
+  }
+
   /** Purpose: during maintenance only one read at a time goes out, and only once a probe is due. */
   private isHeldForMaintenance(): boolean {
     if (!this.inMaintenance) return false;
@@ -683,10 +718,7 @@ export class CoCRequestQueueService {
     }
     if (status === 429 || status === 503) {
       const retryAfterMs = readRetryAfterMs(err, Date.now());
-      if (retryAfterMs !== null) {
-        // A later answer extends the one pause; pauses never add up.
-        this.pausedUntilMs = Math.max(this.pausedUntilMs, Date.now() + retryAfterMs);
-      }
+      if (retryAfterMs !== null) this.pauseForProvider(retryAfterMs, status);
     }
     if (status !== 429) return;
 
