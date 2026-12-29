@@ -2,6 +2,7 @@ import {
   publicGuildCommandRevocationRequested,
   publicGuildCommandRolloutEnabled,
   registerAdditionalGuildCommands,
+  resyncAdditionalGuildCommands,
 } from "../services/AdditionalGuildCommandRegistration";
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
@@ -115,6 +116,7 @@ import { ReminderSchedulerService } from "../services/reminders/ReminderSchedule
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
 import { startDuskEarningScheduler } from "../services/DuskEarningSchedulerService";
 import { startGuildClanWarScheduler } from "../services/GuildClanWarEvidenceService";
+import { refreshGuildWelcome } from "../services/GuildWelcomeService";
 import { startWeightLabRewardScheduler } from "../services/WeightLabRewardSchedulerService";
 import { startReleaseNoteWeeklyScheduler } from "../services/ReleaseNoteWeeklySchedulerService";
 import {
@@ -2287,7 +2289,12 @@ export default (client: Client, cocService: CoCService): void => {
       userActivityReminderScheduler.start();
       console.log("User activity reminder scheduler loop initialized.");
       if (startDuskEarningScheduler()) console.log("Dusk earning loop enabled (every 60 minute(s)).");
-      if (startGuildClanWarScheduler(cocService)) console.log("Server clan war loop enabled (every 15 minute(s)).");
+      const afterPromotion = async (promotedId: string): Promise<void> => {
+        const promoted = client.guilds.cache.get(promotedId);
+        if (promoted) await resyncAdditionalGuildCommands(promoted);
+        await refreshGuildWelcome(client, promotedId);
+      };
+      if (startGuildClanWarScheduler(cocService, process.env, afterPromotion)) console.log("Server clan war loop enabled (every 15 minute(s)).");
       if (startWeightLabRewardScheduler(client)) console.log("Weight Lab reward retry loop enabled (every 60 second(s)).");
       if (startReleaseNoteWeeklyScheduler(client)) console.log("Owner-reviewed release note weekly check enabled by explicit day/time/timezone configuration.");
 

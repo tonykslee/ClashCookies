@@ -82,7 +82,7 @@ const panels = new Map<string, Panel>();
 type Hooks = {
   /** Opens the economy settings panel as its own private reply. */
   openEconomyPanel?: (interaction: ChatInputCommandInteraction) => Promise<void>;
-  /** Runs once a server is turned on, for example to finish its welcome message. */
+  /** Runs after Turn on Dusk, on or waiting, for example to update the welcome message. */
   turnedOn?: (client: Client, guildId: string) => Promise<unknown>;
 };
 const hooks: Hooks = {};
@@ -353,11 +353,11 @@ async function turnOn(context: Context, then: Screen): Promise<void> {
   const { guild, client } = context;
   const result = await guildSetupService.turnOn(guild.id);
   if (result === "invalid_guild") return show(context, "review", "Dusk could not turn on here.");
-  if (result === "waitlisted") return show(context, "capacity");
-  resyncCommands(guild);
   void hooks.turnedOn?.(client, guild.id).catch((error) => {
     console.warn(`[guild-setup] event=turned_on_hook_failed guild=${guild.id} error=${formatError(error)}`);
   });
+  if (result === "waitlisted") return show(context, "capacity");
+  resyncCommands(guild);
   await show(context, then);
 }
 

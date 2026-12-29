@@ -301,7 +301,8 @@ describe("onboarding wizard", () => {
     const panel = await open();
     await panel.press("turnon");
     expect(panel.text()).toContain("Clan tracking is full right now");
-    expect(turnedOn).not.toHaveBeenCalled();
+    // The welcome still updates, to its waiting-list text.
+    expect(turnedOn).toHaveBeenCalledTimes(1);
     await panel.press("hub");
     expect(panel.text()).toContain("On the waiting list with 1 clan");
   });

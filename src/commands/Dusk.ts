@@ -1109,7 +1109,7 @@ export const Dusk: Command = {
   description: "Configure this guild's Dusk economy",
   options: [{
     name: "setup",
-    description: "Open this guild's private Dusk economy setup panel (Administrator only)",
+    description: "Set up Dusk in this server (Administrator only)",
     type: ApplicationCommandOptionType.Subcommand,
     options: [],
   }, {

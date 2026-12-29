@@ -6,7 +6,8 @@ import { platformGuildAccess } from "./services/PlatformGuildAccess";
 import { setJoinedGuildSource } from "./services/GuildCollectionAccess";
 import ready from "./listeners/ready";
 import interactionCreate from "./listeners/interactionCreate";
-import { registerGuildWelcome } from "./services/GuildWelcomeService";
+import { refreshGuildWelcome, registerGuildWelcome } from "./services/GuildWelcomeService";
+import { registerGuildSetupHooks } from "./commands/GuildSetup";
 import messageReactionAdd from "./listeners/messageReactionAdd";
 import messageReactionRemove from "./listeners/messageReactionRemove";
 import messageCreate from "./listeners/messageCreate";
@@ -126,6 +127,7 @@ messageCreate(client);
 messageDelete(client);
 guildMemberAdd(client);
 registerGuildWelcome(client);
+registerGuildSetupHooks({ turnedOn: refreshGuildWelcome });
 ready(client, cocService);
 
 async function loginWithRetry(): Promise<void> {

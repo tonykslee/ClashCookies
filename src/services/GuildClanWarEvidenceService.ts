@@ -101,10 +101,15 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
 export async function collectGuildClanEvidence(
   coc: CurrentWarSource & GuildClanSource,
   now = new Date(),
+  onPromoted?: (guildId: string) => Promise<unknown>,
 ): Promise<{ polled: number; failed: number }> {
   try {
     for (const guildId of await guildSetupService.promoteWaitlisted()) {
       console.info(`[guild-setup] event=waitlist_promoted guild=${guildId}`);
+      // Commands and the welcome catch up without holding up collection.
+      void onPromoted?.(guildId).catch((error) => {
+        console.warn(`[guild-setup] event=waitlist_follow_up_failed guild=${guildId} error=${String(error)}`);
+      });
     }
   } catch (error) {
     // Waiting servers stay waiting; turned-on servers are still collected.
@@ -156,13 +161,14 @@ let running = false;
 export function startGuildClanWarScheduler(
   coc: CurrentWarSource & GuildClanSource,
   env: NodeJS.ProcessEnv = process.env,
+  onPromoted?: (guildId: string) => Promise<unknown>,
 ): boolean {
   if (!isDuskEarningRuntime(env)) return false;
   const runOnce = async () => {
     if (running) return;
     running = true;
     try {
-      const counts = await collectGuildClanEvidence(coc);
+      const counts = await collectGuildClanEvidence(coc, new Date(), onPromoted);
       if (counts.polled) console.info(`[guild-clan] event=run polled=${counts.polled} failed=${counts.failed}`);
     } catch (error) {
       console.error(`[guild-clan] event=run_failed error=${String(error)}`);
