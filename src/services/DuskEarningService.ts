@@ -167,7 +167,7 @@ export async function creditDuskReward(
         // A scheduler may finish collecting evidence after resume; admission must still enforce the
         // event's own time so pending pre-hold and paused-period rewards cannot become backpay.
         if (control.controlled && control.effectiveStartsAt && reward.at.getTime() < Date.parse(control.effectiveStartsAt)) return false;
-        const authority = await getDuskGuildEconomyAuthorityLocked(reward.guildId, tx);
+        const authority = await getDuskGuildEconomyAuthorityLocked(reward.guildId, tx, env);
         if (authority.source === "unavailable") return false;
         if (reward.accountPolicy && !matchesAccountPolicySnapshot(reward.accountPolicy, authority)) return false;
         const binding = await tx.duskIdentityBinding.findUnique({ where: { discordUserId: reward.discordUserId }, select: { identityId: true } });
@@ -371,7 +371,7 @@ export async function collectDuskRewards(
   const { guildId } = program;
   // All account-based candidates carry this policy fingerprint to ledger admission. A settings revision
   // change during evidence collection rejects the candidate; the next run collects against the new policy.
-  const authority = await getDuskGuildEconomyAuthority(guildId);
+  const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   const accountPolicy = accountPolicySnapshot(authority);
   const config = configOf(authority);
   const from = earningWindowStart(program, now);
@@ -520,7 +520,7 @@ export async function getDuskQuestProgress(input: {
     where: { discordUserId: input.discordUserId, verificationStatus: { not: "REVOKED" } },
     select: { playerTag: true, verificationMethod: true, verificationStatus: true, verifiedByDiscordUserId: true, verifiedAt: true, discordUserId: true },
   });
-  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  const authority = await getDuskGuildEconomyAuthority(input.guildId, undefined, env);
   if (authority.source === "unavailable") return { quest: null, reason: "UNVERIFIED_ACCOUNT" };
   if (!duskEarningRuleSetting(configOf(authority), "weeklyQuest").enabled) return null;
   const strict = authority.source === "database" && authority.config.accountEligibility.requireVerifiedAccounts;

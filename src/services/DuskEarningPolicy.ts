@@ -74,7 +74,7 @@ export async function findEffectiveDuskEarningProgram(
   guildId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskEarningProgram | null> {
-  const authority = await getDuskGuildEconomyAuthority(guildId);
+  const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source === "unavailable") return null;
   if (authority.source === "database") {
     const earning = authority.config.earning;
@@ -88,7 +88,7 @@ export async function findEffectiveDuskProactiveSwapGate(
   guildId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskEarningProgram | null> {
-  const authority = await getDuskGuildEconomyAuthority(guildId);
+  const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source === "unavailable") return null;
   if (authority.source === "database") {
     const { earning, proactiveSwap } = authority.config;

@@ -153,6 +153,30 @@ export class DuskGuildEconomyPurchaseConfigChangedError extends Error {
   }
 }
 
+/** Every variable the one-time compatibility import takes a server from. */
+const LEGACY_ECONOMY_ENV = [
+  "GUILD_ID",
+  "DUSK_EARNING_GUILDS",
+  "DUSK_PROACTIVE_SWAP_GUILDS",
+  "DUSK_EARNING_RUNTIME_CONTROL_GUILDS",
+  "DUSK_MARKET_RUNTIME_CONTROL_GUILD_IDS",
+  "DUSK_MARKET_PURCHASE_GUILD_IDS",
+  "DUSK_MARKET_TEST_GUILD_IDS",
+  "DUSK_MARKET_ROLE_IDS",
+  "DUSK_TRANSFER_ACCEPT_GUILDS",
+  "DUSK_TRANSFER_GUILD_CLANS",
+  "DUSK_TRANSFER_PAYOUT_GUILDS",
+] as const;
+
+/**
+ * The only answer to "does this server have environment configuration to import?". Such a server, and
+ * `GUILD_ID`, keep legacy behaviour until the import marker exists; every other server has nothing to
+ * migrate and uses durable settings from the start. Any mention counts, even in a malformed entry.
+ */
+export function hasDuskLegacyEconomyConfig(guildId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return LEGACY_ECONOMY_ENV.some((name) => String(env[name] ?? "").split(/\D+/).includes(guildId));
+}
+
 export function defaultDuskGuildEconomyConfig(guildId: string): DuskGuildEconomyConfig {
   return {
     version: DUSK_GUILD_ECONOMY_SETTINGS_VERSION,
@@ -288,10 +312,23 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
 type EconomySettingsDb = Pick<Prisma.TransactionClient, "$queryRaw" | "$executeRaw">;
 type EconomySettingsReader = Pick<typeof prisma, "botSetting">;
 
+/** One reading of the stored rows, shared by the plain and the transactional reads so they cannot disagree. */
+function authorityFromRows(guildId: string, rows: Array<{ key: string; value: string }>, env: NodeJS.ProcessEnv): DuskGuildEconomyAuthority {
+  const configRow = rows.find((row) => row.key === keyOf(guildId));
+  const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
+  if (authorityRow && !parseAuthorityRecord(authorityRow.value)) return { source: "unavailable" };
+  // Rows written by the one-time importer are inert until its single marker commits.
+  if (!authorityRow && hasDuskLegacyEconomyConfig(guildId, env)) return { source: "legacy" };
+  if (!configRow) return { source: "database", config: defaultDuskGuildEconomyConfig(guildId) };
+  const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
+  return config ? { source: "database", config } : { source: "unavailable" };
+}
+
 /** Resolve the durable guild config before legacy environment behavior. The global marker is written last by migration. */
 export async function getDuskGuildEconomyAuthority(
   guildId: string,
   db: EconomySettingsReader = prisma,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskGuildEconomyAuthority> {
   // Discord guild IDs are snowflakes. Legacy fixtures sometimes use symbolic IDs; those cannot address
   // a durable key, so keep their pre-cutover compatibility behavior without a database query.
@@ -299,14 +336,7 @@ export async function getDuskGuildEconomyAuthority(
   const key = keyOf(guildId);
   try {
     const rows = await db.botSetting.findMany({ where: { key: { in: [key, AUTHORITY_KEY] } } });
-    const configRow = rows.find((row) => row.key === key);
-    const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
-    if (authorityRow && !parseAuthorityRecord(authorityRow.value)) return { source: "unavailable" };
-    // Rows written by the one-time importer are inert until its single marker commits.
-    if (!authorityRow) return { source: "legacy" };
-    if (!configRow) return { source: "database", config: defaultDuskGuildEconomyConfig(guildId) };
-    const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
-    return config ? { source: "database", config } : { source: "unavailable" };
+    return authorityFromRows(guildId, rows, env);
   } catch {
     return { source: "unavailable" };
   }
@@ -316,6 +346,7 @@ export async function getDuskGuildEconomyAuthority(
 export async function getDuskGuildEconomyAuthorityLocked(
   guildId: string,
   tx: Prisma.TransactionClient,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskGuildEconomyAuthority> {
   if (!validGuildId(guildId)) return { source: "legacy" };
   const key = keyOf(guildId);
@@ -323,13 +354,7 @@ export async function getDuskGuildEconomyAuthorityLocked(
   const rows = await tx.$queryRaw<Array<{ key: string; value: string }>>`
     SELECT "key", "value" FROM "BotSetting" WHERE "key" IN (${key}, ${AUTHORITY_KEY}) FOR SHARE
   `;
-  const configRow = rows.find((row) => row.key === key);
-  const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
-  if (authorityRow && !parseAuthorityRecord(authorityRow.value)) return { source: "unavailable" };
-  if (!authorityRow) return { source: "legacy" };
-  if (!configRow) return { source: "database", config: defaultDuskGuildEconomyConfig(guildId) };
-  const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
-  return config ? { source: "database", config } : { source: "unavailable" };
+  return authorityFromRows(guildId, rows, env);
 }
 
 export async function listDuskGuildEconomyConfiguredGuildIds(): Promise<string[]> {
@@ -405,6 +430,7 @@ export async function updateDuskGuildEconomySettings(input: {
   reason: string;
   patch: DuskGuildEconomyPatch;
   at?: Date;
+  env?: NodeJS.ProcessEnv;
 }): Promise<DuskGuildEconomyConfig> {
   const key = keyOf(input.guildId);
   const actor = input.actor.trim().slice(0, 64);
@@ -417,7 +443,10 @@ export async function updateDuskGuildEconomySettings(input: {
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${AUTHORITY_KEY}))`;
     const authorityRows = await tx.$queryRaw<Array<{ value: string }>>`SELECT "value" FROM "BotSetting" WHERE "key" = ${AUTHORITY_KEY} FOR SHARE`;
-    if (!authorityRows.length || !parseAuthorityRecord(authorityRows[0]!.value)) throw new DuskGuildEconomySettingsUnavailableError();
+    const writable = authorityRows.length
+      ? parseAuthorityRecord(authorityRows[0]!.value) !== null
+      : !hasDuskLegacyEconomyConfig(input.guildId, input.env);
+    if (!writable) throw new DuskGuildEconomySettingsUnavailableError();
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
     const rows = await tx.$queryRaw<Array<{ value: string }>>`SELECT "value" FROM "BotSetting" WHERE "key" = ${key} FOR UPDATE`;
     let current: DuskGuildEconomyConfig;
@@ -514,6 +543,7 @@ export async function assertDuskGuildEconomyMarketSnapshotForReservation(
   guildId: string,
   expectedRevision: number,
   tx: Prisma.TransactionClient,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<"legacy" | "database"> {
   const key = keyOf(guildId);
   await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext(${key}))`;
@@ -523,7 +553,7 @@ export async function assertDuskGuildEconomyMarketSnapshotForReservation(
   const configRow = rows.find((row) => row.key === key);
   const authorityRow = rows.find((row) => row.key === AUTHORITY_KEY);
   if (authorityRow && !parseAuthorityRecord(authorityRow.value)) throw new DuskGuildEconomySettingsUnavailableError();
-  if (!authorityRow) return "legacy";
+  if (!authorityRow && hasDuskLegacyEconomyConfig(guildId, env)) return "legacy";
   if (!configRow) throw new DuskGuildEconomyPurchaseConfigChangedError();
   const config = parseDuskGuildEconomyConfig(guildId, configRow.value);
   if (!config) throw new DuskGuildEconomySettingsUnavailableError();
