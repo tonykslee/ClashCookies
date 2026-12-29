@@ -926,6 +926,7 @@ def _supported_failure_steps(workflow: str, name: Any) -> set[str] | None:
         "Build SHA-bound runtime artifact": {"Build runtime artifact in pinned Linux environment"},
         "Generate authenticated runtime artifact attestation": {"Generate GitHub-native provenance attestation"},
         "Validate runtime artifact bytes and provenance": {
+            "Download published artifact into a fresh job",
             "Run Linux descriptor-boundary regressions", "Run provenance contract regressions",
             "Run trusted SSH delivery boundary regressions", "Run durable retention and readiness regressions",
             "Run durable activation transaction regressions", "Run production wrapper and singleton regressions",

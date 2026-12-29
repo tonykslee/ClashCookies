@@ -2662,6 +2662,7 @@ class DeployProdTests(unittest.TestCase):
         main_sha, dev_sha, older, released = "a" * 40, "d" * 40, "1" * 40, "9" * 40
         green = {"status": "completed", "conclusion": "success", "run_attempt": 1}
         world = {"current": main_sha, "parents": (released, dev_sha), "lineage": "ahead", "range": "ahead", "dev_parent": older, "dev": {older: dict(green), dev_sha: dict(green)}, "main": [dict(green)], "duplicate": False, "attempt_jobs": {}, "attempt_totals": {}, **overrides}
+        older = world.get("older_sha", older)
         candidate = {"targetSha": main_sha, "standardCiRun": {"id": 11, "attempt": 1}, "candidateRun": {"id": 12, "attempt": 1}}
         commits = [{"sha": sha, "parents": [{"sha": parent}], "commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}} for sha, parent in ((older, released), (dev_sha, world["dev_parent"]), (main_sha, dev_sha))]
         ci_path = ".github/workflows/ci.yml"
@@ -2695,7 +2696,8 @@ class DeployProdTests(unittest.TestCase):
                     jobs = world["attempt_jobs"][(run_id, attempt)]
                 else:
                     workflow_offset = 1000 if run_id >= 1000 else 0
-                    sha = next(sha for sha in world["dev"] if int(sha[0], 16) == run_id - workflow_offset)
+                    workflow_path = ".github/workflows/runtime-artifact.yml" if workflow_offset else ".github/workflows/ci.yml"
+                    sha = next(sha for sha in world["dev"] if world.get("run_ids", {}).get((workflow_path, sha), int(sha[0], 16) + workflow_offset) == run_id)
                     row = world["dev"][sha]
                     failed = row.get("conclusion") != "success"
                     job_name = "build-runtime-artifact" if workflow_offset else "checks"
@@ -2726,7 +2728,7 @@ class DeployProdTests(unittest.TestCase):
             else:
                 workflow_offset = 1000 if "/runtime-artifact.yml/" in endpoint else 0
                 workflow_path = ".github/workflows/runtime-artifact.yml" if workflow_offset else ".github/workflows/ci.yml"
-                rows = [{"id": int(sha[0], 16) + workflow_offset, "path": world.get("dev_paths", {}).get(sha, workflow_path), "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
+                rows = [{"id": world.get("run_ids", {}).get((workflow_path, sha), int(sha[0], 16) + workflow_offset), "path": world.get("dev_paths", {}).get(sha, workflow_path), "head_sha": sha, "event": "push", "head_branch": "dev", "created_at": "2026-12-02T00:00:00Z", **row} for sha, row in world["dev"].items()]
                 if world["duplicate"]:
                     rows.append({**rows[0], "id": 99})
                 value = {"workflow_runs": rows}
@@ -2924,6 +2926,109 @@ class DeployProdTests(unittest.TestCase):
                 (1001, 1): [matrix_failed], (1001, 2): [job(1001, 2, "Public lifecycle integration (migration-interruption)", "success", "Run mandatory public lifecycle integration", "success")],
             })
             self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in same_sha["supersededFailures"]))
+
+    def test_release_gate_accepts_the_observed_full_runtime_artifact_retry(self) -> None:
+        source_sha = "3e2e88a2e7097cad855666ac1ab1a54c8cb37287"
+        runtime_workflow = ".github/workflows/runtime-artifact.yml"
+        run_id = 52512455942
+
+        def job(job_id, attempt, name, conclusion, step_name, step_conclusion):
+            return {
+                "id": job_id, "run_id": run_id, "run_attempt": attempt, "name": name,
+                "conclusion": conclusion,
+                "steps": [{"name": step_name, "conclusion": step_conclusion, "number": 1}],
+            }
+
+        first_failed = [
+            job(162472923130, 2, "Validate runtime artifact bytes and provenance", "failure", "Download published artifact into a fresh job", "failure"),
+            job(162473019435, 2, "Retrieve and validate runtime artifact", "failure", "Require every validation group to succeed", "failure"),
+        ]
+        full_retry = [
+            job(162475782855, 3, "Validate runtime artifact bytes and provenance", "success", "Download published artifact into a fresh job", "success"),
+            job(162483138777, 3, "Retrieve and validate runtime artifact", "success", "Require every validation group to succeed", "success"),
+        ]
+        attempt_two_successes = (
+            (162472924959, "Build SHA-bound runtime artifact"),
+            (162472925979, "Generate authenticated runtime artifact attestation"),
+            (162472926016, "Coordinator integration group D"),
+            (162472926210, "Public lifecycle integration (partial-history-roster)"),
+            (162472926278, "Public lifecycle integration (signed-activation)"),
+            (162472926666, "Public lifecycle integration (raid-noop)"),
+            (162472926717, "Public lifecycle integration (interrupted-recovery)"),
+            (162472926905, "Public lifecycle integration (host-transition)"),
+            (162472926968, "Public lifecycle integration (interrupted-removal-recovery)"),
+            (162472977946, "Genuine SSH delivery and retained-artifact offline verification"),
+            (162472980125, "Public lifecycle integration"),
+            (162472980546, "Coordinator integration group B"),
+            (162472982749, "Public lifecycle integration (migration-interruption)"),
+            (162472987544, "Coordinator integration group A"),
+            (162473006201, "Coordinator integration group C"),
+            (162473010498, "Public lifecycle integration (partial-history-repair)"),
+        )
+        attempt_three_successes = (
+            (162474742152, "Build SHA-bound runtime artifact"),
+            (162475646740, "Generate authenticated runtime artifact attestation"),
+            (162475782909, "Genuine SSH delivery and retained-artifact offline verification"),
+            (162475782955, "Coordinator integration group D"),
+            (162475783045, "Coordinator integration group A"),
+            (162475783049, "Coordinator integration group B"),
+            (162475783095, "Public lifecycle integration (interrupted-recovery)"),
+            (162475783099, "Public lifecycle integration (partial-history-repair)"),
+            (162475783125, "Public lifecycle integration (migration-interruption)"),
+            (162475783130, "Public lifecycle integration (signed-activation)"),
+            (162475783144, "Public lifecycle integration (raid-noop)"),
+            (162475783169, "Public lifecycle integration (partial-history-roster)"),
+            (162475783178, "Public lifecycle integration"),
+            (162475783236, "Coordinator integration group C"),
+            (162475783311, "Public lifecycle integration (host-transition)"),
+            (162475783350, "Public lifecycle integration (interrupted-removal-recovery)"),
+        )
+        first_failed.extend(job(job_id, 2, name, "success", "Complete job", "success") for job_id, name in attempt_two_successes)
+        first_failed.append(job(162473112175, 2, "Publish validated production candidate handoff", "skipped", "Complete job", "skipped"))
+        full_retry.extend(job(job_id, 3, name, "success", "Complete job", "success") for job_id, name in attempt_three_successes)
+        full_retry.append(job(162483223915, 3, "Publish validated production candidate handoff", "skipped", "Complete job", "skipped"))
+        with TemporaryDirectory() as directory:
+            config = self._config(Path(directory))
+            result = self._release_gate(config,
+                dev={source_sha: {"status": "completed", "conclusion": "success", "run_attempt": 3}, "d" * 40: {"status": "completed", "conclusion": "success", "run_attempt": 1}},
+                older_sha=source_sha, dev_parent=source_sha,
+                run_ids={(runtime_workflow, source_sha): run_id},
+                attempt_jobs={(run_id, 2): first_failed, (run_id, 3): full_retry},
+            )
+            self.assertFalse(any(item["workflow"] == "runtime-artifact.yml" for item in result["supersededFailures"]))
+
+            for retry_jobs in (
+                [job(162475782855, 3, "Validate runtime artifact bytes and provenance", "success", "Download published artifact into a fresh job", "skipped"), *full_retry[1:]],
+                [job(162475782855, 3, "Renamed validation job", "success", "Download published artifact into a fresh job", "success"), *full_retry[1:]],
+                [job(162475782855, 3, "Validate runtime artifact bytes and provenance", "failure", "Download published artifact into a fresh job", "failure"), *full_retry[1:]],
+            ):
+                with self.subTest(retry_jobs=retry_jobs):
+                    blocked = self._release_gate(config,
+                        dev={source_sha: {"status": "completed", "conclusion": "success", "run_attempt": 3}, "d" * 40: {"status": "completed", "conclusion": "success", "run_attempt": 1}},
+                        older_sha=source_sha, dev_parent=source_sha,
+                        run_ids={(runtime_workflow, source_sha): run_id},
+                        attempt_jobs={(run_id, 2): first_failed, (run_id, 3): retry_jobs},
+                    )
+                    self.assertTrue(any(item["workflow"] == "runtime-artifact.yml" for item in blocked["supersededFailures"]))
+
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "listing ended before all jobs were read"):
+                self._release_gate(config,
+                    dev={source_sha: {"status": "completed", "conclusion": "success", "run_attempt": 3}, "d" * 40: {"status": "completed", "conclusion": "success", "run_attempt": 1}},
+                    older_sha=source_sha, dev_parent=source_sha,
+                    run_ids={(runtime_workflow, source_sha): run_id},
+                    attempt_jobs={(run_id, 2): first_failed, (run_id, 3): full_retry},
+                    attempt_totals={(run_id, 3): len(full_retry) + 1},
+                )
+
+            wrong_run = [dict(item) for item in full_retry]
+            wrong_run[0] = {**wrong_run[0], "run_id": run_id + 1}
+            with self.assertRaisesRegex(deploy_prod.DeployProdError, "job evidence does not match run"):
+                self._release_gate(config,
+                    dev={source_sha: {"status": "completed", "conclusion": "success", "run_attempt": 3}, "d" * 40: {"status": "completed", "conclusion": "success", "run_attempt": 1}},
+                    older_sha=source_sha, dev_parent=source_sha,
+                    run_ids={(runtime_workflow, source_sha): run_id},
+                    attempt_jobs={(run_id, 2): first_failed, (run_id, 3): wrong_run},
+                )
 
     def test_release_gate_covers_failed_dev_checks_under_the_current_ci_workflow(self) -> None:
         older, dev_sha = "1" * 40, "d" * 40
