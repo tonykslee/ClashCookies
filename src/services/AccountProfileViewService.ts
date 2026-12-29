@@ -10,6 +10,7 @@ import {
   ThumbnailBuilder,
 } from "discord.js";
 import { BUILDING_GROUPS, SUPPORT_GROUPS, type BuildingGroups, buildingIconEmojiName, profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
+import { accountProfileEquipmentOwner, ACCOUNT_PROFILE_EQUIPMENT_HERO_ORDER } from "./accountProfileEquipment";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import type {
   LivePlayer,
@@ -247,8 +248,8 @@ type Cell = { icon: string; value: string };
 const cell = ({ icon, value }: Cell, width: number): string => `${icon}\`${value.padEnd(width, " ").replace(/ /g, "\u00a0")}\``;
 
 /** Purpose: as many equal columns as a phone holds without wrapping a row, read left to right in the given order. */
-function iconGrid(cells: Cell[], budget: number): string {
-  const width = Math.max(...cells.map((entry) => entry.value.length));
+function iconGrid(cells: Cell[], budget: number, columnWidth = Math.max(...cells.map((entry) => entry.value.length))): string {
+  const width = columnWidth;
   // Measured against a phone, where a wider row would wrap and break the columns.
   const columns = width <= 5 ? 3 : 2;
   const rows: string[] = [];
@@ -347,9 +348,9 @@ function unitGroup(title: string, units: LiveUnit[], kind: ProfileIconKind, icon
 }
 
 /** Columns when every unit has an icon; words otherwise, which would not line up. */
-function unitBody({ units, kind, icons }: UnitGroup, budget: number): string {
+function unitBody({ units, kind, icons }: UnitGroup, budget: number, columnWidth?: number): string {
   return units.every((unit) => unitIcon(unit, kind, icons))
-    ? iconGrid(units.map((unit) => ({ icon: unitIcon(unit, kind, icons)!, value: levelText(unit.level, unit.maxLevel) })), budget)
+    ? iconGrid(units.map((unit) => ({ icon: unitIcon(unit, kind, icons)!, value: levelText(unit.level, unit.maxLevel) })), budget, columnWidth)
     : fitItems(units.map((unit) => unitText(unit, kind, icons)), budget);
 }
 
@@ -371,26 +372,50 @@ function fitGroups(groups: UnitGroup[], total: number): string[] {
     .map((group) => ({ title: group.title, body: (budget: number) => unitBody(group, budget) })), total);
 }
 
-/** One row per hero: the hero, then what it wears, spaced tightly enough to stay on one phone line. */
+/** One row per hero, keeping the hero inventory separate from equipment. */
 function heroRows(heroes: NonNullable<LivePlayer["heroes"]>, icons: ReadonlyMap<string, string>): string {
-  const gearOf = (hero: (typeof heroes)[number]): LiveUnit[] => (hero.equipment ?? []).filter((item) => item.name);
-  const drawn = heroes.every((hero) => unitIcon(hero, "hero", icons) && gearOf(hero).every((item) => unitIcon(item, "equipment", icons)));
+  const drawn = heroes.every((hero) => unitIcon(hero, "hero", icons));
   if (!drawn) {
     return heroes.map((hero) => {
-      const gear = gearOf(hero).map((item) => unitText(item, "equipment", icons)).join(" · ");
       const icon = unitIcon(hero, "hero", icons);
-      return `${icon ? `${icon} ` : ""}**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}${gear ? `\n${gear}` : ""}`;
+      return `${icon ? `${icon} ` : ""}**${safeText(hero.name!, 40)}** ${level(hero.level, hero.maxLevel)}`;
     }).join("\n");
   }
   const widest = (units: LiveUnit[]) => Math.max(1, ...units.map((unit) => levelText(unit.level, unit.maxLevel).length));
   const heroWidth = widest(heroes);
-  const gearWidth = widest(heroes.flatMap(gearOf));
-  return heroes.map((hero) => {
-    const gear = gearOf(hero)
-      .map((item) => cell({ icon: unitIcon(item, "equipment", icons)!, value: levelText(item.level, item.maxLevel) }, gearWidth))
-      .join(" ");
-    return `${cell({ icon: unitIcon(hero, "hero", icons)!, value: levelText(hero.level, hero.maxLevel) }, heroWidth)}${gear ? ` ${gear}` : ""}`;
-  }).join("\n");
+  return heroes.map((hero) => cell({ icon: unitIcon(hero, "hero", icons)!, value: levelText(hero.level, hero.maxLevel) }, heroWidth)).join("\n");
+}
+
+/** Purpose: combine the complete player inventory with current loadouts, keeping each equipment name once. */
+function allEquipment(heroes: NonNullable<LivePlayer["heroes"]>, inventory: LiveUnit[] | undefined): LiveUnit[] {
+  const equipment = new Map<string, LiveUnit>();
+  for (const item of [...home(inventory), ...heroes.flatMap((hero) => home(hero.equipment))]) {
+    if (!item.name) continue;
+    const key = item.name.trim().toLocaleLowerCase("en-US");
+    if (!equipment.has(key)) equipment.set(key, item);
+  }
+  return [...equipment.values()];
+}
+
+/** Purpose: group every equipment inventory item by its static catalog owner in the player's hero order. */
+function equipmentGroups(heroes: NonNullable<LivePlayer["heroes"]>, inventory: LiveUnit[] | undefined, icons: ReadonlyMap<string, string>): UnitGroup[] {
+  const byHero = new Map<string, LiveUnit[]>();
+  for (const item of allEquipment(heroes, inventory)) {
+    const owner = accountProfileEquipmentOwner(item.name!) ?? "Unknown owner";
+    const equipment = byHero.get(owner);
+    if (equipment) equipment.push(item);
+    else byHero.set(owner, [item]);
+  }
+  const ownersInOrder = [
+    ...heroes.map((hero) => hero.name).filter((name): name is string => Boolean(name)),
+    ...ACCOUNT_PROFILE_EQUIPMENT_HERO_ORDER,
+    "Unknown owner",
+  ];
+  const order = [...new Set(ownersInOrder)].map((name, index) => [name, index] as const);
+  const orderIndex = new Map(order);
+  return [...byHero.entries()]
+    .sort(([a], [b]) => (orderIndex.get(a) ?? Number.MAX_SAFE_INTEGER) - (orderIndex.get(b) ?? Number.MAX_SAFE_INTEGER))
+    .map(([owner, units]) => unitGroup(owner, units, "equipment", icons));
 }
 
 /** Of the 4,000 characters a message allows, what unit lists may use beside the header and controls. */
@@ -412,14 +437,19 @@ export function buildUnitsPage(
   let groups: string[];
   if (frame.tab === "heroes") {
     const heroes = home(player.heroes as LiveUnit[] | undefined) as NonNullable<LivePlayer["heroes"]>;
-    const worn = new Set(heroes.flatMap((hero) => (hero.equipment ?? []).map((item) => item.name)));
     const lines = heroRows(heroes, icons);
+    const equipment = equipmentGroups(heroes, player.heroEquipment, icons);
+    const pets = troops.filter((unit) => PETS.has(unit.name!));
+    const equipmentColumnWidth = Math.max(1, ...equipment.flatMap((group) => group.units.map((unit) => levelText(unit.level, unit.maxLevel).length)));
+    const supporting = [
+      ...equipment.map((group) => ({ title: group.title, body: (budget: number) => unitBody(group, budget, equipmentColumnWidth) })),
+      ...(pets.length ? [{ title: "Pets", body: (budget: number) => unitBody(unitGroup("Pets", pets, "pet", icons), budget) }] : []),
+    ];
+    const rendered = shareBudget(supporting, Math.max(400, PAGE_UNIT_BUDGET - lines.length));
     groups = [
       ...(lines ? [lines] : []),
-      ...fitGroups([
-        unitGroup("Not equipped", home(player.heroEquipment).filter((item) => !worn.has(item.name)), "equipment", icons),
-        unitGroup("Pets", troops.filter((unit) => PETS.has(unit.name!)), "pet", icons),
-      ], Math.max(400, PAGE_UNIT_BUDGET - lines.length)),
+      ...(equipment.length ? [`**Equipment**\n${rendered.slice(0, equipment.length).join("\n")}`] : []),
+      ...(pets.length ? [rendered[rendered.length - 1]] : []),
     ];
   } else {
     const fighters = troops.filter((unit) => !PETS.has(unit.name!));

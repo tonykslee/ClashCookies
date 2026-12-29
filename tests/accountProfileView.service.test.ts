@@ -166,8 +166,11 @@ describe("progression", () => {
     troops: [unit("Barbarian", 14, 14), unit("Minion", 12, 15), unit("Wall Wrecker", 5, 6), unit("L.A.S.S.I", 15, 15),
       unit("Super Barbarian", 9, 14), unit("Raged Barbarian", 20, 20, "builderBase")],
     spells: [unit("Lightning Spell", 12, 14)],
-    heroes: [{ ...unit("Barbarian King", 112, 115), equipment: [unit("Giant Gauntlet", 27, 27)] }],
-    heroEquipment: [unit("Giant Gauntlet", 27, 27), unit("Rage Vial", 9, 18)],
+    heroes: [
+      { ...unit("Barbarian King", 112, 115), equipment: [unit("Giant Gauntlet", 27, 27)] },
+      { ...unit("Archer Queen", 95, 95), equipment: [unit("Frozen Arrow", 27, 27)] },
+    ],
+    heroEquipment: [unit("Giant Gauntlet", 27, 27), unit("Rage Vial", 9, 18), unit("Frozen Arrow", 27, 27), unit("Archer Puppet", 18, 18)],
   };
 
   it("groups home village troops and leaves out super and builder troops", () => {
@@ -181,11 +184,18 @@ describe("progression", () => {
     expect(all).not.toContain("L\\.A");
   });
 
-  it("puts worn gear under its hero, then unworn gear and pets", () => {
+  it("keeps heroes, all equipment, and pets in their own ordered sections", () => {
     const all = textOf(buildUnitsPage(frame("progression", {}, "heroes"), player));
-    expect(all).toContain("**Barbarian King** `112/115`\nGiant Gauntlet `27`");
-    expect(all).toContain("**Not equipped**\nRage Vial `9/18`");
+    expect(all).toContain("**Barbarian King** `112/115`");
+    expect(all).toContain("**Equipment**\n**Barbarian King**\nGiant Gauntlet `27` · Rage Vial `9/18`\n**Archer Queen**\nFrozen Arrow `27` · Archer Puppet `18`");
     expect(all).toContain("**Pets**\nL\\.A\\.S\\.S\\.I `15`");
+    expect(all.indexOf("**Barbarian King** `112/115`")).toBeLessThan(all.indexOf("**Equipment**"));
+    expect(all.indexOf("**Equipment**")).toBeLessThan(all.indexOf("**Pets**"));
+    expect(all.match(/Giant Gauntlet/g)).toHaveLength(1);
+    expect(all.match(/Rage Vial/g)).toHaveLength(1);
+    expect(all.match(/Frozen Arrow/g)).toHaveLength(1);
+    expect(all.match(/Archer Puppet/g)).toHaveLength(1);
+    expect(all).not.toMatch(/Barbarian King `112\/115`\nGiant Gauntlet/);
   });
 
   it("stays within limits for a very full account and says when the game did not answer", () => {
@@ -337,16 +347,31 @@ describe("icon columns", () => {
     expect(rows.join(" ").match(/ck_tr_[a-z_]+/g)).toEqual(names.map((name) => profileIconEmojiName("troop", name)));
   });
 
-  it("gives each hero one row with its equipment beside it", () => {
+  it("keeps hero levels separate and lays grouped equipment in equal columns", () => {
     const heroes = [
       { ...unit("Barbarian King", 112, 115), equipment: [unit("Giant Gauntlet", 27), unit("Spiky Ball", 24, 27)] },
-      { ...unit("Archer Queen", 95), equipment: [unit("Frozen Arrow", 27)] },
+      { ...unit("Archer Queen", 95), equipment: [unit("Frozen Arrow", 27), unit("Giant Arrow", 18)] },
     ];
-    const all = textOf(buildUnitsPage(frame("progression", {}, "heroes"), { troops: [], spells: [], heroes, heroEquipment: [] },
-      new Map([...iconsFor("hero", ["Barbarian King", "Archer Queen"]), ...iconsFor("equipment", ["Giant Gauntlet", "Spiky Ball", "Frozen Arrow"])])));
-    const rows = all.split("\n").filter((line) => line.startsWith("<:ck_hr_"));
-    expect(rows.map((row) => boxes(row).map((box) => box.trim()))).toEqual([["112/115", "27", "24/27"], ["95", "27"]]);
-    expect(boxes(rows[1])[0]).toHaveLength(boxes(rows[0])[0].length);
+    const gear = ["Giant Gauntlet", "Spiky Ball", "Rage Vial", "Frozen Arrow", "Giant Arrow", "Archer Puppet"];
+    const page = buildUnitsPage(frame("progression", {}, "heroes"), {
+      troops: [unit("L.A.S.S.I", 15)], spells: [], heroes,
+      heroEquipment: [unit("Giant Gauntlet", 27), unit("Spiky Ball", 24, 27), unit("Rage Vial", 18), unit("Frozen Arrow", 27), unit("Giant Arrow", 18), unit("Archer Puppet", 18)],
+    }, new Map([...iconsFor("hero", ["Barbarian King", "Archer Queen"]), ...iconsFor("equipment", gear),
+      [profileIconEmojiName("pet", "L.A.S.S.I"), `<:${profileIconEmojiName("pet", "L.A.S.S.I")}:${id}>`]]));
+    const payload = page.toJSON();
+    expect(payload.type).toBe(ComponentType.Container);
+    const all = textOf(page);
+    const heroRows = all.split("\n").filter((line) => line.startsWith("<:ck_hr_"));
+    expect(heroRows.map((row) => boxes(row).map((box) => box.trim()))).toEqual([["112/115"], ["95"]]);
+    const equipment = all.slice(all.indexOf("**Equipment**"), all.indexOf("**Pets**"));
+    const rows = equipment.split("\n").filter((line) => line.startsWith("<:ck_eq_"));
+    expect(rows.map((row) => boxes(row).map((box) => box.trim()))).toEqual([["27", "24/27", "18"], ["27", "18", "18"]]);
+    expect(rows.flatMap(boxes).map((box) => box.length)).toEqual([5, 5, 5, 5, 5, 5]);
+    for (const name of gear) expect(equipment.match(new RegExp(profileIconEmojiName("equipment", name), "g"))).toHaveLength(1);
+    expect(all).toContain("**Barbarian King**");
+    expect(all).toContain("**Archer Queen**");
+    expect(all).toContain("**Pets**\n<:ck_pt_lassi:");
+    expectWithinLimits(page);
   });
 
   it("draws each defence, trap and wall at the level the player has", () => {
