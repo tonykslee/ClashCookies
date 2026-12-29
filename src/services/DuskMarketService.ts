@@ -66,7 +66,7 @@ export async function getDuskMarketGuildConfig(
   guildId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskMarketGuildConfig> {
-  const authority: DuskGuildEconomyAuthority = await getDuskGuildEconomyAuthority(guildId);
+  const authority: DuskGuildEconomyAuthority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source === "unavailable") {
     return { source: "unavailable", enabled: false, itemEnabled: false, mode: "closed", item: DUSK_MARKET_ITEM, roleId: null, revision: null };
   }

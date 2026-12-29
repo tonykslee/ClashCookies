@@ -14,6 +14,7 @@ import { TRANSFER_REWARD_POLICY } from "../services/TransferSwapState";
 import {
   defaultDuskGuildEconomyConfig,
   enableDuskGuildEconomyDatabaseAuthority,
+  hasDuskLegacyEconomyConfig,
   seedDuskGuildEconomySettingsIfMissing,
 } from "../services/DuskGuildEconomySettings";
 import { prisma } from "../prisma";
@@ -100,6 +101,8 @@ export async function runDuskEconomySettingsMigration(args: MigrationArgs, env: 
   if (!isDuskEarningRuntime(env)) throw new Error("The compatibility import may run only on the active production runtime after separate release approval.");
   const guildIds = legacyGuildIds(env);
   if (!guildIds.length) throw new Error("No configured guilds were found; database authority was not enabled.");
+  // A server imported here but not recognised as legacy would already be editing durable settings.
+  if (!guildIds.every((guildId) => hasDuskLegacyEconomyConfig(guildId, env))) throw new Error("legacy configuration sources disagree; no rows were imported");
   const at = new Date();
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"dusk_guild_economy_authority"}))`;
