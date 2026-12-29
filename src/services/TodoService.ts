@@ -1117,7 +1117,15 @@ export type TodoAccountStatus = {
   };
   /** Set for the whole raid weekend; `used` is null until this account has been checked this weekend. */
   raids: null | { used: number | null; max: number; endsAt: Date; clanTag: string | null; clanName: string | null };
-  games: null | { points: number; target: number; endsAt: Date | null; startedAt: Date | null; earningEndsAt: Date | null; ended: boolean };
+  games: null | {
+    points: number; target: number; endsAt: Date | null; startedAt: Date | null; earningEndsAt: Date | null; ended: boolean;
+    /** The game's clan games total when this event began, when Dusk recorded it. */
+    championBaseline?: number | null;
+  };
+  /** Clan games is on and this account's points could not be worked out. */
+  gamesUnknown?: boolean;
+  /** The clan's war log is private, so the game will not say whether this account has war hits. */
+  warHidden?: boolean;
   /** True when the stored snapshot is too old to trust "nothing to do". */
   stale: boolean;
   freshness: { war: Date | null; cwl: Date | null };
@@ -1198,6 +1206,7 @@ export async function buildTodoAccountStatus(input: {
           startedAt: gamesBoundary ? new Date(gamesBoundary.startMs) : null,
           earningEndsAt: gamesBoundary ? new Date(gamesBoundary.earningEndsMs) : null,
           ended: !gamesActive,
+          championBaseline: toFiniteIntOrNull(snapshot.gamesSeasonBaseline),
         }
       : null,
     freshness,

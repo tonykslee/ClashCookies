@@ -1,6 +1,7 @@
 import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { buildAccountDisplayRows } from "./AccountDisplayService";
+import { applyLiveStatus, resetAccountProfileLiveCacheForTest } from "./AccountProfileLiveService";
 import { ActivitySignalService } from "./ActivitySignalService";
 import type { CoCService } from "./CoCService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
@@ -75,6 +76,7 @@ const liveCache = new Map<string, { at: number; player: Promise<LivePlayer | nul
 export function resetAccountProfileCacheForTest(): void {
   raidLogs.clear();
   liveCache.clear();
+  resetAccountProfileLiveCacheForTest();
 }
 
 /** Purpose: one shared, short-lived live player read, so switching pages does not repeat the game API call. */
@@ -211,7 +213,7 @@ export async function loadLastObservedActivity(tag: string): Promise<Date | null
  * A raid log is read for this page only and written nowhere, so opening a profile cannot change the stored to-do.
  * One read per clan is shared by everyone who asks within the cache time.
  */
-const RAID_LOG_TTL_MS = 5 * 60 * 1000;
+const RAID_LOG_TTL_MS = 60_000;
 const RAID_LOG_WAIT_MS = 4000;
 type RaidLog = Map<string, number> | null;
 const raidLogs = new Map<string, { at: number; log: Promise<RaidLog> }>();
@@ -272,6 +274,22 @@ async function withRaidLog(
   return result;
 }
 
+/** Purpose: the stored status brought up to date for one account; marked unsure when the player cannot be read. */
+async function checkLive(tag: string, status: TodoAccountStatus, cocService: CoCService, nowMs: number): Promise<TodoAccountStatus> {
+  const player = await loadLivePlayer(cocService, tag);
+  if (!player) return { ...status, stale: status.checked };
+  const window = resolveRaidWeekendWindow(nowMs);
+  const stored = status.raids ?? (!status.checked && window.active
+    ? { used: null, max: 6, endsAt: new Date(window.endMs), clanTag: null, clanName: null }
+    : null);
+  const raids = (stored ? withRaidLog(tag, stored, cocService, nowMs) : Promise.resolve(null)).then((value) => ({
+    value,
+    // The raid check hands the stored answer straight back when the log could not settle it.
+    known: !stored || value !== stored || stored.used === stored.max,
+  }));
+  return applyLiveStatus({ tag, status, player, cocService, nowMs, raids });
+}
+
 /** Purpose: names for clan tags from the clan lists Dusk keeps. */
 async function resolveClanNames(tags: string[]): Promise<Map<string, string>> {
   const names = new Map<string, string>();
@@ -297,11 +315,11 @@ export async function loadProfileTodo(input: {
   todoGuildId: string | null;
   recordGuildIds: string[];
   nowMs?: number;
-  /** Given by the To-do page, which can wait for a fresh raid log. */
+  /** Given when the caller can wait for a live check against the game. */
   cocService?: CoCService;
 }): Promise<ProfileTodo | null> {
   const nowMs = input.nowMs ?? Date.now();
-  const status = await buildTodoAccountStatus({
+  let status = await buildTodoAccountStatus({
     discordUserId: input.discordUserId,
     playerTag: input.tag,
     guildScopeId: input.todoGuildId,
@@ -309,7 +327,7 @@ export async function loadProfileTodo(input: {
   });
   if (!status) return null;
   // The status exists only for an account the viewer holds.
-  if (status.raids && input.cocService) status.raids = await withRaidLog(input.tag, status.raids, input.cocService, nowMs);
+  if (input.cocService) status = await checkLive(input.tag, status, input.cocService, nowMs);
 
   // Server clan wars keep their attacks in their own table.
   if (status.war && status.war.attacks.length === 0 && status.war.used > 0 && status.war.clanTag) {
