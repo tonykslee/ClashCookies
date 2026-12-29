@@ -79,6 +79,7 @@ suites=(
   "tests/duskGuildEconomySetup.postgres.test.ts|DUSK_GUILD_ECONOMY_PG_TEST_URL|dusk_guild_economy_setup_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/guildClanRegistry.postgres.test.ts|GUILD_CLAN_PG_TEST_URL|guild_clan_test"
+  "tests/guildSetup.postgres.test.ts|GUILD_SETUP_PG_TEST_URL|guild_setup_test"
   "tests/guildShop.postgres.test.ts|GUILD_SHOP_PG_TEST_URL|guild_shop_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/warIdAllocation.postgres.test.ts|WAR_ID_PG_TEST_URL|war_id_test"

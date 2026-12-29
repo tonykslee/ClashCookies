@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
+  // Every server here has been turned on; turn-on itself is proven in guildSetup.postgres.test.ts.
+  guildSetup: {
+    findMany: vi.fn(async () =>
+      ["100000000000000001", "200000000000000002", "300000000000000003"].map((guildId) => ({ guildId }))),
+  },
+  $executeRaw: vi.fn(),
+  $transaction: vi.fn(async () => []),
   guildClan: { findMany: vi.fn() },
   raidTrackedClan: { findMany: vi.fn(async () => []) },
   guildClanMemberWeek: { findMany: vi.fn(async () => []), createMany: vi.fn() },

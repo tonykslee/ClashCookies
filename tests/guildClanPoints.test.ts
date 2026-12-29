@@ -5,7 +5,7 @@ const clans = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/commands/Fwa", () => ({ getPointsSnapshotForClan: points }));
 vi.mock("../src/services/GuildClanService", () => ({
-  GUILD_CLAN_LIMIT: 10,
+  GUILD_CLAN_LIMIT: 5,
   GuildClanService: class {
     list = clans;
   },

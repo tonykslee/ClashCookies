@@ -272,7 +272,7 @@ export async function loadGuildRewards(input: {
   requireVerifiedAccounts: boolean;
 }) {
   const { guildId, from, to } = input;
-  if (!collectionGuildIds()?.includes(guildId)) return [];
+  if (!(await collectionGuildIds())?.includes(guildId)) return [];
   const clans = await prisma.guildClan.findMany({
     where: { guildId },
     select: { clanTag: true, type: true, createdAt: true },

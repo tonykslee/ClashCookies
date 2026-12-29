@@ -29,6 +29,7 @@ describe.skipIf(!databaseUrl)("guild clan registry", () => {
   });
   beforeEach(async () => {
     await prisma.guildClan.deleteMany();
+    await prisma.guildSetup.deleteMany();
     await prisma.trackedClan.deleteMany();
   });
   afterAll(async () => {

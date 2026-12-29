@@ -159,7 +159,10 @@ export const GuildClanCommand: Command = {
     if (result === "type_changed") return reply(`\`${clanTag}\` is now ${TYPE_LABELS[type]}.${note}`);
     if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.`);
     if (result === "limit_reached") {
-      return reply(`This server already has ${GUILD_CLAN_LIMIT} clans. Remove one first.`);
+      return reply(`Servers can have up to ${GUILD_CLAN_LIMIT} clans. Remove one first.`);
+    }
+    if (result === "capacity_full") {
+      return reply("Clan tracking is full right now, so no clan was added. Try again later.");
     }
     return reply(INVALID_TAG);
   },

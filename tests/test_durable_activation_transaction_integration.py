@@ -877,6 +877,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 admin_migration = "20261228050000_add_layout_admin"
                 alerts_migration = "20261228070000_add_layout_alert_defaults"
                 weight_mode_migration = "20261228090000_persist_weight_measurement_mode"
+                guild_setup_migration = "20261229000000_add_guild_setup"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / feature_migration / "migration.sql").is_file())
@@ -887,6 +888,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 shutil.rmtree(migrations_root / admin_migration)
                 shutil.rmtree(migrations_root / alerts_migration)
                 shutil.rmtree(migrations_root / weight_mode_migration)
+                shutil.rmtree(migrations_root / guild_setup_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
                 previous_schema = subprocess.run(["git", "show", "ff81d1a039235226baea4bc66cca14f69991053c:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
@@ -1710,7 +1712,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertTrue(migration_plan["required"])
             self.assertEqual(
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
-                len(migrations.migration_inventory(legacy_root)) + 6,
+                len(migrations.migration_inventory(legacy_root)) + 7,
             )
             incumbent_migrations = {item["name"] for item in migrations.migration_inventory(legacy_root)}
             candidate_migrations = {item["name"] for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")}
@@ -1721,6 +1723,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertNotIn("20261228050000_add_layout_admin", incumbent_migrations)
             self.assertNotIn("20261228070000_add_layout_alert_defaults", incumbent_migrations)
             self.assertNotIn("20261228090000_persist_weight_measurement_mode", incumbent_migrations)
+            self.assertNotIn("20261229000000_add_guild_setup", incumbent_migrations)
             self.assertEqual(candidate_migrations - incumbent_migrations, {
                 "20261228030000_release_note_verified_activation_intake",
                 "20261228020000_add_developer_api_access",
@@ -1728,6 +1731,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 "20261228050000_add_layout_admin",
                 "20261228070000_add_layout_alert_defaults",
                 "20261228090000_persist_weight_measurement_mode",
+                "20261229000000_add_guild_setup",
             })
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"

@@ -38,6 +38,10 @@ const prismaMock = vi.hoisted(() => {
         store.hits = store.hits.filter((row) => !same(row, args.where) || row.evidenceFinal);
       }),
     },
+    // Every server these cases use has been turned on.
+    guildSetup: {
+      findMany: vi.fn(async () => ["guild-a", "guild-b", "guild-c", "banned"].map((guildId) => ({ guildId }))),
+    },
     // No server lists its own clans in these cases.
     guildClan: { findMany: vi.fn(async () => []) },
     raidMemberWeekendRecord: {

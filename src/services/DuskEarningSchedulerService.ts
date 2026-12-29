@@ -14,7 +14,7 @@ let running = false;
 export async function listCollectableDuskEarningPrograms(env: NodeJS.ProcessEnv = process.env): Promise<DuskEarningProgram[]> {
   const primaryId = String(env.GUILD_ID ?? "").trim();
   const programs = await listEffectiveDuskEarningPrograms(env);
-  const collectable = new Set(collectionGuildIds() ?? []);
+  const collectable = new Set((await collectionGuildIds()) ?? []);
   return programs.filter(({ guildId }) => guildId === primaryId || collectable.has(guildId));
 }
 
