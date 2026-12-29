@@ -49,7 +49,8 @@ describe("owner console process", () => {
         "src/services/web/DiscordWebSession.ts",
         "src/services/web/OwnerConsoleServer.ts",
       ],
-      packages: ["@prisma/client", "node:crypto", "node:http", "node:util"],
+      // `fs` and `path` are for the page files, read once from a fixed list.
+      packages: ["@prisma/client", "node:crypto", "node:fs", "node:http", "node:path", "node:util"],
     });
   });
 });

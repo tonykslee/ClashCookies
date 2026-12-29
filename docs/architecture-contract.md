@@ -739,6 +739,7 @@ The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is
 - It must not load the bot token, a Discord client, CoC services, pollers or the runtime lifecycle; a test pins everything it can load.
 - It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history only, history insert-only, runtime status read-only.
 - Only `DUSK_PLATFORM_OWNER_ID` gets a session, checked again on every request. The actor of a change comes from the session, never from the request body.
+- Its pages (#2907, `src/owner-console`, copied to `dist` by the build) are served to anyone from a fixed list of paths, so they hold no data or feature name. They derive every state from the API: a version is shown as applied only from a fresh `PlatformPolicyRuntime` heartbeat at or past it, and nothing is claimed about Discord's command list.
 
 ## Developer API access
 

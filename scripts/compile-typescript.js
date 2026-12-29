@@ -1,5 +1,5 @@
 const { spawnSync } = require("node:child_process");
-const { rmSync } = require("node:fs");
+const { cpSync, rmSync } = require("node:fs");
 const { resolve } = require("node:path");
 
 // Type-checking needs more than 1 GB, so every build, including the Docker
@@ -32,6 +32,12 @@ function normalizeNodeOptions(input, heapMb) {
   return tokens.join(" ");
 }
 
+// The compiler emits only code. The owner console serves these files from `dist/owner-console`, and the
+// runtime artifact ships `dist`, not `src`.
+function copyOwnerConsoleFiles(root = process.cwd(), dist = resolve(root, "dist")) {
+  cpSync(resolve(root, "src", "owner-console"), resolve(dist, "owner-console"), { recursive: true });
+}
+
 function main() {
   const env = {
     ...process.env,
@@ -53,6 +59,7 @@ function main() {
     process.kill(process.pid, result.signal);
     return;
   }
+  if (result.status === 0) copyOwnerConsoleFiles();
   process.exit(result.status ?? 1);
 }
 
@@ -60,4 +67,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { normalizeNodeOptions, resolveHeapMb };
+module.exports = { copyOwnerConsoleFiles, normalizeNodeOptions, resolveHeapMb };
