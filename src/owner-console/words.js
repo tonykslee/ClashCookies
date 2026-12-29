@@ -135,8 +135,18 @@ export function refusalText(refusal, features) {
 export function changeFromRow(row, value = row.after) {
   if (row.kind === "set-stage") return { kind: row.kind, feature: row.target, stage: value };
   if (row.kind === "set-test-server") return { kind: row.kind, guildId: row.target, on: value };
+  if (row.kind === "set-auto-hold") return { kind: row.kind, on: value };
+  if (row.kind === "set-clan-decision") return { kind: row.kind, ...linkedClan(row.target), value };
   return { kind: row.kind, userId: row.target, on: value };
 }
+
+/** A clan decision's target, `server:#tag`, in its parts. */
+const linkedClan = (target) => {
+  const [guildId, clanTag] = target.split(":");
+  return { guildId, clanTag };
+};
+
+const DECISIONS = { allow: "Allowed", hold: "Held", auto: "Automatic" };
 
 /** Purpose: the catalog entry for an id, or a stand-in for one code no longer has. */
 export const featureOf = (policy, id) =>
@@ -146,6 +156,8 @@ export const featureOf = (policy, id) =>
 export function valueLabel(policy, row, value) {
   if (row.kind === "set-stage") return stageLabel(featureOf(policy, row.target), value);
   if (row.kind === "set-test-server") return value ? "Test server" : "Not a test server";
+  if (row.kind === "set-auto-hold") return value ? "On" : "Off";
+  if (row.kind === "set-clan-decision") return DECISIONS[value] ?? String(value);
   return value ? "Tester" : "Not a tester";
 }
 
@@ -154,7 +166,14 @@ export function changeTitle(policy, row) {
   let text;
   if (row.kind === "set-test-server") text = `${serverName(policy, row.target) || `Server ${row.target}`} ${row.after ? "made a test server" : "removed from test servers"}`;
   else if (row.kind === "set-tester") text = `Account ${row.target} ${row.after ? "made a tester" : "removed from testers"}`;
-  else {
+  else if (row.kind === "set-auto-hold") text = `Automatic clan holds turned ${row.after ? "on" : "off"}`;
+  else if (row.kind === "set-clan-decision") {
+    const { guildId, clanTag } = linkedClan(row.target);
+    const server = serverName(policy, guildId) || `server ${guildId}`;
+    if (row.after === "allow") text = `${clanTag} allowed in ${server}`;
+    else if (row.after === "hold") text = `${clanTag} held in ${server}`;
+    else text = `${clanTag} in ${server} set back to automatic`;
+  } else {
     const feature = featureOf(policy, row.target);
     if (row.after === "off") text = `${feature.name} turned off`;
     else if (row.after === "test") text = `${feature.name} set to ${stageLabel(feature, "test")}`;
@@ -199,6 +218,15 @@ export function describe(policy, change) {
       verb: change.on ? "Make tester" : "Remove tester",
       reasons: change.on ? ["Testing it", "Asked for a pilot"] : ["Test finished", "Problem reported"],
       effects: ["This covers personal commands set to Testers. It changes no server."],
+    };
+  }
+  // No screen makes these yet; an undo from Changes still needs words.
+  if (change.kind === "set-auto-hold" || change.kind === "set-clan-decision") {
+    return {
+      title: "Change clan holds?",
+      verb: "Save",
+      reasons: ["Made by mistake", "Problem reported"],
+      effects: ["A held clan gets no work from Dusk in the servers that hold it. Nothing is deleted."],
     };
   }
   const feature = featureOf(policy, change.feature);

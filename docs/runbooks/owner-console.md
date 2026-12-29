@@ -21,7 +21,7 @@ A save records the policy and its history. A running bot applies it within secon
 
 Every change asks for a reason. The status at the top comes from the runtime's own record: a version is called applied only when `appliedVersion` has reached it and the heartbeat is at most 90 seconds old. No record reads "Dusk hasn't reported yet", which is what it shows before the bot has run this release. For the applied version the screens count the joined servers Discord has updated, is waiting on or has failed, from the bot's own records only. With nothing saved, the screens say the policy is not in force, and the first save asks for an explicit confirmation that it puts every feature's starting stage in force.
 
-There are no Servers or Clans screens yet: nothing provides their data.
+There are no Servers or Clans screens yet. The API already reports [linked clan holds](../architecture-contract.md#linked-clan-holds); the pages only show their changes in history.
 
 ## Page files
 
@@ -48,7 +48,7 @@ The Discord application needs the redirect URL `<origin>/auth/discord/callback`.
 
 ## Database role
 
-`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime` and `PlatformPolicyGuild`. It grants no other table. It is not a Prisma migration and nothing runs it automatically.
+`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. It grants no other table. It is not a Prisma migration and nothing runs it automatically.
 
 After the platform policy migrations have been applied, a database administrator runs, against the bot's database:
 
@@ -57,7 +57,7 @@ psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/owner-console/database-role
 psql "$ADMIN_DATABASE_URL" -c '\password dusk_owner_console'
 ```
 
-The script sets no password, so the role cannot sign in until the second command. Running the script again is safe, and needed after an upgrade that adds a table: without the grant on `PlatformPolicyGuild` the console shows no server names. On PostgreSQL 14 and earlier, every role may create tables in `public` unless that default was revoked; check this before relying on the role.
+The script sets no password, so the role cannot sign in until the second command. Running the script again is safe, and needed after an upgrade that adds a table or grant: without the grant on `PlatformPolicyGuild` the console shows no server names, and without those on `GuildClan` and `BlacklistClan` it reports holds as unknown and cannot save a clan decision. On PostgreSQL 14 and earlier, every role may create tables in `public` unless that default was revoked; check this before relying on the role.
 
 ## Start and stop
 
@@ -86,12 +86,14 @@ Sign-out ends the session, including any copy of its cookie, but **that is remem
 | `GET /auth/discord/login` | Sign in. |
 | `POST /auth/logout` | Sign out. |
 | `GET /api/session` | Who is signed in, and until when. |
-| `GET /api/policy` | Saved policy, feature catalog, what the runtime last applied and up to 500 recorded servers. |
+| `GET /api/policy` | Saved policy, feature catalog, what the runtime last applied, up to 500 recorded servers and `holds`. |
 | `GET /api/history?limit=&before=` | Changes, newest first, at most 100 a page. |
 | `POST /api/policy/changes` | `{requestId, expectedVersion, reason, change}` |
 | `POST /api/policy/undo` | `{requestId, expectedVersion, reason, version}` |
 
-`change` is `{kind:"set-stage",feature,stage}`, `{kind:"set-test-server",guildId,on}` or `{kind:"set-tester",userId,on}`. Saves and undos are limited to 30 in 10 minutes. A `service_error` after a save leaves its result unknown: repeat it with the same `requestId`, which is applied at most once.
+`change` is `{kind:"set-stage",feature,stage}`, `{kind:"set-test-server",guildId,on}`, `{kind:"set-tester",userId,on}`, `{kind:"set-auto-hold",on}` or `{kind:"set-clan-decision",guildId,clanTag,value}` with `value` `"allow"`, `"hold"` or `"auto"`.
+
+`holds` is `{autoHold, blacklistKnown, truncated, clans}`. `autoHold` is null before the first save. `clans` lists up to 500 linked clans that are held, allowed or blacklisted, leaving out `GUILD_ID`, each `{guildId, clanTag, name, type, decision, blacklisted, held}`; `blacklisted` and `held` are null when they cannot be known. `clans` null means the server clan lists cannot be read; `blacklistKnown` false means a clan missing from the list is not known to be clear. Saves and undos are limited to 30 in 10 minutes. A `service_error` after a save leaves its result unknown: repeat it with the same `requestId`, which is applied at most once.
 
 ## Verification
 

@@ -5,6 +5,7 @@ import { dozzleLog } from "../../helper/dozzleLogger";
 import { FEATURES, type Feature, type FeatureId, type Stage } from "../platformPolicy/featureCatalog";
 import { DISCORD_ID } from "../platformPolicy/policyDocument";
 import {
+  listClanHolds,
   listPolicyChanges,
   listPolicyGuilds,
   readPolicy,
@@ -107,10 +108,14 @@ const isCount = (value: unknown, min: number): value is number =>
 
 /** Purpose: accept only a change whose every part has the right JSON type; the store judges the values. */
 function readChange(input: unknown): PolicyChange | null {
-  const { kind, feature, stage, guildId, userId, on } = (input ?? {}) as Record<string, unknown>;
+  const { kind, feature, stage, guildId, userId, on, clanTag, value } = (input ?? {}) as Record<string, unknown>;
   if (kind === "set-stage" && typeof feature === "string" && typeof stage === "string") return { kind, feature, stage: stage as Stage };
   if (kind === "set-test-server" && typeof guildId === "string" && typeof on === "boolean") return { kind, guildId, on };
   if (kind === "set-tester" && typeof userId === "string" && typeof on === "boolean") return { kind, userId, on };
+  if (kind === "set-auto-hold" && typeof on === "boolean") return { kind, on };
+  if (kind === "set-clan-decision" && typeof guildId === "string" && typeof clanTag === "string" && typeof value === "string") {
+    return { kind, guildId, clanTag, value: value as "allow" | "hold" | "auto" };
+  }
   return null;
 }
 
@@ -141,6 +146,11 @@ async function describePolicy() {
       return [];
     }),
   ]);
+  // Also an extra: without the clan list or blacklist grants, holds read as unknown and never as clear.
+  const holds = await Promise.resolve().then(() => listClanHolds(saved?.document ?? null)).catch(() => {
+    dozzleLog.warn("[owner-console] event=holds_unreadable");
+    return null;
+  });
   return {
     saved: !!saved,
     version: saved?.version ?? 0,
@@ -159,6 +169,12 @@ async function describePolicy() {
       ({ id: guildId, name, isPrimary, joined, status, version, attempts, errorCategory, updatedAt })),
     testServers: saved?.document.testServers ?? [],
     testers: saved?.document.testers ?? [],
+    holds: {
+      autoHold: saved?.document.autoHold ?? null,
+      blacklistKnown: holds?.blacklistKnown ?? false,
+      truncated: holds?.truncated ?? false,
+      clans: holds?.clans ?? null,
+    },
     runtime: runtime
       ? {
           known: true,

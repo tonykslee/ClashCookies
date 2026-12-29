@@ -271,6 +271,8 @@ Linking outside `GUILD_ID`: `/link create player-tag:<tag>` (one tag, your own a
 
 `/clan points [tag:<tag>]` reads the FWA points balance for the server's FWA-type clans, and for each one's current war opponent. It runs only when asked (administrators only), starts no FWA job, and is the only FWA tool available there.
 
+Dusk may hold a clan in one server. `/clan list`, `/clan add` and the `/dusk setup` clan screens then say "Dusk isn't running for this clan right now." `/clan health|cwl|raids|points` and linking a new or edited roster to it answer the same. Nothing is collected or rewarded for it there, and it can still be removed. A held clan can always be added; other clans and servers are unaffected.
+
 ## Autorole nickname templates
 
 Autorole can apply Discord nicknames during `/autorole refresh` when nickname sync is enabled:

@@ -2,6 +2,7 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import type { ClanCapitalRaidSeason, CoCService } from "./CoCService";
 import { runWithCoCQueueContext } from "./CoCQueueContext";
+import { heldClans } from "./GuildClanHold";
 import { collectionGuildIds } from "./GuildCollectionAccess";
 import { isRaidClanAuthorized } from "./RaidClanAuthorization";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
@@ -104,9 +105,13 @@ export class RaidFinalCaptureService {
       const state = parseState(await this.settings.get(RAID_FINAL_CAPTURE_STATE_KEY), weekendStart);
       // Clans servers list for themselves, captured for those servers only.
       const listed = new Map<string, Set<string>>();
+      // Servers that list a clan they are held for get nothing for it, registered or not.
+      const holding = new Map<string, Set<string>>();
+      const isHeld = await heldClans();
       for (const row of await prisma.guildClan.findMany({ select: { guildId: true, clanTag: true } })) {
         const tag = normalizeRaidTrackedClanTag(row.clanTag);
-        if (tag) listed.set(tag, (listed.get(tag) ?? new Set()).add(row.guildId));
+        const into = isHeld(row.guildId, row.clanTag) ? holding : listed;
+        if (tag) into.set(tag, (into.get(tag) ?? new Set()).add(row.guildId));
       }
       const tracked = (await listRaidTrackedClansForDisplay()).map((row) => row.clanTag);
       const trackedTags = new Set(tracked.map((tag) => normalizeRaidTrackedClanTag(tag)));
@@ -117,6 +122,7 @@ export class RaidFinalCaptureService {
         const pending = guildIds.filter(
           (guildId) =>
             !clan.guildIds.includes(guildId) &&
+            !holding.get(normalizeRaidTrackedClanTag(clanTag) ?? "")?.has(guildId) &&
             (listedBy.has(guildId) || (registered && isRaidClanAuthorized(guildId, clanTag, this.env))),
         );
         if (pending.length === 0 || clan.attempts >= RAID_FINAL_CAPTURE_MAX_ATTEMPTS) continue;

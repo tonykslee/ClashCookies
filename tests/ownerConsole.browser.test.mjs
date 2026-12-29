@@ -23,7 +23,7 @@ const SHOTS = process.env.OWNER_CONSOLE_SHOTS;
 
 /* ---- the database, in memory, under the real store ---- */
 
-const db = { state: null, runtime: null, changes: [], servers: [] };
+const db = { state: null, runtime: null, changes: [], servers: [], links: [] };
 const copy = (value) => (value === null || value === undefined ? null : structuredClone(value));
 const matches = (row, where = {}) => Object.entries(where).every(([key, want]) =>
   want && typeof want === 'object' ? (want.lt === undefined || row[key] < want.lt) && (want.gt === undefined || row[key] > want.gt) : row[key] === want);
@@ -32,12 +32,20 @@ const fakePrisma = {
   $transaction: (run) => run(fakePrisma),
   $executeRaw: async () => 1,
   $disconnect: async () => {},
+  guildClan: {
+    findUnique: async ({ where }) => {
+      const { guildId, clanTag } = where.guildId_clanTag;
+      return db.links.includes(`${guildId}:${clanTag}`) ? { guildId } : null;
+    },
+    findMany: async () => [],
+  },
+  blacklistClan: { findMany: async () => [] },
   platformPolicyState: {
     findUnique: async () => copy(db.state),
     upsert: async ({ create }) => (db.state = copy(create)),
   },
   platformPolicyRuntime: { findUnique: async () => copy(db.runtime) },
-  platformPolicyGuild: { findMany: async () => copy(db.servers) },
+  platformPolicyGuild: { findMany: async () => copy(db.servers), findFirst: async () => null },
   platformPolicyChange: {
     findUnique: async ({ where }) => copy(db.changes.find((row) => matches(row, where))),
     findFirst: async ({ where }) => copy(db.changes.find((row) => matches(row, where))),
@@ -99,7 +107,7 @@ after(async () => {
 });
 
 beforeEach(() => {
-  Object.assign(db, { state: null, runtime: null, changes: [], servers: [] });
+  Object.assign(db, { state: null, runtime: null, changes: [], servers: [], links: [] });
   account = OWNER;
   clockOffset = 0;
   server.handler = server.newHandler();
@@ -523,6 +531,27 @@ test('changes show reason, before and after, undo, and older pages', async (t) =
   await sheet(page).getByRole('alert').getByText('Something else changed first').waitFor();
   await sheet(page).getByRole('button', { name: 'Undo change' }).click();
   await sheet(page).getByRole('alert').getByText('Version 62 changed this later, so it cannot be undone.').waitFor();
+});
+
+test('hold changes read as sentences on Changes, and can be undone there', async (t) => {
+  db.servers = [recorded(SERVER, 'Night Shift')];
+  db.links = [`${SERVER}:#2QG2C08UP`];
+  await elsewhere({ kind: 'set-auto-hold', on: false });
+  await elsewhere({ kind: 'set-clan-decision', guildId: SERVER, clanTag: '#2QG2C08UP', value: 'hold' });
+  report(2);
+  const page = await signIn(t);
+  await page.locator('.nav button', { hasText: 'Changes' }).click();
+  const newest = page.locator('.crow').first();
+  assert.match(await newest.innerText(), /#2QG2C08UP held in Night Shift/);
+  assert.match(await page.locator('.crow').last().innerText(), /Automatic clan holds turned off/);
+  await newest.locator('.what button').click();
+  assert.match(await page.locator('.more').innerText(), /Before\s+Automatic[\s\S]*After\s+Held/);
+  await page.getByRole('button', { name: 'Undo change' }).click();
+  assert.match(await sheet(page).innerText(), /It goes back to: Automatic\./);
+  await sheet(page).getByRole('button', { name: 'Made by mistake' }).click();
+  await sheet(page).getByRole('button', { name: 'Undo change' }).click();
+  await toast(page, 'Saved as version 3.');
+  await page.locator('.crow', { hasText: 'Undone: #2QG2C08UP in Night Shift set back to automatic' }).waitFor();
 });
 
 test('a failed read says so instead of showing the last state as current', async (t) => {

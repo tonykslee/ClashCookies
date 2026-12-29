@@ -177,6 +177,8 @@ Each domain concept must have exactly one authoritative owner.
 | Which servers Dusk may collect for right now: joined (Discord client; a server in an outage stays joined, not-ready is unknown and skips), allowed by PlatformGuildAccess and turned on (unreadable setup state answers `GUILD_ID` only). Every background read of GuildClan across servers (war, CWL and member polling, raid capture, reward payout) asks here; nothing is deleted | GuildCollectionAccess |
 | Blacklist member ties: per server and active blacklisted clan, counts of members with a linked account there, when each server was last observed, and each clan's daily request budget and last outcome (counts only; not mirrored) | BlacklistMemberTieChecker (only writer of `BlacklistMemberTie`, `BlacklistMemberTieCoverage` and `BlacklistMemberTieCheck`, active runtime only); `readServerTies` (read) |
 | Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
+| Which server clans are held: no work for that clan in that server until the platform owner decides ([Linked clan holds](#linked-clan-holds)) | Derived on every use by GuildClanHold from GuildClan, BlacklistClan and the saved platform policy (`autoHold`, `clanDecisions`, written only by PlatformPolicyStore); no list of held clans is stored |
+| When each server clan was last seen held, used only as the earliest start of work that may be rewarded (not mirrored) | BotSetting `guild-clan.last-held.v1` (GuildClanHold; written by the server-clan collection pass, active production only) |
 | A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | A server's shop items and purchases (Duskits held by a ledger reservation until delivered or refunded) | GuildShopItem and GuildShopPurchase, written only by GuildShopService |
 | Background to-do refresh of activated users' accounts outside tracked clans: at most 500 accounts per activity cycle, taking turns above that | TodoSnapshotService |
@@ -760,12 +762,23 @@ The bot follows the saved policy without a restart (#2905). Code in `src/service
 
 **Discord lists.** Only the active runtime registers or records; a mirror reads and refuses. A new applied version marks every joined server `waiting` and applies them one at a time through the existing per-server queue, skipping unchanged command sets; a newer version starts over. A failure retries after 30 s, 1, 2 and 4 minutes, then stays `failed` until the next version or restart. In `GUILD_ID`, only commands of catalog features are created or deleted, one at a time, and the personal global commands follow their stages. `PlatformPolicyGuild.errorCategory` is a fixed word, never Discord's text.
 
+### Linked clan holds
+
+A clan a server lists (`GuildClan`, any type) is **held** for that server when it is an active `BlacklistClan` entry, unless the owner decided otherwise (#2908). `GUILD_ID` is the owner's own server and is never held. A hold is per server and clan: it never blocks a server, and another server listing the same clan is unaffected.
+
+- The policy document holds `autoHold` (starts on) and at most 500 `clanDecisions` by server and clan tag: `allow` beats the blacklist, `hold` holds even with automatic holds off and whether or not the clan is blacklisted, no entry is automatic. A new decision needs the server to list the clan; going back to automatic does not. Changes and undo follow the policy's rules.
+- **With no policy saved nothing is held.** Holds apply within seconds of a save and within about a minute of a blacklist change. A failed blacklist read keeps the last confirmed set; before the first successful read only the owner's explicit holds apply. A clan is checked when it is linked and on every later use, so there is no daily job.
+- A held clan gets no war, CWL or member polling, no raid capture, no rewards, no reports or FWA points lookup, no new roster link, and no war in that server's `/todo` (or in personal reminders once every server listing it holds it). It stays listed, removable and counted toward clan limits; its stored data, its existing rosters and the names they show are kept. Its type still decides which Duskits market requirements apply to a member. `tests/guildClanReaders.test.ts` requires a decision for every reader of the clan list.
+- A server administrator sees only "Dusk isn't running for this clan right now." Linking is never refused.
+- **Rewards after release.** A held clan pays nothing. After release it pays like a clan listed at the last collection pass that saw it held (at most 15 minutes before the release): war, CWL, raid weekend, week and Clan Games that started before that are never paid, including evidence another server's listing collected. Entries already paid stay, and event keys keep later runs from paying twice.
+- **Rollback.** An older release ignores `autoHold` and `clanDecisions`, holding nothing, and its next save drops them.
+
 ### Owner console
 
-The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is a separate process, `src/OwnerConsole.ts`, that is off unless configured. It reads and saves policy only through `PlatformPolicyStore` and owns no state of its own.
+The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is a separate process, `src/OwnerConsole.ts`, that is off unless configured. It reads and saves policy only through `PlatformPolicyStore` (which also reads linked clan holds) and owns no state of its own.
 
 - It must not load the bot token, a Discord client, CoC services, pollers or the runtime lifecycle; a test pins everything it can load.
-- It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history, history insert-only, runtime status and server records read-only.
+- It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history, history insert-only, runtime status, server records, server clan lists and the blacklist read-only.
 - Only `DUSK_PLATFORM_OWNER_ID` gets a session, checked again on every request. The actor of a change comes from the session, never from the request body.
 - Its pages (#2907, `src/owner-console`, copied to `dist` by the build) are served to anyone from a fixed list of paths, so they hold no data or feature name. They derive every state from the API: a version is shown as applied only from a fresh `PlatformPolicyRuntime` heartbeat at or past it, and a Discord result only from `PlatformPolicyGuild` rows recorded for exactly that version.
 

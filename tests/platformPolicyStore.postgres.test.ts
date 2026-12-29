@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { PlatformFeaturePolicy } from "../src/services/platformPolicy/PlatformFeaturePolicy";
 import {
+  listClanHolds,
   listPolicyChanges,
   listPolicyGuilds,
   readPolicy,
@@ -250,5 +251,87 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     expect(await rows()).toContainEqual(expect.objectContaining({ guildId: SERVER, name: "Renamed", joined: true }));
     handlers.get("guildDelete")!(server);
     await vi.waitFor(async () => expect(await rows()).toContainEqual({ guildId: SERVER, name: "Renamed", joined: false, version: 0, status: "updated" }));
+  });
+});
+
+describe.skipIf(!url)("linked clan holds (PostgreSQL)", () => {
+  const HELD = "#2QG2C08UP";
+  const FINE = "#2RVGJYLC0";
+  const HOME = "300000000000000001";
+  const at = new Date("2026-12-01T00:00:00Z");
+  const decide = (value: "allow" | "hold" | "auto", clanTag = HELD, guildId = SERVER) =>
+    ({ kind: "set-clan-decision" as const, guildId, clanTag, value });
+  const autoHold = (on: boolean) => ({ kind: "set-auto-hold" as const, on });
+  const save = async (change: PolicyChangeRequest["change"]) => savePolicyChange(request(await version(), { change }));
+  const undo = async (target: number) =>
+    undoPolicyChange({ actorId: OWNER, ownerId: OWNER, requestId: `undo-${(sequence += 1)}`,
+      expectedVersion: await version(), version: target, reason: "undo" });
+  const read = async () => listClanHolds((await readPolicy())?.document ?? null);
+  const rows = async () => (await read()).clans.map((row) => [row.clanTag, row.decision, row.blacklisted, row.held]);
+
+  beforeAll(async () => {
+    await prisma.platformPolicyState.deleteMany();
+    await prisma.platformPolicyChange.deleteMany();
+    await prisma.platformPolicyGuild.deleteMany();
+    await prisma.guildClan.deleteMany();
+    await prisma.blacklistClan.deleteMany();
+    for (const [guildId, clanTag] of [[SERVER, HELD], [SERVER, FINE], [HOME, HELD]]) {
+      await prisma.guildClan.create({ data: { guildId: guildId!, clanTag: clanTag!, name: "Synthetic" } });
+    }
+    await prisma.blacklistClan.create({ data: { clanTag: HELD, sourceLabel: "synthetic", firstSeenAt: at, lastSeenAt: at } });
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: HOME, name: "Home", isPrimary: true, joined: true, version: 0, status: "updated", attempts: 0, updatedAt: at },
+    });
+  });
+
+  it("lists blacklisted links, holding none before a policy is saved and never the home server", async () => {
+    expect(await read()).toEqual({
+      blacklistKnown: true,
+      truncated: false,
+      clans: [{ guildId: SERVER, clanTag: HELD, name: "Synthetic", type: "COMPETITIVE",
+        decision: "auto", blacklisted: true, held: false }],
+    });
+  });
+
+  it("saves decisions and the automatic switch with history, and undoes them", async () => {
+    expect(await save(autoHold(true))).toMatchObject({ outcome: "unchanged" });
+    expect(await save(decide("allow"))).toEqual({ outcome: "saved", version: 1 });
+    expect(await rows()).toEqual([[HELD, "allow", true, false]]);
+    expect(await save(decide("allow"))).toEqual({ outcome: "unchanged", version: 1 });
+    expect(await save(autoHold(false))).toEqual({ outcome: "saved", version: 2 });
+    expect(await save(decide("hold", FINE))).toEqual({ outcome: "saved", version: 3 });
+    expect(await rows()).toEqual([[HELD, "allow", true, false], [FINE, "hold", false, true]]);
+    expect((await listPolicyChanges()).map((row) => [row.kind, row.target, row.before, row.after])).toEqual([
+      ["set-clan-decision", `${SERVER}:${FINE}`, "auto", "hold"],
+      ["set-auto-hold", "automatic", true, false],
+      ["set-clan-decision", `${SERVER}:${HELD}`, "auto", "allow"],
+    ]);
+
+    expect(await undo(1)).toEqual({ outcome: "saved", version: 4 });
+    expect(await undo(2)).toEqual({ outcome: "saved", version: 5 });
+    expect((await readPolicy())!.document).toMatchObject({ autoHold: true, clanDecisions: { [`${SERVER}:${FINE}`]: "hold" } });
+    expect(await rows()).toEqual([[HELD, "auto", true, true], [FINE, "hold", false, true]]);
+  });
+
+  it("decides only for clans a server links, and can always go back to automatic", async () => {
+    for (const change of [decide("hold", "#PYLQ0289"), decide("allow", HELD, "400000000000000001")]) {
+      expect(await save(change)).toEqual({ outcome: "invalid", problem: "clan_not_linked" });
+    }
+    for (const change of [decide("maybe" as never), decide("hold", "not a tag"), autoHold("yes" as never)]) {
+      expect(await save(change)).toMatchObject({ outcome: "invalid" });
+    }
+    await prisma.guildClan.delete({ where: { guildId_clanTag: { guildId: SERVER, clanTag: FINE } } });
+    expect(await save(decide("auto", FINE))).toMatchObject({ outcome: "saved" });
+    expect((await readPolicy())!.document.clanDecisions).toEqual({});
+  });
+
+  it("says the blacklist is unknown instead of clear", async () => {
+    await save(decide("allow"));
+    await prisma.$executeRawUnsafe(`ALTER TABLE "BlacklistClan" RENAME TO "BlacklistClanAway"`);
+    try {
+      expect(await read()).toMatchObject({ blacklistKnown: false, clans: [{ clanTag: HELD, blacklisted: null, held: false }] });
+    } finally {
+      await prisma.$executeRawUnsafe(`ALTER TABLE "BlacklistClanAway" RENAME TO "BlacklistClan"`);
+    }
   });
 });

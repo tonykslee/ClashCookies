@@ -16,10 +16,12 @@ $$;
 GRANT USAGE ON SCHEMA public TO dusk_owner_console;
 
 REVOKE ALL ON TABLE public."PlatformPolicyState", public."PlatformPolicyChange", public."PlatformPolicyRuntime",
-  public."PlatformPolicyGuild" FROM dusk_owner_console;
+  public."PlatformPolicyGuild", public."GuildClan", public."BlacklistClan" FROM dusk_owner_console;
 GRANT SELECT, INSERT, UPDATE ON TABLE public."PlatformPolicyState" TO dusk_owner_console;
 -- History is append-only: no UPDATE, DELETE or TRUNCATE.
 GRANT SELECT, INSERT ON TABLE public."PlatformPolicyChange" TO dusk_owner_console;
 GRANT SELECT ON TABLE public."PlatformPolicyRuntime" TO dusk_owner_console;
 -- Server names and Discord results, written by the bot.
 GRANT SELECT ON TABLE public."PlatformPolicyGuild" TO dusk_owner_console;
+-- Linked clan holds: each server's clan list and the blacklist, to show them and check a decision's clan.
+GRANT SELECT ON TABLE public."GuildClan", public."BlacklistClan" TO dusk_owner_console;

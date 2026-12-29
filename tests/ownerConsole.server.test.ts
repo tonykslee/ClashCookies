@@ -12,6 +12,7 @@ const db = vi.hoisted(() => ({
     listPolicyChanges: vi.fn(),
     savePolicyChange: vi.fn(),
     undoPolicyChange: vi.fn(),
+    listClanHolds: vi.fn(),
   },
 }));
 vi.mock("../src/services/platformPolicy/PlatformPolicyStore", () => db.store);
@@ -114,6 +115,7 @@ beforeEach(async () => {
   vi.resetAllMocks();
   db.store.readPolicy.mockResolvedValue(null);
   db.store.readPolicyRuntime.mockResolvedValue(null);
+  db.store.listClanHolds.mockResolvedValue({ blacklistKnown: true, truncated: false, clans: [] });
   db.store.listPolicyChanges.mockResolvedValue([]);
   clock = 1_000_000;
   account = OWNER;
@@ -281,6 +283,8 @@ describe("owner console requests", () => {
     ["a listed tester id", { ...change, change: { kind: "set-tester", userId: [OTHER], on: true } }],
     ["a stage that is not text", { ...change, change: { kind: "set-stage", feature: ["todo"], stage: "off" } }],
     ["an unknown kind", { ...change, change: { kind: "drop" } }],
+    ["a switch that is not a boolean", { ...change, change: { kind: "set-auto-hold", on: "no" } }],
+    ["a clan decision without a clan", { ...change, change: { kind: "set-clan-decision", guildId: OTHER, value: "hold" } }],
     ["no change", { ...change, change: undefined }],
     ["no expected version", { ...change, expectedVersion: undefined }],
     ["a huge expected version", { ...change, expectedVersion: 2 ** 31 }],
@@ -352,6 +356,29 @@ describe("owner console requests", () => {
       expect((await post("/api/policy/undo", cookie, { ...payload, version })).status).toBe(400);
     }
     expect(db.store.undoPolicyChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes hold changes to the store as typed, and nothing else from the body", async () => {
+    db.store.savePolicyChange.mockResolvedValue({ outcome: "saved", version: 1 });
+    const cookie = await signIn();
+    const changes = [
+      { kind: "set-auto-hold", on: false },
+      { kind: "set-clan-decision", guildId: OTHER, clanTag: "#2QG2C08UP", value: "allow" },
+    ];
+    for (const sent of changes) {
+      await post("/api/policy/changes", cookie, { ...change, change: { ...sent, extra: 1 } });
+      expect(db.store.savePolicyChange.mock.calls.at(-1)![0].change).toEqual(sent);
+    }
+  });
+
+  it("reports holds beside the policy, and as unknown when they cannot be read", async () => {
+    const cookie = await signIn();
+    const holds = async () => (await send("/api/policy", { headers: { cookie } })).body.holds;
+    const clans = [{ guildId: OTHER, clanTag: "#2QG2C08UP", name: null, type: "FWA", decision: "auto", blacklisted: true, held: false }];
+    db.store.listClanHolds.mockResolvedValue({ blacklistKnown: true, truncated: false, clans });
+    expect(await holds()).toEqual({ autoHold: null, blacklistKnown: true, truncated: false, clans });
+    db.store.listClanHolds.mockRejectedValue(new Error("permission denied"));
+    expect(await holds()).toEqual({ autoHold: null, blacklistKnown: false, truncated: false, clans: null });
   });
 
   it("limits how often the owner can save", async () => {

@@ -79,7 +79,8 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     await resetDisposableDatabase(
       prisma,
       url!,
-      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting"],
+      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting",
+        "GuildClan", "BlacklistClan"],
       "owner_console_test",
     );
     for (let run = 0; run < 2; run += 1) {
@@ -165,6 +166,10 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     ['UPDATE "PlatformPolicyGuild" SET "status" = \'updated\'', "PlatformPolicyGuild"],
     ['INSERT INTO "PlatformPolicyGuild" VALUES (\'1\', \'x\', false, true, 0, \'updated\', 0, NULL, now())', "PlatformPolicyGuild"],
     ['DELETE FROM "PlatformPolicyGuild"', "PlatformPolicyGuild"],
+    ['UPDATE "GuildClan" SET "name" = NULL', "GuildClan"],
+    ['DELETE FROM "GuildClan"', "GuildClan"],
+    ['UPDATE "BlacklistClan" SET "active" = false', "BlacklistClan"],
+    ['DELETE FROM "BlacklistClan"', "BlacklistClan"],
     ['SELECT * FROM "BotSetting"', "BotSetting"],
     ['SELECT * FROM "PlayerLink"', "PlayerLink"],
     ['CREATE TABLE "Extra" ("id" INTEGER)', "schema public"],
@@ -175,13 +180,39 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect(run.stderr).toContain(what);
   }, 30_000);
 
+  it("shows linked clan holds, saves a decision, and says unknown without the grants", async () => {
+    const at = new Date("2026-01-02T03:04:05.000Z");
+    const clanTag = "#2QG2C08UP";
+    await prisma.guildClan.create({ data: { guildId: SERVER, clanTag, name: "Synthetic" } });
+    await prisma.blacklistClan.create({ data: { clanTag, sourceLabel: "synthetic", firstSeenAt: at, lastSeenAt: at } });
+    const holds = async () => (await send("/api/policy")).body.holds;
+    const row = { guildId: SERVER, clanTag, name: "Synthetic", type: "COMPETITIVE", blacklisted: true };
+    expect(await holds()).toEqual({
+      autoHold: true, blacklistKnown: true, truncated: false, clans: [{ ...row, decision: "auto", held: true }],
+    });
+    const at3 = (await send("/api/policy")).body.version;
+    expect(await save("h", at3, { kind: "set-clan-decision", guildId: SERVER, clanTag, value: "allow" }))
+      .toMatchObject({ status: 201 });
+    expect((await holds()).clans).toEqual([{ ...row, decision: "allow", held: false }]);
+
+    const revoke = (table: string) => prisma.$executeRawUnsafe(`REVOKE SELECT ON "${table}" FROM dusk_owner_console`);
+    await revoke("BlacklistClan");
+    expect(await holds()).toMatchObject({ blacklistKnown: false, clans: [{ clanTag, blacklisted: null }] });
+    await revoke("GuildClan");
+    expect(await holds()).toMatchObject({ autoHold: true, clans: null });
+    // The rest of the policy stays readable.
+    expect((await send("/api/policy")).body.saved).toBe(true);
+    await prisma.$executeRawUnsafe(`GRANT SELECT ON "GuildClan", "BlacklistClan" TO dusk_owner_console`);
+  }, 30_000);
+
   it("finishes the request in flight on SIGTERM, then exits 0 having logged no value", async () => {
     const exited = new Promise<number | null>((done) => child.on("exit", done));
+    const before = (await send("/api/policy")).body.version;
     let pending: ReturnType<typeof save> | undefined;
     // Holding the store's lock keeps the save unfinished while the signal arrives.
     await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK}::bigint)`;
-      pending = save("f", 3, stage("link", "off"));
+      pending = save("f", before, stage("link", "off"));
       const deadline = Date.now() + 3000;
       for (;;) {
         const [row] = await tx.$queryRaw<Array<{ waiting: number }>>`
@@ -196,7 +227,7 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
       await new Promise((done) => setTimeout(done, 200));
       await expect(send("/api/session")).rejects.toThrow(/ECONNREFUSED/);
     }, { timeout: 8000 });
-    expect(await pending).toMatchObject({ status: 201, body: { version: 4 } });
+    expect(await pending).toMatchObject({ status: 201, body: { version: before + 1 } });
     expect(await exited).toBe(0);
     expect(output).toContain("event=stopped");
     for (const value of [new URL(roleUrl).password, cookie.split("=")[1], OWNER, SERVER]) expect(output).not.toContain(value);

@@ -7,6 +7,7 @@ import {
 } from "../services/RosterGuildScope";
 import { isPublicGuild } from "../services/GuildCollectionAccess";
 import { guildSetupService } from "../services/GuildSetupService";
+import { HELD_CLAN_MESSAGE, heldClans } from "../services/GuildClanHold";
 import { isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
 import { handleRosterEditHub, openRosterEditHub } from "./RosterEditHub";
 import { guildClanService } from "../services/GuildClanService";
@@ -3593,6 +3594,10 @@ async function handleRosterCreateSubcommand(
       await interaction.editReply(`Add ${clanTag} with \`/clan add\` first.`);
       return;
     }
+    if ((await heldClans())(interaction.guildId, clanTag)) {
+      await interaction.editReply(HELD_CLAN_MESSAGE);
+      return;
+    }
     if (!defaultName) {
       defaultName = `${guildClan.name ?? clanTag} CWL Signup (${resolveCurrentCwlSeasonKey()})`;
     }
@@ -4470,7 +4475,7 @@ async function rosterClanAvailabilityError(
     if (clanSeed && !(await guildClanService.list(guildId)).some((clan) => clan.clanTag === tag)) {
       return "Add that clan with `/clan add` first.";
     }
-    return null;
+    return tag && (await heldClans())(guildId, tag) ? HELD_CLAN_MESSAGE : null;
   }
   if (!clanSeed) return null;
   const normalizedClan = normalizeClanTag(clanSeed);
