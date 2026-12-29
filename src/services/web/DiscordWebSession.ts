@@ -28,6 +28,9 @@ const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const STATE_SECONDS = 10 * 60;
 const SIGN_INS = { limit: 120, windowMs: 60_000 };
 
+/** How often one member may try to link an account, on each surface that offers self-service linking. */
+export const LINK_ATTEMPTS = { limit: 10, windowMs: 10 * 60_000 };
+
 /** Purpose: allow a bounded number of attempts per key inside a fixed window. */
 export function createLimiter(rule: { limit: number; windowMs: number }, now: () => number) {
   const windows = new Map<string, { endsAt: number; count: number }>();
@@ -76,8 +79,13 @@ export function createDiscordWebSession(options: {
   landingPath: string;
   fetch?: DiscordFetch;
   now?: () => number;
+  /** How long a session lasts; seven days unless a site asks for less. */
+  sessionSeconds?: number;
+  /** Who may get a session; everyone unless a site narrows it. A refusal looks like any failed sign-in. */
+  mayHaveSession?: (userId: string) => boolean;
 }) {
   const { config, landingPath } = options;
+  const sessionSeconds = options.sessionSeconds ?? SESSION_SECONDS;
   const now = options.now ?? Date.now;
   const discordFetch = options.fetch ?? (globalThis as unknown as { fetch: DiscordFetch }).fetch;
   const signInAllowed = createLimiter(SIGN_INS, now);
@@ -149,9 +157,9 @@ export function createDiscordWebSession(options: {
         signal: AbortSignal.timeout(5000),
       });
       const user = identity.ok ? ((await identity.json()) as { id?: string; username?: string; global_name?: string | null }) : null;
-      if (!user?.id || !user.username) return fail();
-      const session = seal(sessionCookie, { id: user.id, username: user.username, name: user.global_name || user.username }, SESSION_SECONDS);
-      redirect(response, `${config.origin}${landingPath}`, [clearState, cookie(sessionCookie, session, SESSION_SECONDS)]);
+      if (!user?.id || !user.username || options.mayHaveSession?.(user.id) === false) return fail();
+      const session = seal(sessionCookie, { id: user.id, username: user.username, name: user.global_name || user.username }, sessionSeconds);
+      redirect(response, `${config.origin}${landingPath}`, [clearState, cookie(sessionCookie, session, sessionSeconds)]);
     } catch {
       dozzleLog.warn("[dusk-web] event=sign_in_failed");
       fail();
@@ -170,6 +178,7 @@ export function createDiscordWebSession(options: {
       else return false;
       return true;
     },
-    read: (request: http.IncomingMessage) => open<DiscordSession>(sessionCookie, request),
+    /** `exp` is when the session ends, in epoch milliseconds. */
+    read: (request: http.IncomingMessage) => open<DiscordSession & { exp: number }>(sessionCookie, request),
   };
 }

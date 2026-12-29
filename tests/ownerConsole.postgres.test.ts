@@ -1,0 +1,197 @@
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import http from "node:http";
+import { createServer, type AddressInfo } from "node:net";
+import { resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { prisma } from "../src/prisma";
+import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
+
+/**
+ * The owner console as its own process, connected to real PostgreSQL only through the checked-in
+ * least-privilege role. Skipped unless OWNER_CONSOLE_PG_TEST_URL is set (see scripts/verify-postgres-suites.sh).
+ */
+const url = process.env.OWNER_CONSOLE_PG_TEST_URL;
+if (url) {
+  assertDisposableDatabaseUrl(url, "owner_console_test");
+  process.env.DATABASE_URL = url;
+}
+
+const root = resolve(__dirname, "..");
+const OWNER = "100000000000000001";
+const SERVER = "200000000000000001";
+const HOST = "console.example";
+const ORIGIN = `https://${HOST}`;
+const LOCK = 721598433;
+const ROLE_SQL = "ops/owner-console/database-role.sql";
+
+const prismaCli = (args: string[], input?: string) =>
+  spawnSync(process.execPath, [require.resolve("prisma/build/index.js"), ...args], { cwd: root, input, encoding: "utf8" });
+
+let roleUrl = "";
+let child: ChildProcess;
+let port = 0;
+let output = "";
+let cookie = "";
+
+const freePort = () =>
+  new Promise<number>((done) => {
+    const probe = createServer().listen(0, "127.0.0.1", () => {
+      const { port: free } = probe.address() as AddressInfo;
+      probe.close(() => done(free));
+    });
+  });
+
+function send(path: string, payload?: object): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: any }> {
+  return new Promise((done, reject) => {
+    const headers = { host: HOST, cookie, ...(payload ? { origin: ORIGIN, "content-type": "application/json" } : {}) };
+    const request = http.request(
+      { host: "127.0.0.1", port, path, method: payload ? "POST" : "GET", headers, agent: false },
+      (response) => {
+        let text = "";
+        response.on("data", (chunk) => (text += chunk));
+        response.on("end", () => done({ status: response.statusCode!, headers: response.headers, body: text ? JSON.parse(text) : null }));
+      },
+    );
+    request.on("error", reject);
+    request.end(payload ? JSON.stringify(payload) : undefined);
+  });
+}
+
+const first = (values: string[] | undefined) => values![0].split(";")[0];
+
+async function signIn(): Promise<void> {
+  cookie = "";
+  const login = await send("/auth/discord/login");
+  cookie = first(login.headers["set-cookie"]);
+  const state = new URL(String(login.headers.location)).searchParams.get("state")!;
+  const done = await send(`/auth/discord/callback?code=abc&state=${state}`);
+  cookie = done.headers["set-cookie"]!.map((value) => value.split(";")[0]).find((value) => value.startsWith("__Host-dusk_console_session="))!;
+}
+
+const save = (requestId: string, expectedVersion: number, change: object) =>
+  send("/api/policy/changes", { requestId, expectedVersion, reason: "incident", change });
+const stage = (feature: string, value: string) => ({ kind: "set-stage", feature, stage: value });
+
+describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () => {
+  beforeAll(async () => {
+    // Proves the database is marked disposable before a role is created or anything else is written.
+    await resetDisposableDatabase(
+      prisma,
+      url!,
+      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "BotSetting"],
+      "owner_console_test",
+    );
+    for (let run = 0; run < 2; run += 1) {
+      const applied = prismaCli(["db", "execute", "--url", url!, "--file", ROLE_SQL]);
+      expect(applied.status, applied.stderr).toBe(0);
+    }
+    const password = randomBytes(24).toString("hex");
+    await prisma.$executeRawUnsafe(`ALTER ROLE dusk_owner_console PASSWORD '${password}'`);
+    const restricted = new URL(url!);
+    restricted.username = "dusk_owner_console";
+    restricted.password = password;
+    roleUrl = restricted.toString();
+
+    port = await freePort();
+    child = spawn(
+      process.execPath,
+      ["-r", "ts-node/register/transpile-only", "-r", "./tests/helpers/ownerConsoleDiscordStub.cjs", "src/OwnerConsole.ts"],
+      {
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          DUSK_OWNER_CONSOLE_ENABLED: "true",
+          DUSK_OWNER_CONSOLE_ORIGIN: ORIGIN,
+          DUSK_OWNER_CONSOLE_PORT: String(port),
+          DUSK_OWNER_CONSOLE_SESSION_SECRET: randomBytes(32).toString("hex"),
+          DUSK_OWNER_CONSOLE_DATABASE_URL: roleUrl,
+          DISCORD_OAUTH_CLIENT_ID: "client-id",
+          DISCORD_OAUTH_CLIENT_SECRET: "client-secret",
+          DUSK_PLATFORM_OWNER_ID: OWNER,
+          OWNER_CONSOLE_STUB_ACCOUNT: OWNER,
+          // Unreachable: the process must connect with its own URL, never this one.
+          DATABASE_URL: "postgresql://bot@127.0.0.1:1/bot",
+        },
+      },
+    );
+    for (const stream of [child.stdout!, child.stderr!]) stream.on("data", (chunk) => (output += chunk));
+    const deadline = Date.now() + 45_000;
+    while (!output.includes("event=listening")) {
+      if (Date.now() > deadline || child.exitCode !== null) throw new Error(`The console did not start: ${output}`);
+      await new Promise((done) => setTimeout(done, 50));
+    }
+    await signIn();
+  }, 90_000);
+
+  afterAll(async () => {
+    if (child && child.exitCode === null) child.kill("SIGKILL");
+    await prisma.$disconnect();
+  });
+
+  it("saves, undoes and reads history with no bot running", async () => {
+    expect((await send("/api/policy")).body).toMatchObject({ saved: false, version: 0, runtime: { known: false } });
+    expect(await save("a", 0, stage("todo", "off"))).toMatchObject({ status: 201, body: { outcome: "saved", version: 1 } });
+    expect(await save("b", 1, { kind: "set-test-server", guildId: SERVER, on: true })).toMatchObject({ status: 201 });
+    expect(await save("a", 0, stage("todo", "off"))).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
+    expect(await save("c", 0, stage("link", "off"))).toMatchObject({ status: 409, body: { outcome: "conflict", version: 2 } });
+    expect(await save("d", 2, stage("roster", "on"))).toMatchObject({ status: 422, body: { outcome: "above_ceiling" } });
+    expect(await send("/api/policy/undo", { requestId: "e", expectedVersion: 2, reason: "resolved", version: 1 })).toMatchObject({
+      status: 201,
+      body: { outcome: "saved", version: 3 },
+    });
+
+    const at = new Date("2026-01-02T03:04:05.000Z");
+    await prisma.platformPolicyRuntime.create({ data: { id: 1, appliedVersion: 2, appliedAt: at, heartbeatAt: at } });
+    const policy = (await send("/api/policy")).body;
+    expect(policy).toMatchObject({ saved: true, version: 3, testServers: [SERVER], runtime: { known: true, appliedVersion: 2 } });
+    expect(policy.features.find((feature: any) => feature.id === "todo").stage).toBe("on");
+
+    const page = (await send("/api/history?limit=2")).body;
+    expect(page.changes.map((row: any) => [row.version, row.actorId, row.undoesVersion])).toEqual([[3, OWNER, 1], [2, OWNER, null]]);
+    expect((await send(`/api/history?before=${page.nextBefore}`)).body.changes.map((row: any) => row.version)).toEqual([1]);
+  }, 30_000);
+
+  it.each([
+    ['UPDATE "PlatformPolicyChange" SET "reason" = \'rewritten\'', "PlatformPolicyChange"],
+    ['DELETE FROM "PlatformPolicyChange"', "PlatformPolicyChange"],
+    ['TRUNCATE "PlatformPolicyChange"', "PlatformPolicyChange"],
+    ['DELETE FROM "PlatformPolicyState"', "PlatformPolicyState"],
+    ['UPDATE "PlatformPolicyRuntime" SET "refusal" = NULL', "PlatformPolicyRuntime"],
+    ['SELECT * FROM "BotSetting"', "BotSetting"],
+    ['SELECT * FROM "PlayerLink"', "PlayerLink"],
+    ['CREATE TABLE "Extra" ("id" INTEGER)', "schema public"],
+  ])("refuses the role: %s", (statement, what) => {
+    const run = prismaCli(["db", "execute", "--url", roleUrl, "--stdin"], `${statement};`);
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain("permission denied");
+    expect(run.stderr).toContain(what);
+  }, 30_000);
+
+  it("finishes the request in flight on SIGTERM, then exits 0 having logged no value", async () => {
+    const exited = new Promise<number | null>((done) => child.on("exit", done));
+    let pending: ReturnType<typeof save> | undefined;
+    // Holding the store's lock keeps the save unfinished while the signal arrives.
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK}::bigint)`;
+      pending = save("f", 3, stage("link", "off"));
+      const deadline = Date.now() + 3000;
+      for (;;) {
+        const [row] = await tx.$queryRaw<Array<{ waiting: number }>>`
+          SELECT count(*)::int AS waiting FROM pg_locks
+          WHERE locktype = 'advisory' AND NOT granted AND objid = ${LOCK}::oid
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`;
+        if (row.waiting === 1) break;
+        if (Date.now() > deadline) throw new Error("The save must be waiting for the policy lock");
+        await new Promise((done) => setTimeout(done, 20));
+      }
+      child.kill("SIGTERM");
+      await new Promise((done) => setTimeout(done, 200));
+      await expect(send("/api/session")).rejects.toThrow(/ECONNREFUSED/);
+    }, { timeout: 8000 });
+    expect(await pending).toMatchObject({ status: 201, body: { version: 4 } });
+    expect(await exited).toBe(0);
+    expect(output).toContain("event=stopped");
+    for (const value of [new URL(roleUrl).password, cookie.split("=")[1], OWNER, SERVER]) expect(output).not.toContain(value);
+  }, 30_000);
+});

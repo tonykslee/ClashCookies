@@ -11,6 +11,7 @@ import {
 } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
+import { isBaseContestEnabled } from "../services/BaseContestRollout";
 import { BaseContestError } from "../services/BaseContestService";
 import {
   Ballot,
@@ -28,7 +29,6 @@ import {
 
 export const BASE_CONTEST_CUSTOM_ID_PREFIX = "base-contest:";
 export const BASE_CONTEST_PAGE_SIZE = 10;
-const MAX_TEST_GUILDS = 5;
 
 type ContestComponent = ButtonInteraction | StringSelectMenuInteraction;
 
@@ -38,15 +38,7 @@ export type BaseContestComponentDeps = {
   results?: ResultsComponentService;
 };
 
-/**
- * Purpose: operator-controlled rollout shared by commands and components. Only the exact listed test guilds are
- * enabled; a missing or partly malformed list disables everything. No wildcard, no administrator bypass.
- */
-export function isBaseContestEnabled(guildId: string): boolean {
-  const ids = (process.env.BASE_CONTEST_TEST_GUILD_ID ?? "").split(",").map((id) => id.trim());
-  if (ids.length > MAX_TEST_GUILDS || ids.some((id) => !/^[1-9]\d{16,19}$/.test(id))) return false;
-  return ids.includes(guildId);
-}
+export { isBaseContestEnabled };
 
 /** Purpose: read the caller's roles for this interaction's guild; never trusts option input. */
 export function memberRoleIds(interaction: { member: unknown }): string[] {

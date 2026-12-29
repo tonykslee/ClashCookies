@@ -1,8 +1,9 @@
 import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
+import { guildSetupService, keepEarlierServersTurnedOn, reserveClanCapacity } from "./GuildSetupService";
 
 /** Bounds the Clash API load one server can add once these clans are polled. */
-export const GUILD_CLAN_LIMIT = 10;
+export const GUILD_CLAN_LIMIT = 5;
 
 const GUILD_ID = /^[1-9]\d{16,19}$/;
 
@@ -10,7 +11,8 @@ export const GUILD_CLAN_TYPES = ["COMPETITIVE", "FWA"] as const;
 export type GuildClanType = (typeof GUILD_CLAN_TYPES)[number];
 
 export type GuildClanSummary = { clanTag: string; name: string | null; type: GuildClanType };
-export type GuildClanAddResult = "added" | "type_changed" | "already_added" | "limit_reached" | "invalid_tag" | "invalid_guild";
+export type GuildClanAddResult =
+  "added" | "type_changed" | "already_added" | "limit_reached" | "capacity_full" | "invalid_tag" | "invalid_guild";
 export type GuildClanRemoveResult = "removed" | "not_found" | "invalid_tag" | "invalid_guild";
 
 /**
@@ -30,15 +32,16 @@ export class GuildClanService {
     return rows.map((row) => ({ ...row, type: row.type === "FWA" ? "FWA" : "COMPETITIVE" }));
   }
 
-  /** Purpose: add a clan to one server or change its type, holding the limit under concurrent calls. */
+  /** Purpose: add a clan to one server or change its type, holding both clan limits under concurrent calls. */
   async add(input: { guildId: string; clanTag: string; type: GuildClanType; name?: string | null }): Promise<GuildClanAddResult> {
     const { guildId, type } = input;
     if (!GUILD_ID.test(guildId)) return "invalid_guild";
     const clanTag = normalizeClashTagWithHash(input.clanTag);
     if (!clanTag) return "invalid_tag";
 
-    return prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`guild-clan:${guildId}`}))`;
+    const result = await prisma.$transaction(async (tx): Promise<GuildClanAddResult> => {
+      // Takes the one lock that serializes every add and turn-on.
+      const fits = await reserveClanCapacity(tx, guildId, clanTag);
       const existing = await tx.guildClan.findUnique({ where: { guildId_clanTag: { guildId, clanTag } } });
       if (existing) {
         if (existing.type === type) return "already_added";
@@ -46,9 +49,12 @@ export class GuildClanService {
         return "type_changed";
       }
       if ((await tx.guildClan.count({ where: { guildId } })) >= GUILD_CLAN_LIMIT) return "limit_reached";
-      await tx.guildClan.create({ data: { guildId, clanTag, type, name: input.name?.trim() || null } });
+      if (!fits) return "capacity_full";
+      await tx.guildClan.create({ data: { guildId, clanTag, type, name: input.name?.trim() || null, preSetup: false } });
       return "added";
-    });
+    }, { maxWait: 10_000, timeout: 20_000 });
+    guildSetupService.forget(guildId);
+    return result;
   }
 
   /** Purpose: remove a clan from one server only. */
@@ -57,7 +63,9 @@ export class GuildClanService {
     if (!GUILD_ID.test(guildId)) return "invalid_guild";
     const clanTag = normalizeClashTagWithHash(input.clanTag);
     if (!clanTag) return "invalid_tag";
+    await keepEarlierServersTurnedOn();
     const { count } = await prisma.guildClan.deleteMany({ where: { guildId, clanTag } });
+    guildSetupService.forget(guildId);
     return count > 0 ? "removed" : "not_found";
   }
 }

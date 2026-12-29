@@ -13,6 +13,8 @@ The project is designed as a maintainable application, not a one-off bot script:
 - [FB-028B-3c immutable runtime preparation](docs/diagnostics/fb-028b-3c-immutable-runtime-preparation.md) — exact retained-candidate custody and unauthenticated first-legacy rollback preservation (**preparation only; production NO-GO**).
 
 ## Highlights
+
+Other servers can be given `/help`, `/announce`, `/dusk` setup, `/todo`, `/remindme`, `/accounts` and `/link` (verified, or by tag alone for your own account). Public availability is off until the owner switches it on; see [docs/commands.md](docs/commands.md).
 - TypeScript + Node.js application with a command-first Discord UX
 - Reporting and operational visibility for leaders and staff
 - FWA workflow automation for war lifecycle, mail refresh, and sync flows
@@ -138,6 +140,8 @@ Production and staging are designed for a droplet-based container deployment. Th
 When provisioned, production uses `POLLING_MODE=active` and owns upstream pollers/schedulers. A staging deployment uses `POLLING_MODE=mirror` with guarded prod-to-staging runtime snapshot sync to avoid duplicating upstream polling. Current host state and staging availability are unverified. Near-zero-downtime deploy behavior, Prisma migration downtime handling, and health-gated promotion are documented in [Deployment and Install Links](docs/deployment.md). Health endpoints are built into the app, and the droplet observability stack is documented in [Observability](docs/observability.md).
 
 FB-028 off-host runtime compilation and the immutable production release path are implemented. A SHA-bound runtime is built and attested in GitHub Actions, independently retrieved and validated, then selected and delivered through the existing SSH receiver under separate delivery and activation authorization. See [deployment evidence and boundaries](docs/deployment.md#fb-028-release-evidence-checkpoint-2026-12-20) for the latest exact-main Actions checkpoint and remaining limits. The workflow evidence proves the tested build, artifact, wrapper, and deployment paths; it does not by itself establish current live VM health, backup freshness, or release approval for another promotion.
+
+A separate, opt-in [owner console](docs/runbooks/owner-console.md) process lets the platform owner read and save the platform feature policy without the bot running. It is not deployed.
 
 ## Documentation
 - [Setup and Environment](docs/setup.md) — install the hosted Dusk bot in a server or configure a self-hosted instance.

@@ -1,16 +1,28 @@
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { isDuskEarningRuntime, runDuskEarnings } from "./DuskEarningService";
-import { listEffectiveDuskEarningPrograms } from "./DuskEarningPolicy";
+import { listEffectiveDuskEarningPrograms, type DuskEarningProgram } from "./DuskEarningPolicy";
+import { presentGuildIds } from "./GuildCollectionAccess";
 
 export const DUSK_EARNING_INTERVAL_MS = 60 * 60 * 1000;
 
 let running = false;
 
+/**
+ * Purpose: stop earning for a server that removed or blocked Dusk. `GUILD_ID` is unaffected; while the joined
+ * servers are unknown, other servers wait for the next run.
+ */
+export async function listCollectableDuskEarningPrograms(env: NodeJS.ProcessEnv = process.env): Promise<DuskEarningProgram[]> {
+  const primaryId = String(env.GUILD_ID ?? "").trim();
+  const programs = await listEffectiveDuskEarningPrograms(env);
+  const collectable = new Set(presentGuildIds() ?? []);
+  return programs.filter(({ guildId }) => guildId === primaryId || collectable.has(guildId));
+}
+
 async function runOnce(env: NodeJS.ProcessEnv): Promise<void> {
   if (running) return;
   running = true;
   try {
-    for (const program of await listEffectiveDuskEarningPrograms(env)) {
+    for (const program of await listCollectableDuskEarningPrograms(env)) {
       try {
         const run = await runDuskEarnings({ guildId: program.guildId, env });
         console.info(

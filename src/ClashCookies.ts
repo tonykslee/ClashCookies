@@ -3,8 +3,11 @@ import { execSync } from "node:child_process";
 import { Client, GatewayIntentBits, Partials } from "discord.js";
 import { PlatformDiscordClient, guildRestRequest } from "./services/PlatformDiscordClient";
 import { platformGuildAccess } from "./services/PlatformGuildAccess";
+import { setJoinedGuildSource } from "./services/GuildCollectionAccess";
 import ready from "./listeners/ready";
 import interactionCreate from "./listeners/interactionCreate";
+import { refreshGuildWelcome, registerGuildWelcome } from "./services/GuildWelcomeService";
+import { registerGuildSetupHooks } from "./commands/GuildSetup";
 import messageReactionAdd from "./listeners/messageReactionAdd";
 import messageReactionRemove from "./listeners/messageReactionRemove";
 import messageCreate from "./listeners/messageCreate";
@@ -74,6 +77,9 @@ const client: Client = new PlatformDiscordClient({
   },
 });
 
+// A server in a Discord outage stays cached; only leaving removes it. Before ready the list is not known.
+setJoinedGuildSource(() => (client.isReady() ? client.guilds.cache.keys() : null));
+
 const cocService = new CoCService();
 
 startHealthcheckServer({
@@ -120,6 +126,8 @@ messageReactionRemove(client);
 messageCreate(client);
 messageDelete(client);
 guildMemberAdd(client);
+registerGuildWelcome(client);
+registerGuildSetupHooks({ turnedOn: refreshGuildWelcome });
 ready(client, cocService);
 
 async function loginWithRetry(): Promise<void> {

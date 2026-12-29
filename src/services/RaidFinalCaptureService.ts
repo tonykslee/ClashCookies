@@ -2,7 +2,7 @@ import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
 import type { ClanCapitalRaidSeason, CoCService } from "./CoCService";
 import { runWithCoCQueueContext } from "./CoCQueueContext";
-import { platformGuildAccess } from "./PlatformGuildAccess";
+import { collectionGuildIds } from "./GuildCollectionAccess";
 import { isRaidClanAuthorized } from "./RaidClanAuthorization";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
 import { normalizeAttackSections, parseRaidSeasonTimeMs } from "./RaidDashboardService";
@@ -70,7 +70,6 @@ export class RaidFinalCaptureService {
 
   constructor(
     private readonly cocService: Pick<CoCService, "getClanCapitalRaidSeasons">,
-    private readonly guildIds: () => string[],
     private readonly settings: Pick<SettingsService, "get" | "set"> = new SettingsService(),
     private readonly env: NodeJS.ProcessEnv = process.env,
   ) {}
@@ -98,8 +97,8 @@ export class RaidFinalCaptureService {
     try {
       const weekend = latestCompletedRaidWeekend(nowMs);
       if (nowMs < weekend.endMs + FIRST_ATTEMPT_DELAY_MS) return counts;
-      const guildIds = this.guildIds().filter((guildId) => platformGuildAccess.allows(guildId));
-      if (guildIds.length === 0) return counts;
+      const guildIds = await collectionGuildIds();
+      if (!guildIds?.length) return counts;
 
       const weekendStart = new Date(weekend.startMs).toISOString();
       const state = parseState(await this.settings.get(RAID_FINAL_CAPTURE_STATE_KEY), weekendStart);

@@ -3,6 +3,7 @@ import { ChannelType, MessageFlags, PermissionsBitField, PermissionFlagsBits as 
 import { Announce } from "../src/commands/Announce";
 import { CommandPermissionService, getCommandTargetsFromInteraction } from "../src/services/CommandPermissionService";
 import { SettingsService } from "../src/services/SettingsService";
+import { guildSetupService } from "../src/services/GuildSetupService";
 
 type Fixture = {
   action?: "template" | "local-time";
@@ -54,6 +55,13 @@ const settings = new Map<string, string>();
 beforeEach(() => {
   vi.restoreAllMocks();
   settings.clear();
+  // A server that never used setup: every feature on.
+  vi.spyOn(guildSetupService, "access").mockResolvedValue({
+    turnedOn: true,
+    features: new Set(["reports", "cwl", "raids", "ann", "points"]),
+    clanFeatures: new Map(),
+    leaderRoleId: null,
+  });
   vi.spyOn(SettingsService.prototype, "get").mockImplementation(async (key) => settings.get(key) ?? null);
   vi.spyOn(SettingsService.prototype, "set").mockImplementation(async (key, value) => { settings.set(key, value); });
   vi.spyOn(SettingsService.prototype, "delete").mockImplementation(async (key) => { settings.delete(key); });

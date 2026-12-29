@@ -66,6 +66,8 @@ DATABASE_URL="$server/$schema_template" npx prisma db push --skip-generate
 suites=(
   "tests/autorole.memberState.postgres.test.ts|AUTOROLE_PG_TEST_URL|autorole_replay"
   "tests/platformGuildAccess.postgres.test.ts|PLATFORM_GUILD_PG_TEST_URL|platform_guild_test"
+  "tests/platformPolicyStore.postgres.test.ts|PLATFORM_POLICY_PG_TEST_URL|platform_policy_test"
+  "tests/ownerConsole.postgres.test.ts|OWNER_CONSOLE_PG_TEST_URL|owner_console_test"
   "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
   "tests/baseContestVoting.postgres.test.ts|BASE_CONTEST_VOTING_PG_TEST_URL|base_contest_test_voting"
   "tests/baseContestLaunch.postgres.test.ts|BASE_CONTEST_LAUNCH_PG_TEST_URL|base_contest_test_launch"
@@ -79,6 +81,7 @@ suites=(
   "tests/duskGuildEconomySetup.postgres.test.ts|DUSK_GUILD_ECONOMY_PG_TEST_URL|dusk_guild_economy_setup_test"
   "tests/duskRepWorkCrediting.postgres.test.ts|DUSK_REP_WORK_CREDITING_PG_TEST_URL|dusk_rep_work_crediting_test"
   "tests/guildClanRegistry.postgres.test.ts|GUILD_CLAN_PG_TEST_URL|guild_clan_test"
+  "tests/guildSetup.postgres.test.ts|GUILD_SETUP_PG_TEST_URL|guild_setup_test"
   "tests/guildShop.postgres.test.ts|GUILD_SHOP_PG_TEST_URL|guild_shop_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/warIdAllocation.postgres.test.ts|WAR_ID_PG_TEST_URL|war_id_test"

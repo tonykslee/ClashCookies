@@ -1,6 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { Dusk, Duskit } from "../src/commands/Dusk";
+import { Dusk, Duskit, runDuskSetupPanel } from "../src/commands/Dusk";
 import { runDuskEconomySettingsMigration } from "../src/scripts/duskEconomySettingsMigrate";
 import { DuskEntitlementService } from "../src/services/DuskEntitlementService";
 import { findEffectiveDuskEarningProgram } from "../src/services/DuskEarningPolicy";
@@ -10,7 +10,9 @@ import {
   DuskGuildEconomyStaleRevisionError,
   assertDuskGuildEconomyMarketSnapshotForReservation,
   enableDuskGuildEconomyDatabaseAuthority,
+  DuskGuildEconomySettingsUnavailableError,
   getDuskGuildEconomyAuthority,
+  getDuskGuildEconomyAuthorityLocked,
   defaultDuskGuildEconomyConfig,
   updateDuskGuildEconomySettings,
 } from "../src/services/DuskGuildEconomySettings";
@@ -135,6 +137,7 @@ async function trackGuildClans(guildId: string, tags: readonly string[]): Promis
 describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreSQL", () => {
   beforeEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await resetDisposableDatabase(admin, databaseUrl!, [
       "DuskEntitlement",
       "DuskGuildEnrollment",
@@ -162,6 +165,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
   });
 
   it("uses the actual private /dusk setup component path and requires a freshly verified administrator", async () => {
+    vi.stubEnv("GUILD_ID", GUILD_A);
     const refused = setupInteraction(false);
     await Dusk.run({} as never, refused.value as never, {} as never);
     expect(refused.value.deferReply).toHaveBeenCalledWith({ flags: 32832 });
@@ -205,6 +209,31 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     if (policySaved.source !== "database") throw new Error("expected persisted account policy");
     expect(policySaved.config.accountEligibility.requireVerifiedAccounts).toBe(true);
     expect(policySaved.config.audit.at(-1)).toMatchObject({ actor: ADMIN_ID, reason: "Guild administrator required verified accounts for account rewards" });
+  });
+
+  it("opens the economy panel in a brand-new server before the import, and the later import leaves its settings alone", async () => {
+    vi.stubEnv("GUILD_ID", GUILD_B);
+    const opened = setupInteraction(true);
+    // Outside `GUILD_ID`, `/dusk setup` is the onboarding wizard; its hub opens this same economy panel.
+    await runDuskSetupPanel(opened.value as never);
+    expect(opened.collector.on).toHaveBeenCalled();
+    await collectSetupAction(opened, "navigate", ["earning"], "string");
+    await collectSetupAction(opened, "navigate-earning-review");
+    await collectSetupAction(opened, "earning-choice", ["on"], "string");
+    await collectSetupAction(opened, "earning-save");
+    const saved = await getDuskGuildEconomyAuthority(GUILD_A);
+    expect(saved).toMatchObject({ source: "database", config: { revision: 1, earning: { enabled: true }, transfer: { mode: "off" }, market: { mode: "closed" } } });
+    await expect(admin.$transaction((tx) => getDuskGuildEconomyAuthorityLocked(GUILD_A, tx))).resolves.toEqual(saved);
+    await expect(admin.$transaction((tx) => assertDuskGuildEconomyMarketSnapshotForReservation(GUILD_A, 1, tx)))
+      .rejects.toBeInstanceOf(DuskGuildEconomyPurchaseConfigChangedError);
+
+    // A server with legacy configuration still cannot write until the import marker exists.
+    await expect(updateDuskGuildEconomySettings({ guildId: GUILD_B, expectedRevision: 0, actor: ADMIN_ID, reason: "too early", patch: { accountEligibility: { requireVerifiedAccounts: true } } }))
+      .rejects.toBeInstanceOf(DuskGuildEconomySettingsUnavailableError);
+
+    await expect(runDuskEconomySettingsMigration({ actor: "test-operator", reason: "import after a new server saved" }, { POLLING_MODE: "active", POLLING_ENV: "prod", GUILD_ID: GUILD_B } as NodeJS.ProcessEnv))
+      .resolves.toMatchObject({ imported: 1, preserved: 0 });
+    expect(await getDuskGuildEconomyAuthority(GUILD_A)).toEqual(saved);
   });
 
   it("enrolls through the actual /duskit entry, preserves an existing balance, and collapses concurrent repeats", async () => {
@@ -636,7 +665,7 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
   it("keeps pre-marker rows inert and rolls back all earlier guild and swap writes on a later conflict", async () => {
     const staged = { ...defaultDuskGuildEconomyConfig(GUILD_A), revision: 0 };
     await admin.botSetting.create({ data: { key: `dusk_guild_economy:${GUILD_A}`, value: JSON.stringify(staged) } });
-    expect(await getDuskGuildEconomyAuthority(GUILD_A, admin)).toEqual({ source: "legacy" });
+    expect(await getDuskGuildEconomyAuthority(GUILD_A, admin, { GUILD_ID: GUILD_A })).toEqual({ source: "legacy" });
     await admin.botSetting.delete({ where: { key: `dusk_guild_economy:${GUILD_A}` } });
 
     const start = "2026-12-25T08:00:16.838Z";

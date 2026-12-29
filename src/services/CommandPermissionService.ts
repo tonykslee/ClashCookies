@@ -1,3 +1,4 @@
+import { holdsLeaderRole } from "./GuildFeatureAccess";
 import {
   ButtonInteraction,
   ChannelSelectMenuInteraction,
@@ -7,7 +8,7 @@ import {
   PermissionFlagsBits,
   StringSelectMenuInteraction,
 } from "discord.js";
-import { ADDITIONAL_GUILD_COMMAND_NAMES } from "./AdditionalGuildCommandRegistration";
+import { guildCanHaveCommand } from "./AdditionalGuildCommandRegistration";
 import { SettingsService } from "./SettingsService";
 
 export const MANAGE_COMMAND_ROLES_COMMAND = "permission";
@@ -297,7 +298,7 @@ export type CommandPermissionTarget =
 
 /**
  * Purpose: the targets `/permission` may show or change in one server. The configured server
- * (`GUILD_ID`) keeps every target. Any other server only sees targets of commands registered there,
+ * (`GUILD_ID`) keeps every target. Any other server only sees targets of commands it can have,
  * so its administrators cannot browse or pre-configure FWA, raid or other unreviewed commands, and the
  * `!` families (answered only in the configured server) are never offered.
  */
@@ -309,7 +310,7 @@ export function getPermissionTargetsForGuild(
   return COMMAND_PERMISSION_TARGETS.filter(
     (target) =>
       !isPrefixPermissionTarget(target) &&
-      ADDITIONAL_GUILD_COMMAND_NAMES.has(target.split(":")[0]) &&
+      guildCanHaveCommand(guildId ?? "", target.split(":")[0]) &&
       // Outside `GUILD_ID`, `/clan` is Administrator-only and has no role policy; these targets name the FWA command.
       target.split(":")[0] !== "clan" &&
       !PRIMARY_ONLY_LINKING_TARGETS.has(target),
@@ -319,7 +320,6 @@ export function getPermissionTargetsForGuild(
 /** Parts of `/link` and `/accounts` that other servers do not get. */
 const PRIMARY_ONLY_LINKING_TARGETS: ReadonlySet<string> = new Set([
   "accounts:add-weight",
-  "link:create",
   "link:create:other-user",
   "link:create:admin",
   "link:delete:admin",
@@ -604,6 +604,11 @@ function isFwaLeaderDefaultTarget(target: string): boolean {
 function isKnownTarget(target: string): target is CommandPermissionTarget {
   return (COMMAND_PERMISSION_TARGETS as readonly string[]).includes(target);
 }
+
+/** What a server's leader role may do without a grant. Server-wide settings (`set`, `reset`) are not included. */
+const LEADER_ROLE_TARGETS: ReadonlySet<string> = new Set(
+  ["create", "list", "show", "post", "ping", "manage", "edit", "delete", "report", "refresh"].map((sub) => `roster:${sub}`),
+);
 
 type PermissionDefaultKind = "everyone" | "fwa_leader" | "administrator" | "owner";
 
@@ -1250,6 +1255,8 @@ export class CommandPermissionService {
   async canUseAnyTarget(
     targets: string[],
     interaction: GuildInteraction,
+    /** `leaderRole: false` leaves out the server's leader role, for actions that change settings. */
+    options: { leaderRole?: boolean } = {},
   ): Promise<boolean> {
     if (targets.some(isOwnerOnlyTarget)) {
       return Boolean(process.env.DUSK_PLATFORM_OWNER_ID && interaction.user.id === process.env.DUSK_PLATFORM_OWNER_ID);
@@ -1265,7 +1272,14 @@ export class CommandPermissionService {
     }
 
     const userRoles = await getInteractionRoleIds(interaction);
-    return this.rolesAllowTargets(targets, interaction.guildId, userRoles);
+    if (await this.rolesAllowTargets(targets, interaction.guildId, userRoles)) return true;
+    const { guildId } = interaction;
+    // A subcommand's own target decides: the bare `roster` parent never widens it.
+    const asked = targets.filter((target) => target.includes(":"));
+    if (options.leaderRole === false || !guildId || !asked.length || !asked.every((t) => LEADER_ROLE_TARGETS.has(t))) {
+      return false;
+    }
+    return holdsLeaderRole(guildId, userRoles);
   }
 
   /**

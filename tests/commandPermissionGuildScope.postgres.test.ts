@@ -97,6 +97,8 @@ describe.skipIf(!databaseUrl)("command permission server isolation (PostgreSQL)"
     vi.stubEnv("GUILD_ID", OWNER);
     vi.stubEnv("OWNER_DISCORD_USER_IDS", "");
     vi.stubEnv("OWNER_DISCORD_USER_ID", "");
+    // `/base-contest` targets are offered only to an approved server.
+    vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", OTHER);
     await prisma.botSetting.deleteMany();
     await prisma.botSetting.createMany({
       data: Object.entries(LEGACY_ROWS).map(([key, value]) => ({ key, value })),
@@ -207,13 +209,14 @@ describe.skipIf(!databaseUrl)("command permission server isolation (PostgreSQL)"
 
   it("offers another server only the targets of commands registered there", async () => {
     const other = getPermissionTargetsForGuild(OTHER) as readonly string[];
-    expect(other).toEqual(expect.arrayContaining(["help", "announce:template", "dusk", "duskit", "transfer-hub", "base-contest:setup", "permission:add"]));
+    expect(other).toEqual(expect.arrayContaining(["help", "announce:template", "dusk", "transfer-hub", "base-contest:setup", "permission:add", "shop", "developer"]));
     for (const target of other) {
-      expect(["help", "announce", "dusk", "duskit", "transfer-hub", "base-contest", "permission", "link", "accounts", "shop", "todo", "remindme", "roster", "developer"], target).toContain(target.split(":")[0]);
+      // `/duskit` and `/roster` are pilot-only.
+      expect(["help", "announce", "dusk", "transfer-hub", "base-contest", "permission", "link", "accounts", "shop", "todo", "remindme", "developer"], target).toContain(target.split(":")[0]);
     }
     // Only the parts of /link and /accounts that other servers get.
     expect(other.filter((target) => ["link", "accounts"].includes(target.split(":")[0])).sort()).toEqual(
-      ["accounts", "link", "link:delete", "link:status", "link:verify"],
+      ["accounts", "link", "link:create", "link:delete", "link:status", "link:verify"],
     );
     expect(getPermissionTargetsForGuild(OWNER)).toBe(COMMAND_PERMISSION_TARGETS);
     expect(getPermissionTargetsForGuild(undefined)).not.toContain("fwa:match");

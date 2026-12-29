@@ -111,6 +111,22 @@ describe("Dusk web account sign-in", () => {
     expect(await me(cookie)).toEqual({ user: { id: USER_ID, name: "Tilo" }, accounts: [] });
   });
 
+  it("keeps a session for seven days", async () => {
+    const start = await fetch(`${base}/auth/discord/login`, { redirect: "manual" });
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    const done = await fetch(`${base}/auth/discord/callback?code=abc&state=${state}`, {
+      redirect: "manual",
+      headers: { cookie: cookiesFrom(start).join("; ") },
+    });
+    const set = done.headers.getSetCookie().find((cookie) => cookie.startsWith("__Host-dusk_session="))!;
+    expect(set).toContain("Max-Age=604800");
+    const headers = { cookie: set.split(";")[0] };
+    clock += 7 * 24 * 60 * 60 * 1000 - 1;
+    expect((await fetch(`${base}/account/api/me`, { headers })).status).toBe(200);
+    clock += 1;
+    expect((await fetch(`${base}/account/api/me`, { headers })).status).toBe(401);
+  });
+
   it("rejects a callback whose state was not issued to this browser", async () => {
     const response = await fetch(`${base}/auth/discord/callback?code=abc&state=forged`, { redirect: "manual" });
     expect(response.headers.get("location")).toBe(`${ORIGIN}/account?error=sign_in`);

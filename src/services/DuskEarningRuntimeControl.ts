@@ -97,7 +97,7 @@ async function statusFromDb(
   at: Date,
   db: Pick<typeof prisma, "botSetting">,
 ): Promise<DuskEarningControlStatus> {
-  const authority = await getDuskGuildEconomyAuthority(guildId, db);
+  const authority = await getDuskGuildEconomyAuthority(guildId, db, env);
   if (authority.source === "unavailable") {
     return { controlled: true, enabled: false, reason: "state_unreadable", effectiveStartsAt: null, auditCount: 0 };
   }
@@ -171,7 +171,7 @@ export async function readDuskEarningControlLocked(
   env: NodeJS.ProcessEnv = process.env,
   at = new Date(),
 ): Promise<DuskEarningControlStatus> {
-  const authority = await getDuskGuildEconomyAuthorityLocked(guildId, tx);
+  const authority = await getDuskGuildEconomyAuthorityLocked(guildId, tx, env);
   if (authority.source === "legacy" && !isDuskEarningRuntimeControlled(guildId, env)) {
     return { controlled: false, enabled: true, reason: "legacy_env", effectiveStartsAt: null, auditCount: 0 };
   }
@@ -187,7 +187,7 @@ export async function withDuskEarningCaptureAdmission<T>(input: {
   write: (db: Prisma.TransactionClient, status: DuskEarningControlStatus) => Promise<T>;
 }): Promise<{ admitted: boolean; value?: T }> {
   const env = input.env ?? process.env;
-  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  const authority = await getDuskGuildEconomyAuthority(input.guildId, undefined, env);
   if (authority.source === "unavailable") return { admitted: false };
   if (authority.source === "legacy" && !isDuskEarningRuntimeControlled(input.guildId, env)) {
     return {
@@ -219,7 +219,7 @@ export async function changeDuskEarningControl(input: {
   const reason = input.reason.trim().slice(0, 200);
   if (!actor || !reason) throw new Error("an earning control change needs an operator and reason");
   if (!isDuskEarningRuntime(env)) throw new Error("earning runtime control can change only on the active production runtime");
-  const authority = await getDuskGuildEconomyAuthority(input.guildId);
+  const authority = await getDuskGuildEconomyAuthority(input.guildId, undefined, env);
   const program = findDuskEarningProgram(input.guildId, env);
   const configured = authority.source === "database";
   if (authority.source === "unavailable" || (!configured && (!isDuskEarningRuntimeControlled(input.guildId, env) || !program || env.GUILD_ID !== input.guildId))) {

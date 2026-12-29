@@ -69,7 +69,11 @@ type HomeRosterDb = {
 
 const defaultDb = prisma as unknown as HomeRosterDb;
 const defaultFeedSyncStateService = new FwaFeedSyncStateService();
-const defaultPlayerCurrentService = playerCurrentService;
+// Read at call time: this module can load while PlayerCurrentService is still loading (import cycle),
+// so keeping the imported value here would keep `undefined` for the life of the process.
+const defaultPlayerCurrentService: Pick<PlayerCurrentService, "listPlayerCurrentByTags"> = {
+  listPlayerCurrentByTags: (playerTags) => playerCurrentService.listPlayerCurrentByTags(playerTags),
+};
 const defaultHomeMembershipService = new ClanHomeMembershipService();
 
 type HomeRosterDependencies = {

@@ -13,6 +13,8 @@ export const BLOCKED_DATABASE_URL = "postgresql://blocked@127.0.0.1:1/unit_tests
 export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/autorole.memberState.postgres.test.ts": "AUTOROLE_PG_TEST_URL",
   "tests/platformGuildAccess.postgres.test.ts": "PLATFORM_GUILD_PG_TEST_URL",
+  "tests/platformPolicyStore.postgres.test.ts": "PLATFORM_POLICY_PG_TEST_URL",
+  "tests/ownerConsole.postgres.test.ts": "OWNER_CONSOLE_PG_TEST_URL",
   "tests/baseContest.postgres.test.ts": "BASE_CONTEST_PG_TEST_URL",
   "tests/baseContestLaunch.postgres.test.ts": "BASE_CONTEST_LAUNCH_PG_TEST_URL",
   "tests/baseContestVoting.postgres.test.ts": "BASE_CONTEST_VOTING_PG_TEST_URL",
@@ -27,6 +29,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/duskGuildEconomySetup.postgres.test.ts": "DUSK_GUILD_ECONOMY_PG_TEST_URL",
   "tests/duskRepWorkCrediting.postgres.test.ts": "DUSK_REP_WORK_CREDITING_PG_TEST_URL",
   "tests/guildClanRegistry.postgres.test.ts": "GUILD_CLAN_PG_TEST_URL",
+  "tests/guildSetup.postgres.test.ts": "GUILD_SETUP_PG_TEST_URL",
   "tests/guildShop.postgres.test.ts": "GUILD_SHOP_PG_TEST_URL",
   "tests/fwaWarArchive.postgres.test.ts": "FWA_WAR_ARCHIVE_PG_TEST_URL",
   "tests/nativeHeatMapRefPopulation.postgres.test.ts": "HEATMAPREF_POPULATION_PG_TEST_URL",

@@ -57,7 +57,11 @@ export function readTransferScope(guildId: string, raw = process.env[TRANSFER_SC
 }
 
 /** Database-backed guild selection; absent authority keeps the exact pre-migration env behavior. */
-export async function readEffectiveTransferScope(guildId: string): Promise<string[] | null> {
+export async function readEffectiveTransferScope(
+  guildId: string,
+  // Command registration must tell "no scope" from "could not read" so it never deletes on an outage.
+  options: { throwOnReadError?: boolean } = {},
+): Promise<string[] | null> {
   const authority = await getDuskGuildEconomyAuthority(guildId);
   if (authority.source === "unavailable") return null;
   if (authority.source === "database") {
@@ -67,7 +71,10 @@ export async function readEffectiveTransferScope(guildId: string): Promise<strin
     const tracked = await prisma.trackedClanGuildConfig.findMany({
       where: { guildId, clanTag: { in: configured } },
       select: { clanTag: true },
-    }).catch(() => null);
+    }).catch((error) => {
+      if (options.throwOnReadError) throw error;
+      return null;
+    });
     if (!tracked || tracked.length !== configured.length) return null;
     const trackedTags = new Set(tracked.map((row) => row.clanTag));
     return configured.every((tag) => trackedTags.has(tag)) ? configured : null;
