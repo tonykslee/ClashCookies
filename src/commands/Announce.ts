@@ -3,6 +3,7 @@ import {
   type ChatInputCommandInteraction,
 } from "discord.js";
 import type { Command } from "../Command";
+import { isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
 import { parseAnnouncementTime, type AnnouncementTime } from "../helper/announcementTime";
 import {
   isLocalTimeTemplate, LocalTimeAnnouncementSettings, LOCAL_TIME_TEMPLATE_LIMIT,
@@ -79,6 +80,11 @@ export const Announce: Command = {
     const { guildId, channel, memberPermissions, appPermissions } = interaction;
     if (!guildId) {
       await say(interaction, "Announcements are available only in a server.");
+      return;
+    }
+
+    if (await isFeatureSwitchedOff(guildId, "ann")) {
+      await say(interaction, "Announcements are turned off in this server's settings.");
       return;
     }
 

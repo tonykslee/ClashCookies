@@ -1,6 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { Dusk, Duskit } from "../src/commands/Dusk";
+import { Dusk, Duskit, runDuskSetupPanel } from "../src/commands/Dusk";
 import { runDuskEconomySettingsMigration } from "../src/scripts/duskEconomySettingsMigrate";
 import { DuskEntitlementService } from "../src/services/DuskEntitlementService";
 import { findEffectiveDuskEarningProgram } from "../src/services/DuskEarningPolicy";
@@ -211,10 +211,11 @@ describe.skipIf(!databaseUrl)("guild Dusk economy setup with disposable PostgreS
     expect(policySaved.config.audit.at(-1)).toMatchObject({ actor: ADMIN_ID, reason: "Guild administrator required verified accounts for account rewards" });
   });
 
-  it("opens /dusk setup in a brand-new server before the import, and the later import leaves its settings alone", async () => {
+  it("opens the economy panel in a brand-new server before the import, and the later import leaves its settings alone", async () => {
     vi.stubEnv("GUILD_ID", GUILD_B);
     const opened = setupInteraction(true);
-    await Dusk.run({} as never, opened.value as never, {} as never);
+    // Outside `GUILD_ID`, `/dusk setup` is the onboarding wizard; its hub opens this same economy panel.
+    await runDuskSetupPanel(opened.value as never);
     expect(opened.collector.on).toHaveBeenCalled();
     await collectSetupAction(opened, "navigate", ["earning"], "string");
     await collectSetupAction(opened, "navigate-earning-review");

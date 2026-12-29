@@ -88,6 +88,7 @@ import * as rosterRoleSyncService from "../src/services/RosterRoleSyncService";
 import { rosterExportService } from "../src/services/RosterExportService";
 import { rosterWeightService } from "../src/services/RosterWeightService";
 import { guildClanService } from "../src/services/GuildClanService";
+import { guildSetupService } from "../src/services/GuildSetupService";
 import * as playerLinkService from "../src/services/PlayerLinkService";
 import * as cwlRegistryService from "../src/services/CwlRegistryService";
 import { resolveCurrentCwlSeasonKey } from "../src/services/CwlRegistryService";
@@ -400,6 +401,13 @@ describe("/roster command", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    // Other servers here never used setup: every feature on, no leader role.
+    vi.spyOn(guildSetupService, "access").mockResolvedValue({
+      turnedOn: true,
+      features: new Set(["reports", "cwl", "raids", "ann", "points"]),
+      clanFeatures: new Map(),
+      leaderRoleId: null,
+    });
     interactionClientFetchMock.mockReset();
     prismaMock.$queryRaw.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockReset();

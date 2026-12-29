@@ -19,6 +19,7 @@ import {
   removeGuildShopItem,
   resolveGuildShopPurchase,
 } from "../services/GuildShopService";
+import { isPublicGuild } from "../services/GuildCollectionAccess";
 
 /** A role carrying any of these is never sold, so buying can't give control over the server. */
 const PRIVILEGED = [
@@ -73,6 +74,13 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
         "That role can't be sold. Pick one below the bot's highest role with no moderation or management permissions.",
       ));
     }
+    // Selling must not hand out a role the administrator could not give out directly.
+    if (role && guildId !== process.env.GUILD_ID && interaction.guild.ownerId !== interaction.user.id) {
+      const seller = await interaction.guild.members.fetch(interaction.user.id);
+      if (role.comparePositionTo(seller.roles.highest) >= 0) {
+        return void (await reply("That role can't be sold. Pick one below your highest role."));
+      }
+    }
     const result = await addGuildShopItem({
       guildId,
       name: interaction.options.getString("name", true),
@@ -121,7 +129,10 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
 
   // buy
   if (!(await findDuskEnrollment(guildId, interaction.user.id))) {
-    return void (await reply("Open `/duskit` first to enroll in this server's Duskits economy."));
+    // `/duskit` is still in testing, so public servers are not sent to it.
+    return void (await reply(isPublicGuild(guildId)
+      ? "Duskits are not open in this server yet."
+      : "Open `/duskit` first to enroll in this server's Duskits economy."));
   }
   const itemId = interaction.options.getString("item", true);
   const item = (await listGuildShopItems(guildId)).find((entry) => entry.id === itemId);

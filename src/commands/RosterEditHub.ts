@@ -385,6 +385,15 @@ export async function handleRosterEditHub(
         return;
       }
     }
+    // The leader role never attaches Discord roles.
+    if (
+      argument === "rosterrole" &&
+      !isHomeRosterGuild(guildId) &&
+      !(await permissionService.canUseAnyTarget(["roster:edit"], interaction, { leaderRole: false }))
+    ) {
+      await refuse("Only an administrator can attach or remove a roster's Discord role. Nothing was changed.");
+      return;
+    }
     if (opensModal) {
       // A modal must open within three seconds, so this reads only the roster row.
       const roster = await rosterService.findGuildRosterById({ guildId, rosterId });

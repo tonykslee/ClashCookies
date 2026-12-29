@@ -15,6 +15,7 @@ import {
 import { Command } from "../Command";
 import { Commands } from "../Commands";
 import { GUILD_SERVER_COMMANDS } from "./GuildServerCommands";
+import { isPublicGuild } from "../services/GuildCollectionAccess";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { isCurrentAdditionalGuildCommandAllowed, isCurrentAdditionalGuildCommandListed } from "../services/AdditionalGuildCommandRegistration";
@@ -365,6 +366,10 @@ async function getAllCommands(guildId: string | null): Promise<Command[]> {
   return Commands
     .filter((_command, index) => listed[index])
     .map((command) => (elsewhere ? (GUILD_SERVER_COMMANDS.get(command.name) ?? command) : command))
+    // Duskit rewards in `/clan` are for pilot servers only.
+    .map((command) => (elsewhere && command.name === "clan" && isPublicGuild(guildId!)
+      ? { ...command, options: command.options?.filter((option) => option.name !== "rewards") }
+      : command))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
