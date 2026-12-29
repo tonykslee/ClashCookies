@@ -16,6 +16,8 @@ import { getCoCQueueContext } from "./CoCQueueContext";
 import { getTelemetryContext } from "./telemetry/context";
 
 const DEFAULT_COC_API_REQUEST_TIMEOUT_MS = 15_000;
+/** A person is waiting, and every queued read waits behind a stalled one. */
+const INTERACTIVE_COC_API_REQUEST_TIMEOUT_MS = 5_000;
 
 export type ClanWarLogResult =
   | { status: "available"; entries: ClanWarLogEntry[] }
@@ -97,7 +99,10 @@ export class CoCService {
       scheduledAtMs: queueContext.scheduledAtMs,
       nextScheduledAtMs: queueContext.nextScheduledAtMs,
       freshnessDeadlineMs: queueContext.freshnessDeadlineMs,
-      requestTimeoutMs: this.cocApiRequestTimeoutMs,
+      requestTimeoutMs:
+        queueContext.priority === "interactive"
+          ? Math.min(INTERACTIVE_COC_API_REQUEST_TIMEOUT_MS, this.cocApiRequestTimeoutMs)
+          : this.cocApiRequestTimeoutMs,
       telemetryContext: getTelemetryContext(),
       run: input.run,
     });

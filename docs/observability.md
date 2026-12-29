@@ -151,6 +151,8 @@ Bounded `[layout-alert]` events include `cycle_complete` aggregate counters (`co
 
 The shared CoC queue sends one request at a time. Interactive requests go first, but while background work is waiting it receives one dispatch after every four interactive dispatches, so sustained command demand cannot hold pollers until they expire. `COC_REQUEST_QUEUE_INTERACTIVE_BURST` changes the four. Request spacing, the single in-flight request, stale-task skipping and 429 backoff are unchanged. The cost is that commands issued while pollers are waiting can take up to about a quarter longer. `tests/cocQueueWorkload.test.ts` compares this with strict priority on a synthetic workload; set `COC_QUEUE_WORKLOAD_REPORT=1` to print the measurements. They are not production measurements.
 
+At most 1000 interactive reads wait at once (`COC_REQUEST_QUEUE_MAX_INTERACTIVE`); further ones fail with `CoCQueueFullError`, logged as `event=queue_full`. Background reads are not limited. An interactive read whose caller set `freshnessDeadlineMs` is dropped unsent once that time passes (`event=interactive_skipped`). Interactive reads time out after 5 s and background reads after `COC_API_REQUEST_TIMEOUT_MS` (15 s by default).
+
 ## Player collection cycles (#2287)
 
 Scheduled Todo player refreshes run in chunks of 25 with no delay between chunks. The shared CoC queue still provides request spacing, interactive-first dispatch, stale-task skipping and 429 backoff. The first war poll after startup does not block other schedulers.

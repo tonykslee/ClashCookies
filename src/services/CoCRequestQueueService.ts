@@ -124,6 +124,24 @@ export function isCoCQueueSkippedError(err: unknown): err is CoCQueueSkippedErro
   return err instanceof CoCQueueSkippedError;
 }
 
+/** Purpose: refuse one interactive read because the waiting line is already at its limit. */
+export class CoCQueueFullError extends Error {
+  readonly operation: string;
+  readonly source: string;
+  readonly limit: number;
+  readonly code = "COC_QUEUE_FULL";
+
+  constructor(input: { operation: string; source: string; limit: number }) {
+    super(
+      `CoC queue is full (${input.limit} interactive reads waiting) operation=${input.operation} source=${input.source}`,
+    );
+    this.name = "CoCQueueFullError";
+    this.operation = input.operation;
+    this.source = input.source;
+    this.limit = input.limit;
+  }
+}
+
 /** Purpose: identify a request that exceeded its execution deadline after queue dispatch. */
 export class CoCQueueRequestTimeoutError extends Error {
   readonly operation: string;
@@ -164,6 +182,7 @@ export class CoCRequestQueueService {
   private lastRateLimitLogAtMs = 0;
   private lastDegradedDelayLogAtMs = 0;
   private lastRecoveredLogAtMs = 0;
+  private lastQueueFullLogAtMs = 0;
   private dispatchLoop: Promise<void> | null = null;
   private interactiveDispatchesWhileBackgroundWaited = 0;
   private nextTaskId = 1;
@@ -181,6 +200,10 @@ export class CoCRequestQueueService {
   private readonly interactiveBurst = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST,
     4,
+  );
+  private readonly maxInteractiveQueued = toPositiveInt(
+    process.env.COC_REQUEST_QUEUE_MAX_INTERACTIVE,
+    1000,
   );
   private readonly maxPenaltyMs = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS,
@@ -228,6 +251,13 @@ export class CoCRequestQueueService {
       };
 
       if (priority === "interactive") {
+        if (this.interactiveQueue.length >= this.maxInteractiveQueued) {
+          this.dropExpiredInteractive();
+        }
+        if (this.interactiveQueue.length >= this.maxInteractiveQueued) {
+          this.refuseQueueFull(pending as PendingCoCQueueTask<unknown>);
+          return;
+        }
         this.interactiveQueue.push(pending as PendingCoCQueueTask<unknown>);
       } else {
         this.backgroundQueue.push(pending as PendingCoCQueueTask<unknown>);
@@ -270,6 +300,7 @@ export class CoCRequestQueueService {
     this.lastRateLimitLogAtMs = 0;
     this.lastDegradedDelayLogAtMs = 0;
     this.lastRecoveredLogAtMs = 0;
+    this.lastQueueFullLogAtMs = 0;
     this.dispatchLoop = null;
     this.interactiveDispatchesWhileBackgroundWaited = 0;
     this.nextTaskId = 1;
@@ -324,6 +355,7 @@ export class CoCRequestQueueService {
   }
 
   private pickNextDispatchableTask(): PendingCoCQueueTask<unknown> | null {
+    this.dropExpiredInteractiveHead();
     const backgroundTurnDue =
       this.interactiveDispatchesWhileBackgroundWaited >= this.interactiveBurst;
     if (this.interactiveQueue.length > 0 && !backgroundTurnDue) {
@@ -339,7 +371,7 @@ export class CoCRequestQueueService {
       }
 
       this.backgroundQueue.shift();
-      this.noteBackgroundSkipped(next, staleness);
+      this.noteSkipped(next, staleness);
     }
 
     // Every waiting background task was stale; the turn goes back to interactive work.
@@ -351,6 +383,59 @@ export class CoCRequestQueueService {
     this.interactiveDispatchesWhileBackgroundWaited =
       this.backgroundQueue.length > 0 ? this.interactiveDispatchesWhileBackgroundWaited + 1 : 0;
     return this.interactiveQueue.shift() ?? null;
+  }
+
+  /** Purpose: an interactive read is skipped only when its caller gave it a deadline that has passed. */
+  private isPastDeadline(task: PendingCoCQueueTask<unknown>): boolean {
+    const deadlineMs = task.freshnessDeadlineMs ?? null;
+    return deadlineMs !== null && Date.now() >= deadlineMs;
+  }
+
+  private dropExpiredInteractiveHead(): void {
+    while (this.interactiveQueue.length > 0 && this.isPastDeadline(this.interactiveQueue[0])) {
+      this.skipInteractive(this.interactiveQueue.shift()!);
+    }
+  }
+
+  private dropExpiredInteractive(): void {
+    const expired = this.interactiveQueue.filter((task) => this.isPastDeadline(task));
+    if (expired.length === 0) return;
+    this.interactiveQueue = this.interactiveQueue.filter((task) => !expired.includes(task));
+    for (const task of expired) this.skipInteractive(task);
+  }
+
+  private skipInteractive(task: PendingCoCQueueTask<unknown>): void {
+    this.noteSkipped(task, {
+      stale: true,
+      reason: "freshness_deadline_elapsed",
+      deadlineMs: task.freshnessDeadlineMs ?? null,
+    });
+  }
+
+  private refuseQueueFull(task: PendingCoCQueueTask<unknown>): void {
+    const now = Date.now();
+    if (now - this.lastQueueFullLogAtMs >= this.rateLimitLogIntervalMs) {
+      this.lastQueueFullLogAtMs = now;
+      dozzleLog.warn(
+        `[coc-queue] event=queue_full source=${task.source} operation=${task.operation} limit=${this.maxInteractiveQueued} background_depth=${this.backgroundQueue.length}`,
+      );
+    }
+    this.telemetryIngest.recordApiTiming({
+      namespace: "coc_queue",
+      operation: "queue_full",
+      source: "api",
+      status: "failure",
+      durationMs: 0,
+      errorCategory: "rate_limit",
+      errorCode: "QUEUE_FULL",
+    });
+    task.reject(
+      new CoCQueueFullError({
+        operation: task.operation,
+        source: task.source,
+        limit: this.maxInteractiveQueued,
+      }),
+    );
   }
 
   private resolveBackgroundStaleness(task: PendingCoCQueueTask<unknown>): BackgroundStaleness {
@@ -434,25 +519,28 @@ export class CoCRequestQueueService {
     this.recordDispatchTelemetry(task, waitMs);
   }
 
-  private noteBackgroundSkipped(
+  private noteSkipped(
     task: PendingCoCQueueTask<unknown>,
     staleness: BackgroundStaleness,
   ): void {
     const waitMs = Math.max(0, Date.now() - task.enqueuedAtMs);
-    this.backgroundSkippedCount += 1;
-    this.lastBackgroundWaitMs = waitMs;
+    if (task.priority === "background") {
+      this.backgroundSkippedCount += 1;
+      this.lastBackgroundWaitMs = waitMs;
+    }
 
     dozzleLog.warn(
-      `[coc-queue] event=background_skipped source=${task.source} operation=${task.operation} detail=${task.detail ?? "none"} wait_ms=${waitMs} reason=${staleness.reason} scheduled_at_ms=${task.scheduledAtMs ?? "none"} next_scheduled_at_ms=${task.nextScheduledAtMs ?? "none"} freshness_deadline_ms=${task.freshnessDeadlineMs ?? "none"} stale_deadline_ms=${staleness.deadlineMs ?? "none"} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length}`,
+      `[coc-queue] event=${task.priority}_skipped source=${task.source} operation=${task.operation} detail=${task.detail ?? "none"} wait_ms=${waitMs} reason=${staleness.reason} scheduled_at_ms=${task.scheduledAtMs ?? "none"} next_scheduled_at_ms=${task.nextScheduledAtMs ?? "none"} freshness_deadline_ms=${task.freshnessDeadlineMs ?? "none"} stale_deadline_ms=${staleness.deadlineMs ?? "none"} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length}`,
     );
     this.telemetryIngest.recordApiTiming({
       namespace: "coc_queue",
-      operation: "background_skipped",
+      operation: `${task.priority}_skipped`,
       source: "api",
       status: "failure",
       durationMs: waitMs,
       errorCategory: "stale",
-      errorCode: "BACKGROUND_STALE_SKIPPED",
+      errorCode:
+        task.priority === "background" ? "BACKGROUND_STALE_SKIPPED" : "INTERACTIVE_DEADLINE_SKIPPED",
     });
     task.reject(
       new CoCQueueSkippedError({
