@@ -34,6 +34,7 @@ import { toFailureTelemetry } from "../services/telemetry/ingest";
 import { HOME_VILLAGE_LEAGUE_TIER_RECORDS, normalizeHomeVillageLeagueMatchText } from "../services/HomeVillageLeagueTaxonomy";
 import { isWeightLabEnabled } from "../services/web/WeightLabWebServer";
 import { openSelfTodoFromAccounts } from "./Todo";
+import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import { accountProfileEnabled, accountsListKeepAlive, openAccountProfileFromAccounts } from "./Account";
 
 type ClanGroup = {
@@ -757,6 +758,8 @@ export const Accounts: Command = {
     });
 
     collector.on("collect", async (btn) => {
+      // A server that lost access keeps no working buttons; the dispatcher already told the member.
+      if (selfOnly && !isCurrentAdditionalGuildCommandAllowed(guildId, "accounts")) return;
       if (btn.customId === `${prefix}:view:overview` || btn.customId === `${prefix}:view:competitive`) {
         view = btn.customId.endsWith(":competitive") ? "competitive" : "overview";
         page = 0;
@@ -874,6 +877,7 @@ export const Accounts: Command = {
         profileCollector.resetTimer();
       });
       profileCollector.on("collect", async (select) => {
+        if (selfOnly && !isCurrentAdditionalGuildCommandAllowed(guildId, "accounts")) return;
         accountsListKeepAlive.get(interaction.id)?.();
         await openAccountProfileFromAccounts({ client, interaction: select, cocService: cocService as never, origin: interaction.id });
         // Redraw the list so the same account can be picked again after Back.

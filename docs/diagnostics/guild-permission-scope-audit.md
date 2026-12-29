@@ -19,7 +19,7 @@ Slash commands are registered in `GUILD_ID`, and only `/help`, `/announce`, `/du
 
 `fwa_leader_role:<guildId>`, ticket staff roles, autorole, rosters and base-contest eligibility were already per server.
 
-`/permission` is pilot-only: it is registered, and the dispatcher, autocomplete and list paginator honor it, only in servers listed in `DISCORD_TEST_COMMAND_GUILD_IDS` (and never in a platform-denied server). The public rollout flag (`DUSK_PUBLIC_GUILD_COMMANDS`) does not reach it, a server removed from the pilot list loses it at runtime and has any stale registration deleted on the next rollout pass, and explicit revocation removes it with the safe commands. It lives in `ADDITIONAL_PILOT_COMMAND_NAMES`, separate from the public `ADDITIONAL_SAFE_COMMAND_NAMES`. There it can show and change only the targets of commands registered in that server (`help`, `announce`, `dusk`, `base-contest` and `permission` itself). FWA, raid, ticket and other targets, and the `!` families that answer only in `GUILD_ID`, are refused ("Unknown command target"), absent from autocomplete and not listed, so another server cannot browse or pre-configure unreviewed commands. `GUILD_ID` keeps every target. `/permission add` and `remove` stay Administrator-only until that server grants a role, and each server's grants apply only to itself. A server with no stored policy gets the built-in defaults; in particular, a restriction the primary server placed on `/announce` or `/dusk` does not apply in a test server.
+`/permission` is pilot-only: it is registered, and the dispatcher, autocomplete and list paginator honor it, only in servers listed in `DISCORD_TEST_COMMAND_GUILD_IDS` (and never in a platform-denied server). The public rollout flag (`DUSK_PUBLIC_GUILD_COMMANDS`) does not reach it, a server removed from the pilot list loses it at runtime and has any stale registration deleted on the next rollout pass, and explicit revocation removes it with the safe commands. It lives in `ADDITIONAL_PILOT_COMMAND_NAMES`, separate from the public `ADDITIONAL_SAFE_COMMAND_NAMES`. There it can show and change only the targets of commands in the non-primary sets (`ADDITIONAL_GUILD_COMMAND_NAMES`), minus `clan:*` and the primary-only linking targets (including `link:create`, so tag-only self-linking has the default everyone access there). FWA, raid, ticket and other targets, and the `!` families that answer only in `GUILD_ID`, are refused ("Unknown command target"), absent from autocomplete and not listed, so another server cannot browse or pre-configure unreviewed commands. `GUILD_ID` keeps every target. `/permission add` and `remove` stay Administrator-only until that server grants a role, and each server's grants apply only to itself. A server with no stored policy gets the built-in defaults; in particular, a restriction the primary server placed on `/announce` or `/dusk` does not apply in a test server.
 
 Verification: `tests/commandPermissionGuildScope.postgres.test.ts` against real PostgreSQL covers two-server read/write isolation, the narrowed target set, refused out-of-scope writes (no rows written) and per-server enforcement of `permission:add`. Adding a command to either set widens what `/permission` can configure there, so it needs the same audit as registering it.
 
@@ -37,13 +37,33 @@ Verification: `tests/commandPermissionGuildScope.postgres.test.ts` against real 
 
 This table covers `BotSetting` and the clan and layout configuration models. It is not a column-by-column audit of every unscoped Prisma model.
 
-## Public command rollout boundary
+## Public command rollout boundary (#2797)
 
-The default-off `DUSK_PUBLIC_GUILD_COMMANDS` switch can add only the #2586 audited set: `/help`, `/announce`, `/dusk`, and `/base-contest`. Additional guild command registration is per-command (fetch then create/edit), never a bulk replacement, and leaves the primary guild path unchanged. Startup takes one fresh `PlatformGuildAccess` snapshot for all joined guilds; each later join refreshes once. Unknown or malformed policy prevents registration. Slash, autocomplete and recognized Help/Dusk/Base Contest controls check the same feature gate and policy, so stale registrations and controls are inert after revocation. The owner can revoke a single guild with `!guild-access ban ID reason`; no other guild is changed. Setting the flag explicitly to `false` removes these four command names from allowed non-pilot guilds during startup, while preserving pilots, denied guilds and the primary registry. Existing explicitly configured pilots remain an independent route, still subject to the platform denylist.
+`services/AdditionalGuildCommandRegistration.ts` is the one place that decides which commands a server other than `GUILD_ID` gets.
 
-The set's handlers retain their existing boundaries: announcement template reads/writes target the invoking guild and require Manage Server; announcements require channel send permission and constrain role mentions to that guild. Dusk wallet and history are private and caller-only, while market and transfer buttons remain behind their own guild gates. Base-contest remains behind its per-guild operator gate; setup and resolution require Administrator, and entries/ballots are private and guild-scoped. `/permission`, `/dusk-admin`, link/account mutations and all other commands remain unavailable in additional guilds.
+| Set | Commands | Who gets them |
+| --- | --- | --- |
+| Public | `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme` | pilots, and every allowed server while `DUSK_PUBLIC_GUILD_COMMANDS` is on |
+| Pilot only | `/permission`, `/clan`, `/shop`, `/roster`, `/developer`, `/duskit` | pilots |
+| Gated | `/transfer-hub`, `/base-contest` | pilots, and public servers the feature's gate allows (transfer scope; `BASE_CONTEST_TEST_GUILD_ID`) |
 
-Next slices before widening beyond these four: (1) audit shared `TrackedClan` and FWA/layout readers/writers and decide which data is platform-wide versus guild-owned; (2) audit raid/war data, points and collectors for cross-guild reads and event fan-out; (3) decide per-guild sheet configuration and permission management; (4) separately review verified link operations, ownership impact and account linking before exposing any `/link` path. The current remaining shared-state table is not a full audit of every Prisma model, so these domains stay blocked.
+The flag is off by default. Registration is per command (fetch, then create/edit/delete), never a bulk replacement, and leaves the primary guild path unchanged. Each pass deletes stale pilot-only and unapproved gated commands from the non-pilot servers it reaches; an unreadable transfer setting changes nothing. A server that gains or loses a gate is re-registered on the next pass (startup or join), while the transfer and contest handlers check their gates on every use. With the flag unset, non-pilot servers are not visited, so a removed pilot's old entries stay listed but are refused; setting the flag to `false` removes every audited name from allowed non-pilot servers. Unknown or malformed platform policy prevents registration, and `!guild-access ban ID reason` revokes one server.
+
+`/dusk` and `/clan` are Administrator-only for every subcommand, so they carry `default_member_permissions` in non-primary payloads. Commands with any member-facing use, including `/announce local-time`, stay visible.
+
+Shared reads and writes of the public commands:
+
+| Command | Shared reads | Shared writes |
+| --- | --- | --- |
+| `/link` | the caller's `PlayerLink` rows, and whether a named tag is linked | `create`: a `PlayerLink` for the caller when the tag has no owner; `verify`: ownership proven by API token; `delete`: the caller's own row |
+| `/accounts` | the caller's links; game data for those accounts (current player, war weights, FWA catalogues, tracked-clan rep badges); activity rows of the asking server only; profile panels of the caller's own accounts | Refresh updates the stored current-player data for the caller's accounts |
+| `/todo`, `/remindme` | see below | see below |
+
+`/announce`, `/dusk` and `/base-contest` keep the boundaries audited in #2586: template reads and writes target the invoking server, wallet and history are private and caller-only, and contest entries and ballots are private and server-scoped. `/duskit` is no longer public, so a public server with an approved transfer scope offers `/transfer-hub` to members who cannot newly enroll there.
+
+Component IDs for `/link` pages, `/accounts`, `/todo` and `/remindme` pass the same gate in the dispatcher.
+
+Open risk: tag-only `create` lets a member of any public server claim a tag that nobody has linked. It never replaces an owner, and `/link verify` recovers the tag. The website offers the same, with an attempt limit that the command does not have.
 
 ## Server clan list (#2796)
 
@@ -51,15 +71,15 @@ Next slices before widening beyond these four: (1) audit shared `TrackedClan` an
 
 ## Linking in other servers (#2797)
 
-`PlayerLink` is one global table. Outside `GUILD_ID`, `/link` offers only `verify` (writes a link after the Clash API accepts the player token), `status` (the caller's links) and `delete` (the caller's own, never the administrator override); `/accounts` shows only the caller's accounts, with no tag or user lookup, autocomplete, weight entry or todo button. Token-proven ownership applies to every server, so no server can claim or remove another member's tag. Tracked-clan data is not read.
+`PlayerLink` is one global table. Outside `GUILD_ID`, `/link` offers `create` (tag only, for the caller, never replacing an owner; a tag held by someone else is refused without naming them), `verify` (writes a link after the Clash API accepts the player token), `status` (the caller's links) and `delete` (the caller's own, never the administrator override); `/accounts` shows only the caller's accounts, with no tag or user lookup, autocomplete, weight entry or todo button. No server can replace or remove another member's tag.
 
-## Pilot additions: `/todo` and `/remindme`
+## `/todo` and `/remindme`
 
-Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Public rollout still needs a bound on snapshot refresh for activated users.
+Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Background refresh for these users is bounded (below). A public server has no `GuildClan` list, because `/clan` is pilot-only, so it adds no clan evidence reads.
 
 ## Public release readiness (nothing is switched on)
 
-Pilot-only today: `/permission`, `/clan`, `/link`, `/accounts`, `/shop`, `/todo`, `/remindme`. `DUSK_PUBLIC_GUILD_COMMANDS` registers only the safe set, so none of these can reach other servers through that flag. Making one public is a code change (move its name to the safe set) and needs the owner's approval.
+`DUSK_PUBLIC_GUILD_COMMANDS` is still off. Moving another name into the public set is a code change and needs the owner's approval.
 
 Background cost that grows with other servers:
 
@@ -75,7 +95,7 @@ Game API budget: all of the bot's requests share one queue with a 120 ms base sp
 - The server clan pass is at most about 200 reads in 15 minutes outside CWL, plus CWL reads on days 1-12.
 - The to-do cycle is at most 500 reads, about a minute of the whole budget, per cycle.
 
-Before approving: these figures come from the code, not from production measurement. Check how many accounts hold reminders today and watch queue depth after opening to the first extra servers.
+Before switching the flag on: these figures come from the code, not from production measurement. Check how many accounts hold reminders today and watch queue depth after opening to the first extra servers.
 
 ## Rosters in other servers
 
