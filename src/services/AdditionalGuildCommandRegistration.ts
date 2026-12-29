@@ -76,6 +76,9 @@ export function additionalSafeComponentCommand(customId: string): string | undef
   // The dashboard status button follows `/sync`, so it stays unavailable wherever that command is.
   if (customId === "fwa-dashboard-status") return "sync";
   if (customId.startsWith("dusk:") || customId.startsWith("dusk-setup:") || customId.startsWith("dusk-hub:")) return "dusk";
+  if (customId.startsWith("guild-setup:")) return "dusk";
+  if (customId === "dusk-intro:todo") return "todo";
+  if (customId.startsWith("dusk-intro:")) return "link";
   if (customId.startsWith("base-contest:")) return "base-contest";
   if (customId.startsWith("link-status-page:")) return "link";
   if (customId.startsWith("accounts:")) return "accounts";

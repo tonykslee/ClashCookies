@@ -737,6 +737,137 @@ export async function handleTodoRefreshButtonInteraction(
   }
 }
 
+/** Purpose: one `/todo` answer, for the command and for a button that offers the same thing. */
+export async function runTodo(
+  interaction: ChatInputCommandInteraction | ButtonInteraction,
+  cocService: CoCService,
+  input: { visibility: string; type: string | null },
+): Promise<void> {
+  const isPublic = input.visibility === "public";
+  await interaction.deferReply({ ephemeral: !isPublic });
+
+  const explicitTypeInput = input.type;
+  const explicitType = explicitTypeInput
+    ? normalizeTodoType(explicitTypeInput)
+    : null;
+  const rememberedTypeBeforeUpdate = await resolveRememberedTodoType(
+    interaction.user.id,
+  );
+  if (explicitType) {
+    await rememberLastViewedTodoType({
+      discordUserId: interaction.user.id,
+      type: explicitType,
+    });
+  }
+  const rememberedType = explicitType
+    ? null
+    : rememberedTypeBeforeUpdate;
+  const selectedType = explicitType ?? rememberedType ?? normalizeTodoType(null);
+  if (isPersonalUse(interaction)) {
+    // No first-use hydration and no activation: installing or using the app must not start background polling.
+    const personal = await buildTodoRenderResult({
+      cocService,
+      selectedType,
+      scope: {
+        guildScopeId: TODO_SCOPE_PERSONAL,
+        requesterUserId: interaction.user.id,
+        targetUserId: interaction.user.id,
+      },
+    });
+    await interaction.editReply(personal.ok ? personal.payload : personal.message);
+    return;
+  }
+  const shouldRefreshNonTrackedCwl = selectedType === "CWL";
+  const hasUsedTodo = await todoUserUsageService.hasUsedTodo({
+    discordUserId: interaction.user.id,
+  });
+  const firstUseWarning = hasUsedTodo
+    ? null
+    : shouldRefreshNonTrackedCwl
+      ? TODO_CWL_FIRST_RUN_NOTICE
+      : TODO_FIRST_USE_WARNING_MESSAGE;
+
+  if (!hasUsedTodo) {
+    let hydratedSuccessfully = false;
+    try {
+      await refreshTodoSnapshotsForDiscordUser({
+        discordUserId: interaction.user.id,
+        cocService,
+        refreshTrackedCwlStateFirst: true,
+        includeNonTrackedCwlRefresh: true,
+      });
+      hydratedSuccessfully = true;
+    } catch (err) {
+      console.error(
+        `[todo] first_use_hydration_failed user=${interaction.user.id} error=${formatError(err)}`,
+      );
+    }
+    if (hydratedSuccessfully) {
+      try {
+        await todoUserUsageService.markUsedTodo({
+          discordUserId: interaction.user.id,
+        });
+      } catch (err) {
+        console.error(
+          `[todo] first_use_activation_persist_failed user=${interaction.user.id} error=${formatError(err)}`,
+        );
+      }
+    }
+  }
+
+  let result = await buildTodoRenderResult({
+    cocService,
+    selectedType,
+    scope: {
+      guildScopeId: resolveTodoGuildScopeId(interaction.guildId),
+      requesterUserId: interaction.user.id,
+      targetUserId: interaction.user.id,
+    },
+  });
+
+  if (result.ok && hasUsedTodo && shouldRefreshNonTrackedCwl) {
+    const initialRefresh = await tryBoundedInitialTodoRefresh({
+      discordUserId: interaction.user.id,
+      cocService,
+      refreshTrackedCwlStateFirst: true,
+      includeNonTrackedCwlRefresh: shouldRefreshNonTrackedCwl,
+    });
+
+    if (initialRefresh.status === "refreshed") {
+      result = await buildTodoRenderResult({
+        cocService,
+        selectedType,
+        scope: {
+          guildScopeId: resolveTodoGuildScopeId(interaction.guildId),
+          requesterUserId: interaction.user.id,
+          targetUserId: interaction.user.id,
+        },
+      });
+    } else if (initialRefresh.status === "skipped_degraded") {
+      console.warn(
+        `[todo] event=snapshot_served reason=coc_degraded user=${interaction.user.id} spacing_ms=${initialRefresh.spacingMs} penalty_ms=${initialRefresh.penaltyMs} queue_depth=${initialRefresh.queueDepth} interactive_depth=${initialRefresh.interactiveQueueDepth} background_depth=${initialRefresh.backgroundQueueDepth} in_flight=${initialRefresh.inFlight}`,
+      );
+    } else if (initialRefresh.status === "timeout") {
+      console.warn(
+        `[todo] event=snapshot_served reason=bounded_refresh_timeout user=${interaction.user.id} timeout_ms=${initialRefresh.timeoutMs}`,
+      );
+    } else if (initialRefresh.status === "failed") {
+      console.warn(
+        `[todo] event=snapshot_served reason=bounded_refresh_failed user=${interaction.user.id} error=${formatError(initialRefresh.error)}`,
+      );
+    }
+  }
+  if (!result.ok) {
+    await interaction.editReply(result.message);
+    return;
+  }
+
+  await interaction.editReply({
+    content: firstUseWarning,
+    ...result.payload,
+  });
+}
+
 export const Todo: Command = {
   name: "todo",
   description: "Show todo status across your linked player tags",
@@ -754,130 +885,9 @@ export const Todo: Command = {
     interaction: ChatInputCommandInteraction,
     cocService: CoCService,
   ) => {
-    const visibility =
-      interaction.options.getString("visibility", false) ?? "private";
-    const isPublic = visibility === "public";
-    await interaction.deferReply({ ephemeral: !isPublic });
-
-    const explicitTypeInput = interaction.options.getString("type", false);
-    const explicitType = explicitTypeInput
-      ? normalizeTodoType(explicitTypeInput)
-      : null;
-    const rememberedTypeBeforeUpdate = await resolveRememberedTodoType(
-      interaction.user.id,
-    );
-    if (explicitType) {
-      await rememberLastViewedTodoType({
-        discordUserId: interaction.user.id,
-        type: explicitType,
-      });
-    }
-    const rememberedType = explicitType
-      ? null
-      : rememberedTypeBeforeUpdate;
-    const selectedType = explicitType ?? rememberedType ?? normalizeTodoType(null);
-    if (isPersonalUse(interaction)) {
-      // No first-use hydration and no activation: installing or using the app must not start background polling.
-      const personal = await buildTodoRenderResult({
-        cocService,
-        selectedType,
-        scope: {
-          guildScopeId: TODO_SCOPE_PERSONAL,
-          requesterUserId: interaction.user.id,
-          targetUserId: interaction.user.id,
-        },
-      });
-      await interaction.editReply(personal.ok ? personal.payload : personal.message);
-      return;
-    }
-    const shouldRefreshNonTrackedCwl = selectedType === "CWL";
-    const hasUsedTodo = await todoUserUsageService.hasUsedTodo({
-      discordUserId: interaction.user.id,
-    });
-    const firstUseWarning = hasUsedTodo
-      ? null
-      : shouldRefreshNonTrackedCwl
-        ? TODO_CWL_FIRST_RUN_NOTICE
-        : TODO_FIRST_USE_WARNING_MESSAGE;
-
-    if (!hasUsedTodo) {
-      let hydratedSuccessfully = false;
-      try {
-        await refreshTodoSnapshotsForDiscordUser({
-          discordUserId: interaction.user.id,
-          cocService,
-          refreshTrackedCwlStateFirst: true,
-          includeNonTrackedCwlRefresh: true,
-        });
-        hydratedSuccessfully = true;
-      } catch (err) {
-        console.error(
-          `[todo] first_use_hydration_failed user=${interaction.user.id} error=${formatError(err)}`,
-        );
-      }
-      if (hydratedSuccessfully) {
-        try {
-          await todoUserUsageService.markUsedTodo({
-            discordUserId: interaction.user.id,
-          });
-        } catch (err) {
-          console.error(
-            `[todo] first_use_activation_persist_failed user=${interaction.user.id} error=${formatError(err)}`,
-          );
-        }
-      }
-    }
-
-    let result = await buildTodoRenderResult({
-      cocService,
-      selectedType,
-      scope: {
-        guildScopeId: resolveTodoGuildScopeId(interaction.guildId),
-        requesterUserId: interaction.user.id,
-        targetUserId: interaction.user.id,
-      },
-    });
-
-    if (result.ok && hasUsedTodo && shouldRefreshNonTrackedCwl) {
-      const initialRefresh = await tryBoundedInitialTodoRefresh({
-        discordUserId: interaction.user.id,
-        cocService,
-        refreshTrackedCwlStateFirst: true,
-        includeNonTrackedCwlRefresh: shouldRefreshNonTrackedCwl,
-      });
-
-      if (initialRefresh.status === "refreshed") {
-        result = await buildTodoRenderResult({
-          cocService,
-          selectedType,
-          scope: {
-            guildScopeId: resolveTodoGuildScopeId(interaction.guildId),
-            requesterUserId: interaction.user.id,
-            targetUserId: interaction.user.id,
-          },
-        });
-      } else if (initialRefresh.status === "skipped_degraded") {
-        console.warn(
-          `[todo] event=snapshot_served reason=coc_degraded user=${interaction.user.id} spacing_ms=${initialRefresh.spacingMs} penalty_ms=${initialRefresh.penaltyMs} queue_depth=${initialRefresh.queueDepth} interactive_depth=${initialRefresh.interactiveQueueDepth} background_depth=${initialRefresh.backgroundQueueDepth} in_flight=${initialRefresh.inFlight}`,
-        );
-      } else if (initialRefresh.status === "timeout") {
-        console.warn(
-          `[todo] event=snapshot_served reason=bounded_refresh_timeout user=${interaction.user.id} timeout_ms=${initialRefresh.timeoutMs}`,
-        );
-      } else if (initialRefresh.status === "failed") {
-        console.warn(
-          `[todo] event=snapshot_served reason=bounded_refresh_failed user=${interaction.user.id} error=${formatError(initialRefresh.error)}`,
-        );
-      }
-    }
-    if (!result.ok) {
-      await interaction.editReply(result.message);
-      return;
-    }
-
-    await interaction.editReply({
-      content: firstUseWarning,
-      ...result.payload,
+    await runTodo(interaction, cocService, {
+      visibility: interaction.options.getString("visibility", false) ?? "private",
+      type: interaction.options.getString("type", false),
     });
   },
 };

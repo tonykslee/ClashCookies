@@ -11,7 +11,8 @@ import { Accounts } from "./Accounts";
 import { GuildClanCommand } from "./GuildClan";
 import { Link } from "./Link";
 
-const linkAllowed = createLimiter(LINK_ATTEMPTS, Date.now);
+/** One budget per member for every self-service link surface in other servers. */
+export const guildLinkAllowed = createLimiter(LINK_ATTEMPTS, Date.now);
 
 export const GuildLinkCommand: Command = {
   ...GUILD_LINK_COMMAND_DEFINITION,
@@ -23,7 +24,7 @@ export const GuildLinkCommand: Command = {
     }
     await interaction.deferReply({ ephemeral: true });
     if (subcommand === "create") {
-      if (!linkAllowed(interaction.user.id)) {
+      if (!guildLinkAllowed(interaction.user.id)) {
         await interaction.editReply("Too many link attempts. Wait 10 minutes and try again.");
         return;
       }
