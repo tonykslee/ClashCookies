@@ -2,7 +2,7 @@
  * The only writer of the platform feature policy and its history. Works from any process that reaches the database:
  * no polling mode, no Discord client. State, history and version commit together under one advisory lock.
  */
-import { Prisma, type PlatformPolicyChange } from "@prisma/client";
+import { Prisma, type PlatformPolicyChange, type PlatformPolicyRuntime } from "@prisma/client";
 import { prisma } from "../../prisma";
 import { findFeature, STAGES, withinCeiling, type FeatureCeiling, type FeatureId, type Stage } from "./featureCatalog";
 import { DISCORD_ID, initialDocument, MAX_LISTED, parseDocument, type PolicyDocument } from "./policyDocument";
@@ -169,6 +169,11 @@ export async function readPolicy(): Promise<{ version: number; document: PolicyD
   const document = parseDocument(state.document);
   if (!document) throw new Error("The stored platform policy is unreadable");
   return { version: state.version, document, updatedAt: state.updatedAt };
+}
+
+/** What the active runtime last said it applied; null when it has never said. */
+export function readPolicyRuntime(): Promise<PlatformPolicyRuntime | null> {
+  return prisma.platformPolicyRuntime.findUnique({ where: { id: 1 } });
 }
 
 /** Newest first. Pass the last version seen as `before` for the next page; at most 100 rows. */

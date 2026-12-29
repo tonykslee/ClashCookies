@@ -15,6 +15,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/rosterGuildScope.postgres.test.ts": "ROSTER_SCOPE_PG_TEST_URL",
   "tests/platformGuildAccess.postgres.test.ts": "PLATFORM_GUILD_PG_TEST_URL",
   "tests/platformPolicyStore.postgres.test.ts": "PLATFORM_POLICY_PG_TEST_URL",
+  "tests/ownerConsole.postgres.test.ts": "OWNER_CONSOLE_PG_TEST_URL",
   "tests/baseContest.postgres.test.ts": "BASE_CONTEST_PG_TEST_URL",
   "tests/baseContestLaunch.postgres.test.ts": "BASE_CONTEST_LAUNCH_PG_TEST_URL",
   "tests/baseContestVoting.postgres.test.ts": "BASE_CONTEST_VOTING_PG_TEST_URL",

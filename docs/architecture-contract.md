@@ -171,7 +171,7 @@ Each domain concept must have exactly one authoritative owner.
 | CWL war-tag-to-event mapping | CwlEventWarTag |
 | Tracked FWA clans | TrackedClan |
 | Which clans each server runs (not FWA enrollment; starts no FWA polling) | GuildClan, written only by GuildClanService |
-| Platform feature policy: feature stages, test servers, testers, their history and what the runtime applied (dormant) | PlatformPolicyStore (only writer of `PlatformPolicyState`/`PlatformPolicyChange`); PlatformFeaturePolicy (reader; only writer of `PlatformPolicyRuntime`, active runtime only) |
+| Platform feature policy: feature stages, test servers, testers, their history and what the runtime applied (dormant) | PlatformPolicyStore (only writer of `PlatformPolicyState`/`PlatformPolicyChange`, called by the owner console process); PlatformFeaturePolicy (reader; only writer of `PlatformPolicyRuntime`, active runtime only) |
 | A server's setup progress and choices, whether it is turned on, its waiting-list place and leader role; the limit of 100 distinct active clans across public servers (not `GUILD_ID` or pilot). `GUILD_ID` is always on. Servers that listed clans before setup existed count as turned on | GuildSetup, written only by GuildSetupService; every turn-on and clan add serializes on one advisory lock |
 | Which servers Dusk may collect for right now: joined (Discord client; a server in an outage stays joined, not-ready is unknown and skips), allowed by PlatformGuildAccess and turned on (unreadable setup state answers `GUILD_ID` only). Every background read of GuildClan across servers (war, CWL and member polling, raid capture, reward payout) asks here; nothing is deleted | GuildCollectionAccess |
 | Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
@@ -726,12 +726,20 @@ Guild-originated DMs require a source check before handing the send to Discord. 
 
 ## Platform feature policy
 
-Dormant (#2904): nothing starts the reader or calls the store, so behavior is unchanged. Code in `src/services/platformPolicy/`; none of its tables is mirrored.
+Dormant (#2904): nothing starts the reader, and only the owner console below calls the store, so bot behavior is unchanged. Code in `src/services/platformPolicy/`; none of its tables is mirrored.
 
 - `featureCatalog` sets each feature's rule and ceiling; a policy can never exceed them, on save or on read. The policy does not replace permission, privacy, currency or `PlatformGuildAccess` checks.
 - A save needs the platform owner, a reason and the expected version. State, history and version commit together; history is append-only because the store has no path that updates or deletes it, and undo is a new change. The console's database role must be insert-only on `PlatformPolicyChange` (#2906).
 - With no policy ever saved every decision is `unmanaged`. The reader refreshes every 5 s and keeps its last confirmed policy through read failures or a malformed document; after 15 minutes without confirming it, `test` stages are refused, `on` stays open and `off` stays refused. Before the first successful read, everything but core is refused.
 - A stored stage that a release no longer permits is lowered to the code limit for that feature only, and reported in `PlatformPolicyRuntime.refusal`; the rest of the policy still applies.
+
+### Owner console
+
+The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is a separate process, `src/OwnerConsole.ts`, that is off unless configured. It reads and saves policy only through `PlatformPolicyStore` and owns no state of its own.
+
+- It must not load the bot token, a Discord client, CoC services, pollers or the runtime lifecycle; a test pins everything it can load.
+- It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history only, history insert-only, runtime status read-only.
+- Only `DUSK_PLATFORM_OWNER_ID` gets a session, checked again on every request. The actor of a change comes from the session, never from the request body.
 
 ## Developer API access
 
