@@ -295,17 +295,63 @@ describe("SyncTimeFwaClanListViewService", () => {
       now: comparisonTime,
     });
     const description = payload.embeds[0].toJSON().description;
-    expect(description).toContain("**Similar FWA lineups** (last column; not match odds)");
-    expect(description).toContain("50/50 | 33% (2 of 6)");
+    expect(description).toContain("50/50 | 33%");
+    expect(description).not.toContain("Similar FWA lineups");
     expect(description).not.toContain("Dev");
     expect(load).toHaveBeenCalledOnce();
   });
 
   it.each([
-    { name: "zero qualifying lineups", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "0% (0 of 6)", stale: false },
+    { similarCount: 17, expected: "✅", deviation: makeReadinessHeatMapRef(0, 50) },
+    { similarCount: 16, expected: "⚠️", deviation: makeReadinessHeatMapRef(50, 0) },
+    { similarCount: 8, expected: "⚠️", deviation: makeReadinessHeatMapRef(50, 0) },
+    { similarCount: 7, expected: "🆘", deviation: makeReadinessHeatMapRef(50, 0) },
+  ])("uses raw similar-share boundaries at $similarCount% regardless of legacy deviation", async ({ similarCount, expected, deviation }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(comparisonTime);
+    const refs = Array.from({ length: 100 }, (_, index) => ({
+      clanTag: makeValidClashPlayerTag(index + 100),
+      weight: index < similarCount ? 150000 : 160000,
+    }));
+    mockEligibleLineups(refs);
+    mockReadinessState(makeCompleteReadinessRows(150000), deviation);
+
+    const payload = await buildSyncTimeFwaClanListMessagePayload({
+      guildId: "guild-1", baseMetadata: makeBaseMetadata(), now: comparisonTime,
+    });
+
+    expect(payload.embeds[0].toJSON().title).toBe("FWA Readiness (1)");
+    expect(payload.embeds[0].toJSON().description).toContain(`${expected} | AC | [Alpha Clan]`);
+    expect(payload.embeds[0].toJSON().description).toContain(`50/50 | ${similarCount}%`);
+    expect(payload.embeds[0].toJSON().description).not.toContain("Similar FWA lineups");
+    expect(payload.embeds[0].toJSON().description).not.toContain(" of 100");
+  });
+
+  it.each([
+    { similarCount: 1, expected: "<1%", indicator: "🆘" },
+    { similarCount: 999, expected: ">99%", indicator: "✅" },
+  ])("keeps truthful rounded formatting for $expected", async ({ similarCount, expected, indicator }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(comparisonTime);
+    mockEligibleLineups(Array.from({ length: 1000 }, (_, index) => ({
+      clanTag: makeValidClashPlayerTag(index + 100),
+      weight: index < similarCount ? 150000 : 160000,
+    })));
+    mockReadinessState(makeCompleteReadinessRows(150000), makeReadinessHeatMapRef(50, 0));
+
+    const payload = await buildSyncTimeFwaClanListMessagePayload({
+      guildId: "guild-1", baseMetadata: makeBaseMetadata(), now: comparisonTime,
+    });
+
+    expect(payload.embeds[0].toJSON().description).toContain(`${indicator} | AC |`);
+    expect(payload.embeds[0].toJSON().description).toContain(`50/50 | ${expected}`);
+  });
+
+  it.each([
+    { name: "zero qualifying lineups", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "0%", stale: false },
     { name: "an expired cohort", refs: candidateReferences, date: "2026-05-25T00:00:00Z", size: 50, expected: "n/a", stale: false },
     { name: "too few references after excluding the tested clan", refs: [...candidateReferences.slice(0, 4), { clanTag: "#2QG2C08UP", weight: 150000 }], date: "2026-06-09T00:00:00Z", size: 50, expected: "n/a", stale: false },
-    ...[47, 48, 49].map((size) => ({ name: `a confirmed ${size}-member lineup`, refs: candidateReferences, date: "2026-06-09T00:00:00Z", size, expected: "~0%", stale: false })),
+    ...[47, 48, 49].map((size) => ({ name: `a confirmed ${size}-member lineup`, refs: candidateReferences, date: "2026-06-09T00:00:00Z", size, expected: "0%", stale: false })),
     { name: "more than three combined vacancies", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 46, expected: "n/a", stale: false },
     { name: "a stale ACTUAL observation", refs: candidateReferences, date: "2026-06-09T00:00:00Z", size: 50, expected: "n/a", stale: true },
   ])("uses $expected for $name", async ({ refs, date, size, expected, stale }) => {
@@ -318,9 +364,10 @@ describe("SyncTimeFwaClanListViewService", () => {
       guildId: "guild-1", baseMetadata: makeBaseMetadata(), now,
     });
     expect(payload.embeds[0].toJSON().description).toContain(`${size}/50 | ${expected}`);
-    if (expected.startsWith("~")) {
-      expect(payload.embeds[0].toJSON().description).toContain("range");
-      expect(payload.embeds[0].toJSON().description).toContain("unknown weights stay unassigned to players");
+    if (size < 50) {
+      expect(payload.embeds[0].toJSON().description).toContain("⚠️ | AC |");
+      expect(payload.embeds[0].toJSON().description).not.toContain("~");
+      expect(payload.embeds[0].toJSON().description).not.toContain("range");
     }
   });
 
@@ -333,7 +380,9 @@ describe("SyncTimeFwaClanListViewService", () => {
     const payload = await buildSyncTimeFwaClanListMessagePayload({
       guildId: "guild-1", baseMetadata: makeBaseMetadata(), now: comparisonTime,
     });
-    expect(payload.embeds[0].toJSON().description).toContain("~0%");
+    expect(payload.embeds[0].toJSON().description).toContain("⚠️ | AC |");
+    expect(payload.embeds[0].toJSON().description).toContain("| 0%");
+    expect(payload.embeds[0].toJSON().description).not.toContain("~");
   });
 
   it("builds the sync-time payload with the shared FWA readiness embed and refresh button", async () => {
@@ -350,9 +399,8 @@ describe("SyncTimeFwaClanListViewService", () => {
     expect(payload.embeds[0].toJSON().title).toBe("FWA Readiness (1)");
     expect(String(payload.embeds[0].toJSON().description ?? "")).not.toContain("**FWA Readiness**");
     expect(String(payload.embeds[0].toJSON().description ?? "")).toContain("[Alpha Clan]");
-    expect(payload.embeds[0].toJSON().description).toContain("**Similar FWA lineups**");
-    expect(payload.embeds[0].toJSON().description).toContain("✅ = Ready");
-    expect(payload.embeds[0].toJSON().description).toContain("🆘 = Needs adjustment");
+    expect(payload.embeds[0].toJSON().description).not.toContain("Similar FWA lineups");
+    expect(payload.embeds[0].toJSON().description).toContain("✅ Ready · ⚠️ Review · 🆘 Adjust");
     expect(payload.components).toHaveLength(1);
     expect(payload.components[0].toJSON().components[0].custom_id).toBe(
       SYNC_TIME_FWA_CLAN_LIST_REFRESH_BUTTON_CUSTOM_ID,
@@ -386,7 +434,7 @@ describe("SyncTimeFwaClanListViewService", () => {
     expect(String(payload.embeds[0].toJSON().description ?? "")).toContain("| n/a");
   });
 
-  it("keeps a ready indicator without displaying numeric deviation", async () => {
+  it("warns when the lineup score is unavailable, regardless of deviation", async () => {
     mockReadinessState(
       makeCompleteReadinessRows(150000),
       makeReadinessHeatMapRef(48, 2),
@@ -399,12 +447,12 @@ describe("SyncTimeFwaClanListViewService", () => {
     });
 
     const description = String(payload.embeds[0].toJSON().description ?? "");
-    expect(description).toContain("✅ | AC |");
+    expect(description).toContain("⚠️ | AC |");
     expect(description).toContain("| n/a");
     expect(description).not.toContain("Dev");
   });
 
-  it("keeps zero deviation ready while the lineup comparison is unavailable", async () => {
+  it("warns when the lineup comparison is unavailable even at zero deviation", async () => {
     mockReadinessState(
       makeCompleteReadinessRows(150000),
       makeReadinessHeatMapRef(50, 0),
@@ -421,11 +469,12 @@ describe("SyncTimeFwaClanListViewService", () => {
       now: new Date("2026-06-10T12:00:00.000Z"),
     });
 
+    expect(String(payload.embeds[0].toJSON().description ?? "")).toContain("⚠️ | AC |");
     expect(String(payload.embeds[0].toJSON().description ?? "")).toContain("| n/a");
     expect(String(payload.embeds[0].toJSON().description ?? "")).not.toContain("Dev");
   });
 
-  it("renders a complete roster with Dev 18 as ready", async () => {
+  it("does not use a healthy legacy deviation when the lineup score is missing", async () => {
     mockReadinessState(
       makeCompleteReadinessRows(150000),
       makeReadinessHeatMapRef(44, 6),
@@ -438,32 +487,10 @@ describe("SyncTimeFwaClanListViewService", () => {
     });
 
     const description = String(payload.embeds[0].toJSON().description ?? "");
-    expect(description).toContain("✅ | AC |");
+    expect(description).toContain("⚠️ | AC |");
     expect(description).toContain("| n/a");
     expect(description).not.toContain("Dev");
   });
-
-  it.each([
-    { deviation: "20", heatMap: makeReadinessHeatMapRef(43, 5, 2), indicator: "✅" },
-    { deviation: "21", heatMap: makeReadinessHeatMapRef(43, 7), indicator: "⚠️" },
-    { deviation: "30", heatMap: makeReadinessHeatMapRef(40, 10), indicator: "⚠️" },
-    { deviation: "31", heatMap: makeReadinessHeatMapRef(39, 7, 4), indicator: "🆘" },
-  ])(
-    "classifies a complete roster at Dev $deviation correctly",
-    async ({ heatMap, deviation, indicator }) => {
-      mockReadinessState(makeCompleteReadinessRows(150000), heatMap);
-
-      const payload = await buildSyncTimeFwaClanListMessagePayload({
-        guildId: "guild-1",
-        baseMetadata: makeBaseMetadata(),
-        now: new Date("2026-06-10T12:00:00.000Z"),
-      });
-
-      const description = String(payload.embeds[0].toJSON().description ?? "");
-      expect(description).toContain(`${indicator} | AC |`);
-      expect(description).not.toContain(`Dev ${deviation}`);
-    },
-  );
 
   it("keeps a 49/50 roster at warning even when Dev is within 20", async () => {
     mockReadinessState(
@@ -823,8 +850,7 @@ describe("SyncTimeFwaClanListViewService", () => {
     const embed = payload.embeds[0].toJSON();
     expect(embed.description).toContain("Alpha Clan");
     expect(embed.description).not.toContain("Other Guild Clan");
-    expect(embed.description).toContain("Similar FWA lineups");
-    expect(embed.description).toContain("not match odds");
+    expect(embed.description).toContain("✅ Ready · ⚠️ Review · 🆘 Adjust");
     expect(embed.description).not.toContain("<t:");
   });
 

@@ -12,11 +12,15 @@ import {
 import { randomUUID } from "node:crypto";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import { formatError } from "../helper/formatError";
+import { compoHealthLabel } from "../helper/compoAdviceHealth";
 import {
   isCompoActualStateProjectionComplete,
   projectCompoActualStateView,
 } from "../helper/compoActualStateView";
-import { formatFwaLineupSimilarity, scoreFwaLineupSimilarity } from "../helper/fwaLineupSimilarity";
+import {
+  scoreFwaLineupSimilarity,
+  type FwaLineupSimilarity,
+} from "../helper/fwaLineupSimilarity";
 import { COMPO_ROSTER_SIZE, type CompoReferencePopulation } from "../helper/compoRosterScoring";
 import { prisma } from "../prisma";
 import { CompoOperationalReferenceService } from "./CompoOperationalReferenceService";
@@ -42,9 +46,6 @@ export const SYNC_TIME_FWA_CLAN_LIST_REFRESH_BUTTON_CUSTOM_ID =
   `${SYNC_READINESS_REFRESH_BUTTON_PREFIX}:refresh`;
 const SYNC_READINESS_REFRESH_COOLDOWN_MS = 60 * 1000;
 const SYNC_READINESS_REFRESH_LOCK_STALE_MS = 5 * 60 * 1000;
-const FWA_READINESS_WARNING_DEVIATION_THRESHOLD = 20;
-const FWA_READINESS_SOS_DEVIATION_THRESHOLD = 30;
-
 export type SyncReadinessMode = "sync_time" | "standalone";
 
 export type SyncReadinessMessagePayload = {
@@ -118,29 +119,44 @@ function buildReadinessLabel(clan: Pick<CompoActualStateClanContext, "shortName"
   });
 }
 
+/** Classify a fully observed 50-member roster using the compo-advice share guidelines. */
 function classifyFwaReadinessIndicator(input: {
   memberCount: number;
   projection: {
     unresolvedWeightCount: number;
-    deviationScore: number | null;
   };
+  score: FwaLineupSimilarity | null;
 }): "✅" | "⚠️" | "🆘" {
-  const deviationScore = input.projection.deviationScore;
   if (
     input.memberCount !== 50 ||
     !isCompoActualStateProjectionComplete(input.projection) ||
-    typeof deviationScore !== "number" ||
-    !Number.isFinite(deviationScore)
+    !input.score ||
+    input.score.estimated === true ||
+    !Number.isFinite(input.score.similarCount) ||
+    !Number.isFinite(input.score.referenceCount) ||
+    input.score.referenceCount <= 0
   ) {
     return "⚠️";
   }
-  if (deviationScore <= FWA_READINESS_WARNING_DEVIATION_THRESHOLD) {
-    return "✅";
+  const health = compoHealthLabel(input.score.similarCount / input.score.referenceCount);
+  switch (health) {
+    case "Strong":
+    case "Comfortable":
+      return "✅";
+    case "Caution":
+      return "⚠️";
+    case "Concern":
+      return "🆘";
   }
-  if (deviationScore <= FWA_READINESS_SOS_DEVIATION_THRESHOLD) {
-    return "⚠️";
-  }
-  return "🆘";
+}
+
+/** Show a whole similar percentage while preserving nonzero and near-total truth. */
+function formatReadinessSimilarity(score: FwaLineupSimilarity | null): string {
+  if (!score) return "n/a";
+  const whole = Math.round(score.similarCount * 100 / score.referenceCount);
+  if (score.similarCount > 0 && whole === 0) return "<1%";
+  if (score.similarCount < score.referenceCount && whole === 100) return ">99%";
+  return `${whole}%`;
 }
 
 function buildRefreshRow(input: {
@@ -162,22 +178,24 @@ function buildRefreshRow(input: {
   );
 }
 
+/** Render one compact readiness row from the actual roster and its available lineup comparison. */
 function buildReadinessRow(
   clan: CompoActualStateClanContext,
   projection: ReturnType<typeof projectCompoActualStateView> | undefined,
   population: CompoReferencePopulation | null,
   now: Date,
-): { line: string; estimated: boolean } {
-  const indicator = projection
-    ? classifyFwaReadinessIndicator({ memberCount: clan.base.memberCount, projection })
-    : "⚠️";
+): { line: string } {
   const label = buildReadinessLabel(clan);
   const link = buildClanProfileMarkdownLink(clan.clanName, clan.clanTag);
   const score = population ? scoreFwaLineupSimilarity(clan, population, now) : null;
-  const value = formatFwaLineupSimilarity(score);
-  return { line: `${indicator} | ${label} | ${link} | ${clan.base.memberCount}/50 | ${value}`, estimated: score?.estimated === true };
+  const indicator = projection
+    ? classifyFwaReadinessIndicator({ memberCount: clan.base.memberCount, projection, score })
+    : "⚠️";
+  const value = formatReadinessSimilarity(score);
+  return { line: `${indicator} | ${label} | ${link} | ${clan.base.memberCount}/50 | ${value}` };
 }
 
+/** Render the tracked clans and concise status legend for the FWA readiness embed. */
 function buildReadinessDescription(
   context: CompoActualStateContext,
   projections: ReadonlyMap<string, ReturnType<typeof projectCompoActualStateView>>,
@@ -188,11 +206,9 @@ function buildReadinessDescription(
 
   const rows = context.clans.map((clan) => buildReadinessRow(clan, projections.get(clan.clanTag), population, now));
   return [
-    "**Similar FWA lineups** (last column; not match odds)",
-    ...(rows.some((row) => row.estimated) ? ["~ = estimate from five nearby reference rosters; unknown weights stay unassigned to players."] : []),
     ...rows.map((row) => row.line),
     "",
-    "✅ = Ready · ⚠️ = Review readiness, roster or data · 🆘 = Needs adjustment",
+    "✅ Ready · ⚠️ Review · 🆘 Adjust",
   ].join("\n");
 }
 
