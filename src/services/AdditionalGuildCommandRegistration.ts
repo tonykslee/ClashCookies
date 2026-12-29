@@ -1,4 +1,6 @@
 import type { Client, Guild } from "discord.js";
+import { isBaseContestEnabled } from "./BaseContestRollout";
+import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
 import {
   isTransientRegistrationError,
   runWithTransientRetry,
@@ -7,21 +9,50 @@ import {
 import { platformGuildAccess } from "./PlatformGuildAccess";
 import { GUILD_SERVER_COMMAND_DEFINITIONS } from "./guildServerCommandDefinitions";
 
-// Audited by #2586. Keep this list deliberately small: no shared-clan, staff,
-// raid, role, platform-admin, or cross-guild config command may be added without an audit.
-export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "duskit", "transfer-hub", "base-contest"]);
+// Which commands a server other than `GUILD_ID` gets. Every availability decision goes through this module, so a
+// runtime policy can later replace these sets and `guildFeatureApproval`. A new name in any set needs an audit
+// (docs/diagnostics/guild-permission-scope-audit.md). Never put a name in two sets.
+
+/** The public baseline: pilots, and every allowed server while the public rollout flag is on. */
+export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk", "link", "accounts", "todo", "remindme"]);
 
 // Pilot-only: registered and honored only in servers named by DISCORD_TEST_COMMAND_GUILD_IDS, never by the
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
-// separately approved for public servers. Never add a name to both sets.
-// `/clan`, `/link` and `/accounts` here are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "link", "accounts", "shop", "todo", "remindme", "roster", "developer"]);
+// separately approved for public servers.
+// `/clan`, `/link` and `/accounts` are the reduced server variants (`commands/GuildServerCommands.ts`).
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "shop", "roster", "developer", "duskit"]);
+
+/** Hidden from ordinary public servers: pilots, or public servers the feature's own approval gate allows. */
+export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["transfer-hub", "base-contest"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
   ...ADDITIONAL_SAFE_COMMAND_NAMES,
   ...ADDITIONAL_PILOT_COMMAND_NAMES,
+  ...ADDITIONAL_GATED_COMMAND_NAMES,
 ]);
+
+/** Commands whose every use requires Administrator, so Discord hides them from other members. */
+const ADMINISTRATOR_ONLY_COMMAND_NAMES = new Set(["dusk", "clan"]);
+const ADMINISTRATOR_PERMISSION = "8";
+
+/** The approval gate of a gated feature. `null` means it could not be read, so nothing should change. */
+export async function guildFeatureApproval(guildId: string, commandName: string): Promise<boolean | null> {
+  if (commandName === "base-contest") return isBaseContestEnabled(guildId);
+  if (commandName !== "transfer-hub") return false;
+  try {
+    if ((await getDuskGuildEconomyAuthority(guildId)).source === "unavailable") return null;
+    const { readEffectiveTransferScope } = await import("./TransferHubService");
+    return (await readEffectiveTransferScope(guildId)) !== null;
+  } catch {
+    return null;
+  }
+}
+
+/** The synchronous half of the gates. The transfer hub's needs the database, so its handler enforces it. */
+function guildFeatureOpen(guildId: string, commandName: string): boolean {
+  return commandName !== "base-contest" || isBaseContestEnabled(guildId);
+}
 
 export function additionalCommandGuildIds(raw: string | undefined, primaryId: string): Set<string> {
   const ids = (raw ?? "").split(",").map((id) => id.trim()).filter(Boolean);
@@ -39,13 +70,14 @@ export function publicGuildCommandRevocationRequested(raw: string | undefined): 
   return ["0", "false", "no", "off"].includes((raw ?? "").trim().toLowerCase());
 }
 
-/** Interaction custom IDs owned by the audited commands (the four safe ones and the pilot-only `/permission`). */
+/** Interaction custom IDs owned by the audited commands. */
 export function additionalSafeComponentCommand(customId: string): string | undefined {
   // The dashboard status button follows `/sync`, so it stays unavailable wherever that command is.
   if (customId === "fwa-dashboard-status") return "sync";
   if (customId.startsWith("dusk:") || customId.startsWith("dusk-setup:") || customId.startsWith("dusk-hub:")) return "dusk";
   if (customId.startsWith("base-contest:")) return "base-contest";
   if (customId.startsWith("link-status-page:")) return "link";
+  if (customId.startsWith("accounts:")) return "accounts";
   if (customId.startsWith("todo-page:") || customId.startsWith("todo-refresh:")) return "todo";
   if (customId.startsWith("remindme:")) return "remindme";
   if (customId.startsWith("roster-")) return "roster";
@@ -67,7 +99,13 @@ function stableJson(value: unknown): string {
 
 function commandMatches(registered: RegisteredCommand, desired: Record<string, unknown>): boolean {
   const current = registered.toJSON?.() ?? registered;
-  return Object.entries(desired).every(([key, value]) => stableJson(current[key]) === stableJson(value));
+  return Object.entries(desired).every(([key, value]) => {
+    // discord.js exposes this one only under its camelCase name.
+    const actual = key === "default_member_permissions" && registered.defaultMemberPermissions
+      ? String(registered.defaultMemberPermissions.bitfield)
+      : current[key];
+    return stableJson(actual) === stableJson(value);
+  });
 }
 
 /** Runtime guard for stale registrations and direct synthetic invocations. */
@@ -78,15 +116,18 @@ export function isAdditionalGuildCommandAllowed(input: {
   pilotGuildIds: string | undefined;
   publicEnabled: boolean;
   guildPolicyAllows: (guildId: string) => boolean;
+  featureAllows?: (guildId: string, commandName: string) => boolean;
 }): boolean {
   const guildId = input.guildId?.trim();
   if (!guildId) return false;
   if (guildId === input.primaryId) return true;
-  const safe = ADDITIONAL_SAFE_COMMAND_NAMES.has(input.commandName);
-  if (!safe && !ADDITIONAL_PILOT_COMMAND_NAMES.has(input.commandName)) return false;
+  if (!ADDITIONAL_GUILD_COMMAND_NAMES.has(input.commandName)) return false;
   if (!input.guildPolicyAllows(guildId)) return false;
-  const pilot = additionalCommandGuildIds(input.pilotGuildIds, input.primaryId).has(guildId);
-  return pilot || (safe && input.publicEnabled);
+  if (additionalCommandGuildIds(input.pilotGuildIds, input.primaryId).has(guildId)) return true;
+  if (!input.publicEnabled) return false;
+  if (ADDITIONAL_SAFE_COMMAND_NAMES.has(input.commandName)) return true;
+  return ADDITIONAL_GATED_COMMAND_NAMES.has(input.commandName)
+    && (input.featureAllows ?? guildFeatureOpen)(guildId, input.commandName);
 }
 
 /** Current runtime gate shared by independent component collectors and dispatchers. */
@@ -104,11 +145,20 @@ export function isCurrentAdditionalGuildCommandAllowed(
   });
 }
 
+/** For lists such as `/help`: what this server has registered, including the database-backed gates. */
+export async function isCurrentAdditionalGuildCommandListed(guildId: string, commandName: string): Promise<boolean> {
+  if (!isCurrentAdditionalGuildCommandAllowed(guildId, commandName)) return false;
+  if (!ADDITIONAL_GATED_COMMAND_NAMES.has(commandName)) return true;
+  if (additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, process.env.GUILD_ID ?? "").has(guildId)) return true;
+  return (await guildFeatureApproval(guildId, commandName)) === true;
+}
+
 type RegisteredCommand = {
   name: string;
   edit: (command: unknown) => Promise<unknown>;
   delete: () => Promise<unknown>;
   toJSON?: () => Record<string, unknown>;
+  defaultMemberPermissions?: { bitfield: bigint } | null;
   [key: string]: unknown;
 };
 type CommandManager = {
@@ -123,6 +173,7 @@ type Input = {
   publicRevocationRequested?: boolean;
   guildPolicyAllows?: (guildId: string) => boolean;
   refreshGuildPolicy?: () => Promise<void>;
+  guildFeatureApproval?: typeof guildFeatureApproval;
   commands: Array<{ name: string }>;
   config: RegisterGuildCommandsInput["config"];
   logger?: RegisterGuildCommandsInput["logger"];
@@ -134,11 +185,29 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   const publicEnabled = input.publicRolloutEnabled === true;
   const revokePublic = input.publicRevocationRequested === true;
   if (!input.config.enabled || (!ids.size && !publicEnabled && !revokePublic)) return;
-  const commandsFor = (pilot: boolean) => input.commands
-    .filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name) || (pilot && ADDITIONAL_PILOT_COMMAND_NAMES.has(name)))
-    // The primary payloads carry options that other servers must never receive.
-    .map((command) => GUILD_SERVER_COMMAND_DEFINITIONS.get(command.name) ?? command);
-  if (!commandsFor(true).length) return;
+  // The primary payloads carry options that other servers must never receive.
+  const serverCommands = input.commands
+    .filter(({ name }) => ADDITIONAL_GUILD_COMMAND_NAMES.has(name))
+    .map((command) => GUILD_SERVER_COMMAND_DEFINITIONS.get(command.name) ?? command)
+    .map((command) => ADMINISTRATOR_ONLY_COMMAND_NAMES.has(command.name)
+      ? { ...command, default_member_permissions: ADMINISTRATOR_PERMISSION }
+      : command);
+  if (!serverCommands.length) return;
+  const approval = input.guildFeatureApproval ?? guildFeatureApproval;
+
+  /** What one server should have, and which audited names it must lose. */
+  const entitlements = async (guildId: string, pilot: boolean) => {
+    if (pilot) return { wanted: serverCommands, staleNames: [] as string[] };
+    const wanted = serverCommands.filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name));
+    const staleNames = [...ADDITIONAL_PILOT_COMMAND_NAMES];
+    for (const name of ADDITIONAL_GATED_COMMAND_NAMES) {
+      const approved = await approval(guildId, name);
+      if (approved === false) staleNames.push(name);
+      const command = approved && serverCommands.find((candidate) => candidate.name === name);
+      if (command) wanted.push(command);
+    }
+    return { wanted, staleNames };
+  };
   const logger = input.logger ?? console;
   const allowed = input.guildPolicyAllows ?? (() => true);
   const pending = new Set<string>();
@@ -153,12 +222,10 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     pending.add(guild.id);
     const manager = guild.commands as unknown as CommandManager;
     const pilot = ids.has(guild.id);
-    const commandPayloads = revoke
-      ? [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name }))
-      : commandsFor(pilot);
-    // A guild that is no longer (or was never) a pilot must not keep a pilot-only command.
-    const staleNames = revoke || pilot ? [] : [...ADDITIONAL_PILOT_COMMAND_NAMES];
     try {
+      const { wanted: commandPayloads, staleNames } = revoke
+        ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
+        : await entitlements(guild.id, pilot);
       const result = await runWithTransientRetry({
         execute: async () => {
           const existing = await manager.fetch();

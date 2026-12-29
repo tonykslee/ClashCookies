@@ -17,7 +17,7 @@ import { Commands } from "../Commands";
 import { GUILD_SERVER_COMMANDS } from "./GuildServerCommands";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
-import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
+import { isCurrentAdditionalGuildCommandAllowed, isCurrentAdditionalGuildCommandListed } from "../services/AdditionalGuildCommandRegistration";
 import {
   buildUsageLines,
   COMMAND_DOCS,
@@ -356,12 +356,14 @@ export type HelpRenderState = {
 };
 
 /** Purpose: list the commands a server can use. Outside `GUILD_ID` that is only what is registered there. */
-function getAllCommands(guildId: string | null): Command[] {
+async function getAllCommands(guildId: string | null): Promise<Command[]> {
   const primaryId = process.env.GUILD_ID ?? "";
   const elsewhere = Boolean(primaryId && guildId && guildId !== primaryId);
+  const listed = await Promise.all(Commands.map(async (command) =>
+    command.name !== "release-notes"
+      && (!elsewhere || await isCurrentAdditionalGuildCommandListed(guildId!, command.name))));
   return Commands
-    .filter((command) => command.name !== "release-notes")
-    .filter((command) => !elsewhere || isCurrentAdditionalGuildCommandAllowed(guildId, command.name))
+    .filter((_command, index) => listed[index])
     .map((command) => (elsewhere ? (GUILD_SERVER_COMMANDS.get(command.name) ?? command) : command))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -583,7 +585,7 @@ export const Help: Command = {
     },
   ],
   run: async (_client: Client, interaction: ChatInputCommandInteraction) => {
-    const commands = getAllCommands(interaction.guildId);
+    const commands = await getAllCommands(interaction.guildId);
     const requestedCommand = interaction.options
       .getString("command", false)
       ?.trim()
@@ -761,7 +763,7 @@ export const Help: Command = {
     const query = String(focused.value ?? "")
       .trim()
       .toLowerCase();
-    const names = getAllCommands(interaction.guildId).map((cmd) => cmd.name);
+    const names = (await getAllCommands(interaction.guildId)).map((cmd) => cmd.name);
     const starts = names.filter((name) => name.startsWith(query));
     const contains = names.filter(
       (name) => !name.startsWith(query) && name.includes(query),

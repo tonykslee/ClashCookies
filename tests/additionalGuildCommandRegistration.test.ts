@@ -1,3 +1,4 @@
+import * as economySettings from "../src/services/DuskGuildEconomySettings";
 import * as playerLinks from "../src/services/PlayerLinkService";
 import { GuildAccountsCommand, GuildLinkCommand } from "../src/commands/GuildServerCommands";
 import { describe, expect, it, vi } from "vitest";
@@ -8,7 +9,9 @@ import { getPermissionTargetsForGuild } from "../src/services/CommandPermissionS
 import {
   additionalCommandGuildIds,
   additionalSafeComponentCommand,
+  guildFeatureApproval,
   isAdditionalGuildCommandAllowed,
+  isCurrentAdditionalGuildCommandListed,
   publicGuildCommandRevocationRequested,
   publicGuildCommandRolloutEnabled,
   registerAdditionalGuildCommands,
@@ -21,7 +24,10 @@ const bannedId = "423456789012345678";
 const config = { enabled: true, maxAttempts: 1, baseBackoffMs: 1 };
 const commandNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "announce", "sync", "link", "permission", "dusk-admin"];
 const commands = commandNames.map((name) => ({ name }));
-const safeNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "announce"];
+/** What an ordinary public server gets from `commands`. */
+const safeNames = ["help", "dusk", "announce", "link"];
+const pilotNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "announce", "link", "permission"];
+const noApproval = async () => false as const;
 
 function guild(id: string, preexisting: string[] = []) {
   const registered = preexisting.map((name) => ({ name, edit: vi.fn(async () => {}), delete: vi.fn(async () => {}) }));
@@ -66,10 +72,9 @@ describe("additional guild slash commands", () => {
     const client = clientFor(primary, pilot, publicGuild, banned);
     await registerAdditionalGuildCommands({
       client: client.client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
-      guildPolicyAllows: (id) => id !== bannedId, commands, config, logger: {},
+      guildPolicyAllows: (id) => id !== bannedId, guildFeatureApproval: noApproval, commands, config, logger: {},
     });
-    // /permission and the reduced /link are pilot-only: the public path never registers them.
-    expect(pilot.commands.create.mock.calls.map(([command]) => command.name)).toEqual([...safeNames, "link", "permission"]);
+    expect(pilot.commands.create.mock.calls.map(([command]) => command.name)).toEqual(pilotNames);
     expect(publicGuild.commands.create.mock.calls.map(([command]) => command.name)).toEqual(safeNames);
     expect(pilot.registered.map(({ name }) => name)).toContain("unrelated");
     expect(publicGuild.registered.map(({ name }) => name)).toContain("other-app-feature");
@@ -94,7 +99,7 @@ describe("additional guild slash commands", () => {
     const input = {
       client: client.client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
       guildPolicyAllows: (id: string) => policyReady && id !== bannedId,
-      refreshGuildPolicy: refreshPolicy, commands, config, logger: {},
+      refreshGuildPolicy: refreshPolicy, guildFeatureApproval: noApproval, commands, config, logger: {},
     };
     await registerAdditionalGuildCommands(input);
     expect(refreshPolicy).toHaveBeenCalledTimes(1);
@@ -105,6 +110,85 @@ describe("additional guild slash commands", () => {
     client.join(banned);
     await Promise.resolve();
     expect(banned.commands.create).not.toHaveBeenCalled();
+  });
+
+  it("gives an ordinary public server exactly the public baseline", async () => {
+    const publicGuild = guild(otherId);
+    const all = ["help", "announce", "dusk", "link", "accounts", "todo", "remindme", "duskit", "shop", "clan", "roster",
+      "permission", "developer", "transfer-hub", "base-contest", "sync"].map((name) => ({ name }));
+    await registerAdditionalGuildCommands({
+      client: clientFor(publicGuild).client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
+      guildFeatureApproval: noApproval, commands: all, config, logger: {},
+    });
+    expect(publicGuild.registered.map(({ name }) => name)).toEqual(["help", "announce", "dusk", "link", "accounts", "todo", "remindme"]);
+    for (const { name } of all) {
+      expect([name, isAdditionalGuildCommandAllowed({
+        guildId: otherId, commandName: name, primaryId, pilotGuildIds: testId, publicEnabled: true,
+        guildPolicyAllows: () => true, featureAllows: () => false,
+      })]).toEqual([name, publicGuild.registered.some((command) => command.name === name)]);
+    }
+  });
+
+  it("deletes stale copies of moved commands from a server that is no longer entitled", async () => {
+    const moved = ["duskit", "shop", "clan", "roster", "permission", "developer", "transfer-hub", "base-contest"];
+    const stale = guild(otherId, [...moved, "unrelated"]);
+    await registerAdditionalGuildCommands({
+      client: clientFor(stale).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
+      guildFeatureApproval: noApproval, commands, config, logger: {},
+    });
+    for (const command of stale.registered) {
+      if (moved.includes(command.name)) expect(command.delete).toHaveBeenCalledOnce();
+    }
+    expect(stale.registered.find(({ name }) => name === "unrelated")?.delete).not.toHaveBeenCalled();
+  });
+
+  it("adds a gated command where its approval gate allows, and leaves it alone when the gate is unreadable", async () => {
+    const approved = guild(otherId), unknown = guild(bannedId, ["transfer-hub", "base-contest"]);
+    await registerAdditionalGuildCommands({
+      client: clientFor(approved, unknown).client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
+      guildFeatureApproval: async (id) => (id === otherId ? true : null), commands, config, logger: {},
+    });
+    expect(approved.registered.map(({ name }) => name)).toEqual(expect.arrayContaining(["transfer-hub", "base-contest"]));
+    expect(unknown.commands.create.mock.calls.map(([command]) => command.name)).toEqual(safeNames);
+    for (const command of unknown.registered) expect(command.delete).not.toHaveBeenCalled();
+  });
+
+  it("uses the base contest and transfer scope settings as the default gates", async () => {
+    vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", otherId);
+    expect(await guildFeatureApproval(otherId, "base-contest")).toBe(true);
+    expect(await guildFeatureApproval(bannedId, "base-contest")).toBe(false);
+    const base = { primaryId, pilotGuildIds: undefined, publicEnabled: true, guildPolicyAllows: () => true, commandName: "base-contest" };
+    expect(isAdditionalGuildCommandAllowed({ ...base, guildId: otherId })).toBe(true);
+    expect(isAdditionalGuildCommandAllowed({ ...base, guildId: bannedId })).toBe(false);
+    vi.unstubAllEnvs();
+  });
+
+  it("lists the transfer hub only where its scope allows, and treats unreadable settings as unknown", async () => {
+    const authority = vi.spyOn(economySettings, "getDuskGuildEconomyAuthority").mockResolvedValue({ source: "legacy" });
+    vi.stubEnv("GUILD_ID", primaryId);
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "true");
+    vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", testId);
+    vi.stubEnv("DUSK_TRANSFER_GUILD_CLANS", `${otherId}=#PY2QGLV,#QGRJ2PY`);
+    expect(await isCurrentAdditionalGuildCommandListed(otherId, "transfer-hub")).toBe(true);
+    expect(await isCurrentAdditionalGuildCommandListed(bannedId, "transfer-hub")).toBe(false);
+    expect(await isCurrentAdditionalGuildCommandListed(testId, "transfer-hub")).toBe(true);
+    authority.mockResolvedValue({ source: "unavailable" });
+    expect(await guildFeatureApproval(otherId, "transfer-hub")).toBeNull();
+    authority.mockRestore();
+    vi.unstubAllEnvs();
+  });
+
+  it("hides whole admin-only commands from members outside the primary server only", async () => {
+    const pilot = guild(testId);
+    const payloads = ["help", "announce", "dusk", "clan", "permission", "transfer-hub"].map((name) => ({ name }));
+    await registerAdditionalGuildCommands({
+      client: clientFor(pilot).client as never, rawGuildIds: testId, primaryId, commands: payloads, config, logger: {},
+    });
+    const hidden = pilot.commands.create.mock.calls.map(([command]) => command as any)
+      .filter((command) => command.default_member_permissions !== undefined)
+      .map((command) => [command.name, command.default_member_permissions]);
+    expect(hidden).toEqual([["dusk", "8"], ["clan", "8"]]);
+    expect(payloads.every((command) => !("default_member_permissions" in command))).toBe(true);
   });
 
   it("guards public, pilot, banned, unknown and unsafe command invocations", () => {
@@ -127,7 +211,7 @@ describe("additional guild slash commands", () => {
     const logger = { warn: vi.fn() };
     await registerAdditionalGuildCommands({
       client: clientFor(blocked).client as never, rawGuildIds: undefined, primaryId,
-      publicRolloutEnabled: true, guildPolicyAllows: () => true, commands, config, logger,
+      publicRolloutEnabled: true, guildPolicyAllows: () => true, guildFeatureApproval: noApproval, commands, config, logger,
     });
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("registration unavailable"));
     expect(blocked.commands.create).toHaveBeenCalledTimes(1);
@@ -201,6 +285,7 @@ describe("additional guild slash commands", () => {
       expect(additionalSafeComponentCommand("fwa-dashboard-status")).toBe("sync");
       expect(additionalSafeComponentCommand("permission-list-prev")).toBe("permission");
       expect(additionalSafeComponentCommand("permission-list-next")).toBe("permission");
+      expect(additionalSafeComponentCommand("accounts:1:refresh")).toBe("accounts");
       expect(additionalSafeComponentCommand("permission-list-other")).toBeUndefined();
     });
 
@@ -208,7 +293,7 @@ describe("additional guild slash commands", () => {
       const pilot = guild(testId), stale = guild(otherId, ["permission", "help", "unrelated"]), fresh = guild(bannedId);
       await registerAdditionalGuildCommands({
         client: clientFor(pilot, stale, fresh).client as never, rawGuildIds: testId, primaryId,
-        publicRolloutEnabled: true, guildPolicyAllows: (id) => id !== bannedId, commands, config, logger: {},
+        publicRolloutEnabled: true, guildPolicyAllows: (id) => id !== bannedId, guildFeatureApproval: noApproval, commands, config, logger: {},
       });
       expect(pilot.registered.map(({ name }) => name)).toContain("permission");
       const permission = stale.registered.find(({ name }) => name === "permission");
@@ -247,7 +332,7 @@ describe("additional guild slash commands", () => {
       const primary = guild(primaryId), pilot = guild(testId), publicGuild = guild(otherId, ["clan"]);
       await registerAdditionalGuildCommands({
         client: clientFor(primary, pilot, publicGuild).client as never, rawGuildIds: testId, primaryId,
-        publicRolloutEnabled: true, commands: [...commands, fwaClan], config, logger: {},
+        publicRolloutEnabled: true, guildFeatureApproval: noApproval, commands: [...commands, fwaClan], config, logger: {},
       });
       const registered = pilot.commands.create.mock.calls.map(([command]) => command).find(({ name }) => name === "clan") as any;
       expect(registered.options.map((option: { name: string }) => option.name)).toEqual(["add", "remove", "rewards", "list", "points", "cwl", "raids", "health"]);
@@ -272,20 +357,49 @@ describe("additional guild slash commands", () => {
   });
 
   describe("/link and /accounts outside the primary server", () => {
-    it("registers only the own-account options in pilot guilds", async () => {
+    it("registers only the own-account options in pilot and public guilds", async () => {
       const primary = guild(primaryId), pilot = guild(testId), publicGuild = guild(otherId);
       await registerAdditionalGuildCommands({
         client: clientFor(primary, pilot, publicGuild).client as never, rawGuildIds: testId, primaryId,
-        publicRolloutEnabled: true,
-        commands: [...commands, { name: "link", description: "primary", options: [{ name: "create" }, { name: "sync-clashperk" }] }, { name: "accounts", options: [{ name: "tag" }, { name: "discord-id" }] }] as never,
+        publicRolloutEnabled: true, guildFeatureApproval: noApproval,
+        commands: [...commands.filter(({ name }) => name !== "link"), { name: "link", description: "primary", options: [{ name: "create" }, { name: "sync-clashperk" }] }, { name: "accounts", options: [{ name: "tag" }, { name: "discord-id" }] }] as never,
         config, logger: {},
       });
-      const created = pilot.commands.create.mock.calls.map(([command]) => command as any);
-      expect(created.find(({ name }) => name === "link").options.map((option: any) => option.name)).toEqual(["verify", "status", "delete"]);
-      expect(created.find(({ name }) => name === "accounts").options.map((option: any) => option.name)).toEqual(["visibility"]);
-      const publicNames = publicGuild.commands.create.mock.calls.map(([command]) => (command as any).name);
-      expect(publicNames).not.toContain("link");
-      expect(publicNames).not.toContain("accounts");
+      for (const server of [pilot, publicGuild]) {
+        const created = server.commands.create.mock.calls.map(([command]) => command as any);
+        const link = created.find(({ name }) => name === "link");
+        expect(link.options.map((option: any) => option.name)).toEqual(["create", "verify", "status", "delete"]);
+        expect(link.options[0].options.map((option: any) => option.name)).toEqual(["player-tag"]);
+        expect(created.find(({ name }) => name === "accounts").options.map((option: any) => option.name)).toEqual(["visibility"]);
+      }
+    });
+
+    const runCreate = async (outcome: playerLinks.PlayerLinkCreateOutcome) => {
+      const create = vi.spyOn(playerLinks, "createPlayerLink").mockResolvedValue({
+        outcome, playerTag: "#PY2QGLV", discordUserId: "900000000000000009", existingDiscordUserId: "800000000000000008",
+      });
+      const editReply = vi.fn(), getUser = vi.fn(() => ({ id: "700000000000000007" }));
+      await GuildLinkCommand.run({} as never, {
+        user: { id: "900000000000000009" },
+        options: { getSubcommand: () => "create", getString: () => "#PY2QGLV", getUser },
+        deferReply: vi.fn(), editReply,
+      } as never, {} as never);
+      return { create, getUser, reply: String(editReply.mock.calls[0]?.[0]) };
+    };
+
+    it("creates a tag-only link for the member's own account, never for a chosen user", async () => {
+      const { create, getUser, reply } = await runCreate("created");
+      expect(create).toHaveBeenCalledWith({ playerTag: "#PY2QGLV", targetDiscordUserId: "900000000000000009", selfService: true });
+      expect(getUser).not.toHaveBeenCalled();
+      expect(reply).toContain("#PY2QGLV");
+      create.mockRestore();
+    });
+
+    it("does not reveal who holds a tag that someone else already linked", async () => {
+      const { create, reply } = await runCreate("already_linked_to_other_user");
+      expect(reply).toContain("/link verify");
+      expect(reply).not.toContain("800000000000000008");
+      create.mockRestore();
     });
 
     it("routes to the server variants and offers no primary-only permission targets", () => {
