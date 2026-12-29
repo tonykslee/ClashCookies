@@ -44,6 +44,22 @@ describe("profile icon import plan", () => {
     expect([...urls.values()]).not.toContain("buildings/home-village/town_hall/level_19_archer.webp");
   });
 
+  it("takes each army, resource and other building's level pictures, dots dropped from the folder name", () => {
+    const files = new Set([
+      "buildings/home-village/barracks/level_19.webp", "buildings/home-village/gold_mine/level_1.webp",
+      "buildings/home-village/bob's_hut/level_1.webp",
+    ]);
+    const names = planProfileIconImport({ catalog, published: files, existing: new Set() }).upload.map((icon) => icon.emojiName);
+    expect(names).toEqual(expect.arrayContaining(["ck_b6_19", "ck_b4_1", "ck_b64_1"]));
+  });
+
+  it("reports how far an import would pass Discord's application emoji limit", () => {
+    const files = new Set(["icons/Icon_HV_XP.png"]);
+    const full = new Set(Array.from({ length: 2000 }, (_, index) => `other_${index}`));
+    expect(planProfileIconImport({ catalog, published: files, existing: full }).overLimit).toBe(1);
+    expect(planProfileIconImport({ catalog, published: files, existing: new Set() }).overLimit).toBe(0);
+  });
+
   it("adds only listed home units with a published file, and reports the rest", () => {
     const plan = planProfileIconImport({ catalog, published, existing: new Set() });
     expect(plan.upload.map((icon) => icon.emojiName).sort()).toEqual(

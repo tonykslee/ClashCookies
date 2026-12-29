@@ -6,8 +6,11 @@ export type ProfileIconKind = "troop" | "spell" | "hero" | "equipment" | "pet" |
 /** Kinds whose names come from the published game catalog rather than a list here. */
 export type CatalogKind = Exclude<ProfileIconKind, "ui">;
 
-/** The buildings the Progression page lists, by village export id. */
-export const BUILDING_GROUPS: Array<[string, Array<[number, string]>]> = [
+/** Section title, then village export id, name and, where war weight has no table, the highest level. */
+export type BuildingGroups = Array<[string, Array<[number, string, number?]>]>;
+
+/** The defences, traps and walls the Buildings tab lists. */
+export const BUILDING_GROUPS: BuildingGroups = [
   ["Defenses", [
     [1000008, "Cannon"], [1000009, "Archer Tower"], [1000011, "Wizard Tower"], [1000012, "Air Defense"], [1000013, "Mortar"],
     [1000019, "Hidden Tesla"], [1000021, "X-Bow"], [1000027, "Inferno Tower"], [1000032, "Bomb Tower"], [1000028, "Air Sweeper"],
@@ -21,6 +24,24 @@ export const BUILDING_GROUPS: Array<[string, Array<[number, string]>]> = [
   ]],
   ["Walls", [[1000010, "Wall"]]],
 ];
+
+/** Everything else at home, with maximums from ClashKing's static_data/buildings.json. The Town Hall is in the header. */
+export const SUPPORT_GROUPS: BuildingGroups = [
+  ["Army", [
+    [1000000, "Army Camp", 14], [1000006, "Barracks", 19], [1000026, "Dark Barracks", 13], [1000007, "Laboratory", 17],
+    [1000020, "Spell Factory", 10], [1000029, "Dark Spell Factory", 8], [1000059, "Workshop", 9], [1000068, "Pet House", 12],
+    [1000070, "Blacksmith", 10], [1000071, "Hero Hall", 13], [1000014, "Clan Castle", 15], [1000106, "Squad Barracks", 12],
+    [1000105, "Guardian Shrine", 1],
+  ]],
+  ["Resources", [
+    [1000004, "Gold Mine", 18], [1000002, "Elixir Collector", 18], [1000023, "Dark Elixir Drill", 12],
+    [1000005, "Gold Storage", 20], [1000003, "Elixir Storage", 20], [1000024, "Dark Elixir Storage", 14],
+  ]],
+  ["Other", [[1000064, "B.O.B's Hut", 1], [1000093, "Helper Hut", 1], [1000097, "Crafting Station", 1]]],
+];
+
+/** Discord's cap on one application's emojis. */
+const APPLICATION_EMOJI_LIMIT = 2000;
 
 const PREFIX: Record<ProfileIconKind, string> = { troop: "tr", spell: "sp", hero: "hr", equipment: "eq", pet: "pt", ui: "ui" };
 const CATALOG_KINDS: CatalogKind[] = ["troop", "spell", "hero", "equipment", "pet"];
@@ -63,7 +84,7 @@ export const buildingIconEmojiName = (dataId: number, level: number): string =>
 
 /** Every published level picture of one building or trap. */
 function buildingPictures(name: string, published: ReadonlySet<string>): Array<{ level: number; path: string }> {
-  const slug = name.toLowerCase().replace(/ /g, "_");
+  const slug = name.toLowerCase().replace(/\./g, "").replace(/ /g, "_");
   const folders = [`buildings/home-village/${slug}/level_`, `traps/home-village/${slug}/level_`];
   return [...published].flatMap((path) => {
     const folder = folders.find((prefix) => path.startsWith(prefix));
@@ -80,7 +101,7 @@ function wantedIcons(catalog: IconCatalog, published: ReadonlySet<string>): Want
   return [
     ...CATALOG_KINDS.flatMap((kind) => catalog[kind].filter(listed).map((entry) => (
       { emojiName: profileIconEmojiName(kind, entry.name), path: at(assetPath(kind, entry.name)), label: `${kind} ${entry.name}` }))),
-    ...BUILDING_GROUPS.flatMap(([, items]) => items.flatMap(([id, name]): WantedIcon[] => {
+    ...[...BUILDING_GROUPS, ...SUPPORT_GROUPS].flatMap(([, items]) => items.flatMap(([id, name]): WantedIcon[] => {
       const pictures = buildingPictures(name, published);
       if (!pictures.length) return [{ emojiName: buildingIconEmojiName(id, 0), path: null, label: `building ${name}` }];
       return pictures.map(({ level, path }) => ({ emojiName: buildingIconEmojiName(id, level), path, label: `building ${name} ${level}` }));
@@ -110,5 +131,6 @@ export function planProfileIconImport(input: { catalog: IconCatalog; published: 
     else if (path) upload.push({ emojiName, url: `${PROFILE_ICON_SOURCE}/${path}` });
     else missing.push(label);
   }
-  return { upload, present, missing };
+  const overLimit = Math.max(0, input.existing.size + upload.length - APPLICATION_EMOJI_LIMIT);
+  return { upload, present, missing, overLimit };
 }
