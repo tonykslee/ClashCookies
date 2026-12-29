@@ -1,14 +1,31 @@
 # Owner console runbook
 
-Tracking issue: [#2906](https://github.com/tonykslee/ClashCookies/issues/2906), part of [#2903](https://github.com/tonykslee/ClashCookies/issues/2903).
+Tracking issues: [#2906](https://github.com/tonykslee/ClashCookies/issues/2906) (process) and [#2907](https://github.com/tonykslee/ClashCookies/issues/2907) (screens), part of [#2903](https://github.com/tonykslee/ClashCookies/issues/2903).
 
 **Status: not deployed.** The code and the role script are in the repository; nothing has been applied to any server or database. The owner's separate approval is needed for each of: the DNS record and HTTPS proxy, the redirect URL on the Discord application, creating the database role, and starting the process. No Caddy, Compose or deploy file includes the console.
 
 ## What it is
 
-A process of its own (`node dist/OwnerConsole.js`, source `src/OwnerConsole.ts`) through which the platform owner reads and saves the platform feature policy. It does not log in to Discord, starts no poller, and starts and stops independently of the bot: it saves while the bot is stopped, and stopping it does not affect the bot. It serves JSON only; it has no pages, so after sign-in the browser is sent to `/`, which answers `not_found`.
+A process of its own (`node dist/OwnerConsole.js`, source `src/OwnerConsole.ts`) through which the platform owner reads and saves the platform feature policy. It does not log in to Discord, starts no poller, and starts and stops independently of the bot: it saves while the bot is stopped, and stopping it does not affect the bot. It serves its own pages and a JSON API; after sign-in the browser is sent to `/`.
 
 A save records the policy and its history. It changes nothing in the bot while the policy reader is dormant (see [Platform feature policy](../architecture-contract.md#platform-feature-policy)).
+
+## Screens
+
+- **Sign-in.** A failed sign-in and another account's sign-in show the same message.
+- **Features.** Features still being staged have Off, Test servers and Every server. The others are on by themselves, grouped by what turns them on, and can be turned off everywhere and back on. Where code sets a lower limit the higher stage is disabled.
+- **Test servers and testers.** Added by pasting a Discord ID and shown as the ID. There are no server or account names yet.
+- **Changes.** History with reason, before and after, undo and older pages.
+
+Every change asks for a reason. The status at the top comes from the runtime's own record: a version is called applied only when `appliedVersion` has reached it and the heartbeat is at most 90 seconds old. No record reads "Dusk hasn't reported yet", which is what it shows while the reader is dormant. Nothing is shown about Discord's command list, because nothing records it. With nothing saved, the screens say the policy is not in force, and the first save asks for an explicit confirmation that it puts every feature's starting stage in force.
+
+There are no Servers or Clans screens yet: nothing provides their data.
+
+## Page files
+
+The pages are plain HTML, CSS and JavaScript modules in `src/owner-console`, with their own copy of the two fonts and their licences. `npm run build` copies that folder to `dist/owner-console` (`scripts/compile-typescript.js`), so the runtime artifact, which ships `dist`, carries it. The process reads the files once at start and fails to start if one is missing. It serves only the paths in `PAGE_FILES` (`src/services/web/OwnerConsoleServer.ts`); a new file must be added there.
+
+Anyone can fetch these files without signing in, so they must hold no data and no feature name. Their content security policy allows scripts, styles, fonts, images and requests from the console's own origin only: no inline script or style attribute.
 
 ## Settings
 
@@ -60,7 +77,7 @@ Sign-out ends the session, including any copy of its cookie, but **that is remem
 
 ## API
 
-Every `/api` request needs a session; without one the answer is `401 {"outcome":"signed_out"}` whatever the path. Every `POST` needs `Origin` equal to the console's origin, and a save or undo also needs `Content-Type: application/json`. There is no cross-origin access.
+`GET` and `HEAD` on the page files need no session. Every `/api` request needs one; without one the answer is `401 {"outcome":"signed_out"}` whatever the path. Every `POST` needs `Origin` equal to the console's origin, and a save or undo also needs `Content-Type: application/json`. There is no cross-origin access.
 
 | Request | Purpose |
 | --- | --- |
@@ -77,3 +94,12 @@ Every `/api` request needs a session; without one the answer is `401 {"outcome":
 ## Verification
 
 `tests/ownerConsole.server.test.ts` covers sign-in and requests, `tests/ownerConsole.process.test.ts` covers start-up, stopping and what the process loads, and `tests/ownerConsole.postgres.test.ts` runs the process against real PostgreSQL through the role script (`scripts/verify-postgres-suites.sh`). Discord is stubbed in all three; a real sign-in has not been verified.
+
+The screens are tested in a real browser against the compiled console and its real policy store over an in-memory database. It needs Playwright with Chromium and `openssl`, and hosted CI does not run it:
+
+```bash
+npm run build
+node --test tests/ownerConsole.browser.test.mjs
+```
+
+Set `OWNER_CONSOLE_SHOTS` to a folder to write screenshots with sample data.
