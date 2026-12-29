@@ -12,6 +12,7 @@ import { Command } from "../Command";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { resolveCompetitiveLeagueBadgeMap, formatCompetitiveLeagueBadge } from "../helper/competitiveLeagueBadge";
 import { formatError } from "../helper/formatError";
+import { LINK_ACCOUNTS_URL } from "../helper/personalUse";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
 import {
@@ -46,6 +47,7 @@ import {
   type ProgressionTab,
 } from "../services/AccountProfileViewService";
 import type { CoCService } from "../services/CoCService";
+import { memberLiveReads } from "../services/LiveReadAdmission";
 import { playerCurrentService } from "../services/PlayerCurrentService";
 import { isAuthoritativeLivePlayerCurrentSource, isPlayerCurrentStaleForSignup } from "../services/PlayerCurrentFreshness";
 
@@ -134,12 +136,13 @@ async function showPage(input: {
   const { client, interaction, cocService, context, page, owned, show } = input;
   const { tag, mode } = context;
   const own = mode === "o";
+  const reads = memberLiveReads(context.requesterId);
   const [current, townHalls] = await Promise.all([
     playerCurrentService.listPlayerCurrentByTags([tag]).then((rows) => rows.get(tag)),
     resolveTownHallEmojiMap(client),
   ]);
   // A tag Dusk has never seen is named from the game instead.
-  const unseen = current ? null : await loadLivePlayer(cocService, tag);
+  const unseen = current ? null : await loadLivePlayer(cocService, tag, reads);
   const townHall = current?.townHall ?? unseen?.townHallLevel ?? null;
   const frame: ProfileFrame = {
     context,
@@ -178,7 +181,7 @@ async function showPage(input: {
         };
       };
       if (!current && !unseen) {
-        await show(buildFailedPage(frame));
+        await show(buildFailedPage(frame, reads.refused));
         return;
       }
       const sent = await show(buildOverviewPage(frame, model(unseen), icons)) as { id?: string } | undefined;
@@ -187,7 +190,7 @@ async function showPage(input: {
       const pressed = presses.get(messageId);
       const refresh = current && needsLiveRead(current);
       const [live, checked] = await Promise.all([
-        refresh ? loadLivePlayer(cocService, tag) : null,
+        refresh ? loadLivePlayer(cocService, tag, reads) : null,
         own ? loadLeftToDo(client, interaction, cocService, context.requesterId, tag) : null,
       ]);
       leftToDo = checked;
@@ -209,8 +212,8 @@ async function showPage(input: {
         await show(buildBuildingsPage(frame, data, await resolveProfileIcons(client)));
         return;
       }
-      const [player, icons] = await Promise.all([loadLivePlayer(cocService, tag), resolveProfileIcons(client)]);
-      await show(buildUnitsPage(frame, player, icons));
+      const [player, icons] = await Promise.all([loadLivePlayer(cocService, tag, reads), resolveProfileIcons(client)]);
+      await show(buildUnitsPage(frame, player, icons, reads.refused));
       return;
     }
 
@@ -229,11 +232,12 @@ async function showPage(input: {
     const scopes = own ? await resolveScopes(client, interaction) : null;
     const [stats, live] = await Promise.all([
       scopes ? loadProfileStats({ tag, recordGuildIds: scopes.recordGuildIds }) : null,
-      loadLivePlayer(cocService, tag),
+      loadLivePlayer(cocService, tag, reads),
     ]);
     await show(buildStatsPage(frame, {
       stats,
       player: live,
+      busy: reads.refused,
       lifetime: {
         donations: achievement(current, live, "Friend in Need"),
         cwlStars: achievement(current, live, "War League Legend"),
@@ -366,7 +370,7 @@ export const Account: Command = {
     const owned = isPublic ? [] : await listOwnedAccounts(interaction.user.id);
     tag ||= owned[0]?.tag ?? "";
     if (!tag) {
-      await interaction.editReply("You have no linked accounts yet. Link one with `/link`, or give a player `tag`.");
+      await interaction.editReply(`You have no linked accounts yet. [Link one on duskhq.xyz](<${LINK_ACCOUNTS_URL}>), or give a player \`tag\`.`);
       return;
     }
     const mode = isPublic ? "p" : owned.some((account) => account.tag === tag) ? "o" : "x";

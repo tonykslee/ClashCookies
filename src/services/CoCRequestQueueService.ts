@@ -1,5 +1,12 @@
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
+import {
+  CoCKeyRejectedError,
+  CoCMaintenanceError,
+  CoCProviderPausedError,
+  isCoCMaintenanceResponse,
+  readRetryAfterMs,
+} from "./CoCProviderError";
 import type { CoCQueuePriority } from "./CoCQueueContext";
 import type { TelemetryCommandContext } from "./telemetry/context";
 import { TelemetryIngestService } from "./telemetry/ingest";
@@ -44,6 +51,9 @@ type BackgroundStaleness = {
   reason: string;
   deadlineMs: number | null;
 };
+
+/** A command read waits out a provider pause only when this little of it remains. */
+const MAX_INTERACTIVE_PAUSE_WAIT_MS = 10_000;
 
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -124,6 +134,24 @@ export function isCoCQueueSkippedError(err: unknown): err is CoCQueueSkippedErro
   return err instanceof CoCQueueSkippedError;
 }
 
+/** Purpose: refuse one interactive read because the waiting line is already at its limit. */
+export class CoCQueueFullError extends Error {
+  readonly operation: string;
+  readonly source: string;
+  readonly limit: number;
+  readonly code = "COC_QUEUE_FULL";
+
+  constructor(input: { operation: string; source: string; limit: number }) {
+    super(
+      `CoC queue is full (${input.limit} interactive reads waiting) operation=${input.operation} source=${input.source}`,
+    );
+    this.name = "CoCQueueFullError";
+    this.operation = input.operation;
+    this.source = input.source;
+    this.limit = input.limit;
+  }
+}
+
 /** Purpose: identify a request that exceeded its execution deadline after queue dispatch. */
 export class CoCQueueRequestTimeoutError extends Error {
   readonly operation: string;
@@ -164,6 +192,11 @@ export class CoCRequestQueueService {
   private lastRateLimitLogAtMs = 0;
   private lastDegradedDelayLogAtMs = 0;
   private lastRecoveredLogAtMs = 0;
+  private lastQueueFullLogAtMs = 0;
+  private pausedUntilMs = 0;
+  private inMaintenance = false;
+  private nextProbeAtMs = 0;
+  private lastKeyRejectedLogAtMs = 0;
   private dispatchLoop: Promise<void> | null = null;
   private interactiveDispatchesWhileBackgroundWaited = 0;
   private nextTaskId = 1;
@@ -181,6 +214,14 @@ export class CoCRequestQueueService {
   private readonly interactiveBurst = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_INTERACTIVE_BURST,
     4,
+  );
+  private readonly maxInteractiveQueued = toPositiveInt(
+    process.env.COC_REQUEST_QUEUE_MAX_INTERACTIVE,
+    1000,
+  );
+  private readonly maintenanceProbeMs = toPositiveInt(
+    process.env.COC_REQUEST_QUEUE_MAINTENANCE_PROBE_MS,
+    30_000,
   );
   private readonly maxPenaltyMs = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS,
@@ -227,7 +268,24 @@ export class CoCRequestQueueService {
         reject,
       };
 
+      if (this.isHeldForMaintenance()) {
+        reject(new CoCMaintenanceError());
+        return;
+      }
+
+      if (priority === "interactive" && this.isPauseTooLongToWait()) {
+        reject(new CoCProviderPausedError());
+        return;
+      }
+
       if (priority === "interactive") {
+        if (this.interactiveQueue.length >= this.maxInteractiveQueued) {
+          this.dropExpiredInteractive();
+        }
+        if (this.interactiveQueue.length >= this.maxInteractiveQueued) {
+          this.refuseQueueFull(pending as PendingCoCQueueTask<unknown>);
+          return;
+        }
         this.interactiveQueue.push(pending as PendingCoCQueueTask<unknown>);
       } else {
         this.backgroundQueue.push(pending as PendingCoCQueueTask<unknown>);
@@ -251,7 +309,7 @@ export class CoCRequestQueueService {
       inFlight: this.inFlight,
       penaltyMs: this.penaltyMs,
       spacingMs: this.currentSpacingMs(),
-      degraded: this.penaltyMs > 0,
+      degraded: this.penaltyMs > 0 || this.inMaintenance || this.pausedUntilMs > Date.now(),
       lastInteractiveWaitMs: this.lastInteractiveWaitMs,
       lastBackgroundWaitMs: this.lastBackgroundWaitMs,
       backgroundSkippedCount: this.backgroundSkippedCount,
@@ -270,6 +328,11 @@ export class CoCRequestQueueService {
     this.lastRateLimitLogAtMs = 0;
     this.lastDegradedDelayLogAtMs = 0;
     this.lastRecoveredLogAtMs = 0;
+    this.lastQueueFullLogAtMs = 0;
+    this.pausedUntilMs = 0;
+    this.inMaintenance = false;
+    this.nextProbeAtMs = 0;
+    this.lastKeyRejectedLogAtMs = 0;
     this.dispatchLoop = null;
     this.interactiveDispatchesWhileBackgroundWaited = 0;
     this.nextTaskId = 1;
@@ -315,7 +378,7 @@ export class CoCRequestQueueService {
 
   private async waitForDispatchTurn(): Promise<void> {
     const now = Date.now();
-    const delayMs = Math.max(0, this.nextAllowedAtMs - now);
+    const delayMs = Math.max(0, this.nextAllowedAtMs - now, this.pausedUntilMs - now);
     if (delayMs <= 0) return;
     if (this.penaltyMs > 0) {
       this.logDegradedDelay(delayMs);
@@ -324,6 +387,7 @@ export class CoCRequestQueueService {
   }
 
   private pickNextDispatchableTask(): PendingCoCQueueTask<unknown> | null {
+    this.dropExpiredInteractiveHead();
     const backgroundTurnDue =
       this.interactiveDispatchesWhileBackgroundWaited >= this.interactiveBurst;
     if (this.interactiveQueue.length > 0 && !backgroundTurnDue) {
@@ -339,7 +403,7 @@ export class CoCRequestQueueService {
       }
 
       this.backgroundQueue.shift();
-      this.noteBackgroundSkipped(next, staleness);
+      this.noteSkipped(next, staleness);
     }
 
     // Every waiting background task was stale; the turn goes back to interactive work.
@@ -351,6 +415,59 @@ export class CoCRequestQueueService {
     this.interactiveDispatchesWhileBackgroundWaited =
       this.backgroundQueue.length > 0 ? this.interactiveDispatchesWhileBackgroundWaited + 1 : 0;
     return this.interactiveQueue.shift() ?? null;
+  }
+
+  /** Purpose: an interactive read is skipped only when its caller gave it a deadline that has passed. */
+  private isPastDeadline(task: PendingCoCQueueTask<unknown>): boolean {
+    const deadlineMs = task.freshnessDeadlineMs ?? null;
+    return deadlineMs !== null && Date.now() >= deadlineMs;
+  }
+
+  private dropExpiredInteractiveHead(): void {
+    while (this.interactiveQueue.length > 0 && this.isPastDeadline(this.interactiveQueue[0])) {
+      this.skipInteractive(this.interactiveQueue.shift()!);
+    }
+  }
+
+  private dropExpiredInteractive(): void {
+    const expired = this.interactiveQueue.filter((task) => this.isPastDeadline(task));
+    if (expired.length === 0) return;
+    this.interactiveQueue = this.interactiveQueue.filter((task) => !expired.includes(task));
+    for (const task of expired) this.skipInteractive(task);
+  }
+
+  private skipInteractive(task: PendingCoCQueueTask<unknown>): void {
+    this.noteSkipped(task, {
+      stale: true,
+      reason: "freshness_deadline_elapsed",
+      deadlineMs: task.freshnessDeadlineMs ?? null,
+    });
+  }
+
+  private refuseQueueFull(task: PendingCoCQueueTask<unknown>): void {
+    const now = Date.now();
+    if (now - this.lastQueueFullLogAtMs >= this.rateLimitLogIntervalMs) {
+      this.lastQueueFullLogAtMs = now;
+      dozzleLog.warn(
+        `[coc-queue] event=queue_full source=${task.source} operation=${task.operation} limit=${this.maxInteractiveQueued} background_depth=${this.backgroundQueue.length}`,
+      );
+    }
+    this.telemetryIngest.recordApiTiming({
+      namespace: "coc_queue",
+      operation: "queue_full",
+      source: "api",
+      status: "failure",
+      durationMs: 0,
+      errorCategory: "rate_limit",
+      errorCode: "QUEUE_FULL",
+    });
+    task.reject(
+      new CoCQueueFullError({
+        operation: task.operation,
+        source: task.source,
+        limit: this.maxInteractiveQueued,
+      }),
+    );
   }
 
   private resolveBackgroundStaleness(task: PendingCoCQueueTask<unknown>): BackgroundStaleness {
@@ -394,8 +511,11 @@ export class CoCRequestQueueService {
             controller.abort();
           }, requestTimeoutMs)
         : null;
+      const startedAtMs = Date.now();
       try {
         const result = await task.run(controller.signal);
+        this.recordProviderTiming(task, Date.now() - startedAtMs, "success");
+        this.endMaintenance();
         this.noteSuccess();
         task.resolve(result);
       } catch (err) {
@@ -407,6 +527,7 @@ export class CoCRequestQueueService {
               cause: err,
             })
           : err;
+        this.recordProviderTiming(task, Date.now() - startedAtMs, "failure", resolveHttpStatus(failure), timedOut);
         this.noteFailure(failure, task);
         task.reject(failure);
       } finally {
@@ -434,25 +555,49 @@ export class CoCRequestQueueService {
     this.recordDispatchTelemetry(task, waitMs);
   }
 
-  private noteBackgroundSkipped(
+  /** Purpose: record the provider's share of a read's time, apart from its wait in the queue. */
+  private recordProviderTiming(
+    task: PendingCoCQueueTask<unknown>,
+    durationMs: number,
+    status: "success" | "failure",
+    httpStatus: number | null = null,
+    timeout = false,
+  ): void {
+    this.telemetryIngest.recordApiTiming({
+      namespace: "coc_provider",
+      operation: task.operation,
+      source: "api",
+      status,
+      guildId: task.telemetryContext?.guildId ?? null,
+      commandName: task.telemetryContext?.commandName ?? null,
+      durationMs,
+      errorCode: httpStatus ? `HTTP_${httpStatus}` : undefined,
+      timeout,
+    });
+  }
+
+  private noteSkipped(
     task: PendingCoCQueueTask<unknown>,
     staleness: BackgroundStaleness,
   ): void {
     const waitMs = Math.max(0, Date.now() - task.enqueuedAtMs);
-    this.backgroundSkippedCount += 1;
-    this.lastBackgroundWaitMs = waitMs;
+    if (task.priority === "background") {
+      this.backgroundSkippedCount += 1;
+      this.lastBackgroundWaitMs = waitMs;
+    }
 
     dozzleLog.warn(
-      `[coc-queue] event=background_skipped source=${task.source} operation=${task.operation} detail=${task.detail ?? "none"} wait_ms=${waitMs} reason=${staleness.reason} scheduled_at_ms=${task.scheduledAtMs ?? "none"} next_scheduled_at_ms=${task.nextScheduledAtMs ?? "none"} freshness_deadline_ms=${task.freshnessDeadlineMs ?? "none"} stale_deadline_ms=${staleness.deadlineMs ?? "none"} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length}`,
+      `[coc-queue] event=${task.priority}_skipped source=${task.source} operation=${task.operation} detail=${task.detail ?? "none"} wait_ms=${waitMs} reason=${staleness.reason} scheduled_at_ms=${task.scheduledAtMs ?? "none"} next_scheduled_at_ms=${task.nextScheduledAtMs ?? "none"} freshness_deadline_ms=${task.freshnessDeadlineMs ?? "none"} stale_deadline_ms=${staleness.deadlineMs ?? "none"} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length}`,
     );
     this.telemetryIngest.recordApiTiming({
       namespace: "coc_queue",
-      operation: "background_skipped",
+      operation: `${task.priority}_skipped`,
       source: "api",
       status: "failure",
       durationMs: waitMs,
       errorCategory: "stale",
-      errorCode: "BACKGROUND_STALE_SKIPPED",
+      errorCode:
+        task.priority === "background" ? "BACKGROUND_STALE_SKIPPED" : "INTERACTIVE_DEADLINE_SKIPPED",
     });
     task.reject(
       new CoCQueueSkippedError({
@@ -487,8 +632,94 @@ export class CoCRequestQueueService {
     }
   }
 
+  private isPauseTooLongToWait(): boolean {
+    return this.pausedUntilMs - Date.now() > MAX_INTERACTIVE_PAUSE_WAIT_MS;
+  }
+
+  /** Purpose: hold every new start until the provider allows one, and free waiting commands if that is long. */
+  private pauseForProvider(retryAfterMs: number, status: number): void {
+    const now = Date.now();
+    const alreadyPaused = this.pausedUntilMs > now;
+    // A later answer extends the one pause; pauses never add up.
+    this.pausedUntilMs = Math.max(this.pausedUntilMs, now + retryAfterMs);
+    if (!alreadyPaused) {
+      dozzleLog.warn(
+        `[coc-queue] event=provider_paused status=${status} pause_ms=${retryAfterMs} interactive_depth=${this.interactiveQueue.length} background_depth=${this.backgroundQueue.length}`,
+      );
+    }
+    if (!this.isPauseTooLongToWait()) return;
+    const waiting = this.interactiveQueue;
+    this.interactiveQueue = [];
+    for (const queued of waiting) queued.reject(new CoCProviderPausedError());
+  }
+
+  /** Purpose: during maintenance only one read at a time goes out, and only once a probe is due. */
+  private isHeldForMaintenance(): boolean {
+    if (!this.inMaintenance) return false;
+    return Date.now() < this.nextProbeAtMs || this.inFlight > 0 || this.hasQueuedTasks();
+  }
+
+  private startMaintenance(err: unknown): void {
+    const now = Date.now();
+    this.nextProbeAtMs = now + (readRetryAfterMs(err, now) ?? this.maintenanceProbeMs);
+    if (!this.inMaintenance) {
+      this.inMaintenance = true;
+      dozzleLog.warn(
+        `[coc-queue] event=maintenance_started probe_in_ms=${this.nextProbeAtMs - now} dropped=${this.interactiveQueue.length + this.backgroundQueue.length}`,
+      );
+      this.telemetryIngest.recordApiTiming({
+        namespace: "coc_queue",
+        operation: "maintenance_started",
+        source: "api",
+        status: "failure",
+        durationMs: 0,
+        errorCategory: "upstream_api",
+        errorCode: "HTTP_503",
+      });
+    }
+    const waiting = [...this.interactiveQueue, ...this.backgroundQueue];
+    this.interactiveQueue = [];
+    this.backgroundQueue = [];
+    for (const queued of waiting) queued.reject(new CoCMaintenanceError());
+  }
+
+  private endMaintenance(): void {
+    if (!this.inMaintenance) return;
+    this.inMaintenance = false;
+    this.nextProbeAtMs = 0;
+    dozzleLog.info("[coc-queue] event=maintenance_ended");
+  }
+
+  private noteKeyRejected(err: CoCKeyRejectedError, task: PendingCoCQueueTask<unknown>): void {
+    const now = Date.now();
+    if (now - this.lastKeyRejectedLogAtMs < this.rateLimitLogIntervalMs) return;
+    this.lastKeyRejectedLogAtMs = now;
+    dozzleLog.error(
+      `[coc-queue] event=key_rejected reason=${err.reason} source=${task.source} operation=${task.operation}`,
+    );
+  }
+
   private noteFailure(err: unknown, task: PendingCoCQueueTask<unknown>): void {
     const status = resolveHttpStatus(err);
+    if (isCoCMaintenanceResponse(err)) {
+      this.startMaintenance(err);
+      return;
+    }
+    if (err instanceof CoCKeyRejectedError) {
+      this.endMaintenance();
+      this.noteKeyRejected(err, task);
+      return;
+    }
+    if (status !== null) {
+      this.endMaintenance();
+    } else if (this.inMaintenance) {
+      // A probe that got no answer says nothing, so wait for the next one.
+      this.nextProbeAtMs = Date.now() + this.maintenanceProbeMs;
+    }
+    if (status === 429 || status === 503) {
+      const retryAfterMs = readRetryAfterMs(err, Date.now());
+      if (retryAfterMs !== null) this.pauseForProvider(retryAfterMs, status);
+    }
     if (status !== 429) return;
 
     const previousPenalty = this.penaltyMs;

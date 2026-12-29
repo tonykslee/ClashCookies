@@ -1,5 +1,6 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import type { CoCService } from "./CoCService";
+import { evictOldest, liveReadAdmission, startLiveRead, type LiveReadScope } from "./LiveReadAdmission";
 import type { LivePlayer } from "./AccountProfileDataService";
 import type { TodoAccountStatus } from "./TodoService";
 import { resolveClanGamesWindow, resolveRaidWeekendWindow } from "./TodoSnapshotService";
@@ -17,6 +18,10 @@ const CACHE_LIMIT = 500;
 /** CWL starts on the 1st and its last round ends around the 11th. */
 const CWL_LAST_DAY = 11;
 
+export function isCwlPeriod(nowMs: number): boolean {
+  return new Date(nowMs).getUTCDate() <= CWL_LAST_DAY;
+}
+
 type Member = {
   tag?: string;
   mapPosition?: number;
@@ -30,21 +35,29 @@ const cache = new Map<string, { at: number; value: Promise<unknown> }>();
 
 export function resetAccountProfileLiveCacheForTest(): void {
   cache.clear();
+  liveReadAdmission.resetForTest();
 }
 
 /** One read per key per minute, shared by everyone who asks. A failed read is not kept. */
-function shared<T>(key: string, read: () => Promise<T>): Promise<T> {
+function shared<T>(key: string, scope: LiveReadScope | undefined, read: () => Promise<T>): Promise<T> {
   const cached = cache.get(key);
-  if (cached && Date.now() - cached.at < LIVE_CHECK_TTL_MS) return cached.value as Promise<T>;
-  if (cache.size >= CACHE_LIMIT) cache.clear();
-  const value = Promise.resolve().then(read);
-  value.catch(() => cache.delete(key));
-  cache.set(key, { at: Date.now(), value });
-  return value;
+  if (cached && Date.now() - cached.at < LIVE_CHECK_TTL_MS) {
+    scope?.onRead?.(cached.at);
+    return cached.value as Promise<T>;
+  }
+  cache.delete(key);
+  evictOldest(cache, CACHE_LIMIT);
+  const entry = { at: Date.now(), value: startLiveRead(scope, "check", read) };
+  entry.value.catch(() => {
+    if (cache.get(key) === entry) cache.delete(key);
+  });
+  cache.set(key, entry);
+  scope?.onRead?.(entry.at);
+  return entry.value;
 }
 
 /** `undefined` means no answer: the read failed or took too long. */
-async function answered<T>(read: Promise<T>): Promise<T | undefined> {
+export async function answered<T>(read: Promise<T>): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
   const result = await Promise.race([
     read.catch(() => undefined),
@@ -76,6 +89,7 @@ function progress(war: War, clanTag: string, found: NonNullable<ReturnType<typeo
     clanTag,
     clanName: found.own?.name ?? null,
     stale: false,
+    mapPosition: found.member.mapPosition ?? null,
     attacks: attacks.map((attack) => ({
       position: found.other?.members?.find((entry) => tagOf(entry.tag) === tagOf(attack.defenderTag))?.mapPosition ?? null,
       stars: attack.stars ?? null,
@@ -84,17 +98,17 @@ function progress(war: War, clanTag: string, found: NonNullable<ReturnType<typeo
   };
 }
 
-type LiveWar = TodoAccountStatus["war"];
+type LiveWar = (NonNullable<TodoAccountStatus["war"]> & { mapPosition?: number | null }) | null;
 type LiveCwl = TodoAccountStatus["cwl"];
 /** `value` is meaningful only when `known`. */
-type Checked<T> = { known: boolean; value: T };
+export type Checked<T> = { known: boolean; value: T };
 
-async function checkWar(tag: string, clans: string[], cocService: CoCService): Promise<Checked<LiveWar> & { hidden: boolean }> {
+export async function checkWar(tag: string, clans: string[], cocService: CoCService, scope?: LiveReadScope): Promise<Checked<LiveWar> & { hidden: boolean }> {
   let known = true;
   let hidden = false;
   for (const clanTag of clans) {
     // An empty answer is not evidence that there is no war.
-    const war = await answered(shared(`war|${clanTag}`, async (): Promise<War | "private"> => {
+    const war = await answered(shared(`war|${clanTag}`, scope, async (): Promise<War | "private"> => {
       const result = (await cocService.getCurrentWar(clanTag).catch((error: { status?: number }) => {
         if (error?.status === 403) return "private" as const;
         throw error;
@@ -118,10 +132,10 @@ async function checkWar(tag: string, clans: string[], cocService: CoCService): P
 }
 
 /** Rounds newest first: a battle day in progress wins over the next day's preparation. */
-async function checkCwl(tag: string, clans: string[], storedClan: string | null, cocService: CoCService): Promise<Checked<LiveCwl>> {
+export async function checkCwl(tag: string, clans: string[], storedClan: string | null, cocService: CoCService, scope?: LiveReadScope): Promise<Checked<LiveCwl>> {
   let known = true;
   for (const clanTag of clans) {
-    const group = await answered(shared(`group|${clanTag}`, async () => (await cocService.getClanWarLeagueGroup(clanTag)) as Group | null));
+    const group = await answered(shared(`group|${clanTag}`, scope, async () => (await cocService.getClanWarLeagueGroup(clanTag)) as Group | null));
     if (group === undefined || (group === null && clanTag === storedClan)) {
       known = false;
       continue;
@@ -129,7 +143,7 @@ async function checkCwl(tag: string, clans: string[], storedClan: string | null,
     let preparing: LiveCwl = null;
     for (const round of [...(group?.rounds ?? [])].reverse()) {
       const warTags = (round.warTags ?? []).filter((warTag) => warTag && warTag !== "#0");
-      const wars = await Promise.all(warTags.map((warTag) => answered(shared(`cwl|${warTag}`, async () => {
+      const wars = await Promise.all(warTags.map((warTag) => answered(shared(`cwl|${warTag}`, scope, async () => {
         const result = (await cocService.getClanWarLeagueWar(warTag)) as War | null;
         if (!result) throw new Error("no war payload");
         return result;
@@ -162,17 +176,18 @@ export async function applyLiveStatus(input: {
   nowMs: number;
   /** Already running, so raids are checked alongside war and CWL. */
   raids: Promise<{ value: TodoAccountStatus["raids"]; known: boolean }>;
+  scope?: LiveReadScope;
 }): Promise<TodoAccountStatus> {
   const { tag, status, player, cocService, nowMs } = input;
   const current = tagOf(player.clan?.tag) || null;
   const clansFor = (stored: string | null | undefined) =>
     [...new Set([stored, current].filter((clan): clan is string => Boolean(clan)))];
-  const cwlDue = Boolean(status.cwl) || new Date(nowMs).getUTCDate() <= CWL_LAST_DAY;
+  const cwlDue = Boolean(status.cwl) || isCwlPeriod(nowMs);
 
   const [war, cwl, raid] = await Promise.all([
-    checkWar(tag, clansFor(status.war?.clanTag), cocService),
+    checkWar(tag, clansFor(status.war?.clanTag), cocService, input.scope),
     cwlDue
-      ? checkCwl(tag, clansFor(status.cwl?.clanTag), status.cwl?.clanTag ?? null, cocService)
+      ? checkCwl(tag, clansFor(status.cwl?.clanTag), status.cwl?.clanTag ?? null, cocService, input.scope)
       : Promise.resolve<Checked<LiveCwl>>({ known: true, value: null }),
     input.raids,
   ]);
