@@ -1,10 +1,13 @@
 import {
+  completeDeferredRegistration,
   publicGuildCommandRevocationRequested,
   publicGuildCommandRolloutEnabled,
   registerAdditionalGuildCommands,
   resyncAdditionalGuildCommands,
 } from "../services/AdditionalGuildCommandRegistration";
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
+import { startPlatformPolicySync } from "../services/PlatformPolicySync";
+import { managedPolicy, platformPolicyInUse, platformPolicyUnread, policyOffersCommand, serverFeaturesOfCommand } from "../services/platformPolicy/activePolicy";
 import { runtimeLifecycle } from "../services/RuntimeLifecycle";
 import { warStartupReconciliationGate } from "../services/WarStartupReconciliationGate";
 import {
@@ -651,47 +654,65 @@ export default (client: Client, cocService: CoCService): void => {
       }`
     );
     const registrationConfig = getCommandRegistrationConfigFromEnv(process.env);
-    // With profiles on, /account is global (so it also works as a personal app) and left out of the server set.
-    const userAppCommand = accountProfileEnabled()
-      ? commandsWithVisibility.find((command) => command.name === "account") ?? null
-      : null;
-    const registeredGlobally = await syncGlobalUserAppCommand({
-      commands: client.application?.commands as never,
-      name: "account",
-      command: userAppCommand,
-      config: registrationConfig,
-      logger: console,
-    });
-    await syncPersonalCommands({
-      commands: client.application?.commands as never,
-      available: commandsWithVisibility,
-      config: registrationConfig,
-      logger: console,
-    });
-    const registrationResult = await registerGuildCommandsWithRetry({
-      guild,
-      commands: commandsWithVisibility.filter((command) => !registeredGlobally || command !== userAppCommand),
-      config: registrationConfig,
-      logger: console,
-    });
-    if (registrationResult.status === "success") {
-      dozzleLog.info(`[startup:commands] registration complete count=${Commands.length}`);
-    } else if (registrationResult.status === "skipped") {
-      dozzleLog.warn(
-        `[startup:commands] registration skipped by config. payload_count=${Commands.length}`
-      );
-    } else {
-      console.error(
-        "Command registration payload summary:",
-        commandsWithVisibility.map((c: any) => ({
-          name: c?.name,
-          optionCount: Array.isArray(c?.options) ? c.options.length : 0,
-        }))
-      );
-      dozzleLog.warn(
-        `[startup:commands] registration unavailable after ${registrationResult.attempts} attempt(s); startup continuing.`
-      );
-    }
+    const registerHomeCommands = async (): Promise<void> => {
+      // With profiles on, /account is global (so it also works as a personal app) and left out of the server set.
+      const userAppCommand = accountProfileEnabled()
+        ? commandsWithVisibility.find((command) => command.name === "account") ?? null
+        : null;
+      // Under a saved platform policy only the active runtime registers; an unread policy removes nothing.
+      const policy = managedPolicy();
+      const mayRegister = !policy || isActivePollingMode(process.env);
+      const mayChangeGlobals = mayRegister && !platformPolicyUnread();
+      const registeredGlobally = mayChangeGlobals && await syncGlobalUserAppCommand({
+        commands: client.application?.commands as never,
+        name: "account",
+        command: userAppCommand,
+        config: registrationConfig,
+        logger: console,
+      });
+      if (mayChangeGlobals) {
+        await syncPersonalCommands({
+          commands: client.application?.commands as never,
+          available: commandsWithVisibility,
+          config: registrationConfig,
+          logger: console,
+        });
+      }
+      // The home server's list leaves out what the saved policy turned off.
+      const homeCommands = commandsWithVisibility.filter((command) =>
+        (!registeredGlobally || command !== userAppCommand) &&
+        !(command.name === "account" && policy?.stages["personal-account"] === "off") &&
+        (!policy || !serverFeaturesOfCommand(command.name).length || policyOffersCommand(guildId, command.name)));
+      const registrationResult = mayRegister
+        ? await registerGuildCommandsWithRetry({
+            guild,
+            commands: homeCommands,
+            config: registrationConfig,
+            logger: console,
+          })
+        : { status: "skipped" as const };
+      if (registrationResult.status === "success") {
+        dozzleLog.info(`[startup:commands] registration complete count=${Commands.length}`);
+      } else if (registrationResult.status === "skipped") {
+        dozzleLog.warn(
+          `[startup:commands] registration skipped by config. payload_count=${Commands.length}`
+        );
+      } else {
+        console.error(
+          "Command registration payload summary:",
+          commandsWithVisibility.map((c: any) => ({
+            name: c?.name,
+            optionCount: Array.isArray(c?.options) ? c.options.length : 0,
+          }))
+        );
+        dozzleLog.warn(
+          `[startup:commands] registration unavailable after ${registrationResult.attempts} attempt(s); startup continuing.`
+        );
+      }
+    };
+    // A policy that could not be read defers the global commands, so this runs again once it can be.
+    let homeDeferred = platformPolicyUnread();
+    await registerHomeCommands();
 
     void registerAdditionalGuildCommands({
       client,
@@ -704,6 +725,22 @@ export default (client: Client, cocService: CoCService): void => {
       commands: commandsWithVisibility,
       config: registrationConfig,
     });
+    // After the registration above has installed its per-server queue.
+    if (platformPolicyInUse()) {
+      startPlatformPolicySync({
+        client,
+        primaryId: guildId,
+        config: registrationConfig,
+        primary: { commands: commandsWithVisibility as never, applicationCommands: client.application?.commands as never },
+        completeStartup: async () => {
+          if (homeDeferred) {
+            homeDeferred = false;
+            await registerHomeCommands();
+          }
+          await completeDeferredRegistration();
+        },
+      });
+    }
 
     // Armed before any war-dependent scheduler starts: their notifications stay suppressed
     // until this process has reconciled the relevant war.

@@ -1,8 +1,8 @@
 /**
- * The only writer of the platform feature policy and its history. Works from any process that reaches the database:
+ * The only writer of the platform feature policy and its history; it also reads what the bot recorded. Works from any process that reaches the database:
  * no polling mode, no Discord client. State, history and version commit together under one advisory lock.
  */
-import { Prisma, type PlatformPolicyChange, type PlatformPolicyRuntime } from "@prisma/client";
+import { Prisma, type PlatformPolicyChange, type PlatformPolicyGuild, type PlatformPolicyRuntime } from "@prisma/client";
 import { prisma } from "../../prisma";
 import { findFeature, STAGES, withinCeiling, type FeatureCeiling, type FeatureId, type Stage } from "./featureCatalog";
 import { DISCORD_ID, initialDocument, MAX_LISTED, parseDocument, type PolicyDocument } from "./policyDocument";
@@ -174,6 +174,14 @@ export async function readPolicy(): Promise<{ version: number; document: PolicyD
 /** What the active runtime last said it applied; null when it has never said. */
 export function readPolicyRuntime(): Promise<PlatformPolicyRuntime | null> {
   return prisma.platformPolicyRuntime.findUnique({ where: { id: 1 } });
+}
+
+/** Servers the active runtime has recorded: home first, then those Dusk is still in, by name. At most 500. */
+export function listPolicyGuilds(): Promise<PlatformPolicyGuild[]> {
+  return prisma.platformPolicyGuild.findMany({
+    orderBy: [{ isPrimary: "desc" }, { joined: "desc" }, { name: "asc" }, { guildId: "asc" }],
+    take: 500,
+  });
 }
 
 /** Newest first. Pass the last version seen as `before` for the next page; at most 100 rows. */

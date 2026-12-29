@@ -3,6 +3,7 @@ import { PermissionFlagsBits } from "discord.js";
 import { GuildShopCommand } from "../src/commands/GuildShop";
 import * as enrollment from "../src/services/DuskGuildEnrollmentService";
 import * as shop from "../src/services/GuildShopService";
+import { usePlatformPolicy } from "../src/services/platformPolicy/activePolicy";
 
 const primaryId = "123456789012345678";
 const pilotId = "223456789012345678";
@@ -63,5 +64,20 @@ describe("/shop outside the primary server", () => {
     expect(reply).toContain("not open in this server yet");
     expect(reply).not.toContain("/duskit");
     for (const guildId of [primaryId, pilotId]) expect(await run("buy", { guildId })).toContain("/duskit");
+  });
+
+  it("says Duskits are not open where the platform turned them off, before any balance is touched", async () => {
+    usePlatformPolicy({ decide: () => "refused", offers: () => false, current: () => null });
+    const enrolled = vi.spyOn(enrollment, "findDuskEnrollment");
+    const bought = vi.spyOn(shop, "buyGuildShopItem");
+    try {
+      for (const guildId of [primaryId, pilotId, publicId]) {
+        expect(await run("buy", { guildId })).toBe("Duskits are not open in this server yet.");
+      }
+    } finally {
+      usePlatformPolicy(null);
+    }
+    expect(enrolled).not.toHaveBeenCalled();
+    expect(bought).not.toHaveBeenCalled();
   });
 });

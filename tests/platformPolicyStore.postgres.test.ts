@@ -1,15 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { PlatformFeaturePolicy } from "../src/services/platformPolicy/PlatformFeaturePolicy";
 import {
   listPolicyChanges,
+  listPolicyGuilds,
   readPolicy,
   savePolicyChange,
   undoPolicyChange,
   type PolicyChangeRequest,
 } from "../src/services/platformPolicy/PlatformPolicyStore";
+import { createPlatformPolicySync } from "../src/services/PlatformPolicySync";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
 /**
@@ -67,14 +69,16 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     // Also proves the database is marked disposable before anything is dropped.
     await resetDisposableDatabase(prisma, url!, ["BotSetting"], "platform_policy_test");
     await prisma.$executeRaw`INSERT INTO "BotSetting" ("key", "value", "updatedAt") VALUES ('kept', 'yes', now())`;
-    for (const table of ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime"]) {
+    for (const table of ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild"]) {
       await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
     }
     // The migration itself, on top of a schema that already holds everything else and data.
-    execFileSync(process.execPath, [
-      require.resolve("prisma/build/index.js"), "db", "execute", "--url", url!,
-      "--file", resolve("prisma/migrations/20261229120000_add_platform_policy/migration.sql"),
-    ], { stdio: "pipe" });
+    for (const migration of ["20261229120000_add_platform_policy", "20261230010000_add_platform_policy_guild"]) {
+      execFileSync(process.execPath, [
+        require.resolve("prisma/build/index.js"), "db", "execute", "--url", url!,
+        "--file", resolve(`prisma/migrations/${migration}/migration.sql`),
+      ], { stdio: "pipe" });
+    }
   }, 60_000);
 
   afterAll(async () => {
@@ -102,7 +106,7 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     ]) {
       expect(await savePolicyChange(request(0, bad))).toMatchObject({ outcome: "invalid" });
     }
-    for (const change of [stage("ticket", "on"), stage("roster", "on"), stage("farm-war", "on")]) {
+    for (const change of [stage("ticket", "on"), stage("compo", "on"), stage("farm-war", "on")]) {
       expect(await savePolicyChange(request(0, { change }))).toMatchObject({ outcome: "above_ceiling" });
     }
     expect(await readPolicy()).toBeNull();
@@ -215,5 +219,36 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     expect(await prisma.platformPolicyRuntime.findMany()).toEqual([
       expect.objectContaining({ appliedVersion: at + 1, refusal: null }),
     ]);
+  });
+
+  it("keeps one row per server through a join, an outage, a rename and a leave", async () => {
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const server = { id: SERVER, name: "Test server" };
+    const cache = new Map([[SERVER, server]]);
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: "200000000000000009", name: "Left while stopped", isPrimary: false, joined: true, version: 1, status: "updated", attempts: 1, updatedAt: new Date() },
+    });
+    const sync = createPlatformPolicySync({
+      client: { guilds: { cache }, on: (event: string, handler: never) => handlers.set(event, handler) } as never,
+      primaryId: "200000000000000000",
+      config: { enabled: false } as never,
+      primary: { commands: [], applicationCommands: undefined },
+      isActive: () => true,
+    });
+    sync.watch();
+    await sync.run();
+    const rows = async () => (await listPolicyGuilds()).map(({ guildId, name, joined, version, status }) => ({ guildId, name, joined, version, status }));
+    expect(await rows()).toEqual([
+      { guildId: SERVER, name: "Test server", joined: true, version: 0, status: "updated" },
+      { guildId: "200000000000000009", name: "Left while stopped", joined: false, version: 1, status: "updated" },
+    ]);
+    handlers.get("guildUpdate")!(server, { ...server, name: "Renamed" });
+    await vi.waitFor(async () => expect(await rows()).toContainEqual(expect.objectContaining({ guildId: SERVER, name: "Renamed" })));
+    // Joined again while Discord has no name for it: the recorded name stays.
+    handlers.get("guildCreate")!({ id: SERVER, name: "" });
+    await new Promise((done) => setTimeout(done, 200));
+    expect(await rows()).toContainEqual(expect.objectContaining({ guildId: SERVER, name: "Renamed", joined: true }));
+    handlers.get("guildDelete")!(server);
+    await vi.waitFor(async () => expect(await rows()).toContainEqual({ guildId: SERVER, name: "Renamed", joined: false, version: 0, status: "updated" }));
   });
 });

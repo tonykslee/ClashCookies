@@ -23,7 +23,7 @@ const SHOTS = process.env.OWNER_CONSOLE_SHOTS;
 
 /* ---- the database, in memory, under the real store ---- */
 
-const db = { state: null, runtime: null, changes: [] };
+const db = { state: null, runtime: null, changes: [], servers: [] };
 const copy = (value) => (value === null || value === undefined ? null : structuredClone(value));
 const matches = (row, where = {}) => Object.entries(where).every(([key, want]) =>
   want && typeof want === 'object' ? (want.lt === undefined || row[key] < want.lt) && (want.gt === undefined || row[key] > want.gt) : row[key] === want);
@@ -37,6 +37,7 @@ const fakePrisma = {
     upsert: async ({ create }) => (db.state = copy(create)),
   },
   platformPolicyRuntime: { findUnique: async () => copy(db.runtime) },
+  platformPolicyGuild: { findMany: async () => copy(db.servers) },
   platformPolicyChange: {
     findUnique: async ({ where }) => copy(db.changes.find((row) => matches(row, where))),
     findFirst: async ({ where }) => copy(db.changes.find((row) => matches(row, where))),
@@ -98,7 +99,7 @@ after(async () => {
 });
 
 beforeEach(() => {
-  Object.assign(db, { state: null, runtime: null, changes: [] });
+  Object.assign(db, { state: null, runtime: null, changes: [], servers: [] });
   account = OWNER;
   clockOffset = 0;
   server.handler = server.newHandler();
@@ -194,7 +195,7 @@ test('with nothing saved it says so, and the first save needs an explicit yes', 
   assert.match(await row(page, 'Base contest').innerText(), /Starts at Off/);
   assert.match(await row(page, 'Tickets').innerText(), /Rising Dawn only for now/);
   assert.equal(await row(page, 'Tickets').getByRole('button', { name: 'Every server' }).isDisabled(), true);
-  assert.match(await row(page, 'Rosters').innerText(), /Test servers only for now/);
+  assert.doesNotMatch(await page.locator('body').innerText(), /Test servers only for now/, 'rosters are for every server');
 
   await row(page, 'Base contest').getByRole('button', { name: 'Off', exact: true }).click();
   await toast(page, 'Your first save has to change something.');
@@ -435,7 +436,7 @@ test('test servers and testers are added by pasted ID and removed', async (t) =>
   await page.getByRole('alert').getByText('Paste a Discord ID').waitFor();
   await box.fill(SERVER);
   await box.press('Enter');
-  assert.match(await sheet(page).innerText(), new RegExp(`Make server ${SERVER} a test server\\?[\\s\\S]*Rosters, Duskits, Transfer hub`));
+  assert.match(await sheet(page).innerText(), new RegExp(`Make server ${SERVER} a test server\\?[\\s\\S]*Duskits, Transfer hub`));
   await sheet(page).getByRole('button', { name: 'Asked for a pilot' }).click();
   await sheet(page).getByRole('button', { name: 'Make test server' }).click();
   await toast(page, 'Saved as version 2.');
@@ -452,6 +453,44 @@ test('test servers and testers are added by pasted ID and removed', async (t) =>
   await sheet(page).getByRole('button', { name: 'Remove tester' }).click();
   await toast(page, 'Saved as version 4.');
   assert.deepEqual(db.state.document.testers, []);
+});
+
+/** A row as the bot records it. */
+const recorded = (guildId, name, extra = {}) => ({
+  guildId, name, isPrimary: false, joined: true, version: 0, status: 'updated', attempts: 0, errorCategory: null, updatedAt: new Date(), ...extra,
+});
+const HOME_ID = '200000000000000009';
+
+test('recorded servers give names, a pick by name, and what Discord did with each change', async (t) => {
+  await elsewhere(stage('todo', 'off'));
+  db.servers = [recorded(HOME_ID, 'Home Hall', { isPrimary: true }), recorded(SERVER, 'Night Shift'), recorded('200000000000000002', 'Gone', { joined: false })];
+  report(2);
+  const page = await signIn(t);
+  assert.match(await page.locator('.keep').innerText(), /Home Hall/);
+  assert.match(await row(page, 'Tickets').innerText(), /Home Hall only for now/);
+  await page.getByRole('button', { name: 'Choose test servers and testers' }).click();
+  const box = page.getByRole('combobox', { name: 'Paste a server ID' });
+  assert.deepEqual(await page.locator('datalist option').evaluateAll((all) => all.map((o) => [o.value, o.textContent])), [[SERVER, 'Night Shift']]);
+  await box.fill('night shift');
+  await box.press('Enter');
+  assert.match(await sheet(page).innerText(), new RegExp(`Make Night Shift a test server\\?[\\s\\S]*Server ID ${SERVER}`));
+  await sheet(page).getByRole('button', { name: 'Testing it' }).click();
+  db.servers = [
+    recorded(HOME_ID, 'Home Hall', { isPrimary: true, version: 2 }),
+    recorded(SERVER, 'Night Shift', { version: 2, status: 'waiting', attempts: 1, errorCategory: 'rate_limited' }),
+    recorded('200000000000000002', 'Late', { version: 2, status: 'failed', attempts: 5 }),
+    recorded('200000000000000003', 'Untouched'),
+  ];
+  await sheet(page).getByRole('button', { name: 'Make test server' }).click();
+  await toast(page, 'Saved as version 2.');
+  await page.getByRole('button', { name: `Test server Night Shift, ${SERVER}` }).waitFor();
+  await page.locator('.nav button', { hasText: 'Changes' }).click();
+  const newest = page.locator('.crow').first();
+  assert.match(await newest.innerText(), /Night Shift made a test server[\s\S]*Discord updated in 1 server, waiting in 1 server, failed in 1 server\./);
+  // Nothing is recorded against the earlier version, so nothing is claimed for it.
+  assert.doesNotMatch(await page.locator('.crow').last().innerText(), /Discord/);
+  await newest.locator('.what button').click();
+  assert.match(await page.locator('.more').innerText(), new RegExp(`Server ID\\s+${SERVER}`));
 });
 
 test('changes show reason, before and after, undo, and older pages', async (t) => {
@@ -544,6 +583,11 @@ test('screenshots with sample data', { skip: !SHOTS }, async (t) => {
   await elsewhere(stage('transfer-hub', 'off'), 'Problem reported');
   await elsewhere(stage('transfer-hub', 'test'), 'Problem fixed');
   await elsewhere(stage('base-contest', 'test'), 'Testing it');
+  const on = (guildId, name, extra) => recorded(guildId, name, { version: 6, ...extra });
+  db.servers = [
+    on(HOME_ID, 'Rising Dawn', { isPrimary: true }), on(SERVER, 'Night Shift'), on('200000000000000002', 'Iron Harbor'),
+    on('200000000000000004', 'Cinder Keep', { status: 'waiting', attempts: 2 }), on('200000000000000005', 'Old Mill'),
+  ];
   [1600, 1500, 140, 95, 40, 3].forEach((minutes, index) => (db.changes[index].createdAt = ago(minutes)));
   report(6);
   const shot = (page, name) => page.screenshot({ path: join(SHOTS, `${name}.png`) });
@@ -562,6 +606,11 @@ test('screenshots with sample data', { skip: !SHOTS }, async (t) => {
   await page.locator('.rail.detail').getByRole('button', { name: 'Every server' }).click();
   await sheet(page).getByRole('button', { name: 'Ready to release' }).click();
   await shot(page, 'confirm-sheet');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Choose test servers and testers' }).click();
+  await page.mouse.move(0, 0);
+  await shot(page, 'test-servers');
   await page.keyboard.press('Escape');
   await page.locator('.nav button', { hasText: 'Changes' }).click();
   await page.locator('.crow .what button').first().click();

@@ -19,11 +19,10 @@ import {
 } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
-import { guildRostersAvailable, resyncAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
+import { guildDuskitsOpen, guildRostersAvailable, resyncAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
 import type { CoCService } from "../services/CoCService";
 import { readDuskitsEnabled } from "../services/DuskitsAvailability";
 import { GUILD_CLAN_LIMIT, guildClanService, type GuildClanType } from "../services/GuildClanService";
-import { isPublicGuild } from "../services/GuildCollectionAccess";
 import {
   cachedClan,
   liveWarLine,
@@ -128,7 +127,7 @@ function resumeScreen(state: GuildSetupState): Screen {
 }
 
 async function economyAvailable(guildId: string, pilotCounts: boolean): Promise<boolean> {
-  if (pilotCounts && !isPublicGuild(guildId)) return true;
+  if (pilotCounts && guildDuskitsOpen(guildId)) return true;
   return (await readDuskitsEnabled(guildId).catch(() => false)) === true;
 }
 

@@ -29,8 +29,7 @@ import { Commands } from "../Commands";
 import { GUILD_SERVER_COMMANDS } from "../commands/GuildServerCommands";
 import {
   additionalSafeComponentCommand,
-  isAdditionalGuildCommandAllowed,
-  publicGuildCommandRolloutEnabled,
+  isCurrentAdditionalGuildCommandAllowed,
 } from "../services/AdditionalGuildCommandRegistration";
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { GUILD_SETUP_HELP_ID, handleGuildWelcomeHelp } from "../services/GuildWelcomeService";
@@ -706,14 +705,8 @@ export default (client: Client, cocService: CoCService): void => {
     const privateDeveloperPanel = componentCommand === "developer" && !interaction.guildId;
     // Discord carries over who authorized the original command, and the handler checks who pressed.
     const personalPanel = componentCommand === "todo" && isPersonalCommandUse(interaction, "todo");
-    if (componentCommand && !privateDeveloperPanel && !personalPanel && !isAdditionalGuildCommandAllowed({
-      guildId: interaction.guildId,
-      commandName: componentCommand,
-      primaryId: process.env.GUILD_ID ?? "",
-      pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
-      publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
-      guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
-    })) {
+    if (componentCommand && !privateDeveloperPanel && !personalPanel
+      && !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, componentCommand)) {
       if ("reply" in interaction) {
         await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
       }
@@ -2444,14 +2437,8 @@ export function resolveSlashCommand(commandName: string, guildId: string | null)
 const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
-  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !isAdditionalGuildCommandAllowed({
-    guildId: interaction.guildId,
-    commandName: interaction.commandName,
-    primaryId: process.env.GUILD_ID ?? "",
-    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
-    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
-    guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
-  })) {
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction)
+    : !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, interaction.commandName)) {
     await interaction.respond([]).catch(() => undefined);
     return;
   }
@@ -2489,14 +2476,8 @@ const handleSlashCommand = async (
     interaction.commandName === "potion" ? interaction.options.getSubcommand(false) : null,
   );
 
-  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !personalCommand && !isAdditionalGuildCommandAllowed({
-    guildId: interaction.guildId,
-    commandName: interaction.commandName,
-    primaryId: process.env.GUILD_ID ?? "",
-    pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
-    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
-    guildPolicyAllows: (guildId) => platformGuildAccess.allows(guildId),
-  })) {
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction)
+    : !personalCommand && !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, interaction.commandName)) {
     await interaction.reply({ ephemeral: true, content: "This command is not available in this server." });
     return;
   }

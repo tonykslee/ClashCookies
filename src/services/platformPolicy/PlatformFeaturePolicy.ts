@@ -1,6 +1,6 @@
 /**
- * The running bot's view of the platform feature policy. Dormant: nothing starts it yet. A caller that wires it in
- * must treat "unmanaged" as "behave as without a policy", and should await one `refresh` before serving.
+ * The running bot's view of the platform feature policy. `startPlatformPolicy` awaits one `refresh` before the bot
+ * serves; everything else asks through `activePolicy`, where "unmanaged" means "behave as without a policy".
  */
 import { prisma } from "../../prisma";
 import { isActivePollingMode } from "../PollingModeService";
@@ -14,7 +14,7 @@ const REFRESH_MS = 5_000;
 const CONFIRMED_FOR_MS = 15 * 60_000;
 const HEARTBEAT_MS = 30_000;
 
-type Confirmed = { managed: false } | { managed: true; version: number; document: PolicyDocument };
+export type ConfirmedPolicy = { managed: false } | { managed: true; version: number; document: PolicyDocument };
 type Options = {
   db?: Pick<typeof prisma, "platformPolicyState" | "platformPolicyRuntime">;
   now?: () => number;
@@ -24,7 +24,7 @@ type Options = {
 
 export class PlatformFeaturePolicy {
   /** Null until one read succeeds with something usable. */
-  private confirmed: Confirmed | null = null;
+  private confirmed: ConfirmedPolicy | null = null;
   private confirmedAt = 0;
   private seenRow = false;
   private appliedAt: Date | null = null;
@@ -54,15 +54,31 @@ export class PlatformFeaturePolicy {
     const feature = findFeature(featureId);
     if (!this.confirmed) return feature?.core ? "unmanaged" : "refused";
     if (!this.confirmed.managed) return "unmanaged";
-    return feature && this.allows(featureId as FeatureId, feature, this.confirmed.document, use)
+    const current = this.now() - this.confirmedAt <= CONFIRMED_FOR_MS;
+    return feature && this.allows(featureId as FeatureId, feature, this.confirmed.document, use, current)
       ? "allowed"
       : "refused";
   }
 
-  private allows(id: FeatureId, feature: Feature, document: PolicyDocument, use: FeatureUse): boolean {
+  /**
+   * For Discord command lists: what the last applied policy gives, however old its confirmation is, so a database
+   * that stops answering never removes a registration. False when unmanaged or never read.
+   */
+  offers(featureId: string, use: FeatureUse): boolean {
+    const feature = findFeature(featureId);
+    return !!feature && !!this.confirmed?.managed &&
+      this.allows(featureId as FeatureId, feature, this.confirmed.document, use, true);
+  }
+
+  /** The last applied state; null until one read succeeds with something usable. */
+  current(): ConfirmedPolicy | null {
+    return this.confirmed;
+  }
+
+  private allows(id: FeatureId, feature: Feature, document: PolicyDocument, use: FeatureUse, current: boolean): boolean {
     const stage = document.stages[id];
     if (stage === "off") return false;
-    if (stage === "test" && this.now() - this.confirmedAt > CONFIRMED_FOR_MS) return false;
+    if (stage === "test" && !current) return false;
     if (feature.ceiling === "primary") return use.isPrimary;
     if (feature.rule === "personal") {
       return stage === "on" || (!!use.userId && (document.testers.includes(use.userId) || use.userId === this.ownerId()));

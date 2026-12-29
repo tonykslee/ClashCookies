@@ -2,6 +2,7 @@ import { ChannelType, Client, ClientEvents, DefaultRestOptions, InteractionConte
 import { platformGuildAccess } from "./PlatformGuildAccess";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { isActivePollingMode } from "./PollingModeService";
+import { refusedByPolicy } from "./platformPolicy/policyGate";
 
 const ownerPrefix = "!guild-access ";
 const guildEvents = new Set([
@@ -9,7 +10,7 @@ const guildEvents = new Set([
   "messageReactionAdd", "messageReactionRemove", "guildMemberAdd",
 ]);
 
-/** Gate before EventEmitter fan-out, including collectors attached outside the main listeners. */
+/** Gate before EventEmitter fan-out, including collectors attached outside the main listeners. Bans first, then the feature policy. */
 export class PlatformDiscordClient extends Client {
   override emit<Event extends keyof ClientEvents>(event: Event, ...args: ClientEvents[Event]): boolean;
   override emit<Event extends string | symbol>(event: Exclude<Event, keyof ClientEvents>, ...args: unknown[]): boolean;
@@ -43,6 +44,7 @@ export class PlatformDiscordClient extends Client {
         if (source?.message?.guildId && !platformGuildAccess.allows(source.message.guildId)) return false;
       }
     }
+    if (event === "interactionCreate" && refusedByPolicy(args[0])) return true;
     return super.emit(event, ...args);
   }
 

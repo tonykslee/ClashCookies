@@ -6,6 +6,7 @@ import { FEATURES, type Feature, type FeatureId, type Stage } from "../platformP
 import { DISCORD_ID } from "../platformPolicy/policyDocument";
 import {
   listPolicyChanges,
+  listPolicyGuilds,
   readPolicy,
   readPolicyRuntime,
   savePolicyChange,
@@ -131,7 +132,15 @@ function statusOf(result: PolicyOutcome): number {
 
 /** Purpose: the policy as screens need it. With nothing saved, no stage is reported as in force. */
 async function describePolicy() {
-  const [saved, runtime] = await Promise.all([readPolicy(), readPolicyRuntime()]);
+  const [saved, runtime, guilds] = await Promise.all([
+    readPolicy(),
+    readPolicyRuntime(),
+    // Names and Discord results are extras: the policy stays readable if the role cannot read them yet.
+    Promise.resolve().then(() => listPolicyGuilds()).catch(() => {
+      dozzleLog.warn("[owner-console] event=servers_unreadable");
+      return [];
+    }),
+  ]);
   return {
     saved: !!saved,
     version: saved?.version ?? 0,
@@ -146,6 +155,8 @@ async function describePolicy() {
       initialStage: feature.initialStage,
       stage: saved?.document.stages[id] ?? null,
     })),
+    servers: guilds.map(({ guildId, name, isPrimary, joined, status, version, attempts, errorCategory, updatedAt }) =>
+      ({ id: guildId, name, isPrimary, joined, status, version, attempts, errorCategory, updatedAt })),
     testServers: saved?.document.testServers ?? [],
     testers: saved?.document.testers ?? [],
     runtime: runtime

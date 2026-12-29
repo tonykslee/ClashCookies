@@ -10,6 +10,7 @@ import {
 } from "../services/GuildClanReportService";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { isPublicGuild } from "../services/GuildCollectionAccess";
+import { guildDuskitsOpen } from "../services/AdditionalGuildCommandRegistration";
 import { holdsLeaderRole, isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
 import { guildSetupService } from "../services/GuildSetupService";
 import { CoCService } from "../services/CoCService";
@@ -60,7 +61,7 @@ export const GuildClanCommand: Command = {
       return reply("Dusk is not turned on in this server. An administrator can do that in `/dusk setup`.");
     }
     if (subcommand === "rewards") {
-      if (publicServer) return reply("Duskit rewards aren't available in this server yet.");
+      if (!guildDuskitsOpen(guildId)) return reply("Duskit rewards aren't available in this server yet.");
       const changes: Partial<GuildRewardAmounts> = {};
       for (const field of GUILD_REWARD_FIELDS) {
         const amount = interaction.options.getInteger(field.option);

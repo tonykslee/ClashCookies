@@ -1,7 +1,7 @@
 // The owner console in the browser. Every value from the API reaches the page as text, never as markup.
 import {
   HOME, RULE_ORDER, VERSION_SAYS, aboveCeiling, ceilingText, changeFromRow, changeTitle, changesNothing,
-  describe, duskState, featureOf, headline, isPersonal, isTested, refusalText, ruleName, ruleText, stageLabel,
+  describe, discordSays, duskState, featureOf, nameHome, serverName, headline, isPersonal, isTested, refusalText, ruleName, ruleText, stageLabel,
   setFor, stageOf, startingStages, valueLabel, versionState,
 } from "/words.js";
 
@@ -126,7 +126,10 @@ let polling = null;
 function schedule() {
   clearTimeout(pollTimer);
   if (state.screen !== "console" || document.hidden) return;
-  const waiting = !state.unreachable && duskState(state.policy, serverNow()) === "waiting";
+  const at = duskState(state.policy, serverNow());
+  const updating = at === "applied" && (state.policy.servers ?? []).some((server) =>
+    server.joined && server.status === "waiting" && server.version === state.policy.version);
+  const waiting = !state.unreachable && (at === "waiting" || updating);
   pollTimer = setTimeout(refresh, waiting ? FAST_MS : SLOW_MS);
 }
 
@@ -147,6 +150,7 @@ async function refresh() {
     }
     const moved = answer.data.version !== state.policy?.version || (state.changes[0]?.version ?? 0) < answer.data.version;
     state.policy = answer.data;
+    nameHome(state.policy);
     state.unreachable = moved ? (await loadHistory()) !== 200 : false;
   })();
   await polling;
@@ -169,6 +173,7 @@ async function start() {
     state.screen = "unreachable";
     return render();
   }
+  nameHome(policy.data);
   if (location.search) history.replaceState(null, "", location.pathname);
   Object.assign(state, { screen: "console", user: session.data.user, policy: policy.data, unreachable: false });
   state.unreachable = (await loadHistory()) !== 200;
@@ -523,7 +528,10 @@ function testingBlock() {
       h("h2", {}, "Testing"),
       h("div", { class: "gds" },
         door(HOME, `${HOME}, always a test server`, true),
-        testServers.map((id) => door(shortId(id), `Test server ${id}`, true)),
+        testServers.map((id) => {
+          const name = serverName(state.policy, id);
+          return door(name || shortId(id), `Test server ${name ? `${name}, ` : ""}${id}`, true);
+        }),
         door("Test servers and testers", "Choose test servers and testers", false))));
 }
 
@@ -579,7 +587,8 @@ function trip(row) {
   return h("div", { class: "trip" },
     h("p", { class: "t1" }, changeTitle(state.policy, row)),
     h("div", { class: "path" }, h("div", { class: "stop done" }, "Saved"), h("div", { class: `stop last ${last[0]}` }, last[1])),
-    h("p", { class: "say small soft" }, VERSION_SAYS[at]));
+    h("p", { class: "say small soft" }, VERSION_SAYS[at]),
+    discordSays(state.policy, row.version) && h("p", { class: "say small soft" }, discordSays(state.policy, row.version)));
 }
 
 /** Purpose: short rows of earlier changes. */
@@ -622,10 +631,13 @@ function featurePanel(id) {
 }
 
 /** One of the two Discord ID lists, with a box to paste a new ID into. */
-function idList(which, { title, label, addName, ids, always, change }) {
+function idList(which, { title, label, addName, ids, always, change, known = [] }) {
   const add = (event) => {
     event.preventDefault();
-    const id = state.input[which].trim();
+    const typed = state.input[which].trim();
+    // A name typed in full picks that server, when only one has it.
+    const named = known.filter((server) => server.name.toLowerCase() === typed.toLowerCase());
+    const id = named.length === 1 ? named[0].id : typed;
     state.inputError[which] = !DISCORD_ID.test(id) ? "Paste a Discord ID: 17 to 20 digits." : ids.includes(id) ? "That one is already listed." : "";
     render();
     if (!state.inputError[which]) openSheet(change(id, true));
@@ -634,27 +646,35 @@ function idList(which, { title, label, addName, ids, always, change }) {
     h("h3", {}, title),
     h("ul", { class: "rows" },
       h("li", {}, h("div", {}, h("b", {}, always[0]), h("small", {}, always[1]))),
-      ids.map((id) => h("li", {},
-        h("div", {}, h("b", { class: "id" }, id)),
-        h("button", { type: "button", class: "link", key: `remove-${id}`, "aria-label": `Remove ${id}`, onclick: () => openSheet(change(id, false)) }, "Remove")))),
+      ids.map((id) => {
+        const name = which === "server" ? serverName(state.policy, id) : "";
+        return h("li", {},
+          h("div", {}, name ? [h("b", {}, name), h("small", { class: "id" }, id)] : h("b", { class: "id" }, id)),
+          h("button", { type: "button", class: "link", key: `remove-${id}`, "aria-label": `Remove ${name ? `${name}, ` : ""}${id}`, onclick: () => openSheet(change(id, false)) }, "Remove"));
+      })),
     h("form", { class: "add", onsubmit: add },
       h("input", {
-        class: "field", key: `input-${which}`, "aria-label": label, placeholder: label, inputmode: "numeric", autocomplete: "off",
+        class: "field", key: `input-${which}`, "aria-label": label, autocomplete: "off",
+        // With recorded servers the box also searches them by name.
+        placeholder: known.length ? "Search a server or paste its ID" : label,
+        inputmode: known.length ? "search" : "numeric", list: known.length ? `known-${which}` : undefined,
         value: state.input[which], oninput: (event) => (state.input[which] = event.target.value),
       }),
+      known.length > 0 && h("datalist", { id: `known-${which}` }, known.map((server) => h("option", { value: server.id }, server.name))),
       h("button", { type: "submit", class: "btn quiet", key: `add-${which}`, "aria-label": addName }, "Add")),
     state.inputError[which] && h("p", { class: "bad small", role: "alert" }, state.inputError[which]));
 }
 
 /** Purpose: test servers and testers. */
 function testersPanel() {
-  const { testServers, testers } = state.policy;
+  const { testServers, testers, servers = [] } = state.policy;
+  const known = servers.filter((server) => server.joined && !server.isPrimary && server.name && !testServers.includes(server.id));
   return panelFrame(
     h("div", { class: "sect" },
       panelTitle("Test servers and testers"),
       h("p", {}, "Test servers get everything you set to Test servers. One list covers every test.")),
     idList("server", {
-      title: "Test servers", label: "Paste a server ID", addName: "Add test server", ids: testServers, always: [HOME, "Always a test server"],
+      title: "Test servers", label: "Paste a server ID", addName: "Add test server", ids: testServers, known, always: [HOME, "Always a test server"],
       change: (guildId, on) => ({ kind: "set-test-server", guildId, on }),
     }),
     idList("tester", {
@@ -696,11 +716,13 @@ function changesView() {
         h("button", { type: "button", key: `change-${change.version}`, "aria-expanded": String(open), onclick: () => { state.openChange = open ? null : change.version; render(); } },
           changeTitle(policy, change)),
         h("p", { class: "soft" }, change.reason)),
-      h("p", { class: at === "offline" || at === "refused" ? "say small bad" : "say small soft" }, VERSION_SAYS[at]),
+      h("p", { class: at === "offline" || at === "refused" ? "say small bad" : "say small soft" },
+        VERSION_SAYS[at], discordSays(policy, change.version) && ` ${discordSays(policy, change.version)}`),
       open && h("dl", { class: "more" },
         h("div", {}, h("dt", {}, "Before"), h("dd", {}, valueLabel(policy, change, change.before))),
         h("div", {}, h("dt", {}, "After"), h("dd", {}, valueLabel(policy, change, change.after))),
         h("div", {}, h("dt", {}, "Policy version"), h("dd", {}, String(change.version))),
+        change.kind === "set-test-server" && h("div", {}, h("dt", {}, "Server ID"), h("dd", {}, change.target)),
         change.undoesVersion && h("div", {}, h("dt", {}, "Undoes version"), h("dd", {}, String(change.undoesVersion))),
         h("div", { class: "undo" }, superseded
           ? h("p", { class: "small soft" }, "A later change replaced this, so it cannot be undone.")

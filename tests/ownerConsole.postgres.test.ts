@@ -79,7 +79,7 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     await resetDisposableDatabase(
       prisma,
       url!,
-      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "BotSetting"],
+      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting"],
       "owner_console_test",
     );
     for (let run = 0; run < 2; run += 1) {
@@ -135,7 +135,7 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect(await save("b", 1, { kind: "set-test-server", guildId: SERVER, on: true })).toMatchObject({ status: 201 });
     expect(await save("a", 0, stage("todo", "off"))).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
     expect(await save("c", 0, stage("link", "off"))).toMatchObject({ status: 409, body: { outcome: "conflict", version: 2 } });
-    expect(await save("d", 2, stage("roster", "on"))).toMatchObject({ status: 422, body: { outcome: "above_ceiling" } });
+    expect(await save("d", 2, stage("ticket", "on"))).toMatchObject({ status: 422, body: { outcome: "above_ceiling" } });
     expect(await send("/api/policy/undo", { requestId: "e", expectedVersion: 2, reason: "resolved", version: 1 })).toMatchObject({
       status: 201,
       body: { outcome: "saved", version: 3 },
@@ -143,7 +143,11 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
 
     const at = new Date("2026-01-02T03:04:05.000Z");
     await prisma.platformPolicyRuntime.create({ data: { id: 1, appliedVersion: 2, appliedAt: at, heartbeatAt: at } });
+    const server = { guildId: SERVER, name: "Test server", isPrimary: false, joined: true, version: 2, status: "waiting", attempts: 1 };
+    await prisma.platformPolicyGuild.create({ data: { ...server, errorCategory: "rate_limited", updatedAt: at } });
     const policy = (await send("/api/policy")).body;
+    expect(policy.servers).toEqual([{ id: SERVER, name: "Test server", isPrimary: false, joined: true, status: "waiting",
+      version: 2, attempts: 1, errorCategory: "rate_limited", updatedAt: at.toISOString() }]);
     expect(policy).toMatchObject({ saved: true, version: 3, testServers: [SERVER], runtime: { known: true, appliedVersion: 2 } });
     expect(policy.features.find((feature: any) => feature.id === "todo").stage).toBe("on");
 
@@ -158,6 +162,9 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     ['TRUNCATE "PlatformPolicyChange"', "PlatformPolicyChange"],
     ['DELETE FROM "PlatformPolicyState"', "PlatformPolicyState"],
     ['UPDATE "PlatformPolicyRuntime" SET "refusal" = NULL', "PlatformPolicyRuntime"],
+    ['UPDATE "PlatformPolicyGuild" SET "status" = \'updated\'', "PlatformPolicyGuild"],
+    ['INSERT INTO "PlatformPolicyGuild" VALUES (\'1\', \'x\', false, true, 0, \'updated\', 0, NULL, now())', "PlatformPolicyGuild"],
+    ['DELETE FROM "PlatformPolicyGuild"', "PlatformPolicyGuild"],
     ['SELECT * FROM "BotSetting"', "BotSetting"],
     ['SELECT * FROM "PlayerLink"', "PlayerLink"],
     ['CREATE TABLE "Extra" ("id" INTEGER)', "schema public"],

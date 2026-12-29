@@ -7,11 +7,21 @@ import {
   type RegisterGuildCommandsInput,
 } from "./StartupCommandRegistrationService";
 import { platformGuildAccess } from "./PlatformGuildAccess";
+import { isActivePollingMode } from "./PollingModeService";
+import {
+  managedPolicy,
+  platformPolicyInUse,
+  platformPolicyUnread,
+  policyDecision,
+  policyOffersCommand,
+  serverFeaturesOfCommand,
+} from "./platformPolicy/activePolicy";
 import { GUILD_SERVER_COMMAND_DEFINITIONS } from "./guildServerCommandDefinitions";
 
-// Which commands a server other than `GUILD_ID` gets. Every availability decision goes through this module, so a
-// runtime policy can later replace these sets and `guildFeatureApproval`. A new name in any set needs an audit
-// (docs/diagnostics/guild-permission-scope-audit.md). Never put a name in two sets.
+// Which commands a server other than `GUILD_ID` gets. Every availability decision goes through this module. With a
+// saved platform policy, its stages take the place of the three sets below and its test servers of
+// DISCORD_TEST_COMMAND_GUILD_IDS; the union of the sets still bounds what any policy can register. A new name in any
+// set needs an audit (docs/diagnostics/guild-permission-scope-audit.md). Never put a name in two sets.
 
 /** The public baseline: pilots, and every allowed server while the public rollout flag is on. */
 export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set([
@@ -81,6 +91,7 @@ function guildFeatureOpen(guildId: string, commandName: string): boolean {
 /** Whether a server is, or could be approved to be, given a command. For lists of targets such as `/permission`. */
 export function guildCanHaveCommand(guildId: string, commandName: string): boolean {
   if (!ADDITIONAL_GUILD_COMMAND_NAMES.has(commandName)) return false;
+  if (managedPolicy()) return policyOffersCommand(guildId, commandName);
   if (additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, process.env.GUILD_ID ?? "").has(guildId)) return true;
   return !ADDITIONAL_PILOT_COMMAND_NAMES.has(commandName) && guildFeatureOpen(guildId, commandName);
 }
@@ -163,18 +174,32 @@ export function isAdditionalGuildCommandAllowed(input: {
     && (input.featureAllows ?? guildFeatureOpen)(guildId, input.commandName);
 }
 
+/** The platform policy's refusal, on top of every other check. Never true without a saved or unread policy. */
+function policyRefuses(guildId: string, commandName: string): boolean {
+  return serverFeaturesOfCommand(commandName).some((id) => policyDecision(id, { guildId }) === "refused");
+}
+
 /** Current runtime gate shared by independent component collectors and dispatchers. */
 export function isCurrentAdditionalGuildCommandAllowed(
   guildId: string | null | undefined,
   commandName: string,
 ): boolean {
+  const id = guildId?.trim();
+  if (id && policyRefuses(id, commandName)) return false;
+  const primaryId = process.env.GUILD_ID ?? "";
+  const publicEnabled = publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS);
+  const policy = managedPolicy();
+  if (policy && id && id !== primaryId) {
+    return ADDITIONAL_GUILD_COMMAND_NAMES.has(commandName) && platformGuildAccess.allows(id)
+      && (policy.testServers.includes(id) || publicEnabled);
+  }
   return isAdditionalGuildCommandAllowed({
     guildId,
     commandName,
-    primaryId: process.env.GUILD_ID ?? "",
+    primaryId,
     pilotGuildIds: process.env.DISCORD_TEST_COMMAND_GUILD_IDS,
-    publicEnabled: publicGuildCommandRolloutEnabled(process.env.DUSK_PUBLIC_GUILD_COMMANDS),
-    guildPolicyAllows: (id) => platformGuildAccess.allows(id),
+    publicEnabled,
+    guildPolicyAllows: (other) => platformGuildAccess.allows(other),
   });
 }
 
@@ -183,11 +208,22 @@ export function guildRostersAvailable(guildId: string): boolean {
   return isCurrentAdditionalGuildCommandAllowed(guildId, "roster");
 }
 
+/** Whether this server is told about Duskits (`/clan rewards`, the wallet hint). Pilots only without a policy. */
+export function guildDuskitsOpen(guildId: string): boolean {
+  if (managedPolicy() || platformPolicyUnread()) return isCurrentAdditionalGuildCommandAllowed(guildId, "duskit");
+  const primaryId = String(process.env.GUILD_ID ?? "").trim();
+  return guildId === primaryId || additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, primaryId).has(guildId);
+}
+
 /** For lists such as `/help`: what this server has registered, including the database-backed gates. */
 export async function isCurrentAdditionalGuildCommandListed(guildId: string, commandName: string): Promise<boolean> {
   if (!isCurrentAdditionalGuildCommandAllowed(guildId, commandName)) return false;
   if (!ADDITIONAL_GATED_COMMAND_NAMES.has(commandName)) return true;
-  if (additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, process.env.GUILD_ID ?? "").has(guildId)) return true;
+  const policy = managedPolicy();
+  const pilot = policy
+    ? policy.testServers.includes(guildId)
+    : additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, process.env.GUILD_ID ?? "").has(guildId);
+  if (pilot) return true;
   return (await guildFeatureApproval(guildId, commandName)) === true;
 }
 
@@ -218,11 +254,33 @@ type Input = {
   logger?: RegisterGuildCommandsInput["logger"];
 };
 
+/** What a policy-driven sync did to one server. `skipped` means this server is not registered at all. */
+export type GuildCommandSync =
+  | { outcome: "updated" | "unchanged" | "skipped" }
+  | { outcome: "failed"; error: unknown };
+
 let resyncRegisteredGuild: ((guild: Guild) => Promise<void>) | null = null;
+let syncRegisteredGuild: ((guild: Guild) => Promise<GuildCommandSync>) | null = null;
+let finishDeferredStartup: (() => Promise<void>) | null = null;
 
 /** Apply a changed feature approval to one server now, under the same rules as startup. */
 export async function resyncAdditionalGuildCommands(guild: Guild): Promise<void> {
   await resyncRegisteredGuild?.(guild);
+}
+
+/** Bring one server up to the applied policy, skipping it when its commands would not change. */
+export async function syncPolicyGuildCommands(guild: Guild): Promise<GuildCommandSync> {
+  return syncRegisteredGuild ? syncRegisteredGuild(guild) : { outcome: "skipped" };
+}
+
+/** Run the startup registration that had to wait because the policy could not be read; otherwise nothing. */
+export async function completeDeferredRegistration(): Promise<void> {
+  await finishDeferredStartup?.();
+}
+
+/** A server's lists change only when the policy was read, and under a saved one only from the active runtime. */
+function mayRegister(): boolean {
+  return !platformPolicyUnread() && (!managedPolicy() || isActivePollingMode());
 }
 
 /** Register only the audited names. Per-command REST calls preserve unrelated registrations. */
@@ -230,7 +288,7 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   const ids = additionalCommandGuildIds(input.rawGuildIds, input.primaryId);
   const publicEnabled = input.publicRolloutEnabled === true;
   const revokePublic = input.publicRevocationRequested === true;
-  if (!input.config.enabled || (!ids.size && !publicEnabled && !revokePublic)) return;
+  if (!input.config.enabled || (!ids.size && !publicEnabled && !revokePublic && !platformPolicyInUse())) return;
   // The primary payloads carry options that other servers must never receive.
   const serverCommands = input.commands
     .filter(({ name }) => ADDITIONAL_GUILD_COMMAND_NAMES.has(name))
@@ -243,9 +301,25 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   const leaderRole = input.guildLeaderRole ?? readGuildLeaderRole;
 
   /** What one server should have, and which audited names it must lose. */
-  const entitlements = async (guildId: string, pilot: boolean) => {
+  const entitlements = async (guildId: string) => {
+    const policy = managedPolicy();
+    const pilot = policy ? policy.testServers.includes(guildId) : ids.has(guildId);
+    const rewards = policy ? policyOffersCommand(guildId, "duskit") && (pilot || publicEnabled) : pilot;
     const personalize = async (commands: typeof serverCommands) => Promise.all(commands.map(async (command) =>
-      command.name === "clan" ? guildClanPayload(command, pilot, await leaderRole(guildId)) : command));
+      command.name === "clan" ? guildClanPayload(command, rewards, await leaderRole(guildId)) : command));
+    if (policy) {
+      const wanted: typeof serverCommands = [];
+      const staleNames: string[] = [];
+      for (const name of ADDITIONAL_GUILD_COMMAND_NAMES) {
+        const offered = (pilot || publicEnabled) && policyOffersCommand(guildId, name);
+        // The transfer hub keeps its own approval outside test servers; an unreadable one changes nothing.
+        const approved = !offered ? false : pilot || name !== "transfer-hub" ? true : await approval(guildId, name);
+        if (approved === false) staleNames.push(name);
+        const command = approved && serverCommands.find((candidate) => candidate.name === name);
+        if (command) wanted.push(command);
+      }
+      return { wanted: await personalize(wanted), staleNames };
+    }
     if (pilot) return { wanted: await personalize(serverCommands), staleNames: [] as string[] };
     const wanted = serverCommands.filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name));
     const staleNames = [...ADDITIONAL_PILOT_COMMAND_NAMES];
@@ -260,19 +334,24 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   const logger = input.logger ?? console;
   const allowed = input.guildPolicyAllows ?? (() => true);
   // One run at a time per server, so a later change is applied after the run that may have missed it.
-  const queued = new Map<string, Promise<void>>();
+  const queued = new Map<string, Promise<unknown>>();
   const retryConfig = {
     baseBackoffMs: input.config.baseBackoffMs,
     maxBackoffMs: input.config.baseBackoffMs * Math.pow(2, Math.max(0, input.config.maxAttempts - 1)),
     maxAttempts: input.config.maxAttempts,
   };
 
-  const runUpdate = async (guild: Guild, revoke: boolean): Promise<void> => {
+  // What each server was last given, so a policy change leaves unaffected servers alone.
+  const applied = new Map<string, string>();
+
+  const runUpdate = async (guild: Guild, revoke: boolean, skipUnchanged: boolean): Promise<GuildCommandSync> => {
     const manager = guild.commands as unknown as CommandManager;
-    const pilot = ids.has(guild.id);
     const { wanted: commandPayloads, staleNames } = revoke
       ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
-      : await entitlements(guild.id, pilot);
+      : await entitlements(guild.id);
+    const desired = stableJson([revoke, commandPayloads, staleNames]);
+    if (skipUnchanged && applied.get(guild.id) === desired) return { outcome: "unchanged" };
+    applied.delete(guild.id);
     const result = await runWithTransientRetry({
       execute: async () => {
         const existing = await manager.fetch();
@@ -300,14 +379,26 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     logger.info?.(`[startup:commands] additional guild_id=${guild.id} status=${result.status}${revoke ? " action=revoke" : ""}`);
     if (result.status === "failed") {
       logger.warn?.(`[startup:commands] additional registration unavailable guild_id=${guild.id} attempts=${result.attempts}`);
+      return { outcome: "failed", error: result.error };
     }
+    applied.set(guild.id, desired);
+    return { outcome: "updated" };
   };
 
-  const updateGuild = (guild: Guild, revoke: boolean): Promise<void> => {
-    if (guild.id === input.primaryId || !allowed(guild.id)) return Promise.resolve();
-    const run = (queued.get(guild.id) ?? Promise.resolve()).catch(() => undefined).then(() => runUpdate(guild, revoke));
+  const updateGuild = (guild: Guild, revoke: boolean, skipUnchanged = false): Promise<GuildCommandSync> => {
+    if (guild.id === input.primaryId || !allowed(guild.id)) return Promise.resolve({ outcome: "skipped" });
+    const run = (queued.get(guild.id) ?? Promise.resolve()).catch(() => undefined)
+      .then(() => runUpdate(guild, revoke, skipUnchanged));
     queued.set(guild.id, run);
     return run;
+  };
+
+  /** Startup and join: what the server should have now, including an explicitly requested public revocation. */
+  const reconcile = async (guild: Guild): Promise<void> => {
+    if (!mayRegister()) return;
+    if (managedPolicy()) await updateGuild(guild, false);
+    else if (revokePublic && !ids.has(guild.id)) await updateGuild(guild, true);
+    else if (ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
   };
 
   const handleJoin = async (guild: Guild): Promise<void> => {
@@ -317,23 +408,41 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
       return; // Unknown policy must never create a registration or revoke on uncertain status.
     }
     if (guild.id === input.primaryId || !allowed(guild.id)) return;
-    if (revokePublic && !ids.has(guild.id)) await updateGuild(guild, true);
-    else if (ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
+    await reconcile(guild);
+  };
+
+  const registerJoined = async (): Promise<void> => {
+    try {
+      // One current snapshot is enough for all guilds present at startup.
+      await input.refreshGuildPolicy?.();
+    } catch {
+      return;
+    }
+    for (const guild of input.client.guilds.cache.values()) {
+      if (guild.id === input.primaryId || !allowed(guild.id)) continue;
+      await reconcile(guild);
+    }
   };
 
   resyncRegisteredGuild = async (guild) => {
-    if (ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
+    if (!mayRegister()) return;
+    if (managedPolicy() || ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
+  };
+  syncRegisteredGuild = async (guild) => {
+    if (!mayRegister() || !managedPolicy()) return { outcome: "skipped" };
+    try {
+      await input.refreshGuildPolicy?.();
+    } catch (error) {
+      return { outcome: "failed", error };
+    }
+    return updateGuild(guild, false, true);
   };
   input.client.on("guildCreate", (guild) => { void handleJoin(guild); });
-  try {
-    // One current snapshot is enough for all guilds present at startup.
-    await input.refreshGuildPolicy?.();
-  } catch {
-    return;
-  }
-  for (const guild of input.client.guilds.cache.values()) {
-    if (guild.id === input.primaryId || !allowed(guild.id)) continue;
-    if (revokePublic && !ids.has(guild.id)) await updateGuild(guild, true);
-    else if (ids.has(guild.id) || publicEnabled) await updateGuild(guild, false);
-  }
+  let deferred = platformPolicyUnread();
+  finishDeferredStartup = async () => {
+    if (!deferred || platformPolicyUnread()) return;
+    deferred = false;
+    await registerJoined();
+  };
+  if (!deferred) await registerJoined();
 }

@@ -4649,6 +4649,20 @@ model PlatformPolicyRuntime {
   refusal        String?
 }
 
+/// Per server: the policy version last attempted and whether Discord took it. Written only by the active runtime
+/// (PlatformPolicySync); the owner console reads it, also for server names.
+model PlatformPolicyGuild {
+  guildId       String   @id
+  name          String
+  isPrimary     Boolean
+  joined        Boolean
+  version       Int
+  status        String
+  attempts      Int
+  errorCategory String?
+  updatedAt     DateTime
+}
+
 /// Daily blacklist member-tie check, written only by BlacklistMemberTieChecker. Counts only: no user ids, player
 /// tags or names. Not mirrored. One row per server with a member in an active blacklisted clan.
 model BlacklistMemberTie {

@@ -3,8 +3,24 @@
 /** A heartbeat older than this means Dusk is not running, or cannot be heard. */
 export const FRESH_MS = 90_000;
 
-/** The server that always gets what is being tested. */
-export const HOME = "Rising Dawn";
+const DEFAULT_HOME = "Rising Dawn";
+/** The server that always gets what is being tested, by the name Dusk recorded when it has. */
+export let HOME = DEFAULT_HOME;
+export function nameHome(policy) {
+  HOME = policy?.servers?.find((server) => server.isPrimary)?.name || DEFAULT_HOME;
+}
+
+/** The recorded name of a server, or "". */
+export const serverName = (policy, id) => policy.servers?.find((server) => server.id === id)?.name ?? "";
+
+/** What Dusk recorded Discord doing for exactly this version, or "". Servers it has not recorded are not counted. */
+export function discordSays(policy, version) {
+  const at = (status) => (policy.servers ?? []).filter((s) => s.joined && s.version === version && s.status === status).length;
+  const parts = ["updated", "waiting", "failed"].map((status) => [status, at(status)]).filter(([, count]) => count);
+  if (!parts.length) return "";
+  const servers = (count) => `${count} ${count === 1 ? "server" : "servers"}`;
+  return `Discord ${parts.map(([status, count]) => `${status} in ${servers(count)}`).join(", ")}.`;
+}
 
 const RULES = {
   all: ["Every server", "On from the moment Dusk joins a server."],
@@ -136,7 +152,7 @@ export function valueLabel(policy, row, value) {
 /** Purpose: one history row as a sentence. */
 export function changeTitle(policy, row) {
   let text;
-  if (row.kind === "set-test-server") text = `Server ${row.target} ${row.after ? "made a test server" : "removed from test servers"}`;
+  if (row.kind === "set-test-server") text = `${serverName(policy, row.target) || `Server ${row.target}`} ${row.after ? "made a test server" : "removed from test servers"}`;
   else if (row.kind === "set-tester") text = `Account ${row.target} ${row.after ? "made a tester" : "removed from testers"}`;
   else {
     const feature = featureOf(policy, row.target);
@@ -165,13 +181,16 @@ const shared = (policy) => policy.features.filter((f) => stageOf(f) === "test" &
 export function describe(policy, change) {
   if (change.kind === "set-test-server") {
     const gets = shared(policy);
+    const name = serverName(policy, change.guildId);
+    const server = name || `server ${change.guildId}`;
     return {
-      title: change.on ? `Make server ${change.guildId} a test server?` : `Stop testing in server ${change.guildId}?`,
+      title: change.on ? `Make ${server} a test server?` : `Stop testing in ${server}?`,
       verb: change.on ? "Make test server" : "Stop testing there",
       reasons: change.on ? ["Asked for a pilot", "Testing it"] : ["Test finished", "Problem reported"],
-      effects: change.on
+      effects: (change.on
         ? [gets.length ? `It gets what is set to Test servers: ${listed(gets)}.` : "Nothing is set to Test servers right now.", "It also gets anything you test later, until you remove it."]
-        : [gets.length ? `It loses what you are testing: ${listed(gets)}.` : "Nothing is set to Test servers right now.", "Released features stay on there."],
+        : [gets.length ? `It loses what you are testing: ${listed(gets)}.` : "Nothing is set to Test servers right now.", "Released features stay on there."]
+      ).concat(name ? [`Server ID ${change.guildId}.`] : []),
     };
   }
   if (change.kind === "set-tester") {
