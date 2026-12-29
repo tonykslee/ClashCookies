@@ -262,6 +262,10 @@
     {
       "path": "prisma/migrations/20261229120000_add_platform_policy/migration.sql",
       "sha256": "5d84522271573fa3c24aa83850729f575e6fb6dd6ef6ce8d529ae287517844c9"
+    },
+    {
+      "path": "prisma/migrations/20261229220000_add_blacklist_member_ties/migration.sql",
+      "sha256": "527b2e719e16a1c65666de75bb0e1d20a6195b07b6efafea4fc176a4556259e1"
     }
   ]
 }
