@@ -378,6 +378,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   potion: {
     summary: "Calculate upgrade finish time with potion boosts.",
     details: [
+      "Where personal installs are enabled, `/potion calc` also works in DMs and other servers.",
       "Use `/potion calc` to estimate when an active upgrade finishes if the selected potions are activated immediately; omit `num-pots` to recommend the minimum additional potion count.",
       "`type` selects builder, research, pet, or clock tower potion behavior, and explicit `num-pots` accepts 1 through 100. Recommendations also stop at the existing 100-potion limit and report a clear limitation when more would be required.",
       "`time-left` accepts compact or spaced `d`/`h`/`m` durations such as `3d12h45m`, `3d 12h 45m`, `12h30m`, or `45m`.",
@@ -847,6 +848,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     details: [
       "Resolves all player tags linked to your Discord account from local PlayerLink data.",
       "Reads precomputed todo snapshots (background-refreshed) for fast command-time rendering.",
+      "Where personal installs are enabled, it also works in DMs and other servers for your own linked accounts, checked against the game when you open a page.",
       "The first `/todo` use for a Discord user may take longer while their snapshots are loaded on demand.",
       "Always builds WAR, CWL, RAIDS, and GAMES pages in one response.",
       "CWL todo snapshots can include linked players outside tracked clans after the first CWL refresh hydrates their CWL context, and that first run may take a bit longer.",

@@ -300,6 +300,7 @@ import {
   handleSyncLeaderAccountsButtonInteraction,
   isSyncLeaderAccountsButtonCustomId,
 } from "../services/SyncLeaderAccountsInteractionService";
+import { isPersonalCommandUse } from "../helper/personalUse";
 
 const commandPermissionService = new CommandPermissionService();
 const GLOBAL_POST_BUTTON_PREFIX = "post-channel";
@@ -698,7 +699,9 @@ export default (client: Client, cocService: CoCService): void => {
     const componentCommand = typeof customId === "string" ? additionalSafeComponentCommand(customId) : undefined;
     // The reviewer's panel lives in a private message. It checks its own user, and the service checks the owner.
     const privateDeveloperPanel = componentCommand === "developer" && !interaction.guildId;
-    if (componentCommand && !privateDeveloperPanel && !isAdditionalGuildCommandAllowed({
+    // Discord carries over who authorized the original command, and the handler checks who pressed.
+    const personalPanel = componentCommand === "todo" && isPersonalCommandUse(interaction, "todo");
+    if (componentCommand && !privateDeveloperPanel && !personalPanel && !isAdditionalGuildCommandAllowed({
       guildId: interaction.guildId,
       commandName: componentCommand,
       primaryId: process.env.GUILD_ID ?? "",
@@ -2447,8 +2450,13 @@ const handleSlashCommand = async (
   cocService: CoCService
 ): Promise<void> => {
   const slashCommand = resolveSlashCommand(interaction.commandName, interaction.guildId);
+  const personalCommand = isPersonalCommandUse(
+    interaction,
+    interaction.commandName,
+    interaction.commandName === "potion" ? interaction.options.getSubcommand(false) : null,
+  );
 
-  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !isAdditionalGuildCommandAllowed({
+  if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction) : !personalCommand && !isAdditionalGuildCommandAllowed({
     guildId: interaction.guildId,
     commandName: interaction.commandName,
     primaryId: process.env.GUILD_ID ?? "",
@@ -2590,8 +2598,8 @@ const handleSlashCommand = async (
         const permissionStartedAtMs = Date.now();
         const targets = getCommandTargetsFromInteraction(interaction);
         // A personal-app use in a server without Dusk is not governed by that server's role settings.
-        const personalUse = isUserAppCommand(interaction.commandName) &&
-          (!interaction.guildId || interaction.authorizingIntegrationOwners?.["0"] !== interaction.guildId);
+        const personalUse = personalCommand || (isUserAppCommand(interaction.commandName) &&
+          (!interaction.guildId || interaction.authorizingIntegrationOwners?.["0"] !== interaction.guildId));
         const allowed = personalUse || await commandPermissionService.canUseAnyTarget(
           targets,
           interaction
@@ -2632,6 +2640,8 @@ const handleSlashCommand = async (
         if (autoVisibilityEnabled) {
           const visibility = getRequestedVisibility(interaction);
           const isPublic = visibility === "public";
+          // Posting uses the bot's own membership of the channel, which a personal install does not have.
+          const withoutPostButton = isPublic || personalCommand;
           const originalDeferReply = interaction.deferReply.bind(interaction);
           const originalReply = interaction.reply.bind(interaction);
           const originalEditReply = interaction.editReply.bind(interaction);
@@ -2648,7 +2658,7 @@ const handleSlashCommand = async (
               maybeAttachPostButton(
                 coerceInteractionResponseVisibility(options, isPublic),
                 interaction.user.id,
-                isPublic
+                withoutPostButton
               ) as
                 | string
                 | Record<string, unknown>
@@ -2656,7 +2666,7 @@ const handleSlashCommand = async (
 
           (interaction as any).editReply = async (options: unknown) =>
             originalEditReply(
-              maybeAttachPostButton(options, interaction.user.id, isPublic) as
+              maybeAttachPostButton(options, interaction.user.id, withoutPostButton) as
                 | string
                 | Record<string, unknown>
             );
@@ -2666,7 +2676,7 @@ const handleSlashCommand = async (
               maybeAttachPostButton(
                 coerceInteractionResponseVisibility(options, isPublic),
                 interaction.user.id,
-                isPublic
+                withoutPostButton
               ) as
                 | string
                 | Record<string, unknown>
