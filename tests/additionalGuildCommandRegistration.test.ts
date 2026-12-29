@@ -471,7 +471,8 @@ describe("additional guild slash commands", () => {
       expect(resolveSlashCommand("link", primaryId)).not.toBe(GuildLinkCommand);
       const targets = getPermissionTargetsForGuild(testId);
       expect(targets).toContain("link:verify");
-      for (const target of ["link:create", "link:delete:admin", "link:sync-clashperk", "accounts:add-weight"]) {
+      expect(targets).toContain("link:create");
+      for (const target of ["link:delete:admin", "link:sync-clashperk", "accounts:add-weight"]) {
         expect(targets).not.toContain(target);
       }
     });

@@ -44,7 +44,7 @@ export async function guildFeatureApproval(guildId: string, commandName: string)
     if (commandName === "duskit") return await (await import("./DuskitsAvailability")).readDuskitsEnabled(guildId);
     if ((await getDuskGuildEconomyAuthority(guildId)).source === "unavailable") return null;
     const { readEffectiveTransferScope } = await import("./TransferHubService");
-    return (await readEffectiveTransferScope(guildId)) !== null;
+    return (await readEffectiveTransferScope(guildId, { throwOnReadError: true })) !== null;
   } catch {
     return null;
   }

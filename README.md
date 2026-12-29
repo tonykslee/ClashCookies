@@ -13,6 +13,8 @@ The project is designed as a maintainable application, not a one-off bot script:
 - [FB-028B-3c immutable runtime preparation](docs/diagnostics/fb-028b-3c-immutable-runtime-preparation.md) — exact retained-candidate custody and unauthenticated first-legacy rollback preservation (**preparation only; production NO-GO**).
 
 ## Highlights
+
+Other servers can be given `/help`, `/announce`, `/dusk` setup, `/todo`, `/remindme`, `/accounts` and `/link` (verified, or by tag alone for your own account). Public availability is off until the owner switches it on; see [docs/commands.md](docs/commands.md).
 - TypeScript + Node.js application with a command-first Discord UX
 - Reporting and operational visibility for leaders and staff
 - FWA workflow automation for war lifecycle, mail refresh, and sync flows

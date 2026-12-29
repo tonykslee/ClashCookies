@@ -319,7 +319,6 @@ export function getPermissionTargetsForGuild(
 /** Parts of `/link` and `/accounts` that other servers do not get. */
 const PRIMARY_ONLY_LINKING_TARGETS: ReadonlySet<string> = new Set([
   "accounts:add-weight",
-  "link:create",
   "link:create:other-user",
   "link:create:admin",
   "link:delete:admin",
