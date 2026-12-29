@@ -1,4 +1,6 @@
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import { join } from "node:path";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { FEATURES, type Feature, type FeatureId, type Stage } from "../platformPolicy/featureCatalog";
 import { DISCORD_ID } from "../platformPolicy/policyDocument";
@@ -21,7 +23,8 @@ import {
 } from "./DiscordWebSession";
 
 /**
- * The owner console: sign-in for the platform owner only, and a small JSON API over the platform feature policy.
+ * The owner console: sign-in for the platform owner only, a small JSON API over the platform feature policy,
+ * and the static pages that use it.
  * It runs in its own process (src/OwnerConsole.ts) with its own database role, so nothing here may import the
  * bot, a Discord client, CoC services or pollers. Off unless enabled.
  */
@@ -33,6 +36,25 @@ const SESSION_SECONDS = 12 * 60 * 60;
 const MAX_BODY_BYTES = 16 * 1024;
 const WRITE_ATTEMPTS = { limit: 30, windowMs: 10 * 60_000 };
 const MAX_INT = 2_147_483_647;
+/** Beside `services/` in both `src` and `dist`; the build copies it there (scripts/compile-typescript.js). */
+const PAGE_DIRECTORY = join(__dirname, "..", "..", "owner-console");
+const PAGE_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; " +
+  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/**
+ * Every file a browser may fetch, by exact path. Anyone may read them, signed in or not, so none holds data or a
+ * feature name. Nothing from a request is ever joined to a file system path.
+ */
+export const PAGE_FILES: Readonly<Record<string, { file: string; type: string }>> = {
+  "/": { file: "index.html", type: "text/html; charset=utf-8" },
+  "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
+  "/words.js": { file: "words.js", type: "text/javascript; charset=utf-8" },
+  "/console.css": { file: "console.css", type: "text/css; charset=utf-8" },
+  "/favicon.svg": { file: "favicon.svg", type: "image/svg+xml" },
+  "/mark.svg": { file: "mark.svg", type: "image/svg+xml" },
+  "/fonts/anybody.woff2": { file: "fonts/anybody.woff2", type: "font/woff2" },
+  "/fonts/instrument.woff2": { file: "fonts/instrument.woff2", type: "font/woff2" },
+};
 const SECURITY_HEADERS = {
   "Cache-Control": "no-store",
   "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -138,7 +160,7 @@ async function describePolicy() {
   };
 }
 
-/** Purpose: build the request handler for one console: sign-in, sign-out and the policy API. */
+/** Purpose: build the request handler for one console: pages, sign-in, sign-out and the policy API. */
 export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleConfig; fetch?: DiscordFetch; now?: () => number }) {
   const { config } = dependencies;
   const now = dependencies.now ?? Date.now;
@@ -156,6 +178,10 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
   });
   // Signed-out sessions, by their end time. Lost on restart; only a new session secret revokes for certain.
   const signedOut = new Set<number>();
+  // Read once, so a build without its pages fails at start and not on a request.
+  const pages = new Map(
+    Object.entries(PAGE_FILES).map(([path, { file, type }]) => [path, { type, body: readFileSync(join(PAGE_DIRECTORY, file)) }]),
+  );
 
   /** Purpose: the owner's live session, re-checked against the configured owner on every request. */
   function ownerSession(request: http.IncomingMessage) {
@@ -208,6 +234,15 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
       if (String(request.headers.host ?? "").toLowerCase() !== host) return sendJson(response, 421, { outcome: "wrong_host" });
       const url = new URL(request.url ?? "/", config.origin);
       const route = `${request.method} ${url.pathname}`;
+      const page = request.method === "GET" || request.method === "HEAD" ? pages.get(url.pathname) : undefined;
+      if (page) {
+        response.writeHead(200, {
+          "Content-Security-Policy": PAGE_CSP,
+          "Content-Type": page.type,
+          "Content-Length": page.body.length,
+        });
+        return void response.end(request.method === "HEAD" ? undefined : page.body);
+      }
       // Read before sign-out clears the cookie; the shared handler still refuses a cross-site POST.
       const leaving = route === "POST /auth/logout" && request.headers.origin === config.origin ? ownerSession(request) : null;
       if (leaving) {
