@@ -7,13 +7,15 @@ const calm = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
 const frames = new Map();
 let exact = new Map();
 let representatives = new Map();
+let buildings = new Map();
 
 /** Load the packaged and loopback-only art maps. Returns whether any artwork was found. */
 export async function loadArt(location) {
   const [publicAssets, privateAssets] = await Promise.all([loadPublicAssetManifest(location), loadPrivatePreviewManifest(location)]);
   exact = new Map([...publicAssets, ...privateAssets]);
   representatives = publicAssets.representatives ?? new Map();
-  return exact.size + representatives.size > 0;
+  buildings = publicAssets.buildings ?? new Map();
+  return exact.size + representatives.size + buildings.size > 0;
 }
 
 /**
@@ -101,9 +103,18 @@ export function artNode(key, level, name, options) {
   return render(exact.get(`${key}:${level}`), artworkFor(key, level)?.path ?? null, name, options);
 }
 
-/** Artwork for an active build. Non-defense items may use their packaged Level 1 representative. */
+/** The picture of one non-defense building at its level, or null when the package has none. */
+export function buildingArtNode(id, level, name) {
+  // The export can omit the Crafting Station's level; it has a single picture.
+  const art = buildings.get(`${id}:${id === 1000097 ? level || 1 : level}`);
+  return art ? render(art, null, name) : null;
+}
+
+/** Artwork for an active build. A building shows its level's picture; other items may use a Level 1 representative. */
 export function buildArtNode(build) {
   const level = build.currentLevel === 0 ? build.pendingLevel : build.currentLevel;
+  const picture = build.category === 'building' ? buildingArtNode(build.id, level, build.name) : null;
+  if (picture) return picture;
   const representative = representativeArtForBuild(build, representatives);
   if (!representative) return artNode(build.key, level, build.name);
   const node = render(representative, null, build.name);

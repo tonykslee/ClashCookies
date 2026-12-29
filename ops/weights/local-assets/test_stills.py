@@ -72,6 +72,14 @@ class StillsTest(unittest.TestCase):
             digest, name = line.split("  ")
             self.assertEqual(hashlib.sha256((self.root / "out" / name).read_bytes()).hexdigest(), digest)
 
+    def test_measures_building_pictures_and_keeps_their_files(self):
+        art = self.store(picture((100, 100), (25, 25, 74, 99)), False)
+        self.manifest(assets=[], buildings=[{"id": 1000070, "level": level, "still": art} for level in (1, 2)])
+        result = self.build()
+        for record in result["buildings"]:
+            self.assertEqual(record["frame"]["bounds"], [0.25, 0.25, 0.5, 0.75])
+            self.assertTrue((self.root / "out" / record["still"]["url"].lstrip("/")).is_file())
+
     def test_keeps_a_matching_still_and_replaces_one_with_another_shape(self):
         moving = self.store(picture((100, 200), (10, 10, 90, 190), (12, 10, 90, 190)), True)
         same = self.store(picture((50, 100), (5, 5, 45, 95)), False)
