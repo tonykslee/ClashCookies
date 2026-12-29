@@ -4,6 +4,7 @@ import { GuildClanCommand } from "../src/commands/GuildClan";
 import { prisma } from "../src/prisma";
 import { GUILD_CLAN_LIMIT, GuildClanService } from "../src/services/GuildClanService";
 import { setJoinedGuildSource } from "../src/services/GuildCollectionAccess";
+import { guildSetupService } from "../src/services/GuildSetupService";
 
 /**
  * Real PostgreSQL proof that each server owns its own clan list.
@@ -20,6 +21,11 @@ const service = new GuildClanService();
 const tags = async (guildId: string) => (await service.list(guildId)).map((clan) => clan.clanTag);
 // Collection and rewards run only for servers Dusk is in.
 setJoinedGuildSource(() => [SERVER_A, SERVER_B, "1", "2", "300000000000000003"]);
+/** `/clan` answers a public server only once it is turned on. */
+const turnOn = async (...guildIds: string[]) => {
+  for (const guildId of guildIds) await guildSetupService.turnOn(guildId);
+  guildSetupService.forget();
+};
 
 describe.skipIf(!databaseUrl)("guild clan registry", () => {
   beforeAll(async () => {
@@ -77,6 +83,7 @@ describe.skipIf(!databaseUrl)("guild clan registry", () => {
 
   describe("/clan in another server", () => {
     const cocService = { getClan: vi.fn(async (tag: string) => ({ name: `Clan ${tag}` })) };
+    beforeEach(() => turnOn(SERVER_A, SERVER_B));
 
     async function run(guildId: string, subcommand: string, tag?: string, administrator = true, type = "COMPETITIVE") {
       const editReply = vi.fn(async (_input: { content: string }) => undefined);
@@ -466,6 +473,7 @@ describe.skipIf(!databaseUrl)("server clan health", () => {
   it("refuses a clan the server has not listed", async () => {
     await prisma.guildClan.deleteMany();
     await prisma.guildClan.create({ data: { guildId: SERVER_A, clanTag: CLAN } });
+    await turnOn(SERVER_B);
     const editReply = vi.fn();
     const interaction = {
       guildId: SERVER_B,

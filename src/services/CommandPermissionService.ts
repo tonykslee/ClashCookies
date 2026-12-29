@@ -1,3 +1,4 @@
+import { holdsLeaderRole } from "./GuildFeatureAccess";
 import {
   ButtonInteraction,
   ChannelSelectMenuInteraction,
@@ -603,6 +604,11 @@ function isFwaLeaderDefaultTarget(target: string): boolean {
 function isKnownTarget(target: string): target is CommandPermissionTarget {
   return (COMMAND_PERMISSION_TARGETS as readonly string[]).includes(target);
 }
+
+/** What a server's leader role may do without a grant. Server-wide settings (`set`, `reset`) are not included. */
+const LEADER_ROLE_TARGETS: ReadonlySet<string> = new Set(
+  ["create", "list", "show", "post", "ping", "manage", "edit", "delete", "report", "refresh"].map((sub) => `roster:${sub}`),
+);
 
 type PermissionDefaultKind = "everyone" | "fwa_leader" | "administrator" | "owner";
 
@@ -1249,6 +1255,8 @@ export class CommandPermissionService {
   async canUseAnyTarget(
     targets: string[],
     interaction: GuildInteraction,
+    /** `leaderRole: false` leaves out the server's leader role, for actions that change settings. */
+    options: { leaderRole?: boolean } = {},
   ): Promise<boolean> {
     if (targets.some(isOwnerOnlyTarget)) {
       return Boolean(process.env.DUSK_PLATFORM_OWNER_ID && interaction.user.id === process.env.DUSK_PLATFORM_OWNER_ID);
@@ -1264,7 +1272,14 @@ export class CommandPermissionService {
     }
 
     const userRoles = await getInteractionRoleIds(interaction);
-    return this.rolesAllowTargets(targets, interaction.guildId, userRoles);
+    if (await this.rolesAllowTargets(targets, interaction.guildId, userRoles)) return true;
+    const { guildId } = interaction;
+    // A subcommand's own target decides: the bare `roster` parent never widens it.
+    const asked = targets.filter((target) => target.includes(":"));
+    if (options.leaderRole === false || !guildId || !asked.length || !asked.every((t) => LEADER_ROLE_TARGETS.has(t))) {
+      return false;
+    }
+    return holdsLeaderRole(guildId, userRoles);
   }
 
   /**

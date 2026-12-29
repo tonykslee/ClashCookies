@@ -20,10 +20,10 @@ export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set(["help", "announce", "dusk"
 // public rollout flag. `/permission` lets a server administrator change policy, so it stays here until it is
 // separately approved for public servers.
 // `/clan`, `/link` and `/accounts` are the reduced server variants (`commands/GuildServerCommands.ts`).
-export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "clan", "shop", "roster", "developer"]);
+export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["permission", "shop", "roster", "developer"]);
 
 /** Hidden from ordinary public servers: pilots, or public servers the feature's own approval gate allows. */
-export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["duskit", "transfer-hub", "base-contest"]);
+export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["clan", "duskit", "transfer-hub", "base-contest"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
@@ -32,15 +32,20 @@ export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
   ...ADDITIONAL_GATED_COMMAND_NAMES,
 ]);
 
-/** Commands whose every use requires Administrator, so Discord hides them from other members. */
+/** Administrator by default, so Discord hides them from other members. A leader role opens `/clan` (see below). */
 const ADMINISTRATOR_ONLY_COMMAND_NAMES = new Set(["dusk", "clan"]);
 const ADMINISTRATOR_PERMISSION = "8";
 
 /** The approval gate of a gated feature. `null` means it could not be read, so nothing should change. */
 export async function guildFeatureApproval(guildId: string, commandName: string): Promise<boolean | null> {
   if (commandName === "base-contest") return isBaseContestEnabled(guildId);
-  if (commandName !== "transfer-hub" && commandName !== "duskit") return false;
+  if (commandName !== "clan" && commandName !== "transfer-hub" && commandName !== "duskit") return false;
   try {
+    if (commandName === "clan") {
+      // `read` throws when the state is unreadable; the cached `access` would report it as off.
+      const state = await (await import("./GuildSetupService")).guildSetupService.read(guildId);
+      return state.status === "on" && state.clans.length > 0;
+    }
     if (commandName === "duskit") return await (await import("./DuskitsAvailability")).readDuskitsEnabled(guildId);
     if ((await getDuskGuildEconomyAuthority(guildId)).source === "unavailable") return null;
     const { readEffectiveTransferScope } = await import("./TransferHubService");
@@ -50,7 +55,30 @@ export async function guildFeatureApproval(guildId: string, commandName: string)
   }
 }
 
-/** The synchronous half of the gates. Duskits and the transfer hub need the database, so their handlers enforce it. */
+/** The server's leader role, null when it has none, undefined when that could not be read. */
+async function readGuildLeaderRole(guildId: string): Promise<string | null | undefined> {
+  try {
+    return (await (await import("./GuildSetupService")).guildSetupService.read(guildId)).leaderRoleId;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `/clan` as one server should have it. Duskit rewards stay with pilots. A leader role lifts the Administrator
+ * default so its holders see the command; when the role is unreadable the registered visibility is left alone.
+ */
+function guildClanPayload(command: { name: string }, pilot: boolean, leaderRoleId: string | null | undefined) {
+  const payload: Record<string, unknown> & { name: string } = { ...command };
+  if (!pilot && Array.isArray(payload.options)) {
+    payload.options = payload.options.filter((option: { name: string }) => option.name !== "rewards");
+  }
+  if (leaderRoleId === undefined) delete payload.default_member_permissions;
+  else if (leaderRoleId) payload.default_member_permissions = null;
+  return payload;
+}
+
+/** The synchronous half of the gates. `/clan`, Duskits and the transfer hub need the database, so their handlers enforce it. */
 function guildFeatureOpen(guildId: string, commandName: string): boolean {
   return commandName !== "base-contest" || isBaseContestEnabled(guildId);
 }
@@ -103,9 +131,8 @@ function commandMatches(registered: RegisteredCommand, desired: Record<string, u
   const current = registered.toJSON?.() ?? registered;
   return Object.entries(desired).every(([key, value]) => {
     // discord.js exposes this one only under its camelCase name.
-    const actual = key === "default_member_permissions" && registered.defaultMemberPermissions
-      ? String(registered.defaultMemberPermissions.bitfield)
-      : current[key];
+    const actual = key !== "default_member_permissions" ? current[key]
+      : registered.defaultMemberPermissions ? String(registered.defaultMemberPermissions.bitfield) : current[key] ?? null;
     return stableJson(actual) === stableJson(value);
   });
 }
@@ -176,6 +203,7 @@ type Input = {
   guildPolicyAllows?: (guildId: string) => boolean;
   refreshGuildPolicy?: () => Promise<void>;
   guildFeatureApproval?: typeof guildFeatureApproval;
+  guildLeaderRole?: typeof readGuildLeaderRole;
   commands: Array<{ name: string }>;
   config: RegisterGuildCommandsInput["config"];
   logger?: RegisterGuildCommandsInput["logger"];
@@ -203,10 +231,13 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
       : command);
   if (!serverCommands.length) return;
   const approval = input.guildFeatureApproval ?? guildFeatureApproval;
+  const leaderRole = input.guildLeaderRole ?? readGuildLeaderRole;
 
   /** What one server should have, and which audited names it must lose. */
   const entitlements = async (guildId: string, pilot: boolean) => {
-    if (pilot) return { wanted: serverCommands, staleNames: [] as string[] };
+    const personalize = async (commands: typeof serverCommands) => Promise.all(commands.map(async (command) =>
+      command.name === "clan" ? guildClanPayload(command, pilot, await leaderRole(guildId)) : command));
+    if (pilot) return { wanted: await personalize(serverCommands), staleNames: [] as string[] };
     const wanted = serverCommands.filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name));
     const staleNames = [...ADDITIONAL_PILOT_COMMAND_NAMES];
     for (const name of ADDITIONAL_GATED_COMMAND_NAMES) {
@@ -215,7 +246,7 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
       const command = approved && serverCommands.find((candidate) => candidate.name === name);
       if (command) wanted.push(command);
     }
-    return { wanted, staleNames };
+    return { wanted: await personalize(wanted), staleNames };
   };
   const logger = input.logger ?? console;
   const allowed = input.guildPolicyAllows ?? (() => true);
@@ -243,7 +274,10 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
           } else if (match) {
             if (!commandMatches(match, command as Record<string, unknown>)) await match.edit(command);
           } else {
-            await manager.create(command);
+            // A new `/clan` starts hidden even when the leader role could not be read.
+            await manager.create(command.name === "clan" && !("default_member_permissions" in command)
+              ? { ...command, default_member_permissions: ADMINISTRATOR_PERMISSION }
+              : command);
           }
         }
         for (const name of staleNames) {
