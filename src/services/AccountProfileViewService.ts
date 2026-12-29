@@ -9,7 +9,7 @@ import {
   TextDisplayBuilder,
   ThumbnailBuilder,
 } from "discord.js";
-import { BUILDING_GROUPS, buildingIconEmojiName, profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
+import { BUILDING_GROUPS, SUPPORT_GROUPS, type BuildingGroups, buildingIconEmojiName, profileIconEmojiName, type ProfileIconKind } from "./accountProfileIcons";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import type {
   LivePlayer,
@@ -26,7 +26,7 @@ import { WEIGHT_CHECK_POINTS } from "./weightLabCheckPoints";
 
 export const ACCOUNT_PROFILE_PAGES = ["overview", "progression", "todo", "stats", "history"] as const;
 export type ProfilePage = (typeof ACCOUNT_PROFILE_PAGES)[number];
-export const PROGRESSION_TABS = ["buildings", "troops", "heroes"] as const;
+export const PROGRESSION_TABS = ["buildings", "other", "troops", "heroes"] as const;
 export type ProgressionTab = (typeof PROGRESSION_TABS)[number];
 
 /** o: the owner's private view. x: someone else's tag. p: posted publicly. Only `o` shows private records. */
@@ -64,7 +64,7 @@ const PAGE_LABELS: Record<ProfilePage, [string, string]> = {
   stats: ["Stats", "Donations, hit rate, capital gold"],
   history: ["Clan history", "When you joined and left"],
 };
-const TAB_LABELS: Record<ProgressionTab, string> = { buildings: "Buildings", troops: "Troops", heroes: "Heroes & equipment" };
+const TAB_LABELS: Record<ProgressionTab, string> = { buildings: "Buildings", other: "Army & resources", troops: "Troops", heroes: "Heroes & equipment" };
 
 /** Someone else's tag shows only what the game shows everyone. */
 export function pagesFor(mode: ProfileMode): ProfilePage[] {
@@ -263,15 +263,15 @@ function iconGrid(cells: Cell[], budget: number): string {
   return rows.join("\n");
 }
 
-function villageGroups(village: NonNullable<SavedVillage>, icons: ReadonlyMap<string, string>): string[] {
+function villageGroups(village: NonNullable<SavedVillage>, sections: BuildingGroups, icons: ReadonlyMap<string, string>): string[] {
   const rows = [...(village.village.buildings ?? []), ...(village.village.traps ?? [])];
-  const groups = BUILDING_GROUPS.flatMap(([title, items]) => {
-    const entries = items.flatMap(([id, name]) => {
+  const groups = sections.flatMap(([title, items]) => {
+    const entries = items.flatMap(([id, name, listedMax]) => {
       const counts = new Map<number, number>();
       for (const row of rows) {
         if (row.data === id && row.lvl) counts.set(row.lvl, (counts.get(row.lvl) ?? 0) + (row.cnt ?? 1));
       }
-      const max = Math.max(...Object.keys(WEIGHT_CHECK_POINTS[id] ?? {}).map(Number));
+      const max = listedMax ?? Math.max(...Object.keys(WEIGHT_CHECK_POINTS[id] ?? {}).map(Number));
       return [...counts.entries()].sort(([a], [b]) => b - a).map(([lvl, count]) => ({
         icon: icons.get(buildingIconEmojiName(id, lvl)),
         name,
@@ -301,7 +301,12 @@ export function buildBuildingsPage(
   const { weight, village } = model;
   const container = startPage(frame, ACCOUNT_PROFILE_COLOR.normal);
   const lab = new ButtonBuilder().setStyle(ButtonStyle.Link).setURL(WEIGHT_LAB_URL).setLabel("Open Weight Lab");
-  if (weight.kind === "none") {
+  const other = frame.tab === "other";
+  if (other) {
+    if (!village) container.addSectionComponents(new SectionBuilder()
+      .addTextDisplayComponents(text("### No village saved\nPaste your village in Weight Lab to see these levels."))
+      .setButtonAccessory(lab));
+  } else if (weight.kind === "none") {
     container.addSectionComponents(new SectionBuilder()
       .addTextDisplayComponents(text("### No war weight logged\nPaste your village in Weight Lab to record it. Your building levels appear here too."))
       .setButtonAccessory(lab));
@@ -310,11 +315,11 @@ export function buildBuildingsPage(
     container.addSectionComponents(new SectionBuilder().addTextDisplayComponents(summary).setButtonAccessory(lab));
   }
   if (village) {
-    const groups = villageGroups(village, icons);
-    container.addSeparatorComponents(new SeparatorBuilder());
+    const groups = villageGroups(village, other ? SUPPORT_GROUPS : BUILDING_GROUPS, icons);
+    if (!other) container.addSeparatorComponents(new SeparatorBuilder());
     for (const group of groups) container.addTextDisplayComponents(text(group));
     container.addTextDisplayComponents(text(`${groups.length ? "-# `8/9` has levels left. A single number is maxed.\n" : ""}-# From the village you saved in Weight Lab ${day(village.savedAt)}`));
-  } else if (weight.kind !== "none") {
+  } else if (!other && weight.kind !== "none") {
     container.addTextDisplayComponents(text("**Buildings**\nSave your village in Weight Lab to see levels here."));
   }
   return finish(container, frame);
