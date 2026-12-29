@@ -31,6 +31,8 @@ import {
   loadProfileWeight,
   resetAccountProfileCacheForTest,
 } from "../src/services/AccountProfileDataService";
+import { summarizeLeftToDo } from "../src/services/AccountProfileViewService";
+import { LIVE_READS_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
 
 const TAG = "#PYLQ0289";
 const HOME = "900000000000000001";
@@ -131,6 +133,16 @@ describe("live check of what is left", () => {
     state.todo.mockResolvedValue(status);
     return (await loadProfileTodo({ discordUserId: "1", tag: TAG, todoGuildId: null, recordGuildIds: [], cocService: cocService as never, nowMs: now }))!.status;
   };
+
+  it("still looks the player up when the checks for this minute are used, and says it could not check", async () => {
+    // One read is left: the lookup takes it, whatever the time within the minute.
+    for (let n = 0; n < LIVE_READS_PER_MINUTE - 1; n += 1) liveReadAdmission.admit(`other-${n}`, "player")!();
+    const service = coc();
+    const status = await load(service, { ...stored(), checked: false, war: null, cwl: null, raids: null, games: null });
+    expect(service.getPlayerRaw).toHaveBeenCalledTimes(1);
+    expect(service.getCurrentWar).not.toHaveBeenCalled();
+    expect(summarizeLeftToDo({ status } as never)).toContain("could not check");
+  });
 
   it("replaces an old stored answer with the game's current war", async () => {
     const status = await load(coc({ getCurrentWar: vi.fn().mockResolvedValue(war("inWar", 1)) }));

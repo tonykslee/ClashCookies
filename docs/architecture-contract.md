@@ -427,6 +427,7 @@ Rules:
 - Clan Games lifecycle and progress are owned by the dedicated `gamesActive`, `gamesCycleKey`, stored baseline/point totals, and `gamesEndsAt` fields, while clan ownership for GAMES intentionally remains current membership through `clanTag`/`clanName`.
 - Changing current clans does not rewrite an already-observed active WAR, RAID, or CWL owner.
 - `TodoUserUsage` is the lightweight per-user activation owner for `/todo` background refresh eligibility.
+- `/todo` from a personal install is a read-only view: `PersonalTodoService` reads the member's `PlayerLink` rows, their stored snapshots and the game. It never writes a snapshot or `TodoUserUsage`, and reads no guild or FWA table. `LiveReadAdmission` owns the limits on its game reads and on every live read in `/account`; a refused read is shown as unchecked, never queued without bound.
 - `CwlEventInstance` owns CWL event identity and lifecycle, while `season` remains display metadata rather than event identity.
 - `CwlEventClan` owns the authoritative current-event pointer for a clan.
 - `CwlEventWarTag` owns the war-tag-to-event mapping used to resolve later refreshes idempotently.
