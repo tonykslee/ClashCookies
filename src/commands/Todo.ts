@@ -11,9 +11,11 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { isPersonalUse } from "../helper/personalUse";
 import { listPlayerLinksForDiscordUser } from "../services/PlayerLinkService";
 import { CoCService } from "../services/CoCService";
 import { cocRequestQueueService } from "../services/CoCRequestQueueService";
+import { loadPersonalTodoPage } from "../services/PersonalTodoService";
 import { cwlStateService } from "../services/CwlStateService";
 import {
   bumpTodoRenderCacheGenerationForUser,
@@ -35,6 +37,9 @@ const TODO_EMBED_COLOR_DEFAULT = 0x5865f2;
 const TODO_EMBED_COLOR_INCOMPLETE = 0xed4245;
 const TODO_EMBED_COLOR_COMPLETE = 0x57f287;
 const TODO_GUILD_SCOPE_DM = "dm";
+/** Marks a view opened through the member's own install: their own accounts only, and nothing from a server. */
+const TODO_SCOPE_PERSONAL = "me";
+const TODO_LINK_ACCOUNTS_URL = "https://duskhq.xyz/account";
 const TODO_CWL_FIRST_RUN_NOTICE =
   "The first /todo CWL run may take a bit longer while CWL state is refreshed.";
 const TODO_INITIAL_REFRESH_TIMEOUT_MS = 3000;
@@ -226,10 +231,13 @@ function resolveTodoGuildScopeId(guildId: string | null | undefined): string {
 /** Purpose: validate that one parsed guild scope still matches the interaction guild. */
 function isTodoGuildScopeMismatch(
   parsedGuildScopeId: string | null,
-  interactionGuildId: string | null,
+  interaction: Pick<ButtonInteraction, "guildId" | "authorizingIntegrationOwners">,
 ): boolean {
+  // A personal view stays usable wherever the member's install works, and never turns into a server view.
+  const personalView = parsedGuildScopeId === TODO_SCOPE_PERSONAL;
+  if (personalView || isPersonalUse(interaction)) return personalView !== isPersonalUse(interaction);
   if (!parsedGuildScopeId) return false;
-  return parsedGuildScopeId !== resolveTodoGuildScopeId(interactionGuildId);
+  return parsedGuildScopeId !== resolveTodoGuildScopeId(interaction.guildId);
 }
 
 /** Purpose: build one stable todo-page button custom-id. */
@@ -444,6 +452,7 @@ async function buildTodoRenderResult(input: {
   selectedType: TodoType;
   scope: TodoButtonScope;
 }): Promise<TodoRenderResult> {
+  if (input.scope.guildScopeId === TODO_SCOPE_PERSONAL) return buildPersonalTodoRenderResult(input);
   const pages = await buildTodoPagesForUser({
     discordUserId: input.scope.targetUserId,
     guildScopeId: input.scope.guildScopeId,
@@ -474,6 +483,73 @@ async function buildTodoRenderResult(input: {
   };
 }
 
+/** Purpose: the same view for a personal install, checked against the game and never against a server. */
+async function buildPersonalTodoRenderResult(input: {
+  cocService: CoCService;
+  selectedType: TodoType;
+  scope: TodoButtonScope;
+}): Promise<TodoRenderResult> {
+  const type = normalizeTodoType(input.selectedType);
+  const view = await loadPersonalTodoPage({
+    discordUserId: input.scope.requesterUserId,
+    type,
+    cocService: input.cocService,
+  });
+  if (view.linkedPlayerCount <= 0) {
+    return {
+      ok: false,
+      message: `You have no linked accounts yet. [Link one on duskhq.xyz](<${TODO_LINK_ACCOUNTS_URL}>), then run \`/todo\` again.`,
+    };
+  }
+  return {
+    ok: true,
+    payload: {
+      embeds: [
+        buildTodoEmbed({
+          selectedType: type,
+          linkedPlayerCount: view.linkedPlayerCount,
+          pageText: view.page,
+          sidebarState: view.sidebarState,
+        }),
+      ],
+      components: buildTodoComponentRows(input.scope, type),
+    },
+  };
+}
+
+/**
+ * Purpose: page and refresh buttons of a personal view. Both only read: recent answers are shared for a minute and
+ * older ones are read again within the member's limit, so pressing repeatedly adds no work.
+ */
+async function handlePersonalTodoButton(
+  interaction: ButtonInteraction,
+  cocService: CoCService,
+  parsed: ParsedTodoButtonScope,
+): Promise<void> {
+  if (interaction.user.id !== parsed.requesterUserId || parsed.requesterUserId !== parsed.targetUserId) {
+    await interaction.reply({ ephemeral: true, content: "Only the command requester can use this button." });
+    return;
+  }
+  await interaction.deferUpdate();
+  const scope = {
+    guildScopeId: TODO_SCOPE_PERSONAL,
+    requesterUserId: parsed.requesterUserId,
+    targetUserId: parsed.requesterUserId,
+  };
+  try {
+    const result = await buildTodoRenderResult({ cocService, selectedType: parsed.type, scope });
+    if (!result.ok) {
+      await interaction.editReply({ content: result.message, embeds: [], components: [] });
+      return;
+    }
+    await rememberLastViewedTodoType({ discordUserId: parsed.requesterUserId, type: parsed.type });
+    await interaction.editReply({ content: null, ...result.payload });
+  } catch (err) {
+    console.error(`[todo] event=personal_button_failed user=${parsed.requesterUserId} type=${parsed.type} error=${formatError(err)}`);
+    await interaction.followUp({ ephemeral: true, content: TODO_REFRESH_ERROR_MESSAGE }).catch(() => undefined);
+  }
+}
+
 /** Purpose: handle `/todo` page button interactions with strict user scoping. */
 export async function handleTodoPageButtonInteraction(
   interaction: ButtonInteraction,
@@ -482,11 +558,15 @@ export async function handleTodoPageButtonInteraction(
   const parsed = parseTodoPageButtonCustomId(interaction.customId);
   if (!parsed) return;
 
-  if (isTodoGuildScopeMismatch(parsed.guildScopeId, interaction.guildId)) {
+  if (isTodoGuildScopeMismatch(parsed.guildScopeId, interaction)) {
     await interaction.reply({
       ephemeral: true,
       content: "This todo view is no longer valid for this guild.",
     });
+    return;
+  }
+  if (parsed.guildScopeId === TODO_SCOPE_PERSONAL) {
+    await handlePersonalTodoButton(interaction, cocService, parsed);
     return;
   }
 
@@ -544,11 +624,15 @@ export async function handleTodoRefreshButtonInteraction(
   const parsed = parseTodoRefreshButtonCustomId(interaction.customId);
   if (!parsed) return;
 
-  if (isTodoGuildScopeMismatch(parsed.guildScopeId, interaction.guildId)) {
+  if (isTodoGuildScopeMismatch(parsed.guildScopeId, interaction)) {
     await interaction.reply({
       ephemeral: true,
       content: "This todo view is no longer valid for this guild.",
     });
+    return;
+  }
+  if (parsed.guildScopeId === TODO_SCOPE_PERSONAL) {
+    await handlePersonalTodoButton(interaction, cocService, parsed);
     return;
   }
 
@@ -693,6 +777,20 @@ export const Todo: Command = {
       ? null
       : rememberedTypeBeforeUpdate;
     const selectedType = explicitType ?? rememberedType ?? normalizeTodoType(null);
+    if (isPersonalUse(interaction)) {
+      // No first-use hydration and no activation: installing or using the app must not start background polling.
+      const personal = await buildTodoRenderResult({
+        cocService,
+        selectedType,
+        scope: {
+          guildScopeId: TODO_SCOPE_PERSONAL,
+          requesterUserId: interaction.user.id,
+          targetUserId: interaction.user.id,
+        },
+      });
+      await interaction.editReply(personal.ok ? personal.payload : personal.message);
+      return;
+    }
     const shouldRefreshNonTrackedCwl = selectedType === "CWL";
     const hasUsedTodo = await todoUserUsageService.hasUsedTodo({
       discordUserId: interaction.user.id,

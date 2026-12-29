@@ -2,6 +2,7 @@ import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { buildAccountDisplayRows } from "./AccountDisplayService";
 import { applyLiveStatus, resetAccountProfileLiveCacheForTest } from "./AccountProfileLiveService";
+import { evictOldest, liveReadAdmission, startLiveRead, type LiveReadScope } from "./LiveReadAdmission";
 import { ActivitySignalService } from "./ActivitySignalService";
 import type { CoCService } from "./CoCService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
@@ -80,19 +81,24 @@ export function resetAccountProfileCacheForTest(): void {
 }
 
 /** Purpose: one shared, short-lived live player read, so switching pages does not repeat the game API call. */
-export async function loadLivePlayer(cocService: CoCService, tag: string): Promise<LivePlayer | null> {
+export async function loadLivePlayer(cocService: CoCService, tag: string, scope?: LiveReadScope): Promise<LivePlayer | null> {
   const cached = liveCache.get(tag);
-  if (cached && Date.now() - cached.at < LIVE_TTL_MS) return cached.player;
-  if (liveCache.size >= LIVE_CACHE_LIMIT) liveCache.clear();
-  const player: Promise<LivePlayer | null> = Promise.resolve()
-    .then(() => cocService.getPlayerRaw(tag))
+  if (cached && Date.now() - cached.at < LIVE_TTL_MS) {
+    scope?.onRead?.(cached.at);
+    return cached.player;
+  }
+  liveCache.delete(tag);
+  evictOldest(liveCache, LIVE_CACHE_LIMIT);
+  const player: Promise<LivePlayer | null> = startLiveRead<LivePlayer | null>(scope, () => cocService.getPlayerRaw(tag))
     .catch(() => null)
     .then((value: LivePlayer | null) => {
       // A failed read is not cached; the next press tries again.
       if (!value) liveCache.delete(tag);
       return value;
     });
-  liveCache.set(tag, { at: Date.now(), player });
+  const at = Date.now();
+  liveCache.set(tag, { at, player });
+  scope?.onRead?.(at);
   return player;
 }
 
@@ -219,11 +225,15 @@ type RaidLog = Map<string, number> | null;
 const raidLogs = new Map<string, { at: number; log: Promise<RaidLog> }>();
 
 /** Attacks by player tag for this weekend; empty when the clan has not started it, null when it could not be read. */
-function readRaidLog(clanTag: string, window: { startMs: number; endMs: number }, cocService: CoCService, nowMs: number): Promise<RaidLog> {
+function readRaidLog(clanTag: string, window: { startMs: number; endMs: number }, cocService: CoCService, nowMs: number, scope?: LiveReadScope): Promise<RaidLog> {
   const cached = raidLogs.get(clanTag);
-  if (cached && nowMs - cached.at < RAID_LOG_TTL_MS) return cached.log;
-  if (raidLogs.size >= LIVE_CACHE_LIMIT) raidLogs.clear();
-  const log = cocService.getClanCapitalRaidSeasons(clanTag, 2).then((seasons): RaidLog => {
+  if (cached && nowMs - cached.at < RAID_LOG_TTL_MS) {
+    scope?.onRead?.(cached.at);
+    return cached.log;
+  }
+  raidLogs.delete(clanTag);
+  evictOldest(raidLogs, LIVE_CACHE_LIMIT);
+  const log = startLiveRead(scope, () => cocService.getClanCapitalRaidSeasons(clanTag, 2)).then((seasons): RaidLog => {
     const season = seasons.find((entry) =>
       parseCocTime(entry.startTime)?.getTime() === window.startMs || parseCocTime(entry.endTime)?.getTime() === window.endMs);
     return new Map((season?.members ?? []).map((member) => [normalizeClashTagWithHash(String(member.tag ?? "")), Number(member.attacks) || 0]));
@@ -232,6 +242,7 @@ function readRaidLog(clanTag: string, window: { startMs: number; endMs: number }
     return null;
   });
   raidLogs.set(clanTag, { at: nowMs, log });
+  scope?.onRead?.(nowMs);
   return log;
 }
 
@@ -239,17 +250,18 @@ function readRaidLog(clanTag: string, window: { startMs: number; endMs: number }
  * Purpose: this weekend's attacks from the raid logs of the clan already on record and the clan the account is in now.
  * Zero is reported only when the current clan's log was read; otherwise the stored answer stands.
  */
-async function readRaidProgress(
+export async function readRaidProgress(
   tag: string,
   stored: NonNullable<TodoAccountStatus["raids"]>,
   cocService: CoCService,
   nowMs: number,
+  scope?: LiveReadScope,
 ): Promise<NonNullable<TodoAccountStatus["raids"]>> {
   const window = resolveRaidWeekendWindow(nowMs);
-  const live = await loadLivePlayer(cocService, tag);
+  const live = await loadLivePlayer(cocService, tag, scope);
   const currentClan = normalizeClashTagWithHash(live?.clan?.tag ?? "") || null;
   for (const clanTag of new Set([stored.clanTag, currentClan].filter((clan): clan is string => Boolean(clan)))) {
-    const log = await readRaidLog(clanTag, window, cocService, nowMs);
+    const log = await readRaidLog(clanTag, window, cocService, nowMs, scope);
     const used = log?.get(tag);
     const clanName = clanTag === currentClan ? live?.clan?.name ?? null : stored.clanName;
     if (used !== undefined) return { ...stored, used: Math.min(used, stored.max), clanTag, clanName };
@@ -264,10 +276,11 @@ async function withRaidLog(
   stored: NonNullable<TodoAccountStatus["raids"]>,
   cocService: CoCService,
   nowMs: number,
+  scope?: LiveReadScope,
 ): Promise<NonNullable<TodoAccountStatus["raids"]>> {
   let timer: NodeJS.Timeout | undefined;
   const result = await Promise.race([
-    readRaidProgress(tag, stored, cocService, nowMs).catch(() => stored),
+    readRaidProgress(tag, stored, cocService, nowMs, scope).catch(() => stored),
     new Promise<typeof stored>((resolve) => { timer = setTimeout(() => resolve(stored), RAID_LOG_WAIT_MS); }),
   ]);
   clearTimeout(timer);
@@ -275,19 +288,19 @@ async function withRaidLog(
 }
 
 /** Purpose: the stored status brought up to date for one account; marked unsure when the player cannot be read. */
-async function checkLive(tag: string, status: TodoAccountStatus, cocService: CoCService, nowMs: number): Promise<TodoAccountStatus> {
+async function checkLive(tag: string, status: TodoAccountStatus, cocService: CoCService, nowMs: number, scope: LiveReadScope): Promise<TodoAccountStatus> {
   const player = await loadLivePlayer(cocService, tag);
   if (!player) return { ...status, stale: status.checked };
   const window = resolveRaidWeekendWindow(nowMs);
   const stored = status.raids ?? (!status.checked && window.active
     ? { used: null, max: 6, endsAt: new Date(window.endMs), clanTag: null, clanName: null }
     : null);
-  const raids = (stored ? withRaidLog(tag, stored, cocService, nowMs) : Promise.resolve(null)).then((value) => ({
+  const raids = (stored ? withRaidLog(tag, stored, cocService, nowMs, scope) : Promise.resolve(null)).then((value) => ({
     value,
     // The raid check hands the stored answer straight back when the log could not settle it.
     known: !stored || value !== stored || stored.used === stored.max,
   }));
-  return applyLiveStatus({ tag, status, player, cocService, nowMs, raids });
+  return applyLiveStatus({ tag, status, player, cocService, nowMs, raids, scope });
 }
 
 /** Purpose: names for clan tags from the clan lists Dusk keeps. */
@@ -327,7 +340,9 @@ export async function loadProfileTodo(input: {
   });
   if (!status) return null;
   // The status exists only for an account the viewer holds.
-  if (input.cocService) status = await checkLive(input.tag, status, input.cocService, nowMs);
+  if (input.cocService) status = await checkLive(input.tag, status, input.cocService, nowMs, {
+    admit: () => liveReadAdmission.admit(input.discordUserId),
+  });
 
   // Server clan wars keep their attacks in their own table.
   if (status.war && status.war.attacks.length === 0 && status.war.used > 0 && status.war.clanTag) {
