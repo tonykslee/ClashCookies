@@ -13,6 +13,7 @@ import { recordFetchEvent } from "../helper/fetchTelemetry";
 import { toFailureTelemetry } from "./telemetry/ingest";
 import { cocRequestQueueService } from "./CoCRequestQueueService";
 import { getCoCQueueContext } from "./CoCQueueContext";
+import { toSafeCoCError } from "./CoCProviderError";
 import { getTelemetryContext } from "./telemetry/context";
 
 const DEFAULT_COC_API_REQUEST_TIMEOUT_MS = 15_000;
@@ -85,6 +86,8 @@ export class CoCService {
   private async runQueuedRequest<T>(input: {
     operation: string;
     detail: string;
+    /** Values besides the API key that no error may carry. */
+    secrets?: string[];
     run: (signal: AbortSignal) => Promise<T>;
   }): Promise<T> {
     const queueContext = getCoCQueueContext();
@@ -104,7 +107,16 @@ export class CoCService {
           ? Math.min(INTERACTIVE_COC_API_REQUEST_TIMEOUT_MS, this.cocApiRequestTimeoutMs)
           : this.cocApiRequestTimeoutMs,
       telemetryContext: getTelemetryContext(),
-      run: input.run,
+      run: async (signal) => {
+        try {
+          return await input.run(signal);
+        } catch (err) {
+          throw toSafeCoCError(err, {
+            operation: input.operation,
+            secrets: [this.cocApiToken, ...(input.secrets ?? [])],
+          });
+        }
+      },
     });
   }
 
@@ -532,6 +544,7 @@ export class CoCService {
       const { data } = await this.runQueuedRequest({
         operation: "verifyPlayerToken",
         detail: `tag=${playerTag}`,
+        secrets: [normalizedToken],
         run: (signal) => this.playersApi.verifyToken(playerTag, { token: normalizedToken }, { signal }),
       });
       recordFetchEvent({
@@ -546,7 +559,7 @@ export class CoCService {
     } catch (err) {
       const status = (err as AxiosError)?.response?.status;
       const failure = toFailureTelemetry(err);
-      if (status === 400 || status === 403 || status === 404) {
+      if (status === 400 || status === 404) {
         recordFetchEvent({
           namespace: "coc",
           operation: "verifyPlayerToken",

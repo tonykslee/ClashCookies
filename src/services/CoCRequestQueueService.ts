@@ -1,5 +1,6 @@
 import { formatError } from "../helper/formatError";
 import { dozzleLog } from "../helper/dozzleLogger";
+import { CoCKeyRejectedError, CoCMaintenanceError, isCoCMaintenanceResponse, readRetryAfterMs } from "./CoCProviderError";
 import type { CoCQueuePriority } from "./CoCQueueContext";
 import type { TelemetryCommandContext } from "./telemetry/context";
 import { TelemetryIngestService } from "./telemetry/ingest";
@@ -183,6 +184,10 @@ export class CoCRequestQueueService {
   private lastDegradedDelayLogAtMs = 0;
   private lastRecoveredLogAtMs = 0;
   private lastQueueFullLogAtMs = 0;
+  private pausedUntilMs = 0;
+  private inMaintenance = false;
+  private nextProbeAtMs = 0;
+  private lastKeyRejectedLogAtMs = 0;
   private dispatchLoop: Promise<void> | null = null;
   private interactiveDispatchesWhileBackgroundWaited = 0;
   private nextTaskId = 1;
@@ -204,6 +209,10 @@ export class CoCRequestQueueService {
   private readonly maxInteractiveQueued = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_MAX_INTERACTIVE,
     1000,
+  );
+  private readonly maintenanceProbeMs = toPositiveInt(
+    process.env.COC_REQUEST_QUEUE_MAINTENANCE_PROBE_MS,
+    30_000,
   );
   private readonly maxPenaltyMs = toPositiveInt(
     process.env.COC_REQUEST_QUEUE_MAX_PENALTY_MS,
@@ -249,6 +258,11 @@ export class CoCRequestQueueService {
         resolve,
         reject,
       };
+
+      if (this.isHeldForMaintenance()) {
+        reject(new CoCMaintenanceError());
+        return;
+      }
 
       if (priority === "interactive") {
         if (this.interactiveQueue.length >= this.maxInteractiveQueued) {
@@ -301,6 +315,10 @@ export class CoCRequestQueueService {
     this.lastDegradedDelayLogAtMs = 0;
     this.lastRecoveredLogAtMs = 0;
     this.lastQueueFullLogAtMs = 0;
+    this.pausedUntilMs = 0;
+    this.inMaintenance = false;
+    this.nextProbeAtMs = 0;
+    this.lastKeyRejectedLogAtMs = 0;
     this.dispatchLoop = null;
     this.interactiveDispatchesWhileBackgroundWaited = 0;
     this.nextTaskId = 1;
@@ -346,7 +364,7 @@ export class CoCRequestQueueService {
 
   private async waitForDispatchTurn(): Promise<void> {
     const now = Date.now();
-    const delayMs = Math.max(0, this.nextAllowedAtMs - now);
+    const delayMs = Math.max(0, this.nextAllowedAtMs - now, this.pausedUntilMs - now);
     if (delayMs <= 0) return;
     if (this.penaltyMs > 0) {
       this.logDegradedDelay(delayMs);
@@ -481,6 +499,7 @@ export class CoCRequestQueueService {
         : null;
       try {
         const result = await task.run(controller.signal);
+        this.endMaintenance();
         this.noteSuccess();
         task.resolve(result);
       } catch (err) {
@@ -575,8 +594,76 @@ export class CoCRequestQueueService {
     }
   }
 
+  /** Purpose: during maintenance only one read at a time goes out, and only once a probe is due. */
+  private isHeldForMaintenance(): boolean {
+    if (!this.inMaintenance) return false;
+    return Date.now() < this.nextProbeAtMs || this.inFlight > 0 || this.hasQueuedTasks();
+  }
+
+  private startMaintenance(err: unknown): void {
+    const now = Date.now();
+    this.nextProbeAtMs = now + (readRetryAfterMs(err, now) ?? this.maintenanceProbeMs);
+    if (!this.inMaintenance) {
+      this.inMaintenance = true;
+      dozzleLog.warn(
+        `[coc-queue] event=maintenance_started probe_in_ms=${this.nextProbeAtMs - now} dropped=${this.interactiveQueue.length + this.backgroundQueue.length}`,
+      );
+      this.telemetryIngest.recordApiTiming({
+        namespace: "coc_queue",
+        operation: "maintenance_started",
+        source: "api",
+        status: "failure",
+        durationMs: 0,
+        errorCategory: "upstream_api",
+        errorCode: "HTTP_503",
+      });
+    }
+    const waiting = [...this.interactiveQueue, ...this.backgroundQueue];
+    this.interactiveQueue = [];
+    this.backgroundQueue = [];
+    for (const queued of waiting) queued.reject(new CoCMaintenanceError());
+  }
+
+  private endMaintenance(): void {
+    if (!this.inMaintenance) return;
+    this.inMaintenance = false;
+    this.nextProbeAtMs = 0;
+    dozzleLog.info("[coc-queue] event=maintenance_ended");
+  }
+
+  private noteKeyRejected(err: CoCKeyRejectedError, task: PendingCoCQueueTask<unknown>): void {
+    const now = Date.now();
+    if (now - this.lastKeyRejectedLogAtMs < this.rateLimitLogIntervalMs) return;
+    this.lastKeyRejectedLogAtMs = now;
+    dozzleLog.error(
+      `[coc-queue] event=key_rejected reason=${err.reason} source=${task.source} operation=${task.operation}`,
+    );
+  }
+
   private noteFailure(err: unknown, task: PendingCoCQueueTask<unknown>): void {
     const status = resolveHttpStatus(err);
+    if (isCoCMaintenanceResponse(err)) {
+      this.startMaintenance(err);
+      return;
+    }
+    if (err instanceof CoCKeyRejectedError) {
+      this.endMaintenance();
+      this.noteKeyRejected(err, task);
+      return;
+    }
+    if (status !== null) {
+      this.endMaintenance();
+    } else if (this.inMaintenance) {
+      // A probe that got no answer says nothing, so wait for the next one.
+      this.nextProbeAtMs = Date.now() + this.maintenanceProbeMs;
+    }
+    if (status === 429 || status === 503) {
+      const retryAfterMs = readRetryAfterMs(err, Date.now());
+      if (retryAfterMs !== null) {
+        // A later answer extends the one pause; pauses never add up.
+        this.pausedUntilMs = Math.max(this.pausedUntilMs, Date.now() + retryAfterMs);
+      }
+    }
     if (status !== 429) return;
 
     const previousPenalty = this.penaltyMs;
