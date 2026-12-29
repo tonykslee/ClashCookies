@@ -171,6 +171,7 @@ Each domain concept must have exactly one authoritative owner.
 | CWL war-tag-to-event mapping | CwlEventWarTag |
 | Tracked FWA clans | TrackedClan |
 | Which clans each server runs (not FWA enrollment; starts no FWA polling) | GuildClan, written only by GuildClanService |
+| Platform feature policy: feature stages, test servers, testers, their history and what the runtime applied (dormant) | PlatformPolicyStore (only writer of `PlatformPolicyState`/`PlatformPolicyChange`); PlatformFeaturePolicy (reader; only writer of `PlatformPolicyRuntime`, active runtime only) |
 | A server's setup progress and choices, whether it is turned on, its waiting-list place and leader role; the limit of 100 distinct active clans across public servers (not `GUILD_ID` or pilot). `GUILD_ID` is always on. Servers that listed clans before setup existed count as turned on | GuildSetup, written only by GuildSetupService; every turn-on and clan add serializes on one advisory lock |
 | Which servers Dusk may collect for right now: joined (Discord client; a server in an outage stays joined, not-ready is unknown and skips), allowed by PlatformGuildAccess and turned on (unreadable setup state answers `GUILD_ID` only). Every background read of GuildClan across servers (war, CWL and member polling, raid capture, reward payout) asks here; nothing is deleted | GuildCollectionAccess |
 | Observed activity of server clans (production-active runtime, bounded polling; unobserved stays unknown) | Regular wars of competitive clans: GuildClanWar*; weekly donations and activity: GuildClanMemberWeek. CWL, raid weekends and Clan Games reuse CwlRoundHistory, RaidMemberWeekendRecord (also captured for listed clans) and TodoPlayerSnapshot |
@@ -721,6 +722,15 @@ Additional guild slash command registration is separate from the primary `GUILD_
 Guild-aware scheduler checks skip deliveries including recruitment, sync and base-swap DMs, reminders, ticket recovery, alerts and role work. The main client's Discord REST transport checks guild and channel writes again at dispatch. With an empty, current policy the transport does no extra Discord lookups. Otherwise an uncached channel triggers an authenticated Discord channel GET on a separate read queue. Concurrent writes to the same channel share the lookup. Dusk verifies the returned channel ID, distinguishes DMs from guild destinations and checks current access after the read. Unknown destinations, lookup errors, rate limits, timeouts or exhaustion of the eight concurrent lookup slots can suppress a write. Channel-only jobs may still attempt work and record failure.
 
 Guild-originated DMs require a source check before handing the send to Discord. Personal reminders without guild provenance are independent. Already dispatched work, queued DM sends after handoff, interaction-token or webhook responses, lifecycle bookkeeping, registrations and global collection are outside the guild/channel write check. Preserve guild identity on new delivery paths and check access before claiming work and at handoff.
+
+## Platform feature policy
+
+Dormant (#2904): nothing starts the reader or calls the store, so behavior is unchanged. Code in `src/services/platformPolicy/`; none of its tables is mirrored.
+
+- `featureCatalog` sets each feature's rule and ceiling; a policy can never exceed them, on save or on read. The policy does not replace permission, privacy, currency or `PlatformGuildAccess` checks.
+- A save needs the platform owner, a reason and the expected version. State, history and version commit together; history is append-only because the store has no path that updates or deletes it, and undo is a new change. The console's database role must be insert-only on `PlatformPolicyChange` (#2906).
+- With no policy ever saved every decision is `unmanaged`. The reader refreshes every 5 s and keeps its last confirmed policy through read failures or a malformed document; after 15 minutes without confirming it, `test` stages are refused, `on` stays open and `off` stays refused. Before the first successful read, everything but core is refused.
+- A stored stage that a release no longer permits is lowered to the code limit for that feature only, and reported in `PlatformPolicyRuntime.refusal`; the rest of the policy still applies.
 
 ## Developer API access
 
