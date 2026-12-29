@@ -11,7 +11,7 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
-import { isPersonalUse } from "../helper/personalUse";
+import { isPersonalUse, LINK_ACCOUNTS_URL } from "../helper/personalUse";
 import { listPlayerLinksForDiscordUser } from "../services/PlayerLinkService";
 import { CoCService } from "../services/CoCService";
 import { cocRequestQueueService } from "../services/CoCRequestQueueService";
@@ -39,7 +39,6 @@ const TODO_EMBED_COLOR_COMPLETE = 0x57f287;
 const TODO_GUILD_SCOPE_DM = "dm";
 /** Marks a view opened through the member's own install: their own accounts only, and nothing from a server. */
 const TODO_SCOPE_PERSONAL = "me";
-const TODO_LINK_ACCOUNTS_URL = "https://duskhq.xyz/account";
 const TODO_CWL_FIRST_RUN_NOTICE =
   "The first /todo CWL run may take a bit longer while CWL state is refreshed.";
 const TODO_INITIAL_REFRESH_TIMEOUT_MS = 3000;
@@ -498,7 +497,7 @@ async function buildPersonalTodoRenderResult(input: {
   if (view.linkedPlayerCount <= 0) {
     return {
       ok: false,
-      message: `You have no linked accounts yet. [Link one on duskhq.xyz](<${TODO_LINK_ACCOUNTS_URL}>), then run \`/todo\` again.`,
+      message: `You have no linked accounts yet. [Link one on duskhq.xyz](<${LINK_ACCOUNTS_URL}>), then run \`/todo\` again.`,
     };
   }
   return {

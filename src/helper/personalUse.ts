@@ -5,6 +5,9 @@ export const PERSONAL_COMMAND_NAMES = ["todo", "potion"] as const;
 /** The only `/potion` subcommand offered outside servers that registered the command themselves. */
 export const PERSONAL_POTION_SUBCOMMAND = "calc";
 
+/** Where anyone can link an account, also without a server that has `/link`. */
+export const LINK_ACCOUNTS_URL = "https://duskhq.xyz/account";
+
 type PersonalContext = { guildId?: string | null; authorizingIntegrationOwners?: unknown };
 
 /** One switch each: `/potion calc` asks the game nothing, while `/todo` spends the shared game request queue. */

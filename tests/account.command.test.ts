@@ -142,6 +142,14 @@ describe("/account", () => {
     expect(shown(target, 1)).toContain("6,001");
   });
 
+  it("sends someone with no linked accounts to the website, which works without a server", async () => {
+    state.links.mockResolvedValue([]);
+    const target = command();
+    await Account.run(client, target as never, coc);
+    expect(target.editReply).toHaveBeenCalledWith(expect.stringContaining("https://duskhq.xyz/account"));
+    expect(shown(target)).not.toContain("/link`");
+  });
+
   it("says it is checking, then shows what the game says is left", async () => {
     const hits = (used: number) => ({ status: {
       checked: true, stale: false, raids: null, cwl: null, games: null,
@@ -291,7 +299,7 @@ describe("/account", () => {
       actual.resetAccountProfileCacheForTest();
       state.live.mockImplementation(actual.loadLivePlayer);
       getPlayerRaw.mockResolvedValue({ name: "Mira", troops: [], spells: [] });
-      for (let n = 0; n < LIVE_READS_PER_MINUTE; n += 1) liveReadAdmission.admit(`other-${n}`)!();
+      for (let n = 0; n < LIVE_READS_PER_MINUTE; n += 1) liveReadAdmission.admit(`other-${n}`, "player")!();
     });
     afterEach(() => liveReadAdmission.resetForTest());
 

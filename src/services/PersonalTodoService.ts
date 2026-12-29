@@ -48,7 +48,7 @@ export async function loadPersonalTodoPage(input: {
   const entries = await mapInOrder(links, ACCOUNTS_AT_ONCE, async ([tag, link]): Promise<PersonalTodoEntry> => {
     const readTimes: number[] = [];
     const scope: LiveReadScope = {
-      admit: () => liveReadAdmission.admit(input.discordUserId),
+      admit: (kind) => liveReadAdmission.admit(input.discordUserId, kind),
       onRead: (atMs) => readTimes.push(atMs),
     };
     const result = await checkAccount({

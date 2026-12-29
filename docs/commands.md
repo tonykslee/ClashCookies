@@ -230,7 +230,7 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 
 Personal `/todo` covers the member's own linked accounts, verified or not, and links to `https://duskhq.xyz/account` when there are none. It keeps the page and refresh buttons. It reads the game for the opened page only and never shows a server's FWA match colors, win warnings, clan badges or CWL plans. Using it does not turn on background refresh for those accounts. An account that could not be checked is named, or shown with its last stored answer marked :hourglass:; "No war active" is said only for accounts that were checked. Clan Games points need a total Dusk stored when that event began, which exists only for accounts Dusk already follows.
 
-On-demand game reads for personal `/todo` and for every live check in `/account` are shared for 60 seconds and limited to 30 a minute per member, 60 a minute overall and 12 at a time. They stop while the game is rate limiting or the request queue is long. `/account` then keeps showing stored data, or says Dusk is busy when it has none.
+On-demand game reads for personal `/todo` and for every live check in `/account` are shared for 60 seconds and limited to 30 a minute per member, 60 a minute overall and 12 at a time. Player lookups come first: 45 of the 60 are kept for them when a minute starts, freed for war, CWL and raid checks as it passes, and those checks hold at most 8 places at a time. They stop while the game is rate limiting or the request queue is long. `/account` then keeps showing stored data, or says Dusk is busy when it has none.
 
 ## Clans in other servers
 

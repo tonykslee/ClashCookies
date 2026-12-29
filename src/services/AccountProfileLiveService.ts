@@ -47,7 +47,7 @@ function shared<T>(key: string, scope: LiveReadScope | undefined, read: () => Pr
   }
   cache.delete(key);
   evictOldest(cache, CACHE_LIMIT);
-  const entry = { at: Date.now(), value: startLiveRead(scope, read) };
+  const entry = { at: Date.now(), value: startLiveRead(scope, "check", read) };
   entry.value.catch(() => {
     if (cache.get(key) === entry) cache.delete(key);
   });

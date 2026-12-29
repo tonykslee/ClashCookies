@@ -29,7 +29,7 @@ vi.mock("../src/prisma", () => ({ prisma: db.prisma }));
 import { handleTodoPageButtonInteraction, handleTodoRefreshButtonInteraction, Todo } from "../src/commands/Todo";
 import { resetAccountProfileCacheForTest } from "../src/services/AccountProfileDataService";
 import { cocRequestQueueService } from "../src/services/CoCRequestQueueService";
-import { LIVE_READS_IN_FLIGHT, LIVE_READS_PER_MINUTE, LIVE_READS_PER_USER_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
+import { LIVE_CHECKS_IN_FLIGHT, LIVE_READS_IN_FLIGHT, LIVE_READS_PER_MINUTE, LIVE_READS_PER_USER_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
 
 const DIGITS = "0289PYLQGRJCUV";
 const tagOf = (n: number) => `#2${[...String(n).padStart(6, "0")].map((digit) => DIGITS[Number(digit)]).join("")}`;
@@ -317,10 +317,53 @@ describe("launch load", () => {
     }
   });
 
+  describe("player lookups come before checks", () => {
+    const take = (kind: "player" | "check", tries = 100) => {
+      let admitted = 0;
+      for (let n = 0; n < tries; n += 1) {
+        const release = liveReadAdmission.admit(`member-${n}`, kind);
+        if (release) admitted += 1;
+        release?.();
+      }
+      return admitted;
+    };
+
+    it("leaves lookups 45 reads at the start of a minute, and never passes 60", () => {
+      expect(take("check")).toBe(15);
+      expect(take("player")).toBe(45);
+      expect(take("check") + take("player")).toBe(0);
+    });
+
+    it("frees unused reads for checks as the minute passes, and never passes 60", () => {
+      expect(take("player", 1)).toBe(1);
+      clock("2026-12-15T12:00:20Z");
+      expect(take("check")).toBe(29);
+      clock("2026-12-15T12:00:59.999Z");
+      expect(take("check")).toBe(30);
+      expect(take("check") + take("player")).toBe(0);
+      clock("2026-12-15T12:01:00Z");
+      expect(take("check")).toBe(15);
+    });
+
+    it("lets lookups use a whole minute", () => {
+      expect(take("player")).toBe(LIVE_READS_PER_MINUTE);
+      expect(take("check")).toBe(0);
+    });
+
+    it("keeps places free for lookups while checks are running", () => {
+      const running = Array.from({ length: LIVE_READS_IN_FLIGHT }, (_, n) => liveReadAdmission.admit(`member-${n}`, "check"));
+      expect(running.filter(Boolean)).toHaveLength(LIVE_CHECKS_IN_FLIGHT);
+      const lookups = Array.from({ length: LIVE_READS_IN_FLIGHT }, (_, n) => liveReadAdmission.admit(`member-${n}`, "player"));
+      expect(lookups.filter(Boolean)).toHaveLength(LIVE_READS_IN_FLIGHT - LIVE_CHECKS_IN_FLIGHT);
+      running[0]!();
+      expect(liveReadAdmission.admit(ME, "check")).not.toBeNull();
+    });
+  });
+
   it("frees the slot when a read fails and starts a new window after a minute", () => {
-    for (let n = 0; n < LIVE_READS_PER_USER_PER_MINUTE; n += 1) liveReadAdmission.admit(ME)!();
-    expect(liveReadAdmission.admit(ME)).toBeNull();
+    for (let n = 0; n < LIVE_READS_PER_USER_PER_MINUTE; n += 1) liveReadAdmission.admit(ME, "player")!();
+    expect(liveReadAdmission.admit(ME, "player")).toBeNull();
     clock("2026-12-15T12:01:00Z");
-    expect(liveReadAdmission.admit(ME)).not.toBeNull();
+    expect(liveReadAdmission.admit(ME, "player")).not.toBeNull();
   });
 });

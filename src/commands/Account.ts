@@ -12,6 +12,7 @@ import { Command } from "../Command";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { resolveCompetitiveLeagueBadgeMap, formatCompetitiveLeagueBadge } from "../helper/competitiveLeagueBadge";
 import { formatError } from "../helper/formatError";
+import { LINK_ACCOUNTS_URL } from "../helper/personalUse";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
 import {
@@ -369,7 +370,7 @@ export const Account: Command = {
     const owned = isPublic ? [] : await listOwnedAccounts(interaction.user.id);
     tag ||= owned[0]?.tag ?? "";
     if (!tag) {
-      await interaction.editReply("You have no linked accounts yet. Link one with `/link`, or give a player `tag`.");
+      await interaction.editReply(`You have no linked accounts yet. [Link one on duskhq.xyz](<${LINK_ACCOUNTS_URL}>), or give a player \`tag\`.`);
       return;
     }
     const mode = isPublic ? "p" : owned.some((account) => account.tag === tag) ? "o" : "x";

@@ -89,7 +89,7 @@ export async function loadLivePlayer(cocService: CoCService, tag: string, scope?
   }
   liveCache.delete(tag);
   evictOldest(liveCache, LIVE_CACHE_LIMIT);
-  const player: Promise<LivePlayer | null> = startLiveRead<LivePlayer | null>(scope, () => cocService.getPlayerRaw(tag))
+  const player: Promise<LivePlayer | null> = startLiveRead<LivePlayer | null>(scope, "player", () => cocService.getPlayerRaw(tag))
     .catch(() => null)
     .then((value: LivePlayer | null) => {
       // A failed read is not cached; the next press tries again.
@@ -233,7 +233,7 @@ function readRaidLog(clanTag: string, window: { startMs: number; endMs: number }
   }
   raidLogs.delete(clanTag);
   evictOldest(raidLogs, LIVE_CACHE_LIMIT);
-  const log = startLiveRead(scope, () => cocService.getClanCapitalRaidSeasons(clanTag, 2)).then((seasons): RaidLog => {
+  const log = startLiveRead(scope, "check", () => cocService.getClanCapitalRaidSeasons(clanTag, 2)).then((seasons): RaidLog => {
     const season = seasons.find((entry) =>
       parseCocTime(entry.startTime)?.getTime() === window.startMs || parseCocTime(entry.endTime)?.getTime() === window.endMs);
     return new Map((season?.members ?? []).map((member) => [normalizeClashTagWithHash(String(member.tag ?? "")), Number(member.attacks) || 0]));
