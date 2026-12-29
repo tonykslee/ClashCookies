@@ -46,12 +46,12 @@ This table covers `BotSetting` and the clan and layout configuration models. It 
 | Set | Commands | Who gets them |
 | --- | --- | --- |
 | Public | `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme` | pilots, and every allowed server while `DUSK_PUBLIC_GUILD_COMMANDS` is on |
-| Pilot only | `/permission`, `/clan`, `/shop`, `/roster`, `/developer` | pilots |
-| Gated | `/duskit`, `/transfer-hub`, `/base-contest` | pilots, and public servers the feature's gate allows (Duskits on in the server's settings; transfer scope; `BASE_CONTEST_TEST_GUILD_ID`) |
+| Pilot only | `/permission`, `/shop`, `/roster`, `/developer` | pilots |
+| Gated | `/clan`, `/duskit`, `/transfer-hub`, `/base-contest` | pilots, and public servers the feature's gate allows (turned on with a clan; Duskits on in the server's settings; transfer scope; `BASE_CONTEST_TEST_GUILD_ID`) |
 
 The flag is off by default. Registration is per command (fetch, then create/edit/delete), never a bulk replacement, and leaves the primary guild path unchanged. Each pass deletes stale pilot-only and unapproved gated commands from the non-pilot servers it reaches; an unreadable Duskits or transfer setting changes nothing. A `/dusk setup` save that changes a Duskits or transfer gate re-registers that one server at once; other changes apply on the next pass (startup or join). The Duskits, transfer and contest handlers check their gates on every use. With the flag unset, non-pilot servers are not visited, so a removed pilot's old entries stay listed but are refused; setting the flag to `false` removes every audited name from allowed non-pilot servers. Unknown or malformed platform policy prevents registration, and `!guild-access ban ID reason` revokes one server.
 
-`/dusk` and `/clan` are Administrator-only for every subcommand, so they carry `default_member_permissions` in non-primary payloads. Commands with any member-facing use, including `/announce local-time`, stay visible.
+`/dusk` and `/clan` carry an Administrator `default_member_permissions` in non-primary payloads; a server with a leader role gets `/clan` without it. Commands with any member-facing use, including `/announce local-time`, stay visible.
 
 Shared reads and writes of the public commands:
 
@@ -69,7 +69,7 @@ Open risk: tag-only `create` lets a member of any public server claim a tag that
 
 ## Server clan list (#2796)
 
-`/clan` in a pilot server is `commands/GuildClan.ts`, not the FWA `/clan`: `add`, `remove` and `list`, Administrator-only, private replies. It reads and writes `GuildClan` for the invoking server, plus one Clash API clan lookup per `add`; it never touches `TrackedClan`. A clan's `FWA` type is only the server's choice and starts no FWA work. It is pilot-only (the public rollout flag does not register it), and `/permission` offers no `clan:*` targets outside `GUILD_ID` because those name FWA subcommands. `/help` outside `GUILD_ID` lists only the commands registered there.
+`/clan` in a pilot server is `commands/GuildClan.ts`, not the FWA `/clan`: `add`, `remove` and `list`, Administrator-only, private replies. It reads and writes `GuildClan` for the invoking server, plus one Clash API clan lookup per `add`; it never touches `TrackedClan`. A clan's `FWA` type is only the server's choice and starts no FWA work. It became public for turned-on servers in #2792 (see below), and `/permission` offers no `clan:*` targets outside `GUILD_ID` because those name FWA subcommands. `/help` outside `GUILD_ID` lists only the commands registered there.
 
 ## Linking in other servers (#2797)
 
@@ -77,7 +77,7 @@ Open risk: tag-only `create` lets a member of any public server claim a tag that
 
 ## `/todo` and `/remindme`
 
-Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Background refresh for these users is bounded (below). A public server has no `GuildClan` list, because `/clan` is pilot-only, so it adds no clan evidence reads.
+Both act only on the requesting member's own linked accounts. Reads: PlayerLink, todo snapshots, shared game data for those accounts, and (for `/todo`) only the requesting server's `GuildClan` list. Writes: the member's own reminder rules and todo usage rows. No server setting is written. Background refresh for these users is bounded (below). A turned-on public server with clans adds its own list's evidence reads, bounded below.
 
 ## Public release readiness (nothing is switched on)
 
@@ -106,4 +106,33 @@ Before switching the flag on: these figures come from the code, not from product
 - Only CWL rosters, and only for clans the server added with `/clan add`. The clan picker lists only those.
 - `/roster season`, member import and setting account weights are refused. Weights are shared by every server.
 - Creating or refreshing a roster never writes the CWL registry, CWL state or FWA member data.
+
+## Public `/clan` and `/roster` (#2792)
+
+Static audit; no production data was read.
+
+### `/clan`: public for turned-on servers with at least one clan
+
+It has no components, modals or autocomplete. It enforces its own permissions, so the dispatcher's role policy (which names the FWA `/clan`) is skipped for it. The handler refuses a public server that is not turned on, because an old registration can outlive that.
+
+| Subcommand | Who | Reads and writes |
+| --- | --- | --- |
+| `add` | Administrator | one Clash API clan lookup; writes this server's `GuildClan` under the 5-clan limit and the shared 100-clan limit (`GuildClanService.add`) |
+| `remove` | Administrator | this server's `GuildClan` |
+| `list` | Administrator, leader role | this server's `GuildClan` |
+| `health`, `cwl` | Administrator, leader role | only a clan on this server's list; game evidence stored per clan tag, plus one clan lookup for names in `health`; no links or Discord ids |
+| `raids` | Administrator, leader role | this server's raid records for a listed clan |
+| `points` | Administrator | the points balance of this server's FWA clans and their current opponents; no writes |
+| `rewards` | Administrator, pilots only | edits Duskit amounts; omitted from the public payload and refused by the handler |
+
+`points` cost: at most 10 balances per use (5 clans and opponents), one at a time, cached 90 seconds per clan tag and shared between servers. Every scrape still passes the points site's direct-fetch gate. There is no per-server cooldown, so this is worth watching as public FWA servers are added.
+
+### `/roster`: not public (fails the audit)
+
+It stays in the pilot-only set. Before it can be public:
+
+1. It reads the global `PlayerLink` table for any account or Discord user, which `/link` and `/accounts` deliberately do not do outside `GUILD_ID`. `manage` with `user:` or `players:` (and its autocomplete), the post settings `Add User` menu, `list user:`, `report`/`ping` and the signup board can show which Discord user holds any tag, or which tags any Discord user holds. Since any clan can be added by tag, the report covers members of clans the server does not run.
+2. The `group`, `target_group` and `players` autocompletes, the posted board's `Refresh` button, the report's `Ping roster` button and the `Opt-out` button load a roster by id without checking that it belongs to the asking server. Ids are unguessable and come from the server's own messages, but nothing enforces it.
+
+Done in this change, for pilot servers: the leader role manages rosters but cannot change display columns, delayed signup roles or a roster's Discord role (which Dusk would assign to signed-up members), and the CWL switch refuses `/roster` commands. Already posted boards and open panels keep working while CWL is off.
 

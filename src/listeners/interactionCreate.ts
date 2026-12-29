@@ -1,3 +1,4 @@
+import { GuildClanCommand } from "../commands/GuildClan";
 import { isDeadDuskSetupControl } from "../commands/Dusk";
 import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
 import { isDeadLayoutAdminControl } from "../commands/LayoutAdmin";
@@ -2600,7 +2601,8 @@ const handleSlashCommand = async (
         // A personal-app use in a server without Dusk is not governed by that server's role settings.
         const personalUse = personalCommand || (isUserAppCommand(interaction.commandName) &&
           (!interaction.guildId || interaction.authorizingIntegrationOwners?.["0"] !== interaction.guildId));
-        const allowed = personalUse || await commandPermissionService.canUseAnyTarget(
+        // The server `/clan` enforces its own permissions; these targets name the FWA command.
+        const allowed = personalUse || slashCommand === GuildClanCommand || await commandPermissionService.canUseAnyTarget(
           targets,
           interaction
         );

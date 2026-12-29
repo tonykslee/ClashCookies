@@ -234,7 +234,13 @@ On-demand game reads for personal `/todo` and for every live check in `/account`
 
 ## Commands in other servers
 
-`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo` and `/remindme`. Pilot servers also get `/permission`, `/clan`, `/shop`, `/roster` and `/developer`. `/duskit`, `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on: `/duskit` once `/dusk setup` enables earning, opens or holds the Market, or turns transfers to preview or on. A `/dusk setup` save adds or removes `/duskit` and `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` and `/clan` are shown to Administrators only.
+`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo` and `/remindme`, plus `/clan` (without `rewards`) once the server is turned on with a clan. Pilot servers also get `/permission`, `/clan`, `/shop`, `/roster` and `/developer`. `/roster` stays pilot-only until the findings in the [scope audit](diagnostics/guild-permission-scope-audit.md) are fixed. `/duskit`, `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on: `/duskit` once `/dusk setup` enables earning, opens or holds the Market, or turns transfers to preview or on. A `/dusk setup` save adds or removes `/duskit` and `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` and `/clan` are shown to Administrators only.
+
+## Leader role and feature switches in other servers
+
+A server's optional leader role (chosen in setup) lets its holders run `/clan list`, `/clan health`, `/clan cwl`, `/clan raids` and manage rosters (`/roster create|list|show|post|ping|manage|edit|delete|report|refresh` and their controls). Adding or removing clans, `/clan rewards`, `/clan points`, roster display columns (`/roster set|reset`), delayed signup roles and a roster's Discord role stay administrator-only. While a leader role is set, `/clan` is shown to all members and refuses everyone else; otherwise Discord shows it to administrators only.
+
+A feature turned off in setup is refused when used: health reports (`/clan health`), CWL (`/clan cwl` and every `/roster` command), raid reports (`/clan raids`), FWA points (`/clan points`) and announcements (`/announce`). Health, CWL, raid and points switches can also be off for one clan. `GUILD_ID` and servers that never used setup are unaffected. A public server that is not turned on is refused `/clan`.
 
 ## Clans in other servers
 
