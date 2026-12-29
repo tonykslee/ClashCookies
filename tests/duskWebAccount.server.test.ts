@@ -126,6 +126,18 @@ describe("Dusk web account sign-in", () => {
     expect((await fetch(`${base}/account/api/me`, { headers: { cookie } })).status).toBe(401);
   });
 
+  it("lets 120 people sign in each minute and asks the next one to retry", async () => {
+    for (let n = 0; n < 120; n += 1) expect(await signIn()).toBeTruthy();
+    const start = await fetch(`${base}/auth/discord/login`, { redirect: "manual" });
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    const refused = await fetch(`${base}/auth/discord/callback?code=abc&state=${state}`, {
+      redirect: "manual", headers: { cookie: cookiesFrom(start).join("; ") },
+    });
+    expect(refused.headers.get("location")).toBe(`${ORIGIN}/account?error=sign_in`);
+    clock += 60_000;
+    expect(await signIn()).toBeTruthy();
+  });
+
   it("signs out by clearing the session", async () => {
     const response = await fetch(`${base}/auth/logout`, { method: "POST", headers: { origin: ORIGIN } });
     expect(response.status).toBe(204);

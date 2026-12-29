@@ -1213,6 +1213,126 @@ export async function buildTodoAccountStatus(input: {
   };
 }
 
+/** One account on the personal `/todo`: what the game says, or the stored answer when it could not be asked. */
+export type PersonalTodoEntry = {
+  playerTag: string;
+  linkedName: string | null;
+  /** Null when nothing trustworthy is known for the opened page. */
+  snapshot: TodoSnapshotRecord | null;
+  live: boolean;
+  attacks: TodoAccountAttack[];
+  observedAtMs: number | null;
+  problem: null | "unchecked" | "private" | "games";
+};
+
+const PERSONAL_NOTE_NAME_LIMIT = 10;
+
+/**
+ * Purpose: draw one personal `/todo` page with the same page builders as `/todo`. It takes finished entries and reads
+ * nothing, so match colors, win warnings, badges and CWL plans of a server's clans cannot appear on it.
+ */
+export function renderPersonalTodoPage(input: {
+  entries: PersonalTodoEntry[];
+  type: TodoType;
+  nowMs: number;
+}): { page: string; sidebarState: TodoSidebarState } {
+  const { type, nowMs } = input;
+  // While results are shown, an account without a known result is named below, not listed with zero points.
+  const showsResults = type === "GAMES" && resolveGamesRewardCollectionEndsAt(
+    input.entries.map((entry) => ({ snapshot: entry.snapshot })), nowMs,
+  ) !== null;
+  const entries = input.entries.map((entry): PersonalTodoEntry =>
+    showsResults && entry.snapshot?.gamesPoints === null
+      ? { ...entry, linkedName: entry.snapshot.playerName || entry.linkedName, snapshot: null, problem: "games" }
+      : entry);
+  const nameOf = (entry: PersonalTodoEntry) => resolveTodoPlayerDisplayName({
+    playerTag: entry.playerTag,
+    snapshotPlayerName: entry.snapshot?.playerName,
+    linkedName: entry.linkedName,
+  });
+  const rows = entries.flatMap((entry, index): TodoRenderRow[] => {
+    const { snapshot } = entry;
+    if (!snapshot) return [];
+    return [{
+      playerTag: entry.playerTag,
+      playerName: nameOf(entry),
+      defaultIndex: index,
+      townHall: snapshot.townHall,
+      clanTag: snapshot.clanTag,
+      clanName: snapshot.clanName,
+      warClanTag: snapshot.warClanTag,
+      warClanName: snapshot.warClanName,
+      warAttacksUsedObserved: null,
+      raidClanTracked: true,
+      cwlClanTag: snapshot.cwlClanTag,
+      cwlClanName: snapshot.cwlClanName,
+      cwlPlannedSubInAt: null,
+      warPosition: snapshot.warPosition,
+      warSourceUpdatedAt: null,
+      clanMembershipObservedAt: null,
+      currentMembershipFresh: false,
+      warAttackDetails: entry.attacks.map((attack) => ({ defenderPosition: attack.position, stars: attack.stars })),
+      warHeaderBadge: null,
+      warMatchIndicator: "",
+      warClanStars: null,
+      warFwaWinStarWarning: false,
+      inValidatedWarMemberSet: false,
+      activeTrackedWarClan: false,
+      warTrackedClanActive: false,
+      snapshot,
+      missingSnapshot: false,
+      staleSnapshot: !entry.live,
+      displayedFreshnessAtMsByType: { WAR: null, CWL: null, RAIDS: null, GAMES: null, [type]: entry.observedAtMs },
+    }];
+  });
+  const freshness = resolveTodoPageDisplayedDataFreshnessMs(rows, type);
+  const missing = entries.filter((entry) => !entry.snapshot);
+  const listed = (problem: PersonalTodoEntry["problem"]) => {
+    const names = missing.filter((entry) => entry.problem === problem).map(nameOf);
+    const shown = names.slice(0, PERSONAL_NOTE_NAME_LIMIT).join(", ");
+    return names.length > PERSONAL_NOTE_NAME_LIMIT ? `${shown} and ${names.length - PERSONAL_NOTE_NAME_LIMIT} more` : shown;
+  };
+  const [unchecked, hidden, games] = [listed("unchecked"), listed("private"), listed("games")];
+  const notes = [
+    unchecked && `⚠️ Could not check right now: ${unchecked}. Press 🔄 in a minute to try again.`,
+    hidden && `🔒 The clan's war log is private, so war attacks can't be shown for: ${hidden}.`,
+    games && `Clan Games points can't be worked out for: ${games}. The game only gives a lifetime total, and Dusk has none from the start of this event.`,
+  ].filter(Boolean);
+
+  const nothingShown = type === "WAR" ? !rows.some((row) => row.snapshot?.warActive)
+    : type === "CWL" ? !rows.some((row) => row.snapshot?.cwlActive)
+      : rows.length === 0;
+  // "No war active" is only said for accounts that were checked.
+  if (missing.length > 0 && nothingShown) {
+    const lines = rows.length > 0
+      ? [`No ${type === "WAR" ? "war" : "CWL"} active for the ${rows.length} account${rows.length === 1 ? "" : "s"} checked.`, ""]
+      : [];
+    return {
+      page: buildTodoPageDescription({
+        heading: type, linkedPlayerCount: entries.length, displayedFreshnessAtMs: freshness, lines: [...lines, ...notes],
+      }),
+      sidebarState: "default",
+    };
+  }
+
+  const view = type === "WAR" ? buildWarPageDescription(rows, entries.length, freshness)
+    : type === "CWL" ? buildCwlPageDescription(rows, entries.length, freshness)
+      : {
+          description: type === "RAIDS"
+            ? buildRaidsPageDescription(rows, entries.length, freshness, nowMs)
+            : buildGamesPageDescription(rows, entries.length, nowMs, freshness),
+          sidebarState: "default" as const,
+        };
+  const suffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
+  return {
+    page: `${view.description.slice(0, DISCORD_DESCRIPTION_LIMIT - suffix.length)}${suffix}`,
+    // Everything done is not claimed while some accounts are unknown or old.
+    sidebarState: view.sidebarState === "complete" && entries.some((entry) => !entry.live || !entry.snapshot)
+      ? "default"
+      : view.sidebarState,
+  };
+}
+
 /**
  * Purpose: the raid weekend is on by the calendar, whether or not this account has attacked. An account that has not
  * is absent from the raid log, so its stored snapshot says inactive.
@@ -2399,7 +2519,7 @@ function buildGamesRewardCollectionLines(
 
 /** Purpose: resolve one reward-collection deadline from dominant snapshot cycle key and guard against post-cutoff stale rows. */
 function resolveGamesRewardCollectionEndsAt(
-  rows: TodoRenderRow[],
+  rows: Array<Pick<TodoRenderRow, "snapshot">>,
   nowMs: number,
 ): Date | null {
   const cycleKeys = rows
