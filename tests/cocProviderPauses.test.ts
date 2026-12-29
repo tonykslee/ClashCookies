@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspect } from "node:util";
+import { dozzleConsoleSink } from "../src/helper/dozzleLogger";
 import { formatError } from "../src/helper/formatError";
 import { runWithCoCQueueContext } from "../src/services/CoCQueueContext";
 import { CoCRequestQueueService, cocRequestQueueService } from "../src/services/CoCRequestQueueService";
@@ -48,6 +49,10 @@ beforeEach(() => {
   vi.stubEnv("COC_API_TOKEN", KEY);
   for (const level of ["debug", "info", "log", "warn", "error"] as const) {
     vi.spyOn(console, level).mockImplementation((...args: unknown[]) => void logged.push(args));
+  }
+  // Dozzle lines go through their own sink, bound before any spy on console.
+  for (const level of ["debug", "info", "log", "warn", "error"] as const) {
+    vi.spyOn(dozzleConsoleSink, level).mockImplementation((...args: unknown[]) => void logged.push(args));
   }
   cocRequestQueueService.resetForTest();
 });
@@ -253,6 +258,7 @@ describe("key failures", () => {
         failureOf(coc.getPlayerRaw("#ABC")),
       ]),
     );
+    expect(logged.length).toBeGreaterThan(0);
     const everything = inspect([errors, errors.map(formatError), logged], { depth: 12, showHidden: true });
     expect(everything).not.toContain(KEY);
     expect(everything).not.toContain(PLAYER_TOKEN);
