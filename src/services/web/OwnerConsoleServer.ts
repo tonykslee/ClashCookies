@@ -3,6 +3,7 @@ import http from "node:http";
 import { join } from "node:path";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { FEATURES, type Feature, type FeatureId, type Stage } from "../platformPolicy/featureCatalog";
+import { readPlatformOverview, type Overview } from "../platformPolicy/PlatformOverviewReader";
 import { DISCORD_ID } from "../platformPolicy/policyDocument";
 import {
   listClanHolds,
@@ -38,6 +39,8 @@ const SESSION_SECONDS = 12 * 60 * 60;
 const MAX_BODY_BYTES = 16 * 1024;
 const WRITE_ATTEMPTS = { limit: 30, windowMs: 10 * 60_000 };
 const MAX_INT = 2_147_483_647;
+/** Opening the Servers and Clans screens again within this long reads nothing again, unless the policy changed. */
+const OVERVIEW_CACHE_MS = 15_000;
 /** Beside `services/` in both `src` and `dist`; the build copies it there (scripts/compile-typescript.js). */
 const PAGE_DIRECTORY = join(__dirname, "..", "..", "owner-console");
 const PAGE_CSP =
@@ -242,6 +245,19 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
     sendJson(response, statusOf(result), result);
   }
 
+  let overview: { version: number; at: number; value: Promise<Overview> } | null = null;
+  /** Purpose: the Servers and Clans screens' evidence, read again after a short while or a saved change. */
+  async function readOverview(): Promise<Overview> {
+    const saved = await readPolicy();
+    const version = saved?.version ?? 0;
+    if (!overview || overview.version !== version || now() - overview.at >= OVERVIEW_CACHE_MS) {
+      const value = readPlatformOverview(saved?.document ?? null);
+      overview = { version, at: now(), value };
+      value.catch(() => (overview = null));
+    }
+    return overview.value;
+  }
+
   /** Purpose: one page of history, newest first. */
   async function history(response: http.ServerResponse, query: URLSearchParams) {
     const number = (name: string) => (query.has(name) ? Number(query.get(name)) : undefined);
@@ -286,6 +302,7 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
         return sendJson(response, 200, { user, expiresAt: new Date(session.exp) });
       }
       if (route === "GET /api/policy") return sendJson(response, 200, await describePolicy());
+      if (route === "GET /api/overview") return sendJson(response, 200, await readOverview());
       if (route === "GET /api/history") return await history(response, url.searchParams);
       if (route === "POST /api/policy/changes") return await write(request, response, false, session.id);
       if (route === "POST /api/policy/undo") return await write(request, response, true, session.id);

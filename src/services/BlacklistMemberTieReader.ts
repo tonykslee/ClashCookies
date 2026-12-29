@@ -1,10 +1,8 @@
 import { prisma } from "../prisma";
+import { FLAG_MEMBER_COUNT, OBSERVATION_FRESH_MS, serverTieStatus } from "../helper/blacklistTieStatus";
 import { blacklistClanService, type BlacklistClanService } from "./BlacklistClanService";
 
-/** A server is flagged at this many members, or any leader or co-leader, in one blacklisted clan. */
-export const FLAG_MEMBER_COUNT = 3;
-/** An observation older than this no longer proves a server clear. */
-export const OBSERVATION_FRESH_MS = 48 * 60 * 60 * 1000;
+export { FLAG_MEMBER_COUNT, OBSERVATION_FRESH_MS };
 
 export type BlacklistTie = {
   clanTag: string;
@@ -24,11 +22,7 @@ export type ServerBlacklistTies = {
 
 export type BlacklistSource = Pick<BlacklistClanService, "listBlacklistClans">;
 
-/**
- * Purpose: one server's ties to active blacklisted clans, from stored counts only. A finding that meets the
- * threshold stays flagged however old it is. `clear` needs a fresh observation of every active clan for this
- * server, so an empty blacklist is `unknown`: nothing was checked.
- */
+/** Purpose: one server's ties to active blacklisted clans, from stored counts only (`serverTieStatus`). */
 export async function readServerTies(
   guildId: string,
   now: Date = new Date(),
@@ -45,11 +39,6 @@ export async function readServerTies(
     .map(({ clanTag, memberCount, leaderMemberCount, accountCount, firstFoundAt, lastConfirmedAt }) =>
       ({ clanTag, memberCount, leaderMemberCount, accountCount, firstFoundAt, lastConfirmedAt }))
     .sort((left, right) => left.clanTag.localeCompare(right.clanTag));
-  const everyClanObserved = clanTags.length > 0 && coverage.length === clanTags.length;
-  const checkedAt = everyClanObserved
-    ? new Date(Math.min(...coverage.map((row) => row.observedAt.getTime())))
-    : null;
-  const flagged = ties.some((tie) => tie.memberCount >= FLAG_MEMBER_COUNT || tie.leaderMemberCount > 0);
-  const fresh = checkedAt !== null && now.getTime() - checkedAt.getTime() <= OBSERVATION_FRESH_MS;
-  return { status: flagged ? "flagged" : fresh ? "clear" : "unknown", ties, checkedAt };
+  const { status, checkedAt } = serverTieStatus(clanTags.length, ties, coverage, now);
+  return { status, ties, checkedAt };
 }

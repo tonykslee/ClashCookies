@@ -16,6 +16,8 @@ const db = vi.hoisted(() => ({
   },
 }));
 vi.mock("../src/services/platformPolicy/PlatformPolicyStore", () => db.store);
+const overview = vi.hoisted(() => ({ readPlatformOverview: vi.fn() }));
+vi.mock("../src/services/platformPolicy/PlatformOverviewReader", () => overview);
 
 import { FEATURES } from "../src/services/platformPolicy/featureCatalog";
 import type { DiscordFetch } from "../src/services/web/DiscordWebSession";
@@ -524,5 +526,40 @@ describe("owner console pages", () => {
     } finally {
       rmSync(dist, { recursive: true, force: true });
     }
+  });
+});
+
+describe("owner console overview", () => {
+  const value = { blacklistKnown: true, similarKnown: true, homeKnown: true, truncated: false, servers: [], clans: [] };
+  beforeEach(() => overview.readPlatformOverview.mockResolvedValue(value));
+
+  it("is for the signed-in owner only", async () => {
+    expect((await send("/api/overview")).status).toBe(401);
+    expect(overview.readPlatformOverview).not.toHaveBeenCalled();
+    const cookie = await signIn();
+    expect(await send("/api/overview", { headers: { cookie } })).toMatchObject({ status: 200, body: value });
+    expect((await post("/api/overview", cookie, {})).status).toBe(404);
+  });
+
+  it("reads again only after a while or a saved change, with the saved policy", async () => {
+    const cookie = await signIn();
+    const get = () => send("/api/overview", { headers: { cookie } });
+    await get();
+    await get();
+    expect(overview.readPlatformOverview.mock.calls).toEqual([[null]]);
+    db.store.readPolicy.mockResolvedValue({ version: 1, document: { autoHold: false }, updatedAt: new Date() });
+    await get();
+    expect(overview.readPlatformOverview).toHaveBeenLastCalledWith({ autoHold: false });
+    clock += 15_000;
+    await get();
+    expect(overview.readPlatformOverview).toHaveBeenCalledTimes(3);
+  });
+
+  it("answers service_error and reads afresh after a failed read", async () => {
+    const cookie = await signIn();
+    overview.readPlatformOverview.mockRejectedValueOnce(new Error("private"));
+    const failed = await send("/api/overview", { headers: { cookie } });
+    expect([failed.status, failed.body]).toEqual([503, { outcome: "service_error" }]);
+    expect((await send("/api/overview", { headers: { cookie } })).status).toBe(200);
   });
 });

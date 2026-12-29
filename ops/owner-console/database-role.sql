@@ -16,7 +16,9 @@ $$;
 GRANT USAGE ON SCHEMA public TO dusk_owner_console;
 
 REVOKE ALL ON TABLE public."PlatformPolicyState", public."PlatformPolicyChange", public."PlatformPolicyRuntime",
-  public."PlatformPolicyGuild", public."GuildClan", public."BlacklistClan" FROM dusk_owner_console;
+  public."PlatformPolicyGuild", public."GuildClan", public."BlacklistClan", public."GuildSetup",
+  public."TrackedClan", public."ClanWarHistory", public."FwaClanWarLogCurrent", public."SyncClanReadinessSnapshot",
+  public."BlacklistMemberTie", public."BlacklistMemberTieCoverage" FROM dusk_owner_console;
 GRANT SELECT, INSERT, UPDATE ON TABLE public."PlatformPolicyState" TO dusk_owner_console;
 -- History is append-only: no UPDATE, DELETE or TRUNCATE.
 GRANT SELECT, INSERT ON TABLE public."PlatformPolicyChange" TO dusk_owner_console;
@@ -25,3 +27,13 @@ GRANT SELECT ON TABLE public."PlatformPolicyRuntime" TO dusk_owner_console;
 GRANT SELECT ON TABLE public."PlatformPolicyGuild" TO dusk_owner_console;
 -- Linked clan holds: each server's clan list and the blacklist, to show them and check a decision's clan.
 GRANT SELECT ON TABLE public."GuildClan", public."BlacklistClan" TO dusk_owner_console;
+-- Servers and Clans screens. Column grants leave out channels, roles, player tags and everything else unused.
+-- The row ids are granted because Prisma reads the primary key with a limited, ordered query.
+GRANT SELECT ("guildId", "activatedAt", "waitlistedAt") ON TABLE public."GuildSetup" TO dusk_owner_console;
+GRANT SELECT ("id", "tag", "name") ON TABLE public."TrackedClan" TO dusk_owner_console;
+GRANT SELECT ("warId", "clanTag", "matchType", "expectedOutcome", "actualOutcome", "clanStars", "warStartTime", "warEndTime")
+  ON TABLE public."ClanWarHistory" TO dusk_owner_console;
+GRANT SELECT ("id", "clanTag", "endTime", "result", "opponentInfo") ON TABLE public."FwaClanWarLogCurrent" TO dusk_owner_console;
+GRANT SELECT ("id", "clanTag", "syncTime", "compositionCapture") ON TABLE public."SyncClanReadinessSnapshot" TO dusk_owner_console;
+-- Blacklist member ties hold counts only, no member identity.
+GRANT SELECT ON TABLE public."BlacklistMemberTie", public."BlacklistMemberTieCoverage" TO dusk_owner_console;

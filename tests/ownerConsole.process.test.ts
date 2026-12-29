@@ -40,9 +40,21 @@ describe("owner console process", () => {
     expect(reachable("src/OwnerConsole.ts")).toEqual({
       files: [
         "src/OwnerConsole.ts",
+        // Pure rules for the Servers and Clans screens, shared with the bot: a tie flag, a tag, a sync's outcome
+        // and a stored lineup similarity (with the two constants that validate it).
+        "src/helper/blacklistTieStatus.ts",
+        "src/helper/clashTag.ts",
+        "src/helper/compoRosterScoring.ts",
+        "src/helper/compoWeightScheme.ts",
         "src/helper/dozzleLogger.ts",
+        "src/helper/fwaLineupSimilarityCapture.ts",
+        "src/helper/fwaOpponentInfo.ts",
         "src/helper/logRedaction.ts",
+        "src/helper/nativeProvisionalPolicyRegistry.ts",
+        "src/helper/syncOutcome.ts",
         "src/prisma.ts",
+        // Reads stored evidence for those screens; no writes.
+        "src/services/platformPolicy/PlatformOverviewReader.ts",
         "src/services/platformPolicy/PlatformPolicyStore.ts",
         "src/services/platformPolicy/featureCatalog.ts",
         "src/services/platformPolicy/policyDocument.ts",

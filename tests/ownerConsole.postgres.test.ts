@@ -4,6 +4,7 @@ import http from "node:http";
 import { createServer, type AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { COMPO_SIMILAR_CORE_POLICY } from "../src/helper/compoRosterScoring";
 import { prisma } from "../src/prisma";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
@@ -80,7 +81,8 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
       prisma,
       url!,
       ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting",
-        "GuildClan", "BlacklistClan"],
+        "GuildClan", "BlacklistClan", "GuildSetup", "TrackedClan", "ClanWarHistory", "FwaClanWarLogCurrent",
+        "SyncClanReadinessSnapshot", "BlacklistMemberTie", "BlacklistMemberTieCoverage"],
       "owner_console_test",
     );
     for (let run = 0; run < 2; run += 1) {
@@ -172,6 +174,14 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     ['DELETE FROM "BlacklistClan"', "BlacklistClan"],
     ['SELECT * FROM "BotSetting"', "BotSetting"],
     ['SELECT * FROM "PlayerLink"', "PlayerLink"],
+    ['SELECT "fillerPlayerTags" FROM "SyncClanReadinessSnapshot"', "SyncClanReadinessSnapshot"],
+    ['SELECT "leaderChannelId" FROM "TrackedClan"', "TrackedClan"],
+    ['SELECT "leaderRoleId" FROM "GuildSetup"', "GuildSetup"],
+    ['SELECT "opponentName" FROM "ClanWarHistory"', "ClanWarHistory"],
+    ['SELECT "clanName" FROM "FwaClanWarLogCurrent"', "FwaClanWarLogCurrent"],
+    ['DELETE FROM "BlacklistMemberTie"', "BlacklistMemberTie"],
+    ['UPDATE "BlacklistMemberTieCoverage" SET "observedAt" = now()', "BlacklistMemberTieCoverage"],
+    ['UPDATE "TrackedClan" SET "name" = NULL', "TrackedClan"],
     ['CREATE TABLE "Extra" ("id" INTEGER)', "schema public"],
   ])("refuses the role: %s", (statement, what) => {
     const run = prismaCli(["db", "execute", "--url", roleUrl, "--stdin"], `${statement};`);
@@ -204,6 +214,62 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect((await send("/api/policy")).body.saved).toBe(true);
     await prisma.$executeRawUnsafe(`GRANT SELECT ON "GuildClan", "BlacklistClan" TO dusk_owner_console`);
   }, 30_000);
+
+  it("reads the Servers and Clans screens through the column grants, and loses only what it may not read", async () => {
+    const hours = (count: number) => new Date(Date.now() - count * 3_600_000);
+    const home = "200000000000000009";
+    const [bad, ours] = ["#2QG2C08UP", "#2QG2C08UL"];
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: home, name: "Home", isPrimary: true, joined: true, version: 0, status: "updated", attempts: 0, updatedAt: hours(1) },
+    });
+    await prisma.guildSetup.create({ data: { guildId: SERVER, activatedAt: hours(100) } });
+    await prisma.trackedClan.create({ data: { tag: ours, name: "Ours" } });
+    await prisma.clanWarHistory.create({
+      data: { clanTag: ours, matchType: "FWA", expectedOutcome: "LOSE", actualOutcome: "WIN", clanStars: 101,
+        warStartTime: hours(48), warEndTime: hours(24) },
+    });
+    await prisma.fwaClanWarLogCurrent.create({
+      data: { clanTag: bad, endTime: hours(24), teamSize: 50, opponentTag: "#2QG2C08UG", opponentInfo: "fwa", result: "win",
+        sourceSyncedAt: hours(1) },
+    });
+    await prisma.syncClanReadinessSnapshot.create({
+      data: { guildId: home, syncTime: hours(20), clanTag: ours, memberCount: 50, unresolvedWeightCount: 0,
+        projectionComplete: true, algorithmVersion: "synthetic", compositionCapture: JSON.stringify({ fwaLineupSimilarity: {
+          algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 10, referenceCount: 40 } }) },
+    });
+    await prisma.blacklistMemberTie.create({
+      data: { guildId: SERVER, clanTag: bad, memberCount: 4, leaderMemberCount: 1, accountCount: 4,
+        firstFoundAt: hours(30), lastConfirmedAt: hours(30) },
+    });
+    await prisma.blacklistMemberTieCoverage.create({ data: { guildId: SERVER, clanTag: bad, observedAt: hours(30) } });
+    // The type the database holds for a server's clan here, as linked in the test above.
+    await prisma.guildClan.update({ where: { guildId_clanTag: { guildId: SERVER, clanTag: bad } }, data: { type: "FWA" } });
+
+    // The read above is cached for this policy version, so each reading starts with a save.
+    const overview = async (requestId: string) => {
+      const version = (await send("/api/policy")).body.version;
+      await save(requestId, version, { kind: "set-tester", userId: requestId.padStart(18, "3"), on: true });
+      return (await send("/api/overview")).body;
+    };
+    const full = await overview("41");
+    expect(full).toMatchObject({ blacklistKnown: true, similarKnown: true, homeKnown: true, truncated: false });
+    expect(full.servers.find((row: any) => row.id === SERVER)).toMatchObject({
+      clans: 1, setup: "on", ties: { status: "flagged", clans: [{ clanTag: bad, members: 4, leaders: 1 }] },
+    });
+    expect(full.clans.find((row: any) => row.clanTag === ours)).toMatchObject({
+      name: "Ours", home: true, type: "FWA", similar: { short: "25%" }, syncs: [{ outcome: "upset" }],
+    });
+    expect(full.clans.find((row: any) => row.clanTag === bad)).toMatchObject({ home: false, syncs: [{ outcome: "win" }] });
+
+    const tables = ["ClanWarHistory", "BlacklistMemberTie"];
+    for (const table of tables) await prisma.$executeRawUnsafe(`REVOKE SELECT ON "${table}" FROM dusk_owner_console`);
+    await prisma.$executeRawUnsafe(`REVOKE SELECT ("clanTag") ON "ClanWarHistory" FROM dusk_owner_console`);
+    const partial = await overview("42");
+    expect(partial.servers.find((row: any) => row.id === SERVER)).toMatchObject({ clans: 1, ties: null });
+    expect(partial.clans.find((row: any) => row.clanTag === ours)).toMatchObject({ syncs: null, similar: { short: "25%" } });
+    expect(prismaCli(["db", "execute", "--url", url!, "--file", ROLE_SQL]).status).toBe(0);
+    expect((await overview("43")).clans.find((row: any) => row.clanTag === ours).syncs).toHaveLength(1);
+  }, 60_000);
 
   it("finishes the request in flight on SIGTERM, then exits 0 having logged no value", async () => {
     const exited = new Promise<number | null>((done) => child.on("exit", done));

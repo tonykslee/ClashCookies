@@ -10,6 +10,45 @@ export function nameHome(policy) {
   HOME = policy?.servers?.find((server) => server.isPrimary)?.name || DEFAULT_HOME;
 }
 
+/** One sync, as the emoji and the words that stand for it. */
+export const SYNC_WORDS = {
+  mismatch: ["⚪", "Mismatch"],
+  win: ["🟢", "FWA win"],
+  loss: ["🔴", "FWA loss"],
+  blacklisted: ["⚫", "Faced a blacklisted clan"],
+  upset: ["🏴‍☠️", "Won a lose war with over 100 stars"],
+  unknown: ["🔘", "No result or unknown"],
+};
+/** A clan's blacklist check in one server. */
+export const CHECK_WORDS = {
+  held: "On hold", blacklisted: "On the blacklist", allowed: "Allowed by you", clear: "Not on the blacklist", unknown: "Unknown",
+};
+export const SETUP_WORDS = { on: "Turned on", waitlisted: "Waiting for room", off: "Not turned on" };
+export const clanTypeSays = (type) => type === "FWA" ? "Farm war clan (FWA)" : "War clan";
+
+/** Purpose: a count with its noun. */
+export const plural = (count, noun) => `${count} ${noun}${count === 1 ? "" : "s"}`;
+
+/** Purpose: what one server's member tie counts say, in one line. Nothing unobserved reads as clear. */
+export function tieSays(ties) {
+  if (!ties) return "Unknown";
+  if (ties.status === "flagged") return "Flagged";
+  if (ties.status === "clear") return "None flagged";
+  return ties.checkedAt ? "Check is out of date" : "Not checked yet";
+}
+/** Purpose: the counts behind a flag. Never who. */
+export function tieCounts({ members, leaders }) {
+  const lead = leaders === 1 ? "1 leader or co-leader" : `${leaders} leaders or co-leaders`;
+  return leaders ? `${plural(members, "member")} (${lead})` : plural(members, "member");
+}
+
+/** What Dusk recorded Discord doing in one server for the version it applied, or "". */
+export function serverDiscordSays(policy, server) {
+  const applied = policy.runtime.known ? policy.runtime.appliedVersion : 0;
+  if (!applied || server.version !== applied) return "";
+  return { updated: "Discord updated", waiting: "Discord waiting", failed: "Discord failed" }[server.status] ?? "";
+}
+
 /** The recorded name of a server, or "". */
 export const serverName = (policy, id) => policy.servers?.find((server) => server.id === id)?.name ?? "";
 
@@ -186,6 +225,14 @@ export function changeTitle(policy, row) {
 /** True when saving `change` would change nothing that is saved, or that the first save would put in force. */
 export function changesNothing(policy, change) {
   if (change.kind === "set-stage") return stageOf(featureOf(policy, change.feature)) === change.stage;
+  // With no saved policy the switch starts on, and no clan has a decision.
+  if (change.kind === "set-auto-hold") return (policy.holds.autoHold ?? true) === change.on;
+  if (change.kind === "set-clan-decision") {
+    const { clans, truncated } = policy.holds;
+    const row = clans?.find((clan) => clan.guildId === change.guildId && clan.clanTag === change.clanTag);
+    // A clan missing from a complete list has no decision. Otherwise the server judges.
+    return row ? row.decision === change.value : !!clans && !truncated && change.value === "auto";
+  }
   const list = change.kind === "set-test-server" ? policy.testServers : policy.testers;
   return list.includes(change.guildId ?? change.userId) === change.on;
 }
@@ -197,7 +244,7 @@ const listed = (features) => features.map((feature) => feature.name).join(", ");
 const shared = (policy) => policy.features.filter((f) => stageOf(f) === "test" && !homeOnly(f) && !isPersonal(f));
 
 /** Title, button, reason suggestions and plain consequences for one change. */
-export function describe(policy, change) {
+export function describe(policy, change, clanName = change.clanTag) {
   if (change.kind === "set-test-server") {
     const gets = shared(policy);
     const name = serverName(policy, change.guildId);
@@ -220,14 +267,32 @@ export function describe(policy, change) {
       effects: ["This covers personal commands set to Testers. It changes no server."],
     };
   }
-  // No screen makes these yet; an undo from Changes still needs words.
-  if (change.kind === "set-auto-hold" || change.kind === "set-clan-decision") {
+  if (change.kind === "set-auto-hold") {
     return {
-      title: "Change clan holds?",
-      verb: "Save",
-      reasons: ["Made by mistake", "Problem reported"],
-      effects: ["A held clan gets no work from Dusk in the servers that hold it. Nothing is deleted."],
+      title: change.on ? "Hold blacklisted clans?" : "Stop holding blacklisted clans?",
+      verb: change.on ? "Hold them" : "Stop holding",
+      danger: !change.on,
+      reasons: change.on ? ["Back to normal", "Testing it"] : ["Too many wrong matches", "Testing it"],
+      effects: [
+        change.on
+          ? "A clan on the blacklist gets no work from Dusk in the servers that link it, unless you allowed it."
+          : "Clans on the blacklist can use Dusk. Only the clans you hold yourself stay held.",
+        `${HOME} is never held.`,
+      ],
     };
+  }
+  if (change.kind === "set-clan-decision") {
+    const server = serverName(policy, change.guildId) || `server ${change.guildId}`;
+    const words = {
+      allow: [`Allow ${clanName} in ${server}?`, "Allow", ["Checked it", "Wrong match"],
+        "Dusk works for this clan there, even while it is on the blacklist."],
+      hold: [`Hold ${clanName} in ${server}?`, "Hold clan", ["Problem reported", "Checking it"],
+        "Dusk does nothing for this clan there until you change it. Nothing is deleted."],
+      auto: [`Set ${clanName} back to automatic in ${server}?`, "Back to automatic", ["Made by mistake", "Finished checking"],
+        "It is held only if it is on the blacklist and blacklisted clans are held."],
+    }[change.value];
+    const [title, verb, reasons, effect] = words;
+    return { title, verb, reasons, effects: [effect] };
   }
   const feature = featureOf(policy, change.feature);
   const { name } = feature;
@@ -271,5 +336,5 @@ export function startingStages(policy) {
     const label = stageLabel(feature, feature.initialStage);
     groups.set(label, [...(groups.get(label) ?? []), feature.name]);
   }
-  return [...[...groups].map(([label, names]) => `${label}: ${names.join(", ")}.`), "Everything else: on."];
+  return [...[...groups].map(([label, names]) => `${label}: ${names.join(", ")}.`), "Everything else: on.", "Blacklisted server clans: held."];
 }

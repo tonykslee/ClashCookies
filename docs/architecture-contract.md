@@ -730,7 +730,7 @@ Guild-originated DMs require a source check before handing the send to Discord. 
 
 ## Blacklist member ties
 
-#2908 slice 1. Nothing is shown, sent, held or blocked by it, and it is not evidence for a `PlatformGuildAccess` decision on its own.
+#2908 slice 1. The owner console shows its counts; nothing is sent, held or blocked by it, and it is not evidence for a `PlatformGuildAccess` decision on its own.
 
 - Every 10 minutes the active runtime takes `ceil(active clans / 72)` (at most 25) due clans from `BlacklistClan`, longest waiting first. Each costs one background `getClan`; the attempt is counted before the request, so a clan costs at most three a UTC day (one unless a check fails, or a server cannot be looked up). A clan the game reports as gone counts as observed and empty.
 - Linked members come from `PlayerLink`. Discord is asked, over the gateway, for those user ids only (100 per request, one a second), for every joined server including blocked ones. A clan with no linked member needs no Discord request.
@@ -777,8 +777,9 @@ A clan a server lists (`GuildClan`, any type) is **held** for that server when i
 
 The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is a separate process, `src/OwnerConsole.ts`, that is off unless configured. It reads and saves policy only through `PlatformPolicyStore` (which also reads linked clan holds) and owns no state of its own.
 
+- The Servers and Clans screens (#2908) read stored evidence only, through `PlatformOverviewReader`, when they open: batched queries with no per-row reads, at most 500 servers and 500 clans listed, cached 15 s per policy version. A part that cannot be read is unknown on its own; an empty blacklist or unobserved tie is never clear. Sync outcomes follow `helper/syncOutcome.ts` (a lose war won needs a stored expected loss and over 100 stars); similar lineups are the latest sync-time capture, never recomputed in the console.
 - It must not load the bot token, a Discord client, CoC services, pollers or the runtime lifecycle; a test pins everything it can load.
-- It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history, history insert-only, runtime status, server records, server clan lists and the blacklist read-only.
+- It connects as the `dusk_owner_console` role from `ops/owner-console/database-role.sql`: policy state and history, history insert-only, runtime status, server records, server clan lists and the blacklist read-only, and for the two screens column-level reads of setup, tracked clans, war history, the war log and sync captures, plus the member tie counts.
 - Only `DUSK_PLATFORM_OWNER_ID` gets a session, checked again on every request. The actor of a change comes from the session, never from the request body.
 - Its pages (#2907, `src/owner-console`, copied to `dist` by the build) are served to anyone from a fixed list of paths, so they hold no data or feature name. They derive every state from the API: a version is shown as applied only from a fresh `PlatformPolicyRuntime` heartbeat at or past it, and a Discord result only from `PlatformPolicyGuild` rows recorded for exactly that version.
 

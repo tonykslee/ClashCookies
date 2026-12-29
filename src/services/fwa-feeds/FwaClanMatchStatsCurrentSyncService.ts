@@ -1,6 +1,9 @@
 import { prisma } from "../../prisma";
 import { formatError } from "../../helper/formatError";
-import { normalizeFwaTag, normalizeText } from "./normalize";
+import { normalizeFwaTag } from "./normalize";
+import { classifyOpponentInfo } from "../../helper/fwaOpponentInfo";
+
+export { classifyOpponentInfo };
 
 type SourceWarLogRow = {
   clanTag: string;
@@ -19,7 +22,6 @@ type ClanMatchStatsRow = {
   lastComputedAt: Date;
 };
 
-type OpponentInfoClassification = "FWA" | "BLACKLISTED" | "FRIENDLY" | "UNKNOWN" | "IGNORED";
 
 type ClanMatchStatsAccumulator = {
   clanTag: string;
@@ -30,16 +32,6 @@ type ClanMatchStatsAccumulator = {
   evaluatedWarCount: number;
   lastComputedAt: Date;
 };
-
-export function classifyOpponentInfo(input: string | null | undefined): OpponentInfoClassification {
-  const normalized = normalizeText(input)?.toLowerCase();
-  if (!normalized) return "IGNORED";
-  if (normalized === "fwa") return "FWA";
-  if (normalized === "blacklisted") return "BLACKLISTED";
-  if (normalized === "friendly") return "FRIENDLY";
-  if (normalized === "unknown") return "UNKNOWN";
-  return "IGNORED";
-}
 
 function createAccumulator(clanTag: string, now: Date): ClanMatchStatsAccumulator {
   return {
