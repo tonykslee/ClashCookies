@@ -120,7 +120,7 @@ describe("additional guild slash commands", () => {
       client: clientFor(publicGuild).client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
       guildFeatureApproval: noApproval, commands: all, config, logger: {},
     });
-    expect(publicGuild.registered.map(({ name }) => name)).toEqual(["help", "announce", "dusk", "link", "accounts", "todo", "remindme", "shop", "clan", "permission", "developer"]);
+    expect(publicGuild.registered.map(({ name }) => name)).toEqual(["help", "announce", "dusk", "link", "accounts", "todo", "remindme", "shop", "clan", "roster", "permission", "developer"]);
     for (const { name } of all) {
       expect([name, isAdditionalGuildCommandAllowed({
         guildId: otherId, commandName: name, primaryId, pilotGuildIds: testId, publicEnabled: true,
@@ -130,7 +130,7 @@ describe("additional guild slash commands", () => {
   });
 
   it("deletes stale copies of moved commands from a server that is no longer entitled", async () => {
-    const moved = ["duskit", "roster", "transfer-hub", "base-contest"];
+    const moved = ["duskit", "transfer-hub", "base-contest"];
     const stale = guild(otherId, [...moved, "unrelated"]);
     await registerAdditionalGuildCommands({
       client: clientFor(stale).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
@@ -288,10 +288,10 @@ describe("additional guild slash commands", () => {
       vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", testId);
       vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", "");
       const roots = (guildId: string) => new Set(getPermissionTargetsForGuild(guildId).map((target) => target.split(":")[0]));
-      for (const name of ["roster", "duskit", "base-contest"]) {
+      for (const name of ["duskit", "base-contest"]) {
         expect([name, roots(otherId).has(name)]).toEqual([name, false]);
       }
-      for (const name of ["shop", "permission", "developer"]) expect([name, roots(otherId).has(name)]).toEqual([name, true]);
+      for (const name of ["roster", "shop", "permission", "developer"]) expect([name, roots(otherId).has(name)]).toEqual([name, true]);
       for (const name of ["roster", "duskit", "base-contest"]) expect([name, roots(testId).has(name)]).toEqual([name, true]);
       vi.stubEnv("BASE_CONTEST_TEST_GUILD_ID", otherId);
       expect(roots(otherId).has("base-contest")).toBe(true);

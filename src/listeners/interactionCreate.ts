@@ -35,6 +35,7 @@ import {
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
 import { GUILD_SETUP_HELP_ID, handleGuildWelcomeHelp } from "../services/GuildWelcomeService";
 import { truncateDiscordContent } from "../helper/discordContent";
+import { isForeignRosterInteraction } from "../services/RosterGuildScope";
 import { formatError } from "../helper/formatError";
 import { accountProfileEnabled, handleAccountProfileInteraction, isAccountProfileCustomId } from "../commands/Account";
 import { redactLogText } from "../helper/logRedaction";
@@ -716,6 +717,13 @@ export default (client: Client, cocService: CoCService): void => {
       if ("reply" in interaction) {
         await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
       }
+      return;
+    }
+
+    // Another server may only press controls of its own rosters.
+    if (componentCommand === "roster" && "reply" in interaction
+      && await isForeignRosterInteraction(interaction as { guildId: string | null; customId: string; values?: string[] })) {
+      await interaction.reply({ ephemeral: true, content: "That roster is no longer available." }).catch(() => undefined);
       return;
     }
 

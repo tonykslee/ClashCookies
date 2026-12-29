@@ -2285,6 +2285,51 @@ describe("CwlRotationService", () => {
     );
   });
 
+  it("never labels an export with a roster another server made for the same clan", async () => {
+    vi.stubEnv("GUILD_ID", "100000000000000001");
+    prismaMock.cwlRotationPlan.findMany.mockResolvedValue([
+      {
+        id: "plan-manual-3",
+        clanTag: "#2QG2C08UP",
+        season: "2026-04",
+        version: 1,
+        isActive: true,
+        rosterSize: 2,
+        generatedFromRoundDay: null,
+        excludedPlayerTags: [],
+        warningSummary: null,
+        metadata: { source: "manual" },
+        createdAt: new Date("2026-04-20T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+      } as any,
+    ]);
+    prismaMock.cwlRotationPlanDay.findMany.mockResolvedValue([]);
+    prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: "#2QG2C08UP", name: "Rising Thrones" } as any]);
+    prismaMock.roster.findMany.mockImplementation(async (args: any) =>
+      args?.where?.guildId === "100000000000000001"
+        ? []
+        : [
+            {
+              id: "foreign",
+              clanTag: "#2QG2C08UP",
+              title: "Someone else's roster",
+              lifecycleState: "OPEN",
+              postedAt: null,
+              updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+              createdAt: new Date("2026-04-20T00:00:00.000Z"),
+            },
+          ],
+    );
+    prismaMock.currentCwlPrepSnapshot.findMany.mockResolvedValue([]);
+    prismaMock.cwlRoundHistory.findMany.mockResolvedValue([]);
+
+    const exports = await cwlRotationService.listActivePlanExports({ season: "2026-04" });
+    vi.unstubAllEnvs();
+
+    expect(exports).toHaveLength(1);
+    expect(exports[0].rosterTitle).toBeNull();
+  });
+
   it("returns only currently tracked active plans in exports and ignores stale active clans", async () => {
     const trackedPlan = {
       id: "plan-tracked",

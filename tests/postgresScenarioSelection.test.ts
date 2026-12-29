@@ -9,7 +9,11 @@ const roots: string[] = execFileSync("git", ["ls-files", ...POSTGRES_SCENARIO_RO
 const required = (...changed: string[]) => postgresScenariosRequired(changed, roots) as boolean;
 
 // These suites drive the real interaction listener, so they depend on everything it imports, commands included.
-const LISTENER_SUITES = ["tests/baseContestLaunch.postgres.test.ts", "tests/developerApi.postgres.test.ts"];
+const LISTENER_SUITES = [
+  "tests/baseContestLaunch.postgres.test.ts",
+  "tests/developerApi.postgres.test.ts",
+  "tests/rosterGuildScope.postgres.test.ts",
+];
 const otherSuitesRequire = (path: string) =>
   postgresScenariosRequired([path], roots.filter((root) => !LISTENER_SUITES.includes(root))) as boolean;
 const UNRELATED_TO_OTHER_SUITES = [

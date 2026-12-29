@@ -21,7 +21,7 @@ Slash commands are registered in `GUILD_ID`, and only `/help`, `/announce`, `/du
 
 `fwa_leader_role:<guildId>`, ticket staff roles, autorole, rosters and base-contest eligibility were already per server.
 
-`/permission` is public (see "Public command rollout boundary"): it is registered, and the dispatcher, autocomplete and list paginator honor it, in every server that gets the public baseline, never in a platform-denied one. It can show and change only the targets of commands that server can have (`guildCanHaveCommand`): pilot-only commands (`/roster`, `/duskit`) and an unapproved `/base-contest` are left out, as are `clan:*` and the primary-only linking targets (`link:create` is offered, for tag-only self-linking, with default everyone access). FWA, raid, ticket and other targets, and the `!` families that answer only in `GUILD_ID`, are refused ("Unknown command target"), absent from autocomplete and not listed, so another server cannot browse or pre-configure unreviewed commands. `GUILD_ID` keeps every target. `/permission add` and `remove` stay Administrator-only until that server grants a role, and each server's grants apply only to itself. A server with no stored policy gets the built-in defaults; in particular, a restriction the primary server placed on `/announce` or `/dusk` does not apply elsewhere.
+`/permission` is public (see "Public command rollout boundary"): it is registered, and the dispatcher, autocomplete and list paginator honor it, in every server that gets the public baseline, never in a platform-denied one. It can show and change only the targets of commands that server can have (`guildCanHaveCommand`): pilot-only commands (`/duskit`) and an unapproved `/base-contest` are left out, as are `clan:*` and the primary-only linking targets (`link:create` is offered, for tag-only self-linking, with default everyone access). FWA, raid, ticket and other targets, and the `!` families that answer only in `GUILD_ID`, are refused ("Unknown command target"), absent from autocomplete and not listed, so another server cannot browse or pre-configure unreviewed commands. `GUILD_ID` keeps every target. `/permission add` and `remove` stay Administrator-only until that server grants a role, and each server's grants apply only to itself. A server with no stored policy gets the built-in defaults; in particular, a restriction the primary server placed on `/announce` or `/dusk` does not apply elsewhere.
 
 Verification: `tests/commandPermissionGuildScope.postgres.test.ts` against real PostgreSQL covers two-server read/write isolation, the narrowed target set, refused out-of-scope writes (no rows written) and per-server enforcement of `permission:add`. Adding a command to either set widens what `/permission` can configure there, so it needs the same audit as registering it.
 
@@ -45,8 +45,8 @@ This table covers `BotSetting` and the clan and layout configuration models. It 
 
 | Set | Commands | Who gets them |
 | --- | --- | --- |
-| Public | `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme`, `/clan`, `/shop`, `/permission`, `/developer` | pilots, and every allowed server while `DUSK_PUBLIC_GUILD_COMMANDS` is on |
-| Pilot only | `/duskit` (still being tested), `/roster` (fails the audit below) | pilots |
+| Public | `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme`, `/clan`, `/shop`, `/permission`, `/developer`, `/roster` | pilots, and every allowed server while `DUSK_PUBLIC_GUILD_COMMANDS` is on |
+| Pilot only | `/duskit` (still being tested) | pilots |
 | Gated | `/transfer-hub`, `/base-contest` | pilots, and public servers the feature's gate allows (transfer scope; `BASE_CONTEST_TEST_GUILD_ID`) |
 
 The flag is off by default. Registration is per command (fetch, then create/edit/delete), never a bulk replacement, and leaves the primary guild path unchanged. Each pass deletes stale pilot-only and unapproved gated commands from the non-pilot servers it reaches; an unreadable transfer setting changes nothing. A `/dusk setup` save that changes a transfer gate re-registers that one server at once; other changes apply on the next pass (startup or join). The Duskits, transfer and contest handlers check their gates on every use. With the flag unset, non-pilot servers are not visited, so a removed pilot's old entries stay listed but are refused; setting the flag to `false` removes every audited name from allowed non-pilot servers. Unknown or malformed platform policy prevents registration, and `!guild-access ban ID reason` revokes one server.
@@ -101,7 +101,7 @@ Before switching the flag on: these figures come from the code, not from product
 
 ## Rosters in other servers
 
-`/roster` is a pilot command. Outside `GUILD_ID`:
+`/roster` is public (audit under "Public `/clan` and `/roster`" below). Outside `GUILD_ID`:
 
 - Only CWL rosters, and only for clans the server added with `/clan add`. The clan picker lists only those.
 - `/roster season`, member import and setting account weights are refused. Weights are shared by every server.
@@ -139,17 +139,27 @@ It has no components, modals or autocomplete. It enforces its own permissions, s
 
 `points` cost: at most 10 balances per use (5 clans and opponents), one at a time, cached 90 seconds per clan tag and shared between servers. Every scrape still passes the points site's direct-fetch gate. There is no per-server cooldown, so this is worth watching as public FWA servers are added.
 
-### `/roster`: not public (fails the audit)
+### `/roster`: public
 
-It stays in the pilot-only set. It is not public until both of these are fixed:
+Both earlier findings (global `PlayerLink` reads, and rosters loaded by id alone) are closed outside `GUILD_ID` by `services/RosterGuildScope.ts`; `GUILD_ID` is unchanged.
 
-1. It reads the global `PlayerLink` table for any account or Discord user, which `/link` and `/accounts` deliberately do not do outside `GUILD_ID`. `manage` with `user:` or `players:` (and its autocomplete), the post settings `Add User` menu, `list user:`, `report`/`ping` and the signup board can show which Discord user holds any tag, or which tags any Discord user holds. Since any clan can be added by tag, the report covers members of clans the server does not run.
-2. The `group`, `target_group` and `players` autocompletes, the posted board's `Refresh` button, the report's `Ping roster` button and the `Opt-out` button load a roster by id without checking that it belongs to the asking server. Ids are unguessable and come from the server's own messages, but nothing enforces it.
+**Who a server may be told about:** the caller, and users who are currently members of that Discord server. The link for anyone else reads as not linked. Membership of a listed clan is deliberately not enough: any server can list any clan by tag, so it would answer "who owns this tag" for unrelated people. An owner may widen this later. A failed member lookup reveals nobody but the caller.
 
-What it needs before it can be public:
+It is listed before the server is turned on; the handler refuses a public server that is not turned on, and every subcommand when CWL is off. Boards already posted keep working while CWL is off.
 
-- Outside `GUILD_ID`, limit every place that names a holder or lists a person's tags (`manage` options and autocomplete, `Add User`, `list user:`, `report`, `ping`, the signup board) to links the asking server may see: the caller's own, or current members of this server's listed clans who are members of this server. This needs an owner decision on that rule.
-- Load every roster by id together with the asking server's id, in the three autocompletes and the `Refresh`, `Ping roster` and `Opt-out` buttons, and refuse a roster belonging to another server, with two-server tests.
+| Path | Scope outside `GUILD_ID` |
+| --- | --- |
+| `create`, `edit` (and hub) | CWL only, `GuildClan` clans only, no member import; roster by id with server id; Discord role administrator-only and below the caller's highest role |
+| `list` (`user:`, `player:`, `clan:`, `name:`), `delete`, `post`, `refresh`, `clear-weight-bound` | this server's rosters only; `user:` must be the caller or a server member |
+| `show`, `set`, `reset`, `delayed-signup-role` | this server's settings |
+| `season` | refused, including `cwl-season:` components |
+| `manage` (`user:`, `players:`, `target_roster:`) and its panels | this server's rosters; `user:` must be visible; typed tags are added only when the holder is visible; `set_weight` refused |
+| `report`, `ping`, "Unregistered"/"Missing" menus | clan member tags are public game data; holders are named only when visible; typed messages ping users only |
+| Autocompletes `roster`, `target_roster`, `group`, `target_group`, `players`, `clan` | this server's rosters and clans; another member's tags only for `roster:manage` |
+| Settings `Add User` menu | visible users only |
+| Signup board, signup, opt-out, refresh, settings, change group/roster, customize, clear | the dispatcher refuses any ID segment or menu value naming another server's roster, directly or through a panel session. Signup acts on the caller's own links; a tag relinked since signup shows no username |
+| Signup and change-roster conflicts | only this server's rosters, in `GUILD_ID` too |
+| `/cwl rotations export` roster labels (`GUILD_ID`) | only `GUILD_ID` rosters |
+| Settings `Export` (public Google Sheet on the platform account) | `GUILD_ID` and pilot servers only; no menu choice elsewhere, and the handler refuses |
 
-Done in this change, for pilot servers: the leader role manages rosters but cannot change display columns, delayed signup roles or a roster's Discord role (which Dusk would assign to signed-up members), and the CWL switch refuses `/roster` commands. Already posted boards and open panels keep working while CWL is off.
-
+Residual risks, not closed: nothing caps how many rosters a server creates (each posted board adds background refresh and game reads); `Export` in pilot servers has no rate limit; signed-up accounts show the shared recorded weight; a signed-up holder who later leaves the server stays on its boards.

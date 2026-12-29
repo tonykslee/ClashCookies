@@ -8,6 +8,7 @@ import { formatError } from "../helper/formatError";
 import { CommandPermissionService } from "../services/CommandPermissionService";
 import { CwlSeasonError, parseWholeNumber } from "../services/CwlSeasonEdits";
 import { isHomeRosterGuild } from "../services/RosterHomeGuild";
+import { rosterRoleRefusal } from "../services/RosterGuildScope";
 import { syncRosterRolesForRoster } from "../services/RosterPostingService";
 import {
   parseRosterDateTimeInTimeZone,
@@ -393,6 +394,14 @@ export async function handleRosterEditHub(
     ) {
       await refuse("Only an administrator can attach or remove a roster's Discord role. Nothing was changed.");
       return;
+    }
+    if (argument === "rosterrole" && action === "modal") {
+      const roleId = (interaction as ModalSubmitInteraction).fields.getSelectedRoles("value")?.first()?.id;
+      const refusal = roleId ? await rosterRoleRefusal(interaction, roleId) : null;
+      if (refusal) {
+        await refuse(`${refusal} Nothing was changed.`);
+        return;
+      }
     }
     if (opensModal) {
       // A modal must open within three seconds, so this reads only the roster row.
