@@ -1,4 +1,4 @@
-import { MessageFlags } from "discord.js";
+import { ComponentType, ContainerBuilder, MessageFlags } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
@@ -247,6 +247,39 @@ describe("/account", () => {
     await handleAccountProfileInteraction(client, control(buildProfileCustomId("tab", context, "troops")) as never, coc);
     expect(state.live).toHaveBeenCalledTimes(1);
     expect(state.weight).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the Heroes & equipment tab through /account as a Components V2 payload", async () => {
+    state.live.mockResolvedValue({
+      troops: [{ name: "L.A.S.S.I", level: 15, maxLevel: 15, village: "home" }],
+      spells: [],
+      heroes: [
+        { name: "Barbarian King", level: 112, maxLevel: 115, village: "home", equipment: [{ name: "Giant Gauntlet", level: 27, maxLevel: 27 }] },
+        { name: "Archer Queen", level: 95, maxLevel: 95, village: "home", equipment: [{ name: "Frozen Arrow", level: 27, maxLevel: 27 }] },
+      ],
+      heroEquipment: [
+        { name: "Giant Gauntlet", level: 27, maxLevel: 27, village: "home" },
+        { name: "Rage Vial", level: 9, maxLevel: 18, village: "home" },
+        { name: "Frozen Arrow", level: 27, maxLevel: 27, village: "home" },
+        { name: "Archer Puppet", level: 18, maxLevel: 18, village: "home" },
+      ],
+    });
+    const press = control(buildProfileCustomId("tab", context, "heroes"));
+    await handleAccountProfileInteraction(client, press as never, coc);
+
+    const reply = press.editReply.mock.calls[0][0] as { flags: number; components: ContainerBuilder[] };
+    expect(reply.flags).toBe(MessageFlags.IsComponentsV2);
+    const payload = reply.components[0].toJSON() as unknown as {
+      type: number;
+      components: Array<{ type: number; content?: string }>;
+    };
+    expect(payload.type).toBe(ComponentType.Container);
+    const sections = payload.components.filter((component) => component.type === ComponentType.TextDisplay).map((component) => component.content ?? "");
+    expect(sections).toContain("**Barbarian King** `112/115`\n**Archer Queen** `95`");
+    expect(sections).toContain("**Equipment**\n**Barbarian King**\nGiant Gauntlet `27` · Rage Vial `9/18`\n**Archer Queen**\nFrozen Arrow `27` · Archer Puppet `18`");
+    expect(sections).toContain("**Pets**\nL\\.A\\.S\\.S\\.I `15`");
+    expect(sections.join("\n").match(/Giant Gauntlet/g)).toHaveLength(1);
+    expect(sections.join("\n").match(/Frozen Arrow/g)).toHaveLength(1);
   });
 
   it("keeps the navigation when a page fails to load", async () => {
