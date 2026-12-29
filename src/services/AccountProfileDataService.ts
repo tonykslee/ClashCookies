@@ -2,7 +2,7 @@ import { prisma } from "../prisma";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { buildAccountDisplayRows } from "./AccountDisplayService";
 import { applyLiveStatus, resetAccountProfileLiveCacheForTest } from "./AccountProfileLiveService";
-import { evictOldest, liveReadAdmission, startLiveRead, type LiveReadScope } from "./LiveReadAdmission";
+import { evictOldest, memberLiveReads, startLiveRead, type LiveReadScope } from "./LiveReadAdmission";
 import { ActivitySignalService } from "./ActivitySignalService";
 import type { CoCService } from "./CoCService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
@@ -289,7 +289,7 @@ async function withRaidLog(
 
 /** Purpose: the stored status brought up to date for one account; marked unsure when the player cannot be read. */
 async function checkLive(tag: string, status: TodoAccountStatus, cocService: CoCService, nowMs: number, scope: LiveReadScope): Promise<TodoAccountStatus> {
-  const player = await loadLivePlayer(cocService, tag);
+  const player = await loadLivePlayer(cocService, tag, scope);
   if (!player) return { ...status, stale: status.checked };
   const window = resolveRaidWeekendWindow(nowMs);
   const stored = status.raids ?? (!status.checked && window.active
@@ -340,9 +340,7 @@ export async function loadProfileTodo(input: {
   });
   if (!status) return null;
   // The status exists only for an account the viewer holds.
-  if (input.cocService) status = await checkLive(input.tag, status, input.cocService, nowMs, {
-    admit: () => liveReadAdmission.admit(input.discordUserId),
-  });
+  if (input.cocService) status = await checkLive(input.tag, status, input.cocService, nowMs, memberLiveReads(input.discordUserId));
 
   // Server clan wars keep their attacks in their own table.
   if (status.war && status.war.attacks.length === 0 && status.war.used > 0 && status.war.clanTag) {

@@ -96,3 +96,16 @@ export function startLiveRead<T>(scope: LiveReadScope | undefined, read: () => P
 }
 
 export const liveReadAdmission = new LiveReadAdmission();
+
+/** Purpose: one member's reads for one page. `refused` tells "Dusk is busy" apart from "the game did not answer". */
+export function memberLiveReads(discordUserId: string): LiveReadScope & { refused: boolean } {
+  const reads = {
+    refused: false,
+    admit: () => {
+      const release = liveReadAdmission.admit(discordUserId);
+      if (!release) reads.refused = true;
+      return release;
+    },
+  };
+  return reads;
+}

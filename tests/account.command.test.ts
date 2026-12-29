@@ -34,6 +34,7 @@ import {
   handleAccountProfileInteraction,
   openAccountProfileFromAccounts,
 } from "../src/commands/Account";
+import { LIVE_READS_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
 import { buildProfileCustomId, type ProfileContext } from "../src/services/AccountProfileViewService";
 
 const HOME = "900000000000000001";
@@ -280,6 +281,47 @@ describe("/account", () => {
     expect(sections).toContain("**Pets**\nL\\.A\\.S\\.S\\.I `15`");
     expect(sections.join("\n").match(/Giant Gauntlet/g)).toHaveLength(1);
     expect(sections.join("\n").match(/Frozen Arrow/g)).toHaveLength(1);
+  });
+
+  describe("when Dusk holds game checks back", () => {
+    const getPlayerRaw = vi.fn();
+    const game = { getPlayerRaw } as never;
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import("../src/services/AccountProfileDataService")>("../src/services/AccountProfileDataService");
+      actual.resetAccountProfileCacheForTest();
+      state.live.mockImplementation(actual.loadLivePlayer);
+      getPlayerRaw.mockResolvedValue({ name: "Mira", troops: [], spells: [] });
+      for (let n = 0; n < LIVE_READS_PER_MINUTE; n += 1) liveReadAdmission.admit(`other-${n}`)!();
+    });
+    afterEach(() => liveReadAdmission.resetForTest());
+
+    it.each([["own", OWN], ["someone else's", OTHER]])("says Dusk is busy for %s never-stored account and asks the game nothing", async (_, tag) => {
+      state.current.mockResolvedValue(new Map());
+      const target = command({ tag });
+      await Account.run(client, target as never, game);
+      expect(shown(target)).toContain("Dusk is busy");
+      expect(shown(target)).not.toContain("did not load");
+      expect(getPlayerRaw).not.toHaveBeenCalled();
+      // The same account opens normally once the limit clears.
+      liveReadAdmission.resetForTest();
+      const retry = command({ tag });
+      await Account.run(client, retry as never, game);
+      expect(shown(retry)).toContain("Mira");
+      expect(getPlayerRaw).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps stored data on Overview, and does not blame the game on Stats and Heroes", async () => {
+      state.current.mockResolvedValue(new Map([[OWN, currentRow({ lastFetchedAt: new Date(0), lastSeenAt: new Date(0) })]]));
+      const overview = command();
+      await Account.run(client, overview as never, game);
+      expect(shown(overview)).toContain("Dusk Vanguard");
+      for (const press of [control(buildProfileCustomId("page", context), ["stats"]), control(buildProfileCustomId("tab", context, "heroes"))]) {
+        await handleAccountProfileInteraction(client, press as never, game);
+        expect(shown(press)).toContain("Dusk is checking a lot of accounts right now");
+        expect(shown(press)).not.toContain("Clash of Clans did not answer");
+      }
+      expect(getPlayerRaw).not.toHaveBeenCalled();
+    });
   });
 
   it("keeps the navigation when a page fails to load", async () => {
