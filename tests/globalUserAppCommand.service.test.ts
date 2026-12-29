@@ -43,12 +43,12 @@ describe("global user-app command", () => {
 
 describe("personal commands", () => {
   const available = Commands.map((command) => injectVisibilityOptionsForTest(command));
-  const sync = (commands: ReturnType<typeof registrar>, value?: string) =>
-    syncPersonalCommands({ commands, available, config, logger, env: { DUSK_PERSONAL_COMMANDS_ENABLED: value } as never });
+  const sync = (commands: ReturnType<typeof registrar>, env: Record<string, string> = {}) =>
+    syncPersonalCommands({ commands, available, config, logger, env: env as never });
 
   it("registers only /todo and /potion calc, for personal installs only", async () => {
     const commands = registrar();
-    await sync(commands, "true");
+    await sync(commands, { DUSK_PERSONAL_TODO_ENABLED: "true", DUSK_PERSONAL_POTION_CALC_ENABLED: "true" });
     const sent = commands.create.mock.calls.map(([command]) => command);
     expect(sent.map((command) => command.name)).toEqual(["todo", "potion"]);
     for (const command of sent) {
@@ -62,9 +62,19 @@ describe("personal commands", () => {
     const commands = registrar();
     await syncPersonalCommands({
       commands, available: [{ name: "potion", options: [{ name: "calc" }, { name: "settings" }] }], config, logger,
-      env: { DUSK_PERSONAL_COMMANDS_ENABLED: "true" } as never,
+      env: { DUSK_PERSONAL_POTION_CALC_ENABLED: "true" } as never,
     });
     expect(commands.create.mock.calls[0][0].options).toEqual([{ name: "calc" }]);
+  });
+
+  it.each([
+    ["DUSK_PERSONAL_POTION_CALC_ENABLED", "potion", "2"],
+    ["DUSK_PERSONAL_TODO_ENABLED", "todo", "3"],
+  ])("%s alone registers only /%s and removes the other", async (setting, name, removedId) => {
+    const commands = registrar([{ id: "2", name: "todo" }, { id: "3", name: "potion" }]);
+    await sync(commands, { [setting]: "true" });
+    expect(commands.create.mock.calls.map(([command]) => command.name)).toEqual([name]);
+    expect(commands.delete.mock.calls).toEqual([[removedId]]);
   });
 
   it("is off by default, removes only its own global copies, and leaves /account alone", async () => {

@@ -1,5 +1,5 @@
 import { ApplicationIntegrationType, InteractionContextType } from "discord.js";
-import { PERSONAL_COMMAND_NAMES, PERSONAL_POTION_SUBCOMMAND, personalCommandsEnabled } from "../helper/personalUse";
+import { PERSONAL_COMMAND_NAMES, PERSONAL_POTION_SUBCOMMAND, personalCommandEnabled } from "../helper/personalUse";
 
 /** The slice of `client.application.commands` used for global commands. */
 export type GlobalCommandRegistrar = {
@@ -56,13 +56,12 @@ export async function syncPersonalCommands(input: {
   logger?: Pick<Console, "info" | "error">;
   env?: NodeJS.ProcessEnv;
 }): Promise<void> {
-  const enabled = personalCommandsEnabled(input.env);
   for (const name of PERSONAL_COMMAND_NAMES) {
     const command = input.available.find((entry) => entry.name === name) ?? null;
     await syncGlobalUserAppCommand({
       commands: input.commands,
       name,
-      command: enabled && command ? personalPayload(command) : null,
+      command: command && personalCommandEnabled(name, input.env) ? personalPayload(command) : null,
       config: input.config,
       integrationTypes: [ApplicationIntegrationType.UserInstall],
       logger: input.logger,

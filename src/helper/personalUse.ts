@@ -7,9 +7,18 @@ export const PERSONAL_POTION_SUBCOMMAND = "calc";
 
 type PersonalContext = { guildId?: string | null; authorizingIntegrationOwners?: unknown };
 
+/** One switch each: `/potion calc` asks the game nothing, while `/todo` spends the shared game request queue. */
+const ENABLED_BY = {
+  todo: "DUSK_PERSONAL_TODO_ENABLED",
+  potion: "DUSK_PERSONAL_POTION_CALC_ENABLED",
+} as const satisfies Record<(typeof PERSONAL_COMMAND_NAMES)[number], string>;
+
 /** Off unless an operator turns it on, so a release never registers the global copies by itself. */
-export function personalCommandsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return ["1", "true", "yes", "on", "enabled"].includes((env.DUSK_PERSONAL_COMMANDS_ENABLED ?? "").trim().toLowerCase());
+export function personalCommandEnabled(
+  name: (typeof PERSONAL_COMMAND_NAMES)[number],
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return ["1", "true", "yes", "on", "enabled"].includes((env[ENABLED_BY[name]] ?? "").trim().toLowerCase());
 }
 
 /**
@@ -30,7 +39,7 @@ export function isPersonalCommandUse(
   commandName: string | undefined,
   subcommand?: string | null,
 ): boolean {
-  if (!personalCommandsEnabled() || !isPersonalUse(interaction)) return false;
-  if (commandName === "potion") return subcommand === PERSONAL_POTION_SUBCOMMAND;
-  return commandName === "todo";
+  if (!isPersonalUse(interaction)) return false;
+  if (commandName === "potion") return subcommand === PERSONAL_POTION_SUBCOMMAND && personalCommandEnabled("potion");
+  return commandName === "todo" && personalCommandEnabled("todo");
 }

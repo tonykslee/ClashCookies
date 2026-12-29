@@ -6,11 +6,12 @@ const ELSEWHERE = "555555555555555555";
 const ME = "111111111111111111";
 const personal = { "1": ME };
 
-async function setUp(enabled = true) {
+async function setUp(enabled: { todo?: boolean; potion?: boolean } = { todo: true, potion: true }) {
   vi.stubEnv("GUILD_ID", HOME);
   vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", "");
   vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "false");
-  vi.stubEnv("DUSK_PERSONAL_COMMANDS_ENABLED", enabled ? "true" : "");
+  vi.stubEnv("DUSK_PERSONAL_TODO_ENABLED", enabled.todo ? "true" : "");
+  vi.stubEnv("DUSK_PERSONAL_POTION_CALC_ENABLED", enabled.potion ? "true" : "");
   const { CommandPermissionService } = await import("../src/services/CommandPermissionService");
   const permission = vi.spyOn(CommandPermissionService.prototype, "canUseAnyTarget").mockResolvedValue(true);
   const todoModule = await import("../src/commands/Todo");
@@ -84,12 +85,21 @@ describe("personal installs of /todo and /potion calc", () => {
     expect(installed.reply).toHaveBeenCalledWith(refused);
   });
 
-  it("stay closed while the feature is off", async () => {
-    const { handler, todo } = await setUp(false);
-    const target = slash("todo", { guildId: null, owners: personal });
-    await handler(target);
-    expect(todo).not.toHaveBeenCalled();
-    expect(target.reply).toHaveBeenCalledWith(refused);
+  it.each([
+    [{}, false, false],
+    [{ potion: true }, false, true],
+    [{ todo: true }, true, false],
+  ])("open only what is switched on: %o", async (enabled, todoOpen, potionOpen) => {
+    const { handler, todo } = await setUp(enabled);
+    const todoUse = slash("todo", { guildId: null, owners: personal });
+    const potionUse = slash("potion", { guildId: null, owners: personal, sub: "calc" });
+    const [todoReply, potionReply] = [todoUse.reply, potionUse.reply];
+    await handler(todoUse);
+    await handler(potionUse);
+    expect(todo).toHaveBeenCalledTimes(todoOpen ? 1 : 0);
+    if (!todoOpen) expect(todoReply).toHaveBeenCalledWith(refused);
+    if (potionOpen) expect(potionReply.mock.calls[0][0].embeds).toHaveLength(1);
+    else expect(potionReply).toHaveBeenCalledWith(refused);
   });
 
   it("let only personal /todo buttons through outside a registered server", async () => {
