@@ -421,15 +421,19 @@ function equipmentGroups(heroes: NonNullable<LivePlayer["heroes"]>, inventory: L
 /** Of the 4,000 characters a message allows, what unit lists may use beside the header and controls. */
 const PAGE_UNIT_BUDGET = 3600;
 
+/** Shown when Dusk held a game check back, which says nothing about the account or the game. */
+const BUSY = "Dusk is checking a lot of accounts right now. Try again in a minute.";
+
 export function buildUnitsPage(
   frame: ProfileFrame,
   player: LivePlayer | null,
   icons: ReadonlyMap<string, string> = new Map(),
+  busy = false,
 ): ContainerBuilder {
   if (!player) {
     const container = startPage(frame, ACCOUNT_PROFILE_COLOR.error);
     const what = frame.tab === "heroes" ? "Hero levels" : "Troop levels";
-    container.addTextDisplayComponents(text(`### ${what} did not load\nClash of Clans did not answer. The other pages still work.`));
+    container.addTextDisplayComponents(text(`### ${what} did not load\n${busy ? BUSY : "Clash of Clans did not answer."} The other pages still work.`));
     return finish(container, frame);
   }
   const container = startPage(frame, ACCOUNT_PROFILE_COLOR.normal);
@@ -574,6 +578,8 @@ export type StatsModel = {
   stats: ProfileStats | null;
   player: LivePlayer | null;
   lifetime: { donations: number | null; cwlStars: number | null };
+  /** Dusk held the game check back, so the game was never asked. */
+  busy?: boolean;
 };
 
 export function buildStatsPage(frame: ProfileFrame, model: StatsModel): ContainerBuilder {
@@ -582,7 +588,7 @@ export function buildStatsPage(frame: ProfileFrame, model: StatsModel): Containe
   const month = (stats?.seasonStart ?? new Date()).toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
   container.addTextDisplayComponents(text(player
     ? `### This season, ${month}\n**Donated** ${num(player.reportedDonations)}\n**Received** ${num(player.donationsReceived)}`
-    : "### This season\nDonations did not load. Clash of Clans did not answer."));
+    : `### This season\nDonations did not load. ${model.busy ? BUSY : "Clash of Clans did not answer."}`));
   if (stats) {
     const hits = stats.cwl.hits + stats.clanWars.hits;
     const triples = stats.cwl.triples + stats.clanWars.triples;
@@ -639,9 +645,11 @@ export function buildHistoryPage(frame: ProfileFrame, memberships: ProfileMember
   return finish(container, frame);
 }
 
-export function buildFailedPage(frame: ProfileFrame): ContainerBuilder {
+export function buildFailedPage(frame: ProfileFrame, busy = false): ContainerBuilder {
   const container = startPage(frame, ACCOUNT_PROFILE_COLOR.error);
-  container.addTextDisplayComponents(text("### This page did not load\nTry it again from the list below. The other pages may still work."));
+  container.addTextDisplayComponents(text(busy
+    ? `### Dusk is busy\n${BUSY} This does not mean the account is missing.`
+    : "### This page did not load\nTry it again from the list below. The other pages may still work."));
   return finish(container, frame);
 }
 

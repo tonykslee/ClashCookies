@@ -28,6 +28,7 @@ import {
 
 const ORIGIN = "https://duskhq.example";
 const USER_ID = "111111111111111111";
+const AVATAR = "0123456789abcdef0123456789abcdef";
 const OTHER_ID = "222222222222222222";
 const config: DuskWebAccountConfig = {
   origin: ORIGIN,
@@ -54,7 +55,7 @@ let verify: ReturnType<typeof vi.fn>;
 const fakeDiscord = (async (url: string, init?: RequestInit) => {
   discordCalls.push({ url, body: String(init?.body ?? "") });
   if (url.endsWith("/oauth2/token")) return new Response(JSON.stringify({ access_token: "discord-token" }), { status: 200 });
-  return new Response(JSON.stringify({ id: USER_ID, username: "tilo", global_name: "Tilo" }), { status: 200 });
+  return new Response(JSON.stringify({ id: USER_ID, username: "tilo", global_name: "Tilo", avatar: AVATAR }), { status: 200 });
 }) as unknown as DiscordFetch;
 
 beforeEach(async () => {
@@ -106,6 +107,7 @@ describe("Dusk web account sign-in", () => {
     expect(cookie).toBeTruthy();
     expect(Buffer.from(cookie.split("=")[1].split(".")[0], "base64url").toString()).not.toContain("discord-token");
     expect(discordCalls[0].body).toContain("code_verifier=");
+    expect(Buffer.from(cookie.split("=")[1].split(".")[0], "base64url").toString()).not.toContain(AVATAR);
     expect(await me(cookie)).toEqual({ user: { id: USER_ID, name: "Tilo" }, accounts: [] });
   });
 
@@ -122,6 +124,18 @@ describe("Dusk web account sign-in", () => {
     expect((await fetch(`${base}/account/api/me`, { headers: { cookie: tampered } })).status).toBe(401);
     clock += 8 * 24 * 60 * 60 * 1000;
     expect((await fetch(`${base}/account/api/me`, { headers: { cookie } })).status).toBe(401);
+  });
+
+  it("lets 120 people sign in each minute and asks the next one to retry", async () => {
+    for (let n = 0; n < 120; n += 1) expect(await signIn()).toBeTruthy();
+    const start = await fetch(`${base}/auth/discord/login`, { redirect: "manual" });
+    const state = new URL(start.headers.get("location")!).searchParams.get("state")!;
+    const refused = await fetch(`${base}/auth/discord/callback?code=abc&state=${state}`, {
+      redirect: "manual", headers: { cookie: cookiesFrom(start).join("; ") },
+    });
+    expect(refused.headers.get("location")).toBe(`${ORIGIN}/account?error=sign_in`);
+    clock += 60_000;
+    expect(await signIn()).toBeTruthy();
   });
 
   it("signs out by clearing the session", async () => {

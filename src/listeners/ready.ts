@@ -66,7 +66,7 @@ import {
   shouldEmitStartupRetrySummary,
 } from "../services/StartupCommandRegistrationService";
 import { accountProfileEnabled } from "../commands/Account";
-import { syncGlobalUserAppCommand } from "../services/GlobalUserAppCommandService";
+import { syncGlobalUserAppCommand, syncPersonalCommands } from "../services/GlobalUserAppCommandService";
 import {
   setNextNotifyRefreshAtMs,
   setNextWarMailRefreshAtMs,
@@ -656,6 +656,12 @@ export default (client: Client, cocService: CoCService): void => {
       commands: client.application?.commands as never,
       name: "account",
       command: userAppCommand,
+      config: registrationConfig,
+      logger: console,
+    });
+    await syncPersonalCommands({
+      commands: client.application?.commands as never,
+      available: commandsWithVisibility,
       config: registrationConfig,
       logger: console,
     });

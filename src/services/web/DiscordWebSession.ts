@@ -26,7 +26,7 @@ export type DiscordSession = { id: string; name: string; username: string };
 
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const STATE_SECONDS = 10 * 60;
-const SIGN_INS = { limit: 60, windowMs: 60_000 };
+const SIGN_INS = { limit: 120, windowMs: 60_000 };
 
 /** Purpose: allow a bounded number of attempts per key inside a fixed window. */
 export function createLimiter(rule: { limit: number; windowMs: number }, now: () => number) {
