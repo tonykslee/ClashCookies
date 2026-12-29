@@ -30,6 +30,7 @@ import {
   publicGuildCommandRolloutEnabled,
 } from "../services/AdditionalGuildCommandRegistration";
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
+import { GUILD_SETUP_HELP_ID, handleGuildWelcomeHelp } from "../services/GuildWelcomeService";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
 import { accountProfileEnabled, handleAccountProfileInteraction, isAccountProfileCustomId } from "../commands/Account";
@@ -737,6 +738,13 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadDeveloperControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This panel expired. Run `/developer` again." }).catch(() => undefined);
+      return;
+    }
+
+    // The welcome message's button. Every other `guild-setup:` control belongs to the setup panel.
+    if (customId === GUILD_SETUP_HELP_ID && interaction.isButton()) {
+      await handleGuildWelcomeHelp(interaction).catch((error) =>
+        console.error(`Welcome help failed: ${formatError(error)}`));
       return;
     }
 
