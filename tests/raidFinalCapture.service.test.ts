@@ -62,6 +62,7 @@ import {
   RaidFinalCaptureService,
 } from "../src/services/RaidFinalCaptureService";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
+import { setJoinedGuildSource } from "../src/services/GuildCollectionAccess";
 
 const HOUR = 60 * 60 * 1000;
 const START = Date.parse("2026-12-18T07:00:00Z");
@@ -117,7 +118,8 @@ const coc = { getClanCapitalRaidSeasons: vi.fn() };
 
 function service(guilds: string[] = ["guild-a"], env: NodeJS.ProcessEnv = ENV): RaidFinalCaptureService {
   const { GUILD_ID, RAID_CLAN_GUILDS } = process.env;
-  return new RaidFinalCaptureService(coc as any, () => guilds, settings, { ...env, GUILD_ID, RAID_CLAN_GUILDS });
+  setJoinedGuildSource(() => guilds);
+  return new RaidFinalCaptureService(coc as any, settings, { ...env, GUILD_ID, RAID_CLAN_GUILDS });
 }
 
 const clanState = (clan = CLAN) => JSON.parse(settingsRows.get(RAID_FINAL_CAPTURE_STATE_KEY)!).clans[clan];

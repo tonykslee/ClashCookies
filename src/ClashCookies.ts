@@ -3,6 +3,7 @@ import { execSync } from "node:child_process";
 import { Client, GatewayIntentBits, Partials } from "discord.js";
 import { PlatformDiscordClient, guildRestRequest } from "./services/PlatformDiscordClient";
 import { platformGuildAccess } from "./services/PlatformGuildAccess";
+import { setJoinedGuildSource } from "./services/GuildCollectionAccess";
 import ready from "./listeners/ready";
 import interactionCreate from "./listeners/interactionCreate";
 import messageReactionAdd from "./listeners/messageReactionAdd";
@@ -73,6 +74,9 @@ const client: Client = new PlatformDiscordClient({
     makeRequest: guildRestRequest(() => client),
   },
 });
+
+// A server in a Discord outage stays cached; only leaving removes it. Before ready the list is not known.
+setJoinedGuildSource(() => (client.isReady() ? client.guilds.cache.keys() : null));
 
 const cocService = new CoCService();
 
