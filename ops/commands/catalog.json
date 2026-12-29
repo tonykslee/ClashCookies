@@ -5406,7 +5406,7 @@
           "permission": "",
           "details": [
             "Use `/account` to open your first linked account, or `/account tag:<playerTag>` for a specific one. With profiles enabled it also works as a personal app in DMs, private channels and servers without Dusk.",
-            "Pages are chosen from one list: Overview, Progression (buildings, troops, heroes and equipment), To-do (war, CWL, capital raids, clan games), Stats and Clan history. Opened from `/accounts`, a Back button returns to the list as you left it.",
+            "Pages are chosen from one list: Overview, Progression (defenses, traps and walls; army and resource buildings; troops; heroes and equipment), To-do (war, CWL, capital raids, clan games), Stats and Clan history. Opened from `/accounts`, a Back button returns to the list as you left it.",
             "Only your own linked accounts show war weight, building levels, to-do, war stats and history. Ownership is checked on every press. Another player's tag shows public game data only.",
             "War weight is labelled verified, recorded or estimated with its source and links to Weight Lab. Building levels come only from a village you saved there.",
             "Last seen is the latest thing Dusk saw your account do, such as donating or earning war stars. It is not a login time.",

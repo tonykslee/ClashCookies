@@ -52,6 +52,7 @@ async function main(): Promise<void> {
   const plan = planProfileIconImport({ catalog: await loadCatalog(), published, existing });
   console.log(`to add ${plan.upload.length}, already there ${plan.present.length}, no published file ${plan.missing.length}`);
   for (const name of plan.missing) console.log(`  no file: ${name}`);
+  if (plan.overLimit) throw new Error(`This would pass Discord's application emoji limit by ${plan.overLimit}. Nothing was uploaded.`);
   if (!apply || !rest) {
     console.log(token ? "Dry run. Add --apply to upload." : "Dry run without DISCORD_TOKEN, so existing emojis were not checked.");
     return;
