@@ -22,8 +22,7 @@ export type DiscordFetch = (
   init: { method?: string; headers: Record<string, string>; body?: string; signal: AbortSignal },
 ) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
 
-/** `avatar` is Discord's picture hash; sessions sealed before it was kept do not carry one. */
-export type DiscordSession = { id: string; name: string; username: string; avatar?: string | null };
+export type DiscordSession = { id: string; name: string; username: string };
 
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const STATE_SECONDS = 10 * 60;
@@ -149,9 +148,9 @@ export function createDiscordWebSession(options: {
         headers: { Authorization: `Bearer ${accessToken}` },
         signal: AbortSignal.timeout(5000),
       });
-      const user = identity.ok ? ((await identity.json()) as { id?: string; username?: string; global_name?: string | null; avatar?: string | null }) : null;
+      const user = identity.ok ? ((await identity.json()) as { id?: string; username?: string; global_name?: string | null }) : null;
       if (!user?.id || !user.username) return fail();
-      const session = seal(sessionCookie, { id: user.id, username: user.username, name: user.global_name || user.username, avatar: user.avatar ?? null }, SESSION_SECONDS);
+      const session = seal(sessionCookie, { id: user.id, username: user.username, name: user.global_name || user.username }, SESSION_SECONDS);
       redirect(response, `${config.origin}${landingPath}`, [clearState, cookie(sessionCookie, session, SESSION_SECONDS)]);
     } catch {
       dozzleLog.warn("[dusk-web] event=sign_in_failed");
