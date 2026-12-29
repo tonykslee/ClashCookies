@@ -1,4 +1,4 @@
-import { MessageFlags } from "discord.js";
+import { ComponentType, ContainerBuilder, MessageFlags } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
@@ -112,11 +112,11 @@ describe("/account", () => {
     expect(state.current).not.toHaveBeenCalled();
   });
 
-  it("opens the first linked account privately from a DM, with an account list and no game call", async () => {
+  it("opens the first linked account privately from a DM, with an account list, then checks what is left", async () => {
     const target = command();
     await Account.run(client, target as never, coc);
     expect(target.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
-    expect(target.editReply).toHaveBeenCalledTimes(1);
+    expect(target.editReply).toHaveBeenCalledTimes(2);
     expect(shown(target)).toContain(OWN);
     expect(shown(target)).toContain("Switch account");
     expect(shown(target)).not.toContain("Back to Accounts");
@@ -139,6 +139,43 @@ describe("/account", () => {
     expect(target.editReply).toHaveBeenCalledTimes(2);
     expect(shown(target, 0)).toContain("5,800");
     expect(shown(target, 1)).toContain("6,001");
+  });
+
+  it("says it is checking, then shows what the game says is left", async () => {
+    const hits = (used: number) => ({ status: {
+      checked: true, stale: false, raids: null, cwl: null, games: null,
+      war: { preparation: false, used, max: 2 },
+    } });
+    state.todo.mockImplementation(async (input: { cocService?: unknown }) => hits(input.cocService ? 1 : 0));
+    const target = command({ tag: OWN });
+    await Account.run(client, target as never, coc);
+    expect(shown(target, 0)).toContain("**Left to do** checking now");
+    expect(shown(target, -1)).toContain("**Left to do** 1 war hit");
+    expect(state.live).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the stored answer when the live check fails", async () => {
+    state.todo.mockImplementation(async (input: { cocService?: unknown }) => {
+      if (input.cocService) throw new Error("game down");
+      return { status: { checked: true, stale: true, raids: null, cwl: null, games: null, war: { preparation: false, used: 0, max: 2 } } };
+    });
+    const target = command({ tag: OWN });
+    await Account.run(client, target as never, coc);
+    expect(shown(target, -1)).toContain("2 war hits (may be out of date)");
+  });
+
+  it("does not draw Overview over a page opened while it was still checking", async () => {
+    let answer!: (value: null) => void;
+    state.todo.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; }));
+    const message = { id: "900000000000000123" };
+    const target = command({ tag: OWN });
+    target.editReply.mockResolvedValue(message);
+    const running = Account.run(client, target as never, coc);
+    await vi.waitFor(() => expect(state.todo).toHaveBeenCalled());
+    await handleAccountProfileInteraction(client, { ...control(buildProfileCustomId("page", context), ["history"]), message } as never, coc);
+    answer(null);
+    await running;
+    expect(target.editReply).toHaveBeenCalledTimes(1);
   });
 
   it("reads nothing private for someone else's tag, whatever page is asked for", async () => {
@@ -210,6 +247,39 @@ describe("/account", () => {
     await handleAccountProfileInteraction(client, control(buildProfileCustomId("tab", context, "troops")) as never, coc);
     expect(state.live).toHaveBeenCalledTimes(1);
     expect(state.weight).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders the Heroes & equipment tab through /account as a Components V2 payload", async () => {
+    state.live.mockResolvedValue({
+      troops: [{ name: "L.A.S.S.I", level: 15, maxLevel: 15, village: "home" }],
+      spells: [],
+      heroes: [
+        { name: "Barbarian King", level: 112, maxLevel: 115, village: "home", equipment: [{ name: "Giant Gauntlet", level: 27, maxLevel: 27 }] },
+        { name: "Archer Queen", level: 95, maxLevel: 95, village: "home", equipment: [{ name: "Frozen Arrow", level: 27, maxLevel: 27 }] },
+      ],
+      heroEquipment: [
+        { name: "Giant Gauntlet", level: 27, maxLevel: 27, village: "home" },
+        { name: "Rage Vial", level: 9, maxLevel: 18, village: "home" },
+        { name: "Frozen Arrow", level: 27, maxLevel: 27, village: "home" },
+        { name: "Archer Puppet", level: 18, maxLevel: 18, village: "home" },
+      ],
+    });
+    const press = control(buildProfileCustomId("tab", context, "heroes"));
+    await handleAccountProfileInteraction(client, press as never, coc);
+
+    const reply = press.editReply.mock.calls[0][0] as { flags: number; components: ContainerBuilder[] };
+    expect(reply.flags).toBe(MessageFlags.IsComponentsV2);
+    const payload = reply.components[0].toJSON() as unknown as {
+      type: number;
+      components: Array<{ type: number; content?: string }>;
+    };
+    expect(payload.type).toBe(ComponentType.Container);
+    const sections = payload.components.filter((component) => component.type === ComponentType.TextDisplay).map((component) => component.content ?? "");
+    expect(sections).toContain("**Barbarian King** `112/115`\n**Archer Queen** `95`");
+    expect(sections).toContain("**Equipment**\n**Barbarian King**\nGiant Gauntlet `27` · Rage Vial `9/18`\n**Archer Queen**\nFrozen Arrow `27` · Archer Puppet `18`");
+    expect(sections).toContain("**Pets**\nL\\.A\\.S\\.S\\.I `15`");
+    expect(sections.join("\n").match(/Giant Gauntlet/g)).toHaveLength(1);
+    expect(sections.join("\n").match(/Frozen Arrow/g)).toHaveLength(1);
   });
 
   it("keeps the navigation when a page fails to load", async () => {
