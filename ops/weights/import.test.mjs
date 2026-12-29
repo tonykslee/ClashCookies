@@ -302,7 +302,7 @@ test('imports selected defense, trap, wall, Town Hall, Clan Castle and home weig
     { data: 1000014, lvl: 15 },
     { data: 1000010, lvl: 20, cnt: 2 },
     { data: 1000015, lvl: 1, cnt: 2 },
-    { data: 1000064, lvl: 6 },
+    { data: 1000064, lvl: 1 },
     { data: 1000008, lvl: 20, timer: 600 },
     { data: 1000003, lvl: 18, timer: 900 },
   ], traps: [
@@ -330,18 +330,12 @@ test('imports selected defense, trap, wall, Town Hall, Clan Castle and home weig
   assert.equal(result.activeBuilds.find((entry) => entry.id === 1000003).name, 'Elixir Storage');
 });
 
-test('active B.O.B. upgrades after level six keep the unlocked sixth builder counted', () => {
-  const result = parseVillageExport(nativeSample({ buildings: [
-    { data: 1000001, lvl: 19 },
-    { data: 1000015, lvl: 1, cnt: 5 },
-    { data: 1000064, lvl: 6, timer: 3600 },
-  ] }));
-  assert.equal(result.builderCount, 6);
-  assert.equal(result.activeBuilds[0].id, 1000064);
-  const notUnlocked = parseVillageExport(nativeSample({ buildings: [
-    { data: 1000001, lvl: 10 },
-    { data: 1000015, lvl: 1, cnt: 5 },
-    { data: 1000064, lvl: 5, timer: 3600 },
-  ] }));
-  assert.equal(notUnlocked.builderCount, 5, 'the extra builder starts only after B.O.B. Hut level 6 is reached');
+test('a built B.O.B. Hut, which only has level 1, is the sixth builder', () => {
+  const fiveHuts = [{ data: 1000001, lvl: 19 }, { data: 1000015, lvl: 1, cnt: 5 }];
+  const built = parseVillageExport(nativeSample({ buildings: [...fiveHuts, { data: 1000064, lvl: 1 }] }));
+  assert.equal(built.builderCount, 6);
+  const constructing = parseVillageExport(nativeSample({ buildings: [...fiveHuts, { data: 1000064, lvl: 0, timer: 3600 }] }));
+  assert.equal(constructing.builderCount, 5, 'no extra builder until the hut is built');
+  assert.equal(constructing.activeBuilds[0].id, 1000064);
+  assert.equal(parseVillageExport(nativeSample({ buildings: fiveHuts })).builderCount, 5);
 });
