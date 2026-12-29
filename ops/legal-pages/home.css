@@ -4,6 +4,7 @@
 .top nav a{padding-block:.5rem;text-decoration:none;font-weight:500}
 .top nav a:hover{text-decoration:underline}
 .top .lab-link{font-weight:700}
+.top #account-link{display:inline-flex;align-items:center;min-height:2.75rem;padding:0 1.1rem;border-radius:6px;box-shadow:inset 0 0 0 2px currentColor}
 .hero{background:var(--air) 0 0/100% calc(100% - 8rem) no-repeat var(--ground);min-height:min(100svh,60rem);display:flex;flex-direction:column;overflow:hidden;color:var(--on-air)}
 .pitch{position:relative;z-index:1;display:grid;grid-template-columns:1.25fr 1fr;gap:2rem 4rem;align-items:end;padding-top:6.8rem}
 .pitch h1{font-size:clamp(2.6rem,5.2vw,4.9rem)}
@@ -106,8 +107,8 @@
 .entry .meta{grid-column:1;grid-row:1/span 2;color:var(--ink-soft);font-size:.95rem;padding-top:.3rem}
 footer{background:var(--night);color:var(--on-night-soft);padding:1.5rem 0 3rem;font-size:.94rem}
 footer .wrap{display:grid;gap:.8rem}
-footer nav{display:flex;gap:1.5rem}
-footer nav a{color:#fff;padding-block:.4rem}
+footer nav{display:flex;flex-wrap:wrap;gap:0 1.5rem}
+footer nav a{color:#fff;padding-block:.4rem;white-space:nowrap}
 footer p{max-width:44rem}
 .pitch .actions{color:var(--on-air)}
 .cmds code{background:var(--ground-rule);color:#fff}
@@ -125,6 +126,9 @@ footer p{max-width:44rem}
 @media (max-width:800px){
   .top .wrap{padding-block:1rem;align-items:flex-start;flex-direction:column;gap:.3rem}
   .top nav{gap:0 1.1rem;font-size:.97rem}
+  /* Sign in sits opposite the logo, so the links below it stay on one line. */
+  .top .wrap{position:relative}
+  .top #account-link{position:absolute;top:.875rem;right:0}
   .pitch .actions .button{flex:1 1 100%}
   .log-head{padding:8.5rem 0 7rem}
   .log-head .sun{--d:7rem;right:1.25rem}
@@ -155,7 +159,4 @@ footer p{max-width:44rem}
   .chat .embed{padding:.7rem .75rem;font-size:.95rem}
   .horizon .sun{bottom:5rem;--d:min(78vw,20rem)}
   .lab-stage .sun-behind::before{--d:48vw}
-}
-@media (max-width:350px){
-  .pitch{padding-top:9.2rem}
 }

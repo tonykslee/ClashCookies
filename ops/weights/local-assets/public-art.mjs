@@ -91,7 +91,26 @@ export function parsePublicAssetManifest(payload) {
       ...parseFrame(asset.frame),
     });
   }
+  const buildings = new Map();
+  if (payload.buildings !== undefined && !Array.isArray(payload.buildings)) {
+    throw new Error('invalid public building pictures');
+  }
+  for (const asset of payload.buildings ?? []) {
+    if (!Number.isSafeInteger(asset.level) || asset.level < 1 || !representativeItem(asset.id, 'building')) {
+      throw new Error('invalid public building picture');
+    }
+    const id = `${asset.id}:${asset.level}`;
+    if (buildings.has(id)) throw new Error(`duplicate public building picture: ${id}`);
+    const still = asset.still;
+    const match = typeof still?.url === 'string' && publicAssetRoute.exec(still.url);
+    if (!match || still.sha256 !== match[1] || still.mediaType !== typeByExtension[match[2]]
+      || !Number.isSafeInteger(still.bytes) || still.bytes < 1 || still.animated !== false) {
+      throw new Error('public art must use a verified hash-named asset route');
+    }
+    buildings.set(id, { animationUrl: null, animationType: null, stillUrl: still.url, stillType: still.mediaType, ...parseFrame(asset.frame) });
+  }
   map.representatives = representatives;
+  map.buildings = buildings;
   return map;
 }
 

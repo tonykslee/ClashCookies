@@ -174,7 +174,7 @@ async function showPage(input: {
     }
 
     if (page === "progression") {
-      if (input.tab === "buildings" && own) {
+      if ((input.tab === "buildings" || input.tab === "other") && own) {
         const { recordGuildIds } = await resolveScopes(client, interaction);
         const data = await loadProfileWeight({
           discordUserId: context.requesterId,

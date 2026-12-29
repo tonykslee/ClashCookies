@@ -47,3 +47,18 @@ test('fetches the sanitized mapping without credentials and falls back empty whe
   assert.deepEqual(request[1], { credentials: 'omit', cache: 'no-store' });
   assert.equal((await loadPublicAssetManifest(new URL('https://weightlab.duskhq.xyz/'), async () => ({ ok: false }))).size, 0);
 });
+
+test('parses building pictures by exact building ID and level, and rejects anything else', () => {
+  const still = { url: `/assets/weight-lab/${digest}.webp`, mediaType: 'image/webp', sha256: digest, bytes: 24, animated: false };
+  const withBuildings = (buildings) => parsePublicAssetManifest({ ...payload, buildings });
+  const mapped = withBuildings([{ id: 1000070, level: 7, still }]);
+  assert.equal(mapped.buildings.get('1000070:7').stillUrl, still.url);
+  assert.equal(parsePublicAssetManifest(payload).buildings.size, 0, 'older packages have none');
+  for (const bad of [
+    [{ id: 999, level: 1, still }],
+    [{ id: 1000070, level: 0, still }],
+    [{ id: 1000070, level: 1, still }, { id: 1000070, level: 1, still }],
+    [{ id: 1000070, level: 1, still: { ...still, url: 'https://assets.clashk.ing/a.webp' } }],
+    [{ id: 1000070, level: 1, still: null }],
+  ]) assert.throws(() => withBuildings(bad));
+});

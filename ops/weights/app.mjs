@@ -3,7 +3,7 @@ import { planFastestToGoal, planLookahead, planRows, recommendUpgrades, estimate
 import { resolveMeasuredWeight } from './measurement.mjs';
 import { itemsById, recommendationItems } from './weight-data.mjs';
 import { activeBuildLevels } from './active-build-format.mjs';
-import { artNode, buildArtNode, loadArt, releaseArt } from './level-art.mjs';
+import { artNode, buildArtNode, buildingArtNode, loadArt, releaseArt } from './level-art.mjs';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, ...kids) => { const n = document.createElement(tag); if (cls) n.className = cls; n.append(...kids); return n; };
@@ -197,7 +197,10 @@ function renderVillage() {
     const d = el('details', '', el('summary', '', names[c], el('span', '', tiled ? `${num(total)} StrengthWeight` : count(rows.length, 'type')))); d.open = c === 'defense';
     d.append(el('ul', tiled ? 'tiles' : 'plain', ...rows.map((r) => {
       const lv = r.level === null ? 'Level unknown' : `Level ${r.level}`, n = r.count > 1 ? ` ×${num(r.count)}` : '';
-      if (!tiled) return el('li', '', el('span', '', r.name), el('span', '', lv + n));
+      if (!tiled) {
+        const picture = buildingArtNode(r.id, r.level, r.name);
+        return el('li', '', el('span', picture ? 'named' : '', ...(picture ? [picture] : []), r.name), el('span', '', lv + n));
+      }
       const li = el('li', '', artNode(r.key ?? itemsById[r.id]?.key, r.level, r.name), el('div', '', el('b', '', r.name), el('span', '', lv + n), ...(r.upgrading ? [el('em', '', 'Upgrading')] : [])));
       li.title = r.weight === null ? 'Weight unknown' : `${num(r.weight)} StrengthWeight each`; return li;
     }))); return d;

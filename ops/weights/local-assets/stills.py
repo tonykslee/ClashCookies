@@ -100,10 +100,11 @@ def build(package, output, only=None):
     if only is not None:
         manifest["assets"] = [item for item in manifest["assets"] if f"{item['key']}:{item['level']}" in only]
         manifest.pop("representatives", None)
+        manifest.pop("buildings", None)
         missing = only - {f"{item['key']}:{item['level']}" for item in manifest["assets"]}
         if missing:
             raise ValueError(f"package has no art for: {', '.join(sorted(missing))}")
-    records = [*manifest["assets"], *manifest.get("representatives", [])]
+    records = [*manifest["assets"], *manifest.get("representatives", []), *manifest.get("buildings", [])]
     sources = {}
     for record in records:
         for descriptor in (record.get("animation"), record.get("still")):

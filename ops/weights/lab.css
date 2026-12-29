@@ -131,6 +131,9 @@ progress::-moz-progress-bar{background:var(--ink)}
 .tiles span:not(.art){color:var(--ink-soft)}
 .plain li{display:flex;justify-content:space-between;gap:1rem;padding:.3rem 0;font-size:.95rem}
 .plain{padding-bottom:1rem}
+.plain li:has(.art){align-items:center}
+.plain .named{display:flex;align-items:center;gap:.6rem}
+.plain .art{--s:2.2rem}
 .notes{border-top:1px solid var(--rule);padding:1.5rem 0 3rem;color:var(--ink-soft);font-size:.95rem}
 .notes p{margin:.4rem 0}
 .sky-wrap{--gh:11.2rem;background:var(--air) 0 0/100% calc(100% - var(--gh)) no-repeat var(--ground)}

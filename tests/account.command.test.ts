@@ -149,6 +149,7 @@ describe("/account", () => {
       await handleAccountProfileInteraction(client, control(buildProfileCustomId("page", { ...context, tag: OTHER, mode: "x" }), [page]) as never, coc);
     }
     await handleAccountProfileInteraction(client, control(buildProfileCustomId("tab", { ...context, tag: OTHER, mode: "x" }, "buildings")) as never, coc);
+    await handleAccountProfileInteraction(client, control(buildProfileCustomId("tab", { ...context, tag: OTHER, mode: "x" }, "other")) as never, coc);
     for (const loader of [state.todo, state.history, state.stats, state.weight]) expect(loader).not.toHaveBeenCalled();
   });
 

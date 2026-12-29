@@ -52,6 +52,17 @@ class HomepageTest(unittest.TestCase):
         for unconfigured in ("commands-link", "invite-link", "follow-link"):
             self.assertRegex(PAGE, rf'id="{unconfigured}"[^>]* hidden')
 
+    def test_phone_header_stays_short(self):
+        """Owner decision 2026-12-29: Changelog and API Docs sit in the footer, so Sign in never wraps onto the headline."""
+        for name in ("index.html", "changelog.html"):
+            page = (preview.ROOT / name).read_text(encoding="utf-8")
+            header = page[page.index('<header class="top">'):page.index("</header>")]
+            footer = page[page.index("<footer"):]
+            for link in ('href="/changelog"', 'href="https://api.duskhq.xyz/docs"'):
+                self.assertNotIn(link, header)
+                self.assertIn(link, footer)
+            self.assertIn('id="account-link"', header)
+
     def test_homepage_does_not_advertise_sync_times(self):
         """Owner decision 2026-12-26: lead with readiness, claims and compliance, never sync-time announcements."""
         for phrase in ("sync time", "time zone", "hours before", "hours out", "calls the sync", "<time"):

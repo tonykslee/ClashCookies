@@ -18,7 +18,7 @@ import {
   type ProfilePage,
   type ProgressionTab,
 } from "../src/services/AccountProfileViewService";
-import { BUILDING_GROUPS, buildingIconEmojiName, profileIconEmojiName } from "../src/services/accountProfileIcons";
+import { BUILDING_GROUPS, SUPPORT_GROUPS, buildingIconEmojiName, profileIconEmojiName } from "../src/services/accountProfileIcons";
 import type { ProfileStats, ProfileTodo } from "../src/services/AccountProfileDataService";
 import { WEIGHT_CHECK_POINTS } from "../src/services/weightLabCheckPoints";
 
@@ -353,19 +353,36 @@ describe("icon columns", () => {
     expect(boxes(line).map((box) => box.trim())).toEqual([`${levels[0]}\u00a0×7`, `${levels[1]}/${levels[0]}`]);
   });
 
-  it("keeps every level of a half-upgraded village inside one message", () => {
-    const items = BUILDING_GROUPS.flatMap(([, list]) => list);
-    const buildings = items.flatMap(([data]) => {
-      const max = Math.max(...Object.keys(WEIGHT_CHECK_POINTS[data] ?? {}).map(Number));
+  it.each(["buildings", "other"] as const)("keeps every level of a half-upgraded village inside one message on the %s tab", (tab) => {
+    const groups = tab === "buildings" ? BUILDING_GROUPS : SUPPORT_GROUPS;
+    const buildings = groups.flatMap(([, list]) => list).flatMap(([data, , listedMax]) => {
+      const max = listedMax ?? Math.max(...Object.keys(WEIGHT_CHECK_POINTS[data] ?? {}).map(Number));
       return [{ data, lvl: max, cnt: 140 }, { data, lvl: max - 1, cnt: 140 }].filter((row) => row.lvl > 0);
     });
     const icons = new Map(buildings.map((row) => [buildingIconEmojiName(row.data, row.lvl),
       `<:${buildingIconEmojiName(row.data, row.lvl)}:1234567890123456789>`]));
-    const all = textOf(buildBuildingsPage(frame("progression", {}, "buildings"),
+    const all = textOf(buildBuildingsPage(frame("progression", {}, tab),
       { weight: { kind: "none" }, village: { savedAt: new Date("2026-12-20T00:00:00Z"), village: { timestamp: 1, buildings } } }, icons));
     expect(all).not.toMatch(/and \d+ more/);
     expect(all.match(/<:ck_[bt]\d+_\d+:/g)).toHaveLength(buildings.length);
     expect(all.length).toBeLessThanOrEqual(4000);
+  });
+
+  it("lists army, resource and other buildings on their own tab with accurate levels", () => {
+    const rows = [
+      { data: 1000006, lvl: 19, cnt: 1 }, { data: 1000000, lvl: 13, cnt: 3 }, { data: 1000000, lvl: 14, cnt: 1 },
+      { data: 1000004, lvl: 17, cnt: 7 }, { data: 1000064, lvl: 1, cnt: 1 }, { data: 1000008, lvl: 21, cnt: 7 },
+    ];
+    const model = { weight: { kind: "none" as const }, village: { savedAt: new Date("2026-12-20T00:00:00Z"), village: { timestamp: 1, buildings: rows } } };
+    const other = textOf(buildBuildingsPage(frame("progression", {}, "other"), model));
+    expect(other).toContain("**Army**\nArmy Camp `14` · Army Camp `13/14` ×3 · Barracks `19`");
+    expect(other).toContain("**Resources**\nGold Mine `17/18` ×7");
+    expect(other).toContain("**Other**\nB.O.B's Hut `1`");
+    expect(other).not.toContain("Cannon");
+    expect(other).not.toContain("war weight");
+    const defenses = textOf(buildBuildingsPage(frame("progression", {}, "buildings"), model));
+    expect(defenses).toContain("Cannon `21` ×7");
+    expect(defenses).not.toContain("Barracks");
   });
 
   it("uses the game's XP, trophy and raid icons once they are added", () => {
