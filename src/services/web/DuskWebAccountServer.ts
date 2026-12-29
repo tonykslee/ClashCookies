@@ -8,6 +8,7 @@ import { runtimeLifecycle } from "../RuntimeLifecycle";
 import {
   createDiscordWebSession,
   createLimiter,
+  LINK_ATTEMPTS,
   readJsonBody,
   sendJson,
   type DiscordFetch,
@@ -31,7 +32,6 @@ export type DuskWebAccountDependencies = {
 };
 
 const MAX_BODY_BYTES = 1024;
-const LINK_ATTEMPTS = { limit: 10, windowMs: 10 * 60_000 };
 
 /** Purpose: read the opt-in web account settings; anything missing or unsafe keeps the listener off. */
 export function resolveDuskWebAccountConfig(env: NodeJS.ProcessEnv): DuskWebAccountConfig | null | "invalid_config" {

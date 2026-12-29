@@ -3,6 +3,7 @@ import type { ClanWar } from "../generated/coc-api";
 import { isDuskEarningRuntime } from "./DuskEarningPolicy";
 import type { CoCService } from "./CoCService";
 import { cwlStateService } from "./CwlStateService";
+import { collectionGuildIds } from "./GuildCollectionAccess";
 import { GuildClanSource, recordGuildClanMembers } from "./GuildClanActivityEvidenceService";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { parseCocTime } from "./war-events/core";
@@ -92,7 +93,7 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
 }
 
 /**
- * Purpose: one bounded pass over the listed server clans. Regular wars are read for competitive clans only; CWL and
+ * Purpose: one bounded pass over the clans listed by servers in `collectionGuildIds`. Regular wars are read for competitive clans only; CWL and
  * members for every listed clan. CWL reuses the existing CWL history; raid weekends and Clan Games come from the
  * existing raid capture and linked-player snapshots. A failing source never stops the others.
  */
@@ -100,7 +101,10 @@ export async function collectGuildClanEvidence(
   coc: CurrentWarSource & GuildClanSource,
   now = new Date(),
 ): Promise<{ polled: number; failed: number }> {
+  const guildIds = collectionGuildIds();
+  if (!guildIds?.length) return { polled: 0, failed: 0 };
   const rows = await prisma.guildClan.findMany({
+    where: { guildId: { in: guildIds } },
     select: { clanTag: true, type: true },
     orderBy: { clanTag: "asc" },
   });

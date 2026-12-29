@@ -4,6 +4,7 @@ import { getPrismaClient } from "../src/prisma";
 import type { RaidDashboardAttackSection } from "../src/services/RaidDashboardService";
 import { persistRaidDistrictHitHistoryFromAttackSections } from "../src/services/RaidDistrictHitHistoryService";
 import { RaidFinalCaptureService } from "../src/services/RaidFinalCaptureService";
+import { setJoinedGuildSource } from "../src/services/GuildCollectionAccess";
 import { persistRaidMemberWeekendRecords } from "../src/services/RaidMemberWeekendRecordService";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
@@ -148,9 +149,9 @@ describe.skipIf(!databaseUrl)("concurrent raid evidence writers on PostgreSQL", 
       }],
     }];
     let seasons = payload([hit]);
+    setJoinedGuildSource(() => [season.guildId]);
     const capture = () => new RaidFinalCaptureService(
       { getClanCapitalRaidSeasons: async () => seasons },
-      () => [season.guildId],
       undefined,
       { POLLING_MODE: "active", DEPLOY_ENV: "prod", GUILD_ID: season.guildId },
     ).runCycle(finalAt.getTime() + (seasons[0].attackLog[0].districts[0].attacks.length - 1) * 3_600_000);

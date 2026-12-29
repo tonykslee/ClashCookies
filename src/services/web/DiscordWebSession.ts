@@ -28,6 +28,9 @@ const SESSION_SECONDS = 7 * 24 * 60 * 60;
 const STATE_SECONDS = 10 * 60;
 const SIGN_INS = { limit: 120, windowMs: 60_000 };
 
+/** How often one member may try to link an account, on each surface that offers self-service linking. */
+export const LINK_ATTEMPTS = { limit: 10, windowMs: 10 * 60_000 };
+
 /** Purpose: allow a bounded number of attempts per key inside a fixed window. */
 export function createLimiter(rule: { limit: number; windowMs: number }, now: () => number) {
   const windows = new Map<string, { endsAt: number; count: number }>();

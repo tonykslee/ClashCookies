@@ -50,7 +50,7 @@ export function findTransferPayoutProgram(
 }
 
 export async function isTransferAcceptEnabledEffective(guildId: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
-  const authority = await getDuskGuildEconomyAuthority(guildId);
+  const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source === "unavailable") return false;
   return authority.source === "database" ? authority.config.transfer.mode === "on" : isTransferAcceptEnabled(guildId, env);
 }
@@ -59,7 +59,7 @@ export async function findTransferPayoutProgramEffective(
   guildId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskEarningProgram | null> {
-  const authority = await getDuskGuildEconomyAuthority(guildId);
+  const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source === "unavailable") return null;
   if (authority.source === "database") {
     const transfer = authority.config.transfer;
@@ -76,7 +76,7 @@ export async function snapshotTransferRewardTerms(
   tx: Prisma.TransactionClient,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ acceptanceEnabled: boolean; paidRewardAtAcceptance: boolean; paidRewardStartsAt: Date | null; rewardPolicyVersion: string | null }> {
-  const authority = await getDuskGuildEconomyAuthorityLocked(guildId, tx);
+  const authority = await getDuskGuildEconomyAuthorityLocked(guildId, tx, env);
   if (authority.source === "unavailable") return { acceptanceEnabled: false, paidRewardAtAcceptance: false, paidRewardStartsAt: null, rewardPolicyVersion: null };
   if (authority.source === "database") {
     const transfer = authority.config.transfer;
@@ -153,7 +153,7 @@ export async function listSwapPausedPlayerTags(
   now: Date,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Set<string>> {
-  const authority = await getDuskGuildEconomyAuthority(guildId);
+  const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source === "unavailable") return new Set();
   if (authority.source === "legacy" && !isTransferAcceptEnabled(guildId, env)) return new Set();
   return (await readTransferReservations(guildId, now)).playerTags;

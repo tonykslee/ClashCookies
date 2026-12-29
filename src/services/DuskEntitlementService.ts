@@ -258,7 +258,7 @@ export class DuskEntitlementService {
         },
         async (tx) => {
           if (guildConfig.source === "database") {
-            await assertDuskGuildEconomyMarketSnapshotForReservation(input.guildId, guildConfig.revision!, tx);
+            await assertDuskGuildEconomyMarketSnapshotForReservation(input.guildId, guildConfig.revision!, tx, this.options.env);
           }
           await assertDuskMarketPurchaseOpenForReservation(input.guildId, tx, this.options.env, guildConfig.source === "database");
         },

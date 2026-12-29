@@ -24,7 +24,7 @@ import { formatError } from "../helper/formatError";
 import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import { getDuskQuestProgress } from "../services/DuskEarningService";
-import { findEffectiveDuskEarningProgram } from "../services/DuskEarningPolicy";
+import { duskitsConfigured, readDuskitsEnabled } from "../services/DuskitsAvailability";
 import {
   DuskLedgerEntryCursor,
   DuskBalanceSummary,
@@ -50,7 +50,10 @@ import { transferSwapService, type TransferSwapRefusal } from "../services/Trans
 import { readTransferHold } from "../services/TransferHold";
 import { isTransferAcceptEnabledEffective } from "../services/TransferSwapState";
 import { readDuskEarningControlStatus } from "../services/DuskEarningRuntimeControl";
-import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
+import {
+  isCurrentAdditionalGuildCommandAllowed,
+  resyncAdditionalGuildCommands,
+} from "../services/AdditionalGuildCommandRegistration";
 import { DUSKIT_EMOJI_COMPONENT, formatDuskits, getDuskitsEmoji } from "../helper/duskitsDisplay";
 import { getGuildRewards } from "../services/GuildWarRewardService";
 import { GUILD_REWARD_FIELDS } from "../services/guildRewardFields";
@@ -695,7 +698,14 @@ async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Prom
     reason: string,
     expectedRevision = state.revision,
   ) => {
+    const before = state.config;
     state.config = await updateDuskGuildEconomySettings({ guildId, expectedRevision, actor: actorId, reason, patch });
+    // `/duskit` and `/transfer-hub` follow these settings. The save stands whether or not Discord accepts the sync.
+    if (duskitsConfigured(before) !== duskitsConfigured(state.config) || before.transfer.mode !== state.config.transfer.mode) {
+      void resyncAdditionalGuildCommands(guild).catch((error) => {
+        logDozzle("warn", `[dusk] event=command_resync_failed error=${formatError(error)}`);
+      });
+    }
     state.revision = state.config.revision;
     pendingTransferConfirmation = null;
     pendingPrice = null;
@@ -1148,17 +1158,7 @@ export const Dusk: Command = {
 
     try {
       if (interaction.commandName === "duskit") {
-        const authority = await getDuskGuildEconomyAuthority(guildId);
-        const configured = authority.source === "database" && (
-          authority.config.earning.enabled || authority.config.proactiveSwap.enabled ||
-          authority.config.transfer.mode !== "off" || authority.config.market.mode !== "closed"
-        );
-        const legacyEnabled = authority.source === "legacy" && Boolean(
-          await findEffectiveDuskEarningProgram(guildId) ||
-          (await getDuskMarketGuildConfig(guildId)).itemEnabled ||
-          (await readEffectiveTransferScope(guildId))
-        );
-        if (authority.source === "unavailable" || (!configured && !legacyEnabled)) {
+        if (!(await readDuskitsEnabled(guildId))) {
           await interaction.editReply({ content: "Duskits are not enabled in this server yet.", embeds: [], components: [] });
           return;
         }

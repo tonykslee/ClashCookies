@@ -8,11 +8,20 @@ const tagOption = {
   required: true,
 };
 
-/** Linking in other servers is proven with the in-game API token, so nobody can claim someone else's tag. */
+/**
+ * In other servers a member links only their own account: `create` takes a tag alone and never replaces an
+ * owner, and only the in-game API token (`verify`) can move a tag someone else holds.
+ */
 export const GUILD_LINK_COMMAND_DEFINITION = {
   name: "link",
   description: "Link your own Clash accounts",
   options: [
+    {
+      name: "create",
+      description: "Link your own account by its player tag",
+      type: ApplicationCommandOptionType.Subcommand,
+      options: [tagOption],
+    },
     {
       name: "verify",
       description: "Link an account with its in-game API token",

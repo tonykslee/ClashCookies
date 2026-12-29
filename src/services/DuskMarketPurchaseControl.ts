@@ -49,7 +49,7 @@ export async function getDuskMarketPurchaseControl(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DuskMarketPurchaseControl> {
   const envControlled = isDuskMarketRuntimeControlled(guildId, env);
-  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId, db);
+  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId, db, env);
   if (authority?.source === "unavailable") return "unavailable";
   if (!envControlled && authority?.source !== "database") return "uncontrolled";
   try {
@@ -102,7 +102,7 @@ export async function setDuskMarketPurchaseControl(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   const envControlled = isDuskMarketRuntimeControlled(guildId, env);
-  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId);
+  const authority = envControlled ? null : await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority?.source === "unavailable" || (!envControlled && authority?.source !== "database")) {
     throw new Error("guild is not available for runtime purchase control");
   }

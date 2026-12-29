@@ -5,10 +5,13 @@ import {
   GUILD_ACCOUNTS_COMMAND_DEFINITION,
   GUILD_LINK_COMMAND_DEFINITION,
 } from "../services/guildServerCommandDefinitions";
-import { deletePlayerLink } from "../services/PlayerLinkService";
+import { createPlayerLink, deletePlayerLink } from "../services/PlayerLinkService";
+import { createLimiter, LINK_ATTEMPTS } from "../services/web/DiscordWebSession";
 import { Accounts } from "./Accounts";
 import { GuildClanCommand } from "./GuildClan";
 import { Link } from "./Link";
+
+const linkAllowed = createLimiter(LINK_ATTEMPTS, Date.now);
 
 export const GuildLinkCommand: Command = {
   ...GUILD_LINK_COMMAND_DEFINITION,
@@ -19,6 +22,27 @@ export const GuildLinkCommand: Command = {
       return;
     }
     await interaction.deferReply({ ephemeral: true });
+    if (subcommand === "create") {
+      if (!linkAllowed(interaction.user.id)) {
+        await interaction.editReply("Too many link attempts. Wait 10 minutes and try again.");
+        return;
+      }
+      // Self-service like the website: the caller only, and an existing owner is never replaced.
+      const result = await createPlayerLink({
+        playerTag: interaction.options.getString("player-tag", true),
+        targetDiscordUserId: interaction.user.id,
+        selfService: true,
+      });
+      const messages: Partial<Record<typeof result.outcome, string>> = {
+        created: `Linked ${result.playerTag} to your account.`,
+        already_linked_to_you: `${result.playerTag} is already linked to your account.`,
+        already_linked_to_other_user:
+          `${result.playerTag} is linked to someone else. If it is your account, use /link verify with its in-game API token.`,
+        invalid_tag: "That is not a valid player tag.",
+      };
+      await interaction.editReply(messages[result.outcome] ?? "Could not link that account. Try again.");
+      return;
+    }
     if (subcommand !== "delete") {
       await interaction.editReply("That option is not available in this server.");
       return;

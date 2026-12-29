@@ -687,16 +687,47 @@ activation request.
 ## Install Links
 
 Prod guild install:
-https://discord.com/oauth2/authorize?client_id=1131335782016237749&permissions=8&integration_type=0&scope=bot+applications.commands
+https://discord.com/oauth2/authorize?client_id=1131335782016237749&permissions=2252195353848912&integration_type=0&scope=bot+applications.commands
 
 Prod user install:
-https://discord.com/oauth2/authorize?client_id=1131335782016237749&permissions=8&integration_type=1&scope=bot+applications.commands
+https://discord.com/oauth2/authorize?client_id=1131335782016237749&integration_type=1&scope=applications.commands
 
 Staging guild install:
-https://discord.com/oauth2/authorize?client_id=1474193888146358393&permissions=8&integration_type=0&scope=bot+applications.commands
+https://discord.com/oauth2/authorize?client_id=1474193888146358393&permissions=2252195353848912&integration_type=0&scope=bot+applications.commands
 
 Staging user install:
-https://discord.com/oauth2/authorize?client_id=1474193888146358393&permissions=8&integration_type=1&scope=bot+applications.commands
+https://discord.com/oauth2/authorize?client_id=1474193888146358393&integration_type=1&scope=applications.commands
+
+A personal (user) install adds commands to an account, not a bot to a server, so it requests no permissions.
+
+Dusk never asks for Administrator. `tests/installLinks.test.ts` keeps these links (and the public site's invite) to exactly this set, `2252195353848912`:
+
+| Permission | Why Dusk needs it |
+| --- | --- |
+| View Channels | Read and post in the channels it is configured for |
+| Send Messages | Feeds, reminders, dashboards, announcements |
+| Send Messages in Threads | The same delivery when the target is a thread |
+| Embed Links | Almost every Dusk message is an embed |
+| Attach Files | Uploaded images, exports and ticket transcripts |
+| Read Message History | Edit and reconcile its own posts, read reactions, archive tickets |
+| Add Reactions | Sync-time clan badges, checklist and base-swap acknowledgments |
+| Use External Emojis | Clan badges and custom emoji from other servers |
+| Mention @everyone, @here, and All Roles | Pings for roles that are not mentionable |
+| Pin Messages | Pin dashboards and sync posts |
+| Manage Messages | Delete the typed `!welcome` command; pinning where Pin Messages is not yet separate |
+| Manage Roles | Auto-roles, clan rep and roster roles, Duskits shop and Market roles, ticket channel access |
+| Manage Nicknames | Auto-role nickname updates |
+| Manage Channels | Create, rename and delete ticket channels |
+| Manage Threads | Confirm a closing ticket has no private threads; base contest entry threads |
+| Create Public Threads, Create Private Threads | Deny them in ticket channels and lock them on close (a bot can only set permissions it holds) |
+
+Notes for server owners:
+
+- Dusk's role must be above every role it assigns, and above members whose nickname it changes.
+- Dusk has no access to a private channel unless its role or a channel override grants it. Commands that post there report or skip the failure.
+- A server that requires 2FA for moderation also requires the application owner to have 2FA for the Manage permissions above.
+- Changing a link does not change an existing install. A server that granted Administrator keeps it until someone edits the bot's role.
+- The Discord Developer Portal's default install settings (Installation page) are separate from these links and are changed there by the application owner: guild install with scopes `bot` and `applications.commands` and the permissions above, user install with `applications.commands` only, and no Administrator.
 
 ### FB-028B-3d-2 immutable runtime lifecycle (not operationally enabled)
 

@@ -232,11 +232,15 @@ Personal `/todo` covers the member's own linked accounts, verified or not, and l
 
 On-demand game reads for personal `/todo` and for every live check in `/account` are shared for 60 seconds and limited to 30 a minute per member, 60 a minute overall and 12 at a time. Player lookups come first: 45 of the 60 are kept for them when a minute starts, freed for war, CWL and raid checks as it passes, and those checks hold at most 8 places at a time. They stop while the game is rate limiting or the request queue is long. `/account` then keeps showing stored data, or says Dusk is busy when it has none.
 
+## Commands in other servers
+
+`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo` and `/remindme`. Pilot servers also get `/permission`, `/clan`, `/shop`, `/roster` and `/developer`. `/duskit`, `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on: `/duskit` once `/dusk setup` enables earning, opens or holds the Market, or turns transfers to preview or on. A `/dusk setup` save adds or removes `/duskit` and `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` and `/clan` are shown to Administrators only.
+
 ## Clans in other servers
 
 In a pilot server (`DISCORD_TEST_COMMAND_GUILD_IDS`), `/clan add tag:<tag> type:<Competitive|FWA>` (adding a listed clan again changes its type), `/clan rewards` (show or change the Duskit amounts for wars, CWL, raid weekends, weekly donations and activity, and Clan Games; 0 turns one off; `war_hit_up` is off until set and pays that many per Town Hall level a 3-star war attack hits above the member's own, once per base, never pushing one war reward past the weekly cap), `/clan remove tag:<tag>` and `/clan list` manage that server's own clans (up to 10). `/clan health tag:<tag> [weeks:1-8]` shows donations, members with no activity seen and missed regular-war attacks for one of them. `/clan cwl tag:<tag>` shows this season's finished CWL rounds and `/clan raids tag:<tag>` the latest raid weekend, members with attacks left first. Administrator only, private replies. This is separate from the FWA `/clan` in `GUILD_ID` and starts no FWA tracking.
 
-Linking in those servers: `/link verify` (in-game API token), `/link status`, `/link delete` (own links only) and `/accounts` (own accounts only).
+Linking outside `GUILD_ID`: `/link create player-tag:<tag>` (one tag, your own account only; a tag someone else holds needs `/link verify`; 10 attempts per 10 minutes), `/link verify` (in-game API token), `/link status`, `/link delete` (own links only) and `/accounts` (own accounts only).
 
 `/todo` and `/remindme` work there too, for your own linked accounts. War status and war reminders include regular wars of the competitive clans a server lists with `/clan`.
 

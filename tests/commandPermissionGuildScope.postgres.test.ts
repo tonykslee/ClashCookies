@@ -213,7 +213,7 @@ describe.skipIf(!databaseUrl)("command permission server isolation (PostgreSQL)"
     }
     // Only the parts of /link and /accounts that other servers get.
     expect(other.filter((target) => ["link", "accounts"].includes(target.split(":")[0])).sort()).toEqual(
-      ["accounts", "link", "link:delete", "link:status", "link:verify"],
+      ["accounts", "link", "link:create", "link:delete", "link:status", "link:verify"],
     );
     expect(getPermissionTargetsForGuild(OWNER)).toBe(COMMAND_PERMISSION_TARGETS);
     expect(getPermissionTargetsForGuild(undefined)).not.toContain("fwa:match");
