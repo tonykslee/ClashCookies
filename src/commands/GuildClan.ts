@@ -9,6 +9,9 @@ import {
   getGuildClanRaidReport,
 } from "../services/GuildClanReportService";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
+import { isPublicGuild } from "../services/GuildCollectionAccess";
+import { holdsLeaderRole, isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
+import { guildSetupService } from "../services/GuildSetupService";
 import { CoCService } from "../services/CoCService";
 import { GUILD_CLAN_COMMAND_DEFINITION } from "../services/guildClanCommandDefinition";
 import { GUILD_REWARD_FIELDS, GuildRewardAmounts } from "../services/guildRewardFields";
@@ -19,9 +22,20 @@ import { getPointsSnapshotForClan } from "./Fwa";
 const guildClans = new GuildClanService();
 
 const INVALID_TAG = "That is not a valid clan tag.";
+/** What a holder of the server's leader role may run; everything else is for administrators. */
+const LEADER_SUBCOMMANDS = new Set(["list", "health", "cwl", "raids"]);
 const TYPE_LABELS: Record<GuildClanType, string> = { COMPETITIVE: "competitive", FWA: "FWA" };
 
-/** `/clan` in a server other than `GUILD_ID`. Replies are private and it touches only `GuildClan`. */
+const roleIdsOf = (interaction: ChatInputCommandInteraction): string[] => {
+  const roles = interaction.member?.roles;
+  if (!roles) return [];
+  return Array.isArray(roles) ? roles : [...roles.cache.keys()];
+};
+
+/**
+ * `/clan` in a server other than `GUILD_ID`. Replies are private, and only this server's clan list is changed. It
+ * enforces its own permissions, so the dispatcher's role policy (which names the FWA command) does not apply.
+ */
 export const GuildClanCommand: Command = {
   ...GUILD_CLAN_COMMAND_DEFINITION,
   suppressVisibilityOption: true,
@@ -33,12 +47,20 @@ export const GuildClanCommand: Command = {
     };
     const { guildId } = interaction;
     if (!guildId) return reply("Use this command in a server.");
-    if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+    const subcommand = interaction.options.getSubcommand(true);
+    if (
+      !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) &&
+      !(LEADER_SUBCOMMANDS.has(subcommand) && (await holdsLeaderRole(guildId, roleIdsOf(interaction))))
+    ) {
       return reply("Only a server administrator can manage this server's clans.");
     }
-
-    const subcommand = interaction.options.getSubcommand(true);
+    // Public servers reach this command before setup only through an old registration.
+    const publicServer = isPublicGuild(guildId);
+    if (publicServer && !(await guildSetupService.isTurnedOn(guildId))) {
+      return reply("Dusk is not turned on in this server. An administrator can do that in `/dusk setup`.");
+    }
     if (subcommand === "rewards") {
+      if (publicServer) return reply("Duskit rewards aren't available in this server yet.");
       const changes: Partial<GuildRewardAmounts> = {};
       for (const field of GUILD_REWARD_FIELDS) {
         const amount = interaction.options.getInteger(field.option);
@@ -71,16 +93,21 @@ export const GuildClanCommand: Command = {
       const asked = interaction.options.getString("tag");
       const askedTag = asked ? normalizeClashTagWithHash(asked) : null;
       if (asked && !askedTag) return reply(INVALID_TAG);
-      const fwaClans = (await guildClans.list(guildId)).filter(
+      const matching = (await guildClans.list(guildId)).filter(
         (clan) => clan.type === "FWA" && (!askedTag || clan.clanTag === askedTag),
       );
-      if (fwaClans.length === 0) {
+      if (matching.length === 0) {
         return reply(
           askedTag
             ? `\`${askedTag}\` is not one of this server's FWA clans.`
             : "This server has no FWA clans. Add one with `/clan add` and the FWA type.",
         );
       }
+      const fwaClans: typeof matching = [];
+      for (const clan of matching) {
+        if (!(await isFeatureSwitchedOff(guildId, "points", clan.clanTag))) fwaClans.push(clan);
+      }
+      if (fwaClans.length === 0) return reply("FWA points are turned off in this server's settings.");
       const balance = async (tag: string): Promise<string> => {
         try {
           const points = (await getPointsSnapshotForClan(cocService, tag)).balance;
@@ -111,6 +138,11 @@ export const GuildClanCommand: Command = {
       // Evidence is shared per clan, so only a clan on this server's list may be asked about.
       const clan = (await guildClans.list(guildId)).find((entry) => entry.clanTag === clanTag);
       if (!clan) return reply(`\`${clanTag}\` is not on this server's list.`);
+      const feature = subcommand === "health" ? "reports" : subcommand;
+      if (await isFeatureSwitchedOff(guildId, feature, clanTag)) {
+        const label = { reports: "Health reports", cwl: "CWL reports", raids: "Raid reports" }[feature];
+        return reply(`${label} are turned off for this clan in this server's settings.`);
+      }
       const title = `**${clan.name ?? "Unnamed clan"}** \`${clanTag}\``;
       if (subcommand === "cwl") {
         const report = await getGuildClanCwlReport(clanTag);
@@ -154,12 +186,20 @@ export const GuildClanCommand: Command = {
       return reply(`Could not look up \`${clanTag}\`. Check the tag, or try again shortly.`);
     }
     const result = await guildClans.add({ guildId, clanTag, name, type });
-    const note = type === "FWA" ? " Check its points with `/clan points`." : "";
+    // A pilot server reaches this before setup, where a listed clan is not collected yet.
+    const idle = (result === "added" || result === "type_changed" || result === "already_added") &&
+      !(await guildSetupService.isTurnedOn(guildId));
+    const note = `${type === "FWA" ? " Check its points with `/clan points`." : ""}${
+      idle ? "\nNothing is collected yet: run `/dusk setup` and press **Turn on Dusk**." : ""
+    }`;
     if (result === "added") return reply(`Added ${name || "clan"} \`${clanTag}\` as ${TYPE_LABELS[type]}.${note}`);
     if (result === "type_changed") return reply(`\`${clanTag}\` is now ${TYPE_LABELS[type]}.${note}`);
-    if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.`);
+    if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.${idle ? note : ""}`);
     if (result === "limit_reached") {
-      return reply(`This server already has ${GUILD_CLAN_LIMIT} clans. Remove one first.`);
+      return reply(`Servers can have up to ${GUILD_CLAN_LIMIT} clans. Remove one first.`);
+    }
+    if (result === "capacity_full") {
+      return reply("Clan tracking is full right now, so no clan was added. Try again later.");
     }
     return reply(INVALID_TAG);
   },

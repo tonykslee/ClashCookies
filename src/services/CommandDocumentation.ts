@@ -241,10 +241,10 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
   },
   dusk: {
-    summary: "Configure this guild's Dusk economy and manage its members.",
+    summary: "Set up Dusk in this server and manage its members.",
     details: [
-      "Use `/dusk setup` to open the private economy setup panel. Setup requires a freshly verified Administrator in the same guild, and every setup component rechecks the opening administrator. The account policy defaults to ordinary linked accounts; administrators can require verified accounts for account-based eligibility. Verification remains optional profile flair otherwise. Settings are guild scoped.",
-      "The old `/dusk` wallet entry is retired. A stale or bare invocation gets a private direction to `/duskit`; it does not open a wallet or enroll anyone.",
+      "Use `/dusk setup` to set Dusk up: add clans, choose features and turn it on, then manage them from the same panel. The home server, pilot servers and servers already using Duskits also manage their economy settings there. Setup requires a freshly verified Administrator in the same guild, and every setup component rechecks the opening administrator. The account policy defaults to ordinary linked accounts; administrators can require verified accounts for account-based eligibility. Verification remains optional profile flair otherwise. Settings are guild scoped.",
+      "The old `/dusk` wallet entry is retired. A stale or bare invocation gets a private direction; it does not open a wallet or enroll anyone.",
       "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account that is token-verified as yours, has two months of continuous alliance membership and no recent change of owner, plus complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
       "Where configured, `Transfer Hub` (also available as `/transfer-hub`) lets enrolled members opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
       "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the shipped personal +1 Market item. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
@@ -265,7 +265,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     summary: "Open the voluntary Clan Transfer Hub for enrolled members.",
     details: [
       "Use the Transfer Hub to opt specific linked accounts into possible clan swaps, select acceptable destinations, and preview offers. It moves no account and grants no Duskits.",
-      "You must first open `/duskit` in this guild. The Hub also keeps its separate activation gate and guild scope; if it is not enabled, this command cannot open it.",
+      "You must first be enrolled in this guild's Duskits economy. The Hub also keeps its separate activation gate and guild scope; if it is not enabled, this command cannot open it.",
       "Account ownership and activity evidence are checked under this guild's account policy. Accepted transfer obligations keep their admitted terms if an administrator changes the policy later.",
     ],
     examples: ["/transfer-hub"],
@@ -1154,7 +1154,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   shop: {
     summary: "Spend Duskits on items this server sells.",
     details: [
-      "`/shop list` and `/shop buy` are for members enrolled with `/duskit`. Buying holds the Duskits; they are spent when the item is delivered.",
+      "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
       "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
       "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold.",
     ],
@@ -1347,6 +1347,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
       "`bot-logs`, `link:embed`, `link:create:admin`, and `link:delete:admin` are admin-only by default and can be role-whitelisted.",
       "`!` prefix commands share this policy through five family targets, listed as `!<family> commands`: `prefix:layout` (`!th10`-`!th19`) and `prefix:clan` (`!<clan>`) are Administrator-only until granted; `prefix:help`, `prefix:welcome` and `prefix:ticket` default to everyone. Removing a role from `prefix:welcome` or `prefix:ticket` narrows who can run those commands, but a grant never bypasses the ticket's own rules: `!welcome<CLAN>` always needs an open native ticket and its staff (or an Administrator), and configured ticket shortcuts keep their own role, type and delayed-close staff restrictions.",
       "`add` and `remove` are admin-only by default.",
+      "Outside the home server, only the targets of commands that server can have are offered.",
     ],
     examples: [
       "/permission add command:sync role:@Leaders",

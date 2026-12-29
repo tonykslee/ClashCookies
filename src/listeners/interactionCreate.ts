@@ -1,4 +1,7 @@
+import { GuildClanCommand } from "../commands/GuildClan";
 import { isDeadDuskSetupControl } from "../commands/Dusk";
+import { handleGuildSetupInteraction, isGuildSetupCustomId } from "../commands/GuildSetup";
+import { handleGuildIntroInteraction, isGuildIntroCustomId } from "../commands/GuildSetupIntro";
 import { isDeadDuskHubControl } from "../commands/DuskAdminHub";
 import { isDeadLayoutAdminControl } from "../commands/LayoutAdmin";
 import { isDeadLayoutBrowserControl } from "../commands/Layout";
@@ -30,6 +33,7 @@ import {
   publicGuildCommandRolloutEnabled,
 } from "../services/AdditionalGuildCommandRegistration";
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
+import { GUILD_SETUP_HELP_ID, handleGuildWelcomeHelp } from "../services/GuildWelcomeService";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { formatError } from "../helper/formatError";
 import { accountProfileEnabled, handleAccountProfileInteraction, isAccountProfileCustomId } from "../commands/Account";
@@ -715,6 +719,20 @@ export default (client: Client, cocService: CoCService): void => {
       return;
     }
 
+    // Server setup and the member introduction keep their own state, so they need no live collector.
+    if (typeof customId === "string" && (isGuildSetupCustomId(customId) || isGuildIntroCustomId(customId))) {
+      const handle = isGuildSetupCustomId(customId) ? handleGuildSetupInteraction : handleGuildIntroInteraction;
+      try {
+        await runWithInteractiveQueueContext(
+          `guild-setup:${customId.split(":")[0]}`,
+          () => handle(interaction, cocService),
+        );
+      } catch (err) {
+        console.error(`Guild setup interaction failed: ${formatError(err)}`);
+      }
+      return;
+    }
+
     if (typeof customId === "string" && isDeadDuskSetupControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This setup panel expired. Run `/dusk setup` again." }).catch(() => undefined);
       return;
@@ -737,6 +755,13 @@ export default (client: Client, cocService: CoCService): void => {
 
     if (typeof customId === "string" && isDeadDeveloperControl(customId) && "reply" in interaction) {
       await interaction.reply({ ephemeral: true, content: "This panel expired. Run `/developer` again." }).catch(() => undefined);
+      return;
+    }
+
+    // The welcome message's button. Every other `guild-setup:` control belongs to the setup panel.
+    if (customId === GUILD_SETUP_HELP_ID && interaction.isButton()) {
+      await handleGuildWelcomeHelp(interaction).catch((error) =>
+        console.error(`Welcome help failed: ${formatError(error)}`));
       return;
     }
 
@@ -2600,7 +2625,8 @@ const handleSlashCommand = async (
         // A personal-app use in a server without Dusk is not governed by that server's role settings.
         const personalUse = personalCommand || (isUserAppCommand(interaction.commandName) &&
           (!interaction.guildId || interaction.authorizingIntegrationOwners?.["0"] !== interaction.guildId));
-        const allowed = personalUse || await commandPermissionService.canUseAnyTarget(
+        // The server `/clan` enforces its own permissions; these targets name the FWA command.
+        const allowed = personalUse || slashCommand === GuildClanCommand || await commandPermissionService.canUseAnyTarget(
           targets,
           interaction
         );

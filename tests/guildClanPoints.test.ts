@@ -5,13 +5,14 @@ const clans = vi.hoisted(() => vi.fn());
 
 vi.mock("../src/commands/Fwa", () => ({ getPointsSnapshotForClan: points }));
 vi.mock("../src/services/GuildClanService", () => ({
-  GUILD_CLAN_LIMIT: 10,
+  GUILD_CLAN_LIMIT: 5,
   GuildClanService: class {
     list = clans;
   },
 }));
 
 import { GuildClanCommand } from "../src/commands/GuildClan";
+import { guildSetupService } from "../src/services/GuildSetupService";
 
 const run = async (tag: string | null, cocService: unknown) => {
   const interaction = {
@@ -28,6 +29,13 @@ const run = async (tag: string | null, cocService: unknown) => {
 describe("/clan points in other servers", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    const all = new Set(["reports", "cwl", "raids", "ann", "points"] as const);
+    vi.spyOn(guildSetupService, "access").mockResolvedValue({
+      turnedOn: true,
+      features: all,
+      clanFeatures: new Map([["#2QG2C08UP", all], ["#PYLQ0289", all]]),
+      leaderRoleId: null,
+    });
     clans.mockResolvedValue([
       { clanTag: "#2QG2C08UP", name: "Ours", type: "FWA" },
       { clanTag: "#PYLQ0289", name: "Casual", type: "COMPETITIVE" },

@@ -25,6 +25,7 @@ import { Command } from "../Command";
 import { CoCService } from "../services/CoCService";
 import { getDuskQuestProgress } from "../services/DuskEarningService";
 import { duskitsConfigured, readDuskitsEnabled } from "../services/DuskitsAvailability";
+import { isPublicGuild } from "../services/GuildCollectionAccess";
 import {
   DuskLedgerEntryCursor,
   DuskBalanceSummary,
@@ -59,6 +60,7 @@ import { getGuildRewards } from "../services/GuildWarRewardService";
 import { GUILD_REWARD_FIELDS } from "../services/guildRewardFields";
 import { TRANSFER_REWARD_POLICY } from "../services/TransferSwapState";
 import { runDuskAdminHub } from "./DuskAdminHub";
+import { registerGuildSetupHooks, runGuildSetup } from "./GuildSetup";
 import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers";
 import {
   ELIGIBILITY_RULE_TEXT,
@@ -594,7 +596,7 @@ async function freshlyVerifiedAdministrator(interaction: { guild: any; user: { i
   return Boolean(member?.permissions.has(PermissionFlagsBits.Administrator));
 }
 
-async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Promise<void> {
+export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction): Promise<void> {
   const denied = "A freshly verified Discord Administrator in this guild is required.";
   if (!interaction.guildId || !interaction.guild) {
     await interaction.reply({ content: denied, ephemeral: true, allowedMentions: { parse: [] } });
@@ -1101,12 +1103,14 @@ async function replyToUnauthorizedButton(button: MessageComponentInteraction): P
   });
 }
 
+registerGuildSetupHooks({ openEconomyPanel: runDuskSetupPanel });
+
 export const Dusk: Command = {
   name: "dusk",
   description: "Configure this guild's Dusk economy",
   options: [{
     name: "setup",
-    description: "Open this guild's private Dusk economy setup panel (Administrator only)",
+    description: "Set up Dusk in this server (Administrator only)",
     type: ApplicationCommandOptionType.Subcommand,
     options: [],
   }, {
@@ -1120,7 +1124,7 @@ export const Dusk: Command = {
   run: async (
     _client: Client,
     interaction: ChatInputCommandInteraction,
-    _cocService: CoCService,
+    cocService: CoCService,
   ) => {
     let subcommand: string | null = null;
     try {
@@ -1129,6 +1133,12 @@ export const Dusk: Command = {
       // Discord may deliver an interaction created from a stale Boolean registration.
     }
     if (subcommand === "setup") {
+      // Other servers get onboarding and the hub; the primary server keeps its economy panel.
+      const primaryId = String(process.env.GUILD_ID ?? "").trim();
+      if (primaryId && interaction.guildId && interaction.guildId !== primaryId) {
+        await runGuildSetup(interaction, cocService);
+        return;
+      }
       await runDuskSetupPanel(interaction);
       return;
     }
@@ -1138,7 +1148,10 @@ export const Dusk: Command = {
     }
     if (interaction.commandName !== "duskit") {
       await interaction.reply({
-        content: "The private wallet is now opened with `/duskit`. Use `/dusk setup` to configure this guild.",
+        // `/duskit` is still in testing, so public servers are not sent to it.
+        content: interaction.guildId && isPublicGuild(interaction.guildId)
+          ? "Use `/dusk setup` to configure this server."
+          : "The private wallet is now opened with `/duskit`. Use `/dusk setup` to configure this guild.",
         ephemeral: true,
         allowedMentions: { parse: [] },
       });
@@ -1386,7 +1399,10 @@ export const TransferHub: Command = {
     await interaction.deferReply({ ephemeral: true });
     try {
       if (!(await findDuskEnrollment(guildId, interaction.user.id))) {
-        await interaction.editReply({ content: "Open `/duskit` first to enroll in this server's Duskits economy.", embeds: [], components: [] });
+        const content = isPublicGuild(guildId)
+          ? "Duskits are not open in this server yet."
+          : "Open `/duskit` first to enroll in this server's Duskits economy.";
+        await interaction.editReply({ content, embeds: [], components: [] });
         return;
       }
       if (!(await readEffectiveTransferScope(guildId))) {

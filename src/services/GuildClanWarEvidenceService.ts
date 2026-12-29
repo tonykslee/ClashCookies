@@ -4,6 +4,7 @@ import { isDuskEarningRuntime } from "./DuskEarningPolicy";
 import type { CoCService } from "./CoCService";
 import { cwlStateService } from "./CwlStateService";
 import { collectionGuildIds } from "./GuildCollectionAccess";
+import { guildSetupService } from "./GuildSetupService";
 import { GuildClanSource, recordGuildClanMembers } from "./GuildClanActivityEvidenceService";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { parseCocTime } from "./war-events/core";
@@ -93,15 +94,28 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
 }
 
 /**
- * Purpose: one bounded pass over the clans listed by servers in `collectionGuildIds`. Regular wars are read for competitive clans only; CWL and
+ * Purpose: admit waiting servers, then one bounded pass over the clans listed by servers in `collectionGuildIds`. Regular wars are read for competitive clans only; CWL and
  * members for every listed clan. CWL reuses the existing CWL history; raid weekends and Clan Games come from the
  * existing raid capture and linked-player snapshots. A failing source never stops the others.
  */
 export async function collectGuildClanEvidence(
   coc: CurrentWarSource & GuildClanSource,
   now = new Date(),
+  onPromoted?: (guildId: string) => Promise<unknown>,
 ): Promise<{ polled: number; failed: number }> {
-  const guildIds = collectionGuildIds();
+  try {
+    for (const guildId of await guildSetupService.promoteWaitlisted()) {
+      console.info(`[guild-setup] event=waitlist_promoted guild=${guildId}`);
+      // Commands and the welcome catch up without holding up collection.
+      void onPromoted?.(guildId).catch((error) => {
+        console.warn(`[guild-setup] event=waitlist_follow_up_failed guild=${guildId} error=${String(error)}`);
+      });
+    }
+  } catch (error) {
+    // Waiting servers stay waiting; turned-on servers are still collected.
+    console.warn(`[guild-setup] event=waitlist_failed error=${String(error)}`);
+  }
+  const guildIds = await collectionGuildIds();
   if (!guildIds?.length) return { polled: 0, failed: 0 };
   const rows = await prisma.guildClan.findMany({
     where: { guildId: { in: guildIds } },
@@ -147,13 +161,14 @@ let running = false;
 export function startGuildClanWarScheduler(
   coc: CurrentWarSource & GuildClanSource,
   env: NodeJS.ProcessEnv = process.env,
+  onPromoted?: (guildId: string) => Promise<unknown>,
 ): boolean {
   if (!isDuskEarningRuntime(env)) return false;
   const runOnce = async () => {
     if (running) return;
     running = true;
     try {
-      const counts = await collectGuildClanEvidence(coc);
+      const counts = await collectGuildClanEvidence(coc, new Date(), onPromoted);
       if (counts.polled) console.info(`[guild-clan] event=run polled=${counts.polled} failed=${counts.failed}`);
     } catch (error) {
       console.error(`[guild-clan] event=run_failed error=${String(error)}`);

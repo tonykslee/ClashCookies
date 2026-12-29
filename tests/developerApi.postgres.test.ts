@@ -68,6 +68,7 @@ async function openPanel(userId: string, options: { guildId?: string; admin?: bo
     editReply: async (payload: any) => { view = JSON.parse(JSON.stringify(payload)); },
     fetchReply: async () => ({
       createMessageComponentCollector: () => ({
+        stop: () => {},
         on: (event: string, handler: any) => { if (event === "collect") collect = handler; },
       }),
     }),
@@ -186,6 +187,8 @@ describe.skipIf(!databaseUrl)("developer API access on disposable PostgreSQL", (
   });
 
   beforeEach(async () => {
+    // Panels act only where the server still has `/developer`; the archive server stands in as the primary one.
+    vi.stubEnv("GUILD_ID", ARCHIVE_GUILD);
     await resetDisposableDatabase(db, databaseUrl!, [
       "ApiApplication", "ApiAccessRequest", "ApiScopeGrant", "ApiGuildGrant", "ApiCredential", "ApiAuditEvent", "ApiUsageRollup",
       "ClanWarHistory", "WarPlanComplianceEvaluation", "ClanWarParticipation", "WarLookup",
@@ -428,6 +431,18 @@ describe.skipIf(!databaseUrl)("developer API access on disposable PostgreSQL", (
     await admin.press("ask-server-stop");
     await admin.press("confirm");
     expect(await db.apiGuildGrant.count({ where: { removedAt: null } })).toBe(0);
+  });
+
+  it("ignores a server panel once that server no longer has /developer", async () => {
+    const { application } = await approvedApplication("BACKEND");
+    const admin = await openPanel(SERVER_ADMIN, { guildId: ARCHIVE_GUILD, admin: true });
+    await admin.press("view", { values: ["server"] });
+    await admin.press("app", { values: [application.id] });
+    await admin.press("ask-server-allow");
+    vi.stubEnv("GUILD_ID", "999999999999999999");
+    vi.stubEnv("DUSK_PUBLIC_GUILD_COMMANDS", "");
+    await admin.press("confirm");
+    expect(await db.apiGuildGrant.count()).toBe(0);
   });
 
   it("limits keys, expiry, rotation and request rate", async () => {

@@ -476,9 +476,10 @@ describe("/dusk setup and /duskit portal", () => {
     }));
   });
 
-  it("adds /duskit to this server as soon as setup turns Duskits on, and a failed sync keeps the save", async () => {
-    vi.stubEnv("GUILD_ID", "999999999999999999");
+  it("re-applies this server's commands when setup turns Duskits on, and a failed sync keeps the save", async () => {
+    // The panel is opened as the primary server, then registration treats this server as a public one.
     const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    vi.stubEnv("GUILD_ID", "999999999999999999");
     const registered: Array<{ name: string }> = [];
     const manager = {
       fetch: vi.fn(async () => ({ find: (match: (command: { name: string }) => boolean) => registered.find(match) })),
@@ -498,11 +499,16 @@ describe("/dusk setup and /duskit portal", () => {
       await setup.press("earning-choice", "string", ["on"]);
       await setup.press("earning-save");
     };
+    const synced = manager.fetch.mock.calls.length;
     await turnOn(panel);
-    await vi.waitFor(() => expect(registered).toEqual([{ name: "duskit" }]));
+    await vi.waitFor(() => expect(manager.fetch.mock.calls.length).toBeGreaterThan(synced));
+    // `/duskit` itself stays with pilot servers.
+    expect(registered).toEqual([]);
 
     vi.restoreAllMocks();
+    vi.stubEnv("GUILD_ID", "guild-1");
     const failing = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    vi.stubEnv("GUILD_ID", "999999999999999999");
     const fetch = vi.fn().mockRejectedValue(new Error("Missing Access"));
     Object.assign(failing.guild, { id: "guild-1", commands: { fetch, create: vi.fn() } });
     await turnOn(failing);

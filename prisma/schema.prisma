@@ -4349,9 +4349,31 @@ model GuildClan {
   /// `COMPETITIVE` or `FWA`; the server's choice, used to pick recommended rewards. Starts no FWA work.
   type      String   @default("COMPETITIVE")
   createdAt DateTime @default(now())
+  /// Per-clan features switched off (`GuildFeature[]`); null means the clan follows the server.
+  disabledFeatures Json?
+  /// The migration marks every earlier row, so those servers count as turned on. New rows store false, and
+  /// `GuildSetupService` turns a marked row into `GuildSetup.activatedAt` once.
+  preSetup Boolean @default(true)
 
   @@id([guildId, clanTag])
   @@index([clanTag])
+}
+
+/// One server's self-service setup. Written only by `GuildSetupService`.
+model GuildSetup {
+  guildId          String    @id
+  step             String?
+  /// `{ feature: boolean }` as the administrator chose; null or a missing key means the default.
+  features         Json?
+  activatedAt      DateTime?
+  /// Set while a public server waits for room under the shared clan limit.
+  waitlistedAt     DateTime?
+  leaderRoleId     String?
+  welcomeChannelId String?
+  welcomeMessageId String?
+  introPostedAt    DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 }
 
 /// A server's own war reward amounts. No row means the recommended defaults; 0 turns that part off.

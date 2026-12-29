@@ -97,7 +97,7 @@ export class RaidFinalCaptureService {
     try {
       const weekend = latestCompletedRaidWeekend(nowMs);
       if (nowMs < weekend.endMs + FIRST_ATTEMPT_DELAY_MS) return counts;
-      const guildIds = collectionGuildIds();
+      const guildIds = await collectionGuildIds();
       if (!guildIds?.length) return counts;
 
       const weekendStart = new Date(weekend.startMs).toISOString();

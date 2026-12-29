@@ -1,4 +1,5 @@
 import { isHomeRosterGuild } from "../services/RosterHomeGuild";
+import { isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
 import { handleRosterEditHub, openRosterEditHub } from "./RosterEditHub";
 import { guildClanService } from "../services/GuildClanService";
 import {
@@ -5149,6 +5150,31 @@ async function autocompleteRosterManagePlayers(interaction: AutocompleteInteract
   );
 }
 
+/** Purpose: what another server's switches and settings refuse before any roster subcommand runs. */
+async function otherServerRosterRefusal(
+  interaction: ChatInputCommandInteraction,
+  subcommand: string,
+  subcommandGroup: string | null,
+): Promise<string | null> {
+  const { guildId } = interaction;
+  if (!guildId || isHomeRosterGuild(guildId)) return null;
+  if (await isFeatureSwitchedOff(guildId, "cwl")) return "CWL rosters are turned off in this server's settings.";
+  // The leader role manages rosters; it never changes settings or attaches Discord roles.
+  const allowedWithoutLeaderRole = (target: "roster:manage" | "roster:create" | "roster:edit") =>
+    rosterPermissionService.canUseAnyTarget([target], interaction, { leaderRole: false });
+  if (subcommandGroup === "delayed-signup-role") {
+    return (await allowedWithoutLeaderRole("roster:manage")) ? null : "You do not have permission to change signup roles.";
+  }
+  if (
+    (subcommand === "create" || subcommand === "edit") &&
+    (interaction.options.getString("roster_role", false) || interaction.options.getBoolean("delete_role", false)) &&
+    !(await allowedWithoutLeaderRole(`roster:${subcommand}`))
+  ) {
+    return "Only an administrator can attach or remove a roster's Discord role.";
+  }
+  return null;
+}
+
 export const Roster: Command = {
   name: "roster",
   // The handler requires `roster:manage`, which is Administrator by default.
@@ -5765,6 +5791,11 @@ export const Roster: Command = {
     try {
       const subcommand = interaction.options.getSubcommand(true);
       const subcommandGroup = interaction.options.getSubcommandGroup(false);
+      const refusal = await otherServerRosterRefusal(interaction, subcommand, subcommandGroup);
+      if (refusal) {
+        await interaction.editReply(refusal);
+        return;
+      }
       if (subcommand === "season" && !isHomeRosterGuild(interaction.guildId)) {
         await interaction.editReply("Season planning isn't available in this server yet. Use `/roster create`.");
         return;
