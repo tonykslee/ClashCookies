@@ -5,7 +5,7 @@
 import { prisma } from "../../prisma";
 import { isActivePollingMode } from "../PollingModeService";
 import { findFeature, type Feature, type FeatureId } from "./featureCatalog";
-import { codeLimitBroken, parseDocument, type PolicyDocument } from "./policyDocument";
+import { applyCodeLimits, parseDocument, type PolicyDocument } from "./policyDocument";
 
 export type FeatureDecision = "allowed" | "refused" | "unmanaged";
 export type FeatureUse = { guildId?: string | null; userId?: string | null; isPrimary: boolean };
@@ -29,6 +29,8 @@ export class PlatformFeaturePolicy {
   private seenRow = false;
   private appliedAt: Date | null = null;
   private refused: { version: number; reason: string } | null = null;
+  /** What code limits changed in the confirmed policy. */
+  private limited: string | null = null;
   private recorded = { key: "", at: 0 };
   private unreadable = false;
   private inFlight: Promise<void> | null = null;
@@ -61,8 +63,6 @@ export class PlatformFeaturePolicy {
     const stage = document.stages[id];
     if (stage === "off") return false;
     if (stage === "test" && this.now() - this.confirmedAt > CONFIRMED_FOR_MS) return false;
-    const needed = feature.needs ? findFeature(feature.needs) : undefined;
-    if (needed && !this.allows(feature.needs as FeatureId, needed, document, use)) return false;
     if (feature.ceiling === "primary") return use.isPrimary;
     if (feature.rule === "personal") {
       return stage === "on" || (!!use.userId && (document.testers.includes(use.userId) || use.userId === this.ownerId()));
@@ -123,12 +123,14 @@ export class PlatformFeaturePolicy {
     const row = await this.db.platformPolicyState.findUnique({ where: { id: 1 }, select: { version: true, document: true } });
     if (!row) throw new Error("Policy row is missing");
     const document = parseDocument(row.document);
-    const problem = document ? codeLimitBroken(document) : "the document is malformed";
-    if (!document || problem) {
-      this.refused = { version: row.version, reason: `version ${row.version}: ${problem}` };
+    if (!document) {
+      this.refused = { version: row.version, reason: `version ${row.version}: the document is malformed` };
       console.error(`[platform-policy] policy rejected version=${row.version}`);
       return;
     }
+    const limits = applyCodeLimits(document);
+    this.limited = limits.length ? `version ${row.version}: ${limits.join("; ")}` : null;
+    if (this.limited) console.error(`[platform-policy] code limits applied version=${row.version}`);
     this.confirmed = { managed: true, version: row.version, document };
     this.confirmedAt = this.now();
     this.appliedAt = new Date(this.now());
@@ -139,7 +141,7 @@ export class PlatformFeaturePolicy {
   private async record(): Promise<void> {
     if (!this.isActive()) return;
     const appliedVersion = this.confirmed?.managed ? this.confirmed.version : 0;
-    const refusal = this.refused?.reason ?? null;
+    const refusal = this.refused?.reason ?? this.limited;
     const key = JSON.stringify([appliedVersion, refusal]);
     const now = this.now();
     if (key === this.recorded.key && now - this.recorded.at < HEARTBEAT_MS) return;

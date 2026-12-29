@@ -257,7 +257,7 @@
     },
     {
       "path": "prisma/migrations/20261229120000_add_platform_policy/migration.sql",
-      "sha256": "105a895f4a4f2f0a20b74fbd75a599f4331d8c78ae902197d1c54573ca53b855"
+      "sha256": "5d84522271573fa3c24aa83850729f575e6fb6dd6ef6ce8d529ae287517844c9"
     }
   ]
 }

@@ -70,7 +70,6 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     for (const table of ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime"]) {
       await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
     }
-    await prisma.$executeRawUnsafe(`DROP FUNCTION IF EXISTS "platform_policy_change_immutable"()`);
     // The migration itself, on top of a schema that already holds everything else and data.
     execFileSync(process.execPath, [
       require.resolve("prisma/build/index.js"), "db", "execute", "--url", url!,
@@ -203,17 +202,6 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     }
     expect(await listPolicyChanges({ limit: 1000 })).toHaveLength(100);
   }, 60_000);
-
-  it("refuses to change or delete history, even from manual SQL", async () => {
-    for (const statement of [
-      `UPDATE "PlatformPolicyChange" SET "reason" = 'rewritten'`,
-      `DELETE FROM "PlatformPolicyChange" WHERE "version" = 1`,
-      `TRUNCATE TABLE "PlatformPolicyChange"`,
-    ]) {
-      await expect(prisma.$executeRawUnsafe(statement)).rejects.toThrow("append-only");
-    }
-    expect(await prisma.platformPolicyChange.count()).toBeGreaterThanOrEqual(100);
-  });
 
   it("is picked up by the runtime, which records what it applied", async () => {
     const runtime = new PlatformFeaturePolicy({ isActive: () => true });

@@ -37,19 +37,3 @@ CREATE TABLE "PlatformPolicyRuntime" (
 
 -- CreateIndex
 CREATE UNIQUE INDEX "PlatformPolicyChange_requestId_key" ON "PlatformPolicyChange"("requestId");
-
-
--- The history is append-only for every writer, including manual SQL.
-CREATE FUNCTION "platform_policy_change_immutable"() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  RAISE EXCEPTION 'Platform policy history is append-only';
-END;
-$$;
-
-CREATE TRIGGER "PlatformPolicyChange_immutable"
-BEFORE UPDATE OR DELETE ON "PlatformPolicyChange"
-FOR EACH ROW EXECUTE FUNCTION "platform_policy_change_immutable"();
-
-CREATE TRIGGER "PlatformPolicyChange_no_truncate"
-BEFORE TRUNCATE ON "PlatformPolicyChange"
-FOR EACH STATEMENT EXECUTE FUNCTION "platform_policy_change_immutable"();

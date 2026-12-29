@@ -4604,7 +4604,7 @@ model PlatformPolicyState {
   updatedAt DateTime
 }
 
-/// Append-only: a database trigger in the migration refuses UPDATE, DELETE and TRUNCATE.
+/// Append-only: PlatformPolicyStore is the only writer and never updates or deletes a row.
 model PlatformPolicyChange {
   version       Int      @id
   requestId     String   @unique

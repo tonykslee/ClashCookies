@@ -727,9 +727,9 @@ Guild-originated DMs require a source check before handing the send to Discord. 
 Dormant (#2904): nothing starts the reader or calls the store, so behavior is unchanged. Code in `src/services/platformPolicy/`; none of its tables is mirrored.
 
 - `featureCatalog` sets each feature's rule and ceiling; a policy can never exceed them, on save or on read. The policy does not replace permission, privacy, currency or `PlatformGuildAccess` checks.
-- A save needs the platform owner, a reason and the expected version. State, history and version commit together; history is append-only by database trigger, and undo is a new change.
-- With no policy ever saved every decision is `unmanaged`. The reader refreshes every 5 s and keeps its last confirmed policy through read failures or a rejected document; after 15 minutes without confirming it, `test` stages are refused, `on` stays open and `off` stays refused. Before the first successful read, everything but core is refused.
-- The migration's trigger is outside the automatic-migration grammar, so a release containing it needs exceptional owner review.
+- A save needs the platform owner, a reason and the expected version. State, history and version commit together; history is append-only because the store has no path that updates or deletes it, and undo is a new change. The console's database role must be insert-only on `PlatformPolicyChange` (#2906).
+- With no policy ever saved every decision is `unmanaged`. The reader refreshes every 5 s and keeps its last confirmed policy through read failures or a malformed document; after 15 minutes without confirming it, `test` stages are refused, `on` stays open and `off` stays refused. Before the first successful read, everything but core is refused.
+- A stored stage that a release no longer permits is lowered to the code limit for that feature only, and reported in `PlatformPolicyRuntime.refusal`; the rest of the policy still applies.
 
 ## Developer API access
 

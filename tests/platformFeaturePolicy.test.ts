@@ -105,11 +105,11 @@ describe("feature decisions", () => {
     expect(policy.decide("personal-account", { userId: MEMBER, isPrimary: false })).toBe("allowed");
   });
 
-  it("requires the needed feature as well", async () => {
+  it("lists the shop everywhere while Duskits are testing: buying is gated by Duskits themselves", async () => {
     save(1);
     await policy.refresh();
-    expect(policy.decide("shop", testServer)).toBe("allowed");
-    expect(policy.decide("shop", other)).toBe("refused");
+    expect(policy.decide("shop", other)).toBe("allowed");
+    expect(policy.decide("duskit", other)).toBe("refused");
   });
 
   it("refuses an unknown feature once a policy is managing", async () => {
@@ -162,9 +162,7 @@ describe("picking up saves", () => {
 
 describe("a policy that cannot be applied", () => {
   const bad: Array<[string, unknown]> = [
-    ["a stage above the code ceiling", document({ ticket: "on" })],
     ["an unknown stage", document({ todo: "beta" })],
-    ["a core feature turned off", document({ help: "off" })],
     ["a malformed list", { ...document(), testers: ["not-an-id"] }],
     ["a malformed document", "nonsense"],
   ];
@@ -183,10 +181,29 @@ describe("a policy that cannot be applied", () => {
   });
 
   it("refuses everything but core when the first policy seen is rejected", async () => {
-    fake.state.row = { version: 1, document: document({ ticket: "on" }) };
+    fake.state.row = { version: 1, document: "nonsense" };
     await policy.refresh();
     expect(policy.decide("announce", primary)).toBe("refused");
     expect(policy.decide("help", other)).toBe("unmanaged");
+  });
+
+  it("lowers only the feature that is past its code limit and keeps saying so", async () => {
+    fake.state.row = { version: 1, document: document({ ticket: "on", help: "off", todo: "off" }) };
+    await policy.refresh();
+    await policy.refresh();
+    expect(policy.decide("ticket", primary)).toBe("allowed");
+    expect(policy.decide("ticket", testServer)).toBe("refused");
+    expect(policy.decide("help", other)).toBe("allowed");
+    expect(policy.decide("todo", other)).toBe("refused");
+    expect(policy.decide("announce", other)).toBe("allowed");
+    const { refusal, appliedVersion } = fake.state.runtime.at(-1)!;
+    expect(appliedVersion).toBe(1);
+    expect(refusal).toContain("ticket is above its code limit");
+    expect(refusal).toContain("help cannot be turned off");
+    expect(fake.state.runtime).toHaveLength(1);
+    save(2);
+    await policy.refresh();
+    expect(fake.state.runtime.at(-1)).toMatchObject({ appliedVersion: 2, refusal: null });
   });
 
   it("clears the refusal when a valid policy is saved", async () => {

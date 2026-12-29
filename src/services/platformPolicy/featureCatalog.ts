@@ -15,8 +15,6 @@ export type Feature = {
   commands: readonly string[];
   rule: FeatureRule;
   ceiling: FeatureCeiling;
-  /** Another feature that must also allow the use. */
-  needs?: string;
   /** Cannot leave "on". */
   core?: true;
   initialStage: Stage;
@@ -34,7 +32,7 @@ export const FEATURES = {
   clan: open("Clan list", ["clan"]),
   permission: open("Command permissions", ["permission"]),
   developer: open("Developer access", ["developer"]),
-  shop: open("Server shop", ["shop"], { needs: "duskit" }),
+  shop: open("Server shop", ["shop"]),
   // Pilot servers until its link and ownership checks are fixed (#2797).
   roster: open("Rosters", ["roster"], { ceiling: "test", initialStage: "test" }),
   duskit: open("Duskits", ["duskit"], { initialStage: "test" }),
