@@ -31,13 +31,22 @@ export type ControlId = (action: string) => string;
 
 export const CLAN_TYPE_LABELS: Record<GuildClanType, string> = { COMPETITIVE: "War clan", FWA: "Farm war clan (FWA)" };
 
-const FEATURE_TEXT: Record<GuildFeature, { label: string; description: string }> = {
+/** `rosters` in every view is whether this server has `/roster`; without it, rosters are never mentioned. */
+const featureText = (rosters: boolean): Record<GuildFeature, { label: string; description: string }> => ({
   reports: { label: "War and activity reports", description: "Missed attacks, donations and active days" },
-  cwl: { label: "CWL results and rosters", description: "Daily attacks, plus sign-up rosters" },
+  cwl: rosters
+    ? { label: "CWL results and rosters", description: "Daily attacks, plus sign-up rosters" }
+    : { label: "CWL results", description: "Daily attacks" },
   raids: { label: "Raid weekend reports", description: "Attacks used and capital gold per member" },
   ann: { label: "Announcements", description: "Event times shown in each member's time zone" },
   points: { label: "FWA points check", description: "Balance for your FWA clans and opponents" },
-};
+});
+
+const reportsAnd = (rosters: boolean) => (rosters ? "Reports and rosters" : "Reports");
+const leaderPowers = (rosters: boolean) => (rosters ? "see clan reports and manage rosters" : "see clan reports");
+/** What a waiting server can use. `/announce` is left out when announcements are switched off. */
+const worksToday = (announce: boolean) =>
+  `**Works today:** \`/todo\`, \`/remindme\`, \`/accounts\`${announce ? ", `/announce`" : ""}`;
 
 const BRAND = 0xffb457;
 const GOOD = 0x3ba55d;
@@ -115,10 +124,13 @@ export function errorView(message: string, title = "Dusk setup"): ContainerBuild
   return container(QUIET).addTextDisplayComponents(text(`## ${title}\n${message}`));
 }
 
-export function startView(id: ControlId, input: { guildName: string; economy: boolean; notice?: string | null }) {
+export function startView(
+  id: ControlId,
+  input: { guildName: string; economy: boolean; rosters: boolean; notice?: string | null },
+) {
   const box = container(BRAND, input.notice).addTextDisplayComponents(
     text(`# Set up Dusk for ${plain(input.guildName)}\nAll you need is a clan tag.`),
-    text("⚔️ See who missed war attacks\n🏆 Track CWL and collect roster sign-ups\n🏰 Follow raid weekends"),
+    text(`⚔️ See who missed war attacks\n🏆 Track CWL${input.rosters ? " and collect roster sign-ups" : ""}\n🏰 Follow raid weekends`),
     text("-# Every choice is saved as you go. You can stop and come back with `/dusk setup`."),
   );
   box.addActionRowComponents(
@@ -128,11 +140,11 @@ export function startView(id: ControlId, input: { guildName: string; economy: bo
   return box;
 }
 
-export function noClanView(id: ControlId, input: { notice?: string | null }) {
+export function noClanView(id: ControlId, input: { rosters: boolean; announce: boolean; notice?: string | null }) {
   return container(BRAND, input.notice)
     .addTextDisplayComponents(
-      text("## No clan yet\nMembers can still use `/todo`, `/remindme` and `/accounts` for their own accounts, and you can post event times with `/announce`."),
-      text("Reports and rosters need at least one clan."),
+      text(`## No clan yet\nMembers can still use \`/todo\`, \`/remindme\` and \`/accounts\` for their own accounts${input.announce ? ", and you can post event times with `/announce`" : ""}.`),
+      text(`${reportsAnd(input.rosters)} need at least one clan.`),
     )
     .addActionRowComponents(
       buttons(id, ["add-clans", "Add your clans", ButtonStyle.Primary], ["finish-noclan", "Finish without a clan"]),
@@ -203,16 +215,16 @@ export function notFoundView(id: ControlId, input: { missing: string[]; listed: 
 export function apiDownView(id: ControlId) {
   return container(BRAND)
     .addTextDisplayComponents(
-      text("## Clash of Clans isn't answering\nThis usually means a game maintenance break. Your tags are kept, so you won't need to type them again."),
+      text("## Clash of Clans isn't answering\nThis usually means a game maintenance break. Your tags are kept while this panel is open (up to 15 minutes); after that you'll need to type them again."),
     )
     .addActionRowComponents(buttons(id, ["retry", "Try again", ButtonStyle.Primary], ["later", "Finish later"]));
 }
 
-export function capacityView(id: ControlId, input: { guildName: string }) {
+export function capacityView(id: ControlId, input: { guildName: string; rosters: boolean; announce: boolean }) {
   return container(BRAND)
     .addTextDisplayComponents(
       text(`## Clan tracking is full right now\nDusk limits how many clans it follows, so that results stay on time. ${plain(input.guildName)} is on the waiting list, and your setup is saved.`),
-      text("**Works today:** `/todo`, `/remindme`, `/accounts`, `/announce`\n**Starts when a place opens:** reports and rosters"),
+      text(`${worksToday(input.announce)}\n**Starts when a place opens:** ${reportsAnd(input.rosters).toLowerCase()}`),
     )
     .addActionRowComponents(buttons(id, ["hub", "Open settings", ButtonStyle.Primary]));
 }
@@ -260,7 +272,7 @@ export function clansView(id: ControlId, input: { clans: ListedClan[]; onboardin
 
 export function clanView(
   id: ControlId,
-  input: { clan: ListedClan; serverFeatures: GuildFeature[]; notice?: string | null },
+  input: { clan: ListedClan; serverFeatures: GuildFeature[]; rosters: boolean; notice?: string | null },
 ) {
   const { clan } = input;
   const box = container(BRAND, input.notice);
@@ -278,9 +290,7 @@ export function clanView(
       (["COMPETITIVE", "FWA"] as const).map((type) => ({ label: CLAN_TYPE_LABELS[type], value: type, default: clan.type === type })),
     ),
   );
-  const offered = input.serverFeatures.filter(
-    (feature) => CLAN_FEATURES.includes(feature) && (feature !== "points" || clan.type === "FWA"),
-  );
+  const offered = offeredClanFeatures(input.serverFeatures, clan.type);
   if (offered.length) {
     box.addTextDisplayComponents(text("**Features for this clan**")).addActionRowComponents(
       stringSelect(
@@ -288,7 +298,7 @@ export function clanView(
         "clan-features",
         "All off for this clan",
         offered.map((feature) => ({
-          label: FEATURE_TEXT[feature].label,
+          label: featureText(input.rosters)[feature].label,
           value: feature,
           default: clan.features.includes(feature),
         })),
@@ -299,6 +309,11 @@ export function clanView(
   return box.addActionRowComponents(
     buttons(id, ["back-clans", "Back to clans"], ["remove", "Remove clan", ButtonStyle.Danger]),
   );
+}
+
+/** The switches one clan can be offered: what the server has on, and the FWA check only for an FWA clan. */
+export function offeredClanFeatures(serverFeatures: GuildFeature[], type: GuildClanType): GuildFeature[] {
+  return serverFeatures.filter((feature) => CLAN_FEATURES.includes(feature) && (feature !== "points" || type === "FWA"));
 }
 
 export function removeClanView(id: ControlId, input: { name: string }) {
@@ -314,12 +329,16 @@ export function offeredFeatures(state: GuildSetupState): GuildFeature[] {
   return GUILD_FEATURES.filter((feature) => feature !== "points" || state.clans.some((clan) => clan.type === "FWA"));
 }
 
-export function featuresView(id: ControlId, input: { state: GuildSetupState; onboarding: boolean; notice?: string | null }) {
+export function featuresView(
+  id: ControlId,
+  input: { state: GuildSetupState; onboarding: boolean; rosters: boolean; notice?: string | null },
+) {
   const { state } = input;
+  const features = featureText(input.rosters);
   const fwa = state.clans.some((clan) => clan.type === "FWA");
   const box = container(BRAND, input.notice).addTextDisplayComponents(
     text(input.onboarding ? `${progress("Features")}\n## What should Dusk do here?\nThe usual choices are already on.` : "## Features"),
-    text(state.features.map((feature) => `✅ ${FEATURE_TEXT[feature].label}`).join("\n") || "Nothing is on."),
+    text(state.features.map((feature) => `✅ ${features[feature].label}`).join("\n") || "Nothing is on."),
   );
   box.addActionRowComponents(
     stringSelect(
@@ -327,7 +346,7 @@ export function featuresView(id: ControlId, input: { state: GuildSetupState; onb
       "features",
       "Choose features",
       offeredFeatures(state).map((feature) => ({
-        ...FEATURE_TEXT[feature],
+        ...features[feature],
         value: feature,
         default: state.features.includes(feature),
       })),
@@ -350,7 +369,10 @@ export function featuresView(id: ControlId, input: { state: GuildSetupState; onb
 export const usesLeaderRole = (state: GuildSetupState) =>
   state.clans.length > 0 && state.features.some((feature) => feature === "reports" || feature === "cwl");
 
-export function channelsView(id: ControlId, input: { state: GuildSetupState; onboarding: boolean; notice?: string | null }) {
+export function channelsView(
+  id: ControlId,
+  input: { state: GuildSetupState; onboarding: boolean; rosters: boolean; notice?: string | null },
+) {
   const { state } = input;
   const box = container(BRAND, input.notice).addTextDisplayComponents(
     text(input.onboarding ? `${progress("Channels")}\n## Who can help run it?` : "## Channels and roles"),
@@ -364,7 +386,7 @@ export function channelsView(id: ControlId, input: { state: GuildSetupState; onb
     if (state.leaderRoleId) select.setDefaultRoles(state.leaderRoleId);
     box
       .addTextDisplayComponents(
-        text("**Clan leaders** (optional)\nThis role can see clan reports and manage rosters. Only administrators change settings."),
+        text(`**Clan leaders** (optional)\nThis role can ${leaderPowers(input.rosters)}. Only administrators change settings.`),
       )
       .addActionRowComponents(selectRow(select));
   } else {
@@ -399,7 +421,7 @@ export function checksView(id: ControlId, input: { checks: SetupCheck[]; onboard
 
 export function reviewView(
   id: ControlId,
-  input: { state: GuildSetupState; waiting: string[]; problems: boolean; notice?: string | null },
+  input: { state: GuildSetupState; waiting: string[]; problems: boolean; rosters: boolean; notice?: string | null },
 ) {
   const { state } = input;
   const clans = state.clans
@@ -408,13 +430,13 @@ export function reviewView(
   const happens = [
     `- Dusk starts collecting results for ${clanCount(state.clans.length)}`,
     "- Nothing is posted in your channels",
-    ...(state.leaderRoleId ? [`- <@&${state.leaderRoleId}> can see clan reports and manage rosters`] : []),
+    ...(state.leaderRoleId ? [`- <@&${state.leaderRoleId}> can ${leaderPowers(input.rosters)}`] : []),
   ];
   const box = container(BRAND, input.notice)
     .addTextDisplayComponents(
       text(`${progress("Review")}\n## Ready to turn on`),
       text(`**Clans**\n${clans || "None"}`),
-      text(`**Features**\n${state.features.map((feature) => FEATURE_TEXT[feature].label).join(", ") || "None"}`),
+      text(`**Features**\n${state.features.map((feature) => featureText(input.rosters)[feature].label).join(", ") || "None"}`),
     )
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(`**What happens when you turn it on**\n${happens.join("\n")}`));
@@ -509,6 +531,7 @@ export function hubView(
     problems: number;
     canIntroduce: boolean;
     economy: boolean;
+    announce: boolean;
     notice?: string | null;
   },
 ) {
@@ -520,7 +543,7 @@ export function hubView(
       `# Dusk in ${plain(input.guildName)}\n${
         running
           ? `✅ Running for ${clanCount(state.clans.length)} with ${on}`
-          : `⏳ On the waiting list with ${clanCount(state.clans.length)}. Dusk turns on when a place opens.\n**Works today:** \`/todo\`, \`/remindme\`, \`/accounts\`, \`/announce\``
+          : `⏳ On the waiting list with ${clanCount(state.clans.length)}. Dusk turns on when a place opens.\n${worksToday(input.announce)}`
       }`,
     ),
   );

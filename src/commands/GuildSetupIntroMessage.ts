@@ -10,13 +10,11 @@ import {
   MessageFlags,
   TextDisplayBuilder,
 } from "discord.js";
-import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
+import { guildRostersAvailable, isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
 import type { GuildSetupState } from "../services/GuildSetupService";
 
 export const LINK_BUTTON = "dusk-intro:link";
 export const TODO_BUTTON = "dusk-intro:todo";
-
-export const isGuildIntroCustomId = (customId: string) => customId.startsWith("dusk-intro:");
 
 /** A button is offered only where its command works. */
 export function guildIntroActions(guildId: string): { link: boolean; todo: boolean } {
@@ -34,7 +32,7 @@ export function guildIntroText(guildId: string, state: GuildSetupState): string 
   const lines = [
     ...(todo ? ["⚔️ See your war, raid and Clan Games progress with `/todo`", "⏰ Get a private reminder before time runs out with `/remindme`"] : []),
     ...(hasClans && state.features.includes("reports") ? ["📊 War and activity reports for leaders"] : []),
-    ...(hasClans && state.features.includes("cwl") ? ["🏆 CWL results and roster sign-ups"] : []),
+    ...(hasClans && state.features.includes("cwl") ? [guildRostersAvailable(guildId) ? "🏆 CWL results and roster sign-ups" : "🏆 CWL results"] : []),
     ...(hasClans && state.features.includes("raids") ? ["🏰 Raid weekend reports"] : []),
     ...(state.features.includes("ann") ? ["📣 Event times shown in your own time zone"] : []),
   ];

@@ -16,7 +16,7 @@ import { listCollectableDuskEarningPrograms } from "../src/services/DuskEarningS
 import { setJoinedGuildSource } from "../src/services/GuildCollectionAccess";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 
-describe("earning for servers Dusk left", () => {
+describe("earning for servers Dusk left or the platform blocked", () => {
   afterEach(() => { setJoinedGuildSource(() => null); vi.restoreAllMocks(); });
 
   const listed = async () => (await listCollectableDuskEarningPrograms({ GUILD_ID: primaryId })).map((p) => p.guildId);
@@ -24,14 +24,20 @@ describe("earning for servers Dusk left", () => {
   it("earns only for the primary server and servers Dusk is still in", async () => {
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
     setJoinedGuildSource(() => [primaryId, presentId]);
-    turnedOn.ids = [presentId, goneId];
     expect(await listed()).toEqual([primaryId, presentId]);
   });
 
-  it("does not earn for a server that has not been turned on", async () => {
+  it("keeps earning for a server that enabled it without turning on setup", async () => {
     vi.spyOn(platformGuildAccess, "allows").mockReturnValue(true);
     setJoinedGuildSource(() => [primaryId, presentId]);
     turnedOn.ids = [];
+    expect(await listed()).toEqual([primaryId, presentId]);
+  });
+
+  it("stops earning for a server the platform blocked", async () => {
+    vi.spyOn(platformGuildAccess, "allows").mockImplementation((guildId) => guildId !== presentId);
+    setJoinedGuildSource(() => [primaryId, presentId]);
+    turnedOn.ids = [presentId];
     expect(await listed()).toEqual([primaryId]);
   });
 

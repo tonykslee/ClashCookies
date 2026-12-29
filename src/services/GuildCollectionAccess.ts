@@ -25,14 +25,22 @@ export function isPublicGuild(guildId: string): boolean {
 }
 
 /**
+ * Servers Dusk is in that the platform allows, turned on or not; null while unknown. For work a server switches on
+ * outside setup, such as Duskit earning. Server-clan work asks `collectionGuildIds`.
+ */
+export function presentGuildIds(): string[] | null {
+  const joined = joinedGuildIds();
+  return joined && [...joined].filter((guildId) => platformGuildAccess.allows(guildId));
+}
+
+/**
  * Purpose: the one answer to "which servers may Dusk collect for right now": joined, allowed by the platform and
  * turned on (`GUILD_ID` always counts as turned on). Background work for a server's clan list asks here. Null means
  * unknown: skip server work, change nothing. While setup state is unreadable only `GUILD_ID` is answered.
  */
 export async function collectionGuildIds(): Promise<string[] | null> {
-  const joined = joinedGuildIds();
-  if (!joined) return null;
-  const allowed = [...joined].filter((guildId) => platformGuildAccess.allows(guildId));
+  const allowed = presentGuildIds();
+  if (!allowed) return null;
   const primaryId = String(process.env.GUILD_ID ?? "").trim();
   try {
     const turnedOn = await guildSetupService.turnedOnGuildIds();

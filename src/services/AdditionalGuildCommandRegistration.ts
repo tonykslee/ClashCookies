@@ -176,6 +176,11 @@ export function isCurrentAdditionalGuildCommandAllowed(
   });
 }
 
+/** Whether setup and welcome copy may mention rosters and sign-ups to this server: only where it has `/roster`. */
+export function guildRostersAvailable(guildId: string): boolean {
+  return isCurrentAdditionalGuildCommandAllowed(guildId, "roster");
+}
+
 /** For lists such as `/help`: what this server has registered, including the database-backed gates. */
 export async function isCurrentAdditionalGuildCommandListed(guildId: string, commandName: string): Promise<boolean> {
   if (!isCurrentAdditionalGuildCommandAllowed(guildId, commandName)) return false;

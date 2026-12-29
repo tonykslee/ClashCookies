@@ -210,6 +210,39 @@ describe.skipIf(!databaseUrl)("server setup", () => {
     expect(await setup.turnOn(A)).toBe("on");
   });
 
+  it("moves a rejoined server to the waiting list only when its clans no longer fit", async () => {
+    await add(A, 1);
+    await setup.turnOn(A);
+    await add(B, 2);
+    await setup.turnOn(B);
+    expect(await setup.recheckCapacity(A)).toBe("on");
+
+    // While A was away its place was taken.
+    await fill(PUBLIC_ACTIVE_CLAN_LIMIT - 1);
+    expect(await setup.recheckCapacity(A)).toBe("waitlisted");
+    expect((await setup.read(A)).status).toBe("waitlisted");
+    expect((await collectionGuildIds())!.filter((id) => id !== FILLER)).toEqual([HOME, B]);
+    expect(await setup.recheckCapacity(A)).toBe("waitlisted");
+
+    // Only an already turned-on public server is rechecked.
+    await add(C, 3);
+    expect(await setup.recheckCapacity(C)).toBe("off");
+    await add(PILOT, 4);
+    await setup.turnOn(PILOT);
+    expect(await setup.recheckCapacity(PILOT)).toBe("on");
+    expect(await setup.recheckCapacity(HOME)).toBe("on");
+  });
+
+  it("keeps a clan's stored off choice while that feature is not offered", async () => {
+    await add(A, 1, "FWA");
+    await setup.saveClanFeatures(A, tag(1), ["reports", "raids"]);
+    // CWL and points are switched off for the whole server, so they are not offered for the clan.
+    await setup.saveClanFeatures(A, tag(1), ["reports"], ["reports", "raids"]);
+    expect((await setup.read(A)).clans[0]!.features).toEqual(["reports"]);
+    await setup.saveClanFeatures(A, tag(1), ["reports", "raids"], ["reports", "raids"]);
+    expect((await setup.read(A)).clans[0]!.features).toEqual(["reports", "raids"]);
+  });
+
   it("promotes waiting servers oldest first in the collector pass", async () => {
     await fill(PUBLIC_ACTIVE_CLAN_LIMIT);
     await Promise.all([add(A, 1), add(A, 2), add(B, 3), add(C, 4)]);

@@ -186,10 +186,15 @@ export const GuildClanCommand: Command = {
       return reply(`Could not look up \`${clanTag}\`. Check the tag, or try again shortly.`);
     }
     const result = await guildClans.add({ guildId, clanTag, name, type });
-    const note = type === "FWA" ? " Check its points with `/clan points`." : "";
+    // A pilot server reaches this before setup, where a listed clan is not collected yet.
+    const idle = (result === "added" || result === "type_changed" || result === "already_added") &&
+      !(await guildSetupService.isTurnedOn(guildId));
+    const note = `${type === "FWA" ? " Check its points with `/clan points`." : ""}${
+      idle ? "\nNothing is collected yet: run `/dusk setup` and press **Turn on Dusk**." : ""
+    }`;
     if (result === "added") return reply(`Added ${name || "clan"} \`${clanTag}\` as ${TYPE_LABELS[type]}.${note}`);
     if (result === "type_changed") return reply(`\`${clanTag}\` is now ${TYPE_LABELS[type]}.${note}`);
-    if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.`);
+    if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.${idle ? note : ""}`);
     if (result === "limit_reached") {
       return reply(`Servers can have up to ${GUILD_CLAN_LIMIT} clans. Remove one first.`);
     }

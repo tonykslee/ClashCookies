@@ -154,6 +154,30 @@ describe("/clan where the server is not set up or a feature is off", () => {
     expect(await clan("list", { admin: true, guildId: pilotId })).toContain("Ours");
   });
 
+  it("tells a pilot administrator that an added clan is not collected until Dusk is turned on", async () => {
+    vi.spyOn(GuildClanService.prototype, "add").mockResolvedValue("added");
+    const add = async () => {
+      const interaction = {
+        guildId: pilotId,
+        memberPermissions: { has: () => true },
+        options: {
+          getSubcommand: () => "add",
+          getString: (name: string) => (name === "tag" ? clanRow.clanTag : "COMPETITIVE"),
+        },
+        deferReply: vi.fn(),
+        editReply: vi.fn(),
+      };
+      await GuildClanCommand.run({} as never, interaction as never, { getClan: async () => ({ name: "Ours" }) } as never);
+      return String(interaction.editReply.mock.calls.at(-1)?.[0]?.content);
+    };
+    access({ turnedOn: false });
+    const waiting = await add();
+    expect(waiting).toContain("Added Ours");
+    expect(waiting).toContain("run `/dusk setup` and press **Turn on Dusk**");
+    access();
+    expect(await add()).not.toContain("Turn on Dusk");
+  });
+
   it("keeps Duskit rewards out of public servers", async () => {
     access();
     expect(await clan("rewards", { admin: true })).toContain("aren't available");

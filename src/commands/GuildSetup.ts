@@ -19,7 +19,7 @@ import {
 } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
-import { resyncAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
+import { guildRostersAvailable, resyncAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
 import type { CoCService } from "../services/CoCService";
 import { readDuskitsEnabled } from "../services/DuskitsAvailability";
 import { GUILD_CLAN_LIMIT, guildClanService, type GuildClanType } from "../services/GuildClanService";
@@ -219,7 +219,11 @@ async function hubScreen(context: Context, state: GuildSetupState, id: views.Con
   const next: views.NextStep | null = failing.length
     ? { text: `⚠️ **Dusk is missing a permission**\nIt cannot yet: ${failing[0]!.job.toLowerCase()}.`, label: "Fix", target: "checks" }
     : !state.clans.length
-      ? { text: "**Add a clan**\nReports and rosters need one.", label: "Add", target: "add-clans" }
+      ? {
+          text: `**Add a clan**\n${guildRostersAvailable(panel.guildId) ? "Reports and rosters need" : "Reports need"} one.`,
+          label: "Add",
+          target: "add-clans",
+        }
       : canIntroduce && !state.introPostedAt
         ? { text: "**Your members haven't met Dusk yet**\nPost a short introduction.", label: "Write it", target: "intro" }
         : hidden
@@ -228,6 +232,7 @@ async function hubScreen(context: Context, state: GuildSetupState, id: views.Con
   panel.next = next?.target ?? null;
   return views.hubView(id, {
     guildName: guild.name, state, next, problems: failing.length, canIntroduce, economy, notice,
+    announce: state.features.includes("ann"),
   });
 }
 
@@ -239,11 +244,13 @@ async function screenView(
 ): Promise<ContainerBuilder> {
   const { panel, guild, coc } = context;
   const first = onboarding(state);
+  const rosters = guildRostersAvailable(panel.guildId);
+  const announce = state.features.includes("ann");
   switch (panel.screen) {
     case "start":
-      return views.startView(id, { guildName: guild.name, economy: await economyAvailable(panel.guildId, false), notice });
+      return views.startView(id, { guildName: guild.name, economy: await economyAvailable(panel.guildId, false), rosters, notice });
     case "noclan":
-      return views.noClanView(id, { notice });
+      return views.noClanView(id, { rosters, announce, notice });
     case "preview":
       return views.previewView(id, { pending: panel.pending, notFound: panel.missing, onboarding: first, notice });
     case "notfound":
@@ -251,7 +258,7 @@ async function screenView(
     case "apidown":
       return views.apiDownView(id);
     case "capacity":
-      return views.capacityView(id, { guildName: guild.name });
+      return views.capacityView(id, { guildName: guild.name, rosters, announce });
     case "clans":
       return views.clansView(id, { clans: listedClans(state), onboarding: first, notice });
     case "clan":
@@ -265,14 +272,14 @@ async function screenView(
       const profile = found.status === "found" ? found.clan : null;
       return panel.screen === "remove"
         ? views.removeClanView(id, { name: profile?.name ?? clan.name ?? clan.clanTag })
-        : views.clanView(id, { clan: { ...clan, profile }, serverFeatures: state.features, notice });
+        : views.clanView(id, { clan: { ...clan, profile }, serverFeatures: state.features, rosters, notice });
     }
     case "features":
-      return views.featuresView(id, { state, onboarding: first, notice });
+      return views.featuresView(id, { state, onboarding: first, rosters, notice });
     case "channels": {
       // Discord refuses a menu preselecting a role that was deleted.
       const deleted = state.leaderRoleId !== null && guild.roles?.cache.has(state.leaderRoleId) === false;
-      return views.channelsView(id, { state: deleted ? { ...state, leaderRoleId: null } : state, onboarding: first, notice });
+      return views.channelsView(id, { state: deleted ? { ...state, leaderRoleId: null } : state, onboarding: first, rosters, notice });
     }
     case "checks":
       return views.checksView(id, { checks: await setupChecks(context, state), onboarding: first });
@@ -283,7 +290,7 @@ async function screenView(
         ...failing.map((check) => `Dusk is missing a permission to ${check.job.toLowerCase()}`),
         ...privateWarLogs(lookups).map((lookup) => `${clanLabel(state, lookup.tag)} wars: the war log is private`),
       ];
-      return views.reviewView(id, { state, waiting, problems: waiting.length > 0, notice });
+      return views.reviewView(id, { state, waiting, problems: waiting.length > 0, rosters, notice });
     }
     case "live": {
       const listed = state.clans[0];
@@ -469,11 +476,8 @@ async function act(context: Context, action: string, values: string[]): Promise<
     case "clan-features": {
       const clan = state.clans.find((entry) => entry.clanTag === panel.clanTag);
       if (clan) {
-        // A feature that was not on offer keeps its default for when it is.
-        const hidden = GUILD_FEATURES.filter(
-          (feature) => !state.features.includes(feature) || (feature === "points" && clan.type !== "FWA"),
-        );
-        await guildSetupService.saveClanFeatures(guildId, clan.clanTag, [...(values as GuildFeature[]), ...hidden]);
+        const offered = views.offeredClanFeatures(state.features, clan.type);
+        await guildSetupService.saveClanFeatures(guildId, clan.clanTag, values as GuildFeature[], offered);
         if (!onboarding(state)) resyncCommands(guild);
       }
       return draw(context);

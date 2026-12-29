@@ -14,8 +14,10 @@ import {
 } from "discord.js";
 import { formatError } from "../helper/formatError";
 import {
+  guildRostersAvailable,
   isCurrentAdditionalGuildCommandAllowed,
   isCurrentAdditionalGuildCommandListed,
+  resyncAdditionalGuildCommands,
 } from "./AdditionalGuildCommandRegistration";
 import { guildSetupService, type SetupStatus } from "./GuildSetupService";
 import { platformGuildAccess } from "./PlatformGuildAccess";
@@ -48,11 +50,12 @@ const startButton = () => button(GUILD_SETUP_OPEN_ID, "Start setup", ButtonStyle
 const helpButton = () => button(GUILD_SETUP_HELP_ID, "What can I use now?", ButtonStyle.Secondary);
 
 /** The one welcome message, as first posted and as edited once setup is finished. */
-function welcomePayload(status: SetupStatus, avatarUrl: string | undefined) {
+function welcomePayload(guildId: string, status: SetupStatus, avatarUrl: string | undefined) {
+  const rosters = guildRostersAvailable(guildId);
   const headline = {
-    off: "## Dusk is ready to set up\nWar, CWL and raid reports and rosters for your Clash clans.",
+    off: `## Dusk is ready to set up\nWar, CWL and raid reports${rosters ? " and rosters" : ""} for your Clash clans.`,
     on: "## Dusk is set up\nAn administrator can change clans and features with `/dusk setup`.",
-    waitlisted: "## Dusk setup is saved\nClan tracking is full right now, so this server is on the waiting list. Reports and rosters start when a place opens.",
+    waitlisted: `## Dusk setup is saved\nClan tracking is full right now, so this server is on the waiting list. ${rosters ? "Reports and rosters" : "Reports"} start when a place opens.`,
   }[status];
   const container = new ContainerBuilder().setAccentColor(ACCENT);
   if (avatarUrl) {
@@ -124,7 +127,7 @@ export async function handleGuildWelcomeJoin(guild: Guild): Promise<void> {
       console.info(`[guild-welcome] event=no_channel guild=${guild.id}`);
       return;
     }
-    const message = await channel.send(welcomePayload("off", guild.client.user?.displayAvatarURL()));
+    const message = await channel.send(welcomePayload(guild.id, "off", guild.client.user?.displayAvatarURL()));
     if (await keepRecord(guild.id, { channelId: channel.id, messageId: message.id })) {
       console.info(`[guild-welcome] event=posted guild=${guild.id}`);
       return;
@@ -140,9 +143,29 @@ export async function handleGuildWelcomeJoin(guild: Guild): Promise<void> {
   }
 }
 
+/**
+ * Purpose: hold the shared clan limit when Dusk is added back to a turned-on server. One that no longer fits moves to
+ * the waiting list, and its commands and welcome follow. Never writes on a mirror runtime. Never throws.
+ */
+export async function handleGuildRejoin(guild: Guild): Promise<void> {
+  if (!isActivePollingMode()) return;
+  try {
+    // Unknown platform status must not move a server.
+    await platformGuildAccess.refresh();
+    if (!platformGuildAccess.allows(guild.id)) return;
+    if ((await guildSetupService.recheckCapacity(guild.id)) !== "waitlisted") return;
+    console.info(`[guild-setup] event=rejoin_waitlisted guild=${guild.id}`);
+    await resyncAdditionalGuildCommands(guild);
+    await refreshGuildWelcome(guild.client, guild.id);
+  } catch (error) {
+    console.warn(`[guild-setup] event=rejoin_check_failed guild=${guild.id} error=${formatError(error)}`);
+  }
+}
+
 /** `guildCreate` fires only for servers joined while running, not for those already joined at startup. */
 export function registerGuildWelcome(client: Pick<Client, "on">): void {
   client.on("guildCreate", runtimeLifecycle.intake("guildCreate", handleGuildWelcomeJoin));
+  client.on("guildCreate", runtimeLifecycle.intake("guildCreate", handleGuildRejoin));
 }
 
 /**
@@ -155,7 +178,7 @@ export async function refreshGuildWelcome(client: Client, guildId: string): Prom
     if (!welcome || status === "off") return;
     const channel = await client.channels.fetch(welcome.channelId);
     if (!channel?.isTextBased() || !("messages" in channel)) return;
-    await channel.messages.edit(welcome.messageId, welcomePayload(status, client.user?.displayAvatarURL()));
+    await channel.messages.edit(welcome.messageId, welcomePayload(guildId, status, client.user?.displayAvatarURL()));
   } catch (error) {
     console.warn(`[guild-welcome] event=refresh_failed guild=${guildId} error=${formatError(error)}`);
   }
@@ -177,11 +200,12 @@ export async function handleGuildWelcomeHelp(interaction: ButtonInteraction): Pr
       ? `## Ready now\n${lines.join("\n")}`
       : "## Nothing yet\nNo member commands are available in this server right now."),
   );
+  const starts = guildRostersAvailable(guildId) ? "Clan reports and rosters" : "Clan reports";
   if (status === "off") {
-    container.addTextDisplayComponents(text("-# Clan reports and rosters start after an administrator finishes setup."));
+    container.addTextDisplayComponents(text(`-# ${starts} start after an administrator finishes setup.`));
     container.addActionRowComponents(new ActionRowBuilder<ButtonBuilder>().addComponents(startButton()));
   } else if (status === "waitlisted") {
-    container.addTextDisplayComponents(text("-# Clan reports and rosters start when a place opens."));
+    container.addTextDisplayComponents(text(`-# ${starts} start when a place opens.`));
   }
   await interaction.editReply({ flags: MessageFlags.IsComponentsV2, components: [container], allowedMentions: { parse: [] } });
 }

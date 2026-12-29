@@ -261,6 +261,7 @@ describe("onboarding wizard", () => {
     expect(panel.text()).toContain("No clan found");
     await panel.enterTags("#PPPP #2QPLY8GV");
     expect(panel.text()).toContain("isn't answering");
+    expect(panel.text()).toContain("kept while this panel is open");
     coc.getClan.mockImplementationOnce(async () => clanData["#2QPLY8GV"]);
     coc.getClan.mockImplementationOnce(async () => clanData["#2QPLY8GV"]);
     await panel.press("retry");
@@ -368,7 +369,7 @@ describe("hub", () => {
     await panel.choose("menu", "clans");
     await panel.choose("pick", "#8CYR0UQ2V");
     await panel.choose("clan-features", "cwl");
-    expect(guildSetupService.saveClanFeatures).toHaveBeenCalledWith(GUILD, "#8CYR0UQ2V", ["cwl", "points"]);
+    expect(guildSetupService.saveClanFeatures).toHaveBeenCalledWith(GUILD, "#8CYR0UQ2V", ["cwl"], ["reports", "cwl", "raids"]);
     await panel.press("remove");
     expect(guildClanService.remove).not.toHaveBeenCalled();
     await panel.press("remove-yes");
@@ -401,6 +402,62 @@ describe("hub", () => {
   });
 });
 
+describe("rosters are mentioned only where /roster is available", () => {
+  /** Every screen of onboarding, the waiting list, the hub and the introduction, as one text. */
+  async function everyScreen() {
+    const seen: string[] = [];
+    fakeStore();
+    let panel = await open();
+    const keep = () => seen.push(panel.text());
+    keep();
+    await panel.press("no-clan");
+    keep();
+    await panel.enterTags("#2QPLY8GV");
+    await panel.press("type:COMPETITIVE:0");
+    await panel.press("add");
+    await panel.press("continue");
+    keep();
+    await panel.press("continue");
+    keep();
+    await panel.choose("role", ROLE);
+    await panel.press("continue");
+    keep();
+    turnOnResult = "waitlisted";
+    await panel.press("turnon");
+    keep();
+    await panel.press("hub");
+    keep();
+    fakeStore({ status: "on" });
+    panel = await open();
+    keep();
+    fakeStore({ status: "on", clans: [listed("#2QPLY8GV")] });
+    panel = await open();
+    await panel.press("next");
+    keep();
+    return seen.join("\n");
+  }
+
+  it("says nothing about rosters or sign-ups in an ordinary server", async () => {
+    const words = await everyScreen();
+    expect(words).toContain("This role can see clan reports.");
+    expect(words).not.toMatch(/roster|sign-up/i);
+  });
+
+  it("offers them in a server that has /roster", async () => {
+    vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", GUILD);
+    const words = await everyScreen();
+    expect(words).toContain("This role can see clan reports and manage rosters.");
+    expect(words).toContain("CWL results and roster sign-ups");
+  });
+
+  it("does not promise /announce to a waiting server that switched announcements off", async () => {
+    fakeStore({ status: "waitlisted", clans: [listed("#2QPLY8GV")], features: ["reports"] });
+    const panel = await open();
+    expect(panel.text()).toContain("Works today:");
+    expect(panel.text()).not.toContain("/announce");
+  });
+});
+
 describe("member introduction", () => {
   const post = async () => {
     fakeStore({ status: "on", clans: [listed("#2QPLY8GV")], features: ["cwl"] });
@@ -417,7 +474,7 @@ describe("member introduction", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].allowedMentions).toEqual({ parse: [] });
     const words = contentOf(sent[0]);
-    expect(words).toContain("CWL results and roster sign-ups");
+    expect(words).toContain("CWL results");
     expect(words).not.toMatch(/Raid weekend reports|Event times|Duskits/);
     expect(nodes(sent[0]).flatMap((node) => node.custom_id ?? [])).toEqual(["dusk-intro:link", "dusk-intro:todo"]);
     expect(guildSetupService.recordIntroPosted).toHaveBeenCalledWith(GUILD);

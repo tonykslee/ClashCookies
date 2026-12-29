@@ -79,10 +79,10 @@ function presenceFilter(): (guildId: string) => boolean {
 }
 
 /** Distinct clans that turned-on public servers have collected now. */
-async function activePublicClanTags(tx: Db): Promise<Set<string>> {
+async function activePublicClanTags(tx: Db, except?: string): Promise<Set<string>> {
   const present = presenceFilter();
   const rows = await tx.guildSetup.findMany({ where: { activatedAt: { not: null } }, select: { guildId: true } });
-  const guildIds = rows.map((row) => row.guildId).filter((guildId) => isPublicGuild(guildId) && present(guildId));
+  const guildIds = rows.map((row) => row.guildId).filter((guildId) => guildId !== except && isPublicGuild(guildId) && present(guildId));
   const clans = await tx.guildClan.findMany({ where: { guildId: { in: guildIds } }, select: { clanTag: true } });
   return new Set(clans.map((clan) => clan.clanTag));
 }
@@ -223,11 +223,24 @@ export class GuildSetupService {
     await this.write(guildId, { features: choices });
   }
 
-  /** The features one clan keeps; every other per-clan feature is turned off for it. */
-  async saveClanFeatures(guildId: string, clanTag: string, features: readonly GuildFeature[]): Promise<"saved" | "not_found"> {
+  /**
+   * The features one clan keeps out of those `offered` to it; the other offered ones are turned off for it. A feature
+   * not offered keeps the choice already stored.
+   */
+  async saveClanFeatures(
+    guildId: string,
+    clanTag: string,
+    features: readonly GuildFeature[],
+    offered: readonly GuildFeature[] = CLAN_FEATURES,
+  ): Promise<"saved" | "not_found"> {
     const tag = normalizeClashTagWithHash(clanTag);
     if (!tag) return "not_found";
-    const off = CLAN_FEATURES.filter((feature) => !features.includes(feature));
+    const stored = (
+      await prisma.guildClan.findFirst({ where: { guildId, clanTag: tag }, select: { disabledFeatures: true } })
+    )?.disabledFeatures;
+    const off = CLAN_FEATURES.filter((feature) =>
+      offered.includes(feature) ? !features.includes(feature) : Array.isArray(stored) && stored.includes(feature),
+    );
     const { count } = await prisma.guildClan.updateMany({
       where: { guildId, clanTag: tag },
       data: { disabledFeatures: off.length ? off : Prisma.DbNull },
@@ -297,6 +310,28 @@ export class GuildSetupService {
     });
     promoted.forEach((guildId) => this.forget(guildId));
     return promoted;
+  }
+
+  /**
+   * For a server Dusk was added to again. While it was away its clans did not count, so a turned-on public server is
+   * checked against the shared limit again, and joins the back of the waiting list when it no longer fits.
+   */
+  async recheckCapacity(guildId: string): Promise<SetupStatus> {
+    const result = await transaction(async (tx): Promise<SetupStatus> => {
+      await lockCapacity(tx);
+      await adoptEarlierServers(tx);
+      const row = await tx.guildSetup.findUnique({ where: { guildId } });
+      if (isPrimary(guildId)) return "on";
+      if (!row?.activatedAt) return row?.waitlistedAt ? "waitlisted" : "off";
+      if (!isPublicGuild(guildId)) return "on";
+      const active = await activePublicClanTags(tx, guildId);
+      const added = (await clanTagsOf(tx, guildId)).filter((tag) => !active.has(tag));
+      if (!added.length || active.size + added.length <= PUBLIC_ACTIVE_CLAN_LIMIT) return "on";
+      await tx.guildSetup.update({ where: { guildId }, data: { activatedAt: null, waitlistedAt: new Date(), step: null } });
+      return "waitlisted";
+    });
+    this.forget(guildId);
+    return result;
   }
 
   /** Every turned-on server, read fresh. For `collectionGuildIds`, which adds the membership and platform checks. */

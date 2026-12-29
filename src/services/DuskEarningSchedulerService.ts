@@ -1,7 +1,7 @@
 import { runtimeLifecycle } from "./RuntimeLifecycle";
 import { isDuskEarningRuntime, runDuskEarnings } from "./DuskEarningService";
 import { listEffectiveDuskEarningPrograms, type DuskEarningProgram } from "./DuskEarningPolicy";
-import { collectionGuildIds } from "./GuildCollectionAccess";
+import { presentGuildIds } from "./GuildCollectionAccess";
 
 export const DUSK_EARNING_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -14,7 +14,7 @@ let running = false;
 export async function listCollectableDuskEarningPrograms(env: NodeJS.ProcessEnv = process.env): Promise<DuskEarningProgram[]> {
   const primaryId = String(env.GUILD_ID ?? "").trim();
   const programs = await listEffectiveDuskEarningPrograms(env);
-  const collectable = new Set((await collectionGuildIds()) ?? []);
+  const collectable = new Set(presentGuildIds() ?? []);
   return programs.filter(({ guildId }) => guildId === primaryId || collectable.has(guildId));
 }
 
