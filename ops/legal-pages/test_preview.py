@@ -63,6 +63,12 @@ class HomepageTest(unittest.TestCase):
                 self.assertIn(link, footer)
             self.assertIn('id="account-link"', header)
 
+    def test_signed_in_header_reuses_the_account_routes(self):
+        script = (preview.ROOT / "site.js").read_text(encoding="utf-8")
+        for route in ("/account/api/me", "/auth/logout", "https://cdn.discordapp.com/avatars/"):
+            self.assertIn(route, script)
+        self.assertNotIn("innerHTML", script)
+
     def test_homepage_does_not_advertise_sync_times(self):
         """Owner decision 2026-12-26: lead with readiness, claims and compliance, never sync-time announcements."""
         for phrase in ("sync time", "time zone", "hours before", "hours out", "calls the sync", "<time"):
