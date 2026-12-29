@@ -96,7 +96,7 @@ export function createDuskWebAccountHandler(dependencies: DuskWebAccountDependen
 
       const links = await getPlayerLinksForDiscordUserWithTrust({ discordUserId: session.id });
       sendJson(response, 200, {
-        user: { id: session.id, name: session.name },
+        user: { id: session.id, name: session.name, avatar: session.avatar ?? null },
         accounts: links.map((link) => ({ playerTag: link.playerTag, playerName: link.playerName, verified: isPlayerLinkVerifiedForAutorole(link) })),
       });
     } catch {
