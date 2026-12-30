@@ -18,7 +18,7 @@ import { GUILD_SERVER_COMMANDS } from "./GuildServerCommands";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
 import { policyDecision, serverFeaturesOfCommand } from "../services/platformPolicy/activePolicy";
-import { guildDuskitsOpen, isCurrentAdditionalGuildCommandAllowed, isCurrentAdditionalGuildCommandListed } from "../services/AdditionalGuildCommandRegistration";
+import { commandWaitsForSetup, guildDuskitsOpen, isCurrentAdditionalGuildCommandAllowed, isCurrentAdditionalGuildCommandListed } from "../services/AdditionalGuildCommandRegistration";
 import {
   buildUsageLines,
   COMMAND_DOCS,
@@ -364,12 +364,16 @@ async function getAllCommands(guildId: string | null): Promise<Command[]> {
     command.name !== "release-notes"
       && (!elsewhere || await isCurrentAdditionalGuildCommandListed(guildId!, command.name))
       && !serverFeaturesOfCommand(command.name).some((id) => policyDecision(id, { guildId }) === "refused")));
+  const noAdmin = elsewhere && await commandWaitsForSetup(guildId, "dusk", "admin");
   return Commands
     .filter((_command, index) => listed[index])
     .map((command) => (elsewhere ? (GUILD_SERVER_COMMANDS.get(command.name) ?? command) : command))
     // Duskit rewards in `/clan` show only where Duskits are open.
     .map((command) => (elsewhere && command.name === "clan" && !guildDuskitsOpen(guildId!)
       ? { ...command, options: command.options?.filter((option) => option.name !== "rewards") }
+      : command))
+    .map((command) => (noAdmin && command.name === "dusk"
+      ? { ...command, options: command.options?.filter((option) => option.name !== "admin") }
       : command))
     .sort((a, b) => a.name.localeCompare(b.name));
 }

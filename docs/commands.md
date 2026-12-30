@@ -236,7 +236,9 @@ On-demand game reads for personal `/todo` and for every live check in `/account`
 
 ## Commands in other servers
 
-`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme`, `/clan` (without `rewards`), `/shop`, `/permission`, `/developer` and `/roster`. `/clan` and `/roster` are listed before the server is turned on and then say to run `/dusk setup`. Pilot servers also get `/duskit`, which is still being tested. `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on. A `/dusk setup` save adds or removes `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` is shown to Administrators only; so is `/clan`, unless the server has a leader role (below).
+A server Dusk joined from 2026-12-29 23:33 UTC starts with only `/dusk setup`, `/help`, `/link`, `/accounts`, `/todo` and `/remindme`. The rest of the list below, and `/dusk admin`, appear when setup is finished (turned on or waiting list, with or without a clan) and are refused before that. Servers Dusk joined earlier keep the full list.
+
+`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme`, `/clan` (without `rewards`), `/shop`, `/permission`, `/developer` and `/roster`. In earlier servers, `/clan` and `/roster` are listed before the server is turned on and then say to run `/dusk setup`. Pilot servers also get `/duskit`, which is still being tested. `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on. A `/dusk setup` save adds or removes `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` is shown to Administrators only; so is `/clan`, unless the server has a leader role (below).
 
 ## Leader role and feature switches in other servers
 

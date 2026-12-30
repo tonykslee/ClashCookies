@@ -43,6 +43,56 @@ export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
   ...ADDITIONAL_GATED_COMMAND_NAMES,
 ]);
 
+/** All a server has until it finishes `/dusk setup`: setup itself, help and the personal commands. */
+export const BEFORE_SETUP_COMMAND_NAMES: ReadonlySet<string> = new Set([
+  "dusk", "help", "link", "accounts", "todo", "remindme",
+]);
+
+/** Setup-first lists began with onboarding's release. Servers Dusk joined earlier keep what they have. */
+export const SETUP_FIRST_SINCE = Date.parse("2026-12-29T23:33:00Z");
+
+/** When Dusk joined a server, from the client registration runs on. */
+let joinedAt: (guildId: string) => number | null | undefined = () => null;
+
+/** False for `GUILD_ID`, earlier servers and an unknown join time: none of those waits for setup. */
+function setupComesFirst(guildId: string): boolean {
+  const at = joinedAt(guildId);
+  return guildId !== (process.env.GUILD_ID ?? "") && typeof at === "number" && at >= SETUP_FIRST_SINCE;
+}
+
+/** Finished, waiting list included. Null when that could not be read, so no list should change. */
+async function readGuildSetupDone(guildId: string): Promise<boolean | null> {
+  try {
+    return (await (await import("./GuildSetupService")).guildSetupService.read(guildId)).status !== "off";
+  } catch {
+    return null;
+  }
+}
+
+/** Runtime half of setup-first lists, for stale registrations. `/dusk` keeps only `setup` until then. */
+export async function commandWaitsForSetup(
+  guildId: string | null | undefined,
+  commandName: string,
+  subcommand?: string | null,
+): Promise<boolean> {
+  if (!guildId || !setupComesFirst(guildId)) return false;
+  const free = BEFORE_SETUP_COMMAND_NAMES.has(commandName) && !(commandName === "dusk" && subcommand === "admin");
+  if (free) return false;
+  return !(await (await import("./GuildSetupService")).guildSetupService.access(guildId)).setupDone;
+}
+
+/** The list of a server still to finish setup. */
+function beforeSetupPayloads<T extends { name: string }>(commands: T[]): T[] {
+  return commands
+    .filter(({ name }) => BEFORE_SETUP_COMMAND_NAMES.has(name))
+    .map((command) => {
+      const { options } = command as { options?: Array<{ name: string }> };
+      return command.name === "dusk" && options
+        ? { ...command, options: options.filter((option) => option.name === "setup") }
+        : command;
+    });
+}
+
 /** Administrator by default, so Discord hides them from other members. A leader role opens `/clan` (see below). */
 const ADMINISTRATOR_ONLY_COMMAND_NAMES = new Set(["dusk", "clan"]);
 const ADMINISTRATOR_PERMISSION = "8";
@@ -218,6 +268,7 @@ export function guildDuskitsOpen(guildId: string): boolean {
 /** For lists such as `/help`: what this server has registered, including the database-backed gates. */
 export async function isCurrentAdditionalGuildCommandListed(guildId: string, commandName: string): Promise<boolean> {
   if (!isCurrentAdditionalGuildCommandAllowed(guildId, commandName)) return false;
+  if (await commandWaitsForSetup(guildId, commandName)) return false;
   if (!ADDITIONAL_GATED_COMMAND_NAMES.has(commandName)) return true;
   const policy = managedPolicy();
   const pilot = policy
@@ -249,6 +300,7 @@ type Input = {
   refreshGuildPolicy?: () => Promise<void>;
   guildFeatureApproval?: typeof guildFeatureApproval;
   guildLeaderRole?: typeof readGuildLeaderRole;
+  guildSetupDone?: typeof readGuildSetupDone;
   commands: Array<{ name: string }>;
   config: RegisterGuildCommandsInput["config"];
   logger?: RegisterGuildCommandsInput["logger"];
@@ -285,6 +337,7 @@ function mayRegister(): boolean {
 
 /** Register only the audited names. Per-command REST calls preserve unrelated registrations. */
 export async function registerAdditionalGuildCommands(input: Input): Promise<void> {
+  joinedAt = (guildId) => input.client.guilds.cache?.get(guildId)?.joinedTimestamp;
   const ids = additionalCommandGuildIds(input.rawGuildIds, input.primaryId);
   const publicEnabled = input.publicRolloutEnabled === true;
   const revokePublic = input.publicRevocationRequested === true;
@@ -299,6 +352,7 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
   if (!serverCommands.length) return;
   const approval = input.guildFeatureApproval ?? guildFeatureApproval;
   const leaderRole = input.guildLeaderRole ?? readGuildLeaderRole;
+  const setupDone = input.guildSetupDone ?? readGuildSetupDone;
 
   /** What one server should have, and which audited names it must lose. */
   const entitlements = async (guildId: string) => {
@@ -346,9 +400,18 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
 
   const runUpdate = async (guild: Guild, revoke: boolean, skipUnchanged: boolean): Promise<GuildCommandSync> => {
     const manager = guild.commands as unknown as CommandManager;
-    const { wanted: commandPayloads, staleNames } = revoke
+    let { wanted: commandPayloads, staleNames } = revoke
       ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
       : await entitlements(guild.id);
+    if (!revoke && setupComesFirst(guild.id)) {
+      const done = await setupDone(guild.id);
+      if (done === null) return { outcome: "failed", error: new Error("setup state unreadable") };
+      if (!done) {
+        const held = commandPayloads.filter(({ name }) => !BEFORE_SETUP_COMMAND_NAMES.has(name));
+        staleNames = [...staleNames, ...held.map(({ name }) => name)];
+        commandPayloads = beforeSetupPayloads(commandPayloads);
+      }
+    }
     const desired = stableJson([revoke, commandPayloads, staleNames]);
     if (skipUnchanged && applied.get(guild.id) === desired) return { outcome: "unchanged" };
     applied.delete(guild.id);
