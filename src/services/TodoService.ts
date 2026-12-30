@@ -1296,9 +1296,12 @@ export function renderPersonalTodoPage(input: {
   };
   const listed = (problem: PersonalTodoEntry["problem"]) => listNames(missing.filter((entry) => entry.problem === problem));
   const [unchecked, hidden, games] = [listed("unchecked"), listed("private"), listed("games")];
-  const saved = listNames(entries.filter((entry) => entry.snapshot && !entry.live));
+  const isSaved = (entry: PersonalTodoEntry) => entry.snapshot !== null && !entry.live;
+  const saved = listNames(entries.filter((entry) => isSaved(entry) && entry.problem !== "private"));
+  const savedHidden = listNames(entries.filter((entry) => isSaved(entry) && entry.problem === "private"));
   const notes = [
     saved && `⚠️ Showing saved data, not checked just now: ${saved}. Press 🔄 in a minute to try again.`,
+    savedHidden && `🔒 The clan's war log is private, so this is saved data for: ${savedHidden}.`,
     unchecked && `⚠️ Could not check right now: ${unchecked}. Press 🔄 in a minute to try again.`,
     hidden && `🔒 The clan's war log is private, so war attacks can't be shown for: ${hidden}.`,
     games && `Clan Games points can't be worked out for: ${games}. The game only gives a lifetime total, and Dusk has none from the start of this event.`,

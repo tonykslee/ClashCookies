@@ -423,6 +423,9 @@ function buildTodoComponentRows(
   ];
 }
 
+/** Purpose: name one page, also used to tell which page a message shows. */
+const buildTodoTitle = (type: TodoType): string => `Todo - ${type}`;
+
 /** Purpose: build one todo embed for the selected page type. */
 function buildTodoEmbed(input: {
   selectedType: TodoType;
@@ -434,7 +437,7 @@ function buildTodoEmbed(input: {
   const safeIndex = pageIndex >= 0 ? pageIndex : 0;
   return new EmbedBuilder()
     .setColor(resolveTodoEmbedColor(input.sidebarState))
-    .setTitle(`Todo - ${input.selectedType}`)
+    .setTitle(buildTodoTitle(input.selectedType))
     .setDescription(input.pageText || "No todo rows available.")
     .setFooter({
       text: `Page ${safeIndex + 1}/${TODO_TYPES.length} - Linked players: ${input.linkedPlayerCount}`,
@@ -554,7 +557,9 @@ async function handlePersonalTodoButton(
   } catch (err) {
     console.error(`[todo] event=personal_button_failed user=${parsed.requesterUserId} type=${parsed.type} error=${formatError(err)}`);
     if (replaced()) return;
-    await interaction.editReply({ components: buildTodoComponentRows(scope, parsed.type) }).catch(() => undefined);
+    // The old page is still on screen, so its buttons come back, not those of the page that failed.
+    const shownType = TODO_TYPES.find((type) => interaction.message.embeds?.[0]?.title === buildTodoTitle(type)) ?? parsed.type;
+    await interaction.editReply({ components: buildTodoComponentRows(scope, shownType) }).catch(() => undefined);
     await interaction.followUp({ ephemeral: true, content: TODO_REFRESH_ERROR_MESSAGE }).catch(() => undefined);
   } finally {
     if (!replaced()) personalLoadByMessageId.delete(messageId);

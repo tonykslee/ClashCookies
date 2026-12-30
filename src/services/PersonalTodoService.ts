@@ -33,6 +33,13 @@ const ACCOUNTS_AT_ONCE = 2;
 const GAMES_TARGET = 4000;
 /** How recently Dusk must have seen an account in its clan to check that clan's war without looking the player up. */
 const KNOWN_CLAN_MAX_AGE_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long after a stored phase ended its clan is still asked: the battle day or the next round may be on. A CWL runs
+ * at most 11 days, which never reaches from one month's league into the next.
+ */
+const STORED_WAR_MAX_AGE_MS = 3 * DAY_MS;
+const STORED_CWL_MAX_AGE_MS = 11 * DAY_MS;
 
 type Link = { playerTag: string; linkedName?: string | null };
 type Result = Pick<PersonalTodoEntry, "snapshot" | "live"> & { attacks?: TodoAccountAttack[]; problem?: PersonalTodoEntry["problem"] };
@@ -138,18 +145,19 @@ async function checkAccount(input: {
   // is looked up only when that does not settle it.
   if (stored && type === "WAR") {
     const seenAt = stored.clanMembershipObservedAt?.getTime() ?? 0;
-    const known = (stored.warActive ? stored.warClanTag : null) ?? (nowMs - seenAt < KNOWN_CLAN_MAX_AGE_MS ? stored.clanTag : null);
+    const running = stillRunning(stored.warActive, stored.warEndsAt, nowMs);
+    const known = (warClanUsable(stored, nowMs) ? stored.warClanTag : null) ?? (nowMs - seenAt < KNOWN_CLAN_MAX_AGE_MS ? stored.clanTag : null);
     const clan = normalizeClanTag(known ?? "");
     const war = clan ? await checkWar(tag, [clan], cocService, scope) : null;
     if (war?.value) return inWar(baseSnapshot(tag, stored, null), war.value);
-    // Looking the player up would not make the clan's war readable, only make the page slower.
-    if (war && !war.known) return storedOnly(type, stored, nowMs);
+    // The war is still on, so a player lookup would not make it readable, only make the page slower.
+    if (war && !war.known && running) return storedOnly(type, stored, nowMs);
   }
-  if (stored && type === "CWL" && stored.cwlActive) {
+  if (stored && type === "CWL" && cwlClanUsable(stored, nowMs)) {
     const clan = normalizeClanTag(stored.cwlClanTag ?? "");
     const cwl = clan ? await checkCwl(tag, [clan], clan, cocService, scope) : null;
     if (cwl?.value) return inCwl(baseSnapshot(tag, stored, null), cwl.value);
-    if (cwl && !cwl.known) return storedOnly(type, stored, nowMs);
+    if (cwl && !cwl.known && stillRunning(stored.cwlActive, stored.cwlEndsAt, nowMs)) return storedOnly(type, stored, nowMs);
   }
 
   const player = (await answered(loadLivePlayer(cocService, tag, scope))) ?? null;
@@ -160,7 +168,7 @@ async function checkAccount(input: {
     [...new Set([normalizeClanTag(own ?? ""), currentClan].filter((clan): clan is string => Boolean(clan)))];
 
   if (type === "WAR") {
-    const own = stored?.warActive ? stored.warClanTag ?? stored.clanTag : null;
+    const own = stored && warClanUsable(stored, nowMs) ? stored.warClanTag ?? stored.clanTag : null;
     const war = await checkWar(tag, clansWith(own), cocService, scope);
     if (war.known && war.value) return inWar(base, war.value);
     if (war.hidden) return storedOnly(type, stored, nowMs, "private");
@@ -169,7 +177,7 @@ async function checkAccount(input: {
   }
 
   if (type === "CWL") {
-    const own = stored?.cwlActive ? stored.cwlClanTag : null;
+    const own = stored && cwlClanUsable(stored, nowMs) ? stored.cwlClanTag : null;
     const cwl = await checkCwl(tag, clansWith(own), normalizeClanTag(own ?? "") || null, cocService, scope);
     if (!cwl.known) return storedOnly(type, stored, nowMs);
     if (!cwl.value) return { live: true, snapshot: { ...base, cwlActive: false } };
@@ -205,6 +213,7 @@ async function checkAccount(input: {
   return checkGames(base, stored, player, nowMs);
 }
 
+/** Purpose: one account's live war answer laid over its stored identity. */
 function inWar(base: TodoSnapshotRecord, war: NonNullable<Awaited<ReturnType<typeof checkWar>>["value"]>): Result {
   return {
     live: true,
@@ -223,6 +232,7 @@ function inWar(base: TodoSnapshotRecord, war: NonNullable<Awaited<ReturnType<typ
   };
 }
 
+/** Purpose: one account's live CWL answer laid over its stored identity. */
 function inCwl(base: TodoSnapshotRecord, cwl: NonNullable<Awaited<ReturnType<typeof checkCwl>>["value"]>): Result {
   return {
     live: true,
@@ -282,6 +292,16 @@ function storedOnly(
 
 function stillRunning(active: boolean | undefined, endsAt: Date | null | undefined, nowMs: number): boolean {
   return Boolean(active && endsAt && endsAt.getTime() > nowMs);
+}
+
+/** Purpose: whether the stored war is recent enough to tell which clan to ask, even after its phase ended. */
+function warClanUsable(stored: TodoSnapshotRecord, nowMs: number): boolean {
+  return stillRunning(stored.warActive, stored.warEndsAt ?? stored.lastUpdatedAt, nowMs - STORED_WAR_MAX_AGE_MS);
+}
+
+/** Purpose: whether the stored league is recent enough to tell which clan to ask, even after its round ended. */
+function cwlClanUsable(stored: TodoSnapshotRecord, nowMs: number): boolean {
+  return stillRunning(stored.cwlActive, stored.cwlEndsAt ?? stored.lastUpdatedAt, nowMs - STORED_CWL_MAX_AGE_MS);
 }
 
 function storedAt(snapshot: TodoSnapshotRecord | null, type: TodoType): number | null {
