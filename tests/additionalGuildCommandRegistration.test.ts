@@ -9,13 +9,16 @@ import { getPermissionTargetsForGuild } from "../src/services/CommandPermissionS
 import {
   additionalCommandGuildIds,
   additionalSafeComponentCommand,
+  commandWaitsForSetup,
   guildFeatureApproval,
   isAdditionalGuildCommandAllowed,
   isCurrentAdditionalGuildCommandListed,
   publicGuildCommandRevocationRequested,
   publicGuildCommandRolloutEnabled,
   registerAdditionalGuildCommands,
+  SETUP_FIRST_SINCE,
 } from "../src/services/AdditionalGuildCommandRegistration";
+import { guildSetupService } from "../src/services/GuildSetupService";
 
 const primaryId = "123456789012345678";
 const testId = "223456789012345678";
@@ -460,5 +463,59 @@ describe("additional guild slash commands", () => {
       expect(remove).toHaveBeenCalledWith({ playerTag: "#PY2QGLV", requestingDiscordUserId: "900000000000000009", allowAdminDelete: false });
       expect(editReply).toHaveBeenCalledWith("#PY2QGLV is not linked to your account.");
     });
+  });
+});
+
+describe("setup comes first in a newly joined server", () => {
+  const listed = ["help", "announce", "dusk", "link", "clan", "shop", "todo"].map((name) => (name === "dusk"
+    ? { name, options: [{ name: "setup" }, { name: "admin" }] } : { name }));
+  const full = listed.map(({ name }) => name);
+  const joined = (id: string, at: number, preexisting: string[] = []) => ({ ...guild(id, preexisting), joinedTimestamp: at });
+  const created = (server: ReturnType<typeof guild>) => server.commands.create.mock.calls.map(([command]) => command as any);
+  const run = (server: ReturnType<typeof guild>, done: boolean | null) => registerAdditionalGuildCommands({
+    client: clientFor(server).client as never, rawGuildIds: undefined, primaryId, publicRolloutEnabled: true,
+    guildFeatureApproval: noApproval, guildSetupDone: async () => done, guildLeaderRole: async () => null,
+    commands: listed, config, logger: {},
+  });
+
+  it("offers setup, help and personal commands only, then the rest once setup is finished", async () => {
+    const server = joined(otherId, SETUP_FIRST_SINCE);
+    await run(server, false);
+    expect(created(server).map(({ name }) => name)).toEqual(["help", "dusk", "link", "todo"]);
+    expect(created(server).find(({ name }) => name === "dusk").options).toEqual([{ name: "setup" }]);
+
+    server.commands.create.mockClear();
+    await run(server, true);
+    expect(created(server).map(({ name }) => name)).toEqual(["announce", "clan", "shop"]);
+  });
+
+  it("removes a stale full list before setup, and changes nothing while setup state is unreadable", async () => {
+    const stale = joined(otherId, SETUP_FIRST_SINCE, full);
+    await run(stale, null);
+    expect(stale.commands.fetch).not.toHaveBeenCalled();
+    await run(stale, false);
+    expect(stale.registered.filter((command) => command.delete.mock.calls.length).map(({ name }) => name))
+      .toEqual(["announce", "clan", "shop"]);
+  });
+
+  it("leaves a server Dusk joined earlier with its full list", async () => {
+    const server = joined(otherId, SETUP_FIRST_SINCE - 1);
+    await run(server, false);
+    expect(created(server).map(({ name }) => name)).toEqual(full);
+    expect(await commandWaitsForSetup(otherId, "clan")).toBe(false);
+  });
+
+  it("refuses held commands at run time until setup is finished", async () => {
+    vi.stubEnv("GUILD_ID", primaryId);
+    const access = vi.spyOn(guildSetupService, "access").mockResolvedValue({ setupDone: false } as never);
+    await run(joined(otherId, SETUP_FIRST_SINCE), false);
+    expect(await commandWaitsForSetup(otherId, "clan")).toBe(true);
+    expect(await commandWaitsForSetup(otherId, "dusk", "admin")).toBe(true);
+    expect(await commandWaitsForSetup(otherId, "dusk", "setup")).toBe(false);
+    expect(await commandWaitsForSetup(otherId, "todo")).toBe(false);
+    access.mockResolvedValue({ setupDone: true } as never);
+    expect(await commandWaitsForSetup(otherId, "clan")).toBe(false);
+    access.mockRestore();
+    vi.unstubAllEnvs();
   });
 });

@@ -40,6 +40,8 @@ export type GuildSetupState = {
 /** What command handlers need; cached briefly. */
 export type GuildAccessSnapshot = {
   turnedOn: boolean;
+  /** Setup is finished, whether the server is on or on the waiting list. */
+  setupDone: boolean;
   features: ReadonlySet<GuildFeature>;
   clanFeatures: ReadonlyMap<string, ReadonlySet<GuildFeature>>;
   leaderRoleId: string | null;
@@ -351,6 +353,7 @@ export class GuildSetupService {
     const value = this.read(guildId).then(
       (state): GuildAccessSnapshot => ({
         turnedOn: state.status === "on",
+        setupDone: state.status !== "off",
         features: new Set(state.features),
         clanFeatures: new Map(state.clans.map((clan) => [clan.clanTag, new Set(clan.features)])),
         leaderRoleId: state.leaderRoleId,
@@ -358,7 +361,7 @@ export class GuildSetupService {
       (error): GuildAccessSnapshot => {
         console.warn(`[guild-setup] event=access_unreadable guild=${guildId} error=${formatError(error)}`);
         this.forget(guildId);
-        return { turnedOn: false, features: new Set(), clanFeatures: new Map(), leaderRoleId: null };
+        return { turnedOn: false, setupDone: false, features: new Set(), clanFeatures: new Map(), leaderRoleId: null };
       },
     );
     this.cache.set(guildId, { expires: Date.now() + ACCESS_TTL_MS, value });
