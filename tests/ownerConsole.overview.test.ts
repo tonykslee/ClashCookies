@@ -77,6 +77,7 @@ function fakeDb(rows: Record<string, unknown[]> = {}) {
     clanWarHistory: [],
     fwaClanWarLogCurrent: [],
     syncClanReadinessSnapshot: [],
+    linkedClanHealth: [],
     ...rows,
   };
   const calls: string[] = [];
@@ -182,9 +183,31 @@ describe("platform overview", () => {
       snapshot(OURS, 70, capture(20)), snapshot(OURS, 20, capture(74)),
       snapshot(FINE, 24 * 8, capture(100)), snapshot(BAD, 20, null), snapshot(BAD, 70, capture(100)),
     ] }).db);
-    expect(clan(overview, OURS).similar).toEqual({ short: "37%", text: "37% (74 of 200)", at: ago(20) });
+    expect(clan(overview, OURS).similar).toEqual({ short: "37%", text: "37% (74 of 200)", at: ago(20), from: "sync" });
     expect(clan(overview, FINE).similar).toBeNull();
     expect(clan(overview, BAD).similar).toBeNull();
+  });
+
+  it("uses the war lineup only for a clan Dusk does not track, linked, and at most a week old", async () => {
+    const row = (clanTag: string, hours: number, lineupCapture: string | null) =>
+      ({ clanTag, lineupCapture, rosterSyncedAt: ago(hours) });
+    const rows = [row(FINE, 24 * 7, capture(20)), row(BAD, 24 * 7 + 1, capture(100)), row(OURS, 1, capture(100)),
+      row("#2QG2C08UX", 1, capture(100))];
+    const overview = await read(fakeDb({ linkedClanHealth: rows }).db);
+    expect(clan(overview, FINE).similar).toEqual({ short: "10%", text: "10% (20 of 200)", at: ago(24 * 7), from: "war" });
+    expect(clan(overview, BAD).similar).toBeNull();
+    // A tracked clan is only ever compared at its syncs, and a clan no server links is not listed.
+    expect(clan(overview, OURS).similar).toBeNull();
+    expect(overview.clans!.map((found) => found.clanTag)).not.toContain("#2QG2C08UX");
+    const uncompared = await read(fakeDb({ linkedClanHealth: [row(FINE, 1, null)] }).db);
+    expect(clan(uncompared, FINE).similar).toBeNull();
+  });
+
+  it("calls the war lineup unread, not missing, when its table cannot be read", async () => {
+    const { db } = fakeDb();
+    (db as any).linkedClanHealth.findMany = async () => Promise.reject(new Error("permission denied"));
+    const overview = await read(db);
+    expect([clan(overview, FINE).similarUnread, clan(overview, OURS).similarUnread, overview.similarKnown]).toEqual([true, undefined, true]);
   });
 
   it.each([

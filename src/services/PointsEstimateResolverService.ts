@@ -1,3 +1,4 @@
+import { consoleOnlyWarLogTags, type ConsoleOnlyWarLogDb } from "./consoleOnlyWarLogs";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { prisma } from "../prisma";
 import {
@@ -63,7 +64,7 @@ type FindFirstDelegate = {
   findFirst: (args: unknown) => Promise<unknown | null>;
 };
 
-export type PointsEstimateReadDb = {
+export type PointsEstimateReadDb = ConsoleOnlyWarLogDb & {
   clanPointsSync: ReadDelegate;
   clanWarHistory: ReadDelegate;
   warLookup?: ReadDelegate;
@@ -684,9 +685,10 @@ export class PointsEstimateResolverService {
       });
       const pageAnchors = (baselines as Array<Omit<LedgerAnchor, "warStartTime" | "sourceClanTag">>)
         .map((row) => ({ ...row, warStartTime: null, sourceClanTag: input.clanTag }));
+      const excluded = await consoleOnlyWarLogTags(this.db);
       return reconstructFwaPoints({
         anchors: [...pageAnchors, ...pointAnchors],
-        warLog: warLog as LedgerWarLogRow[],
+        warLog: excluded.has(input.clanTag) ? [] : (warLog as LedgerWarLogRow[]),
         history: ownHistory as Array<{ opponentTag: string | null; warStartTime: Date; matchType: MatchType }>,
         activeWar: {
           warStartTime: input.activeWar.warStartTime,

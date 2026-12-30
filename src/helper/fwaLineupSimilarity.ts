@@ -13,13 +13,20 @@ import type { FwaLineupSimilarity } from "./fwaLineupSimilarityCapture";
 export { formatFwaLineupSimilarity, readCapturedFwaLineupSimilarity } from "./fwaLineupSimilarityCapture";
 export type { FwaLineupSimilarity };
 
-function getFwaLineupSimilarityCandidate(clan: CompoActualStateClanContext) {
-  const input = buildCompoActualCompletionInput(clan);
-  if (input.membership !== "confirmed" || input.members.length < COMPO_ROSTER_SIZE - 3 || input.members.length > COMPO_ROSTER_SIZE) return null;
-  const knownWeights = input.members.flatMap((member) => member.weight !== null && member.weight > 0 ? [member.weight] : []);
+type LineupMember = Readonly<{ playerTag: string; weight: number | null }>;
+
+/** Up to three vacancies and unknown weights combined; anything more cannot be compared. */
+function lineupCandidate(clanTag: string, members: readonly LineupMember[]) {
+  if (members.length < COMPO_ROSTER_SIZE - 3 || members.length > COMPO_ROSTER_SIZE) return null;
+  const knownWeights = members.flatMap((member) => member.weight !== null && member.weight > 0 ? [member.weight] : []);
   const unknownCount = COMPO_ROSTER_SIZE - knownWeights.length;
   if (unknownCount < 0 || unknownCount > 3) return null;
-  return { input, knownWeights, unknownCount };
+  return { clanTag, members, knownWeights, unknownCount };
+}
+
+function getFwaLineupSimilarityCandidate(clan: CompoActualStateClanContext) {
+  const input = buildCompoActualCompletionInput(clan);
+  return input.membership === "confirmed" ? lineupCandidate(clan.clanTag, input.members) : null;
 }
 
 /** True only for coherent confirmed membership with at most three combined vacancies and unknown weights. */
@@ -34,25 +41,41 @@ export function scoreFwaLineupSimilarity(
   asOf: Date,
 ): FwaLineupSimilarity | null {
   const candidate = getFwaLineupSimilarityCandidate(clan);
-  if (!candidate) return null;
-  const { input, knownWeights, unknownCount } = candidate;
+  return candidate && scoreCandidate(candidate, population, asOf);
+}
+
+/** The same comparison for a war roster from the FWA feed: all 50 rows must be there, up to three without a weight. */
+export function scoreFwaWarLineupSimilarity(
+  clanTag: string,
+  members: readonly LineupMember[],
+  population: CompoReferencePopulation,
+  asOf: Date,
+): FwaLineupSimilarity | null {
+  const candidate = members.length === COMPO_ROSTER_SIZE ? lineupCandidate(clanTag, members) : null;
+  return candidate && scoreCandidate(candidate, population, asOf);
+}
+
+function scoreCandidate(
+  { clanTag, members, knownWeights, unknownCount }: NonNullable<ReturnType<typeof lineupCandidate>>,
+  population: CompoReferencePopulation,
+  asOf: Date,
+): FwaLineupSimilarity | null {
   const evaluationAt = new Date(population.provenance.evaluationAtIso);
   const publishedAt = Date.parse(population.provenance.publishedAtIso ?? "");
   if (
-    input.membership !== "confirmed" ||
     !Number.isFinite(publishedAt) || publishedAt > asOf.getTime() ||
     evaluationAt.getTime() > asOf.getTime() ||
     population.provenance.expired || isNativeReferenceExpired(evaluationAt, asOf)
   ) return null;
-  const scorer = createCompoRosterScorer(population, { excludeClanTag: clan.clanTag });
+  const scorer = createCompoRosterScorer(population, { excludeClanTag: clanTag });
   let similarity: FwaLineupSimilarity;
   if (unknownCount === 0) {
-    const score = scorer.evaluate(input.members);
+    const score = scorer.evaluate(members);
     if (score.status !== "SCORED") return null;
     similarity = { algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: score.similarCount, referenceCount: score.referenceCount };
   } else {
-    if (unknownCount > 3 || input.members.some((member) => member.weight !== null && member.weight <= 0)) return null;
-    const estimate = estimatePartialRosterWeights(knownWeights, unknownCount, population.rosters, clan.clanTag);
+    if (members.some((member) => member.weight !== null && member.weight <= 0)) return null;
+    const estimate = estimatePartialRosterWeights(knownWeights, unknownCount, population.rosters, clanTag);
     if (!estimate) return null;
     const low = scorer.evaluateWeights([...knownWeights, ...estimate.low]);
     const middle = scorer.evaluateWeights([...knownWeights, ...estimate.middle]);

@@ -4699,3 +4699,15 @@ model BlacklistMemberTieCheck {
   lastFailedAt        DateTime?
   lastFailureCategory String?
 }
+
+/// An FWA clan servers link that Dusk does not track, for the owner console. Written only by
+/// `LinkedClanHealthService` in the active runtime; not mirrored.
+model LinkedClanHealth {
+  clanTag           String    @id
+  /// The war log was first read for the console, so other consumers leave it out.
+  warLogConsoleOnly Boolean   @default(false)
+  /// JSON in the `compositionCapture` shape; null when the latest roster could not be compared.
+  lineupCapture     String?
+  rosterSyncedAt    DateTime?
+  computedAt        DateTime?
+}

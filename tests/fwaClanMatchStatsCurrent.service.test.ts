@@ -149,4 +149,15 @@ describe("FwaClanMatchStatsCurrentSyncService", () => {
       evaluatedWarCount: 4,
     });
   });
+
+  it("leaves out war logs read only for the owner console", async () => {
+    Object.assign(prismaMock, { linkedClanHealth: { findMany: vi.fn(async () => [{ clanTag: "#BBB222" }]) } });
+    prismaMock.fwaClanWarLogCurrent.findMany.mockResolvedValue([
+      { clanTag: "#AAA111", opponentInfo: "FWA" },
+      { clanTag: "#BBB222", opponentInfo: "FWA" },
+    ]);
+    const result = await new FwaClanMatchStatsCurrentSyncService().rebuildCurrentStats();
+    expect(result).toMatchObject({ clanCount: 1, evaluatedWarCount: 1 });
+    delete (prismaMock as Record<string, unknown>).linkedClanHealth;
+  });
 });

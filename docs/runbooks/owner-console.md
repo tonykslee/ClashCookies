@@ -26,8 +26,8 @@ Every change asks for a reason. The status at the top comes from the runtime's o
 ### What the Clans screen can show
 
 - **Blacklist check.** `BlacklistClan` and the saved decisions. An empty or unreadable blacklist shows "Unknown", never clear. "Needs a look" is a blacklisted clan with no decision.
-- **Similar lineups.** The `/clan-health` "Similar FWA lineups" computation as captured at the clan's latest sync (`SyncClanReadinessSnapshot`) in the last 7 days; it is not recomputed live. Captures exist only for the home server's tracked clans, and only when the comparison reference was available, so other servers' clans show "n/a".
-- **Last 5 syncs**, oldest first, from the last 60 days. `ClanWarHistory` for clans Dusk keeps history for; for other FWA clans the stored FWA war log, which exists only for clans whose feed Dusk has read. The log names FWA and blacklisted opponents and records no expected result, so it never shows a mismatch or a lose war won; anything it cannot prove is 🔘. War clans that are not FWA have none.
+- **Similar lineups.** The `/clan-health` "Similar FWA lineups" computation as captured at the clan's latest sync (`SyncClanReadinessSnapshot`) in the last 7 days; it is not recomputed live. Captures exist only for the home server's tracked clans, and only when the comparison reference was available. Any other FWA clan a server links is compared by the bot from its stored war lineup ([Linked clan health](../architecture-contract.md#linked-clan-health)), and the panel says "From the war lineup" with the lineup's date. "n/a": no complete lineup from the last 7 days, too many unknown weights, or no reference. "Unknown": it could not be read.
+- **Last 5 syncs**, oldest first, from the last 60 days. `ClanWarHistory` for clans Dusk keeps history for; for other FWA clans the stored FWA war log. The bot reads it every 12 hours for FWA clans that turned-on servers link and that are on the FWA list, not held (at most 100); other clans have it only if Dusk read it for something else. The log names FWA and blacklisted opponents and records no expected result, so it never shows a mismatch or a lose war won; anything it cannot prove is 🔘. War clans that are not FWA have none.
 - 🏴‍☠️ only when the stored expected result is a loss, the war was won and the clan scored over 100 stars.
 
 ## Page files
@@ -55,7 +55,7 @@ The Discord application needs the redirect URL `<origin>/auth/discord/callback`.
 
 ## Database role
 
-`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. For the Servers and Clans screens it can also read the two blacklist member tie tables (counts only) and named columns of `GuildSetup`, `TrackedClan`, `ClanWarHistory`, `FwaClanWarLogCurrent` and `SyncClanReadinessSnapshot`, which leave out channels, roles and player tags. It grants no other table. It is not a Prisma migration and nothing runs it automatically.
+`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. For the Servers and Clans screens it can also read the two blacklist member tie tables (counts only) and named columns of `GuildSetup`, `TrackedClan`, `ClanWarHistory`, `FwaClanWarLogCurrent`, `SyncClanReadinessSnapshot` and `LinkedClanHealth`, which leave out channels, roles and player tags. It grants no other table. It is not a Prisma migration and nothing runs it automatically.
 
 After the platform policy migrations have been applied, a database administrator runs, against the bot's database:
 
