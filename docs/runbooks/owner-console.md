@@ -2,7 +2,9 @@
 
 Tracking issues: [#2906](https://github.com/tonykslee/ClashCookies/issues/2906) (process) and [#2907](https://github.com/tonykslee/ClashCookies/issues/2907) (screens), part of [#2903](https://github.com/tonykslee/ClashCookies/issues/2903).
 
-**Status: not deployed.** The code and the role script are in the repository; nothing has been applied to any server or database. The owner's separate approval is needed for each of: the DNS record and HTTPS proxy, the redirect URL on the Discord application, creating the database role, and starting the process. No Caddy, Compose or deploy file includes the console.
+**Status: prepared, not applied.** The console, its role script and the [server setup](#put-it-live) are in the repository; nothing has been applied to any server, database, DNS zone or Discord application. The owner's separate approval is needed for each of: the DNS record, the redirect URL on the Discord application, and running `apply` (which adds the HTTPS proxy block, creates the database role and starts the console).
+
+**Sign-in is Discord only.** The console has no passkey of its own yet, so two-factor or a passkey on the owner's Discord account is what protects it.
 
 ## What it is
 
@@ -36,6 +38,55 @@ The pages are plain HTML, CSS and JavaScript modules in `src/owner-console`, wit
 
 Anyone can fetch these files without signing in, so they must hold no data and no feature name. Their content security policy allows scripts, styles, fonts, images and requests from the console's own origin only: no inline script or style attribute.
 
+## Put it live
+
+`ops/owner-console/setup.py` does the server side: it copies the console out of the bot's current release, writes the console's own settings file (`/etc/clashcookies/owner-console.env`, root only), creates the database role, starts the container `dusk-owner-console` with no public port, and adds one marked `admin.duskhq.xyz` block to the live Caddyfile. It never restarts or changes the bot, database, Grafana, networks, volumes or firewall; Caddy is restarted only when its block changes. It undoes its own changes if anything fails, including Ctrl+C or a dropped connection.
+
+Before you start: the bot's current release must include the console, its platform policy migrations must be applied, and Git Bash must be installed on the workstation. `<login>` below is your usual SSH login for the server.
+
+1. **DNS.** At the DNS provider for `duskhq.xyz`, create one record: type `A`, name `admin`, value the same address as `api`. No `AAAA` or `CNAME` record for `admin`.
+2. **Discord.** Developer Portal, the bot's application, OAuth2, Redirects: add `https://admin.duskhq.xyz/auth/discord/callback` and save. Keep the redirects already there.
+3. **Your ID.** Discord, Settings, Advanced, turn on Developer Mode, then right-click your name and choose Copy User ID. Turn on two-factor or a passkey for the account.
+4. **Make the package** (Windows CMD, in the repository on the approved commit):
+   ```bat
+   cd C:\Projects\ClashCookies
+   bash ./ops/owner-console/build-package.sh
+   scp ..\owner-console-setup.tar.gz <login>:
+   ```
+5. **Check.** This changes nothing:
+   ```bat
+   ssh -t <login> "rm -rf owner-console && mkdir owner-console && tar -xzf owner-console-setup.tar.gz -C owner-console && cd owner-console && sudo python3 setup.py check --owner-id=<id>"
+   ```
+   It ends `CHECK PASSED. Nothing was changed.` or `STOPPED:` with the reason. Read what it says it will do.
+6. **Apply:**
+   ```bat
+   ssh -t <login> "cd owner-console && sudo python3 setup.py apply --owner-id=<id>"
+   ```
+   If the bot has no OAuth client ID and secret, it asks for them; paste them from the Developer Portal (nothing is shown). It ends `CONSOLE IS UP`.
+7. Open `https://admin.duskhq.xyz`, sign in, and follow the "before your first save" list that `apply` printed.
+
+### After a bot release
+
+The console keeps running the copy it was installed with, so releases do not affect it. To give it the new release's console, run step 6 again (make and copy a new package first if `ops/owner-console` changed). It keeps the existing settings, and if the new console fails it puts the previous one back. It keeps one previous copy under `/opt/dusk-owner-console/releases`.
+
+If the ingress Caddyfile is ever replaced with the repository's copy, the console block goes with it: run step 6 again.
+
+### Take it off the internet
+
+```bat
+ssh -t <login> "cd owner-console && sudo python3 setup.py rollback"
+```
+
+Removes only the console's Caddy block and containers and stops the database role signing in. Settings, database data, the copied files and later changes to the Caddyfile stay; `apply` brings it back. It is safe to repeat and after a half-finished `apply`. To also end all sign-in sessions, see [Sessions](#sessions).
+
+### After a host reboot
+
+The console and Caddy restart by themselves (`unless-stopped`) if the Docker service starts at boot. The database restarts only if its own restart policy says so; `check` prints it. The bot does not restart by itself (see [Deployment](../deployment.md)); the console saves policy while the bot is stopped.
+
+### Rehearsal
+
+`sudo bash ops/owner-console/rehearse.sh` runs the whole procedure on a scratch Docker host with real PostgreSQL, Node and Caddy (Caddy's test certificate authority, stand-in DNS), including a forced failure at each stage and a search for planted secrets. It refuses to run where production names exist. Hosted CI runs only the Python unit tests (`tests/test_owner_console_setup.py`).
+
 ## Settings
 
 Give the console its own private environment file. **Never give it the bot's:** it refuses to start when `DISCORD_TOKEN` is set, even to nothing. Do not run it from a checkout that has a `.env` with the bot's settings, because Prisma can load that file.
@@ -55,9 +106,9 @@ The Discord application needs the redirect URL `<origin>/auth/discord/callback`.
 
 ## Database role
 
-`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. For the Servers and Clans screens it can also read the two blacklist member tie tables (counts only) and named columns of `GuildSetup`, `TrackedClan`, `ClanWarHistory`, `FwaClanWarLogCurrent`, `SyncClanReadinessSnapshot` and `LinkedClanHealth`, which leave out channels, roles and player tags. It grants no other table. It is not a Prisma migration and nothing runs it automatically.
+`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. For the Servers and Clans screens it can also read the two blacklist member tie tables (counts only) and named columns of `GuildSetup`, `TrackedClan`, `ClanWarHistory`, `FwaClanWarLogCurrent`, `SyncClanReadinessSnapshot` and `LinkedClanHealth`, which leave out channels, roles and player tags. It grants no other table. It is not a Prisma migration. `setup.py apply` runs it and sets the password (only its SCRAM verifier reaches the server); no deploy or release runs it.
 
-After the platform policy migrations have been applied, a database administrator runs, against the bot's database:
+To apply it by hand instead, after the platform policy migrations have been applied, a database administrator runs, against the bot's database:
 
 ```bash
 psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/owner-console/database-role.sql
@@ -67,6 +118,8 @@ psql "$ADMIN_DATABASE_URL" -c '\password dusk_owner_console'
 The script sets no password, so the role cannot sign in until the second command. Running the script again is safe, and needed after an upgrade that adds a table or grant: without the grant on `PlatformPolicyGuild` the console shows no server names, and without those on `GuildClan` and `BlacklistClan` it reports holds as unknown and cannot save a clan decision. Without one of the other read grants only that part of the Servers and Clans screens reads as unknown. On PostgreSQL 14 and earlier, every role may create tables in `public` unless that default was revoked; check this before relying on the role.
 
 ## Start and stop
+
+On the server `setup.py` runs the console as the container `dusk-owner-console`; `sudo docker restart dusk-owner-console` restarts it. Elsewhere:
 
 ```bash
 npm run build

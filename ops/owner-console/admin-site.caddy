@@ -1,0 +1,20 @@
+# >>> dusk-owner-console (managed by ops/owner-console/setup.py; changes inside are overwritten)
+admin.duskhq.xyz {
+	log {
+		output discard
+	}
+	request_body {
+		max_size 32KB
+	}
+	reverse_proxy dusk-owner-console:8084 {
+		header_up -X-Forwarded-For
+		header_up -X-Forwarded-Proto
+		header_up -X-Forwarded-Host
+		header_up -Forwarded
+		transport http {
+			dial_timeout 3s
+			response_header_timeout 20s
+		}
+	}
+}
+# <<< dusk-owner-console

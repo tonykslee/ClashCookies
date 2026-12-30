@@ -785,7 +785,7 @@ A clan a server lists (`GuildClan`, any type) is **held** for that server when i
 
 ### Owner console
 
-The owner console (#2906, [runbook](runbooks/owner-console.md), not deployed) is a separate process, `src/OwnerConsole.ts`, that is off unless configured. It reads and saves policy only through `PlatformPolicyStore` (which also reads linked clan holds) and owns no state of its own.
+The owner console (#2906, [runbook](runbooks/owner-console.md), prepared, not applied) is a separate process, `src/OwnerConsole.ts`, that is off unless configured. It reads and saves policy only through `PlatformPolicyStore` (which also reads linked clan holds) and owns no state of its own.
 
 - The Servers and Clans screens (#2908) read stored evidence only, through `PlatformOverviewReader`, when they open: batched queries with no per-row reads, at most 500 servers and 500 clans listed, cached 15 s per policy version. A part that cannot be read is unknown on its own; an empty blacklist or unobserved tie is never clear. Sync outcomes follow `helper/syncOutcome.ts` (a lose war won needs a stored expected loss and over 100 stars); similar lineups are the latest sync-time capture, or for an untracked clan without one its [war lineup figure](#linked-clan-health), never computed in the console.
 - It must not load the bot token, a Discord client, CoC services, pollers or the runtime lifecycle; a test pins everything it can load.
