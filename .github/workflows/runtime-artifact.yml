@@ -1083,6 +1083,7 @@ jobs:
               "20261229120000_add_platform_policy",
               "20261229220000_add_blacklist_member_ties",
               "20261230010000_add_platform_policy_guild",
+              "20261230020000_add_linked_clan_health",
           ]
           if new_migrations != expected_new_migrations:
               raise SystemExit(f"automatic migration rehearsal candidate delta is unexpected: {new_migrations}")

@@ -23,6 +23,7 @@ export type OverviewDb = Pick<
   | "clanWarHistory"
   | "fwaClanWarLogCurrent"
   | "syncClanReadinessSnapshot"
+  | "linkedClanHealth"
 >;
 
 export type ServerOverview = {
@@ -47,7 +48,10 @@ export type ClanOverview = {
   decision: ClanDecision | "auto";
   check: "held" | "blacklisted" | "allowed" | "clear" | "unknown";
   needsLook: boolean;
-  similar: { short: string; text: string; at: Date } | null;
+  /** From the latest sync capture, or for a clan without one, from its war roster. */
+  similar: { short: string; text: string; at: Date; from: "sync" | "war" } | null;
+  /** The clan's war lineup figure could not be read. */
+  similarUnread?: true;
   /** Oldest first. Null for a war clan that has no syncs, or when they could not be read. */
   syncs: Array<{ outcome: SyncOutcome; at: Date }> | null;
 };
@@ -223,7 +227,7 @@ export async function readPlatformOverview(
 
   const fwaTags = [...new Set((clans ?? []).filter((clan) => clan.type === "FWA").map((clan) => clan.clanTag))];
   const since = new Date(now.getTime() - SYNC_WINDOW_MS);
-  const [history, captures] = await Promise.all([
+  const [history, captures, lineups] = await Promise.all([
     part("war_history", () => db.clanWarHistory.findMany({
       where: { clanTag: { in: spellings(fwaTags) }, warStartTime: { gte: since }, warEndTime: { not: null } },
       select: { clanTag: true, matchType: true, expectedOutcome: true, actualOutcome: true, clanStars: true, warStartTime: true },
@@ -235,6 +239,10 @@ export async function readPlatformOverview(
       select: { clanTag: true, syncTime: true, compositionCapture: true },
       orderBy: { syncTime: "desc" },
       take: fwaTags.length * WARS_PER_CLAN,
+    })),
+    part("war_lineups", () => db.linkedClanHealth.findMany({
+      where: { clanTag: { in: fwaTags }, rosterSyncedAt: { gte: new Date(now.getTime() - SIMILAR_WINDOW_MS) } },
+      select: { clanTag: true, lineupCapture: true, rosterSyncedAt: true },
     })),
   ]);
   const historyOf = history && groupBy(history, (row) => normalizeClashTagInput(row.clanTag));
@@ -248,6 +256,7 @@ export async function readPlatformOverview(
   }));
   const feedOf = feed && groupBy(feed, (row) => row.clanTag);
   const capturesOf = captures && groupBy(captures, (row) => row.clanTag);
+  const lineupOf = new Map(lineups?.map((row) => [row.clanTag, row]));
 
   /** Purpose: the last five syncs, oldest first; null when the source they would come from was not read. */
   const syncsOf = (tag: string): ClanOverview["syncs"] => {
@@ -256,22 +265,33 @@ export async function readPlatformOverview(
       (homeNames.has(tag) ? [] : feedOf && (feedOf.get(tag)?.map((war) => ({ outcome: syncFromFeed(war), at: war.endTime })) ?? []));
     return wars ? wars.slice(0, SYNCS).reverse() : null;
   };
+  /** Purpose: one stored capture as shown, or null when it holds no comparison. */
+  const shown = (capture: unknown, at: Date, from: "sync" | "war"): ClanOverview["similar"] => {
+    const value = readCapturedFwaLineupSimilarity(capture);
+    if (!value) return null;
+    const text = formatFwaLineupSimilarity(value);
+    return { short: text.split(" (")[0], text, at, from };
+  };
   /** Purpose: the similarity captured at the clan's latest sync, or null when that sync could not compare it. */
   const similarOf = (tag: string): ClanOverview["similar"] => {
     const rows = capturesOf?.get(tag) ?? [];
     for (const row of rows) {
       if (row.syncTime.getTime() !== rows[0].syncTime.getTime()) break;
-      const value = readCapturedFwaLineupSimilarity(row.compositionCapture);
-      if (!value) continue;
-      const text = formatFwaLineupSimilarity(value);
-      return { short: text.split(" (")[0], text, at: row.syncTime };
+      const found = shown(row.compositionCapture, row.syncTime, "sync");
+      if (found) return found;
     }
     return null;
   };
   for (const clan of clans ?? []) {
     if (clan.type !== "FWA") continue;
     clan.syncs = syncsOf(clan.clanTag);
-    clan.similar = similarOf(clan.clanTag);
+    // Clans Dusk tracks have sync captures; any other clan is compared from its war roster.
+    if (homeNames.has(clan.clanTag) || capturesOf?.has(clan.clanTag)) clan.similar = similarOf(clan.clanTag);
+    else if (!lineups) clan.similarUnread = true;
+    else {
+      const row = lineupOf.get(clan.clanTag);
+      clan.similar = row?.rosterSyncedAt ? shown(row.lineupCapture, row.rosterSyncedAt, "war") : null;
+    }
   }
 
   return {

@@ -2,6 +2,7 @@ import { prisma } from "../../prisma";
 import { formatError } from "../../helper/formatError";
 import { normalizeFwaTag } from "./normalize";
 import { classifyOpponentInfo } from "../../helper/fwaOpponentInfo";
+import { consoleOnlyWarLogTags } from "../consoleOnlyWarLogs";
 
 export { classifyOpponentInfo };
 
@@ -113,7 +114,11 @@ export class FwaClanMatchStatsCurrentSyncService {
           opponentInfo: true,
         },
       });
-      const derivedRows = buildFwaClanMatchStatsCurrentRowsForTest(sourceRows, now);
+      const excluded = await consoleOnlyWarLogTags(prisma);
+      const derivedRows = buildFwaClanMatchStatsCurrentRowsForTest(
+        sourceRows.filter((row) => !excluded.has(row.clanTag)),
+        now,
+      );
       const evaluatedWarCount = derivedRows.reduce(
         (sum, row) => sum + row.evaluatedWarCount,
         0,

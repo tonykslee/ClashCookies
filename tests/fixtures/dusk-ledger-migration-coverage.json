@@ -270,6 +270,10 @@
     {
       "path": "prisma/migrations/20261230010000_add_platform_policy_guild/migration.sql",
       "sha256": "75152ae7148d4c2ffc2282b167fd7b9a2914c5b1459f23e5b1d48ea30778f80c"
+    },
+    {
+      "path": "prisma/migrations/20261230020000_add_linked_clan_health/migration.sql",
+      "sha256": "4cfcfd5e3c0929fdd9f19ce8107029b935ea230bcd6c31072a5533dcad11f8c0"
     }
   ]
 }

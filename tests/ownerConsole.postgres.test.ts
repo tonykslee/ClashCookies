@@ -82,7 +82,7 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
       url!,
       ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting",
         "GuildClan", "BlacklistClan", "GuildSetup", "TrackedClan", "ClanWarHistory", "FwaClanWarLogCurrent",
-        "SyncClanReadinessSnapshot", "BlacklistMemberTie", "BlacklistMemberTieCoverage"],
+        "SyncClanReadinessSnapshot", "BlacklistMemberTie", "BlacklistMemberTieCoverage", "LinkedClanHealth"],
       "owner_console_test",
     );
     for (let run = 0; run < 2; run += 1) {
@@ -179,6 +179,8 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     ['SELECT "leaderRoleId" FROM "GuildSetup"', "GuildSetup"],
     ['SELECT "opponentName" FROM "ClanWarHistory"', "ClanWarHistory"],
     ['SELECT "clanName" FROM "FwaClanWarLogCurrent"', "FwaClanWarLogCurrent"],
+    ['SELECT "warLogConsoleOnly" FROM "LinkedClanHealth"', "LinkedClanHealth"],
+    ['UPDATE "LinkedClanHealth" SET "lineupCapture" = NULL', "LinkedClanHealth"],
     ['DELETE FROM "BlacklistMemberTie"', "BlacklistMemberTie"],
     ['UPDATE "BlacklistMemberTieCoverage" SET "observedAt" = now()', "BlacklistMemberTieCoverage"],
     ['UPDATE "TrackedClan" SET "name" = NULL', "TrackedClan"],
@@ -245,6 +247,11 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     // The type the database holds for a server's clan here, as linked in the test above.
     await prisma.guildClan.update({ where: { guildId_clanTag: { guildId: SERVER, clanTag: bad } }, data: { type: "FWA" } });
 
+    await prisma.linkedClanHealth.create({
+      data: { clanTag: bad, rosterSyncedAt: hours(20), lineupCapture: JSON.stringify({ fwaLineupSimilarity: {
+        algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 20, referenceCount: 40 } }) },
+    });
+
     // The read above is cached for this policy version, so each reading starts with a save.
     const overview = async (requestId: string) => {
       const version = (await send("/api/policy")).body.version;
@@ -259,14 +266,18 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect(full.clans.find((row: any) => row.clanTag === ours)).toMatchObject({
       name: "Ours", home: true, type: "FWA", similar: { short: "25%" }, syncs: [{ outcome: "upset" }],
     });
-    expect(full.clans.find((row: any) => row.clanTag === bad)).toMatchObject({ home: false, syncs: [{ outcome: "win" }] });
+    expect(full.clans.find((row: any) => row.clanTag === bad)).toMatchObject({
+      home: false, syncs: [{ outcome: "win" }], similar: { short: "50%", from: "war" },
+    });
 
-    const tables = ["ClanWarHistory", "BlacklistMemberTie"];
+    const tables = ["ClanWarHistory", "BlacklistMemberTie", "LinkedClanHealth"];
     for (const table of tables) await prisma.$executeRawUnsafe(`REVOKE SELECT ON "${table}" FROM dusk_owner_console`);
     await prisma.$executeRawUnsafe(`REVOKE SELECT ("clanTag") ON "ClanWarHistory" FROM dusk_owner_console`);
+    await prisma.$executeRawUnsafe(`REVOKE SELECT ("clanTag") ON "LinkedClanHealth" FROM dusk_owner_console`);
     const partial = await overview("42");
     expect(partial.servers.find((row: any) => row.id === SERVER)).toMatchObject({ clans: 1, ties: null });
     expect(partial.clans.find((row: any) => row.clanTag === ours)).toMatchObject({ syncs: null, similar: { short: "25%" } });
+    expect(partial.clans.find((row: any) => row.clanTag === bad)).toMatchObject({ similar: null, similarUnread: true });
     expect(prismaCli(["db", "execute", "--url", url!, "--file", ROLE_SQL]).status).toBe(0);
     expect((await overview("43")).clans.find((row: any) => row.clanTag === ours).syncs).toHaveLength(1);
   }, 60_000);

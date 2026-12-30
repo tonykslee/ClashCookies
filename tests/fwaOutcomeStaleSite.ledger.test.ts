@@ -109,6 +109,12 @@ describe("stale points site: war-log reconstruction", () => {
     await expect(resolve(chain(lastWar))).resolves.toMatchObject({ balance: null, projectionSafe: false });
   });
 
+  it("does not use a war log read only for the owner console", async () => {
+    const database = chain({ result: "win" });
+    database.linkedClanHealth = { findMany: async () => [{ clanTag: "#EXT" }] };
+    await expect(resolve(database)).resolves.toMatchObject({ balance: null, projectionSafe: false });
+  });
+
   it("stays unresolved without a baseline", async () => {
     await expect(resolve(db({ wars: [war("#EXT", 2), war("#EXT", 1)] }))).resolves.toMatchObject({
       balance: null, projectionSafe: false,

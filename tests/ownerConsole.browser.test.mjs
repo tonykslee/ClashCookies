@@ -27,7 +27,7 @@ const db = { state: null, runtime: null, changes: [], servers: [], links: [], ta
 /** The tables the Servers and Clans screens read. */
 const emptyTables = () => ({
   guildClan: [], blacklistClan: [], guildSetup: [], trackedClan: [], blacklistMemberTie: [], blacklistMemberTieCoverage: [],
-  clanWarHistory: [], fwaClanWarLogCurrent: [], syncClanReadinessSnapshot: [],
+  clanWarHistory: [], fwaClanWarLogCurrent: [], syncClanReadinessSnapshot: [], linkedClanHealth: [],
 });
 const copy = (value) => (value === null || value === undefined ? null : structuredClone(value));
 const matches = (row, where = {}) => Object.entries(where).every(([key, want]) =>
@@ -665,6 +665,9 @@ function alliance() {
     syncClanReadinessSnapshot: [{ clanTag: TAGS.ours, syncTime: hoursAgo(20), compositionCapture: JSON.stringify({ fwaLineupSimilarity: {
       algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 74, referenceCount: 200,
     } }) }],
+    linkedClanHealth: [{ clanTag: TAGS.allowed, rosterSyncedAt: hoursAgo(20), lineupCapture: JSON.stringify({ fwaLineupSimilarity: {
+      algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 20, referenceCount: 200,
+    } }) }],
   });
 }
 const allow = { kind: 'set-clan-decision', guildId: MAPLE, clanTag: TAGS.allowed, value: 'allow' };
@@ -754,6 +757,8 @@ test('a decision goes through the sheet, shows as saved, and says whether Dusk a
   assert.match(await panel(page).innerText(), /Rising Dawn is never held\./);
   assert.equal(await panel(page).getByRole('button', { name: /^(Allow|Hold|Back to automatic)$/ }).count(), 0);
   assert.match(await panel(page).innerText(), /37% \(74 of 200\)\s+From the last sync/);
+  await clanRow(page, 'Second Light').click();
+  assert.match(await panel(page).innerText(), /10% \(20 of 200\)\s+From the war lineup, /);
 
   await page.getByRole('switch', { name: 'Hold blacklisted clans' }).click();
   assert.match(await sheet(page).innerText(), /Stop holding blacklisted clans\?/);

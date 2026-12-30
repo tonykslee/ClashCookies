@@ -18,6 +18,7 @@ const DECIDED: Record<string, { reads: number; held: string }> = {
   "services/DuskMarketEligibilityService.ts": { reads: 1, held: "only says which rule set a member's accounts fall under" },
   "services/RaidFinalCaptureService.ts": { reads: 1, held: "skipped" },
   "services/RosterService.ts": { reads: 1, held: "name of an existing roster's clan only" },
+  "services/fwa-feeds/LinkedClanHealthService.ts": { reads: 1, held: "skipped: no war log read and no lineup" },
   "services/platformPolicy/PlatformOverviewReader.ts": { reads: 1, held: "owner console: lists every linked clan with its check state, held ones included; reads only" },
   "services/platformPolicy/PlatformPolicyStore.ts": { reads: 2, held: "owner console: shows holds and checks a decision's clan" },
 };

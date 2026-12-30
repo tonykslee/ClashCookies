@@ -742,8 +742,10 @@ function syncMarks(clan) {
     clan.syncs.map((sync) => h("i", { title: SYNC_WORDS[sync.outcome][1], "aria-hidden": "true" }, SYNC_WORDS[sync.outcome][0])));
 }
 
+/** Purpose: whether a clan's lineup figure could be read at all. */
+const similarUnread = (clan) => !state.overview.similarKnown || !!clan.similarUnread;
 /** Purpose: the similar lineups figure, "n/a" without enough data, "Unknown" when it was not read. */
-const similarShort = (clan) => (!state.overview.similarKnown ? "Unknown" : clan.similar?.short ?? "n/a");
+const similarShort = (clan) => (similarUnread(clan) ? "Unknown" : clan.similar?.short ?? "n/a");
 
 /** Purpose: what a screen says while its details load or when they did not. */
 function overviewNote() {
@@ -962,8 +964,9 @@ function clanPanel(key) {
           h("div", {}, h("b", {}, SYNC_WORDS[sync.outcome][1]), h("small", {}, day(sync.at))))))),
     clan.type === "FWA" && h("div", { class: "sect" },
       h("h3", {}, "Similar FWA lineups"),
-      h("p", {}, !overview.similarKnown ? "Unknown" : clan.similar?.text ?? "n/a"),
-      clan.similar && h("p", { class: "small soft" }, `From the last sync, ${day(clan.similar.at)}.`)),
+      h("p", {}, similarUnread(clan) ? "Unknown" : clan.similar?.text ?? "n/a"),
+      !similarUnread(clan) && clan.similar && h("p", { class: "small soft" },
+        `From the ${clan.similar.from === "war" ? "war lineup" : "last sync"}, ${day(clan.similar.at)}.`)),
     rows.length > 1 && h("div", { class: "sect" }, h("h3", {}, "Earlier changes"), historyList(rows.slice(1, 4))));
 }
 
