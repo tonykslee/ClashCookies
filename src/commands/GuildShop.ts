@@ -19,7 +19,8 @@ import {
   removeGuildShopItem,
   resolveGuildShopPurchase,
 } from "../services/GuildShopService";
-import { isPublicGuild } from "../services/GuildCollectionAccess";
+import { guildDuskitsOpen } from "../services/AdditionalGuildCommandRegistration";
+import { policyDecision } from "../services/platformPolicy/activePolicy";
 
 /** A role carrying any of these is never sold, so buying can't give control over the server. */
 const PRIVILEGED = [
@@ -128,9 +129,12 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
   }
 
   // buy
+  // Turned off by the platform: the same answer as a server without Duskits, before any balance is touched.
+  const duskitsRefused = policyDecision("duskit", { guildId, userId: interaction.user.id }) === "refused";
+  if (duskitsRefused) return void (await reply("Duskits are not open in this server yet."));
   if (!(await findDuskEnrollment(guildId, interaction.user.id))) {
-    // `/duskit` is still in testing, so public servers are not sent to it.
-    return void (await reply(isPublicGuild(guildId)
+    // A server without Duskits is not sent to `/duskit`.
+    return void (await reply(!guildDuskitsOpen(guildId)
       ? "Duskits are not open in this server yet."
       : "Open `/duskit` first to enroll in this server's Duskits economy."));
   }

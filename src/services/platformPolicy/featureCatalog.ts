@@ -33,8 +33,7 @@ export const FEATURES = {
   permission: open("Command permissions", ["permission"]),
   developer: open("Developer access", ["developer"]),
   shop: open("Server shop", ["shop"]),
-  // Pilot servers until its link and ownership checks are fixed (#2797).
-  roster: open("Rosters", ["roster"], { ceiling: "test", initialStage: "test" }),
+  roster: open("Rosters", ["roster"]),
   duskit: open("Duskits", ["duskit"], { initialStage: "test" }),
   "base-contest": open("Base contest", ["base-contest"], { initialStage: "off" }),
   "transfer-hub": open("Transfer hub", ["transfer-hub"], { initialStage: "test" }),

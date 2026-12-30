@@ -19,11 +19,11 @@ import {
 } from "discord.js";
 import { formatError } from "../helper/formatError";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
-import { guildRostersAvailable, resyncAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
+import { guildDuskitsOpen, guildRostersAvailable, resyncAdditionalGuildCommands } from "../services/AdditionalGuildCommandRegistration";
 import type { CoCService } from "../services/CoCService";
 import { readDuskitsEnabled } from "../services/DuskitsAvailability";
+import { heldClans } from "../services/GuildClanHold";
 import { GUILD_CLAN_LIMIT, guildClanService, type GuildClanType } from "../services/GuildClanService";
-import { isPublicGuild } from "../services/GuildCollectionAccess";
 import {
   cachedClan,
   liveWarLine,
@@ -128,7 +128,7 @@ function resumeScreen(state: GuildSetupState): Screen {
 }
 
 async function economyAvailable(guildId: string, pilotCounts: boolean): Promise<boolean> {
-  if (pilotCounts && !isPublicGuild(guildId)) return true;
+  if (pilotCounts && guildDuskitsOpen(guildId)) return true;
   return (await readDuskitsEnabled(guildId).catch(() => false)) === true;
 }
 
@@ -157,8 +157,16 @@ type Context = {
   }) => Promise<unknown>;
 };
 
-const listedClans = (state: GuildSetupState): views.ListedClan[] =>
-  state.clans.map((clan) => ({ ...clan, profile: cachedClan(clan.clanTag) }));
+const listedClans = async (state: GuildSetupState): Promise<views.ListedClan[]> => {
+  const isHeld = await heldClans();
+  return state.clans.map((clan) => ({ ...clan, profile: cachedClan(clan.clanTag), held: isHeld(state.guildId, clan.clanTag) }));
+};
+
+/** The state with held clans left out, for anything that asks the game about a server's clans. */
+const runningClans = async (state: GuildSetupState): Promise<GuildSetupState> => {
+  const isHeld = await heldClans();
+  return { ...state, clans: state.clans.filter((clan) => !isHeld(state.guildId, clan.clanTag)) };
+};
 
 const onboarding = (state: GuildSetupState) => state.status === "off";
 
@@ -173,6 +181,7 @@ const privateWarLogs = (lookups: ClanLookup[]) =>
 
 /** The bot's own permissions, the channel holding its welcome, and what the game lets it read. */
 async function setupChecks(context: Context, state: GuildSetupState): Promise<SetupCheck[]> {
+  const running = await runningClans(state);
   const [server, welcome, lookups] = await Promise.all([
     checkServerPermissions(context.guild),
     // A welcome channel that has since been deleted has nothing to fix.
@@ -182,11 +191,11 @@ async function setupChecks(context: Context, state: GuildSetupState): Promise<Se
           .catch(() => null)
           .then((channel) => (channel ? checkChannelPosting(context.guild, channel.id) : null))
       : null,
-    lookupAll(context.coc, state, true),
+    lookupAll(context.coc, running, true),
   ]);
   const hidden = privateWarLogs(lookups);
   const unread = lookups.filter((lookup) => lookup.status !== "found");
-  const game: SetupCheck[] = !state.clans.length
+  const game: SetupCheck[] = !running.clans.length
     ? []
     : [
         {
@@ -209,7 +218,7 @@ async function hubScreen(context: Context, state: GuildSetupState, id: views.Con
   const { panel, guild } = context;
   const [server, lookups, economy] = await Promise.all([
     checkServerPermissions(guild),
-    lookupAll(context.coc, state, false),
+    runningClans(state).then((running) => lookupAll(context.coc, running, false)),
     economyAvailable(panel.guildId, true),
   ]);
   const failing = server.filter((check) => !check.ok);
@@ -260,19 +269,22 @@ async function screenView(
     case "capacity":
       return views.capacityView(id, { guildName: guild.name, rosters, announce });
     case "clans":
-      return views.clansView(id, { clans: listedClans(state), onboarding: first, notice });
+      return views.clansView(id, { clans: await listedClans(state), onboarding: first, notice });
     case "clan":
     case "remove": {
       const clan = state.clans.find((entry) => entry.clanTag === panel.clanTag);
       if (!clan) {
         panel.screen = "clans";
-        return views.clansView(id, { clans: listedClans(state), onboarding: first, notice });
+        return views.clansView(id, { clans: await listedClans(state), onboarding: first, notice });
       }
       const found = await readClan(coc, clan.clanTag);
       const profile = found.status === "found" ? found.clan : null;
       return panel.screen === "remove"
         ? views.removeClanView(id, { name: profile?.name ?? clan.name ?? clan.clanTag })
-        : views.clanView(id, { clan: { ...clan, profile }, serverFeatures: state.features, rosters, notice });
+        : views.clanView(id, {
+            clan: { ...clan, profile, held: (await heldClans())(panel.guildId, clan.clanTag) },
+            serverFeatures: state.features, rosters, notice,
+          });
     }
     case "features":
       return views.featuresView(id, { state, onboarding: first, rosters, notice });
@@ -284,7 +296,10 @@ async function screenView(
     case "checks":
       return views.checksView(id, { checks: await setupChecks(context, state), onboarding: first });
     case "review": {
-      const [server, lookups] = await Promise.all([checkServerPermissions(guild), lookupAll(coc, state, false)]);
+      const [server, lookups] = await Promise.all([
+        checkServerPermissions(guild),
+        runningClans(state).then((running) => lookupAll(coc, running, false)),
+      ]);
       const failing = server.filter((check) => !check.ok);
       const waiting = [
         ...failing.map((check) => `Dusk is missing a permission to ${check.job.toLowerCase()}`),
@@ -293,7 +308,7 @@ async function screenView(
       return views.reviewView(id, { state, waiting, problems: waiting.length > 0, rosters, notice });
     }
     case "live": {
-      const listed = state.clans[0];
+      const listed = (await runningClans(state)).clans[0];
       let clan = null;
       if (listed) {
         const found = await readClan(coc, listed.clanTag);

@@ -10,6 +10,8 @@ import {
 } from "../services/GuildClanReportService";
 import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { isPublicGuild } from "../services/GuildCollectionAccess";
+import { guildDuskitsOpen } from "../services/AdditionalGuildCommandRegistration";
+import { HELD_CLAN_MESSAGE, heldClans } from "../services/GuildClanHold";
 import { holdsLeaderRole, isFeatureSwitchedOff } from "../services/GuildFeatureAccess";
 import { guildSetupService } from "../services/GuildSetupService";
 import { CoCService } from "../services/CoCService";
@@ -60,7 +62,7 @@ export const GuildClanCommand: Command = {
       return reply("Dusk is not turned on in this server. An administrator can do that in `/dusk setup`.");
     }
     if (subcommand === "rewards") {
-      if (publicServer) return reply("Duskit rewards aren't available in this server yet.");
+      if (!guildDuskitsOpen(guildId)) return reply("Duskit rewards aren't available in this server yet.");
       const changes: Partial<GuildRewardAmounts> = {};
       for (const field of GUILD_REWARD_FIELDS) {
         const amount = interaction.options.getInteger(field.option);
@@ -85,7 +87,12 @@ export const GuildClanCommand: Command = {
     if (subcommand === "list") {
       const clans = await guildClans.list(guildId);
       if (clans.length === 0) return reply("No clans yet. Add one with `/clan add`.");
-      const lines = clans.map((clan) => `- ${clan.name ?? "Unnamed clan"} \`${clan.clanTag}\` · ${TYPE_LABELS[clan.type]}`);
+      const isHeld = await heldClans();
+      const lines = clans.map((clan) =>
+        `- ${clan.name ?? "Unnamed clan"} \`${clan.clanTag}\` · ${TYPE_LABELS[clan.type]}${
+          isHeld(guildId, clan.clanTag) ? `\n  ${HELD_CLAN_MESSAGE}` : ""
+        }`,
+      );
       return reply([`Clans (${clans.length}/${GUILD_CLAN_LIMIT}):`, ...lines].join("\n"));
     }
 
@@ -103,8 +110,11 @@ export const GuildClanCommand: Command = {
             : "This server has no FWA clans. Add one with `/clan add` and the FWA type.",
         );
       }
+      const isHeld = await heldClans();
+      const running = matching.filter((clan) => !isHeld(guildId, clan.clanTag));
+      if (running.length === 0) return reply(HELD_CLAN_MESSAGE);
       const fwaClans: typeof matching = [];
-      for (const clan of matching) {
+      for (const clan of running) {
         if (!(await isFeatureSwitchedOff(guildId, "points", clan.clanTag))) fwaClans.push(clan);
       }
       if (fwaClans.length === 0) return reply("FWA points are turned off in this server's settings.");
@@ -138,6 +148,7 @@ export const GuildClanCommand: Command = {
       // Evidence is shared per clan, so only a clan on this server's list may be asked about.
       const clan = (await guildClans.list(guildId)).find((entry) => entry.clanTag === clanTag);
       if (!clan) return reply(`\`${clanTag}\` is not on this server's list.`);
+      if ((await heldClans())(guildId, clanTag)) return reply(HELD_CLAN_MESSAGE);
       const feature = subcommand === "health" ? "reports" : subcommand;
       if (await isFeatureSwitchedOff(guildId, feature, clanTag)) {
         const label = { reports: "Health reports", cwl: "CWL reports", raids: "Raid reports" }[feature];
@@ -189,12 +200,13 @@ export const GuildClanCommand: Command = {
     // A pilot server reaches this before setup, where a listed clan is not collected yet.
     const idle = (result === "added" || result === "type_changed" || result === "already_added") &&
       !(await guildSetupService.isTurnedOn(guildId));
-    const note = `${type === "FWA" ? " Check its points with `/clan points`." : ""}${
+    const held = (await heldClans())(guildId, clanTag);
+    const note = `${type === "FWA" && !held ? " Check its points with `/clan points`." : ""}${
       idle ? "\nNothing is collected yet: run `/dusk setup` and press **Turn on Dusk**." : ""
-    }`;
+    }${held ? `\n${HELD_CLAN_MESSAGE}` : ""}`;
     if (result === "added") return reply(`Added ${name || "clan"} \`${clanTag}\` as ${TYPE_LABELS[type]}.${note}`);
     if (result === "type_changed") return reply(`\`${clanTag}\` is now ${TYPE_LABELS[type]}.${note}`);
-    if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.${idle ? note : ""}`);
+    if (result === "already_added") return reply(`\`${clanTag}\` is already on this server's list.${idle || held ? note : ""}`);
     if (result === "limit_reached") {
       return reply(`Servers can have up to ${GUILD_CLAN_LIMIT} clans. Remove one first.`);
     }

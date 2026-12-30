@@ -8,9 +8,13 @@ import { Dusk } from "../src/commands/Dusk";
 import { handleGuildSetupInteraction, registerGuildSetupHooks } from "../src/commands/GuildSetup";
 import { handleGuildIntroInteraction } from "../src/commands/GuildSetupIntro";
 import * as registration from "../src/services/AdditionalGuildCommandRegistration";
+import { blacklistClanService } from "../src/services/BlacklistClanService";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
 import * as duskits from "../src/services/DuskitsAvailability";
 import { guildClanService, type GuildClanType } from "../src/services/GuildClanService";
+import { forgetBlacklistRead } from "../src/services/GuildClanHold";
+import { initialDocument } from "../src/services/platformPolicy/policyDocument";
+import { usePlatformPolicy } from "../src/services/platformPolicy/activePolicy";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 import { GUILD_FEATURES, guildSetupService, type GuildSetupState } from "../src/services/GuildSetupService";
 import * as playerLinks from "../src/services/PlayerLinkService";
@@ -496,5 +500,46 @@ describe("member introduction", () => {
     expect(base.deferReply).toHaveBeenCalledWith({ ephemeral: true });
     expect(link).toHaveBeenCalledWith({ playerTag: "#PYLQ", targetDiscordUserId: "700000000000000007", selfService: true });
     expect(base.editReply).toHaveBeenCalledWith(expect.objectContaining({ content: "Linked #PYLQ to your account." }));
+  });
+});
+
+describe("a held clan in setup", () => {
+  const HELD = "Dusk isn't running for this clan right now.";
+
+  beforeEach(() => {
+    forgetBlacklistRead();
+    vi.spyOn(blacklistClanService, "listBlacklistClans").mockResolvedValue([{ clanTag: "#8CYR0UQ2V" } as never]);
+    usePlatformPolicy({
+      current: () => ({ managed: true, version: 1, document: initialDocument() }),
+      decide: () => "allowed",
+      offers: () => true,
+    } as never);
+  });
+  afterEach(() => usePlatformPolicy(null));
+
+  it("is linked like any other, says so on the clan screens, and is asked nothing about its wars", async () => {
+    fakeStore();
+    const panel = await open();
+    await panel.enterTags("#8CYR0UQ2V #2QPLY8GV");
+    await panel.press("type:COMPETITIVE:0");
+    await panel.press("type:COMPETITIVE:1");
+    await panel.press("add");
+    expect(saved.clans).toHaveLength(2);
+    expect(panel.text()).toContain(HELD);
+    expect(panel.text().split(HELD)).toHaveLength(2);
+    expect(panel.text().toLowerCase()).not.toContain("blacklist");
+
+    await panel.choose("pick", "#8CYR0UQ2V");
+    expect(panel.text()).toContain(HELD);
+    await panel.press("back-clans");
+    await panel.press("continue");
+    await panel.press("continue");
+    await panel.press("continue");
+    // Its private war log is not something to fix while Dusk reads none of its wars.
+    expect(panel.text()).not.toContain("war log is private");
+
+    await panel.press("turnon");
+    expect(coc.getCurrentWar).toHaveBeenCalledTimes(1);
+    expect(coc.getCurrentWar).toHaveBeenCalledWith("#2QPLY8GV");
   });
 });

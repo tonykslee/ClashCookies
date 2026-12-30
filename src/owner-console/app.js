@@ -1,8 +1,9 @@
 // The owner console in the browser. Every value from the API reaches the page as text, never as markup.
 import {
   HOME, RULE_ORDER, VERSION_SAYS, aboveCeiling, ceilingText, changeFromRow, changeTitle, changesNothing,
-  describe, duskState, featureOf, headline, isPersonal, isTested, refusalText, ruleName, ruleText, stageLabel,
+  describe, discordSays, duskState, featureOf, nameHome, serverName, headline, isPersonal, isTested, refusalText, ruleName, ruleText, stageLabel,
   setFor, stageOf, startingStages, valueLabel, versionState,
+  CHECK_WORDS, SETUP_WORDS, SYNC_WORDS, clanTypeSays, plural, serverDiscordSays, tieCounts, tieSays,
 } from "/words.js";
 
 const FAST_MS = 5_000;
@@ -22,7 +23,12 @@ const state = {
   skew: 0, // server clock minus browser clock
   unreachable: false,
   view: "features",
-  panel: null, // {type: "feature", id} or {type: "testers"}
+  panel: null, // {type: "feature" | "server", id}, {type: "clan", id: "server:#tag"} or {type: "testers"}
+  overview: null, // what the Servers and Clans screens read, only while they are used
+  overviewFailed: false,
+  serverQuery: "",
+  clanQuery: "",
+  clanFilter: "all",
   statusOpen: false,
   openChange: null,
   input: { server: "", tester: "" },
@@ -54,6 +60,8 @@ const ICONS = {
   left: "M15 5l-7 7 7 7",
   features: "M4 20V9a4 4 0 0 1 8 0v11M12 20V9a4 4 0 0 1 8 0v11M2.5 20h19",
   changes: "M12 7v5.5l3.5 2M12 21a9 9 0 1 0-9-9M3 20v-4.5h4.5",
+  servers: "M3 20V6h3.5v3H10V6h4v3h3.5V6H21v14zM10 20v-4a2 2 0 0 1 4 0v4",
+  clans: "M5 21V4M5 5h13l-3 4 3 4H5",
 };
 /** Purpose: one line icon, drawn without markup. */
 function icon(name) {
@@ -100,7 +108,10 @@ const serverNow = () => Date.now() + state.skew;
 /** Purpose: forget everything read and show the sign-in page. */
 function signedOut(note) {
   if (sheet) sheet.dialog.close();
-  Object.assign(state, { screen: "signin", user: null, policy: null, changes: [], nextBefore: null, panel: null, statusOpen: false, signInNote: note });
+  Object.assign(state, {
+    screen: "signin", user: null, policy: null, changes: [], nextBefore: null, view: "features", panel: null,
+    statusOpen: false, overview: null, overviewFailed: false, serverQuery: "", clanQuery: "", clanFilter: "all", signInNote: note,
+  });
   render();
 }
 
@@ -120,13 +131,32 @@ async function loadHistory(older = false) {
   return 200;
 }
 
+const OVERVIEW_VIEWS = ["servers", "clans"];
+let overviewRead = 0;
+/** Purpose: read what the Servers and Clans screens show. The newest read wins. */
+async function loadOverview() {
+  const read = (overviewRead += 1);
+  const answer = await request("/api/overview");
+  if (read !== overviewRead || state.screen !== "console") return;
+  if (answer.status === 401) {
+    if (!sheet) signedOut("Your session ended. Sign in again.");
+    return;
+  }
+  state.overviewFailed = answer.status !== 200 || !answer.data;
+  if (!state.overviewFailed) state.overview = answer.data;
+  render();
+}
+
 let pollTimer;
 let polling = null;
 /** Purpose: plan the next policy read; none while the page is hidden. */
 function schedule() {
   clearTimeout(pollTimer);
   if (state.screen !== "console" || document.hidden) return;
-  const waiting = !state.unreachable && duskState(state.policy, serverNow()) === "waiting";
+  const at = duskState(state.policy, serverNow());
+  const updating = at === "applied" && (state.policy.servers ?? []).some((server) =>
+    server.joined && server.status === "waiting" && server.version === state.policy.version);
+  const waiting = !state.unreachable && (at === "waiting" || updating);
   pollTimer = setTimeout(refresh, waiting ? FAST_MS : SLOW_MS);
 }
 
@@ -147,7 +177,10 @@ async function refresh() {
     }
     const moved = answer.data.version !== state.policy?.version || (state.changes[0]?.version ?? 0) < answer.data.version;
     state.policy = answer.data;
+    nameHome(state.policy);
     state.unreachable = moved ? (await loadHistory()) !== 200 : false;
+    // Not on every poll: only when the policy changed under an open Servers or Clans screen.
+    if (moved && OVERVIEW_VIEWS.includes(state.view)) await loadOverview();
   })();
   await polling;
   polling = null;
@@ -169,6 +202,7 @@ async function start() {
     state.screen = "unreachable";
     return render();
   }
+  nameHome(policy.data);
   if (location.search) history.replaceState(null, "", location.pathname);
   Object.assign(state, { screen: "console", user: session.data.user, policy: policy.data, unreachable: false });
   state.unreachable = (await loadHistory()) !== 200;
@@ -216,7 +250,7 @@ function openSheet(change, { undo } = {}) {
 
   /** Purpose: bring the sheet in line with the draft and the latest policy. */
   const update = () => {
-    const text = describe(state.policy, change);
+    const text = describe(state.policy, change, change.kind === "set-clan-decision" ? clanName(change) : undefined);
     const nothing = !draft.unknown && !draft.sending && (draft.stuck || (!undo && changesNothing(state.policy, change)));
     title.textContent = undo ? "Undo this change?" : text.title;
     effects.replaceChildren(...(undo
@@ -367,17 +401,22 @@ function openSheet(change, { undo } = {}) {
 /** Purpose: put focus back on a control that was redrawn. */
 const focusKey = (key) => key && root.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
 let panelOpener = null;
+const PANEL_VIEWS = { feature: "features", testers: "features", server: "servers", clan: "clans" };
 
-/** Purpose: show a feature or the testers beside the list, or over it on a phone. */
+/** Purpose: show a panel beside its list, or over it on a phone. */
 function openPanel(panel) {
   panelOpener = document.activeElement?.dataset?.key ?? panelOpener;
+  const view = PANEL_VIEWS[panel.type];
+  // Coming from another screen, closing returns to this thing's own row.
+  if (view !== state.view) panelOpener = `${panel.type}-${panel.id}`;
   state.panel = panel;
-  state.view = "features";
+  state.view = view;
   state.statusOpen = false;
   state.inputError = { server: "", tester: "" };
   render();
   if (PHONE.matches) root.querySelector(".rail")?.scrollTo(0, 0);
   focusKey("panel-title");
+  if (OVERVIEW_VIEWS.includes(view)) void loadOverview();
 }
 /** Purpose: close the panel and return focus to what opened it. */
 function closePanel() {
@@ -385,11 +424,12 @@ function closePanel() {
   render();
   focusKey(panelOpener);
 }
-/** Purpose: switch between Features and Changes. */
+/** Purpose: switch screens. */
 function go(view) {
   Object.assign(state, { view, panel: null, statusOpen: false });
   render();
   window.scrollTo(0, 0);
+  if (OVERVIEW_VIEWS.includes(view)) void loadOverview();
 }
 /** Purpose: open or close the status details. */
 function toggleStatus(open = !state.statusOpen) {
@@ -405,8 +445,9 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("visibilitychange", () => {
   if (state.screen !== "console") return;
-  if (document.hidden) clearTimeout(pollTimer);
-  else void refresh();
+  if (document.hidden) return clearTimeout(pollTimer);
+  void refresh();
+  if (OVERVIEW_VIEWS.includes(state.view)) void loadOverview();
 });
 PHONE.addEventListener("change", () => render());
 
@@ -444,14 +485,16 @@ function header(kind) {
   const tab = (view, text, place) =>
     h("button", { type: "button", key: `${place}-${view}`, "aria-current": state.view === view ? "page" : undefined, onclick: () => go(view) },
       place === "tab" && icon(view), h("span", {}, text));
+  const tabs = (place) => [["features", "Features"], ["servers", "Servers"], ["clans", "Clans"], ["changes", "Changes"]]
+    .map(([view, text]) => tab(view, text, place));
   return {
     sky: h("header", { class: "sky" },
       h("div", { class: "sky-in" },
         h("button", { type: "button", class: "brand", "aria-label": "Dusk, go to features", onclick: () => go("features") }, brandMark(), h("b", {}, "Dusk")),
-        h("nav", { class: "nav", "aria-label": "Sections" }, tab("features", "Features", "nav"), tab("changes", "Changes", "nav")),
+        h("nav", { class: "nav", "aria-label": "Sections" }, tabs("nav")),
         h("button", { type: "button", class: "status", key: "status", "aria-expanded": String(state.statusOpen), onclick: () => toggleStatus() },
           h("span", {}, title, h("small", {}, sub)), h("i", { class: "sun" })))),
-    tabs: h("nav", { class: "tabs", "aria-label": "Sections" }, tab("features", "Features", "tab"), tab("changes", "Changes", "tab")),
+    tabs: h("nav", { class: "tabs", "aria-label": "Sections" }, tabs("tab")),
   };
 }
 
@@ -502,9 +545,9 @@ const commandsOf = (feature) => feature.commands.map((command) => `/${command}`)
 /** The newest loaded change to one thing. */
 const latestFor = (kind, target) => state.changes.find((row) => row.kind === kind && row.target === target);
 
-/** Text for a feature whose newest change Dusk has not confirmed, or "". */
-function pending(feature) {
-  const row = latestFor("set-stage", feature.id);
+/** Text for something whose newest change Dusk has not confirmed, or "". */
+function pending(kind, target) {
+  const row = latestFor(kind, target);
   if (!row) return "";
   const at = versionState(state.policy, row.version, serverNow());
   return { waiting: "Waiting for Dusk", offline: "Saved, Dusk is offline", refused: "Not applied by Dusk" }[at] ?? "";
@@ -523,7 +566,10 @@ function testingBlock() {
       h("h2", {}, "Testing"),
       h("div", { class: "gds" },
         door(HOME, `${HOME}, always a test server`, true),
-        testServers.map((id) => door(shortId(id), `Test server ${id}`, true)),
+        testServers.map((id) => {
+          const name = serverName(state.policy, id);
+          return door(name || shortId(id), `Test server ${name ? `${name}, ` : ""}${id}`, true);
+        }),
         door("Test servers and testers", "Choose test servers and testers", false))));
 }
 
@@ -548,7 +594,7 @@ function featureList() {
       const notes = [
         !policy.saved && `Starts at ${stageLabel(feature, feature.initialStage)}`,
         ceilingText(feature),
-        pending(feature),
+        pending("set-stage", feature.id),
       ].filter(Boolean);
       return h("div", { class: selected === feature.id ? "trow sel" : "trow" },
         h("button", { type: "button", class: "tn", key: `open-${feature.id}`, onclick: () => openPanel({ type: "feature", id: feature.id }) },
@@ -562,7 +608,7 @@ function featureList() {
         h("p", { class: "small soft" }, ruleText(rule)),
         h("ul", {}, features.map((feature) => {
           const off = feature.stage === "off";
-          const note = off ? "Off" : pending(feature);
+          const note = off ? "Off" : pending("set-stage", feature.id);
           return h("li", {},
             h("button", { type: "button", class: selected === feature.id ? "sel" : "", key: `open-${feature.id}`, onclick: () => openPanel({ type: "feature", id: feature.id }) },
               h("b", {}, feature.name), note && h("small", { class: off ? "bad small" : "small soft" }, note)));
@@ -579,7 +625,8 @@ function trip(row) {
   return h("div", { class: "trip" },
     h("p", { class: "t1" }, changeTitle(state.policy, row)),
     h("div", { class: "path" }, h("div", { class: "stop done" }, "Saved"), h("div", { class: `stop last ${last[0]}` }, last[1])),
-    h("p", { class: "say small soft" }, VERSION_SAYS[at]));
+    h("p", { class: "say small soft" }, VERSION_SAYS[at]),
+    discordSays(state.policy, row.version) && h("p", { class: "say small soft" }, discordSays(state.policy, row.version)));
 }
 
 /** Purpose: short rows of earlier changes. */
@@ -589,7 +636,7 @@ const historyList = (rows) => h("ul", { class: "rows" }, rows.map((row) =>
 /** Purpose: the panel with its close and back controls. */
 function panelFrame(...content) {
   return h("aside", { class: "rail detail" },
-    h("button", { type: "button", class: "back", onclick: closePanel }, icon("left"), "All features"),
+    h("button", { type: "button", class: "back", onclick: closePanel }, icon("left"), `All ${state.view}`),
     h("button", { type: "button", class: "x", "aria-label": "Close", onclick: closePanel }, icon("cross")),
     content);
 }
@@ -622,10 +669,13 @@ function featurePanel(id) {
 }
 
 /** One of the two Discord ID lists, with a box to paste a new ID into. */
-function idList(which, { title, label, addName, ids, always, change }) {
+function idList(which, { title, label, addName, ids, always, change, known = [] }) {
   const add = (event) => {
     event.preventDefault();
-    const id = state.input[which].trim();
+    const typed = state.input[which].trim();
+    // A name typed in full picks that server, when only one has it.
+    const named = known.filter((server) => server.name.toLowerCase() === typed.toLowerCase());
+    const id = named.length === 1 ? named[0].id : typed;
     state.inputError[which] = !DISCORD_ID.test(id) ? "Paste a Discord ID: 17 to 20 digits." : ids.includes(id) ? "That one is already listed." : "";
     render();
     if (!state.inputError[which]) openSheet(change(id, true));
@@ -634,33 +684,287 @@ function idList(which, { title, label, addName, ids, always, change }) {
     h("h3", {}, title),
     h("ul", { class: "rows" },
       h("li", {}, h("div", {}, h("b", {}, always[0]), h("small", {}, always[1]))),
-      ids.map((id) => h("li", {},
-        h("div", {}, h("b", { class: "id" }, id)),
-        h("button", { type: "button", class: "link", key: `remove-${id}`, "aria-label": `Remove ${id}`, onclick: () => openSheet(change(id, false)) }, "Remove")))),
+      ids.map((id) => {
+        const name = which === "server" ? serverName(state.policy, id) : "";
+        return h("li", {},
+          h("div", {}, name ? [h("b", {}, name), h("small", { class: "id" }, id)] : h("b", { class: "id" }, id)),
+          h("button", { type: "button", class: "link", key: `remove-${id}`, "aria-label": `Remove ${name ? `${name}, ` : ""}${id}`, onclick: () => openSheet(change(id, false)) }, "Remove"));
+      })),
     h("form", { class: "add", onsubmit: add },
       h("input", {
-        class: "field", key: `input-${which}`, "aria-label": label, placeholder: label, inputmode: "numeric", autocomplete: "off",
+        class: "field", key: `input-${which}`, "aria-label": label, autocomplete: "off",
+        // With recorded servers the box also searches them by name.
+        placeholder: known.length ? "Search a server or paste its ID" : label,
+        inputmode: known.length ? "search" : "numeric", list: known.length ? `known-${which}` : undefined,
         value: state.input[which], oninput: (event) => (state.input[which] = event.target.value),
       }),
+      known.length > 0 && h("datalist", { id: `known-${which}` }, known.map((server) => h("option", { value: server.id }, server.name))),
       h("button", { type: "submit", class: "btn quiet", key: `add-${which}`, "aria-label": addName }, "Add")),
     state.inputError[which] && h("p", { class: "bad small", role: "alert" }, state.inputError[which]));
 }
 
 /** Purpose: test servers and testers. */
 function testersPanel() {
-  const { testServers, testers } = state.policy;
+  const { testServers, testers, servers = [] } = state.policy;
+  const known = servers.filter((server) => server.joined && !server.isPrimary && server.name && !testServers.includes(server.id));
   return panelFrame(
     h("div", { class: "sect" },
       panelTitle("Test servers and testers"),
       h("p", {}, "Test servers get everything you set to Test servers. One list covers every test.")),
     idList("server", {
-      title: "Test servers", label: "Paste a server ID", addName: "Add test server", ids: testServers, always: [HOME, "Always a test server"],
+      title: "Test servers", label: "Paste a server ID", addName: "Add test server", ids: testServers, known, always: [HOME, "Always a test server"],
       change: (guildId, on) => ({ kind: "set-test-server", guildId, on }),
     }),
     idList("tester", {
       title: "Testers for personal commands", label: "Paste an account ID", addName: "Add tester", ids: testers, always: ["You", "Always a tester"],
       change: (userId, on) => ({ kind: "set-tester", userId, on }),
     }));
+}
+
+/* ---- servers and clans ---- */
+
+const clanKey = (clan) => `${clan.guildId ?? "home"}:${clan.clanTag}`;
+/** Purpose: the name of a clan's server. */
+const serverOf = (clan) => (clan.home ? HOME : serverName(state.policy, clan.guildId) || `Server ${clan.guildId}`);
+/** Purpose: the recorded name of the clan a decision is about, or its tag. */
+const clanName = ({ guildId, clanTag }) =>
+  state.overview?.clans?.find((clan) => clan.guildId === guildId && clan.clanTag === clanTag)?.name ?? clanTag;
+const matching = (query, ...words) => words.join(" ").toLowerCase().includes(query.trim().toLowerCase());
+const isBad = (check) => check === "held" || check === "blacklisted";
+
+/** The last syncs, oldest first. A war clan has none; anything unread is said to be unknown. */
+function syncMarks(clan) {
+  if (clan.type !== "FWA") return h("span", { class: "nol soft small" }, "War clan");
+  if (!clan.syncs) return h("span", { class: "nol soft small" }, "Unknown");
+  if (!clan.syncs.length) return h("span", { class: "nol soft small" }, "n/a");
+  const spoken = `Last ${plural(clan.syncs.length, "sync")}, oldest first: ${clan.syncs.map((sync) => SYNC_WORDS[sync.outcome][1]).join(", ")}`;
+  return h("span", { class: "emo", role: "img", "aria-label": spoken },
+    clan.syncs.map((sync) => h("i", { title: SYNC_WORDS[sync.outcome][1], "aria-hidden": "true" }, SYNC_WORDS[sync.outcome][0])));
+}
+
+/** Purpose: the similar lineups figure, "n/a" without enough data, "Unknown" when it was not read. */
+const similarShort = (clan) => (!state.overview.similarKnown ? "Unknown" : clan.similar?.short ?? "n/a");
+
+/** Purpose: what a screen says while its details load or when they did not. */
+function overviewNote() {
+  if (state.overviewFailed) {
+    return h("div", { class: "note bad banner" },
+      h("p", {}, state.overview ? "The details did not load again. What you see may be old." : "The details did not load."),
+      h("button", { type: "button", class: "link", key: "retry", onclick: loadOverview }, "Try again"));
+  }
+  return !state.overview && h("p", { class: "empty" }, "Loading");
+}
+
+/** A find box that redraws only its own list, so typing is never interrupted. */
+function findList(key, label, rows) {
+  const list = h("div", {}, rows());
+  const box = h("input", {
+    class: "field", type: "search", key, "aria-label": label, placeholder: label, autocomplete: "off", value: state[key],
+    oninput: (event) => {
+      state[key] = event.target.value;
+      list.replaceChildren(...[rows()].flat().filter(Boolean));
+    },
+  });
+  return { box, list };
+}
+
+/** Purpose: every server, those with a flag first. */
+function serversView() {
+  const { policy, overview } = state;
+  const extra = new Map((overview?.servers ?? []).map((row) => [row.id, row]));
+  const flagged = (server) => (extra.get(server.id)?.ties?.status === "flagged" ? 1 : 0);
+  const all = [...(policy.servers ?? [])].sort((a, b) => Number(b.joined) - Number(a.joined) || flagged(b) - flagged(a));
+  const statusOfServer = (server) =>
+    !server.joined ? "Dusk left" : server.isPrimary ? "Home server" : SETUP_WORDS[extra.get(server.id)?.setup] ?? "Unknown";
+  const row = (server) => {
+    const found = extra.get(server.id);
+    // The home server's own clans are not all in the list servers link clans to.
+    const clans = server.isPrimary && overview?.homeKnown && overview.clans && !overview.truncated
+      ? overview.clans.filter((clan) => clan.home).length : found?.clans ?? null;
+    const test = server.isPrimary || policy.testServers.includes(server.id);
+    const discord = serverDiscordSays(policy, server);
+    const marks = [test && !server.isPrimary && "Test server", discord.endsWith("waiting") || discord.endsWith("failed") ? discord : ""].filter(Boolean);
+    return h("button", {
+      type: "button", class: state.panel?.id === server.id ? "srow sel" : "srow", key: `server-${server.id}`,
+      onclick: () => openPanel({ type: "server", id: server.id }),
+    },
+      h("span", { class: "sname" }, h("b", {}, server.name || server.id), marks.length > 0 && h("small", { class: "soft small" }, marks.join(", "))),
+      h("span", { class: "sstat small" }, statusOfServer(server)),
+      h("span", { class: "scount small" }, clans === null ? "Clans unknown" : plural(clans, "clan")),
+      h("span", { class: found?.ties?.status === "flagged" ? "sties small bad" : "sties small soft" },
+        found?.ties?.status !== "flagged" && h("span", { class: "onlym" }, "Members: "),
+        found?.ties?.status === "flagged" ? `${tieCounts(found.ties.clans[0])} in a blacklisted clan` : tieSays(found?.ties)));
+  };
+  const rows = () => {
+    const shown = all.filter((server) => matching(state.serverQuery, server.name, server.id));
+    return shown.length ? shown.map(row) : h("p", { class: "empty" }, all.length ? "No server matches." : "Dusk hasn't recorded any server yet.");
+  };
+  const find = findList("serverQuery", "Find a server", rows);
+  return h("div", { class: "main" },
+    h("div", { class: "top" }, h("h1", {}, "Servers")),
+    overviewNote(),
+    overview && [
+      h("div", { class: "tools" }, find.box),
+      h("div", { class: "srow shead", "aria-hidden": "true" }, h("span", {}, "Server"), h("span", {}, "Status"), h("span", {}, "Clans"), h("span", {}, "Members’ accounts")),
+      find.list,
+    ]);
+}
+
+/** Purpose: every clan, those needing a decision first. */
+function clansView() {
+  const { policy, overview } = state;
+  const autoHold = policy.holds.autoHold ?? true;
+  const gate = h("div", { class: "gate" },
+    h("div", {},
+      h("b", {}, "Hold blacklisted clans"),
+      h("p", { class: "small soft" },
+        !policy.saved ? "Nothing is held yet: no policy is saved."
+          : autoHold ? "Dusk does nothing for them until you decide." : "Off. Only clans you hold yourself are held."),
+      pending("set-auto-hold", "automatic") && h("p", { class: "small soft" }, pending("set-auto-hold", "automatic"))),
+    h("button", {
+      type: "button", class: "sw", role: "switch", key: "auto-hold", "aria-label": "Hold blacklisted clans", "aria-checked": String(autoHold),
+      onclick: () => openSheet({ kind: "set-auto-hold", on: !autoHold }),
+    }));
+  if (!overview) return h("div", { class: "main" }, h("div", { class: "top" }, h("h1", {}, "Clans")), gate, overviewNote());
+
+  const rank = (clan) => (clan.needsLook ? 0 : clan.check === "unknown" ? 1 : 2);
+  const all = [...(overview.clans ?? [])].sort((a, b) =>
+    rank(a) - rank(b) || serverOf(a).localeCompare(serverOf(b)) || a.name.localeCompare(b.name));
+  const filters = {
+    all: () => true,
+    look: (clan) => clan.needsLook,
+    upset: (clan) => !!clan.syncs?.some((sync) => sync.outcome === "upset"),
+  };
+  const row = (clan) => {
+    const waiting = !clan.home && pending("set-clan-decision", `${clan.guildId}:${clan.clanTag}`);
+    return h("button", {
+      type: "button", class: state.panel?.id === clanKey(clan) ? "krow sel" : "krow", key: `clan-${clanKey(clan)}`,
+      onclick: () => openPanel({ type: "clan", id: clanKey(clan) }),
+    },
+      h("span", { class: "kname" }, h("b", {}, clan.name), h("small", { class: "soft small" }, serverOf(clan))),
+      h("span", { class: "kchk small" },
+        h("span", { class: isBad(clan.check) ? "bad" : "" }, CHECK_WORDS[clan.check]),
+        waiting && h("small", { class: "soft small" }, waiting)),
+      h("span", { class: "ksim small" }, h("span", { class: "onlym" }, "Similar "), similarShort(clan)),
+      h("span", { class: "klast" }, syncMarks(clan)));
+  };
+  const rows = () => {
+    const shown = all.filter((clan) => filters[state.clanFilter](clan) && matching(state.clanQuery, clan.name, clan.clanTag, serverOf(clan)));
+    if (shown.length) return shown.map(row);
+    const empty = !overview.clans ? "The clan lists could not be read."
+      : state.clanQuery.trim() ? "No clan matches."
+      : state.clanFilter === "look" ? (overview.blacklistKnown ? "Nothing needs a look." : "Unknown: there is no blacklist to check against.")
+      : state.clanFilter === "upset" ? "No lose war won in the last five syncs." : "No clans yet.";
+    return h("p", { class: "empty" }, empty);
+  };
+  const find = findList("clanQuery", "Find a clan or server", rows);
+  const chip = (value, text) => h("button", {
+    type: "button", key: `filter-${value}`, "aria-pressed": String(state.clanFilter === value),
+    onclick: () => { state.clanFilter = value; render(); },
+  }, `${text} ${all.filter(filters[value]).length}`);
+  return h("div", { class: "main" },
+    h("div", { class: "top" }, h("h1", {}, "Clans")),
+    gate,
+    overviewNote(),
+    !overview.blacklistKnown && h("p", { class: "note banner" }, "The blacklist is empty or could not be read, so no clan counts as clear."),
+    !overview.homeKnown && h("p", { class: "note banner" }, `${HOME}'s own clans could not be read.`),
+    overview.truncated && h("p", { class: "note banner" }, "Not every clan is listed."),
+    h("div", { class: "tools" }, find.box, h("div", { class: "chips", role: "group", "aria-label": "Filter" },
+      chip("all", "All"), chip("look", "Needs a look"), chip("upset", "🏴‍☠️ Won a lose war"))),
+    h("div", { class: "krow khead", "aria-hidden": "true" }, h("span", {}, "Clan"), h("span", {}, "Blacklist check"), h("span", {}, "Similar lineups"), h("span", {}, "Last 5 syncs")),
+    find.list,
+    h("ul", { class: "legend small soft", "aria-label": "Sync marks" }, Object.values(SYNC_WORDS).map(([mark, text]) =>
+      h("li", {}, h("i", { "aria-hidden": "true" }, mark), text))));
+}
+
+/** Purpose: one server: what it is, its clans and what its members' linked accounts show. */
+function serverPanel(id) {
+  const { policy, overview } = state;
+  const server = (policy.servers ?? []).find((row) => row.id === id);
+  if (!server) return panelFrame(panelTitle("Not listed any more"));
+  const found = overview?.servers?.find((row) => row.id === id);
+  const test = server.isPrimary || policy.testServers.includes(id);
+  const clans = overview?.clans?.filter((clan) => clan.guildId === id || (server.isPrimary && clan.home));
+  const changes = state.changes.filter((row) =>
+    (row.kind === "set-test-server" && row.target === id) || (row.kind === "set-clan-decision" && row.target.startsWith(`${id}:`)));
+  const discord = serverDiscordSays(policy, server);
+  const ties = found?.ties;
+  return panelFrame(
+    h("div", { class: "sect" },
+      panelTitle(server.name || id),
+      h("p", {}, !server.joined ? "Dusk left this server." : server.isPrimary ? "Home server." : `${SETUP_WORDS[found?.setup] ?? "Setup unknown"}.`),
+      h("p", { class: "small soft" }, `Server ID ${id}`),
+      discord && h("p", { class: discord.endsWith("failed") ? "small bad" : "small soft" }, `${discord} for version ${server.version}.`)),
+    h("ul", { class: "rows" }, h("li", {},
+      h("div", {}, h("b", {}, "Test server"), h("small", {}, server.isPrimary ? "Always a test server" : "Gets what is set to Test servers")),
+      !server.isPrimary && h("button", {
+        type: "button", class: "sw", role: "switch", key: "test-server", "aria-label": `${server.name || id} is a test server`, "aria-checked": String(test),
+        onclick: () => openSheet({ kind: "set-test-server", guildId: id, on: !test }),
+      }))),
+    changes[0] && trip(changes[0]),
+    overviewNote(),
+    overview && h("div", { class: "sect" },
+      h("h3", {}, "Clans"),
+      !clans ? h("p", { class: "small soft" }, "Unknown") : !clans.length ? h("p", { class: "small soft" }, "No clan linked.")
+        : h("ul", { class: "rows" }, clans.map((clan) => h("li", {},
+          h("button", { type: "button", class: "open", key: `clan-${clanKey(clan)}`, onclick: () => openPanel({ type: "clan", id: clanKey(clan) }) },
+            h("b", {}, clan.name), h("small", { class: isBad(clan.check) ? "bad" : "" }, CHECK_WORDS[clan.check])),
+          syncMarks(clan))))),
+    overview && h("div", { class: "sect" },
+      h("h3", {}, "Members’ accounts"),
+      h("p", { class: ties?.status === "flagged" ? "bad" : "" }, tieSays(ties)),
+      ties?.status === "flagged" && h("ul", { class: "rows" }, ties.clans.map((clan) =>
+        h("li", {}, h("div", {}, h("b", {}, clan.name || clan.clanTag), h("small", {}, `${tieCounts(clan)}. This clan is blacklisted.`))))),
+      ties?.checkedAt && h("p", { class: "small soft" }, `Checked ${day(ties.checkedAt)}.`)),
+    changes.length > 1 && h("div", { class: "sect" }, h("h3", {}, "Earlier changes"), historyList(changes.slice(1, 4))));
+}
+
+/** Purpose: one clan in one server: its check, the owner's decision, its syncs and lineups. */
+function clanPanel(key) {
+  const { policy, overview } = state;
+  const clan = overview?.clans?.find((row) => clanKey(row) === key);
+  if (!clan) return panelFrame(panelTitle(overview ? "Not listed any more" : "Loading"), overviewNote());
+  const target = `${clan.guildId}:${clan.clanTag}`;
+  const rows = clan.home ? [] : state.changes.filter((row) => row.kind === "set-clan-decision" && row.target === target);
+  const decide = (value, text, quiet) => h("button", {
+    type: "button", class: quiet ? "btn quiet" : "btn", key: `decide-${value}`,
+    onclick: () => openSheet({ kind: "set-clan-decision", guildId: clan.guildId, clanTag: clan.clanTag, value }),
+  }, text);
+  const says = clan.home ? `${HOME} is never held.`
+    : !policy.saved ? "Nothing is held yet: no policy is saved."
+    : clan.check === "held" ? "Dusk does nothing for this clan in this server."
+    : clan.check === "blacklisted" ? "Dusk is still working for it."
+    : clan.check === "allowed" ? "Dusk works for this clan in this server."
+    : clan.check === "unknown" ? "The blacklist could not say." : "";
+  const server = (policy.servers ?? []).find((row) => (clan.home ? row.isPrimary : row.id === clan.guildId));
+  return panelFrame(
+    h("div", { class: "sect" },
+      panelTitle(clan.name),
+      h("p", { class: "small soft" }, `${clan.clanTag}. ${clanTypeSays(clan.type)}.`),
+      server ? h("button", { type: "button", class: "link", key: "to-server", onclick: () => openPanel({ type: "server", id: server.id }) }, `Open ${serverOf(clan)}`)
+        : h("p", { class: "small soft" }, serverOf(clan))),
+    h("div", { class: "sect" },
+      h("h3", {}, "Blacklist check"),
+      h("p", { class: isBad(clan.check) ? "bad" : "" }, CHECK_WORDS[clan.check]),
+      says && h("p", { class: "small soft" }, says),
+      !clan.home && clan.decision !== "auto" && h("p", { class: "small soft" }, `Your decision: ${clan.decision === "allow" ? "allow" : "hold"}.`),
+      !clan.home && clan.guildId && h("div", { class: "btns" },
+        clan.decision !== "allow" && clan.check !== "clear" && decide("allow", "Allow"),
+        clan.decision !== "hold" && decide("hold", clan.check === "held" ? "Keep on hold" : "Hold", true),
+        clan.decision !== "auto" && decide("auto", "Back to automatic", true))),
+    rows[0] && trip(rows[0]),
+    overviewNote(),
+    clan.type === "FWA" && h("div", { class: "sect" },
+      h("h3", {}, "Last 5 syncs"),
+      !clan.syncs ? h("p", { class: "small soft" }, "Unknown") : !clan.syncs.length ? h("p", { class: "small soft" }, "n/a")
+        : h("ul", { class: "rows wars" }, clan.syncs.map((sync) => h("li", {},
+          h("i", { "aria-hidden": "true" }, SYNC_WORDS[sync.outcome][0]),
+          h("div", {}, h("b", {}, SYNC_WORDS[sync.outcome][1]), h("small", {}, day(sync.at))))))),
+    clan.type === "FWA" && h("div", { class: "sect" },
+      h("h3", {}, "Similar FWA lineups"),
+      h("p", {}, !overview.similarKnown ? "Unknown" : clan.similar?.text ?? "n/a"),
+      clan.similar && h("p", { class: "small soft" }, `From the last sync, ${day(clan.similar.at)}.`)),
+    rows.length > 1 && h("div", { class: "sect" }, h("h3", {}, "Earlier changes"), historyList(rows.slice(1, 4))));
 }
 
 /** Purpose: the newest changes beside the feature list. */
@@ -696,11 +1000,13 @@ function changesView() {
         h("button", { type: "button", key: `change-${change.version}`, "aria-expanded": String(open), onclick: () => { state.openChange = open ? null : change.version; render(); } },
           changeTitle(policy, change)),
         h("p", { class: "soft" }, change.reason)),
-      h("p", { class: at === "offline" || at === "refused" ? "say small bad" : "say small soft" }, VERSION_SAYS[at]),
+      h("p", { class: at === "offline" || at === "refused" ? "say small bad" : "say small soft" },
+        VERSION_SAYS[at], discordSays(policy, change.version) && ` ${discordSays(policy, change.version)}`),
       open && h("dl", { class: "more" },
         h("div", {}, h("dt", {}, "Before"), h("dd", {}, valueLabel(policy, change, change.before))),
         h("div", {}, h("dt", {}, "After"), h("dd", {}, valueLabel(policy, change, change.after))),
         h("div", {}, h("dt", {}, "Policy version"), h("dd", {}, String(change.version))),
+        change.kind === "set-test-server" && h("div", {}, h("dt", {}, "Server ID"), h("dd", {}, change.target)),
         change.undoesVersion && h("div", {}, h("dt", {}, "Undoes version"), h("dd", {}, String(change.undoesVersion))),
         h("div", { class: "undo" }, superseded
           ? h("p", { class: "small soft" }, "A later change replaced this, so it cannot be undone.")
@@ -713,17 +1019,25 @@ function changesView() {
     state.nextBefore && h("button", { type: "button", class: "btn quiet older", key: "older", onclick: showOlder }, "Show older changes"));
 }
 
+/** Purpose: the panel of the current screen, or none. */
+function openedPanel() {
+  const { panel, view } = state;
+  if (!panel || PANEL_VIEWS[panel.type] !== view) return null;
+  if (panel.type === "testers") return testersPanel();
+  return { feature: featurePanel, server: serverPanel, clan: clanPanel }[panel.type](panel.id);
+}
+
 /** Purpose: the signed-in screen. */
 function consoleScreen(kind) {
   const { sky, tabs } = header(kind);
-  const panel = state.view !== "features" || !state.panel ? null
-    : state.panel.type === "testers" ? testersPanel() : featurePanel(state.panel.id);
+  const panel = openedPanel();
   const covered = !!panel && PHONE.matches;
   sky.inert = covered;
   tabs.inert = covered;
-  const content = state.view === "changes" ? changesView() : featureList();
+  const content = { features: featureList, servers: serversView, clans: clansView, changes: changesView }[state.view]();
   content.inert = covered;
-  return [sky, statusPopover(kind), h("main", { class: state.view === "changes" ? "page full" : "page" }, content, panel ?? (state.view === "features" && latestRail())), tabs];
+  const aside = panel ?? (state.view === "features" && latestRail());
+  return [sky, statusPopover(kind), h("main", { class: aside || state.view === "features" ? "page" : "page full" }, content, aside), tabs];
 }
 
 /** Purpose: the status shown at the top. */
@@ -738,7 +1052,7 @@ function render() {
     state.nextBefore, state.changes.map((row) => [row.version, policy && versionState(policy, row.version, serverNow())]),
     // The heartbeat moves on every report; only the open status box shows its time.
     policy && { ...policy, runtime: { ...policy.runtime, heartbeatAt: state.statusOpen && policy.runtime.heartbeatAt } },
-    PHONE.matches,
+    PHONE.matches, state.overview, state.overviewFailed, state.clanFilter,
   ]);
   if (next === drawn) return;
   drawn = next;
@@ -755,6 +1069,8 @@ function render() {
   root.replaceChildren(...content.filter(Boolean));
   if (rail) root.querySelector(".rail")?.scrollTo(0, rail);
   focusKey(focused);
+  // A decision button can be gone once its decision is saved; focus stays in the panel.
+  if (focused && state.panel && !root.contains(document.activeElement)) focusKey("panel-title");
 }
 
 // Heartbeats go stale between polls too.

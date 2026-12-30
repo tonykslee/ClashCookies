@@ -18,6 +18,7 @@ import {
 } from "discord.js";
 import type { ClanProfile } from "../services/GuildSetupClanLookupService";
 import type { SetupCheck } from "../services/GuildSetupPermissionService";
+import { HELD_CLAN_MESSAGE } from "../services/GuildClanHold";
 import { GUILD_CLAN_LIMIT, type GuildClanType } from "../services/GuildClanService";
 import {
   CLAN_FEATURES,
@@ -229,7 +230,12 @@ export function capacityView(id: ControlId, input: { guildName: string; rosters:
     .addActionRowComponents(buttons(id, ["hub", "Open settings", ButtonStyle.Primary]));
 }
 
-export type ListedClan = GuildSetupState["clans"][number] & { profile: ClanProfile | null };
+/** `held`: Dusk does no work for this clan here (`GuildClanHold`). */
+export type ListedClan = GuildSetupState["clans"][number] & { profile: ClanProfile | null; held: boolean };
+
+/** A held clan shows only the neutral message; otherwise a private war log is worth fixing. */
+const clanWarning = (clan: ListedClan) =>
+  clan.held ? `\n⚠️ ${HELD_CLAN_MESSAGE}` : clan.profile?.warLogPublic === false ? "\n⚠️ War log is private" : "";
 
 export function clansView(id: ControlId, input: { clans: ListedClan[]; onboarding: boolean; notice?: string | null }) {
   const { clans } = input;
@@ -240,7 +246,7 @@ export function clansView(id: ControlId, input: { clans: ListedClan[]; onboardin
     const members = clan.profile?.members;
     addClanBlock(
       box,
-      `**${plain(clan.profile?.name ?? clan.name ?? "Unnamed clan")}** \`${clan.clanTag}\`\n${CLAN_TYPE_LABELS[clan.type]}${members == null ? "" : `, ${members} members`}${clan.profile?.warLogPublic === false ? "\n⚠️ War log is private" : ""}`,
+      `**${plain(clan.profile?.name ?? clan.name ?? "Unnamed clan")}** \`${clan.clanTag}\`\n${CLAN_TYPE_LABELS[clan.type]}${members == null ? "" : `, ${members} members`}${clanWarning(clan)}`,
       clan.profile?.badgeUrl,
     );
   }
@@ -279,7 +285,7 @@ export function clanView(
   const members = clan.profile?.members;
   addClanBlock(
     box,
-    `## ${plain(clan.profile?.name ?? clan.name ?? "Unnamed clan")}\n\`${clan.clanTag}\`${members == null ? "" : `, ${members} members`}`,
+    `## ${plain(clan.profile?.name ?? clan.name ?? "Unnamed clan")}\n\`${clan.clanTag}\`${members == null ? "" : `, ${members} members`}${clan.held ? `\n⚠️ ${HELD_CLAN_MESSAGE}` : ""}`,
     clan.profile?.badgeUrl,
   );
   box.addTextDisplayComponents(text("**Type**")).addActionRowComponents(

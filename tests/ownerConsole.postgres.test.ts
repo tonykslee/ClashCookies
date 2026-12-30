@@ -4,6 +4,7 @@ import http from "node:http";
 import { createServer, type AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { COMPO_SIMILAR_CORE_POLICY } from "../src/helper/compoRosterScoring";
 import { prisma } from "../src/prisma";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
@@ -79,7 +80,9 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     await resetDisposableDatabase(
       prisma,
       url!,
-      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "BotSetting"],
+      ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting",
+        "GuildClan", "BlacklistClan", "GuildSetup", "TrackedClan", "ClanWarHistory", "FwaClanWarLogCurrent",
+        "SyncClanReadinessSnapshot", "BlacklistMemberTie", "BlacklistMemberTieCoverage"],
       "owner_console_test",
     );
     for (let run = 0; run < 2; run += 1) {
@@ -135,7 +138,7 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect(await save("b", 1, { kind: "set-test-server", guildId: SERVER, on: true })).toMatchObject({ status: 201 });
     expect(await save("a", 0, stage("todo", "off"))).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
     expect(await save("c", 0, stage("link", "off"))).toMatchObject({ status: 409, body: { outcome: "conflict", version: 2 } });
-    expect(await save("d", 2, stage("roster", "on"))).toMatchObject({ status: 422, body: { outcome: "above_ceiling" } });
+    expect(await save("d", 2, stage("ticket", "on"))).toMatchObject({ status: 422, body: { outcome: "above_ceiling" } });
     expect(await send("/api/policy/undo", { requestId: "e", expectedVersion: 2, reason: "resolved", version: 1 })).toMatchObject({
       status: 201,
       body: { outcome: "saved", version: 3 },
@@ -143,7 +146,11 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
 
     const at = new Date("2026-01-02T03:04:05.000Z");
     await prisma.platformPolicyRuntime.create({ data: { id: 1, appliedVersion: 2, appliedAt: at, heartbeatAt: at } });
+    const server = { guildId: SERVER, name: "Test server", isPrimary: false, joined: true, version: 2, status: "waiting", attempts: 1 };
+    await prisma.platformPolicyGuild.create({ data: { ...server, errorCategory: "rate_limited", updatedAt: at } });
     const policy = (await send("/api/policy")).body;
+    expect(policy.servers).toEqual([{ id: SERVER, name: "Test server", isPrimary: false, joined: true, status: "waiting",
+      version: 2, attempts: 1, errorCategory: "rate_limited", updatedAt: at.toISOString() }]);
     expect(policy).toMatchObject({ saved: true, version: 3, testServers: [SERVER], runtime: { known: true, appliedVersion: 2 } });
     expect(policy.features.find((feature: any) => feature.id === "todo").stage).toBe("on");
 
@@ -158,8 +165,23 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     ['TRUNCATE "PlatformPolicyChange"', "PlatformPolicyChange"],
     ['DELETE FROM "PlatformPolicyState"', "PlatformPolicyState"],
     ['UPDATE "PlatformPolicyRuntime" SET "refusal" = NULL', "PlatformPolicyRuntime"],
+    ['UPDATE "PlatformPolicyGuild" SET "status" = \'updated\'', "PlatformPolicyGuild"],
+    ['INSERT INTO "PlatformPolicyGuild" VALUES (\'1\', \'x\', false, true, 0, \'updated\', 0, NULL, now())', "PlatformPolicyGuild"],
+    ['DELETE FROM "PlatformPolicyGuild"', "PlatformPolicyGuild"],
+    ['UPDATE "GuildClan" SET "name" = NULL', "GuildClan"],
+    ['DELETE FROM "GuildClan"', "GuildClan"],
+    ['UPDATE "BlacklistClan" SET "active" = false', "BlacklistClan"],
+    ['DELETE FROM "BlacklistClan"', "BlacklistClan"],
     ['SELECT * FROM "BotSetting"', "BotSetting"],
     ['SELECT * FROM "PlayerLink"', "PlayerLink"],
+    ['SELECT "fillerPlayerTags" FROM "SyncClanReadinessSnapshot"', "SyncClanReadinessSnapshot"],
+    ['SELECT "leaderChannelId" FROM "TrackedClan"', "TrackedClan"],
+    ['SELECT "leaderRoleId" FROM "GuildSetup"', "GuildSetup"],
+    ['SELECT "opponentName" FROM "ClanWarHistory"', "ClanWarHistory"],
+    ['SELECT "clanName" FROM "FwaClanWarLogCurrent"', "FwaClanWarLogCurrent"],
+    ['DELETE FROM "BlacklistMemberTie"', "BlacklistMemberTie"],
+    ['UPDATE "BlacklistMemberTieCoverage" SET "observedAt" = now()', "BlacklistMemberTieCoverage"],
+    ['UPDATE "TrackedClan" SET "name" = NULL', "TrackedClan"],
     ['CREATE TABLE "Extra" ("id" INTEGER)', "schema public"],
   ])("refuses the role: %s", (statement, what) => {
     const run = prismaCli(["db", "execute", "--url", roleUrl, "--stdin"], `${statement};`);
@@ -168,13 +190,95 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect(run.stderr).toContain(what);
   }, 30_000);
 
+  it("shows linked clan holds, saves a decision, and says unknown without the grants", async () => {
+    const at = new Date("2026-01-02T03:04:05.000Z");
+    const clanTag = "#2QG2C08UP";
+    await prisma.guildClan.create({ data: { guildId: SERVER, clanTag, name: "Synthetic" } });
+    await prisma.blacklistClan.create({ data: { clanTag, sourceLabel: "synthetic", firstSeenAt: at, lastSeenAt: at } });
+    const holds = async () => (await send("/api/policy")).body.holds;
+    const row = { guildId: SERVER, clanTag, name: "Synthetic", type: "COMPETITIVE", blacklisted: true };
+    expect(await holds()).toEqual({
+      autoHold: true, blacklistKnown: true, truncated: false, clans: [{ ...row, decision: "auto", held: true }],
+    });
+    const at3 = (await send("/api/policy")).body.version;
+    expect(await save("h", at3, { kind: "set-clan-decision", guildId: SERVER, clanTag, value: "allow" }))
+      .toMatchObject({ status: 201 });
+    expect((await holds()).clans).toEqual([{ ...row, decision: "allow", held: false }]);
+
+    const revoke = (table: string) => prisma.$executeRawUnsafe(`REVOKE SELECT ON "${table}" FROM dusk_owner_console`);
+    await revoke("BlacklistClan");
+    expect(await holds()).toMatchObject({ blacklistKnown: false, clans: [{ clanTag, blacklisted: null }] });
+    await revoke("GuildClan");
+    expect(await holds()).toMatchObject({ autoHold: true, clans: null });
+    // The rest of the policy stays readable.
+    expect((await send("/api/policy")).body.saved).toBe(true);
+    await prisma.$executeRawUnsafe(`GRANT SELECT ON "GuildClan", "BlacklistClan" TO dusk_owner_console`);
+  }, 30_000);
+
+  it("reads the Servers and Clans screens through the column grants, and loses only what it may not read", async () => {
+    const hours = (count: number) => new Date(Date.now() - count * 3_600_000);
+    const home = "200000000000000009";
+    const [bad, ours] = ["#2QG2C08UP", "#2QG2C08UL"];
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: home, name: "Home", isPrimary: true, joined: true, version: 0, status: "updated", attempts: 0, updatedAt: hours(1) },
+    });
+    await prisma.guildSetup.create({ data: { guildId: SERVER, activatedAt: hours(100) } });
+    await prisma.trackedClan.create({ data: { tag: ours, name: "Ours" } });
+    await prisma.clanWarHistory.create({
+      data: { clanTag: ours, matchType: "FWA", expectedOutcome: "LOSE", actualOutcome: "WIN", clanStars: 101,
+        warStartTime: hours(48), warEndTime: hours(24) },
+    });
+    await prisma.fwaClanWarLogCurrent.create({
+      data: { clanTag: bad, endTime: hours(24), teamSize: 50, opponentTag: "#2QG2C08UG", opponentInfo: "fwa", result: "win",
+        sourceSyncedAt: hours(1) },
+    });
+    await prisma.syncClanReadinessSnapshot.create({
+      data: { guildId: home, syncTime: hours(20), clanTag: ours, memberCount: 50, unresolvedWeightCount: 0,
+        projectionComplete: true, algorithmVersion: "synthetic", compositionCapture: JSON.stringify({ fwaLineupSimilarity: {
+          algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 10, referenceCount: 40 } }) },
+    });
+    await prisma.blacklistMemberTie.create({
+      data: { guildId: SERVER, clanTag: bad, memberCount: 4, leaderMemberCount: 1, accountCount: 4,
+        firstFoundAt: hours(30), lastConfirmedAt: hours(30) },
+    });
+    await prisma.blacklistMemberTieCoverage.create({ data: { guildId: SERVER, clanTag: bad, observedAt: hours(30) } });
+    // The type the database holds for a server's clan here, as linked in the test above.
+    await prisma.guildClan.update({ where: { guildId_clanTag: { guildId: SERVER, clanTag: bad } }, data: { type: "FWA" } });
+
+    // The read above is cached for this policy version, so each reading starts with a save.
+    const overview = async (requestId: string) => {
+      const version = (await send("/api/policy")).body.version;
+      await save(requestId, version, { kind: "set-tester", userId: requestId.padStart(18, "3"), on: true });
+      return (await send("/api/overview")).body;
+    };
+    const full = await overview("41");
+    expect(full).toMatchObject({ blacklistKnown: true, similarKnown: true, homeKnown: true, truncated: false });
+    expect(full.servers.find((row: any) => row.id === SERVER)).toMatchObject({
+      clans: 1, setup: "on", ties: { status: "flagged", clans: [{ clanTag: bad, members: 4, leaders: 1 }] },
+    });
+    expect(full.clans.find((row: any) => row.clanTag === ours)).toMatchObject({
+      name: "Ours", home: true, type: "FWA", similar: { short: "25%" }, syncs: [{ outcome: "upset" }],
+    });
+    expect(full.clans.find((row: any) => row.clanTag === bad)).toMatchObject({ home: false, syncs: [{ outcome: "win" }] });
+
+    const tables = ["ClanWarHistory", "BlacklistMemberTie"];
+    for (const table of tables) await prisma.$executeRawUnsafe(`REVOKE SELECT ON "${table}" FROM dusk_owner_console`);
+    await prisma.$executeRawUnsafe(`REVOKE SELECT ("clanTag") ON "ClanWarHistory" FROM dusk_owner_console`);
+    const partial = await overview("42");
+    expect(partial.servers.find((row: any) => row.id === SERVER)).toMatchObject({ clans: 1, ties: null });
+    expect(partial.clans.find((row: any) => row.clanTag === ours)).toMatchObject({ syncs: null, similar: { short: "25%" } });
+    expect(prismaCli(["db", "execute", "--url", url!, "--file", ROLE_SQL]).status).toBe(0);
+    expect((await overview("43")).clans.find((row: any) => row.clanTag === ours).syncs).toHaveLength(1);
+  }, 60_000);
+
   it("finishes the request in flight on SIGTERM, then exits 0 having logged no value", async () => {
     const exited = new Promise<number | null>((done) => child.on("exit", done));
+    const before = (await send("/api/policy")).body.version;
     let pending: ReturnType<typeof save> | undefined;
     // Holding the store's lock keeps the save unfinished while the signal arrives.
     await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK}::bigint)`;
-      pending = save("f", 3, stage("link", "off"));
+      pending = save("f", before, stage("link", "off"));
       const deadline = Date.now() + 3000;
       for (;;) {
         const [row] = await tx.$queryRaw<Array<{ waiting: number }>>`
@@ -189,7 +293,7 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
       await new Promise((done) => setTimeout(done, 200));
       await expect(send("/api/session")).rejects.toThrow(/ECONNREFUSED/);
     }, { timeout: 8000 });
-    expect(await pending).toMatchObject({ status: 201, body: { version: 4 } });
+    expect(await pending).toMatchObject({ status: 201, body: { version: before + 1 } });
     expect(await exited).toBe(0);
     expect(output).toContain("event=stopped");
     for (const value of [new URL(roleUrl).password, cookie.split("=")[1], OWNER, SERVER]) expect(output).not.toContain(value);

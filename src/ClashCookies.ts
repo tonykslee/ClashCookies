@@ -3,6 +3,7 @@ import { execSync } from "node:child_process";
 import { Client, GatewayIntentBits, Partials } from "discord.js";
 import { PlatformDiscordClient, guildRestRequest } from "./services/PlatformDiscordClient";
 import { platformGuildAccess } from "./services/PlatformGuildAccess";
+import { startPlatformPolicy } from "./services/platformPolicy/startPlatformPolicy";
 import { setJoinedGuildSource } from "./services/GuildCollectionAccess";
 import ready from "./listeners/ready";
 import interactionCreate from "./listeners/interactionCreate";
@@ -218,7 +219,11 @@ async function loginWithRetry(): Promise<void> {
   process.exit(1);
 }
 
-void loginWithRetry().catch((error) => {
+// The platform feature policy is read before login, so nothing is served or registered without it.
+void startPlatformPolicy().then((stopPlatformPolicy) => {
+  runtimeLifecycle.onIntakeClose("platform_policy", stopPlatformPolicy);
+  if (!runtimeLifecycle.isShuttingDown()) return loginWithRetry();
+}).catch((error) => {
   // Destroying the client mid-login is part of shutdown, which owns the exit code.
   if (runtimeLifecycle.isShuttingDown()) return;
   const errorMessage = error instanceof Error ? error.message : String(error);

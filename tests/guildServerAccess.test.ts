@@ -7,7 +7,12 @@ import {
   isCurrentAdditionalGuildCommandListed,
   registerAdditionalGuildCommands,
 } from "../src/services/AdditionalGuildCommandRegistration";
+import { blacklistClanService } from "../src/services/BlacklistClanService";
 import { CommandPermissionService } from "../src/services/CommandPermissionService";
+import { forgetBlacklistRead } from "../src/services/GuildClanHold";
+import { usePlatformPolicy } from "../src/services/platformPolicy/activePolicy";
+import { initialDocument } from "../src/services/platformPolicy/policyDocument";
+import { rosterService } from "../src/services/RosterService";
 import { GuildClanService } from "../src/services/GuildClanService";
 import { guildSetupService, type GuildFeature } from "../src/services/GuildSetupService";
 import { SettingsService } from "../src/services/SettingsService";
@@ -261,5 +266,29 @@ describe("leader role on /roster", () => {
   it("is refused while CWL is off", async () => {
     access({ features: ["reports"] });
     expect(await run(rosterInteraction("list"))).toContain("turned off");
+  });
+});
+
+describe("/roster and a held clan", () => {
+  it("links no new or edited roster to it", async () => {
+    access({ leader: leaderRole });
+    vi.spyOn(SettingsService.prototype, "get").mockResolvedValue(null);
+    vi.spyOn(blacklistClanService, "listBlacklistClans").mockResolvedValue([{ clanTag: clanRow.clanTag } as never]);
+    forgetBlacklistRead();
+    usePlatformPolicy({
+      current: () => ({ managed: true, version: 1, document: initialDocument() }),
+      decide: () => "allowed",
+      offers: () => true,
+    } as never);
+    vi.spyOn(rosterService, "findGuildRosterById").mockResolvedValue({ id: "r", guildId: publicId, rosterType: "CWL" } as never);
+    try {
+      for (const sub of ["create", "edit"]) {
+        const interaction = rosterInteraction(sub, { strings: { clan: clanRow.clanTag, roster: "r" } });
+        await Roster.run({} as never, interaction as never, {} as never);
+        expect([sub, interaction.editReply.mock.calls.at(-1)?.[0]]).toEqual([sub, "Dusk isn't running for this clan right now."]);
+      }
+    } finally {
+      usePlatformPolicy(null);
+    }
   });
 });

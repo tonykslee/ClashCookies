@@ -536,3 +536,133 @@ describe("server clan poll rotation", () => {
     expect(new Set(passes.flat())).toEqual(new Set(tags));
   });
 });
+
+describe.skipIf(!databaseUrl)("held server clans", () => {
+  const CLAN = "#2QG2C08UP";
+  const GUILD = "300000000000000003";
+  const OTHER = "200000000000000002";
+  const PLAYER = "#PY2QGLV";
+  const listed = new Date("2026-12-01T00:00:00Z");
+  const from = new Date("2026-12-01T00:00:00Z");
+  const to = new Date("2026-12-28T00:00:00Z");
+  const save = async (patch: object = {}) => {
+    const { usePlatformPolicy } = await import("../src/services/platformPolicy/activePolicy");
+    const { initialDocument } = await import("../src/services/platformPolicy/policyDocument");
+    usePlatformPolicy({
+      current: () => ({ managed: true, version: 1, document: { ...initialDocument(), ...patch } }),
+    } as never);
+  };
+  const war = async (day: number) => {
+    const key = { clanTag: CLAN, warStartTime: new Date(Date.UTC(2026, 11, day, 10)) };
+    await prisma.guildClanWar.create({
+      data: { ...key, warEndTime: new Date(Date.UTC(2026, 11, day + 1, 10)), state: "warEnded", teamSize: 5, attacksPerMember: 1 },
+    });
+    await prisma.guildClanWarAttack.create({ data: { ...key, playerTag: PLAYER, attackOrder: 1, stars: 3, destruction: 100 } });
+  };
+  const paidDays = async () => {
+    const { loadGuildRewards } = await import("../src/services/GuildWarRewardService");
+    return (await loadGuildRewards({ guildId: GUILD, from, to, requireVerifiedAccounts: false }))
+      .map((reward) => reward.activityStartAt!.getUTCDate())
+      .sort((a, b) => a - b);
+  };
+
+  beforeAll(async () => {
+    await prisma.guildClanWarAttack.deleteMany();
+    await prisma.guildClanWarMember.deleteMany();
+    await prisma.guildClanWar.deleteMany();
+    await prisma.guildClan.deleteMany();
+    await prisma.blacklistClan.deleteMany();
+    await prisma.botSetting.deleteMany({ where: { key: "guild-clan.last-held.v1" } });
+    await prisma.playerLink.deleteMany({ where: { playerTag: PLAYER } });
+    await prisma.playerLink.create({ data: { playerTag: PLAYER, discordUserId: "400000000000000004" } });
+    await prisma.duskIdentityBinding.deleteMany({ where: { discordUserId: "400000000000000004" } });
+    const identity = await prisma.duskIdentity.create({ data: {} });
+    await prisma.duskIdentityBinding.create({ data: { discordUserId: "400000000000000004", identityId: identity.id } });
+    for (const guildId of [GUILD, OTHER]) {
+      await prisma.guildClan.create({ data: { guildId, clanTag: CLAN, name: "Alpha", createdAt: listed } });
+    }
+    await turnOn(GUILD, OTHER);
+    await prisma.blacklistClan.create({
+      data: { clanTag: CLAN, sourceLabel: "synthetic", firstSeenAt: listed, lastSeenAt: listed },
+    });
+    await war(5);
+  });
+  afterAll(async () => {
+    const { usePlatformPolicy } = await import("../src/services/platformPolicy/activePolicy");
+    usePlatformPolicy(null);
+  });
+
+  it("pays nothing while held, and after release only for work that started afterwards", async () => {
+    const { recordHeldClans, forgetBlacklistRead } = await import("../src/services/GuildClanHold");
+    forgetBlacklistRead();
+    expect(await paidDays()).toEqual([5]);
+    await save();
+    expect(await paidDays()).toEqual([]);
+    // What the collection pass notes while the hold is in force.
+    await recordHeldClans([{ guildId: GUILD, clanTag: CLAN }], new Date("2026-12-12T00:00:00Z"));
+    await war(10);
+    await war(15);
+    await save({ clanDecisions: { [`${GUILD}:${CLAN}`]: "allow" } });
+    expect(await paidDays()).toEqual([15]);
+    // Releasing by taking the clan off the blacklist is the same.
+    await save();
+    await prisma.blacklistClan.updateMany({ data: { active: false } });
+    forgetBlacklistRead();
+    expect(await paidDays()).toEqual([15]);
+    await prisma.blacklistClan.updateMany({ data: { active: true } });
+    forgetBlacklistRead();
+  });
+
+  it("hides the clan's war from the holding server only, and from personal reminders once held everywhere", async () => {
+    const { overlayGuildClanWars } = await import("../src/services/GuildClanWarOverlay");
+    const key = { clanTag: CLAN, warStartTime: new Date("2026-12-27T10:00:00Z") };
+    await prisma.guildClanWar.create({
+      data: { ...key, warEndTime: new Date("2026-12-28T10:00:00Z"), state: "inWar", teamSize: 5, attacksPerMember: 2 },
+    });
+    await prisma.guildClanWarMember.create({ data: { ...key, playerTag: PLAYER, mapPosition: 1 } });
+    const snapshot = { playerTag: PLAYER, warActive: false, warSourceUpdatedAt: null };
+    const now = new Date("2026-12-27T12:00:00Z");
+    const shown = async (scope: { guildId: string } | "allServers") =>
+      (await overlayGuildClanWars([snapshot], scope, now))[0]!.warActive;
+
+    await save({ clanDecisions: { [`${OTHER}:${CLAN}`]: "allow" } });
+    expect([await shown({ guildId: GUILD }), await shown({ guildId: OTHER }), await shown("allServers")])
+      .toEqual([false, true, true]);
+    await save();
+    expect([await shown({ guildId: OTHER }), await shown("allServers")]).toEqual([false, false]);
+  });
+
+  it("tells an administrator neutrally, still links the clan and lets it be removed", async () => {
+    await save();
+    const run = async (subcommand: string) => {
+      const editReply = vi.fn(async (_input: { content: string }) => undefined);
+      await GuildClanCommand.run(
+        {} as any,
+        {
+          guildId: GUILD,
+          memberPermissions: { has: () => true },
+          member: null,
+          deferReply: vi.fn(),
+          editReply,
+          options: {
+            getSubcommand: () => subcommand,
+            getString: (name: string) => (name === "tag" ? CLAN : name === "type" ? "FWA" : null),
+            getInteger: () => null,
+          },
+        } as any,
+        { getClan: vi.fn(async () => ({ name: "Alpha" })) } as any,
+      );
+      return String(editReply.mock.calls.at(-1)?.[0]?.content);
+    };
+    const held = "Dusk isn't running for this clan right now.";
+
+    expect(await run("remove")).toContain("Removed");
+    const added = await run("add");
+    expect(added).toContain("Added Alpha");
+    expect(added).toContain(held);
+    expect(added).not.toContain("/clan points");
+    expect(await run("list")).toContain(held);
+    for (const subcommand of ["health", "cwl", "raids", "points"]) expect(await run(subcommand)).toBe(held);
+    expect((await run("list")).toLowerCase()).not.toContain("blacklist");
+  });
+});

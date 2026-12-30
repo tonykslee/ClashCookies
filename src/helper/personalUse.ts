@@ -1,4 +1,5 @@
 import { ApplicationIntegrationType } from "discord.js";
+import { managedStage } from "../services/platformPolicy/activePolicy";
 
 /** Commands that also work as a member's own installed app, in DMs, group DMs and any server. */
 export const PERSONAL_COMMAND_NAMES = ["todo", "potion"] as const;
@@ -16,11 +17,16 @@ const ENABLED_BY = {
   potion: "DUSK_PERSONAL_POTION_CALC_ENABLED",
 } as const satisfies Record<(typeof PERSONAL_COMMAND_NAMES)[number], string>;
 
-/** Off unless an operator turns it on, so a release never registers the global copies by itself. */
+/**
+ * Off unless turned on, so a release never registers the global copies by itself. A saved platform policy replaces
+ * the switch: on in "test" too, where the policy gate refuses everyone but the owner and testers.
+ */
 export function personalCommandEnabled(
   name: (typeof PERSONAL_COMMAND_NAMES)[number],
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  const stage = managedStage(`personal-${name}`);
+  if (stage) return stage !== "off";
   return ["1", "true", "yes", "on", "enabled"].includes((env[ENABLED_BY[name]] ?? "").trim().toLowerCase());
 }
 

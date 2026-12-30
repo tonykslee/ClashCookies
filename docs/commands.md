@@ -228,7 +228,7 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 
 ## Personal installs
 
-`DUSK_PERSONAL_TODO_ENABLED` and `DUSK_PERSONAL_POTION_CALC_ENABLED` (each off by default) also register `/todo` and `/potion calc` globally for personal installs only, so a member who added Dusk to their own Discord account can use them in DMs, group DMs and any server. The server copies stay as they are, so a member with both installs can see two entries in a server that already has the command. Production reads these settings only when a release starts, so set one just before a release; a later restart does not apply it. Turning one off works the same way and removes only that global copy. Both also need User Install turned on in the Discord developer portal.
+`DUSK_PERSONAL_TODO_ENABLED` and `DUSK_PERSONAL_POTION_CALC_ENABLED` (each off by default) also register `/todo` and `/potion calc` globally for personal installs only, so a member who added Dusk to their own Discord account can use them in DMs, group DMs and any server. The server copies stay as they are, so a member with both installs can see two entries in a server that already has the command. Production reads these settings only when a release starts, so set one just before a release; a later restart does not apply it. Turning one off works the same way and removes only that global copy. Both also need User Install turned on in the Discord developer portal. A saved [platform feature policy](architecture-contract.md#platform-feature-policy) takes the place of these switches, and of the pilot and test-server settings named above.
 
 Personal `/todo` covers the member's own linked accounts, verified or not, and links to `https://duskhq.xyz/account` when there are none. It keeps the page and refresh buttons. It reads the game for the opened page only and never shows a server's FWA match colors, win warnings, clan badges or CWL plans. Using it does not turn on background refresh for those accounts. An account that could not be checked is named, or shown with its last stored answer marked :hourglass:; "No war active" is said only for accounts that were checked. Clan Games points need a total Dusk stored when that event began, which exists only for accounts Dusk already follows.
 
@@ -270,6 +270,8 @@ Linking outside `GUILD_ID`: `/link create player-tag:<tag>` (one tag, your own a
 `/roster` also works there for CWL rosters of clans added with `/clan add`. Season planning, member import and setting account weights are not available, and FWA rosters cannot be created. Creating or refreshing those rosters never changes the CWL registry, CWL state or FWA member data.
 
 `/clan points [tag:<tag>]` reads the FWA points balance for the server's FWA-type clans, and for each one's current war opponent. It runs only when asked (administrators only), starts no FWA job, and is the only FWA tool available there.
+
+Dusk may hold a clan in one server. `/clan list`, `/clan add` and the `/dusk setup` clan screens then say "Dusk isn't running for this clan right now." `/clan health|cwl|raids|points` and linking a new or edited roster to it answer the same. Nothing is collected or rewarded for it there, and it can still be removed. A held clan can always be added; other clans and servers are unaffected.
 
 ## Autorole nickname templates
 

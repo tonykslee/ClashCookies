@@ -4648,3 +4648,54 @@ model PlatformPolicyRuntime {
   heartbeatAt    DateTime
   refusal        String?
 }
+
+/// Per server: the policy version last attempted and whether Discord took it. Written only by the active runtime
+/// (PlatformPolicySync); the owner console reads it, also for server names.
+model PlatformPolicyGuild {
+  guildId       String   @id
+  name          String
+  isPrimary     Boolean
+  joined        Boolean
+  version       Int
+  status        String
+  attempts      Int
+  errorCategory String?
+  updatedAt     DateTime
+}
+
+/// Daily blacklist member-tie check, written only by BlacklistMemberTieChecker. Counts only: no user ids, player
+/// tags or names. Not mirrored. One row per server with a member in an active blacklisted clan.
+model BlacklistMemberTie {
+  guildId           String
+  clanTag           String
+  /// Distinct server members with an account in the clan, and how many hold a leader or co-leader account there.
+  memberCount       Int
+  leaderMemberCount Int
+  accountCount      Int
+  firstFoundAt      DateTime
+  lastConfirmedAt   DateTime
+
+  @@id([guildId, clanTag])
+}
+
+/// When a server was last observed against a blacklisted clan, found or not. Not mirrored.
+model BlacklistMemberTieCoverage {
+  guildId    String
+  clanTag    String
+  observedAt DateTime
+
+  @@id([guildId, clanTag])
+}
+
+/// Per blacklisted clan: the day's request budget and the last outcome. Not mirrored.
+model BlacklistMemberTieCheck {
+  clanTag             String    @id
+  /// UTC day (`YYYY-MM-DD`) that `attempts` counts.
+  attemptDay          String
+  attempts            Int
+  lastAttemptedAt     DateTime
+  /// Last observation that covered every joined server.
+  lastSucceededAt     DateTime?
+  lastFailedAt        DateTime?
+  lastFailureCategory String?
+}
