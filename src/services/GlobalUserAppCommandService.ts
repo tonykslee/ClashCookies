@@ -20,6 +20,8 @@ export async function syncGlobalUserAppCommand(input: {
   config: { enabled: boolean };
   /** Both installs by default. A command that keeps its own server copies is global for personal installs only. */
   integrationTypes?: ApplicationIntegrationType[];
+  /** Let a caller that retries see the failure; it is logged either way. */
+  throwOnError?: boolean;
   logger?: Pick<Console, "info" | "error">;
 }): Promise<boolean> {
   const logger = input.logger ?? console;
@@ -41,6 +43,7 @@ export async function syncGlobalUserAppCommand(input: {
     }
   } catch (err) {
     logger.error(`[startup:commands] global command sync failed name=${input.name} error=${err instanceof Error ? err.message : String(err)}`);
+    if (input.throwOnError) throw err;
   }
   return false;
 }
@@ -55,6 +58,7 @@ export async function syncPersonalCommands(input: {
   config: { enabled: boolean };
   logger?: Pick<Console, "info" | "error">;
   env?: NodeJS.ProcessEnv;
+  throwOnError?: boolean;
 }): Promise<void> {
   for (const name of PERSONAL_COMMAND_NAMES) {
     const command = input.available.find((entry) => entry.name === name) ?? null;
@@ -64,6 +68,7 @@ export async function syncPersonalCommands(input: {
       command: command && personalCommandEnabled(name, input.env) ? personalPayload(command) : null,
       config: input.config,
       integrationTypes: [ApplicationIntegrationType.UserInstall],
+      throwOnError: input.throwOnError,
       logger: input.logger,
     });
   }

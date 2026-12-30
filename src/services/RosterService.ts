@@ -1,5 +1,5 @@
 import { guildClanService } from "./GuildClanService";
-import { isHomeRosterGuild } from "./RosterHomeGuild";
+import { isHomeRosterGuild, visibleRosterLinks, type VisibleRosterHolders } from "./RosterHomeGuild";
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -3778,6 +3778,8 @@ async function buildRosterPostChangeRosterPlayerOptions(
             playerTag: { in: candidateTags },
             rosterId: { notIn: [sourceView.roster.id, targetView.roster.id] },
             roster: {
+              // Another server's signups never conflict with, or show through, this server's rosters.
+              guildId: targetView.roster.guildId,
               rosterType: targetView.roster.rosterType,
               rosterCategory: targetView.roster.rosterCategory,
               lifecycleState: { in: ROSTER_CONFLICT_LIFECYCLE_STATES.filter(isRosterConflictEligible) },
@@ -4936,6 +4938,7 @@ async function loadCurrentCwlRosterManagerMembers(
 async function loadRosterManagerTrackedClanMembers(
   roster: RosterRecord,
   cocService?: CoCService | null,
+  holders?: VisibleRosterHolders,
 ): Promise<RosterManagerTrackedClanMemberRecord[]> {
   const trackedClanTag = normalizeClanTag(roster.clanTag ?? "");
   if (!trackedClanTag) return [];
@@ -4959,9 +4962,13 @@ async function loadRosterManagerTrackedClanMembers(
     return [];
   }
 
-  const links = await listPlayerLinksForClanMembers({
-    memberTagsInOrder: rawMembers.map((member) => member.playerTag),
-  });
+  const links = await visibleRosterLinks(
+    roster.guildId,
+    await listPlayerLinksForClanMembers({
+      memberTagsInOrder: rawMembers.map((member) => member.playerTag),
+    }),
+    holders,
+  );
   const linkByTag = new Map(links.map((link) => [link.playerTag, link] as const));
   return rawMembers.map((member) => {
     const link = linkByTag.get(member.playerTag) ?? null;
@@ -5048,6 +5055,7 @@ async function loadRosterPingTargets(input: {
   pingOption: RosterPingOption;
   groupKey: string | null;
   cocService?: CoCService | null;
+  holders?: VisibleRosterHolders;
 }): Promise<
   | {
       outcome: "ready";
@@ -5073,12 +5081,13 @@ async function loadRosterPingTargets(input: {
     return { outcome: "group_not_found", rosterId: view.roster.id, groupKey: normalizedGroupKey };
   }
 
-  const [trackedClanRoster, signupLinks] = await Promise.all([
-    loadRosterManagerTrackedClanMembers(view.roster, input.cocService ?? null),
+  const [trackedClanRoster, allSignupLinks] = await Promise.all([
+    loadRosterManagerTrackedClanMembers(view.roster, input.cocService ?? null, input.holders),
     listPlayerLinksForClanMembers({
       memberTagsInOrder: view.signups.map((signup) => signup.playerTag),
     }),
   ]);
+  const signupLinks = await visibleRosterLinks(view.roster.guildId, allSignupLinks, input.holders);
   const signupTagSet = new Set(view.signups.map((signup) => normalizePlayerTag(signup.playerTag)).filter(Boolean));
   const trackedTagSet = new Set(trackedClanRoster.map((member) => normalizePlayerTag(member.playerTag)).filter(Boolean));
   const signupLinkByTag = new Map(signupLinks.map((link) => [link.playerTag, link] as const));
@@ -5861,7 +5870,11 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       weightSource: weightRecord?.weightSource ?? "Unknown",
       weightMeasuredAt: weightRecord?.weightMeasuredAt ?? null,
       discordDisplayName: discordDisplayNameByUserId.get(signup.discordUserId) ?? null,
-      discordUsername: linkRow?.discordUsername ?? null,
+      // A tag relinked since signup has another holder, whom another server must not be shown.
+      discordUsername:
+        isHomeRosterGuild(roster.guildId) || linkRow?.discordUserId === signup.discordUserId
+          ? linkRow?.discordUsername ?? null
+          : null,
       playerName: resolveBestRosterPlayerName({
         playerTag,
         rosterPlayerName: signup.playerName ?? null,
@@ -6364,6 +6377,33 @@ export function parseRosterPingActionButtonCustomId(customId: string): { session
   }
   const sessionId = parts[2]?.trim() ?? "";
   return sessionId ? { sessionId } : null;
+}
+
+/** Every roster one open panel session points at. */
+function rosterSessionRosterIds(sessionId: string): string[] {
+  const manage = getRosterManageSession(sessionId);
+  const changeGroup = getRosterPostChangeGroupSession(sessionId);
+  const changeRoster = getRosterPostChangeRosterSession(sessionId);
+  return [
+    getRosterSelectionSession(sessionId)?.rosterId,
+    getRosterPingSession(sessionId)?.rosterId,
+    manage?.rosterId,
+    manage?.selectedTargetRosterId,
+    changeGroup?.currentRosterId,
+    changeGroup?.selectedCurrentRosterId,
+    changeRoster?.sourceRosterId,
+    changeRoster?.selectedCurrentRosterId,
+    changeRoster?.selectedTargetRosterId,
+  ].filter((rosterId): rosterId is string => Boolean(rosterId));
+}
+
+/**
+ * Purpose: whether any part of a component (its ID segments and menu values) names another server's roster,
+ * directly or through a panel session.
+ */
+export async function referencesForeignRoster(guildId: string, tokens: string[]): Promise<boolean> {
+  const ids = [...new Set(tokens.flatMap((token) => [token, ...rosterSessionRosterIds(token)]).filter(Boolean))];
+  return ids.length > 0 && (await prisma.roster.count({ where: { id: { in: ids }, guildId: { not: guildId } } })) > 0;
 }
 
 export class RosterService {
@@ -7641,6 +7681,7 @@ export class RosterService {
     updatedByDiscordUserId?: string | null;
     cocService?: CoCService | null;
     bypassEligibility?: boolean;
+    holders?: VisibleRosterHolders;
   }): Promise<SignupLinkedAccountsResult> {
     const bypassEligibility = input.bypassEligibility ?? false;
     const roster = await prisma.roster.findUnique({
@@ -7687,7 +7728,7 @@ export class RosterService {
         missingLinkedTags: requestedTags,
       };
     }
-    const linkedAccounts = await prisma.playerLink.findMany({
+    const allLinkedAccounts = await prisma.playerLink.findMany({
       where: {
         playerTag: { in: requestedTags },
         discordUserId: { not: null },
@@ -7698,6 +7739,8 @@ export class RosterService {
         playerName: true,
       },
     });
+    // A tag whose holder this server may not see reads as not linked.
+    const linkedAccounts = await visibleRosterLinks(roster.guildId, allLinkedAccounts, input.holders);
     const linkedByTag = new Map<string, (typeof linkedAccounts)[number]>();
     for (const row of linkedAccounts) {
       const playerTag = normalizePlayerTag(row.playerTag);
@@ -8376,6 +8419,7 @@ export class RosterService {
                 playerTag: { in: candidateTags },
                 rosterId: { notIn: [sourceRoster.id, targetRoster.id] },
                 roster: {
+                  guildId: sourceRoster.guildId,
                   rosterType: targetRoster.rosterType,
                   rosterCategory: targetRoster.rosterCategory,
                   lifecycleState: { in: ROSTER_CONFLICT_LIFECYCLE_STATES.filter(isRosterConflictEligible) },
@@ -8895,11 +8939,12 @@ export class RosterService {
   async buildRosterManagerReadinessView(input: {
     rosterId: string;
     cocService?: CoCService | null;
+    holders?: VisibleRosterHolders;
   }): Promise<RosterManagerReadinessView | null> {
     const view = await loadRosterView(input.rosterId);
     if (!view) return null;
 
-    const trackedClanRoster = await loadRosterManagerTrackedClanMembers(view.roster, input.cocService ?? null);
+    const trackedClanRoster = await loadRosterManagerTrackedClanMembers(view.roster, input.cocService ?? null, input.holders);
     const trackedTagSet = new Set(trackedClanRoster.map((entry) => normalizePlayerTag(entry.playerTag)).filter(Boolean));
     const signupsByTag = new Map(view.signups.map((signup) => [normalizePlayerTag(signup.playerTag), signup] as const));
     const signedUpButUntracked = view.signups.filter((signup) => {
@@ -8923,6 +8968,7 @@ export class RosterService {
   async buildRosterManagerReadinessText(input: {
     rosterId: string;
     cocService?: CoCService | null;
+    holders?: VisibleRosterHolders;
     emojiClient?: Client | null;
   }): Promise<string | null> {
     const view = await this.buildRosterManagerReadinessView(input);
@@ -9756,6 +9802,7 @@ export class RosterService {
     groupKey?: string | null;
     message?: string | null;
     cocService?: CoCService | null;
+    holders?: VisibleRosterHolders;
   }): Promise<RosterPingOpenResult> {
     const pingOption = normalizeRosterPingOption(input.pingOption) ?? "everyone";
     const selectedGroupKey = input.groupKey ? normalizeRosterGroupKey(input.groupKey) : null;
@@ -9764,6 +9811,7 @@ export class RosterService {
       pingOption,
       groupKey: selectedGroupKey,
       cocService: input.cocService ?? null,
+      holders: input.holders,
     });
     if (loaded.outcome !== "ready") {
       return loaded;
@@ -9984,6 +10032,7 @@ export class RosterService {
   async confirmRosterManageSession(input: {
     sessionId: string;
     discordUserId: string;
+    holders?: VisibleRosterHolders;
     cocService?: CoCService | null;
   }): Promise<RosterManageCommitResult> {
     const session = getRosterManageSession(input.sessionId);
@@ -10010,6 +10059,7 @@ export class RosterService {
           playerTags: session.selectedPlayerTags,
           updatedByDiscordUserId: session.ownerDiscordUserId,
           bypassEligibility: true,
+          holders: input.holders,
           cocService: input.cocService ?? null,
         });
         deleteRosterManageSession(session.sessionId);
@@ -10146,6 +10196,7 @@ export class RosterService {
   async confirmRosterSelectionPanel(input: {
     sessionId: string;
     discordUserId: string;
+    holders?: VisibleRosterHolders;
     discordClient?: Client | null;
     cocService?: CoCService | null;
   }): Promise<RosterSelectionCommitResult> {
@@ -10197,6 +10248,7 @@ export class RosterService {
           groupKey: session.selectedGroupKey,
           playerTags: session.selectedTags,
           updatedByDiscordUserId: session.ownerDiscordUserId,
+          holders: input.holders,
           cocService: input.cocService ?? null,
           bypassEligibility: true,
         });
@@ -10583,6 +10635,7 @@ export class RosterService {
             playerTag: { in: createdCandidates },
             rosterId: { not: roster.id },
             roster: {
+              guildId: roster.guildId,
               rosterType: roster.rosterType,
               rosterCategory: roster.rosterCategory,
               lifecycleState: { in: ROSTER_CONFLICT_LIFECYCLE_STATES.filter(isRosterConflictEligible) },

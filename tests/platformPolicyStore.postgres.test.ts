@@ -1,15 +1,18 @@
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "../src/prisma";
 import { PlatformFeaturePolicy } from "../src/services/platformPolicy/PlatformFeaturePolicy";
 import {
+  listClanHolds,
   listPolicyChanges,
+  listPolicyGuilds,
   readPolicy,
   savePolicyChange,
   undoPolicyChange,
   type PolicyChangeRequest,
 } from "../src/services/platformPolicy/PlatformPolicyStore";
+import { createPlatformPolicySync } from "../src/services/PlatformPolicySync";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
 
 /**
@@ -67,14 +70,16 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     // Also proves the database is marked disposable before anything is dropped.
     await resetDisposableDatabase(prisma, url!, ["BotSetting"], "platform_policy_test");
     await prisma.$executeRaw`INSERT INTO "BotSetting" ("key", "value", "updatedAt") VALUES ('kept', 'yes', now())`;
-    for (const table of ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime"]) {
+    for (const table of ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild"]) {
       await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "${table}"`);
     }
     // The migration itself, on top of a schema that already holds everything else and data.
-    execFileSync(process.execPath, [
-      require.resolve("prisma/build/index.js"), "db", "execute", "--url", url!,
-      "--file", resolve("prisma/migrations/20261229120000_add_platform_policy/migration.sql"),
-    ], { stdio: "pipe" });
+    for (const migration of ["20261229120000_add_platform_policy", "20261230010000_add_platform_policy_guild"]) {
+      execFileSync(process.execPath, [
+        require.resolve("prisma/build/index.js"), "db", "execute", "--url", url!,
+        "--file", resolve(`prisma/migrations/${migration}/migration.sql`),
+      ], { stdio: "pipe" });
+    }
   }, 60_000);
 
   afterAll(async () => {
@@ -102,7 +107,7 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     ]) {
       expect(await savePolicyChange(request(0, bad))).toMatchObject({ outcome: "invalid" });
     }
-    for (const change of [stage("ticket", "on"), stage("roster", "on"), stage("farm-war", "on")]) {
+    for (const change of [stage("ticket", "on"), stage("compo", "on"), stage("farm-war", "on")]) {
       expect(await savePolicyChange(request(0, { change }))).toMatchObject({ outcome: "above_ceiling" });
     }
     expect(await readPolicy()).toBeNull();
@@ -215,5 +220,118 @@ describe.skipIf(!url)("platform policy (PostgreSQL)", () => {
     expect(await prisma.platformPolicyRuntime.findMany()).toEqual([
       expect.objectContaining({ appliedVersion: at + 1, refusal: null }),
     ]);
+  });
+
+  it("keeps one row per server through a join, an outage, a rename and a leave", async () => {
+    const handlers = new Map<string, (...args: any[]) => void>();
+    const server = { id: SERVER, name: "Test server" };
+    const cache = new Map([[SERVER, server]]);
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: "200000000000000009", name: "Left while stopped", isPrimary: false, joined: true, version: 1, status: "updated", attempts: 1, updatedAt: new Date() },
+    });
+    const sync = createPlatformPolicySync({
+      client: { guilds: { cache }, on: (event: string, handler: never) => handlers.set(event, handler) } as never,
+      primaryId: "200000000000000000",
+      config: { enabled: false } as never,
+      primary: { commands: [], applicationCommands: undefined },
+      isActive: () => true,
+    });
+    sync.watch();
+    await sync.run();
+    const rows = async () => (await listPolicyGuilds()).map(({ guildId, name, joined, version, status }) => ({ guildId, name, joined, version, status }));
+    expect(await rows()).toEqual([
+      { guildId: SERVER, name: "Test server", joined: true, version: 0, status: "updated" },
+      { guildId: "200000000000000009", name: "Left while stopped", joined: false, version: 1, status: "updated" },
+    ]);
+    handlers.get("guildUpdate")!(server, { ...server, name: "Renamed" });
+    await vi.waitFor(async () => expect(await rows()).toContainEqual(expect.objectContaining({ guildId: SERVER, name: "Renamed" })));
+    // Joined again while Discord has no name for it: the recorded name stays.
+    handlers.get("guildCreate")!({ id: SERVER, name: "" });
+    await new Promise((done) => setTimeout(done, 200));
+    expect(await rows()).toContainEqual(expect.objectContaining({ guildId: SERVER, name: "Renamed", joined: true }));
+    handlers.get("guildDelete")!(server);
+    await vi.waitFor(async () => expect(await rows()).toContainEqual({ guildId: SERVER, name: "Renamed", joined: false, version: 0, status: "updated" }));
+  });
+});
+
+describe.skipIf(!url)("linked clan holds (PostgreSQL)", () => {
+  const HELD = "#2QG2C08UP";
+  const FINE = "#2RVGJYLC0";
+  const HOME = "300000000000000001";
+  const at = new Date("2026-12-01T00:00:00Z");
+  const decide = (value: "allow" | "hold" | "auto", clanTag = HELD, guildId = SERVER) =>
+    ({ kind: "set-clan-decision" as const, guildId, clanTag, value });
+  const autoHold = (on: boolean) => ({ kind: "set-auto-hold" as const, on });
+  const save = async (change: PolicyChangeRequest["change"]) => savePolicyChange(request(await version(), { change }));
+  const undo = async (target: number) =>
+    undoPolicyChange({ actorId: OWNER, ownerId: OWNER, requestId: `undo-${(sequence += 1)}`,
+      expectedVersion: await version(), version: target, reason: "undo" });
+  const read = async () => listClanHolds((await readPolicy())?.document ?? null);
+  const rows = async () => (await read()).clans.map((row) => [row.clanTag, row.decision, row.blacklisted, row.held]);
+
+  beforeAll(async () => {
+    await prisma.platformPolicyState.deleteMany();
+    await prisma.platformPolicyChange.deleteMany();
+    await prisma.platformPolicyGuild.deleteMany();
+    await prisma.guildClan.deleteMany();
+    await prisma.blacklistClan.deleteMany();
+    for (const [guildId, clanTag] of [[SERVER, HELD], [SERVER, FINE], [HOME, HELD]]) {
+      await prisma.guildClan.create({ data: { guildId: guildId!, clanTag: clanTag!, name: "Synthetic" } });
+    }
+    await prisma.blacklistClan.create({ data: { clanTag: HELD, sourceLabel: "synthetic", firstSeenAt: at, lastSeenAt: at } });
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: HOME, name: "Home", isPrimary: true, joined: true, version: 0, status: "updated", attempts: 0, updatedAt: at },
+    });
+  });
+
+  it("lists blacklisted links, holding none before a policy is saved and never the home server", async () => {
+    expect(await read()).toEqual({
+      blacklistKnown: true,
+      truncated: false,
+      clans: [{ guildId: SERVER, clanTag: HELD, name: "Synthetic", type: "COMPETITIVE",
+        decision: "auto", blacklisted: true, held: false }],
+    });
+  });
+
+  it("saves decisions and the automatic switch with history, and undoes them", async () => {
+    expect(await save(autoHold(true))).toMatchObject({ outcome: "unchanged" });
+    expect(await save(decide("allow"))).toEqual({ outcome: "saved", version: 1 });
+    expect(await rows()).toEqual([[HELD, "allow", true, false]]);
+    expect(await save(decide("allow"))).toEqual({ outcome: "unchanged", version: 1 });
+    expect(await save(autoHold(false))).toEqual({ outcome: "saved", version: 2 });
+    expect(await save(decide("hold", FINE))).toEqual({ outcome: "saved", version: 3 });
+    expect(await rows()).toEqual([[HELD, "allow", true, false], [FINE, "hold", false, true]]);
+    expect((await listPolicyChanges()).map((row) => [row.kind, row.target, row.before, row.after])).toEqual([
+      ["set-clan-decision", `${SERVER}:${FINE}`, "auto", "hold"],
+      ["set-auto-hold", "automatic", true, false],
+      ["set-clan-decision", `${SERVER}:${HELD}`, "auto", "allow"],
+    ]);
+
+    expect(await undo(1)).toEqual({ outcome: "saved", version: 4 });
+    expect(await undo(2)).toEqual({ outcome: "saved", version: 5 });
+    expect((await readPolicy())!.document).toMatchObject({ autoHold: true, clanDecisions: { [`${SERVER}:${FINE}`]: "hold" } });
+    expect(await rows()).toEqual([[HELD, "auto", true, true], [FINE, "hold", false, true]]);
+  });
+
+  it("decides only for clans a server links, and can always go back to automatic", async () => {
+    for (const change of [decide("hold", "#PYLQ0289"), decide("allow", HELD, "400000000000000001")]) {
+      expect(await save(change)).toEqual({ outcome: "invalid", problem: "clan_not_linked" });
+    }
+    for (const change of [decide("maybe" as never), decide("hold", "not a tag"), autoHold("yes" as never)]) {
+      expect(await save(change)).toMatchObject({ outcome: "invalid" });
+    }
+    await prisma.guildClan.delete({ where: { guildId_clanTag: { guildId: SERVER, clanTag: FINE } } });
+    expect(await save(decide("auto", FINE))).toMatchObject({ outcome: "saved" });
+    expect((await readPolicy())!.document.clanDecisions).toEqual({});
+  });
+
+  it("says the blacklist is unknown instead of clear", async () => {
+    await save(decide("allow"));
+    await prisma.$executeRawUnsafe(`ALTER TABLE "BlacklistClan" RENAME TO "BlacklistClanAway"`);
+    try {
+      expect(await read()).toMatchObject({ blacklistKnown: false, clans: [{ clanTag: HELD, blacklisted: null, held: false }] });
+    } finally {
+      await prisma.$executeRawUnsafe(`ALTER TABLE "BlacklistClanAway" RENAME TO "BlacklistClan"`);
+    }
   });
 });

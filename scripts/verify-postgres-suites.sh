@@ -68,6 +68,7 @@ suites=(
   "tests/platformGuildAccess.postgres.test.ts|PLATFORM_GUILD_PG_TEST_URL|platform_guild_test"
   "tests/platformPolicyStore.postgres.test.ts|PLATFORM_POLICY_PG_TEST_URL|platform_policy_test"
   "tests/ownerConsole.postgres.test.ts|OWNER_CONSOLE_PG_TEST_URL|owner_console_test"
+  "tests/blacklistMemberTies.postgres.test.ts|BLACKLIST_TIES_PG_TEST_URL|blacklist_ties_test"
   "tests/baseContest.postgres.test.ts|BASE_CONTEST_PG_TEST_URL|base_contest_test"
   "tests/baseContestVoting.postgres.test.ts|BASE_CONTEST_VOTING_PG_TEST_URL|base_contest_test_voting"
   "tests/baseContestLaunch.postgres.test.ts|BASE_CONTEST_LAUNCH_PG_TEST_URL|base_contest_test_launch"
@@ -109,6 +110,7 @@ suites=(
   "tests/developerApi.postgres.test.ts|DEVELOPER_API_PG_TEST_URL|developer_api_test"
   "tests/layoutCollection.postgres.test.ts|LAYOUT_COLLECTION_PG_TEST_URL|layout_collection_test"
   "tests/layoutAdmin.postgres.test.ts|LAYOUT_ADMIN_PG_TEST_URL|layout_admin_test"
+  "tests/rosterGuildScope.postgres.test.ts|ROSTER_SCOPE_PG_TEST_URL|roster_scope_test"
 )
 files=()
 opt_ins=()

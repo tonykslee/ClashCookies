@@ -879,12 +879,18 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 weight_mode_migration = "20261228090000_persist_weight_measurement_mode"
                 guild_setup_migration = "20261229000000_add_guild_setup"
                 platform_policy_migration = "20261229120000_add_platform_policy"
+                member_ties_migration = "20261229220000_add_blacklist_member_ties"
+                policy_guild_migration = "20261230010000_add_platform_policy_guild"
+                linked_health_migration = "20261230020000_add_linked_clan_health"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / feature_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / weight_mode_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / platform_policy_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / guild_setup_migration / "migration.sql").is_file())
+                self.assertTrue((migrations_root / member_ties_migration / "migration.sql").is_file())
+                self.assertTrue((migrations_root / policy_guild_migration / "migration.sql").is_file())
+                self.assertTrue((migrations_root / linked_health_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
                 shutil.rmtree(migrations_root / feature_migration)
                 shutil.rmtree(migrations_root / collections_migration)
@@ -893,6 +899,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 shutil.rmtree(migrations_root / weight_mode_migration)
                 shutil.rmtree(migrations_root / platform_policy_migration)
                 shutil.rmtree(migrations_root / guild_setup_migration)
+                shutil.rmtree(migrations_root / member_ties_migration)
+                shutil.rmtree(migrations_root / policy_guild_migration)
+                shutil.rmtree(migrations_root / linked_health_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
                 previous_schema = subprocess.run(["git", "show", "ff81d1a039235226baea4bc66cca14f69991053c:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
@@ -910,7 +919,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             docker_readiness = _ensure_fixture_docker_ready()
             custody_name = f"cc-legacy-custody-{fixture_token}"
             incumbent_name = f"cc-legacy-incumbent-{fixture_token}"
-            legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
+            # The first container after an image pull; a loaded runner has needed more than 30 seconds.
+            legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=120)
             self.assertEqual(legacy_anchor.returncode, 0, legacy_anchor.stderr)
             custody_id = legacy_anchor.stdout.strip()
             self.addCleanup(subprocess.run, ["docker", "rm", "-f", custody_id], capture_output=True, check=False)
@@ -1716,7 +1726,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertTrue(migration_plan["required"])
             self.assertEqual(
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
-                len(migrations.migration_inventory(legacy_root)) + 8,
+                len(migrations.migration_inventory(legacy_root)) + 11,
             )
             incumbent_migrations = {item["name"] for item in migrations.migration_inventory(legacy_root)}
             candidate_migrations = {item["name"] for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")}
@@ -1729,6 +1739,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertNotIn("20261228090000_persist_weight_measurement_mode", incumbent_migrations)
             self.assertNotIn("20261229000000_add_guild_setup", incumbent_migrations)
             self.assertNotIn("20261229120000_add_platform_policy", incumbent_migrations)
+            self.assertNotIn("20261229220000_add_blacklist_member_ties", incumbent_migrations)
+            self.assertNotIn("20261230010000_add_platform_policy_guild", incumbent_migrations)
+            self.assertNotIn("20261230020000_add_linked_clan_health", incumbent_migrations)
             self.assertEqual(candidate_migrations - incumbent_migrations, {
                 "20261228030000_release_note_verified_activation_intake",
                 "20261228020000_add_developer_api_access",
@@ -1738,6 +1751,9 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 "20261228090000_persist_weight_measurement_mode",
                 "20261229000000_add_guild_setup",
                 "20261229120000_add_platform_policy",
+                "20261229220000_add_blacklist_member_ties",
+                "20261230010000_add_platform_policy_guild",
+                "20261230020000_add_linked_clan_health",
             })
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"

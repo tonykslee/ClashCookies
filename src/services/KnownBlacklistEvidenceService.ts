@@ -1,14 +1,16 @@
 import { prisma } from "../prisma";
 import { normalizeClanTag } from "./PlayerLinkService";
 import type { KnownBlacklistEvidenceSource } from "./MatchTypeResolutionService";
+import { consoleOnlyWarLogTags, type ConsoleOnlyWarLogDb } from "./consoleOnlyWarLogs";
 
-export type KnownBlacklistEvidenceDb = {
+export type KnownBlacklistEvidenceDb = ConsoleOnlyWarLogDb & {
   blacklistClan: {
     findMany(args: any): Promise<Array<{ clanTag: string; active: boolean }>>;
   };
   fwaClanWarLogCurrent: {
     findMany(args: any): Promise<
       Array<{
+        clanTag?: string;
         opponentTag: string;
         opponentInfo: string | null;
         endTime: Date;
@@ -47,6 +49,7 @@ export class KnownBlacklistEvidenceService {
           { opponentTag: "asc" },
         ],
         select: {
+          clanTag: true,
           opponentTag: true,
           opponentInfo: true,
           endTime: true,
@@ -55,6 +58,8 @@ export class KnownBlacklistEvidenceService {
       }),
     ]);
 
+    // Only read when there is a row it could leave out.
+    const excluded = warLogRows.length ? await consoleOnlyWarLogTags(this.db) : new Set<string>();
     const evidence = new Map<string, KnownBlacklistEvidenceSource>();
     const inactiveRegistryTags = new Set<string>();
     for (const row of registryRows) {
@@ -71,7 +76,7 @@ export class KnownBlacklistEvidenceService {
       string,
       (typeof warLogRows)[number]
     >();
-    for (const row of warLogRows) {
+    for (const row of warLogRows.filter((row) => !excluded.has(row.clanTag ?? ""))) {
       const tag = normalizeClanTag(String(row.opponentTag ?? ""));
       if (!tag) continue;
       const existing = latestFeedRowByTag.get(tag);

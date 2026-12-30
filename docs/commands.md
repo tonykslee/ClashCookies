@@ -228,7 +228,7 @@ For copy-ready member and leader starts for `/accounts`, `/remaining war`, and `
 
 ## Personal installs
 
-`DUSK_PERSONAL_TODO_ENABLED` and `DUSK_PERSONAL_POTION_CALC_ENABLED` (each off by default) also register `/todo` and `/potion calc` globally for personal installs only, so a member who added Dusk to their own Discord account can use them in DMs, group DMs and any server. The server copies stay as they are, so a member with both installs can see two entries in a server that already has the command. Production reads these settings only when a release starts, so set one just before a release; a later restart does not apply it. Turning one off works the same way and removes only that global copy. Both also need User Install turned on in the Discord developer portal.
+`DUSK_PERSONAL_TODO_ENABLED` and `DUSK_PERSONAL_POTION_CALC_ENABLED` (each off by default) also register `/todo` and `/potion calc` globally for personal installs only, so a member who added Dusk to their own Discord account can use them in DMs, group DMs and any server. The server copies stay as they are, so a member with both installs can see two entries in a server that already has the command. Production reads these settings only when a release starts, so set one just before a release; a later restart does not apply it. Turning one off works the same way and removes only that global copy. Both also need User Install turned on in the Discord developer portal. A saved [platform feature policy](architecture-contract.md#platform-feature-policy) takes the place of these switches, and of the pilot and test-server settings named above.
 
 Personal `/todo` covers the member's own linked accounts, verified or not, and links to `https://duskhq.xyz/account` when there are none. It keeps the page and refresh buttons. It reads the game for the opened page only and never shows a server's FWA match colors, win warnings, clan badges or CWL plans. Using it does not turn on background refresh for those accounts. An account that could not be checked is named, or shown with its last stored answer marked :hourglass:; "No war active" is said only for accounts that were checked. Clan Games points need a total Dusk stored when that event began, which exists only for accounts Dusk already follows.
 
@@ -236,15 +236,28 @@ On-demand game reads for personal `/todo` and for every live check in `/account`
 
 ## Commands in other servers
 
-`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme`, `/clan` (without `rewards`), `/shop`, `/permission` and `/developer`. `/clan` is listed before the server is turned on and then says to run `/dusk setup`. Pilot servers also get `/duskit`, which is still being tested, and `/roster`, which stays pilot-only until the findings in the [scope audit](diagnostics/guild-permission-scope-audit.md) are fixed. `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on. A `/dusk setup` save adds or removes `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` is shown to Administrators only; so is `/clan`, unless the server has a leader role (below).
+A server Dusk joined from 2026-12-29 23:33 UTC starts with only `/dusk setup`, `/help`, `/link`, `/accounts`, `/todo` and `/remindme`. The rest of the list below, and `/dusk admin`, appear when setup is finished (turned on or waiting list, with or without a clan) and are refused before that. Servers Dusk joined earlier keep the full list.
+
+`GUILD_ID` has every command. With `DUSK_PUBLIC_GUILD_COMMANDS` on (off by default), any other allowed server gets exactly `/help`, `/announce`, `/dusk`, `/link`, `/accounts`, `/todo`, `/remindme`, `/clan` (without `rewards`), `/shop`, `/permission`, `/developer` and `/roster`. In earlier servers, `/clan` and `/roster` are listed before the server is turned on and then say to run `/dusk setup`. Pilot servers also get `/duskit`, which is still being tested. `/transfer-hub` and `/base-contest` appear in pilot servers and in public servers where that feature is on. A `/dusk setup` save adds or removes `/transfer-hub` right away; other approval changes show up after the next startup. `/dusk` is shown to Administrators only; so is `/clan`, unless the server has a leader role (below).
 
 ## Leader role and feature switches in other servers
 
 A server's optional leader role (chosen in setup) lets its holders run `/clan list`, `/clan health`, `/clan cwl`, `/clan raids` and manage rosters (`/roster create|list|show|post|ping|manage|edit|delete|report|refresh` and their controls). Adding or removing clans, `/clan rewards`, `/clan points`, roster display columns (`/roster set|reset`), delayed signup roles and a roster's Discord role stay administrator-only. While a leader role is set, `/clan` is shown to all members and refuses everyone else; otherwise Discord shows it to administrators only.
 
-A feature turned off in setup is refused when used: health reports (`/clan health`), CWL (`/clan cwl` and every `/roster` command), raid reports (`/clan raids`), FWA points (`/clan points`) and announcements (`/announce`). Health, CWL, raid and points switches can also be off for one clan. `GUILD_ID` and servers that never used setup are unaffected. A public server that is not turned on is refused `/clan`.
+A feature turned off in setup is refused when used: health reports (`/clan health`), CWL (`/clan cwl` and every `/roster` command), raid reports (`/clan raids`), FWA points (`/clan points`) and announcements (`/announce`). Health, CWL, raid and points switches can also be off for one clan. `GUILD_ID` and servers that never used setup are unaffected. A public server that is not turned on is refused `/clan` and `/roster`.
 
-When Dusk joins a server where `/dusk` is available, it posts one welcome, once ever, in the Community updates channel or else the system channel, and only if it can view and send there; it never tries another channel or a direct message. `GUILD_ID`, platform-denied servers, turned-on or waiting servers and mirror runtimes get none. **Start setup** opens setup (Administrator only); **What can I use now?** privately lists the member commands that server has. Turning Dusk on edits the same message. Setup, the welcome and the member introduction mention rosters and sign-ups only where the server has `/roster`. When Dusk is added back to a turned-on public server whose clans no longer fit under the shared limit, that server moves to the waiting list.
+When Dusk joins a server where `/dusk` is available, it posts one welcome, once ever, in the Community updates channel or else the system channel, and only if it can view and send there; it never tries another channel or a direct message. `GUILD_ID`, platform-denied servers, turned-on or waiting servers and mirror runtimes get none. **Start setup** opens setup (Administrator only); **What can I use now?** privately lists the member commands that server has. Turning Dusk on edits the same message. Setup, the welcome and the member introduction mention rosters and sign-ups where the server has `/roster`. When Dusk is added back to a turned-on public server whose clans no longer fit under the shared limit, that server moves to the waiting list.
+
+## Rosters in other servers
+
+`/roster` works in every turned-on server with the CWL feature, with these limits outside `GUILD_ID`:
+
+- CWL rosters only, for clans the server added with `/clan add`. `/roster season`, member import and setting account weights are refused.
+- A server reaches only its own rosters. Typed or old buttons and menus naming another server's roster are refused.
+- Account lookups show or add only the member's own accounts and accounts of people currently in the server. An account whose holder is not in the server reads as not linked, also for members of the server's listed clans. Completing another member's tags needs `roster:manage`.
+- Attaching a roster's Discord role needs an administrator (or a `/permission` grant) and, unless the caller owns the server, a role below their own highest role.
+- A typed `/roster ping` message can mention users only, never `@everyone`, `@here` or a role.
+- The settings panel offers no **Export**, and refuses one from an older menu: it makes an anyone-with-the-link Google Sheet on the platform account. Pilot servers keep it.
 
 ## Clans in other servers
 
@@ -259,6 +272,8 @@ Linking outside `GUILD_ID`: `/link create player-tag:<tag>` (one tag, your own a
 `/roster` also works there for CWL rosters of clans added with `/clan add`. Season planning, member import and setting account weights are not available, and FWA rosters cannot be created. Creating or refreshing those rosters never changes the CWL registry, CWL state or FWA member data.
 
 `/clan points [tag:<tag>]` reads the FWA points balance for the server's FWA-type clans, and for each one's current war opponent. It runs only when asked (administrators only), starts no FWA job, and is the only FWA tool available there.
+
+Dusk may hold a clan in one server. `/clan list`, `/clan add` and the `/dusk setup` clan screens then say "Dusk isn't running for this clan right now." `/clan health|cwl|raids|points` and linking a new or edited roster to it answer the same. Nothing is collected or rewarded for it there, and it can still be removed. A held clan can always be added; other clans and servers are unaffected.
 
 ## Autorole nickname templates
 

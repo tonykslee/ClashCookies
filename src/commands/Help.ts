@@ -15,10 +15,10 @@ import {
 import { Command } from "../Command";
 import { Commands } from "../Commands";
 import { GUILD_SERVER_COMMANDS } from "./GuildServerCommands";
-import { isPublicGuild } from "../services/GuildCollectionAccess";
 import { formatError } from "../helper/formatError";
 import { buildNonNotifyingPostToChannelPayload } from "../helper/nonNotifyingPostToChannel";
-import { isCurrentAdditionalGuildCommandAllowed, isCurrentAdditionalGuildCommandListed } from "../services/AdditionalGuildCommandRegistration";
+import { policyDecision, serverFeaturesOfCommand } from "../services/platformPolicy/activePolicy";
+import { commandWaitsForSetup, guildDuskitsOpen, isCurrentAdditionalGuildCommandAllowed, isCurrentAdditionalGuildCommandListed } from "../services/AdditionalGuildCommandRegistration";
 import {
   buildUsageLines,
   COMMAND_DOCS,
@@ -362,13 +362,18 @@ async function getAllCommands(guildId: string | null): Promise<Command[]> {
   const elsewhere = Boolean(primaryId && guildId && guildId !== primaryId);
   const listed = await Promise.all(Commands.map(async (command) =>
     command.name !== "release-notes"
-      && (!elsewhere || await isCurrentAdditionalGuildCommandListed(guildId!, command.name))));
+      && (!elsewhere || await isCurrentAdditionalGuildCommandListed(guildId!, command.name))
+      && !serverFeaturesOfCommand(command.name).some((id) => policyDecision(id, { guildId }) === "refused")));
+  const noAdmin = elsewhere && await commandWaitsForSetup(guildId, "dusk", "admin");
   return Commands
     .filter((_command, index) => listed[index])
     .map((command) => (elsewhere ? (GUILD_SERVER_COMMANDS.get(command.name) ?? command) : command))
-    // Duskit rewards in `/clan` are for pilot servers only.
-    .map((command) => (elsewhere && command.name === "clan" && isPublicGuild(guildId!)
+    // Duskit rewards in `/clan` show only where Duskits are open.
+    .map((command) => (elsewhere && command.name === "clan" && !guildDuskitsOpen(guildId!)
       ? { ...command, options: command.options?.filter((option) => option.name !== "rewards") }
+      : command))
+    .map((command) => (noAdmin && command.name === "dusk"
+      ? { ...command, options: command.options?.filter((option) => option.name !== "admin") }
       : command))
     .sort((a, b) => a.name.localeCompare(b.name));
 }

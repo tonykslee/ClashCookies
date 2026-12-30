@@ -3,6 +3,7 @@ import type { ClanWar } from "../generated/coc-api";
 import { isDuskEarningRuntime } from "./DuskEarningPolicy";
 import type { CoCService } from "./CoCService";
 import { cwlStateService } from "./CwlStateService";
+import { heldClans, recordHeldClans } from "./GuildClanHold";
 import { collectionGuildIds } from "./GuildCollectionAccess";
 import { guildSetupService } from "./GuildSetupService";
 import { GuildClanSource, recordGuildClanMembers } from "./GuildClanActivityEvidenceService";
@@ -117,11 +118,19 @@ export async function collectGuildClanEvidence(
   }
   const guildIds = await collectionGuildIds();
   if (!guildIds?.length) return { polled: 0, failed: 0 };
-  const rows = await prisma.guildClan.findMany({
+  const listed = await prisma.guildClan.findMany({
     where: { guildId: { in: guildIds } },
-    select: { clanTag: true, type: true },
+    select: { guildId: true, clanTag: true, type: true },
     orderBy: { clanTag: "asc" },
   });
+  const isHeld = await heldClans();
+  // A held server's listing asks for nothing; another server listing the same clan still does.
+  const rows = listed.filter((row) => !isHeld(row.guildId, row.clanTag));
+  try {
+    await recordHeldClans(listed.filter((row) => isHeld(row.guildId, row.clanTag)), now);
+  } catch (error) {
+    console.warn(`[guild-clan] event=held_clans_not_noted error=${String(error)}`);
+  }
   const competitive = new Set(rows.filter((row) => row.type === "COMPETITIVE").map((row) => row.clanTag));
   const clanTags = [...new Set(rows.map((row) => row.clanTag))];
   if (clanTags.length > GUILD_CLAN_WAR_POLL_LIMIT) {

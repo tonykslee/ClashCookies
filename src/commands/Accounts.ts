@@ -35,6 +35,7 @@ import { HOME_VILLAGE_LEAGUE_TIER_RECORDS, normalizeHomeVillageLeagueMatchText }
 import { isWeightLabEnabled } from "../services/web/WeightLabWebServer";
 import { openSelfTodoFromAccounts } from "./Todo";
 import { isCurrentAdditionalGuildCommandAllowed } from "../services/AdditionalGuildCommandRegistration";
+import { policyDecision } from "../services/platformPolicy/activePolicy";
 import { accountProfileEnabled, accountsListKeepAlive, openAccountProfileFromAccounts } from "./Account";
 
 type ClanGroup = {
@@ -726,7 +727,9 @@ export const Accounts: Command = {
     // Only authorized members are offered Add Weight; every use re-checks.
     const showAddWeight = !selfOnly && (await canAddWeight(interaction));
     const showTodo = !selfOnly && !rawTag && targetDiscordUserId === interaction.user.id;
-    const showProfiles = accountProfileEnabled() && !rawTag && !selectedDiscordUser && targetDiscordUserId === interaction.user.id;
+    const showProfiles = accountProfileEnabled()
+      && policyDecision("personal-account", { guildId: interaction.guildId, userId: interaction.user.id }) !== "refused"
+      && !rawTag && !selectedDiscordUser && targetDiscordUserId === interaction.user.id;
     const profiles = showProfiles ? profileSelectRow(prefix, rows) : null;
     let page = 0;
     let refreshing = false;

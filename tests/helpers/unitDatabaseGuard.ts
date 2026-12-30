@@ -12,6 +12,7 @@ export const BLOCKED_DATABASE_URL = "postgresql://blocked@127.0.0.1:1/unit_tests
 /** A new real-database suite must be added here, with the variable that opts it in. */
 export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/autorole.memberState.postgres.test.ts": "AUTOROLE_PG_TEST_URL",
+  "tests/rosterGuildScope.postgres.test.ts": "ROSTER_SCOPE_PG_TEST_URL",
   "tests/platformGuildAccess.postgres.test.ts": "PLATFORM_GUILD_PG_TEST_URL",
   "tests/platformPolicyStore.postgres.test.ts": "PLATFORM_POLICY_PG_TEST_URL",
   "tests/ownerConsole.postgres.test.ts": "OWNER_CONSOLE_PG_TEST_URL",
@@ -20,6 +21,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/baseContestVoting.postgres.test.ts": "BASE_CONTEST_VOTING_PG_TEST_URL",
   "tests/raidEvidence.postgres.test.ts": "RAID_EVIDENCE_PG_TEST_URL",
   "tests/blacklistClan.postgres.test.ts": "BLACKLIST_REGISTRY_PG_TEST_URL",
+  "tests/blacklistMemberTies.postgres.test.ts": "BLACKLIST_TIES_PG_TEST_URL",
   "tests/commandPermissionGuildScope.postgres.test.ts": "COMMAND_PERMISSION_SCOPE_PG_TEST_URL",
   "tests/duskEligibility.postgres.test.ts": "DUSK_ELIGIBILITY_PG_TEST_URL",
   "tests/duskEarning.postgres.test.ts": "DUSK_EARNING_PG_TEST_URL",

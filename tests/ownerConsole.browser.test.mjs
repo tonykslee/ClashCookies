@@ -23,20 +23,52 @@ const SHOTS = process.env.OWNER_CONSOLE_SHOTS;
 
 /* ---- the database, in memory, under the real store ---- */
 
-const db = { state: null, runtime: null, changes: [] };
+const db = { state: null, runtime: null, changes: [], servers: [], links: [], tables: {}, broken: [] };
+/** The tables the Servers and Clans screens read. */
+const emptyTables = () => ({
+  guildClan: [], blacklistClan: [], guildSetup: [], trackedClan: [], blacklistMemberTie: [], blacklistMemberTieCoverage: [],
+  clanWarHistory: [], fwaClanWarLogCurrent: [], syncClanReadinessSnapshot: [], linkedClanHealth: [],
+});
 const copy = (value) => (value === null || value === undefined ? null : structuredClone(value));
 const matches = (row, where = {}) => Object.entries(where).every(([key, want]) =>
   want && typeof want === 'object' ? (want.lt === undefined || row[key] < want.lt) && (want.gt === undefined || row[key] > want.gt) : row[key] === want);
+const where = (row, filter = {}) => Object.entries(filter).every(([key, want]) => {
+  if (key === 'OR') return want.some((part) => where(row, part));
+  if (key === 'NOT') return !where(row, want);
+  if (want && typeof want === 'object' && !(want instanceof Date)) {
+    return (!want.in || want.in.includes(row[key])) && (!('not' in want) || row[key] !== want.not) &&
+      (!want.gte || row[key] >= want.gte) && (!want.lte || row[key] <= want.lte);
+  }
+  return row[key] === want;
+});
+const table = (name) => async ({ where: filter, orderBy, take } = {}) => {
+  if (db.broken.includes(name)) throw new Error('permission denied');
+  const rows = (db.tables[name] ?? []).filter((row) => where(row, filter));
+  const [field, direction] = Object.entries([orderBy ?? []].flat()[0] ?? {})[0] ?? [];
+  if (direction === 'desc') rows.sort((a, b) => b[field] - a[field]);
+  return copy(rows.slice(0, take ?? rows.length));
+};
 const newestFirst = (rows) => [...rows].sort((a, b) => b.version - a.version);
 const fakePrisma = {
   $transaction: (run) => run(fakePrisma),
   $executeRaw: async () => 1,
   $disconnect: async () => {},
+  ...Object.fromEntries(Object.keys(emptyTables()).map((name) => [name, { findMany: table(name) }])),
+  guildClan: {
+    findUnique: async ({ where: { guildId_clanTag: { guildId, clanTag } } }) =>
+      (db.links.includes(`${guildId}:${clanTag}`) || db.tables.guildClan.some((row) => row.guildId === guildId && row.clanTag === clanTag)
+        ? { guildId } : null),
+    findMany: table('guildClan'),
+  },
   platformPolicyState: {
     findUnique: async () => copy(db.state),
     upsert: async ({ create }) => (db.state = copy(create)),
   },
   platformPolicyRuntime: { findUnique: async () => copy(db.runtime) },
+  platformPolicyGuild: {
+    findMany: async () => copy(db.servers),
+    findFirst: async () => copy(db.servers.find((row) => row.isPrimary)),
+  },
   platformPolicyChange: {
     findUnique: async ({ where }) => copy(db.changes.find((row) => matches(row, where))),
     findFirst: async ({ where }) => copy(db.changes.find((row) => matches(row, where))),
@@ -98,7 +130,7 @@ after(async () => {
 });
 
 beforeEach(() => {
-  Object.assign(db, { state: null, runtime: null, changes: [] });
+  Object.assign(db, { state: null, runtime: null, changes: [], servers: [], links: [], tables: emptyTables(), broken: [] });
   account = OWNER;
   clockOffset = 0;
   server.handler = server.newHandler();
@@ -194,7 +226,7 @@ test('with nothing saved it says so, and the first save needs an explicit yes', 
   assert.match(await row(page, 'Base contest').innerText(), /Starts at Off/);
   assert.match(await row(page, 'Tickets').innerText(), /Rising Dawn only for now/);
   assert.equal(await row(page, 'Tickets').getByRole('button', { name: 'Every server' }).isDisabled(), true);
-  assert.match(await row(page, 'Rosters').innerText(), /Test servers only for now/);
+  assert.doesNotMatch(await page.locator('body').innerText(), /Test servers only for now/, 'rosters are for every server');
 
   await row(page, 'Base contest').getByRole('button', { name: 'Off', exact: true }).click();
   await toast(page, 'Your first save has to change something.');
@@ -435,7 +467,7 @@ test('test servers and testers are added by pasted ID and removed', async (t) =>
   await page.getByRole('alert').getByText('Paste a Discord ID').waitFor();
   await box.fill(SERVER);
   await box.press('Enter');
-  assert.match(await sheet(page).innerText(), new RegExp(`Make server ${SERVER} a test server\\?[\\s\\S]*Rosters, Duskits, Transfer hub`));
+  assert.match(await sheet(page).innerText(), new RegExp(`Make server ${SERVER} a test server\\?[\\s\\S]*Duskits, Transfer hub`));
   await sheet(page).getByRole('button', { name: 'Asked for a pilot' }).click();
   await sheet(page).getByRole('button', { name: 'Make test server' }).click();
   await toast(page, 'Saved as version 2.');
@@ -452,6 +484,44 @@ test('test servers and testers are added by pasted ID and removed', async (t) =>
   await sheet(page).getByRole('button', { name: 'Remove tester' }).click();
   await toast(page, 'Saved as version 4.');
   assert.deepEqual(db.state.document.testers, []);
+});
+
+/** A row as the bot records it. */
+const recorded = (guildId, name, extra = {}) => ({
+  guildId, name, isPrimary: false, joined: true, version: 0, status: 'updated', attempts: 0, errorCategory: null, updatedAt: new Date(), ...extra,
+});
+const HOME_ID = '200000000000000009';
+
+test('recorded servers give names, a pick by name, and what Discord did with each change', async (t) => {
+  await elsewhere(stage('todo', 'off'));
+  db.servers = [recorded(HOME_ID, 'Home Hall', { isPrimary: true }), recorded(SERVER, 'Night Shift'), recorded('200000000000000002', 'Gone', { joined: false })];
+  report(2);
+  const page = await signIn(t);
+  assert.match(await page.locator('.keep').innerText(), /Home Hall/);
+  assert.match(await row(page, 'Tickets').innerText(), /Home Hall only for now/);
+  await page.getByRole('button', { name: 'Choose test servers and testers' }).click();
+  const box = page.getByRole('combobox', { name: 'Paste a server ID' });
+  assert.deepEqual(await page.locator('datalist option').evaluateAll((all) => all.map((o) => [o.value, o.textContent])), [[SERVER, 'Night Shift']]);
+  await box.fill('night shift');
+  await box.press('Enter');
+  assert.match(await sheet(page).innerText(), new RegExp(`Make Night Shift a test server\\?[\\s\\S]*Server ID ${SERVER}`));
+  await sheet(page).getByRole('button', { name: 'Testing it' }).click();
+  db.servers = [
+    recorded(HOME_ID, 'Home Hall', { isPrimary: true, version: 2 }),
+    recorded(SERVER, 'Night Shift', { version: 2, status: 'waiting', attempts: 1, errorCategory: 'rate_limited' }),
+    recorded('200000000000000002', 'Late', { version: 2, status: 'failed', attempts: 5 }),
+    recorded('200000000000000003', 'Untouched'),
+  ];
+  await sheet(page).getByRole('button', { name: 'Make test server' }).click();
+  await toast(page, 'Saved as version 2.');
+  await page.getByRole('button', { name: `Test server Night Shift, ${SERVER}` }).waitFor();
+  await page.locator('.nav button', { hasText: 'Changes' }).click();
+  const newest = page.locator('.crow').first();
+  assert.match(await newest.innerText(), /Night Shift made a test server[\s\S]*Discord updated in 1 server, waiting in 1 server, failed in 1 server\./);
+  // Nothing is recorded against the earlier version, so nothing is claimed for it.
+  assert.doesNotMatch(await page.locator('.crow').last().innerText(), /Discord/);
+  await newest.locator('.what button').click();
+  assert.match(await page.locator('.more').innerText(), new RegExp(`Server ID\\s+${SERVER}`));
 });
 
 test('changes show reason, before and after, undo, and older pages', async (t) => {
@@ -484,6 +554,27 @@ test('changes show reason, before and after, undo, and older pages', async (t) =
   await sheet(page).getByRole('alert').getByText('Something else changed first').waitFor();
   await sheet(page).getByRole('button', { name: 'Undo change' }).click();
   await sheet(page).getByRole('alert').getByText('Version 62 changed this later, so it cannot be undone.').waitFor();
+});
+
+test('hold changes read as sentences on Changes, and can be undone there', async (t) => {
+  db.servers = [recorded(SERVER, 'Night Shift')];
+  db.links = [`${SERVER}:#2QG2C08UP`];
+  await elsewhere({ kind: 'set-auto-hold', on: false });
+  await elsewhere({ kind: 'set-clan-decision', guildId: SERVER, clanTag: '#2QG2C08UP', value: 'hold' });
+  report(2);
+  const page = await signIn(t);
+  await page.locator('.nav button', { hasText: 'Changes' }).click();
+  const newest = page.locator('.crow').first();
+  assert.match(await newest.innerText(), /#2QG2C08UP held in Night Shift/);
+  assert.match(await page.locator('.crow').last().innerText(), /Automatic clan holds turned off/);
+  await newest.locator('.what button').click();
+  assert.match(await page.locator('.more').innerText(), /Before\s+Automatic[\s\S]*After\s+Held/);
+  await page.getByRole('button', { name: 'Undo change' }).click();
+  assert.match(await sheet(page).innerText(), /It goes back to: Automatic\./);
+  await sheet(page).getByRole('button', { name: 'Made by mistake' }).click();
+  await sheet(page).getByRole('button', { name: 'Undo change' }).click();
+  await toast(page, 'Saved as version 3.');
+  await page.locator('.crow', { hasText: 'Undone: #2QG2C08UP in Night Shift set back to automatic' }).waitFor();
 });
 
 test('a failed read says so instead of showing the last state as current', async (t) => {
@@ -535,6 +626,278 @@ for (const [label, viewport] of [['desktop 1440x1000', DESKTOP], ['phone 360x800
   });
 }
 
+/* ---- servers and clans ---- */
+
+const { COMPO_SIMILAR_CORE_POLICY } = require('../dist/helper/compoRosterScoring.js');
+const hoursAgo = (hours) => new Date(Date.now() - hours * 3_600_000);
+const TAGS = { bad: '#2QG2C08UP', allowed: '#2QG2C08UQ', war: '#2QG2C08UR', fine: '#2QG2C08UG', ours: '#2QG2C08UL' };
+const [MAPLE, HARBOR, QUIET] = [SERVER, '200000000000000002', '200000000000000003'];
+
+/** One small synthetic alliance: a home clan, two servers with clans and one with none. */
+function alliance() {
+  db.servers = [
+    recorded(HOME_ID, 'Rising Dawn', { isPrimary: true }), recorded(MAPLE, 'Maple Syndicate'), recorded(HARBOR, 'Iron Harbor'),
+    recorded(QUIET, 'Quiet Storm'),
+  ];
+  const linked = (guildId, clanTag, name, type = 'FWA') => ({ guildId, clanTag, name, type, preSetup: false });
+  const wars = (clanTag, codes) => codes.map(([matchType, expectedOutcome, actualOutcome, clanStars], index) => ({
+    clanTag, matchType, expectedOutcome, actualOutcome, clanStars, warStartTime: hoursAgo(48 * (codes.length - index)), warEndTime: hoursAgo(1),
+  }));
+  Object.assign(db.tables, {
+    guildClan: [
+      linked(MAPLE, TAGS.bad, 'Grim Tidings'), linked(MAPLE, TAGS.allowed, 'Second Light'), linked(MAPLE, TAGS.war, 'Barley Field', 'COMPETITIVE'),
+      linked(HARBOR, TAGS.fine, 'Harbor Lights'),
+    ],
+    blacklistClan: [
+      { clanTag: TAGS.bad, clanName: 'Grim Tidings', active: true }, { clanTag: TAGS.allowed, clanName: 'Second Light', active: true },
+    ],
+    guildSetup: [{ guildId: MAPLE, activatedAt: hoursAgo(500), waitlistedAt: null }, { guildId: HARBOR, activatedAt: null, waitlistedAt: hoursAgo(3) }],
+    trackedClan: [{ tag: TAGS.ours, name: 'Morning Watch' }],
+    blacklistMemberTie: [{ guildId: HARBOR, clanTag: TAGS.bad, memberCount: 4, leaderMemberCount: 1 }],
+    blacklistMemberTieCoverage: [TAGS.bad, TAGS.allowed].map((clanTag) => ({ guildId: MAPLE, clanTag, observedAt: hoursAgo(2) })),
+    clanWarHistory: wars(TAGS.ours, [
+      ['FWA', 'WIN', 'WIN', 118], ['FWA', 'LOSE', 'LOSE', 96], ['MM', null, 'WIN', 120], ['BL', null, 'WIN', 133], ['FWA', 'LOSE', 'WIN', 124],
+    ]),
+    fwaClanWarLogCurrent: [
+      { clanTag: TAGS.fine, endTime: hoursAgo(30), opponentInfo: 'fwa', result: 'win' },
+      { clanTag: TAGS.fine, endTime: hoursAgo(6), opponentInfo: 'unknown', result: 'win' },
+    ],
+    syncClanReadinessSnapshot: [{ clanTag: TAGS.ours, syncTime: hoursAgo(20), compositionCapture: JSON.stringify({ fwaLineupSimilarity: {
+      algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 74, referenceCount: 200,
+    } }) }],
+    linkedClanHealth: [{ clanTag: TAGS.allowed, rosterSyncedAt: hoursAgo(20), lineupCapture: JSON.stringify({ fwaLineupSimilarity: {
+      algorithmVersion: COMPO_SIMILAR_CORE_POLICY.policyVersion, similarCount: 20, referenceCount: 200,
+    } }) }],
+  });
+}
+const allow = { kind: 'set-clan-decision', guildId: MAPLE, clanTag: TAGS.allowed, value: 'allow' };
+const tab = (page, name) => page.locator('.nav button:visible, .tabs button:visible', { hasText: name });
+const clanRow = (page, name) => page.locator('button.krow', { has: page.locator(`.kname b:text-is("${name}")`) });
+const serverRow = (page, name) => page.locator('button.srow', { has: page.locator(`.sname b:text-is("${name}")`) });
+const panel = (page) => page.locator('.rail.detail');
+const marks = (scope) => scope.locator('.emo').first().evaluate((node) => [...node.children].map((child) => child.textContent));
+const openClans = async (page) => {
+  await tab(page, 'Clans').click();
+  await clanRow(page, 'Grim Tidings').waitFor();
+};
+
+test('the Clans screen lists every clan, those needing a decision first, with their syncs and lineups', async (t) => {
+  alliance();
+  await elsewhere(allow);
+  report(1);
+  const page = await signIn(t);
+  await openClans(page);
+  assert.deepEqual(await page.locator('button.krow .kname b').allInnerTexts(),
+    ['Grim Tidings', 'Harbor Lights', 'Barley Field', 'Second Light', 'Morning Watch']);
+  assert.match(await clanRow(page, 'Grim Tidings').innerText(), /Maple Syndicate\s+On hold/);
+  assert.match(await clanRow(page, 'Second Light').innerText(), /Allowed by you/);
+  assert.match(await clanRow(page, 'Harbor Lights').innerText(), /Not on the blacklist\s+n\/a/);
+  assert.match(await clanRow(page, 'Barley Field').innerText(), /War clan/);
+  assert.equal(await clanRow(page, 'Barley Field').locator('.emo').count(), 0);
+
+  const ours = clanRow(page, 'Morning Watch');
+  assert.match(await ours.innerText(), /Rising Dawn[\s\S]*37%/);
+  assert.doesNotMatch(await ours.innerText(), /74 of 200/);
+  assert.deepEqual(await marks(ours), ['🟢', '🔴', '⚪', '⚫', '🏴‍☠️']);
+  assert.equal(await ours.getByRole('img').getAttribute('aria-label'),
+    'Last 5 syncs, oldest first: FWA win, FWA loss, Mismatch, Faced a blacklisted clan, Won a lose war with over 100 stars');
+  assert.deepEqual(await marks(clanRow(page, 'Harbor Lights')), ['🟢', '🔘']);
+  assert.match(await page.locator('.legend').innerText(), /FWA win[\s\S]*Won a lose war with over 100 stars[\s\S]*No result or unknown/);
+  assert.doesNotMatch(await page.locator('.main').innerText(), /competitive|deviation|\u2014/i);
+
+  const names = () => page.locator('button.krow .kname b').allInnerTexts();
+  await page.getByRole('button', { name: 'Needs a look 1' }).click();
+  assert.deepEqual(await names(), ['Grim Tidings']);
+  await page.getByRole('button', { name: /Won a lose war 1/ }).click();
+  assert.deepEqual(await names(), ['Morning Watch']);
+  await page.getByRole('button', { name: 'All 5' }).click();
+  const find = page.getByRole('searchbox', { name: 'Find a clan or server' });
+  await find.pressSequentially('maple');
+  assert.deepEqual(await names(), ['Grim Tidings', 'Barley Field', 'Second Light']);
+  await find.fill('nothing like it');
+  assert.equal(await page.locator('.main .empty').innerText(), 'No clan matches.');
+});
+
+test('a decision goes through the sheet, shows as saved, and says whether Dusk applied it', async (t) => {
+  alliance();
+  await elsewhere(allow);
+  report(1);
+  const page = await signIn(t);
+  await openClans(page);
+  await clanRow(page, 'Grim Tidings').click();
+  assert.match(await panel(page).innerText(), /On hold\s+Dusk does nothing for this clan in this server\./);
+  assert.equal(await panel(page).getByRole('button', { name: 'Back to automatic' }).count(), 0);
+  await panel(page).getByRole('button', { name: 'Allow', exact: true }).click();
+  assert.match(await sheet(page).innerText(), /Allow Grim Tidings in Maple Syndicate\?/);
+  const save = sheet(page).getByRole('button', { name: 'Allow', exact: true });
+  assert.equal(await save.isDisabled(), true, 'a reason is required');
+  await sheet(page).getByRole('button', { name: 'Checked it' }).click();
+  await save.click();
+  await toast(page, 'Saved as version 2.');
+  await panel(page).getByText('Your decision: allow.').waitFor();
+  assert.match(await panel(page).innerText(), /Allowed by you[\s\S]*Waiting for Dusk/);
+  assert.match(await clanRow(page, 'Grim Tidings').innerText(), /Allowed by you\s+Waiting for Dusk/);
+  assert.equal(db.state.document.clanDecisions[`${MAPLE}:${TAGS.bad}`], 'allow');
+
+  report(2);
+  await panel(page).getByText('Saved. Dusk applied it.').waitFor({ timeout: 8_000 });
+  await panel(page).getByRole('button', { name: 'Hold', exact: true }).click();
+  await sheet(page).getByRole('button', { name: 'Problem reported' }).click();
+  await sheet(page).getByRole('button', { name: 'Hold clan' }).click();
+  await toast(page, 'Saved as version 3.');
+  await panel(page).getByText('Your decision: hold.').waitFor();
+  await panel(page).getByRole('button', { name: 'Back to automatic' }).click();
+  await sheet(page).getByRole('button', { name: 'Finished checking' }).click();
+  await sheet(page).getByRole('button', { name: 'Back to automatic' }).click();
+  await toast(page, 'Saved as version 4.');
+  assert.equal(db.state.document.clanDecisions[`${MAPLE}:${TAGS.bad}`], undefined);
+
+  // The home server is never held, so there is nothing to press.
+  await clanRow(page, 'Morning Watch').click();
+  assert.match(await panel(page).innerText(), /Rising Dawn is never held\./);
+  assert.equal(await panel(page).getByRole('button', { name: /^(Allow|Hold|Back to automatic)$/ }).count(), 0);
+  assert.match(await panel(page).innerText(), /37% \(74 of 200\)\s+From the last sync/);
+  await clanRow(page, 'Second Light').click();
+  assert.match(await panel(page).innerText(), /10% \(20 of 200\)\s+From the war lineup, /);
+
+  await page.getByRole('switch', { name: 'Hold blacklisted clans' }).click();
+  assert.match(await sheet(page).innerText(), /Stop holding blacklisted clans\?/);
+  await sheet(page).getByRole('button', { name: 'Testing it' }).click();
+  await sheet(page).getByRole('button', { name: 'Stop holding' }).click();
+  await toast(page, 'Saved as version 5.');
+  assert.equal(db.state.document.autoHold, false);
+  await clanRow(page, 'Grim Tidings').locator('.kchk', { hasText: 'On the blacklist' }).waitFor();
+  assert.equal(await page.getByRole('switch', { name: 'Hold blacklisted clans' }).getAttribute('aria-checked'), 'false');
+});
+
+test('with no saved policy the Clans screen says nothing is held yet', async (t) => {
+  alliance();
+  const page = await signIn(t);
+  await openClans(page);
+  assert.match(await page.locator('.gate').innerText(), /Nothing is held yet: no policy is saved\./);
+  assert.match(await clanRow(page, 'Grim Tidings').innerText(), /On the blacklist/);
+  assert.doesNotMatch(await page.locator('.main').innerText(), /On hold/);
+  await clanRow(page, 'Grim Tidings').click();
+  assert.match(await panel(page).innerText(), /Nothing is held yet: no policy is saved\./);
+  await page.getByRole('switch', { name: 'Hold blacklisted clans' }).click();
+  assert.match(await sheet(page).innerText(), /not in force yet[\s\S]*Blacklisted server clans: held\./);
+});
+
+test('what cannot be checked or read is shown as unknown, never as clear', async (t) => {
+  alliance();
+  db.tables.blacklistClan = [];
+  db.broken = ['clanWarHistory', 'syncClanReadinessSnapshot'];
+  const page = await signIn(t);
+  await openClans(page);
+  const text = await page.locator('.main').innerText();
+  assert.match(text, /no clan counts as clear/);
+  assert.doesNotMatch(text, /Not on the blacklist\b/);
+  assert.match(await clanRow(page, 'Morning Watch').innerText(), /Unknown[\s\S]*Unknown/);
+  assert.equal(await page.locator('.emo').count(), 0);
+  await page.getByRole('button', { name: 'Needs a look 0' }).click();
+  assert.equal(await page.locator('.main .empty').innerText(), 'Unknown: there is no blacklist to check against.');
+});
+
+test('a failed read of the details says so and can be tried again', async (t) => {
+  alliance();
+  const page = await signIn(t);
+  await page.route('**/api/overview', (route) => route.fulfill({ status: 503, json: { outcome: 'service_error' } }), { times: 1 });
+  await tab(page, 'Clans').click();
+  await page.getByText('The details did not load.').waitFor();
+  assert.equal(await page.locator('button.krow').count(), 0);
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await clanRow(page, 'Grim Tidings').waitFor();
+});
+
+test('the Servers screen shows setup, clans and member counts, and makes a test server', async (t) => {
+  alliance();
+  await elsewhere(allow);
+  db.servers[1] = recorded(MAPLE, 'Maple Syndicate', { version: 1, status: 'failed' });
+  report(1);
+  let reads = 0;
+  const page = await signIn(t);
+  page.on('request', (request) => request.url().endsWith('/api/overview') && (reads += 1));
+  assert.equal(reads, 0, 'read only when a screen that shows it opens');
+  await tab(page, 'Servers').click();
+  await serverRow(page, 'Iron Harbor').waitFor();
+  assert.equal((await page.locator('button.srow .sname b').allInnerTexts())[0], 'Iron Harbor', 'flagged first');
+  assert.match(await serverRow(page, 'Rising Dawn').innerText(), /Home server\s+1 clan\s+Not checked yet/);
+  assert.match(await serverRow(page, 'Iron Harbor').innerText(), /Waiting for room\s+1 clan\s+4 members \(1 leader or co-leader\) in a blacklisted clan/);
+  assert.match(await serverRow(page, 'Maple Syndicate').innerText(), /Discord failed\s+Turned on\s+3 clans\s+None flagged/);
+  assert.match(await serverRow(page, 'Quiet Storm').innerText(), /Not turned on\s+0 clans\s+Not checked yet/);
+  await page.getByRole('searchbox', { name: 'Find a server' }).fill('quiet');
+  assert.equal(await page.locator('button.srow').count(), 1);
+  await page.getByRole('searchbox', { name: 'Find a server' }).fill('');
+
+  await serverRow(page, 'Iron Harbor').click();
+  assert.match(await panel(page).innerText(), /Members’ accounts\s+Flagged\s+Grim Tidings\s+4 members \(1 leader or co-leader\)\. This clan is blacklisted\./);
+  assert.doesNotMatch(await panel(page).innerText(), /permission|installed|block this server/i);
+  await panel(page).getByRole('switch', { name: 'Iron Harbor is a test server' }).click();
+  await sheet(page).getByRole('button', { name: 'Testing it' }).click();
+  await sheet(page).getByRole('button', { name: 'Make test server' }).click();
+  await toast(page, 'Saved as version 2.');
+  assert.deepEqual(db.state.document.testServers, [HARBOR]);
+  await panel(page).getByRole('switch', { name: 'Iron Harbor is a test server', checked: true }).waitFor();
+  assert.match(await panel(page).innerText(), /Iron Harbor made a test server[\s\S]*Waiting for Dusk/);
+
+  // A clan in the server opens it on the Clans screen, and closing returns to that clan's row.
+  await panel(page).locator('.open', { hasText: 'Harbor Lights' }).click();
+  await panel(page).getByRole('heading', { name: 'Harbor Lights' }).waitFor();
+  assert.equal(await tab(page, 'Clans').getAttribute('aria-current'), 'page');
+  await page.keyboard.press('Escape');
+  assert.equal(await clanRow(page, 'Harbor Lights').evaluate((node) => node === document.activeElement), true);
+
+  await tab(page, 'Servers').click();
+  await serverRow(page, 'Rising Dawn').click();
+  assert.match(await panel(page).innerText(), /Home server\.[\s\S]*Always a test server[\s\S]*Morning Watch/);
+  assert.equal(await panel(page).getByRole('switch').count(), 0);
+});
+
+test('the Servers and Clans screens work by keyboard', async (t) => {
+  alliance();
+  await elsewhere(allow);
+  const page = await signIn(t);
+  await openClans(page);
+  const target = clanRow(page, 'Grim Tidings');
+  for (let presses = 0; presses < 40 && !(await target.evaluate((node) => node === document.activeElement)); presses += 1) await page.keyboard.press('Tab');
+  assert.equal(await target.evaluate((node) => node === document.activeElement), true, 'reachable with Tab');
+  await page.keyboard.press('Enter');
+  assert.equal(await panel(page).locator('h2').evaluate((node) => node === document.activeElement), true);
+  await panel(page).getByRole('button', { name: 'Allow', exact: true }).press('Enter');
+  await sheet(page).locator('#reason').fill('By keyboard');
+  await sheet(page).locator('#reason').press('Enter');
+  await toast(page, 'Saved as version 2.');
+  await panel(page).getByText('Your decision: allow.').waitFor();
+  assert.equal(await page.evaluate(() => !!document.activeElement.closest('.rail.detail')), true, 'focus stays in the panel');
+  await page.keyboard.press('Escape');
+  assert.equal(await panel(page).count(), 0);
+});
+
+for (const [label, viewport] of [['desktop 1440x1000', DESKTOP], ['phone 360x800', PHONE]]) {
+  test(`${label}: Servers and Clans fit without sideways scrolling`, async (t) => {
+    alliance();
+    db.tables.guildClan[0].name = 'AVeryLongClanNameWithoutSpaces'.repeat(2);
+    await elsewhere(allow);
+    const phone = viewport === PHONE;
+    const check = async (page, where, within) => {
+      await noSideScroll(page, where);
+      if (phone) await touchTargets(page, where, within);
+    };
+    const page = await signIn(t, { viewport });
+    for (const [screen, rows] of [['Servers', 'button.srow'], ['Clans', 'button.krow']]) {
+      await tab(page, screen).click();
+      await page.locator(rows).first().waitFor();
+      await check(page, screen);
+      for (let index = 0; index < 2; index += 1) {
+        await page.locator(rows).nth(index).click();
+        await check(page, `${screen} panel`, '.rail.detail');
+        if (phone) await page.getByRole('button', { name: `All ${screen.toLowerCase()}` }).click();
+        else await page.keyboard.press('Escape');
+      }
+    }
+  });
+}
+
 test('screenshots with sample data', { skip: !SHOTS }, async (t) => {
   mkdirSync(SHOTS, { recursive: true });
   const ago = (minutes) => new Date(Date.now() - minutes * 60_000);
@@ -544,6 +907,11 @@ test('screenshots with sample data', { skip: !SHOTS }, async (t) => {
   await elsewhere(stage('transfer-hub', 'off'), 'Problem reported');
   await elsewhere(stage('transfer-hub', 'test'), 'Problem fixed');
   await elsewhere(stage('base-contest', 'test'), 'Testing it');
+  const on = (guildId, name, extra) => recorded(guildId, name, { version: 6, ...extra });
+  db.servers = [
+    on(HOME_ID, 'Rising Dawn', { isPrimary: true }), on(SERVER, 'Night Shift'), on('200000000000000002', 'Iron Harbor'),
+    on('200000000000000004', 'Cinder Keep', { status: 'waiting', attempts: 2 }), on('200000000000000005', 'Old Mill'),
+  ];
   [1600, 1500, 140, 95, 40, 3].forEach((minutes, index) => (db.changes[index].createdAt = ago(minutes)));
   report(6);
   const shot = (page, name) => page.screenshot({ path: join(SHOTS, `${name}.png`) });
@@ -563,6 +931,11 @@ test('screenshots with sample data', { skip: !SHOTS }, async (t) => {
   await sheet(page).getByRole('button', { name: 'Ready to release' }).click();
   await shot(page, 'confirm-sheet');
   await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Choose test servers and testers' }).click();
+  await page.mouse.move(0, 0);
+  await shot(page, 'test-servers');
+  await page.keyboard.press('Escape');
   await page.locator('.nav button', { hasText: 'Changes' }).click();
   await page.locator('.crow .what button').first().click();
   await page.mouse.move(0, 0);
@@ -570,4 +943,26 @@ test('screenshots with sample data', { skip: !SHOTS }, async (t) => {
 
   const phone = await signIn(t, { viewport: { width: 390, height: 844 }, scale: 2 });
   await shot(phone, 'features-phone');
+
+  alliance();
+  await elsewhere(allow, 'Checked it');
+  report(7);
+  db.servers = db.servers.map((server) => ({ ...server, version: 7 }));
+  for (const [suffix, options] of [['desktop', { scale: 2 }], ['phone', { viewport: { width: 390, height: 844 }, scale: 2 }]]) {
+    const view = await signIn(t, options);
+    for (const screen of ['Servers', 'Clans']) {
+      await tab(view, screen).click();
+      await view.locator(screen === 'Servers' ? 'button.srow' : 'button.krow').first().waitFor();
+      await view.mouse.move(0, 0);
+      await shot(view, `${screen.toLowerCase()}-${suffix}`);
+    }
+    await clanRow(view, 'Grim Tidings').click();
+    await view.mouse.move(0, 0);
+    await shot(view, suffix === 'desktop' ? 'clan-panel' : 'clan-panel-phone');
+    if (suffix === 'phone') await view.getByRole('button', { name: 'All clans' }).click();
+    await tab(view, 'Servers').click();
+    await serverRow(view, 'Iron Harbor').click();
+    await view.mouse.move(0, 0);
+    await shot(view, `server-panel-${suffix}`);
+  }
 });

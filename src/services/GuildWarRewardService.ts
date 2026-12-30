@@ -1,4 +1,5 @@
 import { prisma } from "../prisma";
+import { heldClans, lastHeld } from "./GuildClanHold";
 import { collectionGuildIds } from "./GuildCollectionAccess";
 import { DUSK_EARNING_POLICY, duskEarningDigest, duskEarningWeekStart, DUSK_EARNING_WEEK_MS } from "./DuskEarningPolicy";
 import { GUILD_REWARD_FIELDS, GuildRewardAmounts } from "./guildRewardFields";
@@ -263,7 +264,8 @@ async function gamesAchievements(clans: ClanListing[], amounts: GuildRewardAmoun
 /**
  * Purpose: everything one server owes its members from observed evidence of the clans it lists. Regular wars pay only
  * for competitive clans; CWL, raids, donations, activity and Clan Games pay for every listed clan. Activity that
- * started before the server listed the clan never pays. Owes nothing while the server is not in `collectionGuildIds`.
+ * started before the server listed the clan never pays. Owes nothing while the server is not in `collectionGuildIds`,
+ * or for a held clan (`GuildClanHold`).
  */
 export async function loadGuildRewards(input: {
   guildId: string;
@@ -273,10 +275,19 @@ export async function loadGuildRewards(input: {
 }) {
   const { guildId, from, to } = input;
   if (!(await collectionGuildIds())?.includes(guildId)) return [];
-  const clans = await prisma.guildClan.findMany({
+  const listed = await prisma.guildClan.findMany({
     where: { guildId },
     select: { clanTag: true, type: true, createdAt: true },
   });
+  if (listed.length === 0) return [];
+  const [isHeld, heldAt] = await Promise.all([heldClans(), lastHeld(guildId)]);
+  // A released clan counts as listed from when it was last held, so work from the hold is never paid.
+  const clans = listed
+    .filter((clan) => !isHeld(guildId, clan.clanTag))
+    .map((clan) => {
+      const released = heldAt(clan.clanTag);
+      return released && released > clan.createdAt ? { ...clan, createdAt: released } : clan;
+    });
   if (clans.length === 0) return [];
   const amounts = await getGuildRewards(guildId);
   const achievements = (

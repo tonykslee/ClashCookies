@@ -37,6 +37,20 @@ describe("KnownBlacklistEvidenceService", () => {
     prismaMock.fwaClanWarLogCurrent.findMany.mockResolvedValue([]);
   });
 
+  it("leaves out war logs read only for the owner console, unless Dusk tracks that clan", async () => {
+    const db = {
+      ...prismaMock,
+      linkedClanHealth: { findMany: vi.fn(async () => [{ clanTag: "#2QG2C08UP" }, { clanTag: "#2QG2C08UQ" }]) },
+      trackedClan: { findMany: vi.fn(async () => [{ tag: "#2QG2C08UQ" }]) },
+    };
+    prismaMock.fwaClanWarLogCurrent.findMany.mockResolvedValue([
+      { ...feedRow("#LCYQ", "blacklisted", "2026-01-02T00:00:00Z"), clanTag: "#2QG2C08UP" },
+      { ...feedRow("#QGRJ", "blacklisted", "2026-01-02T00:00:00Z"), clanTag: "#2QG2C08UQ" },
+    ]);
+    const found = await new KnownBlacklistEvidenceService(db as unknown as KnownBlacklistEvidenceDb).resolve(["#LCYQ", "#QGRJ"]);
+    expect([...found.keys()]).toEqual(["#QGRJ"]);
+  });
+
   it("returns no evidence and performs no queries when candidates are invalid or empty", async () => {
     expect(await service.resolve(["", "not-a-tag", "###", "  "])).toEqual(new Map());
     expect(prismaMock.blacklistClan.findMany).not.toHaveBeenCalled();

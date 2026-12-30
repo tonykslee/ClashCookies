@@ -3,9 +3,12 @@ import http from "node:http";
 import { join } from "node:path";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { FEATURES, type Feature, type FeatureId, type Stage } from "../platformPolicy/featureCatalog";
+import { readPlatformOverview, type Overview } from "../platformPolicy/PlatformOverviewReader";
 import { DISCORD_ID } from "../platformPolicy/policyDocument";
 import {
+  listClanHolds,
   listPolicyChanges,
+  listPolicyGuilds,
   readPolicy,
   readPolicyRuntime,
   savePolicyChange,
@@ -36,6 +39,8 @@ const SESSION_SECONDS = 12 * 60 * 60;
 const MAX_BODY_BYTES = 16 * 1024;
 const WRITE_ATTEMPTS = { limit: 30, windowMs: 10 * 60_000 };
 const MAX_INT = 2_147_483_647;
+/** Opening the Servers and Clans screens again within this long reads nothing again, unless the policy changed. */
+const OVERVIEW_CACHE_MS = 15_000;
 /** Beside `services/` in both `src` and `dist`; the build copies it there (scripts/compile-typescript.js). */
 const PAGE_DIRECTORY = join(__dirname, "..", "..", "owner-console");
 const PAGE_CSP =
@@ -106,10 +111,14 @@ const isCount = (value: unknown, min: number): value is number =>
 
 /** Purpose: accept only a change whose every part has the right JSON type; the store judges the values. */
 function readChange(input: unknown): PolicyChange | null {
-  const { kind, feature, stage, guildId, userId, on } = (input ?? {}) as Record<string, unknown>;
+  const { kind, feature, stage, guildId, userId, on, clanTag, value } = (input ?? {}) as Record<string, unknown>;
   if (kind === "set-stage" && typeof feature === "string" && typeof stage === "string") return { kind, feature, stage: stage as Stage };
   if (kind === "set-test-server" && typeof guildId === "string" && typeof on === "boolean") return { kind, guildId, on };
   if (kind === "set-tester" && typeof userId === "string" && typeof on === "boolean") return { kind, userId, on };
+  if (kind === "set-auto-hold" && typeof on === "boolean") return { kind, on };
+  if (kind === "set-clan-decision" && typeof guildId === "string" && typeof clanTag === "string" && typeof value === "string") {
+    return { kind, guildId, clanTag, value: value as "allow" | "hold" | "auto" };
+  }
   return null;
 }
 
@@ -131,7 +140,20 @@ function statusOf(result: PolicyOutcome): number {
 
 /** Purpose: the policy as screens need it. With nothing saved, no stage is reported as in force. */
 async function describePolicy() {
-  const [saved, runtime] = await Promise.all([readPolicy(), readPolicyRuntime()]);
+  const [saved, runtime, guilds] = await Promise.all([
+    readPolicy(),
+    readPolicyRuntime(),
+    // Names and Discord results are extras: the policy stays readable if the role cannot read them yet.
+    Promise.resolve().then(() => listPolicyGuilds()).catch(() => {
+      dozzleLog.warn("[owner-console] event=servers_unreadable");
+      return [];
+    }),
+  ]);
+  // Also an extra: without the clan list or blacklist grants, holds read as unknown and never as clear.
+  const holds = await Promise.resolve().then(() => listClanHolds(saved?.document ?? null)).catch(() => {
+    dozzleLog.warn("[owner-console] event=holds_unreadable");
+    return null;
+  });
   return {
     saved: !!saved,
     version: saved?.version ?? 0,
@@ -146,8 +168,16 @@ async function describePolicy() {
       initialStage: feature.initialStage,
       stage: saved?.document.stages[id] ?? null,
     })),
+    servers: guilds.map(({ guildId, name, isPrimary, joined, status, version, attempts, errorCategory, updatedAt }) =>
+      ({ id: guildId, name, isPrimary, joined, status, version, attempts, errorCategory, updatedAt })),
     testServers: saved?.document.testServers ?? [],
     testers: saved?.document.testers ?? [],
+    holds: {
+      autoHold: saved?.document.autoHold ?? null,
+      blacklistKnown: holds?.blacklistKnown ?? false,
+      truncated: holds?.truncated ?? false,
+      clans: holds?.clans ?? null,
+    },
     runtime: runtime
       ? {
           known: true,
@@ -215,6 +245,19 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
     sendJson(response, statusOf(result), result);
   }
 
+  let overview: { version: number; at: number; value: Promise<Overview> } | null = null;
+  /** Purpose: the Servers and Clans screens' evidence, read again after a short while or a saved change. */
+  async function readOverview(): Promise<Overview> {
+    const saved = await readPolicy();
+    const version = saved?.version ?? 0;
+    if (!overview || overview.version !== version || now() - overview.at >= OVERVIEW_CACHE_MS) {
+      const value = readPlatformOverview(saved?.document ?? null);
+      overview = { version, at: now(), value };
+      value.catch(() => (overview = null));
+    }
+    return overview.value;
+  }
+
   /** Purpose: one page of history, newest first. */
   async function history(response: http.ServerResponse, query: URLSearchParams) {
     const number = (name: string) => (query.has(name) ? Number(query.get(name)) : undefined);
@@ -259,6 +302,7 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
         return sendJson(response, 200, { user, expiresAt: new Date(session.exp) });
       }
       if (route === "GET /api/policy") return sendJson(response, 200, await describePolicy());
+      if (route === "GET /api/overview") return sendJson(response, 200, await readOverview());
       if (route === "GET /api/history") return await history(response, url.searchParams);
       if (route === "POST /api/policy/changes") return await write(request, response, false, session.id);
       if (route === "POST /api/policy/undo") return await write(request, response, true, session.id);

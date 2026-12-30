@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
   // Every server here has been turned on; turn-on itself is proven in guildSetup.postgres.test.ts.
@@ -11,12 +11,17 @@ const prismaMock = vi.hoisted(() => ({
   guildClan: { findMany: vi.fn() },
   raidTrackedClan: { findMany: vi.fn(async () => []) },
   guildClanMemberWeek: { findMany: vi.fn(async () => []), createMany: vi.fn() },
+  blacklistClan: { findMany: vi.fn(async () => [] as Array<{ clanTag: string }>) },
+  $queryRaw: vi.fn(async () => [] as Array<{ value: string }>),
 }));
 vi.mock("../src/prisma", () => ({ prisma: prismaMock }));
 
 import { setJoinedGuildSource } from "../src/services/GuildCollectionAccess";
 import { collectGuildClanEvidence } from "../src/services/GuildClanWarEvidenceService";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
+import { forgetBlacklistRead } from "../src/services/GuildClanHold";
+import { usePlatformPolicy } from "../src/services/platformPolicy/activePolicy";
+import { initialDocument, type PolicyDocument } from "../src/services/platformPolicy/policyDocument";
 import { RaidFinalCaptureService } from "../src/services/RaidFinalCaptureService";
 import { loadGuildRewards } from "../src/services/GuildWarRewardService";
 
@@ -119,5 +124,86 @@ describe("server reward payout follows server presence", () => {
     ]);
     expect(await load(GONE)).toEqual([]);
     expect(prismaMock.guildClan.findMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("held server clans", () => {
+  const SHARED = "#2QG2C08UP";
+  const ONLY = "#2RVGJYLC0";
+  const save = (patch: Partial<PolicyDocument> = {}) =>
+    usePlatformPolicy({
+      current: () => ({ managed: true, version: 1, document: { ...initialDocument(), ...patch } }),
+    } as never);
+  const allow = (guildId: string, clanTag: string) => ({ [`${guildId}:${clanTag}`]: "allow" as const });
+  const notedHeld = () => prismaMock.$executeRaw.mock.calls.map((call) => JSON.stringify(call)).join("");
+
+  beforeEach(() => {
+    prismaMock.$executeRaw.mockClear();
+    prismaMock.$queryRaw.mockClear();
+    prismaMock.blacklistClan.findMany.mockResolvedValue([{ clanTag: SHARED }, { clanTag: ONLY }]);
+    forgetBlacklistRead();
+    listClans([row(PRESENT, SHARED), row(OTHER, SHARED, "FWA"), row(OTHER, ONLY)]);
+  });
+  afterAll(() => usePlatformPolicy(null));
+
+  it("collects every listed clan while no policy is saved", async () => {
+    usePlatformPolicy(null);
+    const source = coc();
+    await collectGuildClanEvidence(source, NOW);
+    expect(polledTags(source)).toEqual([SHARED, ONLY]);
+    expect(prismaMock.blacklistClan.findMany).not.toHaveBeenCalled();
+    // Noting holds reads the setting first.
+    expect(prismaMock.$queryRaw).not.toHaveBeenCalled();
+  });
+
+  it("asks nothing about a clan held in every server that lists it, and notes when it was held", async () => {
+    save();
+    const source = coc();
+    expect(await collectGuildClanEvidence(source, NOW)).toEqual({ polled: 0, failed: 0 });
+    expect(source.getCurrentWar).not.toHaveBeenCalled();
+    expect(source.getClan).not.toHaveBeenCalled();
+    expect(notedHeld()).toContain(`${OTHER}:${ONLY}`);
+  });
+
+  it("keeps collecting for a server the owner allowed, but only what that server needs", async () => {
+    // PRESENT lists SHARED as a war clan and is held; OTHER, allowed, lists it as a farm war clan.
+    save({ clanDecisions: allow(OTHER, SHARED) });
+    const source = coc();
+    await collectGuildClanEvidence(source, NOW);
+    expect(polledTags(source)).toEqual([SHARED]);
+    expect(source.getCurrentWar).not.toHaveBeenCalled();
+  });
+
+  it("never holds a clan in the owner's own server", async () => {
+    vi.stubEnv("GUILD_ID", PRESENT);
+    save();
+    const source = coc();
+    await collectGuildClanEvidence(source, NOW);
+    expect(polledTags(source)).toEqual([SHARED]);
+    vi.unstubAllEnvs();
+  });
+
+  describe("raid weekend capture", () => {
+    const AFTER = Date.parse("2026-12-21T08:00:00Z");
+    const env = { POLLING_MODE: "active", DEPLOY_ENV: "prod" } as NodeJS.ProcessEnv;
+    const capture = async (listedForRaids: string[] = []) => {
+      prismaMock.raidTrackedClan.findMany.mockResolvedValue(
+        listedForRaids.map((clanTag) => ({ clanTag, name: null, upgrades: null, joinType: null, createdAt: new Date(0) })) as never,
+      );
+      const getClanCapitalRaidSeasons = vi.fn(async (_tag: string, _limit: number) => []);
+      const settings = { get: vi.fn(async () => null), set: vi.fn(async () => undefined) };
+      await new RaidFinalCaptureService({ getClanCapitalRaidSeasons }, settings, env).runCycle(AFTER);
+      return getClanCapitalRaidSeasons.mock.calls.map((call) => call[0]);
+    };
+
+    it("fetches nothing for a clan held wherever it is listed, registered or not", async () => {
+      vi.stubEnv("GUILD_ID", GONE);
+      vi.stubEnv("RAID_CLAN_GUILDS", `${ONLY.slice(1)}=${OTHER}`);
+      save();
+      expect(await capture([ONLY.slice(1)])).toEqual([]);
+      save({ clanDecisions: allow(PRESENT, SHARED) });
+      expect(await capture()).toEqual([SHARED.slice(1)]);
+      vi.unstubAllEnvs();
+    });
   });
 });

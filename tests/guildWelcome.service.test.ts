@@ -79,16 +79,10 @@ describe("welcome on joining a server", () => {
     expect(rows.get(OTHER)?.welcome).toEqual({ channelId: "system", messageId: "message-in-system" });
   });
 
-  it("mentions rosters only in a server that has /roster", async () => {
-    const ordinary = channel("system");
-    await join(guild({ system: ordinary }));
-    expect(sentText(ordinary)).not.toMatch(/roster/i);
-
-    const id = "888888888888888888";
-    vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", id);
-    const pilot = channel("system");
-    await join(guild({ id, system: pilot }));
-    expect(sentText(pilot)).toMatch(/roster/i);
+  it("mentions rosters, which every server can have", async () => {
+    const system = channel("system");
+    await join(guild({ system }));
+    expect(sentText(system)).toMatch(/roster/i);
   });
 
   it("uses the Community updates channel before the system channel", async () => {
@@ -229,12 +223,6 @@ describe("refreshGuildWelcome", () => {
     expect(json(edit.mock.calls[0][1])).toContain("waiting list");
   });
 
-  it("does not promise rosters to a waiting server without /roster", async () => {
-    rows.set(OTHER, { status: "waitlisted", welcome });
-    await refreshGuildWelcome(client, OTHER);
-    expect(json(edit.mock.calls[0][1])).not.toMatch(/roster/i);
-  });
-
   it("changes nothing for unfinished setup or without a saved welcome", async () => {
     rows.set(OTHER, { status: "off", welcome });
     await refreshGuildWelcome(client, OTHER);
@@ -316,9 +304,9 @@ describe("What can I use now?", () => {
     expect(reply).toContain("No member commands");
   });
 
-  it.each(["off", "waitlisted"] as const)("promises no rosters to an ordinary server while %s", async (status) => {
+  it.each(["off", "waitlisted"] as const)("says rosters start later while %s", async (status) => {
     rows.set(OTHER, { status, welcome: null });
-    expect(await press()).not.toMatch(/roster/i);
+    expect(await press()).toContain("Clan reports and rosters start");
   });
 
   it("drops the setup button once Dusk is on", async () => {

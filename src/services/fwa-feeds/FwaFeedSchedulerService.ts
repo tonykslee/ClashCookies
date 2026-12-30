@@ -8,6 +8,7 @@ import { FwaWarMembersSyncService } from "./FwaWarMembersSyncService";
 import { FwaClanWarsSyncService } from "./FwaClanWarsSyncService";
 import { FwaClanWarsWatchService } from "./FwaClanWarsWatchService";
 import { FwaFeedSyncStateService } from "./FwaFeedSyncStateService";
+import { LinkedClanHealthService } from "./LinkedClanHealthService";
 import { MemoryAttributionService } from "../MemoryAttributionService";
 
 type SchedulerConfig = {
@@ -112,7 +113,10 @@ export class FwaFeedSchedulerService {
     this.warMembersSync,
   );
 
+  private readonly linkedClanHealth = new LinkedClanHealthService();
+
   private clansInProgress = false;
+  private linkedClanHealthInProgress = false;
   private membersInProgress = false;
   private warMembersInProgress = false;
   private watchInProgress = false;
@@ -196,6 +200,16 @@ export class FwaFeedSchedulerService {
         `[fwa-feed] tracked CLAN_WARS watch enabled tick_minutes=${Math.round(this.config.trackedClanWarsWatchTickMs / 60000)}`,
       );
     }
+
+    this.runWithJitter(() => this.runLinkedClanHealthJob());
+    runtimeLifecycle.setInterval(() => {
+      runtimeLifecycle.run(() => this.runLinkedClanHealthJob()).catch((error) => {
+        console.error(`[fwa-feed] linked clan health interval failed: ${formatError(error)}`);
+      });
+    }, this.config.sweepTickIntervalMs);
+    console.log(
+      `[fwa-feed] linked clan health enabled tick_minutes=${Math.round(this.config.sweepTickIntervalMs / 60000)}`,
+    );
 
     if (this.config.globalClanWarsSweepEnabled) {
       this.runWithJitter(() => this.runGlobalClanWarsSweepJob());
@@ -498,6 +512,17 @@ export class FwaFeedSchedulerService {
     } finally {
       this.globalWarsInProgress = false;
       memoryScope.complete();
+    }
+  }
+
+  /** Purpose: one bounded tick for clans servers link that Dusk does not track, with an overlap guard. */
+  async runLinkedClanHealthJob(): Promise<void> {
+    if (this.linkedClanHealthInProgress) return;
+    this.linkedClanHealthInProgress = true;
+    try {
+      await runFetchTelemetryBatch("fwa_linked_clan_health", () => this.linkedClanHealth.run());
+    } finally {
+      this.linkedClanHealthInProgress = false;
     }
   }
 

@@ -13,6 +13,7 @@ import { normalizeClashTagWithHash } from "../helper/clashTag";
 import { resolveCompetitiveLeagueBadgeMap, formatCompetitiveLeagueBadge } from "../helper/competitiveLeagueBadge";
 import { formatError } from "../helper/formatError";
 import { LINK_ACCOUNTS_URL } from "../helper/personalUse";
+import { managedStage } from "../services/platformPolicy/activePolicy";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
 import { emojiResolverService } from "../services/emoji/EmojiResolverService";
 import {
@@ -52,6 +53,8 @@ import { playerCurrentService } from "../services/PlayerCurrentService";
 import { isAuthoritativeLivePlayerCurrentSource, isPlayerCurrentStaleForSignup } from "../services/PlayerCurrentFreshness";
 
 export function accountProfileEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const stage = managedStage("personal-account");
+  if (stage) return stage !== "off";
   return ["1", "true", "yes", "on", "enabled"].includes((env.DUSK_ACCOUNT_PROFILE_ENABLED ?? "").trim().toLowerCase());
 }
 
