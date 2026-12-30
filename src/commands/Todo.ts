@@ -12,6 +12,7 @@ import {
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
 import { isPersonalUse, LINK_ACCOUNTS_URL } from "../helper/personalUse";
+import { isCwlPeriod } from "../services/AccountProfileLiveService";
 import { listPlayerLinksForDiscordUser } from "../services/PlayerLinkService";
 import { CoCService } from "../services/CoCService";
 import { cocRequestQueueService } from "../services/CoCRequestQueueService";
@@ -48,6 +49,8 @@ const TODO_REFRESH_BUTTON_EMOJI = "🔄";
 const TODO_FIRST_USE_WARNING_MESSAGE =
   "First-time `/todo` use may take longer while data is loaded.";
 const todoRefreshInFlightByMessageId = new Set<string>();
+/** The newest press on each personal view, so an older, slower answer never replaces it. */
+const personalLoadByMessageId = new Map<string, symbol>();
 
 type TodoButtonScope = {
   guildScopeId: string;
@@ -529,14 +532,19 @@ async function handlePersonalTodoButton(
     await interaction.reply({ ephemeral: true, content: "Only the command requester can use this button." });
     return;
   }
-  await interaction.deferUpdate();
   const scope = {
     guildScopeId: TODO_SCOPE_PERSONAL,
     requesterUserId: parsed.requesterUserId,
     targetUserId: parsed.requesterUserId,
   };
+  const messageId = String(interaction.message?.id ?? "");
+  const load = Symbol(messageId);
+  personalLoadByMessageId.set(messageId, load);
+  const replaced = () => personalLoadByMessageId.get(messageId) !== load;
   try {
+    await interaction.update({ components: buildTodoComponentRows(scope, parsed.type, { refreshing: true }) });
     const result = await buildTodoRenderResult({ cocService, selectedType: parsed.type, scope });
+    if (replaced()) return;
     if (!result.ok) {
       await interaction.editReply({ content: result.message, embeds: [], components: [] });
       return;
@@ -545,7 +553,11 @@ async function handlePersonalTodoButton(
     await interaction.editReply({ content: null, ...result.payload });
   } catch (err) {
     console.error(`[todo] event=personal_button_failed user=${parsed.requesterUserId} type=${parsed.type} error=${formatError(err)}`);
+    if (replaced()) return;
+    await interaction.editReply({ components: buildTodoComponentRows(scope, parsed.type) }).catch(() => undefined);
     await interaction.followUp({ ephemeral: true, content: TODO_REFRESH_ERROR_MESSAGE }).catch(() => undefined);
+  } finally {
+    if (!replaced()) personalLoadByMessageId.delete(messageId);
   }
 }
 
@@ -671,12 +683,14 @@ export async function handleTodoRefreshButtonInteraction(
     ),
   });
 
+  // Outside CWL, a clan's finished league can cost up to 28 war reads, which only the CWL page has a use for.
+  const cwlDue = normalizeTodoType(parsed.type) === "CWL" || isCwlPeriod(Date.now());
   try {
     await refreshTodoSnapshotsForDiscordUser({
       discordUserId: parsed.targetUserId,
       cocService,
-      refreshTrackedCwlStateFirst: true,
-      includeNonTrackedCwlRefresh: true,
+      refreshTrackedCwlStateFirst: cwlDue,
+      includeNonTrackedCwlRefresh: cwlDue,
     });
 
     const result = await buildTodoRenderResult({
