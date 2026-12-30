@@ -32,6 +32,8 @@ export type ControlId = (action: string) => string;
 
 export const CLAN_TYPE_LABELS: Record<GuildClanType, string> = { COMPETITIVE: "War clan", FWA: "Farm war clan (FWA)" };
 
+const MORE_COMMANDS = "**More commands**\nThe rest of Dusk's commands, such as `/clan`, are in your command list now. `/help` shows them all.";
+
 /** `rosters` in every view is whether this server has `/roster`; without it, rosters are never mentioned. */
 const featureText = (rosters: boolean): Record<GuildFeature, { label: string; description: string }> => ({
   reports: { label: "War and activity reports", description: "Missed attacks, donations and active days" },
@@ -226,6 +228,7 @@ export function capacityView(id: ControlId, input: { guildName: string; rosters:
     .addTextDisplayComponents(
       text(`## Clan tracking is full right now\nDusk limits how many clans it follows, so that results stay on time. ${plain(input.guildName)} is on the waiting list, and your setup is saved.`),
       text(`${worksToday(input.announce)}\n**Starts when a place opens:** ${reportsAnd(input.rosters).toLowerCase()}`),
+      text(MORE_COMMANDS),
     )
     .addActionRowComponents(buttons(id, ["hub", "Open settings", ButtonStyle.Primary]));
 }
@@ -472,6 +475,7 @@ export function liveView(
       text("-# Dusk checks wars about every 15 minutes. Activity needs two weeks before anyone is called inactive."),
     );
   }
+  box.addTextDisplayComponents(text(MORE_COMMANDS));
   if (input.canIntroduce) {
     box
       .addSeparatorComponents(new SeparatorBuilder())

@@ -378,8 +378,9 @@ async function turnOn(context: Context, then: Screen): Promise<void> {
   void hooks.turnedOn?.(client, guild.id).catch((error) => {
     console.warn(`[guild-setup] event=turned_on_hook_failed guild=${guild.id} error=${formatError(error)}`);
   });
-  if (result === "waitlisted") return show(context, "capacity");
+  // A waitlisted server finished setup too, so it gets the full list.
   resyncCommands(guild);
+  if (result === "waitlisted") return show(context, "capacity");
   await show(context, then);
 }
 

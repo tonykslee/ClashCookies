@@ -29,6 +29,7 @@ import { Commands } from "../Commands";
 import { GUILD_SERVER_COMMANDS } from "../commands/GuildServerCommands";
 import {
   additionalSafeComponentCommand,
+  commandWaitsForSetup,
   isCurrentAdditionalGuildCommandAllowed,
 } from "../services/AdditionalGuildCommandRegistration";
 import { platformGuildAccess } from "../services/PlatformGuildAccess";
@@ -710,6 +711,12 @@ export default (client: Client, cocService: CoCService): void => {
       if ("reply" in interaction) {
         await interaction.reply({ ephemeral: true, content: "This interaction is no longer available in this server." });
       }
+      return;
+    }
+
+    if (componentCommand && !privateDeveloperPanel && !personalPanel && "reply" in interaction
+      && await commandWaitsForSetup(interaction.guildId, componentCommand)) {
+      await interaction.reply({ ephemeral: true, content: SETUP_FIRST_REPLY }).catch(() => undefined);
       return;
     }
 
@@ -2427,6 +2434,8 @@ async function handleAccountProfile(
   }
 }
 
+const SETUP_FIRST_REPLY = "An administrator needs to finish `/dusk setup` in this server first.";
+
 /** Purpose: outside `GUILD_ID`, `/clan` is the server's own clan list, never the FWA command. */
 export function resolveSlashCommand(commandName: string, guildId: string | null): Command | undefined {
   const variant = GUILD_SERVER_COMMANDS.get(commandName);
@@ -2438,7 +2447,8 @@ const handleAutocomplete = async (
   interaction: AutocompleteInteraction
 ): Promise<void> => {
   if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction)
-    : !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, interaction.commandName)) {
+    : !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, interaction.commandName)
+      || await commandWaitsForSetup(interaction.guildId, interaction.commandName)) {
     await interaction.respond([]).catch(() => undefined);
     return;
   }
@@ -2479,6 +2489,12 @@ const handleSlashCommand = async (
   if (isUserAppCommand(interaction.commandName) ? isUserAppBlocked(interaction)
     : !personalCommand && !isCurrentAdditionalGuildCommandAllowed(interaction.guildId, interaction.commandName)) {
     await interaction.reply({ ephemeral: true, content: "This command is not available in this server." });
+    return;
+  }
+
+  if (!personalCommand && !isUserAppCommand(interaction.commandName)
+    && await commandWaitsForSetup(interaction.guildId, interaction.commandName, getInteractionSubcommandPath(interaction))) {
+    await interaction.reply({ ephemeral: true, content: SETUP_FIRST_REPLY });
     return;
   }
 
