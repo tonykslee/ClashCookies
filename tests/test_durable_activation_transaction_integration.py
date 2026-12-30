@@ -919,7 +919,8 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             docker_readiness = _ensure_fixture_docker_ready()
             custody_name = f"cc-legacy-custody-{fixture_token}"
             incumbent_name = f"cc-legacy-incumbent-{fixture_token}"
-            legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=30)
+            # The first container after an image pull; a loaded runner has needed more than 30 seconds.
+            legacy_anchor = subprocess.run(["docker", "create", "--name", custody_name, "--label", "com.clashcookies.runtime=legacy-custody", "--entrypoint", "/bin/sh", identity.image, "-c", "sleep 3600"], capture_output=True, text=True, check=False, timeout=120)
             self.assertEqual(legacy_anchor.returncode, 0, legacy_anchor.stderr)
             custody_id = legacy_anchor.stdout.strip()
             self.addCleanup(subprocess.run, ["docker", "rm", "-f", custody_id], capture_output=True, check=False)
