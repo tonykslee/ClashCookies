@@ -217,6 +217,7 @@ async function loadCocActiveWarLineup(input: {
       !isTodoWarStateActive(row.warState) ||
       row.attackOrder !== 0 ||
       updatedAt === undefined ||
+      updatedAt > now ||
       updatedAt < earliest ||
       now - updatedAt > maxAgeMs
     ) return null;

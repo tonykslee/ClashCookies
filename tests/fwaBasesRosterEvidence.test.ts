@@ -118,6 +118,7 @@ describe("FWA Bases current roster evidence", () => {
   it.each([
     ["incomplete", (rows: Array<Record<string, unknown>>) => rows.pop()],
     ["stale", (rows: Array<Record<string, unknown>>) => { rows[0].updatedAt = new Date(Date.now() - 60 * 60 * 1000); }],
+    ["future-dated", (rows: Array<Record<string, unknown>>) => { rows[0].updatedAt = new Date(Date.now() + 60 * 1000); }],
     ["other war", (rows: Array<Record<string, unknown>>) => { rows[0].warId = 1002; }],
     ["other opponent", (rows: Array<Record<string, unknown>>) => { rows[0].opponentClanTag = "#LLLL"; }],
     ["attack only", (rows: Array<Record<string, unknown>>) => { rows[0].attackOrder = 1; }],
