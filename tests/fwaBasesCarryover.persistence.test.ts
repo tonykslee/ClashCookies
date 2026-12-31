@@ -8,6 +8,7 @@ const db = vi.hoisted(() => ({
   clanWarParticipation: [] as Row[],
   currentWar: [] as Row[],
   roster: [] as Row[],
+  warAttacks: [] as Row[],
 }));
 
 const eq = (value: unknown, cond: any): boolean => {
@@ -57,6 +58,7 @@ vi.mock("../src/prisma", () => ({
     fwaTrackedClanWarRosterCurrent: {
       findFirst: async ({ where }: any) => db.roster.find((r) => matches(r, where)) ?? null,
     },
+    warAttacks: { findMany: async ({ where }: any) => db.warAttacks.filter((r) => matches(r, where)) },
   },
 }));
 
@@ -163,7 +165,9 @@ describe("Bases carryover over real persistence adapters", () => {
     expect(first).toMatchObject({ persisted: true, transition: "COMMITTED", committedByUserId: "leader-1" });
     seedEndedWar(0, roster);
     seedCurrentWar(1, roster.map((n) => ({ n })));
-    expect(await decide(1)).toMatchObject({ status: "carried_forward", originWarId: internalWarId(0) });
+    const carried = await decide(1);
+    expect(carried).toMatchObject({ status: "carried_forward", originWarId: internalWarId(0) });
+    expect(await decide(1)).toEqual(carried); // Recovery is derived from persisted rows after restart.
     // Carryover never fabricates a completion row or attribution.
     expect(await completionFor(1)).toBeNull();
     expect(db.trackedMessage).toHaveLength(1);
@@ -188,6 +192,34 @@ describe("Bases carryover over real persistence adapters", () => {
       expect(changed.incoming).toEqual([
         { playerTag: tag(lateJoiner), playerName: `Name${lateJoiner}`, position: roster.length + 1 },
       ]);
+    }
+  });
+
+  it("uses exact persisted CoC lineup rows for carry-forward and incoming deltas after the schedule window", async () => {
+    seedCurrentWar(0, roster.map((n) => ({ n })));
+    await confirm(0, "leader-1", roster);
+    seedEndedWar(0, roster);
+    seedCurrentWar(1, roster.map((n) => ({ n })));
+    db.roster.length = 0;
+    const observedAt = new Date();
+    db.warAttacks = roster.map((n, index) => ({
+      warId: gameWarId(1), clanTag: CLAN, opponentClanTag: opp(1), warStartTime: start(1),
+      warState: "inWar", playerTag: tag(n), playerName: `P${n}`, playerPosition: index + 1,
+      attackOrder: 0, updatedAt: observedAt,
+    }));
+    expect(await decide(1)).toMatchObject({ status: "carried_forward", originWarId: internalWarId(0) });
+
+    const lateJoiner = 50;
+    db.warAttacks.push({
+      warId: gameWarId(1), clanTag: CLAN, opponentClanTag: opp(1), warStartTime: start(1),
+      warState: "inWar", playerTag: tag(lateJoiner), playerName: "Late joiner", playerPosition: 5,
+      attackOrder: 0, updatedAt: observedAt,
+    });
+    db.currentWar[0].teamSize = 5;
+    const changed = await decide(1);
+    expect(changed).toMatchObject({ status: "delta_required", basis: "carried_baseline" });
+    if (changed.status === "delta_required") {
+      expect(changed.incoming).toEqual([{ playerTag: tag(lateJoiner), playerName: "Late joiner", position: 5 }]);
     }
   });
 
