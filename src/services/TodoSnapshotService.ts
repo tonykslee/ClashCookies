@@ -16,6 +16,7 @@ import {
 } from "./CoCRequestQueueService";
 import { cwlStateService } from "./CwlStateService";
 import type { PlayerCurrentLike } from "./PlayerCurrentService";
+import { nextPlayerRetryState, type PlayerRetryState } from "./PlayerRetryBackoff";
 import {
   isAuthoritativeLivePlayerCurrentSource,
   isPlayerCurrentStaleForSignup,
@@ -99,6 +100,8 @@ export type TodoLiveFetchStats = {
   failed: number;
   /** Players not requested: queue backlog or a stale background task. */
   deferred: number;
+  /** Requests the API answered with "no such player"; absent when there were none. */
+  notFound?: number;
 };
 
 type TodoSnapshotRefreshResult = {
@@ -416,6 +419,7 @@ export function takeRotating<T>(items: T[], offset: number, limit: number): T[] 
 
 export class TodoSnapshotService {
   private nonTrackedCursor = 0;
+  private readonly notFoundRetryByTag = new Map<string, PlayerRetryState>();
   private readonly refreshByBatchKey = new Map<
     string,
     Promise<TodoSnapshotRefreshResult>
@@ -424,6 +428,7 @@ export class TodoSnapshotService {
   /** Purpose: clear in-memory refresh locks between isolated tests. */
   resetForTest(): void {
     this.refreshByBatchKey.clear();
+    this.notFoundRetryByTag.clear();
   }
 
   /** Purpose: expose only the bounded in-flight refresh-lock count for memory attribution. */
@@ -996,6 +1001,7 @@ export class TodoSnapshotService {
       observedLivePlayerCurrentByTag,
       observedAt: now,
       producer: input.producer ?? null,
+      notFoundRetryByTag: this.notFoundRetryByTag,
     });
 
     const signalStateKeyByTag = new Map(
@@ -5380,6 +5386,8 @@ async function loadLiveClanTagsByPlayerTag(input: {
   observedLivePlayerCurrentByTag?: ObservedLivePlayerCurrentByTag;
   observedAt: Date;
   producer?: WarEventLinkedPlayerRefreshProducer | null;
+  /** Process-local pacing for tags the API reports as not found. Scheduled refreshes only skip them. */
+  notFoundRetryByTag: Map<string, PlayerRetryState>;
 }): Promise<{
   clanTagByPlayerTag: Map<string, LiveClanTagEntry>;
   stats: TodoLiveFetchStats;
@@ -5414,6 +5422,7 @@ async function loadLiveClanTagsByPlayerTag(input: {
     const observed = observedLivePlayerCurrentByTag.get(playerTag);
     if (!observed) continue;
     observedHitTags.add(playerTag);
+    input.notFoundRetryByTag.delete(playerTag);
     entries.push([
       playerTag,
       {
@@ -5425,8 +5434,19 @@ async function loadLiveClanTagsByPlayerTag(input: {
     ]);
   }
 
+  let notFoundBackoffCount = 0;
   const fetchTags = chunkedTags
-    .map((chunk) => chunk.filter((playerTag) => !observedLivePlayerCurrentByTag.has(playerTag)))
+    .map((chunk) =>
+      chunk.filter((playerTag) => {
+        if (observedLivePlayerCurrentByTag.has(playerTag)) return false;
+        const retry = input.notFoundRetryByTag.get(playerTag);
+        if (!input.producer || !retry || retry.nextEligibleAtMs <= input.observedAt.getTime()) {
+          return true;
+        }
+        notFoundBackoffCount += 1;
+        return false;
+      }),
+    )
     .filter((chunk) => chunk.length > 0);
 
   for (let chunkIndex = 0; chunkIndex < fetchTags.length; chunkIndex += 1) {
@@ -5468,10 +5488,19 @@ async function loadLiveClanTagsByPlayerTag(input: {
           return null;
         }
         stats.attempted += 1;
+        // getPlayerRaw answers null only for "no such player"; every other failure throws.
         if (!player) {
-          stats.failed += 1;
+          stats.notFound = (stats.notFound ?? 0) + 1;
+          input.notFoundRetryByTag.set(
+            playerTag,
+            nextPlayerRetryState(
+              input.notFoundRetryByTag.get(playerTag),
+              input.observedAt.getTime(),
+            ),
+          );
           return null;
         }
+        input.notFoundRetryByTag.delete(playerTag);
         stats.succeeded += 1;
         const clanTag = normalizeClanTag(String(player?.clan?.tag ?? ""));
         const clanName = sanitizeDisplayText(String(player?.clan?.name ?? "")) || null;
@@ -5491,7 +5520,7 @@ async function loadLiveClanTagsByPlayerTag(input: {
 
   if (input.producer) {
     console.info(
-      `[todo-snapshot] event=war_event_player_refresh_complete source=${input.producer.source} candidate_count=${plan.candidateCount} deduped_count=${plan.dedupedCount} observed_live_player_hit_count=${observedHitTags.size} live_player_fetch_miss_count=${fetchTags.reduce((sum, chunk) => sum + chunk.length, 0)} attempted_count=${stats.attempted} succeeded_count=${stats.succeeded} failed_count=${stats.failed} deferred_count=${stats.deferred}`,
+      `[todo-snapshot] event=war_event_player_refresh_complete source=${input.producer.source} candidate_count=${plan.candidateCount} deduped_count=${plan.dedupedCount} observed_live_player_hit_count=${observedHitTags.size} live_player_fetch_miss_count=${fetchTags.reduce((sum, chunk) => sum + chunk.length, 0)} attempted_count=${stats.attempted} succeeded_count=${stats.succeeded} failed_count=${stats.failed} deferred_count=${stats.deferred} not_found_count=${stats.notFound ?? 0} not_found_backoff_count=${notFoundBackoffCount}`,
     );
   }
 

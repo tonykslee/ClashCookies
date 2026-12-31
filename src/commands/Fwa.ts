@@ -47,6 +47,7 @@ import {
   undoSkipSync,
 } from "../services/SkipSyncService";
 import { CoCService } from "../services/CoCService";
+import { runWithCoCQueueContext } from "../services/CoCQueueContext";
 import { listPlayerLinksForClanMembers } from "../services/PlayerLinkService";
 import {
   CommandPermissionService,
@@ -9747,7 +9748,12 @@ async function findWarMailTargetFromLifecycle(params: {
 function startWarMailPolling(client: Client, key: string): void {
   stopWarMailPolling(key);
   const timer = setInterval(() => {
-    refreshWarMailPost(client, key).catch(() => undefined);
+    // A timer inherits the context that created it, including a poll cycle's
+    // deadline, so each tick declares its own.
+    runWithCoCQueueContext(
+      { priority: "background", source: "war_mail_refresh_timer" },
+      () => refreshWarMailPost(client, key),
+    ).catch(() => undefined);
   }, WAR_MAIL_REFRESH_MS);
   fwaMailPollers.set(key, timer);
 }

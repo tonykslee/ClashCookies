@@ -1141,6 +1141,7 @@ export default (client: Client, cocService: CoCService): void => {
                   attempted: linkedPlayerCurrentReconcile.refreshAttempted - deferred,
                   succeeded: linkedPlayerCurrentReconcile.refreshSucceeded,
                   failed: linkedPlayerCurrentReconcile.refreshFailed,
+                  notFound: linkedPlayerCurrentReconcile.refreshNotFound,
                   deferred,
                 });
                 report.addBoundedDeferrals({

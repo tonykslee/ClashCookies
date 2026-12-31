@@ -6,13 +6,17 @@ import {
   playerCurrentService,
   type PlayerCurrentLike,
 } from "./PlayerCurrentService";
+import {
+  LINKED_PLAYER_RETRY_BASE_DELAY_MS,
+  LINKED_PLAYER_RETRY_MAX_DELAY_MS,
+  nextPlayerRetryState,
+  type PlayerRetryState,
+} from "./PlayerRetryBackoff";
 
 /** Routine outside/clanless maintenance runs at roughly twice the default 30-minute observe cadence. */
 export const DEFAULT_LINKED_PLAYER_RECONCILE_FRESHNESS_MS = 60 * 60 * 1000;
 export const DEFAULT_LINKED_PLAYER_RECONCILE_BATCH_SIZE = 100;
-/** Delay before a failed tag is retried; doubles per consecutive failure up to the maximum. */
-export const LINKED_PLAYER_RETRY_BASE_DELAY_MS = 30 * 60 * 1000;
-export const LINKED_PLAYER_RETRY_MAX_DELAY_MS = 24 * 60 * 60 * 1000;
+export { LINKED_PLAYER_RETRY_BASE_DELAY_MS, LINKED_PLAYER_RETRY_MAX_DELAY_MS };
 /** Batch share reserved for due retries while never-failed candidates are also waiting. */
 export const LINKED_PLAYER_RETRY_BATCH_SHARE = 0.2;
 
@@ -40,6 +44,8 @@ export type LinkedPlayerCurrentReconcileResult = {
   refreshAttempted: number;
   refreshSucceeded: number;
   refreshFailed: number;
+  /** Requests for tags the API does not know. They back off like failures but are not failures. */
+  refreshNotFound?: number;
   /** Selected tags the CoC queue skipped before any request was sent. */
   refreshDeferred: number;
   deferredByBatchBound: number;
@@ -54,18 +60,13 @@ type Candidate = {
   lastFetchedAtMs: number;
 };
 
-type RetryState = {
-  consecutiveFailures: number;
-  nextEligibleAtMs: number;
-};
-
 /**
  * Purpose: keep repeatedly failing tags from monopolizing the batch. Due retries get a bounded
  * share; either group may use capacity the other leaves idle.
  */
 function selectBatch(
   candidates: Candidate[],
-  retryStateByTag: ReadonlyMap<string, RetryState>,
+  retryStateByTag: ReadonlyMap<string, PlayerRetryState>,
   batchSize: number,
 ): Candidate[] {
   const fresh = candidates
@@ -121,14 +122,14 @@ function emptyResult(failedTrackedClanTags: string[] = []): LinkedPlayerCurrentR
 
 function logResult(result: LinkedPlayerCurrentReconcileResult): void {
   dozzleLog.info(
-    `[activity-observe] event=linked_player_current_reconcile linked_players_considered=${result.linkedPlayersConsidered} already_observed_tracked_players_skipped=${result.alreadyObservedTrackedPlayersSkipped} departure_candidates=${result.departureCandidates} unknown_membership_candidates=${result.unknownMembershipCandidates} stale_outside_or_clanless_candidates=${result.staleOutsideOrClanlessCandidates} refresh_attempted=${result.refreshAttempted} refresh_succeeded=${result.refreshSucceeded} refresh_failed=${result.refreshFailed} refresh_deferred=${result.refreshDeferred} deferred_by_batch_bound=${result.deferredByBatchBound} deferred_by_retry_backoff=${result.deferredByRetryBackoff} failed_tracked_clan_tags=${result.failedTrackedClanTags.join(",") || "none"}`,
+    `[activity-observe] event=linked_player_current_reconcile linked_players_considered=${result.linkedPlayersConsidered} already_observed_tracked_players_skipped=${result.alreadyObservedTrackedPlayersSkipped} departure_candidates=${result.departureCandidates} unknown_membership_candidates=${result.unknownMembershipCandidates} stale_outside_or_clanless_candidates=${result.staleOutsideOrClanlessCandidates} refresh_attempted=${result.refreshAttempted} refresh_succeeded=${result.refreshSucceeded} refresh_failed=${result.refreshFailed} refresh_not_found=${result.refreshNotFound ?? 0} refresh_deferred=${result.refreshDeferred} deferred_by_batch_bound=${result.deferredByBatchBound} deferred_by_retry_backoff=${result.deferredByRetryBackoff} failed_tracked_clan_tags=${result.failedTrackedClanTags.join(",") || "none"}`,
   );
 }
 
 /** Purpose: reconcile linked PlayerCurrent rows after the activity cycle has observed tracked rosters. */
 export class LinkedPlayerCurrentReconcileService {
   /** Process-local pacing only: it records no observation and resets on restart. */
-  private readonly retryStateByTag = new Map<string, RetryState>();
+  private readonly retryStateByTag = new Map<string, PlayerRetryState>();
 
   async reconcile(
     input: LinkedPlayerCurrentReconcileInput,
@@ -263,6 +264,7 @@ export class LinkedPlayerCurrentReconcileService {
     let refreshSucceeded = 0;
     let refreshFailed = 0;
     let refreshDeferred = 0;
+    let refreshNotFound = 0;
     if (selectedCandidates.length > 0) {
       const refresh = await playerCurrentService.refreshCurrentPlayersFromLiveTags({
         playerTags: selectedCandidates.map((candidate) => candidate.playerTag),
@@ -273,7 +275,8 @@ export class LinkedPlayerCurrentReconcileService {
       const deferredTags = new Set(refresh.deferredPlayerTags);
       const failedTags = new Set(refresh.failedPlayerTags.filter((tag) => !deferredTags.has(tag)));
       refreshSucceeded = refresh.successCount;
-      refreshFailed = failedTags.size;
+      refreshNotFound = refresh.notFoundPlayerTags?.length ?? 0;
+      refreshFailed = failedTags.size - refreshNotFound;
       refreshDeferred = deferredTags.size;
       for (const { playerTag } of selectedCandidates) {
         if (deferredTags.has(playerTag)) continue;
@@ -281,16 +284,10 @@ export class LinkedPlayerCurrentReconcileService {
           this.retryStateByTag.delete(playerTag);
           continue;
         }
-        const consecutiveFailures =
-          (this.retryStateByTag.get(playerTag)?.consecutiveFailures ?? 0) + 1;
-        const delayMs = Math.min(
-          LINKED_PLAYER_RETRY_MAX_DELAY_MS,
-          LINKED_PLAYER_RETRY_BASE_DELAY_MS * 2 ** (consecutiveFailures - 1),
+        this.retryStateByTag.set(
+          playerTag,
+          nextPlayerRetryState(this.retryStateByTag.get(playerTag), now.getTime()),
         );
-        this.retryStateByTag.set(playerTag, {
-          consecutiveFailures,
-          nextEligibleAtMs: now.getTime() + delayMs,
-        });
       }
     }
 
@@ -302,6 +299,7 @@ export class LinkedPlayerCurrentReconcileService {
       refreshAttempted: selectedCandidates.length,
       refreshSucceeded,
       refreshFailed,
+      ...(refreshNotFound > 0 ? { refreshNotFound } : {}),
       refreshDeferred,
       deferredByBatchBound,
       deferredByRetryBackoff,
