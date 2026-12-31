@@ -385,6 +385,25 @@ describe("PlayerCurrentService", () => {
     );
   });
 
+  it("reports a tag the API does not know apart from other failures", async () => {
+    prismaMock.playerCurrent.findMany.mockResolvedValueOnce([]);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const cocService = {
+      getPlayerRaw: vi.fn(async (tag: string) => {
+        if (tag === "#PYLQ0289") return null;
+        throw new Error("CoC API error 500");
+      }),
+    } as any;
+
+    const result = await playerCurrentService.refreshCurrentPlayersFromLiveTags({
+      playerTags: ["#PYLQ0289", "#QGRJ2222"],
+      cocService,
+    });
+
+    expect(result.failedPlayerTags).toEqual(["#PYLQ0289", "#QGRJ2222"]);
+    expect(result.notFoundPlayerTags).toEqual(["#PYLQ0289"]);
+  });
+
   it("clears a previous league when live league fields contradict", async () => {
     prismaMock.playerCurrent.findMany.mockResolvedValueOnce([
       makeCurrentRow({ leagueName: "Legend League" }),
