@@ -49,6 +49,8 @@ FwaFeedSyncState
 FwaClanWarsWatchState
 FwaFeedCursor
 
+`FwaClanWarsWatchState` owns one tracked-clan sync-window lifecycle. The watch keeps a sync occurrence through its bounded 12-hour post-sync window, recovers a missing/expired post from the persisted watch state or an exact `SyncCycle` plus per-clan `SyncClanReadinessSnapshot`, and uses bounded 15-minute WAR_MEMBERS retries after a war-log update is acquired. It stops war-log polling after acquisition, not roster refresh. These source refreshes never relax the exact identity, freshness, size, or completeness checks on `FwaTrackedClanWarRosterCurrent` consumers.
+
 Snapshot and reminder state:
 
 PlayerLink + CurrentWar + CurrentCwlRound/CwlRoundMemberCurrent + activity signals
