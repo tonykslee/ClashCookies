@@ -11,20 +11,21 @@ import { FwaClanMatchStatsCurrentSyncService } from "./FwaClanMatchStatsCurrentS
 import { mapWithConcurrency } from "./concurrency";
 
 type SyncSchedule = {
-  syncTimeSourceMessageId: string;
+  syncTimeSourceMessageId: string | null;
   nextSyncTimeAt: Date;
   pollWindowStartAt: Date;
   cycleKey: string;
 };
 
-/** Purpose: compute the next daily sync timestamp from a base epoch while preserving hour/minute cadence. */
+const ACQUIRED_ROSTER_RETRY_INTERVAL_MS = 15 * 60 * 1000;
+
+/** Purpose: resolve the current or next daily sync occurrence from an exact base timestamp. */
 function computeNextDailySyncTime(baseMs: number, nowMs: number): number | null {
   if (!Number.isFinite(baseMs) || !Number.isFinite(nowMs)) return null;
-  let nextSyncMs = Math.trunc(baseMs);
-  while (nextSyncMs <= nowMs) {
-    nextSyncMs += 24 * 60 * 60 * 1000;
-  }
-  return nextSyncMs;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const occurrenceMs = Math.trunc(baseMs) + Math.floor((nowMs - baseMs) / dayMs) * dayMs;
+  const windowEndMs = occurrenceMs + 12 * 60 * 60 * 1000;
+  return nowMs <= windowEndMs ? occurrenceMs : occurrenceMs + dayMs;
 }
 
 /** Purpose: derive the tracked-clan wars watch window from the next sync timestamp. */
@@ -67,11 +68,11 @@ export class FwaClanWarsWatchService {
       };
     }
 
-    const schedules = await this.resolveSyncSchedules(now);
     const existingStates = await prisma.fwaClanWarsWatchState.findMany({
       where: { clanTag: { in: trackedTags } },
     });
     const existingByTag = new Map(existingStates.map((row) => [normalizeFwaTag(row.clanTag), row]));
+    const schedules = await this.resolveSyncSchedules(now, trackedTags, existingStates);
 
     const watchUpserts = trackedTags.map(async (clanTag) => {
       const schedule = schedules.get(clanTag) ?? null;
@@ -86,7 +87,7 @@ export class FwaClanWarsWatchService {
         Boolean(schedule) &&
         nowMs >= schedule!.pollWindowStartAt.getTime() &&
         nowMs <= schedule!.nextSyncTimeAt.getTime() + 12 * 60 * 60 * 1000;
-      const pollingActive = Boolean(withinWatchWindow && !alreadyAcquired);
+      const pollingActive = Boolean(withinWatchWindow);
       const stopReason = !schedule
         ? "missing_sync_time"
         : alreadyAcquired
@@ -144,6 +145,14 @@ export class FwaClanWarsWatchService {
 
     const concurrency = Math.max(1, Math.trunc(params?.concurrency ?? 3));
     const pollOutcomes = await mapWithConcurrency(activeStates, concurrency, async (state) => {
+      if (state.stopReason === "update_acquired") {
+        await this.warMembersSync.syncClan(state.clanTag, {
+          force: false,
+          minimumIntervalMs: ACQUIRED_ROSTER_RETRY_INTERVAL_MS,
+          now,
+        });
+        return { clanTag: state.clanTag, updateAcquired: false };
+      }
       const syncResult = await this.clanWarsSync.syncClan(state.clanTag, {
         force: true,
         minimumIntervalMs: 0,
@@ -169,7 +178,7 @@ export class FwaClanWarsWatchService {
           lastDetectedWarEndAt: latestWarRow?.endTime ?? null,
           ...(updateAcquired
             ? {
-                pollingActive: false,
+                pollingActive: true,
                 lastAcquiredUpdateAt: now,
                 stopReason: "update_acquired",
               }
@@ -212,8 +221,16 @@ export class FwaClanWarsWatchService {
     });
   }
 
-  /** Purpose: resolve per-clan sync schedules from the active sync-time tracked-message source of truth. */
-  private async resolveSyncSchedules(now: Date): Promise<Map<string, SyncSchedule>> {
+  /** Purpose: resolve per-clan sync occurrences from posts and durable canonical sync evidence. */
+  private async resolveSyncSchedules(
+    now: Date,
+    trackedTags: readonly string[],
+    existingStates: readonly {
+      clanTag: string;
+      syncTimeSourceMessageId: string | null;
+      nextSyncTimeAt: Date | null;
+    }[],
+  ): Promise<Map<string, SyncSchedule>> {
     const rows = await prisma.trackedMessage.findMany({
       where: {
         featureType: TRACKED_MESSAGE_FEATURE_TYPE.SYNC_TIME_POST,
@@ -242,6 +259,66 @@ export class FwaClanWarsWatchService {
         if (!clanTag || schedules.has(clanTag)) continue;
         schedules.set(clanTag, {
           syncTimeSourceMessageId: row.messageId,
+          nextSyncTimeAt,
+          pollWindowStartAt,
+          cycleKey: `${clanTag}:${nextSyncTimeAt.toISOString()}`,
+        });
+      }
+    }
+
+    // A watch state is durable evidence of a schedule already observed from a post.
+    // Keep that exact cycle through its bounded acquisition window after the post expires.
+    for (const state of existingStates) {
+      const clanTag = normalizeFwaTag(state.clanTag);
+      const baseMs = state.nextSyncTimeAt?.getTime() ?? Number.NaN;
+      if (!clanTag || schedules.has(clanTag) || !Number.isFinite(baseMs)) continue;
+      if (now.getTime() > baseMs + 12 * 60 * 60 * 1000) continue;
+      const nextSyncMs = computeNextDailySyncTime(baseMs, now.getTime());
+      if (nextSyncMs === null) continue;
+      const { nextSyncTimeAt, pollWindowStartAt } = buildWatchWindow(nextSyncMs);
+      schedules.set(clanTag, {
+        syncTimeSourceMessageId: state.syncTimeSourceMessageId,
+        nextSyncTimeAt,
+        pollWindowStartAt,
+        cycleKey: `${clanTag}:${nextSyncTimeAt.toISOString()}`,
+      });
+    }
+
+    // Once a post and its previous watch state are gone, the last canonical sync cycle
+    // plus its per-clan readiness snapshot can recover only the current bounded window.
+    const unresolvedTags = trackedTags.filter((clanTag) => !schedules.has(clanTag));
+    if (unresolvedTags.length === 0) return schedules;
+    const lowerBound = new Date(now.getTime() - 12 * 60 * 60 * 1000);
+    const upperBound = new Date(now.getTime() + 5 * 60 * 1000);
+    const cycles = await prisma.syncCycle.findMany({
+      where: { syncTime: { gte: lowerBound, lte: upperBound } },
+      orderBy: [{ syncTime: "desc" }],
+      select: { guildId: true, syncTime: true },
+    });
+    const cycleKeys = new Set(cycles.map((cycle) => `${cycle.guildId}:${cycle.syncTime.toISOString()}`));
+    const guildIds = [...new Set(cycles.map((cycle) => cycle.guildId))];
+    if (guildIds.length > 0) {
+      const snapshots = await prisma.syncClanReadinessSnapshot.findMany({
+        where: {
+          guildId: { in: guildIds },
+          clanTag: { in: unresolvedTags },
+          syncTime: { gte: lowerBound, lte: upperBound },
+        },
+        orderBy: [{ syncTime: "desc" }],
+        select: { guildId: true, clanTag: true, syncTime: true },
+      });
+      for (const snapshot of snapshots) {
+        const clanTag = normalizeFwaTag(snapshot.clanTag);
+        if (
+          !clanTag ||
+          schedules.has(clanTag) ||
+          !cycleKeys.has(`${snapshot.guildId}:${snapshot.syncTime.toISOString()}`)
+        ) continue;
+        const nextSyncMs = computeNextDailySyncTime(snapshot.syncTime.getTime(), now.getTime());
+        if (nextSyncMs === null) continue;
+        const { nextSyncTimeAt, pollWindowStartAt } = buildWatchWindow(nextSyncMs);
+        schedules.set(clanTag, {
+          syncTimeSourceMessageId: null,
           nextSyncTimeAt,
           pollWindowStartAt,
           cycleKey: `${clanTag}:${nextSyncTimeAt.toISOString()}`,
