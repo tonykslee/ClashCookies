@@ -731,6 +731,8 @@ export class PlayerCurrentService {
     failedPlayerTags: string[];
     /** Subset of failedPlayerTags the CoC queue skipped before any request was sent. */
     deferredPlayerTags: string[];
+    /** Subset of failedPlayerTags the API does not know; absent when there are none. */
+    notFoundPlayerTags?: string[];
   }> {
     const normalizedTags = normalizeFields(input.playerTags);
     if (normalizedTags.length === 0) {
@@ -759,6 +761,7 @@ export class PlayerCurrentService {
     const concurrency = Math.max(1, Math.trunc(input.concurrency ?? 4));
     const existingByTag = await this.listPlayerCurrentByTags(normalizedTags);
     const deferredPlayerTags: string[] = [];
+    const notFoundPlayerTags: string[] = [];
     const leagueSourceCounts: Record<HomeVillageLeagueSource, number> = {
       leagueTier: 0,
       league: 0,
@@ -769,6 +772,7 @@ export class PlayerCurrentService {
         const livePlayer = await getPlayerRaw(playerTag);
         if (!livePlayer) {
           leagueSourceCounts.missing += 1;
+          notFoundPlayerTags.push(playerTag);
           return { playerTag, success: false } as const;
         }
         const leagueObservation = resolveHomeVillageLeagueObservation(livePlayer);
@@ -807,6 +811,7 @@ export class PlayerCurrentService {
       successCount: normalizedTags.length - failedPlayerTags.length,
       failedPlayerTags,
       deferredPlayerTags,
+      ...(notFoundPlayerTags.length > 0 ? { notFoundPlayerTags } : {}),
     };
   }
 

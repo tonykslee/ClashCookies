@@ -10,9 +10,12 @@ const db = vi.hoisted(() => {
     playerLink: { findMany: vi.fn() },
     todoPlayerSnapshot: { findMany: vi.fn() },
     botSetting: { findUnique: vi.fn(), upsert: vi.fn() },
+    trackedClan: { findMany: vi.fn() },
+    currentWar: { findMany: vi.fn() },
+    warAttacks: { findMany: vi.fn() },
   };
   const touched: string[] = [];
-  // Reaching any other table, such as a server, FWA or activation one, fails the test that did it.
+  // Reaching any other table, such as a server's settings, CWL plans or activation, fails the test that did it.
   const prisma = new Proxy({}, {
     get: (_target, table: string) => new Proxy({}, {
       get: (_model, method: string) => {
@@ -110,6 +113,9 @@ beforeEach(() => {
     snapshots.filter((row) => where.playerTag.in.includes(row.playerTag)));
   db.allowed.botSetting.findUnique.mockReset().mockResolvedValue(null);
   db.allowed.botSetting.upsert.mockReset().mockResolvedValue({});
+  db.allowed.trackedClan.findMany.mockReset().mockResolvedValue([]);
+  db.allowed.currentWar.findMany.mockReset().mockResolvedValue([]);
+  db.allowed.warAttacks.findMany.mockReset().mockResolvedValue([]);
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
 afterEach(() => {
@@ -126,7 +132,7 @@ describe("/todo from a personal install", () => {
       const { target, service } = await open({ guildId, type: "WAR" });
       expect(target.deferReply).toHaveBeenCalledWith({ ephemeral: true });
       const text = textOf(target);
-      expect(text).toContain("**Test Clan");
+      expect(text).toContain(`**[Test Clan](https://link.clashofclans.com/en?action=OpenClanProfile&tag=${CLAN.slice(1)}) \`${CLAN}\` - battle day`);
       expect(text).toContain(`#3 Player ${A} - \`1 / 2\` | :dagger: #4 ★ ★ ★`);
       expect(text).not.toMatch(/grey_question|green_circle|100★/);
       expect(service.getPlayerRaw.mock.calls.map(([tag]) => tag)).toEqual([A, B]);
@@ -196,7 +202,7 @@ describe("data that could not be checked", () => {
   it("marks a stored war as old while it is still on, and drops it once it has ended", async () => {
     const seen = new Date("2026-12-15T02:00:00Z");
     snapshots = [stored(A, { warActive: true, warClanTag: CLAN, warClanName: "Test Clan", warPhase: "battle day", warEndsAt: new Date("2026-12-15T20:00:00Z"), warAttacksUsed: 1, warSourceUpdatedAt: seen })];
-    const down = () => coc({ getPlayerRaw: vi.fn().mockRejectedValue(new Error("down")) });
+    const down = () => coc({ getPlayerRaw: vi.fn().mockRejectedValue(new Error("down")), getCurrentWar: vi.fn().mockRejectedValue(new Error("down")) });
     const { target } = await open({ type: "WAR" }, down());
     expect(textOf(target)).toContain("`1 / 2` - :hourglass:");
     expect(textOf(target)).toContain(`war data updated <t:${seen.getTime() / 1000}:R>`);
@@ -224,7 +230,199 @@ describe("data that could not be checked", () => {
   });
 });
 
+describe("the same war data as the server version", () => {
+  const ends = new Date("2026-12-16T00:00:00.000Z");
+  const row = (fields: Record<string, unknown> = {}) => ({
+    clanTag: CLAN, clanName: "Test Clan", warId: 7, startTime: new Date("2026-12-15T00:00:00.000Z"), endTime: ends, matchType: "FWA",
+    outcome: "LOSE", state: "inWar", clanStars: 40, inferredMatchType: false, updatedAt: new Date(), ...fields,
+  });
+  const inStoredWar = (tag: string, fields: Record<string, unknown> = {}) => stored(tag, {
+    warActive: true, warClanTag: CLAN, warClanName: "Test Clan", warPhase: "battle day", warEndsAt: ends, warAttacksUsed: 2, warPosition: 23, warOwnerWarId: 7, ...fields,
+  });
+  const track = () => db.allowed.trackedClan.findMany.mockResolvedValue([{ tag: CLAN }]);
+
+  it.each([
+    ["a loss", row(), ":red_circle:"], ["a win", row({ outcome: "WIN" }), ":green_circle:"], ["a mismatch", row({ matchType: "BL" }), ":black_circle:"],
+  ])("shows %s for a tracked FWA clan, without its badge", async (_name, war, emoji) => {
+    track();
+    db.allowed.currentWar.findMany.mockResolvedValue([war]);
+    const { target } = await open({ type: "WAR" });
+    expect(textOf(target)).toContain(`\`${CLAN}\` ${emoji} - battle day`);
+    expect(db.allowed.trackedClan.findMany.mock.calls[0][0].select).toEqual({ tag: true });
+  });
+
+  it("shows no marker for other clans, for a result from another war, or when it cannot be read", async () => {
+    const marker = /_circle:|question/;
+    db.allowed.currentWar.findMany.mockResolvedValue([row()]);
+    expect(textOf((await open({ type: "WAR" })).target)).not.toMatch(marker);
+    expect(db.allowed.currentWar.findMany).not.toHaveBeenCalled();
+    track();
+    db.allowed.currentWar.findMany.mockResolvedValue([row({ endTime: new Date("2026-12-14T00:00:00.000Z") })]);
+    expect(textOf((await open({ type: "WAR" })).target)).not.toMatch(marker);
+    db.allowed.currentWar.findMany.mockRejectedValue(new Error("db"));
+    const { target } = await open({ type: "WAR" });
+    expect(textOf(target)).not.toMatch(marker);
+    expect(textOf(target)).toContain(`#3 Player ${A} - \`1 / 2\``);
+  });
+
+  it("checks a clan once for many accounts, with no player lookups, so the read limit does not leave some out", async () => {
+    const many = Array.from({ length: 40 }, (_, n) => tagOf(8000 + n));
+    links[ME] = many;
+    snapshots = many.map((tag) => inStoredWar(tag));
+    const service = coc({ getCurrentWar: vi.fn(async () => ({
+      state: "inWar", attacksPerMember: 2, endTime: cocTime(ends.toISOString()),
+      clan: { tag: CLAN, name: "Test Clan", members: many.map((tag, n) => ({ tag, mapPosition: n + 1, attacks: [1, 2].map((order) => ({ order, defenderTag: tagOf(77), stars: 1 })) })) },
+      opponent: { tag: ENEMY, name: "Enemy", members: [{ tag: tagOf(77), mapPosition: 4 }] },
+    })) });
+    const { target } = await open({ type: "WAR" }, service);
+    expect(service.getPlayerRaw).not.toHaveBeenCalled();
+    expect(service.getCurrentWar).toHaveBeenCalledTimes(1);
+    expect(textOf(target).match(/`2 \/ 2` \| :dagger: #4 ★ ☆ ☆ \| :dagger: #4 ★ ☆ ☆/g)).toHaveLength(40);
+    expect(textOf(target)).not.toContain("saved data");
+  });
+
+  it("reads a running CWL war once for many accounts, with no player lookups", async () => {
+    clock("2026-12-03T12:00:00Z");
+    const cwlEnds = new Date("2026-12-04T00:00:00.000Z");
+    links[ME] = [A, B];
+    snapshots = [A, B].map((tag) => stored(tag, { cwlActive: true, cwlClanTag: CLAN, cwlClanName: "Test Clan", cwlPhase: "battle day", cwlEndsAt: cwlEnds }));
+    const service = coc({
+      getClanWarLeagueGroup: vi.fn(async () => ({ rounds: [{ warTags: ["#1"] }] })),
+      getClanWarLeagueWar: vi.fn(async () => ({ state: "inWar", endTime: cocTime(cwlEnds.toISOString()), clan: { tag: CLAN, name: "Test Clan", members: [{ tag: A, attacks: [{ stars: 3 }] }, { tag: B }] }, opponent: { tag: ENEMY } })),
+    });
+    const { target } = await open({ type: "CWL" }, service);
+    expect(textOf(target)).toContain("CWL Status: 1 / 2 attacks completed");
+    expect(service.getPlayerRaw).not.toHaveBeenCalled();
+    expect(service.getClanWarLeagueWar).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not put a new war's marker on a saved older war of the same clan", async () => {
+    track();
+    db.allowed.currentWar.findMany.mockResolvedValue([row()]);
+    links[ME] = [A, B];
+    snapshots = [inStoredWar(B, { warClanTag: CLAN, warEndsAt: new Date("2026-12-15T13:00:00Z") })];
+    let calls = 0;
+    const live = coc().getCurrentWar;
+    const { target } = await open({ type: "WAR" }, coc({ getCurrentWar: vi.fn(async () => { if (++calls === 1) throw new Error("down"); return live(); }),
+      getPlayerRaw: vi.fn(async (tag: string) => { await new Promise((done) => setImmediate(done)); return { name: tag, clan: { tag: CLAN, name: "Test Clan" } }; }) }));
+    expect(textOf(target).match(/:red_circle:/g)).toHaveLength(1);
+    expect(textOf(target)).toContain(`Showing saved data, not checked just now: Stored ${B}`);
+  });
+
+  it.each([["null", async () => null], ["failed", async () => { throw new Error("down"); }]])(
+    "finds this month's CWL war when last month's stored clan gives a %s answer", async (_name, oldClan) => {
+      clock("2026-12-03T12:00:00Z");
+      const OLD = tagOf(900003);
+      links[ME] = [A];
+      snapshots = [stored(A, { cwlActive: true, cwlClanTag: OLD, cwlPhase: "battle day", cwlEndsAt: new Date("2026-11-10T00:00:00Z") })];
+      const cwl = (own: string[]) => coc({
+        getClanWarLeagueGroup: vi.fn(async (tag: string) => (tag === OLD ? oldClan() : { rounds: [{ warTags: ["#1"] }] })),
+        getClanWarLeagueWar: vi.fn(async () => ({ state: "inWar", endTime: cocTime("2026-12-04T00:00:00.000Z"), clan: { tag: CLAN, name: "Test Clan", members: own.map((tag) => ({ tag })) }, opponent: { tag: ENEMY } })),
+      });
+      expect(textOf((await open({ type: "CWL" }, cwl([A]))).target)).toContain("CWL Status: 0 / 1 attacks completed");
+      resetAccountProfileCacheForTest();
+      // Last month's clan says nothing about this month either way.
+      expect(textOf((await open({ type: "CWL" }, cwl([]))).target)).toContain("No CWL active");
+    });
+
+  // The round or phase stored last has ended, or its end was never stored, but the war goes on.
+  it.each([["ended an hour ago", "2026-12-03T11:00:00Z"], ["ended days ago", "2026-11-28T12:00:00Z"], ["has no stored end", null]])(
+    "asks the stored CWL clan first, with no player lookup, when the stored round %s", async (_name, endsAt) => {
+      clock("2026-12-03T12:00:00Z");
+      links[ME] = [A];
+      snapshots = [stored(A, { cwlActive: true, cwlClanTag: CLAN, cwlEndsAt: endsAt && new Date(endsAt), lastUpdatedAt: new Date("2026-12-02T12:00:00Z") })];
+      const { target, service } = await open({ type: "CWL" }, coc({
+        getClanWarLeagueGroup: vi.fn(async () => ({ rounds: [{ warTags: ["#1"] }] })),
+        getClanWarLeagueWar: vi.fn(async () => ({ state: "inWar", endTime: cocTime("2026-12-04T00:00:00.000Z"), clan: { tag: CLAN, name: "Test Clan", members: [{ tag: A }] }, opponent: { tag: ENEMY } })),
+      }));
+      expect(textOf(target)).toContain("CWL Status: 0 / 1 attacks completed");
+      expect(service.getPlayerRaw).not.toHaveBeenCalled();
+    });
+
+  it.each([["ended an hour ago", "2026-12-15T11:00:00Z"], ["has no stored end", null]])(
+    "asks the stored war clan first, with no player lookup, when the stored phase %s", async (_name, endsAt) => {
+      links[ME] = [A];
+      snapshots = [inStoredWar(A, { warEndsAt: endsAt && new Date(endsAt) })];
+      const { target, service } = await open({ type: "WAR" });
+      expect(textOf(target)).toContain("`1 / 2`");
+      expect(service.getPlayerRaw).not.toHaveBeenCalled();
+    });
+
+  it("finds the current war when a stored, ended war's clan cannot be read", async () => {
+    const OLD = tagOf(900003);
+    links[ME] = [A];
+    snapshots = [inStoredWar(A, { warClanTag: OLD, warEndsAt: new Date("2026-12-14T00:00:00Z") })];
+    const { getCurrentWar } = coc();
+    const { target } = await open({ type: "WAR" }, coc({ getCurrentWar: vi.fn(async (tag: string) => { if (tag === OLD) throw new Error("down"); return getCurrentWar(); }) }));
+    expect(textOf(target)).toContain(`#3 Player ${A} - \`1 / 2\` | :dagger: #4 ★ ★ ★`);
+  });
+
+  it("says a private war log is the reason for saved data, not to try again", async () => {
+    links[ME] = [A];
+    snapshots = [inStoredWar(A)];
+    const { target } = await open({ type: "WAR" }, coc({ getCurrentWar: vi.fn().mockRejectedValue(Object.assign(new Error("x"), { status: 403 })) }));
+    expect(textOf(target)).toContain(`war log is private, so this is saved data for: Stored ${A}`);
+    expect(textOf(target)).not.toContain("to try again");
+  });
+
+  it("looks the player up when the stored clan was last seen too long ago", async () => {
+    links[ME] = [A];
+    snapshots = [stored(A, { clanTag: tagOf(900003), clanMembershipObservedAt: new Date("2026-12-15T10:00:00Z") })];
+    const { target, service } = await open({ type: "WAR" });
+    expect(service.getCurrentWar.mock.calls).toEqual([[CLAN]]);
+    expect(textOf(target)).toContain(`#3 Player ${A}`);
+  });
+
+  it("shows stored attacks and says the data is saved when an account cannot be checked", async () => {
+    links[ME] = [A];
+    snapshots = [inStoredWar(A)];
+    db.allowed.warAttacks.findMany.mockResolvedValue([1, 2].map((defenderPosition) => ({ warId: 7, playerTag: A, defenderPosition, stars: 1, destruction: 60 })));
+    const down = vi.fn().mockRejectedValue(new Error("down"));
+    const { target } = await open({ type: "WAR" }, coc({ getPlayerRaw: down, getCurrentWar: down }));
+    expect(textOf(target)).toContain(`#23 Stored ${A} - \`2 / 2\` | :dagger: #1 ★ ☆ ☆ | :dagger: #2 ★ ☆ ☆`);
+    expect(textOf(target)).toContain(`Showing saved data, not checked just now: Stored ${A}`);
+    expect(db.allowed.warAttacks.findMany.mock.calls[0][0].where.OR).toEqual([{ warId: 7, playerTag: A }]);
+  });
+});
+
 describe("personal buttons", () => {
+  const refreshLabel = (payload: any) => {
+    const button = payload.components[1].toJSON().components[0];
+    return [button.label, button.disabled];
+  };
+
+  it("keeps the newest page when an older press answers late", async () => {
+    let finish = (_value: unknown) => {};
+    const service = coc({ getPlayerRaw: vi.fn(() => new Promise((resolve) => { finish = resolve; })) });
+    links[ME] = [A];
+    const slow = interaction({ customId: `todo-page:me:${ME}:${ME}:WAR` });
+    const waiting = handleTodoPageButtonInteraction(slow as never, service as never);
+    await vi.waitFor(() => expect(service.getPlayerRaw).toHaveBeenCalled());
+    const newer = interaction({ customId: `todo-page:me:${ME}:${ME}:RAIDS` });
+    await handleTodoPageButtonInteraction(newer as never, service as never);
+    expect(textOf(newer)).toContain("Type: RAIDS");
+    finish({ name: "Player", clan: { tag: CLAN } });
+    await waiting;
+    expect(slow.editReply).not.toHaveBeenCalled();
+  });
+
+  it("gives the buttons back when a page fails", async () => {
+    db.allowed.playerLink.findMany.mockRejectedValue(new Error("db"));
+    const target = interaction({ customId: `todo-refresh:me:${ME}:${ME}:WAR` });
+    await handleTodoRefreshButtonInteraction(target as never, coc() as never);
+    expect(refreshLabel(target.update.mock.calls[0][0])).toEqual(["Refreshing", true]);
+    expect(refreshLabel(last(target))).toEqual([undefined, undefined]);
+    expect(target.followUp).toHaveBeenCalled();
+  });
+
+  it("goes back to the page still on screen when switching page fails", async () => {
+    db.allowed.playerLink.findMany.mockRejectedValue(new Error("db"));
+    const target = { ...interaction({ customId: `todo-page:me:${ME}:${ME}:CWL` }), message: { id: "m1", embeds: [{ title: "Todo - RAIDS" }] } };
+    await handleTodoPageButtonInteraction(target as never, coc() as never);
+    expect(last(target).components[1].toJSON().components[0].custom_id).toBe(`todo-refresh:me:${ME}:${ME}:RAIDS`);
+    expect(last(target).components[0].toJSON().components.map((button: any) => button.style)).toEqual([2, 2, 1, 2]);
+  });
+
   const press = async (handler: typeof handleTodoPageButtonInteraction, input: Parameters<typeof interaction>[0], service = coc()) => {
     const target = interaction(input);
     await handler(target as never, service as never);
@@ -233,7 +431,8 @@ describe("personal buttons", () => {
 
   it("switches page and refreshes in a DM and a server without Dusk", async () => {
     const page = await press(handleTodoPageButtonInteraction, { customId: `todo-page:me:${ME}:${ME}:RAIDS` });
-    expect(page.target.deferUpdate).toHaveBeenCalled();
+    expect(refreshLabel(page.target.update.mock.calls[0][0])).toEqual(["Refreshing", true]);
+    expect(refreshLabel(last(page.target))).toEqual([undefined, undefined]);
     expect(textOf(page.target)).toContain("Type: RAIDS");
     const refresh = await press(handleTodoRefreshButtonInteraction, { customId: `todo-refresh:me:${ME}:${ME}:WAR`, guildId: ELSEWHERE });
     expect(textOf(refresh.target)).toContain(`Player ${A}`);

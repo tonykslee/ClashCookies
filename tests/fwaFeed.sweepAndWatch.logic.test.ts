@@ -16,13 +16,17 @@ describe("fwa feed sweep chunking", () => {
 });
 
 describe("tracked clan wars watch timing", () => {
-  it("computes next daily sync time in the future", () => {
+  it("keeps the current sync occurrence through the bounded post-sync roster window", () => {
     const base = Date.parse("2026-03-19T12:00:00.000Z");
     const nowBefore = Date.parse("2026-03-19T11:59:00.000Z");
     const nowAfter = Date.parse("2026-03-19T12:01:00.000Z");
+    const windowExpiry = Date.parse("2026-03-20T00:00:00.000Z");
+    const afterWindowExpiry = Date.parse("2026-03-20T00:00:00.001Z");
 
     expect(computeNextDailySyncTimeForTest(base, nowBefore)).toBe(base);
-    expect(computeNextDailySyncTimeForTest(base, nowAfter)).toBe(base + 24 * 60 * 60 * 1000);
+    expect(computeNextDailySyncTimeForTest(base, nowAfter)).toBe(base);
+    expect(computeNextDailySyncTimeForTest(base, windowExpiry)).toBe(base);
+    expect(computeNextDailySyncTimeForTest(base, afterWindowExpiry)).toBe(base + 24 * 60 * 60 * 1000);
   });
 
   it("starts watch window five minutes before next sync", () => {

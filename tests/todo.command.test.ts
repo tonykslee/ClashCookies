@@ -92,6 +92,10 @@ const prismaMock = vi.hoisted(() => ({
   }),
 }));
 
+/** The one clan format every todo page uses: linked name, then the tag in backticks. */
+const clanHeader = (name: string, tag: string) =>
+  `[${name}](https://link.clashofclans.com/en?action=OpenClanProfile&tag=${tag.slice(1)}) \`${tag}\``;
+
 function buildMockCurrentCwlEventClanRows(tags: string[]) {
   const observedAt = new Date("2026-03-26T00:00:00.000Z");
   return tags.map((tag, index) => ({
@@ -873,7 +877,7 @@ describe("/todo command", () => {
     await Todo.run({} as any, dmInteraction as any, makeCocServiceSpy() as any);
 
     const dmDescription = getReplyDescription(dmInteraction);
-    expect(dmDescription).toContain("**:rd: Clan One (#PQL0289) :black_circle: - battle day ends <t:");
+    expect(dmDescription).toContain(`**:rd: ${clanHeader("Clan One", "#PQL0289")} :black_circle: - battle day ends <t:`);
     expect(dmDescription).toContain("- #3 Alpha - `1 / 2` | :dagger: #4");
     expect(dmDescription).not.toContain(":dagger: #9");
     expect(dmDescription).not.toContain(":white_circle:");
@@ -1424,8 +1428,8 @@ describe("/todo command", () => {
     expect(description).not.toContain("Linked players:");
     expect(description).toContain("⚠️ = FWA win clan below 100★ — prioritize remaining attacks");
     expect(countOccurrences(description, "⚠️ = FWA win clan below 100★ — prioritize remaining attacks")).toBe(1);
-    expect(description).toContain("**⚠️ (78★) :rd: Clan One (#PQL0289) :green_circle: - battle day ends <t:");
-    expect(description).toContain("**:ak: Clan Two (#2QG2C08UP) :black_circle: - preparation ends <t:");
+    expect(description).toContain(`**⚠️ (78★) :rd: ${clanHeader("Clan One", "#PQL0289")} :green_circle: - battle day ends <t:`);
+    expect(description).toContain(`**:ak: ${clanHeader("Clan Two", "#2QG2C08UP")} :black_circle: - preparation ends <t:`);
     expect(description).toContain("- #8 Alpha - `0 / 2`");
     expect(description).toContain("- #1 Bravo - `1 / 2` | :dagger: #8 ★ ★ ★");
     expect(description).toContain("- #9 Charlie - `0 / 2`");
@@ -1496,7 +1500,7 @@ describe("/todo command", () => {
     const description = pages.pages.WAR;
 
     if (scenario.warns) {
-      expect(description).toContain(`⚠️ (${scenario.clanStars}★) :rd: Clan One (#PQL0289)`);
+      expect(description).toContain(`⚠️ (${scenario.clanStars}★) :rd: ${clanHeader("Clan One", "#PQL0289")}`);
       expect(countOccurrences(description, "⚠️ = FWA win clan below 100★ — prioritize remaining attacks")).toBe(1);
     } else {
       expect(description).not.toContain("⚠️ (");
@@ -1567,8 +1571,8 @@ describe("/todo command", () => {
     const description = pages.pages.WAR;
 
     expect(countOccurrences(description, "⚠️ = FWA win clan below 100★ — prioritize remaining attacks")).toBe(1);
-    expect(description).toContain("⚠️ (78★) :rd: Clan One (#PQL0289)");
-    expect(description).toContain("⚠️ (99★) :ak: Clan Two (#2QG2C08UP)");
+    expect(description).toContain(`⚠️ (78★) :rd: ${clanHeader("Clan One", "#PQL0289")}`);
+    expect(description).toContain(`⚠️ (99★) :ak: ${clanHeader("Clan Two", "#2QG2C08UP")}`);
   });
 
   it("renders exact WAR attack details for retained-ended tracked-war contexts", async () => {
@@ -2581,7 +2585,7 @@ describe("/todo command", () => {
     expect(getReplyColor(interaction)).toBe(TODO_INCOMPLETE_EMBED_COLOR);
     expect(description).toContain("war status: 1 / 2 attacks completed");
     expect(description).toContain("**In active war clan, not in lineup**");
-    expect(description).toContain("- Bravo — Clan One #PQL0289");
+    expect(description).toContain(`- Bravo — ${clanHeader("Clan One", "#PQL0289")}`);
     expect(description).not.toContain("Delta");
     expect(
       consoleInfoSpy.mock.calls.some(
@@ -2686,8 +2690,8 @@ describe("/todo command", () => {
     expect(getReplyColor(interaction)).toBe(TODO_DEFAULT_EMBED_COLOR);
     expect(description).toContain("No linked accounts are in an active war lineup.");
     expect(description).toContain("**In active war clan, not in lineup**");
-    expect(description).toContain("- Alpha — Clan One #PQL0289");
-    expect(description).toContain("- Bravo — Clan Two #2QG2C08UP");
+    expect(description).toContain(`- Alpha — ${clanHeader("Clan One", "#PQL0289")}`);
+    expect(description).toContain(`- Bravo — ${clanHeader("Clan Two", "#2QG2C08UP")}`);
     expect(description).not.toContain("No war active");
     expect(description).not.toContain("Charlie");
     expect(
@@ -2759,7 +2763,7 @@ describe("/todo command", () => {
     await Todo.run({} as any, interaction as any, makeCocServiceSpy() as any);
 
     const description = getReplyDescription(interaction);
-    expect(description).toContain("War Clan (#PQL0289)");
+    expect(description).toContain(`${clanHeader("War Clan", "#PQL0289")}`);
     expect(description).not.toContain("Current Clan");
   });
 
@@ -3138,10 +3142,10 @@ describe("/todo command", () => {
     await Todo.run({} as any, interaction as any, makeCocServiceSpy() as any);
 
     const description = getReplyDescription(interaction);
-    const indexA = description.indexOf("**A Clan (#PQL0289)");
-    const indexB = description.indexOf("**B Clan (#2QG2C08UP)");
-    const indexC = description.indexOf("**C Clan (#Q2V8P9L2)");
-    const indexD = description.indexOf("**D Clan (#9C8VY2L2)");
+    const indexA = description.indexOf(`**${clanHeader("A Clan", "#PQL0289")}`);
+    const indexB = description.indexOf(`**${clanHeader("B Clan", "#2QG2C08UP")}`);
+    const indexC = description.indexOf(`**${clanHeader("C Clan", "#Q2V8P9L2")}`);
+    const indexD = description.indexOf(`**${clanHeader("D Clan", "#9C8VY2L2")}`);
 
     expect(indexA).toBeGreaterThan(-1);
     expect(indexB).toBeGreaterThan(-1);
@@ -4911,7 +4915,7 @@ describe("/todo command", () => {
       nowMs: Date.now(),
     });
 
-    expect(pages.pages.WAR).toContain("War Clan A (#PQL0289)");
+    expect(pages.pages.WAR).toContain(`${clanHeader("War Clan A", "#PQL0289")}`);
     expect(pages.pages.WAR).not.toContain("Current Clan B");
     expect(pages.pages.WAR).toContain("#8 Alpha - `1 / 2`");
     expect(pages.pages.RAIDS).toContain(":yellow_circle: Alpha - 5 / 6");
@@ -6027,6 +6031,9 @@ describe("/todo pagination buttons", () => {
   });
 });
 
+/** Refreshing a page other than CWL checks CWL only while it can be running. */
+const duringCwl = () => vi.setSystemTime(new Date("2026-03-05T12:00:00Z"));
+
 describe("/todo refresh button", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -6110,6 +6117,7 @@ describe("/todo refresh button", () => {
   });
 
   it("refreshes the target user snapshots and updates the existing message on the same page", async () => {
+    duringCwl();
     const bumpSpy = vi.spyOn(TodoServiceModule, "bumpTodoRenderCacheGenerationForUser");
     const cwlRefreshSpy = vi
       .spyOn(cwlStateService, "refreshTrackedCwlStateForPlayerTags")
@@ -6179,6 +6187,24 @@ describe("/todo refresh button", () => {
     expect(interaction.followUp).not.toHaveBeenCalled();
   });
 
+  it.each([["WAR", "2026-03-20T12:00:00Z", false], ["WAR", "2026-03-05T12:00:00Z", true], ["CWL", "2026-03-20T12:00:00Z", true]] as const)(
+    "refreshing %s at %s reads CWL: %s", async (type, now, readsCwl) => {
+      vi.setSystemTime(new Date(now));
+      const cwlRefreshSpy = vi.spyOn(cwlStateService, "refreshTrackedCwlStateForPlayerTags").mockResolvedValue({} as never);
+      const refreshSpy = vi.spyOn(todoSnapshotService, "refreshSnapshotsForPlayerTags").mockResolvedValue({ playerCount: 2, updatedCount: 2 });
+      const interaction = makeTodoButtonInteraction({
+        customId: buildTodoRefreshButtonCustomId({
+          guildScopeId: "123456789012345678", requesterUserId: "111111111111111111", targetUserId: "111111111111111111", type,
+        }),
+        userId: "111111111111111111",
+        guildId: "123456789012345678",
+      });
+      await handleTodoRefreshButtonInteraction(interaction as any, makeCocServiceSpy() as any);
+      expect(cwlRefreshSpy).toHaveBeenCalledTimes(readsCwl ? 1 : 0);
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(refreshSpy.mock.calls[0]?.[0].includeNonTrackedCwlRefresh).toBe(readsCwl ? true : undefined);
+    });
+
   it("does not refresh player snapshots when targeted CWL persistence partially fails", async () => {
     const cwlRefreshSpy = vi
       .spyOn(cwlStateService, "refreshTrackedCwlStateForPlayerTags")
@@ -6219,6 +6245,7 @@ describe("/todo refresh button", () => {
   });
 
   it("refreshes WAR rows from live current-war fallback and rerenders active lineup players", async () => {
+    duringCwl();
     const cwlRefreshSpy = vi
       .spyOn(cwlStateService, "refreshTrackedCwlStateForPlayerTags")
       .mockResolvedValue({

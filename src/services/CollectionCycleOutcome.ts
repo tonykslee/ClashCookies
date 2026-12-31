@@ -3,6 +3,8 @@ export type CollectionRequestCounts = {
   succeeded: number;
   failed: number;
   deferred: number;
+  /** Requests for tags the API does not know; absent when there were none. */
+  notFound?: number;
 };
 
 /**
@@ -42,6 +44,9 @@ export class CollectionCycleReport {
     this.requests.succeeded += counts?.succeeded ?? 0;
     this.requests.failed += counts?.failed ?? 0;
     this.requests.deferred += counts?.deferred ?? 0;
+    if (counts?.notFound) {
+      this.requests.notFound = (this.requests.notFound ?? 0) + counts.notFound;
+    }
   }
 
   /** Purpose: record candidates left for a later cycle by design; affects coverage only. */

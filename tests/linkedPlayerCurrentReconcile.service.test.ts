@@ -395,6 +395,29 @@ describe("LinkedPlayerCurrentReconcileService", () => {
     expect((await run(90)).refreshAttempted).toBe(1);
   });
 
+  it("backs off a tag the API reports as not found without counting it as failed", async () => {
+    const playerTag = "#DEAD00";
+    configureLinkedRows([{ playerTag, current: null }]);
+    playerCurrentServiceMock.refreshCurrentPlayersFromLiveTags.mockResolvedValue({
+      playerCount: 1,
+      successCount: 0,
+      failedPlayerTags: [playerTag],
+      deferredPlayerTags: [],
+      notFoundPlayerTags: [playerTag],
+    });
+    const service = new LinkedPlayerCurrentReconcileService();
+
+    expect(await service.reconcile(baseInput())).toMatchObject({
+      refreshAttempted: 1,
+      refreshFailed: 0,
+      refreshNotFound: 1,
+    });
+    expect(await service.reconcile(baseInput())).toMatchObject({
+      refreshAttempted: 0,
+      deferredByRetryBackoff: 1,
+    });
+  });
+
   it("does not back off tags the queue deferred", async () => {
     const playerTag = "#DEAD00";
     configureLinkedRows([{ playerTag, current: null }]);

@@ -1221,6 +1221,8 @@ export type PersonalTodoEntry = {
   snapshot: TodoSnapshotRecord | null;
   live: boolean;
   attacks: TodoAccountAttack[];
+  /** Win, lose or mismatch marker of a tracked FWA clan's war; empty for any other clan. */
+  matchIndicator?: string;
   observedAtMs: number | null;
   problem: null | "unchecked" | "private" | "games";
 };
@@ -1229,7 +1231,7 @@ const PERSONAL_NOTE_NAME_LIMIT = 10;
 
 /**
  * Purpose: draw one personal `/todo` page with the same page builders as `/todo`. It takes finished entries and reads
- * nothing, so match colors, win warnings, badges and CWL plans of a server's clans cannot appear on it.
+ * nothing, so win warnings, badges and CWL plans of a server's clans cannot appear on it.
  */
 export function renderPersonalTodoPage(input: {
   entries: PersonalTodoEntry[];
@@ -1273,7 +1275,7 @@ export function renderPersonalTodoPage(input: {
       currentMembershipFresh: false,
       warAttackDetails: entry.attacks.map((attack) => ({ defenderPosition: attack.position, stars: attack.stars })),
       warHeaderBadge: null,
-      warMatchIndicator: "",
+      warMatchIndicator: entry.matchIndicator ?? "",
       warClanStars: null,
       warFwaWinStarWarning: false,
       inValidatedWarMemberSet: false,
@@ -1287,13 +1289,19 @@ export function renderPersonalTodoPage(input: {
   });
   const freshness = resolveTodoPageDisplayedDataFreshnessMs(rows, type);
   const missing = entries.filter((entry) => !entry.snapshot);
-  const listed = (problem: PersonalTodoEntry["problem"]) => {
-    const names = missing.filter((entry) => entry.problem === problem).map(nameOf);
+  const listNames = (matching: PersonalTodoEntry[]) => {
+    const names = matching.map(nameOf);
     const shown = names.slice(0, PERSONAL_NOTE_NAME_LIMIT).join(", ");
     return names.length > PERSONAL_NOTE_NAME_LIMIT ? `${shown} and ${names.length - PERSONAL_NOTE_NAME_LIMIT} more` : shown;
   };
+  const listed = (problem: PersonalTodoEntry["problem"]) => listNames(missing.filter((entry) => entry.problem === problem));
   const [unchecked, hidden, games] = [listed("unchecked"), listed("private"), listed("games")];
+  const isSaved = (entry: PersonalTodoEntry) => entry.snapshot !== null && !entry.live;
+  const saved = listNames(entries.filter((entry) => isSaved(entry) && entry.problem !== "private"));
+  const savedHidden = listNames(entries.filter((entry) => isSaved(entry) && entry.problem === "private"));
   const notes = [
+    saved && `⚠️ Showing saved data, not checked just now: ${saved}. Press 🔄 in a minute to try again.`,
+    savedHidden && `🔒 The clan's war log is private, so this is saved data for: ${savedHidden}.`,
     unchecked && `⚠️ Could not check right now: ${unchecked}. Press 🔄 in a minute to try again.`,
     hidden && `🔒 The clan's war log is private, so war attacks can't be shown for: ${hidden}.`,
     games && `Clan Games points can't be worked out for: ${games}. The game only gives a lifetime total, and Dusk has none from the start of this event.`,
@@ -1325,7 +1333,7 @@ export function renderPersonalTodoPage(input: {
         };
   const suffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
   return {
-    page: `${view.description.slice(0, DISCORD_DESCRIPTION_LIMIT - suffix.length)}${suffix}`,
+    page: `${truncateAtLine(view.description, DISCORD_DESCRIPTION_LIMIT - suffix.length)}${suffix}`,
     // Everything done is not claimed while some accounts are unknown or old.
     sidebarState: view.sidebarState === "complete" && entries.some((entry) => !entry.live || !entry.snapshot)
       ? "default"
@@ -1570,9 +1578,7 @@ function compareWarNonLineupRowsForRendering(a: TodoRenderRow, b: TodoRenderRow)
 /** Purpose: render one informational WAR row as plain clan context text. */
 function formatWarNonLineupRow(row: TodoRenderRow): string {
   const playerName = sanitizeStatusText(row.playerName) || row.playerTag;
-  const clanName = buildWarNonLineupClanIdentity(row);
-  const clanTag = row.clanTag ? ` ${row.clanTag}` : "";
-  return `- ${playerName} — ${clanName}${clanTag}`;
+  return `- ${playerName} — ${buildClanHeaderIdentity(row)}`;
 }
 
 /** Purpose: build stable clan identity text for the non-lineup WAR section. */
@@ -1792,7 +1798,7 @@ function buildEventGroups(
 /** Purpose: build one compact active-event header line with clan and phase timing context. */
 function buildEventGroupHeader(group: TodoEventGroup): string {
   const badgePrefix = sanitizeStatusText(group.clanBadge);
-  const clan = buildGroupClanIdentity(group);
+  const clan = buildClanHeaderIdentity(group);
   const matchIndicator = sanitizeStatusText(group.matchIndicator);
   const warningPrefix =
     group.fwaWinStarWarning && group.clanStars !== null
@@ -1813,9 +1819,13 @@ function buildCwlEventGroupHeader(group: TodoEventGroup): string {
   const nextWarSuffix = group.phaseEndsAt
     ? `Next war ${formatRelativeTimestamp(group.phaseEndsAt)}`
     : "Next war unknown";
-  const clanLink = buildClanProfileMarkdownLink(group.clanName, group.clanTag);
-  const clanTagText = group.clanTag ? ` \`${group.clanTag}\`` : "";
-  return `${clanLink}${clanTagText} - ${nextWarSuffix}`;
+  return `${buildClanHeaderIdentity(group)} - ${nextWarSuffix}`;
+}
+
+/** Purpose: the clan shown the same way on every todo page: linked name, then the tag in backticks. */
+function buildClanHeaderIdentity(clan: { clanName: string | null; clanTag: string | null }): string {
+  const link = buildClanProfileMarkdownLink(clan.clanName, clan.clanTag);
+  return clan.clanTag ? `${link} \`${clan.clanTag}\`` : link;
 }
 
 /** Purpose: render one clan-profile markdown alias using the tag-stripped Clash link when possible. */
@@ -1833,7 +1843,7 @@ function buildClanProfileMarkdownLink(
   return `[${label}](https://link.clashofclans.com/en?action=OpenClanProfile&tag=${encodedTag})`;
 }
 
-/** Purpose: build stable clan identity text for grouped section headings. */
+/** Purpose: build stable plain clan identity text for ordering grouped sections. */
 function buildGroupClanIdentity(group: {
   clanName: string | null;
   clanTag: string | null;
@@ -1950,10 +1960,16 @@ function buildTodoPageDescription(input: {
     "",
     ...input.lines,
   ];
-  const full = lines.join("\n");
-  if (full.length <= DISCORD_DESCRIPTION_LIMIT) return full;
+  return truncateAtLine(lines.join("\n"), DISCORD_DESCRIPTION_LIMIT);
+}
+
+/** Purpose: keep whole lines only, so a clan link is never cut in half. */
+function truncateAtLine(text: string, limit: number): string {
+  if (text.length <= limit) return text;
   const suffix = "\n...truncated";
-  return `${full.slice(0, DISCORD_DESCRIPTION_LIMIT - suffix.length)}${suffix}`;
+  const cut = text.slice(0, limit - suffix.length + 1);
+  const lineEnd = cut.lastIndexOf("\n");
+  return `${lineEnd > 0 ? cut.slice(0, lineEnd) : cut.slice(0, -1)}${suffix}`;
 }
 
 /** Purpose: build active WAR row status text without repeating group-level phase timing details. */
@@ -2251,6 +2267,45 @@ function resolveWarMatchStatusIndicator(
     return ":green_circle:";
   }
   return ":grey_question:";
+}
+
+/** One war shown on a personal page, identified by the phase end time the game reported. */
+export type PersonalWarKey = { clanTag: string; preparation: boolean; endsAt: Date };
+
+/** Purpose: tell a clan's wars apart, since a saved answer can be about an older one than a live answer. */
+export const personalWarId = (war: PersonalWarKey): string => `${war.clanTag}|${war.preparation}|${war.endsAt.getTime()}`;
+
+/** The feed and the game may differ slightly when a war's times are moved. */
+const PERSONAL_WAR_MATCH_TOLERANCE_MS = 10 * 60 * 1000;
+
+/**
+ * Purpose: the same win/lose/mismatch marker as `/todo` in a server, for tracked FWA clans only. A stored result that
+ * belongs to another war is ignored, so last war's color never shows on a new one.
+ */
+export async function loadTrackedWarMatchIndicators(wars: PersonalWarKey[]): Promise<Map<string, string>> {
+  const indicators = new Map<string, string>();
+  const wantedTags = [...new Set(wars.map((war) => war.clanTag))];
+  if (wantedTags.length === 0) return indicators;
+  const tracked = await prisma.trackedClan.findMany({ where: { tag: { in: wantedTags } }, select: { tag: true } });
+  const trackedTags = tracked.map((row) => normalizeClanTag(row.tag)).filter(Boolean);
+  if (trackedTags.length === 0) return indicators;
+  const rows = await prisma.currentWar.findMany({
+    where: { clanTag: { in: trackedTags } },
+    select: {
+      clanTag: true, clanName: true, warId: true, startTime: true, endTime: true, matchType: true, outcome: true,
+      state: true, clanStars: true, inferredMatchType: true, updatedAt: true,
+    },
+  });
+  for (const war of wars) {
+    const sameWar = rows.filter((row) => {
+      const boundary = war.preparation ? row.startTime : row.endTime;
+      return normalizeClanTag(row.clanTag) === war.clanTag && boundary !== null &&
+        Math.abs(boundary.getTime() - war.endsAt.getTime()) <= PERSONAL_WAR_MATCH_TOLERANCE_MS;
+    });
+    const context = pickPreferredCurrentWarByClanTag(sameWar).get(war.clanTag);
+    if (context) indicators.set(personalWarId(war), resolveWarMatchStatusIndicator(context));
+  }
+  return indicators;
 }
 
 /** Purpose: warn linked WAR players when a persisted FWA win has not reached the 100-star threshold. */

@@ -1732,6 +1732,115 @@ describe("TodoSnapshotService", () => {
     expect(liveUpdate.clanName).toBe("Observed Clan");
   });
 
+  describe("scheduled refresh of a tag the API reports as not found", () => {
+    const missingTag = "#PYLQ0289";
+    const foundTag = "#QGRJCUV02";
+    const start = Date.UTC(2026, 2, 26, 0, 0, 0, 0);
+    const minute = 60 * 1000;
+
+    beforeEach(() => {
+      const links = [missingTag, foundTag].map((playerTag) => ({
+        discordUserId: "111111111111111111",
+        playerTag,
+      }));
+      prismaMock.playerLink.findMany.mockResolvedValue(links);
+      prismaMock.todoUserUsage.findMany.mockResolvedValue([
+        { discordUserId: "111111111111111111" },
+      ]);
+      prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue(
+        links.map(({ playerTag }) => buildSnapshotRow({ playerTag, clanTag: "#2QG2C08UP" })),
+      );
+      prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+      prismaMock.fwaWarMemberCurrent.findMany.mockResolvedValue([]);
+      prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([]);
+      prismaMock.fwaTrackedClanWarRosterMemberCurrent.findMany.mockResolvedValue([]);
+      prismaMock.currentWar.findMany.mockResolvedValue([]);
+      prismaMock.trackedClan.findMany.mockResolvedValue([
+        { tag: "#2QG2C08UP", name: "Tracked Clan" },
+      ]);
+      prismaMock.raidTrackedClan.findMany.mockResolvedValue([]);
+      prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
+      prismaMock.currentCwlRound.findMany.mockResolvedValue([]);
+      prismaMock.cwlRoundMemberCurrent.findMany.mockResolvedValue([]);
+      prismaMock.cwlRoundMemberHistory.findMany.mockResolvedValue([]);
+      prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([]);
+      prismaMock.botSetting.findMany.mockResolvedValue([]);
+    });
+
+    function buildCocService(missing: () => Promise<unknown>) {
+      return {
+        getPlayerRaw: vi.fn(async (tag: string) =>
+          tag === missingTag ? missing() : { tag, clan: { tag: "#2QG2C08UP", name: "Tracked Clan" } },
+        ),
+      };
+    }
+
+    async function runCycle(cocService: unknown, minutes: number) {
+      return todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots({
+        cadence: "tracked",
+        cocService: cocService as any,
+        nowMs: start + minutes * minute,
+      });
+    }
+
+    function missingRequests(cocService: ReturnType<typeof buildCocService>): number {
+      return cocService.getPlayerRaw.mock.calls.filter(([tag]) => tag === missingTag).length;
+    }
+
+    it("does not report the cycle as failed", async () => {
+      const cocService = buildCocService(async () => null);
+
+      const result = await runCycle(cocService, 0);
+
+      expect(result.liveFetch).toEqual({
+        attempted: 2,
+        succeeded: 1,
+        failed: 0,
+        deferred: 0,
+        notFound: 1,
+      });
+    });
+
+    it("backs the tag off and doubles the delay while it stays missing", async () => {
+      const cocService = buildCocService(async () => null);
+
+      await runCycle(cocService, 0);
+      const skipped = await runCycle(cocService, 5);
+      expect(missingRequests(cocService)).toBe(1);
+      expect(skipped.liveFetch).toMatchObject({ attempted: 1, failed: 0, deferred: 0 });
+
+      await runCycle(cocService, 30);
+      expect(missingRequests(cocService)).toBe(2);
+      await runCycle(cocService, 89);
+      expect(missingRequests(cocService)).toBe(2);
+      await runCycle(cocService, 90);
+      expect(missingRequests(cocService)).toBe(3);
+    });
+
+    it("still counts and retries other request failures every cycle", async () => {
+      const cocService = buildCocService(async () => {
+        throw new Error("CoC API error 500");
+      });
+
+      expect((await runCycle(cocService, 0)).liveFetch).toMatchObject({ failed: 1 });
+      expect((await runCycle(cocService, 5)).liveFetch).toMatchObject({ failed: 1 });
+      expect(missingRequests(cocService)).toBe(2);
+    });
+
+    it("always requests the tag for an on-demand refresh", async () => {
+      const cocService = buildCocService(async () => null);
+      await runCycle(cocService, 0);
+
+      await todoSnapshotService.refreshSnapshotsForPlayerTags({
+        playerTags: [missingTag],
+        cocService: cocService as any,
+        nowMs: start + 5 * minute,
+      });
+
+      expect(missingRequests(cocService)).toBe(2);
+    });
+  });
+
   it("reuses observed live no-clan state through activated todo refresh without refetching the player", async () => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       { discordUserId: "111111111111111111", playerTag: "#PYLQ0289" },
@@ -2695,7 +2804,9 @@ describe("TodoSnapshotService", () => {
       expect(result.liveFetch).toEqual({
         attempted: 60,
         succeeded: 58,
-        failed: 2,
+        // The 503 fails; the unknown tag is reported as not found, not as a failure.
+        failed: 1,
+        notFound: 1,
         deferred: 0,
       });
     } finally {
