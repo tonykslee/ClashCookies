@@ -132,17 +132,26 @@ describe("additional guild slash commands", () => {
     }
   });
 
-  it("deletes stale copies of moved commands from a server that is no longer entitled", async () => {
-    const moved = ["duskit", "transfer-hub", "base-contest"];
+  it("deletes stale copies of moved commands and the legacy potion guild copy", async () => {
+    const moved = ["duskit", "transfer-hub", "base-contest", "potion"];
     const stale = guild(otherId, [...moved, "unrelated"]);
     await registerAdditionalGuildCommands({
       client: clientFor(stale).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
-      guildFeatureApproval: noApproval, commands, config, logger: {},
+      guildFeatureApproval: noApproval, commands, config, logger: {}, potionGlobalRegistrationReady: () => true,
     });
     for (const command of stale.registered) {
       if (moved.includes(command.name)) expect(command.delete).toHaveBeenCalledOnce();
     }
     expect(stale.registered.find(({ name }) => name === "unrelated")?.delete).not.toHaveBeenCalled();
+  });
+
+  it("keeps a legacy potion guild copy while global registration is unavailable", async () => {
+    const stale = guild(otherId, ["potion"]);
+    await registerAdditionalGuildCommands({
+      client: clientFor(stale).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
+      guildFeatureApproval: noApproval, commands, config, logger: {}, potionGlobalRegistrationReady: () => false,
+    });
+    expect(stale.registered.find(({ name }) => name === "potion")?.delete).not.toHaveBeenCalled();
   });
 
   it("adds a gated command where its approval gate allows, and leaves it alone when the gate is unreadable", async () => {

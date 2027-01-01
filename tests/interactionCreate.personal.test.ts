@@ -40,12 +40,12 @@ const refused = expect.objectContaining({ content: "This command is not availabl
 beforeEach(() => { vi.restoreAllMocks(); vi.resetModules(); });
 afterEach(() => vi.unstubAllEnvs());
 
-describe("personal installs of /todo and /potion calc", () => {
+describe("personal installs of /todo and /potion", () => {
   it("run in DMs and servers without Dusk, without that server's role rules", async () => {
     const { handler, todo, permission } = await setUp();
-    for (const guildId of [null, ELSEWHERE]) {
+    for (const guildId of [null, HOME, ELSEWHERE]) {
       await handler(slash("todo", { guildId, owners: personal }));
-      const potion = slash("potion", { guildId, owners: personal, sub: "calc" });
+      const potion = slash("potion", { guildId, owners: personal });
       // The listener wraps `reply` on the interaction, so the original is what Discord receives.
       const sent = potion.reply;
       await handler(potion);
@@ -55,7 +55,7 @@ describe("personal installs of /todo and /potion calc", () => {
       // The button would post through the bot, which is not in this channel.
       expect(reply.components).toBeUndefined();
     }
-    expect(todo).toHaveBeenCalledTimes(2);
+    expect(todo).toHaveBeenCalledTimes(3);
     expect(permission).not.toHaveBeenCalled();
   });
 
@@ -63,12 +63,22 @@ describe("personal installs of /todo and /potion calc", () => {
     const { handler, todo, permission } = await setUp();
     const owners = { "0": HOME, "1": ME };
     await handler(slash("todo", { guildId: HOME, owners }));
-    const potion = slash("potion", { guildId: HOME, owners, sub: "calc" });
+    const potion = slash("potion", { guildId: HOME, owners });
     const sent = potion.reply;
     await handler(potion);
     expect(todo).toHaveBeenCalledTimes(1);
     expect(permission).toHaveBeenCalledTimes(2);
     expect(sent.mock.calls[0][0].components).toHaveLength(1);
+  });
+
+  it("keeps guild potion use available when personal scope is off", async () => {
+    const { handler, permission } = await setUp({ potion: false });
+    const potion = slash("potion", { guildId: HOME, owners: { "0": HOME } });
+    const sent = potion.reply;
+    await handler(potion);
+    expect(permission).toHaveBeenCalledOnce();
+    expect(sent.mock.calls[0][0].ephemeral).toBe(true);
+    expect(sent.mock.calls[0][0].embeds).toHaveLength(1);
   });
 
   it("opens nothing else: other commands, other subcommands and server installs stay closed", async () => {
@@ -92,7 +102,7 @@ describe("personal installs of /todo and /potion calc", () => {
   ])("open only what is switched on: %o", async (enabled, todoOpen, potionOpen) => {
     const { handler, todo } = await setUp(enabled);
     const todoUse = slash("todo", { guildId: null, owners: personal });
-    const potionUse = slash("potion", { guildId: null, owners: personal, sub: "calc" });
+    const potionUse = slash("potion", { guildId: null, owners: personal });
     const [todoReply, potionReply] = [todoUse.reply, potionUse.reply];
     await handler(todoUse);
     await handler(potionUse);

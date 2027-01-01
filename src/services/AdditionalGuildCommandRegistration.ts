@@ -301,6 +301,8 @@ type Input = {
   guildFeatureApproval?: typeof guildFeatureApproval;
   guildLeaderRole?: typeof readGuildLeaderRole;
   guildSetupDone?: typeof readGuildSetupDone;
+  /** Global `/potion` must be live before any older guild copy is dismissed. */
+  potionGlobalRegistrationReady?: () => boolean;
   commands: Array<{ name: string }>;
   config: RegisterGuildCommandsInput["config"];
   logger?: RegisterGuildCommandsInput["logger"];
@@ -403,6 +405,8 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     let { wanted: commandPayloads, staleNames } = revoke
       ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
       : await entitlements(guild.id);
+    // Older releases registered `/potion` in guild command lists. It is now global, so remove only that stale copy.
+    if (input.potionGlobalRegistrationReady?.() && !staleNames.includes("potion")) staleNames.push("potion");
     if (!revoke && setupComesFirst(guild.id)) {
       const done = await setupDone(guild.id);
       if (done === null) return { outcome: "failed", error: new Error("setup state unreadable") };

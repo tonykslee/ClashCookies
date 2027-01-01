@@ -70,7 +70,7 @@ import {
   shouldEmitStartupRetrySummary,
 } from "../services/StartupCommandRegistrationService";
 import { accountProfileEnabled } from "../commands/Account";
-import { syncGlobalUserAppCommand, syncPersonalCommands } from "../services/GlobalUserAppCommandService";
+import { potionGlobalRegistrationSettings, syncGlobalUserAppCommand, syncPersonalCommands } from "../services/GlobalUserAppCommandService";
 import {
   setNextNotifyRefreshAtMs,
   setNextWarMailRefreshAtMs,
@@ -654,11 +654,13 @@ export default (client: Client, cocService: CoCService): void => {
       }`
     );
     const registrationConfig = getCommandRegistrationConfigFromEnv(process.env);
+    let potionGlobalRegistrationReady = false;
     const registerHomeCommands = async (): Promise<void> => {
       // With profiles on, /account is global (so it also works as a personal app) and left out of the server set.
       const userAppCommand = accountProfileEnabled()
         ? commandsWithVisibility.find((command) => command.name === "account") ?? null
         : null;
+      const potionCommand = commandsWithVisibility.find((command) => command.name === "potion") ?? null;
       // Under a saved platform policy only the active runtime registers; an unread policy removes nothing.
       const policy = managedPolicy();
       const mayRegister = !policy || isActivePollingMode(process.env);
@@ -670,6 +672,34 @@ export default (client: Client, cocService: CoCService): void => {
         config: registrationConfig,
         logger: console,
       });
+      const potionRegistration = potionGlobalRegistrationSettings();
+      const potionGlobalResult = mayChangeGlobals && registrationConfig.enabled
+        ? await runWithTransientRetry({
+            execute: async () => {
+              const registered = await syncGlobalUserAppCommand({
+                commands: client.application?.commands as never,
+                name: "potion",
+                command: potionCommand,
+                ...potionRegistration,
+                config: registrationConfig,
+                logger: console,
+                throwOnError: true,
+              });
+              if (!registered) throw new Error("global potion registration unavailable");
+            },
+            config: {
+              baseBackoffMs: registrationConfig.baseBackoffMs,
+              maxBackoffMs: registrationConfig.baseBackoffMs * Math.pow(2, Math.max(0, registrationConfig.maxAttempts - 1)),
+              maxAttempts: registrationConfig.maxAttempts,
+            },
+            isTransientError: isTransientRegistrationError,
+          })
+        : { status: "skipped" as const };
+      const potionRegisteredGlobally = potionGlobalResult.status === "success";
+      if (potionGlobalResult.status === "failed") {
+        dozzleLog.warn("[startup:commands] global potion registration unavailable; retaining guild fallback");
+      }
+      if (potionRegisteredGlobally) potionGlobalRegistrationReady = true;
       if (mayChangeGlobals) {
         await syncPersonalCommands({
           commands: client.application?.commands as never,
@@ -681,6 +711,7 @@ export default (client: Client, cocService: CoCService): void => {
       // The home server's list leaves out what the saved policy turned off.
       const homeCommands = commandsWithVisibility.filter((command) =>
         (!registeredGlobally || command !== userAppCommand) &&
+        !(potionRegisteredGlobally && command.name === "potion") &&
         !(command.name === "account" && policy?.stages["personal-account"] === "off") &&
         (!policy || !serverFeaturesOfCommand(command.name).length || policyOffersCommand(guildId, command.name)));
       const registrationResult = mayRegister
@@ -724,6 +755,7 @@ export default (client: Client, cocService: CoCService): void => {
       refreshGuildPolicy: () => platformGuildAccess.refresh(),
       commands: commandsWithVisibility,
       config: registrationConfig,
+      potionGlobalRegistrationReady: () => potionGlobalRegistrationReady,
     });
     // After the registration above has installed its per-server queue.
     if (platformPolicyInUse()) {
@@ -731,7 +763,17 @@ export default (client: Client, cocService: CoCService): void => {
         client,
         primaryId: guildId,
         config: registrationConfig,
-        primary: { commands: commandsWithVisibility as never, applicationCommands: client.application?.commands as never },
+        primary: {
+          commands: commandsWithVisibility as never,
+          applicationCommands: client.application?.commands as never,
+          potionGlobalRegistrationReady: async (ready) => {
+            if (!ready || potionGlobalRegistrationReady) return;
+            potionGlobalRegistrationReady = true;
+            await Promise.all([...client.guilds.cache.values()]
+              .filter((joinedGuild) => joinedGuild.id !== guildId)
+              .map((joinedGuild) => resyncAdditionalGuildCommands(joinedGuild)));
+          },
+        },
         completeStartup: async () => {
           if (homeDeferred) {
             homeDeferred = false;

@@ -195,19 +195,19 @@
                       "description": "Calculate upgrade finish time with potion boosts.",
                       "commands": [
                         {
-                          "name": "potion calc",
+                          "name": "potion",
                           "command": "potion",
                           "subcommandGroup": null,
-                          "subcommand": "calc",
-                          "description": "Calculate when an upgrade finishes with immediate potion boosts",
-                          "usage": "/potion calc <type:text> <time-left:text> [num-pots:number] [boost-remaining:text] [helper-level:number] [helper-next-in:text]",
+                          "subcommand": null,
+                          "description": "Calculate potion-boosted upgrade completion times",
+                          "usage": "/potion <type:text> <time-left:text> [num-pots:number] [boost-remaining:text] [helper-level:number] [helper-next-in:text]",
                           "examples": [
-                            "/potion calc type:builder time-left:2d6h num-pots:2",
-                            "/potion calc type:builder time-left:2d6h num-pots:2 boost-remaining:37m",
-                            "/potion calc type:builder time-left:17h",
-                            "/potion calc type:builder time-left:17h helper-level:5 helper-next-in:2h",
-                            "/potion calc type:research time-left:5d12h num-pots:3",
-                            "/potion calc type:clocktower time-left:7h num-pots:1"
+                            "/potion type:builder time-left:2d6h num-pots:2",
+                            "/potion type:builder time-left:2d6h num-pots:2 boost-remaining:37m",
+                            "/potion type:builder time-left:17h",
+                            "/potion type:builder time-left:17h helper-level:5 helper-next-in:2h",
+                            "/potion type:research time-left:5d12h num-pots:3",
+                            "/potion type:clocktower time-left:7h num-pots:1"
                           ],
                           "options": [
                             {

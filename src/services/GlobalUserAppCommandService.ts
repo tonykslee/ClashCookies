@@ -1,5 +1,5 @@
 import { ApplicationIntegrationType, InteractionContextType } from "discord.js";
-import { PERSONAL_COMMAND_NAMES, PERSONAL_POTION_SUBCOMMAND, personalCommandEnabled } from "../helper/personalUse";
+import { PERSONAL_COMMAND_NAMES, personalCommandEnabled } from "../helper/personalUse";
 
 /** The slice of `client.application.commands` used for global commands. */
 export type GlobalCommandRegistrar = {
@@ -8,18 +8,36 @@ export type GlobalCommandRegistrar = {
   delete: (id: string) => Promise<unknown>;
 };
 
+/** One global `/potion`: guild install is always retained; personal installs add the DM contexts only while enabled. */
+export function potionGlobalRegistrationSettings(env: NodeJS.ProcessEnv = process.env): {
+  integrationTypes: ApplicationIntegrationType[];
+  contexts: InteractionContextType[];
+} {
+  const personal = personalCommandEnabled("potion", env);
+  return personal
+    ? {
+        integrationTypes: [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall],
+        contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
+      }
+    : {
+        integrationTypes: [ApplicationIntegrationType.GuildInstall],
+        contexts: [InteractionContextType.Guild],
+      };
+}
+
 /**
- * Purpose: keep a command that also works as a personal app registered globally while its feature is on, and remove
- * it when off so it is never listed beside the server copy. `create` replaces a same-named command only.
- * Returns true only when the global command is registered, so the server copy stays if it is not.
+ * Purpose: reconcile one global command with its requested installation and context scopes. `create` replaces a
+ * same-named command only. Returns true only when the global command is registered, so guild fallbacks can stay on
+ * failure.
  */
 export async function syncGlobalUserAppCommand(input: {
   commands: GlobalCommandRegistrar | undefined;
   name: string;
   command: Record<string, unknown> | null;
   config: { enabled: boolean };
-  /** Both installs by default. A command that keeps its own server copies is global for personal installs only. */
+  /** Both installs by default. */
   integrationTypes?: ApplicationIntegrationType[];
+  contexts?: InteractionContextType[];
   /** Let a caller that retries see the failure; it is logged either way. */
   throwOnError?: boolean;
   logger?: Pick<Console, "info" | "error">;
@@ -31,7 +49,7 @@ export async function syncGlobalUserAppCommand(input: {
       await input.commands.create({
         ...input.command,
         integrationTypes: input.integrationTypes ?? [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall],
-        contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
+        contexts: input.contexts ?? [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
       } as never);
       logger.info(`[startup:commands] global command registered name=${input.name}`);
       return true;
@@ -49,8 +67,8 @@ export async function syncGlobalUserAppCommand(input: {
 }
 
 /**
- * Purpose: offer `/todo` and `/potion calc` to members who installed Dusk for themselves. The server registrations of
- * the same names are separate and are not touched here.
+ * Purpose: offer `/todo` to members who installed Dusk for themselves. `/potion` is reconciled separately because it
+ * has one global registration for server and personal installs.
  */
 export async function syncPersonalCommands(input: {
   commands: GlobalCommandRegistrar | undefined;
@@ -65,17 +83,11 @@ export async function syncPersonalCommands(input: {
     await syncGlobalUserAppCommand({
       commands: input.commands,
       name,
-      command: command && personalCommandEnabled(name, input.env) ? personalPayload(command) : null,
+      command: command && personalCommandEnabled(name, input.env) ? command : null,
       config: input.config,
       integrationTypes: [ApplicationIntegrationType.UserInstall],
       throwOnError: input.throwOnError,
       logger: input.logger,
     });
   }
-}
-
-function personalPayload(command: Record<string, unknown> & { name?: string }): Record<string, unknown> {
-  if (command.name !== "potion") return command;
-  const options = Array.isArray(command.options) ? command.options as Array<{ name?: string }> : [];
-  return { ...command, options: options.filter((option) => option.name === PERSONAL_POTION_SUBCOMMAND) };
 }

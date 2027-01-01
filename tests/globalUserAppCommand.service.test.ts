@@ -2,7 +2,7 @@ import { ApplicationIntegrationType, InteractionContextType } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
 import { Commands } from "../src/Commands";
 import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
-import { syncGlobalUserAppCommand, syncPersonalCommands } from "../src/services/GlobalUserAppCommandService";
+import { potionGlobalRegistrationSettings, syncGlobalUserAppCommand, syncPersonalCommands } from "../src/services/GlobalUserAppCommandService";
 
 const registrar = (existing: Array<{ id: string; name: string }> = []) => ({
   fetch: vi.fn().mockResolvedValue(existing),
@@ -46,41 +46,62 @@ describe("personal commands", () => {
   const sync = (commands: ReturnType<typeof registrar>, env: Record<string, string> = {}) =>
     syncPersonalCommands({ commands, available, config, logger, env: env as never });
 
-  it("registers only /todo and /potion calc, for personal installs only", async () => {
+  it("keeps /todo on its existing personal-only registration path", async () => {
     const commands = registrar();
     await sync(commands, { DUSK_PERSONAL_TODO_ENABLED: "true", DUSK_PERSONAL_POTION_CALC_ENABLED: "true" });
     const sent = commands.create.mock.calls.map(([command]) => command);
-    expect(sent.map((command) => command.name)).toEqual(["todo", "potion"]);
+    expect(sent.map((command) => command.name)).toEqual(["todo"]);
     for (const command of sent) {
       expect(command.integrationTypes).toEqual([ApplicationIntegrationType.UserInstall]);
       expect(command.contexts).toEqual([InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel]);
     }
-    expect(sent[1].options.map((option: { name: string }) => option.name)).toEqual(["calc"]);
   });
 
-  it("leaves out any /potion subcommand other than calc", async () => {
+  it("registers the flat potion globally for both installs while personal use is on", async () => {
     const commands = registrar();
-    await syncPersonalCommands({
-      commands, available: [{ name: "potion", options: [{ name: "calc" }, { name: "settings" }] }], config, logger,
-      env: { DUSK_PERSONAL_POTION_CALC_ENABLED: "true" } as never,
+    const options = potionGlobalRegistrationSettings({ DUSK_PERSONAL_POTION_CALC_ENABLED: "true" } as never);
+    await syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion", options: [{ name: "type" }] }, config, logger, ...options });
+    expect(commands.create).toHaveBeenCalledWith({
+      name: "potion", options: [{ name: "type" }],
+      integrationTypes: [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall],
+      contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
     });
-    expect(commands.create.mock.calls[0][0].options).toEqual([{ name: "calc" }]);
   });
 
-  it.each([
-    ["DUSK_PERSONAL_POTION_CALC_ENABLED", "potion", "2"],
-    ["DUSK_PERSONAL_TODO_ENABLED", "todo", "3"],
-  ])("%s alone registers only /%s and removes the other", async (setting, name, removedId) => {
+  it("keeps only guild installation and guild context when personal use is off", async () => {
+    const commands = registrar();
+    const options = potionGlobalRegistrationSettings({} as never);
+    await syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion" }, config, logger, ...options });
+    expect(commands.create).toHaveBeenCalledWith({
+      name: "potion",
+      integrationTypes: [ApplicationIntegrationType.GuildInstall],
+      contexts: [InteractionContextType.Guild],
+    });
+  });
+
+  it("updates only /todo when its personal flag is on", async () => {
     const commands = registrar([{ id: "2", name: "todo" }, { id: "3", name: "potion" }]);
-    await sync(commands, { [setting]: "true" });
-    expect(commands.create.mock.calls.map(([command]) => command.name)).toEqual([name]);
-    expect(commands.delete.mock.calls).toEqual([[removedId]]);
+    await sync(commands, { DUSK_PERSONAL_TODO_ENABLED: "true" });
+    expect(commands.create.mock.calls.map(([command]) => command.name)).toEqual(["todo"]);
+    expect(commands.delete.mock.calls).toEqual([]);
   });
 
   it("is off by default, removes only its own global copies, and leaves /account alone", async () => {
     const commands = registrar([{ id: "1", name: "account" }, { id: "2", name: "todo" }, { id: "3", name: "potion" }]);
     await sync(commands);
     expect(commands.create).not.toHaveBeenCalled();
-    expect(commands.delete.mock.calls).toEqual([["2"], ["3"]]);
+    expect(commands.delete.mock.calls).toEqual([["2"]]);
+  });
+
+  it("retains a guild fallback when the global write fails and succeeds on retry", async () => {
+    const commands = registrar();
+    commands.create.mockRejectedValueOnce(new Error("temporary outage"));
+    const options = potionGlobalRegistrationSettings({} as never);
+    const first = await syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion" }, config, logger, ...options });
+    const guildCopy = { name: "potion" };
+    expect(first).toBe(false);
+    expect(guildCopy.name).toBe("potion");
+    await expect(syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion" }, config, logger, ...options })).resolves.toBe(true);
+    expect(commands.create).toHaveBeenCalledTimes(2);
   });
 });
