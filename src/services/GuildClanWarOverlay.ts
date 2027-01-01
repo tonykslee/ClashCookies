@@ -63,6 +63,8 @@ export async function overlayGuildClanWars<
         warPosition: member.mapPosition,
         warEndsAt: war.warEndTime,
         warSourceUpdatedAt: war.updatedAt,
+        warClanStars: war.clanStars,
+        warOpponentStars: war.opponentStars,
         warAttacksMax: war.attacksPerMember,
         warAttacksUsed: attacks.filter((row) => row.playerTag === snapshot.playerTag && keyOf(row) === keyOf(war)).length,
       };

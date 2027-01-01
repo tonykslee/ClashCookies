@@ -1,8 +1,6 @@
 import { ApplicationIntegrationType, InteractionContextType } from "discord.js";
 import { describe, expect, it, vi } from "vitest";
-import { Commands } from "../src/Commands";
-import { injectVisibilityOptionsForTest } from "../src/listeners/ready";
-import { potionGlobalRegistrationSettings, syncGlobalUserAppCommand, syncPersonalCommands } from "../src/services/GlobalUserAppCommandService";
+import { FLAT_GLOBAL_COMMAND_NAMES, globalRegistrationSettings, syncGlobalUserAppCommand } from "../src/services/GlobalUserAppCommandService";
 
 const registrar = (existing: Array<{ id: string; name: string }> = []) => ({
   fetch: vi.fn().mockResolvedValue(existing),
@@ -41,67 +39,41 @@ describe("global user-app command", () => {
   });
 });
 
-describe("personal commands", () => {
-  const available = Commands.map((command) => injectVisibilityOptionsForTest(command));
-  const sync = (commands: ReturnType<typeof registrar>, env: Record<string, string> = {}) =>
-    syncPersonalCommands({ commands, available, config, logger, env: env as never });
+describe("flat global /todo and /potion", () => {
+  const both = [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall];
+  const everywhere = [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel];
+  const flags = { todo: "DUSK_PERSONAL_TODO_ENABLED", potion: "DUSK_PERSONAL_POTION_CALC_ENABLED" } as const;
 
-  it("keeps /todo on its existing personal-only registration path", async () => {
-    const commands = registrar();
-    await sync(commands, { DUSK_PERSONAL_TODO_ENABLED: "true", DUSK_PERSONAL_POTION_CALC_ENABLED: "true" });
-    const sent = commands.create.mock.calls.map(([command]) => command);
-    expect(sent.map((command) => command.name)).toEqual(["todo"]);
-    for (const command of sent) {
-      expect(command.integrationTypes).toEqual([ApplicationIntegrationType.UserInstall]);
-      expect(command.contexts).toEqual([InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel]);
-    }
+  it("is exactly /potion and /todo", () => {
+    expect([...FLAT_GLOBAL_COMMAND_NAMES].sort()).toEqual(["potion", "todo"]);
   });
 
-  it("registers the flat potion globally for both installs while personal use is on", async () => {
+  it.each(["todo", "potion"] as const)("registers /%s for both installs while its personal use is on", async (name) => {
     const commands = registrar();
-    const options = potionGlobalRegistrationSettings({ DUSK_PERSONAL_POTION_CALC_ENABLED: "true" } as never);
-    await syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion", options: [{ name: "type" }] }, config, logger, ...options });
-    expect(commands.create).toHaveBeenCalledWith({
-      name: "potion", options: [{ name: "type" }],
-      integrationTypes: [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall],
-      contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
-    });
+    const options = globalRegistrationSettings(name, { [flags[name]]: "true" } as never);
+    await syncGlobalUserAppCommand({ commands, name, command: { name }, config, logger, ...options });
+    expect(commands.create).toHaveBeenCalledWith({ name, integrationTypes: both, contexts: everywhere });
   });
 
-  it("keeps only guild installation and guild context when personal use is off", async () => {
+  it.each(["todo", "potion"] as const)("keeps /%s to server installs and servers while its personal use is off", async (name) => {
     const commands = registrar();
-    const options = potionGlobalRegistrationSettings({} as never);
-    await syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion" }, config, logger, ...options });
+    // The other command's switch opens nothing here.
+    const other = name === "todo" ? flags.potion : flags.todo;
+    const options = globalRegistrationSettings(name, { [other]: "true" } as never);
+    await syncGlobalUserAppCommand({ commands, name, command: { name }, config, logger, ...options });
     expect(commands.create).toHaveBeenCalledWith({
-      name: "potion",
+      name,
       integrationTypes: [ApplicationIntegrationType.GuildInstall],
       contexts: [InteractionContextType.Guild],
     });
   });
 
-  it("updates only /todo when its personal flag is on", async () => {
-    const commands = registrar([{ id: "2", name: "todo" }, { id: "3", name: "potion" }]);
-    await sync(commands, { DUSK_PERSONAL_TODO_ENABLED: "true" });
-    expect(commands.create.mock.calls.map(([command]) => command.name)).toEqual(["todo"]);
-    expect(commands.delete.mock.calls).toEqual([]);
-  });
-
-  it("is off by default, removes only its own global copies, and leaves /account alone", async () => {
-    const commands = registrar([{ id: "1", name: "account" }, { id: "2", name: "todo" }, { id: "3", name: "potion" }]);
-    await sync(commands);
-    expect(commands.create).not.toHaveBeenCalled();
-    expect(commands.delete.mock.calls).toEqual([["2"]]);
-  });
-
-  it("retains a guild fallback when the global write fails and succeeds on retry", async () => {
+  it("reports a failed global write so the server copy can stay, and succeeds on retry", async () => {
     const commands = registrar();
     commands.create.mockRejectedValueOnce(new Error("temporary outage"));
-    const options = potionGlobalRegistrationSettings({} as never);
-    const first = await syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion" }, config, logger, ...options });
-    const guildCopy = { name: "potion" };
-    expect(first).toBe(false);
-    expect(guildCopy.name).toBe("potion");
-    await expect(syncGlobalUserAppCommand({ commands, name: "potion", command: { name: "potion" }, config, logger, ...options })).resolves.toBe(true);
+    const input = { commands, name: "todo", command: { name: "todo" }, config, logger, ...globalRegistrationSettings("todo", {} as never) };
+    await expect(syncGlobalUserAppCommand(input)).resolves.toBe(false);
+    await expect(syncGlobalUserAppCommand(input)).resolves.toBe(true);
     expect(commands.create).toHaveBeenCalledTimes(2);
   });
 });

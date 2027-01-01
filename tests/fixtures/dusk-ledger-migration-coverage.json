@@ -274,6 +274,10 @@
     {
       "path": "prisma/migrations/20261230020000_add_linked_clan_health/migration.sql",
       "sha256": "4cfcfd5e3c0929fdd9f19ce8107029b935ea230bcd6c31072a5533dcad11f8c0"
+    },
+    {
+      "path": "prisma/migrations/20270101220000_add_war_star_standings/migration.sql",
+      "sha256": "50ac16861261dc29d8389601fd5d4f89ecec77b7a8352c6b7a8916860f029491"
     }
   ]
 }

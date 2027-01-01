@@ -1,5 +1,5 @@
 import { ApplicationIntegrationType, InteractionContextType } from "discord.js";
-import { PERSONAL_COMMAND_NAMES, personalCommandEnabled } from "../helper/personalUse";
+import { personalCommandEnabled, type PersonalCommandName } from "../helper/personalUse";
 
 /** The slice of `client.application.commands` used for global commands. */
 export type GlobalCommandRegistrar = {
@@ -8,13 +8,15 @@ export type GlobalCommandRegistrar = {
   delete: (id: string) => Promise<unknown>;
 };
 
-/** One global `/potion`: guild install is always retained; personal installs add the DM contexts only while enabled. */
-export function potionGlobalRegistrationSettings(env: NodeJS.ProcessEnv = process.env): {
+/** Flat commands registered once, globally, for both server and personal installs; servers keep no copy of them. */
+export const FLAT_GLOBAL_COMMAND_NAMES = ["potion", "todo"] as const satisfies readonly PersonalCommandName[];
+
+/** Guild install is always retained; personal installs add the DM contexts only while enabled. */
+export function globalRegistrationSettings(name: PersonalCommandName, env: NodeJS.ProcessEnv = process.env): {
   integrationTypes: ApplicationIntegrationType[];
   contexts: InteractionContextType[];
 } {
-  const personal = personalCommandEnabled("potion", env);
-  return personal
+  return personalCommandEnabled(name, env)
     ? {
         integrationTypes: [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall],
         contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
@@ -64,30 +66,4 @@ export async function syncGlobalUserAppCommand(input: {
     if (input.throwOnError) throw err;
   }
   return false;
-}
-
-/**
- * Purpose: offer `/todo` to members who installed Dusk for themselves. `/potion` is reconciled separately because it
- * has one global registration for server and personal installs.
- */
-export async function syncPersonalCommands(input: {
-  commands: GlobalCommandRegistrar | undefined;
-  available: Array<Record<string, unknown> & { name?: string }>;
-  config: { enabled: boolean };
-  logger?: Pick<Console, "info" | "error">;
-  env?: NodeJS.ProcessEnv;
-  throwOnError?: boolean;
-}): Promise<void> {
-  for (const name of PERSONAL_COMMAND_NAMES) {
-    const command = input.available.find((entry) => entry.name === name) ?? null;
-    await syncGlobalUserAppCommand({
-      commands: input.commands,
-      name,
-      command: command && personalCommandEnabled(name, input.env) ? command : null,
-      config: input.config,
-      integrationTypes: [ApplicationIntegrationType.UserInstall],
-      throwOnError: input.throwOnError,
-      logger: input.logger,
-    });
-  }
 }

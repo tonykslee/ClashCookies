@@ -1,4 +1,5 @@
 import { overlayGuildClanWars } from "./GuildClanWarOverlay";
+import { toWarStandings, type WarStandings } from "../helper/warStandings";
 import { CoCService } from "./CoCService";
 import {
   buildPlayerSignalStateKey,
@@ -18,7 +19,6 @@ import {
 } from "./TodoSnapshotService";
 import { resolveCurrentCwlSeasonKey } from "./CwlRegistryService";
 import { cwlEventResolutionService } from "./CwlEventResolutionService";
-import { cwlRotationService } from "./CwlRotationService";
 import {
   buildTrackedWarMemberStateByClanAndPlayer,
   classifyTrackedWarRosterCurrentIdentity,
@@ -56,7 +56,6 @@ type TodoRenderRow = {
   raidClanTracked: boolean;
   cwlClanTag: string | null;
   cwlClanName: string | null;
-  cwlPlannedSubInAt: Date | null;
   warPosition: number | null;
   warSourceUpdatedAt: Date | null;
   clanMembershipObservedAt: Date | null;
@@ -66,10 +65,11 @@ type TodoRenderRow = {
     stars: number | null;
     destruction?: number | null;
   }>;
-  warHeaderBadge: string | null;
   warMatchIndicator: string;
-  warClanStars: number | null;
-  warFwaWinStarWarning: boolean;
+  warStandings: WarStandings | null;
+  cwlStandings: WarStandings | null;
+  /** The active war's last observation is old. */
+  warObservationStale: boolean;
   inValidatedWarMemberSet: boolean;
   activeTrackedWarClan: boolean;
   warTrackedClanActive: boolean;
@@ -82,10 +82,8 @@ type TodoRenderRow = {
 type TodoEventGroup = {
   clanTag: string | null;
   clanName: string | null;
-  clanBadge: string | null;
   matchIndicator: string;
-  clanStars: number | null;
-  fwaWinStarWarning: boolean;
+  standings: WarStandings | null;
   phase: string;
   phaseEndsAt: Date | null;
   rows: TodoRenderRow[];
@@ -105,6 +103,8 @@ type CurrentWarMatchContextRow = {
   outcome: string | null;
   state: string | null;
   clanStars: number | null;
+  opponentStars?: number | null;
+  endTime?: Date | null;
   inferredMatchType: boolean | null;
   updatedAt: Date;
 };
@@ -132,6 +132,8 @@ const TODO_STALE_ACTIVE_CWL_MS = 5 * 60 * 1000;
 const TODO_STALE_ACTIVE_RAID_MS = 15 * 60 * 1000;
 const TODO_STALE_ACTIVE_GAMES_MS = 30 * 60 * 1000;
 const TODO_STALE_IDLE_MS = 4 * 60 * 60 * 1000;
+/** A war not observed for this long is marked on its unfinished rows; server clan wars are read every 15 minutes. */
+const TODO_STALE_WAR_OBSERVATION_MS = 30 * 60 * 1000;
 const TODO_CURRENT_MEMBERSHIP_MAX_AGE_MS = 60 * 60 * 1000;
 const TODO_DEFAULT_GAMES_TARGET = 4000;
 const TODO_GAMES_COMPLETE_POINTS = 4000;
@@ -373,13 +375,12 @@ async function loadTodoRenderRows(input: {
     playerSignalStateRows,
     currentCwlRoundRows,
     currentCwlMemberRows,
-    activeCwlPlans,
   ] =
     await Promise.all([
     trackedClanLookupTags.length > 0
       ? prisma.trackedClan.findMany({
           where: { tag: { in: trackedClanLookupTags } },
-          select: { tag: true, clanBadge: true, name: true },
+          select: { tag: true, name: true },
         })
       : Promise.resolve([]),
     raidTrackedClanLookupTags.length > 0
@@ -398,10 +399,12 @@ async function loadTodoRenderRows(input: {
             clanName: true,
             warId: true,
             startTime: true,
+            endTime: true,
             matchType: true,
             outcome: true,
             state: true,
             clanStars: true,
+            opponentStars: true,
             inferredMatchType: true,
             updatedAt: true,
           },
@@ -469,6 +472,8 @@ async function loadTodoRenderRows(input: {
             roundState: true,
             startTime: true,
             endTime: true,
+            clanStars: true,
+            opponentStars: true,
             sourceUpdatedAt: true,
             updatedAt: true,
           },
@@ -488,12 +493,6 @@ async function loadTodoRenderRows(input: {
           },
         })
       : Promise.resolve([]),
-    cwlClanTags.length > 0
-      ? cwlRotationService.listActivePlanExports({
-          season: resolveCurrentCwlSeasonKey(),
-          clanTags: cwlClanTags,
-        })
-      : Promise.resolve([]),
     ]);
 
   const currentCwlRoundList = Array.isArray(currentCwlRoundRows)
@@ -501,9 +500,6 @@ async function loadTodoRenderRows(input: {
     : [];
   const currentCwlMemberList = Array.isArray(currentCwlMemberRows)
     ? currentCwlMemberRows
-    : [];
-  const activeCwlPlanList = Array.isArray(activeCwlPlans)
-    ? activeCwlPlans
     : [];
   const raidTrackedClanTagSet = new Set(
     (raidTrackedClanRows as Array<{ clanTag: string }>)
@@ -581,6 +577,7 @@ async function loadTodoRenderRows(input: {
       endTime: Date | null;
       sourceUpdatedAt: Date;
       updatedAt: Date;
+      standings: WarStandings | null;
     }
   >();
   for (const row of currentCwlRoundList as Array<{
@@ -590,6 +587,8 @@ async function loadTodoRenderRows(input: {
     roundState: string;
     startTime: Date | null;
     endTime: Date | null;
+    clanStars?: number | null;
+    opponentStars?: number | null;
     sourceUpdatedAt: Date;
     updatedAt: Date;
   }>) {
@@ -605,6 +604,7 @@ async function loadTodoRenderRows(input: {
       endTime: row.endTime ?? null,
       sourceUpdatedAt: row.sourceUpdatedAt,
       updatedAt: row.updatedAt,
+      standings: toWarStandings(row.clanStars, row.opponentStars),
     });
   }
 
@@ -634,55 +634,12 @@ async function loadTodoRenderRows(input: {
     });
   }
 
-  const activeCwlPlanByClanTag = new Map<
-    string,
-    {
-      clanTag: string;
-      clanName: string | null;
-      updatedAt: Date;
-      days: Array<{
-        roundDay: number;
-        rows: Array<{
-          playerTag: string;
-          playerName: string;
-          subbedOut: boolean;
-          assignmentOrder: number;
-        }>;
-      }>;
-    }
-  >();
-  for (const plan of activeCwlPlanList as Array<{
-    clanTag: string;
-    clanName: string | null;
-    updatedAt: Date;
-    days: Array<{
-      roundDay: number;
-      rows: Array<{
-        playerTag: string;
-        playerName: string;
-        subbedOut: boolean;
-        assignmentOrder: number;
-      }>;
-    }>;
-  }>) {
-    const clanTag = normalizeClanTag(plan.clanTag);
-    if (!clanTag) continue;
-    activeCwlPlanByClanTag.set(clanTag, plan);
-  }
-
   const trackedClanTagSet = new Set(
     trackedClanRows
       .map((row) => normalizeClanTag(row.tag))
       .filter(Boolean),
   );
-  const clanBadgeByTag = new Map<string, string>();
   const trackedClanNameByTag = new Map<string, string | null>();
-  for (const row of trackedClanRows as Array<{ tag: string; clanBadge: string | null }>) {
-    const clanTag = normalizeClanTag(row.tag);
-    const clanBadge = sanitizeStatusText(row.clanBadge);
-    if (!clanTag || !clanBadge) continue;
-    clanBadgeByTag.set(clanTag, clanBadge);
-  }
   for (const row of trackedClanRows as Array<{ tag: string; name: string | null }>) {
     const clanTag = normalizeClanTag(row.tag);
     if (!clanTag) continue;
@@ -830,6 +787,15 @@ async function loadTodoRenderRows(input: {
     warAttackRows: trackedWarAttackRows,
   });
 
+  // The one `CurrentWar` row about the war each snapshot shows; another war's score or times are never borrowed.
+  const exactWarByPlayerTag = new Map<string, CurrentWarRenderRow>();
+  for (const snapshot of snapshotRows) {
+    if (!snapshot.warActive || "guildClanWar" in snapshot) continue;
+    const war = findExactCurrentWar(currentWarRows as CurrentWarRenderRow[], snapshot);
+    if (war) exactWarByPlayerTag.set(snapshot.playerTag, war);
+  }
+  const warObservedAtByClanTag = await loadWarObservedAtByClanTag([...exactWarByPlayerTag.values()]);
+
   const renderRows = links.map((link, index) => {
     const normalizedTag = normalizePlayerTag(link.playerTag);
     const snapshot = snapshotByTag.get(normalizedTag) ?? null;
@@ -938,59 +904,43 @@ async function loadTodoRenderRows(input: {
     const currentCwlRound = resolvedCwlClanTag
       ? currentCwlRoundByClanTag.get(resolvedCwlClanTag) ?? null
       : null;
-    const currentCwlMember = resolvedCwlClanTag
-      ? currentCwlMemberByClanAndPlayerTag.get(`${resolvedCwlClanTag}:${normalizedTag}`) ?? null
-      : null;
-    const activeCwlPlan = resolvedCwlClanTag
-      ? activeCwlPlanByClanTag.get(resolvedCwlClanTag) ?? null
-      : null;
-    const cwlPlannedSubInAt = resolveTodoCwlPlannedSubInAt({
-      currentRound: currentCwlRound,
-      currentMemberSubbedIn: Boolean(currentCwlMember?.subbedIn),
-      activePlan: activeCwlPlan,
-      playerTag: normalizedTag,
-    });
     const matchContext = resolvedWarClanTag
       ? warMatchContextByClanTag.get(resolvedWarClanTag) ?? null
       : resolvedClanTag
         ? warMatchContextByClanTag.get(resolvedClanTag) ?? null
       : null;
-    const currentWarIdentity = resolvedWarClanTag
-      ? currentWarIdentityByClanTag.get(resolvedWarClanTag) ?? null
-      : null;
-    const warWarningContext = matchContext ?? currentWarIdentity;
     const resolvedPlayerName = resolveTodoPlayerDisplayName({
       playerTag: normalizedTag,
       snapshotPlayerName: snapshot?.playerName,
       linkedName: link.linkedName,
     });
-    const warFreshnessCandidates = [
-      resolvedWarClanTag
-        ? currentWarIdentityByClanTag.get(resolvedWarClanTag)?.updatedAt.getTime() ?? null
-        : null,
-      toTimestampMs(snapshotWarSourceUpdatedAt),
-      trackedWarMember?.attackDetails
-        ? Math.min(
-            ...trackedWarMember.attackDetails
-              .map((detail) => detail.seenAtMs)
-              .filter((value): value is number => Number.isFinite(value)),
-          )
-        : null,
-      currentTrackedWarClanActive &&
+    const exactWar = exactWarByPlayerTag.get(normalizedTag) ?? null;
+    // When an active war was last seen. An attack's own first-seen time says nothing about this.
+    const warObservedAtMs = snapshot?.warActive
+      ? (exactWar ? warObservedAtByClanTag.get(normalizeClanTag(exactWar.clanTag)) : undefined) ??
+        toTimestampMs(snapshotWarSourceUpdatedAt)
+      : null;
+    const showsNonLineup = currentTrackedWarClanActive &&
       currentMembershipFresh &&
       Boolean(snapshot) &&
       !snapshot?.warActive &&
-      !inValidatedWarMemberSet
-        ? toTimestampMs(snapshotClanMembershipObservedAt)
-        : null,
-      currentTrackedWarClanActive &&
-      currentMembershipFresh &&
-      Boolean(snapshot) &&
-      !snapshot?.warActive &&
-      !inValidatedWarMemberSet
-        ? currentWarIdentityByClanTag.get(resolvedClanTag ?? "")?.updatedAt.getTime() ?? null
-        : null,
-    ].filter((value): value is number => Number.isFinite(value));
+      !inValidatedWarMemberSet;
+    const warFreshnessCandidates = (snapshot?.warActive
+      ? [warObservedAtMs]
+      : [
+          resolvedWarClanTag
+            ? currentWarIdentityByClanTag.get(resolvedWarClanTag)?.updatedAt.getTime() ?? null
+            : null,
+          toTimestampMs(snapshotWarSourceUpdatedAt),
+          showsNonLineup ? toTimestampMs(snapshotClanMembershipObservedAt) : null,
+          showsNonLineup
+            ? currentWarIdentityByClanTag.get(resolvedClanTag ?? "")?.updatedAt.getTime() ?? null
+            : null,
+        ]
+    ).filter((value): value is number => Number.isFinite(value));
+    const cwlStandings = currentCwlRound && isSameWarBoundary(snapshot?.cwlPhase, snapshot?.cwlEndsAt, currentCwlRound)
+      ? currentCwlRound.standings
+      : null;
     const cwlFreshnessCandidates = [
       resolvedCwlClanTag
         ? currentCwlRoundByClanTag.get(resolvedCwlClanTag)?.sourceUpdatedAt?.getTime() ?? null
@@ -1029,7 +979,6 @@ async function loadTodoRenderRows(input: {
             null),
       cwlClanTag: resolvedCwlClanTag,
       cwlClanName: snapshot?.cwlClanName ?? null,
-      cwlPlannedSubInAt,
       warPosition: resolvedWarPosition,
       warSourceUpdatedAt:
         snapshotWarSourceUpdatedAt ??
@@ -1044,15 +993,18 @@ async function loadTodoRenderRows(input: {
       warAttacksUsedObserved: warAttackDetailsRenderable
         ? clampInt(trackedWarMember?.attacksUsed ?? 0, 0, 2)
         : null,
-      warHeaderBadge: resolvedWarClanTag ? clanBadgeByTag.get(resolvedWarClanTag) ?? null : null,
       // A server clan war has no FWA match type, so it gets no match marker.
       warMatchIndicator:
         snapshot && "guildClanWar" in snapshot ? "" : resolveWarMatchStatusIndicator(matchContext),
-      warClanStars: warWarningContext?.clanStars ?? null,
-      warFwaWinStarWarning: shouldWarnForFwaWinStarThreshold({
-        currentWar: warWarningContext,
-        warPhase: snapshot?.warPhase,
-      }),
+      warStandings: snapshot && "guildClanWar" in snapshot
+        ? toWarStandings(
+            (snapshot as { warClanStars?: number | null }).warClanStars,
+            (snapshot as { warOpponentStars?: number | null }).warOpponentStars,
+          )
+        : toWarStandings(exactWar?.clanStars, exactWar?.opponentStars),
+      cwlStandings,
+      warObservationStale:
+        warObservedAtMs !== null && nowMs - warObservedAtMs > TODO_STALE_WAR_OBSERVATION_MS,
       raidClanTracked: Boolean(
         resolvedRaidClanTag &&
           (trackedClanTagSet.has(resolvedRaidClanTag) ||
@@ -1105,6 +1057,7 @@ export type TodoAccountStatus = {
     clanName: string | null;
     attacks: TodoAccountAttack[];
     stale: boolean;
+    standings?: WarStandings | null;
   };
   cwl: null | {
     preparation: boolean;
@@ -1114,6 +1067,7 @@ export type TodoAccountStatus = {
     clanTag: string | null;
     clanName: string | null;
     stale: boolean;
+    standings?: WarStandings | null;
   };
   /** Set for the whole raid weekend; `used` is null until this account has been checked this weekend. */
   raids: null | { used: number | null; max: number; endsAt: Date; clanTag: string | null; clanName: string | null };
@@ -1223,6 +1177,8 @@ export type PersonalTodoEntry = {
   attacks: TodoAccountAttack[];
   /** Win, lose or mismatch marker of a tracked FWA clan's war; empty for any other clan. */
   matchIndicator?: string;
+  warStandings?: WarStandings | null;
+  cwlStandings?: WarStandings | null;
   observedAtMs: number | null;
   problem: null | "unchecked" | "private" | "games";
 };
@@ -1231,7 +1187,7 @@ const PERSONAL_NOTE_NAME_LIMIT = 10;
 
 /**
  * Purpose: draw one personal `/todo` page with the same page builders as `/todo`. It takes finished entries and reads
- * nothing, so win warnings, badges and CWL plans of a server's clans cannot appear on it.
+ * nothing.
  */
 export function renderPersonalTodoPage(input: {
   entries: PersonalTodoEntry[];
@@ -1268,16 +1224,15 @@ export function renderPersonalTodoPage(input: {
       raidClanTracked: true,
       cwlClanTag: snapshot.cwlClanTag,
       cwlClanName: snapshot.cwlClanName,
-      cwlPlannedSubInAt: null,
       warPosition: snapshot.warPosition,
       warSourceUpdatedAt: null,
       clanMembershipObservedAt: null,
       currentMembershipFresh: false,
       warAttackDetails: entry.attacks.map((attack) => ({ defenderPosition: attack.position, stars: attack.stars })),
-      warHeaderBadge: null,
       warMatchIndicator: entry.matchIndicator ?? "",
-      warClanStars: null,
-      warFwaWinStarWarning: false,
+      warStandings: entry.warStandings ?? null,
+      cwlStandings: entry.cwlStandings ?? null,
+      warObservationStale: false,
       inValidatedWarMemberSet: false,
       activeTrackedWarClan: false,
       warTrackedClanActive: false,
@@ -1440,6 +1395,13 @@ function buildWarPageDescription(
   );
   const warCompletion = summarizeWarCompletionStatus(activeRows);
   const hasNonLineupRows = nonLineupRows.length > 0;
+  // Only rows that are on the page date it; an account with no war must not age the ones that have one.
+  const shownRows = [...activeRows, ...nonLineupRows];
+  if (shownRows.length > 0) {
+    displayedFreshnessAtMs = resolveTodoPageDisplayedDataFreshnessMs(shownRows, "WAR");
+  }
+  const freshnessPartial = displayedFreshnessAtMs !== null &&
+    activeRows.some((row) => row.displayedFreshnessAtMsByType.WAR === null);
   if (activeRows.length <= 0 && !hasNonLineupRows) {
     return {
       description: buildTodoPageDescription({
@@ -1460,9 +1422,6 @@ function buildWarPageDescription(
     const unfinishedGroups = grouped.filter((group) => !isWarEventGroupComplete(group));
     const completedGroups = grouped.filter((group) => isWarEventGroupComplete(group));
     const groupedByCompletion = [...unfinishedGroups, ...completedGroups];
-    if (groupedByCompletion.some((group) => group.fwaWinStarWarning)) {
-      lines.push("⚠️ = FWA win clan below 100★ — prioritize remaining attacks", "");
-    }
     for (const group of groupedByCompletion) {
       lines.push(`**${buildEventGroupHeader(group)}**`);
       for (const row of group.rows) {
@@ -1487,6 +1446,7 @@ function buildWarPageDescription(
       linkedPlayerCount,
       displayedFreshnessAtMs,
       displayedFreshnessLabel: "war data updated",
+      displayedFreshnessPartial: freshnessPartial,
       statusLine:
         activeRows.length > 0
           ? warCompletion.statusLine
@@ -1536,7 +1496,7 @@ function buildCwlPageDescription(
   const grouped = buildEventGroups(contextRows, "cwl");
   const lines: string[] = [];
   for (const group of grouped) {
-    lines.push(buildCwlEventGroupHeader(group));
+    lines.push(buildEventGroupHeader(group));
     for (const row of group.rows) {
       lines.push(formatCwlTodoRow(row));
     }
@@ -1760,16 +1720,15 @@ function buildEventGroups(
 
     const existing = grouped.get(key);
     if (existing) {
+      existing.standings ??= mode === "war" ? row.warStandings : row.cwlStandings;
       existing.rows.push(row);
       continue;
     }
     grouped.set(key, {
       clanTag: groupedClanTag ?? null,
       clanName: groupedClanName ?? null,
-      clanBadge: mode === "war" ? row.warHeaderBadge : null,
       matchIndicator: mode === "war" ? row.warMatchIndicator : "",
-      clanStars: mode === "war" ? row.warClanStars : null,
-      fwaWinStarWarning: mode === "war" ? row.warFwaWinStarWarning : false,
+      standings: mode === "war" ? row.warStandings : row.cwlStandings,
       phase,
       phaseEndsAt: phaseEndsAt ?? null,
       rows: [row],
@@ -1795,31 +1754,17 @@ function buildEventGroups(
     });
 }
 
-/** Purpose: build one compact active-event header line with clan and phase timing context. */
+/** Purpose: one active war's header: clan-wide stars when known, the clan, and when its current phase ends. */
 function buildEventGroupHeader(group: TodoEventGroup): string {
-  const badgePrefix = sanitizeStatusText(group.clanBadge);
-  const clan = buildClanHeaderIdentity(group);
-  const matchIndicator = sanitizeStatusText(group.matchIndicator);
-  const warningPrefix =
-    group.fwaWinStarWarning && group.clanStars !== null
-      ? `⚠️ (${group.clanStars}★) `
-      : "";
-  const endsAt = group.phaseEndsAt
-    ? ` ends ${formatRelativeTimestamp(group.phaseEndsAt)}`
+  const standings = group.standings
+    ? `\`${group.standings.ours}★\` vs \`${group.standings.theirs}★\` | `
     : "";
-  const prefixedClan = `${warningPrefix}${badgePrefix ? `${badgePrefix} ` : ""}${clan}`;
-  const clanWithIndicator = matchIndicator
-    ? `${prefixedClan} ${matchIndicator}`
-    : prefixedClan;
-  return `${clanWithIndicator} - ${group.phase}${endsAt}`;
-}
-
-/** Purpose: build one CWL clan section header as a clickable clan-profile line with phase timing suffix. */
-function buildCwlEventGroupHeader(group: TodoEventGroup): string {
-  const nextWarSuffix = group.phaseEndsAt
-    ? `Next war ${formatRelativeTimestamp(group.phaseEndsAt)}`
-    : "Next war unknown";
-  return `${buildClanHeaderIdentity(group)} - ${nextWarSuffix}`;
+  const matchIndicator = sanitizeStatusText(group.matchIndicator);
+  const clan = `${buildClanHeaderIdentity(group)}${matchIndicator ? ` ${matchIndicator}` : ""}`;
+  const timing = group.phaseEndsAt
+    ? `${group.phase.toLowerCase().includes("preparation") ? "prep" : "war"} ends ${formatRelativeTimestamp(group.phaseEndsAt)}`
+    : group.phase;
+  return `${standings}${clan} - ${timing}`;
 }
 
 /** Purpose: the clan shown the same way on every todo page: linked name, then the tag in backticks. */
@@ -1946,6 +1891,7 @@ function buildTodoPageDescription(input: {
   linkedPlayerCount: number;
   displayedFreshnessAtMs: number | null;
   displayedFreshnessLabel?: string;
+  displayedFreshnessPartial?: boolean;
   statusLine?: string | null;
   lines: string[];
 }): string {
@@ -1955,7 +1901,7 @@ function buildTodoPageDescription(input: {
     formatTodoDisplayedDataLegend(
       input.displayedFreshnessAtMs,
       input.displayedFreshnessLabel,
-    ),
+    ) + (input.displayedFreshnessPartial ? " (unknown for some accounts)" : ""),
     statusLine || `Linked players: ${input.linkedPlayerCount}`,
     "",
     ...input.lines,
@@ -1978,7 +1924,7 @@ function getWarRowStatus(row: TodoRenderRow): string {
     return "`0 / 2` - snapshot unavailable";
   }
   const { used, max, complete } = getWarRowProgress(row);
-  const staleSuffix = row.staleSnapshot && !complete ? " - :hourglass:" : "";
+  const staleSuffix = (row.staleSnapshot || row.warObservationStale) && !complete ? " - :hourglass:" : "";
   return `\`${used} / ${max}\`${staleSuffix}`;
 }
 
@@ -2017,10 +1963,7 @@ function getCwlRowStatus(row: TodoRenderRow): string {
 
   if (!isCwlRowAttackPhaseActive(row)) {
     const staleSuffix = row.staleSnapshot ? " - :hourglass:" : "";
-    const plannedSuffix = row.cwlPlannedSubInAt
-      ? ` - planned sub in ${formatRelativeTimestamp(row.cwlPlannedSubInAt)}`
-      : "";
-    return `\`0 / 0\`${plannedSuffix}${staleSuffix}`;
+    return `\`0 / 0\`${staleSuffix}`;
   }
 
   const { used, max } = getCwlRowProgress(row);
@@ -2046,46 +1989,6 @@ function getCwlRowProgress(row: TodoRenderRow): {
   return { used, max, complete: used >= max };
 }
 
-/** Purpose: resolve one future CWL sub-in timestamp from the confirmed active plan and current persisted round. */
-function resolveTodoCwlPlannedSubInAt(input: {
-  currentRound: {
-    roundDay: number;
-    startTime: Date | null;
-    roundState: string;
-  } | null;
-  currentMemberSubbedIn: boolean;
-  activePlan: {
-    days: Array<{
-      roundDay: number;
-      rows: Array<{
-        playerTag: string;
-        playerName: string;
-        subbedOut: boolean;
-        assignmentOrder: number;
-      }>;
-    }>;
-  } | null;
-  playerTag: string;
-}): Date | null {
-  if (!input.currentRound || input.currentMemberSubbedIn) return null;
-  if (!input.activePlan || !input.currentRound.startTime) return null;
-
-  const futureDays = input.activePlan.days
-    .filter((day) => day.roundDay > input.currentRound!.roundDay)
-    .filter((day) =>
-      day.rows.some(
-        (row) => !row.subbedOut && normalizePlayerTag(row.playerTag) === input.playerTag,
-      ),
-    )
-    .map((day) => day.roundDay)
-    .sort((a, b) => a - b);
-  const targetDay = futureDays[0];
-  if (!targetDay) return null;
-
-  const dayOffset = Math.max(1, targetDay - input.currentRound.roundDay);
-  return new Date(input.currentRound.startTime.getTime() + dayOffset * 24 * 60 * 60 * 1000);
-}
-
 /** Purpose: treat only CWL battle-day contexts as attack-active for completion coloring. */
 function isCwlRowAttackPhaseActive(row: TodoRenderRow): boolean {
   if (!row.snapshot?.cwlActive) return false;
@@ -2093,11 +1996,10 @@ function isCwlRowAttackPhaseActive(row: TodoRenderRow): boolean {
   return phase.includes("battle");
 }
 
-/** Purpose: include active or upcoming/persisted CWL-clan context rows in the shared CWL page render. */
+/** Purpose: include rows with an active CWL round in the shared CWL page render. */
 function hasCwlRenderContext(row: TodoRenderRow): boolean {
   if (!row.snapshot) return false;
-  if (row.snapshot.cwlActive) return true;
-  return Boolean(row.cwlPlannedSubInAt);
+  return row.snapshot.cwlActive;
 }
 
 /** Purpose: map one CWL row into prep/battle completion markers that match WAR semantics. */
@@ -2282,8 +2184,10 @@ const PERSONAL_WAR_MATCH_TOLERANCE_MS = 10 * 60 * 1000;
  * Purpose: the same win/lose/mismatch marker as `/todo` in a server, for tracked FWA clans only. A stored result that
  * belongs to another war is ignored, so last war's color never shows on a new one.
  */
-export async function loadTrackedWarMatchIndicators(wars: PersonalWarKey[]): Promise<Map<string, string>> {
-  const indicators = new Map<string, string>();
+export async function loadTrackedWarMatchIndicators(
+  wars: PersonalWarKey[],
+): Promise<Map<string, { indicator: string; standings: WarStandings | null }>> {
+  const indicators = new Map<string, { indicator: string; standings: WarStandings | null }>();
   const wantedTags = [...new Set(wars.map((war) => war.clanTag))];
   if (wantedTags.length === 0) return indicators;
   const tracked = await prisma.trackedClan.findMany({ where: { tag: { in: wantedTags } }, select: { tag: true } });
@@ -2293,7 +2197,7 @@ export async function loadTrackedWarMatchIndicators(wars: PersonalWarKey[]): Pro
     where: { clanTag: { in: trackedTags } },
     select: {
       clanTag: true, clanName: true, warId: true, startTime: true, endTime: true, matchType: true, outcome: true,
-      state: true, clanStars: true, inferredMatchType: true, updatedAt: true,
+      state: true, clanStars: true, opponentStars: true, inferredMatchType: true, updatedAt: true,
     },
   });
   for (const war of wars) {
@@ -2303,33 +2207,65 @@ export async function loadTrackedWarMatchIndicators(wars: PersonalWarKey[]): Pro
         Math.abs(boundary.getTime() - war.endsAt.getTime()) <= PERSONAL_WAR_MATCH_TOLERANCE_MS;
     });
     const context = pickPreferredCurrentWarByClanTag(sameWar).get(war.clanTag);
-    if (context) indicators.set(personalWarId(war), resolveWarMatchStatusIndicator(context));
+    if (context) {
+      indicators.set(personalWarId(war), {
+        indicator: resolveWarMatchStatusIndicator(context),
+        standings: toWarStandings(context.clanStars, context.opponentStars),
+      });
+    }
   }
   return indicators;
 }
 
-/** Purpose: warn linked WAR players when a persisted FWA win has not reached the 100-star threshold. */
-function shouldWarnForFwaWinStarThreshold(input: {
-  currentWar: CurrentWarRenderRow | null;
-  warPhase: string | null | undefined;
-}): boolean {
-  const currentWar = input.currentWar;
-  const resolution = resolveCurrentWarMatchTypeSignal({
-    matchType: currentWar?.matchType,
-    inferredMatchType: currentWar?.inferredMatchType ?? null,
+/** Purpose: whether a stored war is the one a snapshot shows, by the end time of the phase it shows. */
+function isSameWarBoundary(
+  phase: string | null | undefined,
+  phaseEndsAt: Date | null | undefined,
+  war: { startTime: Date | null; endTime?: Date | null },
+): boolean {
+  const boundary = sanitizeStatusText(phase).toLowerCase().includes("preparation") ? war.startTime : war.endTime;
+  return Boolean(phaseEndsAt && boundary &&
+    Math.abs(boundary.getTime() - phaseEndsAt.getTime()) <= PERSONAL_WAR_MATCH_TOLERANCE_MS);
+}
+
+/** Purpose: the `CurrentWar` row of exactly the war on a snapshot, newest write first, preferring a known score. */
+function findExactCurrentWar(rows: CurrentWarRenderRow[], snapshot: TodoSnapshotRecord): CurrentWarRenderRow | null {
+  const clanTag = normalizeClanTag(snapshot.warClanTag ?? snapshot.clanTag ?? "");
+  const ownerWarId = toFiniteIntOrNull(snapshot.warOwnerWarId);
+  const matching = rows.filter((row) => {
+    if (normalizeClanTag(row.clanTag) !== clanTag) return false;
+    const warId = toFiniteIntOrNull(row.warId);
+    if (ownerWarId !== null && warId !== null) return warId === ownerWarId;
+    return isSameWarBoundary(snapshot.warPhase, snapshot.warEndsAt, row);
   });
-  const effectiveMatchType =
-    resolution.confirmed?.matchType ?? resolution.unconfirmed?.matchType ?? null;
-  const clanStars = toFiniteIntOrNull(currentWar?.clanStars);
-  return Boolean(
-    effectiveMatchType === "FWA" &&
-      sanitizeStatusText(currentWar?.outcome).toUpperCase() === "WIN" &&
-      sanitizeStatusText(currentWar?.state).toLowerCase().includes("inwar") &&
-      sanitizeStatusText(input.warPhase).toLowerCase() === "battle day" &&
-      clanStars !== null &&
-      clanStars >= 0 &&
-      clanStars < 100,
-  );
+  const scored = (row: CurrentWarRenderRow) => Number(toWarStandings(row.clanStars, row.opponentStars) !== null);
+  return matching.sort((a, b) => scored(b) - scored(a) || b.updatedAt.getTime() - a.updatedAt.getTime())[0] ?? null;
+}
+
+/**
+ * Purpose: when the war poll last wrote each war. Every successful poll rewrites that war's attack rows, so their
+ * newest `updatedAt` is the observation time; `attackSeenAt` is only when an attack first appeared.
+ */
+async function loadWarObservedAtByClanTag(wars: CurrentWarRenderRow[]): Promise<Map<string, number>> {
+  const identities = new Map<string, { clanTag: string; warId: number } | { clanTag: string; warStartTime: Date }>();
+  for (const war of wars) {
+    const clanTag = normalizeClanTag(war.clanTag);
+    const warId = toFiniteIntOrNull(war.warId);
+    if (warId !== null) identities.set(`${clanTag}|${warId}`, { clanTag, warId });
+    else if (war.startTime) identities.set(`${clanTag}|${war.startTime.getTime()}`, { clanTag, warStartTime: war.startTime });
+  }
+  const observed = new Map<string, number>();
+  if (identities.size === 0) return observed;
+  const rows = await prisma.warAttacks.groupBy({
+    by: ["clanTag"],
+    where: { OR: [...identities.values()] },
+    _max: { updatedAt: true },
+  });
+  for (const row of rows) {
+    const atMs = row._max.updatedAt?.getTime();
+    if (typeof atMs === "number") observed.set(normalizeClanTag(row.clanTag), atMs);
+  }
+  return observed;
 }
 
 /** Purpose: keep one preferred current-war row per clan for header indicator rendering. */
@@ -2351,6 +2287,7 @@ function pickPreferredCurrentWarByClanTag(
         outcome: row.outcome,
         state: row.state,
         clanStars: toFiniteIntOrNull(row.clanStars),
+        opponentStars: toFiniteIntOrNull(row.opponentStars),
         inferredMatchType:
           row.inferredMatchType === null || row.inferredMatchType === undefined
             ? null
@@ -2381,6 +2318,7 @@ function pickLatestCurrentWarIdentityByClanTag(
         outcome: row.outcome,
         state: row.state ?? null,
         clanStars: toFiniteIntOrNull(row.clanStars),
+        opponentStars: toFiniteIntOrNull(row.opponentStars),
         inferredMatchType:
           row.inferredMatchType === null || row.inferredMatchType === undefined
             ? null

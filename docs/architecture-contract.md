@@ -432,6 +432,7 @@ Rules:
 ## 6) Snapshot and reminder ownership
 
 - `TodoPlayerSnapshot` is the authoritative render source for `/todo`.
+- `/todo` dates an active war row by the latest write to that exact war's `WarAttacks` rows (every successful poll rewrites them), else the snapshot's war source time, else unknown. `attackSeenAt` is when an attack was first seen and `CurrentWar.updatedAt` is a row write time; neither is an observation. Clan-wide stars come from `CurrentWar`, `CurrentCwlRound` or `GuildClanWar` for the exact war; a missing score is unknown, never zero.
 - Current membership is owned by `clanTag`, `clanName`, and `clanMembershipObservedAt`.
 - WAR is owned by `warClanTag`, `warClanName`, `warPosition`, `warSourceUpdatedAt`, `warOwnerSource`, `warOwnerWarId`, `warOwnerVerifiedAt`, `warActive`, `warPhase`, `warAttacksUsed`, `warAttacksMax`, and `warEndsAt`. `clanTag`/`clanName` are legacy WAR identity fallbacks only while `warActive=true` and dedicated `warClanTag` is absent.
 - WAR ownership from tracked roster data must match the current war identity for that clan before it can influence `/todo`; `FwaTrackedClanWarRosterCurrent` carries the tracked-war identity anchor.

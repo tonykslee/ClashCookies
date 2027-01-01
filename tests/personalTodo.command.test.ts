@@ -132,7 +132,7 @@ describe("/todo from a personal install", () => {
       const { target, service } = await open({ guildId, type: "WAR" });
       expect(target.deferReply).toHaveBeenCalledWith({ ephemeral: true });
       const text = textOf(target);
-      expect(text).toContain(`**[Test Clan](https://link.clashofclans.com/en?action=OpenClanProfile&tag=${CLAN.slice(1)}) \`${CLAN}\` - battle day`);
+      expect(text).toContain(`**[Test Clan](https://link.clashofclans.com/en?action=OpenClanProfile&tag=${CLAN.slice(1)}) \`${CLAN}\` - war ends`);
       expect(text).toContain(`#3 Player ${A} - \`1 / 2\` | :dagger: #4 ★ ★ ★`);
       expect(text).not.toMatch(/grey_question|green_circle|100★/);
       expect(service.getPlayerRaw.mock.calls.map(([tag]) => tag)).toEqual([A, B]);
@@ -247,7 +247,7 @@ describe("the same war data as the server version", () => {
     track();
     db.allowed.currentWar.findMany.mockResolvedValue([war]);
     const { target } = await open({ type: "WAR" });
-    expect(textOf(target)).toContain(`\`${CLAN}\` ${emoji} - battle day`);
+    expect(textOf(target)).toContain(`\`${CLAN}\` ${emoji} - war ends`);
     expect(db.allowed.trackedClan.findMany.mock.calls[0][0].select).toEqual({ tag: true });
   });
 
@@ -564,5 +564,38 @@ describe("launch load", () => {
     expect(liveReadAdmission.admit(ME, "player")).toBeNull();
     clock("2026-12-15T12:01:00Z");
     expect(liveReadAdmission.admit(ME, "player")).not.toBeNull();
+  });
+});
+
+describe("clan-wide standings and stored freshness on the personal page", () => {
+  const liveWar = (ours?: number, theirs?: number) => coc({
+    getCurrentWar: vi.fn(async () => ({
+      state: "inWar", attacksPerMember: 2, startTime: cocTime("2026-12-15T00:00:00.000Z"), endTime: cocTime("2026-12-16T00:00:00.000Z"),
+      // The member's clan is listed as the opponent side: ours must still come first.
+      clan: { tag: ENEMY, name: "Enemy", stars: theirs, members: [] },
+      opponent: { tag: CLAN, name: "Test Clan", stars: ours, members: [{ tag: A, mapPosition: 3, attacks: [] }] },
+    })),
+  });
+
+  it("puts our live clan-wide stars first", async () => {
+    const { target } = await open({ type: "WAR" }, liveWar(31, 28));
+    expect(textOf(target)).toContain(`**\`31★\` vs \`28★\` | [Test Clan]`);
+    expect(textOf(target)).toContain("- war ends <t:");
+  });
+
+  it("omits the standings when the game gives no score", async () => {
+    const { target } = await open({ type: "WAR" }, liveWar(31, undefined));
+    expect(textOf(target)).not.toContain("★` vs");
+  });
+
+  it("calls a saved active war's age unknown instead of borrowing the record's newest write", async () => {
+    snapshots = [stored(A, {
+      warActive: true, warClanTag: CLAN, warClanName: "Test Clan", warPhase: "battle day",
+      warEndsAt: new Date("2026-12-16T00:00:00.000Z"), warSourceUpdatedAt: null,
+    })];
+    links = { [ME]: [A] };
+    const { target } = await open({ type: "WAR" }, coc({ getCurrentWar: vi.fn(async () => { throw new Error("down"); }) }));
+    expect(textOf(target)).toContain("war data updated unknown");
+    expect(textOf(target)).toContain("saved data");
   });
 });

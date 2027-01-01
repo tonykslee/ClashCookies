@@ -46,7 +46,15 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
   const members = (war?.clan?.members ?? []).flatMap((member) =>
     member.tag ? [{ ...member, tag: member.tag }] : [],
   );
-  const data = { warEndTime, teamSize, attacksPerMember, opponentTag: war?.opponent?.tag ?? null };
+  const data = {
+    warEndTime,
+    teamSize,
+    attacksPerMember,
+    opponentTag: war?.opponent?.tag ?? null,
+    // Left as stored when the game omits them; null means never observed.
+    clanStars: war?.clan?.stars,
+    opponentStars: war?.opponent?.stars,
+  };
 
   await prisma.$transaction(async (tx) => {
     const existing = await tx.guildClanWar.findUnique({

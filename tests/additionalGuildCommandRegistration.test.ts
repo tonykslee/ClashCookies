@@ -137,7 +137,7 @@ describe("additional guild slash commands", () => {
     const stale = guild(otherId, [...moved, "unrelated"]);
     await registerAdditionalGuildCommands({
       client: clientFor(stale).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
-      guildFeatureApproval: noApproval, commands, config, logger: {}, potionGlobalRegistrationReady: () => true,
+      guildFeatureApproval: noApproval, commands, config, logger: {}, globalRegistrationReady: () => true,
     });
     for (const command of stale.registered) {
       if (moved.includes(command.name)) expect(command.delete).toHaveBeenCalledOnce();
@@ -149,9 +149,32 @@ describe("additional guild slash commands", () => {
     const stale = guild(otherId, ["potion"]);
     await registerAdditionalGuildCommands({
       client: clientFor(stale).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
-      guildFeatureApproval: noApproval, commands, config, logger: {}, potionGlobalRegistrationReady: () => false,
+      guildFeatureApproval: noApproval, commands, config, logger: {}, globalRegistrationReady: () => false,
     });
     expect(stale.registered.find(({ name }) => name === "potion")?.delete).not.toHaveBeenCalled();
+  });
+
+  it("lists /todo only globally once that is registered, and keeps a server copy until then", async () => {
+    const withTodo = [...commands, { name: "todo" }];
+    const run = async (ready: boolean, preexisting: string[]) => {
+      const server = guild(otherId, preexisting), pilot = guild(testId, preexisting);
+      await registerAdditionalGuildCommands({
+        client: clientFor(server, pilot).client as never, rawGuildIds: testId, primaryId, publicRolloutEnabled: true,
+        guildFeatureApproval: noApproval, commands: withTodo, config, logger: {},
+        globalRegistrationReady: (name) => ready && name === "todo",
+      });
+      return [server, pilot];
+    };
+    for (const server of await run(true, ["todo"])) {
+      expect(server.commands.create).not.toHaveBeenCalledWith(expect.objectContaining({ name: "todo" }));
+      expect(server.registered.find(({ name }) => name === "todo")!.delete).toHaveBeenCalledOnce();
+    }
+    for (const server of await run(true, [])) {
+      expect(server.registered.map(({ name }) => name)).not.toContain("todo");
+    }
+    for (const server of await run(false, [])) {
+      expect(server.registered.map(({ name }) => name)).toContain("todo");
+    }
   });
 
   it("adds a gated command where its approval gate allows, and leaves it alone when the gate is unreadable", async () => {

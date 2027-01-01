@@ -148,8 +148,9 @@ describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
     endTime: "20261221T100000.000Z",
     teamSize: 5,
     attacksPerMember: 2,
-    opponent: { tag: "#OPP", members: [{ tag: "#D1", mapPosition: 3, townhallLevel: 16 }] },
+    opponent: { tag: "#OPP", stars: 4, members: [{ tag: "#D1", mapPosition: 3, townhallLevel: 16 }] },
     clan: {
+      stars: attacks * 3,
       members: [
         {
           tag: "#P1",
@@ -180,6 +181,8 @@ describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
     await recordGuildClanWar("#C", war("inWar", 2), new Date("2026-12-21T12:00:00Z"));
 
     expect((await prisma.guildClanWar.findMany()).map((row) => row.state)).toEqual(["warEnded"]);
+    expect(await prisma.guildClanWar.findMany({ select: { clanStars: true, opponentStars: true } }))
+      .toEqual([{ clanStars: 6, opponentStars: 4 }]);
     expect(await prisma.guildClanWarMember.count()).toBe(2);
     expect(
       await prisma.guildClanWarAttack.findMany({
