@@ -194,6 +194,9 @@ type ObservedCwlRound = {
   preparationStartTime: Date | null;
   startTime: Date | null;
   endTime: Date | null;
+  /** Clan-wide war stars; undefined when the game omitted them. */
+  clanStars?: number;
+  opponentStars?: number;
   sourceUpdatedAt: Date;
   members: ObservedCwlRoundMember[];
 };
@@ -1134,6 +1137,8 @@ function buildObservedRound(input: {
     preparationStartTime: parseCocTime(input.war.preparationStartTime ?? null),
     startTime: parseCocTime(input.war.startTime ?? null),
     endTime: parseCocTime(input.war.endTime ?? null),
+    clanStars: sides.ownSide.stars,
+    opponentStars: sides.opponentSide.stars,
     sourceUpdatedAt: input.sourceUpdatedAt,
     members,
   };
@@ -2016,6 +2021,8 @@ export class CwlStateService {
             preparationStartTime: observed.currentRound.preparationStartTime,
             startTime: observed.currentRound.startTime,
             endTime: observed.currentRound.endTime,
+            clanStars: observed.currentRound.clanStars,
+            opponentStars: observed.currentRound.opponentStars,
             sourceUpdatedAt: observed.currentRound.sourceUpdatedAt,
             memberRows: observed.currentRound.members.map((member) => ({
               season: observed.season,
@@ -2150,6 +2157,8 @@ export class CwlStateService {
                 preparationStartTime: currentRoundPlan.preparationStartTime,
                 startTime: currentRoundPlan.startTime,
                 endTime: currentRoundPlan.endTime,
+                clanStars: currentRoundPlan.clanStars,
+                opponentStars: currentRoundPlan.opponentStars,
                 sourceUpdatedAt: currentRoundPlan.sourceUpdatedAt,
               },
               update: {
@@ -2166,6 +2175,9 @@ export class CwlStateService {
                 preparationStartTime: currentRoundPlan.preparationStartTime,
                 startTime: currentRoundPlan.startTime,
                 endTime: currentRoundPlan.endTime,
+                // A new round must not keep the previous round's score when the game omits it.
+                clanStars: currentRoundPlan.clanStars ?? null,
+                opponentStars: currentRoundPlan.opponentStars ?? null,
                 sourceUpdatedAt: currentRoundPlan.sourceUpdatedAt,
               },
             });

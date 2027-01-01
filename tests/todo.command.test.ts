@@ -43,6 +43,7 @@ const prismaMock = vi.hoisted(() => ({
   },
   warAttacks: {
     findMany: vi.fn(),
+    groupBy: vi.fn(),
   },
   trackedClan: {
     findMany: vi.fn(),
@@ -129,6 +130,7 @@ import {
   Todo,
 } from "../src/commands/Todo";
 import * as TodoServiceModule from "../src/services/TodoService";
+import * as guildClanWarOverlay from "../src/services/GuildClanWarOverlay";
 import {
   bumpTodoRenderCacheGenerationForUser,
   buildTodoPagesForUser,
@@ -447,6 +449,8 @@ describe("/todo command", () => {
     prismaMock.fwaWarMemberCurrent.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
     prismaMock.warAttacks.findMany.mockResolvedValue([]);
+    prismaMock.warAttacks.groupBy.mockReset();
+    prismaMock.warAttacks.groupBy.mockResolvedValue([]);
     prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([
       {
         clanTag: "#PQL0289",
@@ -695,7 +699,7 @@ describe("/todo command", () => {
     expectTodoLegendWithLastUpdated(description);
     expect(description).toContain("CWL Status: Not in war yet");
     expect(description).toContain(
-      "[Clan One](https://link.clashofclans.com/en?action=OpenClanProfile&tag=PQL0289) `#PQL0289` - Next war <t:",
+      "[Clan One](https://link.clashofclans.com/en?action=OpenClanProfile&tag=PQL0289) `#PQL0289` - prep ends <t:",
     );
     expect(description).toContain(":black_circle: Alpha - `0 / 0`");
     expect(payload.components[0].components.map((b: any) => b.toJSON().label)).toEqual([
@@ -877,7 +881,7 @@ describe("/todo command", () => {
     await Todo.run({} as any, dmInteraction as any, makeCocServiceSpy() as any);
 
     const dmDescription = getReplyDescription(dmInteraction);
-    expect(dmDescription).toContain(`**:rd: ${clanHeader("Clan One", "#PQL0289")} :black_circle: - battle day ends <t:`);
+    expect(dmDescription).toContain(`**${clanHeader("Clan One", "#PQL0289")} :black_circle: - war ends <t:`);
     expect(dmDescription).toContain("- #3 Alpha - `1 / 2` | :dagger: #4");
     expect(dmDescription).not.toContain(":dagger: #9");
     expect(dmDescription).not.toContain(":white_circle:");
@@ -1219,7 +1223,7 @@ describe("/todo command", () => {
     expect(getReplyTitle(interaction)).toBe("Todo - WAR");
   });
 
-  it("renders WAR headers with badge + match indicator and suppresses preparation attack detail", async () => {
+  it("renders WAR headers with match indicator, no badge or warning, and suppresses preparation attack detail", async () => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       { playerTag: "#PYLQ0289", createdAt: new Date("2026-03-01T00:00:00.000Z") },
       { playerTag: "#QGRJ2222", createdAt: new Date("2026-03-02T00:00:00.000Z") },
@@ -1426,10 +1430,9 @@ describe("/todo command", () => {
     expect(getReplyColor(interaction)).toBe(TODO_INCOMPLETE_EMBED_COLOR);
     expect(description).toContain("war status: 1 / 6 attacks completed");
     expect(description).not.toContain("Linked players:");
-    expect(description).toContain("⚠️ = FWA win clan below 100★ — prioritize remaining attacks");
-    expect(countOccurrences(description, "⚠️ = FWA win clan below 100★ — prioritize remaining attacks")).toBe(1);
-    expect(description).toContain(`**⚠️ (78★) :rd: ${clanHeader("Clan One", "#PQL0289")} :green_circle: - battle day ends <t:`);
-    expect(description).toContain(`**:ak: ${clanHeader("Clan Two", "#2QG2C08UP")} :black_circle: - preparation ends <t:`);
+    expect(description).not.toMatch(/⚠️|:rd:|:ak:/);
+    expect(description).toContain(`**${clanHeader("Clan One", "#PQL0289")} :green_circle: - war ends <t:`);
+    expect(description).toContain(`**${clanHeader("Clan Two", "#2QG2C08UP")} :black_circle: - prep ends <t:`);
     expect(description).toContain("- #8 Alpha - `0 / 2`");
     expect(description).toContain("- #1 Bravo - `1 / 2` | :dagger: #8 ★ ★ ★");
     expect(description).toContain("- #9 Charlie - `0 / 2`");
@@ -1439,17 +1442,17 @@ describe("/todo command", () => {
   });
 
   it.each([
-    { label: "99 stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 99, warns: true },
-    { label: "100 stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 100, warns: false },
-    { label: "101 stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 101, warns: false },
-    { label: "FWA loss", matchType: "FWA", outcome: "LOSE", state: "inWar", phase: "battle day", clanStars: 78, warns: false },
-    { label: "BL", matchType: "BL", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78, warns: false },
-    { label: "MM", matchType: "MM", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78, warns: false },
-    { label: "SKIP", matchType: "SKIP", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78, warns: false },
-    { label: "unresolved", matchType: null, outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78, warns: false },
-    { label: "preparation", matchType: "FWA", outcome: "WIN", state: "preparation", phase: "preparation", clanStars: 78, warns: false },
-    { label: "unknown stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: null, warns: false },
-  ])("warns only for qualifying FWA WIN battle-day stars ($label)", async (scenario) => {
+    { label: "99 stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 99 },
+    { label: "100 stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 100 },
+    { label: "101 stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 101 },
+    { label: "FWA loss", matchType: "FWA", outcome: "LOSE", state: "inWar", phase: "battle day", clanStars: 78 },
+    { label: "BL", matchType: "BL", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78 },
+    { label: "MM", matchType: "MM", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78 },
+    { label: "SKIP", matchType: "SKIP", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78 },
+    { label: "unresolved", matchType: null, outcome: "WIN", state: "inWar", phase: "battle day", clanStars: 78 },
+    { label: "preparation", matchType: "FWA", outcome: "WIN", state: "preparation", phase: "preparation", clanStars: 78 },
+    { label: "unknown stars", matchType: "FWA", outcome: "WIN", state: "inWar", phase: "battle day", clanStars: null },
+  ])("adds no win-star warning or clan badge ($label)", async (scenario) => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       { playerTag: "#PYLQ0289", createdAt: new Date("2026-03-01T00:00:00.000Z") },
       { playerTag: "#QGRJ2222", createdAt: new Date("2026-03-02T00:00:00.000Z") },
@@ -1499,16 +1502,11 @@ describe("/todo command", () => {
     });
     const description = pages.pages.WAR;
 
-    if (scenario.warns) {
-      expect(description).toContain(`⚠️ (${scenario.clanStars}★) :rd: ${clanHeader("Clan One", "#PQL0289")}`);
-      expect(countOccurrences(description, "⚠️ = FWA win clan below 100★ — prioritize remaining attacks")).toBe(1);
-    } else {
-      expect(description).not.toContain("⚠️ (");
-      expect(description).not.toContain("⚠️ = FWA win clan below 100★");
-    }
+    expect(description).toContain(clanHeader("Clan One", "#PQL0289"));
+    expect(description).not.toMatch(/⚠️|:rd:|below 100/);
   });
 
-  it("renders one warning legend for multiple qualifying WAR clans", async () => {
+  it("adds no warning legend for multiple FWA win clans below 100 stars", async () => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       { playerTag: "#PYLQ0289", createdAt: new Date("2026-03-01T00:00:00.000Z") },
       { playerTag: "#CUV9082", createdAt: new Date("2026-03-02T00:00:00.000Z") },
@@ -1570,9 +1568,226 @@ describe("/todo command", () => {
     });
     const description = pages.pages.WAR;
 
-    expect(countOccurrences(description, "⚠️ = FWA win clan below 100★ — prioritize remaining attacks")).toBe(1);
-    expect(description).toContain(`⚠️ (78★) :rd: ${clanHeader("Clan One", "#PQL0289")}`);
-    expect(description).toContain(`⚠️ (99★) :ak: ${clanHeader("Clan Two", "#2QG2C08UP")}`);
+    expect(description).toContain(`**${clanHeader("Clan One", "#PQL0289")}`);
+    expect(description).toContain(`**${clanHeader("Clan Two", "#2QG2C08UP")}`);
+    expect(description).not.toMatch(/⚠️|:rd:|:ak:|below 100/);
+  });
+
+  describe("war data freshness and clan-wide standings", () => {
+    const now = new Date("2026-03-26T00:00:00.000Z");
+    const ago = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
+    const unix = (date: Date) => Math.floor(date.getTime() / 1000);
+    const warStart = new Date("2026-03-25T12:00:00.000Z");
+    const warEnd = new Date("2026-03-26T12:00:00.000Z");
+
+    function arrange(input: {
+      phase?: string;
+      endsAt?: Date;
+      snapshotWarSeenAt?: Date | null;
+      pollSeenAt?: Date | null;
+      clanStars?: number | null;
+      opponentStars?: number | null;
+      currentWarEndTime?: Date;
+      matchType?: string;
+    } = {}) {
+      const preparation = (input.phase ?? "battle day") === "preparation";
+      prismaMock.playerLink.findMany.mockResolvedValue([{ playerTag: "#PYLQ0289", createdAt: now }]);
+      prismaMock.todoPlayerSnapshot.aggregate.mockResolvedValue({ _count: { _all: 1 }, _max: { updatedAt: now } });
+      prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+        makeSnapshotRow({
+          playerTag: "#PYLQ0289",
+          playerName: "Alpha",
+          clanTag: "#PQL0289",
+          clanName: "Clan One",
+          warOwnerWarId: 1001,
+          warPosition: 8,
+          warAttacksUsed: 1,
+          warPhase: input.phase ?? "battle day",
+          warEndsAt: input.endsAt ?? (preparation ? warStart : warEnd),
+          warSourceUpdatedAt: input.snapshotWarSeenAt ?? null,
+          cwlActive: false,
+          raidActive: false,
+        }),
+      ]);
+      prismaMock.trackedClan.findMany.mockResolvedValue([{ tag: "#PQL0289", clanBadge: ":rd:", name: "Clan One" }]);
+      prismaMock.currentWar.findMany.mockResolvedValue([
+        {
+          clanTag: "#PQL0289",
+          clanName: "Clan One",
+          warId: 1001,
+          startTime: warStart,
+          endTime: input.currentWarEndTime ?? warEnd,
+          matchType: input.matchType ?? "FWA",
+          outcome: "WIN",
+          state: preparation ? "preparation" : "inWar",
+          clanStars: input.clanStars === undefined ? 78 : input.clanStars,
+          opponentStars: input.opponentStars === undefined ? 44 : input.opponentStars,
+          updatedAt: now,
+        },
+      ]);
+      prismaMock.warAttacks.findMany.mockResolvedValue([
+        {
+          warId: 1001,
+          clanTag: "#PQL0289",
+          warStartTime: warStart,
+          playerTag: "#PYLQ0289",
+          playerPosition: 8,
+          attacksUsed: 1,
+          attackOrder: 1,
+          attackNumber: 1,
+          defenderPosition: 4,
+          stars: 3,
+          attackSeenAt: ago(20 * 60),
+        },
+      ]);
+      prismaMock.warAttacks.groupBy.mockResolvedValue(
+        input.pollSeenAt ? [{ clanTag: "#PQL0289", _max: { updatedAt: input.pollSeenAt } }] : [],
+      );
+    }
+
+    async function warPage(): Promise<string> {
+      const interaction = makeTodoInteraction({ type: "WAR" });
+      await Todo.run({} as any, interaction as any, makeCocServiceSpy() as any);
+      return getReplyDescription(interaction);
+    }
+
+    it("dates war data by the latest observation of the war, not by when an old attack was first seen", async () => {
+      arrange({ pollSeenAt: ago(2), snapshotWarSeenAt: ago(20 * 60) });
+
+      const description = await warPage();
+
+      expect(description).toContain(`:hourglass: war data updated <t:${unix(ago(2))}:R>`);
+      expect(description).not.toContain(`<t:${unix(ago(20 * 60))}:R>`);
+      expect(prismaMock.warAttacks.groupBy).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { OR: [{ clanTag: "#PQL0289", warId: 1001 }] } }),
+      );
+    });
+
+    it("keeps a genuinely stale war observation stale and marks the unfinished row", async () => {
+      arrange({ pollSeenAt: ago(5 * 60) });
+
+      const description = await warPage();
+
+      expect(description).toContain(`:hourglass: war data updated <t:${unix(ago(5 * 60))}:R>`);
+      expect(description).toContain("`1 / 2` - :hourglass:");
+    });
+
+    it("says the update time is unknown when the war was never observed, whatever the attack dates say", async () => {
+      arrange({ pollSeenAt: null, snapshotWarSeenAt: null });
+
+      expectTodoLegendUnknown(await warPage(), "war data updated");
+    });
+
+    it("never borrows another war's observation or score", async () => {
+      arrange({ currentWarEndTime: new Date("2026-03-24T12:00:00.000Z"), pollSeenAt: ago(1), snapshotWarSeenAt: ago(90) });
+      prismaMock.currentWar.findMany.mockResolvedValue([
+        {
+          clanTag: "#PQL0289", warId: 999, startTime: new Date("2026-03-23T12:00:00.000Z"),
+          endTime: new Date("2026-03-24T12:00:00.000Z"), matchType: "FWA", outcome: "WIN", state: "inWar",
+          clanStars: 150, opponentStars: 144, updatedAt: now,
+        },
+      ]);
+
+      const description = await warPage();
+
+      expect(description).not.toContain("150★");
+      expect(description).toContain(`:hourglass: war data updated <t:${unix(ago(90))}:R>`);
+      expect(prismaMock.warAttacks.groupBy).not.toHaveBeenCalled();
+    });
+
+    it.each(["FWA", "BL", "MM"])("puts our clan-wide stars first on a %s war header, without badge or warning", async (matchType) => {
+      arrange({ matchType, pollSeenAt: ago(1) });
+
+      const description = await warPage();
+
+      expect(description).toContain(`**\`78★\` vs \`44★\` | ${clanHeader("Clan One", "#PQL0289")}`);
+      expect(description).toContain(` - war ends <t:${unix(warEnd)}:R>**`);
+      expect(description).not.toContain(":rd:");
+      expect(description).not.toContain("⚠️");
+      expect(description).not.toContain("below 100");
+    });
+
+    it("says prep ends during preparation and shows an observed 0★", async () => {
+      arrange({ phase: "preparation", clanStars: 0, opponentStars: 0, pollSeenAt: ago(1) });
+
+      const description = await warPage();
+
+      expect(description).toContain(`**\`0★\` vs \`0★\` | ${clanHeader("Clan One", "#PQL0289")}`);
+      expect(description).toContain(` - prep ends <t:${unix(warStart)}:R>**`);
+    });
+
+    it.each([
+      ["battle day", new Date("2026-03-27T00:00:00.000Z"), "war"],
+      ["preparation", new Date("2026-03-26T06:00:00.000Z"), "prep"],
+    ])("puts our clan-wide stars first on a CWL header in %s", async (phase, endsAt, word) => {
+      arrangeCwl(phase, endsAt, 14, 9);
+
+      const pages = await buildTodoPagesForUser({ discordUserId: "111111111111111111", nowMs: now.getTime() });
+
+      expect(pages.pages.CWL).toContain(`\`14★\` vs \`9★\` | ${clanHeader("Clan One", "#PQL0289")} - ${word} ends <t:${unix(endsAt)}:R>`);
+    });
+
+    it("never puts another CWL round's score on the header", async () => {
+      arrangeCwl("battle day", new Date("2026-03-27T00:00:00.000Z"), 14, 9);
+      prismaMock.currentCwlRound.findMany.mockResolvedValue([
+        {
+          clanTag: "#PQL0289", clanName: "Clan One", roundDay: 2, roundState: "inWar", startTime: ago(2000),
+          endTime: ago(600), clanStars: 14, opponentStars: 9, sourceUpdatedAt: now, updatedAt: now,
+        },
+      ]);
+
+      const pages = await buildTodoPagesForUser({ discordUserId: "111111111111111111", nowMs: now.getTime() });
+
+      expect(pages.pages.CWL).not.toContain("14★");
+    });
+
+    function arrangeCwl(phase: string, endsAt: Date, ours: number, theirs: number): void {
+      arrange();
+      prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+        makeSnapshotRow({
+          playerTag: "#PYLQ0289", playerName: "Alpha", clanTag: "#PQL0289", clanName: "Clan One",
+          warActive: false, raidActive: false, cwlPhase: phase, cwlEndsAt: endsAt,
+        }),
+      ]);
+      prismaMock.currentCwlRound.findMany.mockResolvedValue([
+        {
+          clanTag: "#PQL0289", clanName: "Clan One", roundDay: 2,
+          roundState: phase === "preparation" ? "preparation" : "inWar",
+          startTime: phase === "preparation" ? endsAt : ago(60), endTime: phase === "preparation" ? null : endsAt,
+          clanStars: ours, opponentStars: theirs, sourceUpdatedAt: now, updatedAt: now,
+        },
+      ]);
+    }
+
+    it("shows a server clan war's stored score", async () => {
+      arrange({ pollSeenAt: ago(1) });
+      vi.spyOn(guildClanWarOverlay, "overlayGuildClanWars").mockImplementation(async (rows) =>
+        rows.map((row) => ({
+          ...row, guildClanWar: true as const, warActive: true, warSourceUpdatedAt: ago(10), warClanStars: 22, warOpponentStars: 19,
+        })));
+      prismaMock.todoPlayerSnapshot.findMany.mockResolvedValue([
+        makeSnapshotRow({
+          playerTag: "#PYLQ0289", playerName: "Alpha", warActive: true, warEndsAt: warEnd, raidActive: false, cwlActive: false,
+        }),
+      ]);
+
+      const pages = await buildTodoPagesForUser({
+        discordUserId: "111111111111111111", guildScopeId: "123456789012345678", nowMs: now.getTime(),
+      });
+
+      expect(pages.pages.WAR).toContain("`22★` vs `19★` | ");
+      expect(pages.pages.WAR).toContain(`war data updated <t:${unix(ago(10))}:R>`);
+      expect(prismaMock.warAttacks.groupBy).not.toHaveBeenCalled();
+    });
+
+    it("leaves the standings off instead of showing an unknown score as zero", async () => {
+      arrange({ clanStars: 12, opponentStars: null, pollSeenAt: ago(1) });
+
+      const description = await warPage();
+
+      expect(description).not.toContain("★` vs");
+      expect(description).toContain(`**${clanHeader("Clan One", "#PQL0289")}`);
+    });
   });
 
   it("renders exact WAR attack details for retained-ended tracked-war contexts", async () => {
@@ -3199,6 +3414,7 @@ describe("/todo command", () => {
         matchType: "FWA",
         outcome: "WIN",
         state: "inWar",
+        endTime: new Date("2026-03-31T12:00:00.000Z"),
         updatedAt: new Date("2026-03-26T00:00:00.000Z"),
       },
     ]);
@@ -3242,6 +3458,10 @@ describe("/todo command", () => {
         stars: 2,
         attackSeenAt: new Date("2026-03-26T00:00:00.000Z"),
       },
+    ]);
+
+    prismaMock.warAttacks.groupBy.mockResolvedValue([
+      { clanTag: "#PQL0289", _max: { updatedAt: new Date("2026-03-25T23:59:00.000Z") } },
     ]);
 
     const interaction = makeTodoInteraction({ type: "WAR" });
@@ -4132,10 +4352,10 @@ describe("/todo command", () => {
     expect(description).toContain("CWL Status: 1 / 2 attacks completed");
     expect(description).not.toContain("Linked players:");
     expect(description).toContain(
-      "[Clan One](https://link.clashofclans.com/en?action=OpenClanProfile&tag=PQL0289) `#PQL0289` - Next war <t:",
+      "[Clan One](https://link.clashofclans.com/en?action=OpenClanProfile&tag=PQL0289) `#PQL0289` - war ends <t:",
     );
     expect(description).toContain(
-      "[Clan Two](https://link.clashofclans.com/en?action=OpenClanProfile&tag=2QG2C08UP) `#2QG2C08UP` - Next war <t:",
+      "[Clan Two](https://link.clashofclans.com/en?action=OpenClanProfile&tag=2QG2C08UP) `#2QG2C08UP` - prep ends <t:",
     );
     expect(description).toContain(":white_check_mark: Alpha - `1 / 1`");
     expect(description).toContain(":black_circle: Bravo - `0 / 1`");
@@ -4252,13 +4472,13 @@ describe("/todo command", () => {
     const description = getReplyDescription(interaction);
     expect(description).toContain("Nontracked Clan");
     expect(description).toContain("#QGRJ");
-    expect(description).toContain("Next war");
+    expect(description).toMatch(/ - (war|prep) ends <t:/);
     expect(description).not.toContain("Home Clan");
     expect(description).toContain(":white_check_mark: Alpha - `1 / 1`");
     expect(description).toContain(":black_circle: Bravo - `0 / 1`");
   });
 
-  it("derives a planned future CWL sub-in from the confirmed active rotation plan", async () => {
+  it("leaves CWL rotation plan details off the page", async () => {
     prismaMock.playerLink.findMany.mockResolvedValue([
       { playerTag: "#PYLQ0289", createdAt: new Date("2026-03-01T00:00:00.000Z") },
     ]);
@@ -4330,7 +4550,9 @@ describe("/todo command", () => {
     await Todo.run({} as any, interaction as any, makeCocServiceSpy() as any);
 
     const description = getReplyDescription(interaction);
-    expect(description).toContain("planned sub in <t:");
+    expect(description).toContain("No CWL active");
+    expect(description).not.toContain("planned sub");
+    expect(cwlRotationService.listActivePlanExports).not.toHaveBeenCalled();
   });
 
   it("keeps CWL freshness tied to displayed state timestamps instead of old rotation plan metadata", async () => {
@@ -5482,6 +5704,7 @@ describe("/todo pagination buttons", () => {
     prismaMock.fwaWarMemberCurrent.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
     prismaMock.warAttacks.findMany.mockResolvedValue([]);
+    prismaMock.warAttacks.groupBy.mockResolvedValue([]);
     prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.raidTrackedClan.findMany.mockResolvedValue([
@@ -5729,13 +5952,14 @@ describe("/todo pagination buttons", () => {
           warId: 101,
           state: "inWar",
           startTime: new Date("2026-03-25T12:00:00.000Z"),
-          endTime: new Date("2026-03-26T12:00:00.000Z"),
+          endTime: new Date("2026-03-31T12:00:00.000Z"),
           matchType: "FWA",
           outcome: "WIN",
           updatedAt: freshness,
         },
       ]);
       prismaMock.warAttacks.findMany.mockResolvedValue([]);
+      prismaMock.warAttacks.groupBy.mockResolvedValue([{ clanTag: "#PQL0289", _max: { updatedAt: freshness } }]);
       prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([
         {
           playerTag: "#PYLQ0289",
@@ -6101,6 +6325,7 @@ describe("/todo refresh button", () => {
     prismaMock.fwaWarMemberCurrent.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([]);
     prismaMock.warAttacks.findMany.mockResolvedValue([]);
+    prismaMock.warAttacks.groupBy.mockResolvedValue([]);
     prismaMock.fwaTrackedClanWarRosterCurrent.findMany.mockResolvedValue([]);
     prismaMock.trackedClan.findMany.mockResolvedValue([]);
     prismaMock.raidTrackedClan.findMany.mockResolvedValue([]);
@@ -6392,6 +6617,7 @@ describe("/todo refresh button", () => {
     prismaMock.cwlTrackedClan.findMany.mockResolvedValue([]);
     prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([]);
     prismaMock.warAttacks.findMany.mockResolvedValue([]);
+    prismaMock.warAttacks.groupBy.mockResolvedValue([]);
     prismaMock.botSetting.findMany.mockResolvedValue([]);
     const refreshSpy = vi.spyOn(todoSnapshotService, "refreshSnapshotsForPlayerTags");
 

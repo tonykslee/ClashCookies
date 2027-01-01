@@ -1,9 +1,8 @@
 import { ApplicationIntegrationType } from "discord.js";
 import { managedStage } from "../services/platformPolicy/activePolicy";
 
-/** Personal-only commands registered separately from commands with an existing server installation. */
-export const PERSONAL_COMMAND_NAMES = ["todo"] as const;
-export type PersonalCommandName = (typeof PERSONAL_COMMAND_NAMES)[number] | "potion";
+/** Commands a member can use through their own install. */
+export type PersonalCommandName = "todo" | "potion";
 
 /** Where anyone can link an account, also without a server that has `/link`. */
 export const LINK_ACCOUNTS_URL = "https://duskhq.xyz/account";

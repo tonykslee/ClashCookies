@@ -17,6 +17,7 @@ import {
   serverFeaturesOfCommand,
 } from "./platformPolicy/activePolicy";
 import { GUILD_SERVER_COMMAND_DEFINITIONS } from "./guildServerCommandDefinitions";
+import { FLAT_GLOBAL_COMMAND_NAMES } from "./GlobalUserAppCommandService";
 
 // Which commands a server other than `GUILD_ID` gets. Every availability decision goes through this module. With a
 // saved platform policy, its stages take the place of the three sets below and its test servers of
@@ -301,8 +302,8 @@ type Input = {
   guildFeatureApproval?: typeof guildFeatureApproval;
   guildLeaderRole?: typeof readGuildLeaderRole;
   guildSetupDone?: typeof readGuildSetupDone;
-  /** Global `/potion` must be live before any older guild copy is dismissed. */
-  potionGlobalRegistrationReady?: () => boolean;
+  /** Whether a flat command is registered globally, so no server may list it too. */
+  globalRegistrationReady?: (name: string) => boolean;
   commands: Array<{ name: string }>;
   config: RegisterGuildCommandsInput["config"];
   logger?: RegisterGuildCommandsInput["logger"];
@@ -405,8 +406,6 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
     let { wanted: commandPayloads, staleNames } = revoke
       ? { wanted: [...ADDITIONAL_GUILD_COMMAND_NAMES].map((name) => ({ name })), staleNames: [] as string[] }
       : await entitlements(guild.id);
-    // Older releases registered `/potion` in guild command lists. It is now global, so remove only that stale copy.
-    if (input.potionGlobalRegistrationReady?.() && !staleNames.includes("potion")) staleNames.push("potion");
     if (!revoke && setupComesFirst(guild.id)) {
       const done = await setupDone(guild.id);
       if (done === null) return { outcome: "failed", error: new Error("setup state unreadable") };
@@ -416,6 +415,10 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
         commandPayloads = beforeSetupPayloads(commandPayloads);
       }
     }
+    // Older releases registered the flat commands per server. Once global, remove only those copies.
+    const global = FLAT_GLOBAL_COMMAND_NAMES.filter((name) => input.globalRegistrationReady?.(name));
+    commandPayloads = commandPayloads.filter(({ name }) => !global.some((flat) => flat === name));
+    staleNames = [...new Set([...staleNames, ...global])];
     const desired = stableJson([revoke, commandPayloads, staleNames]);
     if (skipUnchanged && applied.get(guild.id) === desired) return { outcome: "unchanged" };
     applied.delete(guild.id);

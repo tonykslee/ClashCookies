@@ -42,7 +42,7 @@ const STORED_WAR_MAX_AGE_MS = 3 * DAY_MS;
 const STORED_CWL_MAX_AGE_MS = 11 * DAY_MS;
 
 type Link = { playerTag: string; linkedName?: string | null };
-type Result = Pick<PersonalTodoEntry, "snapshot" | "live"> & { attacks?: TodoAccountAttack[]; problem?: PersonalTodoEntry["problem"] };
+type Result = Pick<PersonalTodoEntry, "snapshot" | "live" | "warStandings" | "cwlStandings"> & { attacks?: TodoAccountAttack[]; problem?: PersonalTodoEntry["problem"] };
 
 export async function loadPersonalTodoPage(input: {
   discordUserId: string;
@@ -74,6 +74,8 @@ export async function loadPersonalTodoPage(input: {
       snapshot: result.snapshot,
       live: result.live,
       attacks: result.attacks ?? [],
+      warStandings: result.warStandings ?? null,
+      cwlStandings: result.cwlStandings ?? null,
       problem: result.problem ?? null,
       observedAtMs: result.live
         ? (readTimes.length ? Math.min(...readTimes) : nowMs)
@@ -111,7 +113,12 @@ async function addStoredWarDetails(entries: PersonalTodoEntry[]): Promise<void> 
           })
         : [],
     ]);
-    for (const { entry, war } of inWar) entry.matchIndicator = indicators.get(personalWarId(war)) ?? "";
+    for (const { entry, war } of inWar) {
+      const stored = indicators.get(personalWarId(war));
+      entry.matchIndicator = stored?.indicator ?? "";
+      // A live answer carries its own score, which is newer than the stored one.
+      if (!entry.live) entry.warStandings = stored?.standings ?? null;
+    }
     for (const { entry, warId } of saved) {
       const own = attacks.filter((row) => row.warId === warId && normalizePlayerTag(row.playerTag) === entry.playerTag);
       entry.attacks = own.map((row) => ({ position: row.defenderPosition, stars: row.stars, destruction: row.destruction }));
@@ -218,6 +225,7 @@ function inWar(base: TodoSnapshotRecord, war: NonNullable<Awaited<ReturnType<typ
   return {
     live: true,
     attacks: war.attacks,
+    warStandings: war.standings,
     snapshot: {
       ...base,
       warActive: true,
@@ -236,6 +244,7 @@ function inWar(base: TodoSnapshotRecord, war: NonNullable<Awaited<ReturnType<typ
 function inCwl(base: TodoSnapshotRecord, cwl: NonNullable<Awaited<ReturnType<typeof checkCwl>>["value"]>): Result {
   return {
     live: true,
+    cwlStandings: cwl.standings,
     snapshot: {
       ...base,
       cwlActive: true,
@@ -306,8 +315,10 @@ function cwlClanUsable(stored: TodoSnapshotRecord, nowMs: number): boolean {
 
 function storedAt(snapshot: TodoSnapshotRecord | null, type: TodoType): number | null {
   if (!snapshot) return null;
-  const at = (type === "WAR" ? snapshot.warSourceUpdatedAt : type === "RAIDS" ? snapshot.raidSourceUpdatedAt : null)
-    ?? snapshot.lastUpdatedAt ?? snapshot.updatedAt;
+  // An active war is dated only by its own evidence; the record's newest write can be about anything else.
+  const at = type === "WAR" && snapshot.warActive
+    ? snapshot.warSourceUpdatedAt
+    : (type === "RAIDS" ? snapshot.raidSourceUpdatedAt : null) ?? snapshot.lastUpdatedAt ?? snapshot.updatedAt;
   return at && at.getTime() > 0 ? at.getTime() : null;
 }
 

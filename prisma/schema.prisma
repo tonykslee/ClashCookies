@@ -1116,6 +1116,8 @@ model CurrentCwlRound {
   preparationStartTime DateTime?
   startTime            DateTime?
   endTime              DateTime?
+  clanStars            Int?
+  opponentStars        Int?
   sourceUpdatedAt      DateTime
   createdAt            DateTime                @default(now())
   updatedAt            DateTime                @updatedAt
@@ -4416,6 +4418,8 @@ model GuildClanWar {
   teamSize         Int
   attacksPerMember Int
   opponentTag      String?
+  clanStars        Int?
+  opponentStars    Int?
   updatedAt        DateTime @updatedAt
 
   @@id([clanTag, warStartTime])

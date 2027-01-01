@@ -5,7 +5,7 @@
 import type { Client, Guild } from "discord.js";
 import { prisma } from "../prisma";
 import { completeDeferredRegistration, syncPolicyGuildCommands, type GuildCommandSync } from "./AdditionalGuildCommandRegistration";
-import { potionGlobalRegistrationSettings, syncGlobalUserAppCommand, syncPersonalCommands, type GlobalCommandRegistrar } from "./GlobalUserAppCommandService";
+import { FLAT_GLOBAL_COMMAND_NAMES, globalRegistrationSettings, syncGlobalUserAppCommand, type GlobalCommandRegistrar } from "./GlobalUserAppCommandService";
 import { managedPolicy, platformPolicyUnread, policyOffersCommand, serverFeaturesOfCommand } from "./platformPolicy/activePolicy";
 import { isActivePollingMode } from "./PollingModeService";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
@@ -20,7 +20,8 @@ type Status = "waiting" | "updated" | "failed";
 type Primary = {
   commands: Array<Record<string, unknown> & { name: string }>;
   applicationCommands: GlobalCommandRegistrar | undefined;
-  potionGlobalRegistrationReady?: (ready: boolean) => void | Promise<void>;
+  /** Told which flat commands are now registered globally. */
+  globalRegistrationReady?: (names: readonly string[]) => void | Promise<void>;
 };
 type Options = {
   client: Pick<Client, "guilds" | "on">;
@@ -48,7 +49,7 @@ export function commandSyncErrorCategory(error: unknown): string {
 }
 
 /**
- * The home server's list and the personal global commands, one command at a time: names the policy does not stage
+ * The home server's list and the global commands, one command at a time: names the policy does not stage
  * are never touched. Returns normally when Discord has what the policy says.
  */
 async function syncHomeCommands(guild: Guild, primary: Primary, config: Options["config"]): Promise<void> {
@@ -57,27 +58,25 @@ async function syncHomeCommands(guild: Guild, primary: Primary, config: Options[
   const failures: unknown[] = [];
   const logger = { info: (line: string) => console.log(line), error: (line: string) => console.error(line) };
   const account = primary.commands.find((command) => command.name === "account") ?? null;
-  const potion = primary.commands.find((command) => command.name === "potion") ?? null;
-  await syncPersonalCommands({
-    commands: primary.applicationCommands, available: primary.commands, config, logger, throwOnError: true,
-  }).catch((error) => failures.push(error));
+  const flatSynced: string[] = [];
+  for (const name of FLAT_GLOBAL_COMMAND_NAMES) {
+    await syncGlobalUserAppCommand({
+      commands: primary.applicationCommands,
+      name,
+      command: primary.commands.find((command) => command.name === name) ?? null,
+      ...globalRegistrationSettings(name),
+      config,
+      logger,
+      throwOnError: true,
+    }).then((registered) => registered && flatSynced.push(name), (error) => failures.push(error));
+  }
   // `/account` is global whenever its feature is on or testing; a server copy would list it twice.
   const accountOn = policy.stages["personal-account"] !== "off";
   const accountSynced = await syncGlobalUserAppCommand({
     commands: primary.applicationCommands, name: "account", command: accountOn ? account : null, config, logger,
     throwOnError: true,
   }).then(() => true, (error) => (failures.push(error), false));
-  const potionRegistration = potionGlobalRegistrationSettings();
-  const potionSynced = await syncGlobalUserAppCommand({
-    commands: primary.applicationCommands,
-    name: "potion",
-    command: potion,
-    ...potionRegistration,
-    config,
-    logger,
-    throwOnError: true,
-  }).then(() => true, (error) => (failures.push(error), false));
-  await primary.potionGlobalRegistrationReady?.(potionSynced);
+  await primary.globalRegistrationReady?.(flatSynced);
 
   const result = await runWithTransientRetry({
     execute: async () => {
@@ -86,8 +85,8 @@ async function syncHomeCommands(guild: Guild, primary: Primary, config: Options[
         const registered = existing.find((entry) => entry.name === command.name);
         if (command.name === "account") {
           if (registered && accountSynced) await registered.delete();
-        } else if (command.name === "potion") {
-          if (registered && potionSynced) await registered.delete();
+        } else if (flatSynced.includes(command.name)) {
+          if (registered) await registered.delete();
         } else if (serverFeaturesOfCommand(command.name).length) {
           const offered = policyOffersCommand(guild.id, command.name);
           if (offered && !registered) await guild.commands.create(command as never);

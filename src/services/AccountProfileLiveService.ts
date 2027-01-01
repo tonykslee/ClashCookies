@@ -1,4 +1,5 @@
 import { normalizeClashTagWithHash } from "../helper/clashTag";
+import { toWarStandings } from "../helper/warStandings";
 import type { CoCService } from "./CoCService";
 import { evictOldest, liveReadAdmission, startLiveRead, type LiveReadScope } from "./LiveReadAdmission";
 import type { LivePlayer } from "./AccountProfileDataService";
@@ -27,7 +28,7 @@ type Member = {
   mapPosition?: number;
   attacks?: Array<{ order?: number; defenderTag?: string; stars?: number; destructionPercentage?: number }>;
 };
-type Side = { tag?: string; name?: string; members?: Member[] };
+type Side = { tag?: string; name?: string; stars?: number; members?: Member[] };
 type War = { state?: string; endTime?: string; startTime?: string; attacksPerMember?: number; clan?: Side; opponent?: Side };
 type Group = { rounds?: Array<{ warTags?: string[] }> };
 
@@ -89,6 +90,8 @@ function progress(war: War, clanTag: string, found: NonNullable<ReturnType<typeo
     clanTag,
     clanName: found.own?.name ?? null,
     stale: false,
+    // Clan-wide stars, ours first, as the game reports them for this war.
+    standings: toWarStandings(found.own?.stars, found.other?.stars),
     mapPosition: found.member.mapPosition ?? null,
     attacks: attacks.map((attack) => ({
       position: found.other?.members?.find((entry) => tagOf(entry.tag) === tagOf(attack.defenderTag))?.mapPosition ?? null,
