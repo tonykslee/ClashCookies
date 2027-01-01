@@ -277,7 +277,7 @@
     },
     {
       "path": "prisma/migrations/20270101220000_add_war_star_standings/migration.sql",
-      "sha256": "45277f8b147e7f93f7726c5e555982b328b30b4b29e6f9c70626ba451c023cbf"
+      "sha256": "50ac16861261dc29d8389601fd5d4f89ecec77b7a8352c6b7a8916860f029491"
     }
   ]
 }
