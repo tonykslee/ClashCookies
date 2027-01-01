@@ -703,13 +703,12 @@ describe("GET /api/v1/commands", () => {
     }
   });
 
-  it("includes subcommands, parameters, usage and /help examples", async () => {
+  it("includes flat parameters, usage and /help examples", async () => {
     const { categories } = await buildCommandsResponse(Commands);
-    const potion = categories
-      .find((category) => category.name === "Potion")
-      ?.commands.find((command) => command.name === "potion calc");
-    expect(potion).toMatchObject({ command: "potion", subcommand: "calc" });
-    expect(potion?.usage.startsWith("/potion calc <type:text>")).toBe(true);
+    const potion = categories.flatMap((category) => category.commands)
+      .find((command) => command.name === "potion");
+    expect(potion).toMatchObject({ command: "potion", subcommand: null });
+    expect(potion?.usage.startsWith("/potion <type:text>")).toBe(true);
     expect(potion?.examples.length).toBeGreaterThan(0);
     expect(potion?.options.find((o) => o.name === "type")?.choices).toContain("Builder Potion");
   });

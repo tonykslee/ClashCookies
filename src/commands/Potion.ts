@@ -161,59 +161,53 @@ function parsePotionType(value: string | null | undefined): PotionType | null {
 export const Potion: Command = {
   name: "potion",
   description: "Calculate potion-boosted upgrade completion times",
+  suppressVisibilityOption: true,
   options: [
     {
-      name: "calc",
-      description: "Calculate when an upgrade finishes with immediate potion boosts",
-      type: ApplicationCommandOptionType.Subcommand,
-      options: [
-        {
-          name: "type",
-          description: "Potion type",
-          type: ApplicationCommandOptionType.String,
-          required: true,
-          choices: [
-            { name: "Builder Potion", value: "builder" },
-            { name: "Research Potion", value: "research" },
-            { name: "Pet Potion", value: "pet" },
-            { name: "Clock Tower Potion", value: "clocktower" },
-          ],
-        },
-        {
-          name: "time-left",
-          description: "Upgrade time left, like 3d12h45m or 12h30m",
-          type: ApplicationCommandOptionType.String,
-          required: true,
-        },
-        {
-          name: "num-pots",
-          description: "Number of potions to activate",
-          type: ApplicationCommandOptionType.Integer,
-          required: false,
-          minValue: 1,
-          maxValue: 100,
-        },
-        {
-          name: "boost-remaining",
-          description: "Real-world time remaining on an active boost",
-          type: ApplicationCommandOptionType.String,
-          required: false,
-        },
-        {
-          name: "helper-level",
-          description: "Builder's Apprentice (1-8) or Lab Assistant (1-12)",
-          type: ApplicationCommandOptionType.Integer,
-          required: false,
-          minValue: 1,
-          maxValue: 12,
-        },
-        {
-          name: "helper-next-in",
-          description: "Time until the next helper work session, like 0m or 2h30m",
-          type: ApplicationCommandOptionType.String,
-          required: false,
-        },
+      name: "type",
+      description: "Potion type",
+      type: ApplicationCommandOptionType.String,
+      required: true,
+      choices: [
+        { name: "Builder Potion", value: "builder" },
+        { name: "Research Potion", value: "research" },
+        { name: "Pet Potion", value: "pet" },
+        { name: "Clock Tower Potion", value: "clocktower" },
       ],
+    },
+    {
+      name: "time-left",
+      description: "Upgrade time left, like 3d12h45m or 12h30m",
+      type: ApplicationCommandOptionType.String,
+      required: true,
+    },
+    {
+      name: "num-pots",
+      description: "Number of potions to activate",
+      type: ApplicationCommandOptionType.Integer,
+      required: false,
+      minValue: 1,
+      maxValue: 100,
+    },
+    {
+      name: "boost-remaining",
+      description: "Real-world time remaining on an active boost",
+      type: ApplicationCommandOptionType.String,
+      required: false,
+    },
+    {
+      name: "helper-level",
+      description: "Builder's Apprentice (1-8) or Lab Assistant (1-12)",
+      type: ApplicationCommandOptionType.Integer,
+      required: false,
+      minValue: 1,
+      maxValue: 12,
+    },
+    {
+      name: "helper-next-in",
+      description: "Time until the next helper work session, like 0m or 2h30m",
+      type: ApplicationCommandOptionType.String,
+      required: false,
     },
   ],
   run: async (
@@ -222,11 +216,11 @@ export const Potion: Command = {
     _cocService: CoCService,
   ) => {
     try {
-      const subcommand = interaction.options.getSubcommand(true);
-      if (subcommand !== "calc") {
+      // Old guild registrations may still invoke the removed nested command during reconciliation.
+      if (interaction.options.getSubcommand(false) !== null) {
         await safeReply(interaction, {
           ephemeral: true,
-          content: "Use /potion calc to calculate potion timing.",
+          content: "This command has been updated. Choose the current /potion command and try again.",
         });
         return;
       }

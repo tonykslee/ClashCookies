@@ -73,7 +73,7 @@ describe("command coverage", () => {
     const potion = Commands.find((command) => command.name === "potion");
     expect(potion).toBeTruthy();
     expect(hasPermissionTargetForCommand("potion")).toBe(true);
-    expect(helpEmbedText("potion")).toContain("/potion calc");
+    expect(helpEmbedText("potion")).toContain("/potion type:builder");
     expect(docsCommandNames()).toContain("potion");
   });
 

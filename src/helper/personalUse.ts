@@ -1,28 +1,27 @@
 import { ApplicationIntegrationType } from "discord.js";
 import { managedStage } from "../services/platformPolicy/activePolicy";
 
-/** Commands that also work as a member's own installed app, in DMs, group DMs and any server. */
-export const PERSONAL_COMMAND_NAMES = ["todo", "potion"] as const;
-/** The only `/potion` subcommand offered outside servers that registered the command themselves. */
-export const PERSONAL_POTION_SUBCOMMAND = "calc";
+/** Personal-only commands registered separately from commands with an existing server installation. */
+export const PERSONAL_COMMAND_NAMES = ["todo"] as const;
+export type PersonalCommandName = (typeof PERSONAL_COMMAND_NAMES)[number] | "potion";
 
 /** Where anyone can link an account, also without a server that has `/link`. */
 export const LINK_ACCOUNTS_URL = "https://duskhq.xyz/account";
 
 type PersonalContext = { guildId?: string | null; authorizingIntegrationOwners?: unknown };
 
-/** One switch each: `/potion calc` asks the game nothing, while `/todo` spends the shared game request queue. */
-const ENABLED_BY = {
+/** One switch each: `/potion` asks the game nothing, while `/todo` spends the shared game request queue. */
+const ENABLED_BY: Record<PersonalCommandName, string> = {
   todo: "DUSK_PERSONAL_TODO_ENABLED",
   potion: "DUSK_PERSONAL_POTION_CALC_ENABLED",
-} as const satisfies Record<(typeof PERSONAL_COMMAND_NAMES)[number], string>;
+} as const satisfies Record<PersonalCommandName, string>;
 
 /**
  * Off unless turned on, so a release never registers the global copies by itself. A saved platform policy replaces
  * the switch: on in "test" too, where the policy gate refuses everyone but the owner and testers.
  */
 export function personalCommandEnabled(
-  name: (typeof PERSONAL_COMMAND_NAMES)[number],
+  name: PersonalCommandName,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   const stage = managedStage(`personal-${name}`);
@@ -49,6 +48,6 @@ export function isPersonalCommandUse(
   subcommand?: string | null,
 ): boolean {
   if (!isPersonalUse(interaction)) return false;
-  if (commandName === "potion") return subcommand === PERSONAL_POTION_SUBCOMMAND && personalCommandEnabled("potion");
+  if (commandName === "potion") return (subcommand === undefined || subcommand === null) && personalCommandEnabled("potion");
   return commandName === "todo" && personalCommandEnabled("todo");
 }

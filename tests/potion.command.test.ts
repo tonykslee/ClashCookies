@@ -23,7 +23,7 @@ function makeInteraction(input: {
 }) {
   return {
     options: {
-      getSubcommand: vi.fn(() => input.subcommand ?? "calc"),
+      getSubcommand: vi.fn(() => input.subcommand ?? null),
       getString: vi.fn((name: string) => {
         if (name === "type") return input.type ?? null;
         if (name === "time-left") return input.timeLeft ?? null;
@@ -55,17 +55,9 @@ describe("/potion command", () => {
     vi.useRealTimers();
   });
 
-  it("registers the calc subcommand with the expected options and choice values", () => {
+  it("registers one flat command with the expected options and choice values", () => {
     expect(Potion.name).toBe("potion");
-    expect(Potion.options).toHaveLength(1);
-
-    const calc = Potion.options?.find(
-      (option) =>
-        option.type === ApplicationCommandOptionType.Subcommand &&
-        option.name === "calc",
-    );
-    expect(calc).toBeTruthy();
-    expect(calc?.options?.map((option: any) => option.name)).toEqual([
+    expect(Potion.options?.map((option: any) => option.name)).toEqual([
       "type",
       "time-left",
       "num-pots",
@@ -74,7 +66,7 @@ describe("/potion command", () => {
       "helper-next-in",
     ]);
 
-    const typeOption = calc?.options?.find((option: any) => option.name === "type");
+    const typeOption = Potion.options?.find((option: any) => option.name === "type");
     expect(typeOption?.type).toBe(ApplicationCommandOptionType.String);
     expect(typeOption?.required).toBe(true);
     expect(typeOption?.choices).toEqual([
@@ -84,34 +76,44 @@ describe("/potion command", () => {
       { name: "Clock Tower Potion", value: "clocktower" },
     ]);
 
-    const timeLeftOption = calc?.options?.find((option: any) => option.name === "time-left");
+    const timeLeftOption = Potion.options?.find((option: any) => option.name === "time-left");
     expect(timeLeftOption?.type).toBe(ApplicationCommandOptionType.String);
     expect(timeLeftOption?.required).toBe(true);
 
-    const numPotsOption = calc?.options?.find((option: any) => option.name === "num-pots");
+    const numPotsOption = Potion.options?.find((option: any) => option.name === "num-pots");
     expect(numPotsOption?.type).toBe(ApplicationCommandOptionType.Integer);
     expect(numPotsOption?.required).toBe(false);
     expect(numPotsOption?.minValue).toBe(1);
     expect(numPotsOption?.maxValue).toBe(100);
 
-    const boostRemainingOption = calc?.options?.find((option: any) => option.name === "boost-remaining");
+    const boostRemainingOption = Potion.options?.find((option: any) => option.name === "boost-remaining");
     expect(boostRemainingOption?.type).toBe(ApplicationCommandOptionType.String);
     expect(boostRemainingOption?.required).toBe(false);
 
-    const helperLevelOption = calc?.options?.find((option: any) => option.name === "helper-level");
+    const helperLevelOption = Potion.options?.find((option: any) => option.name === "helper-level");
     expect(helperLevelOption?.type).toBe(ApplicationCommandOptionType.Integer);
     expect(helperLevelOption?.required).toBe(false);
     expect(helperLevelOption?.minValue).toBe(1);
     expect(helperLevelOption?.maxValue).toBe(12);
 
-    const helperNextInOption = calc?.options?.find((option: any) => option.name === "helper-next-in");
+    const helperNextInOption = Potion.options?.find((option: any) => option.name === "helper-next-in");
     expect(helperNextInOption?.type).toBe(ApplicationCommandOptionType.String);
     expect(helperNextInOption?.required).toBe(false);
   });
 
+  it("refuses a stale nested interaction without running the calculator", async () => {
+    const calculateSpy = vi.spyOn(potionCalculatorService, "calculatePotionCompletion");
+    const interaction = makeInteraction({ subcommand: "calc", type: "builder", timeLeft: "1d", numPots: 2 });
+    await Potion.run({} as never, interaction as never, {} as never);
+    expect(safeReplyMock.safeReply).toHaveBeenCalledWith(interaction, {
+      ephemeral: true,
+      content: "This command has been updated. Choose the current /potion command and try again.",
+    });
+    expect(calculateSpy).not.toHaveBeenCalled();
+  });
+
   it("renders a timestamped result for a valid calc request", async () => {
     const interaction = makeInteraction({
-      subcommand: "calc",
       type: "builder",
       timeLeft: "2d6h",
       numPots: 2,
@@ -139,7 +141,6 @@ describe("/potion command", () => {
   it("passes active boost time to the service and renders the active and total windows", async () => {
     const calculateSpy = vi.spyOn(potionCalculatorService, "calculatePotionCompletion");
     const interaction = makeInteraction({
-      subcommand: "calc",
       type: "builder",
       timeLeft: "20h",
       numPots: 2,
@@ -167,7 +168,6 @@ describe("/potion command", () => {
 
   it("returns the dedicated validation response for invalid boost-remaining", async () => {
     const interaction = makeInteraction({
-      subcommand: "calc",
       type: "builder",
       timeLeft: "2h",
       numPots: 1,
@@ -188,7 +188,6 @@ describe("/potion command", () => {
 
   it("returns an ephemeral validation response for malformed time-left input", async () => {
     const interaction = makeInteraction({
-      subcommand: "calc",
       type: "builder",
       timeLeft: "2x",
       numPots: 2,
@@ -210,7 +209,6 @@ describe("/potion command", () => {
 
   it("renders an automatic recommendation when num-pots is omitted", async () => {
     const interaction = makeInteraction({
-      subcommand: "calc",
       type: "builder",
       timeLeft: "17h",
     });
@@ -235,7 +233,6 @@ describe("/potion command", () => {
   it("passes helper arguments and renders the recurring helper assumption", async () => {
     const calculateSpy = vi.spyOn(potionCalculatorService, "calculatePotionCompletion");
     const interaction = makeInteraction({
-      subcommand: "calc",
       type: "builder",
       timeLeft: "17h",
       numPots: 2,

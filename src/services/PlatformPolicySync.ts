@@ -5,7 +5,7 @@
 import type { Client, Guild } from "discord.js";
 import { prisma } from "../prisma";
 import { completeDeferredRegistration, syncPolicyGuildCommands, type GuildCommandSync } from "./AdditionalGuildCommandRegistration";
-import { syncGlobalUserAppCommand, syncPersonalCommands, type GlobalCommandRegistrar } from "./GlobalUserAppCommandService";
+import { potionGlobalRegistrationSettings, syncGlobalUserAppCommand, syncPersonalCommands, type GlobalCommandRegistrar } from "./GlobalUserAppCommandService";
 import { managedPolicy, platformPolicyUnread, policyOffersCommand, serverFeaturesOfCommand } from "./platformPolicy/activePolicy";
 import { isActivePollingMode } from "./PollingModeService";
 import { runtimeLifecycle } from "./RuntimeLifecycle";
@@ -20,6 +20,7 @@ type Status = "waiting" | "updated" | "failed";
 type Primary = {
   commands: Array<Record<string, unknown> & { name: string }>;
   applicationCommands: GlobalCommandRegistrar | undefined;
+  potionGlobalRegistrationReady?: (ready: boolean) => void | Promise<void>;
 };
 type Options = {
   client: Pick<Client, "guilds" | "on">;
@@ -56,6 +57,7 @@ async function syncHomeCommands(guild: Guild, primary: Primary, config: Options[
   const failures: unknown[] = [];
   const logger = { info: (line: string) => console.log(line), error: (line: string) => console.error(line) };
   const account = primary.commands.find((command) => command.name === "account") ?? null;
+  const potion = primary.commands.find((command) => command.name === "potion") ?? null;
   await syncPersonalCommands({
     commands: primary.applicationCommands, available: primary.commands, config, logger, throwOnError: true,
   }).catch((error) => failures.push(error));
@@ -65,6 +67,17 @@ async function syncHomeCommands(guild: Guild, primary: Primary, config: Options[
     commands: primary.applicationCommands, name: "account", command: accountOn ? account : null, config, logger,
     throwOnError: true,
   }).then(() => true, (error) => (failures.push(error), false));
+  const potionRegistration = potionGlobalRegistrationSettings();
+  const potionSynced = await syncGlobalUserAppCommand({
+    commands: primary.applicationCommands,
+    name: "potion",
+    command: potion,
+    ...potionRegistration,
+    config,
+    logger,
+    throwOnError: true,
+  }).then(() => true, (error) => (failures.push(error), false));
+  await primary.potionGlobalRegistrationReady?.(potionSynced);
 
   const result = await runWithTransientRetry({
     execute: async () => {
@@ -73,6 +86,8 @@ async function syncHomeCommands(guild: Guild, primary: Primary, config: Options[
         const registered = existing.find((entry) => entry.name === command.name);
         if (command.name === "account") {
           if (registered && accountSynced) await registered.delete();
+        } else if (command.name === "potion") {
+          if (registered && potionSynced) await registered.delete();
         } else if (serverFeaturesOfCommand(command.name).length) {
           const offered = policyOffersCommand(guild.id, command.name);
           if (offered && !registered) await guild.commands.create(command as never);

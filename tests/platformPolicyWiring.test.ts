@@ -1,4 +1,4 @@
-import { ApplicationIntegrationType, GatewayIntentBits, InteractionCollector, type Client } from "discord.js";
+import { ApplicationIntegrationType, GatewayIntentBits, InteractionContextType, InteractionCollector, type Client } from "discord.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Commands } from "../src/Commands";
 import { accountProfileEnabled } from "../src/commands/Account";
@@ -16,6 +16,7 @@ import { isBaseContestEnabled } from "../src/services/BaseContestRollout";
 import { PlatformDiscordClient } from "../src/services/PlatformDiscordClient";
 import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 import { createPlatformPolicySync } from "../src/services/PlatformPolicySync";
+import { potionGlobalRegistrationSettings } from "../src/services/GlobalUserAppCommandService";
 import { usePlatformPolicy } from "../src/services/platformPolicy/activePolicy";
 import { FEATURES } from "../src/services/platformPolicy/featureCatalog";
 import { PlatformFeaturePolicy } from "../src/services/platformPolicy/PlatformFeaturePolicy";
@@ -316,6 +317,22 @@ describe("personal commands", () => {
     expect([personalCommandEnabled("todo"), personalCommandEnabled("potion"), accountProfileEnabled()]).toEqual([false, true, true]);
     expect(isPersonalCommandUse(interaction("slash", { guildId: null, commandName: "todo", personal: true }), "todo")).toBe(false);
   });
+
+  it("adds personal scope only for test/on policy stages and keeps guild scope at off", async () => {
+    await wire();
+    await save({ "personal-potion": "off" });
+    expect(potionGlobalRegistrationSettings()).toEqual({
+      integrationTypes: [ApplicationIntegrationType.GuildInstall],
+      contexts: [InteractionContextType.Guild],
+    });
+    for (const stage of ["test", "on"] as const) {
+      await save({ "personal-potion": stage });
+      expect(potionGlobalRegistrationSettings()).toEqual({
+        integrationTypes: [ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall],
+        contexts: [InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel],
+      });
+    }
+  });
 });
 
 describe("server command lists under a saved policy", () => {
@@ -387,10 +404,10 @@ describe("following a saved policy while running", () => {
   const audited = (g: ReturnType<typeof guild>) => [...g.registered].filter((name) => ADDITIONAL_GUILD_COMMAND_NAMES.has(name)).sort();
   const row = (id: string) => fake.state.servers.get(id)!;
 
-  async function running(active = true) {
+  async function running(active = true, globalFailures = 0) {
     clock = 1_000_000;
     await wire();
-    const primary = guild(PRIMARY, ["todo", "duskit", "sync", "account"], "Home");
+    const primary = guild(PRIMARY, ["todo", "duskit", "sync", "account", "potion"], "Home");
     const pilot = guild(PILOT);
     const other = guild(OTHER);
     const client = clientFor(primary, pilot, other);
@@ -402,7 +419,13 @@ describe("following a saved policy while running", () => {
         commands: catalogCommands,
         applicationCommands: {
           fetch: async () => ({ find: () => undefined }),
-          create: async (command: { name: string }) => void global.push(command.name),
+          create: async (command: { name: string }) => {
+            if (command.name === "potion" && globalFailures > 0) {
+              globalFailures -= 1;
+              throw new Error("temporary global registration failure");
+            }
+            global.push(command.name);
+          },
           delete: async () => {},
         } as never,
       },
@@ -447,11 +470,27 @@ describe("following a saved policy while running", () => {
     expect(primary.registered.has("account")).toBe(false);
     expect(primary.registered.has("sync")).toBe(true);
     expect(primary.calls.delete).not.toContain("sync");
-    expect(global).toEqual(["todo", "account"]);
+    expect(global).toEqual(["todo", "account", "potion"]);
+    expect(primary.registered.has("potion")).toBe(false);
     await save({ todo: "on" });
     await sync.run();
     expect(primary.registered.has("todo")).toBe(true);
     expect(row(PRIMARY)).toMatchObject({ version: 2, status: "updated" });
+  });
+
+  it("keeps the home guild copy after a global failure, then removes it after live retry succeeds", async () => {
+    const { primary, sync, global } = await running(true, 1);
+    await save({ "personal-potion": "test" });
+    await sync.run();
+    expect(primary.registered.has("potion")).toBe(true);
+    expect(primary.calls.delete).not.toContain("potion");
+    expect(row(PRIMARY)).toMatchObject({ status: "waiting", attempts: 1 });
+    clock += 30_000;
+    await sync.run();
+    expect(global).toContain("potion");
+    expect(primary.registered.has("potion")).toBe(false);
+    expect(primary.calls.delete).toContain("potion");
+    expect(row(PRIMARY)).toMatchObject({ status: "updated", attempts: 2 });
   });
 
   it("retries a server Discord refused with backoff, then records it as failed", async () => {

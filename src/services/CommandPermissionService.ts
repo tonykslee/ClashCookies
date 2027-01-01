@@ -197,7 +197,6 @@ export const COMMAND_PERMISSION_TARGETS = [
   "remaining:war",
   "remaining:cwl",
   "potion",
-  "potion:calc",
   "clan-health",
   "repwork",
   "telemetry",
