@@ -9,8 +9,17 @@ import {
 import { dozzleLog } from "../helper/dozzleLogger";
 import { createDiscordRoleGateway, duskEntitlementService } from "../services/DuskEntitlementService";
 import { duskLedgerService } from "../services/DuskLedgerService";
+import { DUSK_CLAN_PLUS_ONE_EFFECT_KEY, DUSK_NICKNAME_EFFECT_KEY } from "../services/duskRewards/contracts";
+import { findOpenDuskGrant } from "../services/duskRewards/grantStore";
+import { createDiscordNicknameGateway } from "../services/duskRewards/nicknameGateway";
+import { reconcileDuskNicknamePurchase } from "../services/duskRewards/nicknameService";
+import { duskSponsorshipService } from "../services/duskRewards/sponsorshipService";
 
 /** `/dusk-admin reconcile` and `consume-win`. The caller has already proven Administrator permission. */
+type Item = "personal" | "sponsorship" | "nickname";
+/** The role or wording an administrator is asked about, per item. */
+const ITEM_NAMES: Record<Item, string> = { personal: "Duskits +1", sponsorship: "sponsored clan +1", nickname: "clean nickname" };
+
 
 const CONFIRM_TIMEOUT_MS = 5 * 60 * 1000;
 const MESSAGE_LINK = /^<?https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/channels\/(\d+)\/(\d+)\/(\d+)>?$/;
@@ -76,15 +85,22 @@ export async function runDuskAdminEntitlement(
       return;
     }
     const scope = { guildId, discordUserId: targetUser.id };
-    const entitlement = await duskEntitlementService.findOpen(scope);
     const consuming = subcommand === "consume-win";
+    const item = (interaction.options.getString("item") ?? "personal") as Item;
+    const name = ITEM_NAMES[item];
+    const entitlement = item === "personal"
+      ? await duskEntitlementService.findOpen(scope)
+      : await findOpenDuskGrant({
+          ...scope,
+          effectKey: item === "sponsorship" ? DUSK_CLAN_PLUS_ONE_EFFECT_KEY : DUSK_NICKNAME_EFFECT_KEY,
+        });
     if (!entitlement || entitlement.state !== (consuming ? "ACTIVE" : "PENDING")) {
       await refuse(
         consuming
           ? entitlement
             ? "That entry is still awaiting delivery. Run `/dusk-admin reconcile` first."
-            : "That member has no active Duskits entry."
-          : "That member has no Duskits purchase awaiting delivery.",
+            : `That member has no active ${name} entry.`
+          : `That member has no ${name} purchase awaiting delivery.`,
       );
       return;
     }
@@ -113,8 +129,10 @@ export async function runDuskAdminEntitlement(
         ...(consuming ? [`Win message: <${link.trim().replaceAll(/[<>]/g, "")}>`, "You attest that it announces this member's win."] : []),
         `Reason: ${reason}`,
         consuming
-          ? "Remove the member's Duskits +1 role first. Confirming ends this entry with no refund and lets them buy again."
-          : "A role that is present is charged. The hold returns only if delivery is proven not to have happened.",
+          ? `Remove the member's ${name} role first. Confirming ends this entry with no refund and lets them buy again.`
+          : item === "nickname"
+            ? "A nickname that is showing is charged. The hold returns only if delivery is proven not to have happened."
+            : "A role that is present is charged. The hold returns only if delivery is proven not to have happened.",
       ].join("\n"),
       components: [
         new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -152,18 +170,30 @@ export async function runDuskAdminEntitlement(
         const request = { ...scope, entitlementId: entitlement.id, roles };
         let content: string;
         if (consuming) {
-          const outcome = await duskEntitlementService.end({
+          const end = {
             ...request,
-            outcome: "CONSUMED",
+            outcome: "CONSUMED" as const,
             actorDiscordUserId: interaction.user.id,
             // The reason is shortened first so the recorded win link is never cut off.
             reason: `${reason.slice(0, Math.max(0, 493 - link.trim().length))} · win ${link.trim()}`,
-          });
+          };
+          const outcome = item === "sponsorship"
+            ? await duskSponsorshipService.consume(end)
+            : await duskEntitlementService.end(end);
           content =
             outcome === "ended"
               ? "Entry consumed. The member can buy a new one."
-              : "Nothing changed. Remove the member's Duskits +1 role, then run the command again.";
+              : `Nothing changed. Remove the member's ${name} role, then run the command again.`;
           dozzleLog.info(`[dusk-admin] consume_win outcome=${outcome} guild=${guildId}`);
+        } else if (item === "nickname") {
+          const outcome = await reconcileDuskNicknamePurchase({ ...scope, gateway: createDiscordNicknameGateway(guild) });
+          content = {
+            settled: "The nickname is showing; the purchase is now charged and active.",
+            released: "Delivery is proven not to have happened; the held Duskits are available again.",
+            held: "Delivery is still uncertain, so the Duskits stay held.",
+            none: "Nothing changed; no clean nickname is awaiting delivery.",
+          }[outcome];
+          dozzleLog.info(`[dusk-admin] reconcile item=nickname outcome=${outcome} guild=${guildId} actor=${interaction.user.id} reason=${JSON.stringify(reason)}`);
         } else {
           const actorIdentityId = await duskLedgerService.ensureIdentity(interaction.user.id);
           const outcome = await duskEntitlementService.reconcile({

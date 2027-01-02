@@ -233,3 +233,8 @@ export async function resolveGuildShopPurchase(input: {
     throw error;
   }
 }
+
+/** The member's own orders still waiting, for their private inventory. */
+export function listMemberPendingGuildShopPurchases(guildId: string, discordUserId: string, take = 10) {
+  return prisma.guildShopPurchase.findMany({ where: { guildId, discordUserId, state: "PENDING" }, orderBy: { createdAt: "asc" }, take });
+}
