@@ -22,6 +22,7 @@ import { platformGuildAccess } from "../src/services/PlatformGuildAccess";
 import { forgetBlacklistRead } from "../src/services/GuildClanHold";
 import { usePlatformPolicy } from "../src/services/platformPolicy/activePolicy";
 import { initialDocument, type PolicyDocument } from "../src/services/platformPolicy/policyDocument";
+import { CoCQueueSkippedError } from "../src/services/CoCRequestQueueService";
 import { RaidFinalCaptureService } from "../src/services/RaidFinalCaptureService";
 import { loadGuildRewards } from "../src/services/GuildWarRewardService";
 
@@ -82,6 +83,52 @@ describe("server clan collection follows server presence", () => {
     setJoinedGuildSource(() => [GONE]);
     await collectGuildClanEvidence(source, NOW);
     expect(polledTags(source).sort()).toEqual(["#GONE", "#SHARED"]);
+  });
+});
+
+describe("server clan collection above what one pass can read", () => {
+  const tags = (count: number) => Array.from({ length: count }, (_, i) => `#${String(i).padStart(4, "0")}`);
+  /** Runs passes 15 minutes apart, each with time for `perPass` clans, and returns the clans each one read. */
+  async function passes(count: number, perPass: number, lists: (pass: number) => string[]) {
+    const read: string[][] = [];
+    for (let pass = 0; pass < count; pass += 1) {
+      listClans(lists(pass).map((tag) => row(PRESENT, tag, "FWA")));
+      const source = coc();
+      const done: string[] = [];
+      source.getClan.mockImplementation((async (tag: string) => {
+        if (done.length >= perPass) {
+          throw new CoCQueueSkippedError({ priority: "background", source: "test", operation: "getClan", waitMs: 1, reason: "deadline" });
+        }
+        done.push(tag);
+        return { memberList: [] };
+      }) as never);
+      await collectGuildClanEvidence(source, new Date(NOW.getTime() + pass * 15 * 60_000));
+      read.push(done);
+    }
+    return read;
+  }
+
+  it("reaches all 200 clans before any is read twice when a pass has time for 60", async () => {
+    const all = tags(200);
+    const read = (await passes(10, 60, () => all)).flat();
+    expect(new Set(read.slice(0, 200)).size).toBe(200);
+    expect(all.map((tag) => read.filter((done) => done === tag).length)).toEqual(all.map(() => 3));
+  });
+
+  it("carries on after the last clan read at the pass limit, also when the next clan was removed", async () => {
+    const all = tags(250);
+    const following = (tag: string, by: number) => all[(all.indexOf(tag) + by) % all.length];
+    let last = "";
+    const lists = (pass: number) => (pass < 2 ? all : all.filter((tag) => tag !== following(last, 1)));
+    const read: string[][] = [];
+    for (let pass = 0; pass < 3; pass += 1) {
+      const [done] = await passes(1, 1000, () => lists(pass));
+      read.push(done!);
+      last = done!.at(-1)!;
+    }
+    expect(read.map((done) => done.length)).toEqual([100, 100, 100]);
+    expect(read[1]![0]).toBe(following(read[0]!.at(-1)!, 1));
+    expect(read[2]![0]).toBe(following(read[1]!.at(-1)!, 2));
   });
 });
 

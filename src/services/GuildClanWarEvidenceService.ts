@@ -55,14 +55,23 @@ const hasStatus = (error: unknown, status: number) => (error as { status?: unkno
 type CurrentWarSource = { getCurrentWar(tag: string): Promise<ClanWar | null> };
 
 /**
- * Purpose: keep each pass within the limit while every listed clan still gets its turn. Successive 15-minute passes
- * take successive slices; the choice depends only on the time, so it survives restarts.
+ * Purpose: keep each pass within the limit while every listed clan still gets its turn. A pass continues from
+ * `resumeFrom`; without it, as after a restart, the time picks the slice. `clanTags` must be in ascending order.
  */
-export function guildClanPollSlice(clanTags: string[], now: Date, limit = GUILD_CLAN_WAR_POLL_LIMIT): string[] {
-  if (clanTags.length <= limit) return clanTags;
-  const pass = Math.floor(now.getTime() / GUILD_CLAN_WAR_INTERVAL_MS);
-  const start = (pass * limit) % clanTags.length;
-  return [...clanTags, ...clanTags].slice(start, start + limit);
+export function guildClanPollSlice(
+  clanTags: string[],
+  now: Date,
+  limit = GUILD_CLAN_WAR_POLL_LIMIT,
+  resumeFrom: string | null = null,
+): string[] {
+  let start = 0;
+  if (resumeFrom) {
+    // The clan may have been removed since; the one after it is next. Past the end, start over.
+    start = Math.max(0, clanTags.findIndex((clanTag) => clanTag >= resumeFrom));
+  } else if (clanTags.length > limit) {
+    start = (Math.floor(now.getTime() / GUILD_CLAN_WAR_INTERVAL_MS) * limit) % clanTags.length;
+  }
+  return [...clanTags.slice(start), ...clanTags.slice(0, start)].slice(0, limit);
 }
 
 /**
@@ -76,7 +85,7 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
   const warEndTime = parseCocTime(war?.endTime);
   const teamSize = war?.teamSize;
   const attacksPerMember = war?.attacksPerMember;
-  if (!warStartTime || !warEndTime || !teamSize || !attacksPerMember) return false;
+  if (!warStartTime || !warEndTime || !teamSize || !attacksPerMember || !war?.clan?.members?.length) return false;
 
   const key = { clanTag, warStartTime };
   const defenders = new Map((war?.opponent?.members ?? []).map((member) => [member.tag, member]));
@@ -154,10 +163,18 @@ async function collectWar(coc: CurrentWarSource, clanTag: string, now: Date): Pr
   if (!(await recordGuildClanWar(clanTag, war, now)) && (state === "inWar" || state === "warEnded")) {
     throw new Error("war answer is incomplete");
   }
+  // The rest is stored; an attack without its result is left out until the game gives it.
+  const unscored = (war.clan?.members ?? []).some((member) =>
+    member.attacks?.some((attack) => attack.order == null || attack.stars == null || attack.destructionPercentage == null),
+  );
+  if (unscored) throw new Error("war answer has an incomplete attack");
   return "answered";
 }
 
-/** Where the next pass starts when one ran out of time, so the same clans are not always the ones left out. */
+/**
+ * The clan after the last one read, when a pass did not reach the whole list. The next pass starts there, so every
+ * clan gets its turn. After a restart the time of day picks the start instead.
+ */
 let resumeAt: string | null = null;
 
 /**
@@ -205,12 +222,12 @@ export async function collectGuildClanEvidence(
   if (clanTags.length > GUILD_CLAN_WAR_POLL_LIMIT) {
     console.warn(`[guild-clan] event=poll_limit_reached limit=${GUILD_CLAN_WAR_POLL_LIMIT}`);
   }
-  const slice = guildClanPollSlice(clanTags, now);
-  const start = Math.max(0, resumeAt ? slice.indexOf(resumeAt) : 0);
-  resumeAt = null;
+  const slice = guildClanPollSlice(clanTags, now, GUILD_CLAN_WAR_POLL_LIMIT, resumeAt);
+  const last = slice.at(-1);
+  resumeAt = last && slice.length < clanTags.length ? clanTags[(clanTags.indexOf(last) + 1) % clanTags.length]! : null;
   // Clans in the same CWL group share its wars, so each war is read once per pass.
   const cwlFetchCycleCache = new CwlFetchCycleCache(coc as unknown as CoCService);
-  for (const clanTag of [...slice.slice(start), ...slice.slice(0, start)]) {
+  for (const clanTag of slice) {
     let outOfTime = false;
     const attempt = async (source: GuildClanEvidenceSource, work: () => Promise<"answered" | "unavailable">) => {
       if (outOfTime) return;
@@ -253,7 +270,8 @@ export async function collectGuildClanEvidence(
       if (!clan) return "unavailable";
       const { memberList } = clan;
       if (!Array.isArray(memberList)) throw new Error("clan answer has no member list");
-      await recordGuildClanMembers(clanTag, memberList, now);
+      const incomplete = await recordGuildClanMembers(clanTag, memberList, now);
+      if (incomplete) throw new Error(`clan answer has incomplete members count=${incomplete}`);
       return "answered";
     });
     if (outOfTime) {

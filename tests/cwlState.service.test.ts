@@ -21,10 +21,12 @@ const txMock = vi.hoisted(() => ({
     upsert: vi.fn(),
   },
   currentCwlRound: {
+    findUnique: vi.fn(),
     upsert: vi.fn(),
     deleteMany: vi.fn(),
   },
   currentCwlPrepSnapshot: {
+    findUnique: vi.fn(),
     upsert: vi.fn(),
     update: vi.fn(),
     deleteMany: vi.fn(),
@@ -1184,6 +1186,54 @@ describe("CwlStateService", () => {
       refreshedClanCount: 0, fetchFailures: [{ clanTag: "#2QG2C08UP", error }],
     });
     expect(await refresh(async () => null)).not.toHaveProperty("fetchFailures");
+  });
+
+  it.each([
+    ["missing", null, true],
+    ["without clans", { state: "inWar" }, true],
+    ["without a state", { ...buildNeutralLeagueWar("#2QG2C08UP"), state: undefined }, true],
+    // A group with an odd number of clans leaves one without an opponent.
+    ["between two other clans", buildNeutralLeagueWar("#QGRJ2222"), false],
+  ])("treats an announced round whose war is %s as a gap: %#", async (_, war, gap) => {
+    const result = await cwlStateService.refreshTrackedCwlStateForClan({
+      cocService: {
+        getClanWarLeagueGroup: async () => ({
+          season: "2026-04", state: "inWar",
+          clans: [{ tag: "#2QG2C08UP", members: [{ tag: "#PYLQ0289", name: "Alpha" }] }],
+          rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }, { warTags: ["#0"] }],
+        }),
+        getClanWarLeagueWar: async () => war,
+      } as any,
+      clanTag: "#2QG2C08UP",
+      season: "2026-04",
+    });
+    expect(Boolean(result.fetchFailures)).toBe(gap);
+  });
+
+  it("reports a league group that lists no rounds at all", async () => {
+    const result = await cwlStateService.refreshTrackedCwlStateForClan({
+      cocService: { getClanWarLeagueGroup: async () => ({ season: "2026-04", state: "inWar" }), getClanWarLeagueWar: vi.fn() } as any,
+      clanTag: "#2QG2C08UP",
+      season: "2026-04",
+    });
+    expect(result.fetchFailures).toHaveLength(1);
+  });
+
+  it.each([
+    ["still running", 60_000, 0],
+    ["over", -60_000, 1],
+  ])("keeps a stored round it could not read only while that round is %s", async (_, endsInMs, deletes) => {
+    txMock.currentCwlRound.findUnique.mockResolvedValue({ roundDay: 1, endTime: new Date(Date.now() + endsInMs) });
+    await cwlStateService.refreshTrackedCwlStateForClan({
+      cocService: {
+        getClanWarLeagueGroup: async () => ({ season: "2026-04", state: "inWar", clans: [], rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }] }),
+        getClanWarLeagueWar: async () => null,
+      } as any,
+      clanTag: "#2QG2C08UP",
+      season: "2026-04",
+    });
+    expect(txMock.currentCwlRound.deleteMany).toHaveBeenCalledTimes(deletes);
+    expect(txMock.cwlRoundMemberCurrent.deleteMany).toHaveBeenCalledTimes(deletes);
   });
 
   it("does not report another clan's unreadable war in a round whose own war was found", async () => {

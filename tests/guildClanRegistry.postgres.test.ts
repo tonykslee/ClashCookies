@@ -937,6 +937,98 @@ describe.skipIf(!databaseUrl)("server clan collection through the real scheduler
     expect(await prisma.guildClanWar.count()).toBe(1);
   }, 20_000);
 
+  it("adds no donations when the count disappears for one pass and comes back unchanged", async () => {
+    await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
+    await turnOn(SERVER_A);
+    for (const [index, donations] of [500, undefined, 500].entries()) {
+      answers[`clans/${FWA}`] = { body: { tag: FWA, name: "Farm", memberList: [{ tag: "#P8YLQGRV", donations, trophies: 5000 }] } };
+      await (index ? pass() : begin());
+    }
+    expect(await prisma.guildClanMemberWeek.findMany({ select: { donations: true, activeDays: true } })).toEqual([{ donations: 0, activeDays: 0 }]);
+  }, 20_000);
+
+  it("never turns a missing member field into donations or activity, and reports the gap", async () => {
+    await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
+    await turnOn(SERVER_A);
+    const full = { tag: "#P2YLQGRV", donations: 500, donationsReceived: 10, trophies: 5000, builderBaseTrophies: 3000, expLevel: 200 };
+    const see = async (members: object[], run = pass) => {
+      answers[`clans/${COMPETITIVE}`] = { body: { tag: COMPETITIVE, name: "Alpha", memberList: members } };
+      await run();
+      const rows = await prisma.guildClanMemberWeek.findMany({ select: { donations: true, lastDonationCount: true, activeDays: true } });
+      return { rows, status: (await job())!.status };
+    };
+    const baseline = [{ donations: 0, lastDonationCount: 500, activeDays: 0 }];
+    const { donations: _omitted, ...noDonations } = full;
+
+    // A first sighting without a count is no baseline to measure from.
+    expect(await see([noDonations], begin)).toEqual({ rows: [], status: "failed" });
+    expect(await see([full])).toEqual({ rows: baseline, status: "idle" });
+    for (const donations of [undefined, null, -1, "500"]) {
+      expect(await see([{ ...full, donations }])).toEqual({ rows: baseline, status: "failed" });
+    }
+    expect(await see([full])).toEqual({ rows: baseline, status: "idle" });
+
+    // Other counters only show activity when both sightings have them.
+    const { trophies: _trophies, expLevel: _level, ...partial } = full;
+    expect((await see([partial])).rows).toEqual(baseline);
+    expect((await see([full])).rows).toEqual(baseline);
+
+    const [grown] = (await see([{ ...partial, donations: 520 }])).rows;
+    expect(grown).toMatchObject({ donations: 20, lastDonationCount: 520 });
+    expect(grown!.activeDays).toBeGreaterThan(0);
+    // A change that happened while a counter was missing is still seen once it returns.
+    await prisma.guildClanMemberWeek.updateMany({ data: { activeDays: 0 } });
+    expect((await see([{ ...full, donations: 520, trophies: 5001 }])).rows[0]!.activeDays).toBeGreaterThan(0);
+  }, 20_000);
+
+  it("reports a war answer that lacks its lineup or part of an attack, and completes it later", async () => {
+    await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
+    await turnOn(SERVER_A);
+    const war = answers[`clans/${COMPETITIVE}/currentwar`]!;
+    const withClan = (clan: object) => ({ body: { ...regularWar, clan } });
+    answers[`clans/${COMPETITIVE}/currentwar`] = withClan({ tag: COMPETITIVE, stars: 3 });
+    await begin();
+    expect(await job()).toMatchObject({ status: "failed", metadata: { sources: { war: { failed: 1 } } } });
+    expect(await prisma.guildClanWar.count()).toBe(0);
+
+    const { stars: _stars, ...unscored } = attack;
+    answers[`clans/${COMPETITIVE}/currentwar`] = withClan({ tag: COMPETITIVE, stars: 3, members: [member("#P2YLQGRV", [unscored])] });
+    await pass();
+    expect(await job()).toMatchObject({ status: "failed", metadata: { sources: { war: { failed: 1 } } } });
+    expect([await prisma.guildClanWar.count(), await prisma.guildClanWarAttack.count()]).toEqual([1, 0]);
+
+    answers[`clans/${COMPETITIVE}/currentwar`] = war;
+    await pass();
+    expect(await job()).toMatchObject({ status: "idle" });
+    expect(await prisma.guildClanWarAttack.count()).toBe(1);
+  }, 20_000);
+
+  it("reports an announced league war the game does not return, and keeps the stored round until it does", async () => {
+    await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
+    await turnOn(SERVER_A);
+    const live = { ...leagueWar, state: "inWar", startTime: "20270102T070000.000Z", endTime: "20270103T070000.000Z" };
+    answers["clanwarleagues/wars/#2RVGJYLQ9"] = { body: live };
+    await begin();
+    expect(await prisma.currentCwlRound.count()).toBe(1);
+    expect(await job()).toMatchObject({ status: "idle" });
+
+    answers["clanwarleagues/wars/#2RVGJYLQ9"] = { status: 404, body: { reason: "notFound" } };
+    await pass();
+    expect(await job()).toMatchObject({ status: "failed", metadata: { sources: { cwl: { answered: 0, failed: 1 } } } });
+    expect(await prisma.currentCwlRound.count()).toBe(1);
+    expect(await prisma.cwlRoundMemberCurrent.count()).toBe(1);
+
+    answers["clanwarleagues/wars/#2RVGJYLQ9"] = { body: { ...live, state: "warEnded" } };
+    await pass();
+    expect(await job()).toMatchObject({ status: "idle" });
+    expect([await prisma.currentCwlRound.count(), await prisma.cwlRoundHistory.count()]).toEqual([0, 1]);
+
+    // Not being in a league group is an answer, not a gap.
+    answers[`clans/${FWA}/currentwar/leaguegroup`] = { status: 404, body: { reason: "notFound" } };
+    await pass();
+    expect(await job()).toMatchObject({ status: "idle", metadata: { sources: { cwl: { answered: 1, failed: 0 } } } });
+  }, 20_000);
+
   it("leaves clans for the next pass when time runs out, and starts there", async () => {
     await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
     await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
