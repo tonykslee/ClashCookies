@@ -1,12 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { MessageFlags } from "discord.js";
 import { defaultDuskGuildEconomyConfig } from "../src/services/DuskGuildEconomySettings";
+import { DISCORD_LEVEL_COOLDOWN_CHOICES } from "../src/services/discordLeveling/contracts";
 import {
+  nextDiscordLevelCooldown,
   buildDuskSetupPanelV2,
   validateDuskSetupPanelAction,
   type DuskSetupEligibilityRuleView,
   type DuskSetupPanelV2Input,
 } from "../src/commands/DuskSetupPanelV2";
+
+describe("Discord leveling cooldown choices", () => {
+  it("cycles only supported cooldown values and defaults invalid values to 120 seconds", () => {
+    expect(DISCORD_LEVEL_COOLDOWN_CHOICES).toEqual([60, 120, 180, 300, 600]);
+    expect(DISCORD_LEVEL_COOLDOWN_CHOICES.map((value) => nextDiscordLevelCooldown(value)))
+      .toEqual([120, 180, 300, 600, 60]);
+    expect(nextDiscordLevelCooldown(30)).toBe(120);
+    expect(nextDiscordLevelCooldown(900)).toBe(120);
+  });
+});
 
 const GUILD = "123456789012345678";
 const ADMIN = "234567890123456789";
@@ -63,7 +75,7 @@ function flatten(value: unknown): any[] {
 }
 
 describe("Dusk setup Components V2 renderer", () => {
-  it("renders the overview as one V2 container with exactly one six-category select", () => {
+  it("renders the overview as one V2 container with exactly one seven-category select", () => {
     const view = buildDuskSetupPanelV2(input());
     const tree = components(view);
     const all = tree.flatMap(flatten);
@@ -74,10 +86,27 @@ describe("Dusk setup Components V2 renderer", () => {
     expect(tree[0]?.type).toBe(17);
     expect(all.filter((entry) => entry.type === 3)).toHaveLength(1);
     expect(all.find((entry) => entry.type === 3)?.options.map((option: any) => option.label)).toEqual([
-      "Overview", "Earning", "Eligibility", "Market", "Transfer Hub", "Admin",
+      "Overview", "Earning", "Eligibility", "Market", "Discord leveling", "Transfer Hub", "Admin",
     ]);
     expect(all.find((entry) => entry.type === 3)?.custom_id).toContain(":state:1:rev:");
     expect(all.some((entry) => entry.type === 2)).toBe(false);
+  });
+
+  it("renders separate off-by-default leveling preferences and the immutable privacy blocker", () => {
+    const tree = components(buildDuskSetupPanelV2(input({ page: "discord-leveling" }))).flatMap(flatten);
+    expect(JSON.stringify(tree)).toContain("Message XP: Off");
+    expect(JSON.stringify(tree)).toContain("Presents: Off");
+    expect(JSON.stringify(tree)).toContain("Leaderboard: Off");
+    expect(JSON.stringify(tree)).toContain("Cooldown:** 120 seconds");
+    expect(JSON.stringify(tree)).toContain("cap:** 3");
+    expect(JSON.stringify(tree)).toContain("Raw analytics stay off");
+    expect(tree.filter((entry) => entry.type === 2).map((entry) => entry.custom_id)).toEqual(expect.arrayContaining([
+      expect.stringContaining("discord-leveling-toggle"),
+      expect.stringContaining("discord-presents-toggle"),
+      expect.stringContaining("discord-leaderboard-toggle"),
+      expect.stringContaining("discord-cooldown-next"),
+      expect.stringContaining("discord-weekly-cap-next"),
+    ]));
   });
 
   it("selects a service rule and exposes only service-backed status, scope, and duration controls", () => {

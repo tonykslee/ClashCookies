@@ -4,6 +4,7 @@
  */
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
+import { DEFAULT_DISCORD_LEVEL_CONFIG, DISCORD_LEVEL_COOLDOWN_CHOICES, type DiscordLevelGuildConfig } from "./discordLeveling/contracts";
 
 export const DUSK_GUILD_ECONOMY_SETTINGS_VERSION = 1;
 export const DUSK_MARKET_PERSONAL_PLUS_ONE = "DUSKITS_PLUS_ONE";
@@ -102,6 +103,8 @@ export type DuskGuildEconomyConfig = {
     personalPlusOne: { enabled: boolean; priceDuskits: number; roleId: string | null };
     eligibility?: DuskEligibilityRules;
   };
+  /** All member-facing level features remain separately default-off. */
+  discordLeveling: DiscordLevelGuildConfig;
   accountEligibility: { requireVerifiedAccounts: boolean };
   audit: Array<{
     revision: number;
@@ -129,6 +132,7 @@ export type DuskGuildEconomyPatch = {
   proactiveSwap?: Partial<DuskGuildEconomyConfig["proactiveSwap"]>;
   transfer?: Partial<DuskGuildEconomyConfig["transfer"]>;
   market?: { mode?: DuskGuildEconomyConfig["market"]["mode"]; personalPlusOne?: Partial<DuskGuildEconomyConfig["market"]["personalPlusOne"]>; eligibility?: DuskEligibilityRules };
+  discordLeveling?: Partial<DiscordLevelGuildConfig>;
   accountEligibility?: Partial<DuskGuildEconomyConfig["accountEligibility"]>;
 };
 
@@ -192,6 +196,7 @@ export function defaultDuskGuildEconomyConfig(guildId: string): DuskGuildEconomy
       mode: "closed",
       personalPlusOne: { enabled: false, priceDuskits: DUSK_MARKET_PERSONAL_PLUS_ONE_DEFAULT_PRICE, roleId: null },
     },
+    discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG },
     accountEligibility: { requireVerifiedAccounts: false },
     audit: [],
   };
@@ -219,6 +224,19 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   const transfer = decoded.transfer;
   const market = decoded.market;
   const accountEligibility = decoded.accountEligibility;
+  const savedDiscordLeveling = isRecord(decoded.discordLeveling) ? decoded.discordLeveling : null;
+  const savedCooldown = savedDiscordLeveling?.messageCooldownSeconds;
+  const discordLeveling = savedDiscordLeveling
+    ? {
+      ...DEFAULT_DISCORD_LEVEL_CONFIG,
+      ...savedDiscordLeveling,
+      // Earlier setup builds offered these two values; normalize only those known values so
+      // legacy Dusk settings remain readable while the unsupported cooldown is retired.
+      messageCooldownSeconds: savedCooldown === 30 || savedCooldown === 900
+        ? DEFAULT_DISCORD_LEVEL_CONFIG.messageCooldownSeconds
+        : savedCooldown ?? DEFAULT_DISCORD_LEVEL_CONFIG.messageCooldownSeconds,
+    }
+    : DEFAULT_DISCORD_LEVEL_CONFIG;
   const product = isRecord(market) ? market.personalPlusOne : null;
   const audit = decoded.audit;
   if (!isRecord(earning) || typeof earning.enabled !== "boolean" || !validTimestamp(earning.effectiveStartsAt)) return null;
@@ -228,13 +246,30 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   if (!isRecord(market) || !["closed", "open", "held"].includes(String(market.mode)) || !isRecord(product) || typeof product.enabled !== "boolean" || !Number.isSafeInteger(product.priceDuskits) || (product.priceDuskits as number) < 1 || (product.priceDuskits as number) > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE || !(product.roleId === null || (typeof product.roleId === "string" && /^\d{15,22}$/.test(product.roleId)))) return null;
   if (!validEligibilityRules(market.eligibility)) return null;
   if (accountEligibility !== undefined && (!isRecord(accountEligibility) || typeof accountEligibility.requireVerifiedAccounts !== "boolean")) return null;
+  if (!isRecord(discordLeveling) || typeof discordLeveling.levelingEnabled !== "boolean" ||
+    typeof discordLeveling.presentsEnabled !== "boolean" || typeof discordLeveling.leaderboardEnabled !== "boolean" ||
+    discordLeveling.rawAnalyticsEnabled !== false || !Number.isSafeInteger(discordLeveling.messageCooldownSeconds) ||
+    !DISCORD_LEVEL_COOLDOWN_CHOICES.includes(discordLeveling.messageCooldownSeconds as (typeof DISCORD_LEVEL_COOLDOWN_CHOICES)[number]) ||
+    !Number.isSafeInteger(discordLeveling.weeklyPresentIssuanceCap) || (discordLeveling.weeklyPresentIssuanceCap as number) < 0 ||
+    (discordLeveling.weeklyPresentIssuanceCap as number) > 3 ||
+    !validTimestamp(discordLeveling.levelingActivatedAt) || !validTimestamp(discordLeveling.presentsActivatedAt) ||
+    !Array.isArray(discordLeveling.excludedChannelIds) || discordLeveling.excludedChannelIds.length > 100 ||
+    discordLeveling.excludedChannelIds.some((id) => typeof id !== "string" || !/^\d{15,22}$/.test(id)) ||
+    new Set(discordLeveling.excludedChannelIds).size !== discordLeveling.excludedChannelIds.length ||
+    !Array.isArray(discordLeveling.excludedCategoryIds) || discordLeveling.excludedCategoryIds.length > 100 ||
+    discordLeveling.excludedCategoryIds.some((id) => typeof id !== "string" || !/^\d{15,22}$/.test(id)) ||
+    new Set(discordLeveling.excludedCategoryIds).size !== discordLeveling.excludedCategoryIds.length) return null;
   if (!Array.isArray(audit)) return null;
   if (!(decoded.updatedAt === null || (typeof decoded.updatedAt === "string" && Number.isFinite(Date.parse(decoded.updatedAt)))) || !(decoded.updatedBy === null || typeof decoded.updatedBy === "string") || !(decoded.reason === null || typeof decoded.reason === "string")) return null;
   for (const entry of audit) {
     if (!isRecord(entry) || !Number.isSafeInteger(entry.revision) || typeof entry.actor !== "string" || !entry.actor.trim() || typeof entry.reason !== "string" || !entry.reason.trim() || typeof entry.at !== "string" || !Number.isFinite(Date.parse(entry.at)) || !isRecord(entry.oldValue) || !isRecord(entry.newValue)) return null;
     if (parseDuskGuildEconomyConfig(guildId, JSON.stringify({ ...entry.oldValue, audit: [] })) === null || parseDuskGuildEconomyConfig(guildId, JSON.stringify({ ...entry.newValue, audit: [] })) === null) return null;
   }
-  return { ...decoded, accountEligibility: accountEligibility ?? { requireVerifiedAccounts: false } } as unknown as DuskGuildEconomyConfig;
+  return {
+    ...decoded,
+    discordLeveling,
+    accountEligibility: accountEligibility ?? { requireVerifiedAccounts: false },
+  } as unknown as DuskGuildEconomyConfig;
 }
 
 function keyOf(guildId: string): string {
@@ -269,8 +304,15 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
         ? { eligibility: { ...config.market.eligibility, ...patch.market?.eligibility } }
         : {}),
     },
+    discordLeveling: { ...config.discordLeveling, ...patch.discordLeveling },
     accountEligibility: { ...(config.accountEligibility ?? { requireVerifiedAccounts: false }), ...patch.accountEligibility },
   };
+  if (config.discordLeveling.levelingEnabled !== next.discordLeveling.levelingEnabled) {
+    next.discordLeveling.levelingActivatedAt = next.discordLeveling.levelingEnabled ? at.toISOString() : null;
+  }
+  if (config.discordLeveling.presentsEnabled !== next.discordLeveling.presentsEnabled) {
+    next.discordLeveling.presentsActivatedAt = next.discordLeveling.presentsEnabled ? at.toISOString() : null;
+  }
   if (!config.transfer.paidEnabled && next.transfer.paidEnabled && !next.transfer.paidEffectiveStartsAt) {
     next.transfer.paidEffectiveStartsAt = at.toISOString();
   }
@@ -284,6 +326,17 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
   if (!Number.isSafeInteger(next.market.personalPlusOne.priceDuskits) || next.market.personalPlusOne.priceDuskits < 1 || next.market.personalPlusOne.priceDuskits > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE) throw new Error(`price must be a whole number from 1 to ${DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE}`);
   if (next.market.personalPlusOne.roleId !== null && !/^\d{15,22}$/.test(next.market.personalPlusOne.roleId)) throw new Error("the award role ID is invalid");
   if (!validEligibilityRules(next.market.eligibility)) throw new Error(`an eligibility lookback must be a whole number of days from 1 to ${DUSK_ELIGIBILITY_MAX_DAYS}`);
+  if (!isRecord(next.discordLeveling) || typeof next.discordLeveling.levelingEnabled !== "boolean" ||
+    typeof next.discordLeveling.presentsEnabled !== "boolean" || typeof next.discordLeveling.leaderboardEnabled !== "boolean" ||
+    next.discordLeveling.rawAnalyticsEnabled !== false || !Number.isSafeInteger(next.discordLeveling.messageCooldownSeconds) ||
+    !DISCORD_LEVEL_COOLDOWN_CHOICES.includes(next.discordLeveling.messageCooldownSeconds as (typeof DISCORD_LEVEL_COOLDOWN_CHOICES)[number]) ||
+    !Number.isSafeInteger(next.discordLeveling.weeklyPresentIssuanceCap) || next.discordLeveling.weeklyPresentIssuanceCap < 0 ||
+    next.discordLeveling.weeklyPresentIssuanceCap > 3 ||
+    !validTimestamp(next.discordLeveling.levelingActivatedAt) || !validTimestamp(next.discordLeveling.presentsActivatedAt) ||
+    !Array.isArray(next.discordLeveling.excludedChannelIds) || next.discordLeveling.excludedChannelIds.length > 100 ||
+    next.discordLeveling.excludedChannelIds.some((id) => !/^\d{15,22}$/.test(id)) || new Set(next.discordLeveling.excludedChannelIds).size !== next.discordLeveling.excludedChannelIds.length ||
+    !Array.isArray(next.discordLeveling.excludedCategoryIds) || next.discordLeveling.excludedCategoryIds.length > 100 ||
+    next.discordLeveling.excludedCategoryIds.some((id) => !/^\d{15,22}$/.test(id)) || new Set(next.discordLeveling.excludedCategoryIds).size !== next.discordLeveling.excludedCategoryIds.length) throw new Error("Discord leveling settings are invalid; raw analytics must remain off");
   if (next.transfer.clanTags.some((tag) => !/^#[0-9A-Z]{3,15}$/i.test(tag))) throw new Error("a transfer clan tag is invalid");
 
   if (!config.earning.enabled && next.earning.enabled) {

@@ -315,6 +315,7 @@ const COMMANDS_WITH_CUSTOM_VISIBILITY = new Set([
   "dusk",
   "duskit",
   "dusk-admin",
+  "level",
   "transfer-control",
   "fwa",
   "layout",

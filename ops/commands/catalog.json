@@ -5906,6 +5906,30 @@
           ]
         },
         {
+          "name": "level",
+          "command": "level",
+          "subcommandGroup": null,
+          "subcommand": null,
+          "description": "View your private level progress in this server",
+          "usage": "/level",
+          "examples": [
+            "/level"
+          ],
+          "options": [],
+          "defaultAudience": "unknown",
+          "permission": "Unverified",
+          "details": [
+            "`/level` shows only your progress in the current server and never enrolls you for Duskits. The optional guild leaderboard appears only when that server enables it.",
+            "The guild config defaults message XP, presents and the leaderboard off, with a 120-second cooldown and three presents per member each Monday-UTC week. A Dusk administrator can change those preferences in `/dusk setup`.",
+            "Activity reads and writes remain blocked until the code-owned privacy and message-filter gates are proven. The command stores no message content or raw analytics, and it creates no identity, wallet or enrollment."
+          ],
+          "audienceLabel": "Unverified access",
+          "capabilityNote": "Private, guild-local progress · disabled by default; privacy and required message-filter gates still block activity until verified.",
+          "audiences": [
+            "admin"
+          ]
+        },
+        {
           "name": "potion",
           "command": "potion",
           "subcommandGroup": null,

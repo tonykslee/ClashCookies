@@ -53,6 +53,7 @@ import { Example } from "./commands/Example";
 import { ReleaseNotes } from "./commands/ReleaseNotes";
 import { Developer } from "./commands/Developer";
 import { WeightLabLink } from "./commands/WeightLabLink";
+import { Level } from "./commands/Level";
 
 // ...existing code...
 export const Commands = [
@@ -114,4 +115,5 @@ export const Commands = [
   ReleaseNotes,
   Developer,
   WeightLabLink,
+  Level,
 ];

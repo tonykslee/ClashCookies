@@ -88,6 +88,20 @@ class MigrationCompatibilityContractTests(unittest.TestCase):
         deferment_date_migration = ROOT / "prisma" / "migrations" / "20270102040000_add_deferment_weight_entered_at" / "migration.sql"
         eligible, reason = compatibility.automatic_migration_sql_eligible(deferment_date_migration.read_bytes())
         self.assertTrue(eligible, reason)
+        discord_leveling_migration = ROOT / "prisma" / "migrations" / "20270102130000_dusk_discord_leveling" / "migration.sql"
+        eligible, reason = compatibility.automatic_migration_sql_eligible(discord_leveling_migration.read_bytes())
+        self.assertTrue(eligible, reason)
+        unsupported_leveling_shapes = (
+            'CREATE TABLE "x" ("n" INTEGER CHECK ("n" >= 0));',
+            'CREATE INDEX "x_idx" ON "x" ("n" DESC);',
+            'CREATE INDEX "x_idx" ON "x" ("n") WHERE "n" > 0;',
+            'ALTER TABLE "x" ADD CONSTRAINT "a_fkey" FOREIGN KEY ("a") REFERENCES "a"("id"), ADD CONSTRAINT "b_fkey" FOREIGN KEY ("b") REFERENCES "b"("id");',
+            'CREATE TABLE "x" ("id" UUID NOT NULL DEFAULT gen_random_uuid());',
+        )
+        for sql in unsupported_leveling_shapes:
+            with self.subTest(sql=sql):
+                eligible, _reason = compatibility.automatic_migration_sql_eligible(sql)
+                self.assertFalse(eligible)
 
     def test_automatic_sql_allowlist_rejects_obfuscated_destructive_and_unknown_sql(self) -> None:
         unsafe = (

@@ -286,6 +286,10 @@
     {
       "path": "prisma/migrations/20270102040000_add_deferment_weight_entered_at/migration.sql",
       "sha256": "8412c2f19dac503abdbffb12211bbead40c5a82874e1491a825ee67b12816b39"
+    },
+    {
+      "path": "prisma/migrations/20270102130000_dusk_discord_leveling/migration.sql",
+      "sha256": "0cd7d483d74cc7619fa41a66596991c9a46bd1188b9b63c2158777a06a4cfb53"
     }
   ]
 }

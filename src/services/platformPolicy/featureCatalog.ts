@@ -35,6 +35,7 @@ export const FEATURES = {
   shop: open("Server shop", ["shop"]),
   roster: open("Rosters", ["roster"]),
   duskit: open("Duskits", ["duskit"], { initialStage: "test" }),
+  "discord-leveling": open("Discord leveling", ["level"], { initialStage: "off" }),
   "base-contest": open("Base contest", ["base-contest"], { initialStage: "off" }),
   "transfer-hub": open("Transfer hub", ["transfer-hub"], { initialStage: "test" }),
   ticket: open("Tickets", ["ticket"], { ceiling: "primary", initialStage: "test" }),

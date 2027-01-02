@@ -27,6 +27,7 @@ export const OPT_IN_SUITES: Readonly<Record<string, string>> = {
   "tests/duskEarning.postgres.test.ts": "DUSK_EARNING_PG_TEST_URL",
   "tests/duskPilot.postgres.test.ts": "DUSK_PILOT_PG_TEST_URL",
   "tests/duskMarket.postgres.test.ts": "DUSK_MARKET_PG_TEST_URL",
+  "tests/duskPresent.postgres.test.ts": "DUSK_LEVEL_PRESENT_PG_TEST_URL",
   "tests/duskMarketControl.postgres.test.ts": "DUSK_MARKET_CONTROL_PG_TEST_URL",
   "tests/duskGuildEconomySetup.postgres.test.ts": "DUSK_GUILD_ECONOMY_PG_TEST_URL",
   "tests/duskRepWorkCrediting.postgres.test.ts": "DUSK_REP_WORK_CREDITING_PG_TEST_URL",

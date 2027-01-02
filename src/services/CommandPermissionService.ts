@@ -45,6 +45,7 @@ export const COMMAND_PERMISSION_TARGETS = [
   "announce:local-time",
   "announce:template",
   "help",
+  "level",
   "ticket",
   "ticket:setup",
   "ticket:type:create",

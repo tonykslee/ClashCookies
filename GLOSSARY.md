@@ -61,6 +61,26 @@ Entries one sponsor funds for each eligible member of a clan.
 **Clean nickname**:
 A member's current nickname without the clan suffix, for a limited time.
 
+# Discord activity and Dusk levels
+
+**Discord message activity**:
+Human-authored messages the bot observes in one guild after that guild's activity feature is enabled. It is not a record of a member's complete Discord history.
+
+**Qualifying message**:
+An observed message accepted for one unit of **Discord XP** after the guild's exclusions, freshness, duplicate and cooldown rules.
+
+**Discord XP**:
+The cumulative number of **Qualifying messages** used to derive a member's guild-local **Level**.
+
+**Level**:
+A member's guild-local progress rank derived from their cumulative **Discord XP**.
+
+**Level Up Present**:
+A free, unopened gift associated with one eligible **Level** crossing. Its fixed Duskits reward is separate from the member's wallet until it is opened.
+
+**Open a Level Up Present**:
+The one-time action that reveals and credits a **Level Up Present**'s already-fixed reward through the member's guild-local Duskits ledger.
+
 # FWA points
 
 ## Language

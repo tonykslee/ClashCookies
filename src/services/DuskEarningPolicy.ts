@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { duskEarningWeekStart } from "./DuskEarningWeek";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "./PollingModeService";
 import { getDuskGuildEconomyAuthority, listDuskGuildEconomyConfiguredGuildIds } from "./DuskGuildEconomySettings";
 
@@ -119,11 +120,7 @@ export function isDuskEarningRuntime(env: NodeJS.ProcessEnv = process.env): bool
   return isActivePollingMode(env) && resolveRuntimeEnvironment(env) === "prod";
 }
 
-/** Purpose: Monday 00:00 UTC of the week that owns an activity, its cap and its quest. */
-export function duskEarningWeekStart(at: Date): Date {
-  const day = Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate());
-  return new Date(day - ((at.getUTCDay() + 6) % 7) * DAY_MS);
-}
+export { duskEarningWeekStart };
 
 /** Purpose: idempotency-key prefix that groups one week's earnings for one cap. */
 export function duskEarningBucketPrefix(bucket: DuskEarningBucket, weekStart: Date): string {
