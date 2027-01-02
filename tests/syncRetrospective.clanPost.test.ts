@@ -73,6 +73,7 @@ function makeWorld() {
       attacksUsed: 1, attacksMissed: 1, starsEarned: 3,
     })),
     evaluations: [] as any[],
+    violations: [] as any[],
     events: [] as any[],
     tracked: [
       { tag: ALPHA, leaderChannelId: "901", logChannelId: "800", notifyChannelId: "801" },
@@ -123,7 +124,7 @@ function makeWorld() {
       findUnique: vi.fn(async ({ where }: any) =>
         data.evaluations.find((row) => row.warId === where.guildId_warId.warId) ?? null),
     },
-    warPlanViolation: model([]),
+    warPlanViolation: model(data.violations),
     playerLink: { findMany: vi.fn(async ({ where }: any) => data.playerLinks.filter((row) => where.playerTag.in.includes(row.playerTag))) },
     warLookup: {
       findUnique: vi.fn(async ({ where }: any) => data.lookups.find((row) => row.warId === where.warId) ?? null),
@@ -178,6 +179,30 @@ function fieldText(channel: { send: { mock: { calls: any[][] } } }): string {
 }
 
 describe("per-clan sync retrospective delivery", () => {
+  it("sends the current completed violation with its 30-day count exactly once", async () => {
+    const world = makeWorld();
+    const playerTag = "#PYLQ0289";
+    world.data.participation.find((row) => row.warId === "501")!.playerTag = playerTag;
+    world.data.playerLinks[0].playerTag = playerTag;
+    world.data.histories[0].matchType = "FWA";
+    world.data.evaluations.push({
+      id: "evaluation-current", guildId: GUILD, warId: 501, status: "COMPLETED", matchType: "FWA",
+      expectedOutcome: null, warHistory: { syncNumber: 42 },
+      violations: [{ playerTag, playerNameSnapshot: "Alpha Member", actualBehavior: "#4 (2): rule breached | 82★ | 3h 12m" }],
+    });
+    world.data.violations.push({
+      evaluationId: "evaluation-current", violationType: "strict_window", playerTag,
+      playerNameSnapshot: "Alpha Member", reasonLabel: "strict window", expectedBehavior: "mirror",
+      actualBehavior: "#4 (2): rule breached | 82★ | 3h 12m",
+    });
+
+    await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 2, failed: 0 });
+    const text = fieldText(world.alpha);
+    expect(text).toContain("Alpha Member `#PYLQ0289` · 1 violation/30d");
+    expect(text.match(/1 violation\/30d/g)).toHaveLength(1);
+    expect(text).toContain("#4 (2): rule breached | 82★ | 3h 12m");
+  });
+
   it("posts each clan's own war to its own leader channel when war ids collide", async () => {
     const world = makeWorld();
     await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 2, failed: 0 });
