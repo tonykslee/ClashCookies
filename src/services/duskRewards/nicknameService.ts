@@ -32,9 +32,15 @@ import {
   type DuskNonDeliveryProof,
 } from "./grantStore";
 import { readDuskNicknameSale } from "./nicknameCatalog";
+import { listDuskMemberClanTags, planDuskRestoredNickname } from "./nicknameRestore";
 
 type Scope = { guildId: string; discordUserId: string };
-type Deps = { env?: NodeJS.ProcessEnv; listTrackedClans?: () => Promise<AutoRoleNicknameTrackedClanLike[]> };
+type Deps = {
+  env?: NodeJS.ProcessEnv;
+  listTrackedClans?: () => Promise<AutoRoleNicknameTrackedClanLike[]>;
+  /** Null when the member's current clans cannot be confirmed. */
+  listMemberClanTags?: (discordUserId: string) => Promise<string[] | null>;
+};
 
 export type DuskNicknameQuote =
   | {
@@ -200,6 +206,20 @@ export async function finishDuskNickname(
   return grant ? resume(grant, input.gateway, input.now) : { status: "not_applied" };
 }
 
+/**
+ * Purpose: an administrator's look at a stuck pending nickname. It acts only on what a fresh read proves and
+ * never sends the change again. "held" means the outcome is still unknown. The caller owns authorization.
+ */
+export async function reconcileDuskNicknamePurchase(
+  input: Scope & { gateway: DuskNicknameGateway; now?: Date },
+): Promise<"settled" | "released" | "held" | "none"> {
+  const grant = await openGrant(input);
+  if (!grant || grant.state !== "PENDING") return "none";
+  await reconcileDuskNicknameGrant(grant, input.gateway, input.now);
+  const { state } = await prisma.duskRewardGrant.findUniqueOrThrow({ where: { id: grant.id } });
+  return state === "ACTIVE" ? "settled" : state === "FAILED" ? "released" : "held";
+}
+
 function resume(grant: DuskRewardGrant, gateway: DuskNicknameGateway, now?: Date): Promise<DuskNicknamePurchaseResult> {
   return grant.state === "ACTIVE" ? Promise.resolve({ status: "already_active" }) : deliver(grant, gateway, now);
 }
@@ -282,6 +302,7 @@ export async function expireDuskNicknameGrant(
   grant: DuskRewardGrant,
   gateway: DuskNicknameGateway,
   now = new Date(),
+  deps: Deps = {},
 ): Promise<DuskGrantStep> {
   const retry = (problem: string): DuskGrantStep => ({ status: "retry", problem });
   const end = async (reason: string): Promise<DuskGrantStep> => {
@@ -297,11 +318,18 @@ export async function expireDuskNicknameGrant(
     currentNickname: member.nickname,
   });
   if (plan.action === "leave") return end("The member changed the nickname; it was left as is");
+  const restored = await planDuskRestoredNickname({
+    previous: plan.nickname,
+    trackedClans: await trackedClans(deps),
+    memberClanTags: () => (deps.listMemberClanTags ?? listDuskMemberClanTags)(grant.discordUserId),
+  });
+  if (restored === undefined) return retry("the member's current clan could not be confirmed");
+  if (restored === member.nickname) return end("The member left the clan; the clean nickname was left as is");
   const problem = await gateway.problem(grant.discordUserId);
   if (problem) return retry(problem);
-  if ((await gateway.set(grant.discordUserId, plan.nickname)) === "rejected") return retry("Discord refused the restore");
+  if ((await gateway.set(grant.discordUserId, restored)) === "rejected") return retry("Discord refused the restore");
   const after = await gateway.read(grant.discordUserId);
-  return after.status === "present" && after.nickname === plan.nickname
+  return after.status === "present" && after.nickname === restored
     ? end("The earlier nickname was restored")
     : retry("the restore is not confirmed");
 }

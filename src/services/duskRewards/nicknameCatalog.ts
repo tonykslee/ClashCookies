@@ -4,6 +4,7 @@ import { getDuskMarketPurchaseControl } from "../DuskMarketPurchaseControl";
 import { isDuskMarketActiveRuntime } from "../DuskMarketService";
 import { policyDecision } from "../platformPolicy/activePolicy";
 import { DUSK_CLEAN_NICKNAME_DAYS, type DuskCatalogEntry } from "./contracts";
+import { isDuskRewardSaleApproved } from "./saleGate";
 
 export type DuskNicknameSale =
   | { status: "on_sale"; priceDuskits: number; revision: number }
@@ -12,6 +13,7 @@ export type DuskNicknameSale =
 export async function readDuskNicknameSale(guildId: string, env: NodeJS.ProcessEnv = process.env): Promise<DuskNicknameSale> {
   const off = (reason: string, priceDuskits: number | null = null): DuskNicknameSale =>
     ({ status: "off_sale", priceDuskits, reason });
+  if (!isDuskRewardSaleApproved("clean-nickname", env)) return off("The clean nickname is not on sale yet.");
   if (policyDecision("duskit", { guildId }) === "refused") return off("Duskits are turned off here.");
   const authority = await getDuskGuildEconomyAuthority(guildId, undefined, env);
   if (authority.source !== "database") return off("The clean nickname is not set up in this server.");

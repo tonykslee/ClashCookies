@@ -8,6 +8,12 @@ const mocks = vi.hoisted(() => ({
   balance: vi.fn(),
   authority: vi.fn(),
   control: vi.fn(),
+  links: vi.fn(),
+  players: vi.fn(),
+}));
+
+vi.mock("../src/prisma", () => ({
+  prisma: { playerLink: { findMany: mocks.links }, playerCurrent: { findMany: mocks.players } },
 }));
 
 vi.mock("../src/services/duskRewards/nicknameService", () => ({
@@ -29,6 +35,8 @@ import { handleDuskNicknameMarket } from "../src/commands/duskNicknameMarket";
 import { defaultDuskGuildEconomyConfig } from "../src/services/DuskGuildEconomySettings";
 import { readDuskNicknameSale } from "../src/services/duskRewards/nicknameCatalog";
 import { createDiscordNicknameGateway } from "../src/services/duskRewards/nicknameGateway";
+import { createNicknameGrantHandler } from "../src/services/duskRewards/nicknameHandler";
+import { listDuskMemberClanTags } from "../src/services/duskRewards/nicknameRestore";
 
 const GUILD = "500000000000000005";
 const USER = "600000000000000006";
@@ -78,8 +86,24 @@ describe("clean nickname gateway", () => {
   });
 });
 
+describe("clean nickname scheduler evidence", () => {
+  it("reads the current clans of every linked account, and says unknown when one is not recorded", async () => {
+    mocks.links.mockResolvedValue([{ playerTag: "#A" }, { playerTag: "#B" }]);
+    mocks.players.mockResolvedValue([{ playerTag: "#A", currentClanTag: "#CLAN" }, { playerTag: "#B", currentClanTag: null }]);
+    await expect(listDuskMemberClanTags(USER)).resolves.toEqual(["#CLAN"]);
+    mocks.players.mockResolvedValue([{ playerTag: "#A", currentClanTag: "#CLAN" }]);
+    await expect(listDuskMemberClanTags(USER)).resolves.toBeNull();
+  });
+
+  it("retries while the server cannot be reached", async () => {
+    const handler = createNicknameGrantHandler({ guilds: { fetch: vi.fn().mockRejectedValue(new Error("down")) } } as any);
+    await expect(handler.expire({ guildId: GUILD } as any, new Date())).resolves.toMatchObject({ status: "retry" });
+    await expect(handler.reconcile({ guildId: GUILD } as any, new Date())).resolves.toMatchObject({ status: "retry" });
+  });
+});
+
 describe("clean nickname sale state", () => {
-  const env = { POLLING_ENV: "prod" } as NodeJS.ProcessEnv;
+  const env = { POLLING_ENV: "prod", DUSK_REWARD_SALES: "clean-nickname" } as NodeJS.ProcessEnv;
   const config = (priceDuskits: number | null, enabled = true) => {
     const value = defaultDuskGuildEconomyConfig(GUILD);
     value.market.mode = "open";
@@ -96,6 +120,12 @@ describe("clean nickname sale state", () => {
       mocks.authority.mockResolvedValue(authority);
       await expect(readDuskNicknameSale(GUILD, env)).resolves.toMatchObject({ status: "off_sale" });
     }
+  });
+
+  it("is off sale until the operator approves the type", async () => {
+    mocks.authority.mockResolvedValue(config(30));
+    await expect(readDuskNicknameSale(GUILD, { POLLING_ENV: "prod" } as NodeJS.ProcessEnv))
+      .resolves.toMatchObject({ status: "off_sale" });
   });
 
   it("is off sale outside the active production runtime", async () => {

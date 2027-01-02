@@ -7,7 +7,7 @@ const databaseUrl = process.env.DUSK_CLEAN_NICKNAME_PG_TEST_URL;
 if (databaseUrl) process.env.DATABASE_URL = databaseUrl;
 
 describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => {
-  const ENV = { POLLING_ENV: "prod", POLLING_MODE: "active" } as NodeJS.ProcessEnv;
+  const ENV = { POLLING_ENV: "prod", POLLING_MODE: "active", DUSK_REWARD_SALES: "clean-nickname" } as NodeJS.ProcessEnv;
   const NOW = new Date("2027-01-02T00:00:00Z");
   const DAY = 86_400_000;
   let sequence = 0;
@@ -50,7 +50,15 @@ describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => 
 
   const service = () => import("../src/services/duskRewards/nicknameService");
   const ledger = async () => (await import("../src/services/DuskLedgerService")).duskLedgerService;
-  const deps = { env: ENV, listTrackedClans: async () => [{ tag: "#2CGG9GGRV", name: "Rising Dawn", shortName: "RD" }] };
+  let memberClans: string[] | null = ["#2CGG9GGRV"];
+  const deps = {
+    env: ENV,
+    listTrackedClans: async () => [
+      { tag: "#2CGG9GGRV", name: "Rising Dawn", shortName: "RD" },
+      { tag: "#2QVGPQ9C", name: "Dusk Two", shortName: "D2" },
+    ],
+    listMemberClanTags: async () => memberClans,
+  };
 
   async function settings(patch: { mode?: string; enabled?: boolean; priceDuskits?: number | null; revision?: number } = {}) {
     const { defaultDuskGuildEconomyConfig } = await import("../src/services/DuskGuildEconomySettings");
@@ -87,6 +95,7 @@ describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => 
 
   beforeEach(async () => {
     sequence += 1;
+    memberClans = ["#2CGG9GGRV"];
     const suffix = `${Date.now()}${sequence}`.slice(-14);
     guildId = `51${suffix}00`;
     userId = `61${suffix}00`;
@@ -273,7 +282,7 @@ describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => 
     const handlers = {
       nickname: {
         reconcile: (row: any, now: Date) => reconcileDuskNicknameGrant(row, gateway, now),
-        expire: (row: any, now: Date) => expireDuskNicknameGrant(row, gateway, now),
+        expire: (row: any, now: Date) => expireDuskNicknameGrant(row, gateway, now, deps),
       },
     };
     const expiresAt = (await grant()).expiresAt!;
@@ -289,10 +298,10 @@ describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => 
     await buy(gateway);
     const { expireDuskNicknameGrant } = await service();
     gateway.absent = true;
-    await expireDuskNicknameGrant(await grant(), gateway, NOW);
+    await expireDuskNicknameGrant(await grant(), gateway, NOW, deps);
     gateway.absent = false;
     gateway.nickname = null;
-    await expect(expireDuskNicknameGrant(await grant(), gateway, NOW)).resolves.toEqual({ status: "done" });
+    await expect(expireDuskNicknameGrant(await grant(), gateway, NOW, deps)).resolves.toEqual({ status: "done" });
     expect(gateway.nickname).toBeNull();
     expect(gateway.sent).toEqual(["Tilo"]);
   });
@@ -301,17 +310,70 @@ describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => 
     const gateway = member(null, "Tilo | RD");
     await buy(gateway);
     const { expireDuskNicknameGrant } = await service();
-    await expect(expireDuskNicknameGrant(await grant(), gateway, NOW)).resolves.toEqual({ status: "done" });
+    await expect(expireDuskNicknameGrant(await grant(), gateway, NOW, deps)).resolves.toEqual({ status: "done" });
     expect(gateway.sent).toEqual(["Tilo", null]);
     expect(gateway.nickname).toBeNull();
     expect((await grant()).state).toBe("EXPIRED");
+  });
+
+  it("does not bring back the suffix of a clan the member has left", async () => {
+    const gateway = member();
+    await buy(gateway);
+    memberClans = [];
+    await expect((await service()).expireDuskNicknameGrant(await grant(), gateway, NOW, deps)).resolves.toEqual({ status: "done" });
+    expect(gateway.nickname).toBe("Tilo");
+    expect(gateway.sent).toEqual(["Tilo"]);
+    expect((await grant()).state).toBe("EXPIRED");
+  });
+
+  it("restores only the suffixes of clans the member is still in", async () => {
+    memberClans = ["#2CGG9GGRV", "#2QVGPQ9C"];
+    const gateway = member("Tilo | RD | D2");
+    await buy(gateway);
+    memberClans = ["#2QVGPQ9C"];
+    await (await service()).expireDuskNicknameGrant(await grant(), gateway, NOW, deps);
+    expect(gateway.nickname).toBe("Tilo | D2");
+  });
+
+  it("waits to restore while the member's clan cannot be confirmed", async () => {
+    const gateway = member();
+    await buy(gateway);
+    memberClans = null;
+    await expect((await service()).expireDuskNicknameGrant(await grant(), gateway, NOW, deps))
+      .resolves.toMatchObject({ status: "retry" });
+    expect(gateway.nickname).toBe("Tilo");
+    expect((await grant()).state).toBe("ACTIVE");
+  });
+
+  it("sells nothing without operator approval but still finishes what was sold", async () => {
+    const gateway = member();
+    await buy(gateway);
+    const closed = { ...deps, env: { ...ENV, DUSK_REWARD_SALES: "" } };
+    const { expireDuskNicknameGrant, quoteDuskNickname } = await service();
+    await expireDuskNicknameGrant(await grant(), gateway, NOW, closed);
+    expect(gateway.nickname).toBe("Tilo | RD");
+    await expect(quoteDuskNickname({ guildId, discordUserId: userId, gateway, ...closed }))
+      .resolves.toMatchObject({ status: "unavailable" });
+  });
+
+  it("lets an administrator settle a stuck purchase only from what a fresh read shows", async () => {
+    const gateway = member();
+    gateway.mode = "lost";
+    await buy(gateway);
+    const { reconcileDuskNicknamePurchase } = await service();
+    const run = () => reconcileDuskNicknamePurchase({ guildId, discordUserId: userId, gateway });
+    await expect(run()).resolves.toBe("held");
+    gateway.nickname = "Tilo";
+    await expect(run()).resolves.toBe("settled");
+    await expect(run()).resolves.toBe("none");
+    expect(gateway.sent).toHaveLength(1);
   });
 
   it("leaves a nickname the member changed and ends the grant", async () => {
     const gateway = member();
     await buy(gateway);
     gateway.nickname = "Chosen by me";
-    await (await service()).expireDuskNicknameGrant(await grant(), gateway, NOW);
+    await (await service()).expireDuskNicknameGrant(await grant(), gateway, NOW, deps);
     expect(gateway.nickname).toBe("Chosen by me");
     expect(gateway.sent).toEqual(["Tilo"]);
     expect((await grant()).state).toBe("EXPIRED");
@@ -327,7 +389,7 @@ describe.skipIf(!databaseUrl)("Dusk clean nickname purchase and restore", () => 
     const gateway = member();
     await buy(gateway);
     fail(gateway);
-    await expect((await service()).expireDuskNicknameGrant(await grant(), gateway, NOW))
+    await expect((await service()).expireDuskNicknameGrant(await grant(), gateway, NOW, deps))
       .resolves.toMatchObject({ status: "retry" });
     expect((await grant()).state).toBe("ACTIVE");
   });
