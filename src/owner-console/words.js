@@ -338,3 +338,26 @@ export function startingStages(policy) {
   }
   return [...[...groups].map(([label, names]) => `${label}: ${names.join(", ")}.`), "Everything else: on.", "Blacklisted server clans: held."];
 }
+
+/** Failures Dusk answered itself were stored as successes until the release that added this screen. */
+export const OLD_FAILURES =
+  "Older uses that Dusk answered with its own error message were counted as successes. They count as failed only from this release.";
+
+/** Purpose: one line on whether anyone used the personal commands in the period that was read. */
+export function personalAnswer({ since, use }, now) {
+  if (!use) return "Unknown. Personal use could not be read.";
+  // Shorter than 30 days only while personal use is newer than that.
+  const period = now - Date.parse(since) > 29.5 * 24 * 60 * 60_000
+    ? "in the last 30 days"
+    : `since ${new Date(since).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" })}`;
+  return use.people
+    ? `Yes. ${use.people === 1 ? "1 person" : `${use.people} people`} used them ${period}.`
+    : `No. Nobody has used them ${period}.`;
+}
+
+/** Purpose: one command's totals in one place. */
+export function useSays({ people, uses, failed }, lastUsed) {
+  if (!uses) return "not used";
+  const who = people === 1 ? "1 person" : `${people} people`;
+  return `${who}, ${plural(uses, "use")}, ${failed} failed, last used ${lastUsed}`;
+}

@@ -82,7 +82,8 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
       url!,
       ["PlatformPolicyState", "PlatformPolicyChange", "PlatformPolicyRuntime", "PlatformPolicyGuild", "BotSetting",
         "GuildClan", "BlacklistClan", "GuildSetup", "TrackedClan", "ClanWarHistory", "FwaClanWarLogCurrent",
-        "SyncClanReadinessSnapshot", "BlacklistMemberTie", "BlacklistMemberTieCoverage", "LinkedClanHealth"],
+        "SyncClanReadinessSnapshot", "BlacklistMemberTie", "BlacklistMemberTieCoverage", "LinkedClanHealth",
+        "TelemetryUserCommandAggregate"],
       "owner_console_test",
     );
     for (let run = 0; run < 2; run += 1) {
@@ -184,6 +185,9 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     ['DELETE FROM "BlacklistMemberTie"', "BlacklistMemberTie"],
     ['UPDATE "BlacklistMemberTieCoverage" SET "observedAt" = now()', "BlacklistMemberTieCoverage"],
     ['UPDATE "TrackedClan" SET "name" = NULL', "TrackedClan"],
+    ['SELECT "totalDurationMs" FROM "TelemetryUserCommandAggregate"', "TelemetryUserCommandAggregate"],
+    ['UPDATE "TelemetryUserCommandAggregate" SET "count" = 0', "TelemetryUserCommandAggregate"],
+    ['DELETE FROM "TelemetryUserCommandAggregate"', "TelemetryUserCommandAggregate"],
     ['CREATE TABLE "Extra" ("id" INTEGER)', "schema public"],
   ])("refuses the role: %s", (statement, what) => {
     const run = prismaCli(["db", "execute", "--url", roleUrl, "--stdin"], `${statement};`);
@@ -280,6 +284,53 @@ describe.skipIf(!url)("owner console process (PostgreSQL, restricted role)", () 
     expect(partial.clans.find((row: any) => row.clanTag === bad)).toMatchObject({ similar: null, similarUnread: true });
     expect(prismaCli(["db", "execute", "--url", url!, "--file", ROLE_SQL]).status).toBe(0);
     expect((await overview("43")).clans.find((row: any) => row.clanTag === ours).syncs).toHaveLength(1);
+  }, 60_000);
+
+  it("counts personal use only outside servers Dusk is or was in, and says unknown without the grant", async () => {
+    const hours = (count: number) => new Date(Date.now() - count * 3_600_000);
+    const [with_, left, without] = [SERVER, "200000000000000007", "200000000000000008"];
+    const [ann, ben, cat] = ["300000000000000001", "300000000000000002", "300000000000000003"];
+    await prisma.platformPolicyGuild.create({
+      data: { guildId: left, name: "Left", isPrimary: false, joined: false, version: 0, status: "updated", attempts: 0, updatedAt: hours(1) },
+    });
+    const use = (commandName: string, guildId: string, userId: string, count: number, failureCount = 0, bucketStart = hours(2), subcommand = "") =>
+      ({ commandName, guildId, userId, count, failureCount, bucketStart, subcommand });
+    await prisma.telemetryUserCommandAggregate.createMany({
+      data: [
+        use("todo", "global", ann, 3, 1),
+        use("todo", "global", ann, 2, 0, hours(30)),
+        use("todo", without, ann, 1),
+        use("todo", without, ben, 4),
+        use("account", without, ben, 1, 0, hours(3), "view"),
+        // Through a server that has Dusk, or had it: never personal use.
+        use("todo", with_, cat, 50),
+        use("potion", left, cat, 50),
+        // Not a personal command, before personal use began, and older than the period.
+        use("link", "global", cat, 50),
+        use("potion", "global", cat, 50, 0, new Date("2026-12-27T23:00:00.000Z")),
+        use("potion", "global", cat, 50, 0, hours(31 * 24), "old"),
+      ],
+    });
+    const read = async () => (await send("/api/personal-use")).body;
+
+    await prisma.$executeRawUnsafe(`REVOKE SELECT ("userId") ON "TelemetryUserCommandAggregate" FROM dusk_owner_console`);
+    expect((await read()).use).toBeNull();
+    // The rest of the console keeps working.
+    expect((await send("/api/policy")).body.saved).toBe(true);
+    expect(prismaCli(["db", "execute", "--url", url!, "--file", ROLE_SQL]).status).toBe(0);
+
+    const answer = await read();
+    const row = (command: string) => answer.use.commands.find((entry: any) => entry.command === command);
+    expect(answer.use.people).toBe(2);
+    expect(row("todo")).toMatchObject({
+      total: { people: 2, uses: 10, failed: 1 },
+      direct: { people: 1, uses: 5, failed: 1 },
+      server: { people: 2, uses: 5, failed: 0 },
+    });
+    expect(row("todo").total.lastUsedAt).toBe(row("todo").direct.lastUsedAt);
+    expect(row("account").total).toMatchObject({ people: 1, uses: 1 });
+    expect(row("potion").total).toEqual({ people: 0, uses: 0, failed: 0, lastUsedAt: null });
+    for (const id of [ann, ben, cat, without, left]) expect(JSON.stringify(answer)).not.toContain(id);
   }, 60_000);
 
   it("finishes the request in flight on SIGTERM, then exits 0 having logged no value", async () => {

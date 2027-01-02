@@ -7,6 +7,8 @@ export type TelemetryCommandContext = {
   commandName: string;
   subcommand: string;
   interactionId: string;
+  /** Set by a command that caught its own error and answered with an error message. */
+  answeredWithError?: boolean;
 };
 
 const telemetryContextStorage = new AsyncLocalStorage<TelemetryCommandContext>();
@@ -17,6 +19,12 @@ export async function runWithTelemetryContext<T>(
   run: () => Promise<T>
 ): Promise<T> {
   return telemetryContextStorage.run(context, run);
+}
+
+/** Purpose: count this run as failed although the handler returns normally. Does nothing outside a command. */
+export function markCommandAnsweredWithError(): void {
+  const context = telemetryContextStorage.getStore();
+  if (context) context.answeredWithError = true;
 }
 
 /** Purpose: get the current command telemetry context when one is active. */

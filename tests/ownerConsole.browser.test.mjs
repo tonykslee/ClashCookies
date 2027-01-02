@@ -23,7 +23,7 @@ const SHOTS = process.env.OWNER_CONSOLE_SHOTS;
 
 /* ---- the database, in memory, under the real store ---- */
 
-const db = { state: null, runtime: null, changes: [], servers: [], links: [], tables: {}, broken: [] };
+const db = { state: null, runtime: null, changes: [], servers: [], links: [], tables: {}, broken: [], use: [] };
 /** The tables the Servers and Clans screens read. */
 const emptyTables = () => ({
   guildClan: [], blacklistClan: [], guildSetup: [], trackedClan: [], blacklistMemberTie: [], blacklistMemberTieCoverage: [],
@@ -52,6 +52,8 @@ const newestFirst = (rows) => [...rows].sort((a, b) => b.version - a.version);
 const fakePrisma = {
   $transaction: (run) => run(fakePrisma),
   $executeRaw: async () => 1,
+  // The Personal screen's totals. Which rows are counted is proved against PostgreSQL.
+  $queryRaw: async () => copy(db.use),
   $disconnect: async () => {},
   ...Object.fromEntries(Object.keys(emptyTables()).map((name) => [name, { findMany: table(name) }])),
   guildClan: {
@@ -130,7 +132,7 @@ after(async () => {
 });
 
 beforeEach(() => {
-  Object.assign(db, { state: null, runtime: null, changes: [], servers: [], links: [], tables: emptyTables(), broken: [] });
+  Object.assign(db, { state: null, runtime: null, changes: [], servers: [], links: [], tables: emptyTables(), broken: [], use: [] });
   account = OWNER;
   clockOffset = 0;
   server.handler = server.newHandler();
@@ -895,6 +897,64 @@ for (const [label, viewport] of [['desktop 1440x1000', DESKTOP], ['phone 360x800
         else await page.keyboard.press('Escape');
       }
     }
+  });
+}
+
+/* ---- personal command use ---- */
+
+const totals = (command, place, people, uses, failed, at) => ({ command, place, people, uses, failed, lastUsedAt: at });
+/** What the database's grouping answers: each command by place, each command, and everyone. */
+const someUse = () => [
+  totals('todo', 'direct', 4, 19, 1, hoursAgo(1)), totals('todo', 'server', 2, 6, 0, hoursAgo(50)),
+  totals('todo', null, 5, 25, 1, hoursAgo(1)),
+  totals('potion', 'server', 1, 3, 1, hoursAgo(26)), totals('potion', null, 1, 3, 1, hoursAgo(26)),
+  totals(null, null, 5, 28, 2, hoursAgo(1)),
+];
+const noUse = () => [totals(null, null, 0, 0, 0, null)];
+
+for (const [label, viewport] of [['desktop 1440x1000', DESKTOP], ['phone 360x800', PHONE]]) {
+  test(`${label}: the Personal screen says who used what, says when nobody did, and never shows unread as zero`, async (t) => {
+    db.servers = [recorded(HOME_ID, 'Rising Dawn', { isPrimary: true })];
+    db.use = someUse();
+    const page = await signIn(t, { viewport, scale: SHOTS ? 2 : 1 });
+    const view = page.locator('.main');
+    const shot = async (name) => {
+      if (!SHOTS) return;
+      mkdirSync(SHOTS, { recursive: true });
+      await page.mouse.move(0, 0);
+      await page.screenshot({ path: join(SHOTS, `${name}-${viewport === PHONE ? 'phone' : 'desktop'}.png`) });
+    };
+    await tab(page, 'Personal').click();
+    await view.getByText(/^Yes\. 5 people used them /).waitFor();
+    const rows = await view.locator('ul.use li').allInnerTexts();
+    assert.match(rows[0], /\/todo\s+5 people, 25 uses, 1 failed, last used today/);
+    assert.match(rows[0], /Direct message: 4 people, 19 uses, 1 failed[\s\S]*Server without Dusk: 2 people, 6 uses, 0 failed/);
+    assert.match(rows[1], /\/potion[\s\S]*Direct message: not used\s+Server without Dusk: 1 person, 3 uses, 1 failed/);
+    assert.match(rows[2], /\/account\s+Not used yet/);
+    await view.getByText(/counted as successes/).waitFor();
+    await noSideScroll(page, 'personal');
+    if (viewport === PHONE) await touchTargets(page, 'personal', 'body');
+    await shot('personal-used');
+
+    // The next read is a new console's, so nothing is answered from the last one's cache.
+    const again = async () => {
+      server.handler = server.newHandler();
+      await page.reload();
+      await page.locator('.status').waitFor();
+      await tab(page, 'Personal').click();
+    };
+    db.use = noUse();
+    await again();
+    await view.getByText(/^No\. Nobody has used them /).waitFor();
+    assert.equal(await view.locator('ul.use li', { hasText: 'Not used yet' }).count(), 3);
+    await shot('personal-none');
+
+    // With no server recorded, server use cannot be left out.
+    db.servers = [];
+    await again();
+    await view.getByText('Unknown. Personal use could not be read.').waitFor();
+    assert.equal(await view.locator('ul.use').count(), 0);
+    assert.deepEqual(page.problems, []);
   });
 }
 
