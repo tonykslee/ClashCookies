@@ -1,5 +1,6 @@
 import { prisma } from "../../prisma";
 import type { DiscordLevelProgressReadPort } from "./viewAdapters";
+import { isValidDiscordLevelProgressXp } from "./contracts";
 
 /** Read-only access to guild-local progress. It never creates identities, enrollment, wallets or progress rows. */
 export const discordLevelProgressReader: DiscordLevelProgressReadPort = {
@@ -21,6 +22,9 @@ export const discordLevelProgressReader: DiscordLevelProgressReadPort = {
       where: { guildId_identityId: { guildId, identityId } },
       select: { totalXp: true },
     });
+    if (progress && !isValidDiscordLevelProgressXp(progress.totalXp)) {
+      throw new Error("Stored Discord level progress violates its persistence invariants.");
+    }
     return progress?.totalXp ?? null;
   },
   async readLeaderboard(guildId, limit) {
@@ -30,6 +34,11 @@ export const discordLevelProgressReader: DiscordLevelProgressReadPort = {
       take: Math.min(10, Math.max(0, limit)),
       select: { totalXp: true, identity: { select: { binding: { select: { discordUserId: true } } } } },
     });
-    return rows.map((row) => ({ discordUserId: row.identity.binding?.discordUserId ?? null, totalXp: row.totalXp }));
+    return rows.map((row) => {
+      if (!isValidDiscordLevelProgressXp(row.totalXp)) {
+        throw new Error("Stored Discord leaderboard progress violates its persistence invariants.");
+      }
+      return { discordUserId: row.identity.binding?.discordUserId ?? null, totalXp: row.totalXp };
+    });
   },
 };

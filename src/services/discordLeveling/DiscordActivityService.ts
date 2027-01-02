@@ -11,6 +11,7 @@ import {
   DISCORD_LEVEL_PRESENT_POLICY_VERSION,
   DUSK_DISCORD_LEVEL_PRIVACY_READY,
   admitLevelProgressWrite,
+  isValidDiscordLevelProgressXp,
   type DiscordLevelActivityCommit,
   type DiscordLevelMessageCandidate,
   type DiscordLevelMilestoneSnapshot,
@@ -433,6 +434,7 @@ export class DiscordActivityService {
     }
 
     const oldXp = current?.totalXp ?? 0n;
+    if (!isValidDiscordLevelProgressXp(oldXp)) throw new Error("Stored Discord level progress violates its persistence invariants.");
     const totalXp = oldXp + 1n;
     const level = levelFromXp(totalXp);
     await tx.discordLevelProgress.upsert({

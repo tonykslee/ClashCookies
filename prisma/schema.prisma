@@ -3388,7 +3388,7 @@ model DiscordLevelProgress {
 
   @@id([guildId, identityId])
   @@index([identityId])
-  @@index([guildId, totalXp(sort: Desc), identityId])
+  @@index([guildId, totalXp, identityId])
 }
 
 /// Short-lived distinct-message receipt. Stores only a digest of the Discord message ID, never its content.
@@ -3445,7 +3445,7 @@ model DuskLevelPresentWeek {
 
 /// One fixed, private reward for one eligible level crossing. DuskLedgerService remains the only currency owner.
 model DuskLevelPresent {
-  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  id                String   @id @default(uuid()) @db.Uuid
   guildId           String
   identityId        String   @db.Uuid
   level             Int

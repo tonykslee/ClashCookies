@@ -7,6 +7,9 @@ import {
   admitLevelProgressWrite,
   evaluateLevelPresentEligibility,
   evaluateLevelProgressAdmission,
+  isValidDiscordLevelMilestoneValues,
+  isValidDiscordLevelProgressXp,
+  isValidDuskLevelPresentValues,
 } from "../src/services/discordLeveling/contracts";
 import { levelFromXp, levelThreshold } from "../src/services/discordLeveling/levelCurve";
 
@@ -92,6 +95,34 @@ describe("Discord level admission contract", () => {
       .toEqual({ allowed: false, reason: "FEATURE_DISABLED" });
     expect(evaluateLevelProgressAdmission({ ...ready, runtimeCanWrite: false }))
       .toEqual({ allowed: false, reason: "RUNTIME_CANNOT_WRITE" });
+  });
+});
+
+describe("leveling persistence invariants", () => {
+  it("rejects negative progress, invalid milestone values, and caps outside 0..3", () => {
+    expect(isValidDiscordLevelProgressXp(0n)).toBe(true);
+    expect(isValidDiscordLevelProgressXp(-1n)).toBe(false);
+    expect(isValidDiscordLevelMilestoneValues({ level: 1, crossingXp: 10n, presentCapSnapshot: 3 })).toBe(true);
+    expect(isValidDiscordLevelMilestoneValues({ level: 0, crossingXp: 10n, presentCapSnapshot: 3 })).toBe(false);
+    expect(isValidDiscordLevelMilestoneValues({ level: 1, crossingXp: 0n, presentCapSnapshot: 3 })).toBe(false);
+    expect(isValidDiscordLevelMilestoneValues({ level: 1, crossingXp: 10n, presentCapSnapshot: 4 })).toBe(false);
+  });
+
+  it("requires fixed present rewards and consistent open state evidence", () => {
+    const unopened = {
+      level: 1,
+      rewardAmount: 10,
+      policyVersion: "discord-level-present-v1:r1",
+      issuedWeekStart: new Date("2027-01-04T00:00:00.000Z"),
+      state: "UNOPENED",
+      openedAt: null,
+      ledgerEntryId: null,
+    };
+    expect(isValidDuskLevelPresentValues(unopened)).toBe(true);
+    expect(isValidDuskLevelPresentValues({ ...unopened, rewardAmount: 11 })).toBe(false);
+    expect(isValidDuskLevelPresentValues({ ...unopened, openedAt: new Date() })).toBe(false);
+    expect(isValidDuskLevelPresentValues({ ...unopened, state: "OPENED" })).toBe(false);
+    expect(isValidDuskLevelPresentValues({ ...unopened, state: "OPENED", openedAt: new Date(), ledgerEntryId: "ledger-1" })).toBe(true);
   });
 });
 

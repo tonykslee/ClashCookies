@@ -3,8 +3,11 @@ import { randomInt } from "node:crypto";
 import { readDuskEarningControlLocked } from "../DuskEarningRuntimeControl";
 import { duskEarningWeekStart } from "../DuskEarningPolicy";
 import {
+  DISCORD_LEVEL_PRESENT_MAX_WEEKLY_CAP,
   DISCORD_LEVEL_PRESENT_POLICY_VERSION,
   evaluateLevelPresentEligibility,
+  isValidDiscordLevelMilestoneValues,
+  isValidDuskLevelPresentValues,
   type DiscordLevelMilestoneSnapshot,
   type EffectiveDiscordLevelPresentSettingsSnapshot,
   type LevelPresentEligibility,
@@ -69,6 +72,13 @@ export async function issueDiscordLevelPresentAtCrossing(
   const snapshot = input.milestone;
   const settings: EffectiveDiscordLevelPresentSettingsSnapshot = Object.freeze({ ...input.settings });
   if (settings.guildId !== snapshot.guildId) throw new Error("Present settings guild does not match crossing guild.");
+  if (!isValidDiscordLevelMilestoneValues({ level: snapshot.level, crossingXp: snapshot.crossingXp, presentCapSnapshot: settings.weeklyPresentIssuanceCap }) ||
+      !Number.isSafeInteger(settings.revision) || settings.revision < 0 ||
+      !Number.isFinite(snapshot.reachedAt.getTime()) || !snapshot.identityId || !snapshot.curveVersion ||
+      !Number.isSafeInteger(settings.weeklyPresentIssuanceCap) ||
+      settings.weeklyPresentIssuanceCap < 0 || settings.weeklyPresentIssuanceCap > DISCORD_LEVEL_PRESENT_MAX_WEEKLY_CAP) {
+    throw new Error("Discord level crossing contains invalid persisted policy values.");
+  }
   const weekStart = duskEarningWeekStart(snapshot.reachedAt);
   const lockKey = `dusk-level-present:${snapshot.guildId}:${snapshot.identityId}`;
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
@@ -77,10 +87,18 @@ export async function issueDiscordLevelPresentAtCrossing(
     where: { guildId_identityId_level: { guildId: snapshot.guildId, identityId: snapshot.identityId, level: snapshot.level } },
   });
   if (existing) {
+    if (!isValidDiscordLevelMilestoneValues({
+      level: existing.level,
+      crossingXp: existing.crossingXp,
+      presentCapSnapshot: existing.presentCapSnapshot,
+    })) throw new Error("Stored Discord level milestone violates its persistence invariants.");
     if (existing.crossingXp !== snapshot.crossingXp || existing.reachedAt.getTime() !== snapshot.reachedAt.getTime() || existing.curveVersion !== snapshot.curveVersion) {
       throw new Error("Discord level milestone replay does not match its durable crossing.");
     }
     const present = await tx.duskLevelPresent.findUnique({ where: { milestoneId: existing.id } });
+    if (present && !isValidDuskLevelPresentValues(present)) {
+      throw new Error("Stored Dusk present violates its persistence invariants.");
+    }
     if ((existing.presentOutcome === "PRESENT_ISSUED") !== Boolean(present)) {
       throw new Error("Discord level milestone and fixed present inventory disagree.");
     }
@@ -107,6 +125,9 @@ export async function issueDiscordLevelPresentAtCrossing(
     select: { issuedCount: true },
   });
   const issuedThisWeek = bucket?.issuedCount ?? 0;
+  if (!Number.isSafeInteger(issuedThisWeek) || issuedThisWeek < 0) {
+    throw new Error("Weekly present bucket violates its persistence invariants.");
+  }
   const inventoryCount = await tx.duskLevelPresent.count({
     where: { guildId: snapshot.guildId, identityId: snapshot.identityId, issuedWeekStart: weekStart },
   });
@@ -154,6 +175,11 @@ export async function issueDiscordLevelPresentAtCrossing(
     : (await tx.discordLevelMilestone.create({ data: milestoneData })).id;
   const milestone = await tx.discordLevelMilestone.findUnique({ where: { id: milestoneId } });
   if (!milestone) throw new Error("Present crossing milestone was not persisted in the transaction.");
+  if (!isValidDiscordLevelMilestoneValues({
+    level: milestone.level,
+    crossingXp: milestone.crossingXp,
+    presentCapSnapshot: milestone.presentCapSnapshot,
+  })) throw new Error("Persisted Discord level milestone violates its invariants.");
 
   if (outcome === "PRESENT_ISSUED") {
     const rewardAmount = randomInt(1, 11);
@@ -175,6 +201,9 @@ export async function issueDiscordLevelPresentAtCrossing(
         state: DuskLevelPresentState.UNOPENED,
       },
     });
+    if (!isValidDuskLevelPresentValues(present)) {
+      throw new Error("Created Dusk present violates its persistence invariants.");
+    }
   }
   return { outcome, milestone, present, snapshot: crossingSnapshot, duplicate: false };
 }

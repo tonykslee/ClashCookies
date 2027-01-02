@@ -289,7 +289,7 @@
     },
     {
       "path": "prisma/migrations/20270102130000_dusk_discord_leveling/migration.sql",
-      "sha256": "86359286272ab917be3551a288f31d1c8f4f8aa316129254db889c5c955cdcdb"
+      "sha256": "0cd7d483d74cc7619fa41a66596991c9a46bd1188b9b63c2158777a06a4cfb53"
     }
   ]
 }

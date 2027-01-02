@@ -15,8 +15,7 @@ CREATE TABLE "DiscordLevelProgress" (
     "lastQualifiedAt" TIMESTAMP(3),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
-    CONSTRAINT "DiscordLevelProgress_pkey" PRIMARY KEY ("guildId", "identityId"),
-    CONSTRAINT "DiscordLevelProgress_totalXp_check" CHECK ("totalXp" >= 0)
+    CONSTRAINT "DiscordLevelProgress_pkey" PRIMARY KEY ("guildId", "identityId")
 );
 
 CREATE TABLE "DiscordActivityReceipt" (
@@ -43,12 +42,7 @@ CREATE TABLE "DiscordLevelMilestone" (
     "curveVersion" VARCHAR(64) NOT NULL,
     "presentPolicyVersion" VARCHAR(64),
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT "DiscordLevelMilestone_pkey" PRIMARY KEY ("id"),
-    CONSTRAINT "DiscordLevelMilestone_level_check" CHECK ("level" > 0),
-    CONSTRAINT "DiscordLevelMilestone_crossingXp_check" CHECK ("crossingXp" > 0),
-    CONSTRAINT "DiscordLevelMilestone_presentCapSnapshot_check" CHECK ("presentCapSnapshot" IS NULL OR "presentCapSnapshot" >= 0),
-    CONSTRAINT "DiscordLevelMilestone_id_guildId_identityId_level_key" UNIQUE ("id", "guildId", "identityId", "level"),
-    CONSTRAINT "DiscordLevelMilestone_guildId_identityId_level_key" UNIQUE ("guildId", "identityId", "level")
+    CONSTRAINT "DiscordLevelMilestone_pkey" PRIMARY KEY ("id")
 );
 
 CREATE TABLE "DuskLevelPresentWeek" (
@@ -57,12 +51,11 @@ CREATE TABLE "DuskLevelPresentWeek" (
     "weekStart" DATE NOT NULL,
     "issuedCount" INTEGER NOT NULL DEFAULT 0,
     "updatedAt" TIMESTAMP(3) NOT NULL,
-    CONSTRAINT "DuskLevelPresentWeek_pkey" PRIMARY KEY ("guildId", "identityId", "weekStart"),
-    CONSTRAINT "DuskLevelPresentWeek_issuedCount_check" CHECK ("issuedCount" >= 0)
+    CONSTRAINT "DuskLevelPresentWeek_pkey" PRIMARY KEY ("guildId", "identityId", "weekStart")
 );
 
 CREATE TABLE "DuskLevelPresent" (
-    "id" UUID NOT NULL DEFAULT gen_random_uuid(),
+    "id" UUID NOT NULL,
     "guildId" TEXT NOT NULL,
     "identityId" UUID NOT NULL,
     "level" INTEGER NOT NULL,
@@ -74,13 +67,7 @@ CREATE TABLE "DuskLevelPresent" (
     "state" "DuskLevelPresentState" NOT NULL DEFAULT 'UNOPENED',
     "openedAt" TIMESTAMP(3),
     "ledgerEntryId" TEXT,
-    CONSTRAINT "DuskLevelPresent_pkey" PRIMARY KEY ("id"),
-    CONSTRAINT "DuskLevelPresent_rewardAmount_check" CHECK ("rewardAmount" BETWEEN 1 AND 10),
-    CONSTRAINT "DuskLevelPresent_level_check" CHECK ("level" > 0),
-    CONSTRAINT "DuskLevelPresent_state_check" CHECK (
-        ("state" = 'UNOPENED' AND "openedAt" IS NULL AND "ledgerEntryId" IS NULL)
-        OR ("state" = 'OPENED' AND "openedAt" IS NOT NULL AND "ledgerEntryId" IS NOT NULL)
-    )
+    CONSTRAINT "DuskLevelPresent_pkey" PRIMARY KEY ("id")
 );
 
 CREATE UNIQUE INDEX "DiscordActivityReceipt_guildId_messageDigest_key"
@@ -91,10 +78,14 @@ CREATE INDEX "DiscordActivityReceipt_expiresAt_idx"
     ON "DiscordActivityReceipt"("expiresAt");
 
 CREATE INDEX "DiscordLevelProgress_guildId_totalXp_identityId_idx"
-    ON "DiscordLevelProgress"("guildId", "totalXp" DESC, "identityId");
+    ON "DiscordLevelProgress"("guildId", "totalXp", "identityId");
 CREATE INDEX "DiscordLevelProgress_identityId_idx"
     ON "DiscordLevelProgress"("identityId");
 
+CREATE UNIQUE INDEX "DiscordLevelMilestone_id_guildId_identityId_level_key"
+    ON "DiscordLevelMilestone"("id", "guildId", "identityId", "level");
+CREATE UNIQUE INDEX "DiscordLevelMilestone_guildId_identityId_level_key"
+    ON "DiscordLevelMilestone"("guildId", "identityId", "level");
 CREATE INDEX "DiscordLevelMilestone_identityId_reachedAt_idx"
     ON "DiscordLevelMilestone"("identityId", "reachedAt");
 CREATE INDEX "DiscordLevelMilestone_guildId_level_reachedAt_idx"
@@ -121,24 +112,17 @@ CREATE INDEX "DuskLevelPresent_identityId_issuedWeekStart_idx"
 CREATE UNIQUE INDEX "DuskLedgerEntry_id_guildId_beneficiaryIdentityId_key"
     ON "DuskLedgerEntry"("id", "guildId", "beneficiaryIdentityId");
 
-ALTER TABLE "DiscordLevelProgress"
-    ADD CONSTRAINT "DiscordLevelProgress_identityId_fkey"
+ALTER TABLE "DiscordLevelProgress" ADD CONSTRAINT "DiscordLevelProgress_identityId_fkey"
     FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
-ALTER TABLE "DiscordActivityReceipt"
-    ADD CONSTRAINT "DiscordActivityReceipt_identityId_fkey"
+ALTER TABLE "DiscordActivityReceipt" ADD CONSTRAINT "DiscordActivityReceipt_identityId_fkey"
     FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
-ALTER TABLE "DiscordLevelMilestone"
-    ADD CONSTRAINT "DiscordLevelMilestone_identityId_fkey"
+ALTER TABLE "DiscordLevelMilestone" ADD CONSTRAINT "DiscordLevelMilestone_identityId_fkey"
     FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
-ALTER TABLE "DuskLevelPresentWeek"
-    ADD CONSTRAINT "DuskLevelPresentWeek_identityId_fkey"
+ALTER TABLE "DuskLevelPresentWeek" ADD CONSTRAINT "DuskLevelPresentWeek_identityId_fkey"
     FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
-ALTER TABLE "DuskLevelPresent"
-    ADD CONSTRAINT "DuskLevelPresent_identityId_fkey"
-    FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE,
-    ADD CONSTRAINT "DuskLevelPresent_milestoneId_guildId_identityId_level_fkey"
-    FOREIGN KEY ("milestoneId", "guildId", "identityId", "level")
-    REFERENCES "DiscordLevelMilestone"("id", "guildId", "identityId", "level") ON DELETE RESTRICT ON UPDATE CASCADE,
-    ADD CONSTRAINT "DuskLevelPresent_ledgerEntryId_guildId_identityId_fkey"
-    FOREIGN KEY ("ledgerEntryId", "guildId", "identityId")
-    REFERENCES "DuskLedgerEntry"("id", "guildId", "beneficiaryIdentityId") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "DuskLevelPresent" ADD CONSTRAINT "DuskLevelPresent_identityId_fkey"
+    FOREIGN KEY ("identityId") REFERENCES "DuskIdentity"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "DuskLevelPresent" ADD CONSTRAINT "DuskLevelPresent_milestoneId_guildId_identityId_level_fkey"
+    FOREIGN KEY ("milestoneId", "guildId", "identityId", "level") REFERENCES "DiscordLevelMilestone"("id", "guildId", "identityId", "level") ON DELETE RESTRICT ON UPDATE CASCADE;
+ALTER TABLE "DuskLevelPresent" ADD CONSTRAINT "DuskLevelPresent_ledgerEntryId_guildId_identityId_fkey"
+    FOREIGN KEY ("ledgerEntryId", "guildId", "identityId") REFERENCES "DuskLedgerEntry"("id", "guildId", "beneficiaryIdentityId") ON DELETE RESTRICT ON UPDATE CASCADE;

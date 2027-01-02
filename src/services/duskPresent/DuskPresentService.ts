@@ -6,7 +6,7 @@ import {
   DuskLevelPresentAdmissionClosedError,
   duskLedgerService,
 } from "../DuskLedgerService";
-import { DiscordLevelPresentOpenRequest } from "../discordLeveling/contracts";
+import { isValidDuskLevelPresentValues, type DiscordLevelPresentOpenRequest } from "../discordLeveling/contracts";
 import { admitLevelPresentIssuance } from "./admission";
 
 const PRESENT_SOURCE = "discord-level-present";
@@ -62,6 +62,7 @@ export class DuskPresentService {
     if (!present || present.guildId !== request.guildId || present.identityId !== request.identityId) {
       return { status: "not-found", reason: "PRESENT_NOT_FOUND" };
     }
+    if (!isValidDuskLevelPresentValues(present)) return { status: "blocked", reason: "INVALID_PRESENT_RECORD" };
     if (present.state === DuskLevelPresentState.OPENED) {
       return hasMatchingLedgerSettlement(present)
         ? { status: "already-opened", present }

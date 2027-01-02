@@ -26,6 +26,42 @@ export const DUSK_DISCORD_LEVEL_PRIVACY_READY = false as const;
 
 export const DISCORD_LEVEL_CURVE_VERSION = "discord-level-v1";
 export const DISCORD_LEVEL_PRESENT_POLICY_VERSION = "discord-level-present-v1";
+export const DISCORD_LEVEL_PRESENT_MAX_WEEKLY_CAP = 3;
+
+/** Runtime equivalents of invariants that cannot be expressed in the migration allowlist. */
+export function isValidDiscordLevelProgressXp(totalXp: bigint): boolean {
+  return totalXp >= 0n;
+}
+
+export function isValidDiscordLevelMilestoneValues(input: Readonly<{
+  level: number;
+  crossingXp: bigint;
+  presentCapSnapshot: number | null;
+}>): boolean {
+  return Number.isSafeInteger(input.level) && input.level > 0 && input.crossingXp > 0n &&
+    (input.presentCapSnapshot === null || (
+      Number.isSafeInteger(input.presentCapSnapshot) && input.presentCapSnapshot >= 0 &&
+      input.presentCapSnapshot <= DISCORD_LEVEL_PRESENT_MAX_WEEKLY_CAP
+    ));
+}
+
+export function isValidDuskLevelPresentValues(input: Readonly<{
+  level: number;
+  rewardAmount: number;
+  policyVersion: string;
+  issuedWeekStart: Date;
+  state: string;
+  openedAt: Date | null;
+  ledgerEntryId: string | null;
+}>): boolean {
+  if (!Number.isSafeInteger(input.level) || input.level <= 0) return false;
+  if (!Number.isSafeInteger(input.rewardAmount) || input.rewardAmount < 1 || input.rewardAmount > 10) return false;
+  if (!input.policyVersion || !Number.isFinite(input.issuedWeekStart.getTime())) return false;
+  if (input.state === "UNOPENED") return input.openedAt === null && input.ledgerEntryId === null;
+  if (input.state === "OPENED") return input.openedAt instanceof Date && Number.isFinite(input.openedAt.getTime()) &&
+    typeof input.ledgerEntryId === "string" && input.ledgerEntryId.length > 0;
+  return false;
+}
 
 export type DiscordLevelGuildConfig = {
   levelingEnabled: boolean;
