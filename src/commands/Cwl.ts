@@ -761,10 +761,13 @@ function buildCwlMembersWeightAverageLine(
   }
   const averageK = (Math.round(summary.average / 100) / 10).toFixed(1);
   if (summary.partial) {
-    const caveat = summary.memberCount > size ? "unknowns may change ranking" : "some weights unknown";
-    return `Top ${size} known average current recorded weight: ${averageK}k (${summary.knownCount}/${summary.memberCount} weighted; ${caveat})`;
+    const coverage = `${summary.knownCount}/${size} target slots weighted; ${summary.knownCount}/${summary.memberCount} registered weights known`;
+    const caveat = summary.knownCount < summary.memberCount
+      ? summary.memberCount > size ? "; unknowns may change ranking" : "; some weights unknown"
+      : summary.memberCount < size ? `; only ${summary.memberCount} registered members` : "";
+    return `Top ${size} known average current recorded weight: ${averageK}k (${coverage}${caveat})`;
   }
-  return `Top ${size} average current recorded weight: ${averageK}k (${summary.selectedCount}/${summary.memberCount} spun members)`;
+  return `Top ${size} average current recorded weight: ${averageK}k (${summary.selectedCount}/${summary.memberCount} registered members)`;
 }
 
 function formatCwlRotationClanLabel(clanName: string | null, clanTag: string): string {
@@ -3505,13 +3508,11 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
   }
   const distinctRosterEntries = canonicalizeCwlSeasonRosterEntries(roster);
   const weightSummary = summarizeTopCwlSpinWeights({
-    registrationAvailable:
-      weightContext.registeredCount !== null && weightContext.registeredCount === distinctRosterEntries.length,
+    registeredPlayerTags: weightContext.registeredPlayerTags,
     warSize: weightContext.warSize,
     members: distinctRosterEntries.map((entry) => ({
       playerTag: entry.playerTag,
       weight: entry.currentWeight ?? null,
-      daysParticipated: entry.daysParticipated,
     })),
   });
   const [townHallEmojiByLevel, rosterContext] = await Promise.all([

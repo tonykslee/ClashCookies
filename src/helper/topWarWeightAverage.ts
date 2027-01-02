@@ -39,26 +39,34 @@ export function summarizeTopWarWeights(
     knownCount: known.length,
     selectedCount: selected.length,
     average,
-    partial: known.length !== byTag.size,
+    partial: selected.length < normalizedTarget || known.length !== byTag.size,
   };
 }
 
 /** Purpose: restrict CWL weight averages to the observed league-group cohort members who actually played. */
 export function summarizeTopCwlSpinWeights(input: {
-  registrationAvailable: boolean;
+  registeredPlayerTags: string[] | null;
   warSize: number | null;
-  members: Array<{ playerTag: string; weight: number | null; daysParticipated: number }>;
+  members: Array<{ playerTag: string; weight: number | null }>;
 }): CwlSpinWeightSummary {
-  if (!input.registrationAvailable) return { available: false, reason: "registration_unavailable" };
+  if (!input.registeredPlayerTags?.length) return { available: false, reason: "registration_unavailable" };
   if (!Number.isInteger(input.warSize) || (input.warSize ?? 0) <= 0) {
     return { available: false, reason: "war_size_unavailable" };
+  }
+  const registeredTags = input.registeredPlayerTags.map((playerTag) => normalizePlayerTag(playerTag));
+  if (registeredTags.some((playerTag) => !playerTag)) return { available: false, reason: "registration_unavailable" };
+  const uniqueRegisteredTags = [...new Set(registeredTags as string[])];
+  const weightByTag = new Map<string, number | null>();
+  for (const member of input.members) {
+    const playerTag = normalizePlayerTag(member.playerTag);
+    if (!playerTag || weightByTag.has(playerTag)) continue;
+    const weight = member.weight;
+    weightByTag.set(playerTag, typeof weight === "number" && Number.isFinite(weight) && weight >= 0 ? weight : null);
   }
   return {
     available: true,
     summary: summarizeTopWarWeights(
-      input.members
-        .filter((member) => Number.isInteger(member.daysParticipated) && member.daysParticipated > 0)
-        .map(({ playerTag, weight }) => ({ playerTag, weight })),
+      uniqueRegisteredTags.map((playerTag) => ({ playerTag, weight: weightByTag.get(playerTag) ?? null })),
       input.warSize!,
     ),
   };
@@ -72,8 +80,16 @@ export function formatTopWarWeightSummary(summary: TopWarWeightSummary): string 
   }
   const averageK = (Math.round(summary.average / 100) / 10).toFixed(1);
   if (summary.partial) {
-    const caveat = summary.memberCount > summary.target ? "unknowns may change ranking" : "some weights unknown";
-    return `Top ${target} known avg weight: ${averageK}k (${summary.knownCount}/${summary.memberCount} weighted; ${caveat})`;
+    const caveats = [
+      summary.knownCount < summary.target ? `${summary.knownCount}/${summary.target} target slots weighted` : null,
+      summary.knownCount < summary.memberCount
+        ? summary.memberCount > summary.target ? "unknowns may change ranking" : "some weights unknown"
+        : summary.memberCount < summary.target
+          ? `only ${summary.memberCount} ${summary.memberCount === 1 ? "member" : "members"} available`
+          : null,
+    ].filter((caveat): caveat is string => caveat !== null);
+    const coverage = `${summary.knownCount}/${summary.memberCount} members weighted`;
+    return `Top ${target} known avg weight: ${averageK}k (${[...caveats, coverage].join("; ")})`;
   }
   return `Top ${target} avg weight: ${averageK}k (${summary.selectedCount}/${summary.memberCount} members)`;
 }

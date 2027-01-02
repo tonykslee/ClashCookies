@@ -655,7 +655,7 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
   cwl: {
     summary: "Inspect persisted CWL activity, roster, current round state, and planner output.",
     details: [
-      "`/cwl members clan:<tag>` shows the observed current-season CWL roster for one tracked CWL clan using persisted round observations only, plus linked signup roster context when available. It reports the top actual war-size average from season-registered members who played, labelled as current recorded weight with coverage or unavailable when registration/war-size evidence is missing.",
+      "`/cwl members clan:<tag>` shows the observed current-season CWL roster for one tracked CWL clan using persisted round observations only, plus linked signup roster context when available. Its seeding-weight average uses the exact registered league-group cohort, including reserves who have not appeared in a daily round, and the actual war size. It is labelled as current recorded weight; fewer than the target number of known weights is marked partial, and missing registration or war-size evidence is unavailable.",
       "The roster context section shows the linked roster, the observed CWL member count, the signed-up + spun count, and a copy/paste exclusion string for players included in CWL but not signed up.",
       "`/cwl members clan:<tag> inwar:true` narrows to the persisted current/prep lineup and includes current round status when available.",
       "`/cwl activity [season:YYYY-MM] [view:summary|both|fwa-only|cwl-only|not-returned|new-post-cwl|clans] [page:n]` renders DB-first alliance activity from persisted historical CWL and FWA data. It includes the pre-CWL cohort, actual CWL participants, movement, and post-CWL return coverage without live API calls.",

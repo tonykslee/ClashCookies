@@ -4192,7 +4192,7 @@ describe("RosterService", () => {
       const description = String(payload?.embed.toJSON().description ?? "");
 
       expect(description).toContain("99k");
-      expect(description).toContain("Top 15 avg weight: 99.0k (1/1 members)");
+      expect(description).toContain("Top 15 known avg weight: 99.0k (1/15 target slots weighted; only 1 member available; 1/1 members weighted)");
       expect(description).toContain("FWA");
       expect(description).not.toContain("Manual");
       expect(description).not.toContain("1d 4h");
