@@ -47,8 +47,8 @@ CREATE TABLE "DiscordLevelMilestone" (
     CONSTRAINT "DiscordLevelMilestone_level_check" CHECK ("level" > 0),
     CONSTRAINT "DiscordLevelMilestone_crossingXp_check" CHECK ("crossingXp" > 0),
     CONSTRAINT "DiscordLevelMilestone_presentCapSnapshot_check" CHECK ("presentCapSnapshot" IS NULL OR "presentCapSnapshot" >= 0),
-    CONSTRAINT "DiscordLevelMilestone_id_guild_identity_level_key" UNIQUE ("id", "guildId", "identityId", "level"),
-    CONSTRAINT "DiscordLevelMilestone_guild_identity_level_key" UNIQUE ("guildId", "identityId", "level")
+    CONSTRAINT "DiscordLevelMilestone_id_guildId_identityId_level_key" UNIQUE ("id", "guildId", "identityId", "level"),
+    CONSTRAINT "DiscordLevelMilestone_guildId_identityId_level_key" UNIQUE ("guildId", "identityId", "level")
 );
 
 CREATE TABLE "DuskLevelPresentWeek" (
