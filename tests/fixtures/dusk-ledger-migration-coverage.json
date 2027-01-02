@@ -289,7 +289,7 @@
     },
     {
       "path": "prisma/migrations/20270102120000_add_dusk_reward_grants/migration.sql",
-      "sha256": "a4352c650252990f321fa610e76b7e42c4242ddf6f5e120fd4777d784d5c5393"
+      "sha256": "93976396bef10c3a1100e7688052195fafcbac847dc7e19686e1e5805bb5444a"
     }
   ]
 }

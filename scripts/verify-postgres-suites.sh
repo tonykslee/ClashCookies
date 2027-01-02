@@ -118,7 +118,7 @@ files=()
 opt_ins=()
 for suite in "${suites[@]}"; do
   IFS='|' read -r file variable database <<<"$suite"
-  if [[ "$database" == "dusk_reward_grants_test" || "$database" == "dusk_sponsorship_test" ]]; then
+  if [[ "$database" == dusk_reward_grants_test* || "$database" == "dusk_sponsorship_test" ]]; then
     create_database "$database"
     bash scripts/setup-dusk-rewards-test-db.sh "$server/$database"
     sql "COMMENT ON DATABASE $database IS '$marker'"

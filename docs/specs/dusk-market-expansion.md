@@ -6,7 +6,8 @@ Frozen 2027-01-02 on `feature/dusk-market-expansion`, from `dev@7679194`. Issues
 
 ## Scope
 
-- Server `/shop` items may sell an existing cosmetic role, permanently or for 30 days.
+- Server `/shop` items may sell an existing cosmetic role, permanently or timed (30 days unless the administrator picks
+  another whole number from 1 to 365).
 - Built-in **clean nickname** for 7 days (#2690).
 - Built-in **clan-wide +1** sponsorship (#2691), implemented with its sale gate closed.
 - Parked: custom responses, custom role creation, gifting a personal +1.
@@ -50,9 +51,15 @@ and sponsorship 500 are discussion proposals only. Never seed or default one.
 
 ## Admission, evidence and reconciliation
 
+- Sale gate: a new timed-role or nickname purchase also needs `isDuskRewardSaleApproved` (`DUSK_REWARD_SALES`, empty
+  by default, so nothing new is on sale after a deploy). It is checked at admission only, never by expiry or
+  reconciliation. Permanent and roleless `/shop` items keep working as today. Sponsorship stays closed in code.
 - New purchase: `checkDuskRewardAdmission` before anything, and `assertDuskRewardPurchaseOpenInTx` as the
-  `beforeReservation` hook of `reserve`. Built-in items also assert the settings revision there with
-  `assertDuskGuildEconomyMarketSnapshotForReservation`. `requiresActiveRuntime` is true for timed and built-in items.
+  `beforeReservation` hook of `reserve`. Built-in items also read `getDuskGuildEconomyAuthorityLocked` there and require
+  source `database`, the confirmed revision and `market.mode` `open`. Do not use
+  `assertDuskGuildEconomyMarketSnapshotForReservation`: it also requires the personal +1 to be enabled, which built-in
+  items do not. `requiresActiveRuntime` is true for timed and built-in items. (Integration: the setup panel must let the
+  Market open without the personal +1.)
 - Role safety, checked fresh at sale configuration and again at purchase: below the bot's highest role, not managed, no
   staff permissions, not in `listDuskReservedRoleIds` and not a role autorole or another Dusk sync manages.
 - Evidence is a forced Discord read. `unknown` changes nothing.
@@ -92,13 +99,16 @@ there, including a negative control.
 
 ## Slice A: shop roles
 
-- `/shop add` takes a duration (permanent or 30 days; 30 days needs a role), records `createdBy`; remove records
+- `/shop add` takes permanent or timed (days default 30; timed needs a role), records `createdBy`; remove records
   `removedBy`/`removedAt`. `/shop list` shows price, duration and role. Items without a role stay manual, as today.
 - Role purchases use a grant. Today a failed `roles.add` refunds even when the role may still arrive; replace that with
   the grant rules. `/shop refund` and `/shop deliver` on a role order need the same evidence. Orders made before this
   change have no grant and keep their manual handling.
 - An administrator can end an active role grant after the role is gone (`REVOKED`), so the member can buy again.
-- A removal is skipped and retried while the role belongs to a built-in item.
+- A removal is held for administrator review (recorded problem, retried) while the role belongs to a built-in item, has
+  gained staff permissions, is managed or above the bot, or ownership is otherwise unclear.
+- A newly added item's role must not carry channel permission overwrites that grant access. Items already in the shop
+  keep today's checks.
 
 ## Slice B: clean nickname
 
@@ -109,6 +119,7 @@ there, including a negative control.
 - At expiry restore the earlier server nickname only if the member still shows what Dusk applied
   (`planNicknameRestore`); otherwise end the grant and leave it. A member who left, missing permission and a restart
   leave a retryable record.
+- Never re-apply a nickname someone changed. A restore must not bring back a suffix for a clan the member has left.
 - Autorole must not write the nickname of a member in `listDuskNicknameHolds`, checked when it is about to write.
 
 ## Slice C: sponsorship (sale gate closed)
@@ -128,4 +139,8 @@ there, including a negative control.
 2. Sponsorship role ID.
 3. Sponsor eligibility, including the minimum tenure (the roadmap's six-month rule).
 4. Organizer event and entry limits.
-5. Settlement when only some recipients can be granted: charge in full, charge in part or refund.
+5. Settlement when only some recipients can be granted: charge in full, charge in part or refund; and what cancel,
+   retry and the event limit do then.
+6. Whether cosmetic roles also need a membership tenure (today: enrollment only).
+
+Before sponsorship is activated, also confirm the giveaway tool counts the separate role and winner cleanup covers it.
