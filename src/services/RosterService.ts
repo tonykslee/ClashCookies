@@ -51,7 +51,7 @@ import {
 import { todoSnapshotService } from "./TodoSnapshotService";
 import { normalizeSyncTimeZone } from "./syncTimeZone";
 import { toEpochSeconds } from "../helper/zonedDateTime";
-import { formatTopWarWeightNote, formatTopWarWeightSummary, summarizeTopWarWeights } from "../helper/topWarWeightAverage";
+import { formatTopWarWeightNoteField, formatTopWarWeightSummary, listTopWarWeightNoteGroups, summarizeTopWarWeights } from "../helper/topWarWeightAverage";
 
 /** A guarded roster edit found the stored values already changed. */
 export class RosterStaleWriteError extends Error {}
@@ -5566,12 +5566,6 @@ async function buildRosterSignupPayloadFromView(
         ),
       ),
     );
-    const note = formatTopWarWeightNote(
-      resolvedView.signups.map((signup) => ({ playerTag: signup.playerTag, weight: signup.weight, recordedAt: signup.weightRecordedAt })),
-      resolvedView.roster.topWarWeightSize,
-      options?.now,
-    );
-    if (note) lines.push(note);
     lines.push("");
   }
   if (visitorSignupStatusLine) {
@@ -5621,6 +5615,18 @@ async function buildRosterSignupPayloadFromView(
     .setColor(0xfee75c)
     .setTitle(title)
     .setDescription(truncateDiscordContent(renderedDescription, 4096));
+  // The names go in a field so a long list never pushes signup rows out of the description.
+  const topWeightSize = resolvedView.roster.topWarWeightSize;
+  const weightNoteGroups = topWeightSize === 15 || topWeightSize === 30
+    ? listTopWarWeightNoteGroups(
+        resolvedView.signups.map((signup) => ({ playerTag: signup.playerTag, playerName: signup.playerName, weight: signup.weight, recordedAt: signup.weightRecordedAt })),
+        topWeightSize,
+        options?.now,
+      )
+    : [];
+  if (weightNoteGroups.length > 0) {
+    embed.addFields({ name: "⚠️ Weights to check", value: formatTopWarWeightNoteField(weightNoteGroups) });
+  }
 
   const buttonMode = normalizeRosterPostButtonMode(view.roster.postButtonMode);
   const refreshButtonDisabled = options?.refreshButtonDisabled ?? false;

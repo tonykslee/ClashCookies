@@ -245,7 +245,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
     });
   }
 
-  for (const [playerTag, recordedAt] of await loadWeightRecordedDates(resolutions)) {
+  for (const [playerTag, recordedAt] of await loadWeightRecordedDates(resolutions, membersByTag)) {
     result.set(playerTag, { ...result.get(playerTag)!, weightRecordedAt: recordedAt });
   }
 

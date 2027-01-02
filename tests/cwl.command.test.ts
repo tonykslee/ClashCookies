@@ -712,7 +712,17 @@ describe("/cwl command", () => {
     expect(description).toContain("(15/15 target slots weighted; 17/18 registered weights known; unknowns may change ranking)");
     expect(description).toContain("Members spun in CWL: 2");
     expect(description).toContain("Signed up + spun in CWL: 1");
-    expect(description).toContain("⚠️ 17 top weights with unknown date · 1 unweighted member");
+    expect(description).toContain("⚠️ Unweighted (1): Member 17");
+    expect(description).toContain("⚠️ Top weights with unknown date (15): Member 0, ");
+
+    // A weight entered since the last run changes both the average and the note.
+    members[17] = { ...members[17], currentWeight: 200000, currentWeightRecordedAt: new Date() } as any;
+    const rerun = makeInteraction({ subcommand: "members", clan: "#2QG2C08UP", inwar: true });
+    await Cwl.run({} as any, rerun as any);
+    const updated = getAllEmbedDescriptions(rerun).join("\n");
+    expect(description).toContain("100.0k");
+    expect(updated).toContain("106.7k");
+    expect(updated).not.toContain("Unweighted");
   });
 
   it("deduplicates normalized roster tags when counting and rendering /cwl members", async () => {

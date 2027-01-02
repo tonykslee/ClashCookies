@@ -2914,7 +2914,7 @@ export class CwlStateService {
             : null,
       };
     });
-    for (const [playerTag, recordedAt] of await loadWeightRecordedDates(resolutions)) {
+    for (const [playerTag, recordedAt] of await loadWeightRecordedDates(resolutions, fwaMembersByTag)) {
       const entry = rosterEntries.find((candidate) => candidate.playerTag === playerTag);
       if (entry) entry.currentWeightRecordedAt = recordedAt;
     }

@@ -60,7 +60,7 @@ import {
 import { cwlStateService, canonicalizeCwlSeasonRosterEntries } from "../services/CwlStateService";
 import { normalizeClanTag, normalizePlayerTag } from "../services/PlayerLinkService";
 import { normalizeSyncTimeZone, autocompleteSyncTimeZones } from "../services/syncTimeZone";
-import { formatTopWarWeightNote, summarizeTopCwlSpinWeights, type TopWarWeightSummary } from "../helper/topWarWeightAverage";
+import { formatTopWarWeightNoteLines, listTopWarWeightNoteGroups, summarizeTopCwlSpinWeights, type TopWarWeightSummary } from "../helper/topWarWeightAverage";
 import type { CreateCwlRotationRosterPlanResult } from "../services/CwlRotationService";
 
 const CWL_EMBED_COLOR = 0xfee75c;
@@ -3516,15 +3516,15 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
     })),
   });
   const entryByTag = new Map(distinctRosterEntries.map((entry) => [normalizePlayerTag(entry.playerTag), entry]));
-  const weightNote = weightSummary.available
-    ? formatTopWarWeightNote(
+  const weightNoteLines = weightSummary.available
+    ? formatTopWarWeightNoteLines(listTopWarWeightNoteGroups(
         (weightContext.registeredPlayerTags ?? []).map((playerTag) => {
           const entry = entryByTag.get(normalizePlayerTag(playerTag));
-          return { playerTag, weight: entry?.currentWeight ?? null, recordedAt: entry?.currentWeightRecordedAt };
+          return { playerTag, playerName: entry?.playerName, weight: entry?.currentWeight ?? null, recordedAt: entry?.currentWeightRecordedAt };
         }),
         weightSummary.summary.target,
-      )
-    : null;
+      ))
+    : [];
   const [townHallEmojiByLevel, rosterContext] = await Promise.all([
     resolveTownHallEmojiMap(interaction.client),
     resolveCwlRosterContext({
@@ -3581,7 +3581,7 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
     buildCwlMembersRosterLine(rosterContext),
     `Members spun in CWL: ${entries.length}`,
     buildCwlMembersWeightAverageLine(weightSummary),
-    ...(weightNote ? [weightNote] : []),
+    ...weightNoteLines,
     `Signed up + spun in CWL: ${buildCwlMembersSignedUpCountLabel(rosterContext, signedUpAndSpunCount)}`,
     "",
   );

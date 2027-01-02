@@ -1,3 +1,4 @@
+import { escapeMarkdown } from "discord.js";
 import { normalizePlayerTag } from "../services/PlayerLinkService";
 
 export type TopWarWeightSummary = {
@@ -45,33 +46,71 @@ export function summarizeTopWarWeights(
 
 export const TOP_WAR_WEIGHT_OLD_AFTER_DAYS = 10;
 
-/** Purpose: note unweighted members, and counted top weights that are old or undated; null when none are. */
-export function formatTopWarWeightNote(
-  members: Array<{ playerTag: string; weight: number | null; recordedAt?: Date | null }>,
+export type TopWarWeightNoteGroup = { label: string; names: string[] };
+
+/** Purpose: name unweighted members, and counted top members whose weight is old or undated. */
+export function listTopWarWeightNoteGroups(
+  members: Array<{ playerTag: string; playerName?: string | null; weight: number | null; recordedAt?: Date | null }>,
   target: number,
   now: Date = new Date(),
-): string | null {
+): TopWarWeightNoteGroup[] {
   const byTag = new Map<string, (typeof members)[number]>();
   for (const member of members) {
     const tag = normalizePlayerTag(member.playerTag);
     if (tag && !byTag.has(tag)) byTag.set(tag, member);
   }
-  const known = [...byTag.values()]
-    .filter((member) => typeof member.weight === "number" && Number.isFinite(member.weight) && member.weight >= 0)
-    .sort((left, right) => right.weight! - left.weight!);
-  // Members tied with the last counted weight are all checked, so the note does not depend on tag order.
-  const cutoff = known[Math.min(target, known.length) - 1]?.weight ?? 0;
-  const top = known.filter((member) => member.weight! >= cutoff);
+  const isKnown = (member: (typeof members)[number]) =>
+    typeof member.weight === "number" && Number.isFinite(member.weight) && member.weight >= 0;
+  // Among equal weights the freshest fills the slot: the average is the same and the note stays order-free.
+  const top = [...byTag.values()]
+    .filter(isKnown)
+    .sort((left, right) =>
+      right.weight! - left.weight! || (right.recordedAt?.getTime() ?? 0) - (left.recordedAt?.getTime() ?? 0))
+    .slice(0, target);
   const oldBefore = now.getTime() - TOP_WAR_WEIGHT_OLD_AFTER_DAYS * 24 * 60 * 60 * 1000;
-  const old = top.filter((member) => member.recordedAt && member.recordedAt.getTime() < oldBefore).length;
-  const undated = top.filter((member) => !member.recordedAt).length;
-  const unweighted = byTag.size - known.length;
-  const parts = [
-    old > 0 ? `${old} top ${old === 1 ? "weight" : "weights"} over ${TOP_WAR_WEIGHT_OLD_AFTER_DAYS} days old` : null,
-    undated > 0 ? `${undated} top ${undated === 1 ? "weight" : "weights"} with unknown date` : null,
-    unweighted > 0 ? `${unweighted} unweighted ${unweighted === 1 ? "member" : "members"}` : null,
-  ].filter((part): part is string => part !== null);
-  return parts.length > 0 ? `⚠️ ${parts.join(" · ")}` : null;
+  const name = (member: (typeof members)[number]) =>
+    escapeMarkdown(member.playerName?.trim() || member.playerTag, { maskedLink: true });
+  return [
+    { label: "Unweighted", names: [...byTag.values()].filter((member) => !isKnown(member)).map(name) },
+    {
+      label: `Top weights over ${TOP_WAR_WEIGHT_OLD_AFTER_DAYS} days old`,
+      names: top.filter((member) => member.recordedAt && member.recordedAt.getTime() < oldBefore).map(name),
+    },
+    { label: "Top weights with unknown date", names: top.filter((member) => !member.recordedAt).map(name) },
+  ].filter((group) => group.names.length > 0);
+}
+
+/** Purpose: list every noted name across lines short enough for the message splitter. */
+export function formatTopWarWeightNoteLines(groups: TopWarWeightNoteGroup[], maxLineLength = 900): string[] {
+  return groups.flatMap((group) => {
+    const lines: string[] = [];
+    let line = `⚠️ ${group.label} (${group.names.length}): ${group.names[0]}`;
+    for (const name of group.names.slice(1)) {
+      if (line.length + name.length + 2 > maxLineLength) {
+        lines.push(`${line},`);
+        line = name;
+      } else {
+        line += `, ${name}`;
+      }
+    }
+    return [...lines, line];
+  });
+}
+
+/** Purpose: fit the note into one embed field, naming as many members per group as the limit allows. */
+export function formatTopWarWeightNoteField(groups: TopWarWeightNoteGroup[], limit = 1024): string {
+  let text = "";
+  for (let cap = Math.max(0, ...groups.map((group) => group.names.length)); cap >= 0; cap -= 1) {
+    text = groups
+      .map((group) => {
+        const hidden = group.names.length - Math.min(cap, group.names.length);
+        const shown = [...group.names.slice(0, cap), ...(hidden > 0 ? [`+${hidden} more`] : [])];
+        return `${group.label} (${group.names.length}): ${shown.join(", ")}`;
+      })
+      .join("\n");
+    if (text.length <= limit) return text;
+  }
+  return text.slice(0, limit);
 }
 
 /** Purpose: average the top weights of the registered league-group cohort, whether or not each member has played. */
