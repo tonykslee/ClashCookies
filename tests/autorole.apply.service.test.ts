@@ -7,6 +7,9 @@ const prismaMock = vi.hoisted(() => ({
     upsert: vi.fn(),
     deleteMany: vi.fn(),
   },
+  duskRewardGrant: {
+    findMany: vi.fn(),
+  },
 }));
 
 vi.mock("../src/prisma", () => ({
@@ -164,6 +167,76 @@ describe("AutoRoleApplyService", () => {
     prismaMock.autoRolePendingRemoval.findMany.mockResolvedValue([]);
     prismaMock.autoRolePendingRemoval.upsert.mockResolvedValue({});
     prismaMock.autoRolePendingRemoval.deleteMany.mockResolvedValue({});
+    prismaMock.duskRewardGrant.findMany.mockResolvedValue([]);
+  });
+
+  const nicknameRun = (member: TestMember, config: Partial<AutoRoleGuildConfigSnapshot> = {}) =>
+    autoRoleApplyService.applyMember({
+      guildId: "111111111111111111",
+      config: makeConfig(config),
+      managedRoleIds: new Set(),
+      rules: [],
+      member: member as any,
+      evaluation: makeEvaluation(),
+      linkedAccounts: [makeLinkedAccount()],
+      playerCurrentByTag: new Map([["#2CGG9GGRV", makePlayerCurrent({ playerTag: "#2CGG9GGRV", playerName: "Alpha" })]]),
+      trackedClans: [{ tag: "#2CGG9GGRV", name: "Rising Dawn", shortName: "RD" }],
+    });
+
+  it("leaves the nickname of a member with a Dusk clean nickname hold alone", async () => {
+    prismaMock.duskRewardGrant.findMany.mockResolvedValue([{ discordUserId: "111111111111111111" }]);
+    const member = makeMember("Tilo");
+
+    const result = await nicknameRun(member);
+
+    expect(member.setNickname).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ nicknameStatus: "skipped", nicknameReason: "Dusk clean nickname is active" });
+  });
+
+  it("still applies roles for a member whose nickname is held", async () => {
+    prismaMock.duskRewardGrant.findMany.mockResolvedValue([{ discordUserId: "111111111111111111" }]);
+    const member = makeMember("Tilo");
+
+    const result = await autoRoleApplyService.applyMember({
+      guildId: "111111111111111111",
+      config: makeConfig(),
+      managedRoleIds: new Set(["900000000000000001"]),
+      rules: [],
+      member: member as any,
+      evaluation: makeEvaluation({ desiredManagedRoleIds: ["900000000000000001"] }),
+      linkedAccounts: [makeLinkedAccount()],
+      playerCurrentByTag: new Map(),
+      trackedClans: [],
+    });
+
+    expect(member.roles.add).toHaveBeenCalledWith("900000000000000001");
+    expect(member.setNickname).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "applied", rolesAdded: ["900000000000000001"] });
+  });
+
+  it("does not strip or rewrite a held nickname for a nickname-excluded role either", async () => {
+    prismaMock.duskRewardGrant.findMany.mockResolvedValue([{ discordUserId: "111111111111111111" }]);
+    const member = makeMember("Tilo | RD", ["900000000000000009"]);
+
+    const result = await nicknameRun(member, { nicknameExcludeRoleIds: ["900000000000000009"] });
+
+    expect(member.setNickname).not.toHaveBeenCalled();
+    expect(result.nicknameStatus).toBe("skipped");
+  });
+
+  it("does not write a nickname when the Dusk holds cannot be read", async () => {
+    prismaMock.duskRewardGrant.findMany.mockRejectedValue(new Error("database down"));
+    const member = makeMember("Tilo");
+
+    const result = await nicknameRun(member);
+
+    expect(member.setNickname).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ nicknameStatus: "skipped", nicknameReason: "Dusk nickname holds could not be read" });
+  });
+
+  it("does not read holds for a nickname that needs no write", async () => {
+    await nicknameRun(makeMember("Alpha"));
+    expect(prismaMock.duskRewardGrant.findMany).not.toHaveBeenCalled();
   });
 
   it("skips nickname sync when disabled", async () => {

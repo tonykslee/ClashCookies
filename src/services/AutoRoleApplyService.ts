@@ -11,6 +11,7 @@ import {
 import type { PlayerCurrentLike } from "./PlayerCurrentService";
 import { normalizePlayerTag, type PlayerLinkWithTrust } from "./PlayerLinkService";
 import { prisma } from "../prisma";
+import { listDuskNicknameHolds } from "./duskRewards/grantStore";
 
 export type AutoRoleApplyNicknameStatus = "changed" | "skipped" | "unchanged" | "failed";
 
@@ -216,6 +217,19 @@ export function buildAutoRoleApplyRuleIndex(
     hasNicknameTemplate: Boolean(normalizeNicknameTemplate(input.config.nicknameTemplate)),
     nicknameClans: buildAutoRoleNicknameTrackedClanIndex(input.trackedClans),
   };
+}
+
+/**
+ * Purpose: asked just before an automatic nickname write. A Dusk clean nickname owns the member's nickname,
+ * and holds that cannot be read count as held.
+ */
+async function nicknameHoldReason(guildId: string, discordUserId: string): Promise<string | null> {
+  try {
+    const holds = await listDuskNicknameHolds(guildId, [discordUserId]);
+    return holds.has(discordUserId) ? "Dusk clean nickname is active" : null;
+  } catch {
+    return "Dusk nickname holds could not be read";
+  }
 }
 
 /** Purpose: apply the evaluated autorole state to one Discord member while respecting kill switch and stale-removal policy. */
@@ -500,7 +514,10 @@ export class AutoRoleApplyService {
           ruleIndex.nicknameClans,
         );
         if (cleanup.removedSuffix) {
-          try {
+          const holdReason = await nicknameHoldReason(input.guildId, input.member.id);
+          if (holdReason) {
+            nicknameReason = holdReason;
+          } else try {
             if (typeof input.member.setNickname === "function") {
               await input.member.setNickname(cleanup.cleanedNickname);
               nicknameStatus = "changed";
@@ -535,8 +552,13 @@ export class AutoRoleApplyService {
           const currentDisplayNickname = normalizeText(
             input.member.displayName ?? input.member.nickname ?? null,
           ) ?? "";
+          const holdReason = currentDisplayNickname === renderedNickname
+            ? null
+            : await nicknameHoldReason(input.guildId, input.member.id);
           if (currentDisplayNickname === renderedNickname) {
             nicknameStatus = "unchanged";
+          } else if (holdReason) {
+            nicknameReason = holdReason;
           } else {
             try {
               if (typeof input.member.setNickname === "function") {

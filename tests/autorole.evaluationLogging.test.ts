@@ -21,6 +21,7 @@ const prismaMock = vi.hoisted(() => ({
   fwaClanMemberCurrent: { findMany: vi.fn() },
   cwlPlayerClanSeason: { findMany: vi.fn() },
   autoRolePendingRemoval: { findMany: vi.fn(), upsert: vi.fn(), deleteMany: vi.fn() },
+  duskRewardGrant: { findMany: vi.fn(async () => []) },
 }));
 const writeMemberStatesMock = vi.hoisted(() => vi.fn());
 
