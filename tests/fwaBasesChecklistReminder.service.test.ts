@@ -7,6 +7,9 @@ const prismaMock = vi.hoisted(() => ({
   currentWar: {
     findMany: vi.fn(),
   },
+  trackedClanGuildConfig: {
+    findMany: vi.fn(),
+  },
   trackedMessage: {
     findUnique: vi.fn(),
     findFirst: vi.fn(),
@@ -60,6 +63,7 @@ describe("fwa bases checklist reminder service", () => {
         repRoleId: "role-1",
       },
     ]);
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([
       {
         guildId: "guild-1",
@@ -79,6 +83,25 @@ describe("fwa bases checklist reminder service", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("uses the active guild's scoped channel and rep role for its reminder candidate", async () => {
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([{
+      guildId: "guild-1", clanTag: "#PYPY", leaderChannelId: "scoped-leader", repRoleId: "scoped-rep",
+      shortName: "Scoped Alpha", clanBadge: null, mailChannelId: null, logChannelId: null, chatChannelId: null,
+      clanRoleId: null, leadRoleId: null, notifyChannelId: null, notifyRole: null, notifyEnabled: false,
+      fwaPoliceDmEnabled: false, fwaPoliceLogEnabled: false, mailConfig: null,
+    }] as any);
+    renderStateMock.build.mockResolvedValueOnce({
+      viewType: "Bases",
+      rows: [{ clanTag: "#PYPY", basesStatus: "not_checked", warId: 1001, opponentTag: "#OPP1", warStartTimeIso: "2026-05-26T18:00:00.000Z" }],
+      expiresAt: new Date("2026-05-26T18:00:00.000Z"),
+    });
+
+    const candidates = await findPendingFwaBasesChecklistReminderCandidates({ now: new Date("2026-05-26T15:00:00.000Z") });
+
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]).toMatchObject({ destinationChannelId: "scoped-leader", repRoleId: "scoped-rep" });
   });
 
   it("resolves due and remaining reminder buckets", () => {
@@ -167,6 +190,7 @@ describe("fwa bases checklist reminder service", () => {
         repRoleId: null,
       },
     ]);
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([
       {
         guildId: "guild-1",
@@ -227,6 +251,7 @@ describe("fwa bases checklist reminder service", () => {
   });
 
   it("skips reminder eligibility for a skipped bases row even when another clan keeps the guild active", async () => {
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([]);
     prismaMock.currentWar.findMany.mockResolvedValue([
       {
         guildId: "guild-1",

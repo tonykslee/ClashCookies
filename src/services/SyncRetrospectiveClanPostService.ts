@@ -1,8 +1,6 @@
 import { ChannelType, PermissionFlagsBits, type Client } from "discord.js";
 import { dozzleLog } from "../helper/dozzleLogger";
 import { formatError } from "../helper/formatError";
-import { formatSyncCompositionRows } from "../helper/syncCompositionCapture";
-import { formatWarTargetTimingRows } from "../helper/warTargetTiming";
 import { prisma } from "../prisma";
 import { botLogChannelService, type BotLogChannelService } from "./BotLogChannelService";
 import { isMirrorPollingMode } from "./PollingModeService";
@@ -21,10 +19,10 @@ import {
   type SyncRetrospectiveResult,
   type SyncRetrospectiveWarIdentity,
 } from "./SyncRetrospectiveService";
-import { buildSyncRetrospectiveClanDetailEmbeds } from "./SyncRetrospectiveViewService";
+import { buildSyncRetrospectiveClanPostEmbeds } from "./SyncRetrospectiveClanPostViewService";
 import { resolveTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
-import { normalizeTag } from "./war-events/core";
 import { BaseSwapAccountabilityService } from "./fwa/baseSwapAccountabilityService";
+import { normalizeTag } from "./war-events/core";
 
 export const SYNC_RETROSPECTIVE_CLAN_POST_EVENT_TYPE = "sync_retrospective:clan_post";
 export const SYNC_RETROSPECTIVE_CLAN_POST_CANDIDATE_LIMIT = 100;
@@ -181,48 +179,13 @@ export class SyncRetrospectiveClanPostService {
     const baseSwapEvidence = ["BL", "FWA", "MM"].includes(matchType)
       ? await new BaseSwapAccountabilityService(this.db).getRetrospectiveEvidence({
           guildId,
-          war: {
-            warId: war.warId,
-            clanTag: war.clanTag,
-            warStartTime: war.warStartTime,
-            opponentTag: war.opponentTag,
-          },
-        }).catch(() => ({
-          response: { status: "UNAVAILABLE" as const, reason: "base-swap evidence lookup failed" },
-          repeatPingUserIds: null,
-        }))
+          war: { warId: war.warId, clanTag: war.clanTag, warStartTime: war.warStartTime, opponentTag: war.opponentTag },
+        }).catch(() => ({ response: { status: "UNAVAILABLE" as const, reason: "base-swap evidence lookup failed" }, repeatPingUserIds: null }))
       : null;
     if (baseSwapEvidence?.response.status === "WAITING") return "waiting";
 
-    const [lookup, snapshot] = await Promise.all([
-      this.db.warLookup.findUnique({ where: { warId: String(war.warId) }, select: { payload: true } }),
-      this.db.syncClanReadinessSnapshot.findUnique({
-        where: { guildId_syncTime_clanTag: { guildId, syncTime: candidate.syncTime, clanTag: war.clanTag } },
-        select: { compositionCapture: true, deviationScore: true, projectionComplete: true },
-      }),
-    ]);
-    const recordedLoseStyle = evaluation?.status === "COMPLETED" &&
-      evaluation.matchType === "FWA" &&
-      evaluation.expectedOutcome === clan.identity.expectedOutcome
-      ? evaluation.loseStyle
-      : null;
-    const embeds = buildSyncRetrospectiveClanDetailEmbeds(result, clan, {
-      targetTimingRows: formatWarTargetTimingRows({
-        clanTag: war.clanTag,
-        matchType: clan.identity.matchType,
-        expectedOutcome: clan.identity.expectedOutcome,
-        loseStyle: recordedLoseStyle,
-        clanStars: clan.war.stars,
-        warStartTime: war.warStartTime,
-        warEndTime: war.warEndTime,
-        lookupPayload: lookup?.payload ?? null,
-      }),
-      atSyncRows: formatSyncCompositionRows({
-        compositionCapture: snapshot?.compositionCapture ?? null,
-        deviationScore: snapshot?.deviationScore ?? null,
-        projectionComplete: snapshot?.projectionComplete === true,
-      }),
-    }, baseSwapEvidence ?? undefined);
+    const linkedAccounts = await this.loadPlayerLinks(clan);
+    const embeds = buildSyncRetrospectiveClanPostEmbeds(result, clan, linkedAccounts, baseSwapEvidence ?? undefined);
 
     const basePayload = { kind: "sync_retrospective_clan_delivery", syncNumber, warId: war.warId };
     const claim = await claimSyncEvent({
@@ -261,6 +224,21 @@ export class SyncRetrospectiveClanPostService {
       `[retrospective-clan-post] event=delivered guild_id=${guildId} sync_number=${syncNumber} clan=${war.clanTag} channel_id=${channel.id} recorded=${marked ? 1 : 0}`,
     );
     return "delivered";
+  }
+
+
+  /** Load current, non-revoked account links only for this clan's rendered accountability rows. */
+  private async loadPlayerLinks(clan: SyncRetrospectiveResult["clans"][number]): Promise<Map<string, string | null>> {
+    const tags = [...new Set([
+      ...clan.missedAttacks.players.map((player) => normalizeTag(player.playerTag)),
+      ...clan.violations.details.map((violation) => normalizeTag(violation.playerTag)),
+    ].filter(Boolean))];
+    if (tags.length === 0 || !this.db.playerLink?.findMany) return new Map();
+    const rows = await this.db.playerLink.findMany({
+      where: { playerTag: { in: tags }, verificationStatus: { not: "REVOKED" }, discordUserId: { not: null } },
+      select: { playerTag: true, discordUserId: true },
+    });
+    return new Map(rows.map((row: any) => [normalizeTag(row.playerTag), String(row.discordUserId ?? "") || null]));
   }
 
   /** Purpose: resolve the clan's configured leader channel in this guild, with no fallback. */

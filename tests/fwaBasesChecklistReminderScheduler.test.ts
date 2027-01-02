@@ -233,6 +233,22 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
     );
   });
 
+  it("allows only the scoped clan rep role in the reminder send payload", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({
+      repRoleId: "scoped-rep-role",
+      destinationChannelId: "scoped-alert-channel",
+    })]);
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(client.channels.fetch).toHaveBeenCalledWith("scoped-alert-channel");
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      allowedMentions: { roles: ["scoped-rep-role"], parse: [] },
+    }));
+  });
+
   it("sends without any ping and logs the reason when the rep role is unavailable", async () => {
     for (const reason of ["role_not_found", "role_conflict", "role_unsafe:managed", "binding_changed", "guild_not_configured"]) {
       vi.clearAllMocks();
