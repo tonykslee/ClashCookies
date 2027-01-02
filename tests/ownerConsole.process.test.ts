@@ -53,6 +53,8 @@ describe("owner console process", () => {
         "src/helper/nativeProvisionalPolicyRegistry.ts",
         "src/helper/syncOutcome.ts",
         "src/prisma.ts",
+        // Command totals for the Personal screen; no writes.
+        "src/services/platformPolicy/PersonalUseReader.ts",
         // Reads stored evidence for those screens; no writes.
         "src/services/platformPolicy/PlatformOverviewReader.ts",
         "src/services/platformPolicy/PlatformPolicyStore.ts",

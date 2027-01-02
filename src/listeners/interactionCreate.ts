@@ -113,7 +113,7 @@ import {
   getCommandTargetsFromInteraction,
 } from "../services/CommandPermissionService";
 import { runWithCoCQueueContext } from "../services/CoCQueueContext";
-import { runWithTelemetryContext } from "../services/telemetry/context";
+import { getTelemetryContext, runWithTelemetryContext } from "../services/telemetry/context";
 import { TelemetryIngestService, toFailureTelemetry } from "../services/telemetry/ingest";
 import {
   handleNotifyWarPreviewPostButton,
@@ -2793,7 +2793,9 @@ const handleSlashCommand = async (
             runId,
             durationMs: Date.now() - executionStartedAtMs,
           });
-          recordSuccess();
+          if (getTelemetryContext()?.answeredWithError) {
+            recordFailure({ errorCategory: "internal", errorCode: "ERROR_REPLY", timeout: false });
+          } else recordSuccess();
         } catch (err) {
           handlerRunSettled = true;
           clearHandlerRunWatchdogTimers();
