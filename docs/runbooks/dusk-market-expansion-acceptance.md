@@ -21,6 +21,15 @@ is approved. Removing a type stops new purchases only; expiry and reconciliation
 - [ ] Review migration `20270102120000_add_dusk_reward_grants` against a verified backup and the existing schema.
 - [ ] Confirm `DUSK_REWARD_SALES` is unset.
 
+## Before selling a color role
+
+The server already gives 16 color roles through another bot's button panel.
+
+- [ ] The paid role is a separate role that no self-serve panel offers. Otherwise members can take it for free, and one
+      who takes it free during a timed grant loses it at expiry.
+- [ ] The paid role sits above the free color roles (and below Dusk's role). Discord shows the color of a member's
+      highest colored role.
+
 ## Isolated test guild, per item, after the price is approved
 
 - [ ] Purchase shows the approved price, delivers once and charges once after the effect is verified.
