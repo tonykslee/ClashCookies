@@ -85,6 +85,7 @@ suites=(
   "tests/guildSetup.postgres.test.ts|GUILD_SETUP_PG_TEST_URL|guild_setup_test"
   "tests/guildShop.postgres.test.ts|GUILD_SHOP_PG_TEST_URL|guild_shop_test"
   "tests/duskRewardGrants.postgres.test.ts|DUSK_REWARD_GRANTS_PG_TEST_URL|dusk_reward_grants_test"
+  "tests/duskCleanNickname.postgres.test.ts|DUSK_CLEAN_NICKNAME_PG_TEST_URL|dusk_clean_nickname_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/warIdAllocation.postgres.test.ts|WAR_ID_PG_TEST_URL|war_id_test"
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"
@@ -117,7 +118,7 @@ files=()
 opt_ins=()
 for suite in "${suites[@]}"; do
   IFS='|' read -r file variable database <<<"$suite"
-  if [[ "$database" == "dusk_reward_grants_test" ]]; then
+  if [[ "$database" == "dusk_reward_grants_test" || "$database" == "dusk_clean_nickname_test" ]]; then
     create_database "$database"
     bash scripts/setup-dusk-rewards-test-db.sh "$server/$database"
     sql "COMMENT ON DATABASE $database IS '$marker'"

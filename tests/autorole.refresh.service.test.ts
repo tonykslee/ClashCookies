@@ -10,6 +10,9 @@ const prismaMock = vi.hoisted(() => ({
     create: vi.fn(),
     update: vi.fn(),
   },
+  duskRewardGrant: {
+    findMany: vi.fn(async () => []),
+  },
   autoRoleMemberState: {
     findMany: vi.fn(),
   },
