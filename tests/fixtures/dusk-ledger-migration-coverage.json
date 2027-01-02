@@ -286,6 +286,10 @@
     {
       "path": "prisma/migrations/20270102040000_add_deferment_weight_entered_at/migration.sql",
       "sha256": "8412c2f19dac503abdbffb12211bbead40c5a82874e1491a825ee67b12816b39"
+    },
+    {
+      "path": "prisma/migrations/20270102050000_add_roster_continuation_message_ids/migration.sql",
+      "sha256": "916eb3d56fd5b537a78e43c4a3e351028b956a50f9cf3b0182216e4f1de25a82"
     }
   ]
 }
