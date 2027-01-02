@@ -62,6 +62,7 @@ import {
   getDeferRoutingConfig,
   listOpenWeightInputDeferments,
   listOpenDeferredWeightRowsByClanAndPlayerTags,
+  addWeightInputDeferment,
   normalizePlayerTag,
   parseDeferWeightInput,
   removeOpenWeightInputDeferment,
@@ -218,6 +219,25 @@ describe("WeightInputDefermentService removal", () => {
         status: "open",
       },
     }));
+  });
+});
+
+describe("WeightInputDefermentService entry date", () => {
+  it("dates every entry on create and re-entry and leaves the original creation date alone", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-20T00:00:00.000Z"));
+    try {
+      prismaMock.weightInputDeferment.upsert.mockResolvedValue({} as never);
+      prismaMock.trackedClan.findMany.mockResolvedValue([]);
+      await addWeightInputDeferment({ guildId: "guild-1", channelId: null, playerTag: "#PYL", deferredWeight: 145000 });
+
+      const write = prismaMock.weightInputDeferment.upsert.mock.calls.at(-1)![0] as any;
+      expect(write.create.weightEnteredAt).toEqual(new Date("2026-06-20T00:00:00.000Z"));
+      expect(write.update.weightEnteredAt).toEqual(new Date("2026-06-20T00:00:00.000Z"));
+      expect(write.update).not.toHaveProperty("createdAt");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

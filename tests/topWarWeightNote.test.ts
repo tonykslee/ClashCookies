@@ -79,7 +79,7 @@ describe("loadWeightRecordedDates", () => {
         ["member", resolution("FwaClanMemberCurrent", { sourceContext: "#2QG2" })],
         ["unsubmitted", resolution("FwaClanMemberOffClan", { sourceContext: "#PYYY" })],
         ["manual", resolution("ExternalPlayerWeightCurrent", { observedAt: daysAgo(3) })],
-        ["deferred", resolution("WeightInputDeferment", { observedAt: daysAgo(4) })],
+        ["deferred", resolution("WeightInputDeferment", { observedAt: daysAgo(40), recordedAt: daysAgo(4) })],
         ["catalog", resolution("FwaPlayerCatalog")],
         ["cached", resolution("PlayerCurrent", { observedAt: daysAgo(0) })],
         ["cwl", resolution("FwaPlayerCatalog")],

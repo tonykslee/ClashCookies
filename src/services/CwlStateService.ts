@@ -2826,7 +2826,7 @@ export class CwlStateService {
       }),
       input.guildId
         ? listOpenDeferredWeightRowsByClanAndPlayerTags({ guildId: input.guildId, clanPlayerTags: [{ clanTag, playerTags: rosterTags }] })
-        : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>>()),
+        : Promise.resolve(new Map<string, Map<string, { deferredWeight: number; createdAt: Date; weightEnteredAt?: Date; scopeKey: string }>>()),
       listRetiredDeferredWeightsByGuildAndPlayerTags({ guildId: input.guildId, playerTags: rosterTags }),
     ]);
 
@@ -2858,7 +2858,7 @@ export class CwlStateService {
     }
     const catalogByTag = new Map(fwaCatalog.map((row) => [normalizePlayerTag(row.playerTag), row] as const));
     const externalByTag = new Map(externalWeights.map((row) => [normalizePlayerTag(row.playerTag), row] as const));
-    const deferByTag = (deferredWeights.get(clanTag) ?? new Map()) as Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>;
+    const deferByTag = (deferredWeights.get(clanTag) ?? new Map()) as Map<string, { deferredWeight: number; createdAt: Date; weightEnteredAt?: Date; scopeKey: string }>;
     const resolutions = new Map<string, DbcWeightResolution>();
     const rosterEntries: CwlSeasonRosterEntry[] = [...rosterRowsByTag.entries()].map(([playerTag, row]) => {
       const currentMember = currentMemberByTag.get(playerTag) ?? null;
@@ -2874,7 +2874,7 @@ export class CwlStateService {
           ...(fwaMembersByTag.get(playerTag) ?? []).map((candidate) => ({ source: "FwaClanMemberCurrent" as const, weight: candidate.weight, recordedAt: candidate.sourceSyncedAt, sourceContext: candidate.clanTag, provenance: "unknown" as const })),
           { source: "FwaPlayerCatalog", weight: catalog?.latestKnownWeight, recordedAt: catalog?.lastSyncedAt, provenance: "unknown" },
         ],
-        deferments: deferRow && input.guildId ? [{ source: "WeightInputDeferment", weight: deferRow.deferredWeight, observedAt: deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
+        deferments: deferRow && input.guildId ? [{ source: "WeightInputDeferment", weight: deferRow.deferredWeight, observedAt: deferRow.createdAt, recordedAt: deferRow.weightEnteredAt ?? deferRow.createdAt, provenance: "unknown", scopeKey: deferRow.scopeKey }] : [],
         external: external ? { source: "ExternalPlayerWeightCurrent", weight: external.weight, observedAt: external.measuredAt, sourceContext: external.source, provenance: "recorded" } : null,
         playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.currentWeight, observedAt: playerCurrent.currentWeightMeasuredAt, sourceContext: playerCurrent.currentWeightSource, provenance: playerCurrent.currentWeightSource ? "recorded" : "unknown" } : null,
         legacyDeferWeights: retiredDeferredByTag.get(playerTag) ?? [],

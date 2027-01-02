@@ -1917,6 +1917,8 @@ model WeightInputDeferment {
   clanTag                 String?
   playerTag               String
   deferredWeight          Int
+  /// When deferredWeight was last entered; null on rows written before this column (use createdAt).
+  weightEnteredAt         DateTime?
   status                  String    @default("open")
   createdAt               DateTime  @default(now())
   updatedAt               DateTime  @updatedAt

@@ -884,6 +884,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 linked_health_migration = "20261230020000_add_linked_clan_health"
                 war_stars_migration = "20270101220000_add_war_star_standings"
                 roster_weight_migration = "20270101230000_add_roster_top_weight_display"
+                deferment_date_migration = "20270102040000_add_deferment_weight_entered_at"
                 migrations_root = legacy_runtime / "prisma" / "migrations"
                 self.assertTrue((migrations_root / target_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / feature_migration / "migration.sql").is_file())
@@ -895,6 +896,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 self.assertTrue((migrations_root / linked_health_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / war_stars_migration / "migration.sql").is_file())
                 self.assertTrue((migrations_root / roster_weight_migration / "migration.sql").is_file())
+                self.assertTrue((migrations_root / deferment_date_migration / "migration.sql").is_file())
                 shutil.rmtree(migrations_root / target_migration)
                 shutil.rmtree(migrations_root / feature_migration)
                 shutil.rmtree(migrations_root / collections_migration)
@@ -908,6 +910,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 shutil.rmtree(migrations_root / linked_health_migration)
                 shutil.rmtree(migrations_root / war_stars_migration)
                 shutil.rmtree(migrations_root / roster_weight_migration)
+                shutil.rmtree(migrations_root / deferment_date_migration)
                 schema_path = legacy_runtime / "prisma" / "schema.prisma"
                 previous_schema = subprocess.run(["git", "show", "ff81d1a039235226baea4bc66cca14f69991053c:prisma/schema.prisma"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=30).stdout
                 self.assertTrue(previous_schema)
@@ -1732,7 +1735,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertTrue(migration_plan["required"])
             self.assertEqual(
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
-                len(migrations.migration_inventory(legacy_root)) + 13,
+                len(migrations.migration_inventory(legacy_root)) + 14,
             )
             incumbent_migrations = {item["name"] for item in migrations.migration_inventory(legacy_root)}
             candidate_migrations = {item["name"] for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")}
@@ -1750,6 +1753,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertNotIn("20261230020000_add_linked_clan_health", incumbent_migrations)
             self.assertNotIn("20270101220000_add_war_star_standings", incumbent_migrations)
             self.assertNotIn("20270101230000_add_roster_top_weight_display", incumbent_migrations)
+            self.assertNotIn("20270102040000_add_deferment_weight_entered_at", incumbent_migrations)
             self.assertEqual(candidate_migrations - incumbent_migrations, {
                 "20261228030000_release_note_verified_activation_intake",
                 "20261228020000_add_developer_api_access",
@@ -1764,6 +1768,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
                 "20261230020000_add_linked_clan_health",
                 "20270101220000_add_war_star_standings",
                 "20270101230000_add_roster_top_weight_display",
+                "20270102040000_add_deferment_weight_entered_at",
             })
             self.assertNotEqual(migration_plan["database_identity_sha256"], migration_plan["database_observation_sha256"])
             wrong_candidate_id = "integration-migration-wrong-candidate"
