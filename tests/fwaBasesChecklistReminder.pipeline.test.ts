@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const prismaMock = vi.hoisted(() => ({
   trackedClan: { findMany: vi.fn() },
+  trackedClanGuildConfig: { findMany: vi.fn() },
   currentWar: { findMany: vi.fn() },
   clanPointsSync: { findMany: vi.fn() },
   trackedMessage: {
@@ -121,6 +122,7 @@ function configurePrismaRows(rows: any[] = []) {
       repRoleId: "role-1",
     },
   ]);
+  prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([]);
   prismaMock.currentWar.findMany.mockResolvedValue([currentWarRow()]);
   prismaMock.clanPointsSync.findMany.mockResolvedValue([]);
   prismaMock.trackedMessage.findFirst.mockResolvedValue(syncRoot);
@@ -196,9 +198,10 @@ async function setCompletion(input: {
   });
 }
 
-function makeClient(params: { onFetch?: () => Promise<void> | void } = {}) {
+function makeClient(params: { onFetch?: () => Promise<void> | void; channelGuildId?: string | null } = {}) {
   const send = vi.fn().mockResolvedValue({ id: "reminder-message" });
   const channel = {
+    guildId: params.channelGuildId === undefined ? guildId : params.channelGuildId,
     isTextBased: () => true,
     send,
   };
@@ -328,6 +331,46 @@ describe("FWA Bases reminder persistence pipeline", () => {
       scheduler.runCycle(new Date("2026-05-26T15:00:01.000Z").getTime()),
     ).resolves.toMatchObject({ sent: 0, deduped: 0 });
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes through a scoped channel in the candidate guild", async () => {
+    prismaMock.trackedClanGuildConfig.findMany.mockResolvedValue([{
+      guildId,
+      clanTag,
+      clanBadge: null,
+      shortName: "Alpha",
+      mailChannelId: null,
+      logChannelId: null,
+      leaderChannelId: "scoped-leader-channel",
+      chatChannelId: null,
+      clanRoleId: null,
+      leadRoleId: null,
+      repRoleId: "scoped-rep-role",
+      notifyChannelId: null,
+      notifyRole: null,
+      notifyEnabled: false,
+      fwaPoliceDmEnabled: false,
+      fwaPoliceLogEnabled: false,
+      mailConfig: null,
+    }]);
+    const { client, send } = makeClient();
+    const scheduler = new FwaBasesChecklistReminderSchedulerService(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts).toMatchObject({ sent: 1, skipped: 0, failed: 0 });
+    expect(client.channels.fetch).toHaveBeenCalledWith("scoped-leader-channel");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not send a reminder to a fetched channel in another guild", async () => {
+    const { client, send } = makeClient({ channelGuildId: "guild-2" });
+    const scheduler = new FwaBasesChecklistReminderSchedulerService(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts).toMatchObject({ sent: 0, skipped: 1, failed: 0 });
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("rechecks completion after channel resolution and releases the claimed marker", async () => {
