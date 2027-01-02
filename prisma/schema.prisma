@@ -3332,6 +3332,7 @@ model DuskLedgerEntry {
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])
   @@unique([id, guildId, walletId])
+  @@unique([id, guildId, beneficiaryIdentityId])
   @@unique([reversalOfId])
   // Partial uniqueness for null/non-null beneficiaryIdentityId is enforced in the SQL migration.
   @@index([walletId, sourceEventType, sourceEventId, beneficiaryIdentityId])
@@ -3458,10 +3459,11 @@ model DuskLevelPresent {
   ledgerEntryId     String?  @unique
   identity          DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
   milestone         DiscordLevelMilestone @relation(fields: [milestoneId, guildId, identityId, level], references: [id, guildId, identityId, level], onDelete: Restrict)
-  ledgerEntry       DuskLedgerEntry? @relation(fields: [ledgerEntryId], references: [id], onDelete: Restrict)
+  ledgerEntry       DuskLedgerEntry? @relation(fields: [ledgerEntryId, guildId, identityId], references: [id, guildId, beneficiaryIdentityId], onDelete: Restrict)
 
   @@unique([guildId, identityId, level])
   @@unique([milestoneId, guildId, identityId, level])
+  @@unique([ledgerEntryId, guildId, identityId])
   @@index([guildId, identityId, state, issuedAt])
   @@index([identityId, issuedWeekStart])
 }

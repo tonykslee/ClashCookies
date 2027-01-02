@@ -109,12 +109,17 @@ CREATE UNIQUE INDEX "DuskLevelPresent_milestoneId_guildId_identityId_level_key"
     ON "DuskLevelPresent"("milestoneId", "guildId", "identityId", "level");
 CREATE UNIQUE INDEX "DuskLevelPresent_ledgerEntryId_key"
     ON "DuskLevelPresent"("ledgerEntryId");
+CREATE UNIQUE INDEX "DuskLevelPresent_ledgerEntryId_guildId_identityId_key"
+    ON "DuskLevelPresent"("ledgerEntryId", "guildId", "identityId");
 CREATE UNIQUE INDEX "DuskLevelPresent_guildId_identityId_level_key"
     ON "DuskLevelPresent"("guildId", "identityId", "level");
 CREATE INDEX "DuskLevelPresent_guildId_identityId_state_issuedAt_idx"
     ON "DuskLevelPresent"("guildId", "identityId", "state", "issuedAt");
 CREATE INDEX "DuskLevelPresent_identityId_issuedWeekStart_idx"
     ON "DuskLevelPresent"("identityId", "issuedWeekStart");
+
+CREATE UNIQUE INDEX "DuskLedgerEntry_id_guildId_beneficiaryIdentityId_key"
+    ON "DuskLedgerEntry"("id", "guildId", "beneficiaryIdentityId");
 
 ALTER TABLE "DiscordLevelProgress"
     ADD CONSTRAINT "DiscordLevelProgress_identityId_fkey"
@@ -134,5 +139,6 @@ ALTER TABLE "DuskLevelPresent"
     ADD CONSTRAINT "DuskLevelPresent_milestoneId_guildId_identityId_level_fkey"
     FOREIGN KEY ("milestoneId", "guildId", "identityId", "level")
     REFERENCES "DiscordLevelMilestone"("id", "guildId", "identityId", "level") ON DELETE RESTRICT ON UPDATE CASCADE,
-    ADD CONSTRAINT "DuskLevelPresent_ledgerEntryId_fkey"
-    FOREIGN KEY ("ledgerEntryId") REFERENCES "DuskLedgerEntry"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
+    ADD CONSTRAINT "DuskLevelPresent_ledgerEntryId_guildId_identityId_fkey"
+    FOREIGN KEY ("ledgerEntryId", "guildId", "identityId")
+    REFERENCES "DuskLedgerEntry"("id", "guildId", "beneficiaryIdentityId") ON DELETE RESTRICT ON UPDATE CASCADE;
