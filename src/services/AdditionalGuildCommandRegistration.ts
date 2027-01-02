@@ -105,7 +105,8 @@ export async function guildFeatureApproval(guildId: string, commandName: string)
   if (commandName === "level") {
     const authority = await getDuskGuildEconomyAuthority(guildId);
     return authority.source === "database"
-      ? authority.config.discordLeveling.levelingEnabled && DUSK_DISCORD_LEVEL_PRIVACY_READY
+      ? authority.config.discordLeveling.levelingEnabled &&
+        policyDecision("discord-leveling", { guildId }) === "allowed" && DUSK_DISCORD_LEVEL_PRIVACY_READY
       : authority.source === "unavailable" ? null : false;
   }
   if (commandName !== "transfer-hub") return false;

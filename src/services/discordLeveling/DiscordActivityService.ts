@@ -10,14 +10,17 @@ import {
   DISCORD_LEVEL_CURVE_VERSION,
   DISCORD_LEVEL_PRESENT_POLICY_VERSION,
   DUSK_DISCORD_LEVEL_PRIVACY_READY,
-  evaluateLevelProgressAdmission,
+  admitLevelProgressWrite,
   type DiscordLevelActivityCommit,
   type DiscordLevelMessageCandidate,
   type DiscordLevelMilestoneSnapshot,
   type DiscordLevelPresentIssueRequest,
+  type EffectiveDiscordLevelPresentSettingsSnapshot,
   type LevelProgressAdmission,
 } from "./contracts";
 import { levelFromXp, levelThreshold } from "./levelCurve";
+import { issueDiscordLevelPresentAtCrossing } from "../duskPresent/DuskPresentIssuance";
+import { DurableDiscordLevelActivityPolicyProvider } from "./effectiveSettings";
 
 export const DISCORD_LEVEL_MESSAGE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const DISCORD_LEVEL_MESSAGE_MAX_FUTURE_MS = 5_000;
@@ -63,6 +66,7 @@ export type DiscordLevelActivityPolicySnapshot = {
   messageCooldownSeconds: number;
   presentsEnabled: boolean;
   weeklyPresentIssuanceCap: number;
+  presentsActivatedAt: Date | null;
 };
 
 /**
@@ -109,6 +113,25 @@ export interface DiscordLevelPresentCrossingIssuer {
   ): Promise<void>;
 }
 
+const durablePresentIssuer: DiscordLevelPresentCrossingIssuer = {
+  async completeCrossingInTransaction(tx, request, persistMilestone) {
+    const settings: EffectiveDiscordLevelPresentSettingsSnapshot = {
+      guildId: request.milestone.guildId,
+      revision: request.settingsRevision,
+      levelingEnabled: true,
+      presentsEnabled: request.presentsEnabled,
+      weeklyPresentIssuanceCap: request.weeklyCap,
+      levelingActivatedAt: request.levelingActivatedAt,
+      presentsActivatedAt: request.presentsActivatedAt,
+    };
+    await issueDiscordLevelPresentAtCrossing(tx, {
+      milestone: request.milestone,
+      settings,
+      persistMilestone,
+    });
+  },
+};
+
 type MessageEnvelope = {
   guildId: string | null;
   discordUserId: string;
@@ -122,11 +145,6 @@ type MessageEnvelope = {
   channelType: ChannelType;
   commandText: string | null;
   contentIntentAvailable: boolean;
-};
-
-const closedPolicyProvider: DiscordLevelActivityPolicyProvider = {
-  resolve: async () => null,
-  revalidateInTransaction: async () => null,
 };
 
 /** Purpose: apply the approved event-time window without retaining any message content. */
@@ -255,15 +273,14 @@ export class DiscordActivityService {
     private readonly db: ActivityDb = prisma,
     private readonly ensureIdentity: (discordUserId: string) => Promise<string> = (discordUserId) =>
       duskLedgerService.ensureIdentity(discordUserId),
-    private readonly policyProvider: DiscordLevelActivityPolicyProvider = closedPolicyProvider,
-    private readonly presentIssuer?: DiscordLevelPresentCrossingIssuer,
+    private readonly policyProvider: DiscordLevelActivityPolicyProvider = new DurableDiscordLevelActivityPolicyProvider(),
+    private readonly presentIssuer: DiscordLevelPresentCrossingIssuer = durablePresentIssuer,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
   /** Purpose: apply filters and read policy before identity mapping or activity persistence. */
   async receiveMessage(message: Message): Promise<DiscordLevelActivityCommit | null> {
-    // L5 should replace this explicit immutable L1 blocker with admitLevelProgressWrite in the real policy owner.
-    if (!DUSK_DISCORD_LEVEL_PRIVACY_READY || !isDuskEarningRuntime()) return null;
+    if (!isDuskEarningRuntime()) return null;
     const receivedAt = this.now();
     const channel = message.channel;
     const guildChannels = message.guild?.channels.cache;
@@ -305,6 +322,13 @@ export class DiscordActivityService {
     if (!filtered.accepted || !isFreshDiscordLevelMessage(messageAt, receivedAt)) return null;
     const policy = await this.policyProvider.resolve(channelContext);
     if (!policy || !isAdmittedDiscordLevelActivityPolicy(policy, policy.revision, messageAt)) return null;
+    if (!admitLevelProgressWrite({
+      guildAllowed: policy.guildDecision === "allow",
+      featureEnabled: policy.levelingEnabled,
+      runtimeCanWrite: isDuskEarningRuntime(),
+      privacyLifecycleVerified: DUSK_DISCORD_LEVEL_PRIVACY_READY,
+      requiredFiltersAvailable: policy.channelDecision === "allow",
+    }).allowed) return null;
 
     const identityId = await this.ensureIdentity(message.author.id);
     const candidate: DiscordLevelMessageCandidate = {
@@ -327,18 +351,24 @@ export class DiscordActivityService {
     channelContext: DiscordLevelActivityChannelContext,
     resolvedPolicy: DiscordLevelActivityPolicySnapshot,
   ): Promise<DiscordLevelActivityCommit | null> {
-    // L5 should replace this explicit immutable L1 blocker with admitLevelProgressWrite in the transaction.
-    if (!DUSK_DISCORD_LEVEL_PRIVACY_READY || !candidate.channelAllowed || !candidate.humanAuthored ||
+    if (!candidate.channelAllowed || !candidate.humanAuthored ||
       !candidate.nonCommand || !candidate.repeatFilterPassed ||
       !isFreshDiscordLevelMessage(candidate.messageAt, candidate.receivedAt) ||
       !/^[a-f\d]{64}$/i.test(candidate.messageDigest) ||
-      !isAdmittedDiscordLevelActivityPolicy(resolvedPolicy, resolvedPolicy.revision, candidate.messageAt)) return null;
+      !isAdmittedDiscordLevelActivityPolicy(resolvedPolicy, resolvedPolicy.revision, candidate.messageAt) ||
+      !admitLevelProgressWrite({
+        guildAllowed: resolvedPolicy.guildDecision === "allow",
+        featureEnabled: resolvedPolicy.levelingEnabled,
+        runtimeCanWrite: isDuskEarningRuntime(),
+        privacyLifecycleVerified: DUSK_DISCORD_LEVEL_PRIVACY_READY,
+        requiredFiltersAvailable: resolvedPolicy.channelDecision === "allow",
+      }).allowed) return null;
 
     try {
       return await this.db.$transaction(async (tx) => {
         const policy = await this.policyProvider.revalidateInTransaction(tx, channelContext, resolvedPolicy.revision);
         if (!policy || !isAdmittedDiscordLevelActivityPolicy(policy, resolvedPolicy.revision, candidate.messageAt)) return null;
-        const admission: LevelProgressAdmission = evaluateLevelProgressAdmission({
+        const admission: LevelProgressAdmission = admitLevelProgressWrite({
           guildAllowed: policy.guildDecision === "allow",
           featureEnabled: policy.levelingEnabled,
           runtimeCanWrite: isDuskEarningRuntime(),
@@ -435,9 +465,6 @@ export class DiscordActivityService {
         earningHeld,
       });
       if (!nonIssuableOutcome) {
-        if (!this.presentIssuer) {
-          throw new Error("Level present issuance at crossing requires the L3/L5 transaction integration.");
-        }
         let persistedMilestoneId: string | null = null;
         await this.presentIssuer.completeCrossingInTransaction(
           tx as Prisma.TransactionClient,
@@ -448,6 +475,9 @@ export class DiscordActivityService {
             earningHeld,
             privacyLifecycleVerified: DUSK_DISCORD_LEVEL_PRIVACY_READY,
             weeklyCap: policy.weeklyPresentIssuanceCap,
+            settingsRevision: policy.revision,
+            levelingActivatedAt: policy.activatedAt?.toISOString() ?? null,
+            presentsActivatedAt: policy.presentsActivatedAt?.toISOString() ?? null,
           },
           async (persistence) => {
             if (persistedMilestoneId) throw new Error("L3 crossing integration attempted to persist a milestone twice.");

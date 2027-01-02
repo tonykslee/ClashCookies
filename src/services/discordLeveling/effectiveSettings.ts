@@ -6,9 +6,119 @@ import {
   type DiscordLevelGuildConfig,
 } from "./contracts";
 import { getDuskGuildEconomyAuthority } from "../DuskGuildEconomySettings";
-import { platformGuildAccess } from "../PlatformGuildAccess";
+import { getDuskGuildEconomyAuthorityLocked } from "../DuskGuildEconomySettings";
+import type { Prisma } from "@prisma/client";
+import { platformGuildAllowed, platformGuildAllowedInTransaction } from "../PlatformGuildAccess";
 import { isActivePollingMode, resolveRuntimeEnvironment } from "../PollingModeService";
-import { policyDecision } from "../platformPolicy/activePolicy";
+import { applyCodeLimits, initialDocument, parseDocument } from "../platformPolicy/policyDocument";
+import { prisma } from "../../prisma";
+import type {
+  DiscordLevelActivityChannelContext,
+  DiscordLevelActivityPolicyProvider,
+  DiscordLevelActivityPolicySnapshot,
+} from "./DiscordActivityService";
+
+async function policyDocumentInTransaction(tx: Prisma.TransactionClient) {
+  const rows = await tx.$queryRaw<Array<{ document: unknown }>>`
+    SELECT "document" FROM "PlatformPolicyState" WHERE "id" = 1 FOR SHARE
+  `;
+  if (!rows.length) return initialDocument();
+  const document = parseDocument(rows[0]!.document);
+  if (!document) return null;
+  applyCodeLimits(document);
+  return document;
+}
+
+async function policyAllowed(guildId: string, tx?: Prisma.TransactionClient): Promise<boolean> {
+  try {
+    const document = tx
+      ? await policyDocumentInTransaction(tx)
+      : await (async () => {
+        const rows = await prisma.$queryRaw<Array<{ document: unknown }>>`
+          SELECT "document" FROM "PlatformPolicyState" WHERE "id" = 1
+        `;
+        if (!rows.length) return initialDocument();
+        const parsed = parseDocument(rows[0]!.document);
+        if (!parsed) return null;
+        applyCodeLimits(parsed);
+        return parsed;
+      })();
+    if (!document) return false;
+    const stage = document.stages["discord-leveling"];
+    return stage === "on" || (stage === "test" &&
+      (guildId === (process.env.GUILD_ID ?? "") || document.testServers.includes(guildId)));
+  } catch {
+    return false;
+  }
+}
+
+export async function readDurableDiscordLevelSettings(guildId: string, tx?: Prisma.TransactionClient) {
+  try {
+    const authority = tx
+      ? await getDuskGuildEconomyAuthorityLocked(guildId, tx)
+      : await getDuskGuildEconomyAuthority(guildId);
+    if (authority.source !== "database") return null;
+    const config = authority.config.discordLeveling;
+    const primary = guildId === (process.env.GUILD_ID ?? "");
+    let setupActive = primary;
+    if (tx && !primary) {
+      const rows = await tx.$queryRaw<Array<{ activatedAt: Date | null }>>`
+        SELECT "activatedAt" FROM "GuildSetup" WHERE "guildId" = ${guildId} FOR SHARE
+      `;
+      setupActive = Boolean(rows[0]?.activatedAt);
+    } else if (!primary) {
+      const rows = await prisma.guildSetup.findUnique({ where: { guildId }, select: { activatedAt: true } });
+      setupActive = Boolean(rows?.activatedAt);
+    }
+    const platformAllowed = tx
+      ? await platformGuildAllowedInTransaction(guildId, tx)
+      : await platformGuildAllowed(guildId);
+    const featureAllowed = await policyAllowed(guildId, tx);
+    return { guildId, revision: authority.config.revision, config, guildAllowed: setupActive && platformAllowed, featureAllowed };
+  } catch {
+    return null;
+  }
+}
+
+function activitySnapshot(
+  context: DiscordLevelActivityChannelContext,
+  effective: Awaited<ReturnType<typeof readDurableDiscordLevelSettings>>,
+): DiscordLevelActivityPolicySnapshot | null {
+  if (!effective) return null;
+  const config = effective.config;
+  const excluded = new Set(config.excludedChannelIds);
+  const excludedCategories = new Set(config.excludedCategoryIds);
+  const channelAllowed = !excluded.has(context.channelId) &&
+    !(context.parentChannelId && excluded.has(context.parentChannelId)) &&
+    !(context.categoryId && excludedCategories.has(context.categoryId));
+  return {
+    revision: effective.revision,
+    guildDecision: effective.guildAllowed ? "allow" : "deny",
+    channelDecision: channelAllowed && effective.featureAllowed ? "allow" : "deny",
+    levelingEnabled: config.levelingEnabled && effective.featureAllowed,
+    activatedAt: config.levelingActivatedAt ? new Date(config.levelingActivatedAt) : null,
+    messageCooldownSeconds: config.messageCooldownSeconds,
+    presentsEnabled: config.presentsEnabled,
+    weeklyPresentIssuanceCap: config.weeklyPresentIssuanceCap,
+    presentsActivatedAt: config.presentsActivatedAt ? new Date(config.presentsActivatedAt) : null,
+  };
+}
+
+/** Guild settings, platform policy, setup activation and channel exclusions feed L2 from one authority. */
+export class DurableDiscordLevelActivityPolicyProvider implements DiscordLevelActivityPolicyProvider {
+  async resolve(context: DiscordLevelActivityChannelContext): Promise<DiscordLevelActivityPolicySnapshot | null> {
+    return activitySnapshot(context, await readDurableDiscordLevelSettings(context.guildId));
+  }
+
+  async revalidateInTransaction(
+    tx: Prisma.TransactionClient,
+    context: DiscordLevelActivityChannelContext,
+    expectedRevision: number,
+  ): Promise<DiscordLevelActivityPolicySnapshot | null> {
+    const current = activitySnapshot(context, await readDurableDiscordLevelSettings(context.guildId, tx));
+    return current?.revision === expectedRevision ? current : null;
+  }
+}
 
 export type DiscordLevelRuntimeGate = {
   guildAllowed: boolean;
@@ -83,10 +193,10 @@ export async function readEffectiveDiscordLevelSettings(
   const runtimeCanWrite = isActivePollingMode(env) && resolveRuntimeEnvironment(env) === "prod";
   return evaluateEffectiveDiscordLevelSettings({
     config: authority.config.discordLeveling,
-    guildAllowed: platformGuildAccess.allows(guildId),
-    platformPolicyAllowed: policyDecision("discord-leveling", { guildId }) === "allowed",
+    guildAllowed: await platformGuildAllowed(guildId),
+    platformPolicyAllowed: await policyAllowed(guildId),
     runtimeCanWrite,
-    // L2 has not yet supplied its reviewed gateway-filter readiness adapter. Default closed until then.
-    requiredFiltersAvailable: false,
+    // Message intake checks intent, author, command, channel and repeat filters before identity or storage work.
+    requiredFiltersAvailable: true,
   });
 }

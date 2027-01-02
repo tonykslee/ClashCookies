@@ -8,6 +8,10 @@ export const DEFAULT_DISCORD_LEVEL_CONFIG = {
   rawAnalyticsEnabled: false,
   messageCooldownSeconds: 120,
   weeklyPresentIssuanceCap: 3,
+  levelingActivatedAt: null,
+  presentsActivatedAt: null,
+  excludedChannelIds: [] as string[],
+  excludedCategoryIds: [] as string[],
 } as const;
 
 /**
@@ -28,13 +32,18 @@ export type DiscordLevelGuildConfig = {
   rawAnalyticsEnabled: false;
   messageCooldownSeconds: number;
   weeklyPresentIssuanceCap: number;
+  /** First durable activation boundaries; disabling clears them and re-enabling starts fresh. */
+  levelingActivatedAt: string | null;
+  presentsActivatedAt: string | null;
+  excludedChannelIds: string[];
+  excludedCategoryIds: string[];
 };
 
 /** Immutable effective policy snapshot captured by the L5 provider for one crossing transaction. */
 export type EffectiveDiscordLevelPresentSettingsSnapshot = Readonly<Pick<
   DiscordLevelGuildConfig,
-  "levelingEnabled" | "presentsEnabled" | "weeklyPresentIssuanceCap" | "revision"
-> & { guildId: string }>;
+  "levelingEnabled" | "presentsEnabled" | "weeklyPresentIssuanceCap" | "levelingActivatedAt" | "presentsActivatedAt"
+> & { guildId: string; revision: number }>;
 
 /** Normalized event envelope. It contains no message content or Discord user ID. */
 export type DiscordLevelMessageCandidate = {
@@ -77,6 +86,9 @@ export type DiscordLevelPresentIssueRequest = {
   earningHeld: boolean;
   privacyLifecycleVerified: boolean;
   weeklyCap: number;
+  settingsRevision: number;
+  levelingActivatedAt: string | null;
+  presentsActivatedAt: string | null;
   issuedThisWeek: number;
 };
 

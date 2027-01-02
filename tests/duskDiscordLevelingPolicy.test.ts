@@ -60,6 +60,10 @@ describe("Discord level admission contract", () => {
       rawAnalyticsEnabled: false,
       messageCooldownSeconds: 120,
       weeklyPresentIssuanceCap: 3,
+      levelingActivatedAt: null,
+      presentsActivatedAt: null,
+      excludedChannelIds: [],
+      excludedCategoryIds: [],
     });
     expect(DUSK_DISCORD_LEVEL_PRIVACY_READY).toBe(false);
   });

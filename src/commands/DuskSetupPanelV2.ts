@@ -88,6 +88,8 @@ export type DuskSetupPanelV2Input = {
   panelStateRevision: number;
   page: DuskSetupPanelV2Page;
   config: DuskGuildEconomyConfig;
+  currentChannelId?: string | null;
+  currentCategoryId?: string | null;
   trackedClanOptions: Array<{ tag: string; name: string }>;
   earningRuntimeReady: boolean;
   marketRuntimeReady: boolean;
@@ -787,6 +789,11 @@ function discordLevelingView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addActionRowComponents(buttonRow(
       button(input, "discord-cooldown-next", "Cycle cooldown", ButtonStyle.Secondary),
       button(input, "discord-weekly-cap-next", "Cycle present cap", ButtonStyle.Secondary),
+    ))
+    .addTextDisplayComponents(text("Channel exclusions apply to the selected channel, its thread parent, or its category. Message text is never saved."))
+    .addActionRowComponents(buttonRow(
+      button(input, "discord-channel-exclusion-toggle", `${settings.excludedChannelIds.includes(input.currentChannelId ?? "") ? "Include" : "Exclude"} this channel`, ButtonStyle.Secondary),
+      button(input, "discord-category-exclusion-toggle", `${settings.excludedCategoryIds.includes(input.currentCategoryId ?? "") ? "Include" : "Exclude"} this category`, ButtonStyle.Secondary),
     ))
     .addActionRowComponents(backRow(input, "overview"));
   return container;

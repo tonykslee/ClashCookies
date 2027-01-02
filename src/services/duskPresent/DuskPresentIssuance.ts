@@ -55,7 +55,16 @@ function policySnapshotVersion(settings: EffectiveDiscordLevelPresentSettingsSna
  */
 export async function issueDiscordLevelPresentAtCrossing(
   tx: DiscordLevelPresentCrossingTransaction,
-  input: Readonly<{ milestone: DiscordLevelMilestoneSnapshot; settings: EffectiveDiscordLevelPresentSettingsSnapshot }>,
+  input: Readonly<{
+    milestone: DiscordLevelMilestoneSnapshot;
+    settings: EffectiveDiscordLevelPresentSettingsSnapshot;
+    persistMilestone?: (persistence: {
+      presentOutcome: DiscordLevelMilestone["presentOutcome"];
+      presentWeekStart: Date;
+      presentCapSnapshot: number;
+      presentPolicyVersion: string | null;
+    }) => Promise<string>;
+  }>,
 ): Promise<DiscordLevelPresentCrossingResult> {
   const snapshot = input.milestone;
   const settings: EffectiveDiscordLevelPresentSettingsSnapshot = Object.freeze({ ...input.settings });
@@ -84,7 +93,7 @@ export async function issueDiscordLevelPresentAtCrossing(
     };
   }
 
-  const admission = await admitLevelPresentIssuance(snapshot.guildId, settings, tx);
+  const admission = await admitLevelPresentIssuance(snapshot.guildId, settings, tx, snapshot.reachedAt);
   const earningControl = await readDuskEarningControlLocked(tx, snapshot.guildId, process.env, snapshot.reachedAt);
   const earningHeld = earningControl.controlled && !earningControl.enabled;
   const enrollment = await tx.duskGuildEnrollment.findUnique({
@@ -119,12 +128,7 @@ export async function issueDiscordLevelPresentAtCrossing(
     // The code-owned admission wrapper above is the only privacy authority at this write boundary.
     privacyLifecycleVerified: true,
   };
-  let eligibility: LevelPresentEligibility = evaluateLevelPresentEligibility(eligibilityInput);
-  // L1's pure evaluator may also carry the old code-owned privacy check. A mocked admission seam
-  // in isolated tests can bypass that duplicate check, while production admission remains closed.
-  if (!eligibility.eligible && eligibility.reason === "PRIVACY_LIFECYCLE_UNVERIFIED" && admission.allowed) {
-    eligibility = { eligible: true, weekStart: eligibility.weekStart };
-  }
+  const eligibility: LevelPresentEligibility = evaluateLevelPresentEligibility(eligibilityInput);
 
   let outcome: DiscordLevelMilestone["presentOutcome"];
   let present: DuskLevelPresent | null = null;
@@ -133,15 +137,23 @@ export async function issueDiscordLevelPresentAtCrossing(
   else if (!eligibility.eligible) outcome = outcomeForBlockedAdmission(eligibility.reason);
   else outcome = "PRESENT_ISSUED";
 
-  const milestone = await tx.discordLevelMilestone.create({
-    data: {
-      ...snapshot,
+  const milestoneData = {
+    ...snapshot,
+    presentWeekStart: weekStart,
+    presentCapSnapshot: cap,
+    presentOutcome: outcome,
+    presentPolicyVersion: policySnapshotVersion(settings),
+  };
+  const milestoneId = input.persistMilestone
+    ? await input.persistMilestone({
+      presentOutcome: outcome,
       presentWeekStart: weekStart,
       presentCapSnapshot: cap,
-      presentOutcome: outcome,
       presentPolicyVersion: policySnapshotVersion(settings),
-    },
-  });
+    })
+    : (await tx.discordLevelMilestone.create({ data: milestoneData })).id;
+  const milestone = await tx.discordLevelMilestone.findUnique({ where: { id: milestoneId } });
+  if (!milestone) throw new Error("Present crossing milestone was not persisted in the transaction.");
 
   if (outcome === "PRESENT_ISSUED") {
     const rewardAmount = randomInt(1, 11);

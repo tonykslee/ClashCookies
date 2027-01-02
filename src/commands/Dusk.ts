@@ -4,6 +4,7 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ChannelType,
   ChatInputCommandInteraction,
   Client,
   ContainerBuilder,
@@ -666,6 +667,14 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
       panelStateRevision,
       page,
       config: state.config,
+      currentChannelId: interaction.channelId,
+      currentCategoryId: (() => {
+        const parentId = interaction.channel && "parentId" in interaction.channel ? interaction.channel.parentId : null;
+        const parent = parentId ? guild.channels.cache.get(parentId) : null;
+        if (parent?.type === ChannelType.GuildCategory) return parent.id;
+        if (parent && "parentId" in parent) return parent.parentId ?? null;
+        return parentId ?? null;
+      })(),
       trackedClanOptions,
       earningRuntimeReady: (await readDuskEarningControlStatus(guildId)).enabled,
       marketRuntimeReady: isDuskMarketActiveRuntime(),
@@ -957,6 +966,32 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
         } else if (action === "discord-weekly-cap-next") {
           const next = (state.config.discordLeveling.weeklyPresentIssuanceCap + 1) % 4;
           await save(component.user.id, { discordLeveling: { weeklyPresentIssuanceCap: next } }, `Guild administrator set Level Up Present weekly cap to ${next}`);
+          page = "discord-leveling";
+        } else if (action === "discord-channel-exclusion-toggle") {
+          const channelId = component.channelId;
+          if (!/^\d{15,22}$/.test(channelId ?? "")) {
+            await notify("This channel cannot be excluded from leveling.");
+          } else {
+            const ids = state.config.discordLeveling.excludedChannelIds;
+            const next = ids.includes(channelId!) ? ids.filter((id) => id !== channelId) : [...ids, channelId!];
+            await save(component.user.id, { discordLeveling: { excludedChannelIds: next } }, "Guild administrator changed a Discord leveling channel exclusion");
+          }
+          page = "discord-leveling";
+        } else if (action === "discord-category-exclusion-toggle") {
+          const parentId = component.channel && "parentId" in component.channel ? component.channel.parentId : null;
+          const parent = parentId && component.guild ? component.guild.channels.cache.get(parentId) : null;
+          const categoryId = parent?.type === ChannelType.GuildCategory
+            ? parent.id
+            : parent && "parentId" in parent
+              ? parent.parentId
+              : parentId;
+          if (!/^\d{15,22}$/.test(categoryId ?? "")) {
+            await notify("Open this panel in a category channel to change its category exclusion.");
+          } else {
+            const ids = state.config.discordLeveling.excludedCategoryIds;
+            const next = ids.includes(categoryId!) ? ids.filter((id) => id !== categoryId) : [...ids, categoryId!];
+            await save(component.user.id, { discordLeveling: { excludedCategoryIds: next } }, "Guild administrator changed a Discord leveling category exclusion");
+          }
           page = "discord-leveling";
         } else if (action.endsWith("-choice") && component.isStringSelectMenu()) {
           const setting = action.slice(0, -"-choice".length);

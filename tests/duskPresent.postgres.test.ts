@@ -1,6 +1,8 @@
 import { Prisma, PrismaClient } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Message } from "discord.js";
+import { ChannelType, GatewayIntentBits } from "discord.js";
 import { prisma } from "../src/prisma";
 import { issueDiscordLevelPresentAtCrossing } from "../src/services/duskPresent/DuskPresentIssuance";
 import { DuskPresentService } from "../src/services/duskPresent/DuskPresentService";
@@ -12,8 +14,33 @@ import {
 } from "../src/services/DuskLedgerService";
 import { DuskEarningControlClosedError } from "../src/services/DuskEarningRuntimeControl";
 import { assertDisposableDatabaseUrl, resetDisposableDatabase } from "./helpers/disposableDatabase";
+import { DiscordActivityService } from "../src/services/discordLeveling/DiscordActivityService";
 
-// Isolated disposable-database seam: production privacy/platform/runtime admission remains fail-closed.
+const testSafety = vi.hoisted(() => ({ positiveActivity: false }));
+
+vi.mock("../src/services/discordLeveling/contracts", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/discordLeveling/contracts")>("../src/services/discordLeveling/contracts");
+  return {
+    ...actual,
+    DUSK_DISCORD_LEVEL_PRIVACY_READY: true,
+    admitLevelProgressWrite: vi.fn((input: import("../src/services/discordLeveling/contracts").LevelProgressAdmissionInput) =>
+      actual.evaluateLevelProgressAdmission({ ...input, privacyLifecycleVerified: true })),
+  };
+});
+
+vi.mock("../src/services/DuskEarningPolicy", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/DuskEarningPolicy")>("../src/services/DuskEarningPolicy");
+  return { ...actual, isDuskEarningRuntime: (...args: Parameters<typeof actual.isDuskEarningRuntime>) =>
+    testSafety.positiveActivity ? true : actual.isDuskEarningRuntime(...args) };
+});
+
+vi.mock("../src/services/DuskEarningRuntimeControl", async () => {
+  const actual = await vi.importActual<typeof import("../src/services/DuskEarningRuntimeControl")>("../src/services/DuskEarningRuntimeControl");
+  return { ...actual, readDuskEarningControlLocked: (...args: Parameters<typeof actual.readDuskEarningControlLocked>) =>
+    testSafety.positiveActivity ? Promise.resolve({ controlled: false, enabled: true, reason: null, effectiveStartsAt: null, auditCount: 0 }) : actual.readDuskEarningControlLocked(...args) };
+});
+
+// Positive-path database tests use a test-only readiness seam; production code stays hard-closed.
 vi.mock("../src/services/duskPresent/admission", () => ({
   admitLevelPresentIssuance: vi.fn(async (guildId: string, settings?: unknown) => ({
     allowed: true,
@@ -33,6 +60,8 @@ const TABLES = [
   "DuskLevelPresent",
   "DuskLevelPresentWeek",
   "DiscordLevelMilestone",
+  "DiscordLevelProgress",
+  "DiscordActivityReceipt",
   "DuskGuildEnrollment",
   "DuskLedgerSourceEventClaim",
   "DuskLedgerSourceEvent",
@@ -105,6 +134,7 @@ async function credit(input: {
 
 describe.skipIf(!databaseUrl)("Dusk level present ledger settlement (disposable PostgreSQL)", () => {
   beforeEach(async () => {
+    testSafety.positiveActivity = false;
     vi.stubEnv("POLLING_MODE", "active");
     vi.stubEnv("POLLING_ENV", "prod");
     await resetDisposableDatabase(prisma, databaseUrl!, TABLES, "dusk_level_present_test");
@@ -283,6 +313,121 @@ describe.skipIf(!databaseUrl)("Dusk level present ledger settlement (disposable 
     expect(entry.amount).toBe(result.present?.rewardAmount);
     expect(await admin.duskLevelPresent.findUniqueOrThrow({ where: { id: result.present!.id } }))
       .toMatchObject({ state: "OPENED", ledgerEntryId: entry.id });
+  });
+
+  it("runs ten messageCreate-equivalent events through one crossing, one fixed present, ledger open, and replay", async () => {
+    testSafety.positiveActivity = true;
+    const start = new Date("2027-01-05T12:00:00.000Z");
+    await admin.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId, enrolledAt: new Date(start.getTime() - 1) } });
+    let receivedAt = start;
+    const policy = {
+      revision: 7,
+      guildDecision: "allow" as const,
+      channelDecision: "allow" as const,
+      levelingEnabled: true,
+      activatedAt: start,
+      messageCooldownSeconds: 60,
+      presentsEnabled: true,
+      presentsActivatedAt: start,
+      weeklyPresentIssuanceCap: 3,
+    };
+    const activity = new DiscordActivityService(
+      admin as never,
+      async () => identityId,
+      { resolve: async () => policy, revalidateInTransaction: async () => policy },
+      undefined,
+      () => receivedAt,
+    );
+    const channel = { id: "activity-channel", type: ChannelType.GuildText, parentId: null };
+    const guild = { channels: { cache: new Map() } };
+    let crossingCount = 0;
+    for (let index = 0; index < 10; index += 1) {
+      receivedAt = new Date(start.getTime() + index * 60_000);
+      const message = {
+        guildId: GUILD,
+        guild,
+        id: `activity-message-${index}`,
+        createdAt: receivedAt,
+        author: { id: `discord-${index}`, bot: false },
+        webhookId: null,
+        system: false,
+        interactionMetadata: null,
+        channel,
+        content: "ordinary chat",
+        client: { options: { intents: { has: (intent: GatewayIntentBits) => intent === GatewayIntentBits.MessageContent } } },
+      } as unknown as Message;
+      const committed = await activity.receiveMessage(message);
+      expect(committed?.qualified).toBe(true);
+      if (committed?.milestone) crossingCount += 1;
+    }
+    expect(crossingCount).toBe(1);
+    expect(await admin.discordActivityReceipt.count({ where: { guildId: GUILD } })).toBe(10);
+    expect(await admin.discordLevelProgress.findUniqueOrThrow({
+      where: { guildId_identityId: { guildId: GUILD, identityId } },
+    })).toMatchObject({ totalXp: 10n });
+    const milestone = await admin.discordLevelMilestone.findUniqueOrThrow({
+      where: { guildId_identityId_level: { guildId: GUILD, identityId, level: 1 } },
+    });
+    const present = await admin.duskLevelPresent.findUniqueOrThrow({ where: { milestoneId: milestone.id } });
+    expect(present.state).toBe("UNOPENED");
+    expect(await admin.duskLevelPresent.count({ where: { guildId: GUILD, identityId } })).toBe(1);
+
+    const open = new DuskPresentService({ ledger, database: admin });
+    const request = {
+      presentId: present.id,
+      guildId: GUILD,
+      identityId,
+      earningHeld: false,
+      ledgerSourceEventType: "discord-level-present" as const,
+      idempotencyKey: `discord-level-present:${present.id}`,
+    };
+    await expect(open.openPresent(request)).resolves.toMatchObject({ status: "opened" });
+    await expect(open.openPresent(request)).resolves.toMatchObject({ status: "already-opened" });
+    expect(await admin.duskLedgerEntry.count({ where: { sourceEventType: "discord-level-present", sourceEventId: present.id } })).toBe(1);
+    expect(await admin.duskWallet.findUniqueOrThrow({ where: { guildId_identityId: { guildId: GUILD, identityId } } }))
+      .toMatchObject({ balance: present.rewardAmount });
+  });
+
+  it("rechecks a concurrent leveling disable before inserting an activity receipt or progress", async () => {
+    testSafety.positiveActivity = true;
+    const at = new Date("2027-01-05T12:00:00.000Z");
+    const policy = {
+      revision: 7,
+      guildDecision: "allow" as const,
+      channelDecision: "allow" as const,
+      levelingEnabled: true,
+      activatedAt: at,
+      messageCooldownSeconds: 60,
+      presentsEnabled: true,
+      presentsActivatedAt: at,
+      weeklyPresentIssuanceCap: 3,
+    };
+    const revalidate = vi.fn(async () => ({ ...policy, revision: 8, levelingEnabled: false, channelDecision: "deny" as const }));
+    const service = new DiscordActivityService(
+      admin as never,
+      async () => identityId,
+      { resolve: async () => policy, revalidateInTransaction: revalidate },
+      undefined,
+      () => at,
+    );
+    const message = {
+      guildId: GUILD,
+      guild: { channels: { cache: new Map() } },
+      id: "disable-race-message",
+      createdAt: at,
+      author: { id: "disable-race-user", bot: false },
+      webhookId: null,
+      system: false,
+      interactionMetadata: null,
+      channel: { id: "activity-channel", type: ChannelType.GuildText, parentId: null },
+      content: "ordinary chat",
+      client: { options: { intents: { has: (intent: GatewayIntentBits) => intent === GatewayIntentBits.MessageContent } } },
+    } as unknown as Message;
+
+    await expect(service.receiveMessage(message)).resolves.toBeNull();
+    expect(revalidate).toHaveBeenCalledTimes(1);
+    expect(await admin.discordActivityReceipt.count({ where: { guildId: GUILD } })).toBe(0);
+    expect(await admin.discordLevelProgress.count({ where: { guildId: GUILD } })).toBe(0);
   });
 
   it("atomically caps the fourth same-week crossing and never rerolls or backfills", async () => {

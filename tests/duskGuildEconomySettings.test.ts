@@ -63,6 +63,20 @@ describe("guild Dusk economy settings", () => {
       ...base,
       discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, messageCooldownSeconds: -1 },
     }))).toBeNull();
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+      ...base,
+      discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, excludedChannelIds: ["not-a-snowflake"] },
+    }))).toBeNull();
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+      ...base,
+      discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, levelingActivatedAt: "not-a-date" },
+    }))).toBeNull();
+    expect(DEFAULT_DISCORD_LEVEL_CONFIG).toMatchObject({
+      levelingActivatedAt: null,
+      presentsActivatedAt: null,
+      excludedChannelIds: [],
+      excludedCategoryIds: [],
+    });
   });
 
   it("fails closed for malformed, wrong-guild, unknown-version and invalid-price database values", () => {

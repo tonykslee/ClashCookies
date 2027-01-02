@@ -224,7 +224,9 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   const transfer = decoded.transfer;
   const market = decoded.market;
   const accountEligibility = decoded.accountEligibility;
-  const discordLeveling = decoded.discordLeveling ?? DEFAULT_DISCORD_LEVEL_CONFIG;
+  const discordLeveling = isRecord(decoded.discordLeveling)
+    ? { ...DEFAULT_DISCORD_LEVEL_CONFIG, ...decoded.discordLeveling }
+    : DEFAULT_DISCORD_LEVEL_CONFIG;
   const product = isRecord(market) ? market.personalPlusOne : null;
   const audit = decoded.audit;
   if (!isRecord(earning) || typeof earning.enabled !== "boolean" || !validTimestamp(earning.effectiveStartsAt)) return null;
@@ -239,7 +241,14 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
     discordLeveling.rawAnalyticsEnabled !== false || !Number.isSafeInteger(discordLeveling.messageCooldownSeconds) ||
     (discordLeveling.messageCooldownSeconds as number) < 1 || (discordLeveling.messageCooldownSeconds as number) > 2_147_483_647 ||
     !Number.isSafeInteger(discordLeveling.weeklyPresentIssuanceCap) || (discordLeveling.weeklyPresentIssuanceCap as number) < 0 ||
-    (discordLeveling.weeklyPresentIssuanceCap as number) > 2_147_483_647) return null;
+    (discordLeveling.weeklyPresentIssuanceCap as number) > 2_147_483_647 ||
+    !validTimestamp(discordLeveling.levelingActivatedAt) || !validTimestamp(discordLeveling.presentsActivatedAt) ||
+    !Array.isArray(discordLeveling.excludedChannelIds) || discordLeveling.excludedChannelIds.length > 100 ||
+    discordLeveling.excludedChannelIds.some((id) => typeof id !== "string" || !/^\d{15,22}$/.test(id)) ||
+    new Set(discordLeveling.excludedChannelIds).size !== discordLeveling.excludedChannelIds.length ||
+    !Array.isArray(discordLeveling.excludedCategoryIds) || discordLeveling.excludedCategoryIds.length > 100 ||
+    discordLeveling.excludedCategoryIds.some((id) => typeof id !== "string" || !/^\d{15,22}$/.test(id)) ||
+    new Set(discordLeveling.excludedCategoryIds).size !== discordLeveling.excludedCategoryIds.length) return null;
   if (!Array.isArray(audit)) return null;
   if (!(decoded.updatedAt === null || (typeof decoded.updatedAt === "string" && Number.isFinite(Date.parse(decoded.updatedAt)))) || !(decoded.updatedBy === null || typeof decoded.updatedBy === "string") || !(decoded.reason === null || typeof decoded.reason === "string")) return null;
   for (const entry of audit) {
@@ -288,6 +297,12 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
     discordLeveling: { ...config.discordLeveling, ...patch.discordLeveling },
     accountEligibility: { ...(config.accountEligibility ?? { requireVerifiedAccounts: false }), ...patch.accountEligibility },
   };
+  if (config.discordLeveling.levelingEnabled !== next.discordLeveling.levelingEnabled) {
+    next.discordLeveling.levelingActivatedAt = next.discordLeveling.levelingEnabled ? at.toISOString() : null;
+  }
+  if (config.discordLeveling.presentsEnabled !== next.discordLeveling.presentsEnabled) {
+    next.discordLeveling.presentsActivatedAt = next.discordLeveling.presentsEnabled ? at.toISOString() : null;
+  }
   if (!config.transfer.paidEnabled && next.transfer.paidEnabled && !next.transfer.paidEffectiveStartsAt) {
     next.transfer.paidEffectiveStartsAt = at.toISOString();
   }
@@ -306,7 +321,12 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
     next.discordLeveling.rawAnalyticsEnabled !== false || !Number.isSafeInteger(next.discordLeveling.messageCooldownSeconds) ||
     next.discordLeveling.messageCooldownSeconds < 1 || next.discordLeveling.messageCooldownSeconds > 2_147_483_647 ||
     !Number.isSafeInteger(next.discordLeveling.weeklyPresentIssuanceCap) || next.discordLeveling.weeklyPresentIssuanceCap < 0 ||
-    next.discordLeveling.weeklyPresentIssuanceCap > 2_147_483_647) throw new Error("Discord leveling settings are invalid; raw analytics must remain off");
+    next.discordLeveling.weeklyPresentIssuanceCap > 2_147_483_647 ||
+    !validTimestamp(next.discordLeveling.levelingActivatedAt) || !validTimestamp(next.discordLeveling.presentsActivatedAt) ||
+    !Array.isArray(next.discordLeveling.excludedChannelIds) || next.discordLeveling.excludedChannelIds.length > 100 ||
+    next.discordLeveling.excludedChannelIds.some((id) => !/^\d{15,22}$/.test(id)) || new Set(next.discordLeveling.excludedChannelIds).size !== next.discordLeveling.excludedChannelIds.length ||
+    !Array.isArray(next.discordLeveling.excludedCategoryIds) || next.discordLeveling.excludedCategoryIds.length > 100 ||
+    next.discordLeveling.excludedCategoryIds.some((id) => !/^\d{15,22}$/.test(id)) || new Set(next.discordLeveling.excludedCategoryIds).size !== next.discordLeveling.excludedCategoryIds.length) throw new Error("Discord leveling settings are invalid; raw analytics must remain off");
   if (next.transfer.clanTags.some((tag) => !/^#[0-9A-Z]{3,15}$/i.test(tag))) throw new Error("a transfer clan tag is invalid");
 
   if (!config.earning.enabled && next.earning.enabled) {
