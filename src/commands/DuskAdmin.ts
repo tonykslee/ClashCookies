@@ -1194,6 +1194,8 @@ export const DuskAdmin: Command = {
       options: [
         { name: "user", description: "Member with a held purchase", type: ApplicationCommandOptionType.User, required: true },
         { name: "reason", description: "Why this check is needed", type: ApplicationCommandOptionType.String, required: true },
+        { name: "item", description: "Which purchase (personal +1 if not chosen)", type: ApplicationCommandOptionType.String, required: false,
+          choices: [{ name: "Personal +1", value: "personal" }, { name: "Clean nickname", value: "nickname" }] },
       ],
     },
     {
@@ -1204,6 +1206,8 @@ export const DuskAdmin: Command = {
         { name: "user", description: "Giveaway winner", type: ApplicationCommandOptionType.User, required: true },
         { name: "win-message", description: "Link to the message announcing the win", type: ApplicationCommandOptionType.String, required: true },
         { name: "reason", description: "Win details", type: ApplicationCommandOptionType.String, required: true },
+        { name: "item", description: "Which entry won (personal +1 if not chosen)", type: ApplicationCommandOptionType.String, required: false,
+          choices: [{ name: "Personal +1", value: "personal" }, { name: "Clan-wide +1", value: "sponsorship" }] },
       ],
     },
   ],

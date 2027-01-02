@@ -456,6 +456,35 @@ describe("/dusk setup and /duskit portal", () => {
     }));
   });
 
+  it("saves the clean nickname price and status as separate audited changes", async () => {
+    const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
+    await panel.press("navigate", "string", ["market"]);
+    await panel.press("market-item-select", "string", ["clean-nickname"]);
+    await panel.press("navigate-market-nickname-status");
+    await panel.press("nickname-item-choice", "string", ["on"]);
+    await panel.press("nickname-item-save");
+    expect(panel.update).not.toHaveBeenCalled();
+
+    await panel.press("navigate-market-nickname-price");
+    const component: any = makePanelComponent(customIdForAction(panel.view(), "market-nickname-price-enter"), panel.guild);
+    const submitted = {
+      customId: "modal-custom-id", guildId: "guild-1", guild: panel.guild, user: { id: "discord-1" },
+      fields: { getTextInputValue: vi.fn(() => "30") },
+      deferReply: vi.fn().mockResolvedValue(undefined), editReply: vi.fn().mockResolvedValue(undefined),
+    };
+    component.showModal = vi.fn().mockResolvedValue(undefined);
+    component.awaitModalSubmit = vi.fn().mockResolvedValue(submitted);
+    panel.collect(component);
+    await vi.waitFor(() => expect(submitted.editReply).toHaveBeenCalled());
+    expect(panel.update).not.toHaveBeenCalled();
+    await panel.press("market-nickname-price-confirm");
+
+    expect(panel.update).toHaveBeenCalledTimes(1);
+    expect(panel.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { market: { cleanNickname: { priceDuskits: 30 } } },
+    }));
+  });
+
   it("changes one earning rule from the list and saves only on Save", async () => {
     const panel = await openSetupPanel(vi.fn().mockResolvedValue(adminMember));
     await panel.press("navigate", "string", ["earning"]);

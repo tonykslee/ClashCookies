@@ -87,6 +87,39 @@ function validEarningRules(value: unknown): boolean {
 const KEY_PREFIX = "dusk_guild_economy:";
 const AUTHORITY_KEY = "dusk_guild_economy_authority";
 
+export type DuskCleanNicknameSetting = { enabled: boolean; priceDuskits: number | null };
+/** Every field must be approved before sponsorship can be sold; the sale gate is also closed in code. */
+export type DuskSponsorshipSetting = {
+  roleId: string | null;
+  priceDuskits: number | null;
+  minTenureDays: number | null;
+  entryLimit: number | null;
+};
+
+export function duskCleanNicknameSetting(config: DuskGuildEconomyConfig | null): DuskCleanNicknameSetting {
+  return config?.market.cleanNickname ?? { enabled: false, priceDuskits: null };
+}
+
+export function duskSponsorshipSetting(config: DuskGuildEconomyConfig | null): DuskSponsorshipSetting {
+  return config?.market.sponsorship ?? { roleId: null, priceDuskits: null, minTenureDays: null, entryLimit: null };
+}
+
+function validOptionalWhole(value: unknown, max: number): boolean {
+  return value === null || (Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= max);
+}
+
+function validRewardItems(market: Record<string, unknown>): boolean {
+  const nickname = market.cleanNickname;
+  if (nickname !== undefined && !(isRecord(nickname) && typeof nickname.enabled === "boolean" &&
+    validOptionalWhole(nickname.priceDuskits, DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE))) return false;
+  const sponsorship = market.sponsorship;
+  return sponsorship === undefined || (isRecord(sponsorship) &&
+    (sponsorship.roleId === null || (typeof sponsorship.roleId === "string" && /^\d{15,22}$/.test(sponsorship.roleId))) &&
+    validOptionalWhole(sponsorship.priceDuskits, DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE) &&
+    validOptionalWhole(sponsorship.minTenureDays, 3650) &&
+    validOptionalWhole(sponsorship.entryLimit, 1000));
+}
+
 export type DuskGuildEconomyConfig = {
   version: 1;
   guildId: string;
@@ -101,6 +134,9 @@ export type DuskGuildEconomyConfig = {
     mode: "closed" | "open" | "held";
     personalPlusOne: { enabled: boolean; priceDuskits: number; roleId: string | null };
     eligibility?: DuskEligibilityRules;
+    /** Absent means off. A null price is never buyable; no price is approved by default. */
+    cleanNickname?: DuskCleanNicknameSetting;
+    sponsorship?: DuskSponsorshipSetting;
   };
   accountEligibility: { requireVerifiedAccounts: boolean };
   audit: Array<{
@@ -128,7 +164,13 @@ export type DuskGuildEconomyPatch = {
   earning?: Partial<DuskGuildEconomyConfig["earning"]>;
   proactiveSwap?: Partial<DuskGuildEconomyConfig["proactiveSwap"]>;
   transfer?: Partial<DuskGuildEconomyConfig["transfer"]>;
-  market?: { mode?: DuskGuildEconomyConfig["market"]["mode"]; personalPlusOne?: Partial<DuskGuildEconomyConfig["market"]["personalPlusOne"]>; eligibility?: DuskEligibilityRules };
+  market?: {
+    mode?: DuskGuildEconomyConfig["market"]["mode"];
+    personalPlusOne?: Partial<DuskGuildEconomyConfig["market"]["personalPlusOne"]>;
+    eligibility?: DuskEligibilityRules;
+    cleanNickname?: Partial<DuskCleanNicknameSetting>;
+    sponsorship?: Partial<DuskSponsorshipSetting>;
+  };
   accountEligibility?: Partial<DuskGuildEconomyConfig["accountEligibility"]>;
 };
 
@@ -226,7 +268,7 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   if (!isRecord(proactive) || typeof proactive.enabled !== "boolean" || !validTimestamp(proactive.effectiveStartsAt)) return null;
   if (!isRecord(transfer) || !["off", "preview", "on"].includes(String(transfer.mode)) || typeof transfer.paidEnabled !== "boolean" || !Array.isArray(transfer.clanTags) || transfer.clanTags.some((tag) => typeof tag !== "string" || !/^#[0-9A-Z]{3,15}$/i.test(tag)) || !validTimestamp(transfer.effectiveStartsAt) || !validTimestamp(transfer.paidEffectiveStartsAt)) return null;
   if (!isRecord(market) || !["closed", "open", "held"].includes(String(market.mode)) || !isRecord(product) || typeof product.enabled !== "boolean" || !Number.isSafeInteger(product.priceDuskits) || (product.priceDuskits as number) < 1 || (product.priceDuskits as number) > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE || !(product.roleId === null || (typeof product.roleId === "string" && /^\d{15,22}$/.test(product.roleId)))) return null;
-  if (!validEligibilityRules(market.eligibility)) return null;
+  if (!validEligibilityRules(market.eligibility) || !validRewardItems(market)) return null;
   if (accountEligibility !== undefined && (!isRecord(accountEligibility) || typeof accountEligibility.requireVerifiedAccounts !== "boolean")) return null;
   if (!Array.isArray(audit)) return null;
   if (!(decoded.updatedAt === null || (typeof decoded.updatedAt === "string" && Number.isFinite(Date.parse(decoded.updatedAt)))) || !(decoded.updatedBy === null || typeof decoded.updatedBy === "string") || !(decoded.reason === null || typeof decoded.reason === "string")) return null;
@@ -252,6 +294,7 @@ function withoutAudit(config: DuskGuildEconomyConfig): Omit<DuskGuildEconomyConf
 }
 
 function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch, at: Date): DuskGuildEconomyConfig {
+  const { cleanNickname, sponsorship, ...marketPatch } = patch.market ?? {};
   const next: DuskGuildEconomyConfig = {
     ...config,
     earning: {
@@ -263,7 +306,11 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
     transfer: { ...config.transfer, ...patch.transfer, clanTags: patch.transfer?.clanTags ? [...new Set(patch.transfer.clanTags)] : config.transfer.clanTags },
     market: {
       ...config.market,
-      ...patch.market,
+      ...marketPatch,
+      ...(cleanNickname
+        ? { cleanNickname: { ...duskCleanNicknameSetting(config), ...cleanNickname } }
+        : {}),
+      ...(sponsorship ? { sponsorship: { ...duskSponsorshipSetting(config), ...sponsorship } } : {}),
       personalPlusOne: { ...config.market.personalPlusOne, ...patch.market?.personalPlusOne },
       ...(config.market.eligibility || patch.market?.eligibility
         ? { eligibility: { ...config.market.eligibility, ...patch.market?.eligibility } }
@@ -284,6 +331,7 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
   if (!Number.isSafeInteger(next.market.personalPlusOne.priceDuskits) || next.market.personalPlusOne.priceDuskits < 1 || next.market.personalPlusOne.priceDuskits > DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE) throw new Error(`price must be a whole number from 1 to ${DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE}`);
   if (next.market.personalPlusOne.roleId !== null && !/^\d{15,22}$/.test(next.market.personalPlusOne.roleId)) throw new Error("the award role ID is invalid");
   if (!validEligibilityRules(next.market.eligibility)) throw new Error(`an eligibility lookback must be a whole number of days from 1 to ${DUSK_ELIGIBILITY_MAX_DAYS}`);
+  if (!validRewardItems(next.market)) throw new Error("a Market reward setting is outside its allowed range");
   if (next.transfer.clanTags.some((tag) => !/^#[0-9A-Z]{3,15}$/i.test(tag))) throw new Error("a transfer clan tag is invalid");
 
   if (!config.earning.enabled && next.earning.enabled) {

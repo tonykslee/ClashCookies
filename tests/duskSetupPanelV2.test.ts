@@ -230,6 +230,21 @@ describe("Dusk setup Components V2 renderer", () => {
     expect(expiredReview.find((entry) => entry.custom_id?.includes("transfer-confirm"))?.disabled).toBe(true);
   });
 
+  it("keeps the clean nickname unsellable until it has a price and operator approval", () => {
+    const unpriced = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "market-nickname-status" }))));
+    expect(unpriced).toContain("nickname-item-choice");
+    expect(unpriced).not.toContain("market-nickname-price-confirm");
+
+    const config = { ...input().config, market: { ...input().config.market, cleanNickname: { enabled: true, priceDuskits: 30 } } };
+    const review = (overrides: Partial<DuskSetupPanelV2Input>) => JSON.stringify(components(buildDuskSetupPanelV2(input({
+      page: "market-review", config, marketRuntimeReady: true, pendingChoice: { setting: "market-mode", value: "open" }, ...overrides,
+    }))));
+    expect(review({})).toContain("Cannot save:** Award role: not set.");
+    const approved = review({ nicknameSaleApproved: true });
+    expect(approved).toContain("Opening sells the clean nickname only");
+    expect(approved).not.toContain("Cannot save");
+  });
+
   it("retains the existing setup controls without speculative live-panel text", () => {
     const earning = JSON.stringify(components(buildDuskSetupPanelV2(input({ page: "earning" }))));
     expect(earning).toContain("earning-review");
@@ -256,7 +271,7 @@ describe("Dusk setup Components V2 renderer", () => {
     }))));
     expect(market).toContain("market-item-select");
     expect(market).toContain("market-review");
-    expect(market).toContain("Clean nickname (7 days):** off sale");
+    expect(market).toContain("Clean nickname (7 days):** off · no price set · off sale (operator approval missing)");
     expect(market).toContain("Clan-wide +1:** off sale");
     expect(market).toContain("Sticker: 5 Duskits");
     const itemTree = components(buildDuskSetupPanelV2(input({ page: "market-item" })));

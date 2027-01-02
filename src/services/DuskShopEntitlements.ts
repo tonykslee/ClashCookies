@@ -11,7 +11,7 @@ export type DuskShopLifetime = "until_win" | "timed" | "undecided";
 /** Each item has its own key, so the one-open-entitlement-per-item rule lets different items stack. */
 export const DUSK_SHOP_ITEMS = Object.freeze({
   personalPlusOne: Object.freeze({ key: "DUSKITS_PLUS_ONE", lifetime: "until_win" }),
-  clanPlusOne: Object.freeze({ key: "DUSKITS_CLAN_PLUS_ONE", lifetime: "undecided" }),
+  clanPlusOne: Object.freeze({ key: "DUSKITS_CLAN_PLUS_ONE", lifetime: "until_win" }),
   temporaryNickname: Object.freeze({ key: "DUSK_TEMPORARY_NICKNAME", lifetime: "timed" }),
   customResponse: Object.freeze({ key: "DUSK_CUSTOM_RESPONSE", lifetime: "undecided" }),
 } satisfies Record<string, { key: string; lifetime: DuskShopLifetime }>);

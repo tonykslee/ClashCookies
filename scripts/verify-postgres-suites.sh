@@ -84,6 +84,10 @@ suites=(
   "tests/guildClanRegistry.postgres.test.ts|GUILD_CLAN_PG_TEST_URL|guild_clan_test"
   "tests/guildSetup.postgres.test.ts|GUILD_SETUP_PG_TEST_URL|guild_setup_test"
   "tests/guildShop.postgres.test.ts|GUILD_SHOP_PG_TEST_URL|guild_shop_test"
+  "tests/duskShopRewards.postgres.test.ts|DUSK_SHOP_REWARDS_PG_TEST_URL|dusk_reward_grants_test_shop"
+  "tests/duskRewardGrants.postgres.test.ts|DUSK_REWARD_GRANTS_PG_TEST_URL|dusk_reward_grants_test"
+  "tests/duskCleanNickname.postgres.test.ts|DUSK_CLEAN_NICKNAME_PG_TEST_URL|dusk_clean_nickname_test"
+  "tests/duskSponsorship.postgres.test.ts|DUSK_SPONSORSHIP_PG_TEST_URL|dusk_sponsorship_test"
   "tests/fwaWarArchive.postgres.test.ts|FWA_WAR_ARCHIVE_PG_TEST_URL|fwa_war_archive_test"
   "tests/warIdAllocation.postgres.test.ts|WAR_ID_PG_TEST_URL|war_id_test"
   "tests/nativeHeatMapRefPopulation.postgres.test.ts|HEATMAPREF_POPULATION_PG_TEST_URL|heatmapref_regen_test_population"
@@ -116,7 +120,11 @@ files=()
 opt_ins=()
 for suite in "${suites[@]}"; do
   IFS='|' read -r file variable database <<<"$suite"
-  if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" || "$database" == "guild_shop_test" ]]; then
+  if [[ "$database" == dusk_reward_grants_test* || "$database" == "dusk_sponsorship_test" || "$database" == "dusk_clean_nickname_test" ]]; then
+    create_database "$database"
+    bash scripts/setup-dusk-rewards-test-db.sh "$server/$database"
+    sql "COMMENT ON DATABASE $database IS '$marker'"
+  elif [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" || "$database" == "guild_shop_test" ]]; then
     # Reservation safeguards are triggers, CHECKs and partial indexes, so this database is built from migration SQL.
     create_database "$database"
     for migration in 20261112120000_add_dusk_wallet_ledger_foundation 20261218210000_tb7_guild_local_wallets \
@@ -130,9 +138,10 @@ for suite in "${suites[@]}"; do
         psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
       done
     fi
-    if [[ "$database" == "guild_shop_test" ]]; then
-      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f prisma/migrations/20261227040000_add_guild_shop/migration.sql
-    fi
+    # The shop tables and their reward columns are read by the same command paths.
+    for migration in 20261227040000_add_guild_shop 20270102120000_add_dusk_reward_grants; do
+      psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -f "prisma/migrations/$migration/migration.sql"
+    done
     if [[ "$database" == "dusk_market_test" || "$database" == "dusk_market_control_test" || "$database" == "guild_shop_test" ]]; then
       psql "$server/$database" -X -q -v ON_ERROR_STOP=1 -c \
         'CREATE TABLE "BotSetting" ("key" TEXT PRIMARY KEY, "value" TEXT NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP(3) NOT NULL)'

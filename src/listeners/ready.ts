@@ -118,6 +118,10 @@ import { RaidFinalCaptureService } from "../services/RaidFinalCaptureService";
 import { ReminderSchedulerService } from "../services/reminders/ReminderSchedulerService";
 import { UserActivityReminderSchedulerService } from "../services/remindme/UserActivityReminderSchedulerService";
 import { startDuskEarningScheduler } from "../services/DuskEarningSchedulerService";
+import { startDuskGrantScheduler } from "../services/duskRewards/grantScheduler";
+import { createShopGrantHandler } from "../services/duskRewards/shopRoleHandler";
+import { createNicknameGrantHandler } from "../services/duskRewards/nicknameHandler";
+import { createSponsorshipGrantHandler } from "../services/duskRewards/sponsorshipHandler";
 import { startBlacklistMemberTieScheduler } from "../services/BlacklistMemberTieService";
 import { startGuildClanWarScheduler } from "../services/GuildClanWarEvidenceService";
 import { refreshGuildWelcome } from "../services/GuildWelcomeService";
@@ -2365,6 +2369,12 @@ export default (client: Client, cocService: CoCService): void => {
       userActivityReminderScheduler.start();
       console.log("User activity reminder scheduler loop initialized.");
       if (startDuskEarningScheduler()) console.log("Dusk earning loop enabled (every 60 minute(s)).");
+      // One job finishes admitted Market rewards and removes expired ones; purchase holds do not stop it.
+      if (startDuskGrantScheduler({
+        shop: createShopGrantHandler(client),
+        nickname: createNicknameGrantHandler(client),
+        sponsorship: createSponsorshipGrantHandler(client),
+      })) console.log("Dusk reward loop enabled (every 60 second(s)).");
       if (startBlacklistMemberTieScheduler(client, cocService)) console.log("Blacklist member-tie loop enabled (every 10 minute(s)).");
       const afterPromotion = async (promotedId: string): Promise<void> => {
         const promoted = client.guilds.cache.get(promotedId);

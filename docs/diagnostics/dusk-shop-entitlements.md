@@ -40,3 +40,9 @@ No migration is included: the table shapes depend on the answers below.
 
 Prices are unset and neither item is on sale. Price (500 is only a proposal), the sponsor's six-month rule and event
 limits stay open in the roadmap.
+
+## Integrated (2027-01-02)
+
+Server shop roles (permanent and timed), the clean nickname and clan-wide +1 sponsorship are now wired, with every new
+sale closed by default. Current behavior and open decisions: [contract](../specs/dusk-market-expansion.md). Owner
+checklist before any sale: [off-sale acceptance](../runbooks/dusk-market-expansion-acceptance.md).

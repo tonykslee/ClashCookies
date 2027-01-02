@@ -21,7 +21,7 @@ describe("Dusk shop catalogue", () => {
   });
 
   it("leaves lifetimes the owner has not decided as undecided", () => {
-    expect(DUSK_SHOP_ITEMS.clanPlusOne.lifetime).toBe("undecided");
+    expect(DUSK_SHOP_ITEMS.clanPlusOne.lifetime).toBe("until_win");
     expect(DUSK_SHOP_ITEMS.customResponse.lifetime).toBe("undecided");
   });
 });
