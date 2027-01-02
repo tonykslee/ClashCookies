@@ -21,6 +21,7 @@ import {
   todoSnapshotService,
   type TodoSnapshotRecord,
 } from "./TodoSnapshotService";
+import { markCommandAnsweredWithError } from "./telemetry/context";
 
 /**
  * `/todo` for a member's own installed app. It reads the member's links, their stored snapshots and attacks, and the
@@ -82,6 +83,7 @@ export async function loadPersonalTodoPage(input: {
         : storedAt(result.snapshot, input.type),
     };
   });
+  if (entries.every((entry) => !entry.snapshot && entry.problem === "unchecked")) markCommandAnsweredWithError();
   if (input.type === "WAR") await addStoredWarDetails(entries);
   return { linkedPlayerCount: links.length, ...renderPersonalTodoPage({ entries, type: input.type, nowMs }) };
 }

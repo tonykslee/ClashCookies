@@ -21,6 +21,7 @@ A save records the policy and its history. A running bot applies it within secon
 - **Test servers and testers.** A server is picked by name from the servers the bot has recorded, or added by pasting its ID, and is shown with both. Testers are pasted account IDs.
 - **Servers.** Every recorded server: turned on, waiting for room or not; clan count; test-server switch; what Discord did for the applied version; and the [blacklist member ties](../architecture-contract.md#blacklist-member-ties) as counts, never names. A server is flagged, "None flagged" (every blacklisted clan observed within 48 hours), "Not checked yet" or "Check is out of date". Nothing here approves or blocks a server.
 - **Clans.** Every clan a server links, plus the home server's own (`TrackedClan`), those needing a decision first, with filters (all, needs a look, won a lose war) and search. Allow, Hold and Back to automatic are saved with a reason; the switch turns automatic holds off and on. The home server's clans have no buttons: it is never held. With no saved policy the screen says nothing is held.
+- **Personal.** Whether anyone used the [personal commands](#what-the-personal-screen-counts) in the last 30 days, and for each one the people, uses, failures and last use, split by direct message and server without Dusk. Totals only: no user ID, name or server ID reaches the browser.
 - **Changes.** History with reason, before and after, undo and older pages.
 
 Every change asks for a reason. The status at the top comes from the runtime's own record: a version is called applied only when `appliedVersion` has reached it and the heartbeat is at most 90 seconds old. No record reads "Dusk hasn't reported yet", which is what it shows before the bot has run this release. For the applied version the screens count the joined servers Discord has updated, is waiting on or has failed, from the bot's own records only. With nothing saved, the screens say the policy is not in force, and the first save asks for an explicit confirmation that it puts every feature's starting stage in force.
@@ -31,6 +32,14 @@ Every change asks for a reason. The status at the top comes from the runtime's o
 - **Similar lineups.** The `/clan-health` "Similar FWA lineups" computation as captured at the clan's latest sync (`SyncClanReadinessSnapshot`) in the last 7 days; it is not recomputed live. Captures exist only for the home server's tracked clans, and only when the comparison reference was available. Any other FWA clan a server links is compared by the bot from its stored war lineup ([Linked clan health](../architecture-contract.md#linked-clan-health)), and the panel says "From the war lineup" with the lineup's date. "n/a": no complete lineup from the last 7 days, too many unknown weights, or no reference. "Unknown": it could not be read.
 - **Last 5 syncs**, oldest first, from the last 60 days. `ClanWarHistory` for clans Dusk keeps history for; for other FWA clans the stored FWA war log. The bot reads it every 12 hours for FWA clans that turned-on servers link and that are on the FWA list, not held (at most 100); other clans have it only if Dusk read it for something else. The log names FWA and blacklisted opponents and records no expected result, so it never shows a mismatch or a lose war won; anything it cannot prove is 🔘. War clans that are not FWA have none.
 - 🏴‍☠️ only when the stored expected result is a loss, the war was won and the clan scored over 100 stars.
+
+### What the Personal screen counts
+
+- `/todo`, `/potion` and `/account`, from the bot's hourly command totals (`TelemetryUserCommandAggregate`), counted in the database ([#2962](https://github.com/tonykslee/ClashCookies/issues/2962)).
+- A use is personal when it was a direct message, or in a server Dusk has never recorded being in (no `PlatformPolicyGuild` row). A server that has Dusk, or had it since the bot began recording servers, is never counted.
+- Nothing before 28 December 2026 is counted: personal use did not exist, and servers Dusk had left earlier are not recorded.
+- It reads "Unknown", never zero, when no server is recorded, or when the totals or the server records cannot be read (an older install, until `apply` runs again).
+- "Failed" includes a command that answered with its own error message only from the release that added this screen; earlier ones were stored as successes. It does not include invalid input, "link an account first", or a `/todo` page that could show at least one account; one that could check none counts. An `/account` tag Dusk has never seen that does not load counts only when Dusk was too busy to ask. Button presses are not counted at all.
 
 ## Page files
 
@@ -106,7 +115,7 @@ The Discord application needs the redirect URL `<origin>/auth/discord/callback`.
 
 ## Database role
 
-`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. For the Servers and Clans screens it can also read the two blacklist member tie tables (counts only) and named columns of `GuildSetup`, `TrackedClan`, `ClanWarHistory`, `FwaClanWarLogCurrent`, `SyncClanReadinessSnapshot` and `LinkedClanHealth`, which leave out channels, roles and player tags. It grants no other table. It is not a Prisma migration. `setup.py apply` runs it and sets the password (only its SCRAM verifier reaches the server); no deploy or release runs it.
+`ops/owner-console/database-role.sql` creates the role `dusk_owner_console`. It can read, insert and update `PlatformPolicyState`, read and insert `PlatformPolicyChange` (no update, delete or truncate), and only read `PlatformPolicyRuntime`, `PlatformPolicyGuild`, `GuildClan` and `BlacklistClan`. For the Servers and Clans screens it can also read the two blacklist member tie tables (counts only) and named columns of `GuildSetup`, `TrackedClan`, `ClanWarHistory`, `FwaClanWarLogCurrent`, `SyncClanReadinessSnapshot` and `LinkedClanHealth`, which leave out channels, roles and player tags. For the Personal screen it can read six columns of `TelemetryUserCommandAggregate`: hour, server ID, user ID, command and the two counts. It grants no other table. It is not a Prisma migration. `setup.py apply` runs it and sets the password (only its SCRAM verifier reaches the server); no deploy or release runs it.
 
 To apply it by hand instead, after the platform policy migrations have been applied, a database administrator runs, against the bot's database:
 
@@ -115,7 +124,7 @@ psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f ops/owner-console/database-role
 psql "$ADMIN_DATABASE_URL" -c '\password dusk_owner_console'
 ```
 
-The script sets no password, so the role cannot sign in until the second command. Running the script again is safe, and needed after an upgrade that adds a table or grant: without the grant on `PlatformPolicyGuild` the console shows no server names, and without those on `GuildClan` and `BlacklistClan` it reports holds as unknown and cannot save a clan decision. Without one of the other read grants only that part of the Servers and Clans screens reads as unknown. On PostgreSQL 14 and earlier, every role may create tables in `public` unless that default was revoked; check this before relying on the role.
+The script sets no password, so the role cannot sign in until the second command. Running the script again is safe, and needed after an upgrade that adds a table or grant: without the grant on `PlatformPolicyGuild` the console shows no server names, and without those on `GuildClan` and `BlacklistClan` it reports holds as unknown and cannot save a clan decision. Without one of the other read grants only that part of the Servers and Clans screens reads as unknown, and without the one on `TelemetryUserCommandAggregate` the Personal screen does. On PostgreSQL 14 and earlier, every role may create tables in `public` unless that default was revoked; check this before relying on the role.
 
 ## Start and stop
 
@@ -148,6 +157,7 @@ Sign-out ends the session, including any copy of its cookie, but **that is remem
 | `GET /api/session` | Who is signed in, and until when. |
 | `GET /api/policy` | Saved policy, feature catalog, what the runtime last applied, up to 500 recorded servers and `holds`. |
 | `GET /api/overview` | What the Servers and Clans screens show, read when they open: `{blacklistKnown, similarKnown, homeKnown, truncated, servers, clans}`, at most 500 of each, null for a list that cannot be read. Cached for 15 seconds or until the policy version changes. |
+| `GET /api/personal-use` | What the Personal screen shows: `{since, use}`, with `use` `{people, commands: [{command, total, direct, server}]}` and each of the last three `{people, uses, failed, lastUsedAt}`. `use` is null when unknown. Cached for 15 seconds. |
 | `GET /api/history?limit=&before=` | Changes, newest first, at most 100 a page. |
 | `POST /api/policy/changes` | `{requestId, expectedVersion, reason, change}` |
 | `POST /api/policy/undo` | `{requestId, expectedVersion, reason, version}` |

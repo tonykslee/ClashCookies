@@ -18,7 +18,8 @@ GRANT USAGE ON SCHEMA public TO dusk_owner_console;
 REVOKE ALL ON TABLE public."PlatformPolicyState", public."PlatformPolicyChange", public."PlatformPolicyRuntime",
   public."PlatformPolicyGuild", public."GuildClan", public."BlacklistClan", public."GuildSetup",
   public."TrackedClan", public."ClanWarHistory", public."FwaClanWarLogCurrent", public."SyncClanReadinessSnapshot",
-  public."BlacklistMemberTie", public."BlacklistMemberTieCoverage", public."LinkedClanHealth" FROM dusk_owner_console;
+  public."BlacklistMemberTie", public."BlacklistMemberTieCoverage", public."LinkedClanHealth",
+  public."TelemetryUserCommandAggregate" FROM dusk_owner_console;
 GRANT SELECT, INSERT, UPDATE ON TABLE public."PlatformPolicyState" TO dusk_owner_console;
 -- History is append-only: no UPDATE, DELETE or TRUNCATE.
 GRANT SELECT, INSERT ON TABLE public."PlatformPolicyChange" TO dusk_owner_console;
@@ -39,3 +40,6 @@ GRANT SELECT ("id", "clanTag", "syncTime", "compositionCapture") ON TABLE public
 GRANT SELECT ("clanTag", "lineupCapture", "rosterSyncedAt") ON TABLE public."LinkedClanHealth" TO dusk_owner_console;
 -- Blacklist member ties hold counts only, no member identity.
 GRANT SELECT ON TABLE public."BlacklistMemberTie", public."BlacklistMemberTieCoverage" TO dusk_owner_console;
+-- Personal screen: command totals, counted in the database. Durations and the rest stay unread.
+GRANT SELECT ("bucketStart", "guildId", "userId", "commandName", "count", "failureCount")
+  ON TABLE public."TelemetryUserCommandAggregate" TO dusk_owner_console;

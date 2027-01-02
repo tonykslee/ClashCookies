@@ -107,6 +107,10 @@ main.loading .btn{margin-top:16px}
 .rows b.id{font-variant-numeric:tabular-nums}
 .rows small{display:block;font-size:13px;color:var(--soft);line-height:1.3;overflow-wrap:anywhere}
 .rows .link{min-height:44px}
+.rows.use b{font-weight:600}
+.rows.use small.sum{color:var(--ink);font-size:14px}
+.use li{padding:10px 0}
+.foot{max-width:60ch;margin-top:18px}
 .sect>*+*{margin-top:9px}
 .add{display:flex;gap:8px}
 .back{display:none}
@@ -219,7 +223,7 @@ h1{font-size:30px}
 .sun{width:52px;height:52px;bottom:-22px}.night .sun{transform:translateY(34px)}
 .page,.page.full{display:block;padding:22px 16px 0}
 .top{margin-bottom:14px}
-.tabs{display:grid;grid-template-columns:repeat(4,1fr);position:fixed;left:0;right:0;bottom:0;background:var(--ink);z-index:12;padding:6px 8px calc(10px + env(safe-area-inset-bottom))}
+.tabs{display:grid;grid-template-columns:repeat(5,1fr);position:fixed;left:0;right:0;bottom:0;background:var(--ink);z-index:12;padding:6px 8px calc(10px + env(safe-area-inset-bottom))}
 .tabs button{color:#ddd0ca;text-align:center;min-height:52px;border-radius:9px;font-size:13px;font-weight:500;display:grid;place-items:center;align-content:center;gap:4px}
 .tabs button[aria-current=page]{background:#ffffff1f;color:#fff;font-weight:600}
 .tabs svg{width:22px;height:22px}
