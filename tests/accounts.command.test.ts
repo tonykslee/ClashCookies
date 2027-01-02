@@ -71,7 +71,9 @@ vi.mock("../src/services/HomeMembershipAnalyticsService", () => ({
 }));
 
 import { emojiResolverService } from "../src/services/emoji/EmojiResolverService";
+import * as Account from "../src/commands/Account";
 import { Accounts } from "../src/commands/Accounts";
+import * as Todo from "../src/commands/Todo";
 
 function makeInteraction(input?: {
   visibility?: string | null;
@@ -82,6 +84,7 @@ function makeInteraction(input?: {
   const collectorHandlers: Record<string, any> = {};
   const collectorOptions: { value: any } = { value: null };
   const collector = {
+    resetTimer: vi.fn(),
     on: vi.fn((event: string, handler: any) => {
       collectorHandlers[event] = handler;
       return collector;
@@ -1765,6 +1768,33 @@ describe("/accounts command", () => {
     await Accounts.run({} as any, other as any, makeCocService() as any);
     const otherPayload = (other.editReply.mock.calls[0]?.[0] ?? {}) as any;
     expect(otherPayload.components.flatMap((row: any) => row.components).map((button: any) => button.data.label)).not.toContain("To-do");
+  });
+
+  it("gives To-do and profiles opened from the list their own place in the Clash request queue", async () => {
+    vi.stubEnv("DUSK_ACCOUNT_PROFILE_ENABLED", "true");
+    const active: Record<string, boolean> = {};
+    vi.spyOn(Todo, "openSelfTodoFromAccounts").mockImplementation(async () => void (active.todo = cocQueueMock.state.active));
+    vi.spyOn(Account, "openAccountProfileFromAccounts").mockImplementation(async () => void (active.profile = cocQueueMock.state.active));
+    prismaMock.playerLink.findMany.mockResolvedValue([
+      { playerTag: "#PYLQ0289", playerName: "Linked Self", createdAt: new Date("2026-03-01T00:00:00.000Z") },
+    ]);
+    const interaction = makeInteraction();
+    try {
+      await Accounts.run({} as any, interaction as any, makeCocService() as any);
+      const handlers = interaction.__collector.on.mock.calls.filter(([event]: any) => event === "collect").map(([, handler]: any) => handler);
+      expect(handlers).toHaveLength(2);
+      cocQueueMock.runWithCoCQueueContext.mockClear();
+      await handlers[0](makeButtonInteraction(`accounts:${interaction.id}:todo`));
+      await handlers[1]({ customId: `accounts:${interaction.id}:profile`, user: interaction.user });
+
+      expect(active).toEqual({ todo: true, profile: true });
+      expect(cocQueueMock.runWithCoCQueueContext.mock.calls.map(([context]) => context)).toEqual([
+        { priority: "interactive", source: "accounts:todo" },
+        { priority: "interactive", source: "accounts:profile" },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("renders improved PlayerCurrent data when /accounts discord-id is used", async () => {

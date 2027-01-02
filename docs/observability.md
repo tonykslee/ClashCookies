@@ -157,13 +157,27 @@ A 429 or 503 with `Retry-After` (seconds or date) stops new requests until that 
 
 Each dispatched read records two timings: its queue wait (`coc_queue` `interactive_wait` or `background_wait`) and the provider's response time (`coc_provider`, by operation). Neither carries a tag.
 
+Every read needs a queue context (`runWithCoCQueueContext`: priority, source and, for scheduled work, a deadline). Without one it is refused before any request with `COC_QUEUE_CONTEXT_MISSING:<operation>`. Timers, web requests and Discord component collectors start outside any context and must set their own; `tests/cocQueueContextCallers.test.ts` checks files that own a timer or server. Any such error in telemetry is a code defect, not a provider fault.
+
+## Server clan collection
+
+The 15-minute pass over server-listed clans reports to the `server_clan_evidence_cycle` row of `/bot poll-status` and logs one `[guild-clan] event=run` line, also when there was nothing to read. Row metadata counts each source (`war`, `cwl`, `members`) as:
+
+- `answered`: the game answered, including "no war now" and "not in CWL".
+- `unavailable`: there is nothing to read, because the war log is private or the clan does not exist. Not a failure.
+- `failed`: no usable answer, part of it was missing, or it could not be stored. The usable part is kept; the missing part stays unknown and never becomes zero. A regular or league war counts only when both lineups list as many different players as its reported size (a league war in preparation too; a regular war is not collected before battle day). Otherwise what is stored stays as it was, including the league days already counted for each player. Other examples are a member without a donation count, an attack without its result, and a CWL round that was announced but whose war the game did not return. A finished regular war with such an attack stays in progress, so nobody is shown as having missed it.
+
+Any failure makes the pass `failed` (`partial: war_failed=… clans=…`, with up to 10 `failedClanTags`). A pass that ran out of time (`clans_deferred=n`) or did not yet know its servers (`joined_servers_unknown`) is `skipped`. `lastSuccessAt` therefore moves only when every read was answered or unavailable.
+
+A pass stores what the game shows now: the current or just-ended regular war, CWL rounds the league group still serves, and member counters. The first sighting of a member is a baseline, so donations and active days before it stay unknown. A stored CWL round that cannot be read again is kept until a newer round takes its place after its end.
+
 ## Player collection cycles (#2287)
 
 Scheduled Todo player refreshes run in chunks of 25 with no delay between chunks. The shared CoC queue still provides request spacing, interactive-first dispatch, stale-task skipping and 429 backoff. The first war poll after startup does not block other schedulers.
 
 **Startup notification fence.** After a restart, war-dependent notifications are held until this process has reconciled the relevant war: a successful live war fetch in the same poll cycle that was persisted (WAR), or a persisted CWL refresh in which every round could be read (CWL). Each scheduler decides readiness before reading its candidates, so a clan reconciled mid-cycle is released on the next cycle. CWL clan reminders also need a Todo snapshot rebuilt since reconciliation. It covers clan reminders, `/remindme` WAR and CWL rules (which also need a Todo snapshot rebuilt since reconciliation), base-swap DM reminders, bases checklist reminders, and the match checklist auto-post (every polled clan in the guild). Nothing is claimed while held, so a later cycle sends it if it is still due; a clan reminder whose catch-up window closes first is not sent late. RAIDS and GAMES reminders are unaffected. A clan whose fetch keeps failing stays held, as does that guild's checklist auto-post. The fence is process-local.
 
-**Cycle status.** `activity_observe_cycle` and `war_event_poll_cycle` record `idle` (succeeded) only when nothing failed or was left out. Any failed player request or substage records `failed`; a cycle that only skipped or deferred work (overlap, queue backlog, stale background task) records `skipped`. A linked tag the API reports as not found (404) is not a failure: scheduled refreshes retry it with a delay that doubles from 30 minutes to 24 hours, and on-demand refreshes always request it.
+**Cycle status.** `activity_observe_cycle` and `war_event_poll_cycle` record `idle` (succeeded) only when nothing failed or was left out. Any failed player request or substage records `failed`; a cycle that only skipped or deferred work (overlap, queue backlog, stale background task) records `skipped`. A CWL refresh keeps the clans it could read and reports the others, so the war poll records `cwl_clans_failed=n` as failed and `cwl_clans_deferred=n` as skipped. A linked tag the API reports as not found (404) is not a failure: scheduled refreshes retry it with a delay that doubles from 30 minutes to 24 hours, and on-demand refreshes always request it.
 
 **Request counts.** `attempted` reached the CoC API and ends as `succeeded`, `failed` or not found (`notFound`, `not_found_count`, `refresh_not_found`). `deferred` was never sent. Reconcile batch-limit and retry-backoff deferrals are expected and do not change cycle status: a capped cycle is `succeeded` with `coverage.complete=false` in poll metadata (`coverage_complete=false` in the summary log), with `deferredByBatchLimit` and `deferredByRetryBackoff` counts.
 

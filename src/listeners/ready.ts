@@ -1807,11 +1807,20 @@ export default (client: Client, cocService: CoCService): void => {
 
               let cwlStateRefreshSucceeded = false;
               try {
-                await cwlStateService.refreshTrackedCwlState({
+                const { fetchFailures = [] } = await cwlStateService.refreshTrackedCwlState({
                   cocService,
                   cwlFetchCycleCache,
                 });
                 cwlStateRefreshSucceeded = true;
+                // The refresh keeps what it could read, so clans it could not read are reported here.
+                const deferred = fetchFailures.filter(({ error }) => isCoCQueueSkippedError(error)).length;
+                if (fetchFailures.length > deferred) {
+                  recordCycleFailure(
+                    "cwl_state_fetch",
+                    new Error(`partial: cwl_clans_failed=${fetchFailures.length - deferred}`),
+                  );
+                }
+                if (deferred > 0) skippedReason = skippedReason ?? `cwl_clans_deferred=${deferred}`;
               } catch (err) {
                 recordCycleFailure("cwl_state_refresh", err);
               }

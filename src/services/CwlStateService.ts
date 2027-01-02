@@ -6,6 +6,7 @@ import {
   type ClanWarMember,
 } from "../generated/coc-api";
 import { Prisma, type CwlRoundMemberHistory } from "@prisma/client";
+import { hasCompleteWarLineups } from "../helper/warLineup";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
@@ -142,7 +143,15 @@ export type RefreshTrackedCwlStateResult = {
   currentMemberCount: number;
   historyRoundCount: number;
   historyMemberCount: number;
+  /** Clans left with a gap by a failed read; absent when there were none. */
+  fetchFailures?: CwlFetchFailure[];
 };
+
+/**
+ * Why one clan's CWL state has a gap: a failed read, or a war its league group announced that the game did not return
+ * in a usable form. Having no league group is not a gap.
+ */
+export type CwlFetchFailure = { clanTag: string; error: unknown };
 
 /** Purpose: prevent callers from treating a partially persisted tracked-CWL refresh as complete. */
 export class CwlTrackedStateRefreshPartialError extends Error {
@@ -219,6 +228,10 @@ type ObservedSeasonRosterReconciliation = {
 type ObservedTrackedClanState = {
   /** Set on fetched states; false when any round could not be read. */
   roundEvidenceComplete?: boolean;
+  /** The first gap in this clan's evidence; see `CwlFetchFailure`. */
+  fetchFailure?: { error: unknown };
+  /** Days of announced rounds whose war could not be read. */
+  unreadRoundDays?: number[];
   season: string;
   clanTag: string;
   fetched: boolean;
@@ -528,6 +541,7 @@ async function runCwlSeasonRosterReconciliationWithRetry(input: {
     daysParticipated: number;
     lastRoundDay: number | null;
   }>;
+  hasUnreadRounds: boolean;
   currentRoundCount: number;
   currentMemberCount: number;
   historyRoundCount: number;
@@ -598,6 +612,20 @@ async function runCwlSeasonRosterReconciliationWithRetry(input: {
               staleRowsRemoved: 0,
               candidateRosterCount,
             };
+          }
+
+          // A day that could not be read again was still played, so it stays counted until every round is read.
+          const storedRows = input.hasUnreadRounds
+            ? await tx.cwlPlayerClanSeason.findMany({
+                where: { eventInstanceId: input.eventInstanceId, cwlClanTag: input.clanTag },
+                select: { playerTag: true, daysParticipated: true, lastRoundDay: true },
+              })
+            : [];
+          for (const stored of storedRows) {
+            const row = candidateRowsByTag.get(stored.playerTag);
+            if (!row) continue;
+            row.daysParticipated = Math.max(row.daysParticipated, stored.daysParticipated);
+            row.lastRoundDay = Math.max(row.lastRoundDay ?? 0, stored.lastRoundDay ?? 0) || null;
           }
 
           for (const rosterMember of candidateRows) {
@@ -1068,6 +1096,18 @@ function resolveTrackedWarSides(
   return null;
 }
 
+/** Purpose: tell a war that can be stored for this clan from one the game returned with parts missing. */
+function isUsableLeagueWar(war: ClanWar, trackedClanTag: string): boolean {
+  if (!war.state || !war.clan?.tag || !war.opponent?.tag) return false;
+  const sides = resolveTrackedWarSides(trackedClanTag, war);
+  if (!sides) return true;
+  if (!hasCompleteWarLineups(war, normalizePlayerTag)) return false;
+  // The game leaves `attacks` out until a member attacks, so only an attack without its result is a gap.
+  return !sides.ownSide.members?.some((member) =>
+    member.attacks?.some((attack) => attack.stars == null || attack.destructionPercentage == null),
+  );
+}
+
 function buildObservedRound(input: {
   trackedClanTag: string;
   season: string;
@@ -1229,6 +1269,7 @@ async function loadObservedTrackedClanState(input: {
   trackedClanTag: string;
   defaultSeason: string;
   warByWarTag: Map<string, ClanWar | null>;
+  warErrorByWarTag: Map<string, unknown>;
 }): Promise<ObservedTrackedClanState> {
   const sourceUpdatedAt = new Date();
   const normalizedTrackedClanTag = normalizeClanTag(input.trackedClanTag);
@@ -1243,6 +1284,7 @@ async function loadObservedTrackedClanState(input: {
       season: input.defaultSeason,
       clanTag: normalizedTrackedClanTag,
       fetched: false,
+      fetchFailure: { error: err },
       eventInstanceId: null,
       eventCreated: false,
       eventCurrentChanged: false,
@@ -1270,8 +1312,13 @@ async function loadObservedTrackedClanState(input: {
   const observedWarTags = new Set<string>();
   const rounds = Array.isArray(group?.rounds) ? group.rounds : [];
 
-  // A round with war tags but no war for this clan, because a fetch came back empty, is a gap.
-  let roundEvidenceComplete = true;
+  // A round with war tags but no war for this clan, because a fetch came back empty or unusable, is a gap. A clan
+  // missing from wars that could all be read simply has no opponent that day.
+  const unreadRoundDays: number[] = [];
+  let fetchFailure: { error: unknown } | undefined;
+  if (group && !Array.isArray(group.rounds) && /^(preparation|inWar|ended|warEnded)$/.test(String(group.state))) {
+    fetchFailure = { error: new Error("league group has no rounds") };
+  }
 
   for (const [index, round] of rounds.entries()) {
     const warTags = [
@@ -1291,16 +1338,22 @@ async function loadObservedTrackedClanState(input: {
     for (const warTag of warTags) {
       let war = input.warByWarTag.get(warTag) ?? null;
       if (war === undefined || !input.warByWarTag.has(warTag)) {
-        war = await input.cwlFetchSource.getClanWarLeagueWar(warTag).catch(() => null);
+        war = await input.cwlFetchSource.getClanWarLeagueWar(warTag).catch((error: unknown) => {
+          input.warErrorByWarTag.set(warTag, error);
+          return null;
+        });
         input.warByWarTag.set(warTag, war);
       }
-      if (!war) warMissing = true;
+      if (!war || !isUsableLeagueWar(war, input.trackedClanTag)) {
+        warMissing = true;
+        continue;
+      }
       const observedRound = buildObservedRound({
         trackedClanTag: input.trackedClanTag,
         season,
         leagueGroupState,
         roundDay: index + 1,
-        war: war as ClanWar,
+        war,
         leagueRosterByTag,
         sourceUpdatedAt,
       });
@@ -1310,7 +1363,16 @@ async function loadObservedTrackedClanState(input: {
         break;
       }
     }
-    if (!roundResolved && warMissing) roundEvidenceComplete = false;
+    if (!roundResolved && warMissing) {
+      unreadRoundDays.push(index + 1);
+      // A failed read of another clan's war in a round that was still resolved loses nothing.
+      const failedWarTag = warTags.find((warTag) => input.warErrorByWarTag.has(warTag));
+      fetchFailure ??= {
+        error: failedWarTag
+          ? input.warErrorByWarTag.get(failedWarTag)
+          : new Error(`announced league war is missing or incomplete round=${index + 1}`),
+      };
+    }
   }
 
   const currentRound = [...observedRounds]
@@ -1346,10 +1408,13 @@ async function loadObservedTrackedClanState(input: {
     observedAt: sourceUpdatedAt,
   });
   if (resolution.kind !== "resolved") {
+    // Nothing can be stored for a clan whose wars belong to two stored leagues.
+    if (resolution.kind === "collision") fetchFailure ??= { error: new Error("league wars match more than one stored league") };
     return {
       season,
       clanTag: normalizedTrackedClanTag,
       fetched: false,
+      fetchFailure,
       eventInstanceId: null,
       eventCreated: false,
       eventCurrentChanged: false,
@@ -1370,7 +1435,9 @@ async function loadObservedTrackedClanState(input: {
     season,
     clanTag: normalizedTrackedClanTag,
     fetched: true,
-    roundEvidenceComplete,
+    roundEvidenceComplete: unreadRoundDays.length === 0,
+    unreadRoundDays,
+    fetchFailure,
     eventInstanceId: resolution.eventInstanceId,
     eventCreated: resolution.created,
     eventCurrentChanged: resolution.previousCurrentEventInstanceId !== resolution.eventInstanceId,
@@ -1984,6 +2051,7 @@ export class CwlStateService {
 
     const cwlFetchSource = input.cwlFetchCycleCache ?? input.cocService;
     const warByWarTag = new Map<string, ClanWar | null>();
+    const warErrorByWarTag = new Map<string, unknown>();
     const observedStates: ObservedTrackedClanState[] = [];
     for (const trackedClanTag of trackedClanTags) {
       observedStates.push(
@@ -1992,6 +2060,7 @@ export class CwlStateService {
           trackedClanTag,
           defaultSeason: input.season,
           warByWarTag,
+          warErrorByWarTag,
         }),
       );
     }
@@ -2008,6 +2077,9 @@ export class CwlStateService {
       if (!observed.fetched) continue;
       try {
         const eventInstanceId = observed.eventInstanceId ?? "";
+        const { unreadRoundDays = [] } = observed;
+        const isUnreadAndRunning = (stored: { roundDay: number; endTime: Date | null }) =>
+          unreadRoundDays.includes(stored.roundDay) && !!stored.endTime && stored.endTime.getTime() > Date.now();
 
       const currentRoundPlan = observed.currentRound
         ? {
@@ -2049,21 +2121,22 @@ export class CwlStateService {
       const currentRoundCountForClan = currentRoundPlan ? 1 : 0;
       const currentMemberCountForClan = currentRoundPlan?.memberRows.length ?? 0;
 
-      const currentPrepSnapshotPlan = observed.currentPreparationRound
-        ? {
-            eventInstanceId,
-            roundDay: observed.currentPreparationRound.roundDay,
-            clanName: observed.currentPreparationRound.clanName,
-            opponentTag: observed.currentPreparationRound.opponentTag,
-            opponentName: observed.currentPreparationRound.opponentName,
-            roundState: observed.currentPreparationRound.roundState,
-            leagueGroupState: observed.currentPreparationRound.leagueGroupState,
-            preparationStartTime: observed.currentPreparationRound.preparationStartTime,
-            startTime: observed.currentPreparationRound.startTime,
-            endTime: observed.currentPreparationRound.endTime,
-            lineupJson: buildPrepSnapshotLineupJson(observed.currentPreparationRound.members),
-            sourceUpdatedAt: observed.currentPreparationRound.sourceUpdatedAt,
-          }
+      const prepSnapshotPlanFor = (round: ObservedCwlRound) => ({
+        eventInstanceId,
+        roundDay: round.roundDay,
+        clanName: round.clanName,
+        opponentTag: round.opponentTag,
+        opponentName: round.opponentName,
+        roundState: round.roundState,
+        leagueGroupState: round.leagueGroupState,
+        preparationStartTime: round.preparationStartTime,
+        startTime: round.startTime,
+        endTime: round.endTime,
+        lineupJson: buildPrepSnapshotLineupJson(round.members),
+        sourceUpdatedAt: round.sourceUpdatedAt,
+      });
+      let currentPrepSnapshotPlan = observed.currentPreparationRound
+        ? prepSnapshotPlanFor(observed.currentPreparationRound)
         : null;
 
       const historyRoundPlans = observed.historyRounds.map((round) => ({
@@ -2136,7 +2209,21 @@ export class CwlStateService {
             block: "current_round",
             status: "block_start",
           });
-          if (currentRoundPlan) {
+          const storedRound =
+            unreadRoundDays.length && !currentRoundPlan?.roundState.toLowerCase().includes("inwar")
+              ? await tx.currentCwlRound.findUnique({
+                  where: { eventInstanceId_clanTag: { eventInstanceId, clanTag: observed.clanTag } },
+                  select: { roundDay: true, endTime: true },
+                })
+              : null;
+          if (
+            storedRound &&
+            (isUnreadAndRunning(storedRound) || (!currentRoundPlan && unreadRoundDays.includes(storedRound.roundDay)))
+          ) {
+            // Still the best knowledge of that round until it can be read again, or until a newer round takes its place
+            // after its end. A round read while it runs is the next day's preparation, which belongs in the snapshot.
+            if (observed.currentRound) currentPrepSnapshotPlan = prepSnapshotPlanFor(observed.currentRound);
+          } else if (currentRoundPlan) {
             await tx.currentCwlRound.upsert({
               where: {
                 eventInstanceId_clanTag: {
@@ -2237,7 +2324,16 @@ export class CwlStateService {
             block: "prep_snapshot",
             status: "block_start",
           });
-          if (currentPrepSnapshotPlan) {
+          const storedPreparation =
+            unreadRoundDays.length && !currentPrepSnapshotPlan
+              ? await tx.currentCwlPrepSnapshot.findUnique({
+                  where: { eventInstanceId_clanTag: { eventInstanceId, clanTag: observed.clanTag } },
+                  select: { roundDay: true, endTime: true },
+                })
+              : null;
+          if (storedPreparation && isUnreadAndRunning(storedPreparation)) {
+            // Kept for the same reason as the current round.
+          } else if (currentPrepSnapshotPlan) {
             await tx.currentCwlPrepSnapshot.upsert({
               where: {
                 eventInstanceId_clanTag: {
@@ -2444,6 +2540,7 @@ export class CwlStateService {
         rawObservedCount: observed.seasonRosterReconciliation.rawObservedCount,
         distinctRosterCount: observed.seasonRosterReconciliation.distinctRosterCount,
         seasonRosterRows,
+        hasUnreadRounds: unreadRoundDays.length > 0,
         currentRoundCount: currentRoundCountForClan,
         currentMemberCount: currentMemberCountForClan,
         historyRoundCount: historyRoundCountForClan,
@@ -2468,7 +2565,11 @@ export class CwlStateService {
       }
     }
 
-    const result = {
+    const fetchFailures = observedStates.flatMap(({ clanTag, fetchFailure }) =>
+      fetchFailure ? [{ clanTag, error: fetchFailure.error }] : [],
+    );
+    const result: RefreshTrackedCwlStateResult = {
+      ...(fetchFailures.length ? { fetchFailures } : {}),
       season: input.season,
       trackedClanCount: trackedClanTags.length,
       refreshedClanCount: persistedClanCount,

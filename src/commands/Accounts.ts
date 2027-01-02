@@ -773,7 +773,9 @@ export const Accounts: Command = {
         return;
       }
       if (btn.customId === `${prefix}:todo`) {
-        await openSelfTodoFromAccounts({ interaction: btn, cocService: cocService as never, targetDiscordUserId });
+        // Discord delivers a press outside the command's own queue context.
+        await runWithCoCQueueContext({ priority: "interactive", source: "accounts:todo" }, () =>
+          openSelfTodoFromAccounts({ interaction: btn, cocService: cocService as never, targetDiscordUserId }));
         return;
       }
       if (btn.customId === `${prefix}:addweight`) {
@@ -882,7 +884,8 @@ export const Accounts: Command = {
       profileCollector.on("collect", async (select) => {
         if (selfOnly && !isCurrentAdditionalGuildCommandAllowed(guildId, "accounts")) return;
         accountsListKeepAlive.get(interaction.id)?.();
-        await openAccountProfileFromAccounts({ client, interaction: select, cocService: cocService as never, origin: interaction.id });
+        await runWithCoCQueueContext({ priority: "interactive", source: "accounts:profile" }, () =>
+          openAccountProfileFromAccounts({ client, interaction: select, cocService: cocService as never, origin: interaction.id }));
         // Redraw the list so the same account can be picked again after Back.
         await interaction.editReply({ components: controls() }).catch(() => undefined);
       });

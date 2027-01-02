@@ -15,7 +15,7 @@ vi.mock("../src/prisma", () => {
     },
     updateMany: async () => ({ count: 0 }),
   };
-  return { prisma: { playerLink } };
+  return { prisma: { playerLink }, hasInitializedPrismaClient: () => false };
 });
 
 import {
@@ -25,6 +25,10 @@ import {
   type DiscordFetch,
   type DuskWebAccountConfig,
 } from "../src/services/web/DuskWebAccountServer";
+import { CoCService } from "../src/services/CoCService";
+import { cocRequestQueueService } from "../src/services/CoCRequestQueueService";
+import { PlayerLinkVerificationService } from "../src/services/PlayerLinkVerificationService";
+import { startFakeClashServer } from "./helpers/fakeClashServer";
 
 const ORIGIN = "https://duskhq.example";
 const USER_ID = "111111111111111111";
@@ -217,5 +221,31 @@ describe("Dusk web account startup", () => {
       expect(resolveDuskWebAccountConfig({ ...env, ...broken })).toBe("invalid_config");
     }
     expect(resolveDuskWebAccountConfig(env)).toMatchObject({ origin: ORIGIN, host: "127.0.0.1", port: 8082 });
+  });
+});
+
+describe("Dusk web account verification through the real request queue", () => {
+  it("reaches the Clash API as an interactive read with a deadline", async () => {
+    const clash = await startFakeClashServer(() => ({ body: { tag: "#PY2QGLV", token: "synthetic", status: "invalid" } }));
+    vi.stubEnv("COC_API_TOKEN", "synthetic-key");
+    vi.stubEnv("COC_API_BASE_URL", clash.baseUrl);
+    cocRequestQueueService.resetForTest();
+    const enqueue = vi.spyOn(cocRequestQueueService, "enqueue");
+    const verification = new PlayerLinkVerificationService(new CoCService());
+    verify.mockImplementation((input: any) => verification.verifyPlayerToken(input));
+    try {
+      const response = await link(await signIn(), { playerTag: "#PY2QGLV", token: "synthetic" });
+
+      // Without a queue context this was 503 `service_error`, and nothing was sent.
+      expect([response.status, await response.json()]).toEqual([400, { outcome: "invalid_token", playerTag: "#PY2QGLV" }]);
+      expect(clash.requests.map(({ method, path }) => `${method} ${path}`)).toEqual(["POST /v1/players/#PY2QGLV/verifytoken"]);
+      expect(enqueue.mock.calls[0]![0]).toMatchObject({
+        priority: "interactive", source: "dusk_web:verify_player_token", freshnessDeadlineMs: expect.any(Number),
+      });
+    } finally {
+      enqueue.mockRestore();
+      vi.unstubAllEnvs();
+      await clash.close();
+    }
   });
 });

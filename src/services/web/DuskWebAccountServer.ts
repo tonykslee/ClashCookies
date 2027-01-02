@@ -1,5 +1,6 @@
 import http from "node:http";
 import { dozzleLog } from "../../helper/dozzleLogger";
+import { runWithCoCQueueContext } from "../CoCQueueContext";
 import { CoCService } from "../CoCService";
 import { createPlayerLink, getPlayerLinksForDiscordUserWithTrust, isPlayerLinkVerifiedForAutorole, normalizePlayerTag } from "../PlayerLinkService";
 import { PlayerLinkVerificationService } from "../PlayerLinkVerificationService";
@@ -32,6 +33,8 @@ export type DuskWebAccountDependencies = {
 };
 
 const MAX_BODY_BYTES = 1024;
+/** How long a check may wait for its turn; after this the page says to try again. */
+const VERIFY_WAIT_MS = 15_000;
 
 /** Purpose: read the opt-in web account settings; anything missing or unsafe keeps the listener off. */
 export function resolveDuskWebAccountConfig(env: NodeJS.ProcessEnv): DuskWebAccountConfig | null | "invalid_config" {
@@ -73,7 +76,11 @@ export function createDuskWebAccountHandler(dependencies: DuskWebAccountDependen
 
     const token = typeof body.token === "string" ? body.token.trim() : "";
     if (token) {
-      const result = await dependencies.verifyPlayerToken({ playerTag, discordUserId: session.id, token, discordUsername: session.username });
+      // A web request has no command around it, so it takes its own place in the shared Clash request queue.
+      const result = await runWithCoCQueueContext(
+        { priority: "interactive", source: "dusk_web:verify_player_token", freshnessDeadlineMs: Date.now() + VERIFY_WAIT_MS },
+        () => dependencies.verifyPlayerToken({ playerTag, discordUserId: session.id, token, discordUsername: session.username }),
+      );
       const status = { verified: 200, invalid_token: 400, invalid_tag: 400, invalid_user: 400, concurrent_change: 409, service_error: 503 }[result.outcome];
       return sendJson(response, status, { outcome: result.outcome, playerTag });
     }
