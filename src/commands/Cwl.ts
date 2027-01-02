@@ -65,7 +65,8 @@ import type { CreateCwlRotationRosterPlanResult } from "../services/CwlRotationS
 
 const CWL_EMBED_COLOR = 0xfee75c;
 const DISCORD_DESCRIPTION_LIMIT = 4096;
-const CWL_MEMBERS_SAFE_MESSAGE_CHAR_BUDGET = 5500;
+/** Discord allows 6,000 embed characters per message; the rest is left for the title. */
+const CWL_MEMBERS_SAFE_MESSAGE_CHAR_BUDGET = 5900;
 const CWL_ACTIVITY_PAGE_SIZE = 20;
 const CWL_CAMPING_PAGE_SIZE = 20;
 const CWL_ACTIVITY_VIEW_CHOICES = [
@@ -690,29 +691,18 @@ function chunkLinesForDiscordMessages(lines: string[]): string[][] {
   return chunks;
 }
 
+/** Purpose: stack one message's embeds as a single view, titled only where a message starts. */
 function buildCwlMembersMessageEmbeds(input: {
   clanTag: string;
   chunkLines: string[];
   chunkIndex: number;
   chunkCount: number;
 }): EmbedBuilder[] {
-  const descriptions = splitLinesIntoDiscordEmbedDescriptions(input.chunkLines);
-  return descriptions.map((description, descriptionIndex) => {
+  return splitLinesIntoDiscordEmbedDescriptions(input.chunkLines).map((description, descriptionIndex) => {
     const embed = new EmbedBuilder().setColor(CWL_EMBED_COLOR).setDescription(description);
-    if (input.chunkIndex === 0 && descriptionIndex === 0) {
-      embed.setTitle(`/cwl members ${input.clanTag}`);
-    } else if (descriptionIndex === 0) {
-      embed.setTitle(`/cwl members ${input.clanTag} (continued ${input.chunkIndex + 1}/${input.chunkCount})`);
-    } else {
-      embed.setTitle(`/cwl members ${input.clanTag} (continued)`);
-    }
-    if (input.chunkCount > 1 || descriptions.length > 1) {
-      embed.setFooter({
-        text:
-          input.chunkCount > 1
-            ? `Part ${descriptionIndex + 1}/${descriptions.length} | Message ${input.chunkIndex + 1}/${input.chunkCount}`
-            : `Part ${descriptionIndex + 1}/${descriptions.length}`,
-      });
+    if (descriptionIndex === 0) {
+      const continued = input.chunkIndex > 0 ? ` (continued ${input.chunkIndex + 1}/${input.chunkCount})` : "";
+      embed.setTitle(`/cwl members ${input.clanTag}${continued}`);
     }
     return embed;
   });

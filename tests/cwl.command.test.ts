@@ -1194,6 +1194,15 @@ describe("/cwl command", () => {
     );
     expect(descriptions.some((description) => description.includes("...truncated"))).toBe(false);
     expect(descriptions.every((description) => description.length <= 4096)).toBe(true);
+    for (const payload of payloads) {
+      const embeds = payload.embeds.map((embed: any) => embed.toJSON());
+      const size = embeds.reduce((sum: number, embed: any) => sum + (embed.title?.length ?? 0) + embed.description.length, 0);
+      expect(size).toBeLessThanOrEqual(6000);
+      expect(embeds[0].title).toContain("/cwl members");
+      expect(embeds.slice(1).every((embed: any) => embed.title === undefined)).toBe(true);
+      expect(embeds.every((embed: any) => embed.footer === undefined)).toBe(true);
+    }
+    for (const row of rosterRows) expect(descriptions.join("\n")).toContain(row.playerName);
     expect(descriptions.join("\n")).toContain("Not signed up but included in CWL");
     expect(descriptions.join("\n")).toContain("registered league-group roster unavailable");
     expect(descriptions.join("\n")).toContain("`");
