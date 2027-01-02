@@ -54,6 +54,9 @@ const prismaMock = vi.hoisted(() => ({
   fwaClanMemberCurrent: {
     findMany: vi.fn(),
   },
+  fwaClanCatalog: {
+    findMany: vi.fn(),
+  },
   fwaPlayerCatalog: {
     findMany: vi.fn(),
   },
@@ -540,6 +543,7 @@ describe("RosterService", () => {
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.upsert.mockResolvedValue({} as never);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+    prismaMock.fwaClanCatalog.findMany.mockResolvedValue([]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.upsert.mockResolvedValue({} as never);
@@ -4193,6 +4197,9 @@ describe("RosterService", () => {
 
       expect(description).toContain("99k");
       expect(description).toContain("Top 15 known avg weight: 99.0k (1/15 target slots weighted; only 1 member available; 1/1 members weighted)");
+      expect(payload?.embed.toJSON().fields).toEqual([
+        { name: "⚠️ Weights to check", value: expect.stringMatching(/^Top weights with unknown date \(1\): /) },
+      ]);
       expect(description).toContain("FWA");
       expect(description).not.toContain("Manual");
       expect(description).not.toContain("1d 4h");
@@ -4200,6 +4207,79 @@ describe("RosterService", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("recalculates the average and names unweighted signups on each build, only while the average is on", async () => {
+      prismaMock.roster.findUnique.mockResolvedValue({
+        id: "roster-1",
+        guildId: "guild-1",
+        rosterType: "CWL",
+        rosterCategory: "signup",
+        title: "CWL Alpha Signup",
+        clanTag: "#2QG2C08UP",
+        startsAt: new Date("2026-04-20T00:00:00.000Z"),
+        endsAt: null,
+        timezone: "America/Los_Angeles",
+        displayTimezone: "America/Los_Angeles",
+        lifecycleState: "OPEN",
+        postedChannelId: null,
+        postedMessageId: null,
+        postedMessageUrl: null,
+        postedAt: null,
+        createdByDiscordUserId: "111111111111111111",
+        updatedByDiscordUserId: "111111111111111111",
+        createdAt: new Date("2026-04-20T00:00:00.000Z"),
+        updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+        sortBy: null,
+        displayColumns: JSON.stringify(["player_name", "weight", "weight_source", "weight_age"]),
+        topWarWeightSize: 15,
+        minTownhall: 13,
+        maxTownhall: null,
+        maxMembers: 50,
+        maxAccountsPerUser: null,
+        rosterRoleId: null,
+        allowMultiSignup: true,
+        importMembers: false,
+      } as any);
+      prismaMock.rosterSignup.findMany.mockResolvedValue([
+        {
+          id: "signup-1",
+          rosterId: "roster-1",
+          groupId: "group-confirmed",
+          playerTag: "#PQL0289",
+          playerName: "Alpha",
+          discordUserId: "111111111111111111",
+          signedUpAt: new Date("2026-04-20T00:00:00.000Z"),
+          createdAt: new Date("2026-04-20T00:00:00.000Z"),
+          updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+          group: {
+            id: "group-confirmed",
+            key: "confirmed",
+            name: "Confirmed",
+            description: "Primary roster members",
+            sortOrder: 0,
+          },
+        },
+      ] as any);
+      playerCurrentServiceMock.listPlayerCurrentByTags.mockResolvedValue(new Map());
+
+      const before = (await rosterService.buildRosterSignupPayload("roster-1"))!.embed.toJSON();
+      expect(before.description).toContain("Top 15 avg weight unavailable (0/1 known)");
+      expect(before.fields).toEqual([{ name: "⚠️ Weights to check", value: "Unweighted (1): Alpha" }]);
+
+      prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([
+        { playerTag: "#PQL0289", weight: 150_000, measuredAt: new Date() },
+      ] as any);
+      const after = (await rosterService.buildRosterSignupPayload("roster-1"))!.embed.toJSON();
+      expect(after.description).toContain("Top 15 known avg weight: 150.0k");
+      expect(after.fields).toBeUndefined();
+
+      prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
+      const roster = await prismaMock.roster.findUnique();
+      prismaMock.roster.findUnique.mockResolvedValue({ ...roster, topWarWeightSize: null });
+      const off = (await rosterService.buildRosterSignupPayload("roster-1"))!.embed.toJSON();
+      expect(off.description).not.toContain("avg weight");
+      expect(off.fields).toBeUndefined();
   });
 
   it("renders the higher FWA weight in the roster board weight column when it wins", async () => {

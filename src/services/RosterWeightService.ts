@@ -7,7 +7,8 @@ import {
   listRetiredDeferredWeightsByGuildAndPlayerTags,
 } from "./WeightInputDefermentService";
 import { normalizeClanTag, normalizePlayerTag } from "./PlayerLinkService";
-import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
+import { resolveDbcPlayerWeight, type DbcWeightResolution } from "../helper/effectiveWeightResolution";
+import { loadWeightRecordedDates } from "./weightRecordedDate";
 
 export const ROSTER_MANAGE_WEIGHT_SOURCE = "ROSTER_MANAGE" as const;
 
@@ -26,6 +27,8 @@ export type ResolvedRosterCurrentWeightRecord = {
   weight: number | null;
   weightSource: RosterWeightSource;
   weightMeasuredAt: Date | null;
+  /** When the weight was actually recorded; absent when unknown. */
+  weightRecordedAt?: Date;
   trophies: number | null;
 };
 
@@ -202,6 +205,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
   const clanKey = normalizedClanTag ?? "";
   const deferredRowsByPlayerTag = deferredRowsByClanAndPlayerTag.get(clanKey) ?? new Map();
 
+  const resolutions = new Map<string, DbcWeightResolution>();
   for (const playerTag of normalizedTags) {
     const fwa = latestFwaByTag.get(playerTag) ?? null;
     const manual = manualByTag.get(playerTag) ?? null;
@@ -221,6 +225,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
       playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.weight, observedAt: playerCurrent.measuredAt, sourceContext: playerCurrent.source, provenance: playerCurrent.source ? "recorded" : "unknown" } : null,
     });
     if (resolution.weight !== null) {
+      resolutions.set(playerTag, resolution);
       const weightSource: RosterWeightSource = resolution.source === "FwaClanMemberCurrent" || resolution.source === "FwaPlayerCatalog" ? "FWA" : resolution.source === "FwaClanMemberOffClan" ? "OffClan" : resolution.source === "ExternalPlayerWeightCurrent" ? "Manual" : resolution.source === "FwaTrackedClanWarRosterMemberCurrent" ? "Unknown" : resolution.source ?? "Unknown";
       result.set(playerTag, {
         playerTag,
@@ -238,6 +243,10 @@ export async function resolveRosterCurrentWeightRecords(input: {
       weightMeasuredAt: null,
       trophies: trophiesByTag.get(playerTag) ?? null,
     });
+  }
+
+  for (const [playerTag, recordedAt] of await loadWeightRecordedDates(resolutions, membersByTag)) {
+    result.set(playerTag, { ...result.get(playerTag)!, weightRecordedAt: recordedAt });
   }
 
   return result;

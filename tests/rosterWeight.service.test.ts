@@ -181,6 +181,7 @@ describe("RosterWeightService", () => {
         weight: 150000,
         weightSource: "Manual",
         weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+        weightRecordedAt: new Date("2026-04-21T08:00:00.000Z"),
         trophies: 5400,
       });
       expect(resolved.get("#PQL0288")).toEqual({
@@ -233,6 +234,7 @@ describe("RosterWeightService", () => {
       weight: 178000,
       weightSource: "WeightInputDeferment",
       weightMeasuredAt: new Date("2026-06-10T10:04:42.664Z"),
+      weightRecordedAt: new Date("2026-06-10T10:04:42.664Z"),
       trophies: null,
     });
   });
@@ -368,6 +370,7 @@ describe("RosterWeightService", () => {
       weight: 150000,
       weightSource: "WeightInputDeferment",
       weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+      weightRecordedAt: new Date("2026-04-21T08:00:00.000Z"),
       trophies: null,
     });
   });

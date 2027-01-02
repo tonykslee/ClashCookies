@@ -18,7 +18,8 @@ import {
   normalizePlayerTag,
 } from "./PlayerLinkService";
 import { parseCocTime } from "./war-events/core";
-import { resolveDbcPlayerWeight } from "../helper/effectiveWeightResolution";
+import { resolveDbcPlayerWeight, type DbcWeightResolution } from "../helper/effectiveWeightResolution";
+import { loadWeightRecordedDates } from "./weightRecordedDate";
 import { listOpenDeferredWeightRowsByClanAndPlayerTags, listRetiredDeferredWeightsByGuildAndPlayerTags } from "./WeightInputDefermentService";
 
 export type CwlCurrentRoundRecord = {
@@ -83,6 +84,7 @@ export type CwlSeasonRosterEntry = {
   playerName: string;
   townHall: number | null;
   currentWeight?: number | null;
+  currentWeightRecordedAt?: Date;
   currentWeightStatus?: "current" | "deferred" | "war_context" | "last_known" | "unknown";
   role?: string | null;
   linkedDiscordUserId: string | null;
@@ -2857,7 +2859,8 @@ export class CwlStateService {
     const catalogByTag = new Map(fwaCatalog.map((row) => [normalizePlayerTag(row.playerTag), row] as const));
     const externalByTag = new Map(externalWeights.map((row) => [normalizePlayerTag(row.playerTag), row] as const));
     const deferByTag = (deferredWeights.get(clanTag) ?? new Map()) as Map<string, { deferredWeight: number; createdAt: Date; scopeKey: string }>;
-    const rosterEntries = [...rosterRowsByTag.entries()].map(([playerTag, row]) => {
+    const resolutions = new Map<string, DbcWeightResolution>();
+    const rosterEntries: CwlSeasonRosterEntry[] = [...rosterRowsByTag.entries()].map(([playerTag, row]) => {
       const currentMember = currentMemberByTag.get(playerTag) ?? null;
       const playerLink = playerLinkByTag.get(playerTag) ?? null;
       const playerCurrent = playerCurrentByTag.get(playerTag) ?? null;
@@ -2876,6 +2879,7 @@ export class CwlStateService {
         playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.currentWeight, observedAt: playerCurrent.currentWeightMeasuredAt, sourceContext: playerCurrent.currentWeightSource, provenance: playerCurrent.currentWeightSource ? "recorded" : "unknown" } : null,
         legacyDeferWeights: retiredDeferredByTag.get(playerTag) ?? [],
       });
+      resolutions.set(playerTag, resolution);
       return {
         season: row.season,
         clanTag: row.cwlClanTag,
@@ -2910,6 +2914,10 @@ export class CwlStateService {
             : null,
       };
     });
+    for (const [playerTag, recordedAt] of await loadWeightRecordedDates(resolutions, fwaMembersByTag)) {
+      const entry = rosterEntries.find((candidate) => candidate.playerTag === playerTag);
+      if (entry) entry.currentWeightRecordedAt = recordedAt;
+    }
     return canonicalizeCwlSeasonRosterEntries(rosterEntries);
   }
 
