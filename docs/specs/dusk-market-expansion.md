@@ -51,8 +51,11 @@ and sponsorship 500 are discussion proposals only. Never seed or default one.
 ## Admission, evidence and reconciliation
 
 - New purchase: `checkDuskRewardAdmission` before anything, and `assertDuskRewardPurchaseOpenInTx` as the
-  `beforeReservation` hook of `reserve`. Built-in items also assert the settings revision there with
-  `assertDuskGuildEconomyMarketSnapshotForReservation`. `requiresActiveRuntime` is true for timed and built-in items.
+  `beforeReservation` hook of `reserve`. Built-in items also read `getDuskGuildEconomyAuthorityLocked` there and require
+  source `database`, the confirmed revision and `market.mode` `open`. Do not use
+  `assertDuskGuildEconomyMarketSnapshotForReservation`: it also requires the personal +1 to be enabled, which built-in
+  items do not. `requiresActiveRuntime` is true for timed and built-in items. (Integration: the setup panel must let the
+  Market open without the personal +1.)
 - Role safety, checked fresh at sale configuration and again at purchase: below the bot's highest role, not managed, no
   staff permissions, not in `listDuskReservedRoleIds` and not a role autorole or another Dusk sync manages.
 - Evidence is a forced Discord read. `unknown` changes nothing.
