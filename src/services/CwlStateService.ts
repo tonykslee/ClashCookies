@@ -142,7 +142,12 @@ export type RefreshTrackedCwlStateResult = {
   currentMemberCount: number;
   historyRoundCount: number;
   historyMemberCount: number;
+  /** Clans left with a gap by a failed read; absent when there were none. */
+  fetchFailures?: CwlFetchFailure[];
 };
+
+/** One clan's first failed CWL read. A "not found" answer is not a failure. */
+export type CwlFetchFailure = { clanTag: string; error: unknown };
 
 /** Purpose: prevent callers from treating a partially persisted tracked-CWL refresh as complete. */
 export class CwlTrackedStateRefreshPartialError extends Error {
@@ -219,6 +224,8 @@ type ObservedSeasonRosterReconciliation = {
 type ObservedTrackedClanState = {
   /** Set on fetched states; false when any round could not be read. */
   roundEvidenceComplete?: boolean;
+  /** The first failed read that left a gap: the league group, or a round whose war is unknown because of it. */
+  fetchFailure?: { error: unknown };
   season: string;
   clanTag: string;
   fetched: boolean;
@@ -1229,6 +1236,7 @@ async function loadObservedTrackedClanState(input: {
   trackedClanTag: string;
   defaultSeason: string;
   warByWarTag: Map<string, ClanWar | null>;
+  warErrorByWarTag: Map<string, unknown>;
 }): Promise<ObservedTrackedClanState> {
   const sourceUpdatedAt = new Date();
   const normalizedTrackedClanTag = normalizeClanTag(input.trackedClanTag);
@@ -1243,6 +1251,7 @@ async function loadObservedTrackedClanState(input: {
       season: input.defaultSeason,
       clanTag: normalizedTrackedClanTag,
       fetched: false,
+      fetchFailure: { error: err },
       eventInstanceId: null,
       eventCreated: false,
       eventCurrentChanged: false,
@@ -1272,6 +1281,7 @@ async function loadObservedTrackedClanState(input: {
 
   // A round with war tags but no war for this clan, because a fetch came back empty, is a gap.
   let roundEvidenceComplete = true;
+  let fetchFailure: { error: unknown } | undefined;
 
   for (const [index, round] of rounds.entries()) {
     const warTags = [
@@ -1291,7 +1301,10 @@ async function loadObservedTrackedClanState(input: {
     for (const warTag of warTags) {
       let war = input.warByWarTag.get(warTag) ?? null;
       if (war === undefined || !input.warByWarTag.has(warTag)) {
-        war = await input.cwlFetchSource.getClanWarLeagueWar(warTag).catch(() => null);
+        war = await input.cwlFetchSource.getClanWarLeagueWar(warTag).catch((error: unknown) => {
+          input.warErrorByWarTag.set(warTag, error);
+          return null;
+        });
         input.warByWarTag.set(warTag, war);
       }
       if (!war) warMissing = true;
@@ -1310,7 +1323,12 @@ async function loadObservedTrackedClanState(input: {
         break;
       }
     }
-    if (!roundResolved && warMissing) roundEvidenceComplete = false;
+    if (!roundResolved && warMissing) {
+      roundEvidenceComplete = false;
+      // A failed read of another clan's war in a round that was still resolved loses nothing.
+      const failedWarTag = warTags.find((warTag) => input.warErrorByWarTag.has(warTag));
+      if (failedWarTag) fetchFailure ??= { error: input.warErrorByWarTag.get(failedWarTag) };
+    }
   }
 
   const currentRound = [...observedRounds]
@@ -1350,6 +1368,7 @@ async function loadObservedTrackedClanState(input: {
       season,
       clanTag: normalizedTrackedClanTag,
       fetched: false,
+      fetchFailure,
       eventInstanceId: null,
       eventCreated: false,
       eventCurrentChanged: false,
@@ -1371,6 +1390,7 @@ async function loadObservedTrackedClanState(input: {
     clanTag: normalizedTrackedClanTag,
     fetched: true,
     roundEvidenceComplete,
+    fetchFailure,
     eventInstanceId: resolution.eventInstanceId,
     eventCreated: resolution.created,
     eventCurrentChanged: resolution.previousCurrentEventInstanceId !== resolution.eventInstanceId,
@@ -1984,6 +2004,7 @@ export class CwlStateService {
 
     const cwlFetchSource = input.cwlFetchCycleCache ?? input.cocService;
     const warByWarTag = new Map<string, ClanWar | null>();
+    const warErrorByWarTag = new Map<string, unknown>();
     const observedStates: ObservedTrackedClanState[] = [];
     for (const trackedClanTag of trackedClanTags) {
       observedStates.push(
@@ -1992,6 +2013,7 @@ export class CwlStateService {
           trackedClanTag,
           defaultSeason: input.season,
           warByWarTag,
+          warErrorByWarTag,
         }),
       );
     }
@@ -2468,7 +2490,11 @@ export class CwlStateService {
       }
     }
 
-    const result = {
+    const fetchFailures = observedStates.flatMap(({ clanTag, fetchFailure }) =>
+      fetchFailure ? [{ clanTag, error: fetchFailure.error }] : [],
+    );
+    const result: RefreshTrackedCwlStateResult = {
+      ...(fetchFailures.length ? { fetchFailures } : {}),
       season: input.season,
       trackedClanCount: trackedClanTags.length,
       refreshedClanCount: persistedClanCount,

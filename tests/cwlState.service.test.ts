@@ -1157,15 +1157,53 @@ describe("CwlStateService", () => {
 
     try {
       // The clan state is still persisted, but with a round missing.
-      await expect(refresh()).resolves.toMatchObject({ refreshedClanCount: 1 });
+      await expect(refresh()).resolves.toMatchObject({
+        refreshedClanCount: 1,
+        fetchFailures: [{ clanTag: "#2QG2C08UP", error: new Error("api down") }],
+      });
       expect(warStartupReconciliationGate.isCwlReconciled("#2QG2C08UP")).toBe(false);
 
       getClanWarLeagueWar.mockResolvedValue(buildNeutralLeagueWar("#2QG2C08UP"));
-      await refresh();
+      expect(await refresh()).not.toHaveProperty("fetchFailures");
       expect(warStartupReconciliationGate.isCwlReconciled("#2QG2C08UP")).toBe(true);
     } finally {
       warStartupReconciliationGate.reset();
     }
+  });
+
+  it("reports a failed league group read, but not a clan without a group", async () => {
+    const refresh = (getClanWarLeagueGroup: () => Promise<unknown>) =>
+      cwlStateService.refreshTrackedCwlStateForClan({
+        cocService: { getClanWarLeagueGroup, getClanWarLeagueWar: vi.fn() } as any,
+        clanTag: "#2QG2C08UP",
+        season: "2026-04",
+      });
+    const error = new Error("api down");
+
+    expect(await refresh(async () => { throw error; })).toMatchObject({
+      refreshedClanCount: 0, fetchFailures: [{ clanTag: "#2QG2C08UP", error }],
+    });
+    expect(await refresh(async () => null)).not.toHaveProperty("fetchFailures");
+  });
+
+  it("does not report another clan's unreadable war in a round whose own war was found", async () => {
+    const result = await cwlStateService.refreshTrackedCwlStateForClan({
+      cocService: {
+        getClanWarLeagueGroup: async () => ({
+          season: "2026-04", state: "preparation",
+          clans: [{ tag: "#2QG2C08UP", members: [{ tag: "#PYLQ0289", name: "Alpha" }] }],
+          rounds: [{ warTags: [DEFAULT_WAR_TAG_1, DEFAULT_WAR_TAG_2] }],
+        }),
+        getClanWarLeagueWar: async (warTag: string) => {
+          if (warTag === DEFAULT_WAR_TAG_1) throw new Error("api down");
+          return buildNeutralLeagueWar("#2QG2C08UP");
+        },
+      } as any,
+      clanTag: "#2QG2C08UP",
+      season: "2026-04",
+    });
+    expect(result).toMatchObject({ refreshedClanCount: 1 });
+    expect(result).not.toHaveProperty("fetchFailures");
   });
 
   it("refreshes one clan only when asked for a targeted CWL clan refresh", async () => {

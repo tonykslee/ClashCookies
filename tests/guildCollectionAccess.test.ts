@@ -54,7 +54,7 @@ describe("server clan collection follows server presence", () => {
 
   it("polls each clan of a present server once and nothing listed only by a departed server", async () => {
     const source = coc();
-    expect(await collectGuildClanEvidence(source, NOW)).toEqual({ polled: 2, failed: 0 });
+    expect(await collectGuildClanEvidence(source, NOW)).toMatchObject({ polled: 2, failed: 0 });
     expect(polledTags(source).sort()).toEqual(["#OTHER", "#SHARED"]);
   });
 
@@ -76,7 +76,7 @@ describe("server clan collection follows server presence", () => {
   it("polls nothing while the joined servers are unknown, and resumes once they are known", async () => {
     const source = coc();
     setJoinedGuildSource(() => null);
-    expect(await collectGuildClanEvidence(source, NOW)).toEqual({ polled: 0, failed: 0 });
+    expect(await collectGuildClanEvidence(source, NOW)).toMatchObject({ polled: 0, failed: 0, skipped: "joined_servers_unknown" });
     expect(source.getClan).not.toHaveBeenCalled();
 
     setJoinedGuildSource(() => [GONE]);
@@ -159,7 +159,7 @@ describe("held server clans", () => {
   it("asks nothing about a clan held in every server that lists it, and notes when it was held", async () => {
     save();
     const source = coc();
-    expect(await collectGuildClanEvidence(source, NOW)).toEqual({ polled: 0, failed: 0 });
+    expect(await collectGuildClanEvidence(source, NOW)).toMatchObject({ polled: 0, failed: 0 });
     expect(source.getCurrentWar).not.toHaveBeenCalled();
     expect(source.getClan).not.toHaveBeenCalled();
     expect(notedHeld()).toContain(`${OTHER}:${ONLY}`);

@@ -279,7 +279,7 @@ vi.mock("../src/services/TodoSnapshotService", () => ({
 
 vi.mock("../src/services/CwlStateService", () => ({
   cwlStateService: {
-    refreshTrackedCwlState: vi.fn().mockResolvedValue(undefined),
+    refreshTrackedCwlState: vi.fn().mockResolvedValue({}),
   },
 }));
 
@@ -309,7 +309,7 @@ vi.mock("../src/services/CoCRequestQueueService", () => ({
       inFlight: 0,
     })),
   },
-  isCoCQueueSkippedError: vi.fn(() => false),
+  isCoCQueueSkippedError: (error: unknown) => (error as Error | undefined)?.name === "CoCQueueSkippedError",
 }));
 
 vi.mock("../src/services/PollCycleGuardService", () => ({
@@ -786,6 +786,26 @@ describe("ready listener startup", () => {
     expect(warEventPollMock).toHaveBeenCalledTimes(1);
     expect(warEventRefreshMock).toHaveBeenCalledTimes(1);
     expect(cwlStateService.refreshTrackedCwlState).toHaveBeenCalledTimes(1);
+    expect(warEventCwlBaseSwapBattleDayRemindersMock).toHaveBeenCalledTimes(1);
+    expect(todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["failed", new Error("api down"), "markFailed"],
+    [
+      "left out",
+      Object.assign(new Error("past deadline"), { name: "CoCQueueSkippedError" }),
+      "markSkipped",
+    ],
+  ] as const)("does not report success when a clan's CWL read was %s, and keeps later work", async (_, error, expected) => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    cwlStateService.refreshTrackedCwlState.mockResolvedValueOnce({ fetchFailures: [{ clanTag: "#2QG2C08UP", error }] });
+
+    await runStartup();
+
+    const jobKeys = (mock: { mock: { calls: unknown[][] } }) => mock.mock.calls.map((call) => call[0]);
+    expect(jobKeys(statusServiceMock[expected])).toContain("war_event_poll_cycle");
+    expect(jobKeys(statusServiceMock.markSucceeded)).not.toContain("war_event_poll_cycle");
     expect(warEventCwlBaseSwapBattleDayRemindersMock).toHaveBeenCalledTimes(1);
     expect(todoSnapshotService.refreshActivatedTodoLinkedPlayerSnapshots).toHaveBeenCalledTimes(1);
   });
