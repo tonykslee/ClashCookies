@@ -4,7 +4,7 @@ ALTER TABLE "GuildShopItem" ADD COLUMN "durationDays" INTEGER,
   ADD COLUMN "removedBy" TEXT,
   ADD COLUMN "removedAt" TIMESTAMP(3);
 ALTER TABLE "GuildShopItem" ADD CONSTRAINT "GuildShopItem_duration_for_roles"
-  CHECK ("durationDays" IS NULL OR ("durationDays" = 30 AND "roleId" IS NOT NULL));
+  CHECK ("durationDays" IS NULL OR ("durationDays" BETWEEN 1 AND 365 AND "roleId" IS NOT NULL));
 
 ALTER TABLE "GuildShopPurchase" ADD COLUMN "itemId" TEXT,
   ADD COLUMN "durationDays" INTEGER;
