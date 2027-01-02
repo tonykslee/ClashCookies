@@ -135,6 +135,9 @@ there, including a negative control.
 
 ## As integrated
 
+- **Known limitation:** nothing records who adds or removes a role, so a role removed and re-added by hand during a
+  timed grant is still removed at expiry. To keep a hand-given role, remove it, run `/shop end`, then add it again.
+- A member with no linked account gets back exactly the nickname they had before.
 - Timed-role removal is held for administrator review whenever the role no longer passes the sale check (staff power,
   channel access, other use), not only when it belongs to a built-in item.
 - A role order whose request was never sent or was refused is refunded even if the member has the role by other means;

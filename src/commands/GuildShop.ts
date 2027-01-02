@@ -104,16 +104,22 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
 
   if (subcommand === "orders") {
     const [orders, overdue] = await Promise.all([listPendingGuildShopPurchases(guildId), listShopRolesAwaitingRemoval(guildId)]);
+    // Each section is cut by whole lines so a long order list never hides the overdue roles.
+    const section = (title: string, lines: string[]) => {
+      const shown: string[] = [];
+      for (const line of lines) {
+        if ([title, ...shown, line].join("\n").length > 900) break;
+        shown.push(line);
+      }
+      if (shown.length < lines.length) shown.push(`and ${lines.length - shown.length} more`);
+      return lines.length ? [title, ...shown].join("\n") : "";
+    };
     const sections = [
-      orders.length && [
-        "Waiting for `/shop deliver` or `/shop refund`:",
-        ...orders.map((order) => `- ${order.itemName} for <@${order.discordUserId}> · ${order.price} Duskits${
-          order.roleId ? ` · role <@&${order.roleId}> not confirmed` : ""}`),
-      ].join("\n"),
-      overdue.length && [
-        "Timed roles Dusk has not removed:",
-        ...overdue.map((grant) => `- <@&${grant.roleId}> on <@${grant.discordUserId}> · ${grant.lastProblem}`),
-      ].join("\n"),
+      section("Waiting for `/shop deliver` or `/shop refund`:", orders.map((order) =>
+        `- ${order.itemName} for <@${order.discordUserId}> · ${order.price} Duskits${
+          order.roleId ? ` · role <@&${order.roleId}> not confirmed` : ""}`)),
+      section("Timed roles Dusk has not removed:", overdue.map((grant) =>
+        `- <@&${grant.roleId}> on <@${grant.discordUserId}> · ${grant.lastProblem?.slice(0, 120)}`)),
     ].filter(Boolean);
     return void (await reply(sections.join("\n\n").slice(0, 2000) || "No orders are waiting."));
   }

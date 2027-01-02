@@ -8,12 +8,16 @@ import { normalizeClanTag } from "../PlayerLinkService";
 
 const SUFFIX_SEPARATOR = /\s+[|/-]\s+|^\s*[|/-]\s+/;
 
-/** The clans of the member's linked accounts, or null when any account's current clan is not recorded. */
-export async function listDuskMemberClanTags(discordUserId: string): Promise<string[] | null> {
+/**
+ * The clans of the member's linked accounts, null when any account's current clan is not recorded, or
+ * `unlinked` when there is no account to judge by.
+ */
+export async function listDuskMemberClanTags(discordUserId: string): Promise<string[] | null | "unlinked"> {
   const links = await prisma.playerLink.findMany({
     where: { discordUserId, verificationStatus: { not: "REVOKED" } },
     select: { playerTag: true },
   });
+  if (links.length === 0) return "unlinked";
   const players = await prisma.playerCurrent.findMany({
     where: { playerTag: { in: links.map((link) => link.playerTag) } },
     select: { playerTag: true, currentClanTag: true },
@@ -29,13 +33,15 @@ export async function listDuskMemberClanTags(discordUserId: string): Promise<str
 export async function planDuskRestoredNickname(input: {
   previous: string | null;
   trackedClans: AutoRoleNicknameTrackedClanLike[];
-  memberClanTags: () => Promise<string[] | null>;
+  memberClanTags: () => Promise<string[] | null | "unlinked">;
 }): Promise<string | null | undefined> {
   const { previous, trackedClans } = input;
   const cleanup = cleanupTrackedClanNickname(previous, trackedClans);
   if (previous === null || !cleanup.removedSuffix || !cleanup.cleanedNickname) return previous;
   const memberTags = await input.memberClanTags();
   if (!memberTags) return undefined;
+  // Nothing shows an unlinked member left a clan, so they get back exactly what they had.
+  if (memberTags === "unlinked") return previous;
 
   const current = new Set(memberTags.map((tag) => normalizeClanTag(tag)));
   const labels = new Set(

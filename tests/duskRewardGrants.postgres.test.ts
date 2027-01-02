@@ -75,6 +75,33 @@ describe.skipIf(!databaseUrl)("Dusk reward grants", () => {
     expect(await grants.claimDueDuskGrants(later(999_000_000))).toEqual([]);
   });
 
+  it("never removes a grant that was delivered while the pass was reconciling it, or a permanent one", async () => {
+    const grants = await store();
+    const { runDuskGrantPass } = await import("../src/services/duskRewards/grantScheduler");
+    const grant = await grants.createDuskGrant(prisma, input("f", { durationSeconds: null }), NOW);
+    await prisma.duskRewardGrant.update({ where: { id: grant.id }, data: { nextAttemptAt: NOW } });
+    let removals = 0;
+    const handlers = {
+      shop: {
+        reconcile: async () => {
+          await grants.activateDuskGrant(prisma, grant.id, later(1_000));
+          return { status: "retry" as const, problem: "stale read" };
+        },
+        expire: async () => {
+          removals += 1;
+          return { status: "done" as const };
+        },
+      },
+    };
+    await runDuskGrantPass(handlers, later(500));
+    expect(await prisma.duskRewardGrant.findUniqueOrThrow({ where: { id: grant.id } })).toMatchObject({
+      state: "ACTIVE", nextAttemptAt: null, attempts: 0,
+    });
+    await prisma.duskRewardGrant.update({ where: { id: grant.id }, data: { nextAttemptAt: NOW } });
+    await runDuskGrantPass(handlers, later(5_000));
+    expect(removals).toBe(0);
+  });
+
   it("holds a nickname only while its grant is open, and rejects a malformed effect", async () => {
     const grants = await store();
     await expect(grants.createDuskGrant(prisma, input("e", { sourceType: "nickname" }), NOW)).rejects.toThrow();

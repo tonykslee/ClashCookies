@@ -326,10 +326,10 @@ export class DuskSponsorshipService {
       const sent = await roles.grant(grant.discordUserId, roleId);
       if (sent === "rejected") await recordDuskGrantRejected(grant.id, this.now());
       const role = await roles.read(grant.discordUserId, roleId);
-      if (role === "present") await this.resolve(grant, { delivered: true });
-      else if (sent === "rejected" && role !== "unknown") {
-        await this.resolve(grant, { delivered: false, proof: "rejected", reason: "Discord refused the role grant" });
-      }
+      // A role present after a refused request came from elsewhere, so it is not a delivered entry.
+      if (sent === "rejected") {
+        if (role !== "unknown") await this.resolve(grant, { delivered: false, proof: "rejected", reason: "Discord refused the role grant" });
+      } else if (role === "present") await this.resolve(grant, { delivered: true });
     } catch (error) {
       // The grant stays open for the scheduler; other recipients are still served.
       dozzleLog.error(`[dusk-rewards] event=sponsorship_delivery_failed grant=${grant.id} error=${formatError(error)}`);

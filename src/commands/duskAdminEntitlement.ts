@@ -86,8 +86,10 @@ export async function runDuskAdminEntitlement(
     }
     const scope = { guildId, discordUserId: targetUser.id };
     const consuming = subcommand === "consume-win";
-    const item = (interaction.options.getString("item") ?? "personal") as Item;
+    const picked = interaction.options.getString("item");
+    const item: Item = picked === "sponsorship" || picked === "nickname" ? picked : "personal";
     const name = ITEM_NAMES[item];
+    const heldName = item === "personal" ? "Duskits" : name;
     const entitlement = item === "personal"
       ? await duskEntitlementService.findOpen(scope)
       : await findOpenDuskGrant({
@@ -99,8 +101,8 @@ export async function runDuskAdminEntitlement(
         consuming
           ? entitlement
             ? "That entry is still awaiting delivery. Run `/dusk-admin reconcile` first."
-            : `That member has no active ${name} entry.`
-          : `That member has no ${name} purchase awaiting delivery.`,
+            : `That member has no active ${heldName} entry.`
+          : `That member has no ${heldName} purchase awaiting delivery.`,
       );
       return;
     }

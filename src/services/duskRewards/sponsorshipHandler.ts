@@ -12,13 +12,14 @@ export function createSponsorshipHandler(
     async reconcile(grant) {
       const roles = await rolesFor(grant.guildId);
       const role = await roles.read(grant.discordUserId, grant.roleId!);
-      if (role === "present") await service.resolve(grant, { delivered: true });
-      else if (role === "unknown") return { status: "retry", problem: "Discord could not be read" };
-      else if (grant.grantAttemptedAt === null) {
+      if (role === "unknown") return { status: "retry", problem: "Discord could not be read" };
+      // A role Dusk never sent, or was refused, is not a delivered entry even when the member has it.
+      if (grant.grantAttemptedAt === null) {
         await service.resolve(grant, { delivered: false, proof: "never_attempted", reason: "The role was never sent" });
       } else if (grant.grantRejectedAt) {
         await service.resolve(grant, { delivered: false, proof: "rejected", reason: "Discord refused the role grant" });
-      } else return { status: "retry", problem: "delivery is unconfirmed" };
+      } else if (role === "present") await service.resolve(grant, { delivered: true });
+      else return { status: "retry", problem: "delivery is unconfirmed" };
       return { status: "done" };
     },
     // Sponsored entries are kept until a win, so none ever reaches an expiry.

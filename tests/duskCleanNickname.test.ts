@@ -36,7 +36,7 @@ import { defaultDuskGuildEconomyConfig } from "../src/services/DuskGuildEconomyS
 import { readDuskNicknameSale } from "../src/services/duskRewards/nicknameCatalog";
 import { createDiscordNicknameGateway } from "../src/services/duskRewards/nicknameGateway";
 import { createNicknameGrantHandler } from "../src/services/duskRewards/nicknameHandler";
-import { listDuskMemberClanTags } from "../src/services/duskRewards/nicknameRestore";
+import { listDuskMemberClanTags, planDuskRestoredNickname } from "../src/services/duskRewards/nicknameRestore";
 
 const GUILD = "500000000000000005";
 const USER = "600000000000000006";
@@ -93,6 +93,17 @@ describe("clean nickname scheduler evidence", () => {
     await expect(listDuskMemberClanTags(USER)).resolves.toEqual(["#CLAN"]);
     mocks.players.mockResolvedValue([{ playerTag: "#A", currentClanTag: "#CLAN" }]);
     await expect(listDuskMemberClanTags(USER)).resolves.toBeNull();
+  });
+
+  it("says a member with no linked account is unlinked, not outside every clan", async () => {
+    mocks.links.mockResolvedValue([]);
+    mocks.players.mockResolvedValue([]);
+    await expect(listDuskMemberClanTags(USER)).resolves.toBe("unlinked");
+    await expect(planDuskRestoredNickname({
+      previous: "Bob | TAG",
+      trackedClans: [{ tag: "#CLAN", shortName: "TAG", name: "Clan" } as any],
+      memberClanTags: async () => "unlinked",
+    })).resolves.toBe("Bob | TAG");
   });
 
   it("retries while the server cannot be reached", async () => {

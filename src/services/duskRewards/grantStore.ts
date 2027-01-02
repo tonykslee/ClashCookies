@@ -132,13 +132,21 @@ export async function endDuskGrant(input: {
   return updated.count === 1;
 }
 
-/** Records why an open grant could not be finished and when to look again, doubling up to one day. */
-export async function deferDuskGrant(id: string, problem: string, now = new Date()): Promise<void> {
+/**
+ * Records why an open grant could not be finished and when to look again, doubling up to one day. Pass the
+ * state the caller saw: a grant that moved on meanwhile keeps the schedule its new state set.
+ */
+export async function deferDuskGrant(
+  id: string,
+  problem: string,
+  now = new Date(),
+  seen?: DuskRewardGrantState,
+): Promise<void> {
   const grant = await prisma.duskRewardGrant.findUnique({ where: { id }, select: { attempts: true } });
   if (!grant) return;
   const delay = Math.min(60_000 * 2 ** Math.min(grant.attempts, 20), MAX_BACKOFF_MS);
   await prisma.duskRewardGrant.updateMany({
-    where: { id, state: { in: OPEN } },
+    where: { id, state: seen ?? { in: OPEN } },
     data: { attempts: { increment: 1 }, lastProblem: problem.slice(0, 200), nextAttemptAt: new Date(now.getTime() + delay) },
   });
 }

@@ -159,9 +159,12 @@ describe.skipIf(!databaseUrl)("Dusk clan-wide +1 sponsorship", () => {
     expect(await w.states()).toEqual([]);
   });
 
-  it("returns the hold when every grant is proven refused", async () => {
+  it.each([
+    ["is absent", false],
+    ["came from elsewhere", true],
+  ])("returns the hold when every grant is proven refused and the role %s", async (_label, lands) => {
     const w = await world();
-    const refused = { sent: "rejected" as const, lands: false };
+    const refused = { sent: "rejected" as const, lands };
     const result = await w.buy(discord({ [A]: refused, [B]: refused }).gateway);
     expect(result).toMatchObject({ status: "accepted", order: { state: "RELEASED", failed: 2 } });
     expect(await w.balance()).toEqual({ balance: 500, reserved: 0, available: 500 });
@@ -219,6 +222,8 @@ describe.skipIf(!databaseUrl)("Dusk clan-wide +1 sponsorship", () => {
     // The claim is undone to stand for a process that ended between the reservation and the first send.
     await w.buy(broken);
     await prisma.duskRewardGrant.updateMany({ where: { guildId: w.guildId }, data: { grantAttemptedAt: null } });
+    // A role given by someone else in the meantime is not a delivered entry.
+    d.roles.add(A);
     const handler = w.createSponsorshipHandler(async () => d.gateway, w.service);
     for (const grant of await prisma.duskRewardGrant.findMany({ where: { guildId: w.guildId } })) {
       await handler.reconcile(grant, new Date());

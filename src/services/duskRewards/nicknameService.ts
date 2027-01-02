@@ -39,7 +39,7 @@ type Deps = {
   env?: NodeJS.ProcessEnv;
   listTrackedClans?: () => Promise<AutoRoleNicknameTrackedClanLike[]>;
   /** Null when the member's current clans cannot be confirmed. */
-  listMemberClanTags?: (discordUserId: string) => Promise<string[] | null>;
+  listMemberClanTags?: (discordUserId: string) => Promise<string[] | null | "unlinked">;
 };
 
 export type DuskNicknameQuote =

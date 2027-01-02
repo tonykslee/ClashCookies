@@ -31,6 +31,11 @@ is approved. Removing a type stops new purchases only; expiry and reconciliation
 - [ ] A lost or refused Discord request leaves the Duskits held or released as the contract says.
 - [ ] Personal +1 buy, reconcile and consume-win behave as before.
 
+## Known limitation
+
+A timed role removed and re-added by hand during the grant is still removed at expiry. To keep a hand-given role,
+remove it, run `/shop end`, then add it again.
+
 ## Owner decisions still open
 
 See [the contract](../specs/dusk-market-expansion.md#open-owner-decisions-block-activation-not-implementation).

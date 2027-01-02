@@ -21,11 +21,14 @@ export async function runDuskGrantPass(handlers: DuskGrantHandlers, now = new Da
         ? { status: "retry" as const, problem: "no handler for this reward" }
         : grant.state === "PENDING"
           ? await handler.reconcile(grant, now)
-          : await handler.expire(grant, now);
-      if (step.status === "retry") await deferDuskGrant(grant.id, step.problem, now);
+          // Only a timed effect whose time has passed is ever removed.
+          : grant.expiresAt && grant.expiresAt <= now
+            ? await handler.expire(grant, now)
+            : { status: "retry" as const, problem: "not due to expire" };
+      if (step.status === "retry") await deferDuskGrant(grant.id, step.problem, now, grant.state);
     } catch (error) {
       dozzleLog.error(`[dusk-rewards] event=grant_failed grant=${grant.id} source=${grant.sourceType} error=${formatError(error)}`);
-      await deferDuskGrant(grant.id, "unexpected error", now).catch(() => undefined);
+      await deferDuskGrant(grant.id, "unexpected error", now, grant.state).catch(() => undefined);
     }
   }
   return grants.length;
