@@ -269,6 +269,11 @@ export class FwaWeightAlertDeliveryService {
         counts.notDueCount += 1;
         continue;
       }
+      if (!configuredGuildId) {
+        counts.missingRoutingCount += 1;
+        dozzleLog.warn(`[fwa-weight-alert] routing_missing clan=#${tag} missing=configured_primary_guild`);
+        continue;
+      }
       const tracked = trackedByTag.get(tag);
       const scopedRoute = scopedRouteByTag.get(tag);
       const leaderChannelId = scopedRoute ? scopedRoute.leaderChannelId : tracked?.leaderChannelId ?? null;
@@ -407,6 +412,17 @@ export class FwaWeightAlertDeliveryService {
       if (!channel || channel.isTextBased?.() !== true || typeof channel.send !== "function") {
         throw Object.assign(new Error("Configured leader channel is not text-sendable."), {
           code: "INVALID_LEADER_CHANNEL",
+        });
+      }
+      const configuredGuildId = getConfiguredGuildId();
+      if (!configuredGuildId) {
+        throw Object.assign(new Error("The configured primary guild is unavailable."), {
+          code: "PRIMARY_GUILD_NOT_CONFIGURED",
+        });
+      }
+      if (channel.guildId !== configuredGuildId) {
+        throw Object.assign(new Error("Configured leader channel does not belong to the configured primary guild."), {
+          code: "LEADER_CHANNEL_GUILD_MISMATCH",
         });
       }
       let pingRoleId: string | null = null;

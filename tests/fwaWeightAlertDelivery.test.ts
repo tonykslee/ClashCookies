@@ -1,9 +1,32 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { dozzleLog } from "../src/helper/dozzleLogger";
+import { resolveRepRoleNotificationTarget } from "../src/services/TrackedClanRepRoleSyncService";
 import { FwaWeightAlertDeliveryService } from "../src/services/FwaWeightAlertDeliveryService";
+
+const validationPrisma = vi.hoisted(() => ({
+  trackedClan: { findMany: vi.fn() },
+  trackedClanGuildConfig: { findMany: vi.fn() },
+  autoRoleGuildConfig: { findMany: vi.fn() },
+  autoRoleRule: { findMany: vi.fn() },
+  autoRoleRoleExclusion: { findMany: vi.fn() },
+  roster: { findMany: vi.fn() },
+  clanNotifyConfig: { findMany: vi.fn() },
+  ticketGuildConfig: { findMany: vi.fn() },
+  ticketType: { findMany: vi.fn() },
+  ticketCommand: { findMany: vi.fn() },
+  scheduledSyncPost: { findMany: vi.fn() },
+  $queryRaw: vi.fn(),
+}));
+
+vi.mock("../src/prisma", () => ({ prisma: validationPrisma }));
+
+const GUILD_ID = "synthetic-primary-guild";
+const OTHER_GUILD_ID = "synthetic-other-guild";
+const VALID_CLAN_TAG = "#2QG2C08UP";
 
 afterEach(() => {
   vi.restoreAllMocks();
+  delete process.env.GUILD_ID;
 });
 
 function makeDb(input: {
@@ -16,6 +39,7 @@ function makeDb(input: {
     leadRoleId: string | null;
     repRoleId?: string | null;
   }>;
+  scoped?: Array<{ clanTag: string; leaderChannelId: string | null; repRoleId: string | null }>;
   deliveries?: Array<{
     id: string;
     clanTag: string;
@@ -43,6 +67,9 @@ function makeDb(input: {
     },
     trackedClan: {
       findMany: vi.fn(async () => input.tracked ?? []),
+    },
+    trackedClanGuildConfig: {
+      findMany: vi.fn(async () => input.scoped ?? []),
     },
     fwaWeightAlertDelivery: {
       findUnique: vi.fn(async ({ where }: any) =>
@@ -90,16 +117,70 @@ function makeDb(input: {
   return { db, rows };
 }
 
-function makeClient(send: ReturnType<typeof vi.fn>) {
+function makeClient(send: ReturnType<typeof vi.fn>, input: {
+  channelGuildId?: string | null;
+  roleId?: string;
+  roleExists?: boolean;
+  roleMentionable?: boolean;
+} = {}) {
+  const roleId = input.roleId ?? "rep-scoped";
+  const channel = {
+    guildId: input.channelGuildId === undefined ? GUILD_ID : input.channelGuildId,
+    isTextBased: () => true,
+    permissionsFor: () => ({ has: () => false }),
+    send,
+  };
+  const guild = {
+    id: GUILD_ID,
+    channels: { cache: { values: () => [channel].values() } },
+    roles: { cache: new Map(input.roleExists === false ? [] : [[roleId, {
+      id: roleId,
+      guild: { id: GUILD_ID, channels: { cache: { values: () => [channel].values() } } },
+      managed: false,
+      mentionable: input.roleMentionable ?? true,
+      editable: true,
+      permissions: { has: () => false },
+    }]]) },
+    members: { me: { permissions: { has: () => false } } },
+  };
   return {
     channels: {
-      fetch: vi.fn(async () => ({
-        isTextBased: () => true,
-        send,
-      })),
+      fetch: vi.fn(async () => channel),
     },
+    guilds: { cache: new Map([[GUILD_ID, guild]]) },
   } as any;
 }
+
+function seedActualValidator(input: {
+  legacyRepRoleId?: string | null;
+  scoped?: Array<{ clanTag: string; repRoleId: string | null; clanRoleId?: string | null; leadRoleId?: string | null; notifyRole?: string | null }>;
+}) {
+  validationPrisma.trackedClan.findMany.mockResolvedValue([{
+    tag: VALID_CLAN_TAG,
+    repRoleId: input.legacyRepRoleId ?? null,
+    clanRoleId: null,
+    leadRoleId: null,
+    notifyRole: null,
+  }]);
+  validationPrisma.trackedClanGuildConfig.findMany.mockResolvedValue(input.scoped ?? []);
+  for (const model of [
+    validationPrisma.autoRoleGuildConfig,
+    validationPrisma.autoRoleRule,
+    validationPrisma.autoRoleRoleExclusion,
+    validationPrisma.roster,
+    validationPrisma.clanNotifyConfig,
+    validationPrisma.ticketGuildConfig,
+    validationPrisma.ticketType,
+    validationPrisma.ticketCommand,
+    validationPrisma.scheduledSyncPost,
+  ]) model.findMany.mockResolvedValue([]);
+  validationPrisma.$queryRaw.mockResolvedValue([]);
+}
+
+beforeEach(() => {
+  process.env.GUILD_ID = GUILD_ID;
+  seedActualValidator({});
+});
 
 describe("FwaWeightAlertDeliveryService", () => {
   const submittedAt = new Date("2026-01-01T00:00:00.000Z");
@@ -161,7 +242,7 @@ describe("FwaWeightAlertDeliveryService", () => {
     const client = {
       channels: {
         fetch: vi.fn(async (id: string) => ({
-          guildId: "guild-1",
+          guildId: GUILD_ID,
           isTextBased: () => true,
           send: vi.fn(async (payload: unknown) => {
             sent.push({ channelId: id, payload });
@@ -187,9 +268,121 @@ describe("FwaWeightAlertDeliveryService", () => {
       { channelId: "channel-b", payload: { content: expect.stringContaining("<@&rep-b>"), allowedMentions: { parse: [], roles: ["rep-b"] } } },
     ]);
     expect(JSON.stringify(sent)).not.toContain("lead-");
-    expect(resolveRepRole).toHaveBeenNthCalledWith(1, client, expect.objectContaining({ clanTag: "#ABC123", repRoleId: "rep-a", guildId: "guild-1" }));
-    expect(resolveRepRole).toHaveBeenNthCalledWith(2, client, expect.objectContaining({ clanTag: "#XYZ789", repRoleId: "rep-b", guildId: "guild-1" }));
+    expect(resolveRepRole).toHaveBeenNthCalledWith(1, client, expect.objectContaining({ clanTag: "#ABC123", repRoleId: "rep-a", guildId: GUILD_ID }));
+    expect(resolveRepRole).toHaveBeenNthCalledWith(2, client, expect.objectContaining({ clanTag: "#XYZ789", repRoleId: "rep-b", guildId: GUILD_ID }));
     expect(db.trackedClan.findMany).toHaveBeenCalledWith(expect.objectContaining({ select: expect.objectContaining({ repRoleId: true }) }));
+  });
+
+  it("uses a scoped channel and rep role with the real validator, and stays idempotent", async () => {
+    const scoped = { clanTag: VALID_CLAN_TAG, leaderChannelId: "scoped-channel", repRoleId: "rep-scoped" };
+    seedActualValidator({ legacyRepRoleId: "rep-legacy", scoped: [scoped] });
+    const { db } = makeDb({
+      config: [{ clanTag: VALID_CLAN_TAG, thresholdDays: 7 }],
+      catalog: [{ clanTag: VALID_CLAN_TAG, name: "Alpha", weightSubmitDate: submittedAt }],
+      tracked: [{ tag: VALID_CLAN_TAG, name: "Alpha", leaderChannelId: "legacy-channel", leadRoleId: "lead-role", repRoleId: "rep-legacy" }],
+      scoped: [scoped],
+    });
+    const send = vi.fn(async () => ({ id: "scoped-alert" }));
+    const client = makeClient(send);
+    const service = new FwaWeightAlertDeliveryService({ db, resolveRepRole: resolveRepRoleNotificationTarget } as any);
+    const channel = await client.channels.fetch("scoped-channel");
+    const validatedTarget = await resolveRepRoleNotificationTarget(client, {
+      clanTag: VALID_CLAN_TAG, repRoleId: "rep-scoped", guildId: GUILD_ID, channel,
+    });
+    expect(validatedTarget).toEqual({ ok: true, roleId: "rep-scoped" });
+
+    const first = await service.evaluateAndDeliver({ client, now: exactThreshold });
+    const repeated = await service.evaluateAndDeliver({ client, now: exactThreshold });
+
+    expect(client.channels.fetch).toHaveBeenCalledWith("scoped-channel");
+    expect(client.channels.fetch).not.toHaveBeenCalledWith("legacy-channel");
+    expect(first.counts.sentCount).toBe(1);
+    expect(repeated.counts.alreadySentCount).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.stringContaining("<@&rep-scoped>"),
+      allowedMentions: { parse: [], roles: ["rep-scoped"] },
+    }));
+  });
+
+  it("does not resurrect a legacy rep role after scoped role clearing", async () => {
+    const scoped = { clanTag: VALID_CLAN_TAG, leaderChannelId: "scoped-channel", repRoleId: null };
+    seedActualValidator({ legacyRepRoleId: "rep-legacy", scoped: [scoped] });
+    const { db } = makeDb({
+      config: [{ clanTag: VALID_CLAN_TAG, thresholdDays: 7 }],
+      catalog: [{ clanTag: VALID_CLAN_TAG, name: "Alpha", weightSubmitDate: submittedAt }],
+      tracked: [{ tag: VALID_CLAN_TAG, name: "Alpha", leaderChannelId: "legacy-channel", leadRoleId: "lead-role", repRoleId: "rep-legacy" }],
+      scoped: [scoped],
+    });
+    const send = vi.fn(async () => ({ id: "unpinged-alert" }));
+    const client = makeClient(send);
+    const result = await new FwaWeightAlertDeliveryService({ db, resolveRepRole: resolveRepRoleNotificationTarget } as any)
+      .evaluateAndDeliver({ client, now: exactThreshold });
+
+    expect(result.counts.sentCount).toBe(1);
+    expect(client.channels.fetch).toHaveBeenCalledWith("scoped-channel");
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.not.stringContaining("<@&"),
+      allowedMentions: { parse: [], roles: [] },
+    }));
+  });
+
+  it.each([
+    ["wrong guild", OTHER_GUILD_ID],
+    ["unknown guild", null],
+  ])("does not deliver when the destination guild is %s", async (_label, channelGuildId) => {
+    const scoped = { clanTag: VALID_CLAN_TAG, leaderChannelId: "scoped-channel", repRoleId: "rep-scoped" };
+    seedActualValidator({ scoped: [scoped] });
+    const { db, rows } = makeDb({
+      config: [{ clanTag: VALID_CLAN_TAG, thresholdDays: 7 }],
+      catalog: [{ clanTag: VALID_CLAN_TAG, name: "Alpha", weightSubmitDate: submittedAt }],
+      tracked: [{ tag: VALID_CLAN_TAG, name: "Alpha", leaderChannelId: "legacy-channel", leadRoleId: null, repRoleId: null }],
+      scoped: [scoped],
+    });
+    const send = vi.fn(async () => ({ id: "must-not-send" }));
+    const client = makeClient(send, { channelGuildId });
+    const result = await new FwaWeightAlertDeliveryService({ db, resolveRepRole: resolveRepRoleNotificationTarget } as any)
+      .evaluateAndDeliver({ client, now: exactThreshold });
+
+    expect(result.counts.failedCount).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(rows[0].status).toBe("FAILED");
+  });
+
+  it("sends in the configured guild without a ping when the current rep role is missing", async () => {
+    const scoped = { clanTag: VALID_CLAN_TAG, leaderChannelId: "scoped-channel", repRoleId: "rep-scoped" };
+    seedActualValidator({ scoped: [scoped] });
+    const { db } = makeDb({
+      config: [{ clanTag: VALID_CLAN_TAG, thresholdDays: 7 }],
+      catalog: [{ clanTag: VALID_CLAN_TAG, name: "Alpha", weightSubmitDate: submittedAt }],
+      tracked: [{ tag: VALID_CLAN_TAG, name: "Alpha", leaderChannelId: "legacy-channel", leadRoleId: null, repRoleId: null }],
+      scoped: [scoped],
+    });
+    const send = vi.fn(async () => ({ id: "unpinged-alert" }));
+    const client = makeClient(send, { roleExists: false });
+    const result = await new FwaWeightAlertDeliveryService({ db, resolveRepRole: resolveRepRoleNotificationTarget } as any)
+      .evaluateAndDeliver({ client, now: exactThreshold });
+
+    expect(result.counts.sentCount).toBe(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: expect.not.stringContaining("<@&"),
+      allowedMentions: { parse: [], roles: [] },
+    }));
+  });
+
+  it("fails closed when no configured primary guild exists", async () => {
+    delete process.env.GUILD_ID;
+    const { db } = makeDb({
+      config: [{ clanTag: "#ABC123", thresholdDays: 7 }],
+      catalog: [{ clanTag: "#ABC123", name: "Alpha", weightSubmitDate: submittedAt }],
+      tracked: [{ tag: "#ABC123", name: "Alpha", leaderChannelId: "legacy-channel", leadRoleId: null, repRoleId: "rep-legacy" }],
+    });
+    const send = vi.fn(async () => ({ id: "must-not-send" }));
+    const result = await new FwaWeightAlertDeliveryService({ db, resolveRepRole: resolveRepRoleNotificationTarget } as any)
+      .evaluateAndDeliver({ client: makeClient(send), now: exactThreshold });
+
+    expect(result.counts.missingRoutingCount).toBe(1);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("sends due alerts without any role mention when validation is missing, invalid, or throws", async () => {

@@ -1130,8 +1130,13 @@ describe("TrackedClanRepRoleSyncService", () => {
       });
     });
 
+    it("does not deliver into a destination in another guild", async () => {
+      const { result, send } = await deliver({ guildId: OTHER_GUILD_ID });
+      expect(result.counts.failedCount).toBe(1);
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it.each([
-      ["destination guild mismatch", { guildId: OTHER_GUILD_ID }],
       ["missing role", { roleFlags: undefined, roleMissing: true }],
       ["privileged role", { roleFlags: { privileged: true } }],
       ["unmentionable role", { roleFlags: { mentionable: false } }],

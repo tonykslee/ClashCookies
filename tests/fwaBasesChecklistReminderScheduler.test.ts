@@ -99,6 +99,7 @@ function makeClient(input?: {
   const channel =
     input?.channel ??
     {
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     };
@@ -195,6 +196,26 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
         opponentTag: "#OPP1",
       }),
     );
+  });
+
+  it.each([
+    ["another guild", "guild-2"],
+    ["unknown guild", null],
+  ])("does not send to a destination in an %s", async (_label, guildId) => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate()]);
+    const send = vi.fn().mockResolvedValue({ id: "must-not-send" });
+    const { client } = makeClient({
+      channel: { guildId, isTextBased: () => true, send } as any,
+    });
+    const scheduler = await createScheduler(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts.skipped).toBe(1);
+    expect(counts.sent).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    expect(trackedMessageService.releaseFwaBasesChecklistReminderMarker).toHaveBeenCalledTimes(1);
+    expect(plannerMocks.resolveRepRole).not.toHaveBeenCalled();
   });
 
   it("rechecks eligibility after role validation: confirmation or carryover during validation suppresses the send", async () => {
