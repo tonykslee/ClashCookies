@@ -4463,8 +4463,13 @@ model GuildShopItem {
   price     Int
   /// Granted automatically on purchase when set; otherwise an administrator delivers the item.
   roleId    String?
+  /// Role items only: null is permanent, otherwise the role is removed this many days after verified delivery.
+  durationDays Int?
   active    Boolean  @default(true)
   createdAt DateTime @default(now())
+  createdBy String?
+  removedBy String?
+  removedAt DateTime?
 
   @@index([guildId, active])
 }
@@ -4478,6 +4483,9 @@ model GuildShopPurchase {
   itemName      String
   price         Int
   roleId        String?
+  /// Terms copied at purchase; null for orders made before they were recorded.
+  itemId        String?
+  durationDays  Int?
   state         String    @default("PENDING")
   createdAt     DateTime  @default(now())
   resolvedAt    DateTime?
@@ -4717,4 +4725,68 @@ model LinkedClanHealth {
   lineupCapture     String?
   rosterSyncedAt    DateTime?
   computedAt        DateTime?
+}
+
+enum DuskRewardGrantState {
+  PENDING
+  ACTIVE
+  FAILED
+  EXPIRED
+  CONSUMED
+  REVOKED
+}
+
+/// One Discord effect Dusk applies for one member: a shop role, a temporary nickname or a sponsored entry.
+/// Money is never held here; DuskLedgerService reservations remain the only owner of held and spent Duskits.
+model DuskRewardGrant {
+  id               String               @id @default(cuid())
+  guildId          String
+  discordUserId    String
+  sourceType       String               @db.VarChar(32)
+  sourceId         String               @db.VarChar(128)
+  effectKey        String               @db.VarChar(64)
+  state            DuskRewardGrantState @default(PENDING)
+  roleId           String?              @db.VarChar(32)
+  previousNickname String?              @db.VarChar(32)
+  appliedNickname  String?              @db.VarChar(32)
+  durationSeconds  Int?
+  priceDuskits     Int?
+  configRevision   Int?
+  reservationId    String?
+  grantAttemptedAt DateTime?
+  grantRejectedAt  DateTime?
+  activatedAt      DateTime?
+  expiresAt        DateTime?
+  endedAt          DateTime?
+  endReason        String?              @db.VarChar(500)
+  endedByUserId    String?
+  nextAttemptAt    DateTime?
+  attempts         Int                  @default(0)
+  lastProblem      String?              @db.VarChar(200)
+  createdAt        DateTime             @default(now())
+
+  // Partial uniqueness of one PENDING/ACTIVE row per guild, member and effect is enforced in the SQL migration.
+  @@unique([guildId, sourceType, sourceId, discordUserId])
+  @@index([state, nextAttemptAt])
+  @@index([guildId, discordUserId, state])
+}
+
+/// One sponsor's clan-wide purchase: one reservation, one DuskRewardGrant per recipient.
+model DuskSponsorship {
+  id                   String   @id @default(cuid())
+  guildId              String
+  sponsorDiscordUserId String
+  clanTag              String   @db.VarChar(16)
+  requestId            String   @db.VarChar(128)
+  reservationId        String   @unique
+  roleId               String   @db.VarChar(32)
+  priceDuskits         Int
+  configRevision       Int
+  recipientCount       Int
+  state                String   @default("PENDING")
+  createdAt            DateTime @default(now())
+  resolvedAt           DateTime?
+
+  @@unique([guildId, requestId])
+  @@index([guildId, state])
 }

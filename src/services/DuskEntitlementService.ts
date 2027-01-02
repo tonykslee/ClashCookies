@@ -90,7 +90,11 @@ function grantClientFor(client: Guild["client"]): REST {
   return rest;
 }
 
-export function createDiscordRoleGateway(guild: Guild, grantRest?: Pick<REST, "put">): DuskRoleGateway {
+export function createDiscordRoleGateway(
+  guild: Guild,
+  grantRest?: Pick<REST, "put"> & Partial<Pick<REST, "delete">>,
+  options: { reason?: string } = {},
+): DuskRoleGateway & { remove(userId: string, roleId: string): Promise<DuskRoleGrant> } {
   return {
     async grantProblem(roleId) {
       try {
@@ -118,7 +122,18 @@ export function createDiscordRoleGateway(guild: Guild, grantRest?: Pick<REST, "p
     async grant(userId, roleId) {
       try {
         const rest = grantRest ?? grantClientFor(guild.client);
-        await rest.put(Routes.guildMemberRole(guild.id, userId, roleId), { reason: "Dusk Market purchase" });
+        await rest.put(Routes.guildMemberRole(guild.id, userId, roleId), { reason: options.reason ?? "Dusk Market purchase" });
+        return "accepted";
+      } catch (error) {
+        return error instanceof DiscordAPIError && (error.status === 403 || error.status === 404)
+          ? "rejected"
+          : "unknown";
+      }
+    },
+    async remove(userId, roleId) {
+      try {
+        const rest = grantRest?.delete ? (grantRest as Pick<REST, "delete">) : grantClientFor(guild.client);
+        await rest.delete(Routes.guildMemberRole(guild.id, userId, roleId), { reason: "Dusk reward ended" });
         return "accepted";
       } catch (error) {
         return error instanceof DiscordAPIError && (error.status === 403 || error.status === 404)

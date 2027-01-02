@@ -184,6 +184,7 @@ Each domain concept must have exactly one authoritative owner.
 | When each server clan was last seen held, used only as the earliest start of work that may be rewarded (not mirrored) | BotSetting `guild-clan.last-held.v1` (GuildClanHold; written by the server-clan collection pass, active production only) |
 | A server's clan reward amounts (paid through the existing Duskits ledger) | GuildWarReward, written only by GuildWarRewardService |
 | A server's shop items and purchases (Duskits held by a ledger reservation until delivered or refunded) | GuildShopItem and GuildShopPurchase, written only by GuildShopService |
+| Dusk reward effects (shop role, temporary nickname, clan-wide +1): delivery, expiry and removal; Duskits stay with DuskLedgerService. Sale is not enabled. [Contract](specs/dusk-market-expansion.md) | DuskRewardGrant, transitions only in `duskRewards/grantStore.ts`; DuskSponsorship |
 | Background to-do refresh of activated users' accounts outside tracked clans: at most 500 accounts per activity cycle, taking turns above that | TodoSnapshotService |
 | Server-clan polling cost: per 15-minute pass, at most 100 clans, each one war read (competitive), one member read, and CWL reads on days 1-12; above 100 clans, passes rotate | GuildClanWarEvidenceService |
 | A linked player's war in a server-listed clan, shown by /todo and war reminders | GuildClanWar evidence, overlaid at read time by GuildClanWarOverlay; stored todo snapshots are never changed |
