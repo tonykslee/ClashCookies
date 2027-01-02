@@ -35,7 +35,7 @@ and sponsorship 500 are discussion proposals only. Never seed or default one.
 - `sourceType` is `shop` (`sourceId` = `GuildShopPurchase.id`), `nickname` (`sourceId` = request ID; the grant holds
   `reservationId` and `priceDuskits`) or `sponsorship` (`sourceId` = `DuskSponsorship.id`, one grant per recipient).
 - `effectKey`: `role:<roleId>`, `nickname` or `clan-plus-one`. One PENDING or ACTIVE grant per guild, member and key
-  (partial unique index). An expired effect that is not yet removed still blocks a new one.
+  (unique on `openEffectKey`, which is cleared when the grant ends). An expired effect that is not yet removed still blocks a new one.
 - Create the grant inside the `reserve` transaction, before any Discord request. Terms are copied then: price, role,
   duration, config revision. Later catalog or settings edits never change an admitted order.
 - Only the caller that wins `claimDuskGrantAttempt` sends the Discord request, once, with no retry.

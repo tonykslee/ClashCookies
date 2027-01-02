@@ -4745,6 +4745,7 @@ model DuskRewardGrant {
   sourceType       String               @db.VarChar(32)
   sourceId         String               @db.VarChar(128)
   effectKey        String               @db.VarChar(64)
+  openEffectKey    String?              @db.VarChar(64)
   state            DuskRewardGrantState @default(PENDING)
   roleId           String?              @db.VarChar(32)
   previousNickname String?              @db.VarChar(32)
@@ -4765,7 +4766,8 @@ model DuskRewardGrant {
   lastProblem      String?              @db.VarChar(200)
   createdAt        DateTime             @default(now())
 
-  // Partial uniqueness of one PENDING/ACTIVE row per guild, member and effect is enforced in the SQL migration.
+  // openEffectKey is effectKey while PENDING/ACTIVE and null once ended: one open effect per guild and member.
+  @@unique([guildId, discordUserId, openEffectKey])
   @@unique([guildId, sourceType, sourceId, discordUserId])
   @@index([state, nextAttemptAt])
   @@index([guildId, discordUserId, state])

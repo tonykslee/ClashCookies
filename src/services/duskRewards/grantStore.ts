@@ -32,9 +32,21 @@ export type DuskGrantInput = {
   reservationId?: string | null;
 };
 
-export function createDuskGrant(db: Db, input: DuskGrantInput, now = new Date()): Promise<DuskRewardGrant> {
+export async function createDuskGrant(db: Db, input: DuskGrantInput, now = new Date()): Promise<DuskRewardGrant> {
+  // A nickname needs its text and hold; every other effect needs its role.
+  const shaped = input.sourceType === "nickname"
+    ? !input.roleId && Boolean(input.appliedNickname) && Boolean(input.reservationId)
+    : Boolean(input.roleId);
+  if (!shaped || (input.durationSeconds != null && input.durationSeconds <= 0)) {
+    throw new DuskGrantTransitionError("The grant's effect is malformed.");
+  }
   return db.duskRewardGrant.create({
-    data: { ...input, createdAt: now, nextAttemptAt: new Date(now.getTime() + PENDING_GRACE_MS) },
+    data: {
+      ...input,
+      openEffectKey: input.effectKey,
+      createdAt: now,
+      nextAttemptAt: new Date(now.getTime() + PENDING_GRACE_MS),
+    },
   });
 }
 
@@ -106,7 +118,7 @@ export async function failDuskGrant(db: Db, id: string, proof: DuskNonDeliveryPr
       state: DuskRewardGrantState.PENDING,
       ...(proof === "rejected" ? { grantRejectedAt: { not: null } } : { grantAttemptedAt: null }),
     },
-    data: { state: DuskRewardGrantState.FAILED, endedAt: now, endReason: reason.slice(0, 500), nextAttemptAt: null },
+    data: { state: DuskRewardGrantState.FAILED, openEffectKey: null, endedAt: now, endReason: reason.slice(0, 500), nextAttemptAt: null },
   });
   if (updated.count !== 1) throw new DuskGrantTransitionError("Non-delivery is not proven.");
 }
@@ -123,6 +135,7 @@ export async function endDuskGrant(input: {
     where: { id: input.id, state: DuskRewardGrantState.ACTIVE },
     data: {
       state: input.outcome,
+      openEffectKey: null,
       endedAt: input.now ?? new Date(),
       endReason: input.reason.slice(0, 500),
       endedByUserId: input.endedByUserId ?? null,
