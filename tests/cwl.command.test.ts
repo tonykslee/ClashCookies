@@ -19,10 +19,12 @@ const prismaMock = vi.hoisted(() => ({
     findMany: vi.fn(),
   },
 }));
+const rosterPostingMock = vi.hoisted(() => ({ postRosterSignupMessage: vi.fn() }));
 
 vi.mock("../src/prisma", () => ({
   prisma: prismaMock,
 }));
+vi.mock("../src/services/RosterPostingService", () => rosterPostingMock);
 
 import { Cwl } from "../src/commands/Cwl";
 import { handleCwlRotationImportButtonInteraction } from "../src/commands/Cwl";
@@ -477,6 +479,10 @@ describe("/cwl command", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
+    rosterPostingMock.postRosterSignupMessage.mockResolvedValue({
+      outcome: "posted",
+      postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/message-1",
+    });
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-15T00:00:00.000Z"));
 
@@ -1259,24 +1265,29 @@ describe("/cwl command", () => {
         cocService,
       }),
     );
-    expect(interaction.channel.send).toHaveBeenCalledTimes(1);
-    expect(interaction.channel.send.mock.calls[0]?.[0]).toEqual(
-      expect.objectContaining({
-        embeds: [expect.any(EmbedBuilder)],
-        components: [expect.any(ActionRowBuilder)],
-      }),
-    );
-    expect(rosterService.recordRosterPostedMessage).toHaveBeenCalledWith(
+    expect(rosterPostingMock.postRosterSignupMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         rosterId: "roster-1",
-        channelId: "channel-1",
-        messageId: "message-1",
-        messageUrl: "https://discord.com/channels/guild-1/channel-1/message-1",
+        channel: interaction.channel,
+        postedByDiscordUserId: "111111111111111111",
+        refreshExistingPost: expect.any(Function),
       }),
     );
+    expect(interaction.channel.send).not.toHaveBeenCalled();
+    expect(rosterService.recordRosterPostedMessage).not.toHaveBeenCalled();
     expect(interaction.editReply).toHaveBeenCalledWith(
-      "Posted CWL signup roster for CWL Alpha in <#channel-1>.",
+      "Posted CWL signup roster for CWL Alpha: https://discord.com/channels/guild-1/channel-1/message-1",
     );
+  });
+
+  it("reports a failed CWL signup post when the canonical post service cannot send", async () => {
+    rosterPostingMock.postRosterSignupMessage.mockResolvedValueOnce({ outcome: "failed", postedMessageUrl: null });
+    prismaMock.cwlTrackedClan.findFirst.mockResolvedValueOnce({ tag: "#2QG2C08UP", name: "CWL Alpha" });
+    rosterService.createRoster.mockResolvedValueOnce({ id: "roster-1" } as any);
+    const interaction = makeInteraction({ subcommand: "signup", clan: "#2QG2C08UP" }) as any;
+    interaction.channel = { isTextBased: () => true, send: vi.fn() };
+    await Cwl.run({} as any, interaction, {} as any);
+    expect(interaction.editReply).toHaveBeenCalledWith("Failed to post the CWL signup roster.");
   });
 
   it("opens an account selection panel when a roster group button is clicked", async () => {
@@ -2550,13 +2561,6 @@ describe("/cwl command", () => {
 
     expect(channelFetch).toHaveBeenCalledWith("channel-1");
     expect(messageFetch).toHaveBeenCalledWith("message-1");
-    expect(rosterService.buildRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: true,
-      }),
-    );
     expect(rosterService.refreshRosterSignupPayload).toHaveBeenCalledWith(
       "roster-1",
       expect.anything(),
@@ -2564,21 +2568,14 @@ describe("/cwl command", () => {
         refreshButtonDisabled: false,
       }),
     );
-    expect(messageEdit).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        embeds: [expect.any(EmbedBuilder)],
-        components: [expect.any(ActionRowBuilder)],
-      }),
-    );
-    expect(messageEdit.mock.calls[0]?.[0]?.components?.[0]?.toJSON?.().components?.[0]?.disabled).toBe(true);
+    expect(messageEdit).toHaveBeenCalledTimes(1);
     expect(messageEdit).toHaveBeenLastCalledWith(
       expect.objectContaining({
         embeds: [expect.any(EmbedBuilder)],
         components: [expect.any(ActionRowBuilder)],
       }),
     );
-    expect(messageEdit.mock.calls.at(-1)?.[0]?.components?.[0]?.toJSON?.().components?.[0]?.disabled).toBe(false);
+    expect(messageEdit.mock.calls[0]?.[0]?.components?.[0]?.toJSON?.().components?.[0]?.disabled).toBe(false);
     expect(String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Refreshed the posted CWL roster for CWL Alpha.",
     );

@@ -5,7 +5,7 @@ const roleSync = vi.hoisted(() => vi.fn());
 vi.mock("../src/services/RosterRoleSyncService", () => ({ syncRosterRoleAssignments: roleSync }));
 
 import { rosterService } from "../src/services/RosterService";
-import { publishRosterSignupMessage } from "../src/services/RosterPostingService";
+import { postRosterSignupMessage, publishRosterSignupMessage } from "../src/services/RosterPostingService";
 
 const BOT_ID = "bot-1";
 const CREATED_AT = new Date("2026-01-23T12:00:00.000Z");
@@ -301,5 +301,33 @@ describe("publishRosterSignupMessage", () => {
     expect((await publish(null)).outcome).toBe("no_channel");
     (rosterService.getRosterView as any).mockResolvedValue(null);
     expect((await publish(makeChannel())).outcome).toBe("roster_not_found");
+  });
+});
+
+describe("postRosterSignupMessage", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({ roster: roster({
+      postedChannelId: "channel-1",
+      postedMessageId: "primary-1",
+      postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/primary-1",
+    }) } as any);
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue(payloadFor("roster-1") as any);
+    vi.spyOn(rosterService, "recordRosterPostedMessage").mockResolvedValue(undefined);
+  });
+
+  it("does not send a replacement when refresh of the persisted post fails ambiguously", async () => {
+    const channel = makeChannel();
+    const refreshExistingPost = vi.fn().mockResolvedValue(false);
+    const result = await postRosterSignupMessage({
+      client: makeClient(), rosterId: "roster-1", channel,
+      postedByDiscordUserId: "user-1", refreshExistingPost,
+    });
+    expect(result).toEqual({
+      outcome: "failed",
+      postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/primary-1",
+    });
+    expect(refreshExistingPost).toHaveBeenCalledTimes(1);
+    expect(channel.send).not.toHaveBeenCalled();
   });
 });

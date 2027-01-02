@@ -2,6 +2,7 @@ import type { Client } from "discord.js";
 import { findOwnMessage } from "../helper/discordOwnMessages";
 import { formatError } from "../helper/formatError";
 import { packDiscordEmbeds } from "../helper/discordMessagePacker";
+import { withPersistentDiscordMessageLock } from "./DiscordPersistentMessagePages";
 import { CoCService } from "./CoCService";
 import { refreshSeasonIndexForRoster } from "./CwlSeasonIndex";
 import { syncRosterRoleAssignments } from "./RosterRoleSyncService";
@@ -136,12 +137,19 @@ export async function postRosterSignupMessage(
     if (await input.refreshExistingPost()) {
       return { outcome: "refreshed", postedMessageUrl };
     }
+    // An existing persisted post may have hit a transient Discord/DB failure. Do not create
+    // another primary and orphan its continuations unless the caller can prove it is gone.
+    return { outcome: "failed", postedMessageUrl };
   }
   if (!canSend(input.channel)) {
     return { outcome: "no_channel", postedMessageUrl };
   }
 
-  const message = await sendAndRecord(input, input.channel, payload);
+  const message = await withPersistentDiscordMessageLock(`roster:${input.rosterId}`, async () => {
+    const latest = await rosterService.getRosterView(input.rosterId);
+    if (!latest || (latest.roster.postedChannelId && latest.roster.postedMessageId)) return null;
+    return sendAndRecord(input, input.channel as { send: (payload: unknown) => Promise<any> }, payload);
+  });
   // A new message has a new link.
   if (message) void refreshSeasonIndexForRoster(input.client, rosterView.roster);
   return message
@@ -209,6 +217,11 @@ export async function mayHoldRosterPost(client: Client, channelId: string, roste
  * the same roster.
  */
 export async function publishRosterSignupMessage(input: RosterPostingInput): Promise<RosterPublishResult> {
+  return withPersistentDiscordMessageLock(`roster:${input.rosterId}`, () => publishRosterSignupMessageUnlocked(input));
+}
+
+/** Purpose: perform duplicate detection and posting while the per-roster operation lock is held. */
+async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Promise<RosterPublishResult> {
   const rosterView = await rosterService.getRosterView(input.rosterId);
   if (!rosterView) {
     return { outcome: "roster_not_found", postedMessageUrl: null };

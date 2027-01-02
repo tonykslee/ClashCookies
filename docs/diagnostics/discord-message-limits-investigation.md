@@ -1,6 +1,6 @@
 # Discord message limits and continuation investigation
 
-**Status:** approved implementation and test plan; implementation is review-ready on `feature/discord-message-continuation` (draft PR #2943).
+**Status:** approved implementation and test plan; implementation is under review on `feature/discord-message-continuation` (PR #2943, not merged).
 **Tracking:** parent issue [#2938](https://github.com/tonykslee/ClashCookies/issues/2938), slices [#2939](https://github.com/tonykslee/ClashCookies/issues/2939)–[#2942](https://github.com/tonykslee/ClashCookies/issues/2942).
 **Base inspected:** `76791948` (fetched `origin/dev`).
 
@@ -220,13 +220,21 @@ continuation-message ownership.
 | #2941 persistent roster | A nullable-in-practice empty `postedContinuationMessageIds` array owns extra message IDs. Refresh retains the primary post, updates/reuses pages, creates newly required pages, removes stale pages on shrink, and delete removes continuations. An additive migration and focused service, reconciliation, posting, deletion, and schema/migration tests cover the lifecycle. |
 | #2942 pagination and regression paths | Accounts split oversized clan groups across pages and preserve all account rows. Recruitment dashboard uses working Previous/Next page state. FWA compliance pages oversized rows without dropping their tail; FWA violation views retain their existing page controls. Dusk admin audit keeps a complete transaction/source detail together instead of slicing a combined transaction at 2,000 characters. Help Next routing is covered by the existing state-transition regression. `/fillers set`, `/inactive`, and `/raids history` retain their existing verified pagination paths. |
 
-Known limit: CWL import continuation messages are ephemeral interaction
-followups. They share the view's visibility and complete data, but Discord does
-not let an edit of the primary response edit prior followups. The current import
-renderer normally fits within the interaction's single-message budget; if future
-import details exceed it and then shrink on a later selection, a followup may
-remain until the ephemeral message expires. The PR does not silently remove
-such content or change the interactive controls' primary response.
+## Review correction checkpoint (2027-01-02)
+
+- CWL component followups now derive visibility from the source message flags. Public source messages remain public; private source messages stay private even when the component interaction's `ephemeral` property is null; unknown visibility defaults private. CWL import previews retain continuation IDs and use the original interaction webhook to clear superseded pages. A failed retirement keeps the old ID for a later retry.
+- Persistent roster reconciliation now distinguishes confirmed Discord `Unknown Message`/`Unknown Channel` responses from permission, server, network, and cache ambiguity. It makes no Discord or database changes after an ambiguous preflight. A confirmed missing middle page stops reconciliation before edits to preserve ordering; confirmed missing tail IDs can be trimmed and rebuilt safely.
+- Roster continuation IDs are persisted as new pages are sent and as tail pages are deleted. A failed shrink can resume from the saved tail; a DB write failure triggers best-effort cleanup for newly sent tail pages. Refresh/repost operations serialize per roster in the singleton bot process. Refresh no longer overwrites the primary with a one-page loading preview before it knows all continuation pages can be reconciled.
+- CWL signup now uses the canonical roster posting service, so its record failure cleanup and continuation ownership match other roster posts. The `CoCService` argument is passed to `buildRosterSignupPayload`, whose current implementation intentionally ignores it; the payload path adds no CoC API polling. Existing create flow still passes it to `createRoster` as before.
+- Verified local evidence at the correction head: 7 focused Vitest files passed (343 tests), TypeScript check passed, `git diff --check` passed, and `scripts/verify-roster-continuation-migration.sh` executed the actual additive migration SQL in a disposable PostgreSQL 17.12 container and confirmed the representative pre-existing Roster row and its primary post fields survived with an empty, non-null continuation array. This SQL-only additive migration requires no migration compatibility baseline change.
+- The Discord boundary probe has not been run against a live bot. It still requires a separately authorized staging bot and test guild; no production credential, bot, or channel was used.
+Known limit: CWL import continuation messages are interaction followups. When
+the view changes, the handler updates the primary response, sends the new
+continuations, then clears prior continuation content through the original
+interaction webhook. If a webhook edit temporarily fails, its message ID stays
+in the in-memory session and another view update retries retirement. The
+session expires with Discord's 15-minute interaction token window; no live
+staging interaction has been run yet.
 
 ## Acceptance criteria for implementation
 

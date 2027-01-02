@@ -10,14 +10,18 @@ import {
   ButtonStyle,
   StringSelectMenuBuilder,
   StringSelectMenuInteraction,
+  type InteractionWebhook,
 } from "discord.js";
 import { randomUUID } from "crypto";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { interactionFollowupIsEphemeral } from "../helper/discordInteractionVisibility";
+import { replaceInteractionContinuationMessages } from "../helper/discordInteractionContinuations";
 import { deliverDiscordEmbedMessages, packDiscordEmbeds, splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
 import { prisma } from "../prisma";
 import { CoCService } from "../services/CoCService";
+import { postRosterSignupMessage } from "../services/RosterPostingService";
 import { resolveCurrentCwlSeasonKey } from "../services/CwlRegistryService";
 import { GoogleSheetsAuthError } from "../services/GoogleSheetsService";
 import {
@@ -124,6 +128,8 @@ type CwlRotationImportSession = {
   previewClanIndex: number;
   activeClanIndex: number;
   clanSessions: CwlRotationImportClanSession[];
+  continuationMessageIds: string[];
+  webhook: InteractionWebhook | null;
 };
 
 type CwlRotationImportReviewOption = {
@@ -670,6 +676,7 @@ async function deliverCwlEmbedPages(
   embeds: EmbedBuilder[],
   components: any,
   updateFirst = false,
+  onFollowupSent?: (messageId: string) => void,
 ): Promise<void> {
   const packed = packDiscordEmbeds(embeds);
   if (!packed.ok) {
@@ -678,16 +685,21 @@ async function deliverCwlEmbedPages(
   }
   await deliverDiscordEmbedMessages({
     packed,
-    ephemeral: interaction.ephemeral ?? false,
+    ephemeral: interactionFollowupIsEphemeral(interaction),
     components,
     sendFirst: ({ ephemeral: _ephemeral, ...payload }) =>
       updateFirst && "update" in interaction ? interaction.update(payload) : interaction.editReply(payload),
-    sendFollowup: (payload) => interaction.followUp(payload),
+    sendFollowup: async (payload) => {
+      const message = await interaction.followUp(payload);
+      if (message && typeof message === "object" && "id" in message) onFollowupSent?.(String(message.id));
+      return message;
+    },
   });
 }
 
 async function updateCwlImportSessionMessage(
   interaction: ButtonInteraction | StringSelectMenuInteraction,
+  session: CwlRotationImportSession,
   rendered: { embeds: EmbedBuilder[]; components: any },
 ): Promise<void> {
   const packed = packDiscordEmbeds(rendered.embeds);
@@ -697,9 +709,30 @@ async function updateCwlImportSessionMessage(
   }
   const [first, ...followups] = packed.messages;
   await interaction.update({ embeds: first?.embeds ?? [], components: rendered.components, allowedMentions: { parse: [] } });
-  for (const page of followups) {
-    await interaction.followUp({ embeds: page.embeds, ephemeral: interaction.ephemeral ?? true, allowedMentions: { parse: [] } });
-  }
+  const previousIds = [...session.continuationMessageIds];
+  const sentIds: string[] = [];
+  session.continuationMessageIds = await replaceInteractionContinuationMessages({
+    previousIds,
+    pages: followups,
+    send: (page) => interaction.followUp({
+      embeds: page.embeds,
+      ephemeral: interactionFollowupIsEphemeral(interaction),
+      allowedMentions: { parse: [] },
+    }),
+    retire: async (messageId) => {
+      if (!session.webhook) throw new Error("interaction_webhook_unavailable");
+      await session.webhook.editMessage(messageId, {
+        content: "This CWL rotation import page was superseded. Use the current preview above.",
+        embeds: [],
+        components: [],
+        allowedMentions: { parse: [] },
+      });
+    },
+    onMessageSent: (messageId) => {
+      sentIds.push(messageId);
+      session.continuationMessageIds = [...previousIds, ...sentIds];
+    },
+  });
 }
 
 function chunkLinesForDiscordMessages(lines: string[]): string[][] {
@@ -1481,6 +1514,7 @@ function createCwlRotationImportSession(
   preview: CwlRotationSheetImportPreview,
   overwrite: boolean,
   requestedByUserId: string,
+  webhook: InteractionWebhook,
 ): string {
   pruneExpiredCwlRotationImportSessions();
   const sessionId = randomUUID().replace(/-/g, "").slice(0, 18);
@@ -1500,6 +1534,8 @@ function createCwlRotationImportSession(
     previewClanIndex,
     activeClanIndex: Math.max(0, clanSessions.findIndex((clan) => !clan.confirmed && clan.reviewRowIds.length > 0)),
     clanSessions,
+    continuationMessageIds: [],
+    webhook,
   });
   return sessionId;
 }
@@ -3851,6 +3887,7 @@ async function handleRotationImportSubcommand(interaction: ChatInputCommandInter
     preview,
     overwrite,
     interaction.user.id,
+    interaction.webhook,
   );
   const session = getCwlRotationImportSession(sessionId, interaction.user.id);
   if (!session) {
@@ -3858,7 +3895,9 @@ async function handleRotationImportSubcommand(interaction: ChatInputCommandInter
     return;
   }
   const rendered = buildCwlRotationImportSessionMessage(sessionId, session);
-  await deliverCwlEmbedPages(interaction, rendered.embeds, rendered.components);
+  await deliverCwlEmbedPages(interaction, rendered.embeds, rendered.components, false, (messageId) => {
+    session.continuationMessageIds.push(messageId);
+  });
 }
 
 async function handleRotationExportSubcommand(interaction: ChatInputCommandInteraction) {
@@ -3965,47 +4004,21 @@ export async function handleRosterSignupSubcommand(
     cocService,
   });
 
-  const signupPayload = await rosterService.buildRosterSignupPayload(roster.id, cocService, {
-    emojiClient: interaction.client,
+  const postResult = await postRosterSignupMessage({
+    client: interaction.client,
+    rosterId: roster.id,
+    channel,
+    postedByDiscordUserId: interaction.user.id,
+    cocService,
+    refreshExistingPost: async () => false,
   });
-  if (!signupPayload) {
-    await interaction.editReply("Failed to build the CWL signup post.");
-    return;
-  }
-  const packed = packDiscordEmbeds(signupPayload.embeds ?? [signupPayload.embed]);
-  if (!packed.ok) {
-    await interaction.editReply(`CWL roster post could not be rendered completely: ${packed.reason}.`);
-    return;
-  }
-  const sent: any[] = [];
-  try {
-    for (let index = 0; index < packed.messages.length; index += 1) {
-      const page = packed.messages[index]!;
-      sent.push(await channel.send({
-        embeds: page.embeds,
-        ...(index === 0 ? { components: signupPayload.components } : { components: [] }),
-        allowedMentions: { parse: [] },
-      }));
-    }
-  } catch (error) {
-    await Promise.all(sent.map((posted) => posted.delete?.().catch(() => undefined)));
-    console.error(`[cwl] roster signup post_failed error=${formatError(error)}`);
+  if (postResult.outcome !== "posted") {
     await interaction.editReply("Failed to post the CWL signup roster.");
     return;
   }
-  const postedMessage = sent[0];
-  const continuationMessageIds = sent.slice(1).map((posted) => String(posted.id));
-
-  await rosterService.recordRosterPostedMessage({
-    rosterId: roster.id,
-    channelId: postedMessage.channelId,
-    messageId: postedMessage.id,
-    messageUrl: postedMessage.url,
-    continuationMessageIds,
-    postedByDiscordUserId: interaction.user.id,
-  });
+  const postedMessageUrl = postResult.postedMessageUrl;
   await interaction.editReply(
-    `Posted CWL signup roster for ${trackedClan.name?.trim() || trackedClan.tag} in <#${postedMessage.channelId}>.`,
+    `Posted CWL signup roster for ${trackedClan.name?.trim() || trackedClan.tag}${postedMessageUrl ? `: ${postedMessageUrl}` : "."}`,
   );
 }
 
@@ -4202,7 +4215,7 @@ export async function handleCwlRotationImportButtonInteraction(
     session.view = "preview";
     session.pageIndex = Math.max(0, Math.min(6, parsed.pageIndex ?? 0));
     rebuildImportPreviewSessionState(session);
-    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, session, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4210,7 +4223,7 @@ export async function handleCwlRotationImportButtonInteraction(
     session.view = "preview";
     session.pageIndex = Math.max(0, Math.min(6, parsed.pageIndex ?? session.pageIndex));
     rebuildImportPreviewSessionState(session);
-    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, session, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4223,7 +4236,7 @@ export async function handleCwlRotationImportButtonInteraction(
       activateCwlRotationImportClan(session, firstClanIndex);
     }
     rebuildImportPreviewSessionState(session);
-    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, session, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4242,7 +4255,7 @@ export async function handleCwlRotationImportButtonInteraction(
     const reviewIndex = Math.max(0, Math.min(reviewRows.length - 1, parsed.pageIndex ?? 0));
     activeClan.activeRowId = reviewRows[reviewIndex]?.rowId ?? null;
     rebuildImportPreviewSessionState(session);
-    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, session, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4285,7 +4298,7 @@ export async function handleCwlRotationImportButtonInteraction(
     }
 
     rebuildImportPreviewSessionState(session);
-    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, session, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4448,7 +4461,7 @@ export async function handleCwlRotationImportSelectMenuInteraction(
     session.view = "review";
   }
 
-  await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+  await updateCwlImportSessionMessage(interaction, session, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
 }
 
 export async function handleCwlRotationShowButtonInteraction(

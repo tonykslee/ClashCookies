@@ -16,7 +16,7 @@ import { prisma } from "../prisma";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
 import { packDiscordEmbeds } from "../helper/discordMessagePacker";
-import { reconcilePersistentDiscordMessagePages } from "./DiscordPersistentMessagePages";
+import { reconcilePersistentDiscordMessagePages, withPersistentDiscordMessageLock } from "./DiscordPersistentMessagePages";
 import { TOWN_HALL_EMOJI_MAX_LEVEL } from "../helper/townHallEmoji";
 import { emojiResolverService } from "./emoji/EmojiResolverService";
 import {
@@ -6697,6 +6697,17 @@ export class RosterService {
     emojiClient?: Client | null;
     discordDisplayNamesByUserId?: Map<string, string | null>;
   }): Promise<RosterPostedMessageRefreshResult> {
+    return withPersistentDiscordMessageLock(`roster:${input.rosterId}`, () => this.refreshPostedRosterUnlocked(input));
+  }
+
+  /** Purpose: refresh the persisted roster post while the per-roster operation lock is held. */
+  private async refreshPostedRosterUnlocked(input: {
+    rosterId: string;
+    client: Client;
+    cocService?: CoCService | null;
+    emojiClient?: Client | null;
+    discordDisplayNamesByUserId?: Map<string, string | null>;
+  }): Promise<RosterPostedMessageRefreshResult> {
     const rosterView = await this.getRosterView(input.rosterId);
     if (!rosterView) {
       return { outcome: "roster_not_found", rosterId: input.rosterId };
@@ -6713,18 +6724,6 @@ export class RosterService {
     const message = await channel.messages.fetch(rosterView.roster.postedMessageId).catch(() => null);
     if (!message) {
       return { outcome: "message_not_found", rosterId: input.rosterId };
-    }
-
-    const loadingPayload = await this.buildRosterSignupPayload(input.rosterId, null, {
-      emojiClient: input.emojiClient ?? input.client,
-      discordDisplayNamesByUserId: input.discordDisplayNamesByUserId,
-      refreshButtonDisabled: true,
-    });
-    if (loadingPayload) {
-      await message.edit({
-        embeds: [loadingPayload.embed],
-        components: loadingPayload.components,
-      });
     }
 
     const payload = input.cocService
@@ -6772,20 +6771,20 @@ export class RosterService {
         return (channel as any).send(next);
       },
       remove: async (target) => { await target.delete(); },
+      persistContinuationIds: (continuationMessageIds) => this.recordRosterPostedMessage({
+        rosterId: input.rosterId,
+        channelId: message.channelId,
+        messageId: message.id,
+        messageUrl: message.url,
+        continuationMessageIds,
+        postedByDiscordUserId: rosterView.roster.updatedByDiscordUserId,
+        postedAt: rosterView.roster.postedAt,
+      }),
     });
     if (!reconciled.ok) {
       console.error(`[roster] event=continuation_reconcile_failed rosterId=${input.rosterId} reason=${reconciled.reason}`);
       return { outcome: "reconciliation_failed", rosterId: input.rosterId };
     }
-    await this.recordRosterPostedMessage({
-      rosterId: input.rosterId,
-      channelId: message.channelId,
-      messageId: message.id,
-      messageUrl: message.url,
-      continuationMessageIds: reconciled.continuationIds,
-      postedByDiscordUserId: rosterView.roster.updatedByDiscordUserId,
-      postedAt: rosterView.roster.postedAt,
-    });
     return { outcome: "refreshed", rosterId: input.rosterId };
   }
 
