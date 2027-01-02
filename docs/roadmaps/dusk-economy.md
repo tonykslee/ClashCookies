@@ -35,7 +35,7 @@ The transfer launch is a controlled pilot. Stages, each ticket with its acceptan
 | 1. Before the pilot | #2684 operator emergency hold, #2685 clan pause and account lock, #2686 qualifying-pair check |
 | 2. After the pilot | #2687 one-way moves |
 | 3 | #2688 rotations |
-| 4. Shop, off sale | #2690 clean nickname, #2691 clan-wide +1 (parent #2689). Custom responses are parked |
+| 4. Shop, off sale | #2690 clean nickname, #2691 clan-wide +1 (parent #2689), #2800 timed server roles; built, not on sale ([acceptance](../runbooks/dusk-market-expansion-acceptance.md)). Custom responses are parked |
 
 ## Launch scope (reconciled 2026-12-23)
 

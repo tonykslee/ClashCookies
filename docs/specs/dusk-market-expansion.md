@@ -133,6 +133,21 @@ there, including a negative control.
 - Settle when every recipient grant is verified; release when every one is proven not delivered; otherwise the whole
   reservation stays held. No partial charge or refund exists until the owner decides a policy.
 
+## As integrated
+
+- Timed-role removal is held for administrator review whenever the role no longer passes the sale check (staff power,
+  channel access, other use), not only when it belongs to a built-in item.
+- A role order whose request was never sent or was refused is refunded even if the member has the role by other means;
+  Dusk never removes that role.
+- A nickname whose outcome is unknown stays held and blocks autorole nickname writes for that member (roles still
+  sync). There is no forced release. Autorole can still race a purchase between its hold check and its write.
+- Nickname restoration for a member who left a clan waits while a linked account has no stored current clan.
+- A sponsor may pick only a clan they are currently seen in. Recipients need a whole roster proven by a successful clan
+  member sync within 24 hours, so clans without that sync cannot be sponsored. One order covers at most 50 recipients.
+- A partly delivered sponsorship stays held with no administrator action until decision 5 is made.
+- The setup panel has no sponsorship control. The Market can open without the personal +1 only when the clean nickname
+  is priced, on and operator approved.
+
 ## Open owner decisions (block activation, not implementation)
 
 1. Prices: nickname, roles (set per server by its administrator) and sponsorship.
