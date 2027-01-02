@@ -9094,6 +9094,25 @@ describe("RosterService", () => {
     expect(channel.send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [10008, "message_not_found"],
+    [10003, "message_not_found"],
+    [50013, "reconciliation_failed"],
+  ] as const)("distinguishes missing roster primary from ambiguous fetch failure (%i)", async (code, outcome) => {
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: { id: "roster-1", postedChannelId: "channel-1", postedMessageId: "primary" },
+    } as any);
+    const channel = {
+      isTextBased: () => true,
+      messages: { fetch: vi.fn().mockRejectedValue(Object.assign(new Error("Discord API response"), { code })) },
+    };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe(outcome);
+  });
+
   it("updates roster lifecycle state explicitly for managers", async () => {
     prismaMock.roster.findUnique.mockResolvedValueOnce({
       id: "roster-1",

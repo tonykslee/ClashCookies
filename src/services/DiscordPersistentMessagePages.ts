@@ -95,11 +95,7 @@ export async function reconcilePersistentDiscordMessagePages(input: {
         const next = await input.send(input.pages[index]!);
         created.push(next);
         nextIds.push(next.id);
-        await input.persistContinuationIds?.([
-          ...effectiveIds.slice(0, nextIds.length - 1),
-          next.id,
-          ...effectiveIds.slice(nextIds.length),
-        ]);
+        await input.persistContinuationIds?.([...nextIds]);
       }
     }
     // Remove from the tail. Persist each successful deletion so a retry can safely trim only

@@ -44,6 +44,56 @@ describe("persistent Discord message page reconciliation", () => {
     expect(h.messages.has("primary")).toBe(true);
   });
 
+  it.each([
+    ["one to four total pages", [] as string[], 4],
+    ["two to five total pages", ["saved-1"], 5],
+  ])("persists the complete ordered ID list for %s", async (_label, continuationIds, totalPages) => {
+    const h = harness(["primary", ...continuationIds]);
+    const persisted: string[][] = [];
+    const result = await reconcilePersistentDiscordMessagePages({
+      primaryId: "primary",
+      continuationIds,
+      pages: Array.from({ length: totalPages }, (_, index) => ({ embeds: [{ description: `page-${index}` }] })),
+      ...h,
+      persistContinuationIds: async (ids) => { persisted.push([...ids]); },
+    });
+    const expectedIds = [...continuationIds, ...Array.from({ length: totalPages - continuationIds.length - 1 }, (_, index) => `new-${index + 1}`)];
+    expect(result).toEqual({ ok: true, continuationIds: expectedIds });
+    expect(persisted.at(-1)).toEqual(expectedIds);
+    expect(h.messages.size).toBe(totalPages);
+  });
+
+  it("recovers after an intermediate ID write fails without leaving orphan pages", async () => {
+    const h = harness(["primary"]);
+    h.fetch.mockImplementation(async (id: string) => {
+      const message = h.messages.get(id);
+      if (!message) throw { code: 10008 };
+      return message;
+    });
+    let durableIds: string[] = [];
+    let persistCall = 0;
+    const pages = Array.from({ length: 4 }, (_, index) => ({ embeds: [{ description: `page-${index}` }] }));
+    const first = await reconcilePersistentDiscordMessagePages({
+      primaryId: "primary", continuationIds: [], pages, ...h,
+      persistContinuationIds: async (ids) => {
+        persistCall += 1;
+        if (persistCall === 2) throw new Error("database write failed");
+        durableIds = [...ids];
+      },
+    });
+    expect(first).toEqual({ ok: false, reason: "operation_failed" });
+    expect(durableIds).toEqual(["new-1"]);
+    expect(h.messages.size).toBe(1);
+
+    const retry = await reconcilePersistentDiscordMessagePages({
+      primaryId: "primary", continuationIds: [...durableIds], pages, ...h,
+      persistContinuationIds: async (ids) => { durableIds = [...ids]; },
+    });
+    expect(retry).toEqual({ ok: true, continuationIds: ["new-3", "new-4", "new-5"] });
+    expect(durableIds).toEqual(["new-3", "new-4", "new-5"]);
+    expect([...h.messages.keys()]).toEqual(["primary", "new-3", "new-4", "new-5"]);
+  });
+
   it("reuses continuation IDs loaded from durable state on a later process run", async () => {
     const h = harness(["primary"]);
     let durableIds: string[] = [];

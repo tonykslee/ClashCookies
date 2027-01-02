@@ -43,6 +43,38 @@ export async function findOwnMessage(
   return "UNKNOWN";
 }
 
+/** Purpose: find all bot-owned messages matching a marker when a post may have continuations. */
+export async function findOwnMessages(
+  client: Client,
+  channel: any,
+  since: Date,
+  matches: (message: any) => boolean,
+): Promise<any[] | "UNKNOWN"> {
+  const botUserId = client.user?.id;
+  if (!botUserId || !channel.messages || !channel.permissionsFor?.(botUserId)?.has(PermissionFlagsBits.ReadMessageHistory)) {
+    return "UNKNOWN";
+  }
+
+  const notBefore = since.getTime() - CLOCK_SKEW_MS;
+  const found: any[] = [];
+  let before: string | undefined;
+  try {
+    for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
+      const messages: any[] = [
+        ...(await channel.messages.fetch({ limit: HISTORY_PAGE_SIZE, before, cache: false })).values(),
+      ];
+      found.push(...messages.filter((message) => message.author?.id === botUserId && matches(message)));
+      if (messages.length < HISTORY_PAGE_SIZE) return found;
+      const oldest = messages.reduce((a, b) => (a.createdTimestamp <= b.createdTimestamp ? a : b));
+      if (oldest.createdTimestamp < notBefore) return found;
+      before = oldest.id;
+    }
+  } catch (error) {
+    console.error(`[discord] own_message_search_failed channelId=${channel.id} error=${formatError(error)}`);
+  }
+  return "UNKNOWN";
+}
+
 /** Purpose: a channel the bot can post in and read back, or the reason it cannot. */
 export async function resolvePostingChannel(
   client: Client,

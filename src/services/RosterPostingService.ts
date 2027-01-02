@@ -1,8 +1,9 @@
 import type { Client } from "discord.js";
-import { findOwnMessage } from "../helper/discordOwnMessages";
+import { randomUUID } from "node:crypto";
+import { findOwnMessage, findOwnMessages } from "../helper/discordOwnMessages";
 import { formatError } from "../helper/formatError";
 import { packDiscordEmbeds } from "../helper/discordMessagePacker";
-import { withPersistentDiscordMessageLock } from "./DiscordPersistentMessagePages";
+import { reconcilePersistentDiscordMessagePages, withPersistentDiscordMessageLock } from "./DiscordPersistentMessagePages";
 import { CoCService } from "./CoCService";
 import { refreshSeasonIndexForRoster } from "./CwlSeasonIndex";
 import { syncRosterRoleAssignments } from "./RosterRoleSyncService";
@@ -10,6 +11,16 @@ import { buildRosterPostActionButtonCustomId, rosterService } from "./RosterServ
 
 const UNKNOWN_CHANNEL = 10003;
 const UNKNOWN_MESSAGE = 10008;
+const ROSTER_POST_NONCE_PREFIX = "_ccr";
+
+function rosterPostNonce(operationId: string, pageIndex: number): string {
+  return `${ROSTER_POST_NONCE_PREFIX}${operationId}-${String(pageIndex).padStart(4, "0")}`;
+}
+
+function parseRosterPostNonce(value: unknown): { root: string; pageIndex: number } | null {
+  const match = String(value ?? "").match(/^(_ccr[0-9a-f]{16}-)(\d{4})$/);
+  return match ? { root: match[1]!, pageIndex: Number(match[2]) } : null;
+}
 
 export type RosterPostingInput = {
   client: Client;
@@ -86,6 +97,7 @@ async function sendAndRecord(
     return null;
   }
   const sent: any[] = [];
+  const operationId = randomUUID().replace(/-/g, "").slice(0, 16);
   for (let index = 0; index < packed.messages.length; index += 1) {
     const page = packed.messages[index]!;
     const message = await channel.send({
@@ -93,6 +105,8 @@ async function sendAndRecord(
       embeds: page.embeds,
       ...(index === 0 ? { components: payload.components } : {}),
       allowedMentions: { parse: [] },
+      nonce: rosterPostNonce(operationId, index),
+      enforceNonce: true,
     }).catch((err) => {
       console.error(`[roster] post_failed error=${formatError(err)}`);
       return null;
@@ -121,7 +135,7 @@ async function sendAndRecord(
  * to the given channel.
  */
 export async function postRosterSignupMessage(
-  input: RosterPostingInput & { refreshExistingPost: () => Promise<boolean> },
+  input: RosterPostingInput & { refreshExistingPost: () => Promise<boolean | "primary_missing"> },
 ): Promise<RosterPostingResult> {
   const rosterView = await rosterService.getRosterView(input.rosterId);
   if (!rosterView) {
@@ -133,13 +147,17 @@ export async function postRosterSignupMessage(
   if (!payload) {
     return { outcome: "no_payload", postedMessageUrl };
   }
-  if (rosterView.roster.postedChannelId && rosterView.roster.postedMessageId) {
-    if (await input.refreshExistingPost()) {
+  const replacingMissingPrimary = Boolean(rosterView.roster.postedChannelId && rosterView.roster.postedMessageId);
+  if (replacingMissingPrimary) {
+    const refreshOutcome = await input.refreshExistingPost();
+    if (refreshOutcome === true) {
       return { outcome: "refreshed", postedMessageUrl };
     }
-    // An existing persisted post may have hit a transient Discord/DB failure. Do not create
-    // another primary and orphan its continuations unless the caller can prove it is gone.
-    return { outcome: "failed", postedMessageUrl };
+    if (refreshOutcome !== "primary_missing") {
+      // An existing persisted post may have hit a transient Discord/DB failure. Do not create
+      // another primary and orphan its continuations unless the caller can prove it is gone.
+      return { outcome: "failed", postedMessageUrl };
+    }
   }
   if (!canSend(input.channel)) {
     return { outcome: "no_channel", postedMessageUrl };
@@ -147,7 +165,14 @@ export async function postRosterSignupMessage(
 
   const message = await withPersistentDiscordMessageLock(`roster:${input.rosterId}`, async () => {
     const latest = await rosterService.getRosterView(input.rosterId);
-    if (!latest || (latest.roster.postedChannelId && latest.roster.postedMessageId)) return null;
+    if (!latest) return null;
+    if (replacingMissingPrimary) {
+      if (latest.roster.postedChannelId !== rosterView.roster.postedChannelId ||
+        latest.roster.postedMessageId !== rosterView.roster.postedMessageId) return null;
+      if (!(await removeTrackedContinuations(input.client, latest.roster))) return null;
+    } else if (latest.roster.postedChannelId && latest.roster.postedMessageId) {
+      return null;
+    }
     return sendAndRecord(input, input.channel as { send: (payload: unknown) => Promise<any> }, payload);
   });
   // A new message has a new link.
@@ -161,15 +186,30 @@ export async function postRosterSignupMessage(
 async function checkRecordedPost(
   client: Client,
   roster: RosterView["roster"],
-): Promise<"PRESENT" | "GONE" | "UNKNOWN"> {
+  expectedContinuationCount: number,
+): Promise<"PRESENT" | "INCOMPLETE" | "GONE" | "UNKNOWN"> {
+  let channel: any;
   try {
-    const channel = (await client.channels.fetch(roster.postedChannelId!)) as any;
-    if (!channel?.messages) return "UNKNOWN";
-    await channel.messages.fetch({ message: roster.postedMessageId!, force: true });
-    return "PRESENT";
+    channel = (await client.channels.fetch(roster.postedChannelId!)) as any;
   } catch (error) {
     const code = (error as { code?: unknown } | null)?.code;
     return code === UNKNOWN_MESSAGE || code === UNKNOWN_CHANNEL ? "GONE" : "UNKNOWN";
+  }
+  if (!channel?.messages) return "UNKNOWN";
+  try {
+    await channel.messages.fetch({ messageId: roster.postedMessageId!, force: true });
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === UNKNOWN_MESSAGE || code === UNKNOWN_CHANNEL ? "GONE" : "UNKNOWN";
+  }
+  const continuationIds = roster.postedContinuationMessageIds ?? [];
+  if (continuationIds.length !== expectedContinuationCount) return "INCOMPLETE";
+  try {
+    for (const id of continuationIds) await channel.messages.fetch(id);
+    return "PRESENT";
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === UNKNOWN_MESSAGE || code === UNKNOWN_CHANNEL ? "INCOMPLETE" : "UNKNOWN";
   }
 }
 
@@ -197,6 +237,140 @@ function findUnrecordedPost(
   return findOwnMessage(client, channel, roster.createdAt, (message) =>
     customIdsOf(message.components ?? []).some((id) => ids.has(id)),
   );
+}
+
+/** Purpose: remove only tracked continuation messages before replacing an explicitly missing primary. */
+async function removeTrackedContinuations(client: Client, roster: RosterView["roster"]): Promise<boolean> {
+  if (!roster.postedChannelId || (roster.postedContinuationMessageIds ?? []).length === 0) return true;
+  let channel: any;
+  try {
+    channel = await client.channels.fetch(roster.postedChannelId);
+  } catch (error) {
+    return (error as { code?: unknown } | null)?.code === UNKNOWN_CHANNEL;
+  }
+  if (!channel?.messages) return false;
+  for (const id of roster.postedContinuationMessageIds ?? []) {
+    let continuation: any;
+    try {
+      continuation = await channel.messages.fetch(id);
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === UNKNOWN_MESSAGE || code === UNKNOWN_CHANNEL) continue;
+      return false;
+    }
+    try {
+      await continuation.delete();
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code !== UNKNOWN_MESSAGE && code !== UNKNOWN_CHANNEL) return false;
+    }
+  }
+  return true;
+}
+
+/** Purpose: recover only a contiguous bot-owned page set carrying one unique operation nonce. */
+async function recoverMarkedContinuationIds(input: {
+  client: Client;
+  channel: any;
+  roster: RosterView["roster"];
+  primary: any;
+}): Promise<{ root: string; continuationIds: string[] } | "UNKNOWN"> {
+  const primaryMarker = parseRosterPostNonce(input.primary.nonce);
+  if (!primaryMarker || primaryMarker.pageIndex !== 0) return "UNKNOWN";
+  const owned = await findOwnMessages(input.client, input.channel, input.roster.createdAt, (message) =>
+    parseRosterPostNonce(message.nonce)?.root === primaryMarker.root,
+  );
+  if (owned === "UNKNOWN") return "UNKNOWN";
+  const byIndex = new Map<number, any>();
+  for (const message of owned) {
+    const marker = parseRosterPostNonce(message.nonce);
+    if (!marker || marker.root !== primaryMarker.root || byIndex.has(marker.pageIndex)) return "UNKNOWN";
+    byIndex.set(marker.pageIndex, message);
+  }
+  if (byIndex.get(0)?.id !== input.primary.id) return "UNKNOWN";
+  const indexes = [...byIndex.keys()].sort((left, right) => left - right);
+  if (indexes.some((index, position) => index !== position)) return "UNKNOWN";
+  return {
+    root: primaryMarker.root,
+    continuationIds: indexes.slice(1).map((index) => String(byIndex.get(index)!.id)),
+  };
+}
+
+/** Purpose: finish/reconcile a marked post interrupted before its first complete ownership write. */
+async function reconcileMarkedUnrecordedPost(input: {
+  posting: RosterPostingInput;
+  channel: any;
+  roster: RosterView["roster"];
+  primary: any;
+  payload: SignupPayload;
+  packed: Extract<ReturnType<typeof packDiscordEmbeds>, { ok: true }>;
+  root: string;
+  continuationIds: string[];
+}): Promise<boolean> {
+  let nextPageIndex = input.continuationIds.length + 1;
+  const pages = input.packed.messages.map((page, index) => ({
+    ...page,
+    ...(index === 0 ? { components: input.payload.components } : { components: [] }),
+    allowedMentions: { parse: [] as [] },
+  }));
+  const operationId = input.root.slice(ROSTER_POST_NONCE_PREFIX.length, -1);
+  const result = await reconcilePersistentDiscordMessagePages({
+    primaryId: input.primary.id,
+    continuationIds: input.continuationIds,
+    pages,
+    fetch: (id) => input.channel.messages.fetch(id),
+    edit: async (message, page) => { await message.edit(page); },
+    send: async (page) => input.channel.send({
+      ...page,
+      nonce: rosterPostNonce(operationId, nextPageIndex++),
+      enforceNonce: true,
+    }),
+    remove: async (message) => { await message.delete(); },
+    persistContinuationIds: (continuationMessageIds) => rosterService.recordRosterPostedMessage({
+      rosterId: input.posting.rosterId,
+      channelId: input.primary.channelId,
+      messageId: input.primary.id,
+      continuationMessageIds,
+      messageUrl: input.primary.url,
+      postedByDiscordUserId: input.posting.postedByDiscordUserId,
+      postedAt: input.primary.createdAt,
+    }),
+  });
+  if (!result.ok) return false;
+  await recordPost(input.posting, input.primary, result.continuationIds, input.primary.createdAt);
+  return true;
+}
+
+/** Purpose: repair only a nonce-owned recorded post whose durable continuation list is incomplete. */
+async function repairRecordedMarkedPost(input: {
+  posting: RosterPostingInput;
+  roster: RosterView["roster"];
+  payload: SignupPayload;
+  packed: Extract<ReturnType<typeof packDiscordEmbeds>, { ok: true }>;
+}): Promise<boolean> {
+  try {
+    const channel = await input.posting.client.channels.fetch(input.roster.postedChannelId!) as any;
+    const primary = await channel.messages.fetch({ messageId: input.roster.postedMessageId!, force: true });
+    const marked = await recoverMarkedContinuationIds({
+      client: input.posting.client,
+      channel,
+      roster: input.roster,
+      primary,
+    });
+    if (marked === "UNKNOWN") return false;
+    return await reconcileMarkedUnrecordedPost({
+      posting: input.posting,
+      channel,
+      roster: input.roster,
+      primary,
+      payload: input.payload,
+      packed: input.packed,
+      root: marked.root,
+      continuationIds: marked.continuationIds,
+    });
+  } catch {
+    return false;
+  }
 }
 
 /** Purpose: false only when the channel is gone or its history shows no signup message for the roster. */
@@ -229,8 +403,13 @@ async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Pr
   const { roster } = rosterView;
   const postedMessageUrl = roster.postedMessageUrl ?? null;
 
+  const payload = await buildPayload(input);
+  if (!payload) return { outcome: "no_payload", postedMessageUrl };
+  const packed = packDiscordEmbeds(payload.embeds ?? [payload.embed]);
+  if (!packed.ok) return { outcome: "no_payload", postedMessageUrl };
+
   if (roster.postedChannelId && roster.postedMessageId) {
-    const recorded = await checkRecordedPost(input.client, roster);
+    const recorded = await checkRecordedPost(input.client, roster, packed.messages.length - 1);
     if (recorded === "UNKNOWN") {
       return { outcome: "history_unavailable", postedMessageUrl };
     }
@@ -238,15 +417,20 @@ async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Pr
       await syncRosterRolesForRoster(input.client, roster.id);
       return { outcome: "already_posted", postedMessageUrl };
     }
+    if (recorded === "INCOMPLETE") {
+      const repaired = await repairRecordedMarkedPost({ posting: input, roster, payload, packed });
+      if (!repaired) return { outcome: "history_unavailable", postedMessageUrl };
+      await syncRosterRolesForRoster(input.client, roster.id);
+      return { outcome: "already_posted", postedMessageUrl };
+    }
+    if (!(await removeTrackedContinuations(input.client, roster))) {
+      return { outcome: "history_unavailable", postedMessageUrl };
+    }
   }
 
   const channel = input.channel;
   if (!canSend(channel)) {
     return { outcome: "no_channel", postedMessageUrl };
-  }
-  const payload = await buildPayload(input);
-  if (!payload) {
-    return { outcome: "no_payload", postedMessageUrl };
   }
   const ids = rosterButtonIds(roster.id);
   if (!customIdsOf(payload.components as any[]).some((id) => ids.has(id))) {
@@ -258,7 +442,24 @@ async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Pr
     return { outcome: "history_unavailable", postedMessageUrl };
   }
   if (existing) {
-    await recordPost(input, existing, existing.createdAt);
+    const marked = await recoverMarkedContinuationIds({
+      client: input.client,
+      channel,
+      roster,
+      primary: existing,
+    });
+    if (marked === "UNKNOWN") return { outcome: "history_unavailable", postedMessageUrl };
+    const reconciled = await reconcileMarkedUnrecordedPost({
+      posting: input,
+      channel,
+      roster,
+      primary: existing,
+      payload,
+      packed,
+      root: marked.root,
+      continuationIds: marked.continuationIds,
+    }).catch(() => false);
+    if (!reconciled) return { outcome: "history_unavailable", postedMessageUrl };
     return { outcome: "adopted", postedMessageUrl: existing.url };
   }
 

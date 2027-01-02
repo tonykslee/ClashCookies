@@ -31,7 +31,7 @@ function payloadFor(rosterId: string) {
 /** A message as Discord returns it: received components expose `customId`. */
 function message(
   id: string,
-  input: { authorId?: string; rosterId?: string; createdAt?: Date } = {},
+  input: { authorId?: string; rosterId?: string; createdAt?: Date; nonce?: string } = {},
 ) {
   return {
     id,
@@ -40,7 +40,9 @@ function message(
     author: { id: input.authorId ?? BOT_ID },
     createdAt: input.createdAt ?? new Date("2026-01-23T12:05:00.000Z"),
     createdTimestamp: (input.createdAt ?? new Date("2026-01-23T12:05:00.000Z")).getTime(),
+    nonce: input.nonce ?? null,
     delete: vi.fn().mockResolvedValue(undefined),
+    edit: vi.fn().mockResolvedValue(undefined),
     components: input.rosterId
       ? [{ components: [{ customId: `roster-post-action:signup:${input.rosterId}` }] }]
       : [],
@@ -51,15 +53,21 @@ function makeChannel(
   input: { history?: ReturnType<typeof message>[]; canReadHistory?: boolean } = {},
 ) {
   const history = [...(input.history ?? [])].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+  let nextSentMessage = 1;
   return {
     isTextBased: () => true,
-    send: vi.fn().mockResolvedValue(message("sent-1", { rosterId: "roster-1" })),
+    send: vi.fn(async (payload: any) => message(`sent-${nextSentMessage++}`, { rosterId: "roster-1", nonce: payload.nonce })),
     permissionsFor: vi.fn(() => ({
       has: (flag: bigint) =>
         flag === PermissionFlagsBits.ReadMessageHistory ? (input.canReadHistory ?? true) : true,
     })),
     messages: {
-      fetch: vi.fn(async (query: { limit: number; before?: string }) => {
+      fetch: vi.fn(async (query: string | { limit: number; before?: string }) => {
+        if (typeof query === "string") {
+          const found = history.find((item) => item.id === query);
+          if (found) return found;
+          throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+        }
         const start = query.before ? history.findIndex((m) => m.id === query.before) + 1 : 0;
         return new Map(history.slice(start, start + query.limit).map((m) => [m.id, m]));
       }),
@@ -158,7 +166,7 @@ describe("publishRosterSignupMessage", () => {
     const channel = makeChannel({
       history: [
         message("chat-1", { authorId: "someone", createdAt: new Date("2026-01-23T13:00:00.000Z") }),
-        message("lost-1", { rosterId: "roster-1" }),
+        message("lost-1", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" }),
       ],
     });
 
@@ -170,9 +178,47 @@ describe("publishRosterSignupMessage", () => {
     });
     expect(channel.send).not.toHaveBeenCalled();
     expect(record).toHaveBeenCalledWith(
-      expect.objectContaining({ messageId: "lost-1", postedByDiscordUserId: "user-1" }),
+      expect.objectContaining({
+        messageId: "lost-1",
+        postedByDiscordUserId: "user-1",
+        continuationMessageIds: [],
+        postedAt: new Date("2026-01-23T12:05:00.000Z"),
+      }),
     );
     expect(roleSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers a crash-interrupted marked continuation tail and records every page", async () => {
+    const primary = message("lost-primary", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" });
+    const channel = makeChannel({ history: [primary] });
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+      embed: { title: "Primary" },
+      embeds: [{ description: "a".repeat(4000) }, { description: "b".repeat(2001) }],
+      components: [{ components: [{ data: { custom_id: "roster-post-action:signup:roster-1" } }] }],
+    });
+    const result = await publish(channel);
+    expect(result.outcome).toBe("adopted");
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(channel.send.mock.calls[0]?.[0]).toMatchObject({ nonce: "_ccr0123456789abcdef-0001", enforceNonce: true });
+    expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
+      messageId: "lost-primary",
+      continuationMessageIds: ["sent-1"],
+    }));
+  });
+
+  it("fails closed when marked crash-recovery pages have a gap", async () => {
+    const channel = makeChannel({ history: [
+      message("lost-primary", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" }),
+      message("lost-page-3", { nonce: "_ccr0123456789abcdef-0002" }),
+    ] });
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+      embed: { title: "Primary" },
+      embeds: [{ description: "a".repeat(4000) }, { description: "b".repeat(2001) }],
+      components: [{ components: [{ data: { custom_id: "roster-post-action:signup:roster-1" } }] }],
+    });
+    expect((await publish(channel)).outcome).toBe("history_unavailable");
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
   });
 
   it("ignores other authors' messages and other rosters' posts", async () => {
@@ -190,7 +236,7 @@ describe("publishRosterSignupMessage", () => {
     const chatter = Array.from({ length: 150 }, (_, i) =>
       message(`chat-${i}`, { authorId: "someone", createdAt: new Date(CREATED_AT.getTime() + 3_600_000 + i) }),
     );
-    const channel = makeChannel({ history: [...chatter, message("lost-1", { rosterId: "roster-1" })] });
+    const channel = makeChannel({ history: [...chatter, message("lost-1", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" })] });
 
     expect((await publish(channel)).outcome).toBe("adopted");
     expect(channel.send).not.toHaveBeenCalled();
@@ -267,17 +313,61 @@ describe("publishRosterSignupMessage", () => {
       expect(roleSync).toHaveBeenCalledTimes(1);
     });
 
+    it("repairs a recorded continuation list interrupted after its primary write", async () => {
+      const primary = message("message-1", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" });
+      const continuation = message("continuation-1", { nonce: "_ccr0123456789abcdef-0001" });
+      const channel = makeChannel({ history: [primary, continuation] });
+      const historyFetch = channel.messages.fetch.getMockImplementation()!;
+      channel.messages.fetch.mockImplementation(async (query: any) => {
+        if (query?.messageId === "message-1") return primary;
+        if (typeof query === "string") {
+          if (query === primary.id) return primary;
+          if (query === continuation.id) return continuation;
+          throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+        }
+        return historyFetch(query as any) as any;
+      });
+      const client = makeClient(async () => channel);
+      (rosterService.getRosterView as any).mockResolvedValue({ roster: roster({
+        ...recorded,
+        postedContinuationMessageIds: [],
+      }) });
+      (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+        embed: { title: "Primary" },
+        embeds: [{ description: "a".repeat(4000) }, { description: "b".repeat(2001) }],
+        components: [{ components: [{ data: { custom_id: "roster-post-action:refresh:roster-1" } }] }],
+      });
+
+      expect((await publish(makeChannel(), client)).outcome).toBe("already_posted");
+      expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
+        messageId: "message-1",
+        continuationMessageIds: ["continuation-1"],
+      }));
+      expect(continuation.edit).toHaveBeenCalledTimes(1);
+    });
+
     it.each([
       ["message", 10008],
       ["channel", 10003],
     ])("posts again when Discord says the recorded %s is gone", async (_what, code) => {
       const gone = Object.assign(new Error("Unknown"), { code });
-      const client = makeClient(async () => ({
-        isTextBased: () => true,
-        messages: { fetch: async () => Promise.reject(gone) },
-      }));
+      const oldContinuation = message("old-continuation");
+      const oldChannel = makeChannel({ history: [oldContinuation] });
+      oldChannel.messages.fetch.mockImplementation(async (query: any) => {
+        if (query?.messageId === "message-1") throw gone;
+        if (query === "old-continuation") return oldContinuation;
+        throw gone;
+      });
+      const client = makeClient(async () => oldChannel);
+      (rosterService.getRosterView as any).mockResolvedValueOnce({ roster: roster({
+        postedChannelId: "channel-1",
+        postedMessageId: "message-1",
+        postedContinuationMessageIds: ["old-continuation"],
+      }) });
 
-      expect((await publish(makeChannel(), client)).outcome).toBe("posted");
+      const result = await publish(makeChannel(), client);
+      expect(result.outcome).toBe("posted");
+      expect(oldContinuation.delete).toHaveBeenCalledTimes(1);
     });
 
     it("does not post when the recorded message cannot be checked", async () => {
@@ -307,6 +397,7 @@ describe("publishRosterSignupMessage", () => {
 describe("postRosterSignupMessage", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    roleSync.mockReset().mockResolvedValue(undefined);
     vi.spyOn(rosterService, "getRosterView").mockResolvedValue({ roster: roster({
       postedChannelId: "channel-1",
       postedMessageId: "primary-1",
@@ -329,5 +420,30 @@ describe("postRosterSignupMessage", () => {
     });
     expect(refreshExistingPost).toHaveBeenCalledTimes(1);
     expect(channel.send).not.toHaveBeenCalled();
+  });
+
+  it("reposts an ordinary roster when refresh confirms its primary is gone and cleans tracked continuations", async () => {
+    const oldContinuation = message("old-continuation");
+    const oldChannel = makeChannel({ history: [oldContinuation] });
+    const client = makeClient(async () => oldChannel);
+    const channel = makeChannel();
+    (rosterService.getRosterView as any).mockResolvedValue({ roster: roster({
+      postedChannelId: "old-channel",
+      postedMessageId: "missing-primary",
+      postedMessageUrl: "https://discord.com/channels/guild-1/old-channel/missing-primary",
+      postedContinuationMessageIds: ["old-continuation"],
+    }) } as any);
+    const result = await postRosterSignupMessage({
+      client, rosterId: "roster-1", channel,
+      postedByDiscordUserId: "user-1",
+      refreshExistingPost: vi.fn().mockResolvedValue("primary_missing"),
+    });
+    expect(result.outcome).toBe("posted");
+    expect(oldContinuation.delete).toHaveBeenCalledTimes(1);
+    expect(channel.send).toHaveBeenCalledTimes(1);
+    expect(rosterService.recordRosterPostedMessage).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: "sent-1",
+      continuationMessageIds: [],
+    }));
   });
 });

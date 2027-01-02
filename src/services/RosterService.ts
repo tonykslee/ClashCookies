@@ -6717,14 +6717,28 @@ export class RosterService {
       return { outcome: "not_posted", rosterId: input.rosterId };
     }
 
-    const channel = await input.client.channels.fetch(rosterView.roster.postedChannelId).catch(() => null);
+    let channel: any;
+    try {
+      channel = await input.client.channels.fetch(rosterView.roster.postedChannelId);
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      return code === 10003
+        ? { outcome: "message_not_found", rosterId: input.rosterId }
+        : { outcome: "channel_unavailable", rosterId: input.rosterId };
+    }
     if (!channel?.isTextBased() || !("messages" in channel)) {
       return { outcome: "channel_unavailable", rosterId: input.rosterId };
     }
-    const message = await channel.messages.fetch(rosterView.roster.postedMessageId).catch(() => null);
-    if (!message) {
-      return { outcome: "message_not_found", rosterId: input.rosterId };
+    let message: any;
+    try {
+      message = await channel.messages.fetch(rosterView.roster.postedMessageId);
+    } catch (error) {
+      const code = (error as { code?: unknown } | null)?.code;
+      return code === 10008 || code === 10003
+        ? { outcome: "message_not_found", rosterId: input.rosterId }
+        : { outcome: "reconciliation_failed", rosterId: input.rosterId };
     }
+    if (!message) return { outcome: "reconciliation_failed", rosterId: input.rosterId };
 
     const payload = input.cocService
       ? await this.refreshRosterSignupPayload(input.rosterId, input.cocService, {

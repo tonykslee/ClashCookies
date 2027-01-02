@@ -98,6 +98,7 @@ import {
 import { showRosterMutationApplyingState } from "../services/RosterInteractionStateService";
 import { syncRosterRoleAssignments } from "../services/RosterRoleSyncService";
 import { refreshSeasonIndexForRoster } from "../services/CwlSeasonIndex";
+import { withPersistentDiscordMessageLock } from "../services/DiscordPersistentMessagePages";
 import {
   postRosterSignupMessage,
   syncRosterRolesForRoster,
@@ -881,6 +882,17 @@ async function refreshExistingRosterPost(
   rosterId: string,
   cocService?: CoCService | null,
 ): Promise<boolean> {
+  return (await refreshExistingRosterPostStatus(interaction, rosterId, cocService)) === true;
+}
+
+async function refreshExistingRosterPostStatus(
+  interaction: {
+    client: Client;
+    guild?: { members?: { cache: Map<string, { displayName: string }> } | null } | null;
+  },
+  rosterId: string,
+  cocService?: CoCService | null,
+): Promise<boolean | "primary_missing"> {
   const result = await rosterService.refreshPostedRoster({
     rosterId,
     client: interaction.client,
@@ -888,6 +900,7 @@ async function refreshExistingRosterPost(
     emojiClient: interaction.client,
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
   });
+  if (result.outcome === "message_not_found") return "primary_missing";
   if (result.outcome !== "refreshed") return false;
   await syncRosterRolesForRoster(interaction.client, rosterId);
   return true;
@@ -901,26 +914,36 @@ async function deletePostedRosterMessage(
     return true;
   }
 
-  const channel = await interaction.client.channels.fetch(roster.postedChannelId).catch(() => null);
+  let channel: any;
+  try {
+    channel = await interaction.client.channels.fetch(roster.postedChannelId);
+  } catch (error) {
+    return (error as { code?: unknown } | null)?.code === 10003;
+  }
   if (!channel?.isTextBased() || !("messages" in channel)) {
     return false;
   }
 
-  const message = await channel.messages.fetch(roster.postedMessageId).catch(() => null);
-  if (!message) {
-    return false;
-  }
-
+  /** Purpose: treat only Discord's explicit deleted-resource codes as already cleaned. */
+  const isMissing = (error: unknown) => {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === 10008 || code === 10003;
+  };
   try {
+    const message = await channel.messages.fetch(roster.postedMessageId);
     await message.delete();
-    for (const continuationId of roster.postedContinuationMessageIds ?? []) {
-      const continuation = await channel.messages.fetch(continuationId).catch(() => null);
-      if (continuation) await continuation.delete();
-    }
-    return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (!isMissing(error)) return false;
   }
+  for (const continuationId of roster.postedContinuationMessageIds ?? []) {
+    try {
+      const continuation = await channel.messages.fetch(continuationId);
+      await continuation.delete();
+    } catch (error) {
+      if (!isMissing(error)) return false;
+    }
+  }
+  return true;
 }
 
 function buildRosterPostSettingsActions(lifecycleState: RosterRecord["lifecycleState"]) {
@@ -3945,7 +3968,7 @@ async function handleRosterPostSubcommand(
     postedByDiscordUserId: interaction.user.id,
     cocService,
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-    refreshExistingPost: () => refreshExistingRosterPost(interaction, roster.id, cocService),
+    refreshExistingPost: () => refreshExistingRosterPostStatus(interaction, roster.id, cocService),
   });
   if (result.outcome === "no_channel") {
     await interaction.editReply("This command can only post to a text channel.");
@@ -4762,17 +4785,17 @@ async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInterac
     return;
   }
 
-  const postedMessageDeleted = await deletePostedRosterMessage(interaction, roster);
-  if (!postedMessageDeleted) {
+  const deleteResult = await withPersistentDiscordMessageLock(`roster:${roster.id}`, async () => {
+    if (!(await deletePostedRosterMessage(interaction, roster))) return { outcome: "cleanup_failed" as const };
+    return rosterService.deleteRoster({ rosterId: roster.id });
+  });
+  if (deleteResult.outcome === "cleanup_failed") {
     await interaction.editReply(
       "I couldn't remove the posted Discord message, so the roster was left intact. Try the delete again once the message cleanup issue is resolved.",
     );
     return;
   }
-
-  const deleted = await rosterService.deleteRoster({
-    rosterId: roster.id,
-  });
+  const deleted = deleteResult;
   if (deleted.outcome === "roster_not_found") {
     await interaction.editReply("That roster is no longer available.");
     return;
