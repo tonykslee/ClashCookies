@@ -4,7 +4,6 @@ import {
   ChatInputCommandInteraction,
   Client,
   PermissionFlagsBits,
-  Role,
 } from "discord.js";
 import { Command } from "../Command";
 import { findDuskEnrollment } from "../services/DuskGuildEnrollmentService";
@@ -19,33 +18,17 @@ import {
   removeGuildShopItem,
   resolveGuildShopPurchase,
 } from "../services/GuildShopService";
+import { listShopRolesAwaitingRemoval, revokeShopRoleGrant } from "../services/duskRewards/shopRoleDelivery";
+import { createShopRoleGateway, isSellableRole } from "../services/duskRewards/shopRoleSafety";
 import { guildDuskitsOpen } from "../services/AdditionalGuildCommandRegistration";
 import { policyDecision } from "../services/platformPolicy/activePolicy";
 
-/** A role carrying any of these is never sold, so buying can't give control over the server. */
-const PRIVILEGED = [
-  PermissionFlagsBits.Administrator,
-  PermissionFlagsBits.ManageGuild,
-  PermissionFlagsBits.ManageRoles,
-  PermissionFlagsBits.ManageChannels,
-  PermissionFlagsBits.ManageWebhooks,
-  PermissionFlagsBits.ManageMessages,
-  PermissionFlagsBits.ManageThreads,
-  PermissionFlagsBits.ManageNicknames,
-  PermissionFlagsBits.ManageGuildExpressions,
-  PermissionFlagsBits.ManageEvents,
-  PermissionFlagsBits.KickMembers,
-  PermissionFlagsBits.BanMembers,
-  PermissionFlagsBits.ModerateMembers,
-  PermissionFlagsBits.MentionEveryone,
-  PermissionFlagsBits.ViewAuditLog,
-];
+export { isSellableRole };
 
-export function isSellableRole(role: Pick<Role, "id" | "guild" | "managed" | "editable" | "permissions">): boolean {
-  return role.id !== role.guild.id && !role.managed && role.editable && !PRIVILEGED.some((flag) => role.permissions.has(flag, false));
-}
+/** Each of these needs a fresh Administrator check, beyond what the interaction carried. */
+const MONEY_SUBCOMMANDS = new Set(["deliver", "refund", "end"]);
 
-const ADMIN_SUBCOMMANDS = new Set(["add", "remove", "orders", "deliver", "refund"]);
+const ADMIN_SUBCOMMANDS = new Set(["add", "remove", "orders", "deliver", "refund", "end"]);
 
 async function run(_client: Client, interaction: ChatInputCommandInteraction): Promise<void> {
   await interaction.deferReply({ ephemeral: true });
@@ -57,12 +40,21 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
     return void (await reply("Only a server administrator can manage the shop."));
   }
 
+  if (MONEY_SUBCOMMANDS.has(subcommand)) {
+    const actor = await interaction.guild.members.fetch({ user: interaction.user.id, force: true });
+    if (!actor.permissions.has(PermissionFlagsBits.Administrator)) {
+      return void (await reply("Only a server administrator can manage the shop."));
+    }
+  }
+
   if (subcommand === "list") {
     const items = await listGuildShopItems(guildId);
     if (!items.length) return void (await reply("The shop is empty. An administrator can add items with `/shop add`."));
     return void (await reply(
       items
-        .map((item) => `- **${item.name}** · ${item.price} Duskits${item.roleId ? ` · gives <@&${item.roleId}>` : ""}`)
+        .map((item) => `- **${item.name}** · ${item.price} Duskits${item.roleId
+          ? ` · gives <@&${item.roleId}> ${item.durationDays ? `for ${item.durationDays} days` : "permanently"}`
+          : ""}`)
         .join("\n"),
     ));
   }
@@ -70,10 +62,11 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
   if (subcommand === "add") {
     const picked = interaction.options.getRole("role");
     const role = picked ? await interaction.guild.roles.fetch(picked.id) : null;
-    if (picked && (!role || !isSellableRole(role))) {
-      return void (await reply(
-        "That role can't be sold. Pick one below the bot's highest role with no moderation or management permissions.",
-      ));
+    if (picked) {
+      const problem = role && isSellableRole(role)
+        ? await createShopRoleGateway(interaction.guild).grantProblem(role.id)
+        : "Pick one below the bot's highest role with no moderation or management permissions.";
+      if (problem) return void (await reply(`That role can't be sold. ${problem}`));
     }
     // Selling must not hand out a role the administrator could not give out directly.
     if (role && guildId !== process.env.GUILD_ID && interaction.guild.ownerId !== interaction.user.id) {
@@ -87,10 +80,13 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
       name: interaction.options.getString("name", true),
       price: interaction.options.getInteger("price", true),
       roleId: role?.id,
+      durationDays: interaction.options.getInteger("duration") || null,
+      createdBy: interaction.user.id,
     });
     const messages = {
       added: "Item added.",
       invalid: `Use a name up to ${GUILD_SHOP_NAME_MAX} characters and a price from 1 to ${GUILD_SHOP_PRICE_MAX}.`,
+      duration_needs_role: "Only a role item can be sold for 30 days. Pick a role too.",
       limit_reached: `The shop already has ${GUILD_SHOP_ITEM_LIMIT} items. Remove one first.`,
       duplicate: "An item with that name is already in the shop.",
     };
@@ -98,19 +94,24 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
   }
 
   if (subcommand === "remove") {
-    const removed = await removeGuildShopItem(guildId, interaction.options.getString("item", true));
+    const removed = await removeGuildShopItem(guildId, interaction.options.getString("item", true), interaction.user.id);
     return void (await reply(removed ? "Item removed. Earlier purchases are unchanged." : "That item is not in the shop."));
   }
 
   if (subcommand === "orders") {
-    const orders = await listPendingGuildShopPurchases(guildId);
-    if (!orders.length) return void (await reply("No orders are waiting."));
-    return void (await reply(
-      [
+    const [orders, overdue] = await Promise.all([listPendingGuildShopPurchases(guildId), listShopRolesAwaitingRemoval(guildId)]);
+    const sections = [
+      orders.length && [
         "Waiting for `/shop deliver` or `/shop refund`:",
-        ...orders.map((order) => `- ${order.itemName} for <@${order.discordUserId}> · ${order.price} Duskits`),
+        ...orders.map((order) => `- ${order.itemName} for <@${order.discordUserId}> · ${order.price} Duskits${
+          order.roleId ? ` · role <@&${order.roleId}> not confirmed` : ""}`),
       ].join("\n"),
-    ));
+      overdue.length && [
+        "Timed roles Dusk has not removed:",
+        ...overdue.map((grant) => `- <@&${grant.roleId}> on <@${grant.discordUserId}> · ${grant.lastProblem}`),
+      ].join("\n"),
+    ].filter(Boolean);
+    return void (await reply(sections.join("\n\n").slice(0, 2000) || "No orders are waiting."));
   }
 
   if (subcommand === "deliver" || subcommand === "refund") {
@@ -119,11 +120,37 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
       purchaseId: interaction.options.getString("order", true),
       outcome: subcommand === "deliver" ? "DELIVERED" : "REFUNDED",
       actorDiscordUserId: interaction.user.id,
+      roles: createShopRoleGateway(interaction.guild),
     });
     const messages = {
+      role_missing: "Dusk does not see that role on the member. Give them the role, then run `/shop deliver` again.",
+      may_arrive: "The role may still arrive, so the Duskits stay held. If it should count, give the role and run `/shop deliver`.",
       done: subcommand === "deliver" ? "Marked delivered." : "Refunded.",
       already_resolved: "That order was already delivered or refunded.",
       not_found: "That order was not found.",
+    };
+    return void (await reply(messages[result]));
+  }
+
+  if (subcommand === "end") {
+    if (interaction.options.getBoolean("confirm", true) !== true) {
+      return void (await reply("Nothing changed. Set `confirm` to True to end the purchase."));
+    }
+    const member = interaction.options.getUser("member", true);
+    const role = interaction.options.getRole("role", true);
+    const result = await revokeShopRoleGrant({
+      guildId,
+      discordUserId: member.id,
+      roleId: role.id,
+      actorDiscordUserId: interaction.user.id,
+      roles: createShopRoleGateway(interaction.guild),
+    });
+    const messages = {
+      ended: "Ended. The member can buy that role again. No Duskits were returned.",
+      not_found: "That member has no active shop purchase of that role.",
+      pending: "That order is still being delivered. Use `/shop deliver` or `/shop refund`.",
+      role_present: "The member still has that role. Remove it first.",
+      unverified: "The member's roles could not be checked. Nothing changed.",
     };
     return void (await reply(messages[result]));
   }
@@ -132,49 +159,53 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
   // Turned off by the platform: the same answer as a server without Duskits, before any balance is touched.
   const duskitsRefused = policyDecision("duskit", { guildId, userId: interaction.user.id }) === "refused";
   if (duskitsRefused) return void (await reply("Duskits are not open in this server yet."));
-  if (!(await findDuskEnrollment(guildId, interaction.user.id))) {
-    // A server without Duskits is not sent to `/duskit`.
-    return void (await reply(!guildDuskitsOpen(guildId)
-      ? "Duskits are not open in this server yet."
-      : "Open `/duskit` first to enroll in this server's Duskits economy."));
-  }
-  const itemId = interaction.options.getString("item", true);
-  const item = (await listGuildShopItems(guildId)).find((entry) => entry.id === itemId);
-  if (!item) return void (await reply("That item is not in the shop."));
-  const member = await interaction.guild.members.fetch(interaction.user.id);
-  if (item.roleId) {
-    // Checked before charging: the role may have changed since it was added.
-    const role = await interaction.guild.roles.fetch(item.roleId);
-    if (!role || !isSellableRole(role)) return void (await reply("That item's role can't be given out right now."));
-    if (member.roles.cache.has(role.id)) return void (await reply("You already have that role."));
-  }
+  // A server without Duskits is not sent to `/duskit`.
+  const notEnrolled = !guildDuskitsOpen(guildId)
+    ? "Duskits are not open in this server yet."
+    : "Open `/duskit` first to enroll in this server's Duskits economy.";
+  if (!(await findDuskEnrollment(guildId, interaction.user.id))) return void (await reply(notEnrolled));
 
-  const bought = await buyGuildShopItem({ guildId, discordUserId: interaction.user.id, itemId, requestKey: interaction.id });
-  if (bought.status !== "bought") {
-    const messages = {
-      unavailable: "That item is not in the shop.",
-      held: "Purchases are paused right now.",
-      insufficient: "You don't have enough available Duskits.",
-    };
-    return void (await reply(messages[bought.status]));
+  const bought = await buyGuildShopItem({
+    guildId,
+    discordUserId: interaction.user.id,
+    itemId: interaction.options.getString("item", true),
+    requestKey: interaction.id,
+    roles: createShopRoleGateway(interaction.guild),
+  });
+  switch (bought.status) {
+    case "bought":
+      return void (await reply(
+        `Ordered **${bought.itemName}** for ${bought.price} Duskits. They are held until an administrator delivers or refunds it.`,
+      ));
+    case "delivered": {
+      const until = bought.expiresAt ? ` until <t:${Math.floor(bought.expiresAt.getTime() / 1000)}:f>` : "";
+      return void (await reply(
+        `You bought **${bought.itemName}** for ${bought.price} Duskits and now have <@&${bought.roleId}>${until}.`,
+      ));
+    }
+    case "pending":
+      return void (await reply(
+        `Your ${bought.price} Duskits for **${bought.itemName}** are held: Discord has not shown the role yet. Dusk keeps checking, and an administrator can also finish it with \`/shop deliver\`.`,
+      ));
+    case "not_delivered":
+      return void (await reply("The role could not be given, so you were not charged."));
+    case "role_unavailable":
+      return void (await reply(`That item's role can't be given out right now. ${bought.reason}`));
+    case "not_enrolled":
+      return void (await reply(notEnrolled));
+    default: {
+      const messages = {
+        unavailable: "That item is not in the shop.",
+        held: "Purchases are paused right now.",
+        closed: "That item can't be bought here right now.",
+        insufficient: "You don't have enough available Duskits.",
+        already_held: "You already have that role.",
+        already_active: "You already bought that role and it is still active.",
+        order_open: "An order for that role is still being checked.",
+      };
+      return void (await reply(messages[bought.status]));
+    }
   }
-  if (!bought.roleId) {
-    return void (await reply(
-      `Ordered **${bought.itemName}** for ${bought.price} Duskits. They are held until an administrator delivers or refunds it.`,
-    ));
-  }
-
-  const resolve = (outcome: "DELIVERED" | "REFUNDED") =>
-    resolveGuildShopPurchase({ guildId, purchaseId: bought.purchaseId, outcome, actorDiscordUserId: interaction.client.user.id });
-  try {
-    await member.roles.add(bought.roleId, "Duskits shop purchase");
-  } catch (error) {
-    console.warn(`[guild-shop] event=role_failed guild=${guildId} purchase=${bought.purchaseId} error=${String(error)}`);
-    await resolve("REFUNDED");
-    return void (await reply("The role could not be given, so you were not charged."));
-  }
-  await resolve("DELIVERED");
-  return void (await reply(`You bought **${bought.itemName}** for ${bought.price} Duskits and now have <@&${bought.roleId}>.`));
 }
 
 async function autocomplete(interaction: AutocompleteInteraction): Promise<void> {
@@ -184,7 +215,10 @@ async function autocomplete(interaction: AutocompleteInteraction): Promise<void>
   if (!guildId) return void (await interaction.respond([]));
   let choices: Array<{ name: string; value: string }> = [];
   if (focused.name === "item") {
-    choices = (await listGuildShopItems(guildId)).map((item) => ({ name: `${item.name} (${item.price})`, value: item.id }));
+    choices = (await listGuildShopItems(guildId)).map((item) => ({
+      name: `${item.name} (${item.price}${item.durationDays ? `, ${item.durationDays} days` : ""})`,
+      value: item.id,
+    }));
   } else if (focused.name === "order" && interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
     const orders = await listPendingGuildShopPurchases(guildId);
     const names = await Promise.all(
@@ -221,11 +255,23 @@ export const GuildShopCommand: Command = {
       { name: "name", description: "Item name", type: ApplicationCommandOptionType.String, required: true },
       { name: "price", description: "Price in Duskits", type: ApplicationCommandOptionType.Integer, required: true, min_value: 1, max_value: 100_000 },
       { name: "role", description: "Role given automatically on purchase", type: ApplicationCommandOptionType.Role, required: false },
+      {
+        name: "duration",
+        description: "How long the role lasts (permanent if not chosen)",
+        type: ApplicationCommandOptionType.Integer,
+        required: false,
+        choices: [{ name: "Permanent", value: 0 }, { name: "30 days", value: 30 }],
+      },
     ]),
     subcommand("remove", "Stop selling an item (Administrator only)", [choice("item", "Item to remove")]),
     subcommand("orders", "See orders waiting for delivery (Administrator only)"),
     subcommand("deliver", "Mark an order delivered (Administrator only)", [choice("order", "Order")]),
     subcommand("refund", "Refund an order (Administrator only)", [choice("order", "Order")]),
+    subcommand("end", "End a role purchase after the role is gone (Administrator only)", [
+      { name: "member", description: "Who bought it", type: ApplicationCommandOptionType.User, required: true },
+      { name: "role", description: "The purchased role", type: ApplicationCommandOptionType.Role, required: true },
+      { name: "confirm", description: "Set to True to end it", type: ApplicationCommandOptionType.Boolean, required: true },
+    ]),
   ] as Command["options"],
   run,
   autocomplete,
