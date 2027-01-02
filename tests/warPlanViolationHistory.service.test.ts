@@ -4613,6 +4613,40 @@ describe("WarPlanViolationHistoryService", () => {
     });
   });
 
+  describe("getGuildPlayerViolationCounts", () => {
+    it("counts same guild accounts across clans, includes the current boundary event once, and excludes other guilds and old wars", async () => {
+      const now = d("2026-06-01T00:00:00.000Z");
+      const playerTag = "#PYLQ0289";
+      const { db, service } = buildService([
+        buildFixture({ warId: 1, clanTag: "#2QG2C08UP", warStartTime: d("2026-05-02T00:00:00Z"), warEndTime: d("2026-05-02T00:00:00Z"), violations: [{ playerTag, playerNameSnapshot: "Alpha", townHallLevelSnapshot: 16 }] }),
+        buildFixture({ warId: 2, clanTag: "#2QG2C08UQ", warStartTime: d("2026-05-20T00:00:00Z"), warEndTime: d("2026-05-20T00:00:00Z"), violations: [{ playerTag, playerNameSnapshot: "Transferred", townHallLevelSnapshot: 16 }] }),
+        buildFixture({ warId: 3, clanTag: "#2QG2C08UQ", warStartTime: now, warEndTime: now, violations: [{ playerTag, playerNameSnapshot: "Current", townHallLevelSnapshot: 16 }] }),
+        buildFixture({ warId: 4, clanTag: "#2QG2C08UP", warStartTime: d("2026-05-01T00:00:00Z"), warEndTime: d("2026-05-01T00:00:00Z"), violations: [{ playerTag, playerNameSnapshot: "Too old", townHallLevelSnapshot: 16 }] }),
+        buildFixture({ guildId: "guild-2", warId: 5, clanTag: "#2QG2C08UP", warStartTime: d("2026-05-21T00:00:00Z"), warEndTime: d("2026-05-21T00:00:00Z"), violations: [{ playerTag, playerNameSnapshot: "Other guild", townHallLevelSnapshot: 16 }] }),
+      ]);
+
+      const noViolationTag = "#2RVGJYLC0";
+      const result = await service.getGuildPlayerViolationCounts({ guildId: "guild-1", playerTags: [playerTag, noViolationTag], period: "30d", now });
+
+      expect(result.hasCompletedEvaluations).toBe(true);
+      expect(result.violationCountByPlayerTag.get(playerTag)).toBe(3);
+      expect(result.violationCountByPlayerTag.get(noViolationTag)).toBe(0);
+      expect(db.warPlanComplianceEvaluation.findMany).toHaveBeenCalledTimes(1);
+      const query = db.warPlanComplianceEvaluation.findMany.mock.calls[0]?.[0] as any;
+      expect(query.where.guildId).toBe("guild-1");
+      expect(query.where.status).toBe("COMPLETED");
+      expect(query.where.warHistory.is).toEqual({ warEndTime: { gte: new Date("2026-05-02T00:00:00.000Z"), lte: now } });
+      expect(query.where.warHistory.is.clanTag).toBeUndefined();
+    });
+
+    it("marks counts unavailable when the guild has no completed evaluations", async () => {
+      const { service } = buildService([]);
+      const result = await service.getGuildPlayerViolationCounts({ guildId: "guild-1", playerTags: ["#PYLQ0289"], period: "30d", now: d("2026-06-01T00:00:00Z") });
+      expect(result.hasCompletedEvaluations).toBe(false);
+      expect(result.violationCountByPlayerTag.size).toBe(0);
+    });
+  });
+
   describe("getPlayerAutocompleteChoices", () => {
     it("returns an empty array for a blank guild without database reads", async () => {
       const { db, service } = buildService([]);

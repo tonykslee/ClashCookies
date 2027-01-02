@@ -1,4 +1,5 @@
 import { prisma } from "../../prisma";
+import { resolveTrackedClanGuildConfig } from "../TrackedClanGuildConfigService";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { normalizeClanTag } from "../PlayerLinkService";
 import { isTodoWarStateActive } from "../TodoTrackedWarStateService";
@@ -21,7 +22,7 @@ export type FwaBasesChecklistReminderCandidate = {
   clanTag: string;
   clanName: string | null;
   clanShortName: string | null;
-  /** Configured clan rep role (TrackedClan.repRoleId); validated again at send time. Never the clan/lead role. */
+  /** Effective guild-scoped clan rep role; validated again at send time. Never the clan/lead role. */
   repRoleId: string | null;
   matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN" | null;
   destinationChannelId: string | null;
@@ -188,6 +189,10 @@ export async function findPendingFwaBasesChecklistReminderCandidates(input: {
   if (activeGuildIds.length === 0) return [];
 
   const trackedClanByTag = new Map<string, TrackedClanRow>();
+  const scopedRows = await prisma.trackedClanGuildConfig.findMany({
+    where: { guildId: { in: activeGuildIds }, clanTag: { in: [...trackedTagVariants] } },
+  });
+  const scopedByGuildAndTag = new Map(scopedRows.map((row) => [`${row.guildId}:${normalizeClanTag(row.clanTag)}`, row]));
   const currentWarByGuildAndTag = new Map<
     string,
     { warId: string | number | null; opponentTag: string | null; prepStartTime: Date | null; startTime: Date | null; endTime: Date | null; state: string | null }
@@ -244,6 +249,12 @@ export async function findPendingFwaBasesChecklistReminderCandidates(input: {
       if (!clanTag) continue;
       const trackedClan = trackedClanByTag.get(clanTag) ?? null;
       if (!trackedClan) continue;
+      const effectiveClan = resolveTrackedClanGuildConfig(
+        guildId,
+        clanTag,
+        trackedClan as any,
+        scopedByGuildAndTag.get(`${guildId}:${clanTag}`) ?? null,
+      );
       const currentWarRow = currentWarByGuildAndTag.get(`${guildId}:${clanTag}`) ?? null;
 
       const dueOffsets = resolveDueFwaBasesChecklistDueOffsets({
@@ -369,13 +380,13 @@ export async function findPendingFwaBasesChecklistReminderCandidates(input: {
         .catch(() => null);
       if (existingMarker) continue;
 
-      const destination = resolveReminderDestination(trackedClan);
+      const destination = resolveReminderDestination({ ...effectiveClan, name: trackedClan.name });
       candidates.push({
         guildId,
         clanTag,
         clanName: trackedClan.name ?? null,
         clanShortName: trackedClan.shortName ?? null,
-        repRoleId: trackedClan.repRoleId ?? null,
+        repRoleId: effectiveClan.repRoleId ?? null,
         syncMessageId: currentSyncIdentity ?? null,
         syncIdentitySource: currentSyncIdentitySource,
         matchType: row.matchType ?? null,

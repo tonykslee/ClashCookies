@@ -149,12 +149,18 @@ export async function findRoleOwnershipConflicts(
     }
   };
 
-  const [clans, autoroleConfigs, autoroleRules, autoroleExclusions, rosters, notifies, ticketGuilds, ticketTypes, ticketCommands, syncPosts, commandRoleSettings] =
+  const [legacyClans, scopedClans, autoroleConfigs, autoroleRules, autoroleExclusions, rosters, notifies, ticketGuilds, ticketTypes, ticketCommands, syncPosts, commandRoleSettings] =
     await Promise.all([
       prisma.trackedClan.findMany({
         where: { OR: [{ clanRoleId: { in: ids } }, { leadRoleId: { in: ids } }, { notifyRole: { in: ids } }] },
         select: { tag: true, clanRoleId: true, leadRoleId: true, notifyRole: true },
       }),
+      guildId === getConfiguredGuildId()
+        ? prisma.trackedClanGuildConfig.findMany({
+            where: { guildId },
+            select: { clanTag: true, clanRoleId: true, leadRoleId: true, notifyRole: true },
+          })
+        : Promise.resolve([]),
       prisma.autoRoleGuildConfig.findMany({
         where: {
           guildId,
@@ -211,10 +217,16 @@ export async function findRoleOwnershipConflicts(
           OR "key" = ${`fwa_leader_role:${guildId}`}`,
     ]);
 
-  for (const clan of clans) {
+  const scopedTags = new Set(scopedClans.map((clan) => normalizeClanTag(clan.clanTag)));
+  for (const clan of legacyClans.filter((row) => !scopedTags.has(normalizeClanTag(row.tag)))) {
     hit([clan.clanRoleId], `it is the clan role for ${clan.tag}`);
     hit([clan.leadRoleId], `it is the lead role for ${clan.tag}`);
     hit([clan.notifyRole], `it is the notify role for ${clan.tag}`);
+  }
+  for (const clan of scopedClans) {
+    hit([clan.clanRoleId], `it is the clan role for ${clan.clanTag}`);
+    hit([clan.leadRoleId], `it is the lead role for ${clan.clanTag}`);
+    hit([clan.notifyRole], `it is the notify role for ${clan.clanTag}`);
   }
   for (const config of autoroleConfigs) {
     hit(
@@ -428,7 +440,7 @@ async function loadRoleBindings(): Promise<RoleBinding[]> {
   const guildId = getConfiguredGuildId();
   const scopedRows = guildId
     ? await prisma.trackedClanGuildConfig.findMany({
-        where: { guildId, repRoleId: { not: null } },
+        where: { guildId },
         select: { clanTag: true, repRoleId: true },
         orderBy: { clanTag: "asc" },
       })

@@ -73,6 +73,7 @@ function makeWorld() {
       attacksUsed: 1, attacksMissed: 1, starsEarned: 3,
     })),
     evaluations: [] as any[],
+    violations: [] as any[],
     events: [] as any[],
     tracked: [
       { tag: ALPHA, leaderChannelId: "901", logChannelId: "800", notifyChannelId: "801" },
@@ -82,6 +83,7 @@ function makeWorld() {
     snapshots: [] as any[],
     lookups: [] as any[],
     baseSwapTracked: [] as any[],
+    playerLinks: [{ playerTag: "#PY", discordUserId: "123456789012345678" }],
   };
   const syncEvent = {
     ...model(data.events),
@@ -122,7 +124,8 @@ function makeWorld() {
       findUnique: vi.fn(async ({ where }: any) =>
         data.evaluations.find((row) => row.warId === where.guildId_warId.warId) ?? null),
     },
-    warPlanViolation: model([]),
+    warPlanViolation: model(data.violations),
+    playerLink: { findMany: vi.fn(async ({ where }: any) => data.playerLinks.filter((row) => where.playerTag.in.includes(row.playerTag))) },
     warLookup: {
       findUnique: vi.fn(async ({ where }: any) => data.lookups.find((row) => row.warId === where.warId) ?? null),
     },
@@ -168,23 +171,83 @@ function makeWorld() {
 
 function fieldText(channel: { send: { mock: { calls: any[][] } } }): string {
   return channel.send.mock.calls[0][0].embeds
-    .flatMap((embed: any) => embed.toJSON().fields ?? [])
-    .map((field: any) => `${field.name}\n${field.value}`)
+    .flatMap((embed: any) => {
+      const json = embed.toJSON();
+      return [json.title, json.description, ...(json.fields ?? []).flatMap((field: any) => [field.name, field.value])];
+    })
     .join("\n");
 }
 
 describe("per-clan sync retrospective delivery", () => {
+  it("sends the current completed violation with its 30-day count exactly once", async () => {
+    const world = makeWorld();
+    const playerTag = "#PYLQ0289";
+    world.data.participation.find((row) => row.warId === "501")!.playerTag = playerTag;
+    world.data.playerLinks[0].playerTag = playerTag;
+    world.data.histories[0].matchType = "FWA";
+    world.data.evaluations.push({
+      id: "evaluation-current", guildId: GUILD, warId: 501, status: "COMPLETED", matchType: "FWA",
+      expectedOutcome: null, warHistory: { syncNumber: 42 },
+      violations: [{ playerTag, playerNameSnapshot: "Alpha Member", actualBehavior: "#4 (2): rule breached | 82★ | 3h 12m" }],
+    });
+    world.data.violations.push({
+      evaluationId: "evaluation-current", violationType: "strict_window", playerTag,
+      playerNameSnapshot: "Alpha Member", reasonLabel: "strict window", expectedBehavior: "mirror",
+      actualBehavior: "#4 (2): rule breached | 82★ | 3h 12m",
+    });
+
+    await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 2, failed: 0 });
+    const text = fieldText(world.alpha);
+    expect(text).toContain("Alpha Member `#PYLQ0289` · 1 violation/30d");
+    expect(text.match(/1 violation\/30d/g)).toHaveLength(1);
+    expect(text).toContain("#4 (2): rule breached | 82★ | 3h 12m");
+  });
+
   it("posts each clan's own war to its own leader channel when war ids collide", async () => {
     const world = makeWorld();
     await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 2, failed: 0 });
 
     expect(fieldText(world.alpha)).toContain("Alpha Member");
+    expect(fieldText(world.alpha)).toContain("<@123456789012345678>");
     expect(fieldText(world.alpha)).not.toContain("Bravo Member");
     expect(fieldText(world.bravo)).toContain("Bravo Member");
+    expect(world.db.playerLink.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ playerTag: { in: ["#PY"] }, verificationStatus: { not: "REVOKED" } }),
+    }));
     expect(world.alpha.send).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [] } }));
-    expect(world.alpha.send.mock.calls[0][0].content).toBeUndefined();
+    expect(world.alpha.send.mock.calls[0][0].content).toBe("Sync #42 · #2QG2C08UU");
     expect(world.shared.send).not.toHaveBeenCalled();
     expect(world.notify.send).not.toHaveBeenCalled();
+  });
+
+  it("sends one idempotent message with full attached text when all compact rows exceed the embed budget", async () => {
+    const world = makeWorld();
+    world.data.participation.splice(0, 1,
+      ...Array.from({ length: 50 }, (_, index) => ({
+        guildId: GUILD,
+        warId: "501",
+        clanTag: ALPHA,
+        playerTag: `#P${String(index).padStart(8, "0")}`,
+        playerName: `Player ${index} ${"Long evidence name ".repeat(9)}`,
+        attacksUsed: 0,
+        attacksMissed: index % 2 === 0 ? 2 : 1,
+        starsEarned: 0,
+      })),
+    );
+
+    await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 2, failed: 0 });
+    expect(world.alpha.send).toHaveBeenCalledTimes(1);
+    const payload = world.alpha.send.mock.calls[0]?.[0];
+    expect(payload.allowedMentions).toEqual({ parse: [] });
+    expect(payload.embeds).toHaveLength(1);
+    expect(payload.files).toHaveLength(1);
+    const attachment = payload.files[0].attachment.toString("utf8");
+    for (let index = 0; index < 50; index += 1) {
+      expect(attachment).toContain(`#P${String(index).padStart(8, "0")}`);
+    }
+    expect(attachment).toContain("2x missed att");
+    expect(attachment).toContain("Violations");
+    expect(attachment).toContain("1x missed att");
   });
 
   it("does not post a clan whose war match is missing or ambiguous", async () => {
@@ -297,9 +360,7 @@ describe("per-clan sync retrospective delivery", () => {
 
     await world.service().runCycle(new Date(warEnd.getTime() + 6 * 60 * 60_000));
     const text = fieldText(world.alpha);
-    expect(text).toContain("Violations: —");
-    expect(text).not.toContain("Violations: 0");
-    expect(text).toContain("Composition and weight were not captured");
+    expect(text).toContain("Evaluation incomplete; violations are unknown.");
   });
 
   it("waits while the participation roster is incomplete", async () => {
@@ -329,8 +390,7 @@ describe("per-clan sync retrospective delivery", () => {
     post.expiresAt = new Date(now.getTime() - 1);
     const afterExpiry = new Date(now.getTime() + 1);
     await expect(world.service().runCycle(afterExpiry)).resolves.toMatchObject({ delivered: 1, failed: 0 });
-    expect(fieldText(world.alpha)).toContain("Base-swap follow-up");
-    expect(fieldText(world.alpha)).toContain("<@100>");
+    expect(fieldText(world.alpha)).toContain("<@100> — base-swap acknowledgment missing.");
     await world.service().runCycle(new Date(afterExpiry.getTime() + 60_000));
     expect(world.alpha.send).toHaveBeenCalledTimes(1);
   });

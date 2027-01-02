@@ -465,6 +465,15 @@ export class FwaBasesChecklistReminderSchedulerService {
           );
           continue;
         }
+        const destinationGuildId = String((channel as { guildId?: string | null }).guildId ?? "").trim();
+        if (!destinationGuildId || destinationGuildId !== candidate.guildId) {
+          skipped += 1;
+          await releaseClaimedReminderMarker({ candidate, claimCreatedAtIso });
+          dozzleLog.warn(
+            `[fwa bases-check reminder] reminder_skipped guild=${candidate.guildId} clan=${candidate.clanTag} bucketHours=${candidate.dueBucketHours} destinationChannelId=${candidate.destinationChannelId} reason=destination_guild_mismatch actualGuildId=${destinationGuildId || "unknown"}`,
+          );
+          continue;
+        }
 
         // Resolve the ping target first: role validation is async, so the final completion/carryover
         // recheck below must run after it and immediately before send.

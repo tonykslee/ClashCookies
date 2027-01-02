@@ -99,6 +99,7 @@ function makeClient(input?: {
   const channel =
     input?.channel ??
     {
+      guildId: "guild-1",
       isTextBased: () => true,
       send,
     };
@@ -197,6 +198,26 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
     );
   });
 
+  it.each([
+    ["another guild", "guild-2"],
+    ["unknown guild", null],
+  ])("does not send to a destination in an %s", async (_label, guildId) => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate()]);
+    const send = vi.fn().mockResolvedValue({ id: "must-not-send" });
+    const { client } = makeClient({
+      channel: { guildId, isTextBased: () => true, send } as any,
+    });
+    const scheduler = await createScheduler(client);
+
+    const counts = await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(counts.skipped).toBe(1);
+    expect(counts.sent).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    expect(trackedMessageService.releaseFwaBasesChecklistReminderMarker).toHaveBeenCalledTimes(1);
+    expect(plannerMocks.resolveRepRole).not.toHaveBeenCalled();
+  });
+
   it("rechecks eligibility after role validation: confirmation or carryover during validation suppresses the send", async () => {
     for (const status of ["confirmed", "carried_forward"]) {
       vi.clearAllMocks();
@@ -231,6 +252,22 @@ describe("FwaBasesChecklistReminderSchedulerService", () => {
       client,
       expect.objectContaining({ guildId: "guild-1", channel }),
     );
+  });
+
+  it("allows only the scoped clan rep role in the reminder send payload", async () => {
+    plannerMocks.findPending.mockResolvedValue([makeCandidate({
+      repRoleId: "scoped-rep-role",
+      destinationChannelId: "scoped-alert-channel",
+    })]);
+    const { client, send } = makeClient();
+    const scheduler = await createScheduler(client);
+
+    await scheduler.runCycle(new Date("2026-05-26T15:00:00.000Z").getTime());
+
+    expect(client.channels.fetch).toHaveBeenCalledWith("scoped-alert-channel");
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      allowedMentions: { roles: ["scoped-rep-role"], parse: [] },
+    }));
   });
 
   it("sends without any ping and logs the reason when the rep role is unavailable", async () => {
