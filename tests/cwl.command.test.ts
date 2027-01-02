@@ -578,6 +578,7 @@ describe("/cwl command", () => {
     prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     vi.spyOn(cwlStateService, "listSeasonRosterForClan").mockResolvedValue([] as any);
+    vi.spyOn(cwlStateService, "getSeasonRosterWeightContext").mockResolvedValue({ registeredCount: null, warSize: null });
     vi.spyOn(emojiResolverService, "fetchApplicationEmojiInventory").mockResolvedValue(makeCwlEmojiInventory());
   });
 
@@ -652,6 +653,28 @@ describe("/cwl command", () => {
     expect(description).toContain("Not signed up but included in CWL");
     expect(description).toContain("none");
     expect(description).not.toContain("preparation 0/0");
+  });
+
+  it("averages played members from the registered CWL cohort using actual war size, not signups or today's lineup", async () => {
+    vi.spyOn(cwlStateService, "listSeasonRosterForClan").mockResolvedValue([
+      { playerTag: "#PYYY", playerName: "Signed up but not played", currentWeight: 400000, daysParticipated: 0, currentRound: { inCurrentLineup: true } },
+      { playerTag: "#YYYY", playerName: "Played earlier", currentWeight: 200000, daysParticipated: 1, currentRound: { inCurrentLineup: false } },
+      { playerTag: "#LYYY", playerName: "Played too", currentWeight: 100000, daysParticipated: 2, currentRound: { inCurrentLineup: false } },
+    ] as any);
+    vi.spyOn(cwlStateService, "getSeasonRosterWeightContext").mockResolvedValue({ registeredCount: 3, warSize: 15 });
+    (rosterService.findCwlRosterForClan as any).mockResolvedValue({ id: "roster-1", title: "Signup roster" });
+    (rosterService.getRosterView as any).mockResolvedValue({ signups: [{ playerTag: "#PYYY" }] });
+    vi.spyOn(cwlStateService, "getCurrentRoundForClan").mockResolvedValue(null);
+    const interaction = makeInteraction({ subcommand: "members", clan: "#2QG2C08UP" });
+
+    await Cwl.run({} as any, interaction as any);
+
+    const description = getAllEmbedDescriptions(interaction).join("\n");
+    expect(description).toContain("Top 15 average current recorded weight: 150.0k (2/2 spun members)");
+    expect(description).toContain("Signed up + spun in CWL: 0");
+    expect(description).toContain("Played earlier");
+    expect(description).toContain("Played too");
+    expect(description).toContain("Signed up but not played");
   });
 
   it("deduplicates normalized roster tags when counting and rendering /cwl members", async () => {
@@ -1124,6 +1147,7 @@ describe("/cwl command", () => {
     expect(descriptions.some((description) => description.includes("...truncated"))).toBe(false);
     expect(descriptions.every((description) => description.length <= 4096)).toBe(true);
     expect(descriptions.join("\n")).toContain("Not signed up but included in CWL");
+    expect(descriptions.join("\n")).toContain("registered league-group roster unavailable");
     expect(descriptions.join("\n")).toContain("`");
     expect(descriptions.join("\n")).not.toContain("...truncated");
   });

@@ -630,6 +630,7 @@ describe("RosterService", () => {
           displayTimezone: "America/Los_Angeles",
           minimumWeight: 145000,
           maximumWeight: 180000,
+          topWarWeightSize: null,
         }),
       }),
     );
@@ -643,6 +644,15 @@ describe("RosterService", () => {
         ),
       ),
     });
+  });
+
+  it("persists only the explicit Off, Top 15, or Top 30 display size", async () => {
+    await rosterService.createRoster({ guildId: "guild-1", rosterType: "CWL", title: "CWL Alpha", topWarWeightSize: 30 });
+    expect((prismaMock.roster.create.mock.calls.at(-1)?.[0] as any).data.topWarWeightSize).toBe(30);
+
+    await expect(
+      rosterService.createRoster({ guildId: "guild-1", rosterType: "CWL", title: "Invalid", topWarWeightSize: 20 }),
+    ).rejects.toThrow("Top war weight display size must be Off, 15, or 30.");
   });
 
   it("rejects a minimum account weight above the maximum on create", async () => {
@@ -3615,6 +3625,7 @@ describe("RosterService", () => {
         updatedAt: new Date("2026-04-20T00:00:00.000Z"),
         sortBy: null,
         displayColumns: JSON.stringify(["player_name", "weight", "weight_source", "weight_age"]),
+        topWarWeightSize: 15,
         minTownhall: 13,
         maxTownhall: null,
         maxMembers: 50,
@@ -3751,6 +3762,7 @@ describe("RosterService", () => {
         updatedAt: new Date("2026-06-10T00:00:00.000Z"),
         sortBy: "weight",
         displayColumns: JSON.stringify(["player_name", "weight", "weight_source", "weight_age"]),
+        topWarWeightSize: 15,
         minTownhall: 13,
         maxTownhall: null,
         maxMembers: 50,
@@ -4110,6 +4122,7 @@ describe("RosterService", () => {
         updatedAt: new Date("2026-04-20T00:00:00.000Z"),
         sortBy: null,
         displayColumns: JSON.stringify(["player_name", "weight", "weight_source", "weight_age"]),
+        topWarWeightSize: 15,
         minTownhall: 13,
         maxTownhall: null,
         maxMembers: 50,
@@ -4179,6 +4192,7 @@ describe("RosterService", () => {
       const description = String(payload?.embed.toJSON().description ?? "");
 
       expect(description).toContain("99k");
+      expect(description).toContain("Top 15 avg weight: 99.0k (1/1 members)");
       expect(description).toContain("FWA");
       expect(description).not.toContain("Manual");
       expect(description).not.toContain("1d 4h");
@@ -9039,6 +9053,18 @@ describe("RosterService", () => {
     );
   });
 
+  it("updates the optional top war weight display setting without changing roster capacity", async () => {
+    prismaMock.roster.findUnique.mockResolvedValueOnce({ id: "roster-1", minimumWeight: null, maximumWeight: null } as any);
+    prismaMock.roster.update.mockResolvedValueOnce(makeRosterRecord({ topWarWeightSize: 15, maxMembers: 22 }));
+
+    const updated = await rosterService.updateRoster({ rosterId: "roster-1", topWarWeightSize: 15 });
+
+    expect(updated?.topWarWeightSize).toBe(15);
+    expect(prismaMock.roster.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "roster-1" }, data: expect.objectContaining({ topWarWeightSize: 15 }) }),
+    );
+  });
+
   it("returns visitor signup opening timestamps from roster views", async () => {
     const visitorSignupOpensAt = new Date("2026-05-01T17:30:00.000Z");
     prismaMock.roster.findUnique.mockResolvedValueOnce(
@@ -10090,6 +10116,12 @@ describe("RosterService", () => {
       guildId: "guild-1",
       rosterType: "CWL",
     });
+    expect(prismaMock.roster.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "roster-1", guildId: "guild-1" },
+        select: expect.objectContaining({ topWarWeightSize: true }),
+      }),
+    );
 
     const deleted = await rosterService.deleteRoster({
       rosterId: "roster-1",

@@ -2912,6 +2912,50 @@ export class CwlStateService {
     });
     return canonicalizeCwlSeasonRosterEntries(rosterEntries);
   }
+
+  /** Purpose: read authoritative league-group roster coverage and the latest persisted actual CWL war size. */
+  async getSeasonRosterWeightContext(input: {
+    clanTag: string;
+    season: string;
+    eventInstanceId?: string | null;
+  }): Promise<{ registeredCount: number | null; warSize: number | null }> {
+    const clanTag = normalizeClanTag(input.clanTag);
+    if (!clanTag) return { registeredCount: null, warSize: null };
+    const eventInstanceId = await resolveCwlEventInstanceIdForClan({
+      clanTag,
+      eventInstanceId: input.eventInstanceId,
+    });
+    if (!eventInstanceId) return { registeredCount: null, warSize: null };
+
+    const [rosterState, currentRound] = await Promise.all([
+      prisma.cwlSeasonRosterState.findUnique({
+        where: { eventInstanceId_clanTag: { eventInstanceId, clanTag } },
+        select: { season: true, authoritativeRosterCount: true },
+      }),
+      prisma.currentCwlRound.findUnique({
+        where: { eventInstanceId_clanTag: { eventInstanceId, clanTag } },
+        select: { season: true, teamSize: true },
+      }),
+    ]);
+    const registeredCount = rosterState?.season === input.season
+      ? Math.max(0, Math.trunc(Number(rosterState.authoritativeRosterCount) || 0))
+      : null;
+    const currentWarSize = currentRound?.season === input.season && Number.isInteger(currentRound.teamSize) && currentRound.teamSize! > 0
+      ? currentRound.teamSize
+      : null;
+    if (currentWarSize !== null) return { registeredCount, warSize: currentWarSize };
+
+    const history = await prisma.cwlRoundHistory.findMany({
+      where: { eventInstanceId, clanTag, season: input.season },
+      orderBy: [{ roundDay: "desc" }],
+      take: 7,
+      select: { teamSize: true },
+    });
+    const warSize = history
+      .map((round) => round.teamSize)
+      .find((size) => Number.isInteger(size) && (size ?? 0) > 0) ?? null;
+    return { registeredCount, warSize };
+  }
 }
 
 export const cwlStateService = new CwlStateService();
