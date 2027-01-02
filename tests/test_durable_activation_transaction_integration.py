@@ -1738,7 +1738,7 @@ class DurableActivationIntegrationTests(unittest.TestCase):
             self.assertTrue(migration_plan["required"])
             self.assertEqual(
                 len(migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")),
-                len(migrations.migration_inventory(legacy_root)) + 14,
+                len(migrations.migration_inventory(legacy_root)) + 15,
             )
             incumbent_migrations = {item["name"] for item in migrations.migration_inventory(legacy_root)}
             candidate_migrations = {item["name"] for item in migrations.migration_inventory(Path(fixture["prepared"]) / f"candidate-{fixture['identity_digest']}" / "runtime")}
