@@ -4,6 +4,7 @@ import {
   describe, discordSays, duskState, featureOf, nameHome, serverName, headline, isPersonal, isTested, refusalText, ruleName, ruleText, stageLabel,
   setFor, stageOf, startingStages, valueLabel, versionState,
   CHECK_WORDS, SETUP_WORDS, SYNC_WORDS, clanTypeSays, plural, serverDiscordSays, tieCounts, tieSays,
+  OLD_FAILURES, personalAnswer, useSays,
 } from "/words.js";
 
 const FAST_MS = 5_000;
@@ -26,6 +27,8 @@ const state = {
   panel: null, // {type: "feature" | "server", id}, {type: "clan", id: "server:#tag"} or {type: "testers"}
   overview: null, // what the Servers and Clans screens read, only while they are used
   overviewFailed: false,
+  personal: null, // what the Personal screen read
+  personalFailed: false,
   serverQuery: "",
   clanQuery: "",
   clanFilter: "all",
@@ -62,6 +65,7 @@ const ICONS = {
   changes: "M12 7v5.5l3.5 2M12 21a9 9 0 1 0-9-9M3 20v-4.5h4.5",
   servers: "M3 20V6h3.5v3H10V6h4v3h3.5V6H21v14zM10 20v-4a2 2 0 0 1 4 0v4",
   clans: "M5 21V4M5 5h13l-3 4 3 4H5",
+  personal: "M12 11.5a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4.5 21a7.5 7.5 0 0 1 15 0",
 };
 /** Purpose: one line icon, drawn without markup. */
 function icon(name) {
@@ -110,7 +114,7 @@ function signedOut(note) {
   if (sheet) sheet.dialog.close();
   Object.assign(state, {
     screen: "signin", user: null, policy: null, changes: [], nextBefore: null, view: "features", panel: null,
-    statusOpen: false, overview: null, overviewFailed: false, serverQuery: "", clanQuery: "", clanFilter: "all", signInNote: note,
+    statusOpen: false, overview: null, overviewFailed: false, personal: null, personalFailed: false, serverQuery: "", clanQuery: "", clanFilter: "all", signInNote: note,
   });
   render();
 }
@@ -131,19 +135,24 @@ async function loadHistory(older = false) {
   return 200;
 }
 
-const OVERVIEW_VIEWS = ["servers", "clans"];
-let overviewRead = 0;
-/** Purpose: read what the Servers and Clans screens show. The newest read wins. */
-async function loadOverview() {
-  const read = (overviewRead += 1);
-  const answer = await request("/api/overview");
-  if (read !== overviewRead || state.screen !== "console") return;
+/** The screens that read their own details when they open, by what they read. */
+const DETAILS = { servers: "overview", clans: "overview", personal: "personal" };
+const DETAIL_PATHS = { overview: "/api/overview", personal: "/api/personal-use" };
+const detailReads = {};
+/** Purpose: read what the open screen shows beside the policy. The newest read wins. */
+async function loadDetails() {
+  const name = DETAILS[state.view];
+  if (!name) return;
+  const read = (detailReads[name] = (detailReads[name] ?? 0) + 1);
+  const answer = await request(DETAIL_PATHS[name]);
+  if (read !== detailReads[name] || state.screen !== "console") return;
   if (answer.status === 401) {
     if (!sheet) signedOut("Your session ended. Sign in again.");
     return;
   }
-  state.overviewFailed = answer.status !== 200 || !answer.data;
-  if (!state.overviewFailed) state.overview = answer.data;
+  const failed = answer.status !== 200 || !answer.data;
+  state[`${name}Failed`] = failed;
+  if (!failed) state[name] = answer.data;
   render();
 }
 
@@ -179,8 +188,8 @@ async function refresh() {
     state.policy = answer.data;
     nameHome(state.policy);
     state.unreachable = moved ? (await loadHistory()) !== 200 : false;
-    // Not on every poll: only when the policy changed under an open Servers or Clans screen.
-    if (moved && OVERVIEW_VIEWS.includes(state.view)) await loadOverview();
+    // Not on every poll: only when the policy changed under an open screen that reads its own details.
+    if (moved) await loadDetails();
   })();
   await polling;
   polling = null;
@@ -416,7 +425,7 @@ function openPanel(panel) {
   render();
   if (PHONE.matches) root.querySelector(".rail")?.scrollTo(0, 0);
   focusKey("panel-title");
-  if (OVERVIEW_VIEWS.includes(view)) void loadOverview();
+  void loadDetails();
 }
 /** Purpose: close the panel and return focus to what opened it. */
 function closePanel() {
@@ -429,7 +438,7 @@ function go(view) {
   Object.assign(state, { view, panel: null, statusOpen: false });
   render();
   window.scrollTo(0, 0);
-  if (OVERVIEW_VIEWS.includes(view)) void loadOverview();
+  void loadDetails();
 }
 /** Purpose: open or close the status details. */
 function toggleStatus(open = !state.statusOpen) {
@@ -447,7 +456,7 @@ document.addEventListener("visibilitychange", () => {
   if (state.screen !== "console") return;
   if (document.hidden) return clearTimeout(pollTimer);
   void refresh();
-  if (OVERVIEW_VIEWS.includes(state.view)) void loadOverview();
+  void loadDetails();
 });
 PHONE.addEventListener("change", () => render());
 
@@ -485,7 +494,7 @@ function header(kind) {
   const tab = (view, text, place) =>
     h("button", { type: "button", key: `${place}-${view}`, "aria-current": state.view === view ? "page" : undefined, onclick: () => go(view) },
       place === "tab" && icon(view), h("span", {}, text));
-  const tabs = (place) => [["features", "Features"], ["servers", "Servers"], ["clans", "Clans"], ["changes", "Changes"]]
+  const tabs = (place) => [["features", "Features"], ["servers", "Servers"], ["clans", "Clans"], ["personal", "Personal"], ["changes", "Changes"]]
     .map(([view, text]) => tab(view, text, place));
   return {
     sky: h("header", { class: "sky" },
@@ -748,13 +757,41 @@ const similarUnread = (clan) => !state.overview.similarKnown || !!clan.similarUn
 const similarShort = (clan) => (similarUnread(clan) ? "Unknown" : clan.similar?.short ?? "n/a");
 
 /** Purpose: what a screen says while its details load or when they did not. */
-function overviewNote() {
-  if (state.overviewFailed) {
+function detailsNote(name) {
+  if (state[`${name}Failed`]) {
     return h("div", { class: "note bad banner" },
-      h("p", {}, state.overview ? "The details did not load again. What you see may be old." : "The details did not load."),
-      h("button", { type: "button", class: "link", key: "retry", onclick: loadOverview }, "Try again"));
+      h("p", {}, state[name] ? "The details did not load again. What you see may be old." : "The details did not load."),
+      h("button", { type: "button", class: "link", key: "retry", onclick: loadDetails }, "Try again"));
   }
-  return !state.overview && h("p", { class: "empty" }, "Loading");
+  return !state[name] && h("p", { class: "empty" }, "Loading");
+}
+
+/** Purpose: whether anyone used the personal commands, then each command. Totals only. */
+function personalView() {
+  const { personal } = state;
+  const lastUsed = (value) => {
+    const said = day(value);
+    return said === "Today" || said === "Yesterday" ? said.toLowerCase() : said;
+  };
+  const says = (totals) => useSays(totals, totals.uses ? lastUsed(totals.lastUsedAt) : "");
+  const command = ({ command: name, total, direct, server }) =>
+    h("li", {}, h("div", {},
+      h("b", {}, `/${name}`),
+      total.uses
+        ? [h("small", { class: "sum" }, says(total)),
+          h("small", {}, `Direct message: ${says(direct)}`),
+          h("small", {}, `Server without Dusk: ${says(server)}`)]
+        : h("small", {}, "Not used yet")));
+  return h("div", { class: "main" },
+    h("div", { class: "top" }, h("div", {},
+      h("h1", {}, "Personal"),
+      h("p", { class: "soft" }, "Commands used through someone's own install, in a direct message or a server without Dusk."))),
+    detailsNote("personal"),
+    personal && [
+      h("p", { class: "note banner" }, h("b", {}, personalAnswer(personal, serverNow()))),
+      personal.use && h("ul", { class: "rows use" }, personal.use.commands.map(command)),
+      h("p", { class: "small soft foot" }, OLD_FAILURES),
+    ]);
 }
 
 /** A find box that redraws only its own list, so typing is never interrupted. */
@@ -804,7 +841,7 @@ function serversView() {
   const find = findList("serverQuery", "Find a server", rows);
   return h("div", { class: "main" },
     h("div", { class: "top" }, h("h1", {}, "Servers")),
-    overviewNote(),
+    detailsNote("overview"),
     overview && [
       h("div", { class: "tools" }, find.box),
       h("div", { class: "srow shead", "aria-hidden": "true" }, h("span", {}, "Server"), h("span", {}, "Status"), h("span", {}, "Clans"), h("span", {}, "Members’ accounts")),
@@ -827,7 +864,7 @@ function clansView() {
       type: "button", class: "sw", role: "switch", key: "auto-hold", "aria-label": "Hold blacklisted clans", "aria-checked": String(autoHold),
       onclick: () => openSheet({ kind: "set-auto-hold", on: !autoHold }),
     }));
-  if (!overview) return h("div", { class: "main" }, h("div", { class: "top" }, h("h1", {}, "Clans")), gate, overviewNote());
+  if (!overview) return h("div", { class: "main" }, h("div", { class: "top" }, h("h1", {}, "Clans")), gate, detailsNote("overview"));
 
   const rank = (clan) => (clan.needsLook ? 0 : clan.check === "unknown" ? 1 : 2);
   const all = [...(overview.clans ?? [])].sort((a, b) =>
@@ -867,7 +904,7 @@ function clansView() {
   return h("div", { class: "main" },
     h("div", { class: "top" }, h("h1", {}, "Clans")),
     gate,
-    overviewNote(),
+    detailsNote("overview"),
     !overview.blacklistKnown && h("p", { class: "note banner" }, "The blacklist is empty or could not be read, so no clan counts as clear."),
     !overview.homeKnown && h("p", { class: "note banner" }, `${HOME}'s own clans could not be read.`),
     overview.truncated && h("p", { class: "note banner" }, "Not every clan is listed."),
@@ -904,7 +941,7 @@ function serverPanel(id) {
         onclick: () => openSheet({ kind: "set-test-server", guildId: id, on: !test }),
       }))),
     changes[0] && trip(changes[0]),
-    overviewNote(),
+    detailsNote("overview"),
     overview && h("div", { class: "sect" },
       h("h3", {}, "Clans"),
       !clans ? h("p", { class: "small soft" }, "Unknown") : !clans.length ? h("p", { class: "small soft" }, "No clan linked.")
@@ -925,7 +962,7 @@ function serverPanel(id) {
 function clanPanel(key) {
   const { policy, overview } = state;
   const clan = overview?.clans?.find((row) => clanKey(row) === key);
-  if (!clan) return panelFrame(panelTitle(overview ? "Not listed any more" : "Loading"), overviewNote());
+  if (!clan) return panelFrame(panelTitle(overview ? "Not listed any more" : "Loading"), detailsNote("overview"));
   const target = `${clan.guildId}:${clan.clanTag}`;
   const rows = clan.home ? [] : state.changes.filter((row) => row.kind === "set-clan-decision" && row.target === target);
   const decide = (value, text, quiet) => h("button", {
@@ -955,7 +992,7 @@ function clanPanel(key) {
         clan.decision !== "hold" && decide("hold", clan.check === "held" ? "Keep on hold" : "Hold", true),
         clan.decision !== "auto" && decide("auto", "Back to automatic", true))),
     rows[0] && trip(rows[0]),
-    overviewNote(),
+    detailsNote("overview"),
     clan.type === "FWA" && h("div", { class: "sect" },
       h("h3", {}, "Last 5 syncs"),
       !clan.syncs ? h("p", { class: "small soft" }, "Unknown") : !clan.syncs.length ? h("p", { class: "small soft" }, "n/a")
@@ -1037,7 +1074,7 @@ function consoleScreen(kind) {
   const covered = !!panel && PHONE.matches;
   sky.inert = covered;
   tabs.inert = covered;
-  const content = { features: featureList, servers: serversView, clans: clansView, changes: changesView }[state.view]();
+  const content = { features: featureList, servers: serversView, clans: clansView, personal: personalView, changes: changesView }[state.view]();
   content.inert = covered;
   const aside = panel ?? (state.view === "features" && latestRail());
   return [sky, statusPopover(kind), h("main", { class: aside || state.view === "features" ? "page" : "page full" }, content, aside), tabs];
@@ -1055,7 +1092,7 @@ function render() {
     state.nextBefore, state.changes.map((row) => [row.version, policy && versionState(policy, row.version, serverNow())]),
     // The heartbeat moves on every report; only the open status box shows its time.
     policy && { ...policy, runtime: { ...policy.runtime, heartbeatAt: state.statusOpen && policy.runtime.heartbeatAt } },
-    PHONE.matches, state.overview, state.overviewFailed, state.clanFilter,
+    PHONE.matches, state.overview, state.overviewFailed, state.personal, state.personalFailed, state.clanFilter,
   ]);
   if (next === drawn) return;
   drawn = next;

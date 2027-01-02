@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { dozzleLog } from "../../helper/dozzleLogger";
 import { FEATURES, type Feature, type FeatureId, type Stage } from "../platformPolicy/featureCatalog";
 import { readPlatformOverview, type Overview } from "../platformPolicy/PlatformOverviewReader";
+import { readPersonalUse, type PersonalUse } from "../platformPolicy/PersonalUseReader";
 import { DISCORD_ID } from "../platformPolicy/policyDocument";
 import {
   listClanHolds,
@@ -39,7 +40,7 @@ const SESSION_SECONDS = 12 * 60 * 60;
 const MAX_BODY_BYTES = 16 * 1024;
 const WRITE_ATTEMPTS = { limit: 30, windowMs: 10 * 60_000 };
 const MAX_INT = 2_147_483_647;
-/** Opening the Servers and Clans screens again within this long reads nothing again, unless the policy changed. */
+/** Opening the Servers, Clans or Personal screens again within this long reads nothing again. A saved policy change reads the overview anew. */
 const OVERVIEW_CACHE_MS = 15_000;
 /** Beside `services/` in both `src` and `dist`; the build copies it there (scripts/compile-typescript.js). */
 const PAGE_DIRECTORY = join(__dirname, "..", "..", "owner-console");
@@ -258,6 +259,17 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
     return overview.value;
   }
 
+  let personal: { at: number; value: Promise<PersonalUse> } | null = null;
+  /** Purpose: the Personal screen's totals, read again after a short while. */
+  function personalUse(): Promise<PersonalUse> {
+    if (!personal || now() - personal.at >= OVERVIEW_CACHE_MS) {
+      personal = { at: now(), value: readPersonalUse() };
+      // The reader reports what it cannot read as unknown; that answer is not worth keeping.
+      void personal.value.then((read) => read.use || (personal = null));
+    }
+    return personal.value;
+  }
+
   /** Purpose: one page of history, newest first. */
   async function history(response: http.ServerResponse, query: URLSearchParams) {
     const number = (name: string) => (query.has(name) ? Number(query.get(name)) : undefined);
@@ -303,6 +315,7 @@ export function createOwnerConsoleHandler(dependencies: { config: OwnerConsoleCo
       }
       if (route === "GET /api/policy") return sendJson(response, 200, await describePolicy());
       if (route === "GET /api/overview") return sendJson(response, 200, await readOverview());
+      if (route === "GET /api/personal-use") return sendJson(response, 200, await personalUse());
       if (route === "GET /api/history") return await history(response, url.searchParams);
       if (route === "POST /api/policy/changes") return await write(request, response, false, session.id);
       if (route === "POST /api/policy/undo") return await write(request, response, true, session.id);

@@ -49,6 +49,7 @@ import {
 } from "../services/AccountProfileViewService";
 import type { CoCService } from "../services/CoCService";
 import { memberLiveReads } from "../services/LiveReadAdmission";
+import { markCommandAnsweredWithError } from "../services/telemetry/context";
 import { playerCurrentService } from "../services/PlayerCurrentService";
 import { isAuthoritativeLivePlayerCurrentSource, isPlayerCurrentStaleForSignup } from "../services/PlayerCurrentFreshness";
 
@@ -184,6 +185,8 @@ async function showPage(input: {
         };
       };
       if (!current && !unseen) {
+        // For a typed tag Dusk has never seen, a typo looks the same as the game not answering; it is not counted.
+        if (own || reads.refused) markCommandAnsweredWithError();
         await show(buildFailedPage(frame, reads.refused));
         return;
       }
@@ -248,6 +251,7 @@ async function showPage(input: {
     }));
   } catch (err) {
     console.error(`[account-profile] page=${page} failed: ${formatError(err)}`);
+    markCommandAnsweredWithError();
     await show(buildFailedPage(frame));
   }
 }

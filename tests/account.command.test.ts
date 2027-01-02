@@ -35,6 +35,7 @@ import {
   openAccountProfileFromAccounts,
 } from "../src/commands/Account";
 import { LIVE_READS_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
+import { runWithTelemetryContext } from "../src/services/telemetry/context";
 import { buildProfileCustomId, type ProfileContext } from "../src/services/AccountProfileViewService";
 
 const HOME = "900000000000000001";
@@ -349,5 +350,31 @@ describe("/account", () => {
     const foreign = control("accounts:222:profile", [OTHER]);
     await openAccountProfileFromAccounts({ client, interaction: foreign as never, cocService: coc, origin: "222" });
     expect(foreign.editReply).toHaveBeenCalledWith("That linked account is no longer available to you.");
+  });
+
+  const marked = async (run: () => Promise<unknown>) => {
+    const context = { runId: "r", guildId: "global", userId: VIEWER, commandName: "account", subcommand: "", interactionId: "1" };
+    await runWithTelemetryContext(context, run);
+    return Boolean((context as { answeredWithError?: boolean }).answeredWithError);
+  };
+
+  it("marks a page that broke and an own account that did not load, not a normal answer", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const target = () => command();
+    expect(await marked(() => Account.run(client, target() as never, coc))).toBe(false);
+
+    state.lastSeen.mockResolvedValue(undefined);
+    state.current.mockResolvedValue(new Map());
+    state.live.mockResolvedValue(null);
+    expect(await marked(() => Account.run(client, target() as never, coc))).toBe(true);
+    // A typed tag nobody has: the same page, but it may only be a typo.
+    expect(await marked(() => Account.run(client, command({ tag: OTHER }) as never, coc))).toBe(false);
+
+    state.current.mockRejectedValueOnce(new Error("broken"));
+    await expect(Account.run(client, target() as never, coc)).rejects.toThrow("broken");
+    state.current.mockResolvedValue(new Map([[OWN, currentRow()]]));
+    const broken = target();
+    broken.editReply.mockRejectedValueOnce(new Error("broken"));
+    expect(await marked(() => Account.run(client, broken as never, coc))).toBe(true);
   });
 });

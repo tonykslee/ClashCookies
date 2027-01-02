@@ -33,6 +33,7 @@ import { handleTodoPageButtonInteraction, handleTodoRefreshButtonInteraction, To
 import { resetAccountProfileCacheForTest } from "../src/services/AccountProfileDataService";
 import { cocRequestQueueService } from "../src/services/CoCRequestQueueService";
 import { LIVE_CHECKS_IN_FLIGHT, LIVE_READS_IN_FLIGHT, LIVE_READS_PER_MINUTE, LIVE_READS_PER_USER_PER_MINUTE, liveReadAdmission } from "../src/services/LiveReadAdmission";
+import { runWithTelemetryContext, type TelemetryCommandContext } from "../src/services/telemetry/context";
 
 const DIGITS = "0289PYLQGRJCUV";
 const tagOf = (n: number) => `#2${[...String(n).padStart(6, "0")].map((digit) => DIGITS[Number(digit)]).join("")}`;
@@ -197,6 +198,20 @@ describe("data that could not be checked", () => {
     expect(textOf(target)).toContain("last updated unknown");
     expect(textOf(target)).not.toContain("No war active");
     expect(last(target).embeds[0].toJSON().color).toBe(0x5865f2);
+  });
+
+  it("counts as a failed use only when no account could be checked", async () => {
+    const answered = async (service: ReturnType<typeof coc>) => {
+      const context: TelemetryCommandContext = { runId: "r", guildId: "global", userId: ME, commandName: "todo", subcommand: "", interactionId: "1" };
+      await runWithTelemetryContext(context, () => open({ type: "WAR" }, service));
+      return context.answeredWithError ?? false;
+    };
+    expect(await answered(coc({ getPlayerRaw: vi.fn().mockRejectedValue(new Error("down")) }))).toBe(true);
+    clock("2026-12-15T12:05:00Z");
+    const player = coc().getPlayerRaw;
+    expect(await answered(coc({
+      getPlayerRaw: vi.fn(async (tag: string) => { if (tag === B) throw new Error("down"); return player(tag); }),
+    }))).toBe(false);
   });
 
   it("marks a stored war as old while it is still on, and drops it once it has ended", async () => {

@@ -18,6 +18,8 @@ const db = vi.hoisted(() => ({
 vi.mock("../src/services/platformPolicy/PlatformPolicyStore", () => db.store);
 const overview = vi.hoisted(() => ({ readPlatformOverview: vi.fn() }));
 vi.mock("../src/services/platformPolicy/PlatformOverviewReader", () => overview);
+const personal = vi.hoisted(() => ({ readPersonalUse: vi.fn() }));
+vi.mock("../src/services/platformPolicy/PersonalUseReader", () => personal);
 
 import { FEATURES } from "../src/services/platformPolicy/featureCatalog";
 import type { DiscordFetch } from "../src/services/web/DiscordWebSession";
@@ -561,5 +563,24 @@ describe("owner console overview", () => {
     const failed = await send("/api/overview", { headers: { cookie } });
     expect([failed.status, failed.body]).toEqual([503, { outcome: "service_error" }]);
     expect((await send("/api/overview", { headers: { cookie } })).status).toBe(200);
+  });
+});
+
+describe("owner console personal command use", () => {
+  const value = { since: "2027-01-01T00:00:00.000Z", use: { people: 0, commands: [] } };
+  beforeEach(() => personal.readPersonalUse.mockResolvedValue(value));
+  const get = (cookie: string) => send("/api/personal-use", { headers: { cookie } });
+
+  it("is for the signed-in owner only, and read again only after a while", async () => {
+    expect((await send("/api/personal-use")).status).toBe(401);
+    expect(personal.readPersonalUse).not.toHaveBeenCalled();
+    const cookie = await signIn();
+    expect(await get(cookie)).toMatchObject({ status: 200, body: value });
+    await get(cookie);
+    expect(personal.readPersonalUse).toHaveBeenCalledTimes(1);
+    clock += 15_000;
+    await get(cookie);
+    expect(personal.readPersonalUse).toHaveBeenCalledTimes(2);
+    expect((await post("/api/personal-use", cookie, {})).status).toBe(404);
   });
 });

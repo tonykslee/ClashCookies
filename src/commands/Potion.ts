@@ -16,6 +16,7 @@ import {
   type PotionRecommendationResult,
   type PotionType,
 } from "../services/PotionCalculatorService";
+import { markCommandAnsweredWithError } from "../services/telemetry/context";
 
 function completionTimestamp(unixSeconds: number): string {
   return `<t:${unixSeconds}:F> (<t:${unixSeconds}:R>)`;
@@ -277,6 +278,7 @@ export const Potion: Command = {
       });
     } catch (err) {
       console.error(`potion command failed: ${formatError(err)}`);
+      markCommandAnsweredWithError();
       await safeReply(interaction, {
         ephemeral: true,
         content: "Failed to calculate potion timing. Check the inputs and try again.",
