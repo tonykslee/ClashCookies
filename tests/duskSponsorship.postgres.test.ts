@@ -290,6 +290,15 @@ describe.skipIf(!databaseUrl)("Dusk clan-wide +1 sponsorship", () => {
     expect([...d.sends].sort()).toEqual([...expected].sort());
   });
 
+  it("sells nothing when the clan's whole roster cannot be shown", async () => {
+    const w = await world();
+    w.evidence.clanAccounts = async () => null;
+    const d = discord();
+    await expect(w.buy(d.gateway)).resolves.toMatchObject({ status: "refused", reason: expect.stringMatching(/full roster/) });
+    expect(d.sends).toEqual([]);
+    expect((await w.balance()).reserved).toBe(0);
+  });
+
   it("refuses when nobody is eligible", async () => {
     const w = await world();
     w.ineligible.add(A);

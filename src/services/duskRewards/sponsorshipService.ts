@@ -130,7 +130,8 @@ export class DuskSponsorshipService {
       (await this.evidence.roleConflict(input.guildId, terms.roleId)) ?? (await input.roles.grantProblem(terms.roleId));
     if (problem) return refused(problem);
 
-    const accounts = await this.evidence.clanAccounts(input.guildId, clan.clanTag, now);
+    const accounts = await this.evidence.clanAccounts(clan.clanTag, now);
+    if (!accounts) return refused("The full roster of that clan cannot be confirmed right now. Nothing can be charged.");
     const members = [...new Set(accounts.flatMap((account) => account.discordUserId ?? []))].sort();
     const held = await prisma.duskRewardGrant.findMany({
       where: {
