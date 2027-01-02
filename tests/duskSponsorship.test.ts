@@ -3,7 +3,9 @@ import type { MessageComponentInteraction } from "discord.js";
 
 const db = vi.hoisted(() => {
   const table = () => ({ findMany: vi.fn(), findFirst: vi.fn() });
-  return {
+  const db = {
+    fwaFeedSyncState: { findUnique: vi.fn() },
+    fwaClanMemberCurrent: table(),
     botSetting: { findMany: vi.fn(), findUnique: vi.fn() },
     playerLink: table(),
     allianceClanMembershipInterval: table(),
@@ -16,6 +18,7 @@ const db = vi.hoisted(() => {
     autoRoleGuildConfig: table(),
     duskSponsorship: { findMany: vi.fn(), findUnique: vi.fn() },
   };
+  return { ...db, $transaction: async (run: (tx: typeof db) => unknown) => run(db) };
 });
 vi.mock("../src/prisma", () => ({ prisma: db }));
 
@@ -30,7 +33,7 @@ const ENV = { POLLING_MODE: "active", POLLING_ENV: "prod" } as NodeJS.ProcessEnv
 const ROLE = "810000000000000001";
 
 beforeEach(() => {
-  for (const model of Object.values(db)) for (const fn of Object.values(model)) fn.mockReset().mockResolvedValue(null);
+  for (const model of Object.values(db).filter((value) => typeof value === "object")) for (const fn of Object.values(model)) fn.mockReset().mockResolvedValue(null);
   db.botSetting.findMany.mockResolvedValue([]);
   db.duskSponsorship.findMany.mockResolvedValue([]);
 });
@@ -88,16 +91,29 @@ describe("clan-wide +1 off sale", () => {
 describe("sponsorship evidence", () => {
   const NOW = new Date("2027-01-02T00:00:00Z");
 
-  it("reads only this server's freshly observed, open memberships", async () => {
-    db.allianceClanMembershipInterval.findMany.mockResolvedValue([{ playerTag: "#P2P2" }, { playerTag: "#P2P2" }, { playerTag: "#Q8Q8" }]);
+  const roster = (state: Record<string, unknown> | null) => {
+    db.fwaClanMemberCurrent.findMany.mockResolvedValue([{ playerTag: "#P2P2" }, { playerTag: "#Q8Q8" }]);
     db.playerLink.findMany.mockResolvedValue([{ playerTag: "#P2P2", discordUserId: USER }]);
-    await expect(duskSponsorshipEvidence.clanAccounts(GUILD, "#PQL0289", NOW)).resolves.toEqual([
+    db.fwaFeedSyncState.findUnique.mockResolvedValue(
+      state && { lastStatus: "SUCCESS", lastSuccessAt: new Date("2027-01-01T00:00:00Z"), lastRowCount: 2, ...state },
+    );
+    return duskSponsorshipEvidence.clanAccounts("#PQL0289", NOW);
+  };
+
+  it.each([["SUCCESS"], ["NOOP"]])("takes the whole roster after a recent %s member sync", async (lastStatus) => {
+    await expect(roster({ lastStatus })).resolves.toEqual([
       { playerTag: "#P2P2", discordUserId: USER },
       { playerTag: "#Q8Q8", discordUserId: null },
     ]);
-    expect(db.allianceClanMembershipInterval.findMany.mock.calls[0]![0].where).toEqual({
-      guildId: GUILD, clanTag: "#PQL0289", endedAt: null, lastObservedAt: { gte: new Date("2027-01-01T00:00:00Z") },
-    });
+  });
+
+  it.each([
+    ["was never synced", null],
+    ["last sync failed", { lastStatus: "FAILURE" }],
+    ["roster is more than a day old", { lastSuccessAt: new Date("2026-12-31T23:59:59Z") }],
+    ["stored rows do not match the synced count", { lastRowCount: 3 }],
+  ])("shows no roster when the clan %s", async (_label, state) => {
+    await expect(roster(state)).resolves.toBeNull();
   });
 
   it("needs one account's unbroken membership for the whole tenure", async () => {

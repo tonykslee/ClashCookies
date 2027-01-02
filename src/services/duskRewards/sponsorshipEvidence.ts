@@ -1,11 +1,12 @@
 /**
- * Purpose: persisted evidence for a sponsorship: which clans a sponsor is in now, who else is in one, and
+ * Purpose: persisted evidence for a sponsorship: which clans a sponsor is in now, a clan's whole roster, and
  * whether the configured entry role is free of other Dusk owners. Read-only.
  */
 import { normalizeClashTagWithHash } from "../../helper/clashTag";
 import { prisma } from "../../prisma";
 import { hasContinuousMembership, MAX_MEMBERSHIP_GAP_MS } from "../DuskMarketEligibilityService";
 import { getDuskMarketGuildConfig, RISING_DAWN_PLUS_ONE_ROLE_ID } from "../DuskMarketService";
+import { resolveFwaFeedScopeKey } from "../fwa-feeds/scopeKey";
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -16,8 +17,11 @@ export interface DuskSponsorshipEvidence {
   sponsorClans(guildId: string, discordUserId: string, now: Date): Promise<DuskSponsorClan[]>;
   /** Whether one account of the sponsor was in the alliance continuously for `days`. */
   hasTenure(guildId: string, discordUserId: string, days: number, now: Date): Promise<boolean>;
-  /** Every account currently observed in the clan, with its linked Discord member if any. */
-  clanAccounts(guildId: string, clanTag: string, now: Date): Promise<Array<{ playerTag: string; discordUserId: string | null }>>;
+  /**
+   * The clan's whole roster with each account's linked Discord member, or null when a complete, current roster
+   * cannot be shown. The caller has already tied the clan to this server.
+   */
+  clanAccounts(clanTag: string, now: Date): Promise<Array<{ playerTag: string; discordUserId: string | null }> | null>;
   /** Why this role cannot carry sponsored entries, or null when nothing else owns it. */
   roleConflict(guildId: string, roleId: string): Promise<string | null>;
 }
@@ -63,13 +67,28 @@ export const duskSponsorshipEvidence: DuskSponsorshipEvidence = {
     return tags.some((tag) => hasContinuousMembership(intervals.filter((row) => row.playerTag === tag), since, now));
   },
 
-  async clanAccounts(guildId, clanTag, now) {
-    const rows = await prisma.allianceClanMembershipInterval.findMany({
-      where: { guildId, clanTag, ...current(now) },
-      select: { playerTag: true },
-    });
-    const tags = [...new Set(rows.map((row) => row.playerTag))].sort();
-    if (tags.length === 0) return [];
+  async clanAccounts(clanTag, now) {
+    // The member sync replaces a clan's rows only from a whole member list and records their count with them,
+    // so a recent success with a matching count is the proof of completeness. Sightings alone never are.
+    const scopeKey = resolveFwaFeedScopeKey({ scopeType: "CLAN_TAG", scopeKey: clanTag });
+    const [state, rows] = await prisma.$transaction(
+      async (tx) => [
+        await tx.fwaFeedSyncState.findUnique({
+          where: { feedType_scopeType_scopeKey: { feedType: "CLAN_MEMBERS", scopeType: "CLAN_TAG", scopeKey } },
+        }),
+        await tx.fwaClanMemberCurrent.findMany({ where: { clanTag }, select: { playerTag: true }, orderBy: { playerTag: "asc" } }),
+      ] as const,
+      { isolationLevel: "RepeatableRead" },
+    );
+    const complete =
+      state !== null &&
+      (state.lastStatus === "SUCCESS" || state.lastStatus === "NOOP") &&
+      state.lastSuccessAt !== null &&
+      now.getTime() - state.lastSuccessAt.getTime() <= MAX_MEMBERSHIP_GAP_MS &&
+      rows.length > 0 &&
+      state.lastRowCount === rows.length;
+    if (!complete) return null;
+    const tags = rows.map((row) => row.playerTag);
     const links = await prisma.playerLink.findMany({
       where: { playerTag: { in: tags }, verificationStatus: { not: "REVOKED" } },
       select: { playerTag: true, discordUserId: true },
