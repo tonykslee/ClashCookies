@@ -22,6 +22,7 @@ import {
 import { buildSyncRetrospectiveClanPostPayload } from "./SyncRetrospectiveClanPostViewService";
 import { resolveTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
 import { BaseSwapAccountabilityService } from "./fwa/baseSwapAccountabilityService";
+import { WarPlanViolationHistoryService } from "./WarPlanViolationHistoryService";
 import { normalizeTag } from "./war-events/core";
 
 export const SYNC_RETROSPECTIVE_CLAN_POST_EVENT_TYPE = "sync_retrospective:clan_post";
@@ -185,7 +186,28 @@ export class SyncRetrospectiveClanPostService {
     if (baseSwapEvidence?.response.status === "WAITING") return "waiting";
 
     const linkedAccounts = await this.loadPlayerLinks(clan);
-    const retrospectivePayload = buildSyncRetrospectiveClanPostPayload(result, clan, linkedAccounts, baseSwapEvidence ?? undefined);
+    const violationTags = [...new Set(clan.violations.details
+      .map((violation) => normalizeTag(violation.playerTag))
+      .filter(Boolean))];
+    let violationCounts: ReadonlyMap<string, number> | null = null;
+    if (violationTags.length > 0) {
+      try {
+        const countResult = await new WarPlanViolationHistoryService(this.db).getGuildPlayerViolationCounts({
+          guildId,
+          playerTags: violationTags,
+          period: "30d",
+          now,
+        });
+        if (countResult.hasCompletedEvaluations) violationCounts = countResult.violationCountByPlayerTag;
+      } catch (error) {
+        dozzleLog.warn(
+          `[retrospective-clan-post] event=violation_count_unavailable guild_id=${guildId} war_id=${war.warId} error=${formatError(error)}`,
+        );
+      }
+    }
+    const retrospectivePayload = buildSyncRetrospectiveClanPostPayload(
+      result, clan, linkedAccounts, baseSwapEvidence ?? undefined, violationCounts,
+    );
 
     const basePayload = { kind: "sync_retrospective_clan_delivery", syncNumber, warId: war.warId };
     const claim = await claimSyncEvent({

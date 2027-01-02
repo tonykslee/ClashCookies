@@ -52,7 +52,7 @@ describe("compact per-clan retrospective posts", () => {
     const { result, clan } = fixture();
     const embeds = buildSyncRetrospectiveClanPostPayload(result, clan, new Map([
       ["#AAA", "123456789012345678"], ["#AAB", "123456789012345678"], ["#BBB", null],
-    ])).embeds;
+    ]), undefined, new Map([["#BBB", 3]])).embeds;
     const serialized = embeds.map((embed) => embed.toJSON());
     const text = serialized.flatMap((embed) => [embed.title, embed.description]).join("\n");
     const sectionNames = serialized.map((embed) => embed.title?.split(" · ")[0]);
@@ -65,9 +65,20 @@ describe("compact per-clan retrospective posts", () => {
     expect(text).toContain("Unlinked");
     expect(text).toContain("Bravo `#BBB`");
     expect(text).toContain("#4 (2) : early non-mirror 2-star in traditional loss | 82★ | 3h 12m");
+    expect(text).toContain("Unlinked — Bravo `#BBB` · 3 violations/30d");
     expect(text).not.toContain("Expected:");
     expect(text).not.toContain("Members:");
     expect(aggregateEmbedChars(embeds)).toBeLessThanOrEqual(6000);
+  });
+
+  it("shows unavailable rolling counts without fabricating zero and keeps current evidence", () => {
+    const { result, clan } = fixture();
+    const payload = buildSyncRetrospectiveClanPostPayload(result, clan, new Map(), undefined, new Map());
+    const text = payload.embeds.map((embed) => embed.toJSON().description).join("\n");
+
+    expect(text).toContain("Unlinked — Bravo `#BBB` · violations/30d unavailable");
+    expect(text).toContain("#4 (2) : early non-mirror 2-star in traditional loss | 82★ | 3h 12m");
+    expect(text).not.toContain("0 violations/30d");
   });
 
   it("fails before send for an unexpected missed-attack count instead of omitting the account", () => {
@@ -103,10 +114,11 @@ describe("compact per-clan retrospective posts", () => {
   it("attaches a full violation evidence line when a single section exceeds the embed limit", () => {
     const { result, clan } = fixture();
     clan.violations.details[0].actualBehavior = `Observed #4 and rule breached; ${"remaining window evidence ".repeat(180)}`;
-    const payload = buildSyncRetrospectiveClanPostPayload(result, clan, new Map());
+    const payload = buildSyncRetrospectiveClanPostPayload(result, clan, new Map(), undefined, new Map([["#BBB", 4]]));
     const text = payload.files?.[0]?.attachment.toString("utf8") ?? "";
     expect(text).toContain("\n\n2x missed att\nUnlinked — Alpha `#AAA`, Alpha Two `#AAB`");
-    expect(text).toContain("Violations\nUnlinked — Bravo `#BBB`\nObserved #4 and rule breached;");
+    expect(text).toContain("Violations\nUnlinked — Bravo `#BBB` · 4 violations/30d\nObserved #4 and rule breached;");
+    expect(text).toContain("Bravo `#BBB` · 4 violations/30d");
     expect(text).toContain("1x missed att\nUnlinked — Bravo `#BBB`");
     expect(payload.embeds).toHaveLength(1);
   });

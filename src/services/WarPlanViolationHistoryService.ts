@@ -299,6 +299,17 @@ export type WarPlanViolationHistoryClanPlayerViolationCountsResult = {
   violationCountByPlayerTag: Map<string, number>;
 };
 
+export type WarPlanViolationHistoryGuildPlayerViolationCountsResult = {
+  period: "30d";
+  cutoff: Date;
+  hasCompletedEvaluations: boolean;
+  violationCountByPlayerTag: Map<string, number>;
+};
+
+type GuildPlayerViolationCountProjection = {
+  violations: Array<{ playerTag: string }>;
+};
+
 type PlayerHistoryEvaluationRow = {
   id: string;
   evaluationId: string;
@@ -1450,6 +1461,47 @@ export class WarPlanViolationHistoryService {
       evaluatedWarCount: rows.length,
       violationCountByPlayerTag,
     };
+  }
+
+  /** Purpose: count completed 30-day violations for a bounded set of accounts across clans in one guild. */
+  async getGuildPlayerViolationCounts(input: {
+    guildId: string;
+    playerTags: string[];
+    period: "30d";
+    now?: Date;
+  }): Promise<WarPlanViolationHistoryGuildPlayerViolationCountsResult> {
+    const guildId = String(input.guildId ?? "").trim();
+    const { now } = resolvePeriodWindow(input);
+    const cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+    const playerTags = normalizePlayerTagList(input.playerTags ?? []);
+    if (!guildId || playerTags.length === 0) {
+      return { period: "30d", cutoff, hasCompletedEvaluations: false, violationCountByPlayerTag: new Map() };
+    }
+
+    const rows = await this.db.warPlanComplianceEvaluation.findMany({
+      where: {
+        guildId,
+        status: "COMPLETED",
+        warHistory: { is: { warEndTime: { gte: cutoff, lte: now } } },
+      },
+      select: {
+        violations: { where: { playerTag: { in: playerTags } }, select: { playerTag: true } },
+      },
+    });
+    const violationCountByPlayerTag = new Map<string, number>();
+    for (const row of rows as unknown as GuildPlayerViolationCountProjection[]) {
+      for (const violation of row.violations ?? []) {
+        const playerTag = normalizeTag(violation.playerTag);
+        if (!playerTag) continue;
+        violationCountByPlayerTag.set(playerTag, (violationCountByPlayerTag.get(playerTag) ?? 0) + 1);
+      }
+    }
+    if (rows.length > 0) {
+      for (const playerTag of playerTags) {
+        if (!violationCountByPlayerTag.has(playerTag)) violationCountByPlayerTag.set(playerTag, 0);
+      }
+    }
+    return { period: "30d", cutoff, hasCompletedEvaluations: rows.length > 0, violationCountByPlayerTag };
   }
 
   /** Purpose: build bounded autocomplete choices for recorded violators in one guild. */

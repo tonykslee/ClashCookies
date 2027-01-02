@@ -63,6 +63,7 @@ function violationLines(
   clan: SyncRetrospectiveClanRow,
   links: PlayerLinkByTag,
   baseSwap?: { response: { status: string; discordUserIds?: string[]; reason?: string }; repeatPingUserIds: string[] | null },
+  violationCountByPlayerTag: ReadonlyMap<string, number> | null = null,
 ): string[] {
   let rows: string[];
   if (clan.identity.warId === null) rows = ["Violations unknown; no canonical ended-war record."];
@@ -74,7 +75,12 @@ function violationLines(
   else rows = clan.violations.details.map((violation) => {
     const tag = violation.playerTag ? safeDisplay(violation.playerTag, "unknown tag") : "unknown tag";
     const userId = violation.playerTag ? links.get(normalizeTag(violation.playerTag)) ?? null : null;
-    const identity = `${discordUserLabel(userId)} — ${playerLabel(violation.playerName, tag)}`;
+    const normalizedTag = violation.playerTag ? normalizeTag(violation.playerTag) : "";
+    const count = violationCountByPlayerTag?.get(normalizedTag);
+    const countLabel = count === undefined
+      ? "violations/30d unavailable"
+      : `${count} violation${count === 1 ? "" : "s"}/30d`;
+    const identity = `${discordUserLabel(userId)} — ${playerLabel(violation.playerName, tag)} · ${countLabel}`;
     const evidence = safeDisplay(violation.actualBehavior, safeDisplay(violation.reasonLabel, "Evidence unavailable."));
     return `${identity}\n${evidence}`;
   });
@@ -112,10 +118,11 @@ export function buildSyncRetrospectiveClanPostPayload(
   clan: SyncRetrospectiveClanRow,
   discordUserIdByPlayerTag: PlayerLinkByTag,
   baseSwap?: { response: { status: string; discordUserIds?: string[]; reason?: string }; repeatPingUserIds: string[] | null },
+  violationCountByPlayerTag: ReadonlyMap<string, number> | null = null,
 ): SyncRetrospectiveClanPostPayload {
   const sections = [
     ["2x missed att", missedSectionLines(clan, 2, discordUserIdByPlayerTag)],
-    ["Violations", violationLines(clan, discordUserIdByPlayerTag, baseSwap)],
+    ["Violations", violationLines(clan, discordUserIdByPlayerTag, baseSwap, violationCountByPlayerTag)],
     ["1x missed att", missedSectionLines(clan, 1, discordUserIdByPlayerTag)],
   ] as const;
   const clanLabel = safeDisplay(clan.identity.clanName || clan.identity.clanTag, clan.identity.clanTag).slice(0, 120);
