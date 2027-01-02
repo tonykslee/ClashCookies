@@ -10,7 +10,12 @@ export const DEFAULT_DISCORD_LEVEL_CONFIG = {
   weeklyPresentIssuanceCap: 3,
 } as const;
 
-/** No verified Dusk identity-erasure replay service exists yet. Guild config cannot override this gate. */
+/**
+ * No authenticated Dusk identity-erasure journal, startup replay gate, or leveling restore proof
+ * exists yet. This is intentionally code-owned: a caller-supplied readiness value cannot enable
+ * activity or present admission. Change only after the documented erasure and restore acceptance
+ * has been implemented and independently verified.
+ */
 export const DUSK_DISCORD_LEVEL_PRIVACY_READY = false as const;
 
 export const DISCORD_LEVEL_CURVE_VERSION = "discord-level-v1";
@@ -103,8 +108,10 @@ export function evaluateLevelProgressAdmission(input: LevelProgressAdmissionInpu
   if (!input.guildAllowed) return { allowed: false, reason: "GUILD_NOT_ALLOWED" };
   if (!input.featureEnabled) return { allowed: false, reason: "FEATURE_DISABLED" };
   if (!input.runtimeCanWrite) return { allowed: false, reason: "RUNTIME_CANNOT_WRITE" };
-  if (!input.privacyLifecycleVerified) return { allowed: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED" };
   if (!input.requiredFiltersAvailable) return { allowed: false, reason: "REQUIRED_FILTERS_UNAVAILABLE" };
+  if (!DUSK_DISCORD_LEVEL_PRIVACY_READY || !input.privacyLifecycleVerified) {
+    return { allowed: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED" };
+  }
   return { allowed: true };
 }
 
@@ -145,7 +152,7 @@ export function evaluateLevelPresentEligibility(input: LevelPresentEligibilityIn
     return { eligible: false, reason: "MEMBER_NOT_ENROLLED", weekStart };
   }
   if (input.earningHeld) return { eligible: false, reason: "EARNING_HELD", weekStart };
-  if (!input.privacyLifecycleVerified) {
+  if (!DUSK_DISCORD_LEVEL_PRIVACY_READY || !input.privacyLifecycleVerified) {
     return { eligible: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED", weekStart };
   }
   if (input.issuedThisWeek >= input.weeklyCap) {
