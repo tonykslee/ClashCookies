@@ -43,7 +43,7 @@ export function summarizeTopWarWeights(
   };
 }
 
-/** Purpose: restrict CWL weight averages to the observed league-group cohort members who actually played. */
+/** Purpose: average the top weights of the registered league-group cohort, whether or not each member has played. */
 export function summarizeTopCwlSpinWeights(input: {
   registeredPlayerTags: string[] | null;
   warSize: number | null;

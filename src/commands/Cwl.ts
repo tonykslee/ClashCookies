@@ -761,7 +761,7 @@ function buildCwlMembersWeightAverageLine(
   }
   const averageK = (Math.round(summary.average / 100) / 10).toFixed(1);
   if (summary.partial) {
-    const coverage = `${summary.knownCount}/${size} target slots weighted; ${summary.knownCount}/${summary.memberCount} registered weights known`;
+    const coverage = `${summary.selectedCount}/${size} target slots weighted; ${summary.knownCount}/${summary.memberCount} registered weights known`;
     const caveat = summary.knownCount < summary.memberCount
       ? summary.memberCount > size ? "; unknowns may change ranking" : "; some weights unknown"
       : summary.memberCount < size ? `; only ${summary.memberCount} registered members` : "";
@@ -3532,16 +3532,15 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
   const entries = inWarOnly
     ? distinctRosterEntries.filter((entry) => entry.currentRound?.inCurrentLineup)
     : distinctRosterEntries;
-  const seasonSpunEntries = distinctRosterEntries.filter((entry) => entry.daysParticipated > 0);
   const rosterSignupTagSet = rosterContext.kind === "loaded" ? rosterContext.signupTagSet : null;
   const signedUpAndSpunCount = rosterContext.kind === "loaded"
-    ? seasonSpunEntries.filter((entry) => {
+    ? entries.filter((entry) => {
         const normalizedPlayerTag = normalizePlayerTag(entry.playerTag);
         return Boolean(normalizedPlayerTag) && rosterSignupTagSet?.has(normalizedPlayerTag) === true;
       }).length
     : null;
   const notSignedUpIncludedTags = rosterContext.kind === "loaded"
-    ? seasonSpunEntries
+    ? entries
         .filter((entry) => {
           const normalizedPlayerTag = normalizePlayerTag(entry.playerTag);
           return Boolean(normalizedPlayerTag) && rosterSignupTagSet?.has(normalizedPlayerTag) !== true;
@@ -3570,7 +3569,7 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
   }
   topInfoLines.push(
     buildCwlMembersRosterLine(rosterContext),
-    `Members spun in CWL: ${seasonSpunEntries.length}`,
+    `Members spun in CWL: ${entries.length}`,
     buildCwlMembersWeightAverageLine(weightSummary),
     `Signed up + spun in CWL: ${buildCwlMembersSignedUpCountLabel(rosterContext, signedUpAndSpunCount)}`,
     "",

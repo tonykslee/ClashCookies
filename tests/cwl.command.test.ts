@@ -673,12 +673,45 @@ describe("/cwl command", () => {
 
     const description = getAllEmbedDescriptions(interaction).join("\n");
     expect(description).toContain("Top 15 known average current recorded weight: 233.3k (3/15 target slots weighted; 3/3 registered weights known; only 3 registered members)");
-    expect(description).toContain("Signed up + spun in CWL: 0");
+    expect(description).toContain("Members spun in CWL: 5");
+    expect(description).toContain("Signed up + spun in CWL: 1");
     expect(description).toContain("Registered reserve");
     expect(description).toContain("Played earlier");
     expect(description).toContain("Played too");
     expect(description).toContain("Signup only");
     expect(description).toContain("Other-round member");
+  });
+
+  it("caps CWL slot coverage at the war size and keeps inwar counts to the current lineup", async () => {
+    const alphabet = "PYLQGRJCUV0289";
+    const members = Array.from({ length: 18 }, (_, index) => ({
+      playerTag: `#${alphabet[Math.floor(index / 14)]}${alphabet[index % 14]}YYY`,
+      playerName: `Member ${index}`,
+      currentWeight: index === 17 ? null : 100000,
+      daysParticipated: 0,
+      currentRound: { inCurrentLineup: index < 2 },
+    }));
+    vi.spyOn(cwlStateService, "listSeasonRosterForClan").mockResolvedValue(members as any);
+    vi.spyOn(cwlStateService, "getSeasonRosterWeightContext").mockResolvedValue({ registeredPlayerTags: members.map((member) => member.playerTag), warSize: 15 });
+    (rosterService.findCwlRosterForClan as any).mockResolvedValue({ id: "roster-1", title: "Signup roster" });
+    (rosterService.getRosterView as any).mockResolvedValue({ signups: [{ playerTag: members[0].playerTag }] });
+    vi.spyOn(cwlStateService, "getCurrentRoundForClan").mockResolvedValue({
+      clanName: "CWL Alpha",
+      roundDay: 1,
+      roundState: "preparation",
+      opponentTag: "#QGRJ2222",
+      opponentName: "Opponent",
+      startTime: new Date("2026-04-02T00:00:00.000Z"),
+      endTime: new Date("2026-04-03T00:00:00.000Z"),
+    } as any);
+    const interaction = makeInteraction({ subcommand: "members", clan: "#2QG2C08UP", inwar: true });
+
+    await Cwl.run({} as any, interaction as any);
+
+    const description = getAllEmbedDescriptions(interaction).join("\n");
+    expect(description).toContain("(15/15 target slots weighted; 17/18 registered weights known; unknowns may change ranking)");
+    expect(description).toContain("Members spun in CWL: 2");
+    expect(description).toContain("Signed up + spun in CWL: 1");
   });
 
   it("deduplicates normalized roster tags when counting and rendering /cwl members", async () => {
