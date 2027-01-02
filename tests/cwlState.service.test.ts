@@ -116,22 +116,30 @@ function buildValidCwlRosterMembers(count: number, labelPrefix = "Player") {
   }));
 }
 
-function buildNeutralLeagueWar(clanTag: string, clanName = "CWL Alpha") {
+/** Gives a war the size of its own lineup and an opponent lineup to match, as the game always does. */
+function sized<T extends { teamSize?: number; clan: { members: unknown[] }; opponent: object }>(war: T) {
+  const size = war.clan.members.length;
   return {
+    ...war,
+    teamSize: size,
+    opponent: { ...war.opponent, members: Array.from({ length: size }, (_, index) => ({ tag: buildValidCwlTag(9001 + index) })) },
+  };
+}
+
+function buildNeutralLeagueWar(clanTag: string, clanName = "CWL Alpha") {
+  return sized({
     state: "notInWar",
     attacksPerMember: 1,
-    teamSize: 15,
     clan: {
       tag: clanTag,
       name: clanName,
-      members: [],
+      members: [{ tag: "#PYLQ0289", name: "Alpha" }],
     },
     opponent: {
       tag: "#Q2V8P9L2",
       name: "Opponent One",
-      members: [],
     },
-  };
+  });
 }
 
 const DEFAULT_EVENT_INSTANCE_ID = "event-current";
@@ -150,10 +158,9 @@ const HISTORY_CLAN_TAG = "#2QG2C08UP";
 /** Supplies ended rounds through the normal public refresh entry point. */
 function historyRefreshFixture(roundSizes: number[]) {
   const warTags = roundSizes.map((_, index) => buildValidCwlTag(5001 + index));
-  const wars = new Map(warTags.map((warTag, index) => [warTag, {
+  const wars = new Map(warTags.map((warTag, index) => [warTag, sized({
     ...buildNeutralLeagueWar(HISTORY_CLAN_TAG),
     state: "warEnded",
-    teamSize: 30,
     clan: {
       tag: HISTORY_CLAN_TAG,
       name: "CWL Alpha",
@@ -165,7 +172,7 @@ function historyRefreshFixture(roundSizes: number[]) {
         attacks: [{ stars: 2, destructionPercentage: 80 }],
       })),
     },
-  }]));
+  })]));
   const cocService = {
     getClanWarLeagueGroup: vi.fn().mockResolvedValue({
       season: "2026-04",
@@ -332,7 +339,7 @@ describe("CwlStateService", () => {
     expect(txMock.cwlRoundMemberHistory.createMany).toHaveBeenCalledWith({ data: [observed] });
   });
 
-  it("fills missing members, removes extras and clears an empty observed round", async () => {
+  it("fills missing members, removes extras and keeps a stored round whose lineup came back empty", async () => {
     prismaMock.cwlTrackedClan.findMany.mockResolvedValue([{ tag: HISTORY_CLAN_TAG }]);
     const refresh = historyRefreshFixture([2, 1, 0, 0]);
     await refresh();
@@ -354,7 +361,7 @@ describe("CwlStateService", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
     try {
       await refresh();
-      expect(txMock.cwlRoundMemberHistory.deleteMany.mock.calls).toEqual([1, 2, 3].map((roundDay) => [{
+      expect(txMock.cwlRoundMemberHistory.deleteMany.mock.calls).toEqual([1, 2].map((roundDay) => [{
         where: { eventInstanceId: DEFAULT_EVENT_INSTANCE_ID, clanTag: HISTORY_CLAN_TAG, roundDay },
       }]));
       expect(txMock.cwlRoundMemberHistory.createMany.mock.calls).toEqual([
@@ -364,7 +371,7 @@ describe("CwlStateService", () => {
       const logs = info.mock.calls.map(([message]) => String(message));
       const phaseLogs = logs.filter((message) => message.includes("phase=history_members"));
       expect(phaseLogs).toHaveLength(3);
-      expect(phaseLogs[2]).toMatch(/status=complete.*duration_ms=\d+.*compared_round_count=4 unchanged_round_count=1 replaced_round_count=3 deleted_row_count=4 inserted_row_count=3/);
+      expect(phaseLogs[2]).toMatch(/status=complete.*duration_ms=\d+.*compared_round_count=2 unchanged_round_count=0 replaced_round_count=2 deleted_row_count=3 inserted_row_count=3/);
     } finally {
       info.mockRestore();
     }
@@ -440,13 +447,12 @@ describe("CwlStateService", () => {
         ],
         rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }],
       }),
-      getClanWarLeagueWar: vi.fn().mockResolvedValue({
+      getClanWarLeagueWar: vi.fn().mockResolvedValue(sized({
         state: "preparation",
         preparationStartTime: "20260402T120000.000Z",
         startTime: "20260403T120000.000Z",
         endTime: "20260404T120000.000Z",
         attacksPerMember: 1,
-        teamSize: 15,
         clan: {
           tag: "#2QG2C08UP",
           name: "CWL Alpha",
@@ -460,7 +466,7 @@ describe("CwlStateService", () => {
           name: "Opponent One",
           members: [],
         },
-      }),
+      })),
     };
 
     const result = await cwlStateService.refreshTrackedCwlState({
@@ -1078,17 +1084,16 @@ describe("CwlStateService", () => {
         clans: [{ tag: clanTag, members: [{ tag: "#PYLQ0289", name: "Alpha", townHallLevel: 16 }] }],
         rounds: [{ warTags: [clanTag === firstClanTag ? DEFAULT_WAR_TAG_1 : DEFAULT_WAR_TAG_2] }],
       })),
-      getClanWarLeagueWar: vi.fn().mockImplementation(async (warTag: string) => ({
+      getClanWarLeagueWar: vi.fn().mockImplementation(async (warTag: string) => (sized({
         state: "warEnded",
         attacksPerMember: 1,
-        teamSize: 15,
         clan: {
           tag: warTag === DEFAULT_WAR_TAG_1 ? firstClanTag : secondClanTag,
           name: "CWL Alpha",
           members: [{ tag: "#PYLQ0289", name: "Alpha", mapPosition: 1, townhallLevel: 16, attacks: [] }],
         },
         opponent: { tag: "#Q2V8P9L2", name: "Opponent One", members: [] },
-      })),
+      }))),
     };
 
     await expect(
@@ -1192,10 +1197,10 @@ describe("CwlStateService", () => {
     ["missing", null, true],
     ["without clans", { state: "inWar" }, true],
     ["without a lineup", { ...buildNeutralLeagueWar("#2QG2C08UP"), clan: { tag: "#2QG2C08UP" } }, true],
-    ["missing an attack's result", {
+    ["missing an attack's result", sized({
       ...buildNeutralLeagueWar("#2QG2C08UP"), state: "warEnded",
       clan: { tag: "#2QG2C08UP", members: [{ tag: "#PYLQ0289", attacks: [{ destructionPercentage: 50 }] }] },
-    }, true],
+    }), true],
     ["without a state", { ...buildNeutralLeagueWar("#2QG2C08UP"), state: undefined }, true],
     // A group with an odd number of clans leaves one without an opponent.
     ["between two other clans", buildNeutralLeagueWar("#QGRJ2222"), false],
@@ -1214,6 +1219,40 @@ describe("CwlStateService", () => {
     });
     expect(Boolean(result.fetchFailures)).toBe(gap);
   });
+
+  it.each(["preparation", "inWar", "warEnded"].flatMap((state) => [15, 30].map((size) => [state, size] as const)))(
+    "accepts a complete %s lineup of %i, and no other count",
+    async (state, size) => {
+      const lineup = (count: number) =>
+        buildValidCwlRosterMembers(count).map(({ tag, name }, index) => ({ tag, name, mapPosition: index + 1 }));
+      const gap = async (members: unknown, opponents: unknown = lineup(size), teamSize: unknown = size) => {
+        const result = await cwlStateService.refreshTrackedCwlStateForClan({
+          cocService: {
+            getClanWarLeagueGroup: async () => ({ season: "2026-04", state: "inWar", clans: [], rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }] }),
+            getClanWarLeagueWar: async () => ({
+              ...buildNeutralLeagueWar("#2QG2C08UP"), state, teamSize,
+              clan: { tag: "#2QG2C08UP", members }, opponent: { tag: "#Q2V8P9L2", members: opponents },
+            }),
+          } as any,
+          clanTag: "#2QG2C08UP",
+          season: "2026-04",
+        });
+        return Boolean(result.fetchFailures);
+      };
+      const full = lineup(size);
+      expect(await gap(full)).toBe(false);
+      expect(await Promise.all([
+        gap(lineup(size - 1)),
+        gap(lineup(size + 1)),
+        gap([]),
+        gap([...full.slice(1), full[1]]),
+        gap([...full, full[0]]),
+        gap([...full.slice(1), { name: "No tag" }]),
+        gap(full, lineup(size - 1)),
+        gap(full, full, null),
+      ])).toEqual(Array(8).fill(true));
+    },
+  );
 
   it.each([["inWar", 1], ["ended", 1], ["notInWar", undefined]])("handles a %s league group that lists no rounds", async (state, gaps) => {
     const result = await cwlStateService.refreshTrackedCwlStateForClan({
@@ -1274,13 +1313,12 @@ describe("CwlStateService", () => {
         ],
         rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }],
       }),
-      getClanWarLeagueWar: vi.fn().mockResolvedValue({
+      getClanWarLeagueWar: vi.fn().mockResolvedValue(sized({
         state: "preparation",
         preparationStartTime: "20260402T120000.000Z",
         startTime: "20260403T120000.000Z",
         endTime: "20260404T120000.000Z",
         attacksPerMember: 1,
-        teamSize: 15,
         clan: {
           tag: "#2QG2C08UP",
           name: "CWL Alpha",
@@ -1293,7 +1331,7 @@ describe("CwlStateService", () => {
           name: "Opponent One",
           members: [],
         },
-      }),
+      })),
     };
 
     const result = await cwlStateService.refreshTrackedCwlStateForClan({
@@ -1326,6 +1364,7 @@ describe("CwlStateService", () => {
     const war = {
       ...buildNeutralLeagueWar(HISTORY_CLAN_TAG),
       state: "warEnded",
+      teamSize: 3,
       clan: {
         tag: HISTORY_CLAN_TAG,
         name: "CWL Alpha",
@@ -1339,7 +1378,7 @@ describe("CwlStateService", () => {
         tag: "#Q2V8P9L2",
         name: "Opponent One",
         // League positions skip numbers; the game shows the order within this war.
-        members: [member("#QGRJ2222", 14), member("#LLLL2222", 2)],
+        members: [member("#QGRJ2222", 14), member("#LLLL2222", 2), member("#RRRR2222", 20)],
       },
     };
     const cocService = {
@@ -1383,13 +1422,12 @@ describe("CwlStateService", () => {
       }),
       getClanWarLeagueWar: vi.fn().mockImplementation(async (warTag: string) => {
         if (warTag === DEFAULT_WAR_TAG_1) {
-          return {
+          return sized({
             state: "inWar",
             preparationStartTime: "20260401T120000.000Z",
             startTime: "20260402T120000.000Z",
             endTime: "20260403T120000.000Z",
             attacksPerMember: 1,
-            teamSize: 15,
             clan: {
               tag: "#2QG2C08UP",
               name: "CWL Alpha",
@@ -1408,15 +1446,14 @@ describe("CwlStateService", () => {
               name: "Opponent One",
               members: [],
             },
-          };
+          });
         }
-        return {
+        return sized({
           state: "preparation",
           preparationStartTime: "20260403T120000.000Z",
           startTime: "20260404T120000.000Z",
           endTime: "20260405T120000.000Z",
           attacksPerMember: 1,
-          teamSize: 15,
           clan: {
             tag: "#2QG2C08UP",
             name: "CWL Alpha",
@@ -1435,7 +1472,7 @@ describe("CwlStateService", () => {
             name: "Opponent Two",
             members: [],
           },
-        };
+        });
       }),
     };
 
@@ -1515,13 +1552,12 @@ describe("CwlStateService", () => {
         ],
         rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }],
       }),
-      getClanWarLeagueWar: vi.fn().mockResolvedValue({
+      getClanWarLeagueWar: vi.fn().mockResolvedValue(sized({
         state: "warEnded",
         preparationStartTime: "20260401T120000.000Z",
         startTime: "20260402T120000.000Z",
         endTime: "20260403T120000.000Z",
         attacksPerMember: 1,
-        teamSize: 15,
         clan: {
           tag: "#2QG2C08UP",
           name: "CWL Alpha",
@@ -1540,7 +1576,7 @@ describe("CwlStateService", () => {
           name: "Opponent One",
           members: [],
         },
-      }),
+      })),
     };
 
     const result = await cwlStateService.refreshTrackedCwlState({
@@ -1607,20 +1643,19 @@ describe("CwlStateService", () => {
         clans: [{ tag: "#2QG2C08UP", members: [{ tag: "#PYLQ0289", name: "Alpha", townHallLevel: 16 }] }],
         rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }],
       }),
-      getClanWarLeagueWar: vi.fn().mockResolvedValue({
+      getClanWarLeagueWar: vi.fn().mockResolvedValue(sized({
         state: "warEnded",
         preparationStartTime: "20260701T120000.000Z",
         startTime: "20260702T120000.000Z",
         endTime: "20260703T120000.000Z",
         attacksPerMember: 1,
-        teamSize: 15,
         clan: {
           tag: "#2QG2C08UP",
           name: "CWL Alpha",
           members: [{ tag: "#PYLQ0289", name: "Alpha", mapPosition: 1, townhallLevel: 16, attacks: [] }],
         },
         opponent: { tag: "#Q2V8P9L2", name: "Opponent One", members: [] },
-      }),
+      })),
     };
 
     await cwlStateService.refreshTrackedCwlState({

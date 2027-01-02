@@ -151,9 +151,9 @@ describe.skipIf(!databaseUrl)("GuildClan war evidence", () => {
     state: state as any,
     startTime: "20261220T100000.000Z",
     endTime: "20261221T100000.000Z",
-    teamSize: 5,
+    teamSize: 2,
     attacksPerMember: 2,
-    opponent: { tag: "#OPP", stars: 4, members: [{ tag: "#D1", mapPosition: 3, townhallLevel: 16 }] },
+    opponent: { tag: "#OPP", stars: 4, members: [{ tag: "#D1", mapPosition: 3, townhallLevel: 16 }, { tag: "#D2", mapPosition: 4 }] },
     clan: {
       stars: attacks * 3,
       members: [
@@ -1065,6 +1065,75 @@ describe.skipIf(!databaseUrl)("server clan collection through the real scheduler
     expect(await job()).toMatchObject({ status: "failed", metadata: { sources: { cwl: { failed: 1 } } } });
     expect(await prisma.cwlRoundMemberHistory.count()).toBe(1);
   }, 20_000);
+
+  describe("with a lineup that does not match the war's size", () => {
+    const TAGS = "0289PYLQGRJCUV2".split("").map((letter, index) => `#${index < 14 ? "P8" : "L8"}YL${letter}`);
+    const side = (tag: string, size = 15) => ({
+      tag, stars: 3,
+      members: TAGS.slice(0, size).map((player, index) => ({
+        ...member(player.replace("YL", tag === FWA ? "GR" : "YL"), index ? [] : [{ ...attack, defenderTag: TAGS[1]!.replace("YL", "GR") }]),
+        mapPosition: index + 1,
+      })),
+    });
+    const sized = (war: object, clan: object, opponent: object) => ({ body: { ...war, teamSize: 15, clan, opponent } });
+    const truncated = (tag: string): Array<[string, ReturnType<typeof side>]> => {
+      const full = side(tag);
+      return [
+        ["14 of 15", side(tag, 14)],
+        ["empty", side(tag, 0)],
+        ["a repeated player", { ...full, members: [...full.members.slice(0, 14), full.members[0]!] }],
+      ];
+    };
+
+    it("keeps a stored regular war as it was, and finishes it from a complete answer", async () => {
+      await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
+      await turnOn(SERVER_A);
+      const path = `clans/${COMPETITIVE}/currentwar`;
+      const stored = async () => [
+        (await prisma.guildClanWar.findMany()).map((war) => war.state),
+        await prisma.guildClanWarMember.count(),
+        await prisma.guildClanWarAttack.count(),
+      ];
+      const ended = { ...regularWar, state: "warEnded" };
+      answers[path] = sized(regularWar, side(COMPETITIVE, 14), side(FWA));
+      await begin();
+      expect(await stored()).toEqual([[], 0, 0]);
+
+      answers[path] = sized(regularWar, side(COMPETITIVE), side(FWA));
+      await pass();
+      expect(await stored()).toEqual([["inWar"], 15, 1]);
+      for (const [name, clan] of truncated(COMPETITIVE)) {
+        answers[path] = sized(ended, clan, side(FWA));
+        await pass();
+        expect([name, await stored(), (await job())!.status]).toEqual([name, [["inWar"], 15, 1], "failed"]);
+      }
+      // Attack targets come from the other lineup, so it has to be complete as well.
+      answers[path] = sized(ended, side(COMPETITIVE), side(FWA, 14));
+      await pass();
+      expect(await stored()).toEqual([["inWar"], 15, 1]);
+
+      answers[path] = sized(ended, side(COMPETITIVE), side(FWA));
+      await pass();
+      expect([await stored(), (await job())!.status]).toEqual([[["warEnded"], 15, 1], "idle"]);
+    }, 30_000);
+
+    it.each(["preparation", "inWar", "warEnded"])("keeps a stored league round in %s as it was", async (state) => {
+      await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
+      await turnOn(SERVER_A);
+      const path = "clanwarleagues/wars/#2RVGJYLQ9";
+      const war = { ...leagueWar, state, endTime: state === "warEnded" ? leagueWar.endTime : "20270103T070000.000Z" };
+      const lineup = async () => [await prisma.cwlRoundMemberCurrent.count(), await prisma.cwlRoundMemberHistory.count()];
+      const complete = state === "warEnded" ? [0, 15] : [15, 0];
+      answers[path] = sized(war, side(COMPETITIVE), side(FWA));
+      await begin();
+      expect([await lineup(), (await job())!.status]).toEqual([complete, "idle"]);
+      for (const [name, opponent] of truncated(FWA)) {
+        answers[path] = sized(war, side(COMPETITIVE), opponent);
+        await pass();
+        expect([name, await lineup(), (await job())!.status]).toEqual([name, complete, "failed"]);
+      }
+    }, 30_000);
+  });
 
   it("does not call a war finished while part of an attack is unknown", async () => {
     await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });

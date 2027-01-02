@@ -6,6 +6,7 @@ import {
   type ClanWarMember,
 } from "../generated/coc-api";
 import { Prisma, type CwlRoundMemberHistory } from "@prisma/client";
+import { hasCompleteWarLineups } from "../helper/warLineup";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CoCService } from "./CoCService";
@@ -1085,11 +1086,10 @@ function isUsableLeagueWar(war: ClanWar, trackedClanTag: string): boolean {
   if (!war.state || !war.clan?.tag || !war.opponent?.tag) return false;
   const sides = resolveTrackedWarSides(trackedClanTag, war);
   if (!sides) return true;
-  const { members } = sides.ownSide;
-  if (!Array.isArray(members)) return false;
+  if (!hasCompleteWarLineups(war, normalizePlayerTag)) return false;
   // The game leaves `attacks` out until a member attacks, so only an attack without its result is a gap.
-  return members.every(
-    (member) => member.tag && !member.attacks?.some((attack) => attack.stars == null || attack.destructionPercentage == null),
+  return !sides.ownSide.members?.some((member) =>
+    member.attacks?.some((attack) => attack.stars == null || attack.destructionPercentage == null),
   );
 }
 

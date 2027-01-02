@@ -1,6 +1,7 @@
 import { prisma } from "../prisma";
 import type { ClanWar } from "../generated/coc-api";
 import { formatError } from "../helper/formatError";
+import { hasCompleteWarLineups } from "../helper/warLineup";
 import { runFetchTelemetryBatch } from "../helper/fetchTelemetry";
 import { botPollJobStatusService } from "./BotPollJobStatusService";
 import { isDuskEarningRuntime } from "./DuskEarningPolicy";
@@ -74,18 +75,17 @@ export function guildClanPollSlice(
   return [...clanTags.slice(start), ...clanTags.slice(0, start)].slice(0, limit);
 }
 
-/** Whether a lineup entry lacks its player, or an attack lacks its order or result. */
-const hasIncompleteMember = (war: ClanWar) =>
-  (war.clan?.members ?? []).some(
-    (member) =>
-      !member.tag ||
-      member.attacks?.some((attack) => attack.order == null || attack.stars == null || attack.destructionPercentage == null),
+/** Whether an attack lacks its order or result. */
+const hasIncompleteAttack = (war: ClanWar) =>
+  (war.clan?.members ?? []).some((member) =>
+    member.attacks?.some((attack) => attack.order == null || attack.stars == null || attack.destructionPercentage == null),
   );
 
 /**
  * Purpose: store one observed war of a server clan. Idempotent: the lineup and each attack are written once, and an
- * ended war never goes back to in progress. Preparation and unreadable wars write nothing. A finished war with an
- * incomplete attack stays in progress, which readers treat as incomplete, so nobody is shown as having missed it.
+ * ended war never goes back to in progress. Preparation, unreadable wars and wars without both full lineups write
+ * nothing. A finished war with an incomplete attack stays in progress, which readers treat as incomplete, so nobody is
+ * shown as having missed it.
  */
 export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, now = new Date()): Promise<boolean> {
   const observedState = String(war?.state ?? "");
@@ -94,9 +94,10 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
   const warEndTime = parseCocTime(war?.endTime);
   const teamSize = war?.teamSize;
   const attacksPerMember = war?.attacksPerMember;
-  if (!warStartTime || !warEndTime || !teamSize || !attacksPerMember || !war?.clan?.members?.length) return false;
+  if (!warStartTime || !warEndTime || !teamSize || !attacksPerMember) return false;
+  if (!war || !hasCompleteWarLineups(war, (tag) => tag.trim())) return false;
 
-  const state = hasIncompleteMember(war) ? "inWar" : observedState;
+  const state = hasIncompleteAttack(war) ? "inWar" : observedState;
   const key = { clanTag, warStartTime };
   const defenders = new Map((war?.opponent?.members ?? []).map((member) => [member.tag, member]));
   const members = (war?.clan?.members ?? []).flatMap((member) =>
@@ -174,7 +175,7 @@ async function collectWar(coc: CurrentWarSource, clanTag: string, now: Date): Pr
     throw new Error("war answer is incomplete");
   }
   // The rest is stored; the missing part is left out until the game gives it.
-  if (hasIncompleteMember(war)) throw new Error("war answer has an incomplete member or attack");
+  if (hasIncompleteAttack(war)) throw new Error("war answer has an incomplete attack");
   return "answered";
 }
 
