@@ -142,11 +142,18 @@ describe("publishRosterSignupMessage", () => {
     }));
   });
 
-  it("removes all newly sent roster pages when recording their IDs fails", async () => {
+  it("keeps a nonce-marked page set recoverable when recording its IDs fails", async () => {
     const channel = makeChannel();
-    const primary = message("primary-1", { rosterId: "roster-1" });
-    const continuation = message("continuation-1", { rosterId: "roster-1" });
-    channel.send.mockResolvedValueOnce(primary).mockResolvedValueOnce(continuation);
+    let primary: ReturnType<typeof message>;
+    let continuation: ReturnType<typeof message>;
+    channel.send.mockImplementation(async (payload: any) => {
+      if (!primary) {
+        primary = message("primary-1", { rosterId: "roster-1", nonce: payload.nonce });
+        return primary;
+      }
+      continuation = message("continuation-1", { nonce: payload.nonce });
+      return continuation;
+    });
     (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
       embed: { title: "Primary" },
       embeds: [{ description: "p".repeat(4000) }, { description: "c".repeat(2001) }],
@@ -157,9 +164,31 @@ describe("publishRosterSignupMessage", () => {
     const result = await publish(channel);
 
     expect(result.outcome).toBe("failed");
-    expect(primary.delete).toHaveBeenCalledTimes(1);
-    expect(continuation.delete).toHaveBeenCalledTimes(1);
+    const primaryNonce = channel.send.mock.calls[0]?.[0]?.nonce;
+    expect(primaryNonce).toEqual(expect.stringMatching(/^_ccr[0-9a-f]{16}-0000$/));
+    expect(channel.send.mock.calls[1]?.[0]).toMatchObject({
+      nonce: `${String(primaryNonce).slice(0, -4)}0001`,
+      enforceNonce: true,
+    });
+    expect(primary!.delete).not.toHaveBeenCalled();
+    expect(continuation!.delete).not.toHaveBeenCalled();
     expect(roleSync).not.toHaveBeenCalled();
+
+    const sent = [primary!, continuation!];
+    channel.messages.fetch.mockImplementation(async (query: any) => {
+      if (typeof query === "string") {
+        const found = sent.find((item) => item.id === query);
+        if (found) return found;
+        throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+      }
+      return new Map(sent.map((item) => [item.id, item]));
+    });
+    expect((await publish(channel)).outcome).toBe("adopted");
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
+      messageId: "primary-1",
+      continuationMessageIds: ["continuation-1"],
+    }));
   });
 
   it("adopts the bot's unrecorded message instead of posting again", async () => {

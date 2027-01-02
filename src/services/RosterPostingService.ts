@@ -122,8 +122,9 @@ async function sendAndRecord(
     try {
       await recordPost(input, primary, sent.slice(1).map((posted) => String(posted.id)));
     } catch (err) {
-      await Promise.all(sent.map((posted) => posted.delete?.().catch(() => undefined)));
-      console.error(`[roster] event=post_record_failed error=${formatError(err)}`);
+      // Keep the nonce-marked set intact so a retry can adopt it even when the database
+      // write failed ambiguously. Deleting only some pages could leave unowned continuations.
+      console.error(`[roster] event=post_record_failed_recoverable error=${formatError(err)}`);
       return null;
     }
   }
