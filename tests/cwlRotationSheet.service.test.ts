@@ -1128,7 +1128,9 @@ describe("CwlRotationSheetService", () => {
       tabCount: 1,
     });
     const createSpreadsheet = vi.spyOn(GoogleSheetsService.prototype, "createSpreadsheet");
-    const writeTabs = vi.spyOn(GoogleSheetsService.prototype, "writeSpreadsheetTabs");
+    const writeTabs = vi
+      .spyOn(GoogleSheetsService.prototype, "writeSpreadsheetTabs")
+      .mockResolvedValue(undefined);
     const publicSpy = vi.spyOn(GoogleSheetsService.prototype, "makeSpreadsheetPublic");
 
     const result = await cwlRotationSheetService.exportActivePlans({
@@ -1143,12 +1145,12 @@ describe("CwlRotationSheetService", () => {
       reused: true,
     });
     expect(createSpreadsheet).not.toHaveBeenCalled();
-    expect(writeTabs).not.toHaveBeenCalled();
-    expect(GoogleSheetsService.prototype.formatSpreadsheetTabs).toHaveBeenCalledWith(
+    expect(writeTabs).toHaveBeenCalledWith(
       expect.objectContaining({
         spreadsheetId: "sheet-old",
       }),
     );
+    expect(GoogleSheetsService.prototype.formatSpreadsheetTabs).not.toHaveBeenCalled();
     expect(publicSpy).not.toHaveBeenCalled();
     expect(prismaMock.cwlRotationExport.upsert).not.toHaveBeenCalled();
   });

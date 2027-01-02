@@ -552,7 +552,9 @@ export class CwlRotationSheetService {
         orderBy: [{ createdAt: "desc" }],
       });
       if (cachedExport) {
-        await this.sheets.formatSpreadsheetTabs({
+        // Only rewrite values here. Re-formatting deletes the existing tables, and the
+        // Sheets API deletes a table's cells with it. This also refills a blanked export.
+        await this.sheets.writeSpreadsheetTabs({
           spreadsheetId: cachedExport.spreadsheetId,
           tabs: payload.tabs,
         });
