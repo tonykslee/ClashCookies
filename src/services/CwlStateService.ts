@@ -2769,7 +2769,7 @@ export class CwlStateService {
     if (!eventInstanceId) return [];
 
     const rosterRows = await prisma.cwlPlayerClanSeason.findMany({
-      where: { eventInstanceId, cwlClanTag: clanTag },
+      where: { eventInstanceId, season, cwlClanTag: clanTag },
       orderBy: [{ lastRoundDay: "asc" }, { playerName: "asc" }, { playerTag: "asc" }],
     });
     const rosterRowsByTag = new Map<string, (typeof rosterRows)[number]>();
@@ -2911,6 +2911,64 @@ export class CwlStateService {
       };
     });
     return canonicalizeCwlSeasonRosterEntries(rosterEntries);
+  }
+
+  /** Purpose: read authoritative league-group roster coverage and the latest persisted actual CWL war size. */
+  async getSeasonRosterWeightContext(input: {
+    clanTag: string;
+    season: string;
+    eventInstanceId?: string | null;
+  }): Promise<{ registeredPlayerTags: string[] | null; warSize: number | null }> {
+    const clanTag = normalizeClanTag(input.clanTag);
+    if (!clanTag) return { registeredPlayerTags: null, warSize: null };
+    const eventInstanceId = await resolveCwlEventInstanceIdForClan({
+      clanTag,
+      eventInstanceId: input.eventInstanceId,
+    });
+    if (!eventInstanceId) return { registeredPlayerTags: null, warSize: null };
+
+    const [rosterState, currentRound, registeredRows] = await Promise.all([
+      prisma.cwlSeasonRosterState.findUnique({
+        where: { eventInstanceId_clanTag: { eventInstanceId, clanTag } },
+        select: { season: true, authoritativeRosterCount: true },
+      }),
+      prisma.currentCwlRound.findUnique({
+        where: { eventInstanceId_clanTag: { eventInstanceId, clanTag } },
+        select: { season: true, teamSize: true },
+      }),
+      prisma.cwlPlayerClanSeason.findMany({
+        where: { eventInstanceId, season: input.season, cwlClanTag: clanTag },
+        select: { playerTag: true },
+        orderBy: { playerTag: "asc" },
+      }),
+    ]);
+    const registeredPlayerTags = registeredRows.map((row) => normalizePlayerTag(row.playerTag));
+    const uniqueRegisteredPlayerTags = [...new Set(registeredPlayerTags.filter((tag): tag is string => Boolean(tag)))];
+    const authoritativeRegisteredCount = rosterState?.season === input.season
+      ? Math.max(0, Math.trunc(Number(rosterState.authoritativeRosterCount) || 0))
+      : null;
+    const exactRegistrationTags =
+      authoritativeRegisteredCount !== null &&
+      uniqueRegisteredPlayerTags.length === authoritativeRegisteredCount &&
+      registeredPlayerTags.every((tag) => tag !== null) &&
+      uniqueRegisteredPlayerTags.length > 0
+        ? uniqueRegisteredPlayerTags
+        : null;
+    const currentWarSize = currentRound?.season === input.season && Number.isInteger(currentRound.teamSize) && currentRound.teamSize! > 0
+      ? currentRound.teamSize
+      : null;
+    if (currentWarSize !== null) return { registeredPlayerTags: exactRegistrationTags, warSize: currentWarSize };
+
+    const history = await prisma.cwlRoundHistory.findMany({
+      where: { eventInstanceId, clanTag, season: input.season },
+      orderBy: [{ roundDay: "desc" }],
+      take: 7,
+      select: { teamSize: true },
+    });
+    const warSize = history
+      .map((round) => round.teamSize)
+      .find((size) => Number.isInteger(size) && (size ?? 0) > 0) ?? null;
+    return { registeredPlayerTags: exactRegistrationTags, warSize };
   }
 }
 

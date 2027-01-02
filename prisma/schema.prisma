@@ -1742,6 +1742,7 @@ model Roster {
   allowMultiSignup       Boolean              @default(true)
   sortBy                 String?
   displayColumns         String?
+  topWarWeightSize       Int?
   importMembers          Boolean              @default(false)
   postButtonMode         String               @default("standard")
   lifecycleState         RosterLifecycleState @default(OPEN)

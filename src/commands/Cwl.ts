@@ -60,6 +60,7 @@ import {
 import { cwlStateService, canonicalizeCwlSeasonRosterEntries } from "../services/CwlStateService";
 import { normalizeClanTag, normalizePlayerTag } from "../services/PlayerLinkService";
 import { normalizeSyncTimeZone, autocompleteSyncTimeZones } from "../services/syncTimeZone";
+import { summarizeTopCwlSpinWeights, type TopWarWeightSummary } from "../helper/topWarWeightAverage";
 import type { CreateCwlRotationRosterPlanResult } from "../services/CwlRotationService";
 
 const CWL_EMBED_COLOR = 0xfee75c;
@@ -742,6 +743,31 @@ function buildCwlMembersExclusionCopyText(context: CwlRosterContext, tags: strin
     return "unavailable";
   }
   return tags.length > 0 ? `\`${tags.join(" ")}\`` : "none";
+}
+
+/** Purpose: label CWL averages as current recorded values and preserve unknown ranking coverage. */
+function buildCwlMembersWeightAverageLine(
+  result: ReturnType<typeof summarizeTopCwlSpinWeights>,
+): string {
+  if (!result.available) {
+    return result.reason === "registration_unavailable"
+      ? "Top CWL war-size average unavailable (registered league-group roster unavailable)"
+      : "Top CWL war-size average unavailable (actual war size unavailable)";
+  }
+  const summary: TopWarWeightSummary = result.summary;
+  const size = summary.target;
+  if (summary.average === null) {
+    return `Top ${size} average current recorded weight unavailable (${summary.knownCount}/${summary.memberCount} known)`;
+  }
+  const averageK = (Math.round(summary.average / 100) / 10).toFixed(1);
+  if (summary.partial) {
+    const coverage = `${summary.selectedCount}/${size} target slots weighted; ${summary.knownCount}/${summary.memberCount} registered weights known`;
+    const caveat = summary.knownCount < summary.memberCount
+      ? summary.memberCount > size ? "; unknowns may change ranking" : "; some weights unknown"
+      : summary.memberCount < size ? `; only ${summary.memberCount} registered members` : "";
+    return `Top ${size} known average current recorded weight: ${averageK}k (${coverage}${caveat})`;
+  }
+  return `Top ${size} average current recorded weight: ${averageK}k (${summary.selectedCount}/${summary.memberCount} registered members)`;
 }
 
 function formatCwlRotationClanLabel(clanName: string | null, clanTag: string): string {
@@ -3467,19 +3493,28 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
     return;
   }
 
-  const [trackedClan, roster, currentRound] = await Promise.all([
+  const [trackedClan, roster, currentRound, weightContext] = await Promise.all([
     prisma.cwlTrackedClan.findFirst({
       where: { season, tag: clanTag },
       select: { tag: true, name: true },
     }),
     cwlStateService.listSeasonRosterForClan({ clanTag, season, guildId: interaction.guildId }),
     cwlStateService.getCurrentRoundForClan({ clanTag, season }),
+    cwlStateService.getSeasonRosterWeightContext({ clanTag, season }),
   ]);
   if (!trackedClan) {
     await interaction.editReply(`No tracked CWL clan found for ${clanTag} in season ${season}.`);
     return;
   }
   const distinctRosterEntries = canonicalizeCwlSeasonRosterEntries(roster);
+  const weightSummary = summarizeTopCwlSpinWeights({
+    registeredPlayerTags: weightContext.registeredPlayerTags,
+    warSize: weightContext.warSize,
+    members: distinctRosterEntries.map((entry) => ({
+      playerTag: entry.playerTag,
+      weight: entry.currentWeight ?? null,
+    })),
+  });
   const [townHallEmojiByLevel, rosterContext] = await Promise.all([
     resolveTownHallEmojiMap(interaction.client),
     resolveCwlRosterContext({
@@ -3535,6 +3570,7 @@ async function handleMembersSubcommand(interaction: ChatInputCommandInteraction)
   topInfoLines.push(
     buildCwlMembersRosterLine(rosterContext),
     `Members spun in CWL: ${entries.length}`,
+    buildCwlMembersWeightAverageLine(weightSummary),
     `Signed up + spun in CWL: ${buildCwlMembersSignedUpCountLabel(rosterContext, signedUpAndSpunCount)}`,
     "",
   );

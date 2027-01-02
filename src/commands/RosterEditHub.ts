@@ -71,6 +71,7 @@ type RosterPatch = Partial<
     | "noRoleSignupLimit"
     | "rosterRoleId"
     | "sortBy"
+    | "topWarWeightSize"
   >
 >;
 
@@ -92,6 +93,7 @@ const GUARDS: Record<HubField, Array<keyof RosterPatch>> = {
   limit: ["noRoleSignupLimit"],
   rosterrole: ["rosterRoleId"],
   sort: ["sortBy"],
+  topweight: ["topWarWeightSize"],
 };
 
 const permissionService = new CommandPermissionService();
@@ -241,6 +243,14 @@ async function readPatch(
     case "sort": {
       const sortBy = select();
       return (roster.sortBy ?? "signed_up_at") === sortBy ? {} : { sortBy };
+    }
+    case "topweight": {
+      const selected = select();
+      const topWarWeightSize = selected === "off" ? null : Number(selected);
+      if (topWarWeightSize !== null && topWarWeightSize !== 15 && topWarWeightSize !== 30) {
+        throw new HubInputError("Choose Off, Top 15, or Top 30.");
+      }
+      return topWarWeightSize === roster.topWarWeightSize ? {} : { topWarWeightSize };
     }
   }
 }

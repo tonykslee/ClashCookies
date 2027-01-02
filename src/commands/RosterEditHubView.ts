@@ -51,6 +51,7 @@ export const HUB_FIELDS = {
   limit: "roles",
   rosterrole: "roles",
   sort: "display",
+  topweight: "display",
 } as const satisfies Record<string, HubTab>;
 export type HubField = keyof typeof HUB_FIELDS;
 
@@ -208,7 +209,14 @@ function rows(view: HubView, tab: HubTab): SectionBuilder[] {
       ];
     }
     case "display": {
-      const list = [row("Sort order", sortLabel(roster.sortBy), edit("sort"))];
+      const list = [
+        row("Sort order", sortLabel(roster.sortBy), edit("sort")),
+        row(
+          "Top war weight average",
+          roster.topWarWeightSize ? `Top ${roster.topWarWeightSize}` : "Off",
+          edit("topweight"),
+        ),
+      ];
       if (view.canImport && roster.clanTag) {
         list.push(
           row(
@@ -417,6 +425,17 @@ export function buildHubModal(
         : [...SORT_CHOICES, [current, sortLabel(current)] as [string, string]];
       return ["Sort order", [selectLabel("Sort signups by", "Submitting applies it.", options, current)]];
     },
+    topweight: () => [
+      "Top war weight average",
+      [
+        selectLabel(
+          "Show average for",
+          "Uses each configured member's current recorded defensive war weight.",
+          [["off", "Off"], ["15", "Top 15"], ["30", "Top 30"]],
+          roster.topWarWeightSize ? String(roster.topWarWeightSize) : "off",
+        ),
+      ],
+    ],
   };
   const [title, labels] = forms[field]();
   return new ModalBuilder().setCustomId(customId).setTitle(title).addLabelComponents(...labels);

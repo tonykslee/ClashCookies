@@ -51,6 +51,7 @@ import {
 import { todoSnapshotService } from "./TodoSnapshotService";
 import { normalizeSyncTimeZone } from "./syncTimeZone";
 import { toEpochSeconds } from "../helper/zonedDateTime";
+import { formatTopWarWeightSummary, summarizeTopWarWeights } from "../helper/topWarWeightAverage";
 
 /** A guarded roster edit found the stored values already changed. */
 export class RosterStaleWriteError extends Error {}
@@ -61,6 +62,8 @@ export const ROSTER_LIFECYCLE_STATE = {
   CLOSED: "CLOSED",
   ARCHIVED: "ARCHIVED",
 } as const;
+
+export const ROSTER_TOP_WAR_WEIGHT_SIZES = [15, 30] as const;
 
 export type RosterLifecycleState =
   (typeof ROSTER_LIFECYCLE_STATE)[keyof typeof ROSTER_LIFECYCLE_STATE];
@@ -141,6 +144,7 @@ export type RosterRecord = {
   allowMultiSignup: boolean;
   sortBy: string | null;
   displayColumns: string[] | null;
+  topWarWeightSize: number | null;
   importMembers: boolean;
   postButtonMode: string;
   lifecycleState: RosterLifecycleState;
@@ -540,6 +544,7 @@ const ROSTER_RECORD_SELECT = {
   allowMultiSignup: true,
   sortBy: true,
   displayColumns: true,
+  topWarWeightSize: true,
   importMembers: true,
   postButtonMode: true,
   lifecycleState: true,
@@ -577,6 +582,7 @@ export type CreateRosterInput = {
   allowMultiSignup?: boolean | null;
   sortBy?: string | null;
   displayColumns?: string[] | null;
+  topWarWeightSize?: number | null;
   importMembers?: boolean | null;
   lifecycleState?: RosterLifecycleState;
   createdByDiscordUserId?: string | null;
@@ -1262,6 +1268,16 @@ function normalizeRosterInt(input: unknown): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+/** Purpose: validate the explicit top-weight display size; null keeps the display off. */
+function normalizeRosterTopWarWeightSize(input: unknown): number | null {
+  if (input === null || input === undefined || input === "") return null;
+  const value = Number(input);
+  if (!ROSTER_TOP_WAR_WEIGHT_SIZES.includes(value as (typeof ROSTER_TOP_WAR_WEIGHT_SIZES)[number])) {
+    throw new Error("Top war weight display size must be Off, 15, or 30.");
+  }
+  return value;
+}
+
 /** Purpose: validate a configured account-weight bound without silently coercing invalid values. */
 function normalizeRosterWeightBound(input: unknown, fieldName: string): number | null {
   if (input === null || input === undefined) return null;
@@ -1876,6 +1892,7 @@ type RosterRecordLike = {
   allowMultiSignup: boolean;
   sortBy: string | null;
   displayColumns: string | null;
+  topWarWeightSize?: number | null;
   importMembers: boolean;
   postButtonMode: string;
   lifecycleState: string;
@@ -1914,6 +1931,7 @@ function mapRosterRecord(row: RosterRecordLike): RosterRecord {
     allowMultiSignup: row.allowMultiSignup,
     sortBy: row.sortBy,
     displayColumns: parseRosterDisplayColumns(row.displayColumns),
+    topWarWeightSize: normalizeRosterTopWarWeightSize(row.topWarWeightSize ?? null),
     importMembers: row.importMembers,
     postButtonMode: row.postButtonMode,
     lifecycleState: row.lifecycleState as RosterLifecycleState,
@@ -5537,6 +5555,17 @@ async function buildRosterSignupPayloadFromView(
     ? resolvedView.roster.lifecycleState
     : ROSTER_LIFECYCLE_STATE.CLOSED;
   const lines: string[] = [rosterLabel, `State: ${buildRosterStateLabel(effectiveState)}`, ""];
+  if (resolvedView.roster.topWarWeightSize === 15 || resolvedView.roster.topWarWeightSize === 30) {
+    lines.push(
+      formatTopWarWeightSummary(
+        summarizeTopWarWeights(
+          resolvedView.signups.map((signup) => ({ playerTag: signup.playerTag, weight: signup.weight })),
+          resolvedView.roster.topWarWeightSize,
+        ),
+      ),
+      "",
+    );
+  }
   if (visitorSignupStatusLine) {
     lines.push(visitorSignupStatusLine);
   }
@@ -5755,6 +5784,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       allowMultiSignup: true,
       sortBy: true,
       displayColumns: true,
+      topWarWeightSize: true,
       importMembers: true,
       postButtonMode: true,
       lifecycleState: true,
@@ -6435,6 +6465,7 @@ export class RosterService {
     const allowMultiSignup = input.allowMultiSignup !== false;
     const sortBy = normalizeRosterSortBy(input.sortBy);
     const displayColumns = serializeRosterDisplayColumns(input.displayColumns);
+    const topWarWeightSize = normalizeRosterTopWarWeightSize(input.topWarWeightSize);
     const importMembers = Boolean(input.importMembers);
     const lifecycleState = input.lifecycleState ?? ROSTER_LIFECYCLE_STATE.OPEN;
     const startsAt = input.startsAt ?? new Date();
@@ -6479,6 +6510,7 @@ export class RosterService {
           allowMultiSignup,
           sortBy,
           displayColumns,
+          topWarWeightSize,
           importMembers,
           lifecycleState,
           createdByDiscordUserId,
@@ -7225,6 +7257,7 @@ export class RosterService {
     allowMultiSignup?: boolean | null;
     sortBy?: string | null;
     displayColumns?: string[] | null;
+    topWarWeightSize?: number | null;
     importMembers?: boolean | null;
     lifecycleState?: RosterLifecycleState | null;
     updatedByDiscordUserId?: string | null;
@@ -7320,6 +7353,9 @@ export class RosterService {
     }
     if (input.displayColumns !== undefined) {
       data.displayColumns = serializeRosterDisplayColumns(input.displayColumns);
+    }
+    if (input.topWarWeightSize !== undefined) {
+      data.topWarWeightSize = normalizeRosterTopWarWeightSize(input.topWarWeightSize);
     }
     if (input.importMembers !== undefined && input.importMembers !== null) {
       data.importMembers = Boolean(input.importMembers);

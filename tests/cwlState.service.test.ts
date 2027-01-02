@@ -281,6 +281,36 @@ describe("CwlStateService", () => {
     expect(prismaMock.cwlRoundMemberHistory.findMany).not.toHaveBeenCalled();
   });
 
+  it("returns exact season registration identities only when they match the authoritative roster count", async () => {
+    prismaMock.cwlSeasonRosterState.findUnique.mockResolvedValue({
+      season: "2026-04",
+      authoritativeRosterCount: 2,
+    } as any);
+    prismaMock.currentCwlRound.findUnique.mockResolvedValue({ season: "2026-04", teamSize: 15 } as any);
+    prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([
+      { playerTag: "#PYYY" },
+      { playerTag: "#YYYY" },
+    ] as any);
+
+    await expect(cwlStateService.getSeasonRosterWeightContext({
+      clanTag: HISTORY_CLAN_TAG,
+      season: "2026-04",
+      eventInstanceId: DEFAULT_EVENT_INSTANCE_ID,
+    })).resolves.toEqual({ registeredPlayerTags: ["#PYYY", "#YYYY"], warSize: 15 });
+    expect(prismaMock.cwlPlayerClanSeason.findMany).toHaveBeenCalledWith({
+      where: { eventInstanceId: DEFAULT_EVENT_INSTANCE_ID, season: "2026-04", cwlClanTag: HISTORY_CLAN_TAG },
+      select: { playerTag: true },
+      orderBy: { playerTag: "asc" },
+    });
+
+    prismaMock.cwlPlayerClanSeason.findMany.mockResolvedValue([{ playerTag: "#PYYY" }] as any);
+    await expect(cwlStateService.getSeasonRosterWeightContext({
+      clanTag: HISTORY_CLAN_TAG,
+      season: "2026-04",
+      eventInstanceId: DEFAULT_EVENT_INSTANCE_ID,
+    })).resolves.toEqual({ registeredPlayerTags: null, warSize: 15 });
+  });
+
   it.each([
     ["season", "2025-04"], ["playerName", "Old name"], ["mapPosition", null],
     ["townHall", null], ["attacksUsed", 0], ["attacksAvailable", 2],
