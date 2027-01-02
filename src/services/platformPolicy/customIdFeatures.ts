@@ -6,6 +6,7 @@ import type { FeatureId } from "./featureCatalog";
 
 /** A prefix ending in `-` or `:` matches what starts with it; any other matches itself and itself followed by `:`. */
 export const CUSTOM_ID_FEATURES: ReadonlyArray<readonly [string, FeatureId]> = [
+  ["dlevel:", "discord-leveling"],
   ["help-", "help"],
   ["dusk:", "help"],
   ["dusk-setup:", "help"],

@@ -7,6 +7,7 @@ import {
   DUSK_MARKET_PERSONAL_PLUS_ONE_DEFAULT_PRICE,
   getDuskGuildEconomyAuthority,
 } from "../src/services/DuskGuildEconomySettings";
+import { DEFAULT_DISCORD_LEVEL_CONFIG } from "../src/services/discordLeveling/contracts";
 
 const GUILD = "123456789012345678";
 
@@ -21,6 +22,7 @@ describe("guild Dusk economy settings", () => {
       personalPlusOne: { enabled: false, priceDuskits: DUSK_MARKET_PERSONAL_PLUS_ONE_DEFAULT_PRICE, roleId: null },
     });
     expect(config.accountEligibility).toEqual({ requireVerifiedAccounts: false });
+    expect(config.discordLeveling).toEqual(DEFAULT_DISCORD_LEVEL_CONFIG);
   });
 
   it("prices each activity by the earning rule in force when it happened", () => {
@@ -45,6 +47,21 @@ describe("guild Dusk economy settings", () => {
     expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
       ...legacy,
       accountEligibility: { requireVerifiedAccounts: "yes" },
+    }))).toBeNull();
+  });
+
+  it("keeps Discord leveling settings default-off when old rows omit them and rejects invalid values", () => {
+    const base = defaultDuskGuildEconomyConfig(GUILD);
+    const { discordLeveling: _ignored, ...legacy } = base;
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify(legacy))?.discordLeveling)
+      .toEqual(DEFAULT_DISCORD_LEVEL_CONFIG);
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+      ...base,
+      discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, rawAnalyticsEnabled: true },
+    }))).toBeNull();
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+      ...base,
+      discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, messageCooldownSeconds: -1 },
     }))).toBeNull();
   });
 

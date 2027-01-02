@@ -3,6 +3,8 @@ import { duskEarningWeekStart } from "../src/services/DuskEarningPolicy";
 import {
   DEFAULT_DISCORD_LEVEL_CONFIG,
   DUSK_DISCORD_LEVEL_PRIVACY_READY,
+  admitLevelPresentIssuance,
+  admitLevelProgressWrite,
   evaluateLevelPresentEligibility,
   evaluateLevelProgressAdmission,
 } from "../src/services/discordLeveling/contracts";
@@ -70,8 +72,13 @@ describe("Discord level admission contract", () => {
   });
 
   it("does not let a caller-supplied privacy proof override the code-owned blocker", () => {
-    expect(evaluateLevelProgressAdmission({ ...ready, privacyLifecycleVerified: true }))
+    expect(admitLevelProgressWrite({ ...ready, privacyLifecycleVerified: true }))
       .toEqual({ allowed: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED" });
+  });
+
+  it("keeps pure policy evaluation positive while write admission remains code-owned", () => {
+    expect(evaluateLevelProgressAdmission(ready)).toEqual({ allowed: true });
+    expect(admitLevelProgressWrite(ready)).toEqual({ allowed: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED" });
   });
 
   it("fails closed on guild, feature, or non-writable runtime denial", () => {
@@ -97,8 +104,9 @@ describe("weekly present issuance policy", () => {
     privacyLifecycleVerified: true,
   };
 
-  it("reuses the established Monday 00:00 UTC week boundary while privacy is unverified", () => {
-    expect(evaluateLevelPresentEligibility(eligible)).toEqual({
+  it("reuses the established Monday 00:00 UTC week boundary and evaluates eligible crossings", () => {
+    expect(evaluateLevelPresentEligibility(eligible)).toEqual({ eligible: true, weekStart });
+    expect(admitLevelPresentIssuance(eligible)).toEqual({
       eligible: false,
       reason: "PRIVACY_LIFECYCLE_UNVERIFIED",
       weekStart,
@@ -108,9 +116,9 @@ describe("weekly present issuance policy", () => {
       .toBe("2027-01-04T00:00:00.000Z");
   });
 
-  it("keeps present admission blocked before the issuance cap can grant a present", () => {
+  it("evaluates the issuance cap independently from the privacy admission boundary", () => {
     expect(evaluateLevelPresentEligibility({ ...eligible, issuedThisWeek: 3 }))
-      .toEqual({ eligible: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED", weekStart });
+      .toEqual({ eligible: false, reason: "WEEKLY_ISSUANCE_CAP", weekStart });
   });
 
   it("requires enrollment by the crossing time and never backfills", () => {
@@ -133,7 +141,7 @@ describe("weekly present issuance policy", () => {
   });
 
   it("does not let a caller-supplied privacy proof authorize present issuance", () => {
-    expect(evaluateLevelPresentEligibility({ ...eligible, privacyLifecycleVerified: true }))
+    expect(admitLevelPresentIssuance({ ...eligible, privacyLifecycleVerified: true }))
       .toEqual({ eligible: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED", weekStart });
   });
 });

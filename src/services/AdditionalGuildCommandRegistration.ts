@@ -1,6 +1,7 @@
 import type { Client, Guild } from "discord.js";
 import { isBaseContestEnabled } from "./BaseContestRollout";
 import { getDuskGuildEconomyAuthority } from "./DuskGuildEconomySettings";
+import { DUSK_DISCORD_LEVEL_PRIVACY_READY } from "./discordLeveling/contracts";
 import {
   isTransientRegistrationError,
   runWithTransientRetry,
@@ -35,7 +36,7 @@ export const ADDITIONAL_SAFE_COMMAND_NAMES = new Set([
 export const ADDITIONAL_PILOT_COMMAND_NAMES = new Set(["duskit"]);
 
 /** Hidden from ordinary public servers: pilots, or public servers the feature's own approval gate allows. */
-export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["transfer-hub", "base-contest"]);
+export const ADDITIONAL_GATED_COMMAND_NAMES = new Set(["transfer-hub", "base-contest", "level"]);
 
 /** Every name this module may register or revoke in a non-primary server. */
 export const ADDITIONAL_GUILD_COMMAND_NAMES: ReadonlySet<string> = new Set([
@@ -101,6 +102,12 @@ const ADMINISTRATOR_PERMISSION = "8";
 /** The approval gate of a gated feature. `null` means it could not be read, so nothing should change. */
 export async function guildFeatureApproval(guildId: string, commandName: string): Promise<boolean | null> {
   if (commandName === "base-contest") return isBaseContestEnabled(guildId);
+  if (commandName === "level") {
+    const authority = await getDuskGuildEconomyAuthority(guildId);
+    return authority.source === "database"
+      ? authority.config.discordLeveling.levelingEnabled && DUSK_DISCORD_LEVEL_PRIVACY_READY
+      : authority.source === "unavailable" ? null : false;
+  }
   if (commandName !== "transfer-hub") return false;
   try {
     if ((await getDuskGuildEconomyAuthority(guildId)).source === "unavailable") return null;
@@ -165,6 +172,7 @@ export function publicGuildCommandRevocationRequested(raw: string | undefined): 
 
 /** Interaction custom IDs owned by the audited commands. */
 export function additionalSafeComponentCommand(customId: string): string | undefined {
+  if (customId.startsWith("dlevel:")) return "level";
   // The dashboard status button follows `/sync`, so it stays unavailable wherever that command is.
   if (customId === "fwa-dashboard-status") return "sync";
   if (customId.startsWith("dusk:") || customId.startsWith("dusk-setup:") || customId.startsWith("dusk-hub:")) return "dusk";
@@ -275,6 +283,7 @@ export async function isCurrentAdditionalGuildCommandListed(guildId: string, com
   const pilot = policy
     ? policy.testServers.includes(guildId)
     : additionalCommandGuildIds(process.env.DISCORD_TEST_COMMAND_GUILD_IDS, process.env.GUILD_ID ?? "").has(guildId);
+  if (commandName === "level") return (await guildFeatureApproval(guildId, commandName)) === true;
   if (pilot) return true;
   return (await guildFeatureApproval(guildId, commandName)) === true;
 }
@@ -370,14 +379,24 @@ export async function registerAdditionalGuildCommands(input: Input): Promise<voi
       for (const name of ADDITIONAL_GUILD_COMMAND_NAMES) {
         const offered = (pilot || publicEnabled) && policyOffersCommand(guildId, name);
         // The transfer hub keeps its own approval outside test servers; an unreadable one changes nothing.
-        const approved = !offered ? false : pilot || name !== "transfer-hub" ? true : await approval(guildId, name);
+        const approved = !offered ? false
+          : name === "level" ? await approval(guildId, name)
+            : pilot || name !== "transfer-hub" ? true : await approval(guildId, name);
         if (approved === false) staleNames.push(name);
         const command = approved && serverCommands.find((candidate) => candidate.name === name);
         if (command) wanted.push(command);
       }
       return { wanted: await personalize(wanted), staleNames };
     }
-    if (pilot) return { wanted: await personalize(serverCommands), staleNames: [] as string[] };
+    if (pilot) {
+      const levelApproval = serverCommands.some(({ name }) => name === "level") ? await approval(guildId, "level") : false;
+      const wanted = serverCommands.filter(({ name }) => name !== "level");
+      if (levelApproval === true) {
+        const level = serverCommands.find(({ name }) => name === "level");
+        if (level) wanted.push(level);
+      }
+      return { wanted: await personalize(wanted), staleNames: levelApproval === false ? ["level"] : [] };
+    }
     const wanted = serverCommands.filter(({ name }) => ADDITIONAL_SAFE_COMMAND_NAMES.has(name));
     const staleNames = [...ADDITIONAL_PILOT_COMMAND_NAMES];
     for (const name of ADDITIONAL_GATED_COMMAND_NAMES) {

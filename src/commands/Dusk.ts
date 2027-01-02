@@ -544,6 +544,7 @@ function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
     "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review",
     "account-policy-review", "market",
     "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
+    "discord-leveling",
   ].includes(value);
 }
 
@@ -703,7 +704,8 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
     const before = state.config;
     state.config = await updateDuskGuildEconomySettings({ guildId, expectedRevision, actor: actorId, reason, patch });
     // `/duskit` and `/transfer-hub` follow these settings. The save stands whether or not Discord accepts the sync.
-    if (duskitsConfigured(before) !== duskitsConfigured(state.config) || before.transfer.mode !== state.config.transfer.mode) {
+    if (duskitsConfigured(before) !== duskitsConfigured(state.config) || before.transfer.mode !== state.config.transfer.mode ||
+      before.discordLeveling.levelingEnabled !== state.config.discordLeveling.levelingEnabled) {
       void resyncAdditionalGuildCommands(guild).catch((error) => {
         logDozzle("warn", `[dusk] event=command_resync_failed error=${formatError(error)}`);
       });
@@ -934,6 +936,28 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
           await save(component.user.id, { market: { eligibility: { [ruleDraft.ruleId]: { enabled, days: ruleDraft.durationDays } } } },
             `Guild administrator ${enabled ? "required" : "disabled"} eligibility rule ${ruleDraft.ruleId}`);
           page = "eligibility-rules";
+        } else if (action === "discord-leveling-toggle") {
+          const enabled = !state.config.discordLeveling.levelingEnabled;
+          await save(component.user.id, { discordLeveling: { levelingEnabled: enabled } }, `Guild administrator set Discord message XP ${enabled ? "on" : "off"}`);
+          page = "discord-leveling";
+        } else if (action === "discord-presents-toggle") {
+          const enabled = !state.config.discordLeveling.presentsEnabled;
+          await save(component.user.id, { discordLeveling: { presentsEnabled: enabled } }, `Guild administrator set Level Up Presents ${enabled ? "on" : "off"}`);
+          page = "discord-leveling";
+        } else if (action === "discord-leaderboard-toggle") {
+          const enabled = !state.config.discordLeveling.leaderboardEnabled;
+          await save(component.user.id, { discordLeveling: { leaderboardEnabled: enabled } }, `Guild administrator set Discord level leaderboard ${enabled ? "on" : "off"}`);
+          page = "discord-leveling";
+        } else if (action === "discord-cooldown-next") {
+          const choices = [30, 60, 120, 180, 300, 600, 900];
+          const current = state.config.discordLeveling.messageCooldownSeconds;
+          const next = choices[(choices.indexOf(current) + 1) % choices.length] ?? 120;
+          await save(component.user.id, { discordLeveling: { messageCooldownSeconds: next } }, `Guild administrator set level XP cooldown to ${next} seconds`);
+          page = "discord-leveling";
+        } else if (action === "discord-weekly-cap-next") {
+          const next = (state.config.discordLeveling.weeklyPresentIssuanceCap + 1) % 4;
+          await save(component.user.id, { discordLeveling: { weeklyPresentIssuanceCap: next } }, `Guild administrator set Level Up Present weekly cap to ${next}`);
+          page = "discord-leveling";
         } else if (action.endsWith("-choice") && component.isStringSelectMenu()) {
           const setting = action.slice(0, -"-choice".length);
           const value = component.values[0];

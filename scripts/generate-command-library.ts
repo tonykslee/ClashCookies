@@ -8,7 +8,7 @@ const outputPath = resolve(__dirname, "../ops/commands/catalog.json");
 const PUBLIC_ROOTS = new Set([
   "account", "accounts", "announce", "autorole", "base-contest", "cc", "clan", "clan-health", "compo",
   "cwl", "defer", "dusk", "duskit", "emoji", "fillers", "find-clan", "fwa", "help", "inactive",
-  "lastseen", "layout", "layout-admin", "link", "notify", "potion", "raids", "recruitment", "remaining", "remindme",
+  "lastseen", "layout", "layout-admin", "level", "link", "notify", "potion", "raids", "recruitment", "remaining", "remindme",
   "repwork", "roster", "say", "shop", "sync", "ticket", "todo", "transfer-hub", "unlinked", "war", "warplan", "weight-lab-link",
 ]);
 const HIDDEN_ROOTS = new Set([
@@ -22,6 +22,7 @@ const CAPABILITY_NOTES: Record<string, string> = {
   "base-contest": "Pilot only · enabled only for explicitly configured test servers; Administrator access does not bypass this gate.",
   dusk: "Administrator setup · earning, market purchases, and clan transfers depend on separate runtime gates and server setup.",
   duskit: "Member economy portal · enrolls on deliberate use in an enabled guild; earning and purchases keep their own gates.",
+  level: "Private, guild-local progress · disabled by default; privacy and required message-filter gates still block activity until verified.",
   "transfer-hub": "Voluntary member workflow · requires economy enrollment and the separate Transfer Hub activation gate.",
   fwa: "FWA workflow · requires applicable tracked-clan configuration and FWA Leader or Administrator access by default.",
   ticket: "Pilot only · native ticket opening requires operator enablement; setup commands remain available while opening is off.",

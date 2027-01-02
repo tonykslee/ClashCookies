@@ -25,7 +25,7 @@ const testId = "223456789012345678";
 const otherId = "323456789012345678";
 const bannedId = "423456789012345678";
 const config = { enabled: true, maxAttempts: 1, baseBackoffMs: 1 };
-const commandNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "announce", "sync", "link", "permission", "dusk-admin"];
+const commandNames = ["help", "dusk", "duskit", "transfer-hub", "base-contest", "level", "announce", "sync", "link", "permission", "dusk-admin"];
 const commands = commandNames.map((name) => ({ name }));
 /** What an ordinary public server gets from `commands`. */
 const safeNames = ["help", "dusk", "announce", "link", "permission"];
@@ -225,6 +225,22 @@ describe("additional guild slash commands", () => {
     const gate = { primaryId, pilotGuildIds: testId, publicEnabled: true, guildPolicyAllows: () => true, commandName: "duskit" };
     expect(isAdditionalGuildCommandAllowed({ ...gate, guildId: otherId })).toBe(false);
     expect(isAdditionalGuildCommandAllowed({ ...gate, guildId: testId })).toBe(true);
+  });
+
+  it("keeps /level behind its guild approval even for an opted-in pilot", async () => {
+    const pilot = guild(testId), denied = guild(otherId, ["level"]);
+    await registerAdditionalGuildCommands({
+      client: clientFor(pilot, denied).client as never,
+      rawGuildIds: testId,
+      primaryId,
+      publicRolloutEnabled: true,
+      guildFeatureApproval: async (id, name) => name === "level" && id === testId,
+      commands,
+      config,
+      logger: {},
+    });
+    expect(pilot.registered.map(({ name }) => name)).toContain("level");
+    expect(denied.registered.find(({ name }) => name === "level")?.delete).toHaveBeenCalledOnce();
   });
 
   it("hides whole admin-only commands from members outside the primary server only", async () => {

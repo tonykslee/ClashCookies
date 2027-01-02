@@ -34,6 +34,7 @@ export type DuskSetupPanelV2Page =
   | "market-item-status"
   | "market-price-review"
   | "market-review"
+  | "discord-leveling"
   | "transfer"
   | "transfer-review"
   | "transfer-paid-review"
@@ -77,7 +78,8 @@ export type DuskSetupEarningRuleView = {
   amount: number;
 };
 
-export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item";
+export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item" |
+  "discord-leveling" | "discord-presents" | "discord-leaderboard" | "discord-cooldown" | "discord-weekly-cap";
 
 export type DuskSetupPanelV2Input = {
   guildName: string;
@@ -111,7 +113,7 @@ export type DuskSetupPanelV2Input = {
 };
 
 export function isDuskSetupSetting(value: string): value is DuskSetupSetting {
-  return ["earning", "proactive", "account-policy", "market-mode", "market-item", "paid"].includes(value);
+  return ["earning", "proactive", "account-policy", "market-mode", "market-item", "paid", "discord-leveling", "discord-presents", "discord-leaderboard", "discord-cooldown", "discord-weekly-cap"].includes(value);
 }
 
 /** Purpose: the saved value of a setting, in the same vocabulary its selector offers. */
@@ -123,6 +125,11 @@ export function duskSetupSettingValue(config: DuskGuildEconomyConfig, setting: D
     case "market-mode": return config.market.mode === "closed" ? null : config.market.mode;
     case "market-item": return config.market.personalPlusOne.enabled ? "on" : "off";
     case "paid": return config.transfer.paidEnabled ? "on" : "off";
+    case "discord-leveling": return config.discordLeveling.levelingEnabled ? "on" : "off";
+    case "discord-presents": return config.discordLeveling.presentsEnabled ? "on" : "off";
+    case "discord-leaderboard": return config.discordLeveling.leaderboardEnabled ? "on" : "off";
+    case "discord-cooldown": return String(config.discordLeveling.messageCooldownSeconds);
+    case "discord-weekly-cap": return String(config.discordLeveling.weeklyPresentIssuanceCap);
   }
 }
 
@@ -160,6 +167,7 @@ const categories: Array<{ label: string; value: DuskSetupPanelV2Page }> = [
   { label: "Earning", value: "earning" },
   { label: "Eligibility", value: "eligibility" },
   { label: "Market", value: "market" },
+  { label: "Discord leveling", value: "discord-leveling" },
   { label: "Transfer Hub", value: "transfer" },
   { label: "Admin", value: "admin" },
 ];
@@ -754,6 +762,36 @@ function adminView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addActionRowComponents(backRow(input, "overview"));
 }
 
+function discordLevelingView(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const settings = input.config.discordLeveling;
+  const toggle = (action: string, label: string, enabled: boolean) => button(
+    input,
+    action,
+    `${label}: ${enabled ? "On" : "Off"}`,
+    enabled ? ButtonStyle.Success : ButtonStyle.Secondary,
+  );
+  const container = new ContainerBuilder()
+    .setAccentColor(0x7560ad)
+    .addTextDisplayComponents(heading(input, "Discord leveling", `Guild settings · revision ${input.config.revision}`))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(
+      `**Message XP:** ${settings.levelingEnabled ? "On" : "Off"} · **Presents:** ${settings.presentsEnabled ? "On" : "Off"} · **Leaderboard:** ${settings.leaderboardEnabled ? "On" : "Off"}\n` +
+      `**Cooldown:** ${settings.messageCooldownSeconds} seconds · **Present cap:** ${settings.weeklyPresentIssuanceCap} per member each Monday-UTC week\n` +
+      "Raw analytics stay off. These guild preferences cannot override platform policy, runtime, message-filter, or privacy gates. Activity and present issuance remain blocked until those code-owned gates pass.",
+    ))
+    .addActionRowComponents(buttonRow(
+      toggle("discord-leveling-toggle", "Message XP", settings.levelingEnabled),
+      toggle("discord-presents-toggle", "Presents", settings.presentsEnabled),
+      toggle("discord-leaderboard-toggle", "Leaderboard", settings.leaderboardEnabled),
+    ))
+    .addActionRowComponents(buttonRow(
+      button(input, "discord-cooldown-next", "Cycle cooldown", ButtonStyle.Secondary),
+      button(input, "discord-weekly-cap-next", "Cycle present cap", ButtonStyle.Secondary),
+    ))
+    .addActionRowComponents(backRow(input, "overview"));
+  return container;
+}
+
 /** Return a Components V2-only message payload. Callers must not add content or embeds. */
 export function buildDuskSetupPanelV2(input: DuskSetupPanelV2Input): {
   flags: MessageFlags.IsComponentsV2;
@@ -781,6 +819,7 @@ export function buildDuskSetupPanelV2(input: DuskSetupPanelV2Input): {
     case "market-item-status": container = marketItemStatus(input); break;
     case "market-price-review": container = marketPriceReview(input); break;
     case "market-review": container = marketReview(input); break;
+    case "discord-leveling": container = discordLevelingView(input); break;
     case "transfer": container = transferView(input); break;
     case "transfer-review": container = transferReview(input); break;
     case "transfer-paid-review": container = transferPaidReview(input); break;

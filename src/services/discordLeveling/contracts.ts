@@ -28,7 +28,6 @@ export type DiscordLevelGuildConfig = {
   rawAnalyticsEnabled: false;
   messageCooldownSeconds: number;
   weeklyPresentIssuanceCap: number;
-  revision: number;
 };
 
 /** Normalized event envelope. It contains no message content or Discord user ID. */
@@ -103,16 +102,24 @@ export type LevelProgressAdmissionInput = {
   requiredFiltersAvailable: boolean;
 };
 
-/** Applies non-message policy gates before any activity record is persisted. */
+/** Evaluates policy inputs without deciding whether the privacy lifecycle is production-ready. */
 export function evaluateLevelProgressAdmission(input: LevelProgressAdmissionInput): LevelProgressAdmission {
   if (!input.guildAllowed) return { allowed: false, reason: "GUILD_NOT_ALLOWED" };
   if (!input.featureEnabled) return { allowed: false, reason: "FEATURE_DISABLED" };
   if (!input.runtimeCanWrite) return { allowed: false, reason: "RUNTIME_CANNOT_WRITE" };
   if (!input.requiredFiltersAvailable) return { allowed: false, reason: "REQUIRED_FILTERS_UNAVAILABLE" };
-  if (!DUSK_DISCORD_LEVEL_PRIVACY_READY || !input.privacyLifecycleVerified) {
+  if (!input.privacyLifecycleVerified) {
     return { allowed: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED" };
   }
   return { allowed: true };
+}
+
+/** Applies the immutable production privacy blocker at the activity write boundary. */
+export function admitLevelProgressWrite(input: LevelProgressAdmissionInput): LevelProgressAdmission {
+  return evaluateLevelProgressAdmission({
+    ...input,
+    privacyLifecycleVerified: DUSK_DISCORD_LEVEL_PRIVACY_READY && input.privacyLifecycleVerified,
+  });
 }
 
 export type LevelPresentEligibilityReason =
@@ -136,7 +143,7 @@ export type LevelPresentEligibilityInput = {
   privacyLifecycleVerified: boolean;
 };
 
-/** A capped crossing is final; opening a present never participates in this count. */
+/** Evaluates present policy; issuance must also pass admitLevelPresentIssuance. */
 export function evaluateLevelPresentEligibility(input: LevelPresentEligibilityInput): LevelPresentEligibility {
   if (!Number.isFinite(input.crossingAt.getTime())) throw new RangeError("crossingAt must be a valid date");
   if (!Number.isSafeInteger(input.weeklyCap) || input.weeklyCap < 0) {
@@ -152,12 +159,20 @@ export function evaluateLevelPresentEligibility(input: LevelPresentEligibilityIn
     return { eligible: false, reason: "MEMBER_NOT_ENROLLED", weekStart };
   }
   if (input.earningHeld) return { eligible: false, reason: "EARNING_HELD", weekStart };
-  if (!DUSK_DISCORD_LEVEL_PRIVACY_READY || !input.privacyLifecycleVerified) {
+  if (!input.privacyLifecycleVerified) {
     return { eligible: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED", weekStart };
   }
   if (input.issuedThisWeek >= input.weeklyCap) {
     return { eligible: false, reason: "WEEKLY_ISSUANCE_CAP", weekStart };
   }
   return { eligible: true, weekStart };
+}
+
+/** Applies the immutable production privacy blocker at the present issuance boundary. */
+export function admitLevelPresentIssuance(input: LevelPresentEligibilityInput): LevelPresentEligibility {
+  return evaluateLevelPresentEligibility({
+    ...input,
+    privacyLifecycleVerified: DUSK_DISCORD_LEVEL_PRIVACY_READY && input.privacyLifecycleVerified,
+  });
 }
 

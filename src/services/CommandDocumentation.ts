@@ -261,6 +261,15 @@ export const COMMAND_DOCS: Record<string, CommandDoc> = {
     ],
     examples: ["/duskit"],
   },
+  level: {
+    summary: "Privately view your guild-local Discord XP and level.",
+    details: [
+      "`/level` shows only your progress in the current server and never enrolls you for Duskits. The optional guild leaderboard appears only when that server enables it.",
+      "The guild config defaults message XP, presents and the leaderboard off, with a 120-second cooldown and three presents per member each Monday-UTC week. A Dusk administrator can change those preferences in `/dusk setup`.",
+      "Activity reads and writes remain blocked until the code-owned privacy and message-filter gates are proven. The command stores no message content or raw analytics, and it creates no identity, wallet or enrollment.",
+    ],
+    examples: ["/level"],
+  },
   "transfer-hub": {
     summary: "Open the voluntary Clan Transfer Hub for enrolled members.",
     details: [
