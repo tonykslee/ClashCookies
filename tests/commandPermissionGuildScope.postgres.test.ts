@@ -209,10 +209,10 @@ describe.skipIf(!databaseUrl)("command permission server isolation (PostgreSQL)"
 
   it("offers another server only the targets of commands registered there", async () => {
     const other = getPermissionTargetsForGuild(OTHER) as readonly string[];
-    expect(other).toEqual(expect.arrayContaining(["help", "announce:template", "dusk", "transfer-hub", "base-contest:setup", "permission:add", "shop", "developer"]));
+    expect(other).toEqual(expect.arrayContaining(["help", "announce:template", "dusk", "transfer-hub", "base-contest:setup", "permission:add", "shop", "developer", "level"]));
     for (const target of other) {
       // `/duskit` is pilot-only.
-      expect(["help", "announce", "dusk", "transfer-hub", "base-contest", "permission", "link", "accounts", "shop", "todo", "remindme", "developer", "roster"], target).toContain(target.split(":")[0]);
+      expect(["help", "announce", "dusk", "transfer-hub", "base-contest", "permission", "link", "accounts", "shop", "todo", "remindme", "developer", "roster", "level"], target).toContain(target.split(":")[0]);
     }
     // Only the parts of /link and /accounts that other servers get.
     expect(other.filter((target) => ["link", "accounts"].includes(target.split(":")[0])).sort()).toEqual(

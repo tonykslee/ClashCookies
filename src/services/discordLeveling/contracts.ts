@@ -1,4 +1,4 @@
-import { duskEarningWeekStart } from "../DuskEarningPolicy";
+import { duskEarningWeekStart } from "../DuskEarningWeek";
 
 /** The guild-configured defaults are deliberately non-activating. */
 export const DEFAULT_DISCORD_LEVEL_CONFIG = {

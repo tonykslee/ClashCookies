@@ -405,7 +405,7 @@ export class DiscordActivityService {
     earningHeld: boolean,
   ): Promise<DiscordLevelActivityCommit> {
     const lockKey = `${candidate.guildId}:${candidate.identityId}`;
-    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
     const duplicate = await tx.discordActivityReceipt.findUnique({
       where: { guildId_messageDigest: { guildId: candidate.guildId, messageDigest: candidate.messageDigest } },
       select: { id: true },
