@@ -377,8 +377,11 @@ function makeChatInteraction(options?: {
     replied: false,
     deferReply: vi.fn().mockImplementation(async () => {
       interaction.deferred = true;
+      interaction.ephemeral = visibility !== "public";
     }),
     editReply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+    ephemeral: visibility !== "public",
     options: {
       getSubcommandGroup: vi.fn(() => group),
       getSubcommand: vi.fn(() => subcommand),
@@ -611,6 +614,37 @@ describe("/raids command", () => {
     );
   });
 
+  it("continues large raid overviews with every clan row and preserves private visibility", async () => {
+    const trackedRows = Array.from({ length: 100 }, (_, index) => ({
+      clanTag: `P${index.toString(36).toUpperCase().padStart(8, "0")}`,
+      name: `Raid Clan ${String(index + 1).padStart(3, "0")} ${"long clan name ".repeat(2).trim()}`,
+      upgrades: 1000 + index,
+      joinType: "open",
+      createdAt: new Date("2026-05-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+    }));
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue(trackedRows as any);
+    const interaction = makeChatInteraction();
+    const cocService = { getClanCapitalRaidSeasons: vi.fn(async () => []) };
+
+    await Raids.run({} as any, interaction as any, cocService as any);
+
+    const payloads = [
+      interaction.editReply.mock.calls[0]?.[0],
+      ...interaction.followUp.mock.calls.map((call: any[]) => call[0]),
+    ].filter(Boolean);
+    const embeds = payloads.flatMap((payload: any) => payload.embeds ?? []);
+    const descriptions = embeds.map((embed: any) => embed.toJSON().description as string);
+    const fullText = descriptions.join("\n");
+    expect(descriptions.every((description) => description.length <= 4096)).toBe(true);
+    expect(fullText).toContain("Raid Clan 001");
+    expect(fullText).toContain("Raid Clan 100");
+    expect(trackedRows.every((row) => fullText.includes(row.name))).toBe(true);
+    expect(interaction.followUp).toHaveBeenCalled();
+    expect(interaction.followUp.mock.calls.every((call: any[]) => call[0].ephemeral === true)).toBe(true);
+    expect(interaction.followUp.mock.calls.every((call: any[]) => JSON.stringify(call[0].allowedMentions) === JSON.stringify({ parse: [] }))).toBe(true);
+  });
+
   it("returns a clear deferred-reply error when all overview history requests fail", async () => {
     const cocService = {
       getClanCapitalRaidSeasons: vi.fn().mockRejectedValue(new Error("upstream unavailable")),
@@ -642,6 +676,28 @@ describe("/raids command", () => {
     const payload = interaction.editReply.mock.calls[0]?.[0] as any;
     expect(payload.embeds[0].toJSON().title).toBe("Raid Overview — May 8–11, 2026");
     expect(cocService.getClanCapitalRaidSeasons).toHaveBeenCalledWith("#2QG2C08UP", 8);
+  });
+
+  it("keeps overflow pages private when a control is pressed on a private overview", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue(
+      Array.from({ length: 150 }, (_, index) => ({
+        ...makeTrackedClanRows()[0]!,
+        clanTag: `2QG${String(index).padStart(5, "0")}`,
+        name: `Long raid clan ${index} ${"x".repeat(40)}`,
+      })),
+    );
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [makeRaidWeekend("2026-05-08T00:00:00.000Z", 6)]),
+      getClan: vi.fn(async () => ({ type: "open" })),
+    };
+    await Raids.run({} as any, makeChatInteraction() as any, cocService as any);
+
+    const refresh = makeButtonInteraction("raids:raids-itx-1:refresh");
+    refresh.message.flags = { has: () => true };
+    await handleRaidsButtonInteraction(refresh as any, cocService as any);
+
+    expect(refresh.followUp).toHaveBeenCalled();
+    for (const [payload] of refresh.followUp.mock.calls) expect(payload.ephemeral).toBe(true);
   });
 
   it("navigates older and newer weekends through the canonical overview loader", async () => {

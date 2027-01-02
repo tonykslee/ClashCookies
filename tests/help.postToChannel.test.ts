@@ -108,4 +108,50 @@ describe("/help Post to Channel behavior", () => {
     expect(stalePostButton.reply).not.toHaveBeenCalled();
     expect(stalePostButton.update).not.toHaveBeenCalled();
   }, 30000);
+
+  it("advances the overview page when Next is clicked", async () => {
+    mockCommands.splice(0, mockCommands.length, ...Array.from({ length: 5 }, (_, index) => ({
+      name: `command-${index + 1}`,
+      description: `Command ${index + 1}`,
+      options: [],
+      run: vi.fn(),
+    })));
+
+    let collect: ((component: any) => Promise<void>) | undefined;
+    const collector = {
+      on: vi.fn((event: string, handler: any) => {
+        if (event === "collect") collect = handler;
+        return collector;
+      }),
+      stop: vi.fn(),
+    };
+    const interaction = {
+      id: "overview-pages",
+      user: { id: "user-1" },
+      guildId: "guild-1",
+      channel: { send: vi.fn() },
+      options: {
+        getString: vi.fn((name: string) => name === "visibility" ? "private" : null),
+      },
+      reply: vi.fn().mockResolvedValue(undefined),
+      fetchReply: vi.fn().mockResolvedValue({ createMessageComponentCollector: () => collector }),
+    };
+
+    await Help.run({} as any, interaction as any);
+    const next = {
+      customId: "help-next:overview-pages",
+      user: { id: "user-1" },
+      isButton: () => true,
+      isStringSelectMenu: () => false,
+      replied: false,
+      deferred: false,
+      reply: vi.fn(),
+      update: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await collect?.(next as any);
+
+    const updated = next.update.mock.calls[0]?.[0] as any;
+    expect(updated.embeds[0].toJSON().footer.text).toBe("Overview page 2/2");
+  });
 });

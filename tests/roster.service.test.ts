@@ -9046,6 +9046,178 @@ describe("RosterService", () => {
     expect(Boolean(firstButton?.disabled ?? firstButton?.data?.disabled)).toBe(true);
   });
 
+  it("retains the primary roster post, updates continuations and deletes surplus messages on shrink", async () => {
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: {
+        id: "roster-1", postedChannelId: "channel-1", postedMessageId: "primary",
+        postedContinuationMessageIds: ["continuation-1", "continuation-2"],
+        postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/primary",
+        postedAt: new Date("2026-04-20T00:00:00.000Z"), updatedByDiscordUserId: "owner-1",
+      },
+    } as any);
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue({
+      embed: { title: "page 1" },
+      embeds: [
+        { title: "page 1", description: "a".repeat(4000) },
+        { title: "page 2", description: "b".repeat(2000) },
+        { title: "page 3", description: "c" },
+      ],
+      components: [],
+    } as any);
+    const messages = new Map<string, any>([
+      ["primary", { id: "primary", channelId: "channel-1", url: "https://discord.com/channels/guild-1/channel-1/primary", edit: vi.fn(), delete: vi.fn() }],
+      ["continuation-1", { id: "continuation-1", edit: vi.fn(), delete: vi.fn() }],
+      ["continuation-2", { id: "continuation-2", edit: vi.fn(), delete: vi.fn() }],
+    ]);
+    const channel = {
+      isTextBased: () => true,
+      messages: { fetch: vi.fn(async (query: any) => messages.get(typeof query === "string" ? query : query.message) ?? null) },
+      send: vi.fn(),
+    };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+    prismaMock.roster.update.mockResolvedValue({});
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe("refreshed");
+    expect(messages.get("primary").edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
+      expect.objectContaining({ title: "page 1", description: "a".repeat(4000), footer: expect.objectContaining({ text: expect.stringMatching(/\[\[_ccr1\./) }) }),
+    ] }));
+    expect(messages.get("continuation-1").edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
+      expect.objectContaining({ title: "page 2", description: "b".repeat(2000), footer: expect.objectContaining({ text: expect.stringMatching(/\.0001\]\]$/) }) }),
+      { title: "page 3", description: "c" },
+    ] }));
+    expect(messages.get("continuation-2").delete).toHaveBeenCalledTimes(1);
+    expect(prismaMock.roster.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ postedContinuationMessageIds: ["continuation-1"] }),
+    }));
+    expect(channel.send).not.toHaveBeenCalled();
+  });
+
+  it("rediscovers a footer-marked continuation after restart when the stored ID list is incomplete", async () => {
+    const encodedRosterId = Buffer.from("roster-1", "utf8").toString("base64url");
+    const operationId = "0123456789abcdef0123456789abcdef";
+    const makePage = (id: string, pageIndex: number) => ({
+      id,
+      channelId: "channel-1",
+      url: `https://discord.com/channels/guild-1/channel-1/${id}`,
+      author: { id: "bot-1" },
+      createdTimestamp: new Date("2026-04-20T00:01:00.000Z").getTime(),
+      embeds: [{ description: `old-${pageIndex}`, footer: { text: `[[_ccr1.${encodedRosterId}.${operationId}.${String(pageIndex).padStart(4, "0")}]]` } }],
+      edit: vi.fn(),
+      delete: vi.fn(),
+    });
+    const primary = makePage("primary", 0);
+    const continuation = makePage("continuation-1", 1);
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: {
+        id: "roster-1", createdAt: new Date("2026-04-20T00:00:00.000Z"),
+        postedChannelId: "channel-1", postedMessageId: "primary", postedContinuationMessageIds: [],
+        postedMessageUrl: primary.url, postedAt: new Date("2026-04-20T00:00:00.000Z"), updatedByDiscordUserId: "owner-1",
+      },
+    } as any);
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue({
+      embed: { title: "page 1" },
+      embeds: [{ title: "page 1", description: "a".repeat(4000) }, { title: "page 2", description: "b".repeat(2000) }],
+      components: [],
+    } as any);
+    const history = [primary, continuation];
+    const channel = {
+      id: "channel-1",
+      isTextBased: () => true,
+      permissionsFor: () => ({ has: () => true }),
+      messages: {
+        fetch: vi.fn(async (query: any) => {
+          if (query?.limit) return new Map(history.map((item) => [item.id, item]));
+          const id = typeof query === "string" ? query : query.message;
+          return history.find((item) => item.id === id) ?? null;
+        }),
+      },
+      send: vi.fn(),
+    };
+    const client = { user: { id: "bot-1" }, channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+    prismaMock.roster.update.mockResolvedValue({});
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe("refreshed");
+    expect(continuation.edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
+      expect.objectContaining({ title: "page 2", description: "b".repeat(2000), footer: expect.objectContaining({ text: expect.stringMatching(/\.0001\]\]$/) }) }),
+    ] }));
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(prismaMock.roster.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ postedContinuationMessageIds: ["continuation-1"] }),
+    }));
+  });
+
+  it.each([
+    ["the recorded pages are intact", ["continuation-1"]],
+    ["a new page is needed", []],
+  ])("keeps refreshing in a channel too busy to search when %s", async (_label, recordedIds) => {
+    const marker = (pageIndex: number) =>
+      `[[_ccr1.${Buffer.from("roster-1", "utf8").toString("base64url")}.0123456789abcdef0123456789abcdef.000${pageIndex}]]`;
+    const makePage = (id: string, pageIndex: number) => ({
+      id, channelId: "channel-1", url: `https://discord.com/channels/guild-1/channel-1/${id}`,
+      embeds: [{ footer: { text: marker(pageIndex) } }], edit: vi.fn(), delete: vi.fn(),
+    });
+    const pages = new Map([["primary", makePage("primary", 0)], ["continuation-1", makePage("continuation-1", 1)]]);
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: {
+        id: "roster-1", createdAt: new Date("2026-04-20T00:00:00.000Z"),
+        postedChannelId: "channel-1", postedMessageId: "primary", postedContinuationMessageIds: recordedIds,
+        postedAt: new Date("2026-04-20T00:00:00.000Z"), updatedByDiscordUserId: "owner-1",
+      },
+    } as any);
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue({
+      embed: { title: "page 1" },
+      embeds: [{ title: "page 1", description: "a".repeat(4000) }, { title: "page 2", description: "b".repeat(2000) }],
+      components: [],
+    } as any);
+    // Every history page is full of newer chatter, so a search can never reach the roster's creation time.
+    let chatterId = 0;
+    const channel = {
+      id: "channel-1",
+      isTextBased: () => true,
+      permissionsFor: () => ({ has: () => true }),
+      messages: {
+        fetch: vi.fn(async (query: any) => query?.limit
+          ? new Map(Array.from({ length: 100 }, () => {
+              const id = `chat-${chatterId += 1}`;
+              return [id, { id, author: { id: "someone" }, createdTimestamp: Date.parse("2026-05-01T00:00:00.000Z") }];
+            }))
+          : pages.get(query.message) ?? null),
+      },
+      send: vi.fn().mockResolvedValue({ id: "continuation-new" }),
+    };
+    const client = { user: { id: "bot-1" }, channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+    prismaMock.roster.update.mockResolvedValue({});
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe("refreshed");
+    expect(pages.get("primary")!.edit).toHaveBeenCalled();
+    expect(channel.send).toHaveBeenCalledTimes(recordedIds.length === 0 ? 1 : 0);
+  });
+
+  it.each([
+    [10008, "message_not_found"],
+    [10003, "message_not_found"],
+    [50013, "reconciliation_failed"],
+  ] as const)("distinguishes missing roster primary from ambiguous fetch failure (%i)", async (code, outcome) => {
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: { id: "roster-1", postedChannelId: "channel-1", postedMessageId: "primary" },
+    } as any);
+    const channel = {
+      isTextBased: () => true,
+      messages: { fetch: vi.fn().mockRejectedValue(Object.assign(new Error("Discord API response"), { code })) },
+    };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe(outcome);
+  });
+
   it("updates roster lifecycle state explicitly for managers", async () => {
     prismaMock.roster.findUnique.mockResolvedValueOnce({
       id: "roster-1",

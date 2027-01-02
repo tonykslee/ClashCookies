@@ -5,6 +5,7 @@ import { duskLedgerService } from "../src/services/DuskLedgerService";
 import * as settings from "../src/services/DuskGuildEconomySettings";
 import * as eligibility from "../src/services/DuskMarketEligibilityService";
 import * as exceptions from "../src/services/DuskEligibilityExceptionService";
+import * as duskAdmin from "../src/commands/DuskAdmin";
 
 const member = (id: string, administrator: boolean) => ({
   id,
@@ -224,6 +225,30 @@ describe("/dusk admin", () => {
     await hub.press("section", ["wallet"]);
     expect(hub.rendered()).toContain("no longer in this server");
     expect(duskLedgerService.getBalanceSummary).not.toHaveBeenCalled();
+  });
+
+  it("attaches a transaction record too long for the panel instead of failing to open it", async () => {
+    vi.spyOn(exceptions, "listDuskEligibilityExceptionEvents").mockResolvedValue([] as any);
+    vi.spyOn(duskLedgerService, "listAuditEntryPage").mockResolvedValue({
+      entries: [{ id: "entry-1", amount: 5, transactionType: "EARNING", reason: "reward", createdAt: new Date("2026-11-01T00:00:00.000Z") }],
+      nextCursor: null,
+    } as any);
+    vi.spyOn(duskLedgerService, "getSourceEventAudit").mockResolvedValue({} as any);
+    const fields = Array.from({ length: 5 }, (_, index) => ({ name: `Part ${index}`, value: `${index}`.repeat(1000) }));
+    vi.spyOn(duskAdmin, "buildSourceEmbed").mockReturnValue({ toJSON: () => ({ fields }) } as any);
+    const hub = await openHub();
+    await hub.press("member", ["member-2"]);
+    await hub.press("section", ["audit"]);
+    await hub.press("entry", ["entry-1"]);
+
+    const view = hub.view();
+    const shown = JSON.stringify(view.components[0].toJSON());
+    const textLength = (node: any): number =>
+      (node.type === 10 ? node.content.length : 0) + (node.components ?? []).reduce((sum: number, child: any) => sum + textLength(child), 0);
+    expect(textLength(view.components[0].toJSON())).toBeLessThanOrEqual(4000);
+    expect(shown).toContain("attachment://transaction-detail.txt");
+    expect(view.files).toHaveLength(1);
+    expect(String(view.files[0].attachment)).toContain(fields[4]!.value);
   });
 
   it("answers controls from an expired panel as expired", async () => {

@@ -11,6 +11,8 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { deliverDiscordEmbedMessages, packDiscordEmbeds, splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
+import { interactionFollowupIsEphemeral } from "../helper/discordInteractionVisibility";
 import { isPersonalUse, LINK_ACCOUNTS_URL } from "../helper/personalUse";
 import { isCwlPeriod } from "../services/AccountProfileLiveService";
 import { listPlayerLinksForDiscordUser } from "../services/PlayerLinkService";
@@ -309,7 +311,7 @@ export async function openSelfTodoFromAccounts(input: {
     });
     return;
   }
-  await interaction.editReply(result.payload);
+  await deliverTodoPayload(interaction, result.payload);
 }
 
 /** Purpose: parse todo-page button custom-id with requester/target scope and page type. */
@@ -427,21 +429,51 @@ function buildTodoComponentRows(
 const buildTodoTitle = (type: TodoType): string => `Todo - ${type}`;
 
 /** Purpose: build one todo embed for the selected page type. */
-function buildTodoEmbed(input: {
+export function buildTodoEmbeds(input: {
   selectedType: TodoType;
   linkedPlayerCount: number;
   pageText: string;
   sidebarState: TodoSidebarState;
-}): EmbedBuilder {
+}): EmbedBuilder[] | null {
   const pageIndex = TODO_TYPES.indexOf(input.selectedType);
   const safeIndex = pageIndex >= 0 ? pageIndex : 0;
-  return new EmbedBuilder()
-    .setColor(resolveTodoEmbedColor(input.sidebarState))
-    .setTitle(buildTodoTitle(input.selectedType))
-    .setDescription(input.pageText || "No todo rows available.")
-    .setFooter({
-      text: `Page ${safeIndex + 1}/${TODO_TYPES.length} - Linked players: ${input.linkedPlayerCount}`,
-    });
+  const split = splitDiscordDescriptionLines((input.pageText || "No todo rows available.").split("\n"));
+  if (!split.ok) return null;
+  return split.descriptions.map((description, index) => {
+    const embed = new EmbedBuilder()
+      .setColor(resolveTodoEmbedColor(input.sidebarState))
+      .setDescription(description);
+    if (index === 0) embed.setTitle(buildTodoTitle(input.selectedType));
+    if (index === split.descriptions.length - 1) {
+      embed.setFooter({
+        text: `Page ${safeIndex + 1}/${TODO_TYPES.length} - Linked players: ${input.linkedPlayerCount}`,
+      });
+    }
+    return embed;
+  });
+}
+
+async function deliverTodoPayload(
+  interaction: ChatInputCommandInteraction | ButtonInteraction,
+  payload: { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] },
+  content: string | null = null,
+  updateFirst = false,
+): Promise<void> {
+  const packed = packDiscordEmbeds(payload.embeds, content ?? undefined);
+  // A button that has not been answered yet puts the first page into its own message.
+  const respond = (first: object) =>
+    updateFirst && "update" in interaction ? interaction.update(first) : interaction.editReply(first);
+  if (!packed.ok) {
+    await respond({ content: `todo_render_overflow: ${packed.reason}.`, embeds: [], components: payload.components });
+    return;
+  }
+  await deliverDiscordEmbedMessages({
+    packed,
+    ephemeral: interactionFollowupIsEphemeral(interaction),
+    components: payload.components,
+    sendFirst: ({ ephemeral: _ephemeral, ...first }) => respond({ content: first.content ?? null, ...first }),
+    sendFollowup: (followup) => interaction.followUp(followup),
+  });
 }
 
 /** Purpose: map shared todo sidebar state into deterministic embed colors for command render. */
@@ -472,17 +504,17 @@ async function buildTodoRenderResult(input: {
   }
 
   const normalizedType = normalizeTodoType(input.selectedType);
+  const embeds = buildTodoEmbeds({
+    selectedType: normalizedType,
+    linkedPlayerCount: pages.linkedPlayerCount,
+    pageText: pages.pages[normalizedType],
+    sidebarState: pages.sidebarStateByType[normalizedType] ?? "default",
+  });
+  if (!embeds) return { ok: false, message: "todo_render_overflow: a row exceeds Discord's embed description limit." };
   return {
     ok: true,
     payload: {
-      embeds: [
-        buildTodoEmbed({
-          selectedType: normalizedType,
-          linkedPlayerCount: pages.linkedPlayerCount,
-          pageText: pages.pages[normalizedType],
-          sidebarState: pages.sidebarStateByType[normalizedType] ?? "default",
-        }),
-      ],
+      embeds,
       components: buildTodoComponentRows(input.scope, normalizedType),
     },
   };
@@ -506,17 +538,12 @@ async function buildPersonalTodoRenderResult(input: {
       message: `You have no linked accounts yet. [Link one on duskhq.xyz](<${LINK_ACCOUNTS_URL}>), then run \`/todo\` again.`,
     };
   }
+  const embeds = buildTodoEmbeds({ selectedType: type, linkedPlayerCount: view.linkedPlayerCount, pageText: view.page, sidebarState: view.sidebarState });
+  if (!embeds) return { ok: false, message: "todo_render_overflow: a row exceeds Discord's embed description limit." };
   return {
     ok: true,
     payload: {
-      embeds: [
-        buildTodoEmbed({
-          selectedType: type,
-          linkedPlayerCount: view.linkedPlayerCount,
-          pageText: view.page,
-          sidebarState: view.sidebarState,
-        }),
-      ],
+      embeds,
       components: buildTodoComponentRows(input.scope, type),
     },
   };
@@ -553,7 +580,7 @@ async function handlePersonalTodoButton(
       return;
     }
     await rememberLastViewedTodoType({ discordUserId: parsed.requesterUserId, type: parsed.type });
-    await interaction.editReply({ content: null, ...result.payload });
+    await deliverTodoPayload(interaction, result.payload);
   } catch (err) {
     console.error(`[todo] event=personal_button_failed user=${parsed.requesterUserId} type=${parsed.type} error=${formatError(err)}`);
     if (replaced()) return;
@@ -626,10 +653,7 @@ export async function handleTodoPageButtonInteraction(
     type: parsed.type,
   });
 
-  await interaction.update({
-    content: null,
-    ...result.payload,
-  });
+  await deliverTodoPayload(interaction, result.payload, null, true);
 }
 
 /** Purpose: handle `/todo` refresh button interactions with targeted scoped snapshot rebuild. */
@@ -717,10 +741,7 @@ export async function handleTodoRefreshButtonInteraction(
       type: parsed.type,
     });
 
-    await interaction.editReply({
-      content: null,
-      ...result.payload,
-    });
+    await deliverTodoPayload(interaction, result.payload);
   } catch (err) {
     console.error(
       `[todo-refresh] requester=${parsed.requesterUserId} target=${parsed.targetUserId} guild=${parsed.guildScopeId} type=${parsed.type} error=${formatError(err)}`,
@@ -731,10 +752,7 @@ export async function handleTodoRefreshButtonInteraction(
       scope: scope,
     });
     if (restoreResult.ok) {
-      await interaction.editReply({
-        content: null,
-        ...restoreResult.payload,
-      });
+      await deliverTodoPayload(interaction, restoreResult.payload);
     } else {
       await interaction.editReply({
         components: buildTodoComponentRows(
@@ -793,7 +811,8 @@ export async function runTodo(
         targetUserId: interaction.user.id,
       },
     });
-    await interaction.editReply(personal.ok ? personal.payload : personal.message);
+    if (personal.ok) await deliverTodoPayload(interaction, personal.payload);
+    else await interaction.editReply(personal.message);
     return;
   }
   const shouldRefreshNonTrackedCwl = selectedType === "CWL";
@@ -881,10 +900,7 @@ export async function runTodo(
     return;
   }
 
-  await interaction.editReply({
-    content: firstUseWarning,
-    ...result.payload,
-  });
+  await deliverTodoPayload(interaction, result.payload, firstUseWarning);
 }
 
 export const Todo: Command = {

@@ -164,7 +164,7 @@ function truncate(value: string, maxLength: number): string {
 
 function formatEntry(entry: DuskLedgerEntry, currencyEmoji: string | null): string {
   const timestamp = Math.floor(entry.createdAt.getTime() / 1000);
-  const reason = truncate(entry.reason.replaceAll(/\s+/g, " ").trim(), 90);
+  const reason = safeReason(entry.reason);
   return `<t:${timestamp}:d> · **${transactionLabel(entry.transactionType)} ${formatDuskits(formatAmount(entry.amount), currencyEmoji)}** · ${reason}`;
 }
 
@@ -185,9 +185,17 @@ function buildWalletEmbed(input: {
   quest: Awaited<ReturnType<typeof getDuskQuestProgress>>;
   currencyEmoji: string | null;
 }): EmbedBuilder {
-  const recentTransactions = input.recentEntries.length
-    ? input.recentEntries.map((entry) => formatEntry(entry, input.currencyEmoji)).join("\n")
-    : "No transactions yet.";
+  const recentTransactions: string[] = [];
+  for (const entry of input.recentEntries) {
+    const line = formatEntry(entry, input.currencyEmoji);
+    const previous = recentTransactions.at(-1);
+    if (previous && previous.length + line.length + 1 <= 1024) {
+      recentTransactions[recentTransactions.length - 1] = `${previous}\n${line}`;
+    } else {
+      if (line.length > 1024) throw new Error("dusk_wallet_transaction_row_overflow");
+      recentTransactions.push(line);
+    }
+  }
   const embed = new EmbedBuilder()
     .setTitle("Duskits Wallet")
     .setDescription("Duskits — alliance reward currency.")
@@ -197,7 +205,12 @@ function buildWalletEmbed(input: {
         ? [{ name: "Held for a purchase", value: formatDuskits(input.balance.reserved, input.currencyEmoji), inline: true }]
         : []),
       { name: "Lifetime earned", value: formatDuskits(input.lifetimeEarned, input.currencyEmoji), inline: true },
-      { name: "Recent transactions", value: truncate(recentTransactions, 1024) },
+      ...(recentTransactions.length
+        ? recentTransactions.map((value, index) => ({
+            name: index === 0 ? "Recent transactions" : `Recent transactions (${index + 1})`,
+            value,
+          }))
+        : [{ name: "Recent transactions", value: "No transactions yet." }]),
     );
   if (input.quest) embed.addFields({ name: "Weekly quest", value: questText(input.quest, input.currencyEmoji) });
   return embed;

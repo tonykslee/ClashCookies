@@ -103,11 +103,7 @@ const LINK_LIST_COLUMN_ALIAS_TO_ID: Record<string, LinkListColumnId> = {
 const LINK_LIST_LINKED_STATUS_EMOJI = "\u2705";
 const LINK_LIST_UNLINKED_STATUS_EMOJI = "\u274C";
 const EMBED_DESCRIPTION_LIMIT = 4096;
-const LINK_LIST_MAX_EMBEDS = 2;
-const LINK_LIST_MAX_TOTAL_DESCRIPTION_CHARS = 5200;
 const LINK_LIST_EMBED_DESCRIPTION_SAFE_LIMIT = 1500;
-const LINK_LIST_TRIM_SUFFIX_TEMPLATE =
-  "...and {hiddenRows} more rows hidden. Use another sort/filter or Refresh Data.";
 const LINK_LIST_EMBED_COLOR = 0x5865f2;
 
 export type LinkListRowViewModel = {
@@ -831,87 +827,6 @@ function chunkDescriptionLines(
   return chunks;
 }
 
-function trimLinkListDescriptionChunks(chunks: {
-  text: string;
-  lineCount: number;
-  rowCount: number;
-  lines: string[];
-}[]): {
-  chunks: {
-    text: string;
-    lineCount: number;
-    rowCount: number;
-    lines: string[];
-  }[];
-  hiddenRows: number;
-  trimmed: boolean;
-} {
-  const kept = chunks.slice(0, LINK_LIST_MAX_EMBEDS).map((chunk) => ({
-    ...chunk,
-    lines: [...chunk.lines],
-  }));
-  let hiddenRows = chunks.slice(LINK_LIST_MAX_EMBEDS).reduce((sum, chunk) => sum + chunk.rowCount, 0);
-  let trimmed = chunks.length > LINK_LIST_MAX_EMBEDS;
-
-  const suffixText = (count: number) =>
-    LINK_LIST_TRIM_SUFFIX_TEMPLATE.replace("{hiddenRows}", String(count));
-
-  const totalChars = (value: { text: string }[]): number =>
-    value.reduce((sum, chunk) => sum + chunk.text.length, 0);
-
-  const rebuildChunk = (chunk: {
-    text: string;
-    lineCount: number;
-    rowCount: number;
-    lines: string[];
-  }): void => {
-    chunk.text = chunk.lines.join("\n");
-    chunk.lineCount = chunk.lines.length;
-    chunk.rowCount = chunk.lines.filter((line) => isLinkListRowLine(line)).length;
-  };
-
-  const dropLastLine = (): boolean => {
-    for (let index = kept.length - 1; index >= 0; index -= 1) {
-      const chunk = kept[index];
-      if (chunk.lines.length === 0) continue;
-      const removed = chunk.lines.pop();
-      if (removed && isLinkListRowLine(removed)) {
-        hiddenRows += 1;
-      }
-      rebuildChunk(chunk);
-      while (kept.length > 0 && kept[kept.length - 1].lines.length === 0) {
-        kept.pop();
-      }
-      return true;
-    }
-    return false;
-  };
-
-  while (kept.length > 0) {
-    const suffix = hiddenRows > 0 ? suffixText(hiddenRows) : "";
-    const nextTotal = totalChars(kept) + suffix.length;
-    const last = kept[kept.length - 1];
-    const nextLastLength = last.text.length + suffix.length + (last.text.length > 0 ? 1 : 0);
-    if (
-      nextTotal <= LINK_LIST_MAX_TOTAL_DESCRIPTION_CHARS &&
-      nextLastLength <= EMBED_DESCRIPTION_LIMIT
-    ) {
-      break;
-    }
-    if (!dropLastLine()) break;
-    trimmed = true;
-  }
-
-  if (hiddenRows > 0 && kept.length > 0) {
-    const suffix = suffixText(hiddenRows);
-    const last = kept[kept.length - 1];
-    last.text = last.text.length > 0 ? `${last.text}\n${suffix}` : suffix;
-    last.lineCount = last.lines.length + 1;
-  }
-
-  return { chunks: kept, hiddenRows, trimmed };
-}
-
 // Description/embed helpers used by the command to render the list output.
 export function buildDescriptionEmbeds(
   title: string,
@@ -939,42 +854,28 @@ export function buildDescriptionEmbeds(
   }
 
   const totalRows = lines.filter((line) => isLinkListRowLine(line)).length;
-  const trimmedChunks = trimLinkListDescriptionChunks(chunks);
-  const embeds = trimmedChunks.chunks.map((chunk, index) => {
+  const renderedChunks = chunks;
+  const embeds = renderedChunks.map((chunk, index) => {
     const embed = new EmbedBuilder().setColor(LINK_LIST_EMBED_COLOR).setDescription(chunk.text);
     if (index === 0) {
       embed.setTitle(title);
     }
-    if (index === trimmedChunks.chunks.length - 1) {
+    if (index === renderedChunks.length - 1) {
       embed.setFooter({ text: `Sort: ${sortLabel}` });
     }
     return embed;
   });
 
-  if (embeds.length === 0) {
-    const suffix = LINK_LIST_TRIM_SUFFIX_TEMPLATE.replace(
-      "{hiddenRows}",
-      String(trimmedChunks.hiddenRows),
-    );
-    embeds.push(
-      new EmbedBuilder()
-        .setColor(LINK_LIST_EMBED_COLOR)
-        .setTitle(title)
-        .setFooter({ text: `Sort: ${sortLabel}` })
-        .setDescription(suffix),
-    );
-  }
-
   return {
     embeds,
-    renderedRows: Math.max(0, totalRows - trimmedChunks.hiddenRows),
-    hiddenRows: trimmedChunks.hiddenRows,
+    renderedRows: totalRows,
+    hiddenRows: 0,
     embedCount: embeds.length,
     totalDescriptionChars: embeds.reduce(
       (sum, embed) => sum + String(embed.data?.description ?? "").length,
       0,
     ),
-    trimmed: trimmedChunks.trimmed,
+    trimmed: false,
   };
 }
 

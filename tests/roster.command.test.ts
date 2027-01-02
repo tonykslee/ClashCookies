@@ -427,6 +427,19 @@ describe("/roster command", () => {
     vi.spyOn(rosterService, "createRoster");
     vi.spyOn(rosterService, "buildRosterSignupPayload");
     vi.spyOn(rosterService, "refreshRosterSignupPayload");
+    vi.spyOn(rosterService, "refreshPostedRoster").mockImplementation(async (input: any) => {
+      const payload = await rosterService.refreshRosterSignupPayload(input.rosterId, input.cocService ?? null, {
+        refreshButtonDisabled: false,
+        discordDisplayNamesByUserId: input.discordDisplayNamesByUserId ?? new Map(),
+      });
+      const channel = input.client?.channels?.fetch ? await input.client.channels.fetch("channel-1").catch(() => null) : null;
+      const message = channel?.messages?.fetch ? await channel.messages.fetch("message-1").catch(() => null) : null;
+      if (message?.edit) {
+        await message.edit({ embeds: payload.embeds ?? [payload.embed], components: payload.components });
+        return { outcome: "refreshed" } as any;
+      }
+      return { outcome: "message_not_found" } as any;
+    });
     vi.spyOn(rosterService, "recordRosterPostedMessage");
     vi.spyOn(rosterService, "findGuildRosterById");
     vi.spyOn(rosterService, "listGuildRosters");
@@ -1060,6 +1073,7 @@ describe("/roster command", () => {
         id: "roster-1",
         postedChannelId: null,
         postedMessageId: null,
+        createdAt: new Date("2026-04-20T00:00:00.000Z"),
       },
       groups: [
         { id: "group-confirmed", key: "confirmed", name: "Confirmed", description: null, sortOrder: 0 },
@@ -1087,12 +1101,16 @@ describe("/roster command", () => {
     }) as any;
     interaction.channel = {
       isTextBased: () => true,
+      // A real channel can be searched for an earlier copy of the post before a new one is sent.
+      permissionsFor: () => ({ has: () => true }),
+      messages: { fetch: vi.fn().mockResolvedValue(new Map()) },
       send: vi.fn().mockResolvedValue({
         id: "message-1",
         channelId: "channel-1",
         url: "https://discord.com/channels/guild-1/channel-1/message-1",
       }),
     };
+    interaction.client.user = { id: "bot-1" };
 
     await Roster.run({} as any, interaction as any);
 
@@ -1707,8 +1725,6 @@ describe("/roster command", () => {
     expect(String(addInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     );
-    const getRosterViewCallsBeforeMove = rosterService.getRosterView.mock.calls.length;
-
     const moveInteraction = makeInteraction({
       subcommand: "manage",
       roster: "roster-1",
@@ -1727,7 +1743,7 @@ describe("/roster command", () => {
     expect(String(moveInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Changed group for #PQL0289 to Confirmed",
     );
-    expect(rosterService.getRosterView.mock.calls.length).toBe(getRosterViewCallsBeforeMove + 1);
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
 
     const moveTargetInteraction = makeInteraction({
       subcommand: "manage",
@@ -2078,13 +2094,7 @@ describe("/roster command", () => {
 
     await Roster.run({} as any, interaction as any);
 
-    expect(rosterService.refreshRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: false,
-      }),
-    );
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
     expect(editedMessage.edit).toHaveBeenCalled();
     expect(String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Signed up #PQL0289",
@@ -4754,6 +4764,62 @@ describe("/roster command", () => {
     expect(editReply).toHaveBeenCalledWith("That roster is no longer available.");
   });
 
+  it("refreshes every page of the recorded post from its Refresh button", async () => {
+    (rosterService.getRosterView as any).mockResolvedValue({
+      roster: { id: "roster-1", postedMessageId: "message-1", postedChannelId: "channel-1" },
+    });
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue(makeRosterRefreshPayload(true, "Loading"));
+    (rosterService.refreshPostedRoster as any).mockResolvedValue({ outcome: "refreshed", rosterId: "roster-1" });
+    const editReply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      customId: "roster-post-action:refresh:roster-1",
+      user: { id: "111111111111111111" },
+      guildId: "guild-1",
+      inGuild: () => true,
+      memberPermissions: { has: vi.fn().mockReturnValue(true) },
+      message: { id: "message-1" },
+      client: {},
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply,
+      followUp: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    await handleRosterPostRefreshButtonInteraction(interaction, {} as any);
+
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
+    // Rewriting the embeds here would cut the post to its first page and drop its page marker.
+    for (const [payload] of editReply.mock.calls) expect(payload).not.toHaveProperty("embeds");
+    expect(interaction.followUp).not.toHaveBeenCalled();
+  });
+
+  it("leaves a paged post that is not on record untouched when its Refresh button is pressed", async () => {
+    (rosterService.getRosterView as any).mockResolvedValue({
+      roster: { id: "roster-1", postedMessageId: null, postedChannelId: null },
+    });
+    const editReply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      customId: "roster-post-action:refresh:roster-1",
+      user: { id: "111111111111111111" },
+      guildId: "guild-1",
+      inGuild: () => true,
+      memberPermissions: { has: vi.fn().mockReturnValue(true) },
+      message: {
+        id: "unrecorded-1",
+        embeds: [{ footer: { text: `[[_ccr1.${Buffer.from("roster-1").toString("base64url")}.0123456789abcdef0123456789abcdef.0000]]` } }],
+      },
+      client: {},
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply,
+      followUp: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    await handleRosterPostRefreshButtonInteraction(interaction, {} as any);
+
+    // Writing one page over it would drop the marker that `/roster post` needs to reconnect the set.
+    expect(editReply).not.toHaveBeenCalled();
+    expect(interaction.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+  });
+
   it("blocks roster post refresh actions when the user lacks the roster permission target", async () => {
     const interaction = {
       customId: "roster-post-action:refresh:roster-1",
@@ -5419,10 +5485,17 @@ describe("/roster command", () => {
     const deleteMessage = {
       delete: vi.fn().mockResolvedValue(undefined),
     };
+    const deleteContinuationMessage = {
+      delete: vi.fn().mockResolvedValue(undefined),
+    };
+    const deleteFetches: string[] = [];
     const deleteChannel = {
       isTextBased: () => true,
       messages: {
-        fetch: vi.fn().mockResolvedValue(deleteMessage),
+        fetch: vi.fn().mockImplementation(async (messageId: string) => {
+          deleteFetches.push(messageId);
+          return messageId === "continuation-2" ? deleteContinuationMessage : deleteMessage;
+        }),
       },
     };
     (interactionClientFetchMock as any).mockResolvedValueOnce(rosterChannel);
@@ -5636,20 +5709,7 @@ describe("/roster command", () => {
       guildId: "guild-1",
       rosterId: "roster-1",
     });
-    expect(rosterService.buildRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: true,
-      }),
-    );
-    expect(rosterService.refreshRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: false,
-      }),
-    );
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
     expect(String(refreshInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain("Refreshed the posted roster for CWL Alpha Signup.");
 
     (rosterService.deleteRoster as any).mockResolvedValue({
@@ -5668,6 +5728,7 @@ describe("/roster command", () => {
         lifecycleState: "OPEN",
         postedChannelId: "channel-1",
         postedMessageId: "message-1",
+        postedContinuationMessageIds: ["continuation-1"],
         postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/message-1",
         postedAt: null,
         createdByDiscordUserId: "111111111111111111",
@@ -5680,6 +5741,22 @@ describe("/roster command", () => {
       subcommand: "delete",
       roster: "roster-1",
     }) as any;
+    (rosterService.findGuildRosterById as any).mockResolvedValueOnce({
+      id: "roster-1",
+      guildId: "guild-1",
+      rosterType: "CWL",
+      rosterCategory: "signup",
+      title: "CWL Alpha Signup (Updated)",
+      postedChannelId: "channel-1",
+      postedMessageId: "message-1",
+      postedContinuationMessageIds: ["continuation-1"],
+    });
+    (rosterService.getRosterView as any).mockResolvedValueOnce({
+      roster: {
+        id: "roster-1", postedChannelId: "channel-1", postedMessageId: "message-2",
+        postedContinuationMessageIds: ["continuation-2"],
+      },
+    });
     deleteInteraction.client.channels.fetch = vi.fn().mockResolvedValue(deleteChannel);
     await Roster.run({} as any, deleteInteraction as any);
     expect(rosterService.findGuildRosterById).toHaveBeenCalledWith({
@@ -5690,6 +5767,8 @@ describe("/roster command", () => {
       rosterId: "roster-1",
     });
     expect(deleteMessage.delete).toHaveBeenCalled();
+    expect(deleteContinuationMessage.delete).toHaveBeenCalled();
+    expect(deleteFetches).toEqual(["message-2", "continuation-2"]);
     expect(String(deleteInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Deleted roster CWL Alpha Signup (Updated) after removing its posted Discord message and persisted signup data.",
     );
@@ -5716,6 +5795,9 @@ describe("/roster command", () => {
       updatedByDiscordUserId: "111111111111111111",
       createdAt: new Date("2026-04-20T00:00:00.000Z"),
       updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+    });
+    (rosterService.getRosterView as any).mockResolvedValueOnce({
+      roster: { id: "roster-1", postedChannelId: "channel-1", postedMessageId: "message-1", postedContinuationMessageIds: [] },
     });
     const failingMessage = {
       delete: vi.fn().mockRejectedValue(new Error("discord delete failed")),

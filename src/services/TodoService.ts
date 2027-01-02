@@ -125,7 +125,6 @@ type FwaPlayerCatalogTownHallRow = {
   lastSyncedAt: Date | null;
 };
 
-const DISCORD_DESCRIPTION_LIMIT = 4096;
 const TODO_RENDER_CACHE_TTL_MS = 30_000;
 const TODO_STALE_ACTIVE_WAR_MS = 2 * 60 * 1000;
 const TODO_STALE_ACTIVE_CWL_MS = 5 * 60 * 1000;
@@ -1288,7 +1287,7 @@ export function renderPersonalTodoPage(input: {
         };
   const suffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
   return {
-    page: `${truncateAtLine(view.description, DISCORD_DESCRIPTION_LIMIT - suffix.length)}${suffix}`,
+    page: `${view.description}${suffix}`,
     // Everything done is not claimed while some accounts are unknown or old.
     sidebarState: view.sidebarState === "complete" && entries.some((entry) => !entry.live || !entry.snapshot)
       ? "default"
@@ -1906,16 +1905,7 @@ function buildTodoPageDescription(input: {
     "",
     ...input.lines,
   ];
-  return truncateAtLine(lines.join("\n"), DISCORD_DESCRIPTION_LIMIT);
-}
-
-/** Purpose: keep whole lines only, so a clan link is never cut in half. */
-function truncateAtLine(text: string, limit: number): string {
-  if (text.length <= limit) return text;
-  const suffix = "\n...truncated";
-  const cut = text.slice(0, limit - suffix.length + 1);
-  const lineEnd = cut.lastIndexOf("\n");
-  return `${lineEnd > 0 ? cut.slice(0, lineEnd) : cut.slice(0, -1)}${suffix}`;
+  return lines.join("\n");
 }
 
 /** Purpose: build active WAR row status text without repeating group-level phase timing details. */

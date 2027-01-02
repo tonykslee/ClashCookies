@@ -273,6 +273,39 @@ describe("/recruitment dashboard", () => {
     );
   });
 
+  it("paginates a long alliance timer dashboard without truncating rows", async () => {
+    const tracked = Array.from({ length: 140 }, (_, index) => ({
+      tag: `#CLN${String(index).padStart(4, "0")}`,
+      name: `Long recruitment clan ${String(index).padStart(3, "0")} ${"x".repeat(20)}`,
+      shortName: `C${index}`,
+    }));
+    prismaMock.trackedClan.findMany.mockResolvedValue(tracked);
+    cooldownRows.push(...tracked.map((clan) => ({
+      clanTag: clan.tag,
+      platform: "discord" as const,
+      expiresAt: new Date("2026-04-09T12:00:00Z"),
+    })));
+    const { interaction, handlers } = createDashboardInteraction();
+    await Recruitment.run({} as any, interaction as any, {} as any);
+    const first = getLastPayload(interaction);
+    const firstEmbed = first.embeds[0].toJSON();
+    expect(firstEmbed.footer.text).toContain("Page 1/");
+    expect(firstEmbed.description.length).toBeLessThanOrEqual(4096);
+    expect(firstEmbed.description).toContain("Long recruitment clan 000");
+    expect(firstEmbed.description).not.toContain("Long recruitment clan 139");
+
+    const descriptions = [firstEmbed.description];
+    let currentEmbed = firstEmbed;
+    for (let page = 1; page < 10 && !currentEmbed.description.includes("Long recruitment clan 139"); page += 1) {
+      await handlers.collect?.(createButtonComponent("recruitment-dashboard:dashboard-1:page:next"));
+      currentEmbed = getLastPayload(interaction).embeds[0].toJSON();
+      descriptions.push(currentEmbed.description);
+    }
+    expect(currentEmbed.footer.text).toContain("Page 4/");
+    expect(currentEmbed.description).toContain("Long recruitment clan 139");
+    expect(descriptions.reduce((total, description) => total + (description.match(/Long recruitment clan \d{3}/g) ?? []).length, 0)).toBe(140);
+  });
+
   it("falls back to the stored sync timezone when available", async () => {
     settingsStore.set("user_timezone:user-1", "America/Chicago");
     const { interaction } = createDashboardInteraction();

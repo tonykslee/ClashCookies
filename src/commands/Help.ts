@@ -572,6 +572,20 @@ export function moveHelpDetailPage(
   );
 }
 
+/** Purpose: move the overview navigation index without changing the selected command detail page. */
+export function moveHelpOverviewPage(
+  state: HelpRenderState,
+  delta: number,
+  pageCount: number,
+): void {
+  if (pageCount <= 0) {
+    state.page = 0;
+    return;
+  }
+
+  state.page = Math.max(0, Math.min(state.page + delta, pageCount - 1));
+}
+
 export const Help: Command = {
   name: "help",
   description: "Browse commands, examples, and usage details",
@@ -661,19 +675,19 @@ export const Help: Command = {
             ).length;
 
             if (component.customId === `help-prev:${interaction.id}`) {
-              moveHelpDetailPage(
-                state,
-                -1,
-                selectedCommandPageCount,
-              );
+              if (state.detailView) {
+                moveHelpDetailPage(state, -1, selectedCommandPageCount);
+              } else {
+                moveHelpOverviewPage(state, -1, Math.ceil(commands.length / OVERVIEW_PAGE_SIZE));
+              }
             } else if (
               component.customId === `help-next:${interaction.id}`
             ) {
-              moveHelpDetailPage(
-                state,
-                1,
-                selectedCommandPageCount,
-              );
+              if (state.detailView) {
+                moveHelpDetailPage(state, 1, selectedCommandPageCount);
+              } else {
+                moveHelpOverviewPage(state, 1, Math.ceil(commands.length / OVERVIEW_PAGE_SIZE));
+              }
             } else if (component.customId === `help-back:${interaction.id}`) {
               state.detailView = false;
             } else if (component.customId === `help-close:${interaction.id}`) {

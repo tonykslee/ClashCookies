@@ -43,6 +43,45 @@ export async function findOwnMessage(
   return "UNKNOWN";
 }
 
+/**
+ * Purpose: find all bot-owned messages matching a marker when a post may have continuations. "TOO_BUSY" means the
+ * history is readable but longer than the scan limit; "UNKNOWN" means it could not be read. With `keepPartial`,
+ * matches seen before the limit are returned instead of "TOO_BUSY", marked `truncated`. History is read newest first,
+ * so every message newer than a returned one was searched.
+ */
+export async function findOwnMessages(
+  client: Client,
+  channel: any,
+  since: Date,
+  matches: (message: any) => boolean,
+  options: { keepPartial?: boolean } = {},
+): Promise<(any[] & { truncated?: boolean }) | "UNKNOWN" | "TOO_BUSY"> {
+  const botUserId = client.user?.id;
+  if (!botUserId || !channel.messages || !channel.permissionsFor?.(botUserId)?.has(PermissionFlagsBits.ReadMessageHistory)) {
+    return "UNKNOWN";
+  }
+
+  const notBefore = since.getTime() - CLOCK_SKEW_MS;
+  const found: any[] = [];
+  let before: string | undefined;
+  try {
+    for (let page = 0; page < HISTORY_MAX_PAGES; page += 1) {
+      const messages: any[] = [
+        ...(await channel.messages.fetch({ limit: HISTORY_PAGE_SIZE, before, cache: false })).values(),
+      ];
+      found.push(...messages.filter((message) => message.author?.id === botUserId && matches(message)));
+      if (messages.length < HISTORY_PAGE_SIZE) return found;
+      const oldest = messages.reduce((a, b) => (a.createdTimestamp <= b.createdTimestamp ? a : b));
+      if (oldest.createdTimestamp < notBefore) return found;
+      before = oldest.id;
+    }
+    return options.keepPartial && found.length > 0 ? Object.assign(found, { truncated: true }) : "TOO_BUSY";
+  } catch (error) {
+    console.error(`[discord] own_message_search_failed channelId=${channel.id} error=${formatError(error)}`);
+  }
+  return "UNKNOWN";
+}
+
 /** Purpose: a channel the bot can post in and read back, or the reason it cannot. */
 export async function resolvePostingChannel(
   client: Client,

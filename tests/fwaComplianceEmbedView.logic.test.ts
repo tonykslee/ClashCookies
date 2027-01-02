@@ -49,6 +49,32 @@ function flattenButtons(components: ReturnType<typeof buildFwaComplianceEmbedVie
 }
 
 describe("buildFwaComplianceEmbedView", () => {
+  it("pages a long compliance row without discarding its tail", () => {
+    const longName = `Member ${"x".repeat(1800)}`;
+    const input = {
+      userId: "123",
+      key: "long-row",
+      isFwa: true,
+      clanName: "Rocky Road",
+      warId: 777,
+      expectedOutcome: "WIN" as const,
+      warStartTime: null,
+      warEndTime: null,
+      attacksCount: 1,
+      participantsCount: 1,
+      missedBoth: [],
+      notFollowingPlan: [makeViolation(1, longName)],
+      activeView: "fwa_main" as const,
+      mainPage: 0,
+      missedPage: 0,
+    };
+    const pages = Array.from({ length: 5 }, (_, page) => buildFwaComplianceEmbedView({ ...input, mainPage: page }))
+      .slice(0, buildFwaComplianceEmbedView(input).mainPageCount);
+    const rendered = pages.map((page) => toEmbedJson(page.embed).fields?.find((field) => field.name.startsWith("Plan Violations"))?.value ?? "").join("");
+    expect(buildFwaComplianceEmbedView(input).mainPageCount).toBeGreaterThan(1);
+    expect(rendered.replace(/\s/g, "")).toContain(longName.replace(/\s/g, ""));
+  });
+
   it("renders summary without participants or divider and formats violations as per-attack lines", () => {
     const rendered = buildFwaComplianceEmbedView({
       userId: "123",

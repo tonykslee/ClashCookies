@@ -122,6 +122,7 @@ vi.mock("../src/prisma", () => ({
 }));
 
 import {
+  buildTodoEmbeds,
   buildTodoRefreshButtonCustomId,
   buildTodoPageButtonCustomId,
   handleTodoPageButtonInteraction,
@@ -170,6 +171,8 @@ function makeTodoInteraction(input: {
     },
     deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+    ephemeral: input.visibility !== "public",
   };
 }
 
@@ -392,6 +395,22 @@ function expectTodoPagesLastUpdatedAt(
 }
 
 describe("/todo command", () => {
+  it("builds full ordered continuation embeds for a long todo page", () => {
+    const rows = Array.from({ length: 180 }, (_, index) => `${index + 1}. ${"Account status detail ".repeat(3)}#TAG${String(index).padStart(4, "0")}`);
+    const pageText = rows.join("\n");
+    const embeds = buildTodoEmbeds({
+      selectedType: "WAR",
+      linkedPlayerCount: rows.length,
+      pageText,
+      sidebarState: "incomplete",
+    });
+    expect(embeds).not.toBeNull();
+    expect(embeds!.length).toBeGreaterThan(1);
+    expect(embeds!.map((embed) => embed.data.description).join("\n")).toBe(pageText);
+    expect(embeds![0]?.data.title).toBe("Todo - WAR");
+    expect(embeds!.at(-1)?.data.footer?.text).toContain("Linked players: 180");
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
@@ -5742,6 +5761,32 @@ describe("/todo pagination buttons", () => {
       expect(embed.title).toBe(`Todo - ${check.type}`);
       expect(String(embed.description ?? "")).toContain(check.contains);
       expect(interaction.reply).not.toHaveBeenCalled();
+    }
+  });
+
+  it("keeps overflow pages private when a button is pressed on a private view", async () => {
+    const alphabet = "PYLQGRJCUV0289";
+    prismaMock.playerLink.findMany.mockResolvedValue(
+      Array.from({ length: 300 }, (_, index) => ({
+        playerTag: `#PY${alphabet[Math.floor(index / 196) % 14]}${alphabet[Math.floor(index / 14) % 14]}${alphabet[index % 14]}`,
+        createdAt: new Date("2026-03-01T00:00:00.000Z"),
+      })),
+    );
+    const privateMessage = { id: "999999999999999999", flags: { has: () => true } };
+    for (const press of ["page", "refresh"] as const) {
+      const scope = { guildScopeId: "123456789012345678", requesterUserId: "111111111111111111", targetUserId: "111111111111111111", type: "GAMES" as const };
+      const interaction: any = {
+        ...makeTodoButtonInteraction({
+          customId: press === "page" ? buildTodoPageButtonCustomId(scope) : buildTodoRefreshButtonCustomId(scope),
+        }),
+        message: privateMessage,
+        ephemeral: null,
+      };
+      if (press === "page") await handleTodoPageButtonInteraction(interaction, makeCocServiceSpy() as any);
+      else await handleTodoRefreshButtonInteraction(interaction, makeCocServiceSpy() as any);
+
+      expect(interaction.followUp).toHaveBeenCalled();
+      for (const [payload] of interaction.followUp.mock.calls) expect(payload.ephemeral).toBe(true);
     }
   });
 

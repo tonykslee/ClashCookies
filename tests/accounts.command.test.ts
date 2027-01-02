@@ -1150,16 +1150,29 @@ describe("/accounts command", () => {
     await collect(nextButton);
     const nextPayload = nextButton.update.mock.calls[0][0] as any;
     const nextDescription = readEmbedDescription(nextPayload.embeds[0]);
-    expect(nextDescription).toContain("Bravo Clan");
-    expect(nextDescription).not.toContain("Alpha Clan");
+    expect(nextDescription).toContain("Alpha Clan");
+    expect(nextDescription).not.toContain("Bravo Clan");
     expect(nextDescription.length).toBeLessThanOrEqual(4096);
+
+    const allPages = [firstPageDescription, nextDescription];
+    let currentPayload = nextPayload;
+    for (let index = 0; index < 20; index += 1) {
+      const nextControl = currentPayload?.components?.[0]?.components?.find((control: any) => control.data?.custom_id?.endsWith(":next"));
+      if (nextControl?.data?.disabled) break;
+      const button = makeButtonInteraction("accounts:777777777777777777:next");
+      await collect(button);
+      currentPayload = button.update.mock.calls[0][0] as any;
+      allPages.push(readEmbedDescription(currentPayload.embeds[0]));
+    }
+    const renderedAccountRows = allPages.reduce((total, description) => total + (description.match(/OpenPlayerProfile/g) ?? []).length, 0);
+    expect(renderedAccountRows).toBe(200);
+    expect(allPages.at(-1)).toContain("Bravo Clan");
 
     const refreshButton = makeButtonInteraction("accounts:777777777777777777:refresh");
     await collect(refreshButton);
     const refreshPayload = refreshButton.update.mock.calls[0][0] as any;
     const refreshDescription = readEmbedDescription(refreshPayload.embeds[0]);
     expect(refreshDescription).toContain("Bravo Clan");
-    expect(refreshDescription).not.toContain("Alpha Clan");
     expect(refreshDescription.length).toBeLessThanOrEqual(4096);
     expect(getEmbedDescription(interaction)).toContain("Bravo Clan");
     listPlayerLinksSpy.mockRestore();

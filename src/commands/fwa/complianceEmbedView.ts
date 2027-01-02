@@ -117,11 +117,17 @@ function paginateBlocks(blocks: string[], separator = "\n\n"): string[] {
       pages.push(current);
       current = "";
     }
-    if (block.length <= PAGE_CONTENT_LIMIT) {
-      current = block;
-      continue;
+    // Long single records still remain visible over ordered pages. Splitting a long
+    // line is preferable to silently replacing the tail with a truncation marker.
+    for (let offset = 0; offset < block.length; offset += PAGE_CONTENT_LIMIT) {
+      const part = block.slice(offset, offset + PAGE_CONTENT_LIMIT);
+      if (current) pages.push(current);
+      current = part;
+      if (offset + PAGE_CONTENT_LIMIT < block.length) {
+        pages.push(current);
+        current = "";
+      }
     }
-    pages.push(`${block.slice(0, PAGE_CONTENT_LIMIT - 12)}\n(+truncated)`);
   }
 
   if (current) {
@@ -344,7 +350,7 @@ function buildMainEmbed(input: {
   const violationPages = paginateBlocks(sortedViolations.map(renderViolationBlock));
   const page = clampPage(input.page, violationPages.length);
   const value = violationPages[page] ?? "No plan violations found.";
-  const safeValue = value.length <= FIELD_LIMIT ? value : `${value.slice(0, FIELD_LIMIT - 12)}\n(+truncated)`;
+  const safeValue = value;
 
   const embed = new EmbedBuilder()
     .setTitle(`FWA War Compliance \u2014 ${input.clanName}`)
@@ -399,7 +405,7 @@ function buildMissedEmbed(input: {
   const missedPages = paginateBlocks(missedLines, "\n");
   const page = clampPage(input.page, missedPages.length);
   const value = missedPages[page] ?? "No players missed both attacks.";
-  const safeValue = value.length <= FIELD_LIMIT ? value : `${value.slice(0, FIELD_LIMIT - 12)}\n(+truncated)`;
+  const safeValue = value;
   const warIdLabel = input.warId ?? "unknown";
 
   const embed = new EmbedBuilder()

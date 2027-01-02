@@ -31,6 +31,7 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { rosterPageMarkersFromMessage } from "../helper/rosterMessageMarker";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import {
   resolveTownHallEmojiMap,
@@ -98,6 +99,7 @@ import {
 import { showRosterMutationApplyingState } from "../services/RosterInteractionStateService";
 import { syncRosterRoleAssignments } from "../services/RosterRoleSyncService";
 import { refreshSeasonIndexForRoster } from "../services/CwlSeasonIndex";
+import { withPersistentDiscordMessageLock } from "../services/DiscordPersistentMessagePages";
 import {
   postRosterSignupMessage,
   syncRosterRolesForRoster,
@@ -881,60 +883,26 @@ async function refreshExistingRosterPost(
   rosterId: string,
   cocService?: CoCService | null,
 ): Promise<boolean> {
-  const rosterView = await rosterService.getRosterView(rosterId);
-  if (rosterView) void refreshSeasonIndexForRoster(interaction.client, rosterView.roster);
-  if (!rosterView?.roster.postedChannelId || !rosterView.roster.postedMessageId) {
-    return false;
-  }
+  return (await refreshExistingRosterPostStatus(interaction, rosterId, cocService)) === true;
+}
 
-  const loadingPayload = await rosterService.buildRosterSignupPayload(rosterId, null, {
-    discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
+async function refreshExistingRosterPostStatus(
+  interaction: {
+    client: Client;
+    guild?: { members?: { cache: Map<string, { displayName: string }> } | null } | null;
+  },
+  rosterId: string,
+  cocService?: CoCService | null,
+): Promise<boolean | "primary_missing"> {
+  const result = await rosterService.refreshPostedRoster({
+    rosterId,
+    client: interaction.client,
+    cocService: cocService ?? null,
     emojiClient: interaction.client,
-    refreshButtonDisabled: true,
-  });
-  if (!loadingPayload) {
-    return false;
-  }
-
-  const channel = await interaction.client.channels.fetch(rosterView.roster.postedChannelId).catch(() => null);
-  if (!channel?.isTextBased() || !("messages" in channel)) {
-    return false;
-  }
-
-  const message = await channel.messages.fetch(rosterView.roster.postedMessageId).catch(() => null);
-  if (!message) {
-    return false;
-  }
-
-  await message.edit({
-    embeds: [loadingPayload.embed],
-    components: loadingPayload.components,
-  }).catch(() => undefined);
-
-  const payload = await rosterService.refreshRosterSignupPayload(rosterId, cocService ?? null, {
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-    emojiClient: interaction.client,
-    refreshButtonDisabled: false,
   });
-  if (!payload) {
-    const restoredPayload = await rosterService.buildRosterSignupPayload(rosterId, null, {
-      discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-      emojiClient: interaction.client,
-      refreshButtonDisabled: false,
-    });
-    if (restoredPayload) {
-      await message.edit({
-        embeds: [restoredPayload.embed],
-        components: restoredPayload.components,
-      }).catch(() => undefined);
-    }
-    return false;
-  }
-
-  await message.edit({
-    embeds: [payload.embed],
-    components: payload.components,
-  });
+  if (result.outcome === "message_not_found") return "primary_missing";
+  if (result.outcome !== "refreshed") return false;
   await syncRosterRolesForRoster(interaction.client, rosterId);
   return true;
 }
@@ -947,22 +915,36 @@ async function deletePostedRosterMessage(
     return true;
   }
 
-  const channel = await interaction.client.channels.fetch(roster.postedChannelId).catch(() => null);
+  let channel: any;
+  try {
+    channel = await interaction.client.channels.fetch(roster.postedChannelId);
+  } catch (error) {
+    return (error as { code?: unknown } | null)?.code === 10003;
+  }
   if (!channel?.isTextBased() || !("messages" in channel)) {
     return false;
   }
 
-  const message = await channel.messages.fetch(roster.postedMessageId).catch(() => null);
-  if (!message) {
-    return false;
-  }
-
+  /** Purpose: treat only Discord's explicit deleted-resource codes as already cleaned. */
+  const isMissing = (error: unknown) => {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === 10008 || code === 10003;
+  };
   try {
+    const message = await channel.messages.fetch(roster.postedMessageId);
     await message.delete();
-    return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (!isMissing(error)) return false;
   }
+  for (const continuationId of roster.postedContinuationMessageIds ?? []) {
+    try {
+      const continuation = await channel.messages.fetch(continuationId);
+      await continuation.delete();
+    } catch (error) {
+      if (!isMissing(error)) return false;
+    }
+  }
+  return true;
 }
 
 function buildRosterPostSettingsActions(lifecycleState: RosterRecord["lifecycleState"]) {
@@ -1377,6 +1359,51 @@ function buildRosterClearConfirmationPanel(rosterId: string): {
   };
 }
 
+/**
+ * Purpose: refresh the recorded signup post across all of its messages. Only the buttons are touched here, so the
+ * page identity kept in the embeds survives until the shared reconciliation rewrites every page.
+ */
+async function refreshRecordedRosterPost(
+  interaction: ButtonInteraction,
+  rosterId: string,
+  cocService: CoCService,
+): Promise<void> {
+  const setButtons = async (refreshButtonDisabled: boolean): Promise<boolean> => {
+    const payload = await rosterService.buildRosterSignupPayload(rosterId, null, {
+      emojiClient: interaction.client,
+      refreshButtonDisabled,
+    });
+    if (!payload) return false;
+    await interaction.editReply({ components: payload.components });
+    return true;
+  };
+  if (!(await setButtons(true))) {
+    await interaction.followUp({ content: "That roster is no longer available.", ephemeral: true });
+    return;
+  }
+  const result = await rosterService
+    .refreshPostedRoster({
+      rosterId,
+      client: interaction.client,
+      cocService,
+      emojiClient: interaction.client,
+      discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
+    })
+    .catch((error) => {
+      console.error(`[roster] event=refresh_button_failed rosterId=${rosterId} error=${formatError(error)}`);
+      return null;
+    });
+  if (result?.outcome === "refreshed") {
+    // The shared refresh indexes the roster before members are re-read; index what was just drawn.
+    void refreshSeasonIndexForRoster(interaction.client, rosterId);
+    return;
+  }
+  await setButtons(false).catch(() => undefined);
+  await interaction
+    .followUp({ content: "That roster could not be refreshed right now. Try again shortly.", ephemeral: true })
+    .catch(() => undefined);
+}
+
 export async function handleRosterPostRefreshButtonInteraction(
   interaction: ButtonInteraction,
   cocService: CoCService,
@@ -1393,6 +1420,22 @@ export async function handleRosterPostRefreshButtonInteraction(
   }
 
   await interaction.deferUpdate();
+
+  const pressedId = interaction.message?.id;
+  const recorded = pressedId ? await rosterService.getRosterView(parsed.rosterId) : null;
+  if (recorded && recorded.roster.postedMessageId === pressedId) {
+    await refreshRecordedRosterPost(interaction, parsed.rosterId, cocService);
+    return;
+  }
+
+  // A paged copy that is not on record must keep its page marker so `/roster post` can reconnect it.
+  if (rosterPageMarkersFromMessage(interaction.message).length > 0) {
+    await interaction.followUp({
+      content: "This post isn't the one on record, so it wasn't changed. A roster manager can run `/roster post` to reconnect it.",
+      ephemeral: true,
+    });
+    return;
+  }
 
   const loadingPayload = await rosterService.buildRosterSignupPayload(parsed.rosterId, null, {
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
@@ -3987,7 +4030,7 @@ async function handleRosterPostSubcommand(
     postedByDiscordUserId: interaction.user.id,
     cocService,
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-    refreshExistingPost: () => refreshExistingRosterPost(interaction, roster.id, cocService),
+    refreshExistingPost: () => refreshExistingRosterPostStatus(interaction, roster.id, cocService),
   });
   if (result.outcome === "no_channel") {
     await interaction.editReply("This command can only post to a text channel.");
@@ -4804,17 +4847,19 @@ async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInterac
     return;
   }
 
-  const postedMessageDeleted = await deletePostedRosterMessage(interaction, roster);
-  if (!postedMessageDeleted) {
+  const deleteResult = await withPersistentDiscordMessageLock(`roster:${roster.id}`, async () => {
+    const latest = await rosterService.getRosterView(roster.id);
+    if (!latest) return { outcome: "roster_not_found" as const };
+    if (!(await deletePostedRosterMessage(interaction, latest.roster))) return { outcome: "cleanup_failed" as const };
+    return rosterService.deleteRoster({ rosterId: roster.id });
+  });
+  if (deleteResult.outcome === "cleanup_failed") {
     await interaction.editReply(
       "I couldn't remove the posted Discord message, so the roster was left intact. Try the delete again once the message cleanup issue is resolved.",
     );
     return;
   }
-
-  const deleted = await rosterService.deleteRoster({
-    rosterId: roster.id,
-  });
+  const deleted = deleteResult;
   if (deleted.outcome === "roster_not_found") {
     await interaction.editReply("That roster is no longer available.");
     return;

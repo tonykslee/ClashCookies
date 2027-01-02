@@ -64,7 +64,6 @@ type AccountsView = "overview" | "competitive";
 const ACCOUNTS_DESCRIPTION_LIMIT = 4096;
 const ACCOUNTS_DESCRIPTION_RESERVE = 100;
 const ACCOUNTS_USABLE_DESCRIPTION_LIMIT = ACCOUNTS_DESCRIPTION_LIMIT - ACCOUNTS_DESCRIPTION_RESERVE;
-const ACCOUNTS_TRUNCATION_LINE = "\u2026and more accounts not shown.";
 const ACCOUNTS_REFRESH_QUEUE_SOURCE = "accounts:list:refresh";
 const ACCOUNT_OBSERVATION_WINDOW_MS = 24 * 60 * 60 * 1000;
 const ACCOUNT_OBSERVATION_WARNING = "⚠️";
@@ -193,51 +192,6 @@ function renderAccountPageText(
     : prefixLines.join("\n");
   if (!body) return prefix;
   return prefix ? `${prefix}\n\n${body}` : body;
-}
-
-function appendBlockIfFits(
-  currentLines: string[],
-  blockLines: string[],
-  linkedDiscordLine: string | null,
-  headerLines: string[],
-): string[] | null {
-  const nextLines = currentLines.length > 0 ? [...currentLines, "", ...blockLines] : [...blockLines];
-  return renderAccountPageText(nextLines, linkedDiscordLine, headerLines).length <= ACCOUNTS_USABLE_DESCRIPTION_LIMIT
-    ? nextLines
-    : null;
-}
-
-function truncateGroupBlockToFit(
-  blockLines: string[],
-  linkedDiscordLine: string | null,
-  headerLines: string[],
-): string[] {
-  const truncated: string[] = [];
-  for (const line of blockLines) {
-    const nextLines = [...truncated, line];
-    if (renderAccountPageText(nextLines, linkedDiscordLine, headerLines).length > ACCOUNTS_USABLE_DESCRIPTION_LIMIT) {
-      break;
-    }
-    truncated.push(line);
-  }
-
-  if (truncated.length < blockLines.length) {
-    while (
-      truncated.length > 0 &&
-      renderAccountPageText([...truncated, ACCOUNTS_TRUNCATION_LINE], linkedDiscordLine, headerLines).length >
-        ACCOUNTS_USABLE_DESCRIPTION_LIMIT
-    ) {
-      truncated.pop();
-    }
-    if (
-      renderAccountPageText([...truncated, ACCOUNTS_TRUNCATION_LINE], linkedDiscordLine, headerLines).length <=
-      ACCOUNTS_USABLE_DESCRIPTION_LIMIT
-    ) {
-      truncated.push(ACCOUNTS_TRUNCATION_LINE);
-    }
-  }
-
-  return truncated;
 }
 
 function buildAccountsTagAutocompleteChoices(
@@ -412,9 +366,10 @@ function buildPages(input: {
 
   for (const group of groups) {
     const groupLines = buildAccountGroupBlockLines(group, townHallEmojiByLevel, view, competitiveBadges, nowMs);
-    const appended = appendBlockIfFits(lines, groupLines, linkedDiscordLine, headerLines);
-    if (appended !== null) {
-      lines = appended;
+    const groupHeading = groupLines[0] ?? "**Unknown Clan**";
+    const fullCandidate = lines.length > 0 ? [...lines, "", ...groupLines] : groupLines;
+    if (renderAccountPageText(fullCandidate, linkedDiscordLine, headerLines).length <= ACCOUNTS_USABLE_DESCRIPTION_LIMIT) {
+      lines = fullCandidate;
       continue;
     }
 
@@ -422,15 +377,19 @@ function buildPages(input: {
       pages.push(renderAccountPageText(lines, linkedDiscordLine, headerLines));
       lines = [];
     }
-
-    if (renderAccountPageText(groupLines, linkedDiscordLine, headerLines).length <= ACCOUNTS_USABLE_DESCRIPTION_LIMIT) {
-      lines = groupLines;
-      continue;
-    }
-
-    const truncatedLines = truncateGroupBlockToFit(groupLines, linkedDiscordLine, headerLines);
-    if (truncatedLines.length > 0) {
-      lines = truncatedLines;
+    // Continue oversized clans on another page with their heading repeated, so no account row disappears.
+    lines = [groupHeading];
+    for (const line of groupLines.slice(1)) {
+      const candidate = [...lines, line];
+      if (renderAccountPageText(candidate, linkedDiscordLine, headerLines).length <= ACCOUNTS_USABLE_DESCRIPTION_LIMIT) {
+        lines = candidate;
+        continue;
+      }
+      pages.push(renderAccountPageText(lines, linkedDiscordLine, headerLines));
+      lines = [groupHeading, line];
+      if (renderAccountPageText(lines, linkedDiscordLine, headerLines).length > ACCOUNTS_USABLE_DESCRIPTION_LIMIT) {
+        throw new Error("An account row exceeds Discord's description limit and cannot be rendered safely.");
+      }
     }
   }
 

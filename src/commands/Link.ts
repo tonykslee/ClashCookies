@@ -21,6 +21,8 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { toPositiveCompoWeight } from "../helper/compoActualWeight";
+import { deliverDiscordEmbedMessages, packDiscordEmbeds } from "../helper/discordMessagePacker";
+import { interactionFollowupIsEphemeral } from "../helper/discordInteractionVisibility";
 import { collapseCompoWarWeightBucketForDisplay } from "../helper/compoWarWeightBuckets";
 import { prisma } from "../prisma";
 import { CoCService } from "../services/CoCService";
@@ -1313,9 +1315,14 @@ async function updateDeferredLinkListInteraction(
       return;
     }
 
-    await interaction.editReply({
-      content: null,
-      ...result.payload,
+    const packed = packDiscordEmbeds(result.payload.embeds);
+    if (!packed.ok) throw new Error(`packer_rejected:${packed.reason}`);
+    await deliverDiscordEmbedMessages({
+      packed,
+      ephemeral: interactionFollowupIsEphemeral(interaction),
+      components: result.payload.components,
+      sendFirst: ({ ephemeral: _ephemeral, ...payload }) => interaction.editReply({ ...payload, content: null }),
+      sendFollowup: (payload) => interaction.followUp(payload),
     });
   } catch (err) {
     const code =
@@ -2797,7 +2804,18 @@ export const Link: Command = {
       return;
     }
 
-    await interaction.editReply(result.payload);
+    const packed = packDiscordEmbeds(result.payload.embeds);
+    if (!packed.ok) {
+      await interaction.editReply({ content: `link_list_too_large: unable to render complete list (${packed.reason}).`, embeds: [], components: [] });
+      return;
+    }
+    await deliverDiscordEmbedMessages({
+      packed,
+      ephemeral: false,
+      components: result.payload.components,
+      sendFirst: ({ ephemeral: _ephemeral, ...payload }) => interaction.editReply({ ...payload, content: null }),
+      sendFollowup: (payload) => interaction.followUp(payload),
+    });
   },
   autocomplete: async (interaction: AutocompleteInteraction) => {
     const focused = interaction.options.getFocused(true);
