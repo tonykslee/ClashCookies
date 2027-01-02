@@ -1,2 +1,2 @@
 ALTER TABLE "Roster"
-ADD COLUMN "postedContinuationMessageIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
+ADD COLUMN "postedContinuationMessageIds" JSONB NOT NULL DEFAULT '[]';

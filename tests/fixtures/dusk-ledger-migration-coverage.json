@@ -289,7 +289,7 @@
     },
     {
       "path": "prisma/migrations/20270102050000_add_roster_continuation_message_ids/migration.sql",
-      "sha256": "916eb3d56fd5b537a78e43c4a3e351028b956a50f9cf3b0182216e4f1de25a82"
+      "sha256": "a7cd433227565a45ab648bb4eacbcdd962a947d27bca0edaa5fd5eaf8f0ed0eb"
     }
   ]
 }

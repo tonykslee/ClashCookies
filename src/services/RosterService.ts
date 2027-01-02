@@ -1910,7 +1910,7 @@ type RosterRecordLike = {
   lifecycleState: string;
   postedChannelId: string | null;
   postedMessageId: string | null;
-  postedContinuationMessageIds?: string[];
+  postedContinuationMessageIds?: unknown;
   postedMessageUrl: string | null;
   postedAt: Date | null;
   createdByDiscordUserId: string | null;

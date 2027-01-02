@@ -9,13 +9,13 @@ const migrationPath = fileURLToPath(new URL(
 ));
 
 describe("roster continuation message migration", () => {
-  it("adds an empty non-null message ID array so existing posts remain valid", () => {
+  it("adds an empty non-null message ID list so existing posts remain valid", () => {
     const schema = readFileSync(schemaPath, "utf8");
     const migration = readFileSync(migrationPath, "utf8");
     const roster = schema.match(/model Roster \{([\s\S]*?)\n\}/)?.[1] ?? "";
 
-    expect(roster).toMatch(/postedContinuationMessageIds\s+String\[\]\s+@default\(\[\]\)/);
-    expect(migration).toContain('ADD COLUMN "postedContinuationMessageIds" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];');
+    expect(roster).toMatch(/postedContinuationMessageIds\s+Json\s+@default\("\[\]"\)/);
+    expect(migration).toContain('ADD COLUMN "postedContinuationMessageIds" JSONB NOT NULL DEFAULT \'[]\';');
     expect(migration).not.toContain("DROP COLUMN");
   });
 });

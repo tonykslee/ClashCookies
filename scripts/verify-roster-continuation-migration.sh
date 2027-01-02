@@ -40,11 +40,11 @@ BEGIN
   IF (SELECT "postedMessageId" FROM "Roster" WHERE "id" = 'existing-roster') <> 'primary-1' THEN
     RAISE EXCEPTION 'existing primary message changed';
   END IF;
-  IF (SELECT "postedContinuationMessageIds" FROM "Roster" WHERE "id" = 'existing-roster') <> ARRAY[]::TEXT[] THEN
+  IF (SELECT "postedContinuationMessageIds" FROM "Roster" WHERE "id" = 'existing-roster') <> '[]'::jsonb THEN
     RAISE EXCEPTION 'existing roster continuation default is not empty';
   END IF;
   INSERT INTO "Roster" ("id") VALUES ('new-roster');
-  IF (SELECT "postedContinuationMessageIds" FROM "Roster" WHERE "id" = 'new-roster') <> ARRAY[]::TEXT[] THEN
+  IF (SELECT "postedContinuationMessageIds" FROM "Roster" WHERE "id" = 'new-roster') <> '[]'::jsonb THEN
     RAISE EXCEPTION 'new roster continuation default is not empty';
   END IF;
 END $$;
