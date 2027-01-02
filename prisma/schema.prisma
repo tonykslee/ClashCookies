@@ -3138,6 +3138,19 @@ enum DuskReversalResolutionType {
   DECLINED
 }
 
+enum DiscordLevelMilestonePresentOutcome {
+  PRESENT_ISSUED
+  PRESENTS_DISABLED
+  MEMBER_NOT_ENROLLED
+  EARNING_HELD
+  WEEKLY_ISSUANCE_CAP
+}
+
+enum DuskLevelPresentState {
+  UNOPENED
+  OPENED
+}
+
 /// Append-only: the newest event per member and rule decides whether that exception is active.
 model DuskEligibilityExceptionEvent {
   id              Int      @id @default(autoincrement())
@@ -3172,6 +3185,11 @@ model DuskIdentity {
   weightLabNonces     WeightLabRewardNonce[]
   weightLabLinks      WeightLabRewardLink[]
   weightLabObservations WeightLabRewardObservation[]
+  discordLevelProgress DiscordLevelProgress[]
+  discordActivityReceipts DiscordActivityReceipt[]
+  discordLevelMilestones DiscordLevelMilestone[]
+  discordLevelPresentWeeks DuskLevelPresentWeek[]
+  discordLevelPresents DuskLevelPresent[]
 }
 
 /// The only live mapping from a Discord principal to its opaque Dusk identity.
@@ -3309,6 +3327,7 @@ model DuskLedgerEntry {
   reversalResolution DuskLedgerReversalResolution? @relation("DuskReversalResolutionEntry")
   settledReservation DuskWalletReservation?
   weightLabObservation WeightLabRewardObservation?
+  discordLevelPresent DuskLevelPresent?
 
   @@unique([walletId, idempotencyKey])
   @@unique([id, guildId])
@@ -3354,6 +3373,97 @@ model DuskLedgerSourceEventClaim {
   @@index([walletId, createdAt])
   @@unique([ledgerEntryId, guildId])
   @@unique([ledgerEntryId, guildId, walletId])
+}
+
+/// Guild-local Discord XP. Identity is the existing opaque Dusk principal; no wallet or enrollment is implied.
+model DiscordLevelProgress {
+  guildId        String
+  identityId     String   @db.Uuid
+  totalXp        BigInt   @default(0)
+  lastQualifiedAt DateTime?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  identity       DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+
+  @@id([guildId, identityId])
+  @@index([identityId])
+  @@index([guildId, totalXp(sort: Desc), identityId])
+}
+
+/// Short-lived distinct-message receipt. Stores only a digest of the Discord message ID, never its content.
+model DiscordActivityReceipt {
+  id            String   @id @default(cuid())
+  guildId       String
+  identityId    String   @db.Uuid
+  messageDigest String   @db.Char(64)
+  messageAt     DateTime
+  expiresAt     DateTime
+  createdAt     DateTime @default(now())
+  identity      DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+
+  @@unique([guildId, messageDigest])
+  @@index([identityId, messageAt])
+  @@index([expiresAt])
+}
+
+/// One immutable outcome for every durable level crossing; capped or ineligible crossings never get backfilled.
+model DiscordLevelMilestone {
+  id                   String   @id @default(cuid())
+  guildId              String
+  identityId           String   @db.Uuid
+  level                Int
+  crossingXp           BigInt
+  reachedAt            DateTime
+  presentWeekStart     DateTime? @db.Date
+  presentCapSnapshot   Int?
+  presentOutcome       DiscordLevelMilestonePresentOutcome
+  curveVersion         String   @db.VarChar(64)
+  presentPolicyVersion String?  @db.VarChar(64)
+  createdAt            DateTime @default(now())
+  identity             DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+  present              DuskLevelPresent?
+
+  @@unique([guildId, identityId, level])
+  @@unique([id, guildId, identityId, level])
+  @@index([identityId, reachedAt])
+  @@index([guildId, level, reachedAt])
+}
+
+/// Atomic per-identity weekly present issuance bucket. Count increments at issue time, never at open time.
+model DuskLevelPresentWeek {
+  guildId      String
+  identityId   String   @db.Uuid
+  weekStart    DateTime @db.Date
+  issuedCount  Int      @default(0)
+  updatedAt    DateTime @updatedAt
+  identity     DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+
+  @@id([guildId, identityId, weekStart])
+  @@index([identityId, weekStart])
+}
+
+/// One fixed, private reward for one eligible level crossing. DuskLedgerService remains the only currency owner.
+model DuskLevelPresent {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  guildId           String
+  identityId        String   @db.Uuid
+  level             Int
+  milestoneId       String   @unique
+  rewardAmount      Int
+  policyVersion     String   @db.VarChar(64)
+  issuedWeekStart   DateTime @db.Date
+  issuedAt          DateTime @default(now())
+  state             DuskLevelPresentState @default(UNOPENED)
+  openedAt          DateTime?
+  ledgerEntryId     String?  @unique
+  identity          DuskIdentity @relation(fields: [identityId], references: [id], onDelete: Restrict)
+  milestone         DiscordLevelMilestone @relation(fields: [milestoneId, guildId, identityId, level], references: [id, guildId, identityId, level], onDelete: Restrict)
+  ledgerEntry       DuskLedgerEntry? @relation(fields: [ledgerEntryId], references: [id], onDelete: Restrict)
+
+  @@unique([guildId, identityId, level])
+  @@unique([milestoneId, guildId, identityId, level])
+  @@index([guildId, identityId, state, issuedAt])
+  @@index([identityId, issuedWeekStart])
 }
 
 /// Immutable audit record for a reversal that could not be applied without overdrawing.
