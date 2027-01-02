@@ -1080,6 +1080,19 @@ function resolveTrackedWarSides(
   return null;
 }
 
+/** Purpose: tell a war that can be stored for this clan from one the game returned with parts missing. */
+function isUsableLeagueWar(war: ClanWar, trackedClanTag: string): boolean {
+  if (!war.state || !war.clan?.tag || !war.opponent?.tag) return false;
+  const sides = resolveTrackedWarSides(trackedClanTag, war);
+  if (!sides) return true;
+  const { members } = sides.ownSide;
+  if (!Array.isArray(members)) return false;
+  // The game leaves `attacks` out until a member attacks, so only an attack without its result is a gap.
+  return members.every(
+    (member) => member.tag && !member.attacks?.some((attack) => attack.stars == null || attack.destructionPercentage == null),
+  );
+}
+
 function buildObservedRound(input: {
   trackedClanTag: string;
   season: string;
@@ -1288,7 +1301,7 @@ async function loadObservedTrackedClanState(input: {
   // missing from wars that could all be read simply has no opponent that day.
   const unreadRoundDays: number[] = [];
   let fetchFailure: { error: unknown } | undefined;
-  if (group && !Array.isArray(group.rounds) && isCurrentRoundState(String(group.state ?? ""))) {
+  if (group && !Array.isArray(group.rounds) && /^(preparation|inWar|ended|warEnded)$/.test(String(group.state))) {
     fetchFailure = { error: new Error("league group has no rounds") };
   }
 
@@ -1316,7 +1329,7 @@ async function loadObservedTrackedClanState(input: {
         });
         input.warByWarTag.set(warTag, war);
       }
-      if (!war?.state || !war.clan?.tag || !war.opponent?.tag) {
+      if (!war || !isUsableLeagueWar(war, input.trackedClanTag)) {
         warMissing = true;
         continue;
       }
@@ -2093,21 +2106,22 @@ export class CwlStateService {
       const currentRoundCountForClan = currentRoundPlan ? 1 : 0;
       const currentMemberCountForClan = currentRoundPlan?.memberRows.length ?? 0;
 
-      const currentPrepSnapshotPlan = observed.currentPreparationRound
-        ? {
-            eventInstanceId,
-            roundDay: observed.currentPreparationRound.roundDay,
-            clanName: observed.currentPreparationRound.clanName,
-            opponentTag: observed.currentPreparationRound.opponentTag,
-            opponentName: observed.currentPreparationRound.opponentName,
-            roundState: observed.currentPreparationRound.roundState,
-            leagueGroupState: observed.currentPreparationRound.leagueGroupState,
-            preparationStartTime: observed.currentPreparationRound.preparationStartTime,
-            startTime: observed.currentPreparationRound.startTime,
-            endTime: observed.currentPreparationRound.endTime,
-            lineupJson: buildPrepSnapshotLineupJson(observed.currentPreparationRound.members),
-            sourceUpdatedAt: observed.currentPreparationRound.sourceUpdatedAt,
-          }
+      const prepSnapshotPlanFor = (round: ObservedCwlRound) => ({
+        eventInstanceId,
+        roundDay: round.roundDay,
+        clanName: round.clanName,
+        opponentTag: round.opponentTag,
+        opponentName: round.opponentName,
+        roundState: round.roundState,
+        leagueGroupState: round.leagueGroupState,
+        preparationStartTime: round.preparationStartTime,
+        startTime: round.startTime,
+        endTime: round.endTime,
+        lineupJson: buildPrepSnapshotLineupJson(round.members),
+        sourceUpdatedAt: round.sourceUpdatedAt,
+      });
+      let currentPrepSnapshotPlan = observed.currentPreparationRound
+        ? prepSnapshotPlanFor(observed.currentPreparationRound)
         : null;
 
       const historyRoundPlans = observed.historyRounds.map((round) => ({
@@ -2188,7 +2202,9 @@ export class CwlStateService {
                 })
               : null;
           if (storedRound && isUnreadAndRunning(storedRound)) {
-            // Still the best knowledge of today's round until it can be read again.
+            // Still the best knowledge of today's round until it can be read again. The round read instead is the next
+            // day's preparation, which belongs in the snapshot beside it.
+            if (observed.currentRound) currentPrepSnapshotPlan = prepSnapshotPlanFor(observed.currentRound);
           } else if (currentRoundPlan) {
             await tx.currentCwlRound.upsert({
               where: {

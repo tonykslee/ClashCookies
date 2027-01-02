@@ -1191,6 +1191,11 @@ describe("CwlStateService", () => {
   it.each([
     ["missing", null, true],
     ["without clans", { state: "inWar" }, true],
+    ["without a lineup", { ...buildNeutralLeagueWar("#2QG2C08UP"), clan: { tag: "#2QG2C08UP" } }, true],
+    ["missing an attack's result", {
+      ...buildNeutralLeagueWar("#2QG2C08UP"), state: "warEnded",
+      clan: { tag: "#2QG2C08UP", members: [{ tag: "#PYLQ0289", attacks: [{ destructionPercentage: 50 }] }] },
+    }, true],
     ["without a state", { ...buildNeutralLeagueWar("#2QG2C08UP"), state: undefined }, true],
     // A group with an odd number of clans leaves one without an opponent.
     ["between two other clans", buildNeutralLeagueWar("#QGRJ2222"), false],
@@ -1210,13 +1215,13 @@ describe("CwlStateService", () => {
     expect(Boolean(result.fetchFailures)).toBe(gap);
   });
 
-  it("reports a league group that lists no rounds at all", async () => {
+  it.each([["inWar", 1], ["ended", 1], ["notInWar", undefined]])("handles a %s league group that lists no rounds", async (state, gaps) => {
     const result = await cwlStateService.refreshTrackedCwlStateForClan({
-      cocService: { getClanWarLeagueGroup: async () => ({ season: "2026-04", state: "inWar" }), getClanWarLeagueWar: vi.fn() } as any,
+      cocService: { getClanWarLeagueGroup: async () => ({ season: "2026-04", state }), getClanWarLeagueWar: vi.fn() } as any,
       clanTag: "#2QG2C08UP",
       season: "2026-04",
     });
-    expect(result.fetchFailures).toHaveLength(1);
+    expect(result.fetchFailures?.length).toBe(gaps);
   });
 
   it.each([

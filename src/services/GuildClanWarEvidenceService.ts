@@ -74,19 +74,29 @@ export function guildClanPollSlice(
   return [...clanTags.slice(start), ...clanTags.slice(0, start)].slice(0, limit);
 }
 
+/** Whether a lineup entry lacks its player, or an attack lacks its order or result. */
+const hasIncompleteMember = (war: ClanWar) =>
+  (war.clan?.members ?? []).some(
+    (member) =>
+      !member.tag ||
+      member.attacks?.some((attack) => attack.order == null || attack.stars == null || attack.destructionPercentage == null),
+  );
+
 /**
  * Purpose: store one observed war of a server clan. Idempotent: the lineup and each attack are written once, and an
- * ended war never goes back to in progress. Preparation and unreadable wars write nothing.
+ * ended war never goes back to in progress. Preparation and unreadable wars write nothing. A finished war with an
+ * incomplete attack stays in progress, which readers treat as incomplete, so nobody is shown as having missed it.
  */
 export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, now = new Date()): Promise<boolean> {
-  const state = String(war?.state ?? "");
-  if (state !== "inWar" && state !== "warEnded") return false;
+  const observedState = String(war?.state ?? "");
+  if (observedState !== "inWar" && observedState !== "warEnded") return false;
   const warStartTime = parseCocTime(war?.startTime);
   const warEndTime = parseCocTime(war?.endTime);
   const teamSize = war?.teamSize;
   const attacksPerMember = war?.attacksPerMember;
   if (!warStartTime || !warEndTime || !teamSize || !attacksPerMember || !war?.clan?.members?.length) return false;
 
+  const state = hasIncompleteMember(war) ? "inWar" : observedState;
   const key = { clanTag, warStartTime };
   const defenders = new Map((war?.opponent?.members ?? []).map((member) => [member.tag, member]));
   const members = (war?.clan?.members ?? []).flatMap((member) =>
@@ -137,7 +147,7 @@ export async function recordGuildClanWar(clanTag: string, war: ClanWar | null, n
               defenderTownHall: defender?.townhallLevel ?? null,
               stars: attack.stars,
               destruction: attack.destructionPercentage,
-              firstSeenAt: state === "inWar" ? now : null,
+              firstSeenAt: observedState === "inWar" ? now : null,
             },
           ];
         }),
@@ -163,11 +173,8 @@ async function collectWar(coc: CurrentWarSource, clanTag: string, now: Date): Pr
   if (!(await recordGuildClanWar(clanTag, war, now)) && (state === "inWar" || state === "warEnded")) {
     throw new Error("war answer is incomplete");
   }
-  // The rest is stored; an attack without its result is left out until the game gives it.
-  const unscored = (war.clan?.members ?? []).some((member) =>
-    member.attacks?.some((attack) => attack.order == null || attack.stars == null || attack.destructionPercentage == null),
-  );
-  if (unscored) throw new Error("war answer has an incomplete attack");
+  // The rest is stored; the missing part is left out until the game gives it.
+  if (hasIncompleteMember(war)) throw new Error("war answer has an incomplete member or attack");
   return "answered";
 }
 

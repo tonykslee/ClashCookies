@@ -1029,6 +1029,59 @@ describe.skipIf(!databaseUrl)("server clan collection through the real scheduler
     expect(await job()).toMatchObject({ status: "idle", metadata: { sources: { cwl: { answered: 1, failed: 0 } } } });
   }, 20_000);
 
+  it("keeps both the running league round and the next day's lineup when only the running one cannot be read", async () => {
+    await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
+    await turnOn(SERVER_A);
+    const war = (state: string, day: number) => ({
+      body: { ...leagueWar, state, startTime: `2027010${day}T070000.000Z`, endTime: `2027010${day + 1}T070000.000Z` },
+    });
+    const [today, tomorrow] = ["clanwarleagues/wars/#2RVGJYLQ9", "clanwarleagues/wars/#2RVGJYLQ8"];
+    answers[`clans/${FWA}/currentwar/leaguegroup`] = { body: { ...league, rounds: [{ warTags: ["#2RVGJYLQ9"] }, { warTags: ["#2RVGJYLQ8"] }] } };
+    answers[today!] = war("inWar", 2);
+    answers[tomorrow!] = war("preparation", 3);
+    const stored = async () => [
+      (await prisma.currentCwlRound.findMany()).map((round) => [round.roundDay, round.roundState]),
+      (await prisma.currentCwlPrepSnapshot.findMany()).map((round) => round.roundDay),
+    ];
+    await begin();
+    expect(await stored()).toEqual([[[1, "inWar"]], [2]]);
+
+    answers[today!] = { status: 404, body: { reason: "notFound" } };
+    await pass();
+    expect(await stored()).toEqual([[[1, "inWar"]], [2]]);
+    // Also when tomorrow's lineup is first announced while today cannot be read.
+    await prisma.currentCwlPrepSnapshot.deleteMany();
+    await pass();
+    expect(await stored()).toEqual([[[1, "inWar"]], [2]]);
+  }, 20_000);
+
+  it("does not replace a stored league lineup with an answer that lacks one", async () => {
+    await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
+    await turnOn(SERVER_A);
+    await begin();
+    expect(await prisma.cwlRoundMemberHistory.count()).toBe(1);
+    answers["clanwarleagues/wars/#2RVGJYLQ9"] = { body: { ...leagueWar, opponent: { tag: FWA, stars: 0 } } };
+    await pass();
+    expect(await job()).toMatchObject({ status: "failed", metadata: { sources: { cwl: { failed: 1 } } } });
+    expect(await prisma.cwlRoundMemberHistory.count()).toBe(1);
+  }, 20_000);
+
+  it("does not call a war finished while part of an attack is unknown", async () => {
+    await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
+    await turnOn(SERVER_A);
+    const ended = (given: object) => ({
+      body: { ...regularWar, state: "warEnded", clan: { tag: COMPETITIVE, stars: 3, members: [member("#P2YLQGRV", [given])] } },
+    });
+    const { stars: _stars, ...unscored } = attack;
+    answers[`clans/${COMPETITIVE}/currentwar`] = ended(unscored);
+    await begin();
+    expect(await prisma.guildClanWar.findMany({ select: { state: true } })).toEqual([{ state: "inWar" }]);
+    answers[`clans/${COMPETITIVE}/currentwar`] = ended(attack);
+    await pass();
+    expect(await prisma.guildClanWar.findMany({ select: { state: true } })).toEqual([{ state: "warEnded" }]);
+    expect(await prisma.guildClanWarAttack.count()).toBe(1);
+  }, 20_000);
+
   it("leaves clans for the next pass when time runs out, and starts there", async () => {
     await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
     await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
