@@ -15,6 +15,7 @@ import {
   TextDisplayBuilder,
 } from "discord.js";
 import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskEarningRuleId, type DuskEligibilityRuleId, type DuskGuildEconomyConfig } from "../services/DuskGuildEconomySettings";
+import { DISCORD_LEVEL_COOLDOWN_CHOICES } from "../services/discordLeveling/contracts";
 
 export type DuskSetupPanelV2Page =
   | "overview"
@@ -80,6 +81,12 @@ export type DuskSetupEarningRuleView = {
 
 export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item" |
   "discord-leveling" | "discord-presents" | "discord-leaderboard" | "discord-cooldown" | "discord-weekly-cap";
+
+export function nextDiscordLevelCooldown(current: number): number {
+  const index = DISCORD_LEVEL_COOLDOWN_CHOICES.indexOf(current as (typeof DISCORD_LEVEL_COOLDOWN_CHOICES)[number]);
+  if (index < 0) return 120;
+  return DISCORD_LEVEL_COOLDOWN_CHOICES[index + 1] ?? DISCORD_LEVEL_COOLDOWN_CHOICES[0];
+}
 
 export type DuskSetupPanelV2Input = {
   guildName: string;

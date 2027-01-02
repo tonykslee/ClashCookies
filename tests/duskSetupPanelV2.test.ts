@@ -1,12 +1,24 @@
 import { describe, expect, it } from "vitest";
 import { MessageFlags } from "discord.js";
 import { defaultDuskGuildEconomyConfig } from "../src/services/DuskGuildEconomySettings";
+import { DISCORD_LEVEL_COOLDOWN_CHOICES } from "../src/services/discordLeveling/contracts";
 import {
+  nextDiscordLevelCooldown,
   buildDuskSetupPanelV2,
   validateDuskSetupPanelAction,
   type DuskSetupEligibilityRuleView,
   type DuskSetupPanelV2Input,
 } from "../src/commands/DuskSetupPanelV2";
+
+describe("Discord leveling cooldown choices", () => {
+  it("cycles only supported cooldown values and defaults invalid values to 120 seconds", () => {
+    expect(DISCORD_LEVEL_COOLDOWN_CHOICES).toEqual([60, 120, 180, 300, 600]);
+    expect(DISCORD_LEVEL_COOLDOWN_CHOICES.map((value) => nextDiscordLevelCooldown(value)))
+      .toEqual([120, 180, 300, 600, 60]);
+    expect(nextDiscordLevelCooldown(30)).toBe(120);
+    expect(nextDiscordLevelCooldown(900)).toBe(120);
+  });
+});
 
 const GUILD = "123456789012345678";
 const ADMIN = "234567890123456789";

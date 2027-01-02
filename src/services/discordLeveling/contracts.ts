@@ -14,6 +14,8 @@ export const DEFAULT_DISCORD_LEVEL_CONFIG = {
   excludedCategoryIds: [] as string[],
 } as const;
 
+export const DISCORD_LEVEL_COOLDOWN_CHOICES = [60, 120, 180, 300, 600] as const;
+
 /**
  * No authenticated Dusk identity-erasure journal, startup replay gate, or leveling restore proof
  * exists yet. This is intentionally code-owned: a caller-supplied readiness value cannot enable

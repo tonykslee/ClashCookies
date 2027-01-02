@@ -63,6 +63,22 @@ describe("guild Dusk economy settings", () => {
       ...base,
       discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, messageCooldownSeconds: -1 },
     }))).toBeNull();
+    for (const cooldown of [30, 900]) {
+      expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+        ...base,
+        discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, messageCooldownSeconds: cooldown },
+      }))?.discordLeveling.messageCooldownSeconds).toBe(120);
+    }
+    for (const cap of [0, 1, 2, 3]) {
+      expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+        ...base,
+        discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, weeklyPresentIssuanceCap: cap },
+      }))).not.toBeNull();
+    }
+    expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
+      ...base,
+      discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, weeklyPresentIssuanceCap: 4 },
+    }))).toBeNull();
     expect(parseDuskGuildEconomyConfig(GUILD, JSON.stringify({
       ...base,
       discordLeveling: { ...DEFAULT_DISCORD_LEVEL_CONFIG, excludedChannelIds: ["not-a-snowflake"] },

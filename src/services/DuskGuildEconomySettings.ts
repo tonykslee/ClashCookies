@@ -4,7 +4,7 @@
  */
 import { Prisma } from "@prisma/client";
 import { prisma } from "../prisma";
-import { DEFAULT_DISCORD_LEVEL_CONFIG, type DiscordLevelGuildConfig } from "./discordLeveling/contracts";
+import { DEFAULT_DISCORD_LEVEL_CONFIG, DISCORD_LEVEL_COOLDOWN_CHOICES, type DiscordLevelGuildConfig } from "./discordLeveling/contracts";
 
 export const DUSK_GUILD_ECONOMY_SETTINGS_VERSION = 1;
 export const DUSK_MARKET_PERSONAL_PLUS_ONE = "DUSKITS_PLUS_ONE";
@@ -224,8 +224,18 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   const transfer = decoded.transfer;
   const market = decoded.market;
   const accountEligibility = decoded.accountEligibility;
-  const discordLeveling = isRecord(decoded.discordLeveling)
-    ? { ...DEFAULT_DISCORD_LEVEL_CONFIG, ...decoded.discordLeveling }
+  const savedDiscordLeveling = isRecord(decoded.discordLeveling) ? decoded.discordLeveling : null;
+  const savedCooldown = savedDiscordLeveling?.messageCooldownSeconds;
+  const discordLeveling = savedDiscordLeveling
+    ? {
+      ...DEFAULT_DISCORD_LEVEL_CONFIG,
+      ...savedDiscordLeveling,
+      // Earlier setup builds offered these two values; normalize only those known values so
+      // legacy Dusk settings remain readable while the unsupported cooldown is retired.
+      messageCooldownSeconds: savedCooldown === 30 || savedCooldown === 900
+        ? DEFAULT_DISCORD_LEVEL_CONFIG.messageCooldownSeconds
+        : savedCooldown ?? DEFAULT_DISCORD_LEVEL_CONFIG.messageCooldownSeconds,
+    }
     : DEFAULT_DISCORD_LEVEL_CONFIG;
   const product = isRecord(market) ? market.personalPlusOne : null;
   const audit = decoded.audit;
@@ -239,9 +249,9 @@ export function parseDuskGuildEconomyConfig(guildId: string, value: string): Dus
   if (!isRecord(discordLeveling) || typeof discordLeveling.levelingEnabled !== "boolean" ||
     typeof discordLeveling.presentsEnabled !== "boolean" || typeof discordLeveling.leaderboardEnabled !== "boolean" ||
     discordLeveling.rawAnalyticsEnabled !== false || !Number.isSafeInteger(discordLeveling.messageCooldownSeconds) ||
-    (discordLeveling.messageCooldownSeconds as number) < 1 || (discordLeveling.messageCooldownSeconds as number) > 2_147_483_647 ||
+    !DISCORD_LEVEL_COOLDOWN_CHOICES.includes(discordLeveling.messageCooldownSeconds as (typeof DISCORD_LEVEL_COOLDOWN_CHOICES)[number]) ||
     !Number.isSafeInteger(discordLeveling.weeklyPresentIssuanceCap) || (discordLeveling.weeklyPresentIssuanceCap as number) < 0 ||
-    (discordLeveling.weeklyPresentIssuanceCap as number) > 2_147_483_647 ||
+    (discordLeveling.weeklyPresentIssuanceCap as number) > 3 ||
     !validTimestamp(discordLeveling.levelingActivatedAt) || !validTimestamp(discordLeveling.presentsActivatedAt) ||
     !Array.isArray(discordLeveling.excludedChannelIds) || discordLeveling.excludedChannelIds.length > 100 ||
     discordLeveling.excludedChannelIds.some((id) => typeof id !== "string" || !/^\d{15,22}$/.test(id)) ||
@@ -319,9 +329,9 @@ function applyPatch(config: DuskGuildEconomyConfig, patch: DuskGuildEconomyPatch
   if (!isRecord(next.discordLeveling) || typeof next.discordLeveling.levelingEnabled !== "boolean" ||
     typeof next.discordLeveling.presentsEnabled !== "boolean" || typeof next.discordLeveling.leaderboardEnabled !== "boolean" ||
     next.discordLeveling.rawAnalyticsEnabled !== false || !Number.isSafeInteger(next.discordLeveling.messageCooldownSeconds) ||
-    next.discordLeveling.messageCooldownSeconds < 1 || next.discordLeveling.messageCooldownSeconds > 2_147_483_647 ||
+    !DISCORD_LEVEL_COOLDOWN_CHOICES.includes(next.discordLeveling.messageCooldownSeconds as (typeof DISCORD_LEVEL_COOLDOWN_CHOICES)[number]) ||
     !Number.isSafeInteger(next.discordLeveling.weeklyPresentIssuanceCap) || next.discordLeveling.weeklyPresentIssuanceCap < 0 ||
-    next.discordLeveling.weeklyPresentIssuanceCap > 2_147_483_647 ||
+    next.discordLeveling.weeklyPresentIssuanceCap > 3 ||
     !validTimestamp(next.discordLeveling.levelingActivatedAt) || !validTimestamp(next.discordLeveling.presentsActivatedAt) ||
     !Array.isArray(next.discordLeveling.excludedChannelIds) || next.discordLeveling.excludedChannelIds.length > 100 ||
     next.discordLeveling.excludedChannelIds.some((id) => !/^\d{15,22}$/.test(id)) || new Set(next.discordLeveling.excludedChannelIds).size !== next.discordLeveling.excludedChannelIds.length ||

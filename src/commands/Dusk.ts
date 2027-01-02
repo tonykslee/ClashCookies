@@ -66,6 +66,7 @@ import { buildTransferOffersView, buildTransferPanelView } from "./DuskTransfers
 import {
   ELIGIBILITY_RULE_TEXT,
   buildDuskSetupPanelV2,
+  nextDiscordLevelCooldown,
   duskSetupSettingValue,
   isDuskSetupSetting,
   validateDuskSetupPanelAction,
@@ -958,9 +959,8 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
           await save(component.user.id, { discordLeveling: { leaderboardEnabled: enabled } }, `Guild administrator set Discord level leaderboard ${enabled ? "on" : "off"}`);
           page = "discord-leveling";
         } else if (action === "discord-cooldown-next") {
-          const choices = [30, 60, 120, 180, 300, 600, 900];
           const current = state.config.discordLeveling.messageCooldownSeconds;
-          const next = choices[(choices.indexOf(current) + 1) % choices.length] ?? 120;
+          const next = nextDiscordLevelCooldown(current);
           await save(component.user.id, { discordLeveling: { messageCooldownSeconds: next } }, `Guild administrator set level XP cooldown to ${next} seconds`);
           page = "discord-leveling";
         } else if (action === "discord-weekly-cap-next") {

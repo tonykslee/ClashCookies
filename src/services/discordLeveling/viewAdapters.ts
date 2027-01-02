@@ -86,6 +86,8 @@ export async function authorizeDiscordLevelControl(input: {
   if (!parsed) return { allowed: false, reason: "malformed" };
   if (!input.interactionGuildId || input.interactionGuildId !== parsed.guildId) return { allowed: false, reason: "wrong-guild" };
   if (input.interactionUserId !== parsed.ownerId) return { allowed: false, reason: "wrong-owner" };
+  // The immutable privacy gate precedes member, present, and wallet lookups.
+  if (!DUSK_DISCORD_LEVEL_PRIVACY_READY) return { allowed: false, reason: "privacy-unverified" };
   const context = { guildId: parsed.guildId, ownerId: parsed.ownerId };
   const state = await input.reload(parsed.guildId, parsed.ownerId, parsed.resourceId).catch(() => null);
   if (!state) return { allowed: false, reason: "unavailable" };

@@ -57,7 +57,7 @@ describe("Discord leveling owner adapters", () => {
     expect(reader.readLeaderboard).not.toHaveBeenCalled();
   });
 
-  it("binds control actions to the live guild and owner, then reloads the present before opening", async () => {
+  it("binds controls to the live guild and owner, then privacy-blocks before loading a present", async () => {
     const customId = buildDiscordLevelCustomId("open", context, "present-opaque");
     const state: DiscordLevelPresentReloadedState = {
       ...context,
@@ -79,11 +79,10 @@ describe("Discord leveling owner adapters", () => {
     expect(reload).not.toHaveBeenCalled();
     await expect(authorizeDiscordLevelControl({ customId, interactionGuildId: context.guildId, interactionUserId: context.ownerId, reload }))
       .resolves.toEqual({ allowed: false, reason: "privacy-unverified" });
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(reload).toHaveBeenCalledWith(context.guildId, context.ownerId, "present-opaque");
+    expect(reload).not.toHaveBeenCalled();
   });
 
-  it("rejects a stale or held present after reloading current state", async () => {
+  it("keeps member and present state unread while the immutable privacy gate is closed", async () => {
     const customId = buildDiscordLevelCustomId("open", context, "present-opaque");
     const authorize = (state: DiscordLevelPresentReloadedState) => authorizeDiscordLevelControl({
       customId,
@@ -92,8 +91,8 @@ describe("Discord leveling owner adapters", () => {
       reload: async () => state,
     });
     await expect(authorize({ ...context, state: "opened", earningHeld: false, levelingEnabled: true, presentsEnabled: true, privacyLifecycleVerified: true, guildAllowed: true, platformPolicyAllowed: true, runtimeCanWrite: true }))
-      .resolves.toEqual({ allowed: false, reason: "stale-present" });
+      .resolves.toEqual({ allowed: false, reason: "privacy-unverified" });
     await expect(authorize({ ...context, state: "unopened", earningHeld: true, levelingEnabled: true, presentsEnabled: true, privacyLifecycleVerified: true, guildAllowed: true, platformPolicyAllowed: true, runtimeCanWrite: true }))
-      .resolves.toEqual({ allowed: false, reason: "opening-held" });
+      .resolves.toEqual({ allowed: false, reason: "privacy-unverified" });
   });
 });
