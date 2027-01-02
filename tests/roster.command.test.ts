@@ -5427,11 +5427,14 @@ describe("/roster command", () => {
     const deleteContinuationMessage = {
       delete: vi.fn().mockResolvedValue(undefined),
     };
+    const deleteFetches: string[] = [];
     const deleteChannel = {
       isTextBased: () => true,
       messages: {
-        fetch: vi.fn().mockImplementation(async (messageId: string) =>
-          messageId === "continuation-1" ? deleteContinuationMessage : deleteMessage),
+        fetch: vi.fn().mockImplementation(async (messageId: string) => {
+          deleteFetches.push(messageId);
+          return messageId === "continuation-2" ? deleteContinuationMessage : deleteMessage;
+        }),
       },
     };
     (interactionClientFetchMock as any).mockResolvedValueOnce(rosterChannel);
@@ -5687,6 +5690,12 @@ describe("/roster command", () => {
       postedMessageId: "message-1",
       postedContinuationMessageIds: ["continuation-1"],
     });
+    (rosterService.getRosterView as any).mockResolvedValueOnce({
+      roster: {
+        id: "roster-1", postedChannelId: "channel-1", postedMessageId: "message-2",
+        postedContinuationMessageIds: ["continuation-2"],
+      },
+    });
     deleteInteraction.client.channels.fetch = vi.fn().mockResolvedValue(deleteChannel);
     await Roster.run({} as any, deleteInteraction as any);
     expect(rosterService.findGuildRosterById).toHaveBeenCalledWith({
@@ -5698,6 +5707,7 @@ describe("/roster command", () => {
     });
     expect(deleteMessage.delete).toHaveBeenCalled();
     expect(deleteContinuationMessage.delete).toHaveBeenCalled();
+    expect(deleteFetches).toEqual(["message-2", "continuation-2"]);
     expect(String(deleteInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Deleted roster CWL Alpha Signup (Updated) after removing its posted Discord message and persisted signup data.",
     );
@@ -5724,6 +5734,9 @@ describe("/roster command", () => {
       updatedByDiscordUserId: "111111111111111111",
       createdAt: new Date("2026-04-20T00:00:00.000Z"),
       updatedAt: new Date("2026-04-20T00:00:00.000Z"),
+    });
+    (rosterService.getRosterView as any).mockResolvedValueOnce({
+      roster: { id: "roster-1", postedChannelId: "channel-1", postedMessageId: "message-1", postedContinuationMessageIds: [] },
     });
     const failingMessage = {
       delete: vi.fn().mockRejectedValue(new Error("discord delete failed")),

@@ -4786,7 +4786,9 @@ async function handleRosterDeleteSubcommand(interaction: ChatInputCommandInterac
   }
 
   const deleteResult = await withPersistentDiscordMessageLock(`roster:${roster.id}`, async () => {
-    if (!(await deletePostedRosterMessage(interaction, roster))) return { outcome: "cleanup_failed" as const };
+    const latest = await rosterService.getRosterView(roster.id);
+    if (!latest) return { outcome: "roster_not_found" as const };
+    if (!(await deletePostedRosterMessage(interaction, latest.roster))) return { outcome: "cleanup_failed" as const };
     return rosterService.deleteRoster({ rosterId: roster.id });
   });
   if (deleteResult.outcome === "cleanup_failed") {
