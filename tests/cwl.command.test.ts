@@ -712,6 +712,7 @@ describe("/cwl command", () => {
     expect(description).toContain("(15/15 target slots weighted; 17/18 registered weights known; unknowns may change ranking)");
     expect(description).toContain("Members spun in CWL: 2");
     expect(description).toContain("Signed up + spun in CWL: 1");
+    expect(description).toContain("⚠️ 17 top weights with unknown date · 1 unweighted member");
   });
 
   it("deduplicates normalized roster tags when counting and rendering /cwl members", async () => {

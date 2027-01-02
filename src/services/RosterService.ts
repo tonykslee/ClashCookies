@@ -51,7 +51,7 @@ import {
 import { todoSnapshotService } from "./TodoSnapshotService";
 import { normalizeSyncTimeZone } from "./syncTimeZone";
 import { toEpochSeconds } from "../helper/zonedDateTime";
-import { formatTopWarWeightSummary, summarizeTopWarWeights } from "../helper/topWarWeightAverage";
+import { formatTopWarWeightNote, formatTopWarWeightSummary, summarizeTopWarWeights } from "../helper/topWarWeightAverage";
 
 /** A guarded roster edit found the stored values already changed. */
 export class RosterStaleWriteError extends Error {}
@@ -177,6 +177,7 @@ export type RosterSignupViewRecord = RosterSignupRecord & {
   weight: number | null;
   weightSource: RosterWeightSource;
   weightMeasuredAt: Date | null;
+  weightRecordedAt?: Date;
   discordDisplayName: string | null;
   discordUsername: string | null;
   clanTag: string | null;
@@ -5505,6 +5506,7 @@ async function resolveRosterSignupViewWeights(
       weight: weightRecord?.weight ?? null,
       weightSource: weightRecord?.weightSource ?? "Unknown",
       weightMeasuredAt: weightRecord?.weightMeasuredAt ?? null,
+      weightRecordedAt: weightRecord?.weightRecordedAt,
     };
   });
 }
@@ -5563,8 +5565,14 @@ async function buildRosterSignupPayloadFromView(
           resolvedView.roster.topWarWeightSize,
         ),
       ),
-      "",
     );
+    const note = formatTopWarWeightNote(
+      resolvedView.signups.map((signup) => ({ playerTag: signup.playerTag, weight: signup.weight, recordedAt: signup.weightRecordedAt })),
+      resolvedView.roster.topWarWeightSize,
+      options?.now,
+    );
+    if (note) lines.push(note);
+    lines.push("");
   }
   if (visitorSignupStatusLine) {
     lines.push(visitorSignupStatusLine);
@@ -5899,6 +5907,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       weight: weightRecord?.weight ?? null,
       weightSource: weightRecord?.weightSource ?? "Unknown",
       weightMeasuredAt: weightRecord?.weightMeasuredAt ?? null,
+      weightRecordedAt: weightRecord?.weightRecordedAt,
       discordDisplayName: discordDisplayNameByUserId.get(signup.discordUserId) ?? null,
       // A tag relinked since signup has another holder, whom another server must not be shown.
       discordUsername:
@@ -5961,6 +5970,7 @@ async function loadRosterView(rosterId: string, options?: RosterViewLoadOptions)
       weight: signup.weight,
       weightSource: signup.weightSource,
       weightMeasuredAt: signup.weightMeasuredAt,
+      weightRecordedAt: signup.weightRecordedAt,
       discordDisplayName: signup.discordDisplayName,
       discordUsername: signup.discordUsername,
       clanTag: signup.clanTag,

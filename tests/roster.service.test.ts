@@ -54,6 +54,9 @@ const prismaMock = vi.hoisted(() => ({
   fwaClanMemberCurrent: {
     findMany: vi.fn(),
   },
+  fwaClanCatalog: {
+    findMany: vi.fn(),
+  },
   fwaPlayerCatalog: {
     findMany: vi.fn(),
   },
@@ -540,6 +543,7 @@ describe("RosterService", () => {
     prismaMock.playerCurrent.findMany.mockResolvedValue([]);
     prismaMock.playerCurrent.upsert.mockResolvedValue({} as never);
     prismaMock.fwaClanMemberCurrent.findMany.mockResolvedValue([]);
+    prismaMock.fwaClanCatalog.findMany.mockResolvedValue([]);
     prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.findMany.mockResolvedValue([]);
     prismaMock.externalPlayerWeightCurrent.upsert.mockResolvedValue({} as never);
@@ -4193,6 +4197,7 @@ describe("RosterService", () => {
 
       expect(description).toContain("99k");
       expect(description).toContain("Top 15 known avg weight: 99.0k (1/15 target slots weighted; only 1 member available; 1/1 members weighted)");
+      expect(description).toContain("⚠️ 1 top weight with unknown date");
       expect(description).toContain("FWA");
       expect(description).not.toContain("Manual");
       expect(description).not.toContain("1d 4h");

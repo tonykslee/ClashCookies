@@ -43,6 +43,37 @@ export function summarizeTopWarWeights(
   };
 }
 
+export const TOP_WAR_WEIGHT_OLD_AFTER_DAYS = 10;
+
+/** Purpose: note unweighted members, and counted top weights that are old or undated; null when none are. */
+export function formatTopWarWeightNote(
+  members: Array<{ playerTag: string; weight: number | null; recordedAt?: Date | null }>,
+  target: number,
+  now: Date = new Date(),
+): string | null {
+  const byTag = new Map<string, (typeof members)[number]>();
+  for (const member of members) {
+    const tag = normalizePlayerTag(member.playerTag);
+    if (tag && !byTag.has(tag)) byTag.set(tag, member);
+  }
+  const known = [...byTag.values()]
+    .filter((member) => typeof member.weight === "number" && Number.isFinite(member.weight) && member.weight >= 0)
+    .sort((left, right) => right.weight! - left.weight!);
+  // Members tied with the last counted weight are all checked, so the note does not depend on tag order.
+  const cutoff = known[Math.min(target, known.length) - 1]?.weight ?? 0;
+  const top = known.filter((member) => member.weight! >= cutoff);
+  const oldBefore = now.getTime() - TOP_WAR_WEIGHT_OLD_AFTER_DAYS * 24 * 60 * 60 * 1000;
+  const old = top.filter((member) => member.recordedAt && member.recordedAt.getTime() < oldBefore).length;
+  const undated = top.filter((member) => !member.recordedAt).length;
+  const unweighted = byTag.size - known.length;
+  const parts = [
+    old > 0 ? `${old} top ${old === 1 ? "weight" : "weights"} over ${TOP_WAR_WEIGHT_OLD_AFTER_DAYS} days old` : null,
+    undated > 0 ? `${undated} top ${undated === 1 ? "weight" : "weights"} with unknown date` : null,
+    unweighted > 0 ? `${unweighted} unweighted ${unweighted === 1 ? "member" : "members"}` : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length > 0 ? `⚠️ ${parts.join(" · ")}` : null;
+}
+
 /** Purpose: average the top weights of the registered league-group cohort, whether or not each member has played. */
 export function summarizeTopCwlSpinWeights(input: {
   registeredPlayerTags: string[] | null;
