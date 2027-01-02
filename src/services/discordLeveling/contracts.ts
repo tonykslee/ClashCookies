@@ -30,6 +30,12 @@ export type DiscordLevelGuildConfig = {
   weeklyPresentIssuanceCap: number;
 };
 
+/** Immutable effective policy snapshot captured by the L5 provider for one crossing transaction. */
+export type EffectiveDiscordLevelPresentSettingsSnapshot = Readonly<Pick<
+  DiscordLevelGuildConfig,
+  "levelingEnabled" | "presentsEnabled" | "weeklyPresentIssuanceCap" | "revision"
+> & { guildId: string }>;
+
 /** Normalized event envelope. It contains no message content or Discord user ID. */
 export type DiscordLevelMessageCandidate = {
   guildId: string;
