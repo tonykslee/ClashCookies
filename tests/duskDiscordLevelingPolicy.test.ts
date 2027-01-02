@@ -104,7 +104,7 @@ describe("weekly present issuance policy", () => {
     privacyLifecycleVerified: true,
   };
 
-  it("reuses the established Monday 00:00 UTC week boundary and evaluates eligible crossings", () => {
+  it("reuses the established Monday 00:00 UTC week boundary", () => {
     expect(evaluateLevelPresentEligibility(eligible)).toEqual({ eligible: true, weekStart });
     expect(admitLevelPresentIssuance(eligible)).toEqual({
       eligible: false,
@@ -116,9 +116,23 @@ describe("weekly present issuance policy", () => {
       .toBe("2027-01-04T00:00:00.000Z");
   });
 
-  it("evaluates the issuance cap independently from the privacy admission boundary", () => {
+  it("reuses the established Monday 00:00 UTC week boundary while privacy is unverified", () => {
+    expect(evaluateLevelPresentEligibility(eligible)).toEqual({ eligible: true, weekStart });
+    expect(admitLevelPresentIssuance(eligible)).toEqual({
+      eligible: false,
+      reason: "PRIVACY_LIFECYCLE_UNVERIFIED",
+      weekStart,
+    });
+  });
+
+  it("counts issuance rather than opening and permanently refuses a capped crossing", () => {
     expect(evaluateLevelPresentEligibility({ ...eligible, issuedThisWeek: 3 }))
       .toEqual({ eligible: false, reason: "WEEKLY_ISSUANCE_CAP", weekStart });
+  });
+
+  it("keeps present admission blocked before the issuance cap can grant a present", () => {
+    expect(admitLevelPresentIssuance({ ...eligible, issuedThisWeek: 0 }))
+      .toEqual({ eligible: false, reason: "PRIVACY_LIFECYCLE_UNVERIFIED", weekStart });
   });
 
   it("requires enrollment by the crossing time and never backfills", () => {
