@@ -2305,7 +2305,7 @@ describe("/link run", () => {
     expect(getInlineRows("\u2705")).toHaveLength(0);
   });
 
-  it("counts badge-led rows while chunking and trimming", () => {
+  it("counts badge-led rows while chunking without dropping rows", () => {
     const lines = [
       "Linked Users: 1",
       "<:badge_trim:1> `18` `Badge Row`",
@@ -2320,8 +2320,8 @@ describe("/link run", () => {
       .join("\n");
     const renderedRows = getInlineRows(description);
 
-    expect(result.trimmed).toBe(true);
-    expect(result.hiddenRows).toBeGreaterThan(0);
+    expect(result.trimmed).toBe(false);
+    expect(result.hiddenRows).toBe(0);
     expect(result.renderedRows + result.hiddenRows).toBe(121);
     expect(description).toContain("<:badge_trim:1>");
     expect(
@@ -2329,7 +2329,7 @@ describe("/link run", () => {
     ).toBe(true);
   });
 
-  it("keeps full high-delta Compo cells in actual embeds and explicitly counts omitted roster rows", () => {
+  it("keeps full high-delta Compo cells and all roster rows in embeds", () => {
     const linkedRows = Array.from({ length: 300 }, (_, index) => ({
       townHallLabel: "18",
       playerName: `High Delta ${String(index).padStart(3, "0")}`,
@@ -2355,11 +2355,10 @@ describe("/link run", () => {
     const description = result.embeds.map((embed: { toJSON: () => any }) => String(embed.toJSON().description ?? "")).join("\n");
     const renderedRows = getInlineRows(description);
 
-    expect(result.embeds.length).toBeLessThanOrEqual(2);
-    expect(result.trimmed).toBe(true);
-    expect(result.hiddenRows).toBeGreaterThan(0);
-    expect(result.renderedRows + result.hiddenRows).toBe(300);
-    expect(description).toContain(`...and ${result.hiddenRows} more rows hidden`);
+    expect(result.embeds.length).toBeGreaterThan(2);
+    expect(result.trimmed).toBe(false);
+    expect(result.hiddenRows).toBe(0);
+    expect(result.renderedRows).toBe(300);
     expect(renderedRows.length).toBe(result.renderedRows);
     for (const row of renderedRows) {
       expect(getInlineRowSegments(row).cells.map((cell) => cell.trim())).toContain("+50");
@@ -5188,7 +5187,7 @@ describe("/link list sort button", () => {
     expect(lastRow.value.length).toBeGreaterThan(0);
   }, 30000);
 
-  it("trims oversized Player Tags views instead of throwing", async () => {
+  it("continues oversized Player Tags views without dropping rows", async () => {
     const rows = makeLinkListClanMembers({
       clanTag: "#PQL0289",
       count: 300,
@@ -5222,6 +5221,7 @@ describe("/link list sort button", () => {
     const editReply = vi.fn().mockResolvedValue(undefined);
     const update = vi.fn().mockResolvedValue(undefined);
     const reply = vi.fn().mockResolvedValue(undefined);
+    const followUp = vi.fn().mockResolvedValue(undefined);
     const interaction = {
       customId: buildLinkListSortButtonCustomId(
         "111111111111111111",
@@ -5236,6 +5236,8 @@ describe("/link list sort button", () => {
       editReply,
       update,
       reply,
+      followUp,
+      message: { flags: { has: () => false } },
       deferred: false,
       replied: false,
     };
@@ -5245,19 +5247,14 @@ describe("/link list sort button", () => {
     expect(deferUpdate).toHaveBeenCalledTimes(1);
     expect(editReply).toHaveBeenCalledTimes(1);
     const payload = editReply.mock.calls[0]?.[0] as any;
-    expect(payload.embeds.length).toBeLessThanOrEqual(2);
-    const description = payload.embeds.map((embed: { toJSON: () => any }) => embed.toJSON().description ?? "").join("\n");
-    expect(description).toContain("more rows hidden");
-    expect(description).toContain("rows hidden");
-    expect(description).toContain("Refresh Data");
-    expect(infoSpy.mock.calls.some((call) =>
-      String(call[0] ?? "").includes("event=link_list_payload_trimmed") &&
-      String(call[0] ?? "").includes("sortMode=player-tags") &&
-      String(call[0] ?? "").includes("hiddenRows="),
-    )).toBe(true);
+    expect(payload.embeds.length).toBeLessThanOrEqual(10);
+    const description = payload.embeds.map((embed: any) => embed.description ?? "").join("\n");
+    expect(description).not.toContain("more rows hidden");
+    expect(followUp).toHaveBeenCalled();
+    expect(infoSpy).not.toHaveBeenCalled();
   }, 30000);
 
-  it("trims oversized Inactivity views instead of throwing", async () => {
+  it("continues oversized Inactivity views without dropping rows", async () => {
     const rows = makeLinkListClanMembers({
       clanTag: "#PQL0289",
       count: 300,
@@ -5299,6 +5296,7 @@ describe("/link list sort button", () => {
     const editReply = vi.fn().mockResolvedValue(undefined);
     const update = vi.fn().mockResolvedValue(undefined);
     const reply = vi.fn().mockResolvedValue(undefined);
+    const followUp = vi.fn().mockResolvedValue(undefined);
     const interaction = {
       customId: buildLinkListSortButtonCustomId(
         "111111111111111111",
@@ -5313,6 +5311,8 @@ describe("/link list sort button", () => {
       editReply,
       update,
       reply,
+      followUp,
+      message: { flags: { has: () => false } },
       deferred: false,
       replied: false,
     };
@@ -5322,15 +5322,12 @@ describe("/link list sort button", () => {
     expect(deferUpdate).toHaveBeenCalledTimes(1);
     expect(editReply).toHaveBeenCalledTimes(1);
     const payload = editReply.mock.calls[0]?.[0] as any;
-    expect(payload.embeds.length).toBeLessThanOrEqual(2);
-    const description = payload.embeds.map((embed: { toJSON: () => any }) => embed.toJSON().description ?? "").join("\n");
-    expect(description).toContain("more rows hidden");
-    expect(description).toContain("rows hidden");
+    expect(payload.embeds.length).toBeLessThanOrEqual(10);
+    const description = payload.embeds.map((embed: any) => embed.description ?? "").join("\n");
+    expect(description).not.toContain("more rows hidden");
     expect(description).not.toContain("`#");
-    expect(infoSpy.mock.calls.some((call) =>
-      String(call[0] ?? "").includes("event=link_list_payload_trimmed") &&
-      String(call[0] ?? "").includes("sortMode=inactivity"),
-    )).toBe(true);
+    expect(followUp).toHaveBeenCalled();
+    expect(infoSpy).not.toHaveBeenCalled();
   }, 30000);
 
   it("surfaces editReply failures after deferUpdate with an ephemeral follow-up", async () => {

@@ -50,6 +50,7 @@
     "start:runtime": "prisma migrate deploy && node dist/ClashCookies.js",
     "test": "vitest run",
     "check": "npm run lint && npm test && npm run build",
+    "probe:discord-message-limits": "ts-node scripts/discord-message-limit-probe.ts",
     "test:watch": "vitest",
     "dev": "ts-node-dev dist/ClashCookies.ts",
     "postinstall": "prisma generate"
