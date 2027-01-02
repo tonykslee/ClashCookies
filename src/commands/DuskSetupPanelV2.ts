@@ -14,7 +14,7 @@ import {
   StringSelectMenuBuilder,
   TextDisplayBuilder,
 } from "discord.js";
-import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskEarningRuleId, type DuskEligibilityRuleId, type DuskGuildEconomyConfig } from "../services/DuskGuildEconomySettings";
+import { DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE, type DuskEarningRuleId, type DuskEligibilityRuleId, type DuskGuildEconomyConfig, duskCleanNicknameSetting } from "../services/DuskGuildEconomySettings";
 
 export type DuskSetupPanelV2Page =
   | "overview"
@@ -33,6 +33,9 @@ export type DuskSetupPanelV2Page =
   | "market-item"
   | "market-item-status"
   | "market-price-review"
+  | "market-nickname"
+  | "market-nickname-status"
+  | "market-nickname-price"
   | "market-review"
   | "transfer"
   | "transfer-review"
@@ -77,7 +80,7 @@ export type DuskSetupEarningRuleView = {
   amount: number;
 };
 
-export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item";
+export type DuskSetupSetting = "earning" | "proactive" | "account-policy" | "market-mode" | "paid" | "market-item" | "nickname-item";
 
 export type DuskSetupPanelV2Input = {
   guildName: string;
@@ -102,6 +105,9 @@ export type DuskSetupPanelV2Input = {
   selectedEligibilityRuleId: string | null;
   pendingEligibilityRuleEdit: DuskSetupEligibilityRuleEditView | null;
   pendingMarketPriceDuskits: number | null;
+  pendingNicknamePriceDuskits?: number | null;
+  /** The operator's sale approval for the clean nickname. Absent means not approved. */
+  nicknameSaleApproved?: boolean;
   /** Editable rules with their saved values, the rule being edited, and rules owned elsewhere. */
   earningRules?: DuskSetupEarningRuleView[];
   earningRuleDraft?: DuskSetupEarningRuleView | null;
@@ -111,7 +117,7 @@ export type DuskSetupPanelV2Input = {
 };
 
 export function isDuskSetupSetting(value: string): value is DuskSetupSetting {
-  return ["earning", "proactive", "account-policy", "market-mode", "market-item", "paid"].includes(value);
+  return ["earning", "proactive", "account-policy", "market-mode", "market-item", "nickname-item", "paid"].includes(value);
 }
 
 /** Purpose: the saved value of a setting, in the same vocabulary its selector offers. */
@@ -122,6 +128,7 @@ export function duskSetupSettingValue(config: DuskGuildEconomyConfig, setting: D
     case "account-policy": return config.accountEligibility.requireVerifiedAccounts ? "verified" : "linked";
     case "market-mode": return config.market.mode === "closed" ? null : config.market.mode;
     case "market-item": return config.market.personalPlusOne.enabled ? "on" : "off";
+    case "nickname-item": return duskCleanNicknameSetting(config).enabled ? "on" : "off";
     case "paid": return config.transfer.paidEnabled ? "on" : "off";
   }
 }
@@ -541,12 +548,27 @@ function eligibilityRuleReview(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addActionRowComponents(backRow(input, "eligibility-rule-edit", "Back to rule edit"));
 }
 
-/** Planned items are listed so admins know they exist; none can be priced, enabled or bought. */
-const OFF_SALE_ITEM_LINES = [
-  "**Clean nickname (7 days):** off sale · no price set, not built",
-  "**Clan-wide +1:** off sale · no price set, not built",
-  "**Custom responses:** parked",
-];
+/** A clean nickname can be bought only when the server offers it at a price and the operator approved the sale. */
+export function isDuskNicknameSellable(config: DuskGuildEconomyConfig, saleApproved: boolean): boolean {
+  const { enabled, priceDuskits } = duskCleanNicknameSetting(config);
+  return saleApproved && enabled && priceDuskits !== null;
+}
+
+function nicknamePriceLabel(priceDuskits: number | null): string {
+  return priceDuskits === null ? "no price set" : `${priceDuskits} Duskits`;
+}
+
+function rewardItemLines(input: DuskSetupPanelV2Input): string[] {
+  const nickname = duskCleanNicknameSetting(input.config);
+  const sale = isDuskNicknameSellable(input.config, input.nicknameSaleApproved === true)
+    ? "sale approved"
+    : `off sale${input.nicknameSaleApproved ? "" : " (operator approval missing)"}`;
+  return [
+    `**Clean nickname (7 days):** ${nickname.enabled ? "on" : "off"} · ${nicknamePriceLabel(nickname.priceDuskits)} · ${sale}`,
+    "**Clan-wide +1:** off sale · eligibility, price and delivery rules are not approved",
+    "**Custom responses:** parked",
+  ];
+}
 
 function marketView(input: DuskSetupPanelV2Input): ContainerBuilder {
   const product = input.config.market.personalPlusOne;
@@ -559,14 +581,21 @@ function marketView(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(
       `**Personal +1:** ${product.enabled ? "on" : "off"} · ${product.priceDuskits} Duskits\n` +
-      `${OFF_SALE_ITEM_LINES.join("\n")}\n` +
+      `${rewardItemLines(input).join("\n")}\n` +
       `**Market runtime:** ${input.marketRuntimeReady ? "ready" : "blocked"} · **Purchase hold:** ${safeText(input.marketHold, 80)}`,
     ))
     .addTextDisplayComponents(text(`**This server's own items** (managed with \`/shop\`)\n${shopLines.join("\n") || "None."}`))
     .addActionRowComponents(selectRow(new StringSelectMenuBuilder()
       .setCustomId(actionId(input, "market-item-select"))
       .setPlaceholder("Choose an item to change")
-      .addOptions({ label: "Personal +1", value: "personal-plus-one", description: `${product.enabled ? "on" : "off"} · ${product.priceDuskits} Duskits` })))
+      .addOptions(
+        { label: "Personal +1", value: "personal-plus-one", description: `${product.enabled ? "on" : "off"} · ${product.priceDuskits} Duskits` },
+        {
+          label: "Clean nickname",
+          value: "clean-nickname",
+          description: `${duskCleanNicknameSetting(input.config).enabled ? "on" : "off"} · ${nicknamePriceLabel(duskCleanNicknameSetting(input.config).priceDuskits)}`,
+        },
+      )))
     .addActionRowComponents(buttonRow(button(input, "navigate-market-review", "Change purchase status", ButtonStyle.Primary)))
     .addActionRowComponents(backRow(input, "overview"));
 }
@@ -636,16 +665,78 @@ function marketPriceReview(input: DuskSetupPanelV2Input): ContainerBuilder {
     .addActionRowComponents(backRow(input, "market-item", "Back to item"));
 }
 
+function marketNicknameView(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const nickname = duskCleanNicknameSetting(input.config);
+  return new ContainerBuilder()
+    .setAccentColor(0x7560ad)
+    .addTextDisplayComponents(heading(input, "Clean nickname", "The member's name without the clan tag for 7 days"))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(
+      `**Status:** ${nickname.enabled ? "on" : "off"}\n` +
+      `**Price:** ${nicknamePriceLabel(nickname.priceDuskits)}\n` +
+      `**Operator sale approval:** ${input.nicknameSaleApproved ? "approved" : "not approved, so members cannot buy it"}\n` +
+      "Existing purchases keep their snapshotted terms.",
+    ))
+    .addActionRowComponents(buttonRow(
+      button(input, "navigate-market-nickname-status", "Turn on or off"),
+      button(input, "navigate-market-nickname-price", "Change price"),
+    ))
+    .addActionRowComponents(backRow(input, "market", "Back to Market"));
+}
+
+function marketNicknameStatus(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const blocked = duskCleanNicknameSetting(input.config).priceDuskits === null ? "Set a price first." : null;
+  return settingEditor(input, {
+    setting: "nickname-item",
+    title: "Clean nickname status",
+    note: input.nicknameSaleApproved
+      ? "While the Market is open, turning this on lets members buy it now."
+      : "Members cannot buy it until the operator also approves the sale.",
+    choices: [
+      { value: "on", label: "On", description: "Offered in this server", blocked },
+      { value: "off", label: "Off", description: "Not sold; existing purchases are kept" },
+    ],
+    back: "market-nickname",
+    backLabel: "Back to item",
+  });
+}
+
+function marketNicknamePrice(input: DuskSetupPanelV2Input): ContainerBuilder {
+  const current = duskCleanNicknameSetting(input.config).priceDuskits;
+  const next = input.pendingNicknamePriceDuskits ?? null;
+  const valid = next !== null && Number.isSafeInteger(next) && next >= 1 && next <= DUSK_MARKET_PERSONAL_PLUS_ONE_MAX_PRICE;
+  return new ContainerBuilder()
+    .setAccentColor(0xb58128)
+    .addTextDisplayComponents(heading(input, "Review clean nickname price", "Applies to new purchases after confirmation"))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(
+      `Current price: ${nicknamePriceLabel(current)}\n` +
+      `Proposed price: ${valid ? `${next} Duskits` : "not entered"}\n` +
+      "Existing purchases keep their snapshotted terms.",
+    ))
+    .addActionRowComponents(buttonRow(
+      valid
+        ? button(input, "market-nickname-price-confirm", `Confirm ${next} Duskits`, ButtonStyle.Danger)
+        : button(input, "market-nickname-price-enter", "Enter price (1–1,000,000)", ButtonStyle.Primary),
+    ))
+    .addActionRowComponents(backRow(input, "market-nickname", "Back to item"));
+}
+
 function marketReview(input: DuskSetupPanelV2Input): ContainerBuilder {
+  // Without a ready +1 role the Market can still open for the clean nickname alone.
+  const nicknameOnly = input.marketRoleStatus !== "ready" &&
+    isDuskNicknameSellable(input.config, input.nicknameSaleApproved === true);
   const blocked = !input.marketRuntimeReady
     ? "Market runtime is blocked."
-    : input.marketRoleStatus !== "ready"
+    : input.marketRoleStatus !== "ready" && !nicknameOnly
       ? `Award role: ${input.marketRoleStatus}.`
       : input.marketHold === "held" || input.marketHold === "unavailable" ? `Purchase hold: ${input.marketHold}.` : null;
   return settingEditor(input, {
     setting: "market-mode",
     title: "Market purchases",
-    note: `Personal +1 price: ${input.config.market.personalPlusOne.priceDuskits} Duskits. Opening needs a ready role and runtime. ` +
+    note: (nicknameOnly
+      ? "Opening sells the clean nickname only. Personal +1 stays off until its role is ready. "
+      : `Personal +1 price: ${input.config.market.personalPlusOne.priceDuskits} Duskits. Opening needs a ready role and runtime. `) +
       "Existing reservations keep their snapshotted terms.",
     choices: [
       { value: "open", label: "Open for purchases", description: "Members can buy new items", blocked },
@@ -780,6 +871,9 @@ export function buildDuskSetupPanelV2(input: DuskSetupPanelV2Input): {
     case "market-item": container = marketItemView(input); break;
     case "market-item-status": container = marketItemStatus(input); break;
     case "market-price-review": container = marketPriceReview(input); break;
+    case "market-nickname": container = marketNicknameView(input); break;
+    case "market-nickname-status": container = marketNicknameStatus(input); break;
+    case "market-nickname-price": container = marketNicknamePrice(input); break;
     case "market-review": container = marketReview(input); break;
     case "transfer": container = transferView(input); break;
     case "transfer-review": container = transferReview(input); break;

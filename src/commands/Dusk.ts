@@ -1,4 +1,5 @@
 import { listGuildShopItems } from "../services/GuildShopService";
+import { isDuskRewardSaleApproved } from "../services/duskRewards/saleGate";
 import { buildDuskMarketRewards, hasDuskMarketRewards } from "./duskMarketRewards";
 import { handleDuskNicknameMarket } from "./duskNicknameMarket";
 import { handleDuskSponsorshipMarket } from "./duskSponsorshipMarket";
@@ -71,6 +72,7 @@ import {
   buildDuskSetupPanelV2,
   duskSetupSettingValue,
   isDuskSetupSetting,
+  isDuskNicknameSellable,
   validateDuskSetupPanelAction,
   type DuskSetupPanelBinding,
   type DuskSetupPanelV2Input,
@@ -89,6 +91,7 @@ import {
   duskEarningRuleSetting,
   isDuskEarningRuleId,
   type DuskGuildEconomyConfig,
+  duskCleanNicknameSetting,
 } from "../services/DuskGuildEconomySettings";
 import { enrollDuskMember, findDuskEnrollment } from "../services/DuskGuildEnrollmentService";
 
@@ -554,7 +557,7 @@ function isDuskSetupPanelPage(value: string): value is DuskSetupPanelV2Page {
     "overview", "earning", "earning-review", "earning-rules", "earning-rule-edit", "proactive-review", "eligibility", "eligibility-rules",
     "eligibility-rule", "eligibility-rule-edit", "eligibility-rule-review",
     "account-policy-review", "market",
-    "market-item", "market-item-status", "market-price-review", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
+    "market-item", "market-item-status", "market-price-review", "market-nickname", "market-nickname-status", "market-nickname-price", "market-review", "transfer", "transfer-review", "transfer-paid-review", "admin",
   ].includes(value);
 }
 
@@ -642,6 +645,7 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
   let page: DuskSetupPanelV2Page = "overview";
   let panelStateRevision = 0;
   let pendingPrice: number | null = null;
+  let pendingNicknamePrice: number | null = null;
   let pendingChoice: DuskSetupPanelV2Input["pendingChoice"] = null;
   let ruleDraft: DuskSetupPanelV2Input["pendingEligibilityRuleEdit"] = null;
   let earningDraft: DuskSetupPanelV2Input["earningRuleDraft"] = null;
@@ -694,6 +698,8 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
       earningRuleDraft: earningDraft,
       otherEarningLines: page.startsWith("earning-rule") ? await otherEarningLines(guildId) : [],
       pendingMarketPriceDuskits: pendingPrice,
+      pendingNicknamePriceDuskits: pendingNicknamePrice,
+      nicknameSaleApproved: isDuskRewardSaleApproved("clean-nickname"),
       pendingChoice,
     };
     const view = buildDuskSetupPanelV2(input);
@@ -722,6 +728,7 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
     state.revision = state.config.revision;
     pendingTransferConfirmation = null;
     pendingPrice = null;
+    pendingNicknamePrice = null;
     pendingChoice = null;
     ruleDraft = null;
     earningDraft = null;
@@ -808,6 +815,28 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
         }
 
         // A modal must be the first response, so it is shown from panel state alone.
+        if (action === "market-nickname-price-enter" && component.isButton()) {
+          const saved = duskCleanNicknameSetting(state.config).priceDuskits;
+          const reply = await askNumber(component, {
+            name: "nickname-price",
+            title: "Set clean nickname price",
+            label: "Price in Duskits (whole, max 1000000)",
+            value: String(pendingNicknamePrice ?? saved ?? ""),
+            required: true,
+          });
+          if (!reply) return;
+          const parsedPrice = Number(reply.value);
+          if (!Number.isSafeInteger(parsedPrice) || parsedPrice < 1 || parsedPrice > 1_000_000) {
+            await reply.answer("Enter a whole number from 1 to 1000000. No setting was changed.");
+            return;
+          }
+          pendingNicknamePrice = parsedPrice;
+          page = "market-nickname-price";
+          panelStateRevision += 1;
+          await render();
+          await reply.answer("Review the proposed price in the setup panel. It has not been saved yet.");
+          return;
+        }
         if (action === "market-price-enter" && component.isButton()) {
           const reply = await askNumber(component, {
             name: "price",
@@ -976,6 +1005,14 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
                 choice === "on" ? "Guild administrator enabled paid transfers" : "Guild administrator held paid transfers");
             }
             page = "transfer";
+          } else if (setting === "nickname-item") {
+            if (choice === "on" && duskCleanNicknameSetting(state.config).priceDuskits === null) {
+              await notify("Set a price first. The item stays off.");
+            } else {
+              await save(component.user.id, { market: { cleanNickname: { enabled: choice === "on" } } },
+                `Guild administrator turned the clean nickname ${choice === "on" ? "on" : "off"}`);
+            }
+            page = "market-nickname";
           } else if (setting === "market-item") {
             const market = choice === "on" && state.config.market.mode === "open" ? await canStartDuskMarketPurchase(guildId) : null;
             if (market && (market.source === "unavailable" || !market.roleId)) {
@@ -990,7 +1027,13 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
             page = "market";
           } else {
             const market = await canStartDuskMarketPurchase(guildId);
-            if (market.source === "unavailable" || !market.roleId) {
+            const nicknameOnly = market.source !== "unavailable" &&
+              isDuskNicknameSellable(state.config, isDuskRewardSaleApproved("clean-nickname")) &&
+              (!market.roleId || Boolean(await createDiscordRoleGateway(guild).grantProblem(market.roleId)));
+            if (nicknameOnly) {
+              await save(component.user.id, { market: { mode: "open", personalPlusOne: { enabled: false } } },
+                "Guild administrator opened the Market for the clean nickname only");
+            } else if (market.source === "unavailable" || !market.roleId) {
               await notify("Choose and validate a guild-local award role first. Market remains closed.");
             } else {
               await save(component.user.id, { market: { mode: "open", personalPlusOne: { enabled: true } } }, "Guild administrator confirmed +1 role delivery and giveaway counting are ready");
@@ -999,6 +1042,7 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
           }
         } else if (action === "market-item-select" && component.isStringSelectMenu()) {
           if (component.values[0] === "personal-plus-one") page = "market-item";
+          else if (component.values[0] === "clean-nickname") page = "market-nickname";
         } else if (action === "market-role" && component.isRoleSelectMenu()) {
           const roleId = component.values[0];
           const problem = await createDiscordRoleGateway(guild).grantProblem(roleId);
@@ -1072,6 +1116,13 @@ export async function runDuskSetupPanel(interaction: ChatInputCommandInteraction
               await save(component.user.id, { transfer: { mode: "on" } }, "Guild administrator confirmed Transfer Hub activation after pair preview");
               page = "transfer";
             }
+          }
+        } else if (action === "market-nickname-price-confirm") {
+          if (pendingNicknamePrice === null) {
+            await component.followUp({ content: "Enter a valid price before confirming. No setting was changed.", ephemeral: true });
+          } else {
+            await save(component.user.id, { market: { cleanNickname: { priceDuskits: pendingNicknamePrice } } }, "Guild administrator confirmed the clean nickname price");
+            page = "market-nickname";
           }
         } else if (action === "market-price-confirm") {
           if (pendingPrice === null || !Number.isSafeInteger(pendingPrice) || pendingPrice < 1 || pendingPrice > 1_000_000) {
