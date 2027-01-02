@@ -541,6 +541,7 @@ async function runCwlSeasonRosterReconciliationWithRetry(input: {
     daysParticipated: number;
     lastRoundDay: number | null;
   }>;
+  hasUnreadRounds: boolean;
   currentRoundCount: number;
   currentMemberCount: number;
   historyRoundCount: number;
@@ -611,6 +612,20 @@ async function runCwlSeasonRosterReconciliationWithRetry(input: {
               staleRowsRemoved: 0,
               candidateRosterCount,
             };
+          }
+
+          // A day that could not be read again was still played, so it stays counted until every round is read.
+          const storedRows = input.hasUnreadRounds
+            ? await tx.cwlPlayerClanSeason.findMany({
+                where: { eventInstanceId: input.eventInstanceId, cwlClanTag: input.clanTag },
+                select: { playerTag: true, daysParticipated: true, lastRoundDay: true },
+              })
+            : [];
+          for (const stored of storedRows) {
+            const row = candidateRowsByTag.get(stored.playerTag);
+            if (!row) continue;
+            row.daysParticipated = Math.max(row.daysParticipated, stored.daysParticipated);
+            row.lastRoundDay = Math.max(row.lastRoundDay ?? 0, stored.lastRoundDay ?? 0) || null;
           }
 
           for (const rosterMember of candidateRows) {
@@ -2201,9 +2216,12 @@ export class CwlStateService {
                   select: { roundDay: true, endTime: true },
                 })
               : null;
-          if (storedRound && isUnreadAndRunning(storedRound)) {
-            // Still the best knowledge of today's round until it can be read again. The round read instead is the next
-            // day's preparation, which belongs in the snapshot beside it.
+          if (
+            storedRound &&
+            (isUnreadAndRunning(storedRound) || (!currentRoundPlan && unreadRoundDays.includes(storedRound.roundDay)))
+          ) {
+            // Still the best knowledge of that round until it can be read again, or until a newer round takes its place
+            // after its end. A round read while it runs is the next day's preparation, which belongs in the snapshot.
             if (observed.currentRound) currentPrepSnapshotPlan = prepSnapshotPlanFor(observed.currentRound);
           } else if (currentRoundPlan) {
             await tx.currentCwlRound.upsert({
@@ -2522,6 +2540,7 @@ export class CwlStateService {
         rawObservedCount: observed.seasonRosterReconciliation.rawObservedCount,
         distinctRosterCount: observed.seasonRosterReconciliation.distinctRosterCount,
         seasonRosterRows,
+        hasUnreadRounds: unreadRoundDays.length > 0,
         currentRoundCount: currentRoundCountForClan,
         currentMemberCount: currentMemberCountForClan,
         historyRoundCount: historyRoundCountForClan,

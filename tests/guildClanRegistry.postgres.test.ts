@@ -1085,6 +1085,11 @@ describe.skipIf(!databaseUrl)("server clan collection through the real scheduler
       ];
     };
 
+    beforeEach(() => {
+      const clans = [{ ...league.clans[0]! }, { ...league.clans[1]!, members: side(FWA).members.map(({ tag }) => ({ tag, name: "One", townHallLevel: 16 })) }];
+      answers[`clans/${FWA}/currentwar/leaguegroup`] = { body: { ...league, clans } };
+    });
+
     it("keeps a stored regular war as it was, and finishes it from a complete answer", async () => {
       await service.add({ guildId: SERVER_A, type: "COMPETITIVE", clanTag: COMPETITIVE });
       await turnOn(SERVER_A);
@@ -1131,7 +1136,33 @@ describe.skipIf(!databaseUrl)("server clan collection through the real scheduler
         answers[path] = sized(war, side(COMPETITIVE), opponent);
         await pass();
         expect([name, await lineup(), (await job())!.status]).toEqual([name, complete, "failed"]);
+        expect(await prisma.cwlPlayerClanSeason.count({ where: { daysParticipated: 1, lastRoundDay: 1 } })).toBe(15);
       }
+    }, 30_000);
+
+    it("keeps a stored league round when its final answer is incomplete, until it can be read", async () => {
+      await service.add({ guildId: SERVER_A, type: "FWA", clanTag: FWA });
+      await turnOn(SERVER_A);
+      const path = "clanwarleagues/wars/#2RVGJYLQ9";
+      const stored = async () => [
+        (await prisma.currentCwlRound.findMany()).length,
+        await prisma.cwlRoundMemberCurrent.count({ where: { attacksUsed: 1 } }),
+        await prisma.cwlRoundMemberCurrent.count(),
+        await prisma.cwlRoundMemberHistory.count(),
+        await prisma.cwlPlayerClanSeason.count({ where: { daysParticipated: 1, lastRoundDay: 1 } }),
+      ];
+      // The war is over by the clock of every pass, as in the minutes after its end.
+      answers[path] = sized({ ...leagueWar, state: "inWar" }, side(COMPETITIVE), side(FWA));
+      await begin();
+      expect(await stored()).toEqual([1, 1, 15, 0, 15]);
+      for (const [name, opponent] of truncated(FWA)) {
+        answers[path] = sized({ ...leagueWar, state: "warEnded" }, side(COMPETITIVE), opponent);
+        await pass();
+        expect([name, await stored(), (await job())!.status]).toEqual([name, [1, 1, 15, 0, 15], "failed"]);
+      }
+      answers[path] = sized({ ...leagueWar, state: "warEnded" }, side(COMPETITIVE), side(FWA));
+      await pass();
+      expect([await stored(), (await job())!.status]).toEqual([[0, 0, 0, 15, 15], "idle"]);
     }, 30_000);
   });
 

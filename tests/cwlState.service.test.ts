@@ -45,6 +45,7 @@ const txMock = vi.hoisted(() => ({
   },
   cwlPlayerClanSeason: {
     count: vi.fn(),
+    findMany: vi.fn(),
     upsert: vi.fn(),
     deleteMany: vi.fn(),
   },
@@ -254,6 +255,7 @@ describe("CwlStateService", () => {
     txMock.cwlRoundMemberHistory.deleteMany.mockResolvedValue({ count: 0 });
     txMock.cwlRoundMemberHistory.createMany.mockResolvedValue({ count: 0 });
     txMock.cwlPlayerClanSeason.count.mockResolvedValue(0);
+    txMock.cwlPlayerClanSeason.findMany.mockResolvedValue([]);
     txMock.cwlPlayerClanSeason.upsert.mockResolvedValue(undefined);
     txMock.cwlPlayerClanSeason.deleteMany.mockResolvedValue({ count: 0 });
     txMock.cwlSeasonRosterState.findUnique.mockResolvedValue(null);
@@ -1264,10 +1266,11 @@ describe("CwlStateService", () => {
   });
 
   it.each([
-    ["still running", 60_000, 0],
-    ["over", -60_000, 1],
-  ])("keeps a stored round it could not read only while that round is %s", async (_, endsInMs, deletes) => {
-    txMock.currentCwlRound.findUnique.mockResolvedValue({ roundDay: 1, endTime: new Date(Date.now() + endsInMs) });
+    ["keeps a stored round it could not read while it runs", 1, 60_000, 0],
+    ["keeps a stored round it could not read after its end", 1, -60_000, 0],
+    ["clears a stored round the league no longer lists", 2, -60_000, 1],
+  ])("%s", async (_, roundDay, endsInMs, deletes) => {
+    txMock.currentCwlRound.findUnique.mockResolvedValue({ roundDay, endTime: new Date(Date.now() + endsInMs) });
     await cwlStateService.refreshTrackedCwlStateForClan({
       cocService: {
         getClanWarLeagueGroup: async () => ({ season: "2026-04", state: "inWar", clans: [], rounds: [{ warTags: [DEFAULT_WAR_TAG_1] }] }),

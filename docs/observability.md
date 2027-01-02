@@ -165,11 +165,11 @@ The 15-minute pass over server-listed clans reports to the `server_clan_evidence
 
 - `answered`: the game answered, including "no war now" and "not in CWL".
 - `unavailable`: there is nothing to read, because the war log is private or the clan does not exist. Not a failure.
-- `failed`: no usable answer, part of it was missing, or it could not be stored. The usable part is kept; the missing part stays unknown and never becomes zero. A regular or league war counts only when both lineups list as many different players as its reported size, in preparation too; otherwise what is stored stays as it was. Other examples are a member without a donation count, an attack without its result, and a CWL round that was announced but whose war the game did not return. A finished regular war with such an attack stays in progress, so nobody is shown as having missed it.
+- `failed`: no usable answer, part of it was missing, or it could not be stored. The usable part is kept; the missing part stays unknown and never becomes zero. A regular or league war counts only when both lineups list as many different players as its reported size (a league war in preparation too; a regular war is not collected before battle day). Otherwise what is stored stays as it was, including the league days already counted for each player. Other examples are a member without a donation count, an attack without its result, and a CWL round that was announced but whose war the game did not return. A finished regular war with such an attack stays in progress, so nobody is shown as having missed it.
 
 Any failure makes the pass `failed` (`partial: war_failed=… clans=…`, with up to 10 `failedClanTags`). A pass that ran out of time (`clans_deferred=n`) or did not yet know its servers (`joined_servers_unknown`) is `skipped`. `lastSuccessAt` therefore moves only when every read was answered or unavailable.
 
-A pass stores what the game shows now: the current or just-ended regular war, CWL rounds the league group still serves, and member counters. The first sighting of a member is a baseline, so donations and active days before it stay unknown. A stored CWL round that cannot be read again is kept until its war should have ended.
+A pass stores what the game shows now: the current or just-ended regular war, CWL rounds the league group still serves, and member counters. The first sighting of a member is a baseline, so donations and active days before it stay unknown. A stored CWL round that cannot be read again is kept until a newer round takes its place after its end.
 
 ## Player collection cycles (#2287)
 
