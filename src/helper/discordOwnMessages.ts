@@ -46,7 +46,8 @@ export async function findOwnMessage(
 /**
  * Purpose: find all bot-owned messages matching a marker when a post may have continuations. "TOO_BUSY" means the
  * history is readable but longer than the scan limit; "UNKNOWN" means it could not be read. With `keepPartial`,
- * matches seen before the limit are returned instead of "TOO_BUSY".
+ * matches seen before the limit are returned instead of "TOO_BUSY", marked `truncated`. History is read newest first,
+ * so every message newer than a returned one was searched.
  */
 export async function findOwnMessages(
   client: Client,
@@ -54,7 +55,7 @@ export async function findOwnMessages(
   since: Date,
   matches: (message: any) => boolean,
   options: { keepPartial?: boolean } = {},
-): Promise<any[] | "UNKNOWN" | "TOO_BUSY"> {
+): Promise<(any[] & { truncated?: boolean }) | "UNKNOWN" | "TOO_BUSY"> {
   const botUserId = client.user?.id;
   if (!botUserId || !channel.messages || !channel.permissionsFor?.(botUserId)?.has(PermissionFlagsBits.ReadMessageHistory)) {
     return "UNKNOWN";
@@ -74,7 +75,7 @@ export async function findOwnMessages(
       if (oldest.createdTimestamp < notBefore) return found;
       before = oldest.id;
     }
-    return options.keepPartial && found.length > 0 ? found : "TOO_BUSY";
+    return options.keepPartial && found.length > 0 ? Object.assign(found, { truncated: true }) : "TOO_BUSY";
   } catch (error) {
     console.error(`[discord] own_message_search_failed channelId=${channel.id} error=${formatError(error)}`);
   }

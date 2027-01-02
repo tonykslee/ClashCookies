@@ -340,6 +340,37 @@ describe("publishRosterSignupMessage", () => {
     expect(channel.send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["the whole post", [0, 1]],
+    ["only a later page", [1]],
+  ])("handles an unrecorded post in a busy channel when the search sees %s", async (_label, visible) => {
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue({
+      embed: { title: "page 1" },
+      embeds: [{ title: "page 1", description: "a".repeat(4000) }, { title: "page 2", description: "b".repeat(2000) }],
+      components: payloadFor("roster-1").components,
+    } as any);
+    const at = (minutes: number) => new Date(CREATED_AT.getTime() + minutes * 60_000);
+    const pages = visible.map((pageIndex) => {
+      const page = markedMessage(`page-${pageIndex}`, pageIndex, "old");
+      page.createdTimestamp = at(2000 + pageIndex).getTime();
+      return page;
+    });
+    const chatter = Array.from({ length: 1100 }, (_, i) => message(`chat-${i}`, { authorId: "someone", createdAt: at(i + 1) }));
+    const channel = makeChannel({ history: [...chatter, ...pages] });
+
+    const result = await postRosterSignupMessage({
+      client: makeClient(),
+      rosterId: "roster-1",
+      channel: channel as any,
+      postedByDiscordUserId: "user-1",
+      refreshExistingPost: async () => false,
+    });
+
+    // A complete page set is adopted; a remnant without its first page does not block a new post.
+    expect(result.outcome).toBe(visible.includes(0) ? "refreshed" : "posted");
+    expect(channel.send).toHaveBeenCalledTimes(visible.includes(0) ? 0 : 2);
+  });
+
   it("does not post without Read Message History, which Discord reports as an empty history", async () => {
     const channel = makeChannel({ canReadHistory: false });
 

@@ -91,12 +91,13 @@ export function findRosterOperationPages(input: {
   since: Date;
   rosterId: string;
   operationId: string;
+  keepPartial?: boolean;
 }): Promise<any[] | "UNKNOWN" | "TOO_BUSY"> {
   return findOwnMessages(input.client, input.channel, input.since, (message) =>
     rosterPageMarkersFromMessage(message).some((marker) =>
       marker.rosterId === input.rosterId && marker.operationId === input.operationId,
     ),
-  );
+  { keepPartial: input.keepPartial });
 }
 
 /** Purpose: validate one bot-owned roster operation as a gap-free ordered message set. */

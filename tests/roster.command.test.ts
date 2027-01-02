@@ -4792,6 +4792,34 @@ describe("/roster command", () => {
     expect(interaction.followUp).not.toHaveBeenCalled();
   });
 
+  it("leaves a paged post that is not on record untouched when its Refresh button is pressed", async () => {
+    (rosterService.getRosterView as any).mockResolvedValue({
+      roster: { id: "roster-1", postedMessageId: null, postedChannelId: null },
+    });
+    const editReply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      customId: "roster-post-action:refresh:roster-1",
+      user: { id: "111111111111111111" },
+      guildId: "guild-1",
+      inGuild: () => true,
+      memberPermissions: { has: vi.fn().mockReturnValue(true) },
+      message: {
+        id: "unrecorded-1",
+        embeds: [{ footer: { text: `[[_ccr1.${Buffer.from("roster-1").toString("base64url")}.0123456789abcdef0123456789abcdef.0000]]` } }],
+      },
+      client: {},
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply,
+      followUp: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    await handleRosterPostRefreshButtonInteraction(interaction, {} as any);
+
+    // Writing one page over it would drop the marker that `/roster post` needs to reconnect the set.
+    expect(editReply).not.toHaveBeenCalled();
+    expect(interaction.followUp).toHaveBeenCalledWith(expect.objectContaining({ ephemeral: true }));
+  });
+
   it("blocks roster post refresh actions when the user lacks the roster permission target", async () => {
     const interaction = {
       customId: "roster-post-action:refresh:roster-1",

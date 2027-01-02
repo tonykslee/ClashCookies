@@ -224,7 +224,10 @@ async function findUnrecordedPost(
     customIdsOf(message.components ?? []).some((id) => ids.has(id)) ||
     rosterPageMarkersFromMessage(message).some((marker) => marker.rosterId === roster.id && marker.pageIndex === 0),
   );
-  return roots.length === 1 ? roots[0]! : roots.length === 0 && candidates.length === 0 ? null : "UNKNOWN";
+  if (roots.length === 1) return roots[0]!;
+  if (roots.length === 0 && candidates.length === 0) return null;
+  // Later pages alone, in a search cut short, say nothing about whether their first page survives.
+  return roots.length === 0 && candidates.truncated ? "TOO_BUSY" : "UNKNOWN";
 }
 
 /** Purpose: remove only tracked continuation messages before replacing an explicitly missing primary. */
@@ -321,8 +324,11 @@ async function recoverMarkedContinuationIds(input: {
     since: input.roster.createdAt,
     rosterId: primaryMarker.rosterId,
     operationId: primaryMarker.operationId,
+    keepPartial: true,
   });
   if (owned === "UNKNOWN" || owned === "TOO_BUSY") return owned;
+  // Pages are sent after their first one, so a search that reached it saw them all.
+  if (!owned.some((message) => message.id === input.primary.id)) return "TOO_BUSY";
   const continuationIds = orderRosterOperationPages({
     messages: owned,
     rosterId: primaryMarker.rosterId,

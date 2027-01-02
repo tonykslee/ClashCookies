@@ -31,6 +31,7 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { rosterPageMarkersFromMessage } from "../helper/rosterMessageMarker";
 import { buildClanProfileMarkdownLink } from "../helper/clanProfileLink";
 import {
   resolveTownHallEmojiMap,
@@ -1424,6 +1425,15 @@ export async function handleRosterPostRefreshButtonInteraction(
   const recorded = pressedId ? await rosterService.getRosterView(parsed.rosterId) : null;
   if (recorded && recorded.roster.postedMessageId === pressedId) {
     await refreshRecordedRosterPost(interaction, parsed.rosterId, cocService);
+    return;
+  }
+
+  // A paged copy that is not on record must keep its page marker so `/roster post` can reconnect it.
+  if (rosterPageMarkersFromMessage(interaction.message).length > 0) {
+    await interaction.followUp({
+      content: "This post isn't the one on record, so it wasn't changed. A roster manager can run `/roster post` to reconnect it.",
+      ephemeral: true,
+    });
     return;
   }
 
