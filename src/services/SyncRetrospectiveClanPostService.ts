@@ -19,7 +19,7 @@ import {
   type SyncRetrospectiveResult,
   type SyncRetrospectiveWarIdentity,
 } from "./SyncRetrospectiveService";
-import { buildSyncRetrospectiveClanPostEmbeds } from "./SyncRetrospectiveClanPostViewService";
+import { buildSyncRetrospectiveClanPostPayload } from "./SyncRetrospectiveClanPostViewService";
 import { resolveTrackedClanGuildConfig } from "./TrackedClanGuildConfigService";
 import { BaseSwapAccountabilityService } from "./fwa/baseSwapAccountabilityService";
 import { normalizeTag } from "./war-events/core";
@@ -185,7 +185,7 @@ export class SyncRetrospectiveClanPostService {
     if (baseSwapEvidence?.response.status === "WAITING") return "waiting";
 
     const linkedAccounts = await this.loadPlayerLinks(clan);
-    const embeds = buildSyncRetrospectiveClanPostEmbeds(result, clan, linkedAccounts, baseSwapEvidence ?? undefined);
+    const retrospectivePayload = buildSyncRetrospectiveClanPostPayload(result, clan, linkedAccounts, baseSwapEvidence ?? undefined);
 
     const basePayload = { kind: "sync_retrospective_clan_delivery", syncNumber, warId: war.warId };
     const claim = await claimSyncEvent({
@@ -203,7 +203,7 @@ export class SyncRetrospectiveClanPostService {
 
     let sent: any;
     try {
-      sent = await channel.send({ embeds, allowedMentions: { parse: [] } });
+      sent = await channel.send({ ...retrospectivePayload, allowedMentions: { parse: [] } });
     } catch (error) {
       // Only a definite Discord rejection proves nothing was posted and is safe to retry.
       const status = Number((error as { status?: unknown })?.status);

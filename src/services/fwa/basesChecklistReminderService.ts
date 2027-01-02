@@ -22,7 +22,7 @@ export type FwaBasesChecklistReminderCandidate = {
   clanTag: string;
   clanName: string | null;
   clanShortName: string | null;
-  /** Configured clan rep role (TrackedClan.repRoleId); validated again at send time. Never the clan/lead role. */
+  /** Effective guild-scoped clan rep role; validated again at send time. Never the clan/lead role. */
   repRoleId: string | null;
   matchType: "FWA" | "BL" | "MM" | "SKIP" | "UNKNOWN" | null;
   destinationChannelId: string | null;

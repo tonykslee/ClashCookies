@@ -9,7 +9,7 @@ import {
 } from "./FwaWeightCatalogService";
 import { isMirrorPollingMode } from "./PollingModeService";
 import { normalizeTag } from "./war-events/core";
-import { resolveRepRoleNotificationTarget } from "./TrackedClanRepRoleSyncService";
+import { getConfiguredGuildId, resolveRepRoleNotificationTarget } from "./TrackedClanRepRoleSyncService";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_STALE_CLAIM_MS = 5 * 60 * 1000;
@@ -34,6 +34,12 @@ type WeightAlertTrackedClanRow = {
   repRoleId: string | null;
 };
 
+type WeightAlertScopedRouteRow = {
+  clanTag: string;
+  leaderChannelId: string | null;
+  repRoleId: string | null;
+};
+
 type WeightAlertDeliveryRow = {
   id: string;
   status: "CLAIMED" | "SENT" | "FAILED";
@@ -51,6 +57,9 @@ type FwaWeightAlertDeliveryDb = {
   };
   trackedClan: {
     findMany: (args?: unknown) => Promise<WeightAlertTrackedClanRow[]>;
+  };
+  trackedClanGuildConfig: {
+    findMany: (args?: unknown) => Promise<WeightAlertScopedRouteRow[]>;
   };
   fwaWeightAlertDelivery: {
     findUnique: (args?: unknown) => Promise<WeightAlertDeliveryRow | null>;
@@ -218,7 +227,9 @@ export class FwaWeightAlertDeliveryService {
       return { counts, durationMs: Date.now() - startedAt };
     }
 
-    const [catalogRows, trackedRows] = await Promise.all([
+    const configuredGuildId = getConfiguredGuildId();
+    const scopedClanTagVariants = [...new Set(tags.flatMap((tag) => [tag, `#${tag}`]))];
+    const [catalogRows, trackedRows, scopedRoutes] = await Promise.all([
       this.db.fwaClanCatalog.findMany({
         where: { clanTag: { in: tags.map((tag) => `#${tag}`) } },
         select: { clanTag: true, name: true, weightSubmitDate: true },
@@ -227,9 +238,16 @@ export class FwaWeightAlertDeliveryService {
         where: { tag: { in: tags.map((tag) => `#${tag}`) } },
         select: { tag: true, name: true, leaderChannelId: true, repRoleId: true },
       }),
+      configuredGuildId
+        ? this.db.trackedClanGuildConfig.findMany({
+            where: { guildId: configuredGuildId, clanTag: { in: scopedClanTagVariants } },
+            select: { clanTag: true, leaderChannelId: true, repRoleId: true },
+          })
+        : Promise.resolve([]),
     ]);
     const catalogByTag = new Map(catalogRows.map((row) => [canonicalTag(row.clanTag), row]));
     const trackedByTag = new Map(trackedRows.map((row) => [canonicalTag(row.tag), row]));
+    const scopedRouteByTag = new Map(scopedRoutes.map((row) => [canonicalTag(row.clanTag), row]));
 
     for (const config of configs) {
       const tag = canonicalTag(config.clanTag);
@@ -252,7 +270,10 @@ export class FwaWeightAlertDeliveryService {
         continue;
       }
       const tracked = trackedByTag.get(tag);
-      if (!tracked?.leaderChannelId) {
+      const scopedRoute = scopedRouteByTag.get(tag);
+      const leaderChannelId = scopedRoute ? scopedRoute.leaderChannelId : tracked?.leaderChannelId ?? null;
+      const repRoleId = scopedRoute ? scopedRoute.repRoleId : tracked?.repRoleId ?? null;
+      if (!tracked || !leaderChannelId) {
         counts.missingRoutingCount += 1;
         dozzleLog.warn(
           `[fwa-weight-alert] routing_missing clan=#${tag} missing=leader_channel`,
@@ -284,8 +305,8 @@ export class FwaWeightAlertDeliveryService {
         claim,
         clanTag: tracked.tag,
         clanName: tracked.name ?? catalog.name,
-        channelId: tracked.leaderChannelId,
-        repRoleId: tracked.repRoleId ?? null,
+        channelId: leaderChannelId,
+        repRoleId,
         weightSubmitDate: catalog.weightSubmitDate,
         thresholdDays,
         now,

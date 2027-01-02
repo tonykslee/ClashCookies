@@ -190,9 +190,39 @@ describe("per-clan sync retrospective delivery", () => {
       where: expect.objectContaining({ playerTag: { in: ["#PY"] }, verificationStatus: { not: "REVOKED" } }),
     }));
     expect(world.alpha.send).toHaveBeenCalledWith(expect.objectContaining({ allowedMentions: { parse: [] } }));
-    expect(world.alpha.send.mock.calls[0][0].content).toBeUndefined();
+    expect(world.alpha.send.mock.calls[0][0].content).toBe("Sync #42 · #2QG2C08UU");
     expect(world.shared.send).not.toHaveBeenCalled();
     expect(world.notify.send).not.toHaveBeenCalled();
+  });
+
+  it("sends one idempotent message with full attached text when all compact rows exceed the embed budget", async () => {
+    const world = makeWorld();
+    world.data.participation.splice(0, 1,
+      ...Array.from({ length: 50 }, (_, index) => ({
+        guildId: GUILD,
+        warId: "501",
+        clanTag: ALPHA,
+        playerTag: `#P${String(index).padStart(8, "0")}`,
+        playerName: `Player ${index} ${"Long evidence name ".repeat(9)}`,
+        attacksUsed: 0,
+        attacksMissed: index % 2 === 0 ? 2 : 1,
+        starsEarned: 0,
+      })),
+    );
+
+    await expect(world.service().runCycle(now)).resolves.toMatchObject({ delivered: 2, failed: 0 });
+    expect(world.alpha.send).toHaveBeenCalledTimes(1);
+    const payload = world.alpha.send.mock.calls[0]?.[0];
+    expect(payload.allowedMentions).toEqual({ parse: [] });
+    expect(payload.embeds).toHaveLength(1);
+    expect(payload.files).toHaveLength(1);
+    const attachment = payload.files[0].attachment.toString("utf8");
+    for (let index = 0; index < 50; index += 1) {
+      expect(attachment).toContain(`#P${String(index).padStart(8, "0")}`);
+    }
+    expect(attachment).toContain("2x missed att");
+    expect(attachment).toContain("Violations");
+    expect(attachment).toContain("1x missed att");
   });
 
   it("does not post a clan whose war match is missing or ambiguous", async () => {

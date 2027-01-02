@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SyncRetrospectiveResult } from "../src/services/SyncRetrospectiveService";
 import { aggregateEmbedChars } from "../src/services/SyncRetrospectiveViewService";
-import { buildSyncRetrospectiveClanPostEmbeds } from "../src/services/SyncRetrospectiveClanPostViewService";
+import { buildSyncRetrospectiveClanPostPayload } from "../src/services/SyncRetrospectiveClanPostViewService";
 
 function fixture(overrides: Record<string, unknown> = {}) {
   const clan = {
@@ -50,9 +50,9 @@ function fixture(overrides: Record<string, unknown> = {}) {
 describe("compact per-clan retrospective posts", () => {
   it("renders three ordered accountability sections, groups accounts by Discord user, and preserves evidence", () => {
     const { result, clan } = fixture();
-    const embeds = buildSyncRetrospectiveClanPostEmbeds(result, clan, new Map([
+    const embeds = buildSyncRetrospectiveClanPostPayload(result, clan, new Map([
       ["#AAA", "123456789012345678"], ["#AAB", "123456789012345678"], ["#BBB", null],
-    ]));
+    ])).embeds;
     const serialized = embeds.map((embed) => embed.toJSON());
     const text = serialized.flatMap((embed) => [embed.title, embed.description]).join("\n");
     const sectionNames = serialized.map((embed) => embed.title?.split(" · ")[0]);
@@ -74,26 +74,40 @@ describe("compact per-clan retrospective posts", () => {
     const { result, clan } = fixture({ missedAttacks: { coverageComplete: true, total: 3, players: [
       { playerTag: "#ODD", playerName: "Odd Count", attacksUsed: 0, attacksMissed: 3, starsEarned: 0 },
     ] } });
-    expect(() => buildSyncRetrospectiveClanPostEmbeds(result, clan, new Map()))
+    expect(() => buildSyncRetrospectiveClanPostPayload(result, clan, new Map()))
       .toThrow("unsupported missed-attack count; delivery was not attempted");
   });
 
-  it("keeps long player lists within Discord limits without dropping account tags", () => {
+  it("attaches complete text for long player lists while keeping the in-message payload within Discord limits", () => {
     const players = Array.from({ length: 50 }, (_, index) => ({
       playerTag: `#TAG${String(index).padStart(5, "0")}`,
-      playerName: `Player ${index}`,
+      playerName: `Player ${index} ${"Very long player display name ".repeat(8)}`,
       attacksUsed: 0,
       attacksMissed: index % 2 === 0 ? 2 : 1,
       starsEarned: 0,
     }));
     const { result, clan } = fixture({ missedAttacks: { coverageComplete: true, total: 75, players } });
-    const embeds = buildSyncRetrospectiveClanPostEmbeds(result, clan, new Map());
-    const serialized = embeds.map((embed) => embed.toJSON());
-    const rendered = serialized.map((embed) => embed.description).join("\n");
+    const payload = buildSyncRetrospectiveClanPostPayload(result, clan, new Map());
+    const serialized = payload.embeds.map((embed) => embed.toJSON());
+    const rendered = payload.files?.[0]?.attachment.toString("utf8") ?? "";
 
-    expect(aggregateEmbedChars(embeds)).toBeLessThanOrEqual(6000);
+    expect(aggregateEmbedChars(payload.embeds)).toBeLessThanOrEqual(6000);
     expect(serialized.length).toBeLessThanOrEqual(10);
     expect(serialized.every((embed) => (embed.description?.length ?? 0) <= 4096)).toBe(true);
+    expect(serialized[0]?.title).toBe("Retrospective details attached");
+    expect(payload.files?.[0]?.name).toContain("retrospective.txt");
+    expect(payload.files?.[0]?.attachment.byteLength).toBeLessThanOrEqual(1_000_000);
     for (const player of players) expect(rendered).toContain("`" + player.playerTag + "`");
+  });
+
+  it("attaches a full violation evidence line when a single section exceeds the embed limit", () => {
+    const { result, clan } = fixture();
+    clan.violations.details[0].actualBehavior = `Observed #4 and rule breached; ${"remaining window evidence ".repeat(180)}`;
+    const payload = buildSyncRetrospectiveClanPostPayload(result, clan, new Map());
+    const text = payload.files?.[0]?.attachment.toString("utf8") ?? "";
+    expect(text).toContain("\n\n2x missed att\nUnlinked — Alpha `#AAA`, Alpha Two `#AAB`");
+    expect(text).toContain("Violations\nUnlinked — Bravo `#BBB`\nObserved #4 and rule breached;");
+    expect(text).toContain("1x missed att\nUnlinked — Bravo `#BBB`");
+    expect(payload.embeds).toHaveLength(1);
   });
 });

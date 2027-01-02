@@ -205,6 +205,7 @@ function makeWeightAlertDb(repRoleId: string | null) {
     fwaWeightAlertConfig: { findMany: vi.fn(async () => [{ clanTag: CLAN_A, thresholdDays: 1 }]) },
     fwaClanCatalog: { findMany: vi.fn(async () => [{ clanTag: CLAN_A, name: "Alpha", weightSubmitDate: submittedAt }]) },
     trackedClan: { findMany: vi.fn(async () => [{ tag: CLAN_A, name: "Alpha", leaderChannelId: "channel-1", repRoleId }]) },
+    trackedClanGuildConfig: { findMany: vi.fn(async () => []) },
     fwaWeightAlertDelivery: {
       findUnique: vi.fn(async () => null),
       create: vi.fn(async ({ data }: any) => {
@@ -401,7 +402,7 @@ describe("TrackedClanRepRoleSyncService", () => {
     });
 
     it("reports no_role_configured for a clan without a rep role", async () => {
-      const client = makeClient({ members: [] });
+      const client = makeClient({ members: [], roles: { "scoped-rep": {}, "legacy-rep": {} } });
       seed({ bindings: [], reps: [], links: [] });
       const [result] = await reconcileRepRoles(client, { clanTags: [CLAN_A] });
       expect(result?.status).toBe("no_role_configured");
@@ -939,6 +940,45 @@ describe("TrackedClanRepRoleSyncService", () => {
       });
     });
 
+    it("uses a scoped rep role and treats a scoped cleared role as authoritative over legacy", async () => {
+      const client = makeClient({ members: [], roles: { "scoped-rep": {}, "legacy-rep": {} } });
+      seed({ bindings: [{ tag: CLAN_A, repRoleId: "legacy-rep" }], reps: [], links: [] });
+      const scopedRepRows = [{ clanTag: CLAN_A, repRoleId: "scoped-rep" as string | null }];
+      prismaMock.trackedClanGuildConfig.findMany.mockImplementation(async (args: any) =>
+        args.select?.clanRoleId
+          ? []
+          : scopedRepRows.filter((row) => args.where?.repRoleId?.not !== null || row.repRoleId !== null));
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "scoped-rep" }))
+        .toEqual({ ok: true, roleId: "scoped-rep" });
+      scopedRepRows[0].clanTag = CLAN_B;
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "scoped-rep" }))
+        .toMatchObject({ ok: false, reason: "role_conflict" });
+      scopedRepRows[0].clanTag = CLAN_A;
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "legacy-rep" }))
+        .toMatchObject({ ok: false, reason: "binding_changed" });
+
+      scopedRepRows[0].repRoleId = null;
+      prismaMock.trackedClanGuildConfig.findMany.mockImplementation(async (args: any) =>
+        args.select?.clanRoleId
+          ? []
+          : scopedRepRows.filter((row) => args.where?.repRoleId?.not !== null || row.repRoleId !== null));
+      expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "legacy-rep" }))
+        .toMatchObject({ ok: false, reason: "binding_changed" });
+    });
+
+    it("rejects a rep role owned by a scoped clan, lead, or notify role", async () => {
+      const client = makeClient({ members: [] });
+      seed({ bindings: [{ tag: CLAN_A, repRoleId: "rep-a" }], reps: [], links: [] });
+      for (const ownerField of ["clanRoleId", "leadRoleId", "notifyRole"]) {
+        prismaMock.trackedClanGuildConfig.findMany.mockImplementation(async (args: any) =>
+          args.select?.clanRoleId
+            ? [{ clanTag: CLAN_B, [ownerField]: "rep-a" }]
+            : []);
+        expect(await resolveRepRoleNotificationTarget(client, { clanTag: CLAN_A, repRoleId: "rep-a" }))
+          .toMatchObject({ ok: false, reason: "role_conflict" });
+      }
+    });
+
     it("reports not configured, unset server, other-server and deleted roles without a target", async () => {
       const client = makeClient({ members: [], otherGuild: { members: [], roles: { "foreign-role": {} } } });
       bound();
@@ -1044,21 +1084,24 @@ describe("TrackedClanRepRoleSyncService", () => {
       roleFlags?: RoleFlags;
       roleMissing?: boolean;
       throwValidationRead?: boolean;
+      scopedRoute?: { clanTag: string; leaderChannelId: string | null; repRoleId: string | null };
     }) {
       seed({ bindings: [{ tag: CLAN_A, repRoleId: "rep-a" }], reps: [], links: [] });
       if (params.throwValidationRead) {
         prismaMock.trackedClan.findMany.mockRejectedValueOnce(new Error("validation database unavailable"));
       }
-      const { db, submittedAt } = makeWeightAlertDb("rep-a");
+      const { db, submittedAt } = makeWeightAlertDb(params.scopedRoute ? "legacy-rep" : "rep-a");
+      db.trackedClanGuildConfig.findMany.mockResolvedValue(params.scopedRoute ? [params.scopedRoute] : []);
       const send = vi.fn(async () => ({ id: "alert-message" }));
-      const client = makeClient({ members: [], roles: params.roleMissing ? {} : { "rep-a": params.roleFlags ?? {} } });
+      const targetRoleId = params.scopedRoute?.repRoleId ?? "rep-a";
+      const client = makeClient({ members: [], roles: params.roleMissing ? {} : { [targetRoleId]: params.roleFlags ?? {} } });
       const channel = {
         guildId: params.guildId ?? GUILD_ID,
         isTextBased: () => true,
         permissionsFor: () => ({ has: () => false }),
         send,
       };
-      client.channels = { fetch: vi.fn(async () => channel) };
+      client.channels = { fetch: vi.fn(async (channelId: string) => channelId === (params.scopedRoute?.leaderChannelId ?? "channel-1") ? channel : null) };
       const result = await new FwaWeightAlertDeliveryService({ db, randomUUID: () => "claim-1" } as any)
         .evaluateAndDeliver({ client, now: new Date(submittedAt.getTime() + 24 * 60 * 60 * 1000) });
       return { result, send };
@@ -1070,6 +1113,20 @@ describe("TrackedClanRepRoleSyncService", () => {
       expect(send).toHaveBeenCalledWith({
         content: expect.stringContaining("<@&rep-a>"),
         allowedMentions: { parse: [], roles: ["rep-a"] },
+      });
+    });
+
+    it("routes through the scoped channel and validates/mentions its scoped rep role", async () => {
+      const scopedRoute = { clanTag: CLAN_A, leaderChannelId: "scoped-channel", repRoleId: "scoped-rep" };
+      prismaMock.trackedClanGuildConfig.findMany.mockImplementation(async (args: any) =>
+        args.select?.clanRoleId
+          ? []
+          : [{ clanTag: CLAN_A, repRoleId: "scoped-rep" }]);
+      const { result, send } = await deliver({ scopedRoute });
+      expect(result.counts.sentCount).toBe(1);
+      expect(send).toHaveBeenCalledWith({
+        content: expect.stringContaining("<@&scoped-rep>"),
+        allowedMentions: { parse: [], roles: ["scoped-rep"] },
       });
     });
 

@@ -4,6 +4,7 @@ import { normalizeTag } from "./war-events/core";
 
 const MAX_EMBED_DESCRIPTION_LENGTH = 4096;
 const MAX_TOTAL_EMBED_CHARS = 6000;
+const MAX_RETROSPECTIVE_ATTACHMENT_BYTES = 1_000_000;
 
 type AccountRow = { playerTag: string; playerName: string | null };
 type PlayerLinkByTag = ReadonlyMap<string, string | null>;
@@ -77,8 +78,6 @@ function violationLines(
     const evidence = safeDisplay(violation.actualBehavior, safeDisplay(violation.reasonLabel, "Evidence unavailable."));
     return `${identity}\n${evidence}`;
   });
-  if (baseSwap?.response.status === "NO_POST") rows.push("No tracked base-swap post for this war.");
-  if (baseSwap?.response.status === "NO_MISSING_RESPONSES") rows.push("All pinged members acknowledged the base-swap post.");
   if (baseSwap?.response.status === "MISSING_RESPONSES") {
     rows.push(...(baseSwap.response.discordUserIds ?? []).map((id) => `<@${id}> — base-swap acknowledgment missing.`));
   }
@@ -91,35 +90,56 @@ function violationLines(
   return rows;
 }
 
-function createSectionEmbed(title: string, lines: string[], result: SyncRetrospectiveResult, clan: SyncRetrospectiveClanRow): EmbedBuilder {
+function createSectionEmbed(title: string, lines: string[]): EmbedBuilder {
   const description = lines.join("\n");
   if (description.length > MAX_EMBED_DESCRIPTION_LENGTH) {
-    throw new Error(`Sync retrospective ${title} section exceeds Discord's per-embed limit; delivery was not attempted.`);
+    throw new Error(`Sync retrospective ${title} section exceeds Discord's per-embed limit.`);
   }
-  const clanLabel = safeDisplay(clan.identity.clanName || clan.identity.clanTag, clan.identity.clanTag).slice(0, 120);
   return new EmbedBuilder()
-    .setTitle(`${title} · Sync #${result.identity.syncNumber} · ${clanLabel}`.slice(0, 256))
+    .setTitle(title)
     .setDescription(description);
 }
 
-/** Render the compact accountability-only content for one clan's automatic retrospective post. */
-export function buildSyncRetrospectiveClanPostEmbeds(
+export type SyncRetrospectiveClanPostPayload = {
+  content: string;
+  embeds: EmbedBuilder[];
+  files?: Array<{ attachment: Buffer; name: string }>;
+};
+
+/** Build the compact one-message payload, attaching complete text when Discord's embed budget is exceeded. */
+export function buildSyncRetrospectiveClanPostPayload(
   result: SyncRetrospectiveResult,
   clan: SyncRetrospectiveClanRow,
   discordUserIdByPlayerTag: PlayerLinkByTag,
   baseSwap?: { response: { status: string; discordUserIds?: string[]; reason?: string }; repeatPingUserIds: string[] | null },
-): EmbedBuilder[] {
-  const embeds = [
-    createSectionEmbed("2x missed att", missedSectionLines(clan, 2, discordUserIdByPlayerTag), result, clan),
-    createSectionEmbed("Violations", violationLines(clan, discordUserIdByPlayerTag, baseSwap), result, clan),
-    createSectionEmbed("1x missed att", missedSectionLines(clan, 1, discordUserIdByPlayerTag), result, clan),
-  ];
+): SyncRetrospectiveClanPostPayload {
+  const sections = [
+    ["2x missed att", missedSectionLines(clan, 2, discordUserIdByPlayerTag)],
+    ["Violations", violationLines(clan, discordUserIdByPlayerTag, baseSwap)],
+    ["1x missed att", missedSectionLines(clan, 1, discordUserIdByPlayerTag)],
+  ] as const;
+  const clanLabel = safeDisplay(clan.identity.clanName || clan.identity.clanTag, clan.identity.clanTag).slice(0, 120);
+  const content = `Sync #${result.identity.syncNumber} · ${clanLabel}`;
+  const fullText = `${content}\n\n${sections.map(([title, lines]) => `${title}\n${lines.join("\n")}`).join("\n\n")}`;
+  const fitsInEmbeds = sections.every(([, lines]) => lines.join("\n").length <= MAX_EMBED_DESCRIPTION_LENGTH);
+  const embeds = fitsInEmbeds ? sections.map(([title, lines]) => createSectionEmbed(title, lines)) : [];
   const total = embeds.reduce((sum, embed) => {
     const json = embed.toJSON();
     return sum + (json.title?.length ?? 0) + (json.description?.length ?? 0);
   }, 0);
-  if (total > MAX_TOTAL_EMBED_CHARS) {
-    throw new Error("Sync retrospective exceeds Discord's combined embed limit; delivery was not attempted.");
+  if (fitsInEmbeds && total <= MAX_TOTAL_EMBED_CHARS) return { content, embeds };
+
+  const attachment = Buffer.from(fullText, "utf8");
+  if (attachment.byteLength > MAX_RETROSPECTIVE_ATTACHMENT_BYTES) {
+    throw new Error("Sync retrospective text exceeds the bounded attachment size; delivery was not attempted.");
   }
-  return embeds;
+  const summary = new EmbedBuilder()
+    .setTitle("Retrospective details attached")
+    .setDescription("2x missed att · Violations · 1x missed att\nFull rows and evidence are in the attached text file.");
+  const filenameClanTag = normalizeTag(clan.identity.clanTag).replace(/[^A-Z0-9_-]/gi, "") || "clan";
+  return {
+    content,
+    embeds: [summary],
+    files: [{ attachment, name: `sync-${result.identity.syncNumber}-${filenameClanTag}-retrospective.txt` }],
+  };
 }
