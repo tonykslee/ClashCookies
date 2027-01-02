@@ -31,7 +31,7 @@ function payloadFor(rosterId: string) {
 /** A message as Discord returns it: received components expose `customId`. */
 function message(
   id: string,
-  input: { authorId?: string; rosterId?: string; createdAt?: Date; nonce?: string } = {},
+  input: { authorId?: string; rosterId?: string; createdAt?: Date; embeds?: any[] } = {},
 ) {
   return {
     id,
@@ -40,7 +40,8 @@ function message(
     author: { id: input.authorId ?? BOT_ID },
     createdAt: input.createdAt ?? new Date("2026-01-23T12:05:00.000Z"),
     createdTimestamp: (input.createdAt ?? new Date("2026-01-23T12:05:00.000Z")).getTime(),
-    nonce: input.nonce ?? null,
+    nonce: null,
+    embeds: input.embeds ?? [],
     delete: vi.fn().mockResolvedValue(undefined),
     edit: vi.fn().mockResolvedValue(undefined),
     components: input.rosterId
@@ -54,25 +55,40 @@ function makeChannel(
 ) {
   const history = [...(input.history ?? [])].sort((a, b) => b.createdTimestamp - a.createdTimestamp);
   let nextSentMessage = 1;
-  return {
+  const channel = {
+    history,
     isTextBased: () => true,
-    send: vi.fn(async (payload: any) => message(`sent-${nextSentMessage++}`, { rosterId: "roster-1", nonce: payload.nonce })),
+    send: vi.fn(async (payload: any) => {
+      const sent = message(`sent-${nextSentMessage++}`, { rosterId: "roster-1", embeds: payload.embeds ?? [] });
+      history.unshift(sent);
+      return sent;
+    }),
     permissionsFor: vi.fn(() => ({
       has: (flag: bigint) =>
         flag === PermissionFlagsBits.ReadMessageHistory ? (input.canReadHistory ?? true) : true,
     })),
     messages: {
-      fetch: vi.fn(async (query: string | { limit: number; before?: string }) => {
-        if (typeof query === "string") {
-          const found = history.find((item) => item.id === query);
+      fetch: vi.fn(async (query: string | { message?: string; limit?: number; before?: string; force?: boolean }) => {
+        if (typeof query === "string" || query.message) {
+          const id = typeof query === "string" ? query : query.message;
+          const found = history.find((item) => item.id === id);
           if (found) return found;
           throw Object.assign(new Error("Unknown Message"), { code: 10008 });
         }
         const start = query.before ? history.findIndex((m) => m.id === query.before) + 1 : 0;
-        return new Map(history.slice(start, start + query.limit).map((m) => [m.id, m]));
+        return new Map(history.slice(start, start + (query.limit ?? 100)).map((m) => [m.id, m]));
       }),
     },
   };
+  return channel;
+}
+
+function markedMessage(id: string, pageIndex: number, description: string, operationId = "0123456789abcdef0123456789abcdef") {
+  const encodedRosterId = Buffer.from("roster-1", "utf8").toString("base64url");
+  return message(id, {
+    rosterId: pageIndex === 0 ? "roster-1" : undefined,
+    embeds: [{ description, footer: { text: `[[_ccr1.${encodedRosterId}.${operationId}.${String(pageIndex).padStart(4, "0")}]]` } }],
+  });
 }
 
 function makeClient(fetchChannel: (id: string) => Promise<unknown> = async () => null) {
@@ -142,16 +158,16 @@ describe("publishRosterSignupMessage", () => {
     }));
   });
 
-  it("keeps a nonce-marked page set recoverable when recording its IDs fails", async () => {
+  it("keeps a footer-marked page set recoverable when recording its IDs fails", async () => {
     const channel = makeChannel();
     let primary: ReturnType<typeof message>;
     let continuation: ReturnType<typeof message>;
     channel.send.mockImplementation(async (payload: any) => {
       if (!primary) {
-        primary = message("primary-1", { rosterId: "roster-1", nonce: payload.nonce });
+        primary = message("primary-1", { rosterId: "roster-1", embeds: payload.embeds });
         return primary;
       }
-      continuation = message("continuation-1", { nonce: payload.nonce });
+      continuation = message("continuation-1", { embeds: payload.embeds });
       return continuation;
     });
     (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
@@ -164,20 +180,17 @@ describe("publishRosterSignupMessage", () => {
     const result = await publish(channel);
 
     expect(result.outcome).toBe("failed");
-    const primaryNonce = channel.send.mock.calls[0]?.[0]?.nonce;
-    expect(primaryNonce).toEqual(expect.stringMatching(/^_ccr[0-9a-f]{16}-0000$/));
-    expect(channel.send.mock.calls[1]?.[0]).toMatchObject({
-      nonce: `${String(primaryNonce).slice(0, -4)}0001`,
-      enforceNonce: true,
-    });
+    expect(channel.send.mock.calls[0]?.[0]?.embeds?.[0]?.footer?.text).toMatch(/^\[\[_ccr1\./);
+    expect(channel.send.mock.calls[1]?.[0]?.embeds?.[0]?.footer?.text).toMatch(/\.0001\]\]$/);
     expect(primary!.delete).not.toHaveBeenCalled();
     expect(continuation!.delete).not.toHaveBeenCalled();
     expect(roleSync).not.toHaveBeenCalled();
 
     const sent = [primary!, continuation!];
     channel.messages.fetch.mockImplementation(async (query: any) => {
-      if (typeof query === "string") {
-        const found = sent.find((item) => item.id === query);
+      if (typeof query === "string" || query.message) {
+        const id = typeof query === "string" ? query : query.message;
+        const found = sent.find((item) => item.id === id);
         if (found) return found;
         throw Object.assign(new Error("Unknown Message"), { code: 10008 });
       }
@@ -195,7 +208,7 @@ describe("publishRosterSignupMessage", () => {
     const channel = makeChannel({
       history: [
         message("chat-1", { authorId: "someone", createdAt: new Date("2026-01-23T13:00:00.000Z") }),
-        message("lost-1", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" }),
+        message("lost-1", { rosterId: "roster-1" }),
       ],
     });
 
@@ -217,8 +230,27 @@ describe("publishRosterSignupMessage", () => {
     expect(roleSync).toHaveBeenCalledTimes(1);
   });
 
+  it("adopts footer-marked pages after a restart when REST messages have no nonce", async () => {
+    const primary = markedMessage("lost-primary", 0, "a".repeat(4000));
+    const continuation = markedMessage("lost-continuation", 1, "b".repeat(2001));
+    const channel = makeChannel({ history: [primary, continuation] });
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+      embed: { title: "Primary" },
+      embeds: [{ description: "a".repeat(4000) }, { description: "b".repeat(2001) }],
+      components: [{ components: [{ data: { custom_id: "roster-post-action:signup:roster-1" } }] }],
+    });
+
+    expect(primary.nonce).toBeNull();
+    expect((await publish(channel)).outcome).toBe("adopted");
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
+      messageId: "lost-primary",
+      continuationMessageIds: ["lost-continuation"],
+    }));
+  });
+
   it("recovers a crash-interrupted marked continuation tail and records every page", async () => {
-    const primary = message("lost-primary", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" });
+    const primary = markedMessage("lost-primary", 0, "old primary");
     const channel = makeChannel({ history: [primary] });
     (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
       embed: { title: "Primary" },
@@ -228,7 +260,7 @@ describe("publishRosterSignupMessage", () => {
     const result = await publish(channel);
     expect(result.outcome).toBe("adopted");
     expect(channel.send).toHaveBeenCalledTimes(1);
-    expect(channel.send.mock.calls[0]?.[0]).toMatchObject({ nonce: "_ccr0123456789abcdef-0001", enforceNonce: true });
+    expect(channel.send.mock.calls[0]?.[0]?.embeds?.[0]?.footer?.text).toMatch(/\.0001\]\]$/);
     expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
       messageId: "lost-primary",
       continuationMessageIds: ["sent-1"],
@@ -237,8 +269,8 @@ describe("publishRosterSignupMessage", () => {
 
   it("fails closed when marked crash-recovery pages have a gap", async () => {
     const channel = makeChannel({ history: [
-      message("lost-primary", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" }),
-      message("lost-page-3", { nonce: "_ccr0123456789abcdef-0002" }),
+      markedMessage("lost-primary", 0, "old primary"),
+      markedMessage("lost-page-3", 2, "old page"),
     ] });
     (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
       embed: { title: "Primary" },
@@ -265,7 +297,7 @@ describe("publishRosterSignupMessage", () => {
     const chatter = Array.from({ length: 150 }, (_, i) =>
       message(`chat-${i}`, { authorId: "someone", createdAt: new Date(CREATED_AT.getTime() + 3_600_000 + i) }),
     );
-    const channel = makeChannel({ history: [...chatter, message("lost-1", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" })] });
+    const channel = makeChannel({ history: [...chatter, message("lost-1", { rosterId: "roster-1" })] });
 
     expect((await publish(channel)).outcome).toBe("adopted");
     expect(channel.send).not.toHaveBeenCalled();
@@ -328,9 +360,10 @@ describe("publishRosterSignupMessage", () => {
 
     it("leaves it in place and repairs role assignments", async () => {
       const target = makeChannel();
+      const fetch = vi.fn(async () => message("message-1"));
       const client = makeClient(async () => ({
         isTextBased: () => true,
-        messages: { fetch: async () => message("message-1") },
+        messages: { fetch },
       }));
 
       expect(await publish(target, client)).toEqual({
@@ -338,17 +371,18 @@ describe("publishRosterSignupMessage", () => {
         postedMessageUrl: recorded.postedMessageUrl,
       });
       expect(target.send).not.toHaveBeenCalled();
+      expect(fetch).toHaveBeenCalledWith({ message: "message-1", force: true });
       expect(record).not.toHaveBeenCalled();
       expect(roleSync).toHaveBeenCalledTimes(1);
     });
 
     it("repairs a recorded continuation list interrupted after its primary write", async () => {
-      const primary = message("message-1", { rosterId: "roster-1", nonce: "_ccr0123456789abcdef-0000" });
-      const continuation = message("continuation-1", { nonce: "_ccr0123456789abcdef-0001" });
+      const primary = markedMessage("message-1", 0, "a".repeat(4000));
+      const continuation = markedMessage("continuation-1", 1, "b".repeat(2001));
       const channel = makeChannel({ history: [primary, continuation] });
       const historyFetch = channel.messages.fetch.getMockImplementation()!;
       channel.messages.fetch.mockImplementation(async (query: any) => {
-        if (query?.messageId === "message-1") return primary;
+        if (query?.message === "message-1") return primary;
         if (typeof query === "string") {
           if (query === primary.id) return primary;
           if (query === continuation.id) return continuation;
@@ -368,6 +402,8 @@ describe("publishRosterSignupMessage", () => {
       });
 
       expect((await publish(makeChannel(), client)).outcome).toBe("already_posted");
+      expect(channel.messages.fetch).toHaveBeenCalledWith({ message: "message-1", force: true });
+      expect(channel.messages.fetch).toHaveBeenCalledWith({ message: "continuation-1", force: true });
       expect(record).toHaveBeenLastCalledWith(expect.objectContaining({
         messageId: "message-1",
         continuationMessageIds: ["continuation-1"],
@@ -383,8 +419,9 @@ describe("publishRosterSignupMessage", () => {
       const oldContinuation = message("old-continuation");
       const oldChannel = makeChannel({ history: [oldContinuation] });
       oldChannel.messages.fetch.mockImplementation(async (query: any) => {
-        if (query?.messageId === "message-1") throw gone;
-        if (query === "old-continuation") return oldContinuation;
+        if (query?.message === "message-1") throw gone;
+        if (query?.message === "old-continuation") return oldContinuation;
+        if (query?.limit) return new Map([[oldContinuation.id, oldContinuation]]);
         throw gone;
       });
       const client = makeClient(async () => oldChannel);
@@ -437,10 +474,11 @@ describe("postRosterSignupMessage", () => {
   });
 
   it("does not send a replacement when refresh of the persisted post fails ambiguously", async () => {
-    const channel = makeChannel();
+    const channel = makeChannel({ history: [message("primary-1", { rosterId: "roster-1" })] });
     const refreshExistingPost = vi.fn().mockResolvedValue(false);
+    const client = makeClient(async () => channel);
     const result = await postRosterSignupMessage({
-      client: makeClient(), rosterId: "roster-1", channel,
+      client, rosterId: "roster-1", channel,
       postedByDiscordUserId: "user-1", refreshExistingPost,
     });
     expect(result).toEqual({
@@ -449,6 +487,45 @@ describe("postRosterSignupMessage", () => {
     });
     expect(refreshExistingPost).toHaveBeenCalledTimes(1);
     expect(channel.send).not.toHaveBeenCalled();
+  });
+
+  it("recovers a normal /roster post retry after its first record write fails ambiguously", async () => {
+    (rosterService.getRosterView as any).mockResolvedValue({ roster: roster() });
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+      embed: { title: "Primary" },
+      embeds: [{ description: "a".repeat(4000) }, { description: "b".repeat(2001) }],
+      components: [{ components: [{ data: { custom_id: "roster-post-action:signup:roster-1" } }] }],
+    });
+    const channel = makeChannel();
+    (rosterService.recordRosterPostedMessage as any).mockRejectedValueOnce(new Error("write outcome unknown"));
+    const input = {
+      client: makeClient(), rosterId: "roster-1", channel,
+      postedByDiscordUserId: "user-1", refreshExistingPost: vi.fn().mockResolvedValue(false),
+    };
+
+    expect((await postRosterSignupMessage(input)).outcome).toBe("failed");
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    const refetched = channel.send.mock.calls.map(([payload], index) => Object.assign(
+      message(`sent-${index + 1}`, index === 0 ? { rosterId: "roster-1" } : {}),
+      { embeds: payload.embeds },
+    ));
+    expect(refetched[0]?.nonce).toBeNull();
+    channel.messages.fetch.mockImplementation(async (query: any) => {
+      if (typeof query === "string" || query.message) {
+        const id = typeof query === "string" ? query : query.message;
+        const found = refetched.find((item) => item.id === id);
+        if (found) return found;
+        throw Object.assign(new Error("Unknown Message"), { code: 10008 });
+      }
+      return new Map(refetched.map((item) => [item.id, item]));
+    });
+
+    expect((await postRosterSignupMessage(input)).outcome).toBe("refreshed");
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    expect(rosterService.recordRosterPostedMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      messageId: "sent-1",
+      continuationMessageIds: ["sent-2"],
+    }));
   });
 
   it("reposts an ordinary roster when refresh confirms its primary is gone and cleans tracked continuations", async () => {
@@ -474,5 +551,23 @@ describe("postRosterSignupMessage", () => {
       messageId: "sent-1",
       continuationMessageIds: [],
     }));
+  });
+
+  it("cleans only a footer-marked orphan continuation after the recorded primary is gone", async () => {
+    const orphan = markedMessage("orphan-page", 1, "orphan");
+    const oldChannel = makeChannel({ history: [orphan] });
+    orphan.delete.mockImplementation(async () => {
+      const index = oldChannel.history.indexOf(orphan);
+      if (index >= 0) oldChannel.history.splice(index, 1);
+      return undefined;
+    });
+    const client = makeClient(async () => oldChannel);
+    const result = await postRosterSignupMessage({
+      client, rosterId: "roster-1", channel: oldChannel,
+      postedByDiscordUserId: "user-1", refreshExistingPost: vi.fn().mockResolvedValue("primary_missing"),
+    });
+    expect(result.outcome).toBe("posted");
+    expect(orphan.delete).toHaveBeenCalledTimes(1);
+    expect(oldChannel.send).toHaveBeenCalledTimes(1);
   });
 });

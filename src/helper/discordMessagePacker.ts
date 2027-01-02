@@ -14,6 +14,7 @@ export const DISCORD_MESSAGE_LIMITS = {
 } as const;
 
 export type DiscordEmbedInput = EmbedBuilder | APIEmbed;
+export type DiscordEmbedPackOptions = { reservedMessageText?: number };
 
 export type DiscordEmbedPackResult =
   | { ok: true; messages: Array<{ content?: string; embeds: DiscordEmbedInput[] }> }
@@ -113,6 +114,7 @@ function embedLimitFailure(embed: APIEmbed, embedIndex: number): DiscordEmbedPac
 export function packDiscordEmbeds(
   inputEmbeds: readonly DiscordEmbedInput[],
   content?: string,
+  options: DiscordEmbedPackOptions = {},
 ): DiscordEmbedPackResult {
   const cleanContent = String(content ?? "");
   if (cleanContent.length > DISCORD_MESSAGE_LIMITS.content) {
@@ -120,9 +122,23 @@ export function packDiscordEmbeds(
   }
 
   const embeds = inputEmbeds.map(embedJson);
+  const reservedMessageText = options.reservedMessageText ?? 0;
+  if (!Number.isInteger(reservedMessageText) || reservedMessageText < 0 || reservedMessageText >= DISCORD_MESSAGE_LIMITS.embedTextPerMessage) {
+    return {
+      ok: false,
+      reason: "single_embed_aggregate_limit",
+      actual: reservedMessageText,
+      limit: DISCORD_MESSAGE_LIMITS.embedTextPerMessage - 1,
+    };
+  }
+  const messageTextLimit = DISCORD_MESSAGE_LIMITS.embedTextPerMessage - reservedMessageText;
   for (let index = 0; index < embeds.length; index += 1) {
     const failure = embedLimitFailure(embeds[index]!, index);
     if (failure) return failure;
+    const embedTextLength = discordEmbedTextLength(embeds[index]!);
+    if (embedTextLength > messageTextLimit) {
+      return { ok: false, reason: "single_embed_aggregate_limit", embedIndex: index, actual: embedTextLength, limit: messageTextLimit };
+    }
   }
 
   const messages: Array<{ content?: string; embeds: DiscordEmbedInput[] }> = [];
@@ -142,7 +158,7 @@ export function packDiscordEmbeds(
     const embed = embeds[index]!;
     const embedTextLength = discordEmbedTextLength(embed);
     const exceedsMessage = currentEmbeds.length >= DISCORD_MESSAGE_LIMITS.embedsPerMessage ||
-      currentTextLength + embedTextLength > DISCORD_MESSAGE_LIMITS.embedTextPerMessage;
+      currentTextLength + embedTextLength > messageTextLimit;
     if (exceedsMessage) flush();
     currentEmbeds.push(inputEmbeds[index]!);
     currentTextLength += embedTextLength;

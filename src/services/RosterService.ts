@@ -15,7 +15,13 @@ import { CoCService } from "./CoCService";
 import { prisma } from "../prisma";
 import { truncateDiscordContent } from "../helper/discordContent";
 import { splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
-import { packDiscordEmbeds } from "../helper/discordMessagePacker";
+import {
+  createRosterMessageOperationId,
+  findRosterOperationPages,
+  orderRosterOperationPages,
+  packRosterMessagePages,
+  rosterPageMarkersFromMessage,
+} from "../helper/rosterMessageMarker";
 import { reconcilePersistentDiscordMessagePages, withPersistentDiscordMessageLock } from "./DiscordPersistentMessagePages";
 import { TOWN_HALL_EMOJI_MAX_LEVEL } from "../helper/townHallEmoji";
 import { emojiResolverService } from "./emoji/EmojiResolverService";
@@ -6731,7 +6737,7 @@ export class RosterService {
     }
     let message: any;
     try {
-      message = await channel.messages.fetch(rosterView.roster.postedMessageId);
+      message = await channel.messages.fetch({ message: rosterView.roster.postedMessageId, force: true });
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       return code === 10008 || code === 10003
@@ -6740,7 +6746,7 @@ export class RosterService {
     }
     if (!message) return { outcome: "reconciliation_failed", rosterId: input.rosterId };
 
-    const payload = input.cocService
+    const refreshedPayload = input.cocService
       ? await this.refreshRosterSignupPayload(input.rosterId, input.cocService, {
           emojiClient: input.emojiClient ?? input.client,
           discordDisplayNamesByUserId: input.discordDisplayNamesByUserId,
@@ -6750,33 +6756,68 @@ export class RosterService {
           emojiClient: input.emojiClient ?? input.client,
           refreshButtonDisabled: false,
         });
-    if (!payload) {
-      const restoredPayload = await this.buildRosterSignupPayload(input.rosterId, null, {
+    const payloadUnavailable = !refreshedPayload;
+    const payload = refreshedPayload ?? await this.buildRosterSignupPayload(input.rosterId, null, {
         emojiClient: input.emojiClient ?? input.client,
         discordDisplayNamesByUserId: input.discordDisplayNamesByUserId,
         refreshButtonDisabled: false,
       });
-      if (restoredPayload) {
-        await message.edit({
-          embeds: [restoredPayload.embed],
-          components: restoredPayload.components,
-        });
-      }
-      return { outcome: "payload_unavailable", rosterId: input.rosterId };
-    }
+    if (!payload) return { outcome: "payload_unavailable", rosterId: input.rosterId };
 
-    const packed = packDiscordEmbeds(payload.embeds ?? [payload.embed]);
+    const primaryMarkers = rosterPageMarkersFromMessage(message);
+    let operationId = createRosterMessageOperationId();
+    let continuationIds = [...(rosterView.roster.postedContinuationMessageIds ?? [])];
+    if (primaryMarkers.length > 0) {
+      if (primaryMarkers.length !== 1 || primaryMarkers[0]?.rosterId !== input.rosterId || primaryMarkers[0]?.pageIndex !== 0) {
+        return { outcome: "reconciliation_failed", rosterId: input.rosterId };
+      }
+      operationId = primaryMarkers[0]!.operationId;
+      const owned = await findRosterOperationPages({
+        client: input.client,
+        channel,
+        since: rosterView.roster.createdAt,
+        rosterId: input.rosterId,
+        operationId,
+      });
+      if (owned === "UNKNOWN") return { outcome: "reconciliation_failed", rosterId: input.rosterId };
+      const ordered = orderRosterOperationPages({
+        messages: owned,
+        rosterId: input.rosterId,
+        operationId,
+        primaryMessageId: message.id,
+      });
+      if (!ordered) return { outcome: "reconciliation_failed", rosterId: input.rosterId };
+      continuationIds = ordered;
+    }
+    if (continuationIds.length !== (rosterView.roster.postedContinuationMessageIds ?? []).length ||
+      continuationIds.some((id, index) => id !== rosterView.roster.postedContinuationMessageIds?.[index])) {
+      try {
+        await this.recordRosterPostedMessage({
+          rosterId: input.rosterId,
+          channelId: message.channelId,
+          messageId: message.id,
+          messageUrl: message.url,
+          continuationMessageIds: continuationIds,
+          postedByDiscordUserId: rosterView.roster.updatedByDiscordUserId,
+          postedAt: rosterView.roster.postedAt,
+        });
+      } catch {
+        return { outcome: "reconciliation_failed", rosterId: input.rosterId };
+      }
+    }
+    const packed = packRosterMessagePages(payload.embeds ?? [payload.embed], input.rosterId, operationId);
     if (!packed.ok) return { outcome: "payload_unavailable", rosterId: input.rosterId };
-    const pages = packed.messages.map((page, index) => ({
-      ...page,
+    const pages = packed.pages.map((page, index) => ({
+      ...(page.content ? { content: page.content } : {}),
+      embeds: page.embeds,
       ...(index === 0 ? { components: payload.components } : { components: [] }),
       allowedMentions: { parse: [] as [] },
     }));
     const reconciled = await reconcilePersistentDiscordMessagePages({
       primaryId: message.id,
-      continuationIds: rosterView.roster.postedContinuationMessageIds ?? [],
+      continuationIds,
       pages,
-      fetch: (id) => channel.messages.fetch(id),
+      fetch: (id) => channel.messages.fetch({ message: id, force: true }),
       edit: async (target, next) => { await target.edit(next); },
       send: async (next) => {
         if (!("send" in channel) || typeof (channel as { send?: unknown }).send !== "function") {
@@ -6799,7 +6840,9 @@ export class RosterService {
       console.error(`[roster] event=continuation_reconcile_failed rosterId=${input.rosterId} reason=${reconciled.reason}`);
       return { outcome: "reconciliation_failed", rosterId: input.rosterId };
     }
-    return { outcome: "refreshed", rosterId: input.rosterId };
+    return payloadUnavailable
+      ? { outcome: "payload_unavailable", rosterId: input.rosterId }
+      : { outcome: "refreshed", rosterId: input.rosterId };
   }
 
   async getRosterGuildDisplayColumns(input: {

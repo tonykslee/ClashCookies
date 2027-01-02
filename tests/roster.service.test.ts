@@ -9071,7 +9071,7 @@ describe("RosterService", () => {
     ]);
     const channel = {
       isTextBased: () => true,
-      messages: { fetch: vi.fn(async (id: string) => messages.get(id) ?? null) },
+      messages: { fetch: vi.fn(async (query: any) => messages.get(typeof query === "string" ? query : query.message) ?? null) },
       send: vi.fn(),
     };
     const client = { channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
@@ -9081,10 +9081,10 @@ describe("RosterService", () => {
 
     expect(result.outcome).toBe("refreshed");
     expect(messages.get("primary").edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
-      { title: "page 1", description: "a".repeat(4000) },
+      expect.objectContaining({ title: "page 1", description: "a".repeat(4000), footer: expect.objectContaining({ text: expect.stringMatching(/\[\[_ccr1\./) }) }),
     ] }));
     expect(messages.get("continuation-1").edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
-      { title: "page 2", description: "b".repeat(2000) },
+      expect.objectContaining({ title: "page 2", description: "b".repeat(2000), footer: expect.objectContaining({ text: expect.stringMatching(/\.0001\]\]$/) }) }),
       { title: "page 3", description: "c" },
     ] }));
     expect(messages.get("continuation-2").delete).toHaveBeenCalledTimes(1);
@@ -9092,6 +9092,62 @@ describe("RosterService", () => {
       data: expect.objectContaining({ postedContinuationMessageIds: ["continuation-1"] }),
     }));
     expect(channel.send).not.toHaveBeenCalled();
+  });
+
+  it("rediscovers a footer-marked continuation after restart when the stored ID list is incomplete", async () => {
+    const encodedRosterId = Buffer.from("roster-1", "utf8").toString("base64url");
+    const operationId = "0123456789abcdef0123456789abcdef";
+    const makePage = (id: string, pageIndex: number) => ({
+      id,
+      channelId: "channel-1",
+      url: `https://discord.com/channels/guild-1/channel-1/${id}`,
+      author: { id: "bot-1" },
+      createdTimestamp: new Date("2026-04-20T00:01:00.000Z").getTime(),
+      embeds: [{ description: `old-${pageIndex}`, footer: { text: `[[_ccr1.${encodedRosterId}.${operationId}.${String(pageIndex).padStart(4, "0")}]]` } }],
+      edit: vi.fn(),
+      delete: vi.fn(),
+    });
+    const primary = makePage("primary", 0);
+    const continuation = makePage("continuation-1", 1);
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: {
+        id: "roster-1", createdAt: new Date("2026-04-20T00:00:00.000Z"),
+        postedChannelId: "channel-1", postedMessageId: "primary", postedContinuationMessageIds: [],
+        postedMessageUrl: primary.url, postedAt: new Date("2026-04-20T00:00:00.000Z"), updatedByDiscordUserId: "owner-1",
+      },
+    } as any);
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue({
+      embed: { title: "page 1" },
+      embeds: [{ title: "page 1", description: "a".repeat(4000) }, { title: "page 2", description: "b".repeat(2000) }],
+      components: [],
+    } as any);
+    const history = [primary, continuation];
+    const channel = {
+      id: "channel-1",
+      isTextBased: () => true,
+      permissionsFor: () => ({ has: () => true }),
+      messages: {
+        fetch: vi.fn(async (query: any) => {
+          if (query?.limit) return new Map(history.map((item) => [item.id, item]));
+          const id = typeof query === "string" ? query : query.message;
+          return history.find((item) => item.id === id) ?? null;
+        }),
+      },
+      send: vi.fn(),
+    };
+    const client = { user: { id: "bot-1" }, channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+    prismaMock.roster.update.mockResolvedValue({});
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe("refreshed");
+    expect(continuation.edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
+      expect.objectContaining({ title: "page 2", description: "b".repeat(2000), footer: expect.objectContaining({ text: expect.stringMatching(/\.0001\]\]$/) }) }),
+    ] }));
+    expect(channel.send).not.toHaveBeenCalled();
+    expect(prismaMock.roster.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ postedContinuationMessageIds: ["continuation-1"] }),
+    }));
   });
 
   it.each([
