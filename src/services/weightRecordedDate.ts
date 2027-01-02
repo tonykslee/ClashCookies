@@ -28,9 +28,11 @@ export async function loadWeightRecordedDates(
   const result = new Map<string, Date>();
   for (const [playerTag, resolution] of resolutions) {
     const recordedAt =
-      resolution.source === "WeightInputDeferment" || resolution.source === "ExternalPlayerWeightCurrent"
-        ? resolution.observedAt
-        : clanDates?.get(clanByPlayer.get(playerTag) ?? "")?.weightSubmitDate;
+      resolution.source === "WeightInputDeferment"
+        ? resolution.recordedAt
+        : resolution.source === "ExternalPlayerWeightCurrent"
+          ? resolution.observedAt
+          : clanDates?.get(clanByPlayer.get(playerTag) ?? "")?.weightSubmitDate;
     if (recordedAt && recordedAt.getTime() <= now.getTime()) result.set(playerTag, recordedAt);
   }
   return result;

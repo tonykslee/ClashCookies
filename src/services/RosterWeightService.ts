@@ -220,7 +220,7 @@ export async function resolveRosterCurrentWeightRecords(input: {
         ...(selectedMember ? [{ source: "FwaClanMemberCurrent" as const, weight: selectedMember.weight, recordedAt: selectedMember.sourceSyncedAt, sourceContext: selectedMember.clanTag, provenance: "unknown" as const }] : []),
         { source: "FwaPlayerCatalog", weight: fwa?.weight ?? null, recordedAt: fwa?.measuredAt, provenance: "unknown" },
       ],
-      deferments: deferredRow ? [{ source: "WeightInputDeferment", weight: deferredRow.deferredWeight, observedAt: deferredRow.createdAt, provenance: "unknown", scopeKey: deferredRow.scopeKey }] : [],
+      deferments: deferredRow ? [{ source: "WeightInputDeferment", weight: deferredRow.deferredWeight, observedAt: deferredRow.createdAt, recordedAt: deferredRow.weightEnteredAt ?? deferredRow.createdAt, provenance: "unknown", scopeKey: deferredRow.scopeKey }] : [],
       external: manual ? { source: "ExternalPlayerWeightCurrent", weight: manual.weight, observedAt: manual.measuredAt, sourceContext: manual.source, provenance: manual.source ? "recorded" : "unknown" } : null,
       playerCurrent: playerCurrent ? { source: "PlayerCurrent", weight: playerCurrent.weight, observedAt: playerCurrent.measuredAt, sourceContext: playerCurrent.source, provenance: playerCurrent.source ? "recorded" : "unknown" } : null,
     });

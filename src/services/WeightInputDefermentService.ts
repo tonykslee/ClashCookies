@@ -81,6 +81,7 @@ export type OpenWeightInputDefermentRow = {
 export type OpenWeightInputDefermentMatchRow = {
   deferredWeight: number;
   createdAt: Date;
+  weightEnteredAt?: Date;
   scopeKey: string;
 };
 
@@ -350,6 +351,7 @@ export async function addWeightInputDeferment(input: {
     update: {
       clanTag: scope.clanTag,
       deferredWeight: input.deferredWeight,
+      weightEnteredAt: new Date(),
       status: "open",
       resolvedAt: null,
       clearedAt: null,
@@ -365,6 +367,7 @@ export async function addWeightInputDeferment(input: {
       clanTag: scope.clanTag,
       playerTag: input.playerTag,
       deferredWeight: input.deferredWeight,
+      weightEnteredAt: new Date(),
       status: "open",
     },
   });
@@ -658,6 +661,7 @@ export async function commitWeightEntryAtomically(input: {
       const data = {
         clanTag: scope.clanTag,
         deferredWeight: input.deferredWeight,
+        weightEnteredAt: new Date(),
         status: "open",
         resolvedAt: null,
         clearedAt: null,
@@ -1134,6 +1138,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
       playerTag: true,
       deferredWeight: true,
       createdAt: true,
+      weightEnteredAt: true,
     },
     orderBy: [{ createdAt: "desc" }],
   });
@@ -1159,6 +1164,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
           | {
               deferredWeight: number;
               createdAt: Date;
+              weightEnteredAt: Date | null;
               scopeKey: string;
               scopePriority: number;
               createdAtMs: number;
@@ -1191,7 +1197,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
           (scopePriority === best.scopePriority &&
             createdAtMs > best.createdAtMs)
         ) {
-          best = { deferredWeight, createdAt: row.createdAt, scopeKey: row.scopeKey, scopePriority, createdAtMs };
+          best = { deferredWeight, createdAt: row.createdAt, weightEnteredAt: row.weightEnteredAt, scopeKey: row.scopeKey, scopePriority, createdAtMs };
         }
       }
 
@@ -1199,6 +1205,7 @@ export async function listOpenDeferredWeightRowsByClanAndPlayerTags(input: {
         deferredByPlayerTag.set(playerTag, {
           deferredWeight: best.deferredWeight,
           createdAt: best.createdAt,
+          ...(best.weightEnteredAt ? { weightEnteredAt: best.weightEnteredAt } : {}),
           scopeKey: best.scopeKey,
         });
       }

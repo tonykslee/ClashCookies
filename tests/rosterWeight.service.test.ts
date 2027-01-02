@@ -375,6 +375,49 @@ describe("RosterWeightService", () => {
     });
   });
 
+  it("dates a re-entered defer from its latest entry, not its creation", async () => {
+    prismaMock.fwaPlayerCatalog.findMany.mockResolvedValue([
+      {
+        playerTag: "#PQL0289",
+        latestKnownWeight: 150000,
+        lastSyncedAt: new Date("2026-04-22T10:00:00.000Z"),
+      },
+    ]);
+    defermentServiceMock.listOpenDeferredWeightRowsByClanAndPlayerTags.mockResolvedValue(
+      new Map([
+        [
+          "#2QG2C08UP",
+          new Map([
+            [
+              "#PQL0289",
+              {
+                deferredWeight: 150000,
+                createdAt: new Date("2026-04-21T08:00:00.000Z"),
+        weightEnteredAt: new Date("2026-04-22T09:00:00.000Z"),
+                scopeKey: "guild:guild-1|clan:2QG2C08UP",
+              },
+            ],
+          ]),
+        ],
+      ]),
+    );
+
+    const resolved = await resolveRosterCurrentWeightRecords({
+      playerTags: ["#PQL0289"],
+      guildId: "guild-1",
+      clanTag: "#2QG2C08UP",
+    });
+
+    expect(resolved.get("#PQL0289")).toEqual({
+      playerTag: "#PQL0289",
+      weight: 150000,
+      weightSource: "WeightInputDeferment",
+      weightMeasuredAt: new Date("2026-04-21T08:00:00.000Z"),
+      weightRecordedAt: new Date("2026-04-22T09:00:00.000Z"),
+      trophies: null,
+    });
+  });
+
   it("falls back to PlayerCurrent shared current weight when FWA and manual sources are missing", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-22T12:00:00.000Z"));

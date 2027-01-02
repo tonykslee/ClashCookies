@@ -1086,6 +1086,7 @@ jobs:
               "20261230020000_add_linked_clan_health",
               "20270101220000_add_war_star_standings",
               "20270101230000_add_roster_top_weight_display",
+              "20270102040000_add_deferment_weight_entered_at",
           ]
           if new_migrations != expected_new_migrations:
               raise SystemExit(f"automatic migration rehearsal candidate delta is unexpected: {new_migrations}")
