@@ -14,6 +14,7 @@ import { prisma } from "../prisma";
 import { repWorkActivityService } from "./RepWorkActivityService";
 import { isDuskEarningRuntime } from "./DuskEarningPolicy";
 import { DuskEarningControlClosedError, readDuskEarningControlLocked } from "./DuskEarningRuntimeControl";
+import { admitLevelPresentIssuance } from "./duskPresent/admission";
 
 const MAX_DUSKIT_AMOUNT = 2_147_483_647;
 const SERIALIZABLE_RETRY_LIMIT = 6;
@@ -54,19 +55,12 @@ export type DuskEarningTransactionHook = {
   afterApply?: (tx: Prisma.TransactionClient, entry: DuskLedgerEntry, wallet: { walletId: string; identityId: string }) => Promise<void>;
 };
 
-/** Transaction-local present settlement companion. The inventory transition shares the ledger commit. */
-export type DuskLevelPresentSettlementHook = (
-  tx: Prisma.TransactionClient,
-  entry: DuskLedgerEntry,
-) => Promise<void>;
-
 export type DuskLevelPresentSettlementInput = {
   guildId: string;
   identityId: string;
   presentId: string;
   amount: number;
   idempotencyKey: string;
-  onApply: DuskLevelPresentSettlementHook;
 };
 
 export type DuskSpendInput = CommonLedgerInput & {
@@ -425,6 +419,13 @@ export class DuskLedgerValidationError extends Error {
   readonly code = "DUSK_LEDGER_VALIDATION";
 }
 
+export class DuskLevelPresentAdmissionClosedError extends Error {
+  readonly code = "DUSK_LEVEL_PRESENT_ADMISSION_CLOSED";
+  constructor(readonly reason: string) {
+    super(`Discord level present admission is closed: ${reason}.`);
+  }
+}
+
 export class DuskInsufficientBalanceError extends Error {
   readonly code = "DUSK_INSUFFICIENT_BALANCE";
 }
@@ -732,13 +733,14 @@ export class DuskLedgerService {
       throw new DuskLedgerValidationError("identityId must be an opaque identity UUID.");
     }
     if (!uuidPattern.test(presentId)) throw new DuskLedgerValidationError("presentId must be a present UUID.");
-    if (!input.onApply) throw new DuskLedgerValidationError("A present settlement hook is required.");
 
     const sourceEventType = "discord-level-present";
     const expectedKey = `${sourceEventType}:${presentId}`;
     if (idempotencyKey !== expectedKey) {
       throw new DuskLedgerValidationError("A present must use its stable source-derived idempotency key.");
     }
+    const initialAdmission = await admitLevelPresentIssuance(guildId);
+    if (!initialAdmission.allowed) throw new DuskLevelPresentAdmissionClosedError(initialAdmission.reason);
     const preparedCommon = {
       guildId,
       discordUserId: "",
@@ -770,15 +772,19 @@ export class DuskLedgerService {
           update: {},
           select: { walletId: true, identityId: true },
         });
-        const present = await tx.duskLevelPresent.findUnique({ where: { id: presentId } });
+        const present = await tx.duskLevelPresent.findUnique({ where: { id: presentId }, include: { milestone: true } });
         if (
           !present || present.guildId !== guildId || present.identityId !== identityId ||
-          present.rewardAmount !== amount ||
+          present.rewardAmount !== amount || amount < 1 || amount > 10 ||
+          present.milestone.presentOutcome !== "PRESENT_ISSUED" ||
+          present.policyVersion !== present.milestone.presentPolicyVersion ||
           (present.state === "UNOPENED" && present.ledgerEntryId !== null) ||
           (present.state === "OPENED" && present.ledgerEntryId === null)
         ) {
           throw new DuskLedgerValidationError("The fixed present does not match this guild, identity, amount, or state.");
         }
+        const admission = await admitLevelPresentIssuance(guildId, undefined, tx);
+        if (!admission.allowed) throw new DuskLevelPresentAdmissionClosedError(admission.reason);
         const prepared: PreparedLedgerInput = {
           ...preparedCommon,
           walletId: wallet.walletId,
@@ -787,7 +793,23 @@ export class DuskLedgerService {
           beneficiaryMode: DuskLedgerBeneficiaryMode.MULTI_BENEFICIARY,
           beneficiaryIdentityId: identityId,
           earningWalletIdentityId: wallet.identityId,
-          earningHook: { afterApply: async (hookTx, entry) => input.onApply(hookTx, entry) },
+          earningHook: {
+            afterApply: async (hookTx, entry) => {
+              const opened = await hookTx.duskLevelPresent.updateMany({
+                where: {
+                  id: present.id,
+                  guildId,
+                  identityId,
+                  state: "UNOPENED",
+                  ledgerEntryId: null,
+                },
+                data: { state: "OPENED", openedAt: new Date(), ledgerEntryId: entry.id },
+              });
+              if (opened.count !== 1) {
+                throw new DuskLedgerIdempotencyConflictError("The present was already opened by another ledger operation.");
+              }
+            },
+          },
         };
 
         const existing = await tx.duskLedgerEntry.findUnique({
@@ -812,6 +834,7 @@ export class DuskLedgerService {
     } catch (error) {
       if (
         error instanceof DuskLedgerValidationError ||
+        error instanceof DuskLevelPresentAdmissionClosedError ||
         error instanceof DuskLedgerIdempotencyConflictError ||
         error instanceof DuskLedgerEventAlreadyClaimedError ||
         error instanceof DuskEarningControlClosedError

@@ -106,6 +106,8 @@ export async function resetDisposableDatabase(
     if (!identity || identity.database !== name) throw new UnsafeTestDatabaseError("the connected database is not the one named in the URL");
     if (identity.schema !== "public") throw new UnsafeTestDatabaseError("the connected schema is not public");
     if (identity.marker !== DISPOSABLE_DATABASE_MARKER) throw new UnsafeTestDatabaseError("the database is not marked as disposable");
+    // Test cleanup may cascade through append-only audit tables; skip triggers only in this guarded disposable reset.
+    await tx.$executeRawUnsafe("SET LOCAL session_replication_role = replica");
     await tx.$executeRawUnsafe(`TRUNCATE TABLE ${tables.map((table) => `"public"."${table}"`).join(", ")} CASCADE`);
   });
 }
