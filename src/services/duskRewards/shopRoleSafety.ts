@@ -77,12 +77,6 @@ export async function shopRoleProblem(guild: Guild, roleId: string): Promise<str
     const role = await guild.roles.fetch(roleId, { force: true });
     if (!role || role.id === guild.id || role.managed) return "That role does not exist or belongs to an integration.";
     if (PRIVILEGED.some((flag) => role.permissions.has(flag, false))) return "That role has moderation or management permissions.";
-    const channels = await guild.channels.fetch();
-    const staffOverwrite = channels.some((channel) => {
-      const allow = channel?.permissionOverwrites.cache.get(role.id)?.allow;
-      return Boolean(allow && PRIVILEGED.some((flag) => allow.has(flag, false)));
-    });
-    if (staffOverwrite) return "That role has moderation or management permissions in a channel.";
     const bot = await guild.members.fetchMe({ force: true });
     if (!bot.permissions.has(PermissionFlagsBits.ManageRoles)) return "Dusk lacks the Manage Roles permission.";
     if (bot.roles.highest.comparePositionTo(role) <= 0) return "That role is not below Dusk's highest role.";
@@ -91,6 +85,22 @@ export async function shopRoleProblem(guild: Guild, roleId: string): Promise<str
     return blocked.has(role.id) ? "Dusk already uses that role for something else." : null;
   } catch {
     return "That role could not be checked.";
+  }
+}
+
+/**
+ * Why this role may not be added to the shop. Stricter than the sale check: it also must not open any
+ * channel. Items already listed are only held to the sale check.
+ */
+export async function shopRoleListingProblem(guild: Guild, roleId: string): Promise<string | null> {
+  const problem = await shopRoleProblem(guild, roleId);
+  if (problem) return problem;
+  try {
+    const channels = await guild.channels.fetch();
+    const opensAChannel = channels.some((channel) => Boolean(channel?.permissionOverwrites.cache.get(roleId)?.allow.bitfield));
+    return opensAChannel ? "That role is allowed extra permissions in a channel. Pick a role with none." : null;
+  } catch {
+    return "That role's channel permissions could not be checked.";
   }
 }
 

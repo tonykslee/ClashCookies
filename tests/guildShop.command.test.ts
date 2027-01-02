@@ -17,10 +17,11 @@ beforeEach(() => {
   vi.stubEnv("GUILD_ID", primaryId);
   vi.stubEnv("DISCORD_TEST_COMMAND_GUILD_IDS", pilotId);
   // The sale check has its own tests; here the fresh read finds nothing wrong.
-  vi.spyOn(safety, "createShopRoleGateway").mockReturnValue({ grantProblem: async () => null } as never);
+  vi.spyOn(safety, "createShopRoleGateway").mockReturnValue({} as never);
+  vi.spyOn(safety, "shopRoleListingProblem").mockResolvedValue(null);
 });
 
-type RunOptions = { guildId?: string; ownerId?: string; rolePosition?: number; stillAdmin?: boolean; confirm?: boolean };
+type RunOptions = { guildId?: string; ownerId?: string; rolePosition?: number; stillAdmin?: boolean; confirm?: boolean; duration?: string; days?: number };
 
 async function run(sub: string, options: RunOptions = {}) {
   const role = {
@@ -48,8 +49,8 @@ async function run(sub: string, options: RunOptions = {}) {
     options: {
       getSubcommand: () => sub,
       getRole: () => ({ id: role.id }),
-      getString: () => "Item",
-      getInteger: (name: string) => (name === "duration" ? 30 : 10),
+      getString: (name: string) => (name === "duration" ? options.duration ?? null : "Item"),
+      getInteger: (name: string) => (name === "days" ? options.days ?? null : 10),
       getUser: () => ({ id: "buyer" }),
       getBoolean: () => options.confirm ?? true,
     },
@@ -94,12 +95,17 @@ describe("/shop outside the primary server", () => {
     expect(bought).not.toHaveBeenCalled();
   });
 
-  it("adds a 30-day role item with its seller, and refuses one the fresh role check rejects", async () => {
+  it("adds a permanent item unless a duration or days says timed, defaulting to 30 days", async () => {
     const add = vi.spyOn(shop, "addGuildShopItem").mockResolvedValue("added");
-    await run("add");
-    expect(add).toHaveBeenCalledWith(expect.objectContaining({ roleId: "role", durationDays: 30, createdBy: adminId }));
+    for (const [options, durationDays] of [
+      [{}, null], [{ duration: "timed" }, 30], [{ days: 7 }, 7], [{ duration: "timed", days: 90 }, 90],
+    ] as const) {
+      await run("add", options);
+      expect(add).toHaveBeenLastCalledWith(expect.objectContaining({ roleId: "role", durationDays, createdBy: adminId }));
+    }
     add.mockClear();
-    vi.mocked(safety.createShopRoleGateway).mockReturnValue({ grantProblem: async () => "Dusk already uses that role." } as never);
+    expect(await run("add", { duration: "permanent", days: 7 })).toContain("permanent item has no");
+    vi.mocked(safety.shopRoleListingProblem).mockResolvedValue("Dusk already uses that role.");
     expect(await run("add")).toContain("Dusk already uses that role.");
     expect(add).not.toHaveBeenCalled();
   });

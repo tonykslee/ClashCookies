@@ -19,8 +19,9 @@ import {
   resolveGuildShopPurchase,
 } from "../services/GuildShopService";
 import { listShopRolesAwaitingRemoval, revokeShopRoleGrant } from "../services/duskRewards/shopRoleDelivery";
-import { createShopRoleGateway, isSellableRole } from "../services/duskRewards/shopRoleSafety";
+import { createShopRoleGateway, isSellableRole, shopRoleListingProblem } from "../services/duskRewards/shopRoleSafety";
 import { guildDuskitsOpen } from "../services/AdditionalGuildCommandRegistration";
+import { DUSK_TIMED_ROLE_DAYS } from "../services/duskRewards/contracts";
 import { policyDecision } from "../services/platformPolicy/activePolicy";
 
 export { isSellableRole };
@@ -64,7 +65,7 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
     const role = picked ? await interaction.guild.roles.fetch(picked.id) : null;
     if (picked) {
       const problem = role && isSellableRole(role)
-        ? await createShopRoleGateway(interaction.guild).grantProblem(role.id)
+        ? await shopRoleListingProblem(interaction.guild, role.id)
         : "Pick one below the bot's highest role with no moderation or management permissions.";
       if (problem) return void (await reply(`That role can't be sold. ${problem}`));
     }
@@ -75,18 +76,21 @@ async function run(_client: Client, interaction: ChatInputCommandInteraction): P
         return void (await reply("That role can't be sold. Pick one below your highest role."));
       }
     }
+    const days = interaction.options.getInteger("days");
+    const duration = interaction.options.getString("duration") ?? (days ? "timed" : "permanent");
+    if (duration === "permanent" && days) return void (await reply("A permanent item has no `days`. Leave one of them out."));
     const result = await addGuildShopItem({
       guildId,
       name: interaction.options.getString("name", true),
       price: interaction.options.getInteger("price", true),
       roleId: role?.id,
-      durationDays: interaction.options.getInteger("duration") || null,
+      durationDays: duration === "timed" ? days ?? DUSK_TIMED_ROLE_DAYS : null,
       createdBy: interaction.user.id,
     });
     const messages = {
       added: "Item added.",
       invalid: `Use a name up to ${GUILD_SHOP_NAME_MAX} characters and a price from 1 to ${GUILD_SHOP_PRICE_MAX}.`,
-      duration_needs_role: "Only a role item can be sold for 30 days. Pick a role too.",
+      duration_needs_role: "Only a role item can be timed. Pick a role too.",
       limit_reached: `The shop already has ${GUILD_SHOP_ITEM_LIMIT} items. Remove one first.`,
       duplicate: "An item with that name is already in the shop.",
     };
@@ -257,11 +261,12 @@ export const GuildShopCommand: Command = {
       { name: "role", description: "Role given automatically on purchase", type: ApplicationCommandOptionType.Role, required: false },
       {
         name: "duration",
-        description: "How long the role lasts (permanent if not chosen)",
-        type: ApplicationCommandOptionType.Integer,
+        description: "Whether the role is kept or removed later (permanent if not chosen)",
+        type: ApplicationCommandOptionType.String,
         required: false,
-        choices: [{ name: "Permanent", value: 0 }, { name: "30 days", value: 30 }],
+        choices: [{ name: "Permanent", value: "permanent" }, { name: "Timed", value: "timed" }],
       },
+      { name: "days", description: "Days a timed role lasts (30 if not chosen)", type: ApplicationCommandOptionType.Integer, required: false, min_value: 1, max_value: 365 },
     ]),
     subcommand("remove", "Stop selling an item (Administrator only)", [choice("item", "Item to remove")]),
     subcommand("orders", "See orders waiting for delivery (Administrator only)"),

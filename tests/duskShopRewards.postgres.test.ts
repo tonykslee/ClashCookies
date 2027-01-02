@@ -50,6 +50,7 @@ describe.skipIf(!databaseUrl)("server shop role rewards", () => {
     vi.stubEnv("GUILD_ID", GUILD);
     vi.stubEnv("POLLING_MODE", "active");
     vi.stubEnv("POLLING_ENV", "prod");
+    vi.stubEnv("DUSK_REWARD_SALES", "timed-role");
     const dusk = await ledger();
     const identityId = await dusk.ensureIdentity(USER);
     await prisma.duskGuildEnrollment.create({ data: { guildId: GUILD, identityId } });
@@ -165,6 +166,21 @@ describe.skipIf(!databaseUrl)("server shop role rewards", () => {
     expect(state.sends).toBe(0);
   });
 
+  it("starts no new timed sale until the operator approves it, while permanent sales and expiry carry on", async () => {
+    const { state, gateway } = discord();
+    const timed = await addItem({ durationDays: 7 });
+    await buy(timed, gateway);
+    expect(await grantRow()).toMatchObject({ durationSeconds: 604_800 });
+
+    vi.stubEnv("DUSK_REWARD_SALES", "");
+    const { expireShopRoleGrant } = await delivery();
+    expect(await expireShopRoleGrant(await grantRow(), gateway, new Date(Date.now() + 8 * 86_400_000))).toEqual({ status: "done" });
+    expect(await buy(timed, gateway, "closed")).toEqual({ status: "closed" });
+    expect(state.sends).toBe(1);
+    await (await shop()).removeGuildShopItem(GUILD, timed);
+    expect(await buy(await addItem({ name: "Keep" }), gateway, "permanent")).toMatchObject({ status: "delivered" });
+  });
+
   it("removes a timed role at expiry, retries a failed removal and then lets the member buy again", async () => {
     const refused = discord({ remove: "refused" });
     const itemId = await addItem({ durationDays: 30 });
@@ -260,10 +276,12 @@ describe.skipIf(!databaseUrl)("server shop role rewards", () => {
     expect(await balance()).toEqual({ balance: 100, reserved: 20, available: 80 });
   });
 
-  it("records who added and removed an item, and refuses a timed item without a role", async () => {
+  it("records who added and removed an item, and bounds timed items to roles and 1-365 days", async () => {
     const { addGuildShopItem, removeGuildShopItem } = await shop();
     expect(await addGuildShopItem({ guildId: GUILD, name: "Hat", price: 5, durationDays: 30 })).toBe("duration_needs_role");
-    expect(await addGuildShopItem({ guildId: GUILD, name: "Hat", price: 5, roleId: ROLE, durationDays: 7 })).toBe("invalid");
+    expect(await addGuildShopItem({ guildId: GUILD, name: "Hat", price: 5, roleId: ROLE, durationDays: 366 })).toBe("invalid");
+    expect(await addGuildShopItem({ guildId: GUILD, name: "Hat", price: 5, roleId: ROLE, durationDays: 0 })).toBe("invalid");
+    expect(await addGuildShopItem({ guildId: GUILD, name: "Week", price: 5, roleId: ROLE, durationDays: 7 })).toBe("added");
     const itemId = await addItem();
     expect(await removeGuildShopItem(GUILD, itemId, ADMIN)).toBe(true);
     const row = await prisma.guildShopItem.findUniqueOrThrow({ where: { id: itemId } });

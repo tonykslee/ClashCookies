@@ -7,16 +7,17 @@ import { DuskMarketPurchaseClosedError, getDuskMarketPurchaseControl } from "./D
 import { assertDuskRewardPurchaseOpenInTx, checkDuskRewardAdmission } from "./duskRewards/admission";
 import {
   DUSK_SECONDS_PER_DAY,
-  DUSK_TIMED_ROLE_DAYS,
   duskRoleEffectKey,
   DuskTimedRoleGateway,
 } from "./duskRewards/contracts";
 import { createDuskGrant, findOpenDuskGrant } from "./duskRewards/grantStore";
+import { isDuskRewardSaleApproved } from "./duskRewards/saleGate";
 import { deliverShopRoleOrder, findShopOrderGrant, resolveShopRoleOrderByAdmin, ShopRoleOutcome } from "./duskRewards/shopRoleDelivery";
 
 export const GUILD_SHOP_ITEM_LIMIT = 25;
 export const GUILD_SHOP_PRICE_MAX = 100_000;
 export const GUILD_SHOP_NAME_MAX = 60;
+export const GUILD_SHOP_DAYS_MAX = 365;
 export const GUILD_SHOP_SOURCE_EVENT_TYPE = "dusk-guild-shop";
 
 type BoughtTerms = { purchaseId: string; itemName: string; price: number };
@@ -41,7 +42,7 @@ export async function addGuildShopItem(input: {
   name: string;
   price: number;
   roleId?: string | null;
-  /** 30 for a timed role; absent or null is permanent. */
+  /** Days a timed role lasts; absent or null is permanent. */
   durationDays?: number | null;
   createdBy?: string | null;
 }): Promise<"added" | "invalid" | "duration_needs_role" | "limit_reached" | "duplicate"> {
@@ -51,7 +52,9 @@ export async function addGuildShopItem(input: {
     return "invalid";
   }
   const durationDays = input.durationDays ?? null;
-  if (durationDays !== null && durationDays !== DUSK_TIMED_ROLE_DAYS) return "invalid";
+  if (durationDays !== null && (!Number.isInteger(durationDays) || durationDays < 1 || durationDays > GUILD_SHOP_DAYS_MAX)) {
+    return "invalid";
+  }
   if (durationDays !== null && !input.roleId) return "duration_needs_role";
   return prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`guild-shop:${guildId}`}, 0))`;
@@ -91,6 +94,9 @@ export async function buyGuildShopItem(input: {
   const item = await prisma.guildShopItem.findFirst({ where: { id: input.itemId, guildId, active: true } });
   if (!item) return { status: "unavailable" };
   const { roleId, durationDays } = item;
+
+  // The operator's approval for new timed sales. Orders already admitted never ask it.
+  if (durationDays !== null && !isDuskRewardSaleApproved("timed-role")) return { status: "closed" };
 
   let databaseConfigured = false;
   if (roleId) {

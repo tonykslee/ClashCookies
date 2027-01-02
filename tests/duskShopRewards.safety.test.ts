@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PermissionFlagsBits } from "discord.js";
 import { prisma } from "../src/prisma";
 import * as reserved from "../src/services/duskRewards/reservedRoles";
-import { createShopRoleGateway } from "../src/services/duskRewards/shopRoleSafety";
+import { createShopRoleGateway, shopRoleListingProblem } from "../src/services/duskRewards/shopRoleSafety";
 
 const GUILD = "500000000000000005";
 
@@ -18,7 +18,7 @@ beforeEach(() => {
   vi.spyOn(prisma.ticketType, "findMany").mockResolvedValue([{ staffRoleIds: ["ticket-staff"] }] as never);
 });
 
-function problem(roleId: string, extra: { permissions?: bigint[]; managed?: boolean; position?: number; manageRoles?: boolean; overwrite?: bigint[] } = {}) {
+function problem(roleId: string, extra: { permissions?: bigint[]; managed?: boolean; position?: number; manageRoles?: boolean; overwrite?: bigint; listing?: boolean } = {}) {
   const guild = {
     id: GUILD,
     roles: {
@@ -32,7 +32,7 @@ function problem(roleId: string, extra: { permissions?: bigint[]; managed?: bool
     channels: {
       fetch: async () => [{
         permissionOverwrites: {
-          cache: new Map([[roleId, { allow: { has: (flag: bigint) => (extra.overwrite ?? []).includes(flag) } }]]),
+          cache: new Map([[roleId, { allow: { bitfield: extra.overwrite ?? 0n } }]]),
         },
       }],
     },
@@ -43,7 +43,9 @@ function problem(roleId: string, extra: { permissions?: bigint[]; managed?: bool
       }),
     },
   };
-  return createShopRoleGateway(guild as never).grantProblem(roleId);
+  return extra.listing
+    ? shopRoleListingProblem(guild as never, roleId)
+    : createShopRoleGateway(guild as never).grantProblem(roleId);
 }
 
 describe("which roles a server shop may sell", () => {
@@ -52,8 +54,6 @@ describe("which roles a server shop may sell", () => {
     expect(await problem(GUILD)).toContain("integration");
     expect(await problem("cosmetic", { managed: true })).toContain("integration");
     expect(await problem("cosmetic", { permissions: [PermissionFlagsBits.BanMembers] })).toContain("permissions");
-    expect(await problem("cosmetic", { overwrite: [PermissionFlagsBits.ManageMessages] })).toContain("in a channel");
-    expect(await problem("cosmetic", { overwrite: [PermissionFlagsBits.ViewChannel] })).toBeNull();
     expect(await problem("cosmetic", { position: 5 })).toContain("below Dusk");
     expect(await problem("cosmetic", { manageRoles: false })).toContain("Manage Roles");
   });
@@ -62,6 +62,14 @@ describe("which roles a server shop may sell", () => {
     for (const roleId of ["plus-one", "autorole", "verified", "clan", "rep", "roster", "leader", "ticket-staff"]) {
       expect([roleId, await problem(roleId)]).toEqual([roleId, "Dusk already uses that role for something else."]);
     }
+  });
+
+  it("lists only a role that opens no channel, while items already listed keep the sale check", async () => {
+    const overwrite = PermissionFlagsBits.ViewChannel;
+    expect(await problem("cosmetic", { listing: true })).toBeNull();
+    expect(await problem("cosmetic", { listing: true, overwrite })).toContain("in a channel");
+    expect(await problem("cosmetic", { overwrite })).toBeNull();
+    expect(await problem("autorole", { listing: true })).toContain("already uses");
   });
 
   it("sells nothing while those roles cannot be read", async () => {
