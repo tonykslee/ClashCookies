@@ -881,60 +881,14 @@ async function refreshExistingRosterPost(
   rosterId: string,
   cocService?: CoCService | null,
 ): Promise<boolean> {
-  const rosterView = await rosterService.getRosterView(rosterId);
-  if (rosterView) void refreshSeasonIndexForRoster(interaction.client, rosterView.roster);
-  if (!rosterView?.roster.postedChannelId || !rosterView.roster.postedMessageId) {
-    return false;
-  }
-
-  const loadingPayload = await rosterService.buildRosterSignupPayload(rosterId, null, {
-    discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
+  const result = await rosterService.refreshPostedRoster({
+    rosterId,
+    client: interaction.client,
+    cocService: cocService ?? null,
     emojiClient: interaction.client,
-    refreshButtonDisabled: true,
-  });
-  if (!loadingPayload) {
-    return false;
-  }
-
-  const channel = await interaction.client.channels.fetch(rosterView.roster.postedChannelId).catch(() => null);
-  if (!channel?.isTextBased() || !("messages" in channel)) {
-    return false;
-  }
-
-  const message = await channel.messages.fetch(rosterView.roster.postedMessageId).catch(() => null);
-  if (!message) {
-    return false;
-  }
-
-  await message.edit({
-    embeds: [loadingPayload.embed],
-    components: loadingPayload.components,
-  }).catch(() => undefined);
-
-  const payload = await rosterService.refreshRosterSignupPayload(rosterId, cocService ?? null, {
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-    emojiClient: interaction.client,
-    refreshButtonDisabled: false,
   });
-  if (!payload) {
-    const restoredPayload = await rosterService.buildRosterSignupPayload(rosterId, null, {
-      discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
-      emojiClient: interaction.client,
-      refreshButtonDisabled: false,
-    });
-    if (restoredPayload) {
-      await message.edit({
-        embeds: [restoredPayload.embed],
-        components: restoredPayload.components,
-      }).catch(() => undefined);
-    }
-    return false;
-  }
-
-  await message.edit({
-    embeds: [payload.embed],
-    components: payload.components,
-  });
+  if (result.outcome !== "refreshed") return false;
   await syncRosterRolesForRoster(interaction.client, rosterId);
   return true;
 }
@@ -959,6 +913,10 @@ async function deletePostedRosterMessage(
 
   try {
     await message.delete();
+    for (const continuationId of roster.postedContinuationMessageIds ?? []) {
+      const continuation = await channel.messages.fetch(continuationId).catch(() => null);
+      if (continuation) await continuation.delete();
+    }
     return true;
   } catch {
     return false;

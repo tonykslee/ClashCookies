@@ -377,8 +377,11 @@ function makeChatInteraction(options?: {
     replied: false,
     deferReply: vi.fn().mockImplementation(async () => {
       interaction.deferred = true;
+      interaction.ephemeral = visibility !== "public";
     }),
     editReply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+    ephemeral: visibility !== "public",
     options: {
       getSubcommandGroup: vi.fn(() => group),
       getSubcommand: vi.fn(() => subcommand),
@@ -609,6 +612,37 @@ describe("/raids command", () => {
       }),
       expect.any(Function),
     );
+  });
+
+  it("continues large raid overviews with every clan row and preserves private visibility", async () => {
+    const trackedRows = Array.from({ length: 100 }, (_, index) => ({
+      clanTag: `P${index.toString(36).toUpperCase().padStart(8, "0")}`,
+      name: `Raid Clan ${String(index + 1).padStart(3, "0")} ${"long clan name ".repeat(2).trim()}`,
+      upgrades: 1000 + index,
+      joinType: "open",
+      createdAt: new Date("2026-05-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-05-08T11:00:00.000Z"),
+    }));
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue(trackedRows as any);
+    const interaction = makeChatInteraction();
+    const cocService = { getClanCapitalRaidSeasons: vi.fn(async () => []) };
+
+    await Raids.run({} as any, interaction as any, cocService as any);
+
+    const payloads = [
+      interaction.editReply.mock.calls[0]?.[0],
+      ...interaction.followUp.mock.calls.map((call: any[]) => call[0]),
+    ].filter(Boolean);
+    const embeds = payloads.flatMap((payload: any) => payload.embeds ?? []);
+    const descriptions = embeds.map((embed: any) => embed.toJSON().description as string);
+    const fullText = descriptions.join("\n");
+    expect(descriptions.every((description) => description.length <= 4096)).toBe(true);
+    expect(fullText).toContain("Raid Clan 001");
+    expect(fullText).toContain("Raid Clan 100");
+    expect(trackedRows.every((row) => fullText.includes(row.name))).toBe(true);
+    expect(interaction.followUp).toHaveBeenCalled();
+    expect(interaction.followUp.mock.calls.every((call: any[]) => call[0].ephemeral === true)).toBe(true);
+    expect(interaction.followUp.mock.calls.every((call: any[]) => JSON.stringify(call[0].allowedMentions) === JSON.stringify({ parse: [] }))).toBe(true);
   });
 
   it("returns a clear deferred-reply error when all overview history requests fail", async () => {

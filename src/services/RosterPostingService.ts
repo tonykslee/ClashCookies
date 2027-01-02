@@ -1,6 +1,7 @@
 import type { Client } from "discord.js";
 import { findOwnMessage } from "../helper/discordOwnMessages";
 import { formatError } from "../helper/formatError";
+import { packDiscordEmbeds } from "../helper/discordMessagePacker";
 import { CoCService } from "./CoCService";
 import { refreshSeasonIndexForRoster } from "./CwlSeasonIndex";
 import { syncRosterRoleAssignments } from "./RosterRoleSyncService";
@@ -60,11 +61,12 @@ function canSend(channel: unknown): channel is { send: (payload: unknown) => Pro
   return Boolean(candidate?.isTextBased?.() && "send" in (candidate as object));
 }
 
-async function recordPost(input: RosterPostingInput, message: any, postedAt?: Date): Promise<void> {
+async function recordPost(input: RosterPostingInput, message: any, continuationMessageIds: string[] = [], postedAt?: Date): Promise<void> {
   await rosterService.recordRosterPostedMessage({
     rosterId: input.rosterId,
     channelId: message.channelId,
     messageId: message.id,
+    continuationMessageIds,
     messageUrl: message.url,
     postedByDiscordUserId: input.postedByDiscordUserId,
     postedAt,
@@ -77,16 +79,40 @@ async function sendAndRecord(
   channel: { send: (payload: unknown) => Promise<any> },
   payload: SignupPayload,
 ): Promise<any | null> {
-  const message = await channel
-    .send({ embeds: [payload.embed], components: payload.components })
-    .catch((err) => {
+  const packed = packDiscordEmbeds(payload.embeds ?? [payload.embed]);
+  if (!packed.ok) {
+    console.error(`[roster] post_payload_overflow reason=${packed.reason}`);
+    return null;
+  }
+  const sent: any[] = [];
+  for (let index = 0; index < packed.messages.length; index += 1) {
+    const page = packed.messages[index]!;
+    const message = await channel.send({
+      ...(page.content ? { content: page.content } : {}),
+      embeds: page.embeds,
+      ...(index === 0 ? { components: payload.components } : {}),
+      allowedMentions: { parse: [] },
+    }).catch((err) => {
       console.error(`[roster] post_failed error=${formatError(err)}`);
       return null;
     });
-  if (message) {
-    await recordPost(input, message);
+    if (!message) {
+      await Promise.all(sent.map((posted) => posted.delete?.().catch(() => undefined)));
+      return null;
+    }
+    sent.push(message);
   }
-  return message;
+  const primary = sent[0];
+  if (primary) {
+    try {
+      await recordPost(input, primary, sent.slice(1).map((posted) => String(posted.id)));
+    } catch (err) {
+      await Promise.all(sent.map((posted) => posted.delete?.().catch(() => undefined)));
+      console.error(`[roster] event=post_record_failed error=${formatError(err)}`);
+      return null;
+    }
+  }
+  return primary ?? null;
 }
 
 /**

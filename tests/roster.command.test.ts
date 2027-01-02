@@ -427,6 +427,19 @@ describe("/roster command", () => {
     vi.spyOn(rosterService, "createRoster");
     vi.spyOn(rosterService, "buildRosterSignupPayload");
     vi.spyOn(rosterService, "refreshRosterSignupPayload");
+    vi.spyOn(rosterService, "refreshPostedRoster").mockImplementation(async (input: any) => {
+      const payload = await rosterService.refreshRosterSignupPayload(input.rosterId, input.cocService ?? null, {
+        refreshButtonDisabled: false,
+        discordDisplayNamesByUserId: input.discordDisplayNamesByUserId ?? new Map(),
+      });
+      const channel = input.client?.channels?.fetch ? await input.client.channels.fetch("channel-1").catch(() => null) : null;
+      const message = channel?.messages?.fetch ? await channel.messages.fetch("message-1").catch(() => null) : null;
+      if (message?.edit) {
+        await message.edit({ embeds: payload.embeds ?? [payload.embed], components: payload.components });
+        return { outcome: "refreshed" } as any;
+      }
+      return { outcome: "message_not_found" } as any;
+    });
     vi.spyOn(rosterService, "recordRosterPostedMessage");
     vi.spyOn(rosterService, "findGuildRosterById");
     vi.spyOn(rosterService, "listGuildRosters");
@@ -1707,8 +1720,6 @@ describe("/roster command", () => {
     expect(String(addInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Alpha (#PQL0289) exceeds the 150k maximum weight; staff override applied.",
     );
-    const getRosterViewCallsBeforeMove = rosterService.getRosterView.mock.calls.length;
-
     const moveInteraction = makeInteraction({
       subcommand: "manage",
       roster: "roster-1",
@@ -1727,7 +1738,7 @@ describe("/roster command", () => {
     expect(String(moveInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Changed group for #PQL0289 to Confirmed",
     );
-    expect(rosterService.getRosterView.mock.calls.length).toBe(getRosterViewCallsBeforeMove + 1);
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
 
     const moveTargetInteraction = makeInteraction({
       subcommand: "manage",
@@ -2078,13 +2089,7 @@ describe("/roster command", () => {
 
     await Roster.run({} as any, interaction as any);
 
-    expect(rosterService.refreshRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: false,
-      }),
-    );
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
     expect(editedMessage.edit).toHaveBeenCalled();
     expect(String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Signed up #PQL0289",
@@ -5419,10 +5424,14 @@ describe("/roster command", () => {
     const deleteMessage = {
       delete: vi.fn().mockResolvedValue(undefined),
     };
+    const deleteContinuationMessage = {
+      delete: vi.fn().mockResolvedValue(undefined),
+    };
     const deleteChannel = {
       isTextBased: () => true,
       messages: {
-        fetch: vi.fn().mockResolvedValue(deleteMessage),
+        fetch: vi.fn().mockImplementation(async (messageId: string) =>
+          messageId === "continuation-1" ? deleteContinuationMessage : deleteMessage),
       },
     };
     (interactionClientFetchMock as any).mockResolvedValueOnce(rosterChannel);
@@ -5636,20 +5645,7 @@ describe("/roster command", () => {
       guildId: "guild-1",
       rosterId: "roster-1",
     });
-    expect(rosterService.buildRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: true,
-      }),
-    );
-    expect(rosterService.refreshRosterSignupPayload).toHaveBeenCalledWith(
-      "roster-1",
-      null,
-      expect.objectContaining({
-        refreshButtonDisabled: false,
-      }),
-    );
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
     expect(String(refreshInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain("Refreshed the posted roster for CWL Alpha Signup.");
 
     (rosterService.deleteRoster as any).mockResolvedValue({
@@ -5668,6 +5664,7 @@ describe("/roster command", () => {
         lifecycleState: "OPEN",
         postedChannelId: "channel-1",
         postedMessageId: "message-1",
+        postedContinuationMessageIds: ["continuation-1"],
         postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/message-1",
         postedAt: null,
         createdByDiscordUserId: "111111111111111111",
@@ -5680,6 +5677,16 @@ describe("/roster command", () => {
       subcommand: "delete",
       roster: "roster-1",
     }) as any;
+    (rosterService.findGuildRosterById as any).mockResolvedValueOnce({
+      id: "roster-1",
+      guildId: "guild-1",
+      rosterType: "CWL",
+      rosterCategory: "signup",
+      title: "CWL Alpha Signup (Updated)",
+      postedChannelId: "channel-1",
+      postedMessageId: "message-1",
+      postedContinuationMessageIds: ["continuation-1"],
+    });
     deleteInteraction.client.channels.fetch = vi.fn().mockResolvedValue(deleteChannel);
     await Roster.run({} as any, deleteInteraction as any);
     expect(rosterService.findGuildRosterById).toHaveBeenCalledWith({
@@ -5690,6 +5697,7 @@ describe("/roster command", () => {
       rosterId: "roster-1",
     });
     expect(deleteMessage.delete).toHaveBeenCalled();
+    expect(deleteContinuationMessage.delete).toHaveBeenCalled();
     expect(String(deleteInteraction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Deleted roster CWL Alpha Signup (Updated) after removing its posted Discord message and persisted signup data.",
     );

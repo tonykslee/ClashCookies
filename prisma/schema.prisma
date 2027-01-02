@@ -1748,6 +1748,7 @@ model Roster {
   lifecycleState         RosterLifecycleState @default(OPEN)
   postedChannelId        String?
   postedMessageId        String?              @unique
+  postedContinuationMessageIds String[]              @default([])
   postedMessageUrl       String?
   postedAt               DateTime?
   createdByDiscordUserId String?

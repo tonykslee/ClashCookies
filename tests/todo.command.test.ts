@@ -122,6 +122,7 @@ vi.mock("../src/prisma", () => ({
 }));
 
 import {
+  buildTodoEmbeds,
   buildTodoRefreshButtonCustomId,
   buildTodoPageButtonCustomId,
   handleTodoPageButtonInteraction,
@@ -170,6 +171,8 @@ function makeTodoInteraction(input: {
     },
     deferReply: vi.fn().mockResolvedValue(undefined),
     editReply: vi.fn().mockResolvedValue(undefined),
+    followUp: vi.fn().mockResolvedValue(undefined),
+    ephemeral: input.visibility !== "public",
   };
 }
 
@@ -392,6 +395,22 @@ function expectTodoPagesLastUpdatedAt(
 }
 
 describe("/todo command", () => {
+  it("builds full ordered continuation embeds for a long todo page", () => {
+    const rows = Array.from({ length: 180 }, (_, index) => `${index + 1}. ${"Account status detail ".repeat(3)}#TAG${String(index).padStart(4, "0")}`);
+    const pageText = rows.join("\n");
+    const embeds = buildTodoEmbeds({
+      selectedType: "WAR",
+      linkedPlayerCount: rows.length,
+      pageText,
+      sidebarState: "incomplete",
+    });
+    expect(embeds).not.toBeNull();
+    expect(embeds!.length).toBeGreaterThan(1);
+    expect(embeds!.map((embed) => embed.data.description).join("\n")).toBe(pageText);
+    expect(embeds![0]?.data.title).toBe("Todo - WAR");
+    expect(embeds!.at(-1)?.data.footer?.text).toContain("Linked players: 180");
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
     vi.clearAllMocks();

@@ -14,6 +14,7 @@ import {
 import { randomUUID } from "crypto";
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
+import { deliverDiscordEmbedMessages, packDiscordEmbeds, splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
 import { prisma } from "../prisma";
 import { CoCService } from "../services/CoCService";
@@ -643,28 +644,62 @@ function buildDescription(lines: string[]): string {
 }
 
 function splitLinesIntoDiscordEmbedDescriptions(lines: string[]): string[] {
-  const descriptions: string[] = [];
-  let current = "";
+  const result = splitDiscordDescriptionLines(lines);
+  if (!result.ok) throw new Error(`cwl_render_overflow: line ${result.lineIndex + 1} exceeds ${result.limit}`);
+  return result.descriptions;
+}
 
-  for (const line of lines) {
-    if (current.length === 0) {
-      current = line;
-      continue;
-    }
-    const candidate = `${current}\n${line}`;
-    if (candidate.length <= DISCORD_DESCRIPTION_LIMIT) {
-      current = candidate;
-      continue;
-    }
-    descriptions.push(current);
-    current = line;
+function buildCwlContinuationEmbeds(input: {
+  title: string;
+  lines: string[];
+  footer?: string;
+}): EmbedBuilder[] {
+  const split = splitDiscordDescriptionLines(input.lines);
+  if (!split.ok) throw new Error(`cwl_render_overflow: line ${split.lineIndex + 1} exceeds ${split.limit}`);
+  return split.descriptions.map((description, index) => {
+    const embed = new EmbedBuilder().setColor(CWL_EMBED_COLOR)
+      .setTitle(index === 0 ? input.title : `${input.title} (continued)`)
+      .setDescription(description);
+    if (index === split.descriptions.length - 1 && input.footer) embed.setFooter({ text: input.footer });
+    return embed;
+  });
+}
+
+async function deliverCwlEmbedPages(
+  interaction: ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction,
+  embeds: EmbedBuilder[],
+  components: any,
+  updateFirst = false,
+): Promise<void> {
+  const packed = packDiscordEmbeds(embeds);
+  if (!packed.ok) {
+    await interaction.editReply({ content: `cwl_render_overflow: ${packed.reason}.`, embeds: [], components });
+    return;
   }
+  await deliverDiscordEmbedMessages({
+    packed,
+    ephemeral: interaction.ephemeral ?? false,
+    components,
+    sendFirst: ({ ephemeral: _ephemeral, ...payload }) =>
+      updateFirst && "update" in interaction ? interaction.update(payload) : interaction.editReply(payload),
+    sendFollowup: (payload) => interaction.followUp(payload),
+  });
+}
 
-  if (current.length > 0) {
-    descriptions.push(current);
+async function updateCwlImportSessionMessage(
+  interaction: ButtonInteraction | StringSelectMenuInteraction,
+  rendered: { embeds: EmbedBuilder[]; components: any },
+): Promise<void> {
+  const packed = packDiscordEmbeds(rendered.embeds);
+  if (!packed.ok) {
+    await interaction.update({ content: `cwl_import_render_overflow: ${packed.reason}.`, embeds: [], components: rendered.components });
+    return;
   }
-
-  return descriptions.length > 0 ? descriptions : [""];
+  const [first, ...followups] = packed.messages;
+  await interaction.update({ embeds: first?.embeds ?? [], components: rendered.components, allowedMentions: { parse: [] } });
+  for (const page of followups) {
+    await interaction.followUp({ embeds: page.embeds, ephemeral: interaction.ephemeral ?? true, allowedMentions: { parse: [] } });
+  }
 }
 
 function chunkLinesForDiscordMessages(lines: string[]): string[][] {
@@ -1648,24 +1683,18 @@ function buildCwlRotationImportPreviewEmbed(input: {
   clanSession: CwlRotationImportClanSession | null;
   dayIndex: number;
   sessionId: string;
-}): EmbedBuilder {
+}): EmbedBuilder[] {
   const dayNumber = Math.max(1, Math.min(7, Math.trunc(input.dayIndex) + 1));
   const clanLabel = input.clanSession?.clanName || input.clanSession?.clanTag || "unknown clan";
-  return new EmbedBuilder()
-    .setColor(CWL_EMBED_COLOR)
-    .setTitle(`/cwl rotations import preview - ${clanLabel} - day ${dayNumber}`)
-    .setDescription(
-      buildDescription(
-        buildCwlRotationImportPreviewPageLines({
+  return buildCwlContinuationEmbeds({
+    title: `/cwl rotations import preview - ${clanLabel} - day ${dayNumber}`,
+    footer: `Session ${input.sessionId.slice(0, 8)} - ${clanLabel} day ${dayNumber}/7`,
+    lines: buildCwlRotationImportPreviewPageLines({
           preview: input.preview,
           clanSession: input.clanSession,
           dayIndex: input.dayIndex,
-        }),
-      ),
-    )
-    .setFooter({
-      text: `Session ${input.sessionId.slice(0, 8)} - ${clanLabel} day ${dayNumber}/7`,
-    });
+    }),
+  });
 }
 
 function buildCwlRotationImportReviewPageLines(input: {
@@ -1759,14 +1788,12 @@ function buildCwlRotationImportReviewEmbed(input: {
   clanConfirmed: boolean;
   clanReadyToConfirm: boolean;
   clanHasPendingRows: boolean;
-}): EmbedBuilder {
+}): EmbedBuilder[] {
   const titleSuffix = input.reviewRow ? `${input.clanLabel} - row ${input.reviewIndex + 1}` : `${input.clanLabel} - complete`;
-  return new EmbedBuilder()
-    .setColor(CWL_EMBED_COLOR)
-    .setTitle(`/cwl rotations import review - ${titleSuffix}`)
-    .setDescription(
-      buildDescription(
-        buildCwlRotationImportReviewPageLines({
+  return buildCwlContinuationEmbeds({
+    title: `/cwl rotations import review - ${titleSuffix}`,
+    footer: `Session ${input.sessionId.slice(0, 8)} - ${input.clanLabel} review ${Math.max(0, input.reviewIndex + 1)}/${Math.max(1, input.reviewCount)}`,
+    lines: buildCwlRotationImportReviewPageLines({
           preview: input.preview,
           clanSession: input.clanSession,
           reviewRow: input.reviewRow,
@@ -1776,12 +1803,8 @@ function buildCwlRotationImportReviewEmbed(input: {
           clanConfirmed: input.clanConfirmed,
           clanReadyToConfirm: input.clanReadyToConfirm,
           clanHasPendingRows: input.clanHasPendingRows,
-        }),
-      ),
-    )
-    .setFooter({
-      text: `Session ${input.sessionId.slice(0, 8)} - ${input.clanLabel} review ${Math.max(0, input.reviewIndex + 1)}/${Math.max(1, input.reviewCount)}`,
-    });
+    }),
+  });
 }
 
 function buildCwlRotationImportPreviewClanSelectMenu(input: {
@@ -2342,7 +2365,7 @@ function buildCwlRotationShowPageLines(input: {
   return lines;
 }
 
-function buildCwlRotationShowPageEmbed(input: {
+function buildCwlRotationShowPageEmbeds(input: {
   plan: CwlRotationPlanExport;
   day: CwlRotationPlanExport["days"][number];
   pageIndex: number;
@@ -2359,13 +2382,11 @@ function buildCwlRotationShowPageEmbed(input: {
     extraActualPlayerTags: string[];
     actualPlayerRows: Array<{ position: number; playerTag: string; playerName: string }>;
   } | null;
-}): EmbedBuilder {
-  return new EmbedBuilder()
-    .setColor(CWL_EMBED_COLOR)
-    .setTitle(`/cwl rotations show ${input.plan.clanTag}`)
-    .setDescription(
-      buildDescription(
-          buildCwlRotationShowPageLines({
+}): EmbedBuilder[] {
+  return buildCwlContinuationEmbeds({
+    title: `/cwl rotations show ${input.plan.clanTag}`,
+    footer: `Page ${input.pageIndex + 1}/${input.pageCount}`,
+    lines: buildCwlRotationShowPageLines({
             plan: input.plan,
             day: input.day,
             pageIndex: input.pageIndex,
@@ -2376,12 +2397,8 @@ function buildCwlRotationShowPageEmbed(input: {
             warCountByPlayerTag: input.warCountByPlayerTag,
             noEntryEmoji: input.noEntryEmoji,
             validation: input.validation,
-          }),
-      ),
-    )
-    .setFooter({
-      text: `Page ${input.pageIndex + 1}/${input.pageCount}`,
-    });
+    }),
+  });
 }
 
 async function buildCwlRotationShowOverviewPayload(input: {
@@ -2391,21 +2408,17 @@ async function buildCwlRotationShowOverviewPayload(input: {
   overview: Awaited<ReturnType<typeof cwlRotationService.listOverview>>;
 }): Promise<{
   embed: EmbedBuilder;
+  embeds: EmbedBuilder[];
   components: ActionRowBuilder<StringSelectMenuBuilder>[];
 }> {
   const statusIcons = await resolveCwlRotationOverviewStatusIcons(input.client);
+  const embeds = buildCwlContinuationEmbeds({
+    title: "/cwl rotations show",
+    lines: buildCwlRotationOverviewLines({ overview: input.overview, statusIcons }),
+  });
   return {
-    embed: new EmbedBuilder()
-      .setColor(CWL_EMBED_COLOR)
-      .setTitle("/cwl rotations show")
-      .setDescription(
-        buildDescription(
-          buildCwlRotationOverviewLines({
-            overview: input.overview,
-            statusIcons,
-          }),
-        ),
-    ),
+    embed: embeds[0]!,
+    embeds,
     components: buildCwlRotationShowOverviewActionRows({
       userId: input.userId,
       season: input.season,
@@ -2421,6 +2434,7 @@ async function loadCwlRotationShowOverviewPayload(input: {
   refreshLeadershipMembers?: boolean;
 }): Promise<{
   embed: EmbedBuilder;
+  embeds: EmbedBuilder[];
   components: ActionRowBuilder<StringSelectMenuBuilder>[];
 }> {
   const overview = await cwlRotationService.listOverview(
@@ -2453,6 +2467,7 @@ async function loadCwlRotationShowClanPayload(input: {
 }): Promise<{
   payload: {
     embed: EmbedBuilder;
+    embeds: EmbedBuilder[];
     components: Array<ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>>;
   };
   planView: CwlRotationPlanExport;
@@ -2586,21 +2601,24 @@ async function buildCwlRotationShowClanPayload(input: {
   loading?: boolean;
 }): Promise<{
   embed: EmbedBuilder;
+  embeds: EmbedBuilder[];
   components: Array<ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>>;
 }> {
+  const embeds = buildCwlRotationShowPageEmbeds({
+    plan: input.plan,
+    day: input.day,
+    pageIndex: input.pageIndex,
+    pageCount: input.pageCount,
+    battleDayStartAt: input.battleDayStartAt,
+    leaderNames: input.leaderNames,
+    excludedPlayerLabels: input.excludedPlayerLabels,
+    warCountByPlayerTag: input.warCountByPlayerTag,
+    noEntryEmoji: input.noEntryEmoji,
+    validation: input.validation,
+  });
   return {
-    embed: buildCwlRotationShowPageEmbed({
-      plan: input.plan,
-      day: input.day,
-      pageIndex: input.pageIndex,
-      pageCount: input.pageCount,
-      battleDayStartAt: input.battleDayStartAt,
-      leaderNames: input.leaderNames,
-      excludedPlayerLabels: input.excludedPlayerLabels,
-      warCountByPlayerTag: input.warCountByPlayerTag,
-      noEntryEmoji: input.noEntryEmoji,
-      validation: input.validation,
-    }),
+    embed: embeds[0]!,
+    embeds,
     components: buildCwlRotationShowClanActionRows({
       userId: input.userId,
       season: input.plan.season,
@@ -2617,7 +2635,7 @@ async function buildCwlRotationShowClanPayload(input: {
 
 function buildCwlRotationImportSummaryEmbed(input: {
   result: CwlRotationSheetImportConfirmResult;
-}): EmbedBuilder {
+}): EmbedBuilder[] {
   const lines: string[] = [
     `Season: ${input.result.season}`,
     "",
@@ -2675,10 +2693,7 @@ function buildCwlRotationImportSummaryEmbed(input: {
     lines.pop();
   }
 
-  return new EmbedBuilder()
-    .setColor(CWL_EMBED_COLOR)
-    .setTitle("/cwl rotations import")
-    .setDescription(buildDescription(lines));
+  return buildCwlContinuationEmbeds({ title: "/cwl rotations import", lines });
 }
 
 function getCwlRotationImportActiveClanSession(
@@ -2841,7 +2856,7 @@ function buildCwlRotationImportSessionMessage(
     }
     return {
       embeds: [
-        buildCwlRotationImportReviewEmbed({
+        ...buildCwlRotationImportReviewEmbed({
           preview: session.preview,
           clanSession: activeClan,
           reviewRow,
@@ -2861,14 +2876,12 @@ function buildCwlRotationImportSessionMessage(
   const previewClan = getCwlRotationImportPreviewClanSession(session);
 
   return {
-    embeds: [
-      buildCwlRotationImportPreviewEmbed({
+    embeds: buildCwlRotationImportPreviewEmbed({
         preview: session.preview,
         clanSession: previewClan,
         dayIndex: session.pageIndex,
         sessionId,
       }),
-    ],
     components: buildCwlRotationImportPreviewActionRows({
       sessionId,
       session,
@@ -3757,16 +3770,13 @@ async function handleRotationShowSubcommand(client: Client, interaction: ChatInp
   const day = interaction.options.getInteger("day", false);
 
   if (!clanTag) {
-    const { embed, components } = await loadCwlRotationShowOverviewPayload({
+  const { embeds, components } = await loadCwlRotationShowOverviewPayload({
       client,
       userId: interaction.user.id,
       season,
       refreshLeadershipMembers: true,
     });
-    await interaction.editReply({
-      embeds: [embed],
-      components,
-    });
+    await deliverCwlEmbedPages(interaction, embeds, components);
     return;
   }
 
@@ -3786,10 +3796,7 @@ async function handleRotationShowSubcommand(client: Client, interaction: ChatInp
     return;
   }
 
-  await interaction.editReply({
-    embeds: [payload.payload.embed],
-    components: payload.payload.components,
-  });
+  await deliverCwlEmbedPages(interaction, payload.payload.embeds, payload.payload.components);
 }
 
 async function handleRotationDeleteSubcommand(interaction: ChatInputCommandInteraction) {
@@ -3851,7 +3858,7 @@ async function handleRotationImportSubcommand(interaction: ChatInputCommandInter
     return;
   }
   const rendered = buildCwlRotationImportSessionMessage(sessionId, session);
-  await interaction.editReply(rendered);
+  await deliverCwlEmbedPages(interaction, rendered.embeds, rendered.components);
 }
 
 async function handleRotationExportSubcommand(interaction: ChatInputCommandInteraction) {
@@ -3958,34 +3965,45 @@ export async function handleRosterSignupSubcommand(
     cocService,
   });
 
-  const payload = await rosterService.buildRosterSignupPayload(roster.id, null, {
+  const signupPayload = await rosterService.buildRosterSignupPayload(roster.id, cocService, {
     emojiClient: interaction.client,
   });
-  if (!payload) {
+  if (!signupPayload) {
     await interaction.editReply("Failed to build the CWL signup post.");
     return;
   }
-
-  const postedMessage = await channel
-    .send({
-      embeds: [payload.embed],
-      components: payload.components,
-    })
-    .catch(async (err) => {
-      console.error(`[cwl] roster signup post_failed error=${formatError(err)}`);
-      await interaction.editReply("Failed to post the CWL signup roster.");
-      return null;
-    });
-  if (!postedMessage) return;
+  const packed = packDiscordEmbeds(signupPayload.embeds ?? [signupPayload.embed]);
+  if (!packed.ok) {
+    await interaction.editReply(`CWL roster post could not be rendered completely: ${packed.reason}.`);
+    return;
+  }
+  const sent: any[] = [];
+  try {
+    for (let index = 0; index < packed.messages.length; index += 1) {
+      const page = packed.messages[index]!;
+      sent.push(await channel.send({
+        embeds: page.embeds,
+        ...(index === 0 ? { components: signupPayload.components } : { components: [] }),
+        allowedMentions: { parse: [] },
+      }));
+    }
+  } catch (error) {
+    await Promise.all(sent.map((posted) => posted.delete?.().catch(() => undefined)));
+    console.error(`[cwl] roster signup post_failed error=${formatError(error)}`);
+    await interaction.editReply("Failed to post the CWL signup roster.");
+    return;
+  }
+  const postedMessage = sent[0];
+  const continuationMessageIds = sent.slice(1).map((posted) => String(posted.id));
 
   await rosterService.recordRosterPostedMessage({
     rosterId: roster.id,
     channelId: postedMessage.channelId,
     messageId: postedMessage.id,
     messageUrl: postedMessage.url,
+    continuationMessageIds,
     postedByDiscordUserId: interaction.user.id,
   });
-
   await interaction.editReply(
     `Posted CWL signup roster for ${trackedClan.name?.trim() || trackedClan.tag} in <#${postedMessage.channelId}>.`,
   );
@@ -4184,7 +4202,7 @@ export async function handleCwlRotationImportButtonInteraction(
     session.view = "preview";
     session.pageIndex = Math.max(0, Math.min(6, parsed.pageIndex ?? 0));
     rebuildImportPreviewSessionState(session);
-    await interaction.update(buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4192,7 +4210,7 @@ export async function handleCwlRotationImportButtonInteraction(
     session.view = "preview";
     session.pageIndex = Math.max(0, Math.min(6, parsed.pageIndex ?? session.pageIndex));
     rebuildImportPreviewSessionState(session);
-    await interaction.update(buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4205,7 +4223,7 @@ export async function handleCwlRotationImportButtonInteraction(
       activateCwlRotationImportClan(session, firstClanIndex);
     }
     rebuildImportPreviewSessionState(session);
-    await interaction.update(buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4224,7 +4242,7 @@ export async function handleCwlRotationImportButtonInteraction(
     const reviewIndex = Math.max(0, Math.min(reviewRows.length - 1, parsed.pageIndex ?? 0));
     activeClan.activeRowId = reviewRows[reviewIndex]?.rowId ?? null;
     rebuildImportPreviewSessionState(session);
-    await interaction.update(buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4267,7 +4285,7 @@ export async function handleCwlRotationImportButtonInteraction(
     }
 
     rebuildImportPreviewSessionState(session);
-    await interaction.update(buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+    await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
     return;
   }
 
@@ -4287,10 +4305,7 @@ export async function handleCwlRotationImportButtonInteraction(
       overwrite: session.overwrite,
     });
     deleteCwlRotationImportSession(parsed.sessionId);
-    await interaction.editReply({
-      embeds: [buildCwlRotationImportSummaryEmbed({ result })],
-      components: [],
-    });
+    await deliverCwlEmbedPages(interaction, buildCwlRotationImportSummaryEmbed({ result }), []);
   } catch (err) {
     console.error(`CWL rotation import confirmation failed: ${formatError(err)}`);
     await interaction.editReply({
@@ -4433,7 +4448,7 @@ export async function handleCwlRotationImportSelectMenuInteraction(
     session.view = "review";
   }
 
-  await interaction.update(buildCwlRotationImportSessionMessage(parsed.sessionId, session));
+  await updateCwlImportSessionMessage(interaction, buildCwlRotationImportSessionMessage(parsed.sessionId, session));
 }
 
 export async function handleCwlRotationShowButtonInteraction(
@@ -4453,15 +4468,12 @@ export async function handleCwlRotationShowButtonInteraction(
   if (parsed.action === "back") {
     try {
       await interaction.deferUpdate();
-      const { embed, components } = await loadCwlRotationShowOverviewPayload({
+      const { embeds, components } = await loadCwlRotationShowOverviewPayload({
         client: interaction.client,
         userId: interaction.user.id,
         season: parsed.season,
       });
-      await interaction.editReply({
-        embeds: [embed],
-        components,
-      });
+      await deliverCwlEmbedPages(interaction, embeds, components);
     } catch (error) {
       console.error(`CWL rotation show back failed: ${formatError(error)}`);
       const failurePayload = {
@@ -4495,10 +4507,7 @@ export async function handleCwlRotationShowButtonInteraction(
       return;
     }
 
-    await interaction.update({
-      embeds: [currentView.payload.embed],
-      components: currentView.payload.components,
-    });
+    await deliverCwlEmbedPages(interaction, currentView.payload.embeds, currentView.payload.components, true);
 
     try {
       await cwlStateService.refreshTrackedCwlStateForClan({
@@ -4515,21 +4524,12 @@ export async function handleCwlRotationShowButtonInteraction(
         showBackButton: parsed.showBackButton,
       });
       if (!refreshedView) {
-        await interaction.editReply({
-          embeds: [currentView.payload.embed],
-          components: currentView.payload.components,
-        });
+        await deliverCwlEmbedPages(interaction, currentView.payload.embeds, currentView.payload.components);
         return;
       }
-      await interaction.editReply({
-        embeds: [refreshedView.payload.embed],
-        components: refreshedView.payload.components,
-      });
+      await deliverCwlEmbedPages(interaction, refreshedView.payload.embeds, refreshedView.payload.components);
     } catch (err) {
-      await interaction.editReply({
-        embeds: [currentView.payload.embed],
-        components: currentView.payload.components,
-      });
+      await deliverCwlEmbedPages(interaction, currentView.payload.embeds, currentView.payload.components);
       await interaction.followUp({
         ephemeral: true,
         content: "Failed to refresh the CWL rotation view.",
@@ -4559,7 +4559,7 @@ export async function handleCwlRotationShowButtonInteraction(
   }
 
   await interaction.update({
-    embeds: [payload.payload.embed],
+    embeds: payload.payload.embeds,
     components: payload.payload.components,
   });
 }
@@ -4637,7 +4637,7 @@ export async function handleCwlRotationShowSelectMenuInteraction(
 
   try {
     await interaction.update({
-      embeds: [renderPayload.payload.embed],
+      embeds: renderPayload.payload.embeds,
       components: renderPayload.payload.components,
     });
   } catch (err) {

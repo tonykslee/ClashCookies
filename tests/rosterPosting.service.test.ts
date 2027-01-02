@@ -40,6 +40,7 @@ function message(
     author: { id: input.authorId ?? BOT_ID },
     createdAt: input.createdAt ?? new Date("2026-01-23T12:05:00.000Z"),
     createdTimestamp: (input.createdAt ?? new Date("2026-01-23T12:05:00.000Z")).getTime(),
+    delete: vi.fn().mockResolvedValue(undefined),
     components: input.rosterId
       ? [{ components: [{ customId: `roster-post-action:signup:${input.rosterId}` }] }]
       : [],
@@ -104,6 +105,53 @@ describe("publishRosterSignupMessage", () => {
       expect.objectContaining({ rosterId: "roster-1", messageId: "sent-1", channelId: "channel-1" }),
     );
     expect(roleSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends ordered roster continuation embeds and records their IDs", async () => {
+    const channel = makeChannel();
+    const sentIds = ["primary-1", "continuation-1"];
+    channel.send.mockImplementation(async () => message(sentIds.shift()!, { rosterId: "roster-1" }));
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+      embed: { title: "Primary" },
+      embeds: [
+        { title: "Primary", description: "a".repeat(4000) },
+        { title: "More", description: "b".repeat(2000) },
+        { title: "Continued", description: "c" },
+      ],
+      components: [{ components: [{ data: { custom_id: "roster-post-action:refresh:roster-1" } }] }],
+    });
+
+    const result = await publish(channel);
+
+    expect(result.outcome).toBe("posted");
+    expect(channel.send).toHaveBeenCalledTimes(2);
+    expect(channel.send.mock.calls[0]?.[0]).toMatchObject({ components: expect.any(Array), allowedMentions: { parse: [] } });
+    expect(channel.send.mock.calls[1]?.[0]).not.toHaveProperty("components");
+    expect(channel.send.mock.calls[1]?.[0]).toMatchObject({ allowedMentions: { parse: [] } });
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: "primary-1",
+      continuationMessageIds: ["continuation-1"],
+    }));
+  });
+
+  it("removes all newly sent roster pages when recording their IDs fails", async () => {
+    const channel = makeChannel();
+    const primary = message("primary-1", { rosterId: "roster-1" });
+    const continuation = message("continuation-1", { rosterId: "roster-1" });
+    channel.send.mockResolvedValueOnce(primary).mockResolvedValueOnce(continuation);
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue({
+      embed: { title: "Primary" },
+      embeds: [{ description: "p".repeat(4000) }, { description: "c".repeat(2001) }],
+      components: [{ components: [{ customId: "roster-post-action:signup:roster-1" }] }],
+    });
+    record.mockRejectedValueOnce(new Error("record unavailable"));
+
+    const result = await publish(channel);
+
+    expect(result.outcome).toBe("failed");
+    expect(primary.delete).toHaveBeenCalledTimes(1);
+    expect(continuation.delete).toHaveBeenCalledTimes(1);
+    expect(roleSync).not.toHaveBeenCalled();
   });
 
   it("adopts the bot's unrecorded message instead of posting again", async () => {

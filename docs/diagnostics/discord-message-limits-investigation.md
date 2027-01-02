@@ -1,6 +1,6 @@
 # Discord message limits and continuation investigation
 
-**Status:** approved implementation spec; partial implementation on `feature/discord-message-continuation`.
+**Status:** approved implementation and test plan; implementation is review-ready on `feature/discord-message-continuation` (draft PR #2943).
 **Tracking:** parent issue [#2938](https://github.com/tonykslee/ClashCookies/issues/2938), slices [#2939](https://github.com/tonykslee/ClashCookies/issues/2939)–[#2942](https://github.com/tonykslee/ClashCookies/issues/2942).
 **Base inspected:** `76791948` (fetched `origin/dev`).
 
@@ -206,6 +206,27 @@ real data exceeds the Discord per-message budget.
 Do not bundle command-family work into a blanket migration. Each slice should
 have its own observable acceptance cases, constrained diff, and consumer-level
 verification evidence.
+
+## Implementation record
+
+The draft PR keeps the work in one dependent feature branch because the command
+families share the same packer and the roster schema change is limited to
+continuation-message ownership.
+
+| Slice | Delivered behavior and coverage |
+| --- | --- |
+| #2939 shared boundary contract | `src/helper/discordMessagePacker.ts` checks every embed component, 10-embed and 6,000-character aggregate limits, and packs ordered messages. Link list, Todo, CWL, Raids, and roster flows preserve visibility and suppress parsed mentions in followups. The isolated `/say` probe remains opt-in and was not run against Discord because no separate staging bot credentials are available in this workspace. |
+| #2940 automatic continuation | Link list, Todo, CWL rotation show/import and roster signup render all rows into ordered continuation embeds/messages. Raid overview does the same and keeps the original ephemeral/public visibility. Dusk wallet keeps all five recent ledger entries instead of truncating their field, and its transaction history remains cursor-paginated. |
+| #2941 persistent roster | A nullable-in-practice empty `postedContinuationMessageIds` array owns extra message IDs. Refresh retains the primary post, updates/reuses pages, creates newly required pages, removes stale pages on shrink, and delete removes continuations. An additive migration and focused service, reconciliation, posting, deletion, and schema/migration tests cover the lifecycle. |
+| #2942 pagination and regression paths | Accounts split oversized clan groups across pages and preserve all account rows. Recruitment dashboard uses working Previous/Next page state. FWA compliance pages oversized rows without dropping their tail; FWA violation views retain their existing page controls. Dusk admin audit keeps a complete transaction/source detail together instead of slicing a combined transaction at 2,000 characters. Help Next routing is covered by the existing state-transition regression. `/fillers set`, `/inactive`, and `/raids history` retain their existing verified pagination paths. |
+
+Known limit: CWL import continuation messages are ephemeral interaction
+followups. They share the view's visibility and complete data, but Discord does
+not let an edit of the primary response edit prior followups. The current import
+renderer normally fits within the interaction's single-message budget; if future
+import details exceed it and then shrink on a later selection, a followup may
+remain until the ephemeral message expires. The PR does not silently remove
+such content or change the interactive controls' primary response.
 
 ## Acceptance criteria for implementation
 

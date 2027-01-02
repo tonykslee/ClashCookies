@@ -66,6 +66,7 @@ import {
 } from "../services/RaidIntelLayoutMarkService";
 import { refreshRaidTrackedClanListWithQueueContext } from "./TrackedClan";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
+import { deliverDiscordEmbedMessages, packDiscordEmbeds, splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
 import { handleRaidsHistorySubcommand, handleRaidsReviewSubcommand } from "./RaidsReview";
 
 const RAID_DASHBOARD_TIMEOUT_MS = 10 * 60 * 1000;
@@ -494,19 +495,40 @@ function buildRaidDashboardWeekendHeading(season: RaidDashboardSeasonMetadata): 
   return `Raid Overview — ${range}`;
 }
 
-function buildRaidDashboardEmbed(
+function buildRaidDashboardEmbeds(
   rows: RaidDashboardClanRow[],
   selectedRow: RaidDashboardClanRow | null,
   detail: Awaited<ReturnType<typeof loadRaidDashboardSeasonDetailWithQueueContext>> | null,
   season: RaidDashboardSeasonMetadata,
-) {
+): EmbedBuilder[] {
   const description = selectedRow
     ? buildRaidDashboardSingleClanDescription(selectedRow, detail)
     : buildRaidDashboardOverviewDescription(rows);
-  return new EmbedBuilder()
-    .setTitle(buildRaidDashboardWeekendHeading(season))
-    .setDescription(description)
-    .setColor(0x5865f2);
+  const split = splitDiscordDescriptionLines(description.split("\n"));
+  if (!split.ok) throw new Error(`raids_overview_render_overflow: line ${split.lineIndex + 1} exceeds ${split.limit}`);
+  return split.descriptions.map((part, index) => new EmbedBuilder()
+    .setTitle(index === 0 ? buildRaidDashboardWeekendHeading(season) : `${buildRaidDashboardWeekendHeading(season)} (continued)`)
+    .setDescription(part)
+    .setColor(0x5865f2));
+}
+
+async function deliverRaidDashboardEmbeds(
+  interaction: ChatInputCommandInteraction | ButtonInteraction | StringSelectMenuInteraction,
+  embeds: EmbedBuilder[],
+  components: Array<ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>>,
+): Promise<void> {
+  const packed = packDiscordEmbeds(embeds);
+  if (!packed.ok) {
+    await interaction.editReply({ content: `raids_overview_render_overflow: ${packed.reason}.`, embeds: [], components });
+    return;
+  }
+  await deliverDiscordEmbedMessages({
+    packed,
+    ephemeral: interaction.ephemeral ?? false,
+    components,
+    sendFirst: ({ ephemeral: _ephemeral, ...payload }) => interaction.editReply(payload),
+    sendFollowup: (payload) => interaction.followUp(payload),
+  });
 }
 
 function buildRaidIntelEmbed(input: {
@@ -892,10 +914,7 @@ export async function handleRaidsIntelSelectMenuInteraction(
     session.raidSeasonStartTime = payload.raidSeasonStartTime;
     session.selectedDistrictKey = payload.selectedDistrictKey;
     session.districtKeyMap = payload.districtKeyMap;
-    await interaction.editReply({
-      embeds: payload.embeds,
-      components: payload.components,
-    });
+    await deliverRaidDashboardEmbeds(interaction, payload.embeds, payload.components);
   } catch (err) {
     console.error(`[raids] intel select interaction failed: ${formatError(err)}`);
     await interaction.followUp({
@@ -1093,7 +1112,7 @@ async function buildRaidDashboardPayload(input: {
           raidSeasonStartTimeMs: season.selectedRaidSeasonStartTimeMs,
         })
       : null;
-  const embed = buildRaidDashboardEmbed(rows, selectedRow, detail, season);
+  const embeds = buildRaidDashboardEmbeds(rows, selectedRow, detail, season);
   const components: Array<ActionRowBuilder<ButtonBuilder | StringSelectMenuBuilder>> = [];
   if (rows.length > 0) {
     components.push(
@@ -1114,7 +1133,7 @@ async function buildRaidDashboardPayload(input: {
     );
   }
   return {
-    embeds: [embed],
+    embeds,
     components,
     rows,
     season,
@@ -1233,10 +1252,7 @@ export async function handleRaidsSelectMenuInteraction(
       });
       return;
     }
-    await interaction.editReply({
-      embeds: payload.embeds,
-      components: payload.components,
-    });
+    await deliverRaidDashboardEmbeds(interaction, payload.embeds, payload.components);
     session.rows = payload.rows;
     if (session.visibility === "public") {
       scheduleSessionTimer(parsed.sessionId, session);
@@ -1354,10 +1370,7 @@ export async function handleRaidsButtonInteraction(
       });
       return;
     }
-    await interaction.editReply({
-      embeds: payload.embeds,
-      components: payload.components,
-    });
+    await deliverRaidDashboardEmbeds(interaction, payload.embeds, payload.components);
     session.rows = payload.rows;
     session.selectedRaidSeasonStartTimeMs = payload.season.selectedRaidSeasonStartTimeMs;
     session.selectedRaidSeasonEndTimeMs = payload.season.selectedRaidSeasonEndTimeMs;
@@ -1638,10 +1651,7 @@ export const Raids: Command = {
         season: overview,
         detailSource: selectedRow ? "raids:overview:detail" : null,
       });
-        await interaction.editReply({
-          embeds: payload.embeds,
-          components: payload.components,
-        });
+        await deliverRaidDashboardEmbeds(interaction, payload.embeds, payload.components);
         console.info(
           `[raids] event=overview_complete source=${sourceMode} guild=${interaction.guildId ?? "dm"} clans=${rows.length} selected_weekend=${overview.selectedRaidSeasonStartTimeMs ?? "none"} duration_ms=${Date.now() - overviewStartedAtMs}`,
         );

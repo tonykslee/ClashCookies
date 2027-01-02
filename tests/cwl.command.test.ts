@@ -5996,10 +5996,10 @@ describe("/cwl command", () => {
     expect(getUpdatedDescription(legacyPrevInteraction)).toContain("Sheet row: 5");
   });
 
-  it("omits raw snippets when the preview would otherwise exceed Discord limits", async () => {
+  it("continues the full import preview in ordered embeds when it exceeds one description", async () => {
     const rosterRows = Array.from({ length: 110 }, (_, index) => {
       const playerTag = `#PX${String(index).padStart(4, "0")}`;
-      const playerName = `Player ${index + 1}`;
+      const playerName = `Player ${index + 1} ${"additional detail ".repeat(2)}`;
       return { playerTag, playerName };
     });
     const parsedRows = rosterRows.map((row, index) => ({
@@ -6088,11 +6088,14 @@ describe("/cwl command", () => {
 
     await Cwl.run({} as any, interaction as any);
 
-    const description = getDescription(interaction);
-    expect(description.length).toBeLessThanOrEqual(4096);
+    const descriptions = getAllEmbedDescriptionsAcrossReplies(interaction);
+    const description = descriptions.join("\n");
+    expect(descriptions.length).toBeGreaterThan(1);
+    expect(descriptions.every((part) => part.length <= 4096)).toBe(true);
+    expect(description.length).toBeGreaterThan(4096);
     expect(description).toContain("Day: Day 1");
-    expect(description).toContain("Player 1 #PX0000");
-    expect(description).toContain(`Player ${rosterRows.length} #PX${String(rosterRows.length - 1).padStart(4, "0")}`);
+    expect(description).toContain(`Player 1 additional detail additional detail  #PX0000`);
+    expect(description).toContain(`Player ${rosterRows.length} additional detail additional detail  #PX${String(rosterRows.length - 1).padStart(4, "0")}`);
     expect(description).not.toContain("THIS RAW SNIPPET SHOULD BE OMITTED");
   });
 

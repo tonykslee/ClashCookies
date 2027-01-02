@@ -50,6 +50,32 @@ export function discordEmbedTextLength(input: DiscordEmbedInput): number {
     (embed.fields ?? []).reduce((total, field) => total + field.name.length + field.value.length, 0);
 }
 
+/** Purpose: split complete rendered rows into valid embed descriptions without dropping a row. */
+export function splitDiscordDescriptionLines(
+  lines: readonly string[],
+): { ok: true; descriptions: string[] } | { ok: false; lineIndex: number; actual: number; limit: number } {
+  const descriptions: string[] = [];
+  let current: string[] = [];
+  let length = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = String(lines[index] ?? "");
+    if (line.length > DISCORD_MESSAGE_LIMITS.description) {
+      return { ok: false, lineIndex: index, actual: line.length, limit: DISCORD_MESSAGE_LIMITS.description };
+    }
+    const nextLength = length + (current.length > 0 ? 1 : 0) + line.length;
+    if (current.length > 0 && nextLength > DISCORD_MESSAGE_LIMITS.description) {
+      descriptions.push(current.join("\n"));
+      current = [line];
+      length = line.length;
+    } else {
+      current.push(line);
+      length = nextLength;
+    }
+  }
+  if (current.length > 0) descriptions.push(current.join("\n"));
+  return { ok: true, descriptions: descriptions.length > 0 ? descriptions : [""] };
+}
+
 function embedLimitFailure(embed: APIEmbed, embedIndex: number): DiscordEmbedPackResult | null {
   if ((embed.title?.length ?? 0) > DISCORD_MESSAGE_LIMITS.title) {
     return { ok: false, reason: "embed_title_limit", embedIndex, actual: embed.title!.length, limit: DISCORD_MESSAGE_LIMITS.title };

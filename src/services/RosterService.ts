@@ -14,6 +14,9 @@ import { randomUUID } from "crypto";
 import { CoCService } from "./CoCService";
 import { prisma } from "../prisma";
 import { truncateDiscordContent } from "../helper/discordContent";
+import { splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
+import { packDiscordEmbeds } from "../helper/discordMessagePacker";
+import { reconcilePersistentDiscordMessagePages } from "./DiscordPersistentMessagePages";
 import { TOWN_HALL_EMOJI_MAX_LEVEL } from "../helper/townHallEmoji";
 import { emojiResolverService } from "./emoji/EmojiResolverService";
 import {
@@ -150,6 +153,7 @@ export type RosterRecord = {
   lifecycleState: RosterLifecycleState;
   postedChannelId: string | null;
   postedMessageId: string | null;
+  postedContinuationMessageIds: string[];
   postedMessageUrl: string | null;
   postedAt: Date | null;
   createdByDiscordUserId: string | null;
@@ -186,6 +190,7 @@ export type RosterSignupViewRecord = RosterSignupRecord & {
 
 export type RosterSignupPayload = {
   embed: EmbedBuilder;
+  embeds: EmbedBuilder[];
   components: ActionRowBuilder<ButtonBuilder>[];
 };
 
@@ -327,7 +332,7 @@ export type RosterDueClosureResult = {
 
 export type RosterPostedMessageRefreshResult =
   | { outcome: "refreshed"; rosterId: string }
-  | { outcome: "not_posted" | "roster_not_found" | "channel_unavailable" | "message_not_found" | "payload_unavailable"; rosterId: string };
+  | { outcome: "not_posted" | "roster_not_found" | "channel_unavailable" | "message_not_found" | "payload_unavailable" | "reconciliation_failed"; rosterId: string };
 
 type RosterSelectionLoadErrorResult =
   | { outcome: "roster_not_found"; rosterId: string }
@@ -551,6 +556,7 @@ const ROSTER_RECORD_SELECT = {
   lifecycleState: true,
   postedChannelId: true,
   postedMessageId: true,
+  postedContinuationMessageIds: true,
   postedMessageUrl: true,
   postedAt: true,
   createdByDiscordUserId: true,
@@ -1899,6 +1905,7 @@ type RosterRecordLike = {
   lifecycleState: string;
   postedChannelId: string | null;
   postedMessageId: string | null;
+  postedContinuationMessageIds?: string[];
   postedMessageUrl: string | null;
   postedAt: Date | null;
   createdByDiscordUserId: string | null;
@@ -1938,6 +1945,9 @@ function mapRosterRecord(row: RosterRecordLike): RosterRecord {
     lifecycleState: row.lifecycleState as RosterLifecycleState,
     postedChannelId: row.postedChannelId,
     postedMessageId: row.postedMessageId,
+    postedContinuationMessageIds: Array.isArray((row as { postedContinuationMessageIds?: unknown }).postedContinuationMessageIds)
+      ? (row as { postedContinuationMessageIds: unknown[] }).postedContinuationMessageIds.map(String)
+      : [],
     postedMessageUrl: row.postedMessageUrl,
     postedAt: row.postedAt,
     createdByDiscordUserId: row.createdByDiscordUserId,
@@ -5611,10 +5621,17 @@ async function buildRosterSignupPayloadFromView(
   lines.push(summaryParts.join(" | "));
 
   const renderedDescription = await renderRosterBoardShortcodes(lines.join("\n"), options?.emojiClient ?? null);
-  const embed = new EmbedBuilder()
-    .setColor(0xfee75c)
-    .setTitle(title)
-    .setDescription(truncateDiscordContent(renderedDescription, 4096));
+  const split = splitDiscordDescriptionLines(renderedDescription.split("\n"));
+  if (!split.ok) {
+    throw new Error(`roster_render_overflow: rendered line ${split.lineIndex + 1} exceeds ${split.limit} characters`);
+  }
+  const embeds = split.descriptions.map((description, index) =>
+    new EmbedBuilder()
+      .setColor(0xfee75c)
+      .setTitle(index === 0 ? title : `${title} (continued)`)
+      .setDescription(description),
+  );
+  const embed = embeds[0]!;
   // The names go in a field so a long list never pushes signup rows out of the description.
   const topWeightSize = resolvedView.roster.topWarWeightSize;
   const weightNoteGroups = topWeightSize === 15 || topWeightSize === 30
@@ -5625,7 +5642,7 @@ async function buildRosterSignupPayloadFromView(
       )
     : [];
   if (weightNoteGroups.length > 0) {
-    embed.addFields({ name: "⚠️ Weights to check", value: formatTopWarWeightNoteField(weightNoteGroups) });
+    embeds.at(-1)!.addFields({ name: "⚠️ Weights to check", value: formatTopWarWeightNoteField(weightNoteGroups) });
   }
 
   const buttonMode = normalizeRosterPostButtonMode(view.roster.postButtonMode);
@@ -5664,7 +5681,7 @@ async function buildRosterSignupPayloadFromView(
     buttonRows.push(row);
   }
 
-  return { embed, components: buttonRows };
+  return { embed, embeds, components: buttonRows };
 }
 
 type RosterViewLoadOptions = {
@@ -6578,6 +6595,7 @@ export class RosterService {
     rosterId: string;
     channelId: string;
     messageId: string;
+    continuationMessageIds?: string[];
     messageUrl: string;
     postedByDiscordUserId?: string | null;
     postedAt?: Date | null;
@@ -6587,6 +6605,7 @@ export class RosterService {
       data: {
         postedChannelId: String(input.channelId ?? "").trim(),
         postedMessageId: String(input.messageId ?? "").trim(),
+        postedContinuationMessageIds: (input.continuationMessageIds ?? []).map((id) => String(id).trim()).filter(Boolean),
         postedMessageUrl: String(input.messageUrl ?? "").trim(),
         postedAt: input.postedAt ?? new Date(),
         updatedByDiscordUserId: normalizeDiscordUserId(input.postedByDiscordUserId),
@@ -6676,6 +6695,7 @@ export class RosterService {
     client: Client;
     cocService?: CoCService | null;
     emojiClient?: Client | null;
+    discordDisplayNamesByUserId?: Map<string, string | null>;
   }): Promise<RosterPostedMessageRefreshResult> {
     const rosterView = await this.getRosterView(input.rosterId);
     if (!rosterView) {
@@ -6697,6 +6717,7 @@ export class RosterService {
 
     const loadingPayload = await this.buildRosterSignupPayload(input.rosterId, null, {
       emojiClient: input.emojiClient ?? input.client,
+      discordDisplayNamesByUserId: input.discordDisplayNamesByUserId,
       refreshButtonDisabled: true,
     });
     if (loadingPayload) {
@@ -6709,6 +6730,7 @@ export class RosterService {
     const payload = input.cocService
       ? await this.refreshRosterSignupPayload(input.rosterId, input.cocService, {
           emojiClient: input.emojiClient ?? input.client,
+          discordDisplayNamesByUserId: input.discordDisplayNamesByUserId,
           refreshButtonDisabled: false,
         })
       : await this.buildRosterSignupPayload(input.rosterId, null, {
@@ -6718,6 +6740,7 @@ export class RosterService {
     if (!payload) {
       const restoredPayload = await this.buildRosterSignupPayload(input.rosterId, null, {
         emojiClient: input.emojiClient ?? input.client,
+        discordDisplayNamesByUserId: input.discordDisplayNamesByUserId,
         refreshButtonDisabled: false,
       });
       if (restoredPayload) {
@@ -6729,9 +6752,39 @@ export class RosterService {
       return { outcome: "payload_unavailable", rosterId: input.rosterId };
     }
 
-    await message.edit({
-      embeds: [payload.embed],
-      components: payload.components,
+    const packed = packDiscordEmbeds(payload.embeds ?? [payload.embed]);
+    if (!packed.ok) return { outcome: "payload_unavailable", rosterId: input.rosterId };
+    const pages = packed.messages.map((page, index) => ({
+      ...page,
+      ...(index === 0 ? { components: payload.components } : { components: [] }),
+      allowedMentions: { parse: [] as [] },
+    }));
+    const reconciled = await reconcilePersistentDiscordMessagePages({
+      primaryId: message.id,
+      continuationIds: rosterView.roster.postedContinuationMessageIds ?? [],
+      pages,
+      fetch: (id) => channel.messages.fetch(id),
+      edit: async (target, next) => { await target.edit(next); },
+      send: async (next) => {
+        if (!("send" in channel) || typeof (channel as { send?: unknown }).send !== "function") {
+          throw new Error("channel_cannot_send_continuation");
+        }
+        return (channel as any).send(next);
+      },
+      remove: async (target) => { await target.delete(); },
+    });
+    if (!reconciled.ok) {
+      console.error(`[roster] event=continuation_reconcile_failed rosterId=${input.rosterId} reason=${reconciled.reason}`);
+      return { outcome: "reconciliation_failed", rosterId: input.rosterId };
+    }
+    await this.recordRosterPostedMessage({
+      rosterId: input.rosterId,
+      channelId: message.channelId,
+      messageId: message.id,
+      messageUrl: message.url,
+      continuationMessageIds: reconciled.continuationIds,
+      postedByDiscordUserId: rosterView.roster.updatedByDiscordUserId,
+      postedAt: rosterView.roster.postedAt,
     });
     return { outcome: "refreshed", rosterId: input.rosterId };
   }

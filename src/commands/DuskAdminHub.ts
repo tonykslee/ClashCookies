@@ -226,7 +226,9 @@ async function auditView(guildId: string, state: HubState, currencyEmoji: string
     const detail = await duskLedgerService.getSourceEventAudit(guildId, member.id, state.entryId);
     if (detail) {
       const embed = buildSourceEmbed({ id: member.id, displayName: member.name, username: member.name }, detail).toJSON();
-      lines.push((embed.fields ?? []).map((field) => `**${field.name}**\n${field.value}`).join("\n").slice(0, 2000));
+      // Keep the selected transaction's complete source detail together. Each field is
+      // rendered as its own bounded component so a long transaction is never cut mid-record.
+      lines.push(...(embed.fields ?? []).map((field) => `**${field.name}**\n${field.value}`));
     } else {
       lines.push("That transaction's source detail is unavailable.");
     }

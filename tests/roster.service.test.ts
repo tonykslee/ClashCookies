@@ -9046,6 +9046,54 @@ describe("RosterService", () => {
     expect(Boolean(firstButton?.disabled ?? firstButton?.data?.disabled)).toBe(true);
   });
 
+  it("retains the primary roster post, updates continuations and deletes surplus messages on shrink", async () => {
+    vi.spyOn(rosterService, "getRosterView").mockResolvedValue({
+      roster: {
+        id: "roster-1", postedChannelId: "channel-1", postedMessageId: "primary",
+        postedContinuationMessageIds: ["continuation-1", "continuation-2"],
+        postedMessageUrl: "https://discord.com/channels/guild-1/channel-1/primary",
+        postedAt: new Date("2026-04-20T00:00:00.000Z"), updatedByDiscordUserId: "owner-1",
+      },
+    } as any);
+    vi.spyOn(rosterService, "buildRosterSignupPayload").mockResolvedValue({
+      embed: { title: "page 1" },
+      embeds: [
+        { title: "page 1", description: "a".repeat(4000) },
+        { title: "page 2", description: "b".repeat(2000) },
+        { title: "page 3", description: "c" },
+      ],
+      components: [],
+    } as any);
+    const messages = new Map<string, any>([
+      ["primary", { id: "primary", channelId: "channel-1", url: "https://discord.com/channels/guild-1/channel-1/primary", edit: vi.fn(), delete: vi.fn() }],
+      ["continuation-1", { id: "continuation-1", edit: vi.fn(), delete: vi.fn() }],
+      ["continuation-2", { id: "continuation-2", edit: vi.fn(), delete: vi.fn() }],
+    ]);
+    const channel = {
+      isTextBased: () => true,
+      messages: { fetch: vi.fn(async (id: string) => messages.get(id) ?? null) },
+      send: vi.fn(),
+    };
+    const client = { channels: { fetch: vi.fn().mockResolvedValue(channel) } } as any;
+    prismaMock.roster.update.mockResolvedValue({});
+
+    const result = await rosterService.refreshPostedRoster({ rosterId: "roster-1", client });
+
+    expect(result.outcome).toBe("refreshed");
+    expect(messages.get("primary").edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
+      { title: "page 1", description: "a".repeat(4000) },
+    ] }));
+    expect(messages.get("continuation-1").edit).toHaveBeenCalledWith(expect.objectContaining({ embeds: [
+      { title: "page 2", description: "b".repeat(2000) },
+      { title: "page 3", description: "c" },
+    ] }));
+    expect(messages.get("continuation-2").delete).toHaveBeenCalledTimes(1);
+    expect(prismaMock.roster.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ postedContinuationMessageIds: ["continuation-1"] }),
+    }));
+    expect(channel.send).not.toHaveBeenCalled();
+  });
+
   it("updates roster lifecycle state explicitly for managers", async () => {
     prismaMock.roster.findUnique.mockResolvedValueOnce({
       id: "roster-1",

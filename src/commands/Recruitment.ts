@@ -15,6 +15,7 @@ import {
 } from "discord.js";
 import { Command } from "../Command";
 import { truncateDiscordContent } from "../helper/discordContent";
+import { splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
 import { formatError } from "../helper/formatError";
 import { prisma } from "../prisma";
 import { CoCService } from "../services/CoCService";
@@ -266,6 +267,7 @@ type RecruitmentDashboardState = {
   timezone: string;
   reminderDayKey: string | null;
   reminderTimeIso: string | null;
+  page: number;
 };
 
 type RecruitmentDashboardTrackedClan = {
@@ -298,6 +300,7 @@ function makeRecruitmentDashboardState(input?: Partial<RecruitmentDashboardState
     timezone: input?.timezone ?? "America/Los_Angeles",
     reminderDayKey: input?.reminderDayKey ?? null,
     reminderTimeIso: input?.reminderTimeIso ?? null,
+    page: input?.page ?? 0,
   };
 }
 
@@ -545,7 +548,7 @@ function buildRecruitmentDashboardEmbed(input: {
   state: RecruitmentDashboardState;
   data: Awaited<ReturnType<typeof loadRecruitmentDashboardData>>;
   nowMs: number;
-}): EmbedBuilder {
+}): { embed: EmbedBuilder; pageCount: number; page: number } {
   const state = input.state;
   const tracked = input.data.trackedClans;
   const lines: string[] = [];
@@ -702,19 +705,28 @@ function buildRecruitmentDashboardEmbed(input: {
     lines.push(`Day choice: ${dayLabel}`);
   }
 
-  return new EmbedBuilder()
-    .setColor(0x5865f2)
-    .setTitle("Recruitment Dashboard")
-    .setDescription(truncateDiscordContent(lines.join("\n")))
-    .setFooter({
-      text: state.scope === "overview" ? "Alliance Overview" : state.scope === "schedule" ? "Reminder Scheduling" : "Clan View",
-    });
+  const split = splitDiscordDescriptionLines(lines);
+  if (!split.ok) throw new Error(`recruitment_dashboard_row_overflow: ${split.lineIndex + 1}`);
+  const descriptions = split.descriptions;
+  const page = Math.max(0, Math.min(state.page, descriptions.length - 1));
+  return {
+    page,
+    pageCount: descriptions.length,
+    embed: new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setTitle("Recruitment Dashboard")
+      .setDescription(descriptions[page] ?? "No dashboard data.")
+      .setFooter({
+        text: `${state.scope === "overview" ? "Alliance Overview" : state.scope === "schedule" ? "Reminder Scheduling" : "Clan View"} · Page ${page + 1}/${descriptions.length}`,
+      }),
+  };
 }
 
 function buildRecruitmentDashboardComponents(input: {
   state: RecruitmentDashboardState;
   data: Awaited<ReturnType<typeof loadRecruitmentDashboardData>>;
   sessionId: string;
+  pageCount: number;
 }): Array<ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>> {
   const state = input.state;
   const tracked = input.data.trackedClans;
@@ -740,6 +752,20 @@ function buildRecruitmentDashboardComponents(input: {
   ];
   dropdown.addOptions(menuOptions);
   const timezoneControls = buildRecruitmentDashboardTimezoneControls({ sessionId: input.sessionId });
+  const pageControls = input.pageCount > 1 && state.scope !== "schedule"
+    ? new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(recruitmentDashboardCustomId(input.sessionId, "page:previous"))
+          .setLabel("Previous page")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(state.page <= 0),
+        new ButtonBuilder()
+          .setCustomId(recruitmentDashboardCustomId(input.sessionId, "page:next"))
+          .setLabel("Next page")
+          .setStyle(ButtonStyle.Secondary)
+          .setDisabled(state.page >= input.pageCount - 1),
+      )
+    : null;
 
   if (state.scope === "schedule") {
     const confirmEnabled = Boolean(
@@ -762,6 +788,7 @@ function buildRecruitmentDashboardComponents(input: {
     const dayOptions = buildRecruitmentDashboardDayOptions(input.state, input.data);
     const timeOptions = buildRecruitmentDashboardTimeOptions(input.state, input.data);
     return [
+      ...(pageControls ? [pageControls] : []),
       timezoneControls,
       scheduleButtons,
       new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
@@ -802,6 +829,7 @@ function buildRecruitmentDashboardComponents(input: {
         .setStyle(state.overviewTab === "optimize" ? ButtonStyle.Primary : ButtonStyle.Secondary),
     );
     return [
+      ...(pageControls ? [pageControls] : []),
       timezoneControls,
       overviewButtons,
       new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(dropdown),
@@ -833,6 +861,7 @@ function buildRecruitmentDashboardComponents(input: {
       .setStyle(ButtonStyle.Secondary),
   );
   return [
+    ...(pageControls ? [pageControls] : []),
     timezoneControls,
     clanButtons,
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(dropdown),
@@ -1237,13 +1266,16 @@ async function handleDashboardSubcommand(interaction: ChatInputCommandInteractio
 
   const render = async (note: string | null = null): Promise<void> => {
     const data = await loadRecruitmentDashboardData(interaction.guildId!, interaction.user.id);
+    const rendered = buildRecruitmentDashboardEmbed({ state, data, nowMs: Date.now() });
+    state.page = rendered.page;
     await interaction.editReply({
       content: note ?? undefined,
-      embeds: [buildRecruitmentDashboardEmbed({ state, data, nowMs: Date.now() })],
+      embeds: [rendered.embed],
       components: buildRecruitmentDashboardComponents({
         state,
         data,
         sessionId,
+        pageCount: rendered.pageCount,
       }),
     });
   };
@@ -1264,6 +1296,12 @@ async function handleDashboardSubcommand(interaction: ChatInputCommandInteractio
     }
 
     try {
+      if (component.isButton() && (parsed.action === "page:previous" || parsed.action === "page:next")) {
+        await component.deferUpdate();
+        state.page = Math.max(0, state.page + (parsed.action === "page:next" ? 1 : -1));
+        await render();
+        return;
+      }
       if (component.isButton() && parsed.action === "timezone:prev") {
         await component.deferUpdate();
         state.timezone = stepRecruitmentDashboardTimezone(state.timezone, -1, new Date());

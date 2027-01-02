@@ -643,10 +643,10 @@ describe("/dusk setup and /duskit portal", () => {
   it("uses only the caller's Discord identity and displays qualifying lifetime earnings", async () => {
     vi.spyOn(duskLedgerService, "getBalanceSummary").mockResolvedValue({ balance: 35, reserved: 0, available: 35 });
     vi.spyOn(duskLedgerService, "getLifetimeEarned").mockResolvedValue(80);
-    vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue([
-      makeEntry({ amount: 25 }),
-      makeEntry({ id: "entry-2", amount: -10, transactionType: "SPEND", reason: "market" }),
-    ]);
+    const longReason = "complete ledger explanation ".repeat(9);
+    vi.spyOn(duskLedgerService, "listEntries").mockResolvedValue(Array.from({ length: 5 }, (_, index) =>
+      makeEntry({ id: `entry-${index}`, amount: index === 0 ? 25 : -10, transactionType: index === 0 ? "EARNING" : "SPEND", reason: longReason }),
+    ));
     vi.spyOn(duskEarningService, "getDuskQuestProgress").mockResolvedValue({
       quest: { id: "quest", source: "war", title: "War activity", target: 3 },
       completed: 1,
@@ -670,6 +670,9 @@ describe("/dusk setup and /duskit portal", () => {
         expect.objectContaining({ name: "Recent transactions", value: expect.stringContaining(`Earned +25 ${DUSKIT_EMOJI_MARKUP}`) }),
       ]),
     );
+    const recentFields = embed.fields.filter((field: any) => field.name.startsWith("Recent transactions"));
+    expect(recentFields.length).toBeGreaterThan(1);
+    expect(recentFields.map((field: any) => field.value).join("\n")).toContain(longReason.replace(/\s+/g, " ").trim());
   });
 
   it("serializes the market price emoji as a component emoji, not label markup", () => {

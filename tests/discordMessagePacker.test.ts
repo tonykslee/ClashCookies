@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { EmbedBuilder, type APIEmbed } from "discord.js";
-import { deliverDiscordEmbedMessages, discordEmbedTextLength, packDiscordEmbeds } from "../src/helper/discordMessagePacker";
+import { deliverDiscordEmbedMessages, discordEmbedTextLength, packDiscordEmbeds, splitDiscordDescriptionLines } from "../src/helper/discordMessagePacker";
 
 const json = (embed: any) => typeof embed.toJSON === "function" ? embed.toJSON() : embed;
 
@@ -127,5 +127,14 @@ describe("Discord message embed packing", () => {
   it("counts JavaScript string length for Unicode pending live API comparison", () => {
     const embed = new EmbedBuilder().setDescription("é😀👩‍👩‍👧‍👦");
     expect(discordEmbedTextLength(embed.toJSON())).toBe(14);
+  });
+
+  it("splits only between complete rendered lines and reports an unfit row", () => {
+    expect(splitDiscordDescriptionLines(["a".repeat(4096), "row-2"]).descriptions).toEqual([
+      "a".repeat(4096), "row-2",
+    ]);
+    expect(splitDiscordDescriptionLines(["a".repeat(4097)])).toMatchObject({
+      ok: false, lineIndex: 0, actual: 4097, limit: 4096,
+    });
   });
 });
