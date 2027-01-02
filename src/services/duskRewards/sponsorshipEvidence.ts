@@ -7,6 +7,7 @@ import { prisma } from "../../prisma";
 import { hasContinuousMembership, MAX_MEMBERSHIP_GAP_MS } from "../DuskMarketEligibilityService";
 import { getDuskMarketGuildConfig, RISING_DAWN_PLUS_ONE_ROLE_ID } from "../DuskMarketService";
 import { resolveFwaFeedScopeKey } from "../fwa-feeds/scopeKey";
+import { heldClans } from "../GuildClanHold";
 
 const DAY_MS = 24 * 60 * 60_000;
 
@@ -50,7 +51,9 @@ export const duskSponsorshipEvidence: DuskSponsorshipEvidence = {
       prisma.guildClan.findMany({ where: { guildId, clanTag: { in: clanTags } }, select: { clanTag: true, name: true } }),
       prisma.trackedClan.findMany({ where: { tag: { in: clanTags } }, select: { tag: true, name: true } }),
     ]);
-    return clanTags.map((clanTag) => ({
+    // A clan the platform holds in this server cannot be sponsored.
+    const held = await heldClans();
+    return clanTags.filter((tag) => !server.some((clan) => clan.clanTag === tag) || !held(guildId, tag)).map((clanTag) => ({
       clanTag,
       name: server.find((clan) => clan.clanTag === clanTag)?.name ?? tracked.find((clan) => clan.tag === clanTag)?.name ?? clanTag,
     }));

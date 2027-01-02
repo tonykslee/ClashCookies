@@ -3440,7 +3440,7 @@
             "The old `/dusk` wallet entry is retired. A stale or bare invocation gets a private direction; it does not open a wallet or enroll anyone.",
             "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account that is token-verified as yours, has two months of continuous alliance membership and no recent change of owner, plus complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
             "Where configured, `Transfer Hub` (also available as `/transfer-hub`) lets enrolled members opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
-            "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the shipped personal +1 Market item. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
+            "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the personal +1 and clean nickname Market items. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
             "Use `/dusk admin` for the private member hub: choose a member once, then view eligibility, add or remove a specific eligibility exception with a reason, add or remove Duskits with a reason, and read history and audit records. It requires a freshly verified Administrator in the same guild."
           ],
           "audienceLabel": "Administrator",
@@ -3467,7 +3467,7 @@
             "The old `/dusk` wallet entry is retired. A stale or bare invocation gets a private direction; it does not open a wallet or enroll anyone.",
             "In enabled test servers, use `Dusk Market` for a private, read-only preview of the one planned item (a dedicated Duskits +1 giveaway entry for 100 Duskits). Purchasing is closed by default. Where it is opened, you need an account that is token-verified as yours, has two months of continuous alliance membership and no recent change of owner, plus complete, violation-free war evidence for the last 30 days; anything Dusk cannot prove shows as unavailable. Where it is opened, buying asks for confirmation, holds the price, and spends only after the role is verified on your account; held Duskits cannot be spent elsewhere.",
             "Where configured, `Transfer Hub` (also available as `/transfer-hub`) lets enrolled members opt specific linked accounts in to possible swaps and choose acceptable destinations, then `Find offers` previews swaps that help both clans. It moves nothing, reserves nothing and awards no Duskits.",
-            "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the shipped personal +1 Market item. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
+            "The setup panel manages guild earning, proactive +8 swap rewards, Transfer Hub scope, and the personal +1 and clean nickname Market items. It validates guild-local tracked clans and award roles, shows effective status, records audited revisioned changes, and respects platform emergency holds. New earning boundaries do not backdate. Accepted swaps and Market reservations keep their admitted obligations and snapshotted terms when an administrator later changes a setting. Market purchase settlement waits for verified award-role delivery. The panel is available only after the reviewed one-time settings import enables durable database authority.",
             "Use `/dusk admin` for the private member hub: choose a member once, then view eligibility, add or remove a specific eligibility exception with a reason, add or remove Duskits with a reason, and read history and audit records. It requires a freshly verified Administrator in the same guild."
           ],
           "audienceLabel": "Administrator",
@@ -8997,9 +8997,10 @@
           "subcommandGroup": null,
           "subcommand": "add",
           "description": "Add an item (Administrator only)",
-          "usage": "/shop add <name:text> <price:number> [role:@role]",
+          "usage": "/shop add <name:text> <price:number> [role:@role] [duration:text] [days:number]",
           "examples": [
-            "/shop add name:War MVP price:40"
+            "/shop add name:War MVP price:40",
+            "/shop add name:Blue price:50 role:@Blue duration:Timed days:30"
           ],
           "options": [
             {
@@ -9022,13 +9023,32 @@
               "type": "role",
               "required": false,
               "autocomplete": false
+            },
+            {
+              "name": "duration",
+              "description": "Whether the role is kept or removed later (permanent if not chosen)",
+              "type": "text",
+              "required": false,
+              "autocomplete": false,
+              "choices": [
+                "Permanent",
+                "Timed"
+              ]
+            },
+            {
+              "name": "days",
+              "description": "Days a timed role lasts (30 if not chosen)",
+              "type": "number",
+              "required": false,
+              "autocomplete": false
             }
           ],
           "defaultAudience": "everyone",
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
@@ -9063,7 +9083,8 @@
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
@@ -9096,7 +9117,56 @@
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
+            "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
+          ],
+          "audienceLabel": "Member",
+          "capabilityNote": "Server shop · buying requires Duskits enrollment; managing items and orders requires Administrator.",
+          "audiences": [
+            "member",
+            "leader",
+            "rep",
+            "admin"
+          ]
+        },
+        {
+          "name": "shop end",
+          "command": "shop",
+          "subcommandGroup": null,
+          "subcommand": "end",
+          "description": "End a role purchase after the role is gone (Administrator only)",
+          "usage": "/shop end <member:@user> <role:@role> <confirm:true|false>",
+          "examples": [],
+          "options": [
+            {
+              "name": "member",
+              "description": "Who bought it",
+              "type": "user",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "role",
+              "description": "The purchased role",
+              "type": "role",
+              "required": true,
+              "autocomplete": false
+            },
+            {
+              "name": "confirm",
+              "description": "Set to True to end it",
+              "type": "true/false",
+              "required": true,
+              "autocomplete": false
+            }
+          ],
+          "defaultAudience": "everyone",
+          "permission": "",
+          "details": [
+            "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
@@ -9123,7 +9193,8 @@
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
@@ -9148,7 +9219,8 @@
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
@@ -9181,7 +9253,8 @@
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
@@ -9214,7 +9287,8 @@
           "permission": "",
           "details": [
             "`/shop list` shows what is for sale. `/shop buy` is for members enrolled in this server's Duskits economy, which is not open in every server yet. Buying holds the Duskits; they are spent when the item is delivered.",
-            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver` and `/shop refund`.",
+            "Administrators manage items with `/shop add` and `/shop remove`, and handle orders with `/shop orders`, `/shop deliver`, `/shop refund` and `/shop end`.",
+            "A role item is permanent unless `duration:Timed` or `days:` is given (1 to 365, default 30). Timed roles are sold only after the operator approves that sale type, and Dusk removes the role when the time is up. `/shop orders` also lists timed roles Dusk could not remove. `/shop end member: role: confirm:` ends a role purchase after the role is gone.",
             "An item with a role gives it automatically. Roles with moderation or management permissions can't be sold."
           ],
           "audienceLabel": "Member",
