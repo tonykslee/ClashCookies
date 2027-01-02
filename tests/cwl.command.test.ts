@@ -2536,7 +2536,7 @@ describe("/cwl command", () => {
     });
 
     const messageEdit = vi.fn().mockResolvedValue(undefined);
-    const messageFetch = vi.fn().mockResolvedValue({ edit: messageEdit });
+    const messageFetch = vi.fn().mockResolvedValue({ id: "message-1", edit: messageEdit });
     const channelFetch = vi.fn().mockResolvedValue({
       isTextBased: () => true,
       messages: {
@@ -2560,7 +2560,7 @@ describe("/cwl command", () => {
     await Cwl.run({} as any, interaction as any, {} as any);
 
     expect(channelFetch).toHaveBeenCalledWith("channel-1");
-    expect(messageFetch).toHaveBeenCalledWith("message-1");
+    expect(messageFetch).toHaveBeenCalledWith({ message: "message-1", force: true });
     expect(rosterService.refreshRosterSignupPayload).toHaveBeenCalledWith(
       "roster-1",
       expect.anything(),
@@ -2571,11 +2571,13 @@ describe("/cwl command", () => {
     expect(messageEdit).toHaveBeenCalledTimes(1);
     expect(messageEdit).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        embeds: [expect.any(EmbedBuilder)],
-        components: [expect.any(ActionRowBuilder)],
+        embeds: [expect.objectContaining({ title: "CWL Alpha Signup" })],
+        components: [expect.any(Object)],
       }),
     );
-    expect(messageEdit.mock.calls[0]?.[0]?.components?.[0]?.toJSON?.().components?.[0]?.disabled).toBe(false);
+    // The page is sent as plain data once the roster page marker is added to its footer.
+    const edited = messageEdit.mock.calls[0]?.[0];
+    expect((edited?.components?.[0]?.toJSON?.() ?? edited?.components?.[0])?.components?.[0]?.disabled).toBe(false);
     expect(String(interaction.editReply.mock.calls.at(-1)?.[0] ?? "")).toContain(
       "Refreshed the posted CWL roster for CWL Alpha.",
     );

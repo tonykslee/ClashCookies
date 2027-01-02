@@ -5764,6 +5764,32 @@ describe("/todo pagination buttons", () => {
     }
   });
 
+  it("keeps overflow pages private when a button is pressed on a private view", async () => {
+    const alphabet = "PYLQGRJCUV0289";
+    prismaMock.playerLink.findMany.mockResolvedValue(
+      Array.from({ length: 300 }, (_, index) => ({
+        playerTag: `#PY${alphabet[Math.floor(index / 196) % 14]}${alphabet[Math.floor(index / 14) % 14]}${alphabet[index % 14]}`,
+        createdAt: new Date("2026-03-01T00:00:00.000Z"),
+      })),
+    );
+    const privateMessage = { id: "999999999999999999", flags: { has: () => true } };
+    for (const press of ["page", "refresh"] as const) {
+      const scope = { guildScopeId: "123456789012345678", requesterUserId: "111111111111111111", targetUserId: "111111111111111111", type: "GAMES" as const };
+      const interaction: any = {
+        ...makeTodoButtonInteraction({
+          customId: press === "page" ? buildTodoPageButtonCustomId(scope) : buildTodoRefreshButtonCustomId(scope),
+        }),
+        message: privateMessage,
+        ephemeral: null,
+      };
+      if (press === "page") await handleTodoPageButtonInteraction(interaction, makeCocServiceSpy() as any);
+      else await handleTodoRefreshButtonInteraction(interaction, makeCocServiceSpy() as any);
+
+      expect(interaction.followUp).toHaveBeenCalled();
+      for (const [payload] of interaction.followUp.mock.calls) expect(payload.ephemeral).toBe(true);
+    }
+  });
+
   it("denies other users on scoped refresh and page handlers, and opens self accounts To-do privately", async () => {
     const ownerId = "111111111111111111";
     const otherId = "222222222222222222";

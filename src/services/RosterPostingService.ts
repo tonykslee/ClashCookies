@@ -136,7 +136,8 @@ export async function postRosterSignupMessage(
   input: RosterPostingInput & { refreshExistingPost: () => Promise<boolean | "primary_missing"> },
 ): Promise<RosterPostingResult> {
   const publishAndMap = async (primaryMissingRetry = false): Promise<RosterPostingResult> => {
-    const result = await publishRosterSignupMessage(input);
+    // A person asked for this post. A channel too busy to search must not stop it from being sent.
+    const result = await publishRosterSignupMessage(input, { sendWhenChannelTooBusy: true });
     if (result.outcome === "already_posted") {
       const refreshed = await input.refreshExistingPost();
       if (refreshed === true) return { outcome: "refreshed", postedMessageUrl: result.postedMessageUrl };
@@ -212,13 +213,13 @@ async function findUnrecordedPost(
   client: Client,
   channel: any,
   roster: RosterView["roster"],
-): Promise<any | null | "UNKNOWN"> {
+): Promise<any | null | "UNKNOWN" | "TOO_BUSY"> {
   const ids = rosterButtonIds(roster.id);
   const candidates = await findOwnMessages(client, channel, roster.createdAt, (message) =>
     customIdsOf(message.components ?? []).some((id) => ids.has(id)) ||
     rosterPageMarkersFromMessage(message).some((marker) => marker.rosterId === roster.id),
-  );
-  if (candidates === "UNKNOWN") return "UNKNOWN";
+  { keepPartial: true });
+  if (candidates === "UNKNOWN" || candidates === "TOO_BUSY") return candidates;
   const roots = candidates.filter((message) =>
     customIdsOf(message.components ?? []).some((id) => ids.has(id)) ||
     rosterPageMarkersFromMessage(message).some((marker) => marker.rosterId === roster.id && marker.pageIndex === 0),
@@ -264,6 +265,8 @@ async function removeOrphanedMarkedContinuations(
   const owned = await findOwnMessages(client, channel, roster.createdAt, (message) =>
     rosterPageMarkersFromMessage(message).some((marker) => marker.rosterId === roster.id),
   );
+  // Best effort: the recorded continuations are already gone, and a busy channel must not block reposting.
+  if (owned === "TOO_BUSY") return true;
   if (owned === "UNKNOWN") return false;
   const byOperation = new Map<string, Array<{ message: any; pageIndex: number }>>();
   for (const message of owned) {
@@ -308,7 +311,7 @@ async function recoverMarkedContinuationIds(input: {
   channel: any;
   roster: RosterView["roster"];
   primary: any;
-}): Promise<{ operationId: string; continuationIds: string[] } | "UNKNOWN"> {
+}): Promise<{ operationId: string; continuationIds: string[] } | "UNKNOWN" | "TOO_BUSY"> {
   const primaryMarkers = rosterPageMarkersFromMessage(input.primary);
   if (primaryMarkers.length !== 1 || primaryMarkers[0]?.rosterId !== input.roster.id || primaryMarkers[0]?.pageIndex !== 0) return "UNKNOWN";
   const primaryMarker = primaryMarkers[0]!;
@@ -319,7 +322,7 @@ async function recoverMarkedContinuationIds(input: {
     rosterId: primaryMarker.rosterId,
     operationId: primaryMarker.operationId,
   });
-  if (owned === "UNKNOWN") return "UNKNOWN";
+  if (owned === "UNKNOWN" || owned === "TOO_BUSY") return owned;
   const continuationIds = orderRosterOperationPages({
     messages: owned,
     rosterId: primaryMarker.rosterId,
@@ -394,14 +397,20 @@ async function repairRecordedMarkedPost(input: {
         })
       : { operationId: createRosterMessageOperationId(), continuationIds: [...(input.roster.postedContinuationMessageIds ?? [])] };
     if (marked === "UNKNOWN") return false;
+    // Too much history to scan: the recorded IDs still name the pages this post owns.
+    const known = marked !== "TOO_BUSY" ? marked
+      : markers.length === 1 && markers[0]!.rosterId === input.roster.id && markers[0]!.pageIndex === 0
+        ? { operationId: markers[0]!.operationId, continuationIds: [...(input.roster.postedContinuationMessageIds ?? [])] }
+        : null;
+    if (!known) return false;
     return await reconcileMarkedUnrecordedPost({
       posting: input.posting,
       channel,
       roster: input.roster,
       primary,
       payload: input.payload,
-      operationId: marked.operationId,
-      continuationIds: marked.continuationIds,
+      operationId: known.operationId,
+      continuationIds: known.continuationIds,
     });
   } catch {
     return false;
@@ -420,17 +429,25 @@ export async function mayHoldRosterPost(client: Client, channelId: string, roste
   }
 }
 
+type PublishOptions = { sendWhenChannelTooBusy?: boolean };
+
 /**
  * Purpose: post one roster's signup message so that repeating the call never posts it twice,
  * including after a crash between sending and recording. Callers must not run it concurrently for
  * the same roster.
  */
-export async function publishRosterSignupMessage(input: RosterPostingInput): Promise<RosterPublishResult> {
-  return withPersistentDiscordMessageLock(`roster:${input.rosterId}`, () => publishRosterSignupMessageUnlocked(input));
+export async function publishRosterSignupMessage(
+  input: RosterPostingInput,
+  options: PublishOptions = {},
+): Promise<RosterPublishResult> {
+  return withPersistentDiscordMessageLock(`roster:${input.rosterId}`, () => publishRosterSignupMessageUnlocked(input, options));
 }
 
 /** Purpose: perform duplicate detection and posting while the per-roster operation lock is held. */
-async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Promise<RosterPublishResult> {
+async function publishRosterSignupMessageUnlocked(
+  input: RosterPostingInput,
+  options: PublishOptions,
+): Promise<RosterPublishResult> {
   const rosterView = await rosterService.getRosterView(input.rosterId);
   if (!rosterView) {
     return { outcome: "roster_not_found", postedMessageUrl: null };
@@ -473,10 +490,10 @@ async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Pr
   }
 
   const existing = await findUnrecordedPost(input.client, channel, roster);
-  if (existing === "UNKNOWN") {
+  if (existing === "UNKNOWN" || (existing === "TOO_BUSY" && !options.sendWhenChannelTooBusy)) {
     return { outcome: "history_unavailable", postedMessageUrl };
   }
-  if (existing) {
+  if (existing && existing !== "TOO_BUSY") {
     const markers = rosterPageMarkersFromMessage(existing);
     if (markers.length > 1 || (markers.length === 1 && (markers[0]?.rosterId !== roster.id || markers[0]?.pageIndex !== 0))) {
       return { outcome: "history_unavailable", postedMessageUrl };
@@ -484,7 +501,7 @@ async function publishRosterSignupMessageUnlocked(input: RosterPostingInput): Pr
     const marked = markers.length === 1
       ? await recoverMarkedContinuationIds({ client: input.client, channel, roster, primary: existing })
       : { operationId: createRosterMessageOperationId(), continuationIds: [] };
-    if (marked === "UNKNOWN") return { outcome: "history_unavailable", postedMessageUrl };
+    if (marked === "UNKNOWN" || marked === "TOO_BUSY") return { outcome: "history_unavailable", postedMessageUrl };
     const reconciled = await reconcileMarkedUnrecordedPost({
       posting: input,
       channel,

@@ -1302,6 +1302,8 @@ async function handleDashboardSubcommand(interaction: ChatInputCommandInteractio
         await render();
         return;
       }
+      // Any other control can change what is listed, so the new view starts at its first page.
+      state.page = 0;
       if (component.isButton() && parsed.action === "timezone:prev") {
         await component.deferUpdate();
         state.timezone = stepRecruitmentDashboardTimezone(state.timezone, -1, new Date());

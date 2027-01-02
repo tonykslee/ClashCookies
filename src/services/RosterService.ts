@@ -17,8 +17,7 @@ import { truncateDiscordContent } from "../helper/discordContent";
 import { splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
 import {
   createRosterMessageOperationId,
-  findRosterOperationPages,
-  orderRosterOperationPages,
+  resolveRosterContinuationIds,
   packRosterMessagePages,
   rosterPageMarkersFromMessage,
 } from "../helper/rosterMessageMarker";
@@ -6772,22 +6771,23 @@ export class RosterService {
         return { outcome: "reconciliation_failed", rosterId: input.rosterId };
       }
       operationId = primaryMarkers[0]!.operationId;
-      const owned = await findRosterOperationPages({
+    }
+    const packed = packRosterMessagePages(payload.embeds ?? [payload.embed], input.rosterId, operationId);
+    if (!packed.ok) return { outcome: "payload_unavailable", rosterId: input.rosterId };
+    if (primaryMarkers.length > 0) {
+      const resolved = await resolveRosterContinuationIds({
         client: input.client,
         channel,
         since: rosterView.roster.createdAt,
         rosterId: input.rosterId,
         operationId,
-      });
-      if (owned === "UNKNOWN") return { outcome: "reconciliation_failed", rosterId: input.rosterId };
-      const ordered = orderRosterOperationPages({
-        messages: owned,
-        rosterId: input.rosterId,
-        operationId,
         primaryMessageId: message.id,
+        recordedIds: continuationIds,
+        continuationCount: packed.pages.length - 1,
+        fetch: (id) => channel.messages.fetch({ message: id, force: true }),
       });
-      if (!ordered) return { outcome: "reconciliation_failed", rosterId: input.rosterId };
-      continuationIds = ordered;
+      if (!resolved) return { outcome: "reconciliation_failed", rosterId: input.rosterId };
+      continuationIds = resolved;
     }
     if (continuationIds.length !== (rosterView.roster.postedContinuationMessageIds ?? []).length ||
       continuationIds.some((id, index) => id !== rosterView.roster.postedContinuationMessageIds?.[index])) {
@@ -6805,8 +6805,6 @@ export class RosterService {
         return { outcome: "reconciliation_failed", rosterId: input.rosterId };
       }
     }
-    const packed = packRosterMessagePages(payload.embeds ?? [payload.embed], input.rosterId, operationId);
-    if (!packed.ok) return { outcome: "payload_unavailable", rosterId: input.rosterId };
     const pages = packed.pages.map((page, index) => ({
       ...(page.content ? { content: page.content } : {}),
       embeds: page.embeds,

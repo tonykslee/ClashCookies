@@ -1073,6 +1073,7 @@ describe("/roster command", () => {
         id: "roster-1",
         postedChannelId: null,
         postedMessageId: null,
+        createdAt: new Date("2026-04-20T00:00:00.000Z"),
       },
       groups: [
         { id: "group-confirmed", key: "confirmed", name: "Confirmed", description: null, sortOrder: 0 },
@@ -1100,12 +1101,16 @@ describe("/roster command", () => {
     }) as any;
     interaction.channel = {
       isTextBased: () => true,
+      // A real channel can be searched for an earlier copy of the post before a new one is sent.
+      permissionsFor: () => ({ has: () => true }),
+      messages: { fetch: vi.fn().mockResolvedValue(new Map()) },
       send: vi.fn().mockResolvedValue({
         id: "message-1",
         channelId: "channel-1",
         url: "https://discord.com/channels/guild-1/channel-1/message-1",
       }),
     };
+    interaction.client.user = { id: "bot-1" };
 
     await Roster.run({} as any, interaction as any);
 
@@ -4757,6 +4762,34 @@ describe("/roster command", () => {
     expect(rosterService.buildRosterSignupPayload).toHaveBeenCalledWith("roster-1", null, expect.anything());
     expect(rosterService.refreshRosterSignupPayload).not.toHaveBeenCalled();
     expect(editReply).toHaveBeenCalledWith("That roster is no longer available.");
+  });
+
+  it("refreshes every page of the recorded post from its Refresh button", async () => {
+    (rosterService.getRosterView as any).mockResolvedValue({
+      roster: { id: "roster-1", postedMessageId: "message-1", postedChannelId: "channel-1" },
+    });
+    (rosterService.buildRosterSignupPayload as any).mockResolvedValue(makeRosterRefreshPayload(true, "Loading"));
+    (rosterService.refreshPostedRoster as any).mockResolvedValue({ outcome: "refreshed", rosterId: "roster-1" });
+    const editReply = vi.fn().mockResolvedValue(undefined);
+    const interaction = {
+      customId: "roster-post-action:refresh:roster-1",
+      user: { id: "111111111111111111" },
+      guildId: "guild-1",
+      inGuild: () => true,
+      memberPermissions: { has: vi.fn().mockReturnValue(true) },
+      message: { id: "message-1" },
+      client: {},
+      deferUpdate: vi.fn().mockResolvedValue(undefined),
+      editReply,
+      followUp: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    await handleRosterPostRefreshButtonInteraction(interaction, {} as any);
+
+    expect(rosterService.refreshPostedRoster).toHaveBeenCalledWith(expect.objectContaining({ rosterId: "roster-1" }));
+    // Rewriting the embeds here would cut the post to its first page and drop its page marker.
+    for (const [payload] of editReply.mock.calls) expect(payload).not.toHaveProperty("embeds");
+    expect(interaction.followUp).not.toHaveBeenCalled();
   });
 
   it("blocks roster post refresh actions when the user lacks the roster permission target", async () => {

@@ -680,7 +680,9 @@ async function deliverCwlEmbedPages(
 ): Promise<void> {
   const packed = packDiscordEmbeds(embeds);
   if (!packed.ok) {
-    await interaction.editReply({ content: `cwl_render_overflow: ${packed.reason}.`, embeds: [], components });
+    const failure = { content: `cwl_render_overflow: ${packed.reason}.`, embeds: [], components };
+    if (updateFirst && "update" in interaction) await interaction.update(failure);
+    else await interaction.editReply(failure);
     return;
   }
   await deliverDiscordEmbedMessages({
@@ -4520,7 +4522,12 @@ export async function handleCwlRotationShowButtonInteraction(
       return;
     }
 
-    await deliverCwlEmbedPages(interaction, currentView.payload.embeds, currentView.payload.components, true);
+    // The loading state only rewrites the message that was pressed; overflow pages are sent with the result.
+    const loading = packDiscordEmbeds(currentView.payload.embeds);
+    await interaction.update({
+      embeds: loading.ok ? loading.messages[0]!.embeds : [],
+      components: currentView.payload.components,
+    });
 
     try {
       await cwlStateService.refreshTrackedCwlStateForClan({
@@ -4571,10 +4578,7 @@ export async function handleCwlRotationShowButtonInteraction(
     return;
   }
 
-  await interaction.update({
-    embeds: payload.payload.embeds,
-    components: payload.payload.components,
-  });
+  await deliverCwlEmbedPages(interaction, payload.payload.embeds, payload.payload.components, true);
 }
 
 function getDiscordErrorCode(err: unknown): number | null {
@@ -4649,10 +4653,7 @@ export async function handleCwlRotationShowSelectMenuInteraction(
   }
 
   try {
-    await interaction.update({
-      embeds: renderPayload.payload.embeds,
-      components: renderPayload.payload.components,
-    });
+    await deliverCwlEmbedPages(interaction, renderPayload.payload.embeds, renderPayload.payload.components, true);
   } catch (err) {
     const code = getDiscordErrorCode(err);
     if (code === 10062) {

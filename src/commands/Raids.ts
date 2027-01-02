@@ -67,6 +67,7 @@ import {
 import { refreshRaidTrackedClanListWithQueueContext } from "./TrackedClan";
 import { resolveTownHallEmojiMap } from "../helper/townHallEmoji";
 import { deliverDiscordEmbedMessages, packDiscordEmbeds, splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
+import { interactionFollowupIsEphemeral } from "../helper/discordInteractionVisibility";
 import { handleRaidsHistorySubcommand, handleRaidsReviewSubcommand } from "./RaidsReview";
 
 const RAID_DASHBOARD_TIMEOUT_MS = 10 * 60 * 1000;
@@ -524,7 +525,7 @@ async function deliverRaidDashboardEmbeds(
   }
   await deliverDiscordEmbedMessages({
     packed,
-    ephemeral: interaction.ephemeral ?? false,
+    ephemeral: interactionFollowupIsEphemeral(interaction),
     components,
     sendFirst: ({ ephemeral: _ephemeral, ...payload }) => interaction.editReply(payload),
     sendFollowup: (payload) => interaction.followUp(payload),

@@ -5,10 +5,11 @@ type InteractionVisibilitySource = {
   message?: { flags?: { has: (flag: number) => boolean } } | null;
 };
 
-/** Purpose: follow the source message's visibility for component replies; fail closed when unknown. */
+/**
+ * Purpose: choose followup visibility. An interaction that replied or deferred a reply of its own states it in
+ * `ephemeral`; a component that only updated its message follows that message. Private when unknown.
+ */
 export function interactionFollowupIsEphemeral(interaction: InteractionVisibilitySource): boolean {
-  if (interaction.message?.flags) {
-    return interaction.message.flags.has(MessageFlags.Ephemeral);
-  }
-  return interaction.ephemeral ?? true;
+  if (typeof interaction.ephemeral === "boolean") return interaction.ephemeral;
+  return interaction.message?.flags?.has(MessageFlags.Ephemeral) ?? true;
 }

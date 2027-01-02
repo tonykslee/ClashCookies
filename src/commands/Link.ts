@@ -22,6 +22,7 @@ import {
 import { Command } from "../Command";
 import { toPositiveCompoWeight } from "../helper/compoActualWeight";
 import { deliverDiscordEmbedMessages, packDiscordEmbeds } from "../helper/discordMessagePacker";
+import { interactionFollowupIsEphemeral } from "../helper/discordInteractionVisibility";
 import { collapseCompoWarWeightBucketForDisplay } from "../helper/compoWarWeightBuckets";
 import { prisma } from "../prisma";
 import { CoCService } from "../services/CoCService";
@@ -1318,7 +1319,7 @@ async function updateDeferredLinkListInteraction(
     if (!packed.ok) throw new Error(`packer_rejected:${packed.reason}`);
     await deliverDiscordEmbedMessages({
       packed,
-      ephemeral: interaction.message?.flags?.has?.(MessageFlags.Ephemeral) ?? false,
+      ephemeral: interactionFollowupIsEphemeral(interaction),
       components: result.payload.components,
       sendFirst: ({ ephemeral: _ephemeral, ...payload }) => interaction.editReply({ ...payload, content: null }),
       sendFollowup: (payload) => interaction.followUp(payload),

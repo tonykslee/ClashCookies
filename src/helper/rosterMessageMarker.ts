@@ -91,7 +91,7 @@ export function findRosterOperationPages(input: {
   since: Date;
   rosterId: string;
   operationId: string;
-}): Promise<any[] | "UNKNOWN"> {
+}): Promise<any[] | "UNKNOWN" | "TOO_BUSY"> {
   return findOwnMessages(input.client, input.channel, input.since, (message) =>
     rosterPageMarkersFromMessage(message).some((marker) =>
       marker.rosterId === input.rosterId && marker.operationId === input.operationId,
@@ -117,4 +117,35 @@ export function orderRosterOperationPages(input: {
   const indexes = [...byIndex.keys()].sort((left, right) => left - right);
   if (byIndex.get(0) !== input.primaryMessageId || indexes.some((index, position) => index !== position)) return null;
   return indexes.slice(1).map((index) => byIndex.get(index)!);
+}
+
+/**
+ * Purpose: the ordered continuation IDs of one marked roster post. Channel history is read only when the recorded
+ * IDs cannot account for every page, and they still stand when that history is too long to search, so a roster in a
+ * busy channel keeps refreshing. Returns null when history cannot be read or the messages found contradict each other.
+ */
+export async function resolveRosterContinuationIds(input: {
+  client: Client;
+  channel: any;
+  since: Date;
+  rosterId: string;
+  operationId: string;
+  primaryMessageId: string;
+  recordedIds: readonly string[];
+  continuationCount: number;
+  fetch: (messageId: string) => Promise<any>;
+}): Promise<string[] | null> {
+  if (input.recordedIds.length >= input.continuationCount) {
+    const intact = await Promise.all(input.recordedIds.map(async (id, index) => {
+      const message = await input.fetch(id).catch(() => null);
+      return rosterPageMarkersFromMessage(message).some((marker) =>
+        marker.rosterId === input.rosterId && marker.operationId === input.operationId && marker.pageIndex === index + 1,
+      );
+    }));
+    if (intact.every(Boolean)) return [...input.recordedIds];
+  }
+  const owned = await findRosterOperationPages(input);
+  if (owned === "TOO_BUSY") return [...input.recordedIds];
+  if (owned === "UNKNOWN") return null;
+  return orderRosterOperationPages({ ...input, messages: owned });
 }

@@ -12,6 +12,7 @@ import {
 import { Command } from "../Command";
 import { formatError } from "../helper/formatError";
 import { deliverDiscordEmbedMessages, packDiscordEmbeds, splitDiscordDescriptionLines } from "../helper/discordMessagePacker";
+import { interactionFollowupIsEphemeral } from "../helper/discordInteractionVisibility";
 import { isPersonalUse, LINK_ACCOUNTS_URL } from "../helper/personalUse";
 import { isCwlPeriod } from "../services/AccountProfileLiveService";
 import { listPlayerLinksForDiscordUser } from "../services/PlayerLinkService";
@@ -456,17 +457,21 @@ async function deliverTodoPayload(
   interaction: ChatInputCommandInteraction | ButtonInteraction,
   payload: { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] },
   content: string | null = null,
+  updateFirst = false,
 ): Promise<void> {
   const packed = packDiscordEmbeds(payload.embeds, content ?? undefined);
+  // A button that has not been answered yet puts the first page into its own message.
+  const respond = (first: object) =>
+    updateFirst && "update" in interaction ? interaction.update(first) : interaction.editReply(first);
   if (!packed.ok) {
-    await interaction.editReply({ content: `todo_render_overflow: ${packed.reason}.`, embeds: [], components: payload.components });
+    await respond({ content: `todo_render_overflow: ${packed.reason}.`, embeds: [], components: payload.components });
     return;
   }
   await deliverDiscordEmbedMessages({
     packed,
-    ephemeral: interaction.ephemeral ?? false,
+    ephemeral: interactionFollowupIsEphemeral(interaction),
     components: payload.components,
-    sendFirst: ({ ephemeral: _ephemeral, ...first }) => interaction.editReply({ content: first.content ?? null, ...first }),
+    sendFirst: ({ ephemeral: _ephemeral, ...first }) => respond({ content: first.content ?? null, ...first }),
     sendFollowup: (followup) => interaction.followUp(followup),
   });
 }
@@ -648,10 +653,7 @@ export async function handleTodoPageButtonInteraction(
     type: parsed.type,
   });
 
-  await interaction.update({
-    content: null,
-    ...result.payload,
-  });
+  await deliverTodoPayload(interaction, result.payload, null, true);
 }
 
 /** Purpose: handle `/todo` refresh button interactions with targeted scoped snapshot rebuild. */

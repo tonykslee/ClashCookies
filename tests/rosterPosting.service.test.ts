@@ -324,6 +324,22 @@ describe("publishRosterSignupMessage", () => {
     expect(channel.messages.fetch).toHaveBeenCalledTimes(10);
   });
 
+  it("still posts for a person when the channel is too busy to search", async () => {
+    const chatter = Array.from({ length: 1100 }, (_, i) => message(`chat-${i}`, { authorId: "someone" }));
+    const channel = makeChannel({ history: chatter });
+
+    const result = await postRosterSignupMessage({
+      client: makeClient(),
+      rosterId: "roster-1",
+      channel: channel as any,
+      postedByDiscordUserId: "user-1",
+      refreshExistingPost: async () => false,
+    });
+
+    expect(result.outcome).toBe("posted");
+    expect(channel.send).toHaveBeenCalledTimes(1);
+  });
+
   it("does not post without Read Message History, which Discord reports as an empty history", async () => {
     const channel = makeChannel({ canReadHistory: false });
 

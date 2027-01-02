@@ -22,4 +22,8 @@ describe("Discord interaction followup visibility", () => {
     expect(interactionFollowupIsEphemeral({ ephemeral: true })).toBe(true);
     expect(interactionFollowupIsEphemeral({ ephemeral: false })).toBe(false);
   });
+
+  it("trusts a reply the component deferred itself over the public message it came from", () => {
+    expect(interactionFollowupIsEphemeral({ ephemeral: true, message: { flags: { has: () => false } } })).toBe(true);
+  });
 });

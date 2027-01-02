@@ -678,6 +678,28 @@ describe("/raids command", () => {
     expect(cocService.getClanCapitalRaidSeasons).toHaveBeenCalledWith("#2QG2C08UP", 8);
   });
 
+  it("keeps overflow pages private when a control is pressed on a private overview", async () => {
+    prismaMock.raidTrackedClan.findMany.mockResolvedValue(
+      Array.from({ length: 150 }, (_, index) => ({
+        ...makeTrackedClanRows()[0]!,
+        clanTag: `2QG${String(index).padStart(5, "0")}`,
+        name: `Long raid clan ${index} ${"x".repeat(40)}`,
+      })),
+    );
+    const cocService = {
+      getClanCapitalRaidSeasons: vi.fn(async () => [makeRaidWeekend("2026-05-08T00:00:00.000Z", 6)]),
+      getClan: vi.fn(async () => ({ type: "open" })),
+    };
+    await Raids.run({} as any, makeChatInteraction() as any, cocService as any);
+
+    const refresh = makeButtonInteraction("raids:raids-itx-1:refresh");
+    refresh.message.flags = { has: () => true };
+    await handleRaidsButtonInteraction(refresh as any, cocService as any);
+
+    expect(refresh.followUp).toHaveBeenCalled();
+    for (const [payload] of refresh.followUp.mock.calls) expect(payload.ephemeral).toBe(true);
+  });
+
   it("navigates older and newer weekends through the canonical overview loader", async () => {
     const latest = makeRaidWeekend("2026-05-08T00:00:00.000Z", 6);
     const older = makeRaidWeekend("2026-05-01T00:00:00.000Z", 2);

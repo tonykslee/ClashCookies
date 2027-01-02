@@ -1358,6 +1358,51 @@ function buildRosterClearConfirmationPanel(rosterId: string): {
   };
 }
 
+/**
+ * Purpose: refresh the recorded signup post across all of its messages. Only the buttons are touched here, so the
+ * page identity kept in the embeds survives until the shared reconciliation rewrites every page.
+ */
+async function refreshRecordedRosterPost(
+  interaction: ButtonInteraction,
+  rosterId: string,
+  cocService: CoCService,
+): Promise<void> {
+  const setButtons = async (refreshButtonDisabled: boolean): Promise<boolean> => {
+    const payload = await rosterService.buildRosterSignupPayload(rosterId, null, {
+      emojiClient: interaction.client,
+      refreshButtonDisabled,
+    });
+    if (!payload) return false;
+    await interaction.editReply({ components: payload.components });
+    return true;
+  };
+  if (!(await setButtons(true))) {
+    await interaction.followUp({ content: "That roster is no longer available.", ephemeral: true });
+    return;
+  }
+  const result = await rosterService
+    .refreshPostedRoster({
+      rosterId,
+      client: interaction.client,
+      cocService,
+      emojiClient: interaction.client,
+      discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),
+    })
+    .catch((error) => {
+      console.error(`[roster] event=refresh_button_failed rosterId=${rosterId} error=${formatError(error)}`);
+      return null;
+    });
+  if (result?.outcome === "refreshed") {
+    // The shared refresh indexes the roster before members are re-read; index what was just drawn.
+    void refreshSeasonIndexForRoster(interaction.client, rosterId);
+    return;
+  }
+  await setButtons(false).catch(() => undefined);
+  await interaction
+    .followUp({ content: "That roster could not be refreshed right now. Try again shortly.", ephemeral: true })
+    .catch(() => undefined);
+}
+
 export async function handleRosterPostRefreshButtonInteraction(
   interaction: ButtonInteraction,
   cocService: CoCService,
@@ -1374,6 +1419,13 @@ export async function handleRosterPostRefreshButtonInteraction(
   }
 
   await interaction.deferUpdate();
+
+  const pressedId = interaction.message?.id;
+  const recorded = pressedId ? await rosterService.getRosterView(parsed.rosterId) : null;
+  if (recorded && recorded.roster.postedMessageId === pressedId) {
+    await refreshRecordedRosterPost(interaction, parsed.rosterId, cocService);
+    return;
+  }
 
   const loadingPayload = await rosterService.buildRosterSignupPayload(parsed.rosterId, null, {
     discordDisplayNamesByUserId: buildRosterDiscordDisplayNameMap(interaction),

@@ -8,7 +8,9 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ChatInputCommandInteraction,
+  AttachmentBuilder,
   ContainerBuilder,
+  FileBuilder,
   MessageFlags,
   ModalBuilder,
   PermissionFlagsBits,
@@ -127,7 +129,10 @@ function pendingText(pending: Pending, currencyEmoji: string | null): string {
   return `**Selected, not saved:** ${change}\n**Reason:** ${clean(pending.reason, DUSK_EXCEPTION_REASON_MAX)}`;
 }
 
-type View = { lines: string[]; rows: Array<ActionRowBuilder<any>> };
+type View = { lines: string[]; rows: Array<ActionRowBuilder<any>>; attachment?: { name: string; content: string } };
+
+/** Components V2 caps all text in one message at 4,000 characters; the rest is left for the panel around a record. */
+const AUDIT_TEXT_BUDGET = 3_200;
 
 async function eligibilityView(guildId: string, state: HubState, id: (action: string) => string): Promise<View> {
   const [authority, review] = await Promise.all([
@@ -222,13 +227,21 @@ async function auditView(guildId: string, state: HubState, currencyEmoji: string
   const member = state.member!;
   const [page, log] = await Promise.all([historyPage(guildId, state), exceptionLog(guildId, member.id)]);
   const lines = [log];
+  let attachment: View["attachment"];
   if (state.entryId) {
     const detail = await duskLedgerService.getSourceEventAudit(guildId, member.id, state.entryId);
     if (detail) {
       const embed = buildSourceEmbed({ id: member.id, displayName: member.name, username: member.name }, detail).toJSON();
       // Keep the selected transaction's complete source detail together. Each field is
       // rendered as its own bounded component so a long transaction is never cut mid-record.
-      lines.push(...(embed.fields ?? []).map((field) => `**${field.name}**\n${field.value}`));
+      const record = (embed.fields ?? []).map((field) => `**${field.name}**\n${field.value}`);
+      // A record too long for the panel goes out whole as a file rather than being cut.
+      if (log.length + record.join("").length <= AUDIT_TEXT_BUDGET) {
+        lines.push(...record);
+      } else {
+        attachment = { name: "transaction-detail.txt", content: record.join("\n\n") };
+        lines.push("This transaction's full detail is too long to show here, so it is attached as a file.");
+      }
     } else {
       lines.push("That transaction's source detail is unavailable.");
     }
@@ -246,7 +259,7 @@ async function auditView(guildId: string, state: HubState, currencyEmoji: string
       })))));
   }
   rows.push(pagingRow(state, page, id));
-  return { lines, rows };
+  return { lines, rows, attachment };
 }
 
 async function buildHub(input: { guildId: string; guildName: string; state: HubState; currencyEmoji: string | null; id: (action: string) => string }) {
@@ -272,6 +285,9 @@ async function buildHub(input: { guildId: string; guildName: string; state: HubS
   container.addSeparatorComponents(new SeparatorBuilder());
   container.addTextDisplayComponents(text(`### ${clean(state.member.name, 80)} · ${SECTIONS.find((section) => section.value === state.section)!.label}`));
   for (const line of view.lines) container.addTextDisplayComponents(text(line));
+  if (view.attachment) {
+    container.addFileComponents(new FileBuilder().setURL(`attachment://${view.attachment.name}`));
+  }
   for (const actions of view.rows) container.addActionRowComponents(actions);
   if (state.pending) {
     container.addTextDisplayComponents(text(pendingText(state.pending, currencyEmoji)));
@@ -281,7 +297,10 @@ async function buildHub(input: { guildId: string; guildName: string; state: HubS
     ));
   }
   if (state.notice) container.addTextDisplayComponents(text(state.notice));
-  return { flags: MessageFlags.IsComponentsV2 as const, components: [container] };
+  const files = view.attachment
+    ? [new AttachmentBuilder(Buffer.from(view.attachment.content, "utf8"), { name: view.attachment.name })]
+    : [];
+  return { flags: MessageFlags.IsComponentsV2 as const, components: [container], files };
 }
 
 const notice = (content: string) => ({
@@ -368,7 +387,8 @@ export async function runDuskAdminHub(interaction: ChatInputCommandInteraction):
         .addActionRowComponents(row(new UserSelectMenuBuilder().setCustomId(`${panel}:${revision}:member`).setPlaceholder("Select a member")));
       view = { flags: MessageFlags.IsComponentsV2 as const, components: [container] };
     }
-    if (active) await interaction.editReply({ ...view, allowedMentions: { parse: [] } });
+    // `attachments: []` drops the file of a record shown before.
+    if (active) await interaction.editReply({ ...view, attachments: [], allowedMentions: { parse: [] } });
   };
 
   const tell = (component: any, content: string) =>
@@ -489,6 +509,6 @@ export async function runDuskAdminHub(interaction: ChatInputCommandInteraction):
   collector.on("end", async () => {
     active = false;
     livePanels.delete(panel);
-    await interaction.editReply(notice("This admin panel expired. Run `/dusk admin` again.")).catch(() => undefined);
+    await interaction.editReply({ ...notice("This admin panel expired. Run `/dusk admin` again."), attachments: [] }).catch(() => undefined);
   });
 }
